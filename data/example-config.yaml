@@ -3227,7 +3227,9 @@ provenance:
   #
   # Pruned at start and then hourly. A commit older than this still names
   # its task and turn in its trailers; `why` then says the ledger has no
-  # step of that turn. 0 keeps every row.
+  # step of that turn. The daemon's record of which turn made a commit
+  # (for a commit with no trailers) is pruned by the same age, counted
+  # from when it was recorded. 0 keeps every row.
   keep_days: 365
 
   # Repositories any agent may ask `why` about besides its own tasks'
@@ -3288,11 +3290,13 @@ checkout:
   # checkout, so git uses the host's own configuration and hooks, and
   # checkout.identity, trailers, author_name and author_email do nothing.
   # Use it where a global hook refuses an agent's identity or trailers.
-  # `why` then finds a commit's task and agent through the clawtilla/
-  # branch that holds it; the turn is not recorded, and once the branch is
-  # deleted the commit reads as no agent's. A value other than true or
-  # false stops the config loading. Applies to checkouts made after the
-  # change.
+  # `why` then answers from what the daemon records when each turn ends:
+  # the sha of every commit the turn made in the checkout, with its task,
+  # agent, turn and request, kept for provenance.keep_days. A commit the
+  # record missed is found through the clawtilla/ branch that holds it,
+  # without the turn, and once that branch is deleted it reads as no
+  # agent's. A value other than true or false stops the config loading.
+  # Applies to checkouts made after the change.
   provenance: true
 
   # Who a checkout commits as: agent or operator.

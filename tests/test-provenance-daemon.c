@@ -1274,6 +1274,275 @@ test_provenance_off_leaves_git_to_the_host(void)
 	fixture_teardown(&fixture);
 }
 
+/* The longest wait between two ticks of a timer on the loop. */
+typedef struct {
+	gint64 last;
+	gint64 longest;
+} Gap;
+
+static gboolean
+on_tick(gpointer data)
+{
+	Gap *gap = data;
+	gint64 now = g_get_monotonic_time();
+
+	if (gap->last > 0 && now - gap->last > gap->longest)
+		gap->longest = now - gap->last;
+	gap->last = now;
+
+	return G_SOURCE_CONTINUE;
+}
+
+/* Waits until no turn-end commit record (VENTURE #366) is in flight. */
+static void
+wait_for_records(Fixture *fixture)
+{
+	gint64 deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+
+	while (fixture->daemon->provenance_records_running > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_assert_cmpuint(fixture->daemon->provenance_records_running, ==, 0);
+}
+
+/* The next turn of @work's task: a message on it, delivered, typing on. */
+static gchar *
+next_turn(Fixture *fixture, Work *work, const gchar *agent)
+{
+	g_autoptr(ClawtMailboxItem) again = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *assignee = clawt_agent_manager_get(fixture->daemon->agents,
+	                                               agent);
+	const gchar *turn;
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(
+		fixture->daemon->router, "chief", agent, "one more thing",
+		clawt_task_get_id(work->task), 0, &error), >=, 0);
+	g_assert_no_error(error);
+	again = newest_in(fixture, agent, NULL);
+	clawt_agent_deliver_item(assignee, again, TRUE);
+	g_free(work->room);
+	work->room = g_strdup(clawt_mailbox_item_get_room(again));
+	typing(fixture, agent, work->room, TRUE);
+	turn = clawt_agent_get_turn_id_in(assignee, work->room);
+	g_assert_nonnull(turn);
+
+	return g_strdup(turn);
+}
+
+/* Whether @task's journal has a row reading exactly @want. */
+static gboolean
+journal_has(Fixture *fixture, ClawtTask *task, const gchar *want)
+{
+	g_autoptr(JsonNode) journal = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	journal = clawt_task_store_journal(fixture->daemon->task_store,
+	                                   clawt_task_get_id(task), &error);
+	g_assert_no_error(error);
+
+	for (i = 0; i < json_array_get_length(json_node_get_array(journal)); i++) {
+		JsonObject *row = json_array_get_object_element(
+			json_node_get_array(journal), i);
+
+		if (g_strcmp0(json_object_get_string_member_with_default(row, "what",
+		                                                         ""),
+		              want) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* `why` on line @line of src/foo.c in @work's checkout: its first answer. */
+static JsonNode *
+why_line(Fixture *fixture, Work *work, guint line)
+{
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"task\":\"%s\",\"path\":\"src/foo.c\",\"line\":%u}",
+		clawt_task_get_id(work->task), line);
+
+	return ask_why(fixture, payload);
+}
+
+/* An answer from the record names @turn, the task and the worker. */
+static void
+assert_recorded(JsonObject *answer, Work *work, const gchar *turn)
+{
+	JsonObject *recorded;
+	JsonObject *agent;
+
+	g_assert_cmpstr(json_object_get_string_member(answer, "verdict"), ==,
+	                "agent");
+	g_assert_cmpstr(json_object_get_string_member(answer, "source"), ==,
+	                "record");
+	recorded = json_object_get_object_member(answer, "recorded");
+	g_assert_nonnull(recorded);
+	g_assert_cmpstr(json_object_get_string_member(recorded, "task"), ==,
+	                clawt_task_get_id(work->task));
+	g_assert_cmpstr(json_object_get_string_member(recorded, "agent"), ==,
+	                "worker");
+	g_assert_cmpstr(json_object_get_string_member(recorded, "turn"), ==,
+	                turn);
+	/* the commit's own trailers stay what the commit carries: nothing */
+	g_assert_null(json_object_get_string_member_with_default(
+		json_object_get_object_member(answer, "trailers"), "turn", NULL));
+	g_assert_cmpstr(json_object_get_string_member(hop(answer, "task", 0),
+	                                              "task"),
+	                ==, clawt_task_get_id(work->task));
+	agent = hop(answer, "agent", 0);
+	g_assert_nonnull(agent);
+	g_assert_cmpstr(json_object_get_string_member(agent, "agent"), ==,
+	                "worker");
+	g_assert_cmpstr(json_object_get_string_member(agent, "turn"), ==, turn);
+}
+
+/*
+ * VENTURE #366: checkout.provenance false, and a task that commits twice,
+ * in two turns.  When each turn ends the daemon records the commits it
+ * made, so `why` on each commit's line names the task, the agent and that
+ * commit's own turn -- the first turn keeps its commit when the second
+ * turn's end sees it again -- and the task's journal names both.
+ */
+static void
+test_provenance_off_records_each_commit(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autoptr(JsonNode) first = NULL;
+	g_autoptr(JsonNode) second = NULL;
+	g_autofree gchar *before = g_strdup(g_getenv("GIT_CONFIG_GLOBAL"));
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *sha_one = NULL;
+	g_autofree gchar *sha_two = NULL;
+	g_autofree gchar *turn_one = NULL;
+	g_autofree gchar *turn_two = NULL;
+	g_autofree gchar *row_one = NULL;
+	g_autofree gchar *row_two = NULL;
+	g_autofree gchar *trailers = NULL;
+	const gchar *chat;
+
+	fixture_setup_with(&fixture,
+		"checkout:\n  provenance: false\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	marker = g_build_filename(fixture.dir, "host-hook-ran", NULL);
+	use_host_git_config(&fixture, marker);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+	turn_one = g_strdup(work.turn);
+
+	/* Turn one: a commit with no trailers, under the host's identity. */
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+	sha_one = run_in(work.checkout, (const gchar *const[]){
+		"git", "rev-parse", "HEAD", NULL });
+	trailers = run_in(work.checkout, (const gchar *const[]){
+		"git", "log", "-1", "--format=%(trailers:only)", NULL });
+	g_assert_cmpstr(trailers, ==, "");
+	typing(&fixture, "worker", work.room, FALSE);
+	wait_for_records(&fixture);
+
+	/* Turn two: another commit, on another line. */
+	turn_two = next_turn(&fixture, &work, "worker");
+	g_assert_cmpstr(turn_two, !=, turn_one);
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nTHREE\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): and the third");
+	sha_two = run_in(work.checkout, (const gchar *const[]){
+		"git", "rev-parse", "HEAD", NULL });
+	typing(&fixture, "worker", work.room, FALSE);
+	wait_for_records(&fixture);
+
+	/* Each line's commit, with its own turn. */
+	first = why_line(&fixture, &work, 2);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(
+		first_answer(first), "commit"), "sha"), ==, sha_one);
+	assert_recorded(first_answer(first), &work, turn_one);
+
+	second = why_line(&fixture, &work, 3);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(
+		first_answer(second), "commit"), "sha"), ==, sha_two);
+	assert_recorded(first_answer(second), &work, turn_two);
+
+	/* The task record names each commit and its turn. */
+	row_one = g_strdup_printf("commit %.12s in turn %s", sha_one, turn_one);
+	row_two = g_strdup_printf("commit %.12s in turn %s", sha_two, turn_two);
+	g_assert_true(journal_has(&fixture, work.task, row_one));
+	g_assert_true(journal_has(&fixture, work.task, row_two));
+
+	restore_git_config(before);
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * VENTURE #366: the record's git read runs on a worker.  With git held
+ * back for 1.5 seconds, ending the turn returns at once and a 10 ms timer
+ * on the daemon's context keeps firing until the record is written.
+ */
+static void
+test_commit_record_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	Work work = { 0 };
+	g_autoptr(GSource) ticker = NULL;
+	g_autofree gchar *before = g_strdup(g_getenv("GIT_CONFIG_GLOBAL"));
+	g_autofree gchar *marker = NULL;
+	const gchar *chat;
+	gint64 started;
+	gint64 returned;
+	guint in_flight;
+	Gap gap = { 0 };
+
+	fixture_setup_with(&fixture,
+		"checkout:\n  provenance: false\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n");
+	marker = g_build_filename(fixture.dir, "host-hook-ran", NULL);
+	use_host_git_config(&fixture, marker);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = chief_on_turn(&fixture);
+	delegate_work(&fixture, chat, "worker", "Bound the read", &work);
+
+	write_file(work.checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(work.checkout, "commit", "-q", "-am", "fix(foo): bound the read");
+
+	ticker = g_timeout_source_new(10);
+	g_source_set_callback(ticker, on_tick, &gap, NULL);
+	g_source_attach(ticker, fixture.context);
+
+	clawt_daemon_provenance_set_record_delay(1500);
+	started = g_get_monotonic_time();
+	typing(&fixture, "worker", work.room, FALSE);
+	returned = g_get_monotonic_time();
+	in_flight = fixture.daemon->provenance_records_running;
+
+	gap.last = g_get_monotonic_time();
+	wait_for_records(&fixture);
+	clawt_daemon_provenance_set_record_delay(0);
+	g_source_destroy(ticker);
+
+	g_test_message("ending the turn took %" G_GINT64_FORMAT " ms; longest "
+	               "gap in the loop: %" G_GINT64_FORMAT " ms",
+	               (returned - started) / 1000, gap.longest / 1000);
+	g_assert_cmpint(returned - started, <, 500 * 1000);
+	g_assert_cmpint(gap.longest, <, 300 * 1000);
+	g_assert_cmpuint(in_flight, ==, 1);
+	/* and the record was waited for, not skipped */
+	g_assert_cmpint(g_get_monotonic_time() - started, >=, 1400 * 1000);
+
+	restore_git_config(before);
+	work_clear(&work);
+	fixture_teardown(&fixture);
+}
+
 /*
  * checkout.provenance unset, and true: the agent's identity and the
  * trailers, over the same host configuration.
@@ -1317,6 +1586,27 @@ test_provenance_on_by_default_and_when_true(void)
 		g_assert_nonnull(strstr(commit, "Clawtilla-Task: "));
 		g_assert_nonnull(strstr(commit, clawt_task_get_id(work.task)));
 		g_assert_nonnull(strstr(commit, work.turn));
+
+		/*
+		 * VENTURE #366: the turn ends and the daemon may record the
+		 * commit too, but a commit with trailers is answered from them.
+		 */
+		typing(&fixture, "worker", work.room, FALSE);
+		wait_for_records(&fixture);
+		{
+			g_autofree gchar *payload = g_strdup_printf(
+				"{\"task\":\"%s\",\"path\":\"src/foo.c\","
+				"\"line\":2}", clawt_task_get_id(work.task));
+			g_autoptr(JsonNode) reply = ask_why(&fixture, payload);
+			JsonObject *answer = first_answer(reply);
+
+			g_assert_cmpstr(json_object_get_string_member(answer, "source"),
+			                ==, "trailers");
+			g_assert_false(json_object_has_member(answer, "recorded"));
+			g_assert_cmpstr(json_object_get_string_member(
+				json_object_get_object_member(answer, "trailers"), "turn"),
+				==, work.turn);
+		}
 
 		restore_git_config(before);
 		work_clear(&work);
@@ -1621,24 +1911,6 @@ test_ledger_keeps_no_cut_secrets(void)
 	fixture_teardown(&fixture);
 }
 
-typedef struct {
-	gint64 last;
-	gint64 longest;
-} Gap;
-
-static gboolean
-on_tick(gpointer data)
-{
-	Gap *gap = data;
-	gint64 now = g_get_monotonic_time();
-
-	if (gap->last > 0 && now - gap->last > gap->longest)
-		gap->longest = now - gap->last;
-	gap->last = now;
-
-	return G_SOURCE_CONTINUE;
-}
-
 /*
  * Finding 5: a commit with a hundred thousand Clawtilla-Turn trailers is
  * answered without stalling the daemon's loop, and says it was cut.
@@ -1876,6 +2148,10 @@ main(int argc, char *argv[])
 	                test_operator_identity_without_trailers);
 	g_test_add_func("/provenance/daemon/provenance-off-leaves-git-to-the-host",
 	                test_provenance_off_leaves_git_to_the_host);
+	g_test_add_func("/provenance/daemon/provenance-off-records-each-commit",
+	                test_provenance_off_records_each_commit);
+	g_test_add_func("/provenance/daemon/commit-record-off-the-loop",
+	                test_commit_record_off_the_loop);
 	g_test_add_func("/provenance/daemon/provenance-on-by-default-and-when-true",
 	                test_provenance_on_by_default_and_when_true);
 	g_test_add_func("/provenance/daemon/why-is-capped-per-agent",

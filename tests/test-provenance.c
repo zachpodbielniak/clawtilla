@@ -2605,6 +2605,170 @@ test_work_tree_not_in_tmp(void)
 	clawt_test_remove_tree(root);
 }
 
+/* ── The commit record (VENTURE #366) ───────────────────────────── */
+
+static ClawtProvenanceCommit *
+make_commit(const gchar *sha, const gchar *turn)
+{
+	ClawtProvenanceCommit *commit = clawt_provenance_commit_new(sha);
+
+	commit->task = g_strdup("task-x");
+	commit->agent = g_strdup("kudu");
+	commit->turn = g_strdup(turn);
+	commit->request = g_strdup("msg-1");
+	commit->at = 1700000000;
+
+	return commit;
+}
+
+/*
+ * A later turn's end sees every commit since the base again; the record
+ * of the turn that first saw a sha is the one kept, and only the shas
+ * new to the ledger are reported as recorded.  The record survives the
+ * ledger being closed and opened again.
+ */
+static void
+test_commit_record_first_turn_keeps_it(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(GPtrArray) first = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_provenance_commit_free);
+	g_autoptr(GPtrArray) second = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_provenance_commit_free);
+	g_autoptr(GPtrArray) fresh = NULL;
+	g_autoptr(ClawtProvenanceCommit) found = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *a = "1111111111111111111111111111111111111111";
+	const gchar *b = "2222222222222222222222222222222222222222";
+
+	ledger_open(&fixture);
+
+	g_assert_null(clawt_provenance_commit_lookup(fixture.ledger, a, &error));
+	g_assert_no_error(error);
+
+	g_ptr_array_add(first, make_commit(a, "turn-1"));
+	g_assert_true(clawt_provenance_record_commits(fixture.ledger, first,
+	                                              &fresh, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(fresh->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(fresh, 0), ==, a);
+	g_clear_pointer(&fresh, g_ptr_array_unref);
+
+	/* turn 2 sees a again, and b */
+	g_ptr_array_add(second, make_commit(b, "turn-2"));
+	g_ptr_array_add(second, make_commit(a, "turn-2"));
+	g_assert_true(clawt_provenance_record_commits(fixture.ledger, second,
+	                                              &fresh, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(fresh->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(fresh, 0), ==, b);
+
+	/* and again after a reopen, from the file */
+	g_clear_object(&fixture.ledger);
+	fixture.ledger = clawt_provenance_new(fixture.path, &error);
+	g_assert_no_error(error);
+
+	found = clawt_provenance_commit_lookup(fixture.ledger, a, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(found);
+	g_assert_cmpstr(found->turn, ==, "turn-1");
+	g_assert_cmpstr(found->task, ==, "task-x");
+	g_assert_cmpstr(found->agent, ==, "kudu");
+	g_assert_cmpstr(found->request, ==, "msg-1");
+	g_assert_cmpint(found->at, ==, 1700000000);
+	g_clear_pointer(&found, clawt_provenance_commit_free);
+
+	found = clawt_provenance_commit_lookup(fixture.ledger, b, &error);
+	g_assert_nonnull(found);
+	g_assert_cmpstr(found->turn, ==, "turn-2");
+
+	ledger_close(&fixture);
+}
+
+/*
+ * The commits a task's checkout made since its base, and not what the
+ * operator's master holds: an agent that merges master back in must not
+ * have master's commits counted as its own.  A base that is not an
+ * object name is refused before git runs.
+ */
+static void
+test_commits_between_leaves_other_branches_out(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-rl-XXXXXX", NULL);
+	g_autofree gchar *repo = make_operator_repo(root);
+	g_autofree gchar *base = GIT_OUT(repo, "rev-parse", "HEAD");
+	g_autofree gchar *checkout = make_worktree(root, repo);
+	g_autofree gchar *mine = NULL;
+	g_autofree gchar *merge = NULL;
+	g_autofree gchar *theirs = NULL;
+	g_autoptr(GPtrArray) commits = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *roots[] = { checkout, NULL, NULL };
+	g_autofree gchar *git_root = clawt_provenance_git_dir(repo);
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	guint i;
+	gboolean saw_mine = FALSE;
+	gboolean saw_merge = FALSE;
+
+	roots[1] = git_root;
+
+	/* The operator commits on master meanwhile. */
+	write_file(repo, "src/other.c", "theirs\n");
+	GIT(repo, "add", "-A");
+	GIT(repo, "commit", "-q", "-m", "feat: the operator's");
+	theirs = GIT_OUT(repo, "rev-parse", "HEAD");
+
+	/* The task commits, then merges master in. */
+	GIT(checkout, "config", "user.name", "Kudu");
+	GIT(checkout, "config", "user.email", "kudu@example.org");
+	write_file(checkout, "src/foo.c", "one\nTWO\nthree\n");
+	GIT(checkout, "commit", "-q", "-am", "fix: mine");
+	mine = GIT_OUT(checkout, "rev-parse", "HEAD");
+	GIT(checkout, "merge", "-q", "--no-edit", "master");
+	merge = GIT_OUT(checkout, "rev-parse", "HEAD");
+
+	commits = clawt_provenance_commits_between(checkout, base,
+	                                           "clawtilla/01kudu", roots,
+	                                           256, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(commits);
+	g_assert_cmpuint(commits->len, ==, 2);
+
+	for (i = 0; i < commits->len; i++) {
+		ClawtProvenanceCommit *commit = g_ptr_array_index(commits, i);
+
+		g_assert_cmpstr(commit->sha, !=, theirs);
+		saw_mine |= g_strcmp0(commit->sha, mine) == 0;
+		saw_merge |= g_strcmp0(commit->sha, merge) == 0;
+		g_assert_cmpint(commit->at, >=, now - 60);
+		g_assert_null(commit->task);
+	}
+	g_assert_true(saw_mine);
+	g_assert_true(saw_merge);
+	g_clear_pointer(&commits, g_ptr_array_unref);
+
+	/* Without the branch, master's commit is in the range. */
+	commits = clawt_provenance_commits_between(checkout, base, NULL, roots,
+	                                           256, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(commits->len, ==, 3);
+	g_clear_pointer(&commits, g_ptr_array_unref);
+
+	/* Nothing but an object name reaches git's command line. */
+	commits = clawt_provenance_commits_between(checkout, "--all", NULL,
+	                                           roots, 256, &error);
+	g_assert_null(commits);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	commits = clawt_provenance_commits_between(checkout, base, "--all",
+	                                           roots, 256, &error);
+	g_assert_null(commits);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	clawt_test_remove_tree(root);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2624,6 +2788,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/classify", test_classify);
 	g_test_add_func("/provenance/step-from-turn", test_step_from_turn);
 	g_test_add_func("/provenance/ledger/round-trip", test_ledger_round_trip);
+	g_test_add_func("/provenance/ledger/commit-record-first-turn-keeps-it",
+	                test_commit_record_first_turn_keeps_it);
+	g_test_add_func("/provenance/git/commits-between-leaves-other-branches-out",
+	                test_commits_between_leaves_other_branches_out);
 	g_test_add_func("/provenance/ledger/never-blocks-the-loop",
 	                test_ledger_never_blocks_the_loop);
 	g_test_add_func("/provenance/ledger/redacts", test_ledger_redacts);

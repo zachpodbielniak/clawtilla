@@ -362,6 +362,103 @@ GPtrArray *clawt_provenance_steps_for_rehearsal(ClawtProvenance  *self,
  */
 void clawt_provenance_prune(ClawtProvenance *self, guint keep_days);
 
+/* ── Commits the daemon saw a turn make (VENTURE #366) ───────────── */
+
+/**
+ * ClawtProvenanceCommit:
+ * @sha: the commit's full object name
+ * @task: (nullable): the task whose checkout it was made in
+ * @agent: (nullable): the task's assignee, whose turn it was
+ * @turn: (nullable): the turn that made it
+ * @request: (nullable): the room message that asked for the task
+ * @at: when it was committed, in seconds since the epoch (the commit's
+ *   committer time)
+ *
+ * One commit the daemon found in a task's checkout when a turn ended
+ * (clawt_provenance_record_commits()).  What a commit with no
+ * Clawtilla-* trailers is answered from -- the checkout.provenance:
+ * false case, where git uses the host's hooks and identity and no
+ * trailer is written.
+ */
+typedef struct _ClawtProvenanceCommit ClawtProvenanceCommit;
+
+struct _ClawtProvenanceCommit {
+    gchar  *sha;
+    gchar  *task;
+    gchar  *agent;
+    gchar  *turn;
+    gchar  *request;
+    gint64  at;
+};
+
+GType clawt_provenance_commit_get_type(void) G_GNUC_CONST;
+#define CLAWT_TYPE_PROVENANCE_COMMIT (clawt_provenance_commit_get_type())
+
+/**
+ * clawt_provenance_commit_new:
+ * @sha: the commit's full object name
+ *
+ * Returns: (transfer full): a commit record naming nothing else yet
+ */
+ClawtProvenanceCommit *clawt_provenance_commit_new(const gchar *sha);
+
+/**
+ * clawt_provenance_commit_copy:
+ * @self: a #ClawtProvenanceCommit
+ *
+ * Returns: (transfer full): a deep copy
+ */
+ClawtProvenanceCommit *clawt_provenance_commit_copy(
+    const ClawtProvenanceCommit *self);
+
+/**
+ * clawt_provenance_commit_free:
+ * @self: (nullable): a #ClawtProvenanceCommit
+ */
+void clawt_provenance_commit_free(ClawtProvenanceCommit *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtProvenanceCommit,
+                              clawt_provenance_commit_free)
+
+/**
+ * clawt_provenance_record_commits:
+ * @self: a #ClawtProvenance
+ * @commits: (element-type ClawtProvenanceCommit): the commits to keep
+ * @out_new: (out) (optional) (transfer full) (element-type utf8): the
+ *   shas that were not recorded before this call, in @commits' order
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Keeps each commit's task, agent, turn and request, in one
+ * transaction.  A sha recorded already keeps its first record: a later
+ * turn's end sees every commit since the checkout's base again, and the
+ * turn that made a commit is the first one to see it.  Pruned with the
+ * steps, by provenance.keep_days, from when it was recorded.
+ *
+ * Blocks on the disk: call it from a worker, never from a loop.
+ *
+ * Returns: %TRUE when written; %FALSE with @error
+ */
+gboolean clawt_provenance_record_commits(ClawtProvenance  *self,
+                                         GPtrArray        *commits,
+                                         GPtrArray       **out_new,
+                                         GError          **error);
+
+/**
+ * clawt_provenance_commit_lookup:
+ * @self: a #ClawtProvenance
+ * @sha: a commit's full object name
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The record clawt_provenance_record_commits() kept for @sha.  Blocks on
+ * the disk: call it from a worker.
+ *
+ * Returns: (transfer full) (nullable): the record, or %NULL when there is
+ *   none (@error unset) or it could not be read (@error set)
+ */
+ClawtProvenanceCommit *clawt_provenance_commit_lookup(ClawtProvenance  *self,
+                                                      const gchar      *sha,
+                                                      GError          **error);
+
 /* ── The git half ────────────────────────────────────────────────── */
 
 /**
@@ -639,6 +736,35 @@ gboolean clawt_provenance_is_ancestor_within(const gchar         *repo,
                                              const gchar         *commit,
                                              const gchar         *of,
                                              const gchar * const *read_roots);
+
+/**
+ * clawt_provenance_commits_between:
+ * @checkout: a task's checkout
+ * @base: the full object name the checkout started from
+ * @branch: (nullable): the checkout's own branch (`clawtilla/<id>`);
+ *   commits any *other* local branch holds are left out
+ * @read_roots: (nullable) (array zero-terminated=1): the only directories
+ *   git may read beneath (with the system's); %NULL for anywhere
+ * @max: at most this many commits, newest first
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The commits on @checkout's HEAD that @base does not have (`git
+ * rev-list --timestamp <base>..HEAD`, less what another local branch
+ * holds), each with only its sha and its
+ * committer time (@at) filled in.  The same hardened, confined reading
+ * run as blame: the checkout is the agent's to write, so its
+ * configuration must not reach a git the daemon runs.  A @base that is
+ * not a full object name is refused.  Blocks on git: a worker's call.
+ *
+ * Returns: (transfer full) (element-type ClawtProvenanceCommit) (nullable):
+ *   the commits, or %NULL with @error
+ */
+GPtrArray *clawt_provenance_commits_between(const gchar         *checkout,
+                                            const gchar         *base,
+                                            const gchar         *branch,
+                                            const gchar * const *read_roots,
+                                            guint                max,
+                                            GError             **error);
 
 /**
  * clawt_provenance_set_state_dir:

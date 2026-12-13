@@ -2793,6 +2793,17 @@ on_link_typing(ClawtLinkServer *server,
         clawt_daemon_reply_parts_turn_began(self, agent_id, room_id);
 
     /*
+     * A turn ending in this room: the commits it made in its task's
+     * checkout are recorded (VENTURE #366), on a worker.  Read here,
+     * before clawt_agent_note_typing() below settles the room, because
+     * the turn's start -- the window a commit is judged by -- is gone
+     * once it has.
+     */
+    if (!typing && agent != NULL && room_id != NULL &&
+        clawt_agent_is_typing_in(agent, room_id))
+        clawt_daemon_provenance_turn_ending(self, agent, room_id);
+
+    /*
      * Which begins this room's turn if the room was not already typing,
      * and reports whether the *agent* went from idle to busy or back.
      *

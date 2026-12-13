@@ -2280,6 +2280,160 @@ clawt_provenance_is_ancestor_within(
 	return run_git_read(&read, repo, args, NULL, NULL);
 }
 
+/* ── Reading: what a turn committed (VENTURE #366) ────────────────── */
+
+/* A full object name: 40 hex digits (SHA-1) or 64 (SHA-256), nothing else. */
+static gboolean
+is_object_name(const gchar *text)
+{
+	gsize length;
+	gsize i;
+
+	if (text == NULL)
+		return FALSE;
+
+	length = strlen(text);
+	if (length != 40 && length != 64)
+		return FALSE;
+
+	for (i = 0; i < length; i++)
+		if (!g_ascii_isxdigit(text[i]))
+			return FALSE;
+
+	return TRUE;
+}
+
+/*
+ * A branch name as clawtilla makes them (`clawtilla/<id>`): what may go
+ * into `--exclude=` without being read as anything but a name.
+ */
+static gboolean
+is_branch_name(const gchar *text)
+{
+	const gchar *p;
+
+	if (text == NULL || *text == '\0' || *text == '-')
+		return FALSE;
+
+	for (p = text; *p != '\0'; p++)
+		if (!g_ascii_isalnum(*p) && strchr("._/-", *p) == NULL)
+			return FALSE;
+
+	return TRUE;
+}
+
+GPtrArray *
+clawt_provenance_commits_between(
+	const gchar         *checkout,
+	const gchar         *base,
+	const gchar         *branch,
+	const gchar * const *read_roots,
+	guint                max,
+	GError             **error
+){
+	g_autoptr(ClawtGitConfine) confine = NULL;
+	g_autofree gchar *exclude = NULL;
+	g_autoptr(EmptyTree) empty = NULL;
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *common = NULL;
+	g_autofree gchar *range = NULL;
+	g_autofree gchar *limit = NULL;
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autoptr(GPtrArray) commits = NULL;
+	GitRead read = { NULL, FALSE, NULL, NULL };
+	guint i;
+
+	g_return_val_if_fail(checkout != NULL, NULL);
+
+	/*
+	 * The base is the daemon's record, but it goes on git's command line,
+	 * so it is held to the one shape that cannot be an option or a
+	 * revision expression.
+	 */
+	if (!is_object_name(base)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s has no base commit to count from", checkout);
+		return NULL;
+	}
+
+	if (branch != NULL && !is_branch_name(branch)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is not a branch name this can pass to git", branch);
+		return NULL;
+	}
+
+	empty = empty_tree_new(error);
+	if (empty == NULL)
+		return NULL;
+
+	confine = confine_for(read_roots, NULL, empty, &local);
+	if (confine == NULL && local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return NULL;
+	}
+	read.confine = confine;
+	read.isolated = read_roots != NULL;
+
+	/* Found under git's ownership check, then asked with no work tree. */
+	if (!git_dirs_of(&read, checkout, &git_dir, &common)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "cannot find the history of the checkout at %s",
+		            checkout);
+		return NULL;
+	}
+	read.git_dir = git_dir;
+	read.work_tree = empty;
+
+	range = g_strdup_printf("%s..HEAD", base);
+	limit = g_strdup_printf("--max-count=%u", MAX(max, 1));
+
+	/*
+	 * `<committer time> <sha>` per line, newest first.  Less what any
+	 * other local branch holds: an agent that merges or rebases onto the
+	 * operator's master would otherwise bring master's commits since the
+	 * base into the range, and each would be recorded as this turn's.
+	 */
+	if (branch != NULL) {
+		const gchar *args[] = { "rev-list", "--timestamp", limit, range,
+		                        "--not", NULL, "--branches", "--", NULL };
+
+		exclude = g_strdup_printf("--exclude=%s", branch);
+		args[5] = exclude;
+		if (!run_git_read(&read, checkout, args, &out, error))
+			return NULL;
+	} else {
+		const gchar *args[] = { "rev-list", "--timestamp", limit, range,
+		                        "--", NULL };
+
+		if (!run_git_read(&read, checkout, args, &out, error))
+			return NULL;
+	}
+
+	commits = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_provenance_commit_free);
+	lines = g_strsplit(out, "\n", -1);
+
+	for (i = 0; lines[i] != NULL; i++) {
+		gchar *space = strchr(lines[i], ' ');
+		ClawtProvenanceCommit *commit;
+
+		if (space == NULL)
+			continue;
+
+		*space = '\0';
+		if (!is_object_name(g_strstrip(space + 1)))
+			continue;
+
+		commit = clawt_provenance_commit_new(space + 1);
+		commit->at = g_ascii_strtoll(lines[i], NULL, 10);
+		g_ptr_array_add(commits, commit);
+	}
+
+	return g_steal_pointer(&commits);
+}
+
 /* ── Reading: a line of a diff ───────────────────────────────────── */
 
 gboolean

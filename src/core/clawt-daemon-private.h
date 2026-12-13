@@ -693,6 +693,13 @@ struct _ClawtDaemon {
     GHashTable        *why_running;
 
     /*
+     * How many turn-end commit records (VENTURE #366) are on a worker
+     * now: each reads the checkout's history with git and writes the
+     * ledger, and a test waits for this to reach 0.  Main loop only.
+     */
+    guint              provenance_records_running;
+
+    /*
      * Whether each agent has a profile picture (daemon-agent.c, VENTURE
      * #416): agent id -> what clawt_avatar_resolve_path() last said, and
      * what it was said about, so an agent listing does no stat() on the
@@ -3093,6 +3100,25 @@ void clawt_daemon_provenance_prune(ClawtDaemon *self);
 void clawt_daemon_provenance_turn_began(ClawtDaemon *self,
                                         ClawtAgent  *agent,
                                         const gchar *room_id);
+
+/*
+ * A turn in @room_id is ending (its typing indicator's falling edge,
+ * called before the agent forgets the turn): when it worked on a task
+ * with a checkout, a worker reads the commits between the checkout's
+ * base and HEAD and records each one this turn made -- sha, task, agent,
+ * turn, request -- so `why` can answer for a commit with no trailers
+ * (checkout.provenance: false; VENTURE #366).  Never waits on git here.
+ */
+void clawt_daemon_provenance_turn_ending(ClawtDaemon *self,
+                                         ClawtAgent  *agent,
+                                         const gchar *room_id);
+
+/*
+ * A test hook: how long each turn-end commit record sleeps on its worker
+ * before git runs -- a slow repository, so a test can show the daemon's
+ * context keeps running meanwhile (VENTURE #366).  0 for none.
+ */
+void clawt_daemon_provenance_set_record_delay(guint milliseconds);
 
 /*
  * One streamed step, unredacted as it arrived: kept in the ledger when
