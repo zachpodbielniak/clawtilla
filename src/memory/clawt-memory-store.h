@@ -50,6 +50,26 @@ ClawtMemoryStore *clawt_memory_store_new(const gchar  *path,
                                          GError      **error);
 
 /**
+ * clawt_memory_store_new_lazy:
+ * @path: the database file
+ *
+ * A store that opens @path the first time it is used, on whichever
+ * thread that is, rather than here (VENTURE #416): an agent added while
+ * the daemon serves gets its memory without a file being opened on the
+ * daemon's context.  A read before anything was written finds nothing
+ * and does not create the file; the first write creates it.  A file
+ * that will not open fails that call, and the next call tries again.
+ *
+ * Every store, however made, may be used from more than one thread: each
+ * call holds the store's lock.
+ *
+ * Returns: (transfer full): the store
+ *
+ * Since: 0.87.0
+ */
+ClawtMemoryStore *clawt_memory_store_new_lazy(const gchar *path);
+
+/**
  * clawt_memory_store_add:
  * @self: a #ClawtMemoryStore
  * @memory: what to remember

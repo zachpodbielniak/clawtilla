@@ -1677,6 +1677,19 @@ JsonNode *clawt_mcp_tools_call(ClawtMcpTools *self,
                                JsonNode      *request);
 
 /**
+ * clawt_mcp_tools_set_memory_delay:
+ * @milliseconds: how long, 0 for none
+ *
+ * A test hook: how long a clawtilla_memory_* tool's store work sleeps
+ * first, on whichever thread does it -- a slow disk, so a test can show
+ * the calling context keeps running while a memory is read or written
+ * (VENTURE #416).
+ *
+ * Since: 0.87.0
+ */
+void clawt_mcp_tools_set_memory_delay(guint milliseconds);
+
+/**
  * clawt_mcp_tools_call_defers: (skip)
  * @self: a #ClawtMcpTools
  * @agent_id: the agent calling

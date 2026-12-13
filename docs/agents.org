@@ -516,6 +516,18 @@ That is the isolation, and it is deliberate: a query that forgets to
 filter still cannot reach another agent's memories, because they are not
 in the file being read. There is no ~WHERE~ clause to get wrong.
 
+Where the file is read (VENTURE #416).  The ~clawtilla_memory_*~ tools
+are deferred calls: the store, the permission and the limit are decided
+on the daemon's context, and the SQLite read or write runs on a pool
+thread, the answer following.  Every store holds its own lock around
+each call, so the IPC verbs that still read on the daemon's context
+(~memory.list~ and its kin) and a tool call never use one connection at
+once.  An agent added while the daemon serves -- created, reloaded,
+spawned as a helper, a scratch or rehearsal copy -- has its
+~memory.db~, and a team's or the fleet's, opened where it is first
+used rather than when the agent is built; a read before anything was
+written finds nothing and does not create the file.
+
 Sharing is opt-in and one-way:
 
 #+begin_src yaml

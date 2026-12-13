@@ -1486,6 +1486,102 @@ test_an_async_exec_answers_on_the_named_context(void)
 
 
 /*
+ * The clawtilla_memory_* tools read and wrote SQLite on the daemon's
+ * context (VENTURE #416).  Each takes the deferred route now, its store
+ * work on a pool thread.  Slowed to 1.5 s there, an add and then a
+ * search through clawt_mcp_tools_call_async() each keep a 50 ms tick
+ * firing for a second while unanswered, and answer as the synchronous
+ * route does -- the search finds what the add wrote.
+ */
+static gboolean
+count_tick(gpointer data)
+{
+    guint *ticks = data;
+
+    (*ticks)++;
+    return G_SOURCE_CONTINUE;
+}
+
+static gchar *
+memory_call_waiting(Fixture *fixture, GMainContext *context,
+                    const gchar *wire, guint *ticks, gboolean *is_error)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    AsyncProbe *probe = g_new0(AsyncProbe, 1);
+    gint64 measure = g_get_monotonic_time() + G_USEC_PER_SEC;
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    guint at_start = *ticks;
+    gchar *text;
+
+    g_assert_true(json_parser_load_from_data(parser, wire, -1, NULL));
+    g_assert_true(clawt_mcp_tools_call_defers(fixture->tools, "chief",
+                                              json_parser_get_root(parser)));
+    clawt_mcp_tools_call_async(fixture->tools, "chief", NULL,
+                               json_parser_get_root(parser),
+                               on_async_exec_done, probe);
+
+    while (g_get_monotonic_time() < measure)
+        g_main_context_iteration(context, TRUE);
+    g_assert_cmpuint(*ticks - at_start, >=, 10);
+    g_assert_false(probe->arrived);
+
+    while (!probe->arrived && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, TRUE);
+    g_assert_true(probe->arrived);
+
+    text = g_strdup(response_text(probe->response, is_error));
+    json_node_unref(probe->response);
+    g_free(probe);
+
+    return text;
+}
+
+static void
+test_memory_tools_keep_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GMainContext) context = g_main_context_new();
+    GSource *ticker;
+    guint ticks = 0;
+    gboolean is_error = TRUE;
+    g_autofree gchar *added = NULL;
+    g_autofree gchar *found = NULL;
+
+    fixture_setup(&fixture, "memories:\n  enabled: true\n"
+                            "agents:\n  - id: chief\n");
+    clawt_mcp_tools_set_main_context(fixture.tools, context);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, count_tick, &ticks, NULL);
+    g_source_attach(ticker, context);
+
+    clawt_mcp_tools_set_memory_delay(1500);
+
+    added = memory_call_waiting(&fixture, context,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_memory_add\","
+        "\"arguments\":{\"content\":\"the rota moved to Tuesday\"}}}",
+        &ticks, &is_error);
+    g_assert_false(is_error);
+    g_assert_true(g_str_has_prefix(added, "Remembered as "));
+
+    found = memory_call_waiting(&fixture, context,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_memory_search\","
+        "\"arguments\":{\"query\":\"rota\"}}}",
+        &ticks, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(strstr(found, "the rota moved to Tuesday"));
+
+    clawt_mcp_tools_set_memory_delay(0);
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+
+    fixture_teardown(&fixture);
+}
+
+
+/*
  * clawtilla_recall finds a message indexed a moment before it was
  * called.  The router indexes on the store writer (VENTURE #416), and a
  * recall searched on the daemon's context ran before the insert; it is
@@ -6017,6 +6113,8 @@ main(int argc, char *argv[])
                     test_an_async_exec_answers_on_the_named_context);
     g_test_add_func("/mcp/recall-sees-what-was-just-indexed",
                     test_a_recall_sees_what_was_just_indexed);
+    g_test_add_func("/mcp/memory-tools-keep-the-loop",
+                    test_memory_tools_keep_the_loop);
     g_test_add_func("/mcp/audit/an-agents-exec-is-recorded",
                     test_an_agents_exec_is_audited);
     g_test_add_func("/mcp/audit/a-refused-exec-is-recorded",

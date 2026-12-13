@@ -12860,99 +12860,183 @@ publish_memory_changed(ClawtMcpTools *self, const gchar *agent_id)
     clawt_event_bus_publish(self->bus, event);
 }
 
-static gchar *
-tool_memory_add(ClawtMcpTools *self, const gchar *agent_id,
-                JsonObject *arguments, gboolean *is_error)
+/*
+ * The clawtilla_memory_* tools, in two halves (VENTURE #416).
+ *
+ * memory_call_prepare() runs on the daemon's context and decides
+ * everything that needs the fleet: which store, whose permission, the
+ * limit, the team, a refusal in the words the tool has always used.
+ * memory_call_run() reads and writes SQLite and touches nothing else, so
+ * on the deferred route it runs on a pool thread, holding a reference to
+ * each store it reads -- every store takes its own lock, and the shared
+ * scopes theirs.  The synchronous route runs the same two halves in a
+ * row, so both answer in the same words.
+ */
+typedef enum {
+    MEMORY_ADD,
+    MEMORY_SEARCH,
+    MEMORY_LIST,
+    MEMORY_GET,
+    MEMORY_FORGET,
+    MEMORY_PIN
+} MemoryOp;
+
+typedef struct {
+    MemoryOp           op;
+    gchar             *agent_id;
+    ClawtMemoryStore  *store;      /* owned: own, shared or written to */
+    ClawtMemoryScopes *scopes;     /* owned, nullable: a fan-out */
+    gboolean           fan_out;    /* own request: every readable scope */
+    gchar             *team;
+    gchar             *query;
+    gchar             *category;
+    gboolean           pinned_only;
+    guint              limit;
+    gchar             *id;
+    gboolean           pinned;
+    ClawtMemory       *memory;     /* an add's, owned */
+
+    /* the answer */
+    gchar             *text;
+    gboolean           is_error;
+    gboolean           changed;
+
+    /* the deferred route's */
+    ClawtMcpTools     *tools;      /* owned */
+    JsonNode          *request_id; /* owned, nullable */
+    GTask             *outer;      /* owned */
+} MemoryCall;
+
+static guint memory_tool_delay_ms;
+
+void
+clawt_mcp_tools_set_memory_delay(guint milliseconds)
 {
-    g_autoptr(GError) error = NULL;
-    /*
-     * Where this agent's memories.scope says a new memory goes: its own
-     * database, its team's, or the fleet's.  The *file* is the
-     * permission -- an agent that may not write to the fleet's memories
-     * never has that connection open -- so there is no condition here
-     * that a later edit could drop.
-     */
-    ClawtMemoryStore *store =
-        clawt_agent_manager_memory_write_store(self->agents, agent_id,
-                                               &error);
-    g_autoptr(ClawtMemory) memory = NULL;
-    g_autofree gchar *id = NULL;
-    const gchar *category = argument_string(arguments, "category");
-    g_autofree gchar *importance = NULL;
-    g_autofree gchar *refusal = NULL;
-
-    if (store == NULL) {
-        *is_error = TRUE;
-        return g_strdup(error != NULL ? error->message
-                                      : "You have no memory store.");
-    }
-
-    memory = clawt_memory_new(argument_string(arguments, "content"));
-    memory->summary = g_strdup(argument_string(arguments, "summary"));
-    memory->tags = g_strdup(argument_string(arguments, "tags"));
-
-    if (category != NULL && category[0] != '\0') {
-        g_free(memory->category);
-        memory->category = g_strdup(category);
-    }
-
-    /*
-     * Judged in clawt_memory_importance_from_nick(), which is also what a
-     * pod's `memory_add` calls, so the two cannot come to differ on what
-     * "critical" means or on what happens to "urgent".
-     *
-     * A level this does not know is a refusal rather than a value written
-     * through.  The column is plain text, so `urgent` would be stored and
-     * would then sort as nothing in every listing that orders by
-     * importance -- and the sentence names the four, which is an answer
-     * the caller can act on in the next turn.  Nothing has been written at
-     * this point.
-     */
-    if (!clawt_memory_importance_from_nick(
-            argument_string(arguments, "importance"), &importance,
-            &refusal)) {
-        *is_error = TRUE;
-        return g_steal_pointer(&refusal);
-    }
-
-    if (importance != NULL) {
-        g_free(memory->importance);
-        memory->importance = g_steal_pointer(&importance);
-    }
-
-    /*
-     * Recorded rather than asked for: an agent should not have to
-     * remember to say that it was itself.
-     */
-    memory->source = g_strdup(agent_id);
-
-    id = clawt_memory_store_add(store, memory, &error);
-
-    if (id == NULL) {
-        *is_error = TRUE;
-        return g_strdup_printf("Could not remember that: %s",
-                               error->message);
-    }
-
-    publish_memory_changed(self, agent_id);
-
-    return g_strdup_printf("Remembered as %s.", id);
+    g_atomic_int_set(&memory_tool_delay_ms, milliseconds);
 }
 
+static void
+memory_call_free(gpointer data)
+{
+    MemoryCall *call = data;
+
+    /* never answered (the context went first): the caller still is */
+    if (call->outer != NULL)
+        g_task_return_pointer(call->outer,
+                              make_response(call->request_id,
+                                            "The memory call was cut short.",
+                                            TRUE),
+                              (GDestroyNotify)json_node_unref);
+    g_clear_object(&call->outer);
+    g_clear_object(&call->tools);
+    g_clear_pointer(&call->request_id, json_node_unref);
+    g_free(call->agent_id);
+    g_clear_object(&call->store);
+    g_clear_object(&call->scopes);
+    g_free(call->team);
+    g_free(call->query);
+    g_free(call->category);
+    g_free(call->id);
+    g_clear_pointer(&call->memory, clawt_memory_free);
+    g_free(call->text);
+    g_free(call);
+}
+
+/* The team @agent_id is on, as the agent manager's fan-out reads it. */
 static gchar *
-tool_memory_search(ClawtMcpTools *self, const gchar *agent_id,
-                   JsonObject *arguments, gboolean *is_error)
+memory_team_of(ClawtMcpTools *self, const gchar *agent_id)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+    const gchar *team = (agent != NULL)
+        ? clawt_agent_config_get_string(clawt_agent_get_config(agent), "team")
+        : NULL;
+
+    return (team != NULL && *team != '\0') ? g_strdup(team) : NULL;
+}
+
+/*
+ * On the daemon's context: the call, decided.  %NULL with @refusal set
+ * when it is refused before anything is read.
+ */
+static MemoryCall *
+memory_call_prepare(ClawtMcpTools *self, const gchar *agent_id,
+                    const gchar *tool, JsonObject *arguments,
+                    gchar **refusal)
 {
     g_autoptr(GError) error = NULL;
-    g_autoptr(GPtrArray) found = NULL;
-    const gchar *whose = argument_string(arguments, "agent");
-    ClawtMemoryStore *store = memory_for(self, agent_id, whose, &error);
+    MemoryCall *call;
+    ClawtMemoryStore *store = NULL;
+    MemoryOp op;
 
-    if (store == NULL) {
-        *is_error = TRUE;
-        return g_strdup(error != NULL ? error->message
-                                      : "You have no memory store.");
+    *refusal = NULL;
+
+    if (g_strcmp0(tool, "clawtilla_memory_add") == 0)
+        op = MEMORY_ADD;
+    else if (g_strcmp0(tool, "clawtilla_memory_search") == 0)
+        op = MEMORY_SEARCH;
+    else if (g_strcmp0(tool, "clawtilla_memory_list") == 0)
+        op = MEMORY_LIST;
+    else if (g_strcmp0(tool, "clawtilla_memory_get") == 0)
+        op = MEMORY_GET;
+    else if (g_strcmp0(tool, "clawtilla_memory_forget") == 0)
+        op = MEMORY_FORGET;
+    else if (g_strcmp0(tool, "clawtilla_memory_pin") == 0)
+        op = MEMORY_PIN;
+    else {
+        *refusal = g_strdup_printf("There is no tool called '%s'.", tool);
+        return NULL;
     }
+
+    switch (op) {
+    case MEMORY_ADD:
+        /*
+         * Where this agent's memories.scope says a new memory goes: its
+         * own database, its team's, or the fleet's.  The *file* is the
+         * permission -- an agent that may not write to the fleet's
+         * memories never has that connection open -- so there is no
+         * condition here that a later edit could drop.
+         */
+        store = clawt_agent_manager_memory_write_store(self->agents,
+                                                       agent_id, &error);
+        if (store == NULL) {
+            *refusal = g_strdup(error != NULL ? error->message
+                                              : "You have no memory store.");
+            return NULL;
+        }
+        break;
+    case MEMORY_SEARCH:
+        store = memory_for(self, agent_id,
+                           argument_string(arguments, "agent"), &error);
+        if (store == NULL) {
+            *refusal = g_strdup(error != NULL ? error->message
+                                              : "You have no memory store.");
+            return NULL;
+        }
+        break;
+    case MEMORY_LIST:
+    case MEMORY_GET:
+    case MEMORY_FORGET:
+    case MEMORY_PIN:
+        store = own_memory(self, agent_id);
+        if (store == NULL) {
+            *refusal = g_strdup("You have no memory store.");
+            return NULL;
+        }
+        break;
+    }
+
+    call = g_new0(MemoryCall, 1);
+    call->op = op;
+    call->agent_id = g_strdup(agent_id);
+    call->store = g_object_ref(store);
+    call->query = g_strdup(argument_string(arguments, "query"));
+    call->category = g_strdup(argument_string(arguments, "category"));
+    call->pinned_only = argument_boolean(arguments, "pinned_only", FALSE);
+    call->id = g_strdup(argument_string(arguments, "id"));
+    call->pinned = argument_boolean(arguments, "pinned", TRUE);
+
+    if (op == MEMORY_SEARCH || op == MEMORY_LIST)
+        call->limit = memory_limit(self, agent_id, arguments);
 
     /*
      * Its own request fans out across every scope it may read; asking
@@ -12963,118 +13047,273 @@ tool_memory_search(ClawtMcpTools *self, const gchar *agent_id,
      * hand over its team's memories too -- a permission its team never
      * granted and its owner did not know it was giving.
      */
-    if (whose == NULL || whose[0] == '\0' ||
-        g_strcmp0(whose, agent_id) == 0)
-        found = clawt_agent_manager_memory_search(
-            self->agents, agent_id, argument_string(arguments, "query"),
-            argument_string(arguments, "category"), FALSE,
-            memory_limit(self, agent_id, arguments));
-    else
-        found = clawt_memory_store_search(
-            store, argument_string(arguments, "query"),
-            argument_string(arguments, "category"),
-            memory_limit(self, agent_id, arguments), &error);
+    if (op == MEMORY_LIST ||
+        (op == MEMORY_SEARCH &&
+         (argument_string(arguments, "agent") == NULL ||
+          *argument_string(arguments, "agent") == '\0' ||
+          g_strcmp0(argument_string(arguments, "agent"), agent_id) == 0))) {
+        ClawtMemoryScopes *scopes =
+            clawt_agent_manager_get_memory_scopes(self->agents);
 
-    return memories_to_text(found, "Nothing remembered matches that.");
-}
-
-static gchar *
-tool_memory_list(ClawtMcpTools *self, const gchar *agent_id,
-                 JsonObject *arguments, gboolean *is_error)
-{
-    ClawtMemoryStore *store = own_memory(self, agent_id);
-    g_autoptr(GPtrArray) memories = NULL;
-
-    if (store == NULL) {
-        *is_error = TRUE;
-        return g_strdup("You have no memory store.");
+        call->fan_out = TRUE;
+        call->scopes = (scopes != NULL) ? g_object_ref(scopes) : NULL;
+        call->team = memory_team_of(self, agent_id);
     }
 
-    memories = clawt_agent_manager_memory_search(
-        self->agents, agent_id, NULL,
-        argument_string(arguments, "category"),
-        argument_boolean(arguments, "pinned_only", FALSE),
-        memory_limit(self, agent_id, arguments));
+    if (op == MEMORY_ADD) {
+        const gchar *category = argument_string(arguments, "category");
+        g_autofree gchar *importance = NULL;
 
-    return memories_to_text(memories,
-                            "You have not remembered anything yet.");
+        call->memory = clawt_memory_new(argument_string(arguments, "content"));
+        call->memory->summary = g_strdup(argument_string(arguments, "summary"));
+        call->memory->tags = g_strdup(argument_string(arguments, "tags"));
+
+        if (category != NULL && category[0] != '\0') {
+            g_free(call->memory->category);
+            call->memory->category = g_strdup(category);
+        }
+
+        /*
+         * Judged in clawt_memory_importance_from_nick(), which is also
+         * what a pod's `memory_add` calls, so the two cannot come to
+         * differ on what "critical" means or on what happens to "urgent".
+         *
+         * A level this does not know is a refusal rather than a value
+         * written through.  The column is plain text, so `urgent` would
+         * be stored and would then sort as nothing in every listing that
+         * orders by importance -- and the sentence names the four, which
+         * is an answer the caller can act on in the next turn.  Nothing
+         * has been written at this point.
+         */
+        if (!clawt_memory_importance_from_nick(
+                argument_string(arguments, "importance"), &importance,
+                refusal)) {
+            memory_call_free(call);
+            return NULL;
+        }
+
+        if (importance != NULL) {
+            g_free(call->memory->importance);
+            call->memory->importance = g_steal_pointer(&importance);
+        }
+
+        /*
+         * Recorded rather than asked for: an agent should not have to
+         * remember to say that it was itself.
+         */
+        call->memory->source = g_strdup(agent_id);
+    }
+
+    return call;
 }
 
-static gchar *
-tool_memory_get(ClawtMcpTools *self, const gchar *agent_id,
-                JsonObject *arguments, gboolean *is_error)
+/* Search or list, fanned out as clawt_agent_manager_memory_search() does. */
+static GPtrArray *
+memory_call_read(MemoryCall *call, gboolean listing)
 {
-    ClawtMemoryStore *store = own_memory(self, agent_id);
-    g_autoptr(ClawtMemory) memory = NULL;
+    if (!call->fan_out)
+        return clawt_memory_store_search(call->store, call->query,
+                                         call->category, call->limit, NULL);
+
+    /* An own request with no query is a listing, as the manager's is. */
+    if (!listing && (call->query == NULL || *call->query == '\0'))
+        listing = TRUE;
+
+    if (call->scopes == NULL)
+        return listing
+            ? clawt_memory_store_list(call->store, call->category,
+                                      call->pinned_only, call->limit, NULL)
+            : clawt_memory_store_search(call->store, call->query,
+                                        call->category, call->limit, NULL);
+
+    return listing
+        ? clawt_memory_scopes_list(call->scopes, call->store, call->team,
+                                   call->category, call->pinned_only,
+                                   call->limit, NULL)
+        : clawt_memory_scopes_search(call->scopes, call->store, call->team,
+                                     call->query, call->category,
+                                     call->limit, NULL);
+}
+
+/*
+ * The store work and the text, and nothing of the daemon's: on a pool
+ * thread for the deferred route, inline for the synchronous one.
+ */
+static void
+memory_call_run(MemoryCall *call)
+{
     g_autoptr(GError) error = NULL;
-    g_autoptr(GString) out = NULL;
+    guint delay = (guint)g_atomic_int_get(&memory_tool_delay_ms);
 
-    if (store == NULL) {
-        *is_error = TRUE;
-        return g_strdup("You have no memory store.");
+    /* the test hook's slow disk */
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    switch (call->op) {
+    case MEMORY_ADD: {
+        g_autofree gchar *id = clawt_memory_store_add(call->store,
+                                                      call->memory, &error);
+
+        if (id == NULL) {
+            call->is_error = TRUE;
+            call->text = g_strdup_printf("Could not remember that: %s",
+                                         error->message);
+            return;
+        }
+        call->changed = TRUE;
+        call->text = g_strdup_printf("Remembered as %s.", id);
+        return;
     }
+    case MEMORY_SEARCH: {
+        g_autoptr(GPtrArray) found = memory_call_read(call, FALSE);
 
-    memory = clawt_memory_store_get(store, argument_string(arguments, "id"),
-                                    &error);
-
-    if (memory == NULL) {
-        *is_error = TRUE;
-        return g_strdup(error->message);
+        call->text = memories_to_text(found,
+                                      "Nothing remembered matches that.");
+        return;
     }
+    case MEMORY_LIST: {
+        g_autoptr(GPtrArray) memories = memory_call_read(call, TRUE);
 
-    out = g_string_new(NULL);
-    append_memory(out, memory, TRUE);
+        call->text = memories_to_text(memories,
+                                      "You have not remembered anything yet.");
+        return;
+    }
+    case MEMORY_GET: {
+        g_autoptr(ClawtMemory) memory = clawt_memory_store_get(call->store,
+                                                               call->id,
+                                                               &error);
+        g_autoptr(GString) out = NULL;
 
-    return g_string_free(g_steal_pointer(&out), FALSE);
+        if (memory == NULL) {
+            call->is_error = TRUE;
+            call->text = g_strdup(error != NULL ? error->message
+                                                : "No such memory.");
+            return;
+        }
+
+        out = g_string_new(NULL);
+        append_memory(out, memory, TRUE);
+        call->text = g_string_free(g_steal_pointer(&out), FALSE);
+        return;
+    }
+    case MEMORY_FORGET:
+        if (!clawt_memory_store_forget_as(call->store, call->id,
+                                          call->agent_id, &error)) {
+            call->is_error = TRUE;
+            call->text = g_strdup(error->message);
+            return;
+        }
+        call->changed = TRUE;
+        call->text = g_strdup_printf("Forgotten: %s is out of every listing "
+                                     "and search, and still on disk.",
+                                     call->id);
+        return;
+    case MEMORY_PIN:
+        if (!clawt_memory_store_pin_as(call->store, call->id, call->pinned,
+                                       call->agent_id, &error)) {
+            call->is_error = TRUE;
+            call->text = g_strdup(error->message);
+            return;
+        }
+        call->changed = TRUE;
+        call->text = g_strdup_printf("%s is now %s.", call->id,
+                                     call->pinned ? "pinned" : "unpinned");
+        return;
+    }
 }
 
+/* Any clawtilla_memory_* tool, for a route that cannot wait. */
 static gchar *
-tool_memory_forget(ClawtMcpTools *self, const gchar *agent_id,
-                   JsonObject *arguments, gboolean *is_error)
+tool_memory(ClawtMcpTools *self, const gchar *agent_id, const gchar *tool,
+            JsonObject *arguments, gboolean *is_error)
 {
-    ClawtMemoryStore *store = own_memory(self, agent_id);
-    const gchar *id = argument_string(arguments, "id");
-    g_autoptr(GError) error = NULL;
+    MemoryCall *call;
+    gchar *refusal = NULL;
+    gchar *text;
 
-    if (store == NULL) {
+    call = memory_call_prepare(self, agent_id, tool, arguments, &refusal);
+    if (call == NULL) {
         *is_error = TRUE;
-        return g_strdup("You have no memory store.");
+        return refusal;
     }
 
-    if (!clawt_memory_store_forget_as(store, id, agent_id, &error)) {
-        *is_error = TRUE;
-        return g_strdup(error->message);
-    }
+    memory_call_run(call);
+    if (call->changed)
+        publish_memory_changed(self, agent_id);
 
-    publish_memory_changed(self, agent_id);
+    *is_error = call->is_error;
+    text = g_steal_pointer(&call->text);
+    memory_call_free(call);
 
-    return g_strdup_printf("Forgotten: %s is out of every listing and "
-                           "search, and still on disk.", id);
+    return text;
 }
 
-static gchar *
-tool_memory_pin(ClawtMcpTools *self, const gchar *agent_id,
-                JsonObject *arguments, gboolean *is_error)
+static void
+memory_call_thread(GTask *task, gpointer source, gpointer data,
+                   GCancellable *cancellable)
 {
-    ClawtMemoryStore *store = own_memory(self, agent_id);
-    const gchar *id = argument_string(arguments, "id");
-    gboolean pinned = argument_boolean(arguments, "pinned", TRUE);
-    g_autoptr(GError) error = NULL;
+    (void)source;
+    (void)cancellable;
 
-    if (store == NULL) {
-        *is_error = TRUE;
-        return g_strdup("You have no memory store.");
+    memory_call_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the tools' context: the event, and the answer. */
+static void
+on_memory_call_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    MemoryCall *call = g_task_get_task_data(G_TASK(result));
+    g_autoptr(GTask) outer = g_steal_pointer(&call->outer);
+
+    (void)source;
+    (void)data;
+
+    if (call->changed)
+        publish_memory_changed(call->tools, call->agent_id);
+
+    g_task_return_pointer(outer,
+                          make_response(call->request_id, call->text,
+                                        call->is_error),
+                          (GDestroyNotify)json_node_unref);
+}
+
+/*
+ * A clawtilla_memory_* tool on the deferred route: decided here, the
+ * store work on a pool thread.  Answers through @outer in every case,
+ * a refusal included, because the caller has already deferred.
+ */
+static void
+memory_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                  const gchar *tool, JsonObject *arguments,
+                  JsonNode *request_id, GTask *outer)
+{
+    g_autoptr(GTask) task = NULL;
+    g_autofree gchar *refusal = NULL;
+    MemoryCall *call;
+
+    call = memory_call_prepare(self, agent_id, tool, arguments, &refusal);
+    if (call == NULL) {
+        g_task_return_pointer(outer,
+                              make_response(request_id, refusal, TRUE),
+                              (GDestroyNotify)json_node_unref);
+        g_object_unref(outer);
+        return;
     }
 
-    if (!clawt_memory_store_pin_as(store, id, pinned, agent_id, &error)) {
-        *is_error = TRUE;
-        return g_strdup(error->message);
-    }
+    call->tools = g_object_ref(self);
+    call->request_id = (request_id != NULL) ? json_node_ref(request_id)
+                                            : NULL;
+    call->outer = outer;
 
-    publish_memory_changed(self, agent_id);
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_memory_call_done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
 
-    return g_strdup_printf("%s is now %s.", id,
-                           pinned ? "pinned" : "unpinned");
+    g_task_set_task_data(task, call, memory_call_free);
+    g_task_run_in_thread(task, memory_call_thread);
 }
 
 /* ── Recall ──────────────────────────────────────────────────────── */
@@ -14491,6 +14730,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         clawt_media_service_for_tool(tool_name) == NULL &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_web_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_inbox_") &&
+        !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_memory_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_browser_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_display_")) {
         /*
@@ -16837,6 +17077,12 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    /* A memory read or write is SQLite on a pool thread (VENTURE #416). */
+    if (g_str_has_prefix(tool != NULL ? tool : "", "clawtilla_memory_")) {
+        memory_call_start(self, agent_id, tool, arguments, request_id, outer);
+        return;
+    }
+
     /*
      * A rehearsal starts with its first copy, a clone of the live
      * workspace (VENTURE #416): made on a thread, answered once it is.
@@ -17523,22 +17769,12 @@ tools_call_run(ClawtMcpTools *self,
         }
     } else if (g_strcmp0(tool_name, "clawtilla_message_user") == 0)
         text = tool_message_user(self, agent_id, turn_room, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_add") == 0)
-        text = tool_memory_add(self, agent_id, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_search") == 0)
-        text = tool_memory_search(self, agent_id, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_list") == 0)
-        text = tool_memory_list(self, agent_id, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_get") == 0)
-        text = tool_memory_get(self, agent_id, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_forget") == 0)
-        text = tool_memory_forget(self, agent_id, arguments, &is_error);
+    else if (g_str_has_prefix(tool_name, "clawtilla_memory_"))
+        text = tool_memory(self, agent_id, tool_name, arguments, &is_error);
     else if (g_strcmp0(tool_name, CLAWT_MCP_RESULT_QUERY_TOOL) == 0)
         text = tool_mcp_result_query(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_recall") == 0)
         text = tool_recall(self, agent_id, arguments, &is_error);
-    else if (g_strcmp0(tool_name, "clawtilla_memory_pin") == 0)
-        text = tool_memory_pin(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_computer_exec") == 0)
         text = tool_computer_exec(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_computer_state") == 0)
