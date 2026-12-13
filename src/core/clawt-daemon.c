@@ -443,6 +443,17 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
 
 	prime_agent_usage(self, agent_id);
     link = clawt_link_server_get_link(self->link_server, agent_id);
+
+    /*
+     * A new link in place of one the daemon never saw close: whatever
+     * went down the old one and was not taken is lost with it, as when
+     * a link is removed (VENTURE #429) -- back to the mailbox, for the
+     * drain below.
+     */
+    if (clawt_agent_get_link(agent) != NULL &&
+        clawt_agent_get_link(agent) != link)
+        clawt_daemon_untaken_link_lost(self, agent_id);
+
     clawt_agent_set_link(agent, link);
 
     if (link != NULL)
@@ -657,6 +668,14 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 
     if (agent != NULL)
         clawt_agent_set_link(agent, NULL);
+
+    /*
+     * What it was handed and never took goes back to its mailbox: the
+     * frame reached the socket, so it was acknowledged, and the link
+     * went before libreclaw read it (VENTURE #429).  The next link's
+     * drain hands it over again.
+     */
+    clawt_daemon_untaken_link_lost(self, agent_id);
 
     /*
      * Which backend a process is on dies with the process.  An agent
@@ -6112,6 +6131,80 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
 }
 
 void
+clawt_daemon_render_agent_landed(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    record_rendered_persona(self, agent_id);
+}
+
+gboolean
+clawt_daemon_render_plan_agent(ClawtDaemon           *self,
+                               const gchar           *agent_id,
+                               ClawtDaemonRenderDone  done,
+                               gpointer               data,
+                               GDestroyNotify         destroy,
+                               gchar                **refused)
+{
+    ClawtAgent *agent;
+    ClawtAgentConfig *config;
+    g_autoptr(GError) error = NULL;
+    ClawtFilePlan *plan;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL, FALSE);
+
+    /*
+     * Looked up rather than handed in: the fleet pass plans agents over
+     * several turns of the loop, and one removed in between is skipped
+     * rather than planned from a config that is no longer the fleet's.
+     */
+    agent = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    config = (agent != NULL) ? clawt_agent_get_config(agent) : NULL;
+
+    if (config == NULL || clawt_agent_config_is_shadow(config))
+        return FALSE;
+
+    /*
+     * Planned here, from the config; written by the render worker
+     * (VENTURE #358).  A refusal by the config is said now, as it always
+     * was, and handed back for whoever reports it; a write that fails on
+     * the worker is logged there and reaches a waiting reply's `refused`
+     * list through the reply gate (daemon-render.c).
+     */
+    plan = clawt_file_plan_new(agent_id);
+
+    if (!plan_agent_files(self, config, plan, NULL, &error)) {
+        g_warning("agent %s: %s", agent_id, error->message);
+
+        if (refused != NULL)
+            *refused = g_strdup(error->message);
+    }
+
+    plan_agent_regions(self, agent_id, config, plan);
+
+    if (done != NULL)
+        clawt_daemon_render_enqueue(self, plan, done, data, destroy);
+    else
+        clawt_daemon_render_enqueue(self, plan, on_agent_rendered, NULL,
+                                    NULL);
+
+    /* orchestration.reactions may have changed for it (0.83.0) */
+    clawt_daemon_reactions_refresh_link(self, agent_id);
+
+    return TRUE;
+}
+
+/*
+ * The fleet planned in one dispatch.  Only for a caller with no loop to
+ * hold up -- the daemon's own start, before its loop runs, which reports
+ * the refusals itself -- and for tests.  Everything reached from the
+ * loop queues a fleet pass instead (clawt_daemon_render_fleet_queue()):
+ * planning is string work, but at about a millisecond an agent it held a
+ * 500-agent fleet's loop for most of a second per change (VENTURE #370).
+ */
+void
 clawt_daemon_render_all_agents_into(ClawtDaemon *self, GPtrArray *refusals)
 {
     GPtrArray *agents = clawt_agent_manager_list(self->agents);
@@ -6119,41 +6212,18 @@ clawt_daemon_render_all_agents_into(ClawtDaemon *self, GPtrArray *refusals)
 
     for (i = 0; i < agents->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(agents, i);
-        ClawtAgentConfig *config = clawt_agent_get_config(agent);
-        g_autoptr(GError) error = NULL;
-        ClawtFilePlan *plan;
+        g_autofree gchar *refused = NULL;
 
-        if (clawt_agent_config_is_shadow(config))
-            continue;
+        (void)clawt_daemon_render_plan_agent(self, clawt_agent_get_id(agent),
+                                             NULL, NULL, NULL, &refused);
 
-        /*
-         * Planned here, from the config; written by the render worker
-         * (VENTURE #358).  A refusal by the config is said now, as it
-         * always was; a write that fails on the worker is logged there
-         * and reaches a waiting reply's `refused` list through the reply
-         * gate (daemon-render.c).
-         */
-        plan = clawt_file_plan_new(clawt_agent_get_id(agent));
+        if (refused != NULL && refusals != NULL) {
+            RenderRefusal *refusal = g_new0(RenderRefusal, 1);
 
-        if (!plan_agent_files(self, config, plan, NULL, &error)) {
-            g_warning("agent %s: %s", clawt_agent_get_id(agent),
-                      error->message);
-
-            if (refusals != NULL) {
-                RenderRefusal *refusal = g_new0(RenderRefusal, 1);
-
-                refusal->agent_id = g_strdup(clawt_agent_get_id(agent));
-                refusal->message = g_strdup(error->message);
-                g_ptr_array_add(refusals, refusal);
-            }
+            refusal->agent_id = g_strdup(clawt_agent_get_id(agent));
+            refusal->message = g_steal_pointer(&refused);
+            g_ptr_array_add(refusals, refusal);
         }
-
-        plan_agent_regions(self, clawt_agent_get_id(agent), config, plan);
-        clawt_daemon_render_enqueue(self, plan, on_agent_rendered, NULL,
-                                    NULL);
-
-        /* orchestration.reactions may have changed for it (0.83.0) */
-        clawt_daemon_reactions_refresh_link(self, clawt_agent_get_id(agent));
     }
 }
 
@@ -6341,10 +6411,10 @@ start_agent_prepare(ClawtDaemon    *self,
      *
      * The agent files above cover the scaffold, the
      * .mcp.json and the integrations paragraph; the tools, the skills
-     * and the operator profile were left to
-     * clawt_daemon_render_all_agents_into(), which runs on a daemon
-     * start, a reload and the verbs that change a fleet -- and not on
-     * this path.  So `clawtilla agent restart` did not hand an agent a
+     * and the operator profile were left to the fleet render
+     * (clawt_daemon_render_plan_agent()), which runs on a daemon start,
+     * a reload and the verbs that change a fleet -- and not on this
+     * path.  So `clawtilla agent restart` did not hand an agent a
      * corrected TOOLS.org, which is the one thing everybody reaches for
      * when an agent is working from something stale.  The region's own
      * marker said "rewritten on every start" throughout.
@@ -6432,8 +6502,9 @@ start_agent_prepare(ClawtDaemon    *self,
          * And write what that computer turned out to be into the
          * agent's own TOOLS.org, before the child is spawned to read it.
          *
-         * Here rather than in clawt_daemon_render_all_agents_into(),
-         * which also runs for a *stopped* agent -- there the computer is
+         * Here rather than in the fleet render
+         * (clawt_daemon_render_plan_agent()), which also runs for a
+         * *stopped* agent -- there the computer is
          * NULL, so that version filled the region on the first start and
          * emptied it on the next restart. Worse than not writing it at
          * all: an agent that had been told about a shared folder stopped
@@ -8269,6 +8340,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_untaken_teardown(self);
     clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
@@ -10971,6 +11043,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * starts listening to the bus here.
      */
     clawt_daemon_notices_setup(self);
+
+    /* Deliveries no turn takes, timed from mailbox.delivered (#429). */
+    clawt_daemon_untaken_setup(self);
     /*
      * The provenance ledger, after the bus (it listens for
      * computer.exec) and the tools (it hooks their calls).
@@ -11213,7 +11288,10 @@ clawt_daemon_stop(ClawtDaemon *self)
      * already decided on is written, before anything below tears down
      * what a reply or a start chained on it would touch.  Its callbacks
      * are released, not run -- nothing starts into a stopping daemon.
+     * A fleet re-render still being planned is finished first: the
+     * change behind it was already answered (VENTURE #370).
      */
+    clawt_daemon_render_fleet_finish(self);
     clawt_daemon_render_teardown(self);
 
     /*
@@ -11270,6 +11348,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_session_dirs_teardown(self);
     clawt_daemon_reads_teardown(self);
     clawt_daemon_notices_teardown(self);
+    clawt_daemon_untaken_teardown(self);
     clawt_daemon_provenance_teardown(self);
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
@@ -11407,31 +11486,29 @@ clawt_daemon_quit(ClawtDaemon *self)
 }
 
 /*
- * @refusals, when it is not %NULL, comes back holding one #RenderRefusal
- * for every agent whose files this reload could not write.  Those are not
- * a failed reload -- the new configuration is in force, and the rest of
- * the fleet was rendered from it -- so they are reported alongside
- * success rather than instead of it.
+ * An agent whose files this reload could not render is not a failed
+ * reload -- the new configuration is in force, and the rest of the fleet
+ * is rendered from it -- so it is reported alongside success rather than
+ * instead of it: the fleet render is queued (VENTURE #370), and its
+ * refusals reach the reply's `refused` list through the reply gate.
  */
-static gboolean reload_with(ClawtDaemon *self, GPtrArray *refusals,
-                            gboolean from_saved, GError **error);
+static gboolean reload_with(ClawtDaemon *self, gboolean from_saved,
+                            GError **error);
 
 gboolean
-clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
-                             GError **error)
+clawt_daemon_reload_internal(ClawtDaemon *self, GError **error)
 {
-    return reload_with(self, refusals, FALSE, error);
+    return reload_with(self, FALSE, error);
 }
 
 gboolean
 clawt_daemon_reload_from_saved(ClawtDaemon *self, GError **error)
 {
-    return reload_with(self, NULL, TRUE, error);
+    return reload_with(self, TRUE, error);
 }
 
 static gboolean
-reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
-            GError **error)
+reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
 {
     g_autoptr(ClawtConfig) reloaded = NULL;
     g_autoptr(GHashTable) levels_before = NULL;
@@ -11602,7 +11679,7 @@ reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
      * interrupted every agent mid-turn would make editing one description
      * cost the whole fleet's work.
      */
-    clawt_daemon_render_all_agents_into(self, refusals);
+    clawt_daemon_render_fleet_queue(self);
 
     /* egress.allow is read per connection, so it applies at once. */
     clawt_daemon_egress_refresh_allowlist(self);
@@ -11625,7 +11702,7 @@ reload_with(ClawtDaemon *self, GPtrArray *refusals, gboolean from_saved,
 gboolean
 clawt_daemon_reload(ClawtDaemon *self, GError **error)
 {
-    return clawt_daemon_reload_internal(self, NULL, error);
+    return clawt_daemon_reload_internal(self, error);
 }
 
 

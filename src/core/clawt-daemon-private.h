@@ -669,11 +669,27 @@ struct _ClawtDaemon {
      * daemon's own bus.  NULL when it would not open.  `notices_lapse`
      * fires when the soonest timed mute runs out; `notices_clock` is a
      * test's "now", in seconds, and 0 means the real clock.
+     *
+     * The file is written only on the store writer (VENTURE #369), so
+     * the mutes -- read on every recorded event and by every notifier
+     * -- are held here too: agent id -> gint64 until (0: until
+     * unmuted), changed once the writer has committed the change.
      */
     ClawtNoticeStore  *notices;
     gulong             notices_bus_handler;
     GSource           *notices_lapse;
     gint64             notices_clock;
+    GHashTable        *notices_mutes;
+
+    /*
+     * Deliveries the agent never took (daemon-untaken.c, VENTURE #429):
+     * one timer per agent with a delivery waiting (agent id -> GSource,
+     * owned), the bus handler that arms them, and a test's budget in
+     * milliseconds (0: orchestration.untaken_delivery_seconds).
+     */
+    GHashTable        *untaken_timers;
+    gulong             untaken_bus_handler;
+    guint              untaken_budget_ms;
 
     /*
      * The provenance ledger (daemon-provenance.c, VENTURE #149):
@@ -1362,8 +1378,7 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
                           GError                 **error);
 
 gboolean
-clawt_daemon_reload_internal(ClawtDaemon *self, GPtrArray *refusals,
-                             GError **error);
+clawt_daemon_reload_internal(ClawtDaemon *self, GError **error);
 
 void
 clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
@@ -1658,6 +1673,54 @@ JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
  * the queue (VENTURE #370).  The tool list region only.
  */
 void clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id);
+
+/*
+ * Plans one agent's fleet render -- its files and every region clawtilla
+ * owns -- and queues it.  @done (nullable: the default records the
+ * persona's history) runs as clawt_daemon_render_enqueue()'s does.  A
+ * render the config refuses is warned about and its reason put in
+ * @refused (nullable); the regions are planned regardless.  Returns
+ * %FALSE, with @data not taken, for an agent that is gone or a shadow.
+ */
+gboolean clawt_daemon_render_plan_agent(ClawtDaemon           *self,
+                                        const gchar           *agent_id,
+                                        ClawtDaemonRenderDone  done,
+                                        gpointer               data,
+                                        GDestroyNotify         destroy,
+                                        gchar                **refused);
+
+/* What a landed fleet render of @agent_id does on the main context. */
+void clawt_daemon_render_agent_landed(ClawtDaemon *self,
+                                      const gchar *agent_id);
+
+/*
+ * Re-renders every agent, off the loop's back (VENTURE #370): a render
+ * hold is taken now, so a reply to the request that called this waits
+ * for it through the reply gate (an in-process one through
+ * clawt_daemon_render_settle_in_process()), and the agents are planned a
+ * few milliseconds at a time from an idle on the daemon's context.  A
+ * pass not yet begun takes later calls with it; one under way is
+ * followed by exactly one more.  A render the config refuses reaches the
+ * waiting reply's `refused` list late, like a worker failure.  Every
+ * fleet re-render reached from the loop goes through here; only the
+ * daemon's own start plans the fleet inline.
+ */
+void clawt_daemon_render_fleet_queue(ClawtDaemon *self);
+
+/*
+ * Plans whatever a pending fleet pass has not reached yet, inline.  For
+ * the daemon's stop, which drains the worker next: a change already
+ * answered must still reach the files.
+ */
+void clawt_daemon_render_fleet_finish(ClawtDaemon *self);
+
+/*
+ * Tests only: @hook runs on the main context before each agent a fleet
+ * pass plans -- a slow planner, to show the loop turns between agents.
+ */
+typedef void (*ClawtDaemonRenderPlanHook)(gpointer data);
+void clawt_daemon_render_set_plan_hook(ClawtDaemonRenderPlanHook hook,
+                                       gpointer                  data);
 
 /* Drains the worker and releases the queue.  Safe to call twice. */
 void clawt_daemon_render_teardown(ClawtDaemon *self);
@@ -3228,20 +3291,24 @@ void clawt_daemon_rehearsal_set_clone_delay(guint milliseconds);
  * Records @event if it is an error or a notice.  What the bus handler
  * runs, callable directly so a test can choose the clock.
  *
- * Returns: the new notice's id, or 0 when nothing was recorded
+ * The row is written on the store writer (VENTURE #369), never here;
+ * `notice.changed` ("added", with the new id) goes out once it is
+ * committed, so a client that asks again on it reads the row.
+ *
+ * Returns: %TRUE when a notice was queued to be recorded
  */
-gint64 clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event,
-                                   gint64 now);
+gboolean clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event,
+                                     gint64 now);
 
 /*
  * clawt_daemon_notices_prune:
  *
  * Applies notices.keep and notices.keep_days at @now (seconds), and
- * drops lapsed mutes.  Run at start and from the hourly task prune.
- *
- * Returns: how many notices were dropped
+ * drops lapsed mutes -- from the daemon's table at once, from the file
+ * on the store writer (VENTURE #369).  Run at start and from the hourly
+ * task prune.
  */
-guint clawt_daemon_notices_prune(ClawtDaemon *self, gint64 now);
+void clawt_daemon_notices_prune(ClawtDaemon *self, gint64 now);
 
 /*
  * clawt_daemon_notices_is_muted:
@@ -4568,6 +4635,25 @@ void  clawt_daemon_turns_recover_all(ClawtDaemon *self);
  */
 void  clawt_daemon_turns_abandon(ClawtDaemon *self, const gchar *agent_id,
                                  const gchar *why);
+
+/* -- Deliveries the agent never took (daemon-untaken.c) ---------- */
+
+/*
+ * The agent's link went, or a new one replaced it: puts back in its
+ * mailbox every delivery no turn took (clawt_agent_return_untaken()),
+ * for the next link's drain.  Returns how many items went back.
+ */
+guint clawt_daemon_untaken_link_lost(ClawtDaemon *self,
+                                     const gchar *agent_id);
+/* Starts listening for deliveries to time; and the reverse. */
+void  clawt_daemon_untaken_setup(ClawtDaemon *self);
+void  clawt_daemon_untaken_teardown(ClawtDaemon *self);
+/*
+ * A test hook: the untaken-delivery budget in milliseconds, in place of
+ * orchestration.untaken_delivery_seconds.  0 goes back to the key.
+ */
+void  clawt_daemon_untaken_set_budget_ms(ClawtDaemon *self,
+                                         guint        milliseconds);
 
 /* -- An agent asking for a rebuild (src/core/daemon-rebuild.c) --- */
 

@@ -5079,9 +5079,14 @@ test_the_loop_runs_through_slow_task_writes(void)
 	g_assert_cmpuint(clawt_task_manager_cancel(tasks, cancelled, "stopped",
 	                                           "user"), >=, 1);
 
-	/* Seven or more writes at 300 ms each; the calls took none of it. */
+	/*
+	 * Seven or more writes at 300 ms each; the calls took none of it.
+	 * Written synchronously they would take 2.1 s at least, so 1 s
+	 * still tells the two apart; 250 ms did not survive ASan at a load
+	 * of 27, where the calls themselves measured 459 ms.
+	 */
 	g_assert_cmpint(g_get_monotonic_time() - started, <,
-	                250 * G_TIME_SPAN_MILLISECOND);
+	                1000 * G_TIME_SPAN_MILLISECOND);
 	g_assert_cmpuint(clawt_task_store_get_pending(fixture.daemon->task_store),
 	                 >, 0);
 

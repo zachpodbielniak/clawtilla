@@ -36,6 +36,7 @@
 
 #include "clawt-test-util.h"
 
+#include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
 
 #define DAY ((gint64)24 * 60 * 60)
@@ -605,6 +606,19 @@ request(Fixture *fixture, const gchar *kind, const gchar *payload_json)
     return clawt_daemon_handle_request(fixture->daemon, frame);
 }
 
+/*
+ * Lets every notice write land: they run on the store writer (VENTURE
+ * #369), and their notice.changed goes out on the daemon's context once
+ * each is committed.
+ */
+static void
+settle(Fixture *fixture)
+{
+    clawt_store_writer_flush();
+    while (g_main_context_iteration(fixture->context, FALSE))
+        ;
+}
+
 /* Publishes an event on the daemon's own bus, as the daemon would. */
 static void
 publish(Fixture *fixture, const gchar *kind, const gchar *subject,
@@ -649,6 +663,7 @@ test_loud_events_become_notices(void)
     publish(&fixture, "agent.state", "zed", "state", "degraded");
     publish(&fixture, "agent.state", "zed", "state", "running");
     publish(&fixture, "agent.typing", "zed", NULL, NULL);
+    settle(&fixture);
     g_assert_cmpuint(fixture.changed, ==, 2);
 
     reply = request(&fixture, "notice.list", NULL);
@@ -683,7 +698,7 @@ test_a_muted_agent_arrives_read(void)
     g_autoptr(JsonNode) later = NULL;
     g_autoptr(ClawtEvent) event = NULL;
     g_autoptr(ClawtNotice) recorded = NULL;
-    gint64 id;
+    g_autoptr(GPtrArray) newest = NULL;
 
     fixture_setup(&fixture);
     fixture.daemon->notices_clock = 1000000;
@@ -702,6 +717,7 @@ test_a_muted_agent_arrives_read(void)
     g_assert_true(clawt_ipc_frame_is_error(refused));
 
     publish(&fixture, "turn.timed_out", "zed", NULL, NULL);
+    settle(&fixture);
     reply = request(&fixture, "notice.list", NULL);
     g_assert_cmpint(json_object_get_int_member(payload_of(reply), "unread"),
                     ==, 0);
@@ -712,9 +728,12 @@ test_a_muted_agent_arrives_read(void)
 
     /* an hour on, the mute has lapsed and the next one counts */
     event = clawt_event_new("turn.timed_out", "zed");
-    id = clawt_daemon_notices_record(fixture.daemon, event, 1003600);
-    recorded = clawt_notice_store_get(fixture.daemon->notices, id);
-    g_assert_nonnull(recorded);
+    g_assert_true(clawt_daemon_notices_record(fixture.daemon, event,
+                                              1003600));
+    settle(&fixture);
+    newest = clawt_notice_store_list(fixture.daemon->notices, NULL, FALSE, 1);
+    g_assert_cmpuint(newest->len, ==, 1);
+    recorded = clawt_notice_copy(g_ptr_array_index(newest, 0));
     g_assert_false(recorded->read);
 
     fixture.daemon->notices_clock = 1003600;
@@ -748,6 +767,7 @@ test_the_verbs(void)
     publish(&fixture, "turn.timed_out", "alpha", NULL, NULL);
     publish(&fixture, "turn.timed_out", "zed", NULL, NULL);
     publish(&fixture, "exchange.stalled", "zed", NULL, NULL);
+    settle(&fixture);
 
     list = request(&fixture, "notice.list", "{\"agent\":\"alpha\"}");
     notices = json_object_get_array_member(payload_of(list), "notices");
@@ -813,11 +833,13 @@ test_the_daemon_prunes_to_the_config(void)
 
     for (i = 0; i < 5; i++)
         publish(&fixture, "turn.timed_out", "alpha", NULL, NULL);
+    settle(&fixture);
 
     g_assert_cmpuint(clawt_notice_store_count(fixture.daemon->notices), ==,
                      5);
     clawt_daemon_notices_prune(fixture.daemon,
                                clawt_daemon_notices_now(fixture.daemon));
+    settle(&fixture);
     g_assert_cmpuint(clawt_notice_store_count(fixture.daemon->notices), ==,
                      3);
 

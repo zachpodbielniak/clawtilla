@@ -429,6 +429,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-office-media.c \
 	$(SRCDIR)/core/daemon-office-restyle.c \
 	$(SRCDIR)/core/daemon-replay.c \
+	$(SRCDIR)/core/daemon-untaken.c \
 	$(SRCDIR)/core/daemon-rebuild.c \
 	$(SRCDIR)/core/daemon-tree.c \
 	$(SRCDIR)/core/daemon-stuck.c \

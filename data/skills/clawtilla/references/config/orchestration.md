@@ -846,6 +846,27 @@ itself, can more still be coming; that part is held this long and
 settles the task if nothing follows it. 0 settles on the first part,
 as before 0.83.0.
 
+### `orchestration.untaken_delivery_seconds`
+
+- Type: integer
+- Default: `120`
+- Since: 0.88.0
+
+How long a message handed to an agent may wait for a turn to take it
+before clawtilla says so, in seconds.
+
+A delivery is acknowledged when it reaches the agent's socket, and the
+first the daemon hears of a message the agent took is the typing
+indicator of the turn it starts. A message that reached the socket and
+started nothing -- a link that went before the agent read it -- used to
+leave the agent reading as working for ever. Counted from the delivery,
+or from the end of the turn it queued behind; nothing is overdue while
+the agent has a turn running. An overdue delivery is reported once, as
+a turn.untaken event that every client's notification list carries as
+an error, and is not handed over again: with the link up that could run
+it twice. A link that goes, or is replaced, puts every delivery no turn
+took back in the queue whatever this says. 0 turns the report off.
+
 ### `orchestration.max_waits_per_agent`
 
 - Type: integer

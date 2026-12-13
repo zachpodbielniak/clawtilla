@@ -971,6 +971,51 @@ guint clawt_agent_get_typing_rooms(ClawtAgent *self);
 GPtrArray *clawt_agent_dup_running_rooms(ClawtAgent *self);
 
 /**
+ * clawt_agent_return_untaken:
+ * @self: a #ClawtAgent
+ *
+ * Its link has gone (or been replaced): puts every delivery no turn has
+ * taken back in the mailbox, so the next link is handed it again
+ * (VENTURE #429).  A delivery is acknowledged at the socket and
+ * libreclaw has no frame for "received", so a frame written as the link
+ * went was otherwise lost while the agent read as working on it.
+ *
+ * Only when no turn is running: a delivery made mid-turn may be in
+ * libreclaw's queue, which survives a link, and would run twice.  A
+ * delivery waiting to hear whether it was steered is left too.  Each
+ * returned entry's description goes with it, and the agent stops
+ * reading as working once nothing it was handed is left.
+ *
+ * Returns: how many mailbox items went back to the queue
+ *
+ * Since: 0.88.0
+ */
+guint clawt_agent_return_untaken(ClawtAgent *self);
+
+/**
+ * clawt_agent_take_untaken_overdue:
+ * @self: a #ClawtAgent
+ * @now: g_get_monotonic_time(), or a test's
+ * @budget_usec: how long a delivery may wait for a turn to take it
+ * @next_due: (out) (optional): when the next delivery not yet reported
+ *   falls due, in the same clock, or 0 when none is waiting
+ *
+ * The deliveries no turn has taken within @budget_usec of when one
+ * could (VENTURE #429): of the delivery itself, or of the end of the
+ * turn it queued behind.  Nothing is overdue while a turn is running.
+ * Each is returned once; what is returned is marked reported.
+ *
+ * Returns: (transfer full) (element-type utf8): the rooms of the newly
+ *   overdue deliveries, "" for one made with no room
+ *
+ * Since: 0.88.0
+ */
+GPtrArray *clawt_agent_take_untaken_overdue(ClawtAgent *self,
+                                            gint64      now,
+                                            gint64      budget_usec,
+                                            gint64     *next_due);
+
+/**
  * clawt_agent_get_turn_started_in:
  * @self: a #ClawtAgent
  * @room_id: (nullable): a room

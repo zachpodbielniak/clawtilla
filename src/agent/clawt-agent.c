@@ -131,6 +131,15 @@ struct _ClawtAgent {
     guint64         turn_serial;   /* turns begun, for the pair budget */
     GQueue         *pending;       /* TurnSetup (owned), tagged by room */
 
+    /*
+     * When the agent last stopped typing in every room (monotonic
+     * microseconds), 0 before its first turn.  A delivery made while
+     * another turn ran waits for that turn in libreclaw's queue, so how
+     * long it has gone untaken is counted from the later of the two
+     * (clawt_agent_take_untaken_overdue(), VENTURE #429).
+     */
+    gint64          idle_since;
+
     gchar          *status_detail;
 };
 
@@ -215,6 +224,15 @@ typedef struct {
 	 * or releases it to be taken like any other.
 	 */
 	gboolean  steering;
+
+	/*
+	 * When the delivery was handed to the link (monotonic microseconds),
+	 * 0 for an entry no delivery made; and whether it has already been
+	 * reported as untaken, so a delivery is reported once (VENTURE
+	 * #429).
+	 */
+	gint64    delivered_at;
+	gboolean  reported;
 } TurnSetup;
 
 
@@ -1135,6 +1153,7 @@ clawt_agent_deliver_turn(ClawtAgent  *self,
     setup->replies = replies;
     setup->origin = g_strdup(from);
     setup->task_id = g_strdup(task_id);
+    setup->delivered_at = g_get_monotonic_time();
 
     g_queue_push_tail(self->pending, setup);
     trim_pending_turns(self);
@@ -2464,6 +2483,10 @@ clawt_agent_note_typing(ClawtAgent  *self,
     if (was_typing != (g_hash_table_size(self->typing_rooms) > 0))
         edges |= CLAWT_TYPING_EDGE_AGENT;
 
+    /* the agent's falling edge: a delivery queued behind it starts now */
+    if (was_typing && g_hash_table_size(self->typing_rooms) == 0)
+        self->idle_since = g_get_monotonic_time();
+
     /*
      * The room's own edge, which the agent's does not imply.
      *
@@ -2548,6 +2571,147 @@ clawt_agent_clear_typing(ClawtAgent *self)
     g_return_if_fail(CLAWT_IS_AGENT(self));
 
     g_hash_table_remove_all(self->typing_rooms);
+}
+
+/* ── Deliveries the agent never took (VENTURE #429) ──────────────── */
+
+/*
+ * A delivery is acknowledged when it reaches the socket, and libreclaw
+ * says nothing until the turn it starts raises the typing indicator --
+ * there is no frame for "received".  So a pending entry that no turn has
+ * taken, while the agent is typing nowhere, is a message libreclaw does
+ * not have: an idle agent takes a delivery within moments.  One that was
+ * handed over while another turn ran may be sitting in libreclaw's
+ * queue behind it, which is why both questions below are asked only of
+ * an agent with no turn running.
+ */
+static gboolean
+untaken(TurnSetup *setup)
+{
+	return setup->delivered_at > 0 && !setup->steering;
+}
+
+guint
+clawt_agent_return_untaken(
+	ClawtAgent *self
+){
+	guint returned = 0;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), 0);
+
+	/*
+	 * Mid-turn, a delivery may be in libreclaw's queue behind the turn,
+	 * where a dropped link does not reach it; handing it back would run
+	 * it twice.  Left to the untaken report instead.
+	 */
+	if (self->mailbox == NULL || g_hash_table_size(self->typing_rooms) > 0)
+		return 0;
+
+	for (i = 0; i < g_queue_get_length(self->pending); ) {
+		TurnSetup *setup = g_queue_peek_nth(self->pending, i);
+		gboolean all = TRUE;
+		guint j;
+
+		if (!untaken(setup) || setup->records == NULL ||
+			setup->records->len == 0) {
+			i++;
+			continue;
+		}
+
+		for (j = 0; j < setup->records->len; j++) {
+			g_autoptr(GError) error = NULL;
+			guint items = clawt_mailbox_turn_return_untaken(self->mailbox,
+				g_array_index(setup->records, gint64, j), &error);
+
+			/*
+			 * A record already settled -- a stop that abandoned its
+			 * turns first -- has nothing left to hand back, and is no
+			 * reason to keep the description.
+			 */
+			if (items == 0 && !g_error_matches(error, CLAWT_ERROR,
+					CLAWT_ERROR_NOT_FOUND)) {
+				all = FALSE;
+				g_warning("agent %s: a delivery its link lost could not go "
+					"back to the queue: %s", clawt_agent_get_id(self),
+					error != NULL ? error->message : "unknown");
+			}
+			returned += items;
+		}
+
+		/*
+		 * Its description goes with it: the items are delivered again
+		 * and describe their own turn.  Left here, the next turn in the
+		 * room would take this entry -- a lost delivery's depth, task
+		 * and reply flag for a different message.
+		 */
+		if (all) {
+			g_queue_pop_nth(self->pending, i);
+			turn_setup_free(setup);
+		} else {
+			i++;
+		}
+	}
+
+	/* nothing is in hand any more: not "working" for a message it lost */
+	if (returned > 0) {
+		gboolean any = FALSE;
+
+		for (i = 0; i < g_queue_get_length(self->pending); i++)
+			if (untaken(g_queue_peek_nth(self->pending, i)))
+				any = TRUE;
+		if (!any)
+			clawt_agent_set_activity(self, FALSE, NULL);
+	}
+
+	return returned;
+}
+
+GPtrArray *
+clawt_agent_take_untaken_overdue(
+	ClawtAgent *self,
+	gint64      now,
+	gint64      budget_usec,
+	gint64     *next_due
+){
+	GPtrArray *rooms;
+	gint64 soonest = 0;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+	rooms = g_ptr_array_new_with_free_func(g_free);
+
+	for (i = 0; i < g_queue_get_length(self->pending); i++) {
+		TurnSetup *setup = g_queue_peek_nth(self->pending, i);
+		gint64 due;
+
+		if (!untaken(setup) || setup->reported)
+			continue;
+
+		/*
+		 * Counted from when it could first have been taken: its own
+		 * delivery, or the end of the turn it queued behind.  While a
+		 * turn runs nothing is overdue -- asked again a budget later.
+		 */
+		due = MAX(setup->delivered_at, self->idle_since) + budget_usec;
+
+		if (g_hash_table_size(self->typing_rooms) > 0)
+			due = MAX(due, now + budget_usec);
+
+		if (due <= now) {
+			setup->reported = TRUE;
+			g_ptr_array_add(rooms, g_strdup(setup->room != NULL
+				? setup->room : ""));
+		} else if (soonest == 0 || due < soonest) {
+			soonest = due;
+		}
+	}
+
+	if (next_due != NULL)
+		*next_due = soonest;
+
+	return rooms;
 }
 
 void

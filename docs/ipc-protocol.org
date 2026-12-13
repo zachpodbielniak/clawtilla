@@ -1172,6 +1172,8 @@ The fleet's notification list, held by the daemon (=src/core/daemon-notice.c=, =
 | ~notice.mute~ | ~agent~, ~until~? (Unix seconds; absent or 0 for "until unmuted") | ~agent~, ~muted~ |
 | ~notice.unmute~ | ~agent~ | ~agent~, ~muted~ |
 
+Every write to ~notices.db~ runs on the daemon's store writer and not on its context (since 0.88.0, VENTURE #369).  That covers a recorded event's row, the five verbs above that change the list, the hourly prune and a lapsing mute.  The answer to a verb comes once its write is committed, and so does ~notice.changed~, so a client that asks again on either reads what it was told.  The mutes are also held in the daemon's memory, changed once their write is committed, because every recorded event and every notification asks about them.
+
 An ~id~ or ~until~ may be a JSON number or a numeric string: the GTK and libregnum clients build payloads of strings.  ~notice.mute~ refuses an agent the config does not have (~not-found~) and an ~until~ already past (~invalid-argument~).  A daemon whose ~notices.db~ would not open answers every verb but ~notice.list~ with ~not-supported~, and ~notice.list~ with ~kept: false~.
 
 #+begin_src json
@@ -2931,7 +2933,7 @@ Every kind published, by subject:
 | the daemon | ~device.paired~ (~device~, ~name~), ~device.revoked~ (~device~), ~device.expired~ (~device~) |
 | an agent | ~computer.exec~ |
 | an agent | ~browser.secret_filled~ (~name~, ~kind~, ~host~, ~session~: never the value) |
-| an agent | ~turn.timed_out~, ~turn.repeating~, ~message.steered~, ~turn.steered~ |
+| an agent | ~turn.timed_out~, ~turn.repeating~, ~turn.untaken~, ~message.steered~, ~turn.steered~ |
 | an agent | ~egress.refused~ (the gate refused one of its connections; agent.show's ~egress~ has the detail) |
 | an agent | ~turn.step~ (~step_kind~, ~room_id~, ~text~, ~tool~, ~detail~, ~failed~) |
 | a task | ~handoff.queued~, ~handoff.settled~ |
@@ -3038,6 +3040,15 @@ stalled room as needing attention rather than as one more rejection.
 nothing within ~agents.runtime.turn_timeout_seconds~, or when a member
 spends a room's whole ~rooms.turn_timeout_seconds~.  Subject the agent,
 with ~reason~ and ~detail~ carrying the sentence written into the thread.
+
+~turn.untaken~ (since 0.88.0) is published when a message handed to an
+agent has waited ~orchestration.untaken_delivery_seconds~ for a turn to
+take it while the agent had none running.  Subject the agent, with
+~agent~, ~room~, ~seconds~ and ~message~, the sentence every client
+shows.  An error: whoever sent the message is waiting on an answer that
+is not coming.  Said once per delivery.  A link that goes puts such a
+delivery back in the queue instead; see "A delivery the agent never
+took" in [[file:mailboxes.org][mailboxes.org]].
 
 ~turn.repeating~ is published when one turn makes the same tool call a
 number of times that lands on ~orchestration.repeat_thresholds~.  Subject

@@ -1447,6 +1447,24 @@ static const ClawtSchemaEntry schema[] = {
   "settles the task if nothing follows it. 0 settles on the first part,\n"
   "as before 0.83.0.", "0.83.0" },
 
+{ "orchestration.untaken_delivery_seconds", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "120", NULL,
+  "How long a message handed to an agent may wait for a turn to take it\n"
+  "before clawtilla says so, in seconds.\n"
+  "\n"
+  "A delivery is acknowledged when it reaches the agent's socket, and the\n"
+  "first the daemon hears of a message the agent took is the typing\n"
+  "indicator of the turn it starts. A message that reached the socket and\n"
+  "started nothing -- a link that went before the agent read it -- used to\n"
+  "leave the agent reading as working for ever. Counted from the delivery,\n"
+  "or from the end of the turn it queued behind; nothing is overdue while\n"
+  "the agent has a turn running. An overdue delivery is reported once, as\n"
+  "a turn.untaken event that every client's notification list carries as\n"
+  "an error, and is not handed over again: with the link up that could run\n"
+  "it twice. A link that goes, or is replaced, puts every delivery no turn\n"
+  "took back in the queue whatever this says. 0 turns the report off.",
+  "0.88.0" },
+
 { "orchestration.max_waits_per_agent", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_PER_AGENT, "10", NULL,
   "How many pending waits one agent may have.\n"

@@ -441,6 +441,21 @@ GHashTable *clawt_notice_store_muted_set(ClawtNoticeStore *self,
                                          gint64            now);
 
 /**
+ * clawt_notice_store_set_write_delay: (skip)
+ * @milliseconds: how long each write sleeps before it runs; 0 for none
+ *
+ * A test hook: a slow disk under every call that writes the list
+ * (add, mark read, dismiss, clear, prune, mute, unmute), on whichever
+ * thread makes it.  The daemon makes them on the store writer (VENTURE
+ * #369), so a test can show its context keeps running while one is
+ * slow -- and, with the daemon's code reverted to writing in place,
+ * that it does not.
+ *
+ * Since: 0.88.0
+ */
+void clawt_notice_store_set_write_delay(guint milliseconds);
+
+/**
  * clawt_notice_store_next_lapse:
  * @self: a #ClawtNoticeStore
  * @now: the time, seconds
