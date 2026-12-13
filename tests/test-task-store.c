@@ -4344,6 +4344,11 @@ test_skill_history_and_tests(void)
 			                                        "scratch", scratch,
 			                                        NULL);
 
+			/*
+			 * Removed on the store writer, which the scratch agent's
+			 * mailbox close no longer flushes (VENTURE #416).
+			 */
+			clawt_store_writer_flush();
 			g_assert_false(g_file_test(ws, G_FILE_TEST_EXISTS));
 		}
 	}
