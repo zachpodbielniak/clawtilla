@@ -1314,6 +1314,75 @@ test_api_key(void)
     daemon_teardown(&fixture);
 }
 
+/*
+ * Two imports into one character at once both stay recorded.  Each is
+ * a read, a change and a rewrite of character.yaml, and the office's two
+ * roads run theirs on two pool threads (VENTURE #416): before the lock
+ * the one that wrote second dropped the other's asset, and the character
+ * came out with no mesh, or was refused "not an imported file of its
+ * character" (VENTURE #426).  Every file imported here, by either
+ * thread, must be one the manifest names.
+ */
+#define RACE_IMPORTS (40)
+
+typedef struct {
+    const gchar *root;
+    const gchar *source;
+    const gchar *prefix;
+} RaceImport;
+
+static gpointer
+race_imports(gpointer data)
+{
+    RaceImport *race = data;
+    guint i;
+
+    for (i = 0; i < RACE_IMPORTS; i++) {
+        g_autofree gchar *relative = g_strdup_printf("%s/%u.glb", race->prefix, i);
+
+        g_assert_true(clawt_office_character_import_asset(race->root, "kudu", race->source,
+                                                          relative, NULL, "a race", NULL,
+                                                          NULL));
+    }
+    return NULL;
+}
+
+static void
+test_imports_at_once_are_all_kept(void)
+{
+    g_autofree gchar *root = g_dir_make_tmp("clawt-race-XXXXXX", NULL);
+    g_autofree gchar *source = g_build_filename(root, "model.glb", NULL);
+    RaceImport one = { NULL, NULL, "one" };
+    RaceImport two = { NULL, NULL, "two" };
+    GThread *first;
+    GThread *second;
+    guint i;
+    guint lost = 0;
+
+    g_assert_true(g_file_set_contents(source, "glTF-not-really", -1, NULL));
+    one.root = two.root = root;
+    one.source = two.source = source;
+
+    first = g_thread_new("race-one", race_imports, &one);
+    second = g_thread_new("race-two", race_imports, &two);
+    g_thread_join(first);
+    g_thread_join(second);
+
+    for (i = 0; i < RACE_IMPORTS * 2; i++) {
+        g_autofree gchar *relative = g_strdup_printf("%s/%u.glb", i % 2 ? "two" : "one",
+                                                     i / 2);
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_office_character_set_mesh(root, "kudu", relative, &error)) {
+            g_test_message("lost: %s (%s)", relative, error->message);
+            lost++;
+        }
+    }
+    g_assert_cmpuint(lost, ==, 0);
+
+    clawt_test_remove_tree(root);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -1324,6 +1393,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office-custodial/link-does-not-escape", test_link_does_not_escape);
     g_test_add_func("/office-custodial/fork", test_fork);
     g_test_add_func("/office-custodial/import-asset", test_import_asset);
+    g_test_add_func("/office-custodial/imports-at-once-are-all-kept",
+                    test_imports_at_once_are_all_kept);
     g_test_add_func("/office-custodial/character-layout", test_character_layout);
     g_test_add_func("/office-custodial/character-mesh", test_character_mesh);
     g_test_add_func("/office-custodial/tools-gated", test_tools_gated);
