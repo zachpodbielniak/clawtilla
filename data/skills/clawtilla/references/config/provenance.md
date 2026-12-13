@@ -27,7 +27,9 @@ Days a ledger row is kept.
 
 Pruned at start and then hourly. A commit older than this still names
 its task and turn in its trailers; `why` then says the ledger has no
-step of that turn. 0 keeps every row.
+step of that turn. The daemon's record of which turn made a commit
+(for a commit with no trailers) is pruned by the same age, counted
+from when it was recorded. 0 keeps every row.
 
 ### `provenance.agent_repos`
 

@@ -55,7 +55,24 @@ static const gchar *const SCHEMA =
     "CREATE INDEX IF NOT EXISTS steps_turn ON steps(turn, id);"
     "CREATE INDEX IF NOT EXISTS steps_task ON steps(task, id);"
     "CREATE INDEX IF NOT EXISTS steps_rehearsal ON steps(rehearsal_id, id);"
-    "CREATE INDEX IF NOT EXISTS steps_at ON steps(at);";
+    "CREATE INDEX IF NOT EXISTS steps_at ON steps(at);"
+    /*
+     * The commits a turn was seen to make (VENTURE #366).  A table of its
+     * own rather than a column: CREATE TABLE IF NOT EXISTS reaches a
+     * ledger made by an older daemon, where an added column would not.
+     * `recorded` is when the daemon saw it, in microseconds, which is
+     * what the prune compares -- `at` is the commit's own claim.
+     */
+    "CREATE TABLE IF NOT EXISTS commits ("
+    "  sha      TEXT PRIMARY KEY,"
+    "  task     TEXT,"
+    "  agent    TEXT,"
+    "  turn     TEXT,"
+    "  request  TEXT,"
+    "  at       INTEGER NOT NULL,"
+    "  recorded INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX IF NOT EXISTS commits_recorded ON commits(recorded);";
 
 /* ── One step ────────────────────────────────────────────────────── */
 
@@ -573,6 +590,16 @@ write_batch(sqlite3 *db, GPtrArray *batch, gint prune_days)
                           sqlite3_errmsg(db));
             sqlite3_finalize(stmt);
         }
+
+        /* The commit records go with the steps of the same age. */
+        if (sqlite3_prepare_v2(db, "DELETE FROM commits WHERE recorded < ?",
+                               -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, cutoff);
+            if (sqlite3_step(stmt) != SQLITE_DONE)
+                g_warning("provenance ledger: pruning commits: %s",
+                          sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+        }
     }
 }
 
@@ -998,6 +1025,183 @@ clawt_provenance_steps_for_rehearsal(ClawtProvenance  *self,
     g_return_val_if_fail(CLAWT_IS_PROVENANCE(self), NULL);
 
     return steps_where(self, "rehearsal_id", rehearsal_id, error);
+}
+
+/* ── Commits ─────────────────────────────────────────────────────── */
+
+G_DEFINE_BOXED_TYPE(ClawtProvenanceCommit, clawt_provenance_commit,
+                    clawt_provenance_commit_copy, clawt_provenance_commit_free)
+
+ClawtProvenanceCommit *
+clawt_provenance_commit_new(const gchar *sha)
+{
+    ClawtProvenanceCommit *self = g_new0(ClawtProvenanceCommit, 1);
+
+    self->sha = g_strdup(sha);
+
+    return self;
+}
+
+ClawtProvenanceCommit *
+clawt_provenance_commit_copy(const ClawtProvenanceCommit *self)
+{
+    ClawtProvenanceCommit *copy;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    copy = clawt_provenance_commit_new(self->sha);
+    copy->task = g_strdup(self->task);
+    copy->agent = g_strdup(self->agent);
+    copy->turn = g_strdup(self->turn);
+    copy->request = g_strdup(self->request);
+    copy->at = self->at;
+
+    return copy;
+}
+
+void
+clawt_provenance_commit_free(ClawtProvenanceCommit *self)
+{
+    if (self == NULL)
+        return;
+
+    g_free(self->sha);
+    g_free(self->task);
+    g_free(self->agent);
+    g_free(self->turn);
+    g_free(self->request);
+    g_free(self);
+}
+
+/*
+ * On the caller's connection, under its lock: the writer thread has its
+ * own connection and WAL lets the two take turns, so a commit record
+ * never waits behind a batch of steps for longer than the busy timeout.
+ * The caller is a worker -- the header says so -- because this is a
+ * write to the disk.
+ */
+gboolean
+clawt_provenance_record_commits(ClawtProvenance  *self,
+                                GPtrArray        *commits,
+                                GPtrArray       **out_new,
+                                GError          **error)
+{
+    g_autoptr(GPtrArray) fresh = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint64 now = g_get_real_time();
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_PROVENANCE(self), FALSE);
+    g_return_val_if_fail(commits != NULL, FALSE);
+
+    fresh = g_ptr_array_new_with_free_func(g_free);
+
+    g_mutex_lock(&self->read_lock);
+
+    if (!exec_sql(self->read_db, "BEGIN IMMEDIATE", error)) {
+        g_mutex_unlock(&self->read_lock);
+        return FALSE;
+    }
+
+    /* OR IGNORE: the first turn to see a commit is the one that made it. */
+    if (sqlite3_prepare_v2(self->read_db,
+            "INSERT OR IGNORE INTO commits "
+            "  (sha, task, agent, turn, request, at, recorded) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)", -1, &stmt, NULL) != SQLITE_OK) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "provenance ledger: preparing a commit: %s",
+                    sqlite3_errmsg(self->read_db));
+        exec_sql(self->read_db, "ROLLBACK", NULL);
+        g_mutex_unlock(&self->read_lock);
+        return FALSE;
+    }
+
+    for (i = 0; i < commits->len; i++) {
+        const ClawtProvenanceCommit *commit = g_ptr_array_index(commits, i);
+
+        if (commit == NULL || commit->sha == NULL || *commit->sha == '\0')
+            continue;
+
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(stmt, 1, commit->sha, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, commit->task, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, commit->agent, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 4, commit->turn, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 5, commit->request, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 6, commit->at);
+        sqlite3_bind_int64(stmt, 7, now);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "provenance ledger: writing commit %s: %s",
+                        commit->sha, sqlite3_errmsg(self->read_db));
+            sqlite3_finalize(stmt);
+            exec_sql(self->read_db, "ROLLBACK", NULL);
+            g_mutex_unlock(&self->read_lock);
+            return FALSE;
+        }
+
+        if (sqlite3_changes(self->read_db) > 0)
+            g_ptr_array_add(fresh, g_strdup(commit->sha));
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (!exec_sql(self->read_db, "COMMIT", error)) {
+        exec_sql(self->read_db, "ROLLBACK", NULL);
+        g_mutex_unlock(&self->read_lock);
+        return FALSE;
+    }
+
+    g_mutex_unlock(&self->read_lock);
+
+    if (out_new != NULL)
+        *out_new = g_steal_pointer(&fresh);
+
+    return TRUE;
+}
+
+ClawtProvenanceCommit *
+clawt_provenance_commit_lookup(ClawtProvenance  *self,
+                               const gchar      *sha,
+                               GError          **error)
+{
+    ClawtProvenanceCommit *found = NULL;
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_PROVENANCE(self), NULL);
+
+    if (sha == NULL || *sha == '\0')
+        return NULL;
+
+    g_mutex_lock(&self->read_lock);
+
+    if (sqlite3_prepare_v2(self->read_db,
+            "SELECT sha, task, agent, turn, request, at FROM commits "
+            "WHERE sha = ?", -1, &stmt, NULL) != SQLITE_OK) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "reading the provenance ledger: %s",
+                    sqlite3_errmsg(self->read_db));
+        g_mutex_unlock(&self->read_lock);
+        return NULL;
+    }
+
+    sqlite3_bind_text(stmt, 1, sha, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        found = g_new0(ClawtProvenanceCommit, 1);
+        found->sha = column_text(stmt, 0);
+        found->task = column_text(stmt, 1);
+        found->agent = column_text(stmt, 2);
+        found->turn = column_text(stmt, 3);
+        found->request = column_text(stmt, 4);
+        found->at = sqlite3_column_int64(stmt, 5);
+    }
+
+    sqlite3_finalize(stmt);
+    g_mutex_unlock(&self->read_lock);
+
+    return found;
 }
 
 /* ── GObject ─────────────────────────────────────────────────────── */

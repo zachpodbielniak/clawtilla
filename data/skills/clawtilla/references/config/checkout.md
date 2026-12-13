@@ -28,11 +28,13 @@ false writes no core.hooksPath, user.name or user.email for the
 checkout, so git uses the host's own configuration and hooks, and
 checkout.identity, trailers, author_name and author_email do nothing.
 Use it where a global hook refuses an agent's identity or trailers.
-`why` then finds a commit's task and agent through the clawtilla/
-branch that holds it; the turn is not recorded, and once the branch is
-deleted the commit reads as no agent's. A value other than true or
-false stops the config loading. Applies to checkouts made after the
-change.
+`why` then answers from what the daemon records when each turn ends:
+the sha of every commit the turn made in the checkout, with its task,
+agent, turn and request, kept for provenance.keep_days. A commit the
+record missed is found through the clawtilla/ branch that holds it,
+without the turn, and once that branch is deleted it reads as no
+agent's. A value other than true or false stops the config loading.
+Applies to checkouts made after the change.
 
 ### `checkout.identity`
 

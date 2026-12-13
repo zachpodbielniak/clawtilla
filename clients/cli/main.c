@@ -7674,15 +7674,27 @@ collect_trailer_turns(JsonNode *node, GHashTable *turns)
 		GList *names = json_object_get_members(object);
 		GList *link;
 
-		if (json_object_has_member(object, "trailers") &&
-		    JSON_NODE_HOLDS_OBJECT(json_object_get_member(object,
-								  "trailers"))) {
-			JsonObject *trailers = json_object_get_object_member(
-				object, "trailers");
-			JsonNode *turn_node = json_object_has_member(trailers,
-								     "turn")
-				? json_object_get_member(trailers, "turn") : NULL;
+		/*
+		 * The turn a commit's trailers name, or -- for a commit with
+		 * none -- the one the daemon recorded (VENTURE #366).
+		 */
+		static const gchar *const sayers[] = { "trailers", "recorded",
+		                                       NULL };
+		guint s;
+
+		for (s = 0; sayers[s] != NULL; s++) {
+			JsonObject *trailers;
+			JsonNode *turn_node;
 			const gchar *turn = NULL;
+
+			if (!json_object_has_member(object, sayers[s]) ||
+			    !JSON_NODE_HOLDS_OBJECT(json_object_get_member(
+				    object, sayers[s])))
+				continue;
+
+			trailers = json_object_get_object_member(object, sayers[s]);
+			turn_node = json_object_has_member(trailers, "turn")
+				? json_object_get_member(trailers, "turn") : NULL;
 
 			if (turn_node != NULL && JSON_NODE_HOLDS_VALUE(turn_node) &&
 			    json_node_get_value_type(turn_node) == G_TYPE_STRING)
