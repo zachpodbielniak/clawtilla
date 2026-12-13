@@ -4194,6 +4194,52 @@ ClawtRoom *clawt_daemon_create_room(ClawtDaemon  *self,
 
 void clawt_daemon_turn_sweep_now(ClawtDaemon *self);
 
+/*
+ * ClawtDaemonMemoryRun:
+ * @data: the verb's own data, decided on the daemon's context
+ * @changed: (out): set when the verb changed a memory or a proposal
+ * @error: why not, when the answer is an error
+ *
+ * One memory.* verb's store work (daemon-memory.c, VENTURE #416): reads
+ * and writes the stores and files named in @data and builds the reply's
+ * payload, touching nothing of the daemon's.  May run on a pool thread.
+ *
+ * Returns: (transfer full) (nullable): the payload, or %NULL with @error
+ */
+typedef JsonNode *(*ClawtDaemonMemoryRun)(gpointer   data,
+                                          gboolean  *changed,
+                                          GError   **error);
+
+/*
+ * clawt_daemon_memory_answer:
+ * @self: the daemon
+ * @request: the request being answered
+ * @agent_id: (nullable): whose memories memory.changed names, when the
+ *   verb says it changed something
+ * @run: the store work
+ * @data: (transfer full): @run's data
+ * @data_free: frees @data
+ *
+ * Runs @run on a pool thread and defers the reply when the request came
+ * over a connection that can be answered later (%NULL comes back); an
+ * in-process caller gets the reply here, @run done where it called.
+ * memory.changed goes out from the daemon's context in both cases.
+ *
+ * Returns: (transfer full) (nullable): the reply, or %NULL when deferred
+ */
+JsonNode *clawt_daemon_memory_answer(ClawtDaemon          *self,
+                                     JsonNode             *request,
+                                     const gchar          *agent_id,
+                                     ClawtDaemonMemoryRun  run,
+                                     gpointer              data,
+                                     GDestroyNotify        data_free);
+
+/*
+ * A test hook: how long each memory.* verb's store work sleeps first,
+ * wherever it runs -- a slow disk (VENTURE #416).  0 for none.
+ */
+void clawt_daemon_memory_set_io_delay(guint milliseconds);
+
 /* memory.journal and memory.undo; see daemon-memory.c. */
 JsonNode *clawt_daemon_memory_journal(ClawtDaemon *self, JsonNode *request,
                                       JsonObject *payload);

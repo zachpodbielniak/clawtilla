@@ -35,6 +35,17 @@
 /* A merge or a forget needs something to compare; one memory is nothing. */
 #define REVIEW_MIN_MEMORIES (2)
 
+/*
+ * Held across every read-modify-write of a proposals file (VENTURE
+ * #416).  Settling a proposal runs on a pool thread now, while a review
+ * pass that finishes, or the tick stamping an agent, writes the same
+ * file on the daemon's context; without the lock one of the two writes
+ * the list it read before the other's, and a settled proposal comes
+ * back or a new one is lost.  Held only around one small file's read
+ * and write.
+ */
+static GMutex proposals_lock;
+
 static gchar *
 review_dir(
 	ClawtDaemon *self
@@ -208,6 +219,7 @@ on_review_done(
 	 * every tick -- a failing pass is spend too.  Its error is kept for
 	 * the clients to show beside the setting.
 	 */
+	g_mutex_lock(&proposals_lock);
 	open = clawt_memory_proposals_load(dir, job->agent_id, NULL, NULL);
 	if (open == NULL)
 		open = g_ptr_array_new_with_free_func(
@@ -237,6 +249,7 @@ on_review_done(
 			g_warning("%s: memory review proposals were not kept: %s",
 				job->agent_id, save_error->message);
 	}
+	g_mutex_unlock(&proposals_lock);
 
 	publish_changed(self, job->agent_id);
 }
@@ -386,8 +399,10 @@ clawt_daemon_memory_review_tick(
 
 			g_debug("%s: no memory review: %s", id, error->message);
 			note_error(self, id, error->message);
+			g_mutex_lock(&proposals_lock);
 			clawt_memory_proposals_save(dir, id, none,
 				g_get_real_time() / G_USEC_PER_SEC, NULL);
+			g_mutex_unlock(&proposals_lock);
 		}
 	}
 }
@@ -452,51 +467,79 @@ memory_excerpt(
 	return NULL;
 }
 
-static JsonNode *
-proposals_reply(
-	ClawtDaemon *self,
-	JsonNode    *request,
-	const gchar *agent_id
+/*
+ * memory.proposals' reads -- the proposals file and the agent's
+ * memories, for each proposal's excerpts -- with everything the daemon
+ * knows copied in, so the reads can run off the loop (VENTURE #416).
+ */
+typedef struct {
+	gchar            *dir;
+	gchar            *agent_id;
+	ClawtMemoryStore *store;       /* owned, nullable */
+	gboolean          enabled;
+	gchar            *model;
+	gchar            *model_label;
+	gint64            interval_hours;
+	gboolean          running;
+	gchar            *last_error;
+} ProposalsAsk;
+
+static void
+proposals_ask_free(
+	gpointer data
 ){
+	ProposalsAsk *ask = data;
+
+	g_free(ask->dir);
+	g_free(ask->agent_id);
+	g_clear_object(&ask->store);
+	g_free(ask->model);
+	g_free(ask->model_label);
+	g_free(ask->last_error);
+	g_free(ask);
+}
+
+static JsonNode *
+proposals_run(
+	gpointer   data,
+	gboolean  *changed,
+	GError   **error
+){
+	ProposalsAsk *ask = data;
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	g_autoptr(GPtrArray) open = NULL;
 	g_autoptr(GPtrArray) current = NULL;
-	g_autoptr(GError) error = NULL;
-	g_autofree gchar *dir = review_dir(self);
-	g_autofree gchar *label = clawt_ack_check_model_label(review_spec(self));
-	ClawtMemoryStore *store;
 	gint64 last = 0;
 	guint i;
 
-	open = clawt_memory_proposals_load(dir, agent_id, &last, &error);
-	if (open == NULL)
-		return clawt_ipc_error_new(request, error->code, error->message);
+	(void)changed;
 
-	store = clawt_agent_manager_memory_store_for_scope(self->agents,
-		agent_id, CLAWT_MEMORY_SCOPE_AGENT);
-	current = (store != NULL)
-		? clawt_memory_store_list(store, NULL, FALSE, G_MAXINT, NULL) : NULL;
+	g_mutex_lock(&proposals_lock);
+	open = clawt_memory_proposals_load(ask->dir, ask->agent_id, &last, error);
+	g_mutex_unlock(&proposals_lock);
+	if (open == NULL)
+		return NULL;
+
+	current = (ask->store != NULL)
+		? clawt_memory_store_list(ask->store, NULL, FALSE, G_MAXINT, NULL)
+		: NULL;
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "agent");
-	json_builder_add_string_value(builder, agent_id);
+	json_builder_add_string_value(builder, ask->agent_id);
 	json_builder_set_member_name(builder, "enabled");
-	json_builder_add_boolean_value(builder, review_enabled(self));
+	json_builder_add_boolean_value(builder, ask->enabled);
 	json_builder_set_member_name(builder, "model");
-	json_builder_add_string_value(builder, review_spec(self));
+	json_builder_add_string_value(builder, ask->model);
 	json_builder_set_member_name(builder, "model_label");
-	json_builder_add_string_value(builder, label);
+	json_builder_add_string_value(builder, ask->model_label);
 	json_builder_set_member_name(builder, "interval_hours");
-	json_builder_add_int_value(builder, clawt_config_get_int(self->config,
-		"memories.review.interval_hours"));
+	json_builder_add_int_value(builder, ask->interval_hours);
 	json_builder_set_member_name(builder, "last_run_at");
 	json_builder_add_int_value(builder, last);
 	json_builder_set_member_name(builder, "running");
-	json_builder_add_boolean_value(builder,
-		g_strcmp0(self->review_running, agent_id) == 0);
-	clawt_daemon_add_string_member(builder, "last_error",
-		self->review_errors != NULL
-			? g_hash_table_lookup(self->review_errors, agent_id) : NULL);
+	json_builder_add_boolean_value(builder, ask->running);
+	clawt_daemon_add_string_member(builder, "last_error", ask->last_error);
 
 	json_builder_set_member_name(builder, "proposals");
 	json_builder_begin_array(builder);
@@ -549,10 +592,146 @@ proposals_reply(
 	json_builder_end_array(builder);
 	json_builder_end_object(builder);
 
-	return clawt_ipc_response_new(request, json_builder_get_root(builder));
+	return json_builder_get_root(builder);
 }
 
-/* Takes one proposal out of the list, applying it first when @accept. */
+static JsonNode *
+proposals_reply(
+	ClawtDaemon *self,
+	JsonNode    *request,
+	const gchar *agent_id
+){
+	ProposalsAsk *ask = g_new0(ProposalsAsk, 1);
+	ClawtMemoryStore *store = clawt_agent_manager_memory_store_for_scope(
+		self->agents, agent_id, CLAWT_MEMORY_SCOPE_AGENT);
+
+	ask->dir = review_dir(self);
+	ask->agent_id = g_strdup(agent_id);
+	ask->store = (store != NULL) ? g_object_ref(store) : NULL;
+	ask->enabled = review_enabled(self);
+	ask->model = g_strdup(review_spec(self));
+	ask->model_label = clawt_ack_check_model_label(review_spec(self));
+	ask->interval_hours = clawt_config_get_int(self->config,
+		"memories.review.interval_hours");
+	ask->running = g_strcmp0(self->review_running, agent_id) == 0;
+	ask->last_error = g_strdup(self->review_errors != NULL
+		? g_hash_table_lookup(self->review_errors, agent_id) : NULL);
+
+	return clawt_daemon_memory_answer(self, request, NULL, proposals_run,
+		ask, proposals_ask_free);
+}
+
+/* One proposal settled: its file and, when accepted, the agent's store. */
+typedef struct {
+	gchar            *dir;
+	gchar            *agent_id;
+	gchar            *proposal_id;
+	gboolean          accept;
+	ClawtMemoryStore *store;   /* owned, nullable */
+} SettleAsk;
+
+static void
+settle_ask_free(
+	gpointer data
+){
+	SettleAsk *ask = data;
+
+	g_free(ask->dir);
+	g_free(ask->agent_id);
+	g_free(ask->proposal_id);
+	g_clear_object(&ask->store);
+	g_free(ask);
+}
+
+/*
+ * Takes one proposal out of the list, applying it first when accepted.
+ * The file is read, changed and written under proposals_lock, so a
+ * review pass finishing meanwhile neither loses this nor is lost.
+ */
+static JsonNode *
+settle_run(
+	gpointer   data,
+	gboolean  *changed,
+	GError   **error
+){
+	SettleAsk *ask = data;
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(GPtrArray) open = NULL;
+	ClawtMemoryProposal *found = NULL;
+	gint64 last = 0;
+	guint at = 0;
+	guint i;
+
+	g_mutex_lock(&proposals_lock);
+
+	open = clawt_memory_proposals_load(ask->dir, ask->agent_id, &last,
+		error);
+	if (open == NULL) {
+		g_mutex_unlock(&proposals_lock);
+		return NULL;
+	}
+
+	for (i = 0; i < open->len; i++) {
+		ClawtMemoryProposal *proposal = g_ptr_array_index(open, i);
+
+		if (g_strcmp0(proposal->id, ask->proposal_id) == 0) {
+			found = proposal;
+			at = i;
+		}
+	}
+
+	if (found == NULL) {
+		g_mutex_unlock(&proposals_lock);
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			"no such proposal; it may have been answered already");
+		return NULL;
+	}
+
+	if (ask->accept) {
+		if (ask->store == NULL) {
+			g_mutex_unlock(&proposals_lock);
+			g_set_error_literal(error, CLAWT_ERROR,
+				CLAWT_ERROR_NOT_SUPPORTED,
+				"that agent has no memory store; memories.enabled is off");
+			return NULL;
+		}
+
+		/*
+		 * Through the store's journaled functions with the operator as
+		 * the actor, so the change is on the Memory review list with an
+		 * Undo like every other.  A proposal that cannot be applied
+		 * stays in the list, so the person can read why and reject it.
+		 */
+		if (!clawt_memory_proposal_apply(found, ask->store, "operator",
+				error)) {
+			g_mutex_unlock(&proposals_lock);
+			return NULL;
+		}
+	}
+
+	g_ptr_array_remove_index(open, at);
+
+	if (!clawt_memory_proposals_save(ask->dir, ask->agent_id, open, last,
+			error)) {
+		g_mutex_unlock(&proposals_lock);
+		if (error != NULL && *error != NULL)
+			(*error)->code = CLAWT_ERROR_FAILED;
+		return NULL;
+	}
+
+	g_mutex_unlock(&proposals_lock);
+	*changed = TRUE;
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder,
+		ask->accept ? "accepted" : "rejected");
+	json_builder_add_boolean_value(builder, TRUE);
+	json_builder_end_object(builder);
+
+	return json_builder_get_root(builder);
+}
+
 static JsonNode *
 settle_proposal(
 	ClawtDaemon *self,
@@ -561,68 +740,27 @@ settle_proposal(
 	const gchar *proposal_id,
 	gboolean     accept
 ){
-	g_autoptr(JsonBuilder) builder = json_builder_new();
-	g_autoptr(GPtrArray) open = NULL;
-	g_autoptr(GError) error = NULL;
-	g_autofree gchar *dir = review_dir(self);
-	ClawtMemoryProposal *found = NULL;
-	gint64 last = 0;
-	guint at = 0;
-	guint i;
+	ClawtMemoryStore *store;
+	SettleAsk *ask;
 
 	if (!clawt_memory_proposal_id_is_valid(proposal_id))
 		return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 			"that is not a proposal id");
 
-	open = clawt_memory_proposals_load(dir, agent_id, &last, &error);
-	if (open == NULL)
-		return clawt_ipc_error_new(request, error->code, error->message);
+	store = accept
+		? clawt_agent_manager_memory_store_for_scope(self->agents, agent_id,
+			CLAWT_MEMORY_SCOPE_AGENT)
+		: NULL;
 
-	for (i = 0; i < open->len; i++) {
-		ClawtMemoryProposal *proposal = g_ptr_array_index(open, i);
+	ask = g_new0(SettleAsk, 1);
+	ask->dir = review_dir(self);
+	ask->agent_id = g_strdup(agent_id);
+	ask->proposal_id = g_strdup(proposal_id);
+	ask->accept = accept;
+	ask->store = (store != NULL) ? g_object_ref(store) : NULL;
 
-		if (g_strcmp0(proposal->id, proposal_id) == 0) {
-			found = proposal;
-			at = i;
-		}
-	}
-
-	if (found == NULL)
-		return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-			"no such proposal; it may have been answered already");
-
-	if (accept) {
-		ClawtMemoryStore *store = clawt_agent_manager_memory_store_for_scope(
-			self->agents, agent_id, CLAWT_MEMORY_SCOPE_AGENT);
-
-		if (store == NULL)
-			return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
-				"that agent has no memory store; memories.enabled is off");
-
-		/*
-		 * Through the store's journaled functions with the operator as
-		 * the actor, so the change is on the Memory review list with an
-		 * Undo like every other.  A proposal that cannot be applied
-		 * stays in the list, so the person can read why and reject it.
-		 */
-		if (!clawt_memory_proposal_apply(found, store, "operator", &error))
-			return clawt_ipc_error_new(request, error->code, error->message);
-	}
-
-	g_ptr_array_remove_index(open, at);
-
-	if (!clawt_memory_proposals_save(dir, agent_id, open, last, &error))
-		return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-			error->message);
-
-	publish_changed(self, agent_id);
-
-	json_builder_begin_object(builder);
-	json_builder_set_member_name(builder, accept ? "accepted" : "rejected");
-	json_builder_add_boolean_value(builder, TRUE);
-	json_builder_end_object(builder);
-
-	return clawt_ipc_response_new(request, json_builder_get_root(builder));
+	return clawt_daemon_memory_answer(self, request, agent_id, settle_run,
+		ask, settle_ask_free);
 }
 
 JsonNode *

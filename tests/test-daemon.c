@@ -10801,6 +10801,111 @@ test_has_avatar_keeps_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #416: memory.list, memory.search, memory.journal, memory.undo
+ * and memory.proposals read and wrote the memory stores (and the
+ * proposals file) on the daemon's context.  The store work is a pool
+ * thread's now.  Slowed to 1.5 s there, over the real socket a 50 ms
+ * tick keeps firing through each, and each answers as before: the
+ * memory listed and found, its journal row, the undo of that row, and
+ * an empty proposals list.
+ */
+static void
+test_memory_verbs_keep_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(ClawtMemory) memory = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *listed = NULL;
+    g_autofree gchar *found = NULL;
+    g_autofree gchar *journal = NULL;
+    g_autofree gchar *undo_payload = NULL;
+    g_autofree gchar *undone = NULL;
+    g_autofree gchar *proposals = NULL;
+    JsonArray *entries;
+    ClawtAgent *agent;
+    GSource *ticker;
+    guint ticks = 0;
+
+    fixture_setup(&fixture, "memories:\n  enabled: true\n"
+                            "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+    memory = clawt_memory_new("the frame cap is checked after the read");
+    id = clawt_memory_store_add(clawt_agent_get_memory(agent), memory,
+                                &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(id);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    clawt_daemon_memory_set_io_delay(1500);
+
+    listed = socket_ask(&fixture, connection, "memory.list",
+                        "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(listed, id));
+    g_assert_nonnull(strstr(listed, "\"total\":1"));
+
+    found = socket_ask(&fixture, connection, "memory.search",
+                       "{\"agent\":\"worker\",\"query\":\"frame\"}",
+                       &ticks);
+    g_assert_nonnull(strstr(found, id));
+
+    journal = socket_ask(&fixture, connection, "memory.journal",
+                         "{\"agent\":\"worker\"}", &ticks);
+    g_assert_true(json_parser_load_from_data(parser, journal, -1, &error));
+    g_assert_no_error(error);
+    entries = json_object_get_array_member(
+        json_object_get_object_member(
+            json_node_get_object(json_parser_get_root(parser)), "payload"),
+        "entries");
+    g_assert_cmpuint(json_array_get_length(entries), ==, 1);
+    g_assert_cmpstr(json_object_get_string_member(
+        json_array_get_object_element(entries, 0), "memory_id"), ==, id);
+
+    undo_payload = g_strdup_printf(
+        "{\"agent\":\"worker\",\"id\":%" G_GINT64_FORMAT "}",
+        json_object_get_int_member(json_array_get_object_element(entries, 0),
+                                   "id"));
+    undone = socket_ask(&fixture, connection, "memory.undo", undo_payload,
+                        &ticks);
+    g_assert_nonnull(strstr(undone, "\"undone\":true"));
+
+    proposals = socket_ask(&fixture, connection, "memory.proposals",
+                           "{\"agent\":\"worker\"}", &ticks);
+    g_assert_nonnull(strstr(proposals, "\"proposals\":[]"));
+
+    clawt_daemon_memory_set_io_delay(0);
+
+    /* the undo reached the store: the add is gone from the listing */
+    g_assert_cmpuint(clawt_memory_store_count(clawt_agent_get_memory(agent),
+                                              FALSE), ==, 0);
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── The operator's own computer.exec ────────────────────────────── */
 
 /*
@@ -18006,6 +18111,8 @@ main(int argc, char *argv[])
                     test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/has-avatar-keeps-the-loop",
                     test_has_avatar_keeps_the_loop);
+    g_test_add_func("/daemon/memory-verbs-keep-the-loop",
+                    test_memory_verbs_keep_the_loop);
     g_test_add_func("/daemon/loop-runs-while-an-operator-exec-is-outstanding",
                     test_the_loop_runs_while_an_operator_exec_is_outstanding);
     g_test_add_func("/daemon/operator-exec-is-recorded-once-when-it-ends",

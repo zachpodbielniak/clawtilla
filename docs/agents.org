@@ -519,10 +519,20 @@ in the file being read. There is no ~WHERE~ clause to get wrong.
 Where the file is read (VENTURE #416).  The ~clawtilla_memory_*~ tools
 are deferred calls: the store, the permission and the limit are decided
 on the daemon's context, and the SQLite read or write runs on a pool
-thread, the answer following.  Every store holds its own lock around
-each call, so the IPC verbs that still read on the daemon's context
-(~memory.list~ and its kin) and a tool call never use one connection at
-once.  An agent added while the daemon serves -- created, reloaded,
+thread, the answer following.  The client verbs are split the same way
+(~clawt_daemon_memory_answer()~): ~memory.list~, ~memory.search~,
+~memory.journal~, ~memory.undo~, ~memory.proposals~,
+~memory.proposal_accept~ and ~memory.proposal_reject~ choose their
+stores on the daemon's context and read or write them on a pool thread,
+deferring the reply, when the request came over a connection; an
+in-process caller has the work done where it calls.  Every store holds
+its own lock around each call, so two of these and a tool call never
+use one connection at once, and a proposals file is read, changed and
+written under one lock, so settling a proposal and a review pass
+finishing cannot each write the list the other had not seen.  Starting
+a review pass (~memory.review~ and the review's own tick) still reads
+the agent's batch and the proposals files on the daemon's context.  An
+agent added while the daemon serves -- created, reloaded,
 spawned as a helper, a scratch or rehearsal copy -- has its
 ~memory.db~, and a team's or the fleet's, opened where it is first
 used rather than when the agent is built; a read before anything was
