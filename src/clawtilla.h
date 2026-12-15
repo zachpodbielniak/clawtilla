@@ -201,6 +201,7 @@
 #include "integration/clawt-connector-accounts.h"
 #include "integration/clawt-broker.h"
 #include "inbox/clawt-inbox.h"
+#include "point/clawt-point-markup.h"
 #include "point/clawt-point.h"
 #include "point/clawt-point-settings.h"
 #include "point/clawt-point-capture.h"

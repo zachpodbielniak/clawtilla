@@ -450,6 +450,7 @@ typedef struct {
 	gint               lists_before_map;  /* empty windows.list answers */
 	gint               lists;
 	gboolean           old_gowl;          /* no window.set_above */
+	gint               shadow;            /* a client-side shadow, px */
 	GPtrArray         *window_calls;      /* "method id detail" */
 } FakeGowl;
 
@@ -507,8 +508,11 @@ fake_gowl_answer(FakeGowl *f, const gchar *method, JsonObject *params,
 		json_builder_add_boolean_value(b, f->focused);
 		json_builder_end_object(b);
 	} else if (g_strcmp0(method, "window.screenshot") == 0) {
-		/* the window's surface: its outer 400x300 less a 2 px border */
-		g_autoptr(GBytes) png = coordinate_png(396, 296);
+		/* the window's surface: its outer 400x300 less a 2 px border,
+		   with a shadow round it when the window draws one -- which
+		   gowl 0.8.1 reports as where the frame is (content) */
+		g_autoptr(GBytes) png = coordinate_png(396 + 2 * f->shadow,
+		                                       296 + 2 * f->shadow);
 		const gchar *path = json_object_get_string_member(params, "path");
 
 		g_assert_true(g_path_is_absolute(path));
@@ -520,6 +524,19 @@ fake_gowl_answer(FakeGowl *f, const gchar *method, JsonObject *params,
 		json_builder_begin_object(b);
 		json_builder_set_member_name(b, "path");
 		json_builder_add_string_value(b, path);
+		if (f->shadow > 0) {
+			json_builder_set_member_name(b, "content");
+			json_builder_begin_object(b);
+			json_builder_set_member_name(b, "x");
+			json_builder_add_int_value(b, f->shadow);
+			json_builder_set_member_name(b, "y");
+			json_builder_add_int_value(b, f->shadow);
+			json_builder_set_member_name(b, "width");
+			json_builder_add_int_value(b, 396);
+			json_builder_set_member_name(b, "height");
+			json_builder_add_int_value(b, 296);
+			json_builder_end_object(b);
+		}
 		json_builder_end_object(b);
 	} else if (g_strcmp0(method, "windows.list") == 0) {
 		/* The bubble maps after a few asks; a window of ours whose
@@ -765,6 +782,63 @@ test_gowl_capture(
 	g_assert_cmpuint(r, ==, 48);
 	g_assert_cmpuint(g, ==, 26);
 	g_assert_true(fake_gowl_called(&f, "window.screenshot"));
+
+	/* and the ring is on the pointer: (98, 58) less the crop's corner */
+	{
+		ClawtPointMarkup *marks = clawt_point_context_get_markup(w.result);
+		gdouble rx;
+		gdouble ry;
+
+		g_assert_nonnull(marks);
+		g_assert_cmpint(clawt_point_markup_find(marks,
+		                                        CLAWT_POINT_MARK_POINTER),
+		                ==, 0);
+		clawt_point_markup_get_point(marks, 0, 0, &rx, &ry);
+		g_assert_cmpfloat(rx, ==, 50.0);
+		g_assert_cmpfloat(ry, ==, 32.0);
+	}
+	waiter_clear(&w);
+	fake_gowl_down(&f);
+}
+
+/*
+ * A window that draws its own shadow: the picture is the shadow as well
+ * as the window, twenty pixels a side, and gowl says where the frame is.
+ * Mapped as if the picture began at the frame, the crop and the ring
+ * landed twenty pixels up and to the left of the pointer (and scaled by
+ * the shadow) -- found pointing at a GTK window on a headless gowl.  The
+ * same crop and the same ring as with no shadow, offset into it.
+ */
+static void
+test_gowl_capture_skips_the_shadow(
+	void
+){
+	FakeGowl f;
+	g_autoptr(ClawtPointSettings) s = small_crop_settings();
+	Waiter w;
+	gint cw = 0;
+	gint ch = 0;
+	guint8 r = 0;
+	guint8 g = 0;
+	ClawtPointMarkup *marks;
+	gdouble rx;
+	gdouble ry;
+
+	fake_gowl_up(&f, "org.example.Editor");
+	f.shadow = 20;
+	run_capture(clawt_point_gowl_backend(), g_strdup(f.path), s, &w);
+	g_assert_no_error(w.error);
+	png_first_pixel(clawt_point_context_get_image(w.result), &cw, &ch, &r,
+	                &g);
+	g_assert_cmpint(cw, ==, 100);
+	g_assert_cmpint(ch, ==, 64);
+	g_assert_cmpuint(r, ==, 48 + 20);
+	g_assert_cmpuint(g, ==, 26 + 20);
+	marks = clawt_point_context_get_markup(w.result);
+	g_assert_nonnull(marks);
+	clawt_point_markup_get_point(marks, 0, 0, &rx, &ry);
+	g_assert_cmpfloat(rx, ==, 50.0);
+	g_assert_cmpfloat(ry, ==, 32.0);
 	waiter_clear(&w);
 	fake_gowl_down(&f);
 }
@@ -1596,6 +1670,8 @@ main(
 	g_test_add_func("/point-capture/driver/image-off",
 	                test_driver_image_off);
 	g_test_add_func("/point-capture/gowl/capture", test_gowl_capture);
+	g_test_add_func("/point-capture/gowl/capture-skips-the-shadow",
+	                test_gowl_capture_skips_the_shadow);
 	g_test_add_func("/point-capture/gowl/denied", test_gowl_denied);
 	g_test_add_func("/point-capture/gowl/selection-answers",
 	                test_gowl_selection_answers);

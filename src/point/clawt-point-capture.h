@@ -283,6 +283,30 @@ void clawt_point_crop_rect(gint  image_width,
                            gint *out_height);
 
 /**
+ * clawt_point_mark_pointer:
+ * @context: a context whose picture was just set
+ * @width: the picture's width
+ * @height: its height
+ * @x: the pointer in the picture's pixels
+ * @y: likewise
+ *
+ * Puts the ring where the pointer was (a #ClawtPointMarkup with one
+ * %CLAWT_POINT_MARK_POINTER mark, in the first colour), replacing any
+ * markup the context had.  Nothing is marked when the point is not on
+ * the picture: a ring at the edge for a pointer that was elsewhere
+ * would point at the wrong thing with confidence.  Both live backends
+ * call it after cropping, so the agent always sees which part of the
+ * crop was meant.
+ *
+ * Since: 0.91.0
+ */
+void clawt_point_mark_pointer(ClawtPointContext *context,
+                              gint               width,
+                              gint               height,
+                              gdouble            x,
+                              gdouble            y);
+
+/**
  * clawt_point_image_crop:
  * @rgba: tightly packed RGBA pixels, @width * 4 bytes a row
  * @width: the picture's width

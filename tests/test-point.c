@@ -375,6 +375,167 @@ test_block_says_what_is_not_known(
 	g_assert_null(strstr(unsent, "attached"));
 }
 
+/*
+ * GNOME names only the focused window, and "window" is also what a
+ * capture records when it could tell nothing finer -- so "pointed at:
+ * window" told an agent the user meant an editor the pointer was not
+ * even on.  With only the focus known, the block says the target is not
+ * known and points at the ring instead; gowl, which does know, still
+ * says "window".
+ */
+static void
+test_block_focused_only_points_at_the_ring(
+	void
+){
+	g_autoptr(ClawtPointContext) gnome =
+		clawt_point_context_new(CLAWT_POINT_BACKEND_PORTAL);
+	g_autoptr(ClawtPointContext) gowl =
+		clawt_point_context_new(CLAWT_POINT_BACKEND_GOWL);
+	g_autoptr(ClawtPointMarkup) ring = clawt_point_markup_new();
+	g_autoptr(GBytes) png = g_bytes_new_static("\x89PNG", 4);
+	g_autofree gchar *no_picture = NULL;
+	g_autofree gchar *with_ring = NULL;
+	g_autofree gchar *exact = NULL;
+
+	clawt_point_context_set_app_id(gnome, "org.gnu.emacs");
+	clawt_point_context_set_focused_only(gnome, TRUE);
+	no_picture = clawt_point_context_render_block(gnome, NULL);
+	g_assert_null(strstr(no_picture, "pointed at: window"));
+	g_assert_nonnull(strstr(no_picture, "pointed at: not known; the focused "
+	                                    "window above may have nothing to "
+	                                    "do with it\n"));
+
+	clawt_point_context_set_image(gnome, png);
+	clawt_point_markup_add(ring, CLAWT_POINT_MARK_POINTER,
+	                       clawt_point_markup_color_nth(0, NULL), 3, 3);
+	clawt_point_context_set_markup(gnome, ring);
+	with_ring = clawt_point_context_render_block(gnome, "point-1.png");
+	g_assert_nonnull(strstr(with_ring, "pointed at: not known from the "
+	                                   "desktop; the ring in the picture is "
+	                                   "where the user pointed"));
+	g_assert_nonnull(strstr(with_ring, ", a crop around the pointer; a red "
+	                                   "ring marks where the pointer "
+	                                   "was\n"));
+
+	clawt_point_context_set_app_id(gowl, "org.gnu.emacs");
+	exact = clawt_point_context_render_block(gowl, NULL);
+	g_assert_nonnull(strstr(exact, "pointed at: window\n"));
+}
+
+/* The marks travel in the JSON form, and a bad one refuses the whole
+   context rather than arriving without them. */
+static void
+test_json_carries_markup(
+	void
+){
+	g_autoptr(ClawtPointContext) ctx = full_context();
+	g_autoptr(ClawtPointMarkup) marks = clawt_point_markup_new();
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(ClawtPointContext) back = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) bad = json_from_string(
+		"{\"markup\":[{\"kind\":\"pen\",\"color\":\"blue\","
+		"\"points\":[1,2]}]}", NULL);
+	g_autoptr(ClawtPointContext) refused = NULL;
+	ClawtPointMarkup *read;
+
+	clawt_point_markup_add(marks, CLAWT_POINT_MARK_ARROW,
+	                       clawt_point_markup_color_nth(1, NULL), 1, 2);
+	clawt_point_markup_extend(marks, 0, 30, 40);
+	clawt_point_context_set_markup(ctx, marks);
+	node = clawt_point_context_to_json(ctx, FALSE);
+	back = clawt_point_context_new_from_json(node, &error);
+	g_assert_no_error(error);
+	read = clawt_point_context_get_markup(back);
+	g_assert_nonnull(read);
+	g_assert_cmpuint(clawt_point_markup_get_count(read), ==, 1);
+	g_assert_cmpint(clawt_point_markup_get_kind(read, 0), ==,
+	                CLAWT_POINT_MARK_ARROW);
+
+	refused = clawt_point_context_new_from_json(bad, &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+}
+
+/*
+ * The picture as sent: the captured PNG itself with no marks, and with
+ * marks a PNG whose pixels carry them -- decoded, so the test sees what
+ * the agent would open, not that some bytes changed.
+ */
+static void
+test_render_image_draws_the_marks(
+	void
+){
+	g_autoptr(ClawtPointContext) ctx =
+		clawt_point_context_new(CLAWT_POINT_BACKEND_PORTAL);
+	g_autoptr(ClawtPointMarkup) marks = clawt_point_markup_new();
+	g_autoptr(GBytes) rgba = NULL;
+	g_autoptr(GBytes) png = NULL;
+	g_autoptr(GBytes) same = NULL;
+	g_autoptr(GBytes) marked = NULL;
+	g_autoptr(GBytes) decoded = NULL;
+	g_autoptr(GError) error = NULL;
+	guint8 *px = g_malloc0(64 * 48 * 4);
+	const guint8 *p;
+	gint w = 0;
+	gint h = 0;
+	gint i;
+
+	for (i = 0; i < 64 * 48; i++)
+		px[i * 4 + 3] = 255;              /* opaque black */
+	rgba = g_bytes_new_take(px, 64 * 48 * 4);
+	png = clawt_point_image_encode_png(rgba, 64, 48, &error);
+	g_assert_no_error(error);
+
+	g_assert_null(clawt_point_context_render_image(ctx, &error));
+	g_assert_no_error(error);
+	clawt_point_context_set_image(ctx, png);
+	same = clawt_point_context_render_image(ctx, &error);
+	g_assert_no_error(error);
+	g_assert_true(same == clawt_point_context_get_image(ctx));
+
+	i = clawt_point_markup_add(marks, CLAWT_POINT_MARK_PEN,
+	                           clawt_point_markup_color_nth(4, NULL),
+	                           0.5, 24.5);
+	clawt_point_markup_extend(marks, (guint)i, 63.5, 24.5);
+	clawt_point_context_set_markup(ctx, marks);
+	marked = clawt_point_context_render_image(ctx, &error);
+	g_assert_no_error(error);
+	decoded = clawt_point_image_decode_png(marked, &w, &h, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(w, ==, 64);
+	g_assert_cmpint(h, ==, 48);
+	p = (const guint8 *)g_bytes_get_data(decoded, NULL) + (24 * 64 + 32) * 4;
+	g_assert_cmpuint(p[0], ==, 255);          /* the white line */
+	p = (const guint8 *)g_bytes_get_data(decoded, NULL) + (4 * 64 + 32) * 4;
+	g_assert_cmpuint(p[0], ==, 0);            /* and black away from it */
+}
+
+/* The capture's ring goes where the pointer is in the picture, and
+   nowhere when the pointer is off it. */
+static void
+test_mark_pointer(
+	void
+){
+	g_autoptr(ClawtPointContext) ctx =
+		clawt_point_context_new(CLAWT_POINT_BACKEND_GOWL);
+	ClawtPointMarkup *marks;
+	gdouble x;
+	gdouble y;
+
+	clawt_point_mark_pointer(ctx, 100, 80, 150, 40);
+	g_assert_null(clawt_point_context_get_markup(ctx));
+	clawt_point_mark_pointer(ctx, 100, 80, 50.5, 32.5);
+	marks = clawt_point_context_get_markup(ctx);
+	g_assert_nonnull(marks);
+	g_assert_cmpuint(clawt_point_markup_get_count(marks), ==, 1);
+	g_assert_cmpint(clawt_point_markup_get_kind(marks, 0), ==,
+	                CLAWT_POINT_MARK_POINTER);
+	clawt_point_markup_get_point(marks, 0, 0, &x, &y);
+	g_assert_cmpfloat(x, ==, 50.5);
+	g_assert_cmpfloat(y, ==, 32.5);
+}
+
 /* What another program wrote cannot make a line of the block's own,
    close a fence, or end a quote. */
 static void
@@ -646,6 +807,12 @@ main(
 	                test_block_says_what_is_not_known);
 	g_test_add_func("/point/block/contains-hostile-text",
 	                test_block_contains_hostile_text);
+	g_test_add_func("/point/block/focused-only-points-at-the-ring",
+	                test_block_focused_only_points_at_the_ring);
+	g_test_add_func("/point/json/carries-markup", test_json_carries_markup);
+	g_test_add_func("/point/render-image-draws-the-marks",
+	                test_render_image_draws_the_marks);
+	g_test_add_func("/point/mark-pointer", test_mark_pointer);
 	g_test_add_func("/point/compose/ask-and-work", test_compose_ask_and_work);
 	g_test_add_func("/point/compose/without-context",
 	                test_compose_without_context);

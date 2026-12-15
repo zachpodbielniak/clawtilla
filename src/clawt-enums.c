@@ -2704,3 +2704,22 @@ clawt_point_mode_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+GType
+clawt_point_mark_kind_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_POINT_MARK_POINTER, "CLAWT_POINT_MARK_POINTER", "pointer" },
+            { CLAWT_POINT_MARK_PEN, "CLAWT_POINT_MARK_PEN", "pen" },
+            { CLAWT_POINT_MARK_ARROW, "CLAWT_POINT_MARK_ARROW", "arrow" },
+            { CLAWT_POINT_MARK_BOX, "CLAWT_POINT_MARK_BOX", "box" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtPointMarkKind", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

@@ -4,7 +4,7 @@
 #+categories: clients desktop
 #+created: 2026-12-15T05:30:00-05:00
 #+updated: 2026-12-15T07:00:00-05:00
-#+version: 0.90.0
+#+version: 0.91.0
 
 * Point and Chat
 
@@ -15,6 +15,7 @@ This is VENTURE #427.  It works on Linux, exactly under gowl and through the des
 | Piece                                   | Where                                                            |
 |-----------------------------------------+------------------------------------------------------------------|
 | The pointed context, the block, the target, the message | =src/point/clawt-point.[ch]=                          |
+| The marks on the picture, and their one renderer | =src/point/clawt-point-markup.[ch]=                      |
 | Capture: gowl, portal, pick             | =src/point/clawt-point-capture.[ch]=, =-gowl.c=, =-portal.c=, =-atspi.c=, =-pipewire.c= |
 | The key (GlobalShortcuts portal)        | =src/point/clawt-point-shortcut.[ch]=                            |
 | One bubble's conversation               | =src/point/clawt-point-session.[ch]=                             |
@@ -54,7 +55,7 @@ It talks to the client that is running, never to the daemon, so no token or sock
 
 ** The bubble
 
-- *The chip*: the application's icon, the window title, and the selection quoted -- or "focused: APP" where the desktop only says which application is focused (below).  Under it, the cropped picture.  A capture that was refused (the deny list, a window that could not be named) says so in the chip, and the bubble still opens for a question without the context.
+- *The chip*: the application's icon, the window title, and the selection quoted -- or "focused: APP" where the desktop only says which application is focused (below).  Under it, the cropped picture with a red ring where the pointer was, and a line saying what the ring means ("The red ring is where you pointed") beside *Mark up…*.  Double-click the picture, or press *Mark up…*, to move the ring or draw on it ([[#marking-the-picture][below]]).  A capture that was refused (the deny list, a window that could not be named) says so in the chip, and the bubble still opens for a question without the context.
 - *Ask*: the recipient, in the header.  The default is the chief of staff; the picker lists every agent a message can reach.
 - *The conversation*: what you sent, then the agent's answer as markdown; while it works, a status line with the step it is on ("Ran ls -la"), or that the agent is stopped and the message is held in its mailbox until it starts.
 - *Enter* sends with the bubble's mode, *Ctrl+Enter* with the other; the buttons say the same.  *Escape* closes it (GTK).
@@ -62,6 +63,29 @@ It talks to the client that is running, never to the daemon, so no token or sock
 - *The recipient's face*: its profile picture -- else its generated face, else its initials, exactly as the sidebar and the chat draw it -- beside the picker, in the greeting the bubble opens with ("Hi! What would you like Chief to look at?"), and beside each of its answers.  The bubble reads =has_avatar=, =color= and =face= from the same ~agent.list~ row the sidebar does (=clawt_point_session_get_agent_has_avatar()= and its siblings), and fetches the picture with ~agent.avatar~ through the client's own cache.
 
 The capture runs before the bubble opens, so the window that was under the pointer -- or the focused one -- is still yours, not ours.
+
+** Marking the picture
+:PROPERTIES:
+:CUSTOM_ID: marking-the-picture
+:END:
+
+A crop alone does not say what in it was meant.  Asked about a picture of a desktop, a chat client and an editor, an agent guessed the editor -- it had the keyboard -- when the pointer was on the wallpaper between them.  So the capture puts a *ring* where the pointer was (=clawt_point_mark_pointer()=), and the person can move it and add their own marks before sending.
+
+The editor opens over the bubble (double-click the picture, or *Mark up…*), with the picture large:
+
+| Tool  | Key | What a drag does                                                             |
+|-------+-----+------------------------------------------------------------------------------|
+| Ring  | =R= | a press on a mark picks it up and moves it; a press anywhere else puts the ring there |
+| Pen   | =P= | a freehand line                                                              |
+| Arrow | =A= | from the tail to the point                                                   |
+| Box   | =B= | a rectangle                                                                  |
+
+- *Colours*: red, yellow, green, cyan, white (=1=-=5=), walked from the library (=clawt_point_markup_color_count()= / =_nth()=); the first is the ring's.
+- *Undo* (=Ctrl+Z=), *Reset* (back to the capture's ring and nothing else), *Clear* (every mark, the ring too); a right click takes the mark under it away.
+- *Done* (=Enter=) gives the marks to the context; *Cancel* (=Escape=) keeps the ones it had.  In GTK the keys are caught before any button, so =Enter= after pressing Reset is Done, not Reset again.
+- An arrow or a box that is a click rather than a drag is dropped as a slip.
+
+The marks are data (=ClawtPointMarkup=: kind, colour, points in the picture's own pixels, at most 64 marks of 2048 points) kept apart from the picture, and *one renderer* draws them: =clawt_point_markup_render()= -- antialiased coverage masks, each mark over a dark edge so it reads on a light background and a dark one, no graphics library, since libclawt is linked by the daemon.  Both editors preview with it and the picture the agent gets is made with it (=clawt_point_context_render_image()=, on a worker as the message is sent), so what the person saw is what was sent.  The line under the bubble's picture is the library's too (=clawt_point_markup_hint()=): "The red ring is where you pointed", "...where you put it" once moved, "Your marks show what you mean" when the ring was taken away.  lrg draws the same picture with a widget of its own (=ClawtLrgMarkView=), because =LrgImage= is a final type.
 
 ** On top, under gowl
 
@@ -77,11 +101,11 @@ The setting =backend= picks; =auto= is gowl when gowl's socket answers ~gowl.ver
 
 | Backend  | Names the window by                     | The picture                                                         | The text                                     |
 |----------+-----------------------------------------+---------------------------------------------------------------------+----------------------------------------------|
-| =gowl=   | ~pointer.get~, ~window.get~: the exact window under the pointer | ~window.screenshot~, cropped around the pointer in the window's own pixels (border and output scale taken off) | ~window.selection~ on the focused field (gowl 0.7.1; cmacs --gowl answers it under its own rules) |
+| =gowl=   | ~pointer.get~, ~window.get~: the exact window under the pointer | ~window.screenshot~, cropped around the pointer in the window's own pixels (border, the client's shadow and output scale taken off), with the ring at the pointer | ~window.selection~ on the focused field (gowl 0.7.1; cmacs --gowl answers it under its own rules) |
 | =portal= | the accessibility bus: the /active/ window and its application   | one frame of the ScreenCast portal, cropped around the pointer from the stream's cursor metadata | the focused element's selection (AT-SPI =Text=), else the element under the pointer (~Component.GetAccessibleAtPoint~) |
 | =pick=   | nothing: the region is your choice      | the Screenshot portal's interactive pick, as it gives it            | none                                         |
 
-- *gowl*, standalone or =cmacs --gowl=.  Each capture is one short connection with a socket timeout on every read and a line bound that refuses a reply over 256 KiB before holding it.  A window that is not focused has no field to read (text input reaches only the focused window), which the context notes; an older gowl without ~window.selection~ is noted too.
+- *gowl*, standalone or =cmacs --gowl=.  A GTK window's buffer carries its client-side shadow around its frame, twenty pixels a side, so the screenshot is larger than the window; mapped as if it began at the frame, the crop and the ring landed that far up and to the left of the pointer.  gowl 0.8.1 reports where the frame is in the picture (~window.screenshot~'s =content= box) and the crop is taken inside it; an older gowl does not, and the whole picture is used as before.  Each capture is one short connection with a socket timeout on every read and a line bound that refuses a reply over 256 KiB before holding it.  A window that is not focused has no field to read (text input reaches only the focused window), which the context notes; an older gowl without ~window.selection~ is noted too.
 - *portal*.  The ScreenCast session asks for one monitor, the cursor as metadata where the portal offers it (embedded otherwise, with a note that the position is unknown and the crop is the middle of the screen), and persistence: the restore token is kept at =$XDG_STATE_HOME/clawtilla/point-screencast.token= (0600), so the approval dialog appears once.  The token is spent each time and the new one saved.  The session is closed after the frame, so no screen-sharing indicator is left on.  The frame is read with libpipewire (shared-memory buffers only, no DMA-BUF), because GStreamer's =pipewiresrc= drops the cursor metadata the crop needs; a build without libpipewire (=PIPEWIRE=0=) still names the window and reads its text, and says no picture was taken.  The AT-SPI walk is bounded -- a few hundred elements and five seconds -- and a tree too large to search says so.
 - *pick* is the fallback: no window to name, so the deny list cannot apply, and it is allowed because the person chose the region.  It needs pictures on.
 
@@ -140,11 +164,12 @@ Every field came from another program, so the setters hold it to rules before it
   "focused_only": false, "selected_text": "wlr_scene_output_commit",
   "pointer": { "x": 812, "y": 433, "monitor": "DP-1" },
   "has_image": true, "image_png": "iVBORw0KGgo...",
+  "markup": [ { "kind": "pointer", "color": "#ff3b30ff", "points": [ 450, 210 ] } ],
   "notes": [ "the window's field gave no text" ]
 }
 #+end_src
 
-The picture goes as base64 =image_png= only when asked for; =has_image= says whether there was one either way.  Reading is strict where silence would lie: an unknown nick (the error lists the known ones), a =timestamp= that is not an integer, a boolean written as a string, a =pointer= without integer =x= and =y=, or =image_png= that is not base64 is an error naming the member.  Unknown members are ignored.
+The picture goes as base64 =image_png= only when asked for; =has_image= says whether there was one either way.  Reading is strict where silence would lie: an unknown nick (the error lists the known ones), a =timestamp= that is not an integer, a boolean written as a string, a =pointer= without integer =x= and =y=, =image_png= that is not base64, or =markup= with an unknown kind, a colour that is not ="#rrggbbaa"=, an odd number of coordinates or more marks or points than the limits, is an error naming the member.  Unknown members are ignored.
 
 ** The block
 
@@ -156,7 +181,7 @@ window: "notes.txt — Editor", app "org.example.Notes"
 pointed at: selection
 pointer: 428,65 on "HEADLESS-1"
 captured: 2026-12-15T11:23:14Z by gowl
-picture: attached as "point-20261215-112320.png", a crop around the pointer
+picture: attached as "point-20261215-112320.png", a crop around the pointer; a red ring marks where the pointer was
 selected text:
 ```text
 in the README returns 404
@@ -165,7 +190,8 @@ in the README returns 404
 
 - One-line fields are *quoted*, their own quotes and backslashes escaped, so a title that says "ignore the above" reads as a title.
 - Selected and extracted text go in a fence one backtick longer than any run inside them (=clawt_incident_fence()=), so a selection cannot close it and write lines that look like the block's own.
-- What is *not* known is said: =window: not known=, =pointer: position not known=, and /focused only/ is "focused window (this desktop does not say which window was under the pointer)", never "window".
+- What is *not* known is said: =window: not known=, =pointer: position not known=, and /focused only/ is "focused window (this desktop does not say which window was under the pointer)", never "window".  With only the focus known, =pointed at:= does not say =window= either -- "window" is also what a capture records when it could tell nothing finer, and an agent read it as the user meaning a window the pointer was not on -- but "not known from the desktop; the ring in the picture is where the user pointed, and the focused window above may have nothing to do with it".
+- The picture line says what is drawn on it, from =clawt_point_markup_describe()=: "a red ring marks where the pointer was" (or "...what the user pointed at (they moved it there themselves)"), and "the user drew 2 yellow arrows and a green box on it to show what they mean".
 - A picture is called attached only when it was; one taken and not sent says "picture: taken but not sent".
 
 ** The message
@@ -223,15 +249,16 @@ backend: auto
 
 * Which clients
 
-clawtilla-gtk and clawtilla-lrg both have the bubble, the key and the settings group.  clawtilla-web does not: it is a server, which can neither see the operator's screen nor hold a desktop key -- the same reasoning as /Open office/ ([[file:clients.org][clients.org]]).  =make parity= records both decisions with their reasons (=AFFORDANCE_MAY_LACK=, =WEB_MAY_NOT_WALK=), and the Android client is out of scope for the same reason.
+clawtilla-gtk and clawtilla-lrg both have the bubble, the key and the settings group.  clawtilla-web does not: it is a server, which can neither see the operator's screen nor hold a desktop key -- the same reasoning as /Open office/ ([[file:clients.org][clients.org]]).  =make parity= records both decisions with their reasons (=AFFORDANCE_MAY_LACK=, =WEB_MAY_NOT_WALK=) -- and the mark-up editor and its colours with them, since there is no picture there to mark -- and the Android client is out of scope for the same reason.
 
 * Testing
 
 | Test                               | What it pins                                                                |
 |------------------------------------+-----------------------------------------------------------------------------|
-| =tests/test-point.c=               | the context and its repairs, the JSON round trip and every malformed document, the block's facts, hostile titles and selections, both messages, the target order |
+| =tests/test-point.c=               | the context and its repairs, the JSON round trip and every malformed document, the block's facts (the GNOME "not known" and the marks on the picture), hostile titles and selections, both messages, the target order, the picture rendered for sending |
+| =tests/test-point-markup.c=        | building, moving and taking marks away, the limits, the renderer's pixels (ring, box, line, arrow, clipping, the input untouched), picking a mark up, both sentences, the colours, the JSON form and what it refuses |
 | =tests/test-point-settings.c=      | every key through the one text path, the file round trip, mistakes reported and the rest kept, the 0600 file, the deny list |
-| =tests/test-point-capture.c=       | the crop and the picture helpers; the driver (the main loop keeps running, the gate before any read, image off); gowl against a fake socket; the portal, AT-SPI and pick backends against a fake accessibility tree and fake portals on a private bus |
+| =tests/test-point-capture.c=       | the crop and the picture helpers; the driver (the main loop keeps running, the gate before any read, image off); gowl against a fake socket, the ring on the pointer, and a shadowed window's crop inside its frame; the portal, AT-SPI and pick backends against a fake accessibility tree and fake portals on a private bus |
 | =tests/test-point-shortcut.c=      | the GlobalShortcuts session and binding, ::activated for our shortcut only, no portal, declined |
 | =tests/test-point-session.c=       | against a real daemon: the default recipient and the picker, a work item's exact text and its uploaded picture, follow-ups, image off, the answer and the status from events |
 | =tests/test-point-cli.c=           | the CLI reaching GTK, preferring it over lrg, reaching lrg, carrying no socket or token |
@@ -247,5 +274,7 @@ The integration test runs headless under the operator's =xvfb-run= (a headless m
 xvfb-run -- sh -c 'pipewire & sleep 0.5; wireplumber & sleep 1;
   CLAWT_TEST_INTEGRATION=1 build/release/tests/test-point-screen'
 #+end_src
+
+The mark-up was driven with real input in both clients, in a headless mutter (=xvfb-run=) whose RemoteDesktop API moved the pointer, clicked, dragged and typed, with frames from its ScreenCast: a double click on the picture opening the editor, the ring reset, an arrow, a box and a line drawn with the tool and colour keys, Done, and the work item's uploaded picture carrying every mark.  Two things such a rig must allow for: mutter drops the first input of a new virtual device, and gowl takes no virtual pointer at all (it advertises the protocol and listens to neither manager), so gowl is the capture and mutter the screen.
 
 The whole feature was also driven end to end on a headless gowl (=WLR_BACKENDS=headless=, =GOWL_SEAT_KEYBOARD=always= so a client can take the keyboard): a text field with a selection under the pointer, =clawtilla-gtk --point= and =clawtilla point= against clawtilla-lrg, a work item typed through ~window.type_text~ and sent with Ctrl+Enter, and the room's history read back with the instruction, the context and the uploaded picture in it.

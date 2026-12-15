@@ -144,6 +144,7 @@ declare -A VOCABULARIES=(
 # shellcheck disable=SC2034
 declare -A AFFORDANCE_MAY_LACK=(
     ["Point and Chat bubble|web"]="clawtilla-web is a server: it cannot capture the operator's screen or hold a desktop key, so pointing at something is the desktop clients' (docs/point.org, \"Which clients\"), as Open office is GTK's and lrg's"
+    ["Point and Chat mark-up|web"]="the marks are drawn on the Point and Chat picture, which only the desktop clients take (the bubble's own entry above; docs/point.org, \"Marking the picture\")"
 )
 
 declare -A AFFORDANCES=(
@@ -443,6 +444,9 @@ declare -A AFFORDANCES=(
     # (AFFORDANCE_MAY_LACK above).
     #
     ["Point and Chat bubble"]="clawt_gtk_point_open|-|clawt_lrg_point_open"
+    # The ring on the picture moved, and the user's own marks drawn on it,
+    # in an editor opened from the bubble.
+    ["Point and Chat mark-up"]="clawt_gtk_point_markup_open|-|clawt_lrg_point_markup_open"
     ["office drawn"]="clawt_gtk_office_view_attach|clawt_web_office_view_add|clawt_lrg_office_view_add"
     ["office on and world"]="on_enabled_changed|/office/set|on_toggle"
     ["office custodial team"]="on_install_custodians|/office/custodians|on_install_custodians"
@@ -1328,6 +1332,7 @@ report_missing () {
 # shellcheck disable=SC2034
 declare -A WEB_MAY_NOT_WALK=(
     ["clawt_point_setting"]="Point and Chat's settings (point.yaml) describe the screen of the machine a client runs on; clawtilla-web is a server, which cannot see the operator's screen, so it has no Point and Chat to configure (docs/point.org, \"Which clients\")"
+    ["clawt_point_markup_color"]="the colours of the marks drawn on a Point and Chat picture; clawtilla-web has no Point and Chat (it cannot capture the operator's screen), so it has no picture to mark up (docs/point.org, \"Which clients\")"
     ["clawt_window_buttons"]="minimize, maximize and close belong to a desktop window; the web client's window is the browser's, and it draws none to hide"
 )
 

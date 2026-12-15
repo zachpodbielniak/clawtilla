@@ -533,6 +533,10 @@ portal_picture(ClawtPointContext   *context,
         return;
     }
     clawt_point_context_set_image(context, png);
+    if (frame.has_cursor)
+        clawt_point_mark_pointer(context, cw, ch,
+                                 frame.cursor_x - cx + 0.5,
+                                 frame.cursor_y - cy + 0.5);
 }
 
 static gboolean

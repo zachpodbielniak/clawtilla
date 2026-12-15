@@ -495,6 +495,98 @@ send_message(GTask *task)
                                g_task_get_cancellable(task), on_sent, task);
 }
 
+/* The picture as it is sent: the capture's, with its marks drawn on. */
+typedef struct {
+    GBytes           *png;
+    ClawtPointMarkup *markup;      /* a copy; nullable */
+} RenderJob;
+
+static void
+render_job_free(gpointer p)
+{
+    RenderJob *r = p;
+
+    g_bytes_unref(r->png);
+    g_clear_pointer(&r->markup, clawt_point_markup_unref);
+    g_free(r);
+}
+
+static void
+render_marked(GTask *task, gpointer source, gpointer data,
+              GCancellable *cancellable)
+{
+    RenderJob *r = data;
+    g_autoptr(GBytes) rgba = NULL;
+    g_autoptr(GBytes) marked = NULL;
+    GBytes *png;
+    GError *error = NULL;
+    gint width = 0;
+    gint height = 0;
+
+    (void)source; (void)cancellable;
+    if (r->markup == NULL || clawt_point_markup_get_count(r->markup) == 0) {
+        g_task_return_pointer(task, g_bytes_ref(r->png),
+                              (GDestroyNotify)g_bytes_unref);
+        return;
+    }
+    rgba = clawt_point_image_decode_png(r->png, &width, &height, &error);
+    if (rgba == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+    marked = clawt_point_markup_render(r->markup, rgba, width, height);
+    png = clawt_point_image_encode_png(marked, width, height, &error);
+    if (png == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+    g_task_return_pointer(task, png, (GDestroyNotify)g_bytes_unref);
+}
+
+static void on_attached(GObject *source, GAsyncResult *res,
+                        gpointer user_data);
+
+/* The marked picture, uploaded for the agent to open. */
+static void
+on_rendered(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    GTask *task = user_data;
+    ClawtPointSession *self = g_task_get_source_object(task);
+    SendJob *job = g_task_get_task_data(task);
+    RenderJob *render = g_task_get_task_data(G_TASK(res));
+    g_autoptr(GBytes) png = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *encoded = NULL;
+    g_autoptr(GDateTime) now = g_date_time_new_now_utc();
+    g_autofree gchar *stamp = g_date_time_format(now, "%Y%m%d-%H%M%S");
+    const guchar *data;
+    gsize size = 0;
+
+    (void)source;
+    png = g_task_propagate_pointer(G_TASK(res), &error);
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        fail_send(task, g_steal_pointer(&error));
+        return;
+    }
+    if (png == NULL) {
+        /* An unmarked picture beats none: the block still says where
+           the pointer was, and the failure is in the log. */
+        g_warning("Point and Chat: the marks could not be drawn on the "
+                  "picture (%s); sending it unmarked",
+                  error != NULL ? error->message : "no reason given");
+        png = g_bytes_ref(render->png);
+    }
+    data = g_bytes_get_data(png, &size);
+    job->image_name = g_strdup_printf("point-%s.png", stamp);
+    encoded = g_base64_encode(data, size);
+    clawt_client_request_async(self->client, "attachment.put",
+                               payload("agent", self->agent,
+                                       "name", job->image_name,
+                                       "data", encoded, NULL),
+                               g_task_get_cancellable(task), on_attached,
+                               task);
+}
+
 static void
 on_attached(GObject *source, GAsyncResult *res, gpointer user_data)
 {
@@ -607,19 +699,24 @@ clawt_point_session_send_async(ClawtPointSession   *self,
     image = job->with_context ? clawt_point_context_get_image(self->context)
                               : NULL;
     if (image != NULL && clawt_point_settings_get_send_image(self->settings)) {
-        g_autofree gchar *encoded = NULL;
-        gsize size = 0;
-        const guchar *data = g_bytes_get_data(image, &size);
-        g_autoptr(GDateTime) now = g_date_time_new_now_utc();
-        g_autofree gchar *stamp = g_date_time_format(now, "%Y%m%d-%H%M%S");
+        ClawtPointMarkup *markup =
+            clawt_point_context_get_markup(self->context);
+        RenderJob *render = g_new0(RenderJob, 1);
+        GTask *rendering;
 
-        job->image_name = g_strdup_printf("point-%s.png", stamp);
-        encoded = g_base64_encode(data, size);
-        clawt_client_request_async(self->client, "attachment.put",
-                                   payload("agent", self->agent,
-                                           "name", job->image_name,
-                                           "data", encoded, NULL),
-                                   cancellable, on_attached, task);
+        /*
+         * The marks are drawn on the picture here, as it is sent, by the
+         * renderer the bubble previewed with -- on a worker, since it is
+         * a PNG round trip -- and from a copy, so a bubble still editing
+         * cannot change the marks under it.
+         */
+        render->png = g_bytes_ref(image);
+        render->markup = markup != NULL ? clawt_point_markup_copy(markup)
+                                        : NULL;
+        rendering = g_task_new(NULL, cancellable, on_rendered, task);
+        g_task_set_task_data(rendering, render, render_job_free);
+        g_task_run_in_thread(rendering, render_marked);
+        g_object_unref(rendering);
         return;
     }
     send_message(task);

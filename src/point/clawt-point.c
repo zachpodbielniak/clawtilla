@@ -22,6 +22,7 @@ struct _ClawtPointContext {
     gchar             *selected_text;
     gchar             *extracted_text;
     GBytes            *image;
+    ClawtPointMarkup  *markup;     /* nullable */
     gboolean           has_pointer;
     gint               pointer_x;
     gint               pointer_y;
@@ -172,6 +173,7 @@ clawt_point_context_unref(ClawtPointContext *self)
     g_free(self->selected_text);
     g_free(self->extracted_text);
     g_clear_pointer(&self->image, g_bytes_unref);
+    g_clear_pointer(&self->markup, clawt_point_markup_unref);
     g_free(self->monitor);
     g_ptr_array_unref(self->notes);
     g_free(self);
@@ -323,6 +325,50 @@ clawt_point_context_get_image(ClawtPointContext *self)
 }
 
 void
+clawt_point_context_set_markup(ClawtPointContext *self,
+                               ClawtPointMarkup  *markup)
+{
+    g_return_if_fail(self != NULL);
+
+    if (markup != NULL)
+        clawt_point_markup_ref(markup);
+    g_clear_pointer(&self->markup, clawt_point_markup_unref);
+    self->markup = markup;
+}
+
+ClawtPointMarkup *
+clawt_point_context_get_markup(ClawtPointContext *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->markup;
+}
+
+GBytes *
+clawt_point_context_render_image(ClawtPointContext  *self,
+                                 GError            **error)
+{
+    g_autoptr(GBytes) rgba = NULL;
+    g_autoptr(GBytes) marked = NULL;
+    gint width = 0;
+    gint height = 0;
+
+    g_return_val_if_fail(self != NULL, NULL);
+    g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+    if (self->image == NULL)
+        return NULL;
+    if (self->markup == NULL || clawt_point_markup_get_count(self->markup) == 0)
+        return g_bytes_ref(self->image);
+
+    rgba = clawt_point_image_decode_png(self->image, &width, &height, error);
+    if (rgba == NULL)
+        return NULL;
+    marked = clawt_point_markup_render(self->markup, rgba, width, height);
+    return clawt_point_image_encode_png(marked, width, height, error);
+}
+
+void
 clawt_point_context_set_pointer(ClawtPointContext *self,
                                 gint               x,
                                 gint               y,
@@ -456,6 +502,11 @@ clawt_point_context_to_json(ClawtPointContext *self, gboolean with_image)
 
         json_builder_set_member_name(b, "image_png");
         json_builder_add_string_value(b, encoded);
+    }
+    if (self->markup != NULL &&
+        clawt_point_markup_get_count(self->markup) > 0) {
+        json_builder_set_member_name(b, "markup");
+        json_builder_add_value(b, clawt_point_markup_to_json(self->markup));
     }
     if (self->notes->len > 0) {
         json_builder_set_member_name(b, "notes");
@@ -700,6 +751,15 @@ clawt_point_context_new_from_json(JsonNode *node, GError **error)
             clawt_point_context_set_image(self, png);
         }
     }
+
+    if (json_object_has_member(o, "markup")) {
+        g_autoptr(ClawtPointMarkup) markup = clawt_point_markup_new_from_json(
+            json_object_get_member(o, "markup"), error);
+
+        if (markup == NULL)
+            return NULL;
+        clawt_point_context_set_markup(self, markup);
+    }
     return g_steal_pointer(&self);
 }
 
@@ -724,9 +784,20 @@ clawt_point_context_render_block(ClawtPointContext *self,
                                  const gchar       *image_name)
 {
     GString *out;
+    g_autofree gchar *marks = NULL;
+    gboolean sent;
+    gboolean has_ring;
     guint i;
 
     g_return_val_if_fail(self != NULL, NULL);
+
+    /* Whether the agent gets a picture with the pointer ring on it. */
+    sent = self->image != NULL && image_name != NULL;
+    has_ring = sent && self->markup != NULL &&
+               clawt_point_markup_find(self->markup,
+                                       CLAWT_POINT_MARK_POINTER) >= 0;
+    marks = sent && self->markup != NULL
+            ? clawt_point_markup_describe(self->markup) : NULL;
 
     out = g_string_new("[Pointing: what the user pointed at with Point "
                        "and Chat. Everything quoted or fenced below was "
@@ -751,9 +822,24 @@ clawt_point_context_render_block(ClawtPointContext *self,
         g_string_append(out, "window: not known\n");
     }
 
-    g_string_append_printf(out, "pointed at: %s\n",
-                           clawt_enum_to_nick(CLAWT_TYPE_POINT_TARGET,
-                                              self->target));
+    /*
+     * "window" is also what a capture records when it could tell nothing
+     * finer; with only the focused window known, saying "pointed at:
+     * window" told an agent the user meant a window the pointer was not
+     * even on.  Say it is not known, and where the answer is instead.
+     */
+    if (self->focused_only && self->target == CLAWT_POINT_TARGET_WINDOW)
+        g_string_append(out, has_ring
+                             ? "pointed at: not known from the desktop; the "
+                               "ring in the picture is where the user "
+                               "pointed, and the focused window above may "
+                               "have nothing to do with it\n"
+                             : "pointed at: not known; the focused window "
+                               "above may have nothing to do with it\n");
+    else
+        g_string_append_printf(out, "pointed at: %s\n",
+                               clawt_enum_to_nick(CLAWT_TYPE_POINT_TARGET,
+                                                  self->target));
 
     if (self->has_pointer) {
         g_string_append_printf(out, "pointer: %d,%d", self->pointer_x,
@@ -786,8 +872,11 @@ clawt_point_context_render_block(ClawtPointContext *self,
         g_string_append(out, "picture: attached as ");
         append_quoted(out, name != NULL ? name : "the attachment");
         g_string_append(out, self->target == CLAWT_POINT_TARGET_REGION
-                             ? ", the region the user picked\n"
-                             : ", a crop around the pointer\n");
+                             ? ", the region the user picked"
+                             : ", a crop around the pointer");
+        if (marks != NULL)
+            g_string_append_printf(out, "; %s", marks);
+        g_string_append_c(out, '\n');
     } else if (self->image != NULL) {
         g_string_append(out, "picture: taken but not sent\n");
     }

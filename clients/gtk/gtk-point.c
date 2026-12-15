@@ -27,6 +27,7 @@
 #include "clawt-gtk-face.h"
 
 #include <gio/gdesktopappinfo.h>
+#include <math.h>
 #include <string.h>
 
 /* ── The application's half ──────────────────────────────────────────── */
@@ -83,7 +84,15 @@ typedef struct {
     GtkWidget          *chip_title;
     GtkWidget          *chip_detail;
     GtkWidget          *picture;
+    GtkWidget          *picture_row;    /* the hint and "Mark up…" */
+    GtkWidget          *picture_hint;
     GtkWidget          *refusal;
+    ClawtPointContext  *context;        /* nullable; its markup is edited */
+    ClawtPointMarkup   *captured;       /* the capture's marks, for Reset */
+    GBytes             *base_rgba;      /* the picture as captured */
+    gint                base_w;
+    gint                base_h;
+    GtkWindow          *editor;         /* the mark-up window, while open */
     GtkWidget          *conversation;
     GtkWidget          *scroller;
     GtkWidget          *spinner;
@@ -104,6 +113,11 @@ bubble_free(gpointer p)
         g_signal_handler_disconnect(b->pa->client, b->event_handler);
     g_clear_object(&b->session);
     g_clear_pointer(&b->picker_ids, g_ptr_array_unref);
+    if (b->editor != NULL)
+        gtk_window_destroy(b->editor);
+    g_clear_pointer(&b->context, clawt_point_context_unref);
+    g_clear_pointer(&b->captured, clawt_point_markup_unref);
+    g_clear_pointer(&b->base_rgba, g_bytes_unref);
     g_free(b->requested);
     g_free(b);
 }
@@ -490,9 +504,10 @@ icon_for(const gchar *app_id)
 }
 
 /* The chip: what was pointed at, in a line and a picture. */
+static void bubble_show_picture(Bubble *b);
+
 static void
-fill_chip(Bubble *b, ClawtPointContext *ctx, GdkTexture *thumbnail,
-          const GError *refused)
+fill_chip(Bubble *b, ClawtPointContext *ctx, const GError *refused)
 {
     g_autoptr(GIcon) icon = NULL;
     g_autofree gchar *detail = NULL;
@@ -528,11 +543,643 @@ fill_chip(Bubble *b, ClawtPointContext *ctx, GdkTexture *thumbnail,
                        detail != NULL ? detail : "");
     gtk_widget_set_visible(b->chip_detail, detail != NULL);
 
-    if (thumbnail != NULL) {
+    bubble_show_picture(b);
+}
+
+/* ── The picture and its marks ───────────────────────────────────────── */
+
+/* The marked picture as a texture: drawn by the library's renderer, the
+   one the sent picture is made with, so the preview cannot disagree
+   with what the agent gets. */
+static GdkTexture *
+marked_texture(GBytes *rgba, gint width, gint height,
+               ClawtPointMarkup *markup)
+{
+    g_autoptr(GBytes) marked = NULL;
+
+    if (rgba == NULL)
+        return NULL;
+    marked = markup != NULL
+        ? clawt_point_markup_render(markup, rgba, width, height)
+        : g_bytes_ref(rgba);
+    return gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8,
+                                  marked, (gsize)width * 4);
+}
+
+/* The bubble's picture, with the context's marks on it. */
+static void
+bubble_show_picture(Bubble *b)
+{
+    g_autoptr(GdkTexture) texture = NULL;
+
+    texture = marked_texture(b->base_rgba, b->base_w, b->base_h,
+                             b->context != NULL
+                             ? clawt_point_context_get_markup(b->context)
+                             : NULL);
+    gtk_widget_set_visible(b->picture, texture != NULL);
+    gtk_widget_set_visible(b->picture_row, texture != NULL);
+    if (texture != NULL) {
+        g_autofree gchar *hint = clawt_point_markup_hint(
+            b->context != NULL ? clawt_point_context_get_markup(b->context)
+                               : NULL);
+
         gtk_picture_set_paintable(GTK_PICTURE(b->picture),
-                                  GDK_PAINTABLE(thumbnail));
-        gtk_widget_set_visible(b->picture, TRUE);
+                                  GDK_PAINTABLE(texture));
+        gtk_label_set_text(GTK_LABEL(b->picture_hint), hint);
+        gtk_widget_set_tooltip_text(b->picture_hint, hint);
     }
+}
+
+#define EDITOR_TITLE "Mark up the picture"
+
+/* The mark-up window: a copy of the marks, edited, and given back to
+   the context only on Done. */
+typedef struct {
+    Bubble             *b;
+    GtkWindow          *window;
+    GtkWidget          *canvas;
+    ClawtPointMarkup   *work;
+    ClawtPointMarkKind  tool;
+    guint32             color;
+    gint                active;         /* the mark being drawn or moved */
+    gboolean            moving;
+    gdouble             start_x;        /* the drag's start, picture pixels */
+    gdouble             start_y;
+    gdouble             last_x;
+    gdouble             last_y;
+    GtkWidget          *tool_buttons[4];  /* by ClawtPointMarkKind */
+    GPtrArray          *color_buttons;    /* in the library's order */
+    GCancellable       *cancel;
+} Editor;
+
+static void
+editor_free(gpointer p)
+{
+    Editor *e = p;
+
+    g_cancellable_cancel(e->cancel);
+    g_clear_object(&e->cancel);
+    if (e->b->editor == e->window)
+        e->b->editor = NULL;
+    g_ptr_array_unref(e->color_buttons);
+    clawt_point_markup_unref(e->work);
+    g_free(e);
+}
+
+static void
+editor_redraw(Editor *e)
+{
+    g_autoptr(GdkTexture) texture = marked_texture(
+        e->b->base_rgba, e->b->base_w, e->b->base_h, e->work);
+
+    gtk_picture_set_paintable(GTK_PICTURE(e->canvas),
+                              GDK_PAINTABLE(texture));
+}
+
+/*
+ * A point on the canvas in the picture's own pixels.  The picture is
+ * drawn contained -- scaled to fit, centred -- so the scale and the
+ * margins come from the canvas's size; *scale is how many canvas pixels
+ * one picture pixel is, for turning a few screen pixels of slop into
+ * picture pixels.
+ */
+static void
+editor_to_picture(Editor *e, gdouble wx, gdouble wy,
+                  gdouble *px, gdouble *py, gdouble *scale)
+{
+    gdouble ww = (gdouble)gtk_widget_get_width(e->canvas);
+    gdouble wh = (gdouble)gtk_widget_get_height(e->canvas);
+    gdouble s = MIN(ww / (gdouble)e->b->base_w, wh / (gdouble)e->b->base_h);
+
+    if (s <= 0.0)
+        s = 1.0;
+    *px = (wx - (ww - e->b->base_w * s) / 2.0) / s;
+    *py = (wy - (wh - e->b->base_h * s) / 2.0) / s;
+    if (scale != NULL)
+        *scale = s;
+}
+
+static void
+on_canvas_drag_begin(GtkGestureDrag *gesture, gdouble wx, gdouble wy,
+                     gpointer user_data)
+{
+    Editor *e = user_data;
+    gdouble x;
+    gdouble y;
+    gdouble s;
+    gint hit;
+
+    (void)gesture;
+    editor_to_picture(e, wx, wy, &x, &y, &s);
+    e->start_x = e->last_x = x;
+    e->start_y = e->last_y = y;
+    e->active = -1;
+    e->moving = FALSE;
+
+    /*
+     * The ring tool moves things: a press on a mark picks it up, and a
+     * press anywhere else puts the ring there -- "this is what I meant"
+     * is one click.  The drawing tools always start a new mark.
+     */
+    if (e->tool == CLAWT_POINT_MARK_POINTER) {
+        hit = clawt_point_markup_hit(e->work, x, y, 6.0 / s);
+        if (hit < 0) {
+            gint ring = clawt_point_markup_find(e->work,
+                                                CLAWT_POINT_MARK_POINTER);
+
+            if (ring >= 0) {
+                gdouble cx;
+                gdouble cy;
+
+                clawt_point_markup_get_point(e->work, (guint)ring, 0,
+                                             &cx, &cy);
+                clawt_point_markup_move(e->work, (guint)ring, x - cx,
+                                        y - cy);
+                hit = ring;
+            } else {
+                hit = clawt_point_markup_add(e->work,
+                                             CLAWT_POINT_MARK_POINTER,
+                                             clawt_point_markup_color_nth(
+                                                 0, NULL), x, y);
+            }
+        }
+        e->active = hit;
+        e->moving = hit >= 0;
+    } else {
+        e->active = clawt_point_markup_add(e->work, e->tool, e->color, x, y);
+    }
+    editor_redraw(e);
+}
+
+static void
+on_canvas_drag_update(GtkGestureDrag *gesture, gdouble dx, gdouble dy,
+                      gpointer user_data)
+{
+    Editor *e = user_data;
+    gdouble sx;
+    gdouble sy;
+    gdouble x;
+    gdouble y;
+
+    if (e->active < 0)
+        return;
+    gtk_gesture_drag_get_start_point(gesture, &sx, &sy);
+    editor_to_picture(e, sx + dx, sy + dy, &x, &y, NULL);
+    if (e->moving)
+        clawt_point_markup_move(e->work, (guint)e->active, x - e->last_x,
+                                y - e->last_y);
+    else
+        clawt_point_markup_extend(e->work, (guint)e->active, x, y);
+    e->last_x = x;
+    e->last_y = y;
+    editor_redraw(e);
+}
+
+static void
+on_canvas_drag_end(GtkGestureDrag *gesture, gdouble dx, gdouble dy,
+                   gpointer user_data)
+{
+    Editor *e = user_data;
+    ClawtPointMarkKind kind;
+
+    (void)gesture; (void)dx; (void)dy;
+    if (e->active < 0 || e->moving) {
+        e->active = -1;
+        return;
+    }
+    /* An arrow or a box that is a click, not a drag, is a slip: it
+       would draw as a blot nobody meant. */
+    kind = clawt_point_markup_get_kind(e->work, (guint)e->active);
+    if ((kind == CLAWT_POINT_MARK_ARROW || kind == CLAWT_POINT_MARK_BOX) &&
+        fabs(e->last_x - e->start_x) < 3.0 &&
+        fabs(e->last_y - e->start_y) < 3.0) {
+        clawt_point_markup_remove(e->work, (guint)e->active);
+        editor_redraw(e);
+    }
+    e->active = -1;
+}
+
+/* A right click takes the mark under it away. */
+static void
+on_canvas_right_click(GtkGestureClick *gesture, gint n_press, gdouble wx,
+                      gdouble wy, gpointer user_data)
+{
+    Editor *e = user_data;
+    gdouble x;
+    gdouble y;
+    gdouble s;
+    gint hit;
+
+    (void)gesture; (void)n_press;
+    editor_to_picture(e, wx, wy, &x, &y, &s);
+    hit = clawt_point_markup_hit(e->work, x, y, 6.0 / s);
+    if (hit >= 0) {
+        clawt_point_markup_remove(e->work, (guint)hit);
+        editor_redraw(e);
+    }
+}
+
+static void
+on_tool_toggled(GtkToggleButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    if (gtk_toggle_button_get_active(button))
+        e->tool = (ClawtPointMarkKind)GPOINTER_TO_INT(
+            g_object_get_data(G_OBJECT(button), "clawt-mark-kind"));
+}
+
+static void
+on_color_toggled(GtkToggleButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    if (gtk_toggle_button_get_active(button))
+        e->color = GPOINTER_TO_UINT(
+            g_object_get_data(G_OBJECT(button), "clawt-mark-color"));
+}
+
+/* A colour button's face: a filled circle in its colour, edged so white
+   shows on a light theme. */
+static void
+draw_swatch(GtkDrawingArea *area, cairo_t *cr, gint width, gint height,
+            gpointer user_data)
+{
+    guint32 rgba = GPOINTER_TO_UINT(user_data);
+    gdouble r = MIN(width, height) / 2.0 - 1.5;
+
+    (void)area;
+    cairo_arc(cr, width / 2.0, height / 2.0, r, 0.0, 2.0 * G_PI);
+    cairo_set_source_rgba(cr, ((rgba >> 24) & 0xff) / 255.0,
+                          ((rgba >> 16) & 0xff) / 255.0,
+                          ((rgba >> 8) & 0xff) / 255.0, 1.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+}
+
+static void
+on_editor_undo(GtkButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    (void)button;
+    if (clawt_point_markup_undo(e->work))
+        editor_redraw(e);
+}
+
+static void
+on_editor_clear(GtkButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    (void)button;
+    clawt_point_markup_clear(e->work);
+    editor_redraw(e);
+}
+
+/* Back to the capture's own ring, as the picture first came. */
+static void
+on_editor_reset(GtkButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    (void)button;
+    clawt_point_markup_unref(e->work);
+    e->work = e->b->captured != NULL
+        ? clawt_point_markup_copy(e->b->captured)
+        : clawt_point_markup_new();
+    editor_redraw(e);
+}
+
+static void
+on_editor_done(GtkButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+    Bubble *b = e->b;
+
+    (void)button;
+    if (b->context != NULL)
+        clawt_point_context_set_markup(b->context, e->work);
+    bubble_show_picture(b);
+    gtk_window_destroy(e->window);
+    if (b->window != NULL)
+        gtk_widget_grab_focus(b->entry);
+}
+
+static void
+on_editor_cancel(GtkButton *button, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    (void)button;
+    gtk_window_destroy(e->window);
+}
+
+static gboolean
+on_editor_key(GtkEventControllerKey *controller, guint keyval, guint keycode,
+              GdkModifierType state, gpointer user_data)
+{
+    Editor *e = user_data;
+
+    (void)controller; (void)keycode;
+    if ((state & GDK_CONTROL_MASK) != 0 && (keyval == GDK_KEY_z ||
+                                            keyval == GDK_KEY_Z)) {
+        on_editor_undo(NULL, e);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape) {
+        gtk_window_destroy(e->window);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+        on_editor_done(NULL, e);
+        return TRUE;
+    }
+    if ((state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0)
+        return FALSE;
+
+    /* A letter for each tool and a digit for each colour, as the
+       buttons' tooltips say: marking up with the hand on the pointer. */
+    {
+        gint tool = -1;
+        guint digit;
+
+        switch (gdk_keyval_to_lower(keyval)) {
+        case GDK_KEY_r: tool = CLAWT_POINT_MARK_POINTER; break;
+        case GDK_KEY_p: tool = CLAWT_POINT_MARK_PEN; break;
+        case GDK_KEY_a: tool = CLAWT_POINT_MARK_ARROW; break;
+        case GDK_KEY_b: tool = CLAWT_POINT_MARK_BOX; break;
+        default: break;
+        }
+        if (tool >= 0) {
+            gtk_toggle_button_set_active(
+                GTK_TOGGLE_BUTTON(e->tool_buttons[tool]), TRUE);
+            return TRUE;
+        }
+        digit = gdk_keyval_to_unicode(keyval);
+        if (digit >= '1' && digit <= '9' &&
+            digit - '1' < e->color_buttons->len) {
+            gtk_toggle_button_set_active(
+                GTK_TOGGLE_BUTTON(g_ptr_array_index(e->color_buttons,
+                                                    digit - '1')), TRUE);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static GtkWidget *
+tool_button(Editor *e, GtkWidget *group, const gchar *label,
+            const gchar *tooltip, ClawtPointMarkKind kind)
+{
+    GtkWidget *button = gtk_toggle_button_new_with_label(label);
+
+    gtk_widget_set_tooltip_text(button, tooltip);
+    g_object_set_data(G_OBJECT(button), "clawt-mark-kind",
+                      GINT_TO_POINTER((gint)kind));
+    if (group != NULL)
+        gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(button),
+                                    GTK_TOGGLE_BUTTON(group));
+    g_signal_connect(button, "toggled", G_CALLBACK(on_tool_toggled), e);
+    return button;
+}
+
+/* The answer from gowl about the editor; as for the bubble, no gowl is
+   the ordinary case. */
+static void
+on_editor_kept_on_top(GObject *source, GAsyncResult *res, gpointer data)
+{
+    g_autoptr(GError) error = NULL;
+
+    (void)source; (void)data;
+    if (!clawt_point_gowl_keep_on_top_finish(res, &error) &&
+        !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        g_warning("Point and Chat: could not keep the mark-up window on "
+                  "top: %s", error->message);
+}
+
+/**
+ * clawt_gtk_point_markup_open:
+ * @b: the bubble whose picture is marked up
+ *
+ * Opens the mark-up window over the bubble: the picture large, the ring
+ * to drag onto what was meant, a pen, an arrow and a box in the
+ * library's colours, undo, clear and reset.  Done gives the marks to
+ * the context, which the sent picture is drawn from.
+ */
+static void
+clawt_gtk_point_markup_open(Bubble *b)
+{
+    Editor *e;
+    GtkWidget *window;
+    GtkWidget *view;
+    GtkWidget *header;
+    GtkWidget *cancel;
+    GtkWidget *done;
+    GtkWidget *box;
+    GtkWidget *tools;
+    GtkWidget *ring;
+    GtkWidget *first_color = NULL;
+    GtkWidget *undo;
+    GtkWidget *clear;
+    GtkWidget *reset;
+    GtkWidget *hint;
+    GtkGesture *drag;
+    GtkGesture *right;
+    GtkEventController *keys;
+    ClawtPointMarkup *current;
+    gint width;
+    gint height;
+    guint i;
+
+    if (b->base_rgba == NULL || b->context == NULL)
+        return;
+    if (b->editor != NULL) {
+        gtk_window_present(b->editor);
+        return;
+    }
+
+    e = g_new0(Editor, 1);
+    e->b = b;
+    e->cancel = g_cancellable_new();
+    e->active = -1;
+    e->tool = CLAWT_POINT_MARK_POINTER;
+    e->color = clawt_point_markup_color_nth(0, NULL);
+    current = clawt_point_context_get_markup(b->context);
+    e->work = current != NULL ? clawt_point_markup_copy(current)
+                              : clawt_point_markup_new();
+
+    window = adw_window_new();
+    e->window = GTK_WINDOW(window);
+    b->editor = e->window;
+    gtk_window_set_title(e->window, EDITOR_TITLE);
+    gtk_window_set_transient_for(e->window, b->window);
+    gtk_window_set_modal(e->window, TRUE);
+    gtk_window_set_application(e->window, b->pa->app);
+    g_object_set_data_full(G_OBJECT(window), "clawt-point-editor", e,
+                           editor_free);
+
+    /* The picture at its own size where it fits, scaled down where it
+       does not: room for the tools and the header around it. */
+    width = MIN(MAX(b->base_w, 480), 1100) + 32;
+    height = MIN(b->base_h, 760) + 170;
+    gtk_window_set_default_size(e->window, width, height);
+
+    view = adw_toolbar_view_new();
+    header = adw_header_bar_new();
+    adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(header), FALSE);
+    adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(header),
+                                                FALSE);
+    cancel = gtk_button_new_with_label("Cancel");
+    g_signal_connect(cancel, "clicked", G_CALLBACK(on_editor_cancel), e);
+    done = gtk_button_new_with_label("Done");
+    gtk_widget_add_css_class(done, "suggested-action");
+    g_signal_connect(done, "clicked", G_CALLBACK(on_editor_done), e);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), cancel);
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), done);
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(view), header);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 12);
+    gtk_widget_set_margin_end(box, 12);
+    gtk_widget_set_margin_bottom(box, 12);
+
+    /* The tools: what a press does, then the colour, then the undoing. */
+    tools = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    e->color_buttons = g_ptr_array_new();
+    ring = tool_button(e, NULL, "Ring",
+                       "Click what you mean to put the ring there, or drag "
+                       "any mark to move it (R)", CLAWT_POINT_MARK_POINTER);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ring), TRUE);
+    e->tool_buttons[CLAWT_POINT_MARK_POINTER] = ring;
+    e->tool_buttons[CLAWT_POINT_MARK_PEN] =
+        tool_button(e, ring, "Pen", "Draw freehand (P)",
+                    CLAWT_POINT_MARK_PEN);
+    e->tool_buttons[CLAWT_POINT_MARK_ARROW] =
+        tool_button(e, ring, "Arrow", "Drag from the tail to the point (A)",
+                    CLAWT_POINT_MARK_ARROW);
+    e->tool_buttons[CLAWT_POINT_MARK_BOX] =
+        tool_button(e, ring, "Box", "Drag a rectangle (B)",
+                    CLAWT_POINT_MARK_BOX);
+    for (i = 0; i < G_N_ELEMENTS(e->tool_buttons); i++)
+        gtk_box_append(GTK_BOX(tools), e->tool_buttons[i]);
+    gtk_box_append(GTK_BOX(tools),
+                   gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+    for (i = 0; i < clawt_point_markup_color_count(); i++) {
+        const gchar *name = NULL;
+        guint32 rgba = clawt_point_markup_color_nth(i, &name);
+        GtkWidget *button = gtk_toggle_button_new();
+        GtkWidget *swatch = gtk_drawing_area_new();
+        g_autofree gchar *tip = g_strdup_printf("%s (%u)", name, i + 1);
+
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(swatch), 18);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(swatch), 18);
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(swatch), draw_swatch,
+                                       GUINT_TO_POINTER(rgba), NULL);
+        gtk_button_set_child(GTK_BUTTON(button), swatch);
+        gtk_widget_set_tooltip_text(button, tip);
+        g_ptr_array_add(e->color_buttons, button);
+        gtk_widget_add_css_class(button, "flat");
+        g_object_set_data(G_OBJECT(button), "clawt-mark-color",
+                          GUINT_TO_POINTER(rgba));
+        if (first_color == NULL) {
+            first_color = button;
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(button), TRUE);
+        } else {
+            gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(button),
+                                        GTK_TOGGLE_BUTTON(first_color));
+        }
+        g_signal_connect(button, "toggled", G_CALLBACK(on_color_toggled), e);
+        gtk_box_append(GTK_BOX(tools), button);
+    }
+    hint = gtk_label_new(NULL);
+    gtk_widget_set_hexpand(hint, TRUE);
+    gtk_box_append(GTK_BOX(tools), hint);
+    undo = gtk_button_new_from_icon_name("edit-undo-symbolic");
+    gtk_widget_set_tooltip_text(undo, "Undo the last mark (Ctrl+Z)");
+    g_signal_connect(undo, "clicked", G_CALLBACK(on_editor_undo), e);
+    reset = gtk_button_new_with_label("Reset");
+    gtk_widget_set_tooltip_text(reset, "Back to the ring where the pointer "
+                                       "was, and nothing else");
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_editor_reset), e);
+    clear = gtk_button_new_with_label("Clear");
+    gtk_widget_set_tooltip_text(clear, "Take every mark away, the ring "
+                                       "too");
+    g_signal_connect(clear, "clicked", G_CALLBACK(on_editor_clear), e);
+    gtk_box_append(GTK_BOX(tools), undo);
+    gtk_box_append(GTK_BOX(tools), reset);
+    gtk_box_append(GTK_BOX(tools), clear);
+    gtk_box_append(GTK_BOX(box), tools);
+
+    /* The canvas: the picture, contained, taking every press. */
+    e->canvas = gtk_picture_new();
+    gtk_picture_set_content_fit(GTK_PICTURE(e->canvas),
+                                GTK_CONTENT_FIT_CONTAIN);
+    gtk_picture_set_can_shrink(GTK_PICTURE(e->canvas), TRUE);
+    gtk_widget_set_vexpand(e->canvas, TRUE);
+    gtk_widget_set_hexpand(e->canvas, TRUE);
+    gtk_widget_set_cursor_from_name(e->canvas, "crosshair");
+    gtk_widget_add_css_class(e->canvas, "clawt-point-canvas");
+    drag = gtk_gesture_drag_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), GDK_BUTTON_PRIMARY);
+    g_signal_connect(drag, "drag-begin", G_CALLBACK(on_canvas_drag_begin), e);
+    g_signal_connect(drag, "drag-update", G_CALLBACK(on_canvas_drag_update),
+                     e);
+    g_signal_connect(drag, "drag-end", G_CALLBACK(on_canvas_drag_end), e);
+    gtk_widget_add_controller(e->canvas, GTK_EVENT_CONTROLLER(drag));
+    right = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right),
+                                  GDK_BUTTON_SECONDARY);
+    g_signal_connect(right, "pressed", G_CALLBACK(on_canvas_right_click), e);
+    gtk_widget_add_controller(e->canvas, GTK_EVENT_CONTROLLER(right));
+    gtk_box_append(GTK_BOX(box), e->canvas);
+
+    hint = gtk_label_new("Click or drag the ring onto what you mean, or "
+                         "draw your own marks.  Right-click a mark to "
+                         "remove it.  Enter is Done, Escape cancels.");
+    gtk_widget_add_css_class(hint, "dim-label");
+    gtk_widget_add_css_class(hint, "caption");
+    gtk_label_set_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_box_append(GTK_BOX(box), hint);
+
+    /* Before any button: with the focus on Reset, Enter activated Reset
+       again instead of Done.  Nothing here takes text, so the window's
+       keys are all the editor's. */
+    keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_editor_key), e);
+    gtk_widget_add_controller(window, keys);
+
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(view), box);
+    adw_window_set_content(ADW_WINDOW(window), view);
+    editor_redraw(e);
+    gtk_window_present(e->window);
+    /* Over everything under gowl, as the bubble is: a mark-up window
+       that sank behind the window it is about could not be used. */
+    clawt_point_gowl_keep_on_top_async(NULL, EDITOR_TITLE, width, height,
+                                       e->cancel, on_editor_kept_on_top,
+                                       NULL);
+}
+
+static void
+on_markup_clicked(GtkButton *button, gpointer user_data)
+{
+    (void)button;
+    clawt_gtk_point_markup_open(user_data);
+}
+
+/* A double click on the bubble's picture opens the mark-up window. */
+static void
+on_picture_pressed(GtkGestureClick *gesture, gint n_press, gdouble x,
+                   gdouble y, gpointer user_data)
+{
+    (void)gesture; (void)x; (void)y;
+    if (n_press == 2)
+        clawt_gtk_point_markup_open(user_data);
 }
 
 static GtkWidget *
@@ -613,7 +1260,39 @@ build_bubble(Bubble *b, const gchar *agent_hint)
     gtk_widget_set_size_request(b->picture, -1, 160);
     gtk_widget_add_css_class(b->picture, "clawt-point-picture");
     gtk_widget_set_visible(b->picture, FALSE);
+    gtk_widget_set_tooltip_text(b->picture, "Double-click to mark up");
+    {
+        GtkGesture *click = gtk_gesture_click_new();
+
+        g_signal_connect(click, "pressed", G_CALLBACK(on_picture_pressed),
+                         b);
+        gtk_widget_add_controller(b->picture, GTK_EVENT_CONTROLLER(click));
+    }
     gtk_box_append(GTK_BOX(box), b->picture);
+
+    /* What the ring means, and the way to change it */
+    {
+        GtkWidget *label = gtk_label_new(NULL);
+        GtkWidget *markup = gtk_button_new_with_label("Mark up…");
+
+        b->picture_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_add_css_class(label, "caption");
+        gtk_widget_add_css_class(label, "dim-label");
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(label, TRUE);
+        gtk_widget_add_css_class(markup, "flat");
+        gtk_widget_set_tooltip_text(markup, "Move the ring onto what you "
+                                            "mean, or draw on the picture "
+                                            "(double-click it too)");
+        g_signal_connect(markup, "clicked", G_CALLBACK(on_markup_clicked),
+                         b);
+        b->picture_hint = label;
+        gtk_box_append(GTK_BOX(b->picture_row), label);
+        gtk_box_append(GTK_BOX(b->picture_row), markup);
+        gtk_widget_set_visible(b->picture_row, FALSE);
+        gtk_box_append(GTK_BOX(box), b->picture_row);
+    }
 
     /* The conversation */
     b->conversation = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -732,7 +1411,6 @@ static void
 open_bubble(Opening *o)
 {
     Bubble *b = g_new0(Bubble, 1);
-    g_autoptr(GdkTexture) thumbnail = NULL;
     GtkWidget *window;
 
     b->pa = o->pa;
@@ -750,13 +1428,21 @@ open_bubble(Opening *o)
     g_object_set_data_full(G_OBJECT(window), "clawt-point-bubble", b,
                            bubble_free);
 
-    /* The decoded thumbnail into a texture: a copy into GPU-ready
-       memory, the decoding itself having been done on the worker. */
-    if (o->thumb_rgba != NULL)
-        thumbnail = gdk_memory_texture_new(o->thumb_w, o->thumb_h,
-                                           GDK_MEMORY_R8G8B8A8, o->thumb_rgba,
-                                           (gsize)o->thumb_w * 4);
-    fill_chip(b, o->context, thumbnail, o->refused);
+    /* The picture as decoded on the worker, kept unmarked so the marks
+       can change; the capture's own marks kept for Reset. */
+    if (o->context != NULL) {
+        ClawtPointMarkup *marks = clawt_point_context_get_markup(o->context);
+
+        b->context = clawt_point_context_ref(o->context);
+        if (marks != NULL)
+            b->captured = clawt_point_markup_copy(marks);
+    }
+    if (o->thumb_rgba != NULL) {
+        b->base_rgba = g_bytes_ref(o->thumb_rgba);
+        b->base_w = o->thumb_w;
+        b->base_h = o->thumb_h;
+    }
+    fill_chip(b, o->context, o->refused);
 
     g_signal_connect(b->session, "changed", G_CALLBACK(on_session_changed),
                      b);

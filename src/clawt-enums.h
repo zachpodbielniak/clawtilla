@@ -2556,6 +2556,30 @@ typedef enum {
 
 #define CLAWT_TYPE_POINT_MODE (clawt_point_mode_get_type())
 GType clawt_point_mode_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtPointMarkKind:
+ * @CLAWT_POINT_MARK_POINTER: the ring the capture puts where the
+ *   pointer was; one point, its centre
+ * @CLAWT_POINT_MARK_PEN: a freehand line the user drew; any number of
+ *   points
+ * @CLAWT_POINT_MARK_ARROW: an arrow from its first point to its last
+ * @CLAWT_POINT_MARK_BOX: a rectangle with two opposite corners
+ *
+ * One mark drawn on a Point and Chat picture (#ClawtPointMarkup,
+ * docs/point.org).  Nicks: `pointer`, `pen`, `arrow`, `box`.
+ *
+ * Since: 0.91.0
+ */
+typedef enum {
+    CLAWT_POINT_MARK_POINTER = 0,
+    CLAWT_POINT_MARK_PEN,
+    CLAWT_POINT_MARK_ARROW,
+    CLAWT_POINT_MARK_BOX
+} ClawtPointMarkKind;
+
+#define CLAWT_TYPE_POINT_MARK_KIND (clawt_point_mark_kind_get_type())
+GType clawt_point_mark_kind_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_GROK_JOB_STATE (clawt_grok_job_state_get_type())
 
 /**

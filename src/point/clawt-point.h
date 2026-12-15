@@ -31,6 +31,7 @@
 #include <json-glib/json-glib.h>
 
 #include "clawt-enums.h"
+#include "point/clawt-point-markup.h"
 
 G_BEGIN_DECLS
 
@@ -238,6 +239,50 @@ void clawt_point_context_set_image(ClawtPointContext *self, GBytes *png);
 GBytes *clawt_point_context_get_image(ClawtPointContext *self);
 
 /**
+ * clawt_point_context_set_markup:
+ * @self: a context
+ * @markup: (nullable): the marks drawn on the picture, in its own
+ *   pixels; %NULL for none
+ *
+ * The capture puts a ring where the pointer was, and the bubble lets
+ * the user move it and draw their own (#ClawtPointMarkup).  The context
+ * keeps the picture as captured and the marks apart, so the marks can
+ * be changed until the picture is sent.
+ *
+ * Since: 0.91.0
+ */
+void clawt_point_context_set_markup(ClawtPointContext *self,
+                                    ClawtPointMarkup  *markup);
+
+/**
+ * clawt_point_context_get_markup:
+ * @self: a context
+ *
+ * Returns: (transfer none) (nullable): the marks on the picture
+ *
+ * Since: 0.91.0
+ */
+ClawtPointMarkup *clawt_point_context_get_markup(ClawtPointContext *self);
+
+/**
+ * clawt_point_context_render_image:
+ * @self: a context
+ * @error: return location for a #GError
+ *
+ * The picture as it is sent: decoded, every mark drawn on it with
+ * clawt_point_markup_render(), encoded again.  Blocking (a PNG round
+ * trip), so a client calls it from a worker.  With no marks it is the
+ * captured picture itself.
+ *
+ * Returns: (transfer full) (nullable): the marked picture as PNG, or
+ *   %NULL with no picture (@error unset) or on failure (@error set)
+ *
+ * Since: 0.91.0
+ */
+GBytes *clawt_point_context_render_image(ClawtPointContext  *self,
+                                         GError            **error);
+
+/**
  * clawt_point_context_set_pointer:
  * @self: a context
  * @x: the pointer's x, in layout (logical) pixels
@@ -324,7 +369,8 @@ GPtrArray *clawt_point_context_get_notes(ClawtPointContext *self);
  * or forwards one.  Member names are the setters' (`app_id`,
  * `window_title`, `focused_only`, `target`, `selected_text`,
  * `extracted_text`, `pointer` {x, y, monitor}, `timestamp`, `backend`,
- * `notes`); enums go as their nicks; an absent field is left out.
+ * `notes`, and `markup` as clawt_point_markup_to_json() writes it);
+ * enums go as their nicks; an absent field is left out.
  *
  * Returns: (transfer full): the object node
  */
@@ -339,8 +385,9 @@ JsonNode *clawt_point_context_to_json(ClawtPointContext *self,
  * Reads a context back.  Every string goes through its setter, so a
  * context from another program is repaired and capped exactly as a
  * captured one.  An unknown `target` or `backend` nick, a `timestamp`
- * that is not an integer or `image_png` that is not base64 is an error,
- * never a silent default.  Unknown members are ignored.
+ * that is not an integer, `image_png` that is not base64 or `markup`
+ * clawt_point_markup_new_from_json() refuses is an error, never a
+ * silent default.  Unknown members are ignored.
  *
  * Returns: (transfer full) (nullable): the context, or %NULL with
  *   @error set

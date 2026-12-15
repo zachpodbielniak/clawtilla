@@ -49,6 +49,26 @@ clawt_point_crop_rect(gint  image_width,
     *out_height = h;
 }
 
+void
+clawt_point_mark_pointer(ClawtPointContext *context,
+                         gint               width,
+                         gint               height,
+                         gdouble            x,
+                         gdouble            y)
+{
+    g_autoptr(ClawtPointMarkup) markup = NULL;
+
+    g_return_if_fail(context != NULL);
+
+    if (!(x >= 0.0 && y >= 0.0 && x <= (gdouble)width &&
+          y <= (gdouble)height))
+        return;
+    markup = clawt_point_markup_new();
+    clawt_point_markup_add(markup, CLAWT_POINT_MARK_POINTER,
+                           clawt_point_markup_color_nth(0, NULL), x, y);
+    clawt_point_context_set_markup(context, markup);
+}
+
 GBytes *
 clawt_point_image_crop(GBytes *rgba,
                        gint    width,

@@ -336,6 +336,44 @@ gowl_identify(gpointer             data,
     return TRUE;
 }
 
+/*
+ * A {x, y, width, height} member of @node in a picture @width x @height:
+ * FALSE when it is missing, not whole numbers, empty, or not inside the
+ * picture -- a box gowl could not have meant is no box at all.
+ */
+static gboolean
+read_box(JsonNode *node, const gchar *member, gint width, gint height,
+         gint *x, gint *y, gint *w, gint *h)
+{
+    JsonObject *o = (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+        ? json_node_get_object(node) : NULL;
+    JsonNode *n = o != NULL ? json_object_get_member(o, member) : NULL;
+    JsonObject *b = (n != NULL && JSON_NODE_HOLDS_OBJECT(n))
+        ? json_node_get_object(n) : NULL;
+    const gchar *names[] = { "x", "y", "width", "height" };
+    gint64 v[4];
+    guint i;
+
+    if (b == NULL)
+        return FALSE;
+    for (i = 0; i < G_N_ELEMENTS(names); i++) {
+        JsonNode *e = json_object_get_member(b, names[i]);
+
+        if (e == NULL || !JSON_NODE_HOLDS_VALUE(e) ||
+            json_node_get_value_type(e) != G_TYPE_INT64)
+            return FALSE;
+        v[i] = json_node_get_int(e);
+    }
+    if (v[0] < 0 || v[1] < 0 || v[2] <= 0 || v[3] <= 0 ||
+        v[0] + v[2] > width || v[1] + v[3] > height)
+        return FALSE;
+    *x = (gint)v[0];
+    *y = (gint)v[1];
+    *w = (gint)v[2];
+    *h = (gint)v[3];
+    return TRUE;
+}
+
 /* The window's picture, cropped around the pointer. */
 static gboolean
 gowl_picture(GowlLink            *link,
@@ -360,6 +398,13 @@ gowl_picture(GowlLink            *link,
     gint content_y;
     gint content_w;
     gdouble scale;
+    gdouble px;
+    gdouble py;
+    gboolean frame;
+    gint box_x = 0;
+    gint box_y = 0;
+    gint box_w = 0;
+    gint box_h = 0;
     gint want_w = 0;
     gint want_h = 0;
     gint cx;
@@ -400,18 +445,42 @@ gowl_picture(GowlLink            *link,
     content_w = target->width - 2 * target->border;
     if (content_w <= 0)
         content_w = shot_w;
-    scale = (gdouble)shot_w / (gdouble)content_w;
+
+    /*
+     * Where the window's frame is in the picture.  A GTK window's buffer
+     * carries its client-side shadow around the frame, so the picture is
+     * larger than the window by the shadow -- twenty pixels a side -- and
+     * mapping the pointer as if the picture began at the frame put the
+     * crop, and the ring, that far up and to the left.  gowl 0.8.1 says
+     * where the frame is (`content`); an older gowl does not, and the
+     * whole picture is the best guess there is.
+     */
+    frame = read_box(shot, "content", shot_w, shot_h, &box_x, &box_y,
+                     &box_w, &box_h);
+    if (!frame) {
+        box_x = 0;
+        box_y = 0;
+        box_w = shot_w;
+        box_h = shot_h;
+    }
+    scale = (gdouble)box_w / (gdouble)content_w;
+    px = box_x + (target->pointer_x - content_x) * scale;
+    py = box_y + (target->pointer_y - content_y) * scale;
+
+    /* The crop lies inside the frame: never into the shadow, never past
+       the window into a neighbour. */
     clawt_point_settings_get_crop(settings, &want_w, &want_h);
-    clawt_point_crop_rect(shot_w, shot_h,
-                          (gint)((target->pointer_x - content_x) * scale),
-                          (gint)((target->pointer_y - content_y) * scale),
-                          (gint)(want_w * scale), (gint)(want_h * scale),
-                          &cx, &cy, &cw, &ch);
+    clawt_point_crop_rect(box_w, box_h, (gint)(px - box_x),
+                          (gint)(py - box_y), (gint)(want_w * scale),
+                          (gint)(want_h * scale), &cx, &cy, &cw, &ch);
+    cx += box_x;
+    cy += box_y;
     crop = clawt_point_image_crop(rgba, shot_w, shot_h, cx, cy, cw, ch);
     out = clawt_point_image_encode_png(crop, cw, ch, error);
     if (out == NULL)
         return FALSE;
     clawt_point_context_set_image(context, out);
+    clawt_point_mark_pointer(context, cw, ch, px - cx, py - cy);
     return TRUE;
 }
 

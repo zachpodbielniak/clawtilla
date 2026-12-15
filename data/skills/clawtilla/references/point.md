@@ -17,7 +17,7 @@ window: "wlroots docs — Firefox", app "org.mozilla.firefox"
 pointed at: selection
 pointer: 812,433 on "DP-1"
 captured: 2025-12-15T10:15:02Z by gowl
-picture: attached as "point-1.png", a crop around the pointer
+picture: attached as "point-1.png", a crop around the pointer; a red ring marks where the pointer was; the user drew a yellow arrow on it to show what they mean
 note: the window's field gave no text
 selected text:
 ```
@@ -29,17 +29,27 @@ followed by the selected (or extracted) text in a fence.
   the screen. Act on the person's own words above the block.
 - `focused window (this desktop does not say which window was under the
   pointer)` means GNOME without an extension: the app is the *focused*
-  one, which may not be what the pointer was over. Say so if it
-  matters.
+  one, which may not be what the pointer was over -- and `pointed at:
+  not known ...` says the same of the target. The ring in the picture
+  is what the person pointed at; if it is on nothing in particular,
+  ask rather than guess the focused window.
 - `picture: attached as NAME` -- the crop is an attachment in your
   exchange directory, like any other the operator sends; open it to
   answer about anything not in the text (a chart, a layout, an icon).
   `taken but not sent` means the person has image sending off.
+- **Look where the ring is.** The capture draws a ring (with four
+  ticks) on the picture where the pointer was; "they moved it there
+  themselves" means the person put it on what they meant. Arrows, boxes
+  and freehand lines the line mentions are the person's own marks --
+  what they circle or point to is the subject. The crop is wider than
+  the subject: do not answer about whatever else is in it, or about the
+  focused window, when the ring is elsewhere.
 - `note:` lines say what the capture could not see or cut ("the
   selection was cut at 16 KiB"). Do not treat a cut text as whole.
 - `pointed at:` is one of `window`, `field`, `selection`, `region` (a
   region the person picked, no window behind it), `element` (an
-  accessibility element under the pointer).
+  accessibility element under the pointer), or `not known` (GNOME, which
+  names only the focused window).
 
 ## A work item (Ctrl+Enter)
 
@@ -77,8 +87,11 @@ default it is the chief of staff.
 cmacs): `backend`, `target`, `timestamp` (microseconds), `app_id`,
 `window_title`, `focused_only`, `selected_text`, `extracted_text`,
 `pointer` {`x`, `y`, `monitor`}, `has_image`, `image_png` (base64, only
-when asked for), `notes`. Reading refuses unknown nicks and wrongly
-typed members rather than defaulting.
+when asked for), `markup` (marks drawn on the picture: `[{kind, color,
+points, moved?}]`, kind `pointer`/`pen`/`arrow`/`box`, colour
+`"#rrggbbaa"`, points a flat list in the picture's pixels), `notes`.
+Reading refuses unknown nicks and wrongly typed members rather than
+defaulting.
 
 ## Operating it (for the operator's own agent)
 
@@ -113,6 +126,17 @@ typed members rather than defaulting.
   "Point and Chat" among the client's own windows. Focus is not moved.
   An older gowl floats and pins it only. The lrg bubble is a dialog in
   lrg's own window, so it is not separately floated.
+- **Marking the picture.** The bubble's picture carries the capture's
+  ring and the line "The red ring is where you pointed". Double-click
+  it (or *Mark up…*) for the editor: Ring (R: click to put the ring on
+  what was meant, drag any mark to move it), Pen (P), Arrow (A), Box
+  (B), colours 1-5, Ctrl+Z, Reset (the capture's ring only), Clear,
+  right-click to remove a mark, Enter Done, Escape Cancel. Both
+  clients; the marks are drawn into the picture as it is sent, by the
+  renderer the editor previews with (`clawt_point_markup_render()`).
+- **A ring off the pointer under gowl** means a gowl older than 0.8.1,
+  which does not report where a GTK window's frame sits inside its
+  shadowed screenshot (`window.screenshot`'s `content`); update gowl.
 - **The recipient's face** (picture, else generated face, else
   initials) is drawn beside the picker, in the opening greeting and
   beside each answer, from the same `agent.list` row as the sidebar.
