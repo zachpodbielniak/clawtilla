@@ -177,6 +177,7 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla_handoff` *hop* | give a task you own to another agent, at turn end. Refuses a best-of group or candidate (cancel it and delegate again); the same refusal runs again when the queue drains | task_id*, agent_id*, reason*, turn_room | handoff | message |
 | `clawtilla_task_retry` *hop* | re-queue a failed or stalled run (two retries per incident) | incident_id or task_id, reason, turn_room | retry | message |
 | `clawtilla_task_link` | change what a waiting task is held `after` | task_id*, after*, remove | assign | message |
+| `clawtilla_task_backlog` | write work on the operator's backlog without starting it (unassigned; origin is the caller) -- how a Point and Chat work item is logged when VENTURE is not | title*, details* | always | write |
 | `clawtilla_task_review` | accept a result or send it back with notes | task_id*, accept*, notes | none | message |
 | `clawtilla_task_list` | every task you delegated or hold, and their subtrees | agent_id, include_finished | none | read |
 | `clawtilla_task_status` | how one delegated task is going | task_id* | none | read |

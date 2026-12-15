@@ -464,6 +464,8 @@ changes rather than gathering the fleet itself.
 
 It carries ~crosstalk_summary_to~ (since 0.33.0), =source= or =chat=, resolved the same way.
 
+Beside ~agents~ the reply carries a top-level ~chief_of_staff~ (since 0.90.0): the id of the chief of staff as the daemon resolves it -- the first agent whose own ~chief_of_staff~ is set, else =orchestration.chief_of_staff= -- or =null= when there is none.  Each agent's own ~chief_of_staff~ boolean is only the first half: a fleet that names its chief in =orchestration= flags no agent, so a client that chose "the chief" from the entries alone (Point and Chat's default recipient, [[file:point.org][point.org]]) missed it.
+
 It carries ~crosstalk_summary~ too (since 0.30.0): =chief=, =on= or =off=,
 the agent's own value or, when it has none, the fleet's
 ~orchestration.crosstalk_summary~.  It is what an agent-settings control

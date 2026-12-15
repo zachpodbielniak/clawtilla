@@ -2019,6 +2019,55 @@ test_agent_list_includes_each_bot_as_external(void)
 }
 
 /*
+ * agent.list names the chief of staff the daemon resolves, and Point and
+ * Chat's default recipient, chosen from the real reply, is never a bot:
+ * here the bots are listed after the agents and none is flagged, but a
+ * resolver that only looked for the first entry would pick whatever came
+ * first.  With no chief the member is JSON null, not absent.
+ */
+static void
+test_agent_list_names_the_chief_for_point_and_chat(void)
+{
+    static const struct {
+        const gchar *extra;
+        const gchar *chief;     /* NULL: no chief */
+        const gchar *target;
+    } cases[] = {
+        { NULL, NULL, "oryx" },
+        { "  - id: kudu\n    chief_of_staff: true\n", "kudu", "kudu" },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        Fixture fixture = { 0 };
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *target = NULL;
+        JsonObject *payload;
+        JsonNode *chief;
+
+        fixture_setup_with(&fixture, cases[i].extra);
+        reply = ipc(&fixture, "agent.list", NULL);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        payload = clawt_ipc_frame_get_payload(reply);
+
+        g_assert_true(json_object_has_member(payload, "chief_of_staff"));
+        chief = json_object_get_member(payload, "chief_of_staff");
+        if (cases[i].chief == NULL)
+            g_assert_true(JSON_NODE_HOLDS_NULL(chief));
+        else
+            g_assert_cmpstr(json_node_get_string(chief), ==, cases[i].chief);
+
+        target = clawt_point_resolve_target(
+            json_object_get_array_member(payload, "agents"),
+            JSON_NODE_HOLDS_NULL(chief) ? NULL : json_node_get_string(chief),
+            "grok:chief");
+        g_assert_cmpstr(target, ==, cases[i].target);
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
  * A hop at the ceiling still withholds the tool, before any job exists.
  * This is the check that already refused on the base; it must keep doing
  * so once a bot is a member an agent can name.
@@ -5464,6 +5513,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/grok/ticket235/agent-list",
                     test_agent_list_includes_each_bot_as_external);
+    g_test_add_func("/grok/agent-list-names-the-chief-for-point-and-chat",
+                    test_agent_list_names_the_chief_for_point_and_chat);
     g_test_add_func("/grok/ticket235/hops",
                     test_a_hop_at_the_ceiling_still_refuses);
     g_test_add_func("/grok/ticket235/budget",

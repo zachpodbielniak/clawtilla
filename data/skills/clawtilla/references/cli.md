@@ -97,6 +97,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | Command | What it does |
 |---|---|
 | `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held (steered) until the turn ends. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
+| `clawtilla point [--agent ID] [--work]` | Point and Chat: asks the running clawtilla-gtk (its `app.point` over the session bus), else clawtilla-lrg (`org.clawtilla.Lrg.Point`), else starts `clawtilla-gtk --point`, to capture what the pointer is on and open the bubble. Talks to the client, never the daemon: no socket, no token. Bind it to a key on any desktop (point.md) |
 | `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; `--session` sends into that named session's room |
 | `clawtilla session list <agent>` | named sessions: name, room, last activity, unread, and `room@message` a fork came from (`-` for none) |
 | `clawtilla session new <agent> [name]` | open one; default name `New session` |

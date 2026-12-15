@@ -338,6 +338,8 @@ A client started with ~--host~ and ~--token~ on a daemon that is not saved has n
 
 The office the GTK window embeds is not affected: the window starts it with its own ~--socket~ or ~--profile~ (see [[file:office.org::#gtk-embed][office.org]]), which beats every other level.
 
+*Point and Chat* is the desktop clients' too ([[file:point.org][point.org]]): clawtilla-gtk and clawtilla-lrg have the bubble, the key and the settings group, and =clawtilla point= reaches whichever runs.  The web client does not, for the reason it has no *Open office*: it is a server, and can neither see the operator's screen nor hold a desktop key.  =make parity= records it as a decision (=AFFORDANCE_MAY_LACK= and =WEB_MAY_NOT_WALK= in =tools/clawt-client-parity.sh=), and the Android client is out of scope for the same reason.
+
 *Open office* is not affected either.  The GTK and lrg clients' *Open office* (a button on the Office page, and an item in the main menu with *2D* and *3D*) starts ~clawtilla-office~ as a window of its own on the client's own connection, named outright: ~--socket~ for a local daemon (the default socket spelled out), ~--profile~ for a saved one, and for one typed with ~--host~, ~--host~ and ~--daemon-port~ with its token through a pipe, ~--token-file /dev/fd/3~ -- never ~--token~.  It is not waited for, a failure is a toast, and which daemon it was handed is logged and toasted, without the token.  The web client does not offer it: it is a server, and a window it started would open on the server's display.  See [[file:office.org::#open-office][office.org]].
 
 ~daemon token~ reads the token from disk rather than asking the daemon

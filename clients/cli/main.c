@@ -5332,6 +5332,174 @@ cmd_notices(int argc, char *argv[])
 }
 
 /*
+ * clawtilla point [--agent ID] [--work]
+ *
+ * Point and Chat's key, for any desktop (docs/point.org): asks the
+ * client that is running to capture what the pointer is on and open the
+ * bubble.  It talks to the client, never to the daemon, so no token or
+ * profile is on this command line -- the client holds the connection.
+ * In order: clawtilla-gtk's app.point (org.gtk.Actions on
+ * org.clawtilla.Gtk), clawtilla-lrg's org.clawtilla.Lrg.Point, and
+ * otherwise clawtilla-gtk started with --point.
+ */
+
+/* Whether @name has an owner on @bus. */
+static gboolean
+point_name_has_owner(GDBusConnection *bus, const gchar *name)
+{
+    g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", name),
+        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+    gboolean owned = FALSE;
+
+    if (reply != NULL)
+        g_variant_get(reply, "(b)", &owned);
+    return owned;
+}
+
+/* clawtilla-gtk to start: beside this binary first (a build tree, an
+   install prefix), else whatever PATH finds. */
+static gchar *
+point_gtk_binary(void)
+{
+    g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree gchar *dir = self != NULL ? g_path_get_dirname(self) : NULL;
+    g_autofree gchar *beside = dir != NULL
+        ? g_build_filename(dir, "clawtilla-gtk", NULL) : NULL;
+
+    if (beside != NULL && g_file_test(beside, G_FILE_TEST_IS_EXECUTABLE))
+        return g_steal_pointer(&beside);
+    return g_find_program_in_path("clawtilla-gtk");
+}
+
+static void
+point_detach(gpointer data)
+{
+    (void)data;
+    /* Its own session: the bubble outlives this command and the
+       terminal or shortcut that ran it. */
+    setsid();
+}
+
+static gint
+cmd_point(int argc, char *argv[])
+{
+    static const gchar *usage =
+        "Usage: clawtilla point [--agent ID] [--work]\n"
+        "\n"
+        "Point and Chat: capture what the pointer is on and open the bubble\n"
+        "in the running client (clawtilla-gtk, else clawtilla-lrg), starting\n"
+        "clawtilla-gtk when neither runs. Enter asks the agent about it;\n"
+        "Ctrl+Enter logs it as a work item. Bind this to a key on any\n"
+        "desktop; GNOME users can let clawtilla-gtk's settings add it.\n"
+        "\n"
+        "  --agent ID   ask this agent instead of the chief of staff\n"
+        "  --work       Enter logs a work item, Ctrl+Enter asks\n"
+        "\n"
+        "Examples:\n"
+        "  clawtilla point\n"
+        "  clawtilla point --agent scout\n"
+        "  clawtilla point --work\n";
+    const gchar *agent = "";
+    gboolean work = FALSE;
+    g_autoptr(GDBusConnection) bus = NULL;
+    g_autoptr(GError) error = NULL;
+    gint i;
+
+    for (i = 2; i < argc; i++) {
+        if (g_strcmp0(argv[i], "-h") == 0 ||
+            g_strcmp0(argv[i], "--help") == 0) {
+            g_print("%s", usage);
+            return EXIT_SUCCESS;
+        } else if (g_strcmp0(argv[i], "--work") == 0) {
+            work = TRUE;
+        } else if (g_strcmp0(argv[i], "--agent") == 0 && i + 1 < argc) {
+            agent = argv[++i];
+        } else if (g_str_has_prefix(argv[i], "--agent=")) {
+            agent = argv[i] + strlen("--agent=");
+        } else {
+            g_printerr("clawtilla point: unexpected '%s'\n\n%s", argv[i],
+                       usage);
+            return EXIT_FAILURE;
+        }
+    }
+
+    bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (bus == NULL) {
+        g_printerr("clawtilla point: no session bus to reach the client "
+                   "on: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
+
+    if (point_name_has_owner(bus, "org.clawtilla.Gtk")) {
+        GVariantBuilder params;
+        g_autoptr(GVariant) reply = NULL;
+
+        g_variant_builder_init(&params, G_VARIANT_TYPE("av"));
+        g_variant_builder_add(&params, "v",
+                              g_variant_new("(ss)", agent,
+                                            work ? "work" : "ask"));
+        reply = g_dbus_connection_call_sync(
+            bus, "org.clawtilla.Gtk", "/org/clawtilla/Gtk", "org.gtk.Actions",
+            "Activate",
+            g_variant_new("(sava{sv})", "point", &params, NULL), NULL,
+            G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
+        if (reply == NULL) {
+            g_printerr("clawtilla point: clawtilla-gtk did not take it: %s\n",
+                       error->message);
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (point_name_has_owner(bus, "org.clawtilla.Lrg")) {
+        g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
+            bus, "org.clawtilla.Lrg", "/org/clawtilla/Lrg", "org.clawtilla.Lrg",
+            "Point", g_variant_new("(ss)", agent, work ? "work" : "ask"),
+            NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
+
+        if (reply == NULL) {
+            g_printerr("clawtilla point: clawtilla-lrg did not take it: %s\n",
+                       error->message);
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+
+    /* Neither runs: start clawtilla-gtk for the bubble alone */
+    {
+        g_autofree gchar *gtk = point_gtk_binary();
+        g_autoptr(GPtrArray) args = g_ptr_array_new();
+
+        if (gtk == NULL) {
+            g_printerr("clawtilla point: no client is running, and "
+                       "clawtilla-gtk is not installed beside this command "
+                       "or on PATH\n");
+            return EXIT_FAILURE;
+        }
+        g_ptr_array_add(args, gtk);
+        g_ptr_array_add(args, (gpointer)"--point");
+        if (*agent != '\0') {
+            g_ptr_array_add(args, (gpointer)"--point-agent");
+            g_ptr_array_add(args, (gpointer)agent);
+        }
+        if (work)
+            g_ptr_array_add(args, (gpointer)"--point-work");
+        g_ptr_array_add(args, NULL);
+        if (!g_spawn_async(NULL, (gchar **)args->pdata, NULL,
+                           G_SPAWN_STDOUT_TO_DEV_NULL |
+                           G_SPAWN_STDERR_TO_DEV_NULL,
+                           point_detach, NULL, NULL, &error)) {
+            g_printerr("clawtilla point: could not start %s: %s\n", gtk,
+                       error->message);
+            return EXIT_FAILURE;
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+/*
  * Mutes an agent's notifications everywhere -- every client's bell and
  * tab totals, and the push and desktop notifiers -- until unmuted, or
  * for as long as --for says.
@@ -17258,6 +17426,9 @@ static const ClawtVerb verbs[] = {
       cmd_agent },
     { "send",    "<target> <message>", "Send a message to an agent or room",
       cmd_send },
+    { "point",   "[--agent ID] [--work]",
+      "Point and Chat: ask an agent about what the pointer is on",
+      cmd_point },
     { "chat",    "<agent> [--session <sid|name>]",
       "Interactive chat with one agent",
       cmd_chat },

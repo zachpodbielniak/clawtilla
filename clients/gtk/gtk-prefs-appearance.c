@@ -1320,5 +1320,10 @@ clawt_gtk_build_appearance_page(ClawtWindow *self)
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(build_window_group(self)));
 
+    /* Point and Chat's settings are this machine's too (point.yaml):
+       beside the appearance, not a tab of their own -- the dialog's
+       switcher has no room for another (clawt-window.c). */
+    clawt_gtk_point_add_prefs(self, ADW_PREFERENCES_PAGE(page));
+
     return page;
 }

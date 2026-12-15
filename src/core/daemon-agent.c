@@ -1600,6 +1600,25 @@ clawt_daemon_handle_agent(
          */
         json_builder_set_member_name(builder, "fleets");
         json_builder_add_value(builder, clawt_daemon_federation_fleets(self));
+
+        /*
+         * The chief of staff as the daemon resolves it -- an agent's own
+         * flag, or `orchestration.chief_of_staff` -- because the second
+         * is on no agent's entry, and a client choosing "the chief"
+         * from the entries alone missed a fleet that names it in one
+         * place (Point and Chat, clawt_point_resolve_target()).
+         */
+        {
+            ClawtAgent *chief =
+                clawt_agent_manager_get_chief_of_staff(self->agents);
+
+            json_builder_set_member_name(builder, "chief_of_staff");
+            if (chief != NULL)
+                json_builder_add_string_value(builder,
+                                              clawt_agent_get_id(chief));
+            else
+                json_builder_add_null_value(builder);
+        }
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

@@ -1011,6 +1011,9 @@ build(ClawtLrgApp *app)
         }
     }
 
+    /* Point and Chat's settings: this machine's too, as in GTK */
+    clawt_lrg_point_add_prefs(app, clawt_lrg_page_body(page));
+
     return page;
 }
 

@@ -10,7 +10,7 @@
 # Project information
 PROJECT_NAME = clawtilla
 VERSION_MAJOR = 0
-VERSION_MINOR = 89
+VERSION_MINOR = 90
 VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
@@ -94,6 +94,27 @@ POPPLER_LIBS   := $(shell pkg-config --libs poppler-glib cairo)
 else
 POPPLER_CFLAGS :=
 POPPLER_LIBS   :=
+endif
+
+# libpipewire, for Point and Chat's portal capture (docs/point.org): one
+# frame of the ScreenCast portal's stream *and* the pointer's position in
+# it, which only the stream's cursor metadata carries -- GStreamer's
+# pipewiresrc drops that metadata, so the frame is read with libpipewire
+# itself (src/point/clawt-point-pipewire.c).
+#
+# Optional for the reason libqrencode is: without it the portal capture
+# still names the focused window and reads its selection, and leaves the
+# picture out with a note saying why; gowl's capture needs none of it.
+# Detected; PIPEWIRE=0 turns it off.  Fedora: pipewire-devel to build,
+# pipewire-libs at runtime.
+PIPEWIRE ?= $(shell pkg-config --exists libpipewire-0.3 2>/dev/null && echo 1 || echo 0)
+
+ifeq ($(PIPEWIRE),1)
+PIPEWIRE_CFLAGS := $(shell pkg-config --cflags libpipewire-0.3) -DCLAWT_HAVE_PIPEWIRE=1
+PIPEWIRE_LIBS   := $(shell pkg-config --libs libpipewire-0.3)
+else
+PIPEWIRE_CFLAGS :=
+PIPEWIRE_LIBS   :=
 endif
 
 # ── libreclaw (bundled under deps/libreclaw) ──────────────────────────
@@ -309,7 +330,7 @@ LRG_LIBRECLAW_LIBS = $(filter-out $(LR_YAML_GLIB_DIR)/build/release/libyaml-glib
                                   $(if $(wildcard $(LRG_DIR)/deps/crispy/src/crispy.h),$(LR_CRISPY_STATIC)), \
                                   $(LIBRECLAW_LIBS))
 
-LRG_LDFLAGS = $(LDFLAGS_SAN) $(LRG_LIBRECLAW_LIBS) $(LRG_LIB) $(PKG_LIBS) $(QRENCODE_LIBS) $(POPPLER_LIBS) $(LRG_SYS_LIBS) \
+LRG_LDFLAGS = $(LDFLAGS_SAN) $(LRG_LIBRECLAW_LIBS) $(LRG_LIB) $(PKG_LIBS) $(QRENCODE_LIBS) $(POPPLER_LIBS) $(PIPEWIRE_LIBS) $(LRG_SYS_LIBS) \
               $(shell pkg-config --libs yaml-0.1)
 
 # Build directories
@@ -390,7 +411,7 @@ endif
 # We include <libreclaw.h>, which defines LC_INSIDE itself, so we do NOT
 # define LC_COMPILATION -- that macro is for building libreclaw, not for
 # consuming it.
-CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) $(QRENCODE_CFLAGS) $(POPPLER_CFLAGS) \
+CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) $(QRENCODE_CFLAGS) $(POPPLER_CFLAGS) $(PIPEWIRE_CFLAGS) \
          $(LIBRECLAW_CFLAGS) $(GSURF_CFLAGS) \
          -DCLAWT_COMPILATION \
          -DCLAWT_VERSION_MAJOR=$(VERSION_MAJOR) \
@@ -404,7 +425,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) $(QRENCODE_CFL
          -DG_LOG_DOMAIN=\"Clawtilla\" \
          -I$(SRCDIR) -I$(OUTDIR)
 
-LDFLAGS = $(LDFLAGS_SAN) $(LIBRECLAW_LIBS) $(PKG_LIBS) $(QRENCODE_LIBS) $(POPPLER_LIBS) -lm
+LDFLAGS = $(LDFLAGS_SAN) $(LIBRECLAW_LIBS) $(PKG_LIBS) $(QRENCODE_LIBS) $(POPPLER_LIBS) $(PIPEWIRE_LIBS) -lm
 
 # Library names
 LIB_NAME = libclawt-1.0

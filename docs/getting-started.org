@@ -87,6 +87,7 @@ table, and when the table can install a package this page does not name
 | ~libadwaita-devel~ | ~libadwaita-1-dev~ | ~libadwaita~ | the GTK client |
 | ~qrencode-devel~ | ~libqrencode-dev~ | ~qrencode~ | QR codes for pairing a phone (optional) |
 | ~poppler-glib-devel~ | ~libpoppler-glib-dev~ | ~poppler-glib~ | the first page of a PDF as a thumbnail in the Files gallery (optional; brings cairo) |
+| ~pipewire-devel~ | ~libpipewire-0.3-dev~ | ~libpipewire~ | Point and Chat's portal capture: one screen frame and the pointer in it (optional) |
 | ~cairo-devel~ | ~libcairo2-dev~ | ~cairo~ | that thumbnail, and ~make office-worlds~ (optional; a normal build does not link cairo) |
 | ~libedit-devel~ | ~libedit-dev~ | ~libedit~ | bacon's fallback when readline's pkg-config file is absent (optional) |
 | ~gnutls-devel~ | ~libgnutls28-dev~ | ~gnutls~ | podomation's discord module (optional; the module builds without it) |
@@ -105,6 +106,8 @@ builds, and every client shows the pairing link as text where it would
 have drawn a QR code (~QRENCODE=0~ turns it off on a host that has it).
 At runtime the library is ~qrencode-libs~ on Fedora.
 poppler-glib is optional in the same way: without it ~config.mk~ leaves ~CLAWT_HAVE_POPPLER~ undefined, everything still builds, ~attachment.thumbnail~ answers "no PDF renderer in this build" for a PDF, and the Files gallery shows the file's kind where it would have drawn its first page (~POPPLER=0~ turns it off on a host that has it).  Fedora: ~poppler-glib-devel~ to build, ~poppler-glib~ at runtime; cairo comes in with it.  cairo, libedit, gnutls and ncurses are optional too: ~make office-worlds~ and that thumbnail, bacon's editline fallback, the discord module's TLS and ~ai-tui~ are what they add, and a normal build still finishes when they are absent.
+
+libpipewire is optional the same way: without it ~config.mk~ leaves ~CLAWT_HAVE_PIPEWIRE~ undefined, everything still builds, and Point and Chat's portal capture still names the focused window and reads its selection but takes no picture, saying so in the bubble (~PIPEWIRE=0~ turns it off on a host that has it; gowl's capture needs none of it).  Fedora: ~pipewire-devel~ to build, ~pipewire-libs~ at runtime.  Point and Chat also needs GStreamer's ~pngenc~ and ~pngdec~ at runtime, which are in ~gstreamer1-plugins-good~ (Debian ~gstreamer1.0-plugins-good~, Arch ~gst-plugins-good~), and the desktop's portals (~xdg-desktop-portal~ and its desktop backend) for capture outside gowl and for the key; see [[file:point.org][point.org]].
 
 Arch has no ~libpq~ package of its own; ~postgresql-libs~ carries it.
 

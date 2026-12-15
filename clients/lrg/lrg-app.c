@@ -965,6 +965,8 @@ clawt_lrg_app_free(ClawtLrgApp *app)
     if (app == NULL)
         return;
 
+    clawt_lrg_point_uninstall(app);
+
     if (app->client != NULL)
         g_signal_handlers_disconnect_by_data(app->client, app);
 
@@ -1253,6 +1255,10 @@ clawt_lrg_app_build(ClawtLrgApp *app)
     lrg_canvas_add_shortcut(app->canvas, "<Control>comma", "win.settings",
                             NULL);
     lrg_canvas_add_shortcut(app->canvas, "<Control>q", "win.quit", NULL);
+
+    /* Point and Chat: org.clawtilla.Lrg.Point for `clawtilla point`, and
+       the key through the GlobalShortcuts portal (lrg-point.c) */
+    clawt_lrg_point_install(app);
 }
 
 gint

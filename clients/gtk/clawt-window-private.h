@@ -1925,6 +1925,19 @@ clawt_gtk_apply_window_buttons(GdkDisplay *display, ClawtWindowButtons buttons);
 GtkWidget *
 clawt_gtk_build_appearance_page(ClawtWindow *self);
 
+/* gtk-point.c: Point and Chat (docs/point.org).  _install adds the
+   app.point action and holds the client; _bind_key asks the
+   GlobalShortcuts portal for the key, once; _open captures what is
+   under the pointer and opens the bubble; _add_prefs puts the settings
+   group on a page. */
+void clawt_gtk_point_install(GtkApplication *app, ClawtClient *client);
+void clawt_gtk_point_bind_key(GtkApplication *app);
+void clawt_gtk_point_open(GApplication   *app,
+                          const gchar    *agent,
+                          ClawtPointMode  mode);
+void clawt_gtk_point_add_prefs(ClawtWindow        *window,
+                               AdwPreferencesPage *page);
+
 /* gtk-zoom.c: app-wide zoom.  The factor is 1.0 until a window binds it. */
 void clawt_gtk_bind_zoom(ClawtWindow *self);
 gdouble clawt_gtk_zoom_factor(void);

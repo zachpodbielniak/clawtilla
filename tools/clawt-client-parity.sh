@@ -135,6 +135,17 @@ declare -A VOCABULARIES=(
 # check is that both halves answer to it.
 #
 # shellcheck disable=SC2034
+#
+# Affordances a client is allowed to lack, keyed "affordance|client",
+# each with the reason.  The column for that client in AFFORDANCES is
+# then "-", and nothing else may be: an empty or "-" column with no entry
+# here is still the failure it always was.  A decision, not a to-do.
+#
+# shellcheck disable=SC2034
+declare -A AFFORDANCE_MAY_LACK=(
+    ["Point and Chat bubble|web"]="clawtilla-web is a server: it cannot capture the operator's screen or hold a desktop key, so pointing at something is the desktop clients' (docs/point.org, \"Which clients\"), as Open office is GTK's and lrg's"
+)
+
 declare -A AFFORDANCES=(
     ["searchable navigation"]="clawt_gtk_build_navigation|navigation-search|navigation_search_changed"
     # App zoom (VENTURE #277).  Web is the browser's own Ctrl +/-/0 and
@@ -426,6 +437,12 @@ declare -A AFFORDANCES=(
     # slot the drawn office goes in -- a note in a build without OFFICE=1.
     #
     ["office roster"]="clawt_office_roster_line|clawt_office_roster_line|clawt_office_roster_line"
+    #
+    # Point and Chat (VENTURE #427, docs/point.org): the bubble and the
+    # settings group on Appearance.  Not in the web client, by decision
+    # (AFFORDANCE_MAY_LACK above).
+    #
+    ["Point and Chat bubble"]="clawt_gtk_point_open|-|clawt_lrg_point_open"
     ["office drawn"]="clawt_gtk_office_view_attach|clawt_web_office_view_add|clawt_lrg_office_view_add"
     ["office on and world"]="on_enabled_changed|/office/set|on_toggle"
     ["office custodial team"]="on_install_custodians|/office/custodians|on_install_custodians"
@@ -1310,6 +1327,7 @@ report_missing () {
 #
 # shellcheck disable=SC2034
 declare -A WEB_MAY_NOT_WALK=(
+    ["clawt_point_setting"]="Point and Chat's settings (point.yaml) describe the screen of the machine a client runs on; clawtilla-web is a server, which cannot see the operator's screen, so it has no Point and Chat to configure (docs/point.org, \"Which clients\")"
     ["clawt_window_buttons"]="minimize, maximize and close belong to a desktop window; the web client's window is the browser's, and it draws none to hide"
 )
 
@@ -1668,7 +1686,13 @@ main () {
         do
             column="$(client_column "${client}")"
 
-            if [[ -z "${markers[${column}]:-}" ]]
+            if [[ "${markers[${column}]:-}" == "-" &&
+                  -n "${AFFORDANCE_MAY_LACK[${affordance}|${client}]:-}" ]]
+            then
+                continue
+            fi
+
+            if [[ -z "${markers[${column}]:-}" || "${markers[${column}]}" == "-" ]]
             then
                 printf '  %-28s declared without a clawtilla-%s marker\n' \
                     "${affordance}" "${client}"

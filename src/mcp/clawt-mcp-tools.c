@@ -393,6 +393,19 @@ static const ClawtParamInfo task_review_params[] = {
                            "The assignee reads exactly this.", FALSE }
 };
 
+/*
+ * A backlog item is written down, not handed out: there is no assignee
+ * argument on purpose.  Assigning is clawtilla_delegate's, and a work
+ * item from Point and Chat is told not to start (docs/point.org).
+ */
+static const ClawtParamInfo task_backlog_params[] = {
+    { "title",   "string", "A short title for the work.", TRUE },
+    { "details", "string", "What the work is, with whatever the person "
+                           "gave you -- the pointed context included. "
+                           "This is what whoever picks it up reads.",
+      TRUE }
+};
+
 static const ClawtParamInfo task_link_params[] = {
     { "task_id", "string", "A task you delegated that is still waiting "
                            "(blocked).", TRUE },
@@ -1633,6 +1646,14 @@ static const ToolDefinition tools[] = {
          "assignee picks it up again. Only for a task in review that is "
          "yours to review.",
          NEEDS_NOTHING, task_review_params, CLAWT_ACTION_MESSAGE),
+
+    TOOL("clawtilla_task_backlog",
+         "Write work down on your operator's backlog without starting it: "
+         "an unassigned task with a title and details, which nobody works "
+         "on until somebody assigns it. Use it to log a work item you "
+         "were asked to log (a Point and Chat work item, a \"note this "
+         "for later\"); to have work done now, use clawtilla_delegate.",
+         NEEDS_NOTHING, task_backlog_params, CLAWT_ACTION_WRITE),
 
     TOOL("clawtilla_task_link",
          "Change what a task you delegated is waiting for. A task given "
@@ -9209,6 +9230,53 @@ tool_rank_candidates(ClawtMcpTools *self,
     }
 
     return said;
+}
+
+/*
+ * clawtilla_task_backlog: an unassigned task, put on the backlog by the
+ * calling agent.  Its origin is the agent, so the journal says who wrote
+ * it down ("put on the backlog by oryx") and the agent hears when it is
+ * done; nobody is assigned, so nothing that watches running work -- a
+ * turn timeout, the idle guard, a restart -- treats it as anybody's.
+ */
+static gchar *
+tool_task_backlog(ClawtMcpTools *self,
+                  const gchar   *agent_id,
+                  JsonObject    *arguments,
+                  gboolean      *is_error)
+{
+    const gchar *title = argument_string(arguments, "title");
+    const gchar *details = argument_string(arguments, "details");
+    g_autofree gchar *clean_title = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtTask *task;
+
+    if (self->tasks == NULL) {
+        *is_error = TRUE;
+        return g_strdup("There is no task manager here to keep a backlog.");
+    }
+    clean_title = title != NULL ? g_strstrip(g_strdup(title)) : NULL;
+    if (clean_title == NULL || *clean_title == '\0' ||
+        details == NULL || *details == '\0') {
+        *is_error = TRUE;
+        return g_strdup("Give the work a title and details (what it is, "
+                        "with what you were given).");
+    }
+
+    task = clawt_task_manager_create(self->tasks, agent_id, NULL, details,
+                                     NULL, &error);
+    if (task == NULL) {
+        *is_error = TRUE;
+        return g_strdup_printf("Could not put it on the backlog: %s",
+                               error->message);
+    }
+    clawt_task_set_title(task, clean_title);
+    clawt_task_manager_save(self->tasks, task, NULL);
+
+    return g_strdup_printf(
+        "Put on the backlog as task %s (\"%s\"), unassigned: nobody works "
+        "on it until somebody assigns it. Tell the person that id.",
+        clawt_task_get_id(task), clean_title);
 }
 
 static gchar *
@@ -17884,6 +17952,8 @@ tools_call_run(ClawtMcpTools *self,
         text = tool_handoff(self, agent_id, turn_room, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_task_link") == 0)
         text = tool_task_link(self, agent_id, arguments, &is_error);
+    else if (g_strcmp0(tool_name, "clawtilla_task_backlog") == 0)
+        text = tool_task_backlog(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_task_review") == 0)
         text = tool_task_review(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_rank_candidates") == 0)

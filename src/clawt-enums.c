@@ -2648,3 +2648,59 @@ clawt_agent_activity_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+GType
+clawt_point_target_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_POINT_TARGET_WINDOW, "CLAWT_POINT_TARGET_WINDOW", "window" },
+            { CLAWT_POINT_TARGET_FIELD, "CLAWT_POINT_TARGET_FIELD", "field" },
+            { CLAWT_POINT_TARGET_SELECTION, "CLAWT_POINT_TARGET_SELECTION", "selection" },
+            { CLAWT_POINT_TARGET_REGION, "CLAWT_POINT_TARGET_REGION", "region" },
+            { CLAWT_POINT_TARGET_ELEMENT, "CLAWT_POINT_TARGET_ELEMENT", "element" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtPointTarget", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+GType
+clawt_point_backend_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_POINT_BACKEND_NONE, "CLAWT_POINT_BACKEND_NONE", "none" },
+            { CLAWT_POINT_BACKEND_GOWL, "CLAWT_POINT_BACKEND_GOWL", "gowl" },
+            { CLAWT_POINT_BACKEND_PORTAL, "CLAWT_POINT_BACKEND_PORTAL", "portal" },
+            { CLAWT_POINT_BACKEND_PICK, "CLAWT_POINT_BACKEND_PICK", "pick" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtPointBackend", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+GType
+clawt_point_mode_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_POINT_MODE_ASK, "CLAWT_POINT_MODE_ASK", "ask" },
+            { CLAWT_POINT_MODE_WORK, "CLAWT_POINT_MODE_WORK", "work" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtPointMode", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

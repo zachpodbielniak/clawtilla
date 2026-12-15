@@ -260,6 +260,11 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/chat/clawt-change.h \
 	$(SRCDIR)/integration/clawt-media.h \
 	$(SRCDIR)/inbox/clawt-inbox.h \
+	$(SRCDIR)/point/clawt-point.h \
+	$(SRCDIR)/point/clawt-point-settings.h \
+	$(SRCDIR)/point/clawt-point-capture.h \
+	$(SRCDIR)/point/clawt-point-shortcut.h \
+	$(SRCDIR)/point/clawt-point-session.h \
 	$(SRCDIR)/inbox/clawt-inbox-store.h \
 	$(SRCDIR)/inbox/clawt-inbox-backend.h \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.h \
@@ -595,6 +600,15 @@ LIB_SOURCES = \
 	$(SRCDIR)/chat/clawt-change.c \
 	$(SRCDIR)/integration/clawt-media.c \
 	$(SRCDIR)/inbox/clawt-inbox.c \
+	$(SRCDIR)/point/clawt-point.c \
+	$(SRCDIR)/point/clawt-point-settings.c \
+	$(SRCDIR)/point/clawt-point-capture.c \
+	$(SRCDIR)/point/clawt-point-gowl.c \
+	$(SRCDIR)/point/clawt-point-portal.c \
+	$(SRCDIR)/point/clawt-point-atspi.c \
+	$(SRCDIR)/point/clawt-point-pipewire.c \
+	$(SRCDIR)/point/clawt-point-shortcut.c \
+	$(SRCDIR)/point/clawt-point-session.c \
 	$(SRCDIR)/inbox/clawt-inbox-store.c \
 	$(SRCDIR)/inbox/clawt-inbox-backend.c \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.c \

@@ -480,6 +480,7 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 | ~clawtilla_task_progress~  | says the work is not finished, so ending the turn does not close it; with ~waiting_on~ and ~question~, that it is blocked on somebody; with ~phase~, where the board draws it |
 | ~clawtilla_task_retry~     | sends a failed or stalled run round again                                |
 | ~clawtilla_task_link~      | adds or takes away a blocker on a task it delegated that is still ~blocked~ |
+| ~clawtilla_task_backlog~   | writes work down on the operator's backlog: an ~unassigned~ task, its origin the calling agent, started by nobody until it is assigned (since 0.90.0; how a Point and Chat work item is logged, [[file:point.org][point.org]]) |
 | ~clawtilla_task_review~    | the reviewer's verdict: ~accept~, or changes with ~notes~                |
 
 ** Configuration

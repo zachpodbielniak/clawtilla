@@ -92,6 +92,8 @@ the second is what clawtilla adds:
 | `gtk4` | `gtk4-devel` | GTK client |
 | `libadwaita-1` | `libadwaita-devel` | GTK client |
 | `libqrencode` | `qrencode-devel` (`qrencode-libs` at runtime) | pairing QR codes (optional; detected, `QRENCODE=0` to skip) |
+| `libpipewire-0.3` | `pipewire-devel` (`pipewire-libs` at runtime) | Point and Chat's portal capture: a screen frame and the pointer (optional; detected, `PIPEWIRE=0` to skip) |
+| GStreamer `pngenc`, `pngdec` | `gstreamer1-plugins-good` | Point and Chat's crop and thumbnail (runtime) |
 | `libvirt` | `libvirt-devel` | podomation's vm_virtmanager module |
 | `virsh`, `libvirtd` | `libvirt-daemon-kvm`, `libvirt-client` | VM computers (runtime) |
 | `qemu-system-x86_64` | `qemu-system-x86-core` (+ `qemu-system-aarch64-core` on Asahi) | VM computers (runtime) |

@@ -2133,6 +2133,69 @@ test_delegation_waits(void)
 }
 
 /*
+ * clawtilla_task_backlog writes work down and starts nothing: an
+ * unassigned task whose origin is the agent that filed it, nobody's
+ * mailbox holding it, and the backlog's own journal line.  It is how a
+ * Point and Chat work item is logged (docs/point.org), so "logged and
+ * not started" is the whole of what it must do.
+ */
+static void
+test_backlog_tool_logs_and_starts_nothing(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) journal = NULL;
+	g_autofree gchar *journal_text = NULL;
+	gboolean is_error = FALSE;
+	ClawtTask *task;
+	const gchar *start;
+	const gchar *end;
+
+	daemon_setup(&fixture);
+
+	reply = call_as(&fixture, "watcher", "clawtilla_task_backlog",
+		"{\"title\":\"  Fix the docs link  \","
+		"\"details\":\"The wlroots link in the README is dead.\"}",
+		&is_error);
+	g_assert_false(is_error);
+	start = strstr(reply, "as task ");
+	g_assert_nonnull(start);
+	start += strlen("as task ");
+	end = strchr(start, ' ');
+	g_assert_nonnull(end);
+	id = g_strndup(start, end - start);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_UNASSIGNED);
+	g_assert_null(clawt_task_get_assignee(task));
+	g_assert_cmpstr(clawt_task_get_origin(task), ==, "watcher");
+	g_assert_cmpstr(clawt_task_get_title(task), ==, "Fix the docs link");
+	g_assert_cmpstr(clawt_task_get_prompt(task), ==,
+	                "The wlroots link in the README is dead.");
+	/* Nobody was handed it, the filer included */
+	g_assert_cmpuint(queued_for(&fixture, "watcher", id), ==, 0);
+
+	journal = clawt_task_manager_journal(fixture.daemon->tasks, id, NULL);
+	g_assert_nonnull(journal);
+	journal_text = json_to_string(journal, FALSE);
+	g_assert_nonnull(strstr(journal_text, "put on the backlog by watcher"));
+
+	/* Both arguments, or nothing is written down */
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "watcher", "clawtilla_task_backlog",
+	                "{\"title\":\"   \",\"details\":\"x\"}", &is_error);
+	g_assert_true(is_error);
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "watcher", "clawtilla_task_backlog",
+	                "{\"title\":\"t\"}", &is_error);
+	g_assert_true(is_error);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * The held task names a room its delegator is not in (VENTURE #87): the
  * word that its blocker ended goes to the delegator-assignee room.
  */
@@ -6674,6 +6737,8 @@ main(
 	g_test_add_func("/task-store/blockers/operator", test_operator_blockers);
 	g_test_add_func("/task-store/blockers/notice-membership",
 	                test_blocker_notice_membership);
+	g_test_add_func("/task-store/backlog-tool-logs-and-starts-nothing",
+	                test_backlog_tool_logs_and_starts_nothing);
 	g_test_add_func("/task-store/blockers/delegation",
 	                test_delegation_waits);
 	g_test_add_func("/task-store/review/resolution",

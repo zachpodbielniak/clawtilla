@@ -510,6 +510,16 @@ void clawt_lrg_recall_search(ClawtLrgApp *app, const gchar *query);
 /* The page for @page, or NULL if this client has none (a bug). */
 const ClawtLrgPage *clawt_lrg_page_for(ClawtPage page);
 
+/* lrg-point.c: Point and Chat (docs/point.org).  _install exports
+ * org.clawtilla.Lrg.Point and binds the key; _open captures and opens
+ * the bubble; _add_prefs puts the settings group in @body. */
+void clawt_lrg_point_install(ClawtLrgApp *app);
+void clawt_lrg_point_uninstall(ClawtLrgApp *app);
+void clawt_lrg_point_open(ClawtLrgApp    *app,
+                          const gchar    *agent,
+                          ClawtPointMode  mode);
+void clawt_lrg_point_add_prefs(ClawtLrgApp *app, LrgWidget *body);
+
 /* Settings pages, in drawing order, NULL-terminated (lrg-settings.c). */
 const ClawtLrgSettingsPage *const *clawt_lrg_settings_pages(void);
 

@@ -2481,6 +2481,81 @@ typedef enum {
 } ClawtGrokJobState;
 
 GType clawt_grok_job_state_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtPointTarget:
+ * @CLAWT_POINT_TARGET_WINDOW: a window as a whole (also what is
+ *   recorded when nothing finer could be told)
+ * @CLAWT_POINT_TARGET_FIELD: a text field, with no selection in it
+ * @CLAWT_POINT_TARGET_SELECTION: text the user had selected
+ * @CLAWT_POINT_TARGET_REGION: a region of the screen the user picked,
+ *   with no window behind it (the Screenshot portal's interactive pick)
+ * @CLAWT_POINT_TARGET_ELEMENT: an accessibility element under the
+ *   pointer (a button, a cell, a link)
+ *
+ * What kind of thing a Point and Chat capture found under the pointer
+ * (docs/point.org).  Nicks: `window`, `field`, `selection`, `region`,
+ * `element`.
+ *
+ * Since: 0.90.0
+ */
+typedef enum {
+    CLAWT_POINT_TARGET_WINDOW = 0,
+    CLAWT_POINT_TARGET_FIELD,
+    CLAWT_POINT_TARGET_SELECTION,
+    CLAWT_POINT_TARGET_REGION,
+    CLAWT_POINT_TARGET_ELEMENT
+} ClawtPointTarget;
+
+#define CLAWT_TYPE_POINT_TARGET (clawt_point_target_get_type())
+GType clawt_point_target_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtPointBackend:
+ * @CLAWT_POINT_BACKEND_NONE: nothing was captured (a context built by
+ *   hand, or text alone)
+ * @CLAWT_POINT_BACKEND_GOWL: gowl's IPC socket: the exact window under
+ *   the pointer, its picture and its field's selection
+ * @CLAWT_POINT_BACKEND_PORTAL: the ScreenCast portal for the picture
+ *   and the pointer, the accessibility bus for the focused application
+ *   and its selection
+ * @CLAWT_POINT_BACKEND_PICK: the Screenshot portal's interactive pick:
+ *   a region the user chose, nothing else known
+ *
+ * Which capture backend saw a Point and Chat context.  Nicks: `none`,
+ * `gowl`, `portal`, `pick`.
+ *
+ * Since: 0.90.0
+ */
+typedef enum {
+    CLAWT_POINT_BACKEND_NONE = 0,
+    CLAWT_POINT_BACKEND_GOWL,
+    CLAWT_POINT_BACKEND_PORTAL,
+    CLAWT_POINT_BACKEND_PICK
+} ClawtPointBackend;
+
+#define CLAWT_TYPE_POINT_BACKEND (clawt_point_backend_get_type())
+GType clawt_point_backend_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtPointMode:
+ * @CLAWT_POINT_MODE_ASK: an ordinary question (Enter): the answer
+ *   streams back into the bubble
+ * @CLAWT_POINT_MODE_WORK: a work item (Ctrl+Enter): the same message
+ *   with the work-item instruction in front, so the agent logs it and
+ *   does not start it
+ *
+ * What a Point and Chat send is for.  Nicks: `ask`, `work`.
+ *
+ * Since: 0.90.0
+ */
+typedef enum {
+    CLAWT_POINT_MODE_ASK = 0,
+    CLAWT_POINT_MODE_WORK
+} ClawtPointMode;
+
+#define CLAWT_TYPE_POINT_MODE (clawt_point_mode_get_type())
+GType clawt_point_mode_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_GROK_JOB_STATE (clawt_grok_job_state_get_type())
 
 /**

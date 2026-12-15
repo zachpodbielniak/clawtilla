@@ -78,6 +78,7 @@ libadwaita-1,optional,libadwaita-devel,libadwaita-1-dev,libadwaita
 gobject-introspection-1.0,optional,gobject-introspection-devel,libgirepository1.0-dev gobject-introspection,gobject-introspection
 libqrencode,optional,qrencode-devel,libqrencode-dev,qrencode
 poppler-glib,optional,poppler-glib-devel,libpoppler-glib-dev,poppler-glib
+libpipewire-0.3,optional,pipewire-devel,libpipewire-0.3-dev,libpipewire
 readline,build,readline-devel,libreadline-dev,readline
 libssh2,build,libssh2-devel,libssh2-1-dev,libssh2
 libudev,build,systemd-devel,libudev-dev,systemd-libs

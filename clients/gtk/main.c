@@ -28,6 +28,9 @@ static gboolean opt_license = FALSE;
 static gchar *opt_open = NULL;
 static gboolean opt_office = FALSE;
 static gchar *opt_settings = NULL;
+static gboolean opt_point = FALSE;
+static gchar *opt_point_agent = NULL;
+static gboolean opt_point_work = FALSE;
 
 static GOptionEntry entries[] = {
     {
@@ -62,6 +65,19 @@ static GOptionEntry entries[] = {
     {
         "settings", 0, 0, G_OPTION_ARG_STRING, &opt_settings,
         "Open Settings on a page (federation, devices, ...)", "PAGE"
+    },
+    {
+        "point", 0, 0, G_OPTION_ARG_NONE, &opt_point,
+        "Point and Chat: capture what the pointer is on and open the bubble "
+        "(in the running client, if there is one)", NULL
+    },
+    {
+        "point-agent", 0, 0, G_OPTION_ARG_STRING, &opt_point_agent,
+        "With --point: ask this agent instead of the chief of staff", "ID"
+    },
+    {
+        "point-work", 0, 0, G_OPTION_ARG_NONE, &opt_point_work,
+        "With --point: Enter logs a work item (Ctrl+Enter asks)", NULL
     },
     {
         "version", 'V', 0, G_OPTION_ARG_NONE, &opt_version,
@@ -100,6 +116,11 @@ static const gchar *description_text =
     "\n"
     "  # Settings, open on the linked fleets\n"
     "  clawtilla-gtk --settings federation\n"
+    "\n"
+    "  # Point and Chat: what the pointer is on, asked of the chief\n"
+    "  # (`clawtilla point` does this and is what a desktop shortcut runs)\n"
+    "  clawtilla-gtk --point\n"
+    "  clawtilla-gtk --point --point-agent scout --point-work\n"
     "\n"
     "--open goes to the window that is already running when there is\n"
     "one (the app is single-instance), and a name the daemon does not\n"
@@ -201,6 +222,18 @@ on_command_line(GApplication *app, GApplicationCommandLine *cmdline,
     (void)user_data;
 
     if (!g_application_command_line_get_is_remote(cmdline)) {
+        /*
+         * --point on a client that was not running: the bubble, and no
+         * main window -- it was started to answer a key, not to be
+         * looked at.  Held until the bubble is up, which then keeps the
+         * application alive as long as it is open.
+         */
+        if (opt_point) {
+            clawt_gtk_point_open(app, opt_point_agent,
+                                 opt_point_work ? CLAWT_POINT_MODE_WORK
+                                                : CLAWT_POINT_MODE_ASK);
+            return EXIT_SUCCESS;
+        }
         g_application_activate(app);
         return EXIT_SUCCESS;
     }
@@ -319,6 +352,24 @@ main(int argc, char *argv[])
     if (!g_application_register(G_APPLICATION(app), NULL, &error)) {
         g_printerr("clawtilla-gtk: %s\n", error->message);
         g_clear_error(&error);
+    } else if (opt_point &&
+               g_application_get_is_remote(G_APPLICATION(app))) {
+        /*
+         * --point with a client already running: its app.point, over the
+         * session bus, and out.  The action carries the agent and the
+         * mode, never a token -- the running client holds the
+         * connection.  Flushed, because exiting with the message still
+         * queued would send nothing.
+         */
+        g_action_group_activate_action(
+            G_ACTION_GROUP(app), "point",
+            g_variant_new("(ss)", opt_point_agent != NULL ? opt_point_agent
+                                                          : "",
+                          opt_point_work ? "work" : "ask"));
+        g_dbus_connection_flush_sync(
+            g_application_get_dbus_connection(G_APPLICATION(app)), NULL,
+            NULL);
+        return EXIT_SUCCESS;
     } else if (opt_open != NULL &&
                g_application_get_is_remote(G_APPLICATION(app))) {
         /*
@@ -417,6 +468,11 @@ main(int argc, char *argv[])
     }
 
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), client);
+
+    /* Point and Chat: app.point (what `clawtilla point` activates) and
+       the key, asked of the GlobalShortcuts portal once per run. */
+    clawt_gtk_point_install(GTK_APPLICATION(app), client);
+    clawt_gtk_point_bind_key(GTK_APPLICATION(app));
 
     status = g_application_run(G_APPLICATION(app), 1, argv);
 
