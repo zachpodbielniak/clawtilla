@@ -469,6 +469,8 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
 {
     GPtrArray *agent_configs;
     g_autoptr(GHashTable) wanted = NULL;
+    g_autoptr(GPtrArray) removed = g_ptr_array_new_with_free_func(
+        g_object_unref);
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_AGENT_MANAGER(self), FALSE);
@@ -519,22 +521,33 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
         }
     }
 
-    /* Anything no longer in the configuration is stopped and dropped. */
+    /*
+     * Anything no longer in the configuration is stopped and dropped --
+     * taken out of both tables first, every one of them, and stopped
+     * after.  A stop waits for the process by iterating the context, and
+     * a request served from that iteration (agent.list, agent.show) must
+     * not find an agent the configuration no longer has, holding the old
+     * configuration (VENTURE #435).  Collected before any stop so that a
+     * reload re-entered from one of those iterations cannot move the
+     * array under this walk.
+     */
     for (i = self->agents->len; i > 0; i--) {
         ClawtAgent *agent = g_ptr_array_index(self->agents, i - 1);
-        const gchar *agent_id = clawt_agent_get_id(agent);
-        g_autofree gchar *removed_id = NULL;
 
-        if (g_hash_table_contains(wanted, agent_id))
+        if (g_hash_table_contains(wanted, clawt_agent_get_id(agent)))
             continue;
 
-        removed_id = g_strdup(agent_id);
+        g_ptr_array_add(removed, g_object_ref(agent));
+        g_hash_table_remove(self->by_id, clawt_agent_get_id(agent));
+        g_ptr_array_remove_index(self->agents, i - 1);
+    }
+
+    for (i = 0; i < removed->len; i++) {
+        ClawtAgent *agent = g_ptr_array_index(removed, i);
 
         clawt_agent_stop(agent);
-        g_hash_table_remove(self->by_id, agent_id);
-        g_ptr_array_remove_index(self->agents, i - 1);
-
-        g_signal_emit(self, signals[SIGNAL_AGENT_REMOVED], 0, removed_id);
+        g_signal_emit(self, signals[SIGNAL_AGENT_REMOVED], 0,
+                      clawt_agent_get_id(agent));
     }
 
     return TRUE;

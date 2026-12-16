@@ -3649,6 +3649,51 @@ test_the_cost_tags(void)
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
 }
 
+/*
+ * VENTURE #435: an agent configuration outlives the configuration that
+ * made it.  A reload frees the old ClawtConfig while every ClawtAgent
+ * still holds its agent configuration, and a request served from a loop
+ * iteration nested in that reload read the freed tree -- SIGSEGV in
+ * node_at_path().  Held past the config, it reads its own values still,
+ * and fleet-wide ones as the schema's defaults.  Run under ASan.
+ */
+static void
+test_an_agent_config_outlives_its_config(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtAgentConfig) agent = NULL;
+    g_autofree gchar *workspace = NULL;
+    ClawtConfig *config;
+
+    config = clawt_config_load_from_string(
+        "defaults:\n"
+        "  workspace_root: /srv/fleet\n"
+        "computers:\n"
+        "  - id: build\n"
+        "    type: container\n"
+        "agents:\n"
+        "  - id: kudu\n"
+        "    name: Kudu\n"
+        "    computer:\n"
+        "      use: build\n", &error);
+    g_assert_no_error(error);
+
+    agent = clawt_agent_config_ref(clawt_config_get_agent(config, "kudu"));
+    g_assert_cmpint(clawt_agent_config_get_enum(agent, "computer.type"), ==,
+                    CLAWT_COMPUTER_CONTAINER);
+
+    g_object_unref(config);
+
+    g_assert_cmpstr(clawt_agent_config_get_string(agent, "name"), ==,
+                    "Kudu");
+    g_assert_null(clawt_agent_config_get_config(agent));
+    /* The shared machine went with its config: the agent's own node. */
+    (void)clawt_agent_config_get_enum(agent, "computer.type");
+    workspace = clawt_agent_config_get_workspace(agent);
+    g_assert_nonnull(workspace);
+    g_assert_true(g_str_has_suffix(workspace, "/kudu"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3836,6 +3881,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
     g_test_add_func("/config/cost-tags", test_the_cost_tags);
+    g_test_add_func("/config/agent-config-outlives-its-config",
+                    test_an_agent_config_outlives_its_config);
     g_test_add_func("/config/checkout-identity-and-trailers",
                     test_checkout_identity_and_trailers);
 

@@ -25,6 +25,7 @@ struct _ClawtConfig {
 
     gchar       *path;
     YamlNode    *root;        /* always a mapping */
+    struct _ConfigLink *link; /* what its agent configurations hold */
     GPtrArray   *agents;      /* ClawtAgentConfig* */
     GPtrArray   *integrations; /* ClawtIntegrationConfig* */
     gboolean     integrations_ready; /* reload_integrations() has built the list */
@@ -118,12 +119,50 @@ static void reload_triggers(ClawtConfig *self);
 static void shadow_agent_exposed_connector_tokens(ClawtConfig *self,
                                                   ClawtAgentConfig *agent);
 
+/*
+ * What an agent configuration knows of the configuration that made it.
+ *
+ * Shared, and cleared when that configuration is finalized.  The agent
+ * configuration used to hold the ClawtConfig and its own YAML node
+ * unowned, on the claim that the config outlives its agents -- which a
+ * reload makes false: the old config was freed while every ClawtAgent
+ * still held an agent configuration pointing into it, and a request
+ * served from a loop iteration nested in that reload (a removed agent's
+ * stop waits by iterating) read the freed tree.  The daemon took SIGSEGV
+ * in node_at_path() (VENTURE #435).  A stale agent configuration now
+ * reads its own node, which it owns, and the fleet-wide fallbacks read
+ * nothing rather than freed memory.
+ */
+typedef struct _ConfigLink {
+    gint         ref_count;
+    ClawtConfig *config;      /* NULL once that config is finalized */
+} ConfigLink;
+
+static ConfigLink *
+config_link_ref(ConfigLink *link)
+{
+    g_atomic_int_inc(&link->ref_count);
+    return link;
+}
+
+static void
+config_link_unref(ConfigLink *link)
+{
+    if (link != NULL && g_atomic_int_dec_and_test(&link->ref_count))
+        g_free(link);
+}
+
+/* The configuration an agent configuration came from, or NULL if gone. */
+#define AGENT_OWNER(agent) ((agent)->link != NULL ? (agent)->link->config : NULL)
+
+static ClawtConfig *agent_fleet(ClawtAgentConfig *self);
+
 struct _ClawtAgentConfig {
     gint         ref_count;
 
-    ClawtConfig *config;      /* unowned; the config outlives its agents */
+    ConfigLink  *link;        /* owned; see ConfigLink */
     gchar       *id;
-    YamlNode    *node;        /* the agent's mapping, unowned */
+    YamlNode    *node;        /* the agent's mapping, owned */
     YamlNode    *snapshot;    /* owned; set between begin and commit/rollback */
     gchar       *shadow_reason;
 };
@@ -307,9 +346,9 @@ clawt_agent_config_new(ClawtConfig *config,
     ClawtAgentConfig *self = g_new0(ClawtAgentConfig, 1);
 
     self->ref_count = 1;
-    self->config = config;
+    self->link = config_link_ref(config->link);
     self->id = g_strdup(id);
-    self->node = node;
+    self->node = yaml_node_ref(node);
 
     return self;
 }
@@ -333,6 +372,8 @@ clawt_agent_config_unref(ClawtAgentConfig *self)
         return;
 
     g_clear_pointer(&self->snapshot, yaml_node_unref);
+    g_clear_pointer(&self->node, yaml_node_unref);
+    g_clear_pointer(&self->link, config_link_unref);
     g_free(self->id);
     g_free(self->shadow_reason);
     g_free(self);
@@ -647,8 +688,8 @@ agent_validate(ClawtAgentConfig *self)
          g_strcmp0(computer_type, "display") == 0) &&
         clawt_agent_config_get_enum(self, "computer.host.confine") ==
             CLAWT_CONFINE_NONE &&
-        (self->config == NULL ||
-         !clawt_config_get_boolean(self->config,
+        (AGENT_OWNER(self) == NULL ||
+         !clawt_config_get_boolean(AGENT_OWNER(self),
                                    "daemon.allow_unconfined_host"))) {
         agent_mark_shadow(self,
                           "computer.host.confine: none needs "
@@ -676,7 +717,7 @@ agent_validate(ClawtAgentConfig *self)
             return;
         }
         if (mode == CLAWT_BROWSER_SHARED &&
-            (use == NULL || *use == '\0' || list_entry(self->config, "browsers", use) == NULL ||
+            (use == NULL || *use == '\0' || list_entry(AGENT_OWNER(self), "browsers", use) == NULL ||
              !clawt_is_valid_id(use))) {
             agent_mark_shadow(self, "browser.use: there is no browser '%s' under "
                               "browsers:", use != NULL ? use : "");
@@ -696,7 +737,7 @@ agent_validate(ClawtAgentConfig *self)
         if (use != NULL && *use != '\0') {
             gint type = 0;
 
-            if (computer_entry(self->config, use) == NULL || !clawt_is_valid_id(use)) {
+            if (computer_entry(AGENT_OWNER(self), use) == NULL || !clawt_is_valid_id(use)) {
                 agent_mark_shadow(self, "computer.use: there is no computer '%s' under "
                                   "computers:", use);
                 return;
@@ -757,9 +798,9 @@ agent_validate(ClawtAgentConfig *self)
     {
         const gchar *account_id = clawt_agent_config_get_string(self, "model.account");
 
-        if (account_id != NULL && *account_id != '\0' && self->config != NULL) {
+        if (account_id != NULL && *account_id != '\0' && AGENT_OWNER(self) != NULL) {
             g_autoptr(ClawtAccountSpec) account =
-                clawt_config_get_account(self->config, account_id);
+                clawt_config_get_account(AGENT_OWNER(self), account_id);
             g_autoptr(GError) account_error = NULL;
 
             if (account == NULL) {
@@ -785,7 +826,7 @@ agent_validate(ClawtAgentConfig *self)
                 g_autofree gchar *key = NULL;
 
                 if (clawt_mount_exposes_sockets(account->config_dir,
-                                                self->config, &why)) {
+                                                AGENT_OWNER(self), &why)) {
                     key = g_strdup_printf("accounts.%s.config_dir",
                                           account->id != NULL ? account->id
                                                               : "");
@@ -806,8 +847,8 @@ agent_validate(ClawtAgentConfig *self)
      * instance's scope, and a misspelt scope warns at the read. The
      * warning belongs to the caller who asked.
      */
-    if (self->config != NULL && self->config->integrations_ready) {
-        shadow_agent_exposed_connector_tokens(self->config, self);
+    if (AGENT_OWNER(self) != NULL && AGENT_OWNER(self)->integrations_ready) {
+        shadow_agent_exposed_connector_tokens(AGENT_OWNER(self), self);
 
         if (clawt_agent_config_is_shadow(self))
             return;
@@ -822,7 +863,7 @@ agent_validate(ClawtAgentConfig *self)
      * past a usage limit, which breaks the provider's terms.  Neither is
      * a thing to discover at the limit.
      */
-    if (self->config != NULL) {
+    if (AGENT_OWNER(self) != NULL) {
         g_autoptr(GPtrArray) fallbacks = clawt_agent_config_get_fallbacks(self);
         g_autoptr(GError) fallback_error = NULL;
         YamlNode *list = node_at_path(self->node, "model.fallbacks", FALSE);
@@ -838,7 +879,7 @@ agent_validate(ClawtAgentConfig *self)
         }
 
         if (!clawt_config_check_fallbacks(
-                self->config,
+                AGENT_OWNER(self),
                 clawt_agent_config_get_string(self, "model.provider"),
                 clawt_agent_config_get_string(self, "model.account"),
                 fallbacks, &fallback_error)) {
@@ -1144,10 +1185,10 @@ agent_coordinates(ClawtAgentConfig *self)
         return TRUE;
 
     /* The fleet-level spelling of the same role. */
-    if (self->config == NULL)
+    if (AGENT_OWNER(self) == NULL)
         return FALSE;
 
-    named = clawt_config_get_string(self->config,
+    named = clawt_config_get_string(AGENT_OWNER(self),
                                     "orchestration.chief_of_staff");
 
     return named != NULL &&
@@ -1212,7 +1253,7 @@ routing_mode_role_default(ClawtAgentConfig *self)
      * `agent`, which subsumes it, so the stronger answer wins.
      */
     if (!orchestrator &&
-        !clawt_config_agent_is_in_a_group_room(self->config,
+        !clawt_config_agent_is_in_a_group_room(AGENT_OWNER(self),
                                                lookup_string(self->node,
                                                              "id")))
         return NULL;
@@ -1285,11 +1326,11 @@ agent_node_for_key(ClawtAgentConfig *self, const gchar *key, const gchar **out_k
      * a grant to the agent, and reading it off the shared entry would
      * hand every agent on the session whatever the entry listed.
      */
-    if (self->config != NULL && key != NULL && g_str_has_prefix(key, "browser.") &&
+    if (AGENT_OWNER(self) != NULL && key != NULL && g_str_has_prefix(key, "browser.") &&
         g_strcmp0(key, "browser.use") != 0 && g_strcmp0(key, "browser.mode") != 0 &&
         g_strcmp0(key, "browser.secrets") != 0 &&
         g_strcmp0(lookup_string(self->node, "browser.mode"), "shared") == 0) {
-        entry = list_entry(self->config, "browsers",
+        entry = list_entry(AGENT_OWNER(self), "browsers",
                            lookup_string(self->node, "browser.use"));
         if (entry == NULL)
             return self->node;
@@ -1302,12 +1343,12 @@ agent_node_for_key(ClawtAgentConfig *self, const gchar *key, const gchar **out_k
      * the agent's CLI, not the machine, and one agent on a shared box
      * being confined says nothing about the others.
      */
-    if (self->config == NULL || key == NULL || !g_str_has_prefix(key, "computer.") ||
+    if (AGENT_OWNER(self) == NULL || key == NULL || !g_str_has_prefix(key, "computer.") ||
         g_strcmp0(key, "computer.use") == 0 ||
         g_strcmp0(key, "computer.confine_tools") == 0)
         return self->node;
 
-    entry = computer_entry(self->config, lookup_string(self->node, "computer.use"));
+    entry = computer_entry(AGENT_OWNER(self), lookup_string(self->node, "computer.use"));
 
     /* Named and not declared: validation shadows the agent; read its own. */
     if (entry == NULL)
@@ -1430,8 +1471,8 @@ clawt_agent_config_get_string(ClawtAgentConfig *self, const gchar *key)
      * fleet's *default*: a fleet value somebody wrote applies to every
      * agent, coordinating or not.
      */
-    if (fleet_key == NULL || self->config == NULL ||
-        !clawt_config_has_key(self->config, fleet_key)) {
+    if (fleet_key == NULL ||
+        !clawt_config_has_key(agent_fleet(self), fleet_key)) {
         value = context_role_default(self, key);
 
         if (value != NULL)
@@ -1439,7 +1480,7 @@ clawt_agent_config_get_string(ClawtAgentConfig *self, const gchar *key)
     }
 
     if (fleet_key != NULL) {
-        value = clawt_config_get_string(self->config, fleet_key);
+        value = clawt_config_get_string(agent_fleet(self), fleet_key);
 
         if (value != NULL)
             return value;
@@ -1455,8 +1496,8 @@ clawt_agent_config_get_string(ClawtAgentConfig *self, const gchar *key)
         g_strcmp0(key, "tools.office") == 0) {
         gboolean chief = clawt_agent_config_get_boolean(self, "chief_of_staff");
 
-        if (!chief && self->config != NULL)
-            chief = g_strcmp0(clawt_config_get_string(self->config,
+        if (!chief && AGENT_OWNER(self) != NULL)
+            chief = g_strcmp0(clawt_config_get_string(AGENT_OWNER(self),
                                                       "orchestration.chief_of_staff"),
                               lookup_string(self->node, "id")) == 0;
         if (chief)
@@ -1478,7 +1519,7 @@ ClawtConfig *
 clawt_agent_config_get_config(ClawtAgentConfig *self)
 {
     g_return_val_if_fail(self != NULL, NULL);
-    return self->config;
+    return AGENT_OWNER(self);
 }
 
 gchar *
@@ -1646,7 +1687,7 @@ clawt_agent_config_get_string_list(ClawtAgentConfig *self, const gchar *key)
         const gchar *fleet_key = clawt_config_schema_fleet_key_for(key);
 
         if (fleet_key != NULL) {
-            value = clawt_config_get_string_list(self->config, fleet_key);
+            value = clawt_config_get_string_list(agent_fleet(self), fleet_key);
 
             if (value != NULL)
                 return value;
@@ -2400,7 +2441,7 @@ clawt_agent_config_get_workspace(ClawtAgentConfig *self)
     if (configured != NULL)
         return clawt_expand_path(configured);
 
-    root = clawt_config_get_path_value(self->config, "defaults.workspace_root");
+    root = clawt_config_get_path_value(agent_fleet(self), "defaults.workspace_root");
     if (root == NULL)
         return NULL;
 
@@ -3631,12 +3672,12 @@ clawt_agent_config_get_container_limit(ClawtAgentConfig    *self,
         }
     }
 
-    if (self->config == NULL)
+    if (AGENT_OWNER(self) == NULL)
         return NULL;
 
     /* Its team's. */
     team = lookup_string(self->node, "team");
-    value = clawt_config_get_team_container_limit(self->config, team, key);
+    value = clawt_config_get_team_container_limit(AGENT_OWNER(self), team, key);
 
     if (value != NULL) {
         if (source != NULL)
@@ -3650,7 +3691,7 @@ clawt_agent_config_get_container_limit(ClawtAgentConfig    *self,
     {
         g_autofree gchar *fleet_key = clawt_container_limit_fleet_key(key);
 
-        value = limit_value_or_null(lookup_string(self->config->root,
+        value = limit_value_or_null(lookup_string(AGENT_OWNER(self)->root,
                                                   fleet_key));
     }
 
@@ -4198,7 +4239,7 @@ clawt_agent_config_get_secret(ClawtAgentConfig *self, const gchar *key)
         return NULL;
 
     default_backend = (ClawtSecretBackend)
-        clawt_config_get_enum(self->config, "secrets.default_backend");
+        clawt_config_get_enum(agent_fleet(self), "secrets.default_backend");
 
     ref = clawt_secret_ref_parse(node, default_backend, &error);
     if (ref == NULL && error != NULL) {
@@ -4253,7 +4294,7 @@ clawt_agent_config_get_credentials(ClawtAgentConfig *self)
         return out;
 
     default_backend = (ClawtSecretBackend)
-        clawt_config_get_enum(self->config, "secrets.default_backend");
+        clawt_config_get_enum(agent_fleet(self), "secrets.default_backend");
 
     mapping = yaml_node_get_mapping(node);
     members = yaml_mapping_get_members(mapping);
@@ -4294,6 +4335,10 @@ clawt_config_finalize(GObject *object)
     if (self->writer != NULL)
         g_thread_pool_free(self->writer, FALSE, TRUE);
 
+    /* Agent configurations that outlive this one stop reaching it. */
+    self->link->config = NULL;
+    g_clear_pointer(&self->link, config_link_unref);
+
     g_clear_pointer(&self->save_context, g_main_context_unref);
     g_clear_pointer(&self->known_hash, g_free);
     g_clear_pointer(&self->capture, g_ptr_array_unref);
@@ -4324,6 +4369,9 @@ clawt_config_class_init(ClawtConfigClass *klass)
 static void
 clawt_config_init(ClawtConfig *self)
 {
+    self->link = g_new0(ConfigLink, 1);
+    self->link->ref_count = 1;
+    self->link->config = self;
     self->root = yaml_node_new_mapping(NULL);
     self->agents = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_agent_config_unref);
@@ -4340,6 +4388,28 @@ ClawtConfig *
 clawt_config_new(void)
 {
     return g_object_new(CLAWT_TYPE_CONFIG, NULL);
+}
+
+/*
+ * Where an agent configuration reads a fleet-wide value: its own config,
+ * or -- once that config is gone (a reload replaced it) -- an empty one,
+ * so the answer is the schema's default rather than a critical and a 0
+ * that happens to be a real member of the enum.  Reads only: nothing is
+ * ever written to the empty one.
+ */
+static ClawtConfig *
+agent_fleet(ClawtAgentConfig *self)
+{
+    static ClawtConfig *defaults = NULL;
+    ClawtConfig *owner = AGENT_OWNER(self);
+
+    if (owner != NULL)
+        return owner;
+
+    if (g_once_init_enter_pointer(&defaults))
+        g_once_init_leave_pointer(&defaults, clawt_config_new());
+
+    return defaults;
 }
 
 /*
@@ -7122,10 +7192,10 @@ clawt_agent_config_is_scratch(ClawtAgentConfig *agent)
 
     g_return_val_if_fail(agent != NULL, FALSE);
 
-    if (agent->config == NULL || agent->config->scratch == NULL)
+    if (AGENT_OWNER(agent) == NULL || AGENT_OWNER(agent)->scratch == NULL)
         return FALSE;
 
-    sequence = yaml_node_get_sequence(agent->config->scratch);
+    sequence = yaml_node_get_sequence(AGENT_OWNER(agent)->scratch);
     for (i = 0; i < yaml_sequence_get_length(sequence); i++)
         if (yaml_sequence_get_element(sequence, i) == agent->node)
             return TRUE;
@@ -7345,10 +7415,10 @@ clawt_agent_config_is_ephemeral(ClawtAgentConfig *agent)
 
     g_return_val_if_fail(agent != NULL, FALSE);
 
-    if (agent->config == NULL || agent->config->ephemeral == NULL)
+    if (AGENT_OWNER(agent) == NULL || AGENT_OWNER(agent)->ephemeral == NULL)
         return FALSE;
 
-    sequence = yaml_node_get_sequence(agent->config->ephemeral);
+    sequence = yaml_node_get_sequence(AGENT_OWNER(agent)->ephemeral);
     for (i = 0; i < yaml_sequence_get_length(sequence); i++)
         if (yaml_sequence_get_element(sequence, i) == agent->node)
             return TRUE;
