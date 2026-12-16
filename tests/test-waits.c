@@ -775,6 +775,51 @@ test_a_look_is_written_off_the_loop(void)
 }
 
 /*
+ * VENTURE #434: adding a wait does not write on the caller's thread.
+ * The first record used to be written inline -- an fsync on the daemon's
+ * main context, from the wait_until tool -- and on a busy disk that
+ * outlasted the 60 s watchdog.  With the writer made slow, the add
+ * returns at once and the record is there after a flush.
+ *
+ * clawt-test: serial /waits/manager/add-written-off-the-loop
+ * Its bound is on wall-clock time.
+ */
+static void
+test_an_add_is_written_off_the_loop(void)
+{
+	ManagerFixture fixture = { 0 };
+	g_autoptr(ClawtWait) wait = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *path = NULL;
+	gint64 started;
+
+	manager_setup(&fixture);
+	clawt_wait_manager_set_write_delay(fixture.manager, 1000);
+
+	started = g_get_monotonic_time();
+	wait = add_file_wait(&fixture, "kudu", 2, 0, 1400 * HOUR, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(wait);
+	g_assert_cmpint(g_get_monotonic_time() - started, <, 500 * 1000);
+	g_assert_nonnull(clawt_wait_manager_get(fixture.manager, wait->id));
+
+	/*
+	 * Not on disk yet: the writer is asleep in its delay.  An inline
+	 * write would be fast and present -- the delay only slows the writer
+	 * thread -- so this, not the clock, is what tells the two apart.
+	 */
+	path = g_strdup_printf("%s/%s.json", fixture.dir, wait->id);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+	text = wait_file_text(&fixture, wait);
+	g_assert_nonnull(strstr(text, "\"the build log appears\""));
+
+	clawt_wait_manager_set_write_delay(fixture.manager, 0);
+	manager_teardown(&fixture);
+}
+
+/*
  * A look that saw what the last one saw is not written: the write is
  * fsync'd on the main loop, and a file wait is looked at every fifteen
  * seconds.  What a restart needs -- what the last look saw, the failures
@@ -3665,6 +3710,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/waits/symlink-swap",
 	                test_a_swapped_symlink_is_not_followed);
 	g_test_add_func("/waits/manager/restart", test_a_wait_survives_a_restart);
+	g_test_add_func("/waits/manager/add-written-off-the-loop",
+	                test_an_add_is_written_off_the_loop);
 	g_test_add_func("/waits/manager/look-written-off-the-loop",
 	                test_a_look_is_written_off_the_loop);
 	g_test_add_func("/waits/manager/quiet-look",

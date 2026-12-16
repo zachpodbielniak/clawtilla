@@ -84,24 +84,9 @@ path_for(
  *
  * A file each rather than one file for all of them, so that writing one
  * wait's last look cannot lose another's -- and so that a corrupt file
- * costs one wait rather than the fleet's.
+ * costs one wait rather than the fleet's.  Every write happens here, on
+ * the writer thread: one record written, or removed, in order.
  */
-static gboolean
-save(
-	ClawtWaitManager  *self,
-	ClawtWait         *wait,
-	GError           **error
-){
-	g_autoptr(JsonNode) node = clawt_wait_to_json(wait);
-	g_autofree gchar *text = json_to_string(node, TRUE);
-	g_autofree gchar *path = path_for(self, wait->id);
-
-	return g_file_set_contents_full(path, text, -1,
-	                                G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-	                                error);
-}
-
-/* On the writer thread: one record written, or removed, in order. */
 static void
 write_record(
 	gpointer data,
@@ -447,11 +432,18 @@ clawt_wait_manager_add(
 	wait->failures = 0;
 	wait->in_flight = FALSE;
 
-	if (!save(self, wait, error))
-		return FALSE;
-
+	/*
+	 * Queued like every later write, never written here: this runs from
+	 * the wait_until tool on the daemon's main context, and a consistent
+	 * write is an fsync -- on a busy disk longer than the unit's 60 s
+	 * watchdog, which killed the daemon and every turn in it (VENTURE
+	 * #434).  The directory was made when the manager was, so what is
+	 * left to fail is the disk, and a wait that cannot be recorded still
+	 * works until a restart, as a failed later write already does.
+	 */
 	g_hash_table_replace(self->waits, g_strdup(wait->id),
 	                     clawt_wait_ref(wait));
+	save_or_warn(self, wait);
 	emit_changed(self, wait);
 
 	return TRUE;

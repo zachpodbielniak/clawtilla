@@ -133,11 +133,13 @@ clawt_wait_manager_set_end_func(
  * @now: the current time, in µs
  * @error: (out) (optional): return location for a #GError
  *
- * Gives @wait its id, its timestamps and its first look, writes it to
- * disk and starts watching it.  Refused past @limit, with the count in
- * the message; refused, and nothing kept, when it cannot be written --
- * a wait that would not survive a restart is not the wait the agent was
- * told it had.
+ * Gives @wait its id, its timestamps and its first look, queues its
+ * record for the writer thread and starts watching it.  Refused past
+ * @limit, with the count in the message.  Nothing is written on the
+ * caller's thread: this is reached from a tool call on the daemon's main
+ * context, where an fsync on a busy disk outlasted the watchdog.  A
+ * record that then fails to write is a warning, and the wait keeps
+ * working until a restart; clawt_wait_manager_flush() waits for it.
  *
  * Returns: %TRUE if it was added
  */
