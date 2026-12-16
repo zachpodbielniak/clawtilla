@@ -2260,6 +2260,19 @@ repository inside a workspace surprises people much later. Symbolic
 links are copied as links rather than followed, so a link pointing at
 =~/.ssh= brings in a link and not your keys.
 
+The copy (and a =--git= clone) runs on a worker thread, and the daemon
+answers when it is done; the CLI waits up to four hours for it.  It used
+to run inside the request, on the daemon's main loop, and a 24 GB
+workspace held the loop past the unit's 60 second watchdog: systemd
+killed the daemon, every agent restarted, and each attempt left a
+partial copy behind (VENTURE #441).  The copy is made in
+=<workspace>.importing-XXXXXX= beside the workspace and renamed into
+place when it is whole; a copy that fails removes it, and one a killed
+daemon left is cleared by the next import of the same agent.  The agent
+is added to the configuration only once the workspace is in place, and
+a workspace that already exists is refused for every mode, a copy
+included -- move it aside first.
+
 It then reads the source's own libreclaw configuration file and
 takes what clawtilla
 also owns -- provider, model, effort, name. An import that ignored them

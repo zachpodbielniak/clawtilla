@@ -3628,6 +3628,44 @@ run_git(const gchar *cwd, const gchar * const *argv, GError **error)
     return TRUE;
 }
 
+/*
+ * What a copy import is staged in beside the workspace:
+ * `<workspace>.importing-XXXXXX`.
+ */
+#define IMPORT_STAGING ".importing-"
+
+/*
+ * Staging directories an earlier import of this workspace left behind --
+ * the daemon killed part way through a copy -- removed before a new one
+ * starts.  Only this workspace's: the name is the workspace's own
+ * basename plus the marker, and removal stays inside @parent.
+ */
+static void
+clear_stale_staging(const gchar *parent, const gchar *workspace)
+{
+    g_autoptr(GDir) dir = g_dir_open(parent, 0, NULL);
+    g_autofree gchar *base = g_path_get_basename(workspace);
+    g_autofree gchar *prefix = g_strconcat(base, IMPORT_STAGING, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+        g_autoptr(GError) error = NULL;
+
+        if (!g_str_has_prefix(name, prefix))
+            continue;
+
+        path = g_build_filename(parent, name, NULL);
+
+        if (!clawt_remove_tree(path, parent, &error))
+            g_warning("import: could not clear the stale copy %s: %s",
+                      path, error->message);
+        else
+            g_message("import: cleared %s, left by an import that did not "
+                      "finish", path);
+    }
+}
+
 gboolean
 clawt_workspace_adopt(ClawtImportMode   mode,
                       const gchar      *source,
@@ -3767,6 +3805,8 @@ clawt_workspace_adopt(ClawtImportMode   mode,
     case CLAWT_IMPORT_COPY:
     default: {
         g_autofree gchar *resolved = clawt_expand_path(source);
+        g_autofree gchar *parent = g_path_get_dirname(workspace);
+        g_autofree gchar *staging = NULL;
         guint copied = 0;
 
         if (!g_file_test(resolved, G_FILE_TEST_IS_DIR)) {
@@ -3776,8 +3816,51 @@ clawt_workspace_adopt(ClawtImportMode   mode,
             return FALSE;
         }
 
-        if (!clawt_copy_tree(resolved, workspace, keep_git, &copied, error))
+        /*
+         * Into a staging directory beside the workspace, renamed into
+         * place only when the whole tree is there.  A copy of a large
+         * workspace cut part way -- a daemon killed, a disk filled --
+         * used to leave a partial workspace where the agent would be,
+         * and a retry merged into it (VENTURE #441).  A cut now leaves
+         * only a staging directory, which the next import of the same
+         * id clears before it starts.
+         */
+        if (g_file_test(workspace, G_FILE_TEST_EXISTS)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                        "'%s' already exists; move it aside first",
+                        workspace);
             return FALSE;
+        }
+
+        if (!clawt_ensure_dir(parent, 0700, error))
+            return FALSE;
+
+        clear_stale_staging(parent, workspace);
+        staging = g_strdup_printf("%s%sXXXXXX", workspace, IMPORT_STAGING);
+
+        if (g_mkdtemp_full(staging, 0700) == NULL) {
+            gint saved = errno;
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not make a staging directory beside '%s': %s",
+                        workspace, g_strerror(saved));
+            return FALSE;
+        }
+
+        if (!clawt_copy_tree(resolved, staging, keep_git, &copied, error)) {
+            clawt_remove_tree(staging, parent, NULL);
+            return FALSE;
+        }
+
+        if (g_rename(staging, workspace) != 0) {
+            gint saved = errno;
+
+            clawt_remove_tree(staging, parent, NULL);
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not move the copy into '%s': %s", workspace,
+                        g_strerror(saved));
+            return FALSE;
+        }
 
         if (out_files != NULL)
             *out_files = copied;

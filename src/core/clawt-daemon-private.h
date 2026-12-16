@@ -182,6 +182,8 @@ struct _ClawtDaemon {
     gboolean            tmp_sweep_running;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
+    /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
+    GHashTable         *importing;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
@@ -3275,6 +3277,14 @@ void clawt_daemon_notice_set_read_delay(guint milliseconds);
  * while a picture is read or written (VENTURE #416).  0 for none.
  */
 void clawt_daemon_avatar_set_io_delay(guint milliseconds);
+
+/*
+ * A test hook: how long agent.import's work sleeps first on its pool
+ * thread -- a large workspace being copied, so a test can show the
+ * daemon's context keeps running through an import (VENTURE #441).  0 for
+ * none.
+ */
+void clawt_daemon_import_set_delay(guint milliseconds);
 
 /*
  * clawt_daemon_avatar_known:

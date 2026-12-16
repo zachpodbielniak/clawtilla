@@ -517,6 +517,12 @@ gboolean clawt_import_mode_takes_url(ClawtImportMode mode);
  * is the difference between a workspace somebody's `git status` will
  * track and one it will not.
  *
+ * Every mode refuses a @workspace that already exists.  A copy is made
+ * in `<workspace>.importing-XXXXXX` and renamed into place when it is
+ * whole; a failed copy removes it, and one a dead daemon left is cleared
+ * by the next import of the same workspace.  This blocks for as long as
+ * the copy or the clone takes, so the daemon calls it on a pool thread.
+ *
  * Returns: %TRUE if the workspace now exists
  */
 gboolean

@@ -16409,6 +16409,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->drafts, g_hash_table_unref);
     g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
+    g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     g_clear_pointer(&self->checkout_busy, g_hash_table_unref);

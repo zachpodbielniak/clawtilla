@@ -500,6 +500,13 @@ call(ClawtClient *client, const gchar *kind, JsonNode *payload)
 #define CLI_MODEL_WAIT_SECONDS (900)
 #define CLI_SLOW_WAIT_SECONDS  (600)
 
+/*
+ * agent import --from copies (or clones) a whole workspace before the
+ * daemon answers, and a large one takes many minutes.  Hours, not
+ * forever: a daemon that never answers still ends the wait.
+ */
+#define CLI_IMPORT_WAIT_SECONDS (4 * 3600)
+
 /* As call(), waiting @wait_seconds for the answer. */
 static JsonNode *
 call_for(ClawtClient *client, const gchar *kind, JsonNode *payload,
@@ -2462,11 +2469,13 @@ cmd_agent(int argc, char *argv[])
          * all.
          */
         if (from != NULL) {
-            reply = call(client, "agent.import",
-                         build_payload("id", target, "from", from,
-                                       "mode", mode,
-                                       "keep_git", keep_git ? "true" : "false",
-                                       NULL));
+            reply = call_for(client, "agent.import",
+                             build_payload("id", target, "from", from,
+                                           "mode", mode,
+                                           "keep_git",
+                                           keep_git ? "true" : "false",
+                                           NULL),
+                             CLI_IMPORT_WAIT_SECONDS);
 
             if (reply == NULL)
                 return EXIT_FAILURE;

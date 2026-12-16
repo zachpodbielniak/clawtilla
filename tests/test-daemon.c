@@ -10937,6 +10937,78 @@ test_avatar_io_keeps_the_loop(void)
 }
 
 /*
+ * VENTURE #441: agent.import copied the whole workspace inside the
+ * handler, on the daemon's context; a large one held the loop past the
+ * watchdog.  With the import's work slowed to 1.5 s, over the real
+ * socket a 50 ms tick keeps firing, and the answer is the one the
+ * synchronous form gave: the agent exists, its persona copied.
+ */
+static void
+test_an_import_keeps_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *source = NULL;
+    g_autofree gchar *soul = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *copied = NULL;
+    ClawtAgentConfig *imported;
+    GSource *ticker;
+    guint ticks = 0;
+
+    fixture_setup(&fixture, "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    clawt_daemon_render_flush(fixture.daemon);
+
+    source = g_build_filename(fixture.dir, "elsewhere", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(source, 0700), ==, 0);
+    soul = g_build_filename(source, "SOUL.md", NULL);
+    g_assert_true(g_file_set_contents(soul, "a persona\n", -1, NULL));
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    clawt_daemon_import_set_delay(1500);
+
+    payload = g_strdup_printf("{\"id\":\"newcomer\",\"from\":\"%s\"}",
+                              source);
+    reply = socket_ask(&fixture, connection, "agent.import", payload,
+                       &ticks);
+    g_assert_nonnull(strstr(reply, "\"newcomer\""));
+    g_assert_nonnull(strstr(reply, "\"files\":1"));
+
+    clawt_daemon_import_set_delay(0);
+
+    imported = clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                                      "newcomer");
+    g_assert_nonnull(imported);
+    workspace = clawt_agent_config_get_workspace(imported);
+    copied = g_build_filename(workspace, "SOUL.md", NULL);
+    g_assert_true(g_file_test(copied, G_FILE_TEST_IS_REGULAR));
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #416: an agent listing worked out each agent's has_avatar with
  * a handful of stat()s in its workspace, on the daemon's context, every
  * time a client drew a list.  The answer is kept now and found by a
@@ -18348,6 +18420,8 @@ main(int argc, char *argv[])
                     test_notice_writes_in_process);
     g_test_add_func("/daemon/avatar-io-keeps-the-loop",
                     test_avatar_io_keeps_the_loop);
+    g_test_add_func("/daemon/an-import-keeps-the-loop",
+                    test_an_import_keeps_the_loop);
     g_test_add_func("/daemon/has-avatar-keeps-the-loop",
                     test_has_avatar_keeps_the_loop);
     g_test_add_func("/daemon/memory-verbs-keep-the-loop",

@@ -3106,6 +3106,81 @@ test_an_inline_persona_measures_nothing(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #441: a copy is staged and renamed into place.  A copy that
+ * fails part way leaves nothing where the workspace would be, and no
+ * staging directory either; a staging directory a dead daemon left is
+ * cleared by the next import; a workspace already there is refused.
+ */
+static gboolean
+has_staging(const gchar *parent)
+{
+    g_autoptr(GDir) dir = g_dir_open(parent, 0, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL)
+        if (strstr(name, ".importing-") != NULL)
+            return TRUE;
+
+    return FALSE;
+}
+
+static void
+test_a_copy_is_staged_and_cleaned_up(void)
+{
+    g_auto(ImportScratch) scratch = import_scratch();
+    g_autofree gchar *source = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *unreadable = NULL;
+    g_autofree gchar *fine = NULL;
+    g_autofree gchar *stale = NULL;
+    g_autoptr(GError) error = NULL;
+    guint files = 0;
+
+    source = g_build_filename(scratch, "import-staged-src", NULL);
+    workspace = g_build_filename(scratch, "import-staged", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(source, 0700), ==, 0);
+
+    fine = g_build_filename(source, "SOUL.org", NULL);
+    g_assert_true(g_file_set_contents(fine, "a persona\n", -1, NULL));
+
+    /* A file the copy cannot read: it fails part way. */
+    unreadable = g_build_filename(source, "zz-secret", NULL);
+    g_assert_true(g_file_set_contents(unreadable, "no\n", -1, NULL));
+    g_assert_cmpint(g_chmod(unreadable, 0000), ==, 0);
+
+    if (g_access(unreadable, R_OK) != 0) {
+        g_assert_false(clawt_workspace_adopt(CLAWT_IMPORT_COPY, source,
+                                             workspace, FALSE, &files, NULL,
+                                             &error));
+        g_assert_nonnull(error);
+        g_clear_error(&error);
+        g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+        g_assert_false(has_staging(scratch));
+    }
+    /* else: running as root, which reads anything; nothing to cut. */
+
+    g_assert_cmpint(g_chmod(unreadable, 0600), ==, 0);
+    g_assert_cmpint(g_unlink(unreadable), ==, 0);
+
+    /* What a daemon killed mid-copy leaves behind. */
+    stale = g_strconcat(workspace, ".importing-AbC123", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(stale, 0700), ==, 0);
+
+    g_assert_true(clawt_workspace_adopt(CLAWT_IMPORT_COPY, source, workspace,
+                                        FALSE, &files, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
+    g_assert_cmpuint(files, ==, 1);
+    g_assert_false(has_staging(scratch));
+
+    /* Never merged into: a second import of the same workspace is refused. */
+    g_assert_false(clawt_workspace_adopt(CLAWT_IMPORT_COPY, source, workspace,
+                                         FALSE, NULL, NULL, &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_ALREADY_EXISTS));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3200,6 +3275,8 @@ main(int argc, char *argv[])
                     test_linking_over_an_existing_workspace_is_refused);
     g_test_add_func("/import/removing-a-link-leaves-the-original",
                     test_removing_a_linked_workspace_leaves_the_original);
+    g_test_add_func("/import/a-copy-is-staged-and-cleaned-up",
+                    test_a_copy_is_staged_and_cleaned_up);
     g_test_add_func("/import/a-copy-says-it-is-separate",
                     test_a_copy_says_the_original_is_separate);
     g_test_add_func("/import/missing-source-is-refused",

@@ -1539,6 +1539,258 @@ clawt_daemon_avatar_prime(ClawtDaemon *self)
     }
 }
 
+/* ── agent.import, off the daemon's context ──────────────────────── */
+
+/*
+ * An import copies (or clones) a whole workspace, and it did that inside
+ * the handler on the daemon's context: a 24 GB agent directory held the
+ * loop past the unit's 60 s watchdog, systemd killed the daemon, every
+ * agent restarted, and each attempt left a partial copy behind (VENTURE
+ * #441).  The handler now answers from here: the work on a pool thread,
+ * the config entry and the reply back on the context when it is done.
+ */
+typedef struct {
+    ClawtDaemon     *daemon;
+    ClawtIpcPending *pending;
+    gchar           *agent_id;
+    gchar           *source;
+    gchar           *workspace;
+    ClawtImportMode  mode;
+    gboolean         keep_git;
+    gboolean         done;
+    guint            copied;
+    gchar           *detail;
+    GError          *error;
+} ImportJob;
+
+static guint import_delay_ms;
+
+void
+clawt_daemon_import_set_delay(guint milliseconds)
+{
+    g_atomic_int_set(&import_delay_ms, milliseconds);
+}
+
+static void
+import_job_free(gpointer data)
+{
+    ImportJob *job = data;
+
+    g_clear_object(&job->daemon);
+    g_free(job->agent_id);
+    g_free(job->source);
+    g_free(job->workspace);
+    g_free(job->detail);
+    g_clear_error(&job->error);
+    g_free(job);
+}
+
+/* The file work, on the pool thread or inline; nothing of the daemon's. */
+static void
+import_run(ImportJob *job)
+{
+    guint delay = (guint)g_atomic_int_get(&import_delay_ms);
+
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+
+    job->done = clawt_workspace_adopt(job->mode, job->source, job->workspace,
+                                      job->keep_git, &job->copied,
+                                      &job->detail, &job->error);
+}
+
+static void
+import_thread(GTask *task, gpointer source, gpointer data,
+              GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    import_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * Back on the daemon's context, with the workspace in place or not: the
+ * config entry, what the source said about itself, the save, the reload
+ * and the answer.
+ */
+static JsonNode *
+import_finish(ClawtDaemon *self, ImportJob *job, JsonNode *request)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *created;
+
+    if (self->importing != NULL)
+        g_hash_table_remove(self->importing, job->agent_id);
+
+    if (!job->done)
+        return clawt_ipc_error_new(request,
+                                   job->error != NULL ? job->error->code
+                                                      : CLAWT_ERROR_FAILED,
+                                   job->error != NULL ? job->error->message
+                                                      : "the import failed");
+
+    /*
+     * The id was free when the import began; something may have taken
+     * it while the copy ran.  The workspace stays where it is, said so,
+     * rather than being removed under whoever has it now.
+     */
+    if (clawt_agent_manager_get(self->agents, job->agent_id) != NULL) {
+        g_autofree gchar *why = g_strdup_printf(
+            "an agent called '%s' was created while the import ran; the "
+            "imported workspace is at %s", job->agent_id, job->workspace);
+
+        return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS, why);
+    }
+
+    created = clawt_config_add_agent(self->config, job->agent_id, &error);
+
+    if (created == NULL)
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    /*
+     * Anything the source said about itself that clawtilla owns
+     * too. A standalone libreclaw instance keeps its provider and
+     * model in its own config.yaml, and an import that dropped them
+     * would quietly move the agent onto the fleet defaults.
+     */
+    {
+        g_autofree gchar *imported = g_build_filename(job->workspace,
+                                                      "config.yaml", NULL);
+
+        clawt_config_adopt_libreclaw(created, imported);
+    }
+
+    /*
+     * And the persona it already had.
+     *
+     * clawtilla names its identity files in org, a workspace from
+     * anywhere else names them in markdown, and the two sets do not
+     * collide -- so the copy above brought a complete persona across
+     * and the scaffolder then wrote a blank .org beside every file
+     * of it. The agent loaded the blanks: an import that succeeded,
+     * reported every file copied, and produced something wearing the
+     * right name with "/(fill in)/" where its character should be.
+     *
+     * Only when nothing was configured. An id and a persona given on
+     * the import frame are the caller's, not ours to overrule.
+     */
+    if (!clawt_agent_config_has_key(created, "persona.identity_files")) {
+        g_auto(GStrv) adopted =
+            clawt_workspace_detect_identity_files(job->workspace);
+
+        if (adopted != NULL && adopted[0] != NULL) {
+            g_autofree gchar *joined = g_strjoinv(", ", adopted);
+
+            clawt_agent_config_set_string_list(
+                created, "persona.identity_files",
+                (const gchar *const *)adopted);
+
+            g_message("import: '%s' already had a persona; loading %s "
+                      "rather than scaffolding blanks beside it",
+                      job->agent_id, joined);
+        }
+    }
+
+    if (!clawt_config_save(self->config, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    /*
+     * The same two steps agent.create takes.  Saving the config is
+     * not enough to make an agent exist: the manager builds its
+     * agents from a reloaded config, and without this the import
+     * succeeded, wrote everything correctly, and then did not
+     * appear in `agent list`.
+     */
+    if (!clawt_daemon_reload_after_save(self, on_imported_reloaded,
+                                        g_strdup(job->agent_id), g_free,
+                                        &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, job->agent_id);
+    json_builder_set_member_name(builder, "workspace");
+    json_builder_add_string_value(builder, job->workspace);
+    json_builder_set_member_name(builder, "files");
+    json_builder_add_int_value(builder, job->copied);
+    json_builder_set_member_name(builder, "mode");
+    json_builder_add_string_value(builder,
+                                  clawt_import_mode_nth_nick(job->mode));
+
+    /*
+     * What actually happened, in a sentence.
+     *
+     * Two of the three modes have an outcome the client could not
+     * predict -- a git import is a submodule only where the
+     * workspace root is inside a repository -- and the difference
+     * between a workspace somebody's `git status` tracks and one it
+     * does not is worth saying rather than leaving to be discovered.
+     */
+    if (job->detail != NULL) {
+        json_builder_set_member_name(builder, "detail");
+        json_builder_add_string_value(builder, job->detail);
+    }
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+on_import_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ImportJob *job = g_task_get_task_data(G_TASK(result));
+    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
+
+    (void)source;
+    (void)user_data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              import_finish(job->daemon, job, request));
+}
+
+/*
+ * Takes @job.  Over a connection that can be answered later the work is
+ * a pool thread's and %NULL comes back, the request deferred; an
+ * in-process caller gets the reply here, the work done inline.
+ */
+static JsonNode *
+import_answer(ClawtDaemon *self, JsonNode *request, ImportJob *job)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (self->importing == NULL)
+        self->importing = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    g_hash_table_add(self->importing, g_strdup(job->agent_id));
+
+    if (self->ipc_server == NULL ||
+        !clawt_ipc_server_can_defer(self->ipc_server)) {
+        JsonNode *reply;
+
+        import_run(job);
+        reply = import_finish(self, job, request);
+        import_job_free(job);
+        return reply;
+    }
+
+    job->daemon = g_object_ref(self);
+    job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_import_done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, job, import_job_free);
+    g_task_run_in_thread(task, import_thread);
+    return NULL;
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -2385,14 +2637,8 @@ clawt_daemon_handle_agent(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "id");
         const gchar *from = clawt_ipc_payload_string(payload, "from");
         const gchar *mode_nick = clawt_ipc_payload_string(payload, "mode");
-        gboolean keep_git = clawt_ipc_payload_boolean(payload, "keep_git",
-                                                       FALSE);
-        ClawtImportMode mode = CLAWT_IMPORT_COPY;
-        g_autofree gchar *source = NULL;
-        g_autofree gchar *workspace = NULL;
-        g_autofree gchar *detail = NULL;
-        ClawtAgentConfig *created;
-        guint copied = 0;
+        ImportJob *job;
+        ClawtAgentConfig *probe;
 
         if (agent_id == NULL || from == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -2411,126 +2657,44 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "mode must be copy, link or git");
 
-        mode = clawt_import_mode_from_nick(mode_nick);
-
-        /*
-         * A git import names a URL rather than a directory, so the
-         * directory check belongs to the two modes that take one --
-         * clawt_workspace_adopt() makes it, where it can say which kind
-         * of thing was expected.
-         */
-        source = g_strdup(from);
-
         if (clawt_agent_manager_get(self->agents, agent_id) != NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
                                        "there is already an agent with that "
                                        "id");
 
-        /*
-         * The config entry first, so the workspace path is whatever
-         * clawtilla would have chosen -- an import is an agent like any
-         * other afterwards, not one that remembers where it came from.
-         */
-        created = clawt_config_add_agent(self->config, agent_id, &error);
+        if (self->importing != NULL &&
+            g_hash_table_contains(self->importing, agent_id))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
+                                       "an import of that id is already "
+                                       "running");
 
-        if (created == NULL)
+        /*
+         * Where the workspace goes, asked of the config the way the
+         * agent will be: the entry is added, read and taken out again.
+         * It is added for real only once the workspace is in place
+         * (import_finish()), so a copy that takes minutes never leaves
+         * a half-imported agent in the config for a save to write out.
+         */
+        probe = clawt_config_add_agent(self->config, agent_id, &error);
+
+        if (probe == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        workspace = clawt_agent_config_get_workspace(created);
+        job = g_new0(ImportJob, 1);
+        job->agent_id = g_strdup(agent_id);
+        job->source = g_strdup(from);
+        job->mode = clawt_import_mode_from_nick(mode_nick);
+        job->keep_git = clawt_ipc_payload_boolean(payload, "keep_git", FALSE);
+        job->workspace = clawt_agent_config_get_workspace(probe);
+        clawt_config_remove_agent(self->config, agent_id);
 
-        if (!clawt_workspace_adopt(mode, source, workspace, keep_git,
-                                   &copied, &detail, &error)) {
-            clawt_config_remove_agent(self->config, agent_id);
-            return clawt_ipc_error_new(request, error->code, error->message);
+        if (job->workspace == NULL) {
+            import_job_free(job);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "that agent would have no workspace");
         }
 
-        /*
-         * Anything the source said about itself that clawtilla owns
-         * too. A standalone libreclaw instance keeps its provider and
-         * model in its own config.yaml, and an import that dropped them
-         * would quietly move the agent onto the fleet defaults.
-         */
-        {
-            g_autofree gchar *imported = g_build_filename(workspace,
-                                                          "config.yaml", NULL);
-
-            clawt_config_adopt_libreclaw(created, imported);
-        }
-
-        /*
-         * And the persona it already had.
-         *
-         * clawtilla names its identity files in org, a workspace from
-         * anywhere else names them in markdown, and the two sets do not
-         * collide -- so the copy above brought a complete persona across
-         * and the scaffolder then wrote a blank .org beside every file
-         * of it. The agent loaded the blanks: an import that succeeded,
-         * reported every file copied, and produced something wearing the
-         * right name with "/(fill in)/" where its character should be.
-         *
-         * Only when nothing was configured. An id and a persona given on
-         * the import frame are the caller's, not ours to overrule.
-         */
-        if (!clawt_agent_config_has_key(created, "persona.identity_files")) {
-            g_auto(GStrv) adopted =
-                clawt_workspace_detect_identity_files(workspace);
-
-            if (adopted != NULL && adopted[0] != NULL) {
-                g_autofree gchar *joined = g_strjoinv(", ", adopted);
-
-                clawt_agent_config_set_string_list(
-                    created, "persona.identity_files",
-                    (const gchar *const *)adopted);
-
-                g_message("import: '%s' already had a persona; loading %s "
-                          "rather than scaffolding blanks beside it",
-                          agent_id, joined);
-            }
-        }
-
-        if (!clawt_config_save(self->config, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        /*
-         * The same two steps agent.create takes.  Saving the config is
-         * not enough to make an agent exist: the manager builds its
-         * agents from a reloaded config, and without this the import
-         * succeeded, wrote everything correctly, and then did not
-         * appear in `agent list`.
-         */
-        if (!clawt_daemon_reload_after_save(self, on_imported_reloaded,
-                                            g_strdup(agent_id), g_free,
-                                            &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_string_value(builder, agent_id);
-        json_builder_set_member_name(builder, "workspace");
-        json_builder_add_string_value(builder, workspace);
-        json_builder_set_member_name(builder, "files");
-        json_builder_add_int_value(builder, copied);
-        json_builder_set_member_name(builder, "mode");
-        json_builder_add_string_value(builder,
-                                      clawt_import_mode_nth_nick(mode));
-
-        /*
-         * What actually happened, in a sentence.
-         *
-         * Two of the three modes have an outcome the client could not
-         * predict -- a git import is a submodule only where the
-         * workspace root is inside a repository -- and the difference
-         * between a workspace somebody's `git status` tracks and one it
-         * does not is worth saying rather than leaving to be discovered.
-         */
-        if (detail != NULL) {
-            json_builder_set_member_name(builder, "detail");
-            json_builder_add_string_value(builder, detail);
-        }
-
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return import_answer(self, request, job);
     }
 
     if (g_strcmp0(kind, "agent.forget") == 0) {
