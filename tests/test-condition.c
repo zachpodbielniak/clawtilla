@@ -1967,6 +1967,48 @@ test_routine_test_does_not_wake(void)
 	fix_teardown(&fix);
 }
 
+/*
+ * VENTURE #447: `routine test` on a routine with no `when` never
+ * answered.  The plan failed with no error, g_task_return_error() was
+ * handed NULL and returned nothing, and the deferred reply was never
+ * sent.  The plan says why now, in the tool's words, and an unknown id
+ * says there is no such routine.
+ */
+static void
+test_routine_test_refuses_in_words(void)
+{
+	Fix fix;
+	GError *error = NULL;
+	JsonNode *node;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: simple\n"
+		"    agent: researcher\n"
+		"    instructions: \"Say hi.\"\n"
+		"    schedule: daily\n"
+		"    at: \"09:00\"\n",
+		FALSE);
+
+	node = clawt_routine_runner_test(fix.runner, "simple", NULL, NULL,
+	                                 &error);
+	g_assert_null(node);
+	g_assert_nonnull(error);
+	g_assert_cmpstr(error->message, ==,
+	                "simple is not a conditional routine");
+	g_clear_error(&error);
+
+	node = clawt_routine_runner_test(fix.runner, "nope", NULL, NULL,
+	                                 &error);
+	g_assert_null(node);
+	g_assert_true(g_error_matches(error, CLAWT_ERROR,
+	                              CLAWT_ERROR_NOT_FOUND));
+	g_assert_cmpstr(error->message, ==, "there is no routine nope");
+	g_clear_error(&error);
+
+	fix_teardown(&fix);
+}
+
 static void
 test_once_and_the_daily_cap(void)
 {
@@ -2197,6 +2239,8 @@ main(
 	                test_errors_raise_an_incident_and_do_not_wake);
 	g_test_add_func("/condition/persists", test_state_survives_a_new_runner);
 	g_test_add_func("/condition/test-verb", test_routine_test_does_not_wake);
+	g_test_add_func("/condition/test-verb-refuses-in-words",
+	                test_routine_test_refuses_in_words);
 	g_test_add_func("/condition/once-and-cap", test_once_and_the_daily_cap);
 
 	return g_test_run();

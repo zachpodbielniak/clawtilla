@@ -957,6 +957,12 @@ test_plan(ClawtRoutineRunner *self, const gchar *routine_id, JsonNode *when,
 		routine = clawt_config_get_routine(self->config, routine_id);
 
 	if (when == NULL) {
+		if (routine == NULL && routine_id != NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "there is no routine %s", routine_id);
+			return FALSE;
+		}
+
 		if (routine == NULL) {
 			g_set_error_literal(error, CLAWT_ERROR,
 			                    CLAWT_ERROR_INVALID_ARGUMENT,
@@ -964,10 +970,23 @@ test_plan(ClawtRoutineRunner *self, const gchar *routine_id, JsonNode *when,
 			return FALSE;
 		}
 
+		/*
+		 * A routine with no `when` has no tree, and
+		 * clawt_condition_from_routine() says so with a NULL and no
+		 * error -- which reached g_task_return_error() as NULL, returned
+		 * nothing, and left the deferred reply unsent: `routine test`
+		 * hung for ever (VENTURE #447).  Said in the tool's words.
+		 */
 		plan->tree = clawt_condition_from_routine(routine, error);
 
-		if (plan->tree == NULL)
+		if (plan->tree == NULL) {
+			if (error != NULL && *error == NULL)
+				g_set_error(error, CLAWT_ERROR,
+				            CLAWT_ERROR_INVALID_ARGUMENT,
+				            "%s is not a conditional routine",
+				            routine_id);
 			return FALSE;
+		}
 	} else {
 		plan->tree = clawt_condition_parse_json(when, "when", error);
 
