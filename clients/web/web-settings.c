@@ -4013,24 +4013,14 @@ fleet_content(ClawtWebApp *app)
     JsonObject *hold = clawt_web_member_object(clawt_web_root(reply), "hold");
     gboolean held = hold != NULL &&
                     clawt_web_member_bool(hold, "held", FALSE);
-    gint64 draining = (hold != NULL)
-        ? clawt_web_member_int(hold, "draining", 0) : 0;
     g_autoptr(HtmxDiv) card = clawt_web_card("Hold", NULL);
     HtmxElement *body = clawt_web_card_body(card);
 
-    if (!held) {
-        clawt_web_add(body, clawt_web_row("State", "running"));
-    } else if (draining > 0) {
-        g_autofree gchar *text = g_strdup_printf(
-            "draining -- %" G_GINT64_FORMAT " turn(s) still in flight",
-            draining);
+    {
+        /* The one spelling (clawt_hold_state_line(), VENTURE #448). */
+        g_autofree gchar *text = clawt_hold_state_line(held ? hold : NULL);
 
         clawt_web_add(body, clawt_web_row("State", text));
-    } else {
-        clawt_web_add(body,
-                      clawt_web_row("State",
-                                    "held, nothing in flight -- safe to "
-                                    "restart"));
     }
 
     clawt_web_add(body, clawt_web_row(

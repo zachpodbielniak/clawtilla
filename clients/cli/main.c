@@ -16556,14 +16556,9 @@ cmd_status(int argc, char *argv[])
         JsonObject *hold = json_object_get_object_member(status, "hold");
 
         if (json_object_get_boolean_member(hold, "held")) {
-            gint64 draining = json_object_get_int_member(hold, "draining");
+            g_autofree gchar *line = clawt_hold_state_line(hold);
 
-            if (draining > 0)
-                g_print("hold:      draining -- %" G_GINT64_FORMAT
-                        " turn(s) still in flight\n", draining);
-            else
-                g_print("hold:      held, nothing in flight -- safe to "
-                        "restart\n");
+            g_print("hold:      %s\n", line);
         }
     }
 
@@ -16679,8 +16674,22 @@ cmd_hold(int argc, char *argv[])
 
     hold = json_object_get_object_member(json_node_get_object(reply), "hold");
 
+    /*
+     * A plain resume releases the fleet's hold and leaves named ones in
+     * place; saying "anything queued goes out now" over a hold that
+     * still stands was wrong about those agents (VENTURE #448).
+     */
     if (!pausing) {
-        g_print("Resumed. Anything queued goes out now, in order.\n");
+        if (json_object_get_boolean_member_with_default(hold, "held",
+                                                        FALSE)) {
+            g_autofree gchar *line = clawt_hold_state_line(hold);
+
+            g_print("Resumed what you named; a hold still stands: %s.\n"
+                    "`clawtilla resume <agent>` releases one, `clawtilla "
+                    "resume --all` every one.\n", line);
+        } else {
+            g_print("Resumed. Anything queued goes out now, in order.\n");
+        }
         return EXIT_SUCCESS;
     }
 
@@ -16694,14 +16703,20 @@ cmd_hold(int argc, char *argv[])
      * handler must not, and neither should a command somebody may want
      * to walk away from.
      */
-    if (draining > 0)
-        g_print("Held. Draining: %" G_GINT64_FORMAT " turn(s) still in "
-                "flight.\nRun `clawtilla status` until it reaches zero; "
-                "queued work stays queued.\n", draining);
-    else
+    if (json_object_get_boolean_member_with_default(hold, "safe_to_restart",
+                                                    FALSE))
         g_print("Held, with nothing in flight. It is safe to restart; "
                 "queued work stays queued and\nwhat was running comes "
                 "back by itself.\n");
+    else if (draining > 0)
+        g_print("Held. Draining: %" G_GINT64_FORMAT " turn(s) still in "
+                "flight.\nRun `clawtilla status` until it reaches zero; "
+                "queued work stays queued.\n", draining);
+    else {
+        g_autofree gchar *line = clawt_hold_state_line(hold);
+
+        g_print("Held: %s.\n", line);
+    }
 
     return EXIT_SUCCESS;
 }

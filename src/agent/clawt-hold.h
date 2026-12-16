@@ -14,6 +14,7 @@
 #endif
 
 #include <glib-object.h>
+#include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
 
@@ -197,6 +198,25 @@ GPtrArray *clawt_hold_get_running(ClawtHold *self);
  *   names nobody by design
  */
 GPtrArray *clawt_hold_held_agents(ClawtHold *self);
+
+/**
+ * clawt_hold_state_line:
+ * @hold: (nullable): the `hold` member of `control.status`,
+ *   `control.pause` or `control.resume`
+ *
+ * One line saying what the hold is and whether a restart is safe, in the
+ * one spelling every client uses.  Safe only when the daemon says
+ * `safe_to_restart`: the whole fleet held and no turn running anywhere.
+ * A hold on named agents says which, and that it is not the fleet --
+ * pausing one idle agent while another was mid-turn said "safe to
+ * restart" (VENTURE #448).  A daemon older than 0.92.2 sends no
+ * `safe_to_restart`, and is never told safe.
+ *
+ * Returns: (transfer full): the line
+ *
+ * Since: 0.92.2
+ */
+gchar *clawt_hold_state_line(JsonObject *hold);
 
 /**
  * clawt_hold_label:

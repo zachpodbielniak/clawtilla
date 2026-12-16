@@ -496,3 +496,52 @@ clawt_hold_label(gboolean held, gboolean draining)
      */
     return g_strdup(draining ? "draining" : "held");
 }
+
+gchar *
+clawt_hold_state_line(JsonObject *hold)
+{
+    g_autoptr(GString) names = g_string_new(NULL);
+    JsonArray *agents = NULL;
+    gint64 draining;
+    gint64 in_flight;
+    gboolean fleet;
+    guint i;
+
+    if (hold == NULL ||
+        !json_object_get_boolean_member_with_default(hold, "held", FALSE))
+        return g_strdup("running");
+
+    draining = json_object_get_int_member_with_default(hold, "draining", 0);
+    in_flight = json_object_get_int_member_with_default(hold, "in_flight",
+                                                        draining);
+    fleet = json_object_get_boolean_member_with_default(hold, "fleet", FALSE);
+
+    if (json_object_has_member(hold, "agents") &&
+        JSON_NODE_HOLDS_ARRAY(json_object_get_member(hold, "agents")))
+        agents = json_object_get_array_member(hold, "agents");
+
+    for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
+        if (names->len > 0)
+            g_string_append(names, ", ");
+        g_string_append(names, json_array_get_string_element(agents, i));
+    }
+
+    if (json_object_get_boolean_member_with_default(hold, "safe_to_restart",
+                                                    FALSE))
+        return g_strdup("held, nothing in flight -- safe to restart");
+
+    if (draining > 0)
+        return g_strdup_printf("draining -- %" G_GINT64_FORMAT
+                               " held turn(s) still in flight", draining);
+
+    if (!fleet)
+        return g_strdup_printf(
+            "held by name (%s), not the fleet -- not safe to restart: "
+            "%" G_GINT64_FORMAT " other turn(s) in flight, and other agents "
+            "can start more; pause the fleet first",
+            names->len > 0 ? names->str : "?", in_flight);
+
+    return g_strdup_printf("held -- not safe to restart yet: %"
+                           G_GINT64_FORMAT " turn(s) still in flight",
+                           in_flight);
+}

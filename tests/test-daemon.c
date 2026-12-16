@@ -11570,6 +11570,70 @@ test_a_huge_message_does_not_hold_the_loop(void)
 }
 
 /*
+ * VENTURE #448: pausing one idle agent while another was mid-turn said
+ * "safe to restart", and a restart then cut the other agent's turn.  A
+ * hold reports every turn in flight; safe is the whole fleet held with
+ * none running; a named hold says so, by name.
+ */
+static void
+test_a_named_hold_is_never_safe_to_restart(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) paused = NULL;
+    g_autoptr(JsonNode) status = NULL;
+    g_autoptr(JsonNode) fleet = NULL;
+    g_autoptr(JsonNode) quiet = NULL;
+    g_autofree gchar *named_line = NULL;
+    g_autofree gchar *fleet_line = NULL;
+    g_autofree gchar *dm = clawt_room_manager_direct_id("alpha", "user");
+    ClawtLinkServer *links;
+    JsonObject *hold;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    links = clawt_daemon_get_link_server(fixture.daemon);
+
+    /* alpha is mid-turn. */
+    clawt_agent_deliver_turn(clawt_agent_manager_get(
+                                 clawt_daemon_get_agents(fixture.daemon),
+                                 "alpha"),
+                             dm, 0, TRUE, "user", NULL);
+    g_signal_emit_by_name(links, "typing", "alpha", dm, TRUE);
+
+    paused = request(&fixture, "control.pause", "{\"agent\":\"beta\"}");
+    g_assert_false(clawt_ipc_frame_is_error(paused));
+    hold = json_object_get_object_member(clawt_ipc_frame_get_payload(paused),
+                                         "hold");
+    g_assert_false(json_object_get_boolean_member(hold, "safe_to_restart"));
+    g_assert_cmpint(json_object_get_int_member(hold, "in_flight"), ==, 1);
+    named_line = clawt_hold_state_line(hold);
+    g_assert_nonnull(strstr(named_line, "not safe to restart"));
+    g_assert_nonnull(strstr(named_line, "beta"));
+
+    status = request(&fixture, "control.status", NULL);
+    hold = json_object_get_object_member(clawt_ipc_frame_get_payload(status),
+                                         "hold");
+    g_assert_false(json_object_get_boolean_member(hold, "safe_to_restart"));
+
+    /* The fleet held, alpha still running: not yet. */
+    fleet = request(&fixture, "control.pause", NULL);
+    hold = json_object_get_object_member(clawt_ipc_frame_get_payload(fleet),
+                                         "hold");
+    g_assert_false(json_object_get_boolean_member(hold, "safe_to_restart"));
+
+    /* alpha's turn ends: now it is. */
+    g_signal_emit_by_name(links, "typing", "alpha", dm, FALSE);
+    quiet = request(&fixture, "control.status", NULL);
+    hold = json_object_get_object_member(clawt_ipc_frame_get_payload(quiet),
+                                         "hold");
+    g_assert_true(json_object_get_boolean_member(hold, "safe_to_restart"));
+    fleet_line = clawt_hold_state_line(hold);
+    g_assert_cmpstr(fleet_line, ==, "held, nothing in flight -- safe to restart");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19215,6 +19279,8 @@ main(int argc, char *argv[])
                     test_a_malformed_decision_dismiss_is_refused);
     g_test_add_func("/daemon/malformed/routine-save",
                     test_a_malformed_routine_save_is_refused);
+    g_test_add_func("/daemon/a-named-hold-is-never-safe-to-restart",
+                    test_a_named_hold_is_never_safe_to_restart);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

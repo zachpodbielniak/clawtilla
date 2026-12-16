@@ -114,7 +114,7 @@ A reload or `agent set` can succeed and still leave an agent on its old file: th
 ## Pause and resume (before any restart)
 
 ```bash
-clawtilla pause [agent]        # stop delivery; running turns finish; nothing is killed
+clawtilla pause                # the FLEET before a restart; `pause <agent>` holds one and is never "safe"
 clawtilla status               # wait for "held, nothing in flight -- safe to restart"
 systemctl --user restart clawtilla
 clawtilla resume [agent]       # queued work goes out in order

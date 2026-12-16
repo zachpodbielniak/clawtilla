@@ -122,8 +122,8 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 
 ## Pause the fleet and resume (and restart the daemon safely)
 
-1. `clawtilla pause` (or `clawtilla pause <agent>`): delivery stops, running turns finish.
-2. `clawtilla status` until draining reaches zero; queued work stays queued.
+1. `clawtilla pause` -- the FLEET, not one agent: a named pause (`clawtilla pause <agent>`) leaves every other agent working, so a restart would cut their turns. Delivery stops, running turns finish.
+2. `clawtilla status` until it says `safe to restart` (the daemon's `safe_to_restart`: fleet held, no turn in flight anywhere); queued work stays queued.
 3. Restart if needed: `systemctl --user restart clawtilla` (the unit from `clawtilla --generate-systemd-service`).
 4. `clawtilla resume`.
 

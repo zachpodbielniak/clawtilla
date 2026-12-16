@@ -141,6 +141,32 @@ clawt_daemon_hold_describe(ClawtDaemon *self, JsonBuilder *builder)
     json_builder_set_member_name(builder, "draining");
     json_builder_add_int_value(builder, (gint64)draining);
 
+    /*
+     * And the whole fleet's, because "safe to restart" is a question
+     * about every turn, not the held ones: pausing one idle agent while
+     * another was mid-turn reported safe, and a restart then cut the
+     * other's turn (VENTURE #448).  Safe only when the fleet itself is
+     * held -- nothing new can start -- and nothing runs anywhere.
+     */
+    {
+        GPtrArray *agents = self->agents != NULL
+            ? clawt_agent_manager_list(self->agents) : NULL;
+        guint in_flight = 0;
+        guint i;
+
+        for (i = 0; agents != NULL && i < agents->len; i++)
+            if (clawt_agent_get_busy(g_ptr_array_index(agents, i)))
+                in_flight++;
+
+        json_builder_set_member_name(builder, "in_flight");
+        json_builder_add_int_value(builder, (gint64)in_flight);
+
+        json_builder_set_member_name(builder, "safe_to_restart");
+        json_builder_add_boolean_value(
+            builder, self->hold != NULL && clawt_hold_is_fleet(self->hold) &&
+                     in_flight == 0);
+    }
+
     if (self->hold != NULL) {
         g_autoptr(GPtrArray) named = clawt_hold_held_agents(self->hold);
         guint i;

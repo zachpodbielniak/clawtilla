@@ -94,7 +94,11 @@ either a fleet that is always broken or a fleet that is always fine.
 
 ~control.status~ also carries a ~hold~ object, and ~control.pause~ and
 ~control.resume~ answer with the same one: ~held~, ~fleet~, ~draining~,
-~since~ and ~agents~.
+~in_flight~, ~safe_to_restart~, ~since~ and ~agents~.  ~draining~ counts the
+held agents' turns still running; ~in_flight~ every agent's (since 0.92.2);
+~safe_to_restart~ is true only when the fleet itself is held and
+~in_flight~ is zero.  A named hold is never safe: the agents it does not
+name go on starting turns.  Clients word it with ~clawt_hold_state_line()~.
 
 It is present whether or not anything is held, because it is the answer
 to "is it safe to restart" -- a client inferring that from an absent

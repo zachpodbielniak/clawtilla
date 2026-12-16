@@ -417,10 +417,11 @@ unbounded and unknowable at the moment you press the button.
 
 #+begin_src bash
 clawtilla pause              # the whole fleet
-clawtilla pause researcher   # one agent
-clawtilla status             # until draining reaches zero
+clawtilla status             # until it says "safe to restart"
 systemctl --user restart clawtilla
 #+end_src
+
+Pause the *fleet* before a restart.  =clawtilla pause researcher= holds one agent -- its deliveries stop, its turn finishes -- but every other agent goes on taking work, and a restart cuts whatever they are running.  Until 0.92.2 the daemon still called that "safe to restart" once the held agent was idle, and following the old steps here killed every other agent's turn (VENTURE #448).  Now ~status~ and ~pause~ say a named hold is not the fleet and how many turns run elsewhere, and "safe to restart" is said only with the whole fleet held and no turn running anywhere.  A plain ~clawtilla resume~ releases the fleet's hold and says which named holds it left in place; ~resume --all~ releases every one.
 
 There is no third step.  The hold and the set of agents that were
 running are written to =<state_dir>/hold.yaml=, so the restart brings
