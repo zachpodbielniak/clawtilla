@@ -3362,6 +3362,17 @@ void clawt_daemon_rehearsal_set_clone_delay(guint milliseconds);
  *
  * Returns: %TRUE when a notice was queued to be recorded
  */
+/*
+ * clawt_daemon_notices_forget_agent:
+ *
+ * Dismisses every notice of @agent_id's still showing, on the store
+ * writer -- for an agent that has left the fleet, whose notices would
+ * otherwise sit unread in every client for good (VENTURE #440).
+ * Dismissed, not deleted: the list is a record.
+ */
+void clawt_daemon_notices_forget_agent(ClawtDaemon *self,
+                                       const gchar *agent_id);
+
 gboolean clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event,
                                      gint64 now);
 

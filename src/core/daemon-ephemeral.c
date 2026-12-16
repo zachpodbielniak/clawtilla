@@ -518,8 +518,8 @@ clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
     clawt_config_remove_ephemeral_agent(self->config, agent_id);
     if (!clawt_daemon_ephemeral_save(self, error))
         return FALSE;
+    /* agent.removed: on_agent_removed_announce(), for every removal */
     clawt_agent_manager_load(self->agents, NULL);
-    clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
     return TRUE;
 }
 

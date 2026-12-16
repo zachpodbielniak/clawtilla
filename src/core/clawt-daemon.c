@@ -1966,6 +1966,34 @@ on_agent_removed_close_socket(ClawtAgentManager *manager,
 }
 
 /*
+ * An agent left the fleet: said once, here, for every way it can leave.
+ *
+ * `agent.removed` used to be published by each caller that removed one
+ * -- agent.remove, a reaped helper, a skill test's scratch agent, a
+ * rehearsal's copy -- and by nothing when a reload dropped an agent from
+ * a hand-edited config, which is how an agent is renamed.  So a client
+ * with the old id open kept asking for it ("no agent '<old>'"), and its
+ * notices stayed unread in every client for good (VENTURE #440).  Every
+ * one of those goes through the manager's reload, so this is the one
+ * place: the event, and the agent's open notices dismissed.
+ */
+static void
+on_agent_removed_announce(ClawtAgentManager *manager,
+                          const gchar       *agent_id,
+                          gpointer           user_data)
+{
+    ClawtDaemon *self = CLAWT_DAEMON(user_data);
+
+    (void)manager;
+
+    if (self->degraded_said != NULL)
+        g_hash_table_remove(self->degraded_said, agent_id);
+
+    clawt_daemon_notices_forget_agent(self, agent_id);
+    clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
+}
+
+/*
  * Whether an agent entering DEGRADED now is a repeat nobody should be
  * told about again: inside notices.degraded_cooldown_seconds of the last
  * time it was, or while the daemon is in its stop drain.
@@ -11021,6 +11049,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      */
     g_signal_connect(self->agents, "agent-removed",
                      G_CALLBACK(on_agent_removed_close_socket), self);
+    g_signal_connect(self->agents, "agent-removed",
+                     G_CALLBACK(on_agent_removed_announce), self);
     clawt_daemon_tasks_watch_waits(self);
     g_signal_connect(self->tasks, "task-changed",
                      G_CALLBACK(on_task_changed), self);

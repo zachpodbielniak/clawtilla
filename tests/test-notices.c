@@ -1194,6 +1194,71 @@ test_a_flapping_agent_is_one_notice(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #440: an agent dropped from the config by a reload -- which is
+ * how an agent is renamed -- left its notices unread in every client for
+ * good, and nothing published agent.removed, so a client with it open
+ * kept asking for it.  Now: its open notices are dismissed, the other
+ * agent's stay, and agent.removed goes out once.
+ */
+static void
+count_removed(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+    (void)bus;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "agent.removed") == 0 &&
+        g_strcmp0(clawt_event_get_subject(event), "zed") == 0)
+        (*(guint *)user_data)++;
+}
+
+static void
+test_a_removed_agent_takes_its_notices(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml = NULL;
+    JsonArray *notices;
+    guint removed = 0;
+    gulong counter;
+
+    fixture_setup(&fixture);
+    publish(&fixture, "turn.timed_out", "alpha", NULL, NULL);
+    publish(&fixture, "agent.state", "zed", "state", "degraded");
+    settle(&fixture);
+
+    yaml = g_strdup_printf(
+        "daemon:\n"
+        "  tailscale: false\n"
+        "  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/daemon.sock\"\n"
+        "  automation_dir: \"%s/pods\"\n"
+        "skills:\n  dir: \"%s/skills\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "notices:\n  keep: 3\n"
+        "agents:\n  - id: alpha\n",
+        fixture.dir, fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+    g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, NULL));
+
+    counter = g_signal_connect(fixture.daemon->bus, "event",
+                               G_CALLBACK(count_removed), &removed);
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+    g_signal_handler_disconnect(fixture.daemon->bus, counter);
+
+    g_assert_cmpuint(removed, ==, 1);
+
+    reply = request(&fixture, "notice.list", NULL);
+    notices = json_object_get_array_member(payload_of(reply), "notices");
+    g_assert_cmpuint(json_array_get_length(notices), ==, 1);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(notices, 0), "agent"),
+                    ==, "alpha");
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1221,6 +1286,8 @@ main(int argc, char *argv[])
                     test_sources_leave_a_muted_agent_out);
     g_test_add_func("/notices/daemon/a-flapping-agent-is-one-notice",
                     test_a_flapping_agent_is_one_notice);
+    g_test_add_func("/notices/daemon/a-removed-agent-takes-its-notices",
+                    test_a_removed_agent_takes_its_notices);
     g_test_add_func("/notices/daemon/notify-skips-muted",
                     test_notify_skips_a_muted_agent);
     g_test_add_func("/notices/daemon/long-result-notified-whole",

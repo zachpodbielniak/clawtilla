@@ -278,8 +278,8 @@ scratch_remove(
 
 	if (self->config != NULL &&
 	    clawt_config_remove_scratch_agent(self->config, agent_id)) {
+		/* agent.removed: on_agent_removed_announce() */
 		clawt_agent_manager_load(self->agents, NULL);
-		clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
 	}
 }
 

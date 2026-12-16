@@ -1537,8 +1537,8 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 
 	if (self->config != NULL &&
 	    clawt_config_remove_scratch_agent(self->config, copy->copy)) {
+		/* agent.removed: on_agent_removed_announce() */
 		clawt_agent_manager_load(self->agents, NULL);
-		clawt_event_bus_emit(self->bus, "agent.removed", copy->copy);
 	}
 
 	g_ptr_array_remove(r->copies, copy);

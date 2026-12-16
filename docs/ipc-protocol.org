@@ -2905,7 +2905,7 @@ Subscribers receive:
    "detail":{"from":"chief-of-staff"}}}
 #+end_src
 
-Every kind published, by subject:
+Every kind published, by subject.  ~agent.removed~ goes out once for every way an agent leaves the fleet, a reload of a hand-edited config included -- which is how an agent is renamed -- and the agent's open notices are dismissed with it (VENTURE #440); ~agent.state~ carries =repeat: true= for a degraded entry inside =notices.degraded_cooldown_seconds=.
 
 | Subject | Kinds |
 |---------+-------|

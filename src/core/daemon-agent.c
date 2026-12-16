@@ -3024,8 +3024,8 @@ clawt_daemon_handle_agent(
         clawt_observer_drop_agent(self->observer, agent_id);
         clawt_takeover_clear_agent(self->takeover, agent_id);
 
+        /* agent.removed: on_agent_removed_announce(), for every removal */
         clawt_agent_manager_load(self->agents, NULL);
-        clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
 
         /* its helpers are the chief's now, with a notice, not reaped */
         clawt_daemon_ephemeral_reparent(self, agent_id);

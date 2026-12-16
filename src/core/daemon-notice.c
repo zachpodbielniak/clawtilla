@@ -540,6 +540,21 @@ clawt_daemon_notices_record(ClawtDaemon *self, ClawtEvent *event, gint64 now)
     return TRUE;
 }
 
+void
+clawt_daemon_notices_forget_agent(ClawtDaemon *self, const gchar *agent_id)
+{
+    NoticeJob *job;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->notices == NULL || agent_id == NULL || *agent_id == '\0')
+        return;
+
+    job = notice_job_new(NOTICE_JOB_CLEAR);
+    job->agent = g_strdup(agent_id);
+    notice_job_start(self, job, NULL);
+}
+
 static void
 on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
