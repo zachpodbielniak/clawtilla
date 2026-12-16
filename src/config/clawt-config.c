@@ -264,6 +264,32 @@ schema_default_for(const gchar *key)
 }
 
 /*
+ * A scalar's text, or NULL when there is none -- absent, null, or empty.
+ *
+ * Empty is absent.  Until yaml-glib 6d20852 a quoted "" parsed as null,
+ * so `model: ""` in clawtilla.yaml -- the spelling the generated config
+ * uses for every string left at an empty default -- has always meant
+ * "not set": an agent's empty model fell back to defaults.model and an
+ * empty ack_check_model to the schema's.  yaml-glib now reads it as the
+ * empty string YAML 1.2 says it is, and without this every such key
+ * would stop its fallback and hand "" on, down to an agent rendered with
+ * `model: ""`.  It also makes a value cleared to "" over IPC mean the
+ * same before a restart as after one, which it did not.
+ */
+static const gchar *
+scalar_string(YamlNode *node)
+{
+    const gchar *text;
+
+    if (node == NULL || yaml_node_get_node_type(node) == YAML_NODE_NULL)
+        return NULL;
+
+    text = yaml_node_get_string(node);
+
+    return (text != NULL && text[0] != '\0') ? text : NULL;
+}
+
+/*
  * Reads a mapping member as a string, tolerating absence.
  *
  * yaml_node_get_string() asserts on NULL, and yaml_mapping_get_member()
@@ -281,21 +307,14 @@ member_string(YamlMapping *mapping, const gchar *key)
         return NULL;
 
     node = yaml_mapping_get_member(mapping, key);
-    if (node == NULL || yaml_node_get_node_type(node) == YAML_NODE_NULL)
-        return NULL;
 
-    return yaml_node_get_string(node);
+    return scalar_string(node);
 }
 
 static const gchar *
 lookup_string(YamlNode *root, const gchar *key)
 {
-    YamlNode *node = node_at_path(root, key, FALSE);
-
-    if (node == NULL || yaml_node_get_node_type(node) == YAML_NODE_NULL)
-        return NULL;
-
-    return yaml_node_get_string(node);
+    return scalar_string(node_at_path(root, key, FALSE));
 }
 
 static gboolean

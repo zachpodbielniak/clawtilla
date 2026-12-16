@@ -3786,6 +3786,107 @@ test_renaming_an_agent_follows_every_reference(void)
     g_assert_nonnull(clawt_config_get_agent(config, "impala"));
 }
 
+/*
+ * VENTURE #453: the first write after `--generate-config` dropped every
+ * commented-out option -- 2262 comment lines became 1376 -- because the
+ * YAML library attached a comment block to nothing once a blank line
+ * separated it from the key below.  Fixed in yaml-glib; this is the end
+ * to end check that a write keeps them, in place: the same comment lines
+ * in the same order, and each commented option still under its section.
+ */
+static GPtrArray *
+comment_lines(const gchar *text)
+{
+    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    guint i;
+
+    for (i = 0; lines[i] != NULL; i++) {
+        const gchar *p = lines[i];
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+
+        if (*p == '#')
+            g_ptr_array_add(out, g_strdup(lines[i]));
+    }
+
+    return out;
+}
+
+static void
+test_a_write_keeps_the_starter_configs_comments(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-config-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *generated = clawt_config_schema_render_default();
+    g_autofree gchar *written = NULL;
+    g_autoptr(GPtrArray) before = NULL;
+    g_autoptr(GPtrArray) after = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtConfig *config;
+    guint i;
+
+    g_assert_true(g_file_set_contents(path, generated, -1, NULL));
+
+    config = clawt_config_load(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(clawt_config_add_agent(config, "alpha", &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_config_save(config, &error));
+    g_assert_no_error(error);
+    clawt_config_wait_for_saves(config);
+    g_object_unref(config);
+
+    g_assert_true(g_file_get_contents(path, &written, NULL, NULL));
+    before = comment_lines(generated);
+    after = comment_lines(written);
+
+    g_assert_cmpuint(before->len, >, 1000);
+    g_assert_cmpuint(after->len, ==, before->len);
+
+    /* Same lines, same order, same indentation. */
+    for (i = 0; i < before->len; i++)
+        g_assert_cmpstr(g_ptr_array_index(after, i), ==,
+                        g_ptr_array_index(before, i));
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * An empty string in clawtilla.yaml means "not set", in both quotings.
+ * yaml-glib used to parse a quoted "" as null, so an agent's
+ * `model: ""` or `model: ''` always fell back to the fleet's
+ * defaults.model; since it reads them as the empty string, the config
+ * reader has to say so itself or every such key stops its fallback and
+ * the agent is rendered with an empty model.
+ */
+static void
+test_an_empty_string_is_unset(void)
+{
+    static const gchar *text =
+        "defaults:\n"
+        "  model: opus\n"
+        "agents:\n"
+        "  - id: dq\n"
+        "    model:\n"
+        "      model: \"\"\n"
+        "  - id: sq\n"
+        "    model:\n"
+        "      model: ''\n";
+    g_autoptr(GError) error = NULL;
+    ClawtConfig *config = clawt_config_load_from_string(text, &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "dq"), "model.model"),
+                    ==, "opus");
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "sq"), "model.model"),
+                    ==, "opus");
+    g_object_unref(config);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3973,6 +4074,10 @@ main(int argc, char *argv[])
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
     g_test_add_func("/config/cost-tags", test_the_cost_tags);
+    g_test_add_func("/config/an-empty-string-is-unset",
+                    test_an_empty_string_is_unset);
+    g_test_add_func("/config/a-write-keeps-the-starter-configs-comments",
+                    test_a_write_keeps_the_starter_configs_comments);
     g_test_add_func("/config/rename-agent-follows-every-reference",
                     test_renaming_an_agent_follows_every_reference);
     g_test_add_func("/config/agent-config-outlives-its-config",

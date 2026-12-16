@@ -953,11 +953,24 @@ says nothing; a shadow is a fault and says what it is.
 The GTK client and the CLI write this file back.  Your own notes survive
 the round trip -- yaml-glib gained comment preservation for exactly this.
 
-Comments are attached by line proximity: the run of comment lines
-immediately above a key belongs to that key, and a trailing comment on
-the same line stays there.  A blank line ends a run.  That is the honest
-limitation of the approach and it is the same one every YAML round-tripper
-has.
+Comments are attached by line proximity.  Every comment block between a
+key and the content above it belongs to that key, blank lines between
+the blocks included, and a trailing comment on the same line stays
+there.  The comments after a section's last option, indented as its
+options, stay at the end of that section, and a section whose every
+option is commented out keeps them under it.  So the starter config
+=clawtilla --generate-config= prints comes back from a write with all of
+its commented-out options where they were.  Until 0.92.3 a blank line
+ended a run and the block above it belonged to nothing: the first
+~agent create~ dropped 886 of the starter config's 2262 comment lines,
+every commented-out option among them (VENTURE #453).
+
+What still does not survive: two blank lines in a row come back as one.
+
+An empty string is the same as leaving the key out, however it is
+quoted: =model: ""= and =model: ''= fall back to the fleet's
+=defaults.model= exactly as a missing =model:= does.  The generated
+config writes every string option whose default is empty that way.
 
 Two things change that are worth expecting rather than being surprised
 by.  A key that had *no* comment gains the schema's own explanation when

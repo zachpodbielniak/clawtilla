@@ -200,8 +200,12 @@ append_value(GString *out, const ClawtSchemaEntry *entry)
 
 /*
  * The header every generated file carries.  Says where to make changes,
- * because the obvious thing to do with a config file is edit it, and
- * editing these two in particular is wasted work.
+ * because the obvious thing to do with a config file is edit it.  Which
+ * copy it is decides whether that is right: the checked-in ones are
+ * regenerated, while the one `clawtilla --generate-config` printed for
+ * somebody is theirs.  It used to say "do not edit" outright, and the
+ * starter config then told the same reader to copy it and edit it
+ * (VENTURE #453), so it names both copies now.
  */
 static void
 append_generated_header(GString *out, const gchar *what)
@@ -209,13 +213,15 @@ append_generated_header(GString *out, const gchar *what)
     g_string_append_printf(out,
         "# clawtilla %s\n"
         "#\n"
-        "# GENERATED FILE -- do not edit.\n"
+        "# Generated from the schema, src/config/clawt-config-schema.c, which\n"
+        "# declares every option clawtilla understands.\n"
         "#\n"
-        "# Every option clawtilla understands is declared once, in\n"
-        "# src/config/clawt-config-schema.c.  This file, its sibling, and the\n"
-        "# reference table in docs/ are all produced from that table by\n"
-        "# `make config-files`.  Editing here is lost on the next run, and\n"
-        "# tests/test-config-schema.c fails when these files have drifted.\n"
+        "# The copy you saved as your own config is yours to edit; clawtilla\n"
+        "# keeps your comments and the commented-out options when it writes\n"
+        "# it back.  The copies in the source tree -- data/default-config.yaml,\n"
+        "# data/example-config.yaml and the reference table in docs/ -- are\n"
+        "# not: `make config-files` regenerates them, and\n"
+        "# tests/test-config-schema.c fails when they have drifted.\n"
         "#\n", what);
 }
 

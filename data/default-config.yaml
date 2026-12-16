@@ -1,12 +1,14 @@
 # clawtilla default configuration
 #
-# GENERATED FILE -- do not edit.
+# Generated from the schema, src/config/clawt-config-schema.c, which
+# declares every option clawtilla understands.
 #
-# Every option clawtilla understands is declared once, in
-# src/config/clawt-config-schema.c.  This file, its sibling, and the
-# reference table in docs/ are all produced from that table by
-# `make config-files`.  Editing here is lost on the next run, and
-# tests/test-config-schema.c fails when these files have drifted.
+# The copy you saved as your own config is yours to edit; clawtilla
+# keeps your comments and the commented-out options when it writes
+# it back.  The copies in the source tree -- data/default-config.yaml,
+# data/example-config.yaml and the reference table in docs/ -- are
+# not: `make config-files` regenerates them, and
+# tests/test-config-schema.c fails when they have drifted.
 #
 # A starter config.  Copy to ~/.clawtilla/config.yaml and edit.
 #
