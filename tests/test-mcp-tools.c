@@ -5997,6 +5997,50 @@ test_quoted_text_cannot_speak_as_clawtilla(void)
                                       " The following"));
     }
 
+    /*
+     * VENTURE #443: an id the store would refuse is refused here first.
+     * The store's precondition returned FALSE with no error, and the
+     * call read error->message from it -- one forget or pin with no id
+     * crashed the daemon.  Missing, empty and non-string ids, for every
+     * tool that takes one, and add with no content; each is an error
+     * result, and the store still answers afterwards.
+     */
+    {
+        static const gchar *const tools[] = {
+            "clawtilla_memory_forget", "clawtilla_memory_pin",
+            "clawtilla_memory_get"
+        };
+        static const gchar *const bad[] = {
+            "{}", "{\"id\":\"\"}", "{\"id\":7}", "{\"id\":null}",
+            "{\"id\":{}}", "{\"id\":[]}"
+        };
+        g_autoptr(JsonNode) contentless = NULL;
+        g_autoptr(JsonNode) still = NULL;
+        guint t;
+        guint b;
+
+        for (t = 0; t < G_N_ELEMENTS(tools); t++) {
+            for (b = 0; b < G_N_ELEMENTS(bad); b++) {
+                g_autoptr(JsonNode) refused = call_tool(&fixture, "oryx",
+                                                        tools[t], bad[b]);
+
+                text = response_text(refused, &is_error);
+                g_assert_true(is_error);
+                g_assert_nonnull(strstr(text, "id is required"));
+            }
+        }
+
+        contentless = call_tool(&fixture, "oryx", "clawtilla_memory_add",
+                                "{}");
+        text = response_text(contentless, &is_error);
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(text, "content is required"));
+
+        still = call_tool(&fixture, "oryx", "clawtilla_memory_list", "{}");
+        response_text(still, &is_error);
+        g_assert_false(is_error);
+    }
+
     fixture_teardown(&fixture);
 }
 

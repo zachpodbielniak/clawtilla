@@ -13214,6 +13214,28 @@ memory_call_prepare(ClawtMcpTools *self, const gchar *agent_id,
         break;
     }
 
+    /*
+     * The arguments a store refuses with a g_return_val_if_fail() are
+     * refused here first, in words: the store's precondition returns
+     * FALSE without an error, and the run below read error->message from
+     * it -- one call to clawtilla_memory_forget or _pin with no id took
+     * the daemon down (VENTURE #443).  A number or an object is no id.
+     */
+    if ((op == MEMORY_GET || op == MEMORY_FORGET || op == MEMORY_PIN) &&
+        (argument_string(arguments, "id") == NULL ||
+         *argument_string(arguments, "id") == '\0')) {
+        *refusal = g_strdup("id is required: the memory's id, as "
+                            "clawtilla_memory_list or _search shows it.");
+        return NULL;
+    }
+
+    if (op == MEMORY_ADD &&
+        (argument_string(arguments, "content") == NULL ||
+         *argument_string(arguments, "content") == '\0')) {
+        *refusal = g_strdup("content is required: what to remember.");
+        return NULL;
+    }
+
     call = g_new0(MemoryCall, 1);
     call->op = op;
     call->agent_id = g_strdup(agent_id);
@@ -13346,7 +13368,8 @@ memory_call_run(MemoryCall *call)
         if (id == NULL) {
             call->is_error = TRUE;
             call->text = g_strdup_printf("Could not remember that: %s",
-                                         error->message);
+                                         error != NULL ? error->message
+                                                       : "no reason given");
             return;
         }
         call->changed = TRUE;
@@ -13389,7 +13412,8 @@ memory_call_run(MemoryCall *call)
         if (!clawt_memory_store_forget_as(call->store, call->id,
                                           call->agent_id, &error)) {
             call->is_error = TRUE;
-            call->text = g_strdup(error->message);
+            call->text = g_strdup(error != NULL ? error->message
+                                                : "Could not forget that.");
             return;
         }
         call->changed = TRUE;
@@ -13401,7 +13425,8 @@ memory_call_run(MemoryCall *call)
         if (!clawt_memory_store_pin_as(call->store, call->id, call->pinned,
                                        call->agent_id, &error)) {
             call->is_error = TRUE;
-            call->text = g_strdup(error->message);
+            call->text = g_strdup(error != NULL ? error->message
+                                                : "Could not pin that.");
             return;
         }
         call->changed = TRUE;
