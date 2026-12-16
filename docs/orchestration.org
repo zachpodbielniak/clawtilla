@@ -2699,6 +2699,14 @@ Something is looping; wait before sending more.
 Nothing waits and nothing queues.  The send fails, and it is the agent's
 turn that absorbs it.
 
+Work the daemon hands back in the original sender's name -- a stopped
+agent's tasks, re-queued into its mailbox -- is not counted against that
+sender here, nor against the tree, pair and cycle limits.  The sender
+did not send it.  Counted, stopping eight agents at once made the lead
+that had delegated to them pass its limit, and every task past that
+point failed instead of being re-queued (VENTURE #437).  The stall, hop
+and task budget checks still apply to it.
+
 *** task_budget_usd
 
 Charged against the *task* by its id, and against every task above it.

@@ -1364,6 +1364,20 @@ clawt_loop_guard_check_in_room(ClawtLoopGuard  *self,
         return TRUE;
 
     /*
+     * Nor is work the daemon hands back in the original sender's name
+     * (clawt_message_set_redelivery()): the tree budget, the rate and
+     * the cycle window measure what a sender does, and this the sender
+     * did not do.  Counted, it was the delegator's seventh message of
+     * the minute when its workers were stopped together, and the task
+     * failed (VENTURE #437).  It is bounded by the tasks that exist,
+     * each handed back once per stop.  The stall, hop and budget checks
+     * above still apply: a room a person ended stays ended, and a task
+     * that spent its budget is not given more by being handed back.
+     */
+    if (clawt_message_get_redelivery(message))
+        return TRUE;
+
+    /*
      * The tree budget is about cost too -- a request is a turn somebody
      * else takes -- so it sits behind the same gate, and before the two
      * that record.  Resolved once: the check and the count must be

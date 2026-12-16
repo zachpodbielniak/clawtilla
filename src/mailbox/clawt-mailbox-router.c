@@ -1924,7 +1924,12 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
     if (self->guard != NULL) {
         g_autoptr(GError) refusal = NULL;
 		g_autoptr(ClawtMessage) guarded = clawt_message_copy(message);
-		ClawtAgent *asking = pair_request_sender(self, room, message);
+		/*
+		 * A redelivery is not a request its sender made: the pair
+		 * budget measures nothing of it (clawt_message_set_redelivery()).
+		 */
+		ClawtAgent *asking = clawt_message_get_redelivery(message)
+			? NULL : pair_request_sender(self, room, message);
 		gboolean pair_ok = TRUE;
 
 		/*

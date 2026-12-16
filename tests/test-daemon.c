@@ -14783,6 +14783,57 @@ test_a_stop_requeues_its_tasks(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #437: handing a stopped agent's tasks back counted as the
+ * delegator's messages, so past its per-minute rate limit (six) the rest
+ * failed: "'chief' has sent 6 messages in the last minute".  Ten tasks
+ * from one delegator under the reporting fleet's limit of six, one stop:
+ * all ten back to pending, none failed.
+ */
+static void
+test_a_stop_requeues_more_tasks_than_the_rate_limit(void)
+{
+    Fixture fixture;
+    g_autofree gchar *worker = fake_worker_config();
+    g_autofree gchar *extra = g_strconcat(
+        worker, "orchestration:\n  rate_limit_per_minute: 6\n", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) made = g_ptr_array_new();
+    ClawtTaskManager *tasks;
+    guint i;
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+    for (i = 0; i < 10; i++) {
+        g_autofree gchar *prompt = g_strdup_printf("migrate guest %u", i);
+        ClawtTask *task = clawt_task_manager_create(tasks, "chief", "worker",
+                                                    prompt, NULL, NULL);
+
+        g_assert_true(clawt_task_manager_start(tasks,
+                                               clawt_task_get_id(task)));
+        g_ptr_array_add(made, task);
+    }
+
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE));
+
+    for (i = 0; i < made->len; i++) {
+        ClawtTask *task = g_ptr_array_index(made, i);
+
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+        g_assert_true(mailbox_says(&fixture, "worker",
+                                   "You were stopped while you were working "
+                                   "on task", clawt_task_get_id(task), TRUE));
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* ...an agent removed fails its work, with a reason that says so... */
 static void
 test_a_removed_agent_fails_its_tasks(void)
@@ -18442,6 +18493,8 @@ main(int argc, char *argv[])
                     test_stopping_an_agent_ends_its_turn);
     g_test_add_func("/daemon/a-stop-requeues-its-tasks",
                     test_a_stop_requeues_its_tasks);
+    g_test_add_func("/daemon/stop-requeue/more-than-the-rate-limit",
+                    test_a_stop_requeues_more_tasks_than_the_rate_limit);
     g_test_add_func("/daemon/a-removed-agent-fails-its-tasks",
                     test_a_removed_agent_fails_its_tasks);
     g_test_add_func("/daemon/a-long-stop-fails-its-tasks-after-the-limit",

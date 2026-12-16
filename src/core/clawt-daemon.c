@@ -8156,6 +8156,7 @@ rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
 
     message = clawt_message_new(target, sender, body->str);
     clawt_message_set_composed(message, TRUE);
+    clawt_message_set_redelivery(message, TRUE);
     clawt_message_set_task_id(message, clawt_task_get_id(task));
     clawt_message_set_model(message, clawt_task_get_model(task));
     clawt_message_set_depth(message, 0);

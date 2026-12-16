@@ -345,6 +345,34 @@ gboolean clawt_message_get_composed(ClawtMessage *self);
 void clawt_message_set_composed(ClawtMessage *self, gboolean composed);
 
 /**
+ * clawt_message_get_redelivery:
+ * @self: a #ClawtMessage
+ *
+ * Whether the daemon is handing back work already given -- see
+ * clawt_message_set_redelivery().
+ *
+ * Returns: %TRUE for a redelivery the daemon made
+ */
+gboolean clawt_message_get_redelivery(ClawtMessage *self);
+
+/**
+ * clawt_message_set_redelivery:
+ * @self: a #ClawtMessage
+ * @redelivery: %TRUE when the daemon is handing back work it already
+ *   delivered once
+ *
+ * Marks a message the daemon sends under the original sender's name to
+ * give back work that sender already handed out -- a stopped agent's
+ * tasks, re-queued.  The loop guard and the pair budget measure what a
+ * sender does; this is not something the sender did, so it passes them
+ * unmeasured, as the daemon's own notices do.  Eight agents stopped at
+ * once failed every task past the delegator's sixth on its per-minute
+ * rate limit (VENTURE #437).  Held in memory only: never serialised,
+ * never set on anything an agent or a client sent.
+ */
+void clawt_message_set_redelivery(ClawtMessage *self, gboolean redelivery);
+
+/**
  * clawt_message_get_operator_typed:
  * @self: a #ClawtMessage
  *

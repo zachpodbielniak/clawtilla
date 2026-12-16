@@ -37,6 +37,7 @@ struct _ClawtMessage {
     gboolean      invites_reply;
 	gboolean      by_hand;
 	gboolean      composed;
+	gboolean      redelivery;
 	gboolean      one_way;
 	gboolean      operator_typed;
 	gboolean      acknowledged;
@@ -154,6 +155,7 @@ clawt_message_copy(ClawtMessage *self)
     copy->invites_reply = self->invites_reply;
 	copy->by_hand = self->by_hand;
 	copy->composed = self->composed;
+	copy->redelivery = self->redelivery;
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
 	copy->acknowledged = self->acknowledged;
@@ -371,6 +373,23 @@ clawt_message_set_composed(
 ){
 	g_return_if_fail(self != NULL);
 	self->composed = composed;
+}
+
+gboolean
+clawt_message_get_redelivery(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+	return self->redelivery;
+}
+
+void
+clawt_message_set_redelivery(
+	ClawtMessage *self,
+	gboolean      redelivery
+){
+	g_return_if_fail(self != NULL);
+	self->redelivery = redelivery;
 }
 
 ClawtPriority
