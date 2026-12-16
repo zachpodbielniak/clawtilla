@@ -388,14 +388,26 @@ provision_work_run(gpointer data)
 		          (const gchar *)g_ptr_array_index(warnings, w));
 }
 
-/* Takes @job. */
+/*
+ * Takes @job.  Not for an agent whose files agent.rename is moving: the
+ * job writes skill links into its old workspace, and one queued by a
+ * reload during the move would make that directory again beside the
+ * moved one.  The rename's own reload provisions it under the new id.
+ */
 static void
-provision_skills_queued(const gchar *agent_id, ClawtSkillProvisionJob *job)
+provision_skills_queued(ClawtDaemon *self, const gchar *agent_id,
+                        ClawtSkillProvisionJob *job)
 {
 	ProvisionWork *work;
 
 	if (job == NULL)
 		return;
+
+	if (self->renaming != NULL &&
+	    g_hash_table_contains(self->renaming, agent_id)) {
+		clawt_skill_provision_job_free(job);
+		return;
+	}
 
 	work = g_new0(ProvisionWork, 1);
 	work->agent_id = g_strdup(agent_id);
@@ -6181,7 +6193,7 @@ plan_agent_regions(ClawtDaemon      *self,
          * library live, and made there, in order with every other
          * provision of this agent.
          */
-        provision_skills_queued(agent_id,
+        provision_skills_queued(self, agent_id,
             clawt_skill_provision_prepare(self->config, config,
                                           self->skills));
 
@@ -6416,6 +6428,18 @@ clawt_daemon_render_plan_agent(ClawtDaemon           *self,
 
     if (config == NULL || clawt_agent_config_is_shadow(config))
         return FALSE;
+
+    /*
+     * Nor one agent.rename is moving: planning alone queues its skill
+     * links into the old workspace (plan_agent_regions()), and the
+     * rename's own reload plans it again under the new id.
+     */
+    if (self->renaming != NULL &&
+        g_hash_table_contains(self->renaming, agent_id)) {
+        if (destroy != NULL)
+            destroy(data);
+        return FALSE;
+    }
 
     /*
      * Planned here, from the config; written by the render worker

@@ -2553,6 +2553,17 @@ cmd_agent(int argc, char *argv[])
                 json_object_get_int_member_with_default(object, "rooms", 0));
         g_print("  tasks       %" G_GINT64_FORMAT "\n",
                 json_object_get_int_member_with_default(object, "tasks", 0));
+
+        /* Its own container: committed, and the old one kept aside. */
+        if (json_object_has_member(object, "image")) {
+            g_print("  container   its next one is made from %s\n",
+                    member_or(object, "image", "?"));
+            g_print("              the old one is kept as %s; remove it "
+                    "(podman rm %s) once you are happy\n",
+                    member_or(object, "set_aside", "?"),
+                    member_or(object, "set_aside", "?"));
+        }
+
         g_print("Start it with: clawtilla agent start %s\n", new_id);
 
         return EXIT_SUCCESS;

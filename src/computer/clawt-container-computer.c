@@ -119,8 +119,8 @@ G_DEFINE_FINAL_TYPE(ClawtContainerComputer, clawt_container_computer,
  * The system socket is still the answer when running as root, and an
  * explicit `connection` beats both.
  */
-static gchar *
-default_connection(void)
+gchar *
+clawt_container_computer_default_connection(void)
 {
     const gchar *runtime_dir = g_get_user_runtime_dir();
 
@@ -147,7 +147,7 @@ clawt_container_computer_new(const gchar    *agent_id,
     self = g_object_new(CLAWT_TYPE_CONTAINER_COMPUTER, NULL);
     self->bridge = g_object_ref(bridge);
     self->image = g_strdup(image);
-    self->connection = default_connection();
+    self->connection = clawt_container_computer_default_connection();
 
     /*
      * Something long-lived, because a container computer exists to be
@@ -159,12 +159,17 @@ clawt_container_computer_new(const gchar    *agent_id,
     self->command = g_strdup("[\"sleep\", \"infinity\"]");
 
     /* A predictable name, so a container left behind can be found again. */
-    self->name = g_strdup_printf("clawt-%s",
-                                 agent_id != NULL ? agent_id : "agent");
+    self->name = clawt_container_computer_default_name(agent_id);
 
     clawt_computer_bind_agent(CLAWT_COMPUTER(self), agent_id);
 
     return CLAWT_COMPUTER(self);
+}
+
+gchar *
+clawt_container_computer_default_name(const gchar *agent_id)
+{
+    return g_strdup_printf("clawt-%s", agent_id != NULL ? agent_id : "agent");
 }
 
 void

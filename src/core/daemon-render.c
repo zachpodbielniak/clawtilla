@@ -505,6 +505,14 @@ callback_new(ClawtDaemonRenderDone done, gpointer data,
     return callback;
 }
 
+/* Whether @agent_id's files are being moved by agent.rename. */
+static gboolean
+render_skips_renaming(ClawtDaemon *self, const gchar *agent_id)
+{
+    return self->renaming != NULL && agent_id != NULL &&
+           g_hash_table_contains(self->renaming, agent_id);
+}
+
 guint64
 clawt_daemon_render_enqueue(ClawtDaemon           *self,
                             ClawtFilePlan         *plan,
@@ -524,6 +532,20 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
     agent_id = clawt_file_plan_get_agent_id(plan);
     if (agent_id == NULL)
         agent_id = "";
+
+    /*
+     * Not for an agent whose files are moving (agent.rename): a plan
+     * names the old workspace, and written after the move it would make
+     * that directory again beside the moved one -- a render queued by a
+     * reload did, in a test, a write the rename had just moved out from
+     * under.  The rename's own reload renders it under the new id.
+     */
+    if (render_skips_renaming(self, agent_id)) {
+        clawt_file_plan_free(plan);
+        if (destroy != NULL)
+            destroy(data);
+        return clawt_daemon_render_stamp(self);
+    }
 
     g_mutex_lock(&render->lock);
     seq = ++render->seq;
@@ -590,6 +612,14 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     agent_id = g_strdup(clawt_file_plan_get_agent_id(plan));
     if (agent_id == NULL)
         agent_id = g_strdup("");
+
+    /* As clawt_daemon_render_enqueue(): not while its files move. */
+    if (render_skips_renaming(self, agent_id)) {
+        clawt_file_plan_free(plan);
+        if (destroy != NULL)
+            destroy(data);
+        return FALSE;
+    }
 
     callbacks = g_ptr_array_new_with_free_func(callback_release);
 

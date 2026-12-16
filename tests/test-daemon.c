@@ -11021,7 +11021,7 @@ test_avatar_io_keeps_the_loop(void)
  * it comes back under its new id with all of them, and the old id is
  * gone everywhere -- while a 50 ms tick keeps firing, since the files
  * move on the store writer.  Two refusals that need no infrastructure:
- * work waiting in the mailbox, and a container of its own.
+ * work waiting in the mailbox, and a distrobox of its own.
  */
 static void
 test_an_agent_is_renamed(void)
@@ -11043,6 +11043,8 @@ test_an_agent_is_renamed(void)
     g_autofree gchar *old_dm = NULL;
     g_autofree gchar *new_dm = NULL;
     g_autoptr(ClawtMessage) said = NULL;
+    g_autofree gchar *handed = NULL;
+    const gchar *exchange_root;
     ClawtRoomManager *rooms;
     ClawtConfig *config;
     ClawtTask *task;
@@ -11058,7 +11060,7 @@ test_an_agent_is_renamed(void)
                   "    review_by: kudu\n"
                   "  - id: boxed\n"
                   "    computer:\n"
-                  "      type: container\n");
+                  "      type: distrobox\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, &error));
     g_assert_no_error(error);
     clawt_daemon_render_flush(fixture.daemon);
@@ -11066,7 +11068,7 @@ test_an_agent_is_renamed(void)
     config = clawt_daemon_get_config(fixture.daemon);
     rooms = clawt_daemon_get_rooms(fixture.daemon);
 
-    /* Its own machine: refused, nothing moved. */
+    /* A box of its own: refused, nothing moved. */
     boxed = request(&fixture, "agent.rename",
                     "{\"from\":\"boxed\",\"to\":\"crate\"}");
     g_assert_true(clawt_ipc_frame_is_error(boxed));
@@ -11089,6 +11091,17 @@ test_an_agent_is_renamed(void)
                                      "oryx", "kudu", "check the guests",
                                      NULL, NULL);
     g_assert_nonnull(task);
+
+    /* And something it was handed, in its own exchange directory. */
+    g_assert_nonnull(fixture.daemon->exchange);
+    exchange_root = clawt_exchange_get_root(fixture.daemon->exchange);
+    handed = g_build_filename(exchange_root, "kudu", "inbox.txt", NULL);
+    {
+        g_autofree gchar *own = g_path_get_dirname(handed);
+
+        g_assert_cmpint(g_mkdir_with_parents(own, 0700), ==, 0);
+    }
+    g_assert_true(g_file_set_contents(handed, "for kudu\n", -1, NULL));
 
     /* Work waiting in its mailbox: refused until it lands. */
     queued = request(&fixture, "msg.send",
@@ -11163,6 +11176,27 @@ test_an_agent_is_renamed(void)
     g_assert_cmpstr(clawt_message_get_sender_id(
                         g_ptr_array_index(history, 0)), ==, "zebra");
 
+    /* What it was handed. */
+    {
+        g_autofree gchar *moved = g_build_filename(exchange_root, "zebra",
+                                                   "inbox.txt", NULL);
+
+        g_assert_true(g_file_test(moved, G_FILE_TEST_IS_REGULAR));
+        g_assert_false(g_file_test(handed, G_FILE_TEST_EXISTS));
+    }
+
+    /*
+     * The exchange root is every test's in this binary (XDG_DATA_HOME is
+     * set once in main()), and the cap test counts its bytes: what this
+     * one put there goes again.
+     */
+    {
+        g_autofree gchar *own = g_build_filename(exchange_root, "zebra",
+                                                 NULL);
+
+        clawt_test_remove_tree(own);
+    }
+
     /* Its work. */
     g_assert_cmpstr(clawt_task_get_assignee(task), ==, "zebra");
     g_assert_cmpstr(clawt_task_get_origin(task), ==, "oryx");
@@ -11170,6 +11204,198 @@ test_an_agent_is_renamed(void)
     g_source_destroy(ticker);
     g_source_unref(ticker);
     g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A fake podman for the rename (clawt_daemon_rename_set_podman()): logs
+ * every call to @log, connection words included, lists the agent's
+ * container and not its `.before-rename` name, fails `commit` while @fail
+ * exists and fails the listing while `@fail.ps` does.
+ */
+static gchar *
+fake_rename_podman(const gchar *dir, const gchar *log, const gchar *fail)
+{
+    g_autofree gchar *script = g_build_filename(dir, "podman", NULL);
+    g_autofree gchar *text = g_strdup_printf(
+        "#!/bin/sh\n"
+        "printf '%%s\\n' \"$*\" >> '%s'\n"
+        "case \"$1\" in --url|--connection) shift 2;; esac\n"
+        "if [ \"$1\" = ps ]; then\n"
+        "  if [ -e '%s.ps' ]; then\n"
+        "    echo 'cannot resolve HOME' >&2; exit 1\n"
+        "  fi\n"
+        "  case \"$4\" in *before-rename*) exit 0;; esac\n"
+        "  echo clawt-boxed; exit 0\n"
+        "fi\n"
+        "if [ \"$1\" = commit ] && [ -e '%s' ]; then\n"
+        "  echo 'no space left on device' >&2; exit 125\n"
+        "fi\n"
+        "exit 0\n", log, fail, fail);
+
+    g_assert_true(g_file_set_contents(script, text, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+
+    return g_steal_pointer(&script);
+}
+
+/*
+ * An agent with its own container keeps it across a rename: the old one
+ * is stopped, committed and set aside as `<name>.before-rename`, and the
+ * agent's next container is made from the commit -- its mounts carry
+ * the new id, which podman cannot change in place.  A commit that fails
+ * leaves everything as it was: no file moved, the container not set
+ * aside, the id unchanged.
+ */
+static void
+test_an_agent_with_its_own_container_is_renamed(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) failed = NULL;
+    g_autoptr(JsonNode) renamed = NULL;
+    g_autofree gchar *podman = NULL;
+    g_autofree gchar *log = NULL;
+    g_autofree gchar *fail = NULL;
+    g_autofree gchar *calls = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *new_workspace = NULL;
+    ClawtConfig *config;
+    const gchar *image;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: boxed\n"
+                  "    computer:\n"
+                  "      type: container\n"
+                  "      container:\n"
+                  "        image: fedora:latest\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    config = clawt_daemon_get_config(fixture.daemon);
+
+    log = g_build_filename(fixture.dir, "podman.log", NULL);
+    fail = g_build_filename(fixture.dir, "commit-fails", NULL);
+    podman = fake_rename_podman(fixture.dir, log, fail);
+    clawt_daemon_rename_set_podman(podman);
+
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(config, "boxed"));
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+
+    /*
+     * podman cannot be asked: it exits 1 with an error, as `container
+     * exists` also does for a container that is not there.  A failure is
+     * never "no container" -- nothing moves.
+     */
+    {
+        g_autofree gchar *ps_fails = g_strconcat(fail, ".ps", NULL);
+        g_autoptr(JsonNode) unasked = NULL;
+
+        g_assert_true(g_file_set_contents(ps_fails, "", -1, NULL));
+        unasked = request(&fixture, "agent.rename",
+                          "{\"from\":\"boxed\",\"to\":\"crate\"}");
+        g_assert_true(clawt_ipc_frame_is_error(unasked));
+        g_assert_nonnull(strstr(json_object_get_string_member(
+                                    json_node_get_object(unasked), "error"),
+                                "could not say"));
+        g_assert_nonnull(clawt_config_get_agent(config, "boxed"));
+        g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
+        g_assert_cmpint(g_unlink(ps_fails), ==, 0);
+    }
+
+    /* The commit fails: nothing changes. */
+    g_assert_true(g_file_set_contents(fail, "", -1, NULL));
+    failed = request(&fixture, "agent.rename",
+                     "{\"from\":\"boxed\",\"to\":\"crate\"}");
+    g_assert_true(clawt_ipc_frame_is_error(failed));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+                                json_node_get_object(failed), "error"),
+                            "no space left on device"));
+    g_assert_nonnull(clawt_config_get_agent(config, "boxed"));
+    g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
+    g_assert_true(g_file_get_contents(log, &calls, NULL, NULL));
+    g_assert_null(strstr(calls, "rename clawt-boxed"));
+    g_clear_pointer(&calls, g_free);
+    g_assert_cmpint(g_unlink(fail), ==, 0);
+    g_assert_cmpint(g_unlink(log), ==, 0);
+
+    /* It succeeds: set aside, committed, and the image is the commit. */
+    renamed = request(&fixture, "agent.rename",
+                      "{\"from\":\"boxed\",\"to\":\"crate\"}");
+    g_assert_false(clawt_ipc_frame_is_error(renamed));
+
+    g_assert_true(g_file_get_contents(log, &calls, NULL, NULL));
+    g_assert_nonnull(strstr(calls, "ps --all --filter name=^clawt-boxed$"));
+    g_assert_nonnull(strstr(calls, "stop --time 10 clawt-boxed\n"));
+    g_assert_nonnull(strstr(calls, "commit clawt-boxed "
+                                   "localhost/clawtilla/crate:renamed-"));
+    g_assert_nonnull(strstr(calls, "rename clawt-boxed "
+                                   "clawt-boxed.before-rename\n"));
+    g_assert_null(strstr(calls, "rm "));
+    /* The container computer's own podman, never a bare one (0.92.1). */
+    g_assert_nonnull(strstr(calls, "--url unix://"));
+
+    g_assert_null(clawt_config_get_agent(config, "boxed"));
+    image = clawt_agent_config_get_string(clawt_config_get_agent(config,
+                                                                 "crate"),
+                                          "computer.container.image");
+    g_assert_true(g_str_has_prefix(image, "localhost/clawtilla/crate:renamed-"));
+
+    {
+        g_autofree gchar *parent = g_path_get_dirname(workspace);
+
+        new_workspace = g_build_filename(parent, "crate", NULL);
+    }
+    g_assert_true(g_file_test(new_workspace, G_FILE_TEST_IS_DIR));
+    g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+
+    clawt_daemon_rename_set_podman(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * agent.rename moves an agent's workspace while renders may still be
+ * queued for it -- a reload re-renders every agent, stopped ones too --
+ * and a render written after the move made the old workspace again
+ * beside the moved one (found by this suite), and so did the skill links
+ * a render's planning queues on the store writer (found by the same
+ * suite under load).  While an agent is being renamed neither is queued
+ * for it; after, it renders and is provisioned as before.
+ */
+static void
+test_no_render_lands_while_an_agent_is_renamed(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *mcp = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    /* Renders, and the skill links start queued on the store writer. */
+    clawt_daemon_render_flush(fixture.daemon);
+    clawt_store_writer_flush();
+
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+                               "kudu"));
+    mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_assert_true(g_file_test(mcp, G_FILE_TEST_EXISTS));
+    clawt_test_remove_tree(workspace);
+
+    fixture.daemon->renaming = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                     g_free, NULL);
+    g_hash_table_add(fixture.daemon->renaming, g_strdup("kudu"));
+    clawt_daemon_render_plan_agent(fixture.daemon, "kudu", NULL, NULL, NULL,
+                                   NULL);
+    clawt_daemon_render_flush(fixture.daemon);
+    clawt_store_writer_flush();
+    g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+
+    g_hash_table_remove(fixture.daemon->renaming, "kudu");
+    clawt_daemon_render_plan_agent(fixture.daemon, "kudu", NULL, NULL, NULL,
+                                   NULL);
+    clawt_daemon_render_flush(fixture.daemon);
+    g_assert_true(g_file_test(mcp, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);
 }
@@ -18714,6 +18940,10 @@ main(int argc, char *argv[])
     g_test_add_func("/daemon/an-import-keeps-the-loop",
                     test_an_import_keeps_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);
+    g_test_add_func("/daemon/an-agent-with-its-own-container-is-renamed",
+                    test_an_agent_with_its_own_container_is_renamed);
+    g_test_add_func("/daemon/no-render-lands-while-an-agent-is-renamed",
+                    test_no_render_lands_while_an_agent_is_renamed);
     g_test_add_func("/daemon/has-avatar-keeps-the-loop",
                     test_has_avatar_keeps_the_loop);
     g_test_add_func("/daemon/memory-verbs-keep-the-loop",

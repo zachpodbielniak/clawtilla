@@ -38,6 +38,36 @@ G_DECLARE_FINAL_TYPE(ClawtContainerComputer, clawt_container_computer,
                      CLAWT, CONTAINER_COMPUTER, ClawtComputer)
 
 /**
+ * clawt_container_computer_default_connection:
+ *
+ * The podman a container computer talks to when its configuration names
+ * none: the rootless socket under XDG_RUNTIME_DIR when it exists and the
+ * daemon is not root, else the system socket.  Whatever else runs podman
+ * for the same container asks this, so it reaches the same containers --
+ * a bare `podman` reads the storage of whatever HOME it was started
+ * with, which need not be the socket's.
+ *
+ * Returns: (transfer full): the connection URI
+ *
+ * Since: 0.92.1
+ */
+gchar *clawt_container_computer_default_connection(void);
+
+/**
+ * clawt_container_computer_default_name:
+ * @agent_id: (nullable): the agent
+ *
+ * The name an agent's container has when `computer.container.name` does
+ * not set one: `clawt-<id>`.  One spelling, for the constructor and for
+ * `agent rename`, which has to find the container by it.
+ *
+ * Returns: (transfer full): the name
+ *
+ * Since: 0.92.1
+ */
+gchar *clawt_container_computer_default_name(const gchar *agent_id);
+
+/**
  * clawt_container_computer_new:
  * @agent_id: the agent this belongs to
  * @bridge: (transfer none): the podomation bridge

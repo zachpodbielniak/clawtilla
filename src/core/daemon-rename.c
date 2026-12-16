@@ -57,6 +57,20 @@ typedef struct {
     gchar           *to;
     gchar           *workspace;    /* where it is after, for the answer */
     GPtrArray       *moves;        /* RenameMove, in order */
+
+    /*
+     * Its own container, when it has one (see container_stage()):
+     * @container is the name it has now, @connection its podman
+     * connection; @backup and @snapshot are set once the old one is
+     * moved aside and committed, and @set_aside says the undo must
+     * bring it back.
+     */
+    gchar           *container;
+    gchar           *connection;
+    gchar           *backup;
+    gchar           *snapshot;
+    gboolean         set_aside;
+
     gboolean         ok;
     GError          *error;
 } RenameJob;
@@ -85,6 +99,10 @@ rename_job_free(gpointer data)
     g_free(job->to);
     g_free(job->workspace);
     g_clear_pointer(&job->moves, g_ptr_array_unref);
+    g_free(job->container);
+    g_free(job->connection);
+    g_free(job->backup);
+    g_free(job->snapshot);
     g_clear_error(&job->error);
     g_free(job);
 }
@@ -165,6 +183,235 @@ rewrite_transcript(const RenameMove *move, const gchar *agent_from,
                                     error);
 }
 
+/* ── Its own container ───────────────────────────────────────────── */
+
+/*
+ * How long one podman call may take.  A commit copies every layer the
+ * agent wrote, so it gets an hour; the rest are quick.
+ */
+#define RENAME_PODMAN_SECONDS        (120)
+#define RENAME_PODMAN_COMMIT_SECONDS (3600)
+
+/* A test's fake podman, used by the rename and by nothing else. */
+static gchar *rename_podman = NULL;
+
+void
+clawt_daemon_rename_set_podman(const gchar *path)
+{
+    g_free(rename_podman);
+    rename_podman = g_strdup(path);
+}
+
+/*
+ * One podman call, through the same prefix the limits and the adoption
+ * use (the machine's connection), bounded.  Answers whether it ran at
+ * all; @status is its exit status.
+ */
+static gboolean
+podman_call(RenameJob *job, const gchar *const *args, guint seconds,
+            gint *status, gchar **output, gchar **errors, GError **error)
+{
+    g_autofree gchar *podman = NULL;
+    g_auto(GStrv) prefix = NULL;
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    guint i;
+
+    podman = rename_podman != NULL ? g_strdup(rename_podman)
+                                   : clawt_container_limits_find_podman();
+
+    if (podman == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the podman command is not on PATH or in "
+                            "/usr/bin (Fedora: podman), so the container "
+                            "cannot be renamed");
+        return FALSE;
+    }
+
+    prefix = clawt_container_limits_podman_prefix(podman, job->connection);
+
+    for (i = 0; prefix[i] != NULL; i++)
+        g_ptr_array_add(argv, prefix[i]);
+    for (i = 0; args[i] != NULL; i++)
+        g_ptr_array_add(argv, (gpointer)args[i]);
+    g_ptr_array_add(argv, NULL);
+
+    return clawt_run_argv_bounded((const gchar *const *)argv->pdata, seconds,
+                                  status, output, errors, error);
+}
+
+/* A podman call that must exit 0, its own words as the error. */
+static gboolean
+podman_must(RenameJob *job, const gchar *const *args, guint seconds,
+            GError **error)
+{
+    g_autofree gchar *errors = NULL;
+    gint status = -1;
+
+    if (!podman_call(job, args, seconds, &status, NULL, &errors, error))
+        return FALSE;
+
+    if (status == 0)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                "`podman %s %s` exited with status %d: %s", args[0],
+                args[1] != NULL ? args[1] : "", status,
+                (errors != NULL && *g_strstrip(errors) != '\0')
+                ? errors : "it gave no reason");
+    return FALSE;
+}
+
+/*
+ * Whether a container called @name exists: TRUE or FALSE in @exists, or
+ * an error when podman could not say.
+ *
+ * Asked as a listing filtered to the exact name, not `container exists`:
+ * that answers 1 for "no such container" and also exits 1 when podman
+ * itself fails (a HOME it cannot resolve did, measured), and a rename
+ * that read the second as the first would move the files, leave the
+ * container behind, and the next start would build a fresh one from the
+ * base image -- everything the agent installed gone.  A listing exits 0
+ * whether or not it found anything, so a failure is never a "no".
+ */
+static gboolean
+container_exists(RenameJob *job, const gchar *name, gboolean *exists,
+                 GError **error)
+{
+    g_autofree gchar *escaped = g_regex_escape_string(name, -1);
+    g_autofree gchar *filter = g_strconcat("name=^", escaped, "$", NULL);
+    const gchar *args[] = { "ps", "--all", "--filter", filter, "--format",
+                            "{{.Names}}", NULL };
+    g_autofree gchar *output = NULL;
+    g_autofree gchar *errors = NULL;
+    gint status = -1;
+
+    if (!podman_call(job, args, RENAME_PODMAN_SECONDS, &status, &output,
+                     &errors, error))
+        return FALSE;
+
+    if (status != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "podman could not say whether %s exists (status %d: %s)",
+                    name, status,
+                    (errors != NULL && *g_strstrip(errors) != '\0')
+                    ? errors : "no reason");
+        return FALSE;
+    }
+
+    *exists = output != NULL && g_strcmp0(g_strstrip(output), name) == 0;
+    return TRUE;
+}
+
+/*
+ * The agent's own container, kept across the rename.
+ *
+ * A container's mounts are fixed when it is made, and two of them are
+ * the agent's id: its workspace's source and its exchange directory,
+ * source and target both.  Under the new id the adoption at the next
+ * start would find every one of them changed and recreate the container
+ * from the configured image, and whatever the agent installed would be
+ * gone.  So the old container is stopped and committed to an image the
+ * new one is made from -- `localhost/clawtilla/<id>:renamed-<when>` --
+ * and moved aside to `<name>.before-rename`, kept rather than removed: a
+ * dot is never in an agent id, so nothing adopts it by mistake, and it
+ * is there to go back to.  Bind mounts are not in a commit; they are the
+ * workspace and the exchange, which move with the files.
+ *
+ * A container that was never made has nothing to keep: the next start
+ * makes one, as it would have.
+ */
+static gboolean
+container_stage(RenameJob *job)
+{
+    g_autoptr(GDateTime) now = g_date_time_new_now_local();
+    g_autofree gchar *stamp = g_date_time_format(now, "%Y%m%d%H%M%S");
+    g_autofree gchar *repo = g_ascii_strdown(job->to, -1);
+    gboolean exists = FALSE;
+
+    if (job->container == NULL)
+        return TRUE;
+
+    if (!container_exists(job, job->container, &exists, &job->error))
+        return FALSE;
+
+    if (!exists)
+        return TRUE;
+
+    job->backup = g_strconcat(job->container, ".before-rename", NULL);
+
+    if (!container_exists(job, job->backup, &exists, &job->error))
+        return FALSE;
+
+    if (exists) {
+        g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "%s is still there from an earlier rename; remove it "
+                    "(podman rm %s) once you no longer need it",
+                    job->backup, job->backup);
+        return FALSE;
+    }
+
+    {
+        const gchar *stop[] = { "stop", "--time", "10", job->container, NULL };
+
+        if (!podman_must(job, stop, RENAME_PODMAN_SECONDS, &job->error))
+            return FALSE;
+    }
+
+    job->snapshot = g_strdup_printf("localhost/clawtilla/%s:renamed-%s",
+                                    repo, stamp);
+
+    {
+        const gchar *commit[] = { "commit", job->container, job->snapshot,
+                                  NULL };
+
+        if (!podman_must(job, commit, RENAME_PODMAN_COMMIT_SECONDS,
+                         &job->error)) {
+            g_clear_pointer(&job->snapshot, g_free);
+            return FALSE;
+        }
+    }
+
+    {
+        const gchar *rename[] = { "rename", job->container, job->backup,
+                                  NULL };
+
+        if (!podman_must(job, rename, RENAME_PODMAN_SECONDS, &job->error)) {
+            const gchar *rmi[] = { "rmi", job->snapshot, NULL };
+            gint ignored = 0;
+
+            podman_call(job, rmi, RENAME_PODMAN_SECONDS, &ignored, NULL,
+                        NULL, NULL);
+            g_clear_pointer(&job->snapshot, g_free);
+            return FALSE;
+        }
+    }
+
+    job->set_aside = TRUE;
+    return TRUE;
+}
+
+/* The container back under its name, and the snapshot gone. */
+static void
+container_undo(RenameJob *job)
+{
+    const gchar *rename[] = { "rename", job->backup, job->container, NULL };
+    const gchar *rmi[] = { "rmi", job->snapshot, NULL };
+    g_autoptr(GError) error = NULL;
+    gint ignored = 0;
+
+    if (!job->set_aside)
+        return;
+
+    if (!podman_must(job, rename, RENAME_PODMAN_SECONDS, &error))
+        g_warning("rename %s: could not give %s its name back (%s): %s",
+                  job->from, job->backup, job->container, error->message);
+
+    podman_call(job, rmi, RENAME_PODMAN_SECONDS, &ignored, NULL, NULL,
+                NULL);
+    job->set_aside = FALSE;
+    g_clear_pointer(&job->snapshot, g_free);
+}
+
 /* Undoes the moves already made, newest first. */
 static void
 undo_moves(RenameJob *job)
@@ -187,6 +434,8 @@ undo_moves(RenameJob *job)
 
         move->done = FALSE;
     }
+
+    container_undo(job);
 }
 
 static void
@@ -210,6 +459,10 @@ rename_run(gpointer data)
             return;
         }
     }
+
+    /* Before any file moves: a podman that refuses changes nothing. */
+    if (!container_stage(job))
+        return;
 
     for (i = 0; i < job->moves->len; i++) {
         RenameMove *move = g_ptr_array_index(job->moves, i);
@@ -276,9 +529,33 @@ rename_finish(RenameJob *job)
      */
     if (!clawt_config_rename_agent(self->config, job->from, job->to,
                                    &references, &error)) {
+        /*
+         * The files go back; the container is not touched from here,
+         * since a podman call would hold the daemon's context.  Said
+         * instead, with the command that gives it its name back.
+         */
+        job->set_aside = FALSE;
         undo_moves(job);
+
+        if (job->backup != NULL && job->snapshot != NULL)
+            g_warning("rename %s: the configuration refused the new id, "
+                      "so its container is still set aside as %s; "
+                      "`podman rename %s %s` gives it its name back",
+                      job->from, job->backup, job->backup, job->container);
+
         return clawt_ipc_error_new(job->request, error->code, error->message);
     }
+
+    /*
+     * The container the agent had is the image its next one is made
+     * from (container_stage()).  Its name, when the configuration set
+     * one, is kept: the old container no longer holds it.
+     */
+    if (job->snapshot != NULL)
+        clawt_agent_config_set_string(clawt_config_get_agent(self->config,
+                                                             job->to),
+                                      "computer.container.image",
+                                      job->snapshot);
 
     if (self->rooms != NULL)
         rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
@@ -324,6 +601,14 @@ rename_finish(RenameJob *job)
     json_builder_add_int_value(builder, rooms);
     json_builder_set_member_name(builder, "tasks");
     json_builder_add_int_value(builder, tasks);
+
+    if (job->snapshot != NULL) {
+        json_builder_set_member_name(builder, "image");
+        json_builder_add_string_value(builder, job->snapshot);
+        json_builder_set_member_name(builder, "set_aside");
+        json_builder_add_string_value(builder, job->backup);
+    }
+
     json_builder_end_object(builder);
 
     return clawt_ipc_response_new(job->request, json_builder_get_root(builder));
@@ -351,6 +636,21 @@ rename_on_writer(gpointer data)
     rename_run(job);
     clawt_store_writer_return(job->context, rename_returned, job,
                               rename_job_free);
+}
+
+/*
+ * Every render queued before the rename has landed -- a write of the
+ * agent's files to its old workspace -- so the move can go: no render
+ * is queued for it from here on (clawt_daemon_render_enqueue() skips an
+ * agent being renamed).  The move is the store writer's, after the
+ * transcript lines already queued for the old rooms.
+ */
+static void
+rename_after_renders(ClawtDaemon *self, gpointer data)
+{
+    (void)self;
+
+    clawt_store_writer_push(rename_on_writer, data, NULL);
 }
 
 /* ── The request ─────────────────────────────────────────────────── */
@@ -392,21 +692,24 @@ rename_refusal(ClawtDaemon *self, ClawtAgent *agent, ClawtAgentConfig *config)
                                "again once it is done", id);
 
     /*
-     * A container, a box or a VM of its own is built around the old id:
-     * its name, the paths it binds and, for a VM, the disk the domain
-     * names.  Moving the files under it would leave a machine that will
-     * not start, so it is refused rather than half moved.
+     * A box or a VM of its own is built around the old id: its name, the
+     * paths it binds and, for a VM, the disk the domain names.  Moving
+     * the files under it would leave a machine that will not start, so
+     * it is refused rather than half moved.  A container is kept across
+     * the rename (container_stage()).
      */
     type = (ClawtComputerType)clawt_agent_config_get_enum(config,
                                                           "computer.type");
     use = clawt_agent_config_get_string(config, "computer.use");
 
-    if (clawt_computer_type_has_machine(type) && (use == NULL || *use == '\0'))
+    if (clawt_computer_type_has_machine(type) &&
+        type != CLAWT_COMPUTER_CONTAINER && (use == NULL || *use == '\0'))
         return g_strdup_printf(
             "%s has a %s of its own, built for this id (its name, its "
             "mounts and its disk), so renaming would leave a machine that "
-            "does not start; an agent on the host, on a shared computer "
-            "(computer.use) or with none can be renamed",
+            "does not start; an agent on the host, in a container of its "
+            "own, on a shared computer (computer.use) or with none can be "
+            "renamed",
             id, clawt_enum_to_nick(CLAWT_TYPE_COMPUTER_TYPE, type));
 
     if (self->renaming != NULL && g_hash_table_contains(self->renaming, id))
@@ -497,6 +800,50 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         job->workspace = g_strdup(old_workspace);
     }
 
+    /*
+     * Its own exchange directory, `<exchange>/<id>`: what it hands its
+     * peers and they hand it.  Missed by the first rename (0.92.0), so
+     * the files an agent had been handed stayed under its old id.
+     */
+    if (self->exchange != NULL) {
+        const gchar *root = clawt_exchange_get_root(self->exchange);
+        g_autofree gchar *old_own = g_build_filename(root, from, NULL);
+        g_autofree gchar *new_own = g_build_filename(root, to, NULL);
+
+        if (g_file_test(old_own, G_FILE_TEST_IS_DIR))
+            add_move(job, old_own, new_own, NULL, NULL);
+    }
+
+    /* Its own container, kept across the rename (container_stage()). */
+    {
+        const gchar *use = clawt_agent_config_get_string(config,
+                                                         "computer.use");
+
+        if ((ClawtComputerType)clawt_agent_config_get_enum(
+                config, "computer.type") == CLAWT_COMPUTER_CONTAINER &&
+            (use == NULL || *use == '\0')) {
+            const gchar *named = clawt_agent_config_get_string(
+                config, "computer.container.name");
+
+            job->container = (named != NULL && *named != '\0')
+                ? g_strdup(named)
+                : clawt_container_computer_default_name(from);
+            const gchar *connection = clawt_agent_config_get_string(
+                config, "computer.container.connection");
+
+            /*
+             * "unix" alone is the local podman, as the container computer
+             * reads it (clawt_container_computer_set_connection()).
+             */
+            if (connection != NULL && *connection != '\0' &&
+                g_strcmp0(connection, "unix") != 0)
+                job->connection = g_strdup(connection);
+            else
+                job->connection =
+                    clawt_container_computer_default_connection();
+        }
+    }
+
     /* The transcripts of the rooms whose id carries the agent. */
     rooms = self->rooms != NULL ? clawt_room_manager_list(self->rooms) : NULL;
 
@@ -540,6 +887,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         !clawt_ipc_server_can_defer(self->ipc_server)) {
         JsonNode *reply;
 
+        clawt_daemon_render_flush(self);
         clawt_store_writer_flush();
         rename_run(job);
         reply = rename_finish(job);
@@ -548,7 +896,8 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     }
 
     job->pending = clawt_ipc_server_defer(self->ipc_server, request);
-    clawt_store_writer_push(rename_on_writer, job, NULL);
+    clawt_daemon_render_after(self, clawt_daemon_render_stamp(self),
+                              rename_after_renders, job, NULL);
 
     return NULL;
 }

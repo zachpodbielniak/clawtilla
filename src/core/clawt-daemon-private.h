@@ -3301,6 +3301,13 @@ JsonNode *clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
                                     JsonObject *payload);
 
 /*
+ * A test hook: the podman binary agent.rename runs for an agent's own
+ * container, instead of the one on PATH, so a test can answer as podman
+ * without one; %NULL for the real one.  Only the rename reads it.
+ */
+void clawt_daemon_rename_set_podman(const gchar *path);
+
+/*
  * clawt_daemon_avatar_known:
  * @self: the daemon
  * @agent_id: the agent
