@@ -240,6 +240,31 @@ test_a_malformed_decision_dismiss_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+/* VENTURE #446: routine.add and routine.update without an object. */
+static void
+test_a_malformed_routine_save_is_refused(void)
+{
+    static const gchar *const payloads[] = {
+        NULL, "null", "\"routine\"", "[]", "[{\"id\":\"r\"}]", "7"
+    };
+    Fixture fixture = { 0 };
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    assert_malformed_refused(&fixture, "routine.add", payloads,
+                             G_N_ELEMENTS(payloads), "needs an object");
+    assert_malformed_refused(&fixture, "routine.update", payloads,
+                             G_N_ELEMENTS(payloads), "needs an object");
+    {
+        GPtrArray *routines = clawt_config_get_routines(
+            clawt_daemon_get_config(fixture.daemon));
+
+        /* Nothing was saved by any of them. */
+        g_assert_true(routines == NULL || routines->len == 0);
+    }
+    fixture_teardown(&fixture);
+}
+
 /* ── Starting up ─────────────────────────────────────────────────── */
 
 static void
@@ -19188,6 +19213,8 @@ main(int argc, char *argv[])
                     test_an_import_keeps_the_loop);
     g_test_add_func("/daemon/malformed/decision-dismiss",
                     test_a_malformed_decision_dismiss_is_refused);
+    g_test_add_func("/daemon/malformed/routine-save",
+                    test_a_malformed_routine_save_is_refused);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

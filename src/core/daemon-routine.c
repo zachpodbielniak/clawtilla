@@ -197,7 +197,19 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
     gsize i;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
-    g_return_val_if_fail(payload != NULL, FALSE);
+
+    /*
+     * An error, not a g_return_val_if_fail(): a request with no payload,
+     * or one that is not an object, reaches here from any client, and
+     * the precondition returned FALSE without setting @error -- which
+     * the handler then read and crashed on (VENTURE #446).
+     */
+    if (payload == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "a routine needs an object with its fields: "
+                            "id, agent and instructions, and a schedule");
+        return FALSE;
+    }
 
     if (adding) {
         routine = clawt_config_add_routine(self->config, id, error);
@@ -1137,7 +1149,9 @@ clawt_daemon_handle_routine(
         if (!clawt_daemon_routine_save(self, id, payload,
                                        g_strcmp0(kind, "routine.add") == 0,
                                        &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+            return clawt_ipc_error_new(
+                request, error != NULL ? error->code : CLAWT_ERROR_FAILED,
+                error != NULL ? error->message : "the routine was not saved");
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");
