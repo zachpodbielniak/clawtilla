@@ -434,6 +434,27 @@ GPtrArray *clawt_task_get_owner_history(ClawtTask *self);
 gboolean clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner);
 
 /**
+ * clawt_task_rename_agent:
+ * @self: a #ClawtTask
+ * @from: an agent's id now
+ * @to: the id it is to have
+ *
+ * Renames agent @from to @to wherever @self names it: who asked for it,
+ * who has it, who reviews it, who it waits on, who cancelled or retried
+ * it, every entry of its owner history, and the rooms it lives in
+ * (clawt_room_id_rename_agent()).  The same agent under a new id, so the
+ * history says the new id throughout rather than recording a move that
+ * never happened.  Not saved: the caller saves.
+ *
+ * Returns: %TRUE if anything changed
+ *
+ * Since: 0.92.0
+ */
+gboolean clawt_task_rename_agent(ClawtTask   *self,
+                                 const gchar *from,
+                                 const gchar *to);
+
+/**
  * clawt_task_set_room:
  * @self: a #ClawtTask
  * @room: (nullable): the room the delegating turn was running in

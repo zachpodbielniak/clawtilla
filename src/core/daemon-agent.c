@@ -1806,6 +1806,9 @@ clawt_daemon_handle_agent(
     builder = json_builder_new();
     *handled = TRUE;
 
+    if (g_strcmp0(kind, "agent.rename") == 0)
+        return clawt_daemon_agent_rename(self, request, payload);
+
     /* ── agents ── */
     if (g_strcmp0(kind, "agent.list") == 0) {
         GPtrArray *agents = clawt_agent_manager_list(self->agents);

@@ -70,6 +70,8 @@ typedef enum {
  * @CLAWT_SCHEMA_FLAG_PER_AGENT: also valid inside an agent block
  * @CLAWT_SCHEMA_FLAG_INERT: parsed and stored, and nothing in this build reads it
  * @CLAWT_SCHEMA_FLAG_ARGV: a list of strings that is a command's argv
+ * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, or a value in its list, may be
+ *   an agent's id
  *
  * @CLAWT_SCHEMA_FLAG_COMMENTED is what keeps `--generate-config` usable:
  * a starter file that set every option would be a wall of defaults, so
@@ -97,6 +99,13 @@ typedef enum {
  * shell would split them, and a line using a shell operator is refused
  * rather than split -- the comma rule every other list follows would cut
  * an argument containing a comma in two.
+ *
+ * @CLAWT_SCHEMA_FLAG_AGENT_REF marks a %CLAWT_SCHEMA_STRING or
+ * %CLAWT_SCHEMA_STRING_LIST whose value names an agent by id -- a room's
+ * members, a routine's agent, who reviews a project.  `agent rename`
+ * rewrites every value so marked, by walking the schema rather than a
+ * list of its own (since 0.92.0), so a key that names an agent and is
+ * not marked keeps the old id after a rename.  Mark one when adding it.
  */
 typedef enum {
     CLAWT_SCHEMA_FLAG_NONE      = 0,
@@ -105,7 +114,8 @@ typedef enum {
     CLAWT_SCHEMA_FLAG_DANGEROUS = 1 << 2,
     CLAWT_SCHEMA_FLAG_PER_AGENT = 1 << 3,
     CLAWT_SCHEMA_FLAG_INERT     = 1 << 4,
-    CLAWT_SCHEMA_FLAG_ARGV      = 1 << 5
+    CLAWT_SCHEMA_FLAG_ARGV      = 1 << 5,
+    CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6
 } ClawtSchemaFlags;
 
 /**

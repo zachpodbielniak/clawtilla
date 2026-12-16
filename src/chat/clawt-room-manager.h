@@ -110,6 +110,63 @@ ClawtRoom *clawt_room_manager_get(ClawtRoomManager *self,
 gchar *clawt_room_manager_direct_id(const gchar *a, const gchar *b);
 
 /**
+ * clawt_room_id_rename_agent:
+ * @room_id: a room id
+ * @from: an agent's id now
+ * @to: the id it is to have
+ *
+ * The id @room_id has once agent @from is called @to, for the rooms
+ * whose id carries the agent: a direct room (`dm:<a>:<b>`, sorted again),
+ * a named session (`session:<agent>:<sid>`) and an inbox's room
+ * (`inbox:<agent>:<label>`).  A conversation with another fleet keeps
+ * its id: both fleets key it, so it stays the record of what was said
+ * under the old id.
+ *
+ * Returns: (transfer full) (nullable): the new id, or %NULL when @room_id
+ *   does not change
+ *
+ * Since: 0.92.0
+ */
+gchar *clawt_room_id_rename_agent(const gchar *room_id,
+                                  const gchar *from,
+                                  const gchar *to);
+
+/**
+ * clawt_room_manager_get_transcript_path:
+ * @self: a #ClawtRoomManager
+ * @room_id: a room id
+ *
+ * Where @room_id's transcript is, whether or not the file exists.
+ *
+ * Returns: (transfer full) (nullable): the path, or %NULL when the
+ *   manager keeps no transcripts
+ *
+ * Since: 0.92.0
+ */
+gchar *clawt_room_manager_get_transcript_path(ClawtRoomManager *self,
+                                              const gchar      *room_id);
+
+/**
+ * clawt_room_manager_rename_agent:
+ * @self: a #ClawtRoomManager
+ * @from: an agent's id now
+ * @to: the id it is to have
+ *
+ * Re-keys the rooms for agent @from being called @to, in memory: a room
+ * whose id carries the agent (clawt_room_id_rename_agent()) is dropped
+ * and made again under its new id, reading the transcript found there,
+ * so the caller moves the files first; in every other room @from is
+ * replaced by @to among the members.
+ *
+ * Returns: how many rooms changed
+ *
+ * Since: 0.92.0
+ */
+guint clawt_room_manager_rename_agent(ClawtRoomManager *self,
+                                      const gchar      *from,
+                                      const gchar      *to);
+
+/**
  * clawt_room_manager_get_direct:
  * @self: a #ClawtRoomManager
  * @a: one agent id

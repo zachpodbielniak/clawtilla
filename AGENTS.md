@@ -1931,6 +1931,11 @@ versions apart.
   in micro-dollars the router already enforces and already announced:
   two budgets for one day's spend, which disagree the moment either is
   set. `budget` grepped would have found it; `daily_budget_usd` did not.
+- **A key whose value names an agent carries `CLAWT_SCHEMA_FLAG_AGENT_REF`.**
+  `agent rename` walks the schema for that flag and rewrites every value
+  so marked; a key that names an agent without it keeps the old id after
+  a rename, silently. `tests/test-config-schema.c` checks only that the
+  flag is on strings and lists -- it cannot see a key that should have it.
 - An agent-relative key is not the schema key: `orchestration.mailbox.*` is
   `mailbox.*` inside an agent, `memories.enabled` keeps its whole name.
   `clawt_config_schema_agent_keys()` / `_agent_name()` state that once; three

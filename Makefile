@@ -364,6 +364,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-misc.c \
 	$(SRCDIR)/core/daemon-agent-socket.c \
 	$(SRCDIR)/core/daemon-agent.c \
+	$(SRCDIR)/core/daemon-rename.c \
 	$(SRCDIR)/core/daemon-memory.c \
 	$(SRCDIR)/core/daemon-memory-review.c \
 	$(SRCDIR)/core/daemon-sentinel.c \

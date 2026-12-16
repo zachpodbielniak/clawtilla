@@ -3694,6 +3694,98 @@ test_an_agent_config_outlives_its_config(void)
     g_assert_true(g_str_has_suffix(workspace, "/kudu"));
 }
 
+/*
+ * agent rename (0.92.0): every value the schema marks as naming an agent
+ * follows the agent, in every shape it is written in -- a scalar at the
+ * top, a list inside list entries, a value inside another agent's block
+ * -- and nothing that merely looks like it (another agent's id, a
+ * keyword) does.  Walked from the schema's own flag, so this test is
+ * also the check that the walk reaches each shape.
+ */
+static void
+test_renaming_an_agent_follows_every_reference(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autofree gchar *text = NULL;
+    guint references = 0;
+
+    config = clawt_config_load_from_string(
+        "orchestration:\n"
+        "  chief_of_staff: kudu\n"
+        "defaults:\n"
+        "  mounts:\n"
+        "    - source: /srv/shared\n"
+        "      scope: selected\n"
+        "      agents: [kudu, oryx]\n"
+        "rooms:\n"
+        "  - id: standup\n"
+        "    members: [oryx, kudu]\n"
+        "routines:\n"
+        "  - id: morning\n"
+        "    agent: kudu\n"
+        "    instructions: hi\n"
+        "    schedule: manual\n"
+        "triggers:\n"
+        "  - id: hook\n"
+        "    agent: oryx\n"
+        "    agents: [kudu]\n"
+        "    instructions: go\n"
+        "agents:\n"
+        "  - id: kudu\n"
+        "    name: Kudu\n"
+        "  - id: oryx\n"
+        "    review_by: kudu\n"
+        "  - id: eland\n"
+        "    review_by: lead\n", &error);
+    g_assert_no_error(error);
+
+    g_assert_true(clawt_config_rename_agent(config, "kudu", "impala",
+                                            &references, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(references, ==, 6);
+
+    g_assert_null(clawt_config_get_agent(config, "kudu"));
+    g_assert_nonnull(clawt_config_get_agent(config, "impala"));
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "impala"), "name"),
+                    ==, "Kudu");
+    g_assert_cmpstr(clawt_config_get_string(config,
+                                            "orchestration.chief_of_staff"),
+                    ==, "impala");
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "oryx"), "review_by"),
+                    ==, "impala");
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "eland"), "review_by"),
+                    ==, "lead");
+
+    /* The entry's own id and the six references, and no "kudu" left. */
+    text = clawt_config_to_string(config);
+    g_assert_null(strstr(text, "kudu"));
+    {
+        g_auto(GStrv) pieces = g_strsplit(text, "impala", -1);
+
+        g_assert_cmpuint(g_strv_length(pieces) - 1, ==, 7);
+    }
+
+    /* Refusals change nothing. */
+    g_assert_false(clawt_config_rename_agent(config, "impala", "oryx", NULL,
+                                             &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_ALREADY_EXISTS));
+    g_clear_error(&error);
+    g_assert_false(clawt_config_rename_agent(config, "impala", "no good",
+                                             NULL, &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_INVALID_ARGUMENT));
+    g_clear_error(&error);
+    g_assert_false(clawt_config_rename_agent(config, "ghost", "spirit", NULL,
+                                             &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND));
+    g_assert_nonnull(clawt_config_get_agent(config, "impala"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3881,6 +3973,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/notice-retention-round-trip",
                     test_the_notice_retention_round_trips);
     g_test_add_func("/config/cost-tags", test_the_cost_tags);
+    g_test_add_func("/config/rename-agent-follows-every-reference",
+                    test_renaming_an_agent_follows_every_reference);
     g_test_add_func("/config/agent-config-outlives-its-config",
                     test_an_agent_config_outlives_its_config);
     g_test_add_func("/config/checkout-identity-and-trailers",

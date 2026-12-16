@@ -334,6 +334,26 @@ gboolean clawt_session_store_rename(ClawtSessionStore *self,
 				    GError           **error);
 
 /**
+ * clawt_session_store_rename_agent:
+ * @self: a #ClawtSessionStore
+ * @from: an agent's id now
+ * @to: the id it is to have
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Moves every session row of @from's, tombstones included, to @to, with
+ * its room id (clawt_session_room_id()) and the turns recorded under it,
+ * in one transaction.
+ *
+ * Returns: %TRUE when the store was changed or had nothing of @from's
+ *
+ * Since: 0.92.0
+ */
+gboolean clawt_session_store_rename_agent(ClawtSessionStore *self,
+					  const gchar       *from,
+					  const gchar       *to,
+					  GError           **error);
+
+/**
  * clawt_session_store_archive:
  * @self: a #ClawtSessionStore
  * @agent: the agent

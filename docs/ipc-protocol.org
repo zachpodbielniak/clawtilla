@@ -847,6 +847,8 @@ never created this" is a thing people say about directories they later
 want back.  It refuses an id the configuration still has, naming
 ~agent.remove~ instead.
 
+~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~ and ~tasks~.  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, and for an agent with a container, box or VM of its own; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
+
 ~agent.import~ (~id~, ~from~, ~mode~, ~keep_git~) adopts an existing
 workspace and answers with ~id~, ~workspace~, ~files~, ~mode~ and
 sometimes ~detail~.  ~mode~ is ~copy~, ~link~ or ~git~ and an

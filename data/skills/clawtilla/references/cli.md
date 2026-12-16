@@ -89,6 +89,7 @@ runs the same daemon in the foreground.
 | `discover` | agents on disk the config does not know |
 | `import <id> [--from DIR \| --link DIR \| --git URL] [--keep-git]` | adopt one, keeping its state |
 | `forget <id>` | move it aside; nothing deleted |
+| `rename <id> <new-id>` | a new id for a STOPPED agent (0.92.0): workspace (when at the default path), state dir, its dm/session/inbox rooms (transcripts rewritten), every task naming it, its named sessions and every config value flagged `AGENT_REF` (room members, routines, triggers, chief_of_staff, review_by, mounts, projects, integrations, federation.inbox_agent) move with it. Refused: running, mailbox not empty, a container/distrobox/VM of its own (shared `computer.use` or host/none are fine), helper/scratch/rehearsal agents. Federation peers see the new id at the next roster push |
 
 Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md).
 

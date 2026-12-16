@@ -11016,6 +11016,165 @@ test_avatar_io_keeps_the_loop(void)
 }
 
 /*
+ * agent rename (0.92.0), over the real socket: a stopped agent with a
+ * workspace, a conversation, a task and another agent reviewing through
+ * it comes back under its new id with all of them, and the old id is
+ * gone everywhere -- while a 50 ms tick keeps firing, since the files
+ * move on the store writer.  Two refusals that need no infrastructure:
+ * work waiting in the mailbox, and a container of its own.
+ */
+static void
+test_an_agent_is_renamed(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocketClient) raw = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(JsonNode) refused = NULL;
+    g_autoptr(JsonNode) boxed = NULL;
+    g_autoptr(JsonNode) queued = NULL;
+    g_autoptr(GPtrArray) history = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *marker = NULL;
+    g_autofree gchar *new_marker = NULL;
+    g_autofree gchar *old_dm = NULL;
+    g_autofree gchar *new_dm = NULL;
+    g_autoptr(ClawtMessage) said = NULL;
+    ClawtRoomManager *rooms;
+    ClawtConfig *config;
+    ClawtTask *task;
+    ClawtRoom *room;
+    GSource *ticker;
+    guint ticks = 0;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: kudu\n"
+                  "    name: Kudu\n"
+                  "  - id: oryx\n"
+                  "    review_by: kudu\n"
+                  "  - id: boxed\n"
+                  "    computer:\n"
+                  "      type: container\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    clawt_daemon_render_flush(fixture.daemon);
+
+    config = clawt_daemon_get_config(fixture.daemon);
+    rooms = clawt_daemon_get_rooms(fixture.daemon);
+
+    /* Its own machine: refused, nothing moved. */
+    boxed = request(&fixture, "agent.rename",
+                    "{\"from\":\"boxed\",\"to\":\"crate\"}");
+    g_assert_true(clawt_ipc_frame_is_error(boxed));
+    g_assert_nonnull(clawt_config_get_agent(config, "boxed"));
+
+    /* What it has: a file in its workspace, a conversation, a task. */
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(config, "kudu"));
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    marker = g_build_filename(workspace, "SOUL.org", NULL);
+    g_assert_true(g_file_set_contents(marker, "kudu's persona\n", -1, NULL));
+
+    old_dm = clawt_room_manager_direct_id("kudu", "user");
+    new_dm = clawt_room_manager_direct_id("zebra", "user");
+    room = clawt_room_manager_get_direct(rooms, "kudu", "user");
+    said = clawt_message_new(old_dm, "kudu", "the morning brief");
+    clawt_room_append(room, said, NULL);
+
+    task = clawt_task_manager_create(clawt_daemon_get_tasks(fixture.daemon),
+                                     "oryx", "kudu", "check the guests",
+                                     NULL, NULL);
+    g_assert_nonnull(task);
+
+    /* Work waiting in its mailbox: refused until it lands. */
+    queued = request(&fixture, "msg.send",
+                     "{\"target\":\"kudu\",\"body\":\"waiting\"}");
+    g_assert_false(clawt_ipc_frame_is_error(queued));
+    refused = request(&fixture, "agent.rename",
+                      "{\"from\":\"kudu\",\"to\":\"zebra\"}");
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+                                json_node_get_object(refused), "error"),
+                            "mailbox"));
+    {
+        ClawtAgent *kudu = clawt_agent_manager_get(
+            clawt_daemon_get_agents(fixture.daemon), "kudu");
+        ClawtMailboxItem *item = clawt_mailbox_lease(
+            clawt_agent_get_mailbox(kudu), 60);
+
+        g_assert_nonnull(item);
+        g_assert_true(clawt_mailbox_ack(clawt_agent_get_mailbox(kudu),
+                                        clawt_mailbox_item_get_id(item),
+                                        NULL));
+        clawt_mailbox_item_free(item);
+    }
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    raw = g_socket_client_new();
+    address = g_unix_socket_address_new(socket_path);
+    connection = g_socket_client_connect(raw, G_SOCKET_CONNECTABLE(address),
+                                         NULL, &error);
+    g_assert_no_error(error);
+
+    ticker = g_timeout_source_new(50);
+    g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
+    g_source_attach(ticker, fixture.context);
+
+    clawt_store_writer_set_delay(1500);
+    reply = socket_ask(&fixture, connection, "agent.rename",
+                       "{\"from\":\"kudu\",\"to\":\"zebra\"}", &ticks);
+    clawt_store_writer_set_delay(0);
+    g_assert_nonnull(strstr(reply, "\"to\":\"zebra\""));
+    g_assert_null(strstr(reply, "\"error\""));
+
+    /* The configuration, and what pointed at it. */
+    g_assert_null(clawt_config_get_agent(config, "kudu"));
+    g_assert_nonnull(clawt_config_get_agent(config, "zebra"));
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "zebra"), "name"),
+                    ==, "Kudu");
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "oryx"), "review_by"),
+                    ==, "zebra");
+    g_assert_null(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "kudu"));
+    g_assert_nonnull(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "zebra"));
+
+    /* Its files. */
+    g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+    {
+        g_autofree gchar *parent = g_path_get_dirname(workspace);
+
+        new_marker = g_build_filename(parent, "zebra", "SOUL.org", NULL);
+    }
+    g_assert_true(g_file_test(new_marker, G_FILE_TEST_IS_REGULAR));
+
+    /* Its conversation, under the new id and said by the new id. */
+    g_assert_null(clawt_room_manager_get(rooms, old_dm));
+    room = clawt_room_manager_get(rooms, new_dm);
+    g_assert_nonnull(room);
+    history = clawt_room_get_history(room, 0);
+    g_assert_cmpuint(history->len, >=, 1);
+    g_assert_cmpstr(clawt_message_get_sender_id(
+                        g_ptr_array_index(history, 0)), ==, "zebra");
+
+    /* Its work. */
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "zebra");
+    g_assert_cmpstr(clawt_task_get_origin(task), ==, "oryx");
+
+    g_source_destroy(ticker);
+    g_source_unref(ticker);
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -18554,6 +18713,7 @@ main(int argc, char *argv[])
                     test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/an-import-keeps-the-loop",
                     test_an_import_keeps_the_loop);
+    g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);
     g_test_add_func("/daemon/has-avatar-keeps-the-loop",
                     test_has_avatar_keeps_the_loop);
     g_test_add_func("/daemon/memory-verbs-keep-the-loop",

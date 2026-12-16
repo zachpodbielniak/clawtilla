@@ -361,6 +361,88 @@ test_append_is_off_the_loop(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * agent rename (0.92.0): which room ids carry the agent, and what each
+ * becomes.  A direct room is sorted again -- "alpha" renamed past "user"
+ * swaps the halves -- and a conversation with another fleet keeps its id,
+ * because both fleets key it.
+ */
+static void
+test_a_room_id_follows_a_renamed_agent(void)
+{
+    static const struct {
+        const gchar *room;
+        const gchar *renamed;   /* NULL: unchanged */
+    } cases[] = {
+        { "dm:kudu:user",           "dm:user:zebra" },
+        { "dm:alpha:kudu",          "dm:alpha:zebra" },
+        { "dm:alpha:user",          NULL },
+        { "dm:kudux:user",          NULL },
+        { "session:kudu:s1",        "session:zebra:s1" },
+        { "session:oryx:s1",        NULL },
+        { "inbox:kudu:support",     "inbox:zebra:support" },
+        { "inbox:kudus:support",    NULL },
+        { "routine:kudu",           NULL },
+        { "standup",                NULL },
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *got = clawt_room_id_rename_agent(cases[i].room,
+                                                           "kudu", "zebra");
+
+        g_assert_cmpstr(got, ==, cases[i].renamed);
+    }
+}
+
+/*
+ * ...and the manager re-keys a direct room in memory from a transcript
+ * already moved: the history is found under the new id, the old id is
+ * gone, and a group room's member list follows.
+ */
+static void
+test_the_manager_rekeys_a_renamed_agents_rooms(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-transcript-XXXXXX", NULL);
+    g_autoptr(ClawtRoomManager) rooms = clawt_room_manager_new(dir);
+    g_autofree gchar *old_id = clawt_room_manager_direct_id("kudu", "user");
+    g_autofree gchar *new_id = clawt_room_manager_direct_id("zebra", "user");
+    g_autofree gchar *old_path = NULL;
+    g_autofree gchar *new_path = NULL;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(GPtrArray) history = NULL;
+    ClawtRoom *room;
+    ClawtRoom *group;
+
+    room = clawt_room_manager_get_direct(rooms, "kudu", "user");
+    message = clawt_message_new(old_id, "kudu", "the morning brief");
+    clawt_room_append(room, message, NULL);
+    group = clawt_room_manager_create(rooms, "standup", NULL, NULL);
+    clawt_room_add_member(group, "kudu");
+    clawt_store_writer_flush();
+
+    /* The daemon moves the file on the store writer; here, by hand. */
+    old_path = clawt_room_manager_get_transcript_path(rooms, old_id);
+    new_path = clawt_room_manager_get_transcript_path(rooms, new_id);
+    g_assert_cmpint(g_rename(old_path, new_path), ==, 0);
+
+    g_assert_cmpuint(clawt_room_manager_rename_agent(rooms, "kudu", "zebra"),
+                     ==, 2);
+
+    g_assert_null(clawt_room_manager_get(rooms, old_id));
+    room = clawt_room_manager_get(rooms, new_id);
+    g_assert_nonnull(room);
+    g_assert_true(clawt_room_has_member(room, "zebra"));
+    history = clawt_room_get_history(room, 0);
+    g_assert_cmpuint(history->len, ==, 1);
+    g_assert_cmpstr(clawt_message_get_body(g_ptr_array_index(history, 0)), ==,
+                    "the morning brief");
+    g_assert_true(clawt_room_has_member(group, "zebra"));
+    g_assert_false(clawt_room_has_member(group, "kudu"));
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -372,6 +454,10 @@ main(int argc, char *argv[])
                     test_a_secret_does_not_reach_the_transcript);
     g_test_add_func("/transcript/ordinary-message-is-whole",
                     test_an_ordinary_message_is_written_whole);
+    g_test_add_func("/transcript/room-id-follows-a-renamed-agent",
+                    test_a_room_id_follows_a_renamed_agent);
+    g_test_add_func("/transcript/manager-rekeys-a-renamed-agents-rooms",
+                    test_the_manager_rekeys_a_renamed_agents_rooms);
     g_test_add_func("/transcript/named-room-writes-only-under-its-id",
                     test_a_named_room_writes_only_under_its_id);
     g_test_add_func("/transcript/loading-does-not-rewrite",

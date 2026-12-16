@@ -2245,6 +2245,37 @@ activity only while ~busy~ is true, and fall back to the description or
 the queue depth otherwise.  Clearing it here would foreclose showing it;
 keeping it costs nothing and leaves the choice open.
 
+** Renaming an agent
+:PROPERTIES:
+:CUSTOM_ID: rename
+:END:
+
+#+begin_src bash
+clawtilla agent stop scout
+clawtilla agent rename scout analyst
+clawtilla agent start analyst
+#+end_src
+
+An agent's id is in a lot of places: its workspace directory, its state directory, the ids of its direct conversations, every task it asked for or did, its named sessions, and any setting that names it -- a room's members, a routine, the chief of staff, another agent's =review_by=.  Changing the id in ~clawtilla.yaml~ by hand is a removal and an addition: the new agent starts with an empty workspace, its conversations and tasks stay under the old id, and the old id's alerts are dismissed.  =agent rename= moves all of it instead (since 0.92.0, VENTURE #440 and #441):
+
+- the configuration entry, and every value the schema marks as naming an agent (=CLAWT_SCHEMA_FLAG_AGENT_REF=), wherever it is written: at the top, in a list of entries, or inside another agent's block.  The schema is walked, so a key added later that names an agent and carries the flag is renamed too;
+- the state directory (mailbox, sessions, memories, rendered config) and the workspace, when the workspace is where clawtilla put it.  A =workspace:= you set yourself stays where you set it;
+- the rooms whose id carries the agent -- =dm:=, =session:= and =inbox:= -- under their new ids, with each transcript line's =room= and the agent's own =sender= rewritten; in every other room it is a member under the new id;
+- every task that names it -- asked for, assigned, reviewing, waiting on, its owner history -- finished ones included, since the same agent did that work; and its named sessions in ~sessions.db~.
+
+The files move on the daemon's store writer, after anything still queued for those transcripts, and the request is answered when they have: the daemon never waits on the disk.  A step that fails undoes the ones before it, and nothing is moved over anything already there.
+
+What it refuses, and why:
+
+| Refused | Why | What to do |
+|---------+-----+------------|
+| a running agent | its process holds the files and the old id | =clawtilla agent stop= first |
+| work waiting in its mailbox | a queued delivery names the old id and its old rooms | start it, let the work land, stop it |
+| a container, box or VM of its own | its name, the paths it binds and a VM's disk are the old id's | keep the id, or put it on a shared computer (~computer.use~) |
+| a helper, scratch or rehearsal agent | it has no entry in the configuration file | -- |
+
+A conversation with another fleet (=fed:ALIAS:LOCAL:REMOTE=) keeps its id, because the other fleet keys the same conversation; it stays the record of what was said under the old id.  The other fleet sees the agent under its new id at the next roster push -- within a second, measured with two fleets linked over a socket -- and the old id leaves its roster at the same moment.  Alerts for the old id are dismissed, as for any agent that leaves the fleet.  The event log (=events/*.ndjson=), usage history, decisions and provenance keep the old id: they are a record of what happened under it.
+
 ** Importing an agent you already run
 
 A libreclaw instance you run standalone is an agent clawtilla can adopt:

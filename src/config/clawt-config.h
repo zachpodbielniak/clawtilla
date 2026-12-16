@@ -746,6 +746,36 @@ guint clawt_config_ephemeral_load(ClawtConfig *self,
 gboolean clawt_config_remove_agent(ClawtConfig *self, const gchar *id);
 
 /**
+ * clawt_config_rename_agent:
+ * @self: a #ClawtConfig
+ * @from: the agent's id now
+ * @to: the id it is to have
+ * @out_references: (out) (optional): how many other values named @from
+ *   and now name @to
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Renames an agent in the configuration: its entry's `id`, and every
+ * value of every key the schema marks %CLAWT_SCHEMA_FLAG_AGENT_REF that
+ * is @from -- a room's members, a routine's agent, the chief of staff,
+ * another agent's review_by -- wherever it sits, at the top, in a list
+ * of entries or inside any agent's block.  The schema is walked, never a
+ * list of keys kept here.  Nothing is saved: the caller saves.
+ *
+ * Refused when @from is no agent in the file (a scratch, ephemeral or
+ * rehearsal agent is not), when @to is not a usable id, or when an
+ * agent already has it.
+ *
+ * Returns: %TRUE if it was renamed
+ *
+ * Since: 0.92.0
+ */
+gboolean clawt_config_rename_agent(ClawtConfig  *self,
+                                   const gchar  *from,
+                                   const gchar  *to,
+                                   guint        *out_references,
+                                   GError      **error);
+
+/**
  * clawt_config_add_room:
  * @self: a #ClawtConfig
  * @id: the room's id

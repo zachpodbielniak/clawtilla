@@ -397,6 +397,32 @@ clawt_task_manager_save(ClawtTaskManager *self,
 }
 
 guint
+clawt_task_manager_rename_agent(ClawtTaskManager *self, const gchar *from,
+                                const gchar *to)
+{
+    guint changed = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
+    g_return_val_if_fail(from != NULL, 0);
+    g_return_val_if_fail(to != NULL, 0);
+
+    for (i = 0; i < self->order->len; i++) {
+        ClawtTask *task = g_hash_table_lookup(self->tasks,
+                                              g_ptr_array_index(self->order,
+                                                                i));
+
+        if (task == NULL || !clawt_task_rename_agent(task, from, to))
+            continue;
+
+        clawt_task_manager_save(self, task, NULL);
+        changed++;
+    }
+
+    return changed;
+}
+
+guint
 clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                    gint64            finished_before)
 {

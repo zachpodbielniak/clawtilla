@@ -186,6 +186,8 @@ struct _ClawtDaemon {
     GHashTable         *degraded_said;
     /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
     GHashTable         *importing;
+    /* agent ids an agent.rename is moving on the store writer (0.92.0) */
+    GHashTable         *renaming;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
@@ -3287,6 +3289,16 @@ void clawt_daemon_avatar_set_io_delay(guint milliseconds);
  * none.
  */
 void clawt_daemon_import_set_delay(guint milliseconds);
+
+/*
+ * agent.rename (daemon-rename.c, since 0.92.0): a stopped agent, its
+ * files, its rooms, its tasks and every configuration value naming it,
+ * under a new id.  The files move on the store writer and the request is
+ * deferred, so %NULL comes back over a connection that can wait; an
+ * in-process caller gets the answer.
+ */
+JsonNode *clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
+                                    JsonObject *payload);
 
 /*
  * clawt_daemon_avatar_known:

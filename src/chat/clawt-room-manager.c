@@ -411,6 +411,63 @@ clawt_room_manager_direct_id(const gchar *a, const gchar *b)
     return g_strdup_printf("dm:%s:%s", b, a);
 }
 
+gchar *
+clawt_room_id_rename_agent(const gchar *room_id, const gchar *from,
+                           const gchar *to)
+{
+    g_return_val_if_fail(from != NULL, NULL);
+    g_return_val_if_fail(to != NULL, NULL);
+
+    if (room_id == NULL)
+        return NULL;
+
+    if (g_str_has_prefix(room_id, "dm:")) {
+        g_auto(GStrv) parts = g_strsplit(room_id + 3, ":", -1);
+
+        if (g_strv_length(parts) != 2 ||
+            (g_strcmp0(parts[0], from) != 0 && g_strcmp0(parts[1], from) != 0))
+            return NULL;
+
+        return clawt_room_manager_direct_id(
+            g_strcmp0(parts[0], from) == 0 ? to : parts[0],
+            g_strcmp0(parts[1], from) == 0 ? to : parts[1]);
+    }
+
+    if (g_str_has_prefix(room_id, "session:")) {
+        g_autofree gchar *agent = NULL;
+        g_autofree gchar *sid = NULL;
+
+        if (!clawt_session_parse(room_id, &agent, &sid) ||
+            g_strcmp0(agent, from) != 0)
+            return NULL;
+
+        return clawt_session_room_id(to, sid);
+    }
+
+    if (g_str_has_prefix(room_id, "inbox:")) {
+        const gchar *owner = room_id + strlen("inbox:");
+        const gchar *colon = strchr(owner, ':');
+
+        if (colon == NULL || (gsize)(colon - owner) != strlen(from) ||
+            strncmp(owner, from, strlen(from)) != 0)
+            return NULL;
+
+        return g_strconcat("inbox:", to, colon, NULL);
+    }
+
+    return NULL;
+}
+
+gchar *
+clawt_room_manager_get_transcript_path(ClawtRoomManager *self,
+                                       const gchar      *room_id)
+{
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), NULL);
+    g_return_val_if_fail(room_id != NULL, NULL);
+
+    return transcript_path(self, room_id);
+}
+
 /*
  * A room the daemon owns, named `<kind>:<id>`.
  *
@@ -864,6 +921,69 @@ clawt_room_manager_remove(ClawtRoomManager *self, const gchar *room_id)
     g_hash_table_remove(self->rooms, room_id);
 
     return TRUE;
+}
+
+guint
+clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
+                                const gchar *to)
+{
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    guint changed = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_ROOM_MANAGER(self), 0);
+    g_return_val_if_fail(from != NULL, 0);
+    g_return_val_if_fail(to != NULL, 0);
+
+    /* Collected first: re-keying changes the table being walked. */
+    for (i = 0; i < self->order->len; i++)
+        g_ptr_array_add(ids, g_strdup(g_ptr_array_index(self->order, i)));
+
+    for (i = 0; i < ids->len; i++) {
+        const gchar *room_id = g_ptr_array_index(ids, i);
+        ClawtRoom *room = g_hash_table_lookup(self->rooms, room_id);
+        g_autofree gchar *renamed = NULL;
+        g_autofree gchar *name = NULL;
+
+        if (room == NULL)
+            continue;
+
+        renamed = clawt_room_id_rename_agent(room_id, from, to);
+
+        if (renamed == NULL) {
+            if (clawt_room_remove_member(room, from)) {
+                clawt_room_add_member(room, to);
+                changed++;
+            }
+            continue;
+        }
+
+        /*
+         * Made again by the constructor its kind has, so it comes back
+         * the way a restart would bring it back -- reading the
+         * transcript the caller moved to its new name.
+         */
+        name = g_strdup(clawt_room_get_name(room));
+        clawt_room_manager_remove(self, room_id);
+
+        if (g_str_has_prefix(renamed, "dm:")) {
+            g_auto(GStrv) parts = g_strsplit(renamed + 3, ":", -1);
+
+            clawt_room_manager_get_direct(self, parts[0], parts[1]);
+        } else if (g_str_has_prefix(renamed, "session:")) {
+            g_autofree gchar *sid = NULL;
+
+            if (clawt_session_parse(renamed, NULL, &sid))
+                clawt_room_manager_get_session(self, to, sid, name);
+        } else if (g_str_has_prefix(renamed, "inbox:")) {
+            clawt_room_manager_get_inbox(self, renamed + strlen("inbox:"),
+                                         to);
+        }
+
+        changed++;
+    }
+
+    return changed;
 }
 
 /*

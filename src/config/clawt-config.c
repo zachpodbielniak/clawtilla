@@ -7834,6 +7834,179 @@ clawt_config_remove_agent(ClawtConfig *self, const gchar *id)
     return FALSE;
 }
 
+/*
+ * Every value at the dotted @parts below @node that is @from, made @to.
+ *
+ * Generic over the shape on purpose: a list on the way down is walked
+ * element by element with the same remaining path, so `rooms.members`
+ * reaches each room's list and `agents.review_by` each agent's value
+ * without this knowing which sections are lists.  A list at the end is
+ * a list of ids; a scalar at the end is one id.
+ */
+static guint
+rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
+                 const gchar *to)
+{
+    YamlNodeType type;
+    guint renamed = 0;
+    guint i;
+
+    if (node == NULL)
+        return 0;
+
+    type = yaml_node_get_node_type(node);
+
+    if (type == YAML_NODE_SEQUENCE) {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+        guint length = yaml_sequence_get_length(sequence);
+
+        for (i = 0; i < length; i++) {
+            YamlNode *element = yaml_sequence_get_element(sequence, i);
+
+            if (parts[0] != NULL) {
+                renamed += rename_values_at(element, parts, from, to);
+            } else if (yaml_node_get_node_type(element) ==
+                           YAML_NODE_SCALAR &&
+                       g_strcmp0(yaml_node_get_string(element), from) == 0) {
+                yaml_node_set_string(element, to);
+                renamed++;
+            }
+        }
+
+        return renamed;
+    }
+
+    if (type == YAML_NODE_MAPPING) {
+        if (parts[0] == NULL)
+            return 0;
+
+        return rename_values_at(
+            yaml_mapping_get_member(yaml_node_get_mapping(node), parts[0]),
+            parts + 1, from, to);
+    }
+
+    if (type == YAML_NODE_SCALAR && parts[0] == NULL &&
+        g_strcmp0(yaml_node_get_string(node), from) == 0) {
+        yaml_node_set_string(node, to);
+        return 1;
+    }
+
+    return 0;
+}
+
+gboolean
+clawt_config_rename_agent(ClawtConfig  *self,
+                          const gchar  *from,
+                          const gchar  *to,
+                          guint        *out_references,
+                          GError      **error)
+{
+    const ClawtSchemaEntry *schema;
+    YamlNode *agents_node;
+    YamlNode *entry = NULL;
+    YamlSequence *sequence;
+    gsize n_entries = 0;
+    guint references = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(from != NULL, FALSE);
+    g_return_val_if_fail(to != NULL, FALSE);
+
+    if (out_references != NULL)
+        *out_references = 0;
+
+    if (!clawt_is_valid_id(to)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a usable agent id: ids may hold only "
+                    "letters, digits, '-' and '_'", to);
+        return FALSE;
+    }
+
+    if (g_strcmp0(from, to) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' already has that id", from);
+        return FALSE;
+    }
+
+    if (clawt_config_get_agent(self, to) != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "there is already an agent called '%s'", to);
+        return FALSE;
+    }
+
+    /* Only an agent written in the file: the others have no entry here. */
+    agents_node = node_at_path(self->root, "agents", FALSE);
+
+    if (agents_node != NULL &&
+        yaml_node_get_node_type(agents_node) == YAML_NODE_SEQUENCE) {
+        sequence = yaml_node_get_sequence(agents_node);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++) {
+            YamlNode *element = yaml_sequence_get_element(sequence, i);
+
+            if (yaml_node_get_node_type(element) == YAML_NODE_MAPPING &&
+                g_strcmp0(member_string(yaml_node_get_mapping(element), "id"),
+                          from) == 0) {
+                entry = element;
+                break;
+            }
+        }
+    }
+
+    if (entry == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no agent '%s' in the configuration file "
+                    "(a scratch, helper or rehearsal agent cannot be "
+                    "renamed)", from);
+        return FALSE;
+    }
+
+    {
+        g_autoptr(YamlNode) id_node = yaml_node_new_string(to);
+
+        yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
+    }
+
+    /*
+     * Every value that names an agent, found by the schema's own flag.
+     * A fleet key an agent may also set (CLAWT_SCHEMA_FLAG_PER_AGENT) is
+     * looked for inside every agent's block too, under its agent name.
+     */
+    schema = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        const ClawtSchemaEntry *option = &schema[i];
+        g_auto(GStrv) parts = NULL;
+
+        if (!(option->flags & CLAWT_SCHEMA_FLAG_AGENT_REF))
+            continue;
+
+        parts = g_strsplit(option->key, ".", -1);
+        references += rename_values_at(self->root, parts, from, to);
+
+        if ((option->flags & CLAWT_SCHEMA_FLAG_PER_AGENT) &&
+            !g_str_has_prefix(option->key, "agents.")) {
+            const gchar *agent_name = clawt_config_schema_agent_name(option);
+            g_auto(GStrv) agent_parts = NULL;
+
+            if (agent_name == NULL || agents_node == NULL)
+                continue;
+
+            agent_parts = g_strsplit(agent_name, ".", -1);
+            references += rename_values_at(agents_node, agent_parts, from,
+                                           to);
+        }
+    }
+
+    reload_agents(self);
+
+    if (out_references != NULL)
+        *out_references = references;
+
+    return TRUE;
+}
+
 guint
 clawt_config_adopt_libreclaw(ClawtAgentConfig *agent, const gchar *config_path)
 {

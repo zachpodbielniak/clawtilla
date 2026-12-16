@@ -1103,6 +1103,58 @@ clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner)
     return TRUE;
 }
 
+/* @field made @to when it is @from; whether it was. */
+static gboolean
+rename_field(gchar **field, const gchar *from, const gchar *to)
+{
+    if (g_strcmp0(*field, from) != 0)
+        return FALSE;
+
+    g_free(*field);
+    *field = g_strdup(to);
+    return TRUE;
+}
+
+/* @field's room id, as it reads once @from is @to; whether it changed. */
+static gboolean
+rename_room(gchar **field, const gchar *from, const gchar *to)
+{
+    gchar *renamed = clawt_room_id_rename_agent(*field, from, to);
+
+    if (renamed == NULL)
+        return FALSE;
+
+    g_free(*field);
+    *field = renamed;
+    return TRUE;
+}
+
+gboolean
+clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
+{
+    gboolean changed = FALSE;
+    guint i;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(from != NULL, FALSE);
+    g_return_val_if_fail(to != NULL, FALSE);
+
+    changed |= rename_field(&self->origin, from, to);
+    changed |= rename_field(&self->assignee, from, to);
+    changed |= rename_field(&self->reviewer, from, to);
+    changed |= rename_field(&self->waiting_on, from, to);
+    changed |= rename_field(&self->cancelled_by, from, to);
+    changed |= rename_field(&self->retried_by, from, to);
+    changed |= rename_room(&self->room, from, to);
+    changed |= rename_room(&self->thread_room, from, to);
+
+    for (i = 0; self->owners != NULL && i < self->owners->len; i++)
+        changed |= rename_field((gchar **)&g_ptr_array_index(self->owners, i),
+                                from, to);
+
+    return changed;
+}
+
 gboolean
 clawt_task_is_finished(ClawtTask *self)
 {

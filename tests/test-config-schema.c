@@ -891,11 +891,45 @@ test_model_fallbacks_is_a_setting(void)
                     ==, CLAWT_SCHEMA_AGENT_PATH_SETTING);
 }
 
+/*
+ * CLAWT_SCHEMA_FLAG_AGENT_REF (0.92.0) is how `agent rename` finds every
+ * value naming an agent, and it can rewrite only a string or a list of
+ * them.  A flag on any other type would be a reference the rename skips
+ * while the flag says it is covered.  And the rename has something to
+ * walk: a schema with no marked key renames only the entry.
+ */
+static void
+test_agent_references_are_strings(void)
+{
+    const ClawtSchemaEntry *schema;
+    gsize n_entries = 0;
+    guint marked = 0;
+    gsize i;
+
+    schema = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        if (!(schema[i].flags & CLAWT_SCHEMA_FLAG_AGENT_REF))
+            continue;
+
+        marked++;
+
+        if (schema[i].type != CLAWT_SCHEMA_STRING &&
+            schema[i].type != CLAWT_SCHEMA_STRING_LIST)
+            g_error("%s is marked as naming an agent but is a %s", schema[i].key,
+                    clawt_config_schema_type_name(schema[i].type));
+    }
+
+    g_assert_cmpuint(marked, >=, 11);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/config-schema/agent-references-are-strings",
+                    test_agent_references_are_strings);
     g_test_add_func("/schema/generated-files-match",
                     test_generated_files_match_schema);
     g_test_add_func("/schema/generated-skill-matches",

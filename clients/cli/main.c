@@ -135,6 +135,10 @@ static const gchar *usage_tail =
     "  clawtilla agent import researcher   # adopt one, keeping its state\n"
     "  clawtilla agent forget researcher   # move it aside, delete nothing\n"
     "\n"
+    "  # A new id for a stopped agent: its workspace, state, rooms, tasks\n"
+    "  # and every config value naming it move with it\n"
+    "  clawtilla agent rename researcher analyst\n"
+    "\n"
     "  # Bring in an agent you run standalone, and version the state dir\n"
     "  clawtilla agent import scribe --from ~/libreclaw/scribe\n"
     "  clawtilla agent git-init\n"
@@ -751,6 +755,7 @@ static const struct {
     { "discover", "", "agents on disk the config does not know" },
     { "import", "<id> [--from DIR]", "adopt one, keeping its state" },
     { "forget", "<id>", "move it aside; nothing is deleted" },
+    { "rename", "<id> <new-id>", "a new id, keeping its files and history" },
 };
 
 static gboolean
@@ -2514,6 +2519,41 @@ cmd_agent(int argc, char *argv[])
                 "there.\n", target);
         g_print("Check it over with `clawtilla agent show %s` before "
                 "starting it.\n", target);
+
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "rename") == 0) {
+        const gchar *new_id = (argc > 4) ? argv[4] : NULL;
+        JsonObject *object;
+
+        if (target == NULL || new_id == NULL) {
+            g_printerr("Usage: clawtilla agent rename <id> <new-id>\n");
+            return EXIT_FAILURE;
+        }
+
+        /*
+         * The daemon answers once the files have moved, and a large
+         * workspace in a different directory tree takes a while.
+         */
+        reply = call_for(client, "agent.rename",
+                         build_payload("from", target, "to", new_id, NULL),
+                         CLI_SLOW_WAIT_SECONDS);
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        object = json_node_get_object(reply);
+        g_print("Renamed %s to %s\n", target, new_id);
+        g_print("  workspace   %s\n", member_or(object, "workspace", "-"));
+        g_print("  config      %" G_GINT64_FORMAT " other value(s) now name "
+                "%s\n", json_object_get_int_member_with_default(
+                             object, "references", 0), new_id);
+        g_print("  rooms       %" G_GINT64_FORMAT "\n",
+                json_object_get_int_member_with_default(object, "rooms", 0));
+        g_print("  tasks       %" G_GINT64_FORMAT "\n",
+                json_object_get_int_member_with_default(object, "tasks", 0));
+        g_print("Start it with: clawtilla agent start %s\n", new_id);
 
         return EXIT_SUCCESS;
     }

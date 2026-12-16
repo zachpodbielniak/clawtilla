@@ -652,6 +652,99 @@ clawt_session_store_rename(ClawtSessionStore *self,
 }
 
 gboolean
+clawt_session_store_rename_agent(ClawtSessionStore *self,
+				 const gchar       *from,
+				 const gchar       *to,
+				 GError           **error)
+{
+	g_autoptr(GPtrArray) sids = g_ptr_array_new_with_free_func(g_free);
+	sqlite3_stmt *stmt = NULL;
+	gboolean ok = TRUE;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_SESSION_STORE(self), FALSE);
+	g_return_val_if_fail(from != NULL, FALSE);
+	g_return_val_if_fail(to != NULL, FALSE);
+
+	if (self->db == NULL)
+		return TRUE;
+
+	if (sqlite3_prepare_v2(self->db,
+			       "SELECT sid FROM sessions WHERE agent = ?1",
+			       -1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "reading sessions");
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, from, -1, SQLITE_TRANSIENT);
+
+	while (sqlite3_step(stmt) == SQLITE_ROW)
+		g_ptr_array_add(sids, g_strdup(
+			(const gchar *)sqlite3_column_text(stmt, 0)));
+	sqlite3_finalize(stmt);
+
+	if (sids->len == 0)
+		return TRUE;
+
+	sqlite3_exec(self->db, "BEGIN", NULL, NULL, NULL);
+
+	/*
+	 * One row at a time, the room id from clawt_session_room_id(), so
+	 * the spelling of a session room lives in one place.
+	 */
+	for (i = 0; ok && i < sids->len; i++) {
+		const gchar *sid = g_ptr_array_index(sids, i);
+		g_autofree gchar *old_room = clawt_session_room_id(from, sid);
+		g_autofree gchar *new_room = clawt_session_room_id(to, sid);
+		const gchar *statements[] = {
+			"UPDATE sessions SET agent = ?3, room = ?4 "
+			"WHERE agent = ?1 AND sid = ?2",
+			"UPDATE session_turns SET room = ?4 WHERE room = ?5",
+			NULL
+		};
+		guint s;
+
+		for (s = 0; ok && statements[s] != NULL; s++) {
+			if (sqlite3_prepare_v2(self->db, statements[s], -1, &stmt,
+					       NULL) != SQLITE_OK) {
+				ok = FALSE;
+				break;
+			}
+
+			/* Every statement binds what it names and no more. */
+			if (sqlite3_bind_parameter_index(stmt, "?1") > 0)
+				sqlite3_bind_text(stmt, 1, from, -1,
+						  SQLITE_TRANSIENT);
+			if (sqlite3_bind_parameter_index(stmt, "?2") > 0)
+				sqlite3_bind_text(stmt, 2, sid, -1,
+						  SQLITE_TRANSIENT);
+			if (sqlite3_bind_parameter_index(stmt, "?3") > 0)
+				sqlite3_bind_text(stmt, 3, to, -1,
+						  SQLITE_TRANSIENT);
+			sqlite3_bind_text(stmt,
+					  sqlite3_bind_parameter_index(stmt, "?4"),
+					  new_room, -1, SQLITE_TRANSIENT);
+			if (sqlite3_bind_parameter_index(stmt, "?5") > 0)
+				sqlite3_bind_text(stmt,
+					sqlite3_bind_parameter_index(stmt, "?5"),
+					old_room, -1, SQLITE_TRANSIENT);
+
+			ok = sqlite3_step(stmt) == SQLITE_DONE;
+			sqlite3_finalize(stmt);
+		}
+	}
+
+	if (!ok) {
+		set_sqlite_error(error, self->db, "renaming an agent's sessions");
+		sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+		return FALSE;
+	}
+
+	sqlite3_exec(self->db, "COMMIT", NULL, NULL, NULL);
+	return TRUE;
+}
+
+gboolean
 clawt_session_store_archive(ClawtSessionStore *self,
 			    const gchar       *agent,
 			    const gchar       *sid,

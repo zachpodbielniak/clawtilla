@@ -842,6 +842,23 @@ guint clawt_task_manager_load(ClawtTaskManager  *self,
  * the children index here, which the cancel cascade and
  * clawt_task_manager_count_unfinished_children() read.
  */
+/**
+ * clawt_task_manager_rename_agent:
+ * @self: a #ClawtTaskManager
+ * @from: an agent's id now
+ * @to: the id it is to have
+ *
+ * clawt_task_rename_agent() on every task, finished ones included -- the
+ * same agent did that work -- each one it changed saved.
+ *
+ * Returns: how many tasks changed
+ *
+ * Since: 0.92.0
+ */
+guint clawt_task_manager_rename_agent(ClawtTaskManager *self,
+                                      const gchar      *from,
+                                      const gchar      *to);
+
 void clawt_task_manager_save(ClawtTaskManager *self,
                              ClawtTask        *task,
                              const gchar      *what);

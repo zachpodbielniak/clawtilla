@@ -536,7 +536,7 @@ static const ClawtSchemaEntry schema[] = {
   "directory to the whole fleet by typo is far worse than handing it to\n"
   "nothing and saying so.", "0.1.0" },
 
-{ "defaults.mounts.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "defaults.mounts.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Agent ids that get this folder, when `scope: selected`.\n"
   "\n"
@@ -1267,7 +1267,7 @@ static const ClawtSchemaEntry schema[] = {
  * clawtilla itself generates warned `unknown configuration key
  * 'memories.chief_of_staff'`.  The rule was already in CLAUDE.md; what it
  * cost was that the one example documenting the key could not set it. */
-{ "orchestration.chief_of_staff", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+{ "orchestration.chief_of_staff", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED | CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Id of the agent that receives work addressed to the fleet.\n"
   "\n"
@@ -1977,7 +1977,7 @@ static const ClawtSchemaEntry schema[] = {
 { "rooms.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Display name.", "0.1.0" },
 
-{ "rooms.members", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "rooms.members", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL, NULL,
   "Agent ids in the room. The human is always implicitly a member.", "0.1.0" },
 
 { "rooms.require_mention", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
@@ -2115,7 +2115,7 @@ static const ClawtSchemaEntry schema[] = {
   "Every assignment in the project starts with it, so the agent doing a\n"
   "piece of work knows what the piece is for.", "0.40.0" },
 
-{ "projects.review_by", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL,
+{ "projects.review_by", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL,
   NULL,
   "Who reviews work in this project, as agents.review_by spells it.\n"
   "\n"
@@ -2123,7 +2123,7 @@ static const ClawtSchemaEntry schema[] = {
   "agents.review_by: the project's rule beats the agent's habit.",
   "0.40.0" },
 
-{ "projects.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE, NULL,
+{ "projects.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL,
   NULL,
   "The agents that work in this project, by id.\n"
   "\n"
@@ -2497,7 +2497,7 @@ static const ClawtSchemaEntry schema[] = {
   "account answer as the same person, so a team is rarely what you want\n"
   "there. For a tools integration it is the ordinary case.", "0.2.0" },
 
-{ "integrations.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Agent ids, when `scope: selected`.\n"
   "\n"
@@ -3980,7 +3980,7 @@ static const ClawtSchemaEntry schema[] = {
   "on plain-text LAN links only, `always` on every link (so a tunnel's edge\n"
   "sees only ciphertext), `never`.", "0.66.0" },
 
-{ "federation.inbox_agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "federation.inbox_agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL, NULL,
   "The agent a peer reaches when its grant allows only the inbox\n"
   "(untrusted fleets, by default). Empty is the chief of staff.", "0.66.0" },
 
@@ -4056,7 +4056,7 @@ static const ClawtSchemaEntry schema[] = {
   "rather than a reminder: the agent has no memory of the last run and\n"
   "nobody is there to answer a question about what was meant.", "0.2.0" },
 
-{ "routines.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "routines.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Which agent runs it.", "0.2.0" },
 
@@ -4349,11 +4349,11 @@ static const ClawtSchemaEntry schema[] = {
   NULL, NULL,
   "What this trigger is for, in a line.", "0.2.0" },
 
-{ "triggers.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "triggers.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Primary agent to run when it fires.", "0.2.0" },
 
-{ "triggers.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Additional recipients for the same delivery. The primary agent runs first;\n"
   "duplicates are removed in order. Every recipient has a separate durable\n"
@@ -4596,7 +4596,7 @@ static const ClawtSchemaEntry schema[] = {
   "at 0 changes nothing.",
   "0.1.0" },
 
-{ "agents.review_by", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.review_by", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL, NULL,
   "Who checks this agent's work before it counts as done.\n"
   "\n"
   "`lead` (its team's lead, or the chief of staff when the team has\n"
