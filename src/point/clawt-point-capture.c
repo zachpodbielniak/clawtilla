@@ -241,6 +241,74 @@ clawt_point_image_encode_png(GBytes   *rgba,
 }
 
 GBytes *
+clawt_point_image_encode_png_fit(GBytes   *rgba,
+                                 gint      width,
+                                 gint      height,
+                                 gint      longest,
+                                 gint     *out_width,
+                                 gint     *out_height,
+                                 GError  **error)
+{
+    g_autofree gchar *description = NULL;
+    g_autoptr(GstSample) sample = NULL;
+    gint fit_w = width;
+    gint fit_h = height;
+    GBytes *png;
+
+    g_return_val_if_fail(rgba != NULL && width > 0 && height > 0, NULL);
+    g_return_val_if_fail(longest > 0, NULL);
+
+    /*
+     * A whole 4K monitor is tens of megabytes of base64 -- past the IPC
+     * frame cap, and more than a model can use.  Scaled so the longer
+     * side is @longest, the shorter in proportion, and never up.
+     */
+    if (width > longest || height > longest) {
+        if (width >= height) {
+            fit_w = longest;
+            fit_h = MAX(1, (gint)((gint64)height * longest / width));
+        } else {
+            fit_h = longest;
+            fit_w = MAX(1, (gint)((gint64)width * longest / height));
+        }
+    }
+
+    if (fit_w == width && fit_h == height) {
+        if (out_width != NULL)
+            *out_width = width;
+        if (out_height != NULL)
+            *out_height = height;
+        return clawt_point_image_encode_png(rgba, width, height, error);
+    }
+
+    if (g_bytes_get_size(rgba) != (gsize)width * (gsize)height * 4) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%dx%d RGBA needs %" G_GSIZE_FORMAT " bytes",
+                    width, height, (gsize)width * (gsize)height * 4);
+        return NULL;
+    }
+    description = g_strdup_printf(
+        "appsrc name=src caps=video/x-raw,format=RGBA,width=%d,height=%d,"
+        "framerate=0/1 ! videoconvert ! videoscale "
+        "! video/x-raw,width=%d,height=%d ! pngenc snapshot=true "
+        "! appsink name=sink sync=false", width, height, fit_w, fit_h);
+    sample = run_one_buffer(description, rgba, error);
+    if (sample == NULL)
+        return NULL;
+    png = sample_bytes(sample);
+    if (png == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the encoder gave no picture");
+        return NULL;
+    }
+    if (out_width != NULL)
+        *out_width = fit_w;
+    if (out_height != NULL)
+        *out_height = fit_h;
+    return png;
+}
+
+GBytes *
 clawt_point_image_decode_png(GBytes   *png,
                              gint     *out_width,
                              gint     *out_height,
@@ -436,6 +504,13 @@ capture_gated(CaptureJob         *job,
         return NULL;
     }
 
+    /*
+     * Remote view's per-message context: the window is named and the deny
+     * list has been asked, and nothing of the window is read.
+     */
+    if (clawt_point_settings_get_identify_only(job->settings))
+        return clawt_point_context_ref(context);
+
     want_image = clawt_point_settings_get_send_image(job->settings);
     if (!job->vtable->capture(job->data, state, context, job->settings,
                               want_image, cancellable, error))
@@ -533,5 +608,115 @@ clawt_point_capture_finish(GAsyncResult *result, GError **error)
 {
     g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
 
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+
+/* ── The window list ─────────────────────────────────────────────────── */
+
+static void
+list_windows_thread(GTask        *task,
+                    gpointer      source,
+                    gpointer      task_data,
+                    GCancellable *cancellable)
+{
+    ClawtPointSettings *settings = task_data;
+    GError *error = NULL;
+    JsonNode *result = NULL;
+
+    (void)source;
+    switch (clawt_point_choose_backend(settings)) {
+    case CLAWT_POINT_BACKEND_GOWL:
+        result = clawt_point_gowl_list_windows(NULL, settings, &error);
+        break;
+    case CLAWT_POINT_BACKEND_NONE:
+    case CLAWT_POINT_BACKEND_PORTAL:
+    case CLAWT_POINT_BACKEND_PICK: {
+        /*
+         * The portals have no window list.  The focused window, named
+         * through the accessibility bus and checked against the deny
+         * list, is the most there is -- and the answer says so.
+         */
+        g_autoptr(ClawtPointSettings) copy = clawt_point_settings_copy(settings);
+        g_autoptr(ClawtPointContext) context = NULL;
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        gpointer state = NULL;
+        const ClawtPointBackendVTable *portal = clawt_point_portal_backend();
+        gboolean known;
+
+        clawt_point_settings_set_scope(copy, CLAWT_POINT_SCOPE_FOCUSED, NULL,
+                                       NULL);
+        context = clawt_point_context_new(CLAWT_POINT_BACKEND_PORTAL);
+        known = portal->identify(NULL, &state, context, copy, cancellable,
+                                 &error);
+        g_clear_error(&error);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "backend");
+        json_builder_add_string_value(builder, "portal");
+        json_builder_set_member_name(builder, "windows");
+        json_builder_begin_array(builder);
+        if (known) {
+            g_autofree gchar *denied = clawt_point_settings_denies(
+                copy, clawt_point_context_get_app_id(context),
+                clawt_point_context_get_window_title(context));
+
+            json_builder_begin_object(builder);
+            if (denied != NULL) {
+                json_builder_set_member_name(builder, "private");
+                json_builder_add_boolean_value(builder, TRUE);
+            } else {
+                json_builder_set_member_name(builder, "app_id");
+                json_builder_add_string_value(builder,
+                    clawt_point_context_get_app_id(context) != NULL
+                        ? clawt_point_context_get_app_id(context) : "");
+                json_builder_set_member_name(builder, "title");
+                json_builder_add_string_value(builder,
+                    clawt_point_context_get_window_title(context) != NULL
+                        ? clawt_point_context_get_window_title(context) : "");
+            }
+            json_builder_set_member_name(builder, "focused");
+            json_builder_add_boolean_value(builder, TRUE);
+            json_builder_end_object(builder);
+        }
+        json_builder_end_array(builder);
+        json_builder_set_member_name(builder, "note");
+        json_builder_add_string_value(builder,
+            "This desktop's portals list no windows: only the focused one "
+            "is known, and windows cannot be pictured one by one.");
+        json_builder_end_object(builder);
+        result = json_builder_get_root(builder);
+        break;
+    }
+    }
+
+    if (result == NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_pointer(task, result, (GDestroyNotify)json_node_unref);
+}
+
+void
+clawt_point_list_windows_async(ClawtPointSettings  *settings,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+
+    /* The caller's context, taken here where the task is made. */
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_point_list_windows_async);
+    g_task_set_task_data(task,
+                         settings != NULL ? clawt_point_settings_copy(settings)
+                                          : clawt_point_settings_new(),
+                         (GDestroyNotify)clawt_point_settings_free);
+    g_task_run_in_thread(task, list_windows_thread);
+}
+
+JsonNode *
+clawt_point_list_windows_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
     return g_task_propagate_pointer(G_TASK(result), error);
 }

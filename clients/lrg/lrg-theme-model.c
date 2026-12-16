@@ -781,6 +781,43 @@ clawt_lrg_theme_yaml(ClawtAppearance *appearance, gboolean system_dark,
     rule_color(out, "glow", rgba_with_alpha(accent, 0.3));
     rule_number(out, "glow-size", 16.0 * scale);
 
+    /*
+     * Remote view on (docs/remote-view.org): the composer takes a thick
+     * border in the tone's colour, which the library fixes for every
+     * client, and the banner above it is filled with it.  Drive is the
+     * darker of the two and glows as well; the banner's words say which.
+     */
+    {
+        static const ClawtViewTone tones[] = { CLAWT_VIEW_TONE_OBSERVE,
+                                               CLAWT_VIEW_TONE_DRIVE };
+        guint t;
+
+        for (t = 0; t < G_N_ELEMENTS(tones); t++) {
+            const gchar *klass = clawt_view_tone_css_class(tones[t]);
+            g_autofree gchar *banner = g_strdup_printf("%s-banner", klass);
+            Rgba tone;
+
+            if (!hex_to_rgba(clawt_view_tone_color(tones[t]), &tone))
+                continue;
+
+            rule_begin(out, NULL, klass, "box", NULL);
+            rule_color(out, "background", rgba_with_alpha(tone, 0.16));
+            rule_color(out, "border", tone);
+            rule_number(out, "border-width", 3.0 * scale);
+            rule_number(out, "radius", 18.0 * scale);
+            rule_begin(out, NULL, klass, "box", "focused");
+            rule_color(out, "border", tone);
+            rule_color(out, "glow", rgba_with_alpha(tone, 0.45));
+            rule_number(out, "glow-size", 16.0 * scale);
+
+            rule_begin(out, NULL, banner, "box", NULL);
+            rule_color(out, "background", rgba_with_alpha(tone, 0.92));
+            rule_color(out, "border", tone);
+            rule_number(out, "border-width", 1.0);
+            rule_number(out, "radius", 12.0 * scale);
+        }
+    }
+
     /* the island: a dark pill that glows when something needs a person */
     rule_begin(out, NULL, "clawt-island", "box", NULL);
     rule_color(out, "background", rgba_with_alpha(rgba_mix(window, black,

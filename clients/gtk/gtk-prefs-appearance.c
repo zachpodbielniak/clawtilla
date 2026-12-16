@@ -516,8 +516,14 @@ clawt_gtk_apply_appearance(ClawtAppearance *appearance)
         gtk_style_context_add_provider_for_display(
             display, GTK_STYLE_PROVIDER(structure_provider),
             GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-        gtk_css_provider_load_from_string(structure_provider,
-                                          CLAWT_STRUCTURE_CSS);
+        {
+            /* Remote view's tones come from the library's colours. */
+            g_autofree gchar *view = clawt_gtk_view_css();
+            g_autofree gchar *sheet = g_strconcat(CLAWT_STRUCTURE_CSS, view,
+                                                  NULL);
+
+            gtk_css_provider_load_from_string(structure_provider, sheet);
+        }
     }
 
     /*

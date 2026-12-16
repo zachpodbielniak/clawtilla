@@ -86,6 +86,15 @@ typedef struct {
 typedef struct {
     gint              ref_count;
     ClawtIpcServer   *server;      /* unowned; NULL once closed */
+
+    /*
+     * This connection's number, never reused within a daemon's life.
+     * Something that must reach one connection later -- remote view's
+     * lease, which sends its calls to the client that offered it --
+     * keeps this rather than a pointer, so a connection that closed
+     * meanwhile is simply not found instead of being written into.
+     */
+    guint64           id;
     GSocketConnection *connection;
     GIOStream        *tls;         /* the TLS layer over a TCP connection, or NULL */
     GInputStream     *input;
@@ -248,7 +257,17 @@ struct _ClawtIpcServer {
      * every other request has no use for.
      */
     Client *current;
+
+    /* The next connection's id; 0 is never one, so it can mean none. */
+    guint64 next_client_id;
 };
+
+enum {
+    SIGNAL_CLIENT_CLOSED,
+    N_SIGNALS
+};
+
+static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(ClawtIpcServer, clawt_ipc_server, G_TYPE_OBJECT)
 
@@ -680,7 +699,20 @@ client_close(Client *client)
      */
     server = client->server;
     client->server = NULL;
-    g_ptr_array_remove(server->clients, client);
+
+    /*
+     * Told before the array drops it, with the server still whole: a
+     * listener (remote view's desk) fails the calls it routed to this
+     * connection, and must not find it in the array when it looks.
+     * Nothing about the client is passed but its number.
+     */
+    if (server != NULL) {
+        /* Read before the array's unref, which may be the last. */
+        guint64 id = client->id;
+
+        g_ptr_array_remove(server->clients, client);
+        g_signal_emit(server, signals[SIGNAL_CLIENT_CLOSED], 0, id);
+    }
 }
 
 static gboolean
@@ -1425,6 +1457,7 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
     client = g_new0(Client, 1);
     client->ref_count = 1;
     client->server = self;
+    client->id = ++self->next_client_id;
     client->connection = g_object_ref(connection);
     client->pending = g_string_new(NULL);
     client->inbound = g_string_new(NULL);
@@ -1632,6 +1665,60 @@ clawt_ipc_server_close_fleet(ClawtIpcServer *self, const gchar *fleet)
         }
     }
     return closed;
+}
+
+static Client *
+find_client(ClawtIpcServer *self, guint64 id)
+{
+    guint i;
+
+    if (id == 0)
+        return NULL;
+
+    for (i = 0; i < self->clients->len; i++) {
+        Client *client = g_ptr_array_index(self->clients, i);
+
+        if (client->id == id && !client->closing)
+            return client;
+    }
+    return NULL;
+}
+
+guint64
+clawt_ipc_server_get_current_client(ClawtIpcServer *self)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), 0);
+
+    return self->current != NULL ? self->current->id : 0;
+}
+
+gboolean
+clawt_ipc_server_client_is_open(ClawtIpcServer *self, guint64 id)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+
+    return find_client(self, id) != NULL;
+}
+
+gboolean
+clawt_ipc_server_push_to(ClawtIpcServer *self, guint64 id, JsonNode *frame)
+{
+    Client *client;
+
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+    g_return_val_if_fail(frame != NULL, FALSE);
+
+    client = find_client(self, id);
+    if (client == NULL)
+        return FALSE;
+
+    /*
+     * client_send() can close the connection (a full queue); that emits
+     * client-closed, which is how the caller learns the push was lost --
+     * the return value only says it was handed over.
+     */
+    client_send(client, frame);
+    return TRUE;
 }
 
 const gchar *
@@ -2324,6 +2411,23 @@ clawt_ipc_server_class_init(ClawtIpcServerClass *klass)
 
     object_class->dispose = clawt_ipc_server_dispose;
     object_class->finalize = clawt_ipc_server_finalize;
+
+    /**
+     * ClawtIpcServer::client-closed:
+     * @self: the server
+     * @id: the connection's id, as clawt_ipc_server_get_current_client()
+     *   gave it
+     *
+     * A connection has closed, for whatever reason: end of stream, a
+     * stalled write, a full queue, a revoked device or the server
+     * stopping.  Emitted once per connection, after it has left the
+     * server's list, so clawt_ipc_server_client_is_open() answers
+     * %FALSE for @id inside the handler.
+     */
+    signals[SIGNAL_CLIENT_CLOSED] =
+        g_signal_new("client-closed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                     G_TYPE_NONE, 1, G_TYPE_UINT64);
 }
 
 static void

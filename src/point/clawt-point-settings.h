@@ -324,6 +324,115 @@ gchar *clawt_point_settings_denies(ClawtPointSettings *self,
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtPointSettings, clawt_point_settings_free)
 
+
+/**
+ * clawt_point_settings_get_view_endpoints:
+ * @self: the settings
+ *
+ * Which endpoints turning remote view on offers (`view_endpoints`).
+ *
+ * Returns: (transfer none) (array zero-terminated=1): endpoint names
+ *
+ * Since: 0.93.0
+ */
+const gchar *const *clawt_point_settings_get_view_endpoints(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_get_view_minutes:
+ * @self: the settings
+ *
+ * Returns: how long remote view stays on by default, in minutes
+ *
+ * Since: 0.93.0
+ */
+gint clawt_point_settings_get_view_minutes(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_get_view_cmacs_socket:
+ * @self: the settings
+ *
+ * Returns: (transfer none) (nullable): the cmacs MCP socket to offer,
+ *   or %NULL to find the newest running cmacs's
+ *
+ * Since: 0.93.0
+ */
+const gchar *clawt_point_settings_get_view_cmacs_socket(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_set_scope:
+ * @self: the settings
+ * @scope: how much of the screen to take
+ * @window_id: (nullable): the window, for %CLAWT_POINT_SCOPE_WINDOW
+ * @monitor: (nullable): the monitor, for %CLAWT_POINT_SCOPE_SCREEN;
+ *   %NULL is the focused one
+ *
+ * Says what one capture is of.  Never saved: point.yaml holds the
+ * person's settings, and this is one request.  Point and Chat's own
+ * capture leaves it at %CLAWT_POINT_SCOPE_POINTER.
+ *
+ * Since: 0.93.0
+ */
+void clawt_point_settings_set_scope(ClawtPointSettings *self,
+                                    ClawtPointScope     scope,
+                                    const gchar        *window_id,
+                                    const gchar        *monitor);
+
+/**
+ * clawt_point_settings_get_scope:
+ * @self: the settings
+ *
+ * Returns: the capture's scope
+ *
+ * Since: 0.93.0
+ */
+ClawtPointScope clawt_point_settings_get_scope(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_get_window_id:
+ * @self: the settings
+ *
+ * Returns: (transfer none) (nullable): the window a
+ *   %CLAWT_POINT_SCOPE_WINDOW capture is of
+ *
+ * Since: 0.93.0
+ */
+const gchar *clawt_point_settings_get_window_id(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_get_monitor:
+ * @self: the settings
+ *
+ * Returns: (transfer none) (nullable): the monitor a
+ *   %CLAWT_POINT_SCOPE_SCREEN capture is of, or %NULL for the focused one
+ *
+ * Since: 0.93.0
+ */
+const gchar *clawt_point_settings_get_monitor(ClawtPointSettings *self);
+
+/**
+ * clawt_point_settings_set_identify_only:
+ * @self: the settings
+ * @identify_only: %TRUE to name the window and read nothing of it
+ *
+ * A capture that stops after the deny list: the application, title and
+ * pointer, no picture and no text.  Cheap enough to go with every
+ * message remote view is on for.  Never saved.
+ *
+ * Since: 0.93.0
+ */
+void clawt_point_settings_set_identify_only(ClawtPointSettings *self,
+                                            gboolean            identify_only);
+
+/**
+ * clawt_point_settings_get_identify_only:
+ * @self: the settings
+ *
+ * Returns: whether the capture names the window and reads nothing
+ *
+ * Since: 0.93.0
+ */
+gboolean clawt_point_settings_get_identify_only(ClawtPointSettings *self);
+
 G_END_DECLS
 
 #endif /* CLAWT_POINT_SETTINGS_H */

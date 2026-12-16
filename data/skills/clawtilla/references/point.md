@@ -149,3 +149,9 @@ defaulting.
   GNOME without an extension, not a bug. A key that does nothing: check
   the client logged "Point and Chat key: ..." and bind the desktop
   shortcut instead.
+
+## Remote view shares this
+
+Remote view (remote-view.md) captures through the same backends with
+whole-screen, focused-window and window-by-id scopes. It obeys the same
+deny list, and keeps its own `view_*` rows in the same `point.yaml`.

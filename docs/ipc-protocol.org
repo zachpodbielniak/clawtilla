@@ -1001,6 +1001,31 @@ machine calling tools as another.  On an agent socket (see
 [[*Agent sockets][Agent sockets]]) ~agent~ may be left out: the connection supplies it,
 and the token must then be that agent's.
 
+*** view.* (since 0.93.0)
+
+Remote view: the agent in one conversation sees, and with Drive acts on, the operator's own machine through tools the client serves ([[file:remote-view.org][remote-view.org]]).
+
+| Kind | Who | Payload | Reply |
+|------+-----+---------+-------|
+| ~view.offer~ | a client (owner or paired device); never an agent socket | ~room~ and/or ~agent~ (an agent alone is the operator's direct room with it), ~endpoints~ (array of ~{name, tools}~, ~name~ one of =screen=, =gowl=, =cmacs=), ~drive~ (boolean), ~minutes~ or ~seconds~ (integer, capped by =remote_view.max_lease_minutes=) | the lease: ~lease~, ~room~, ~agent~, ~drive~ (boolean), ~expires_at~ (integer, microseconds), ~endpoints~ (names only) |
+| ~view.renew~ | the connection that offered it | ~lease~, ~minutes~ or ~seconds~ | the lease |
+| ~view.withdraw~ | the connection that offered it; the owner for any lease, by ~lease~ or ~room~, or every one with ~all~ | ~lease~, or ~room~, or ~all: true~ | ~ended~ (integer) |
+| ~view.list~ | any client | | ~leases~ (array of leases, as above) |
+| ~view.result~ | the connection a ~view.call~ was pushed to | ~call_id~, ~response~ (a JSON-RPC response) | ~{}~, whatever became of it |
+| ~view.rpc~ | an agent's own socket (the =clawtilla-view= relay); the operator socket with the agent's ~token~ | ~agent~, ~room~ (from =CLAWTILLA_ROOM_ID=), ~request~ (a JSON-RPC =tools/call=) | ~response~: the JSON-RPC response |
+
+~view.call~ is the one frame the daemon *sends* unasked to one client connection, rather than broadcasting it as an event:
+
+| Frame | To | Payload |
+|-------+----+---------|
+| ~view.call~ | the connection that offered ~lease~, and no other | ~lease~, ~call_id~, ~endpoint~, ~request~ (a JSON-RPC =tools/call= whose ~id~ is ~call_id~) |
+
+It is not a reply, so ~ClawtClient~ routes it to its ~view-call~ signal rather than to its pending requests (which would drop an id they do not know). The answer goes back as a ~view.result~ request. A ~view.result~ for a call that has already ended (timed out, withdrawn), or one from a connection the call was not sent to, is dropped and logged. The reply is ~{}~ either way, so a client cannot probe which calls exist.
+
+~view.rpc~ is deferred (=clawt_ipc_server_defer()=) and answered when the client's result arrives, the call times out (=remote_view.call_timeout_seconds=) or the lease ends. A call with no lease for its agent *and* room is answered at once with the off sentence. ~view_status~ and ~view_list_tools~ are answered by the daemon without a round trip.
+
+Events: ~view.offered~ (also on renew) and ~view.withdrawn~. Their subject is the agent, and their detail is ~lease~, ~room~, ~agent~, ~drive~ ("true" / "false"), ~expires_at~, ~endpoints~ (comma-separated names) and, on withdrawal, ~reason~ (=off=, =closed=, =expired=, =replaced=, =stopped=). ~view.call~ has detail ~agent~, ~room~, ~endpoint~, ~tool~, ~class~ (=observe= / =drive=), ~outcome~ (=ok=, =error=, =refused=, =timeout=, =withdrawn=, =malformed=) and ~ms~. No event carries a picture or a result.
+
 *** msg.* and room.*
 
 ~msg.send~ (~target~, ~body~, ~from~) → ~queued~, the number of mailboxes

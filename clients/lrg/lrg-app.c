@@ -640,6 +640,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     g_return_if_fail(app != NULL);
     g_return_if_fail(connection != NULL);
 
+    clawt_lrg_view_detach(app);
     g_signal_handlers_disconnect_by_data(app->client, app);
     clawt_client_disconnect(app->client);
     g_clear_object(&app->client);
@@ -653,6 +654,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
 
     client = clawt_connection_create_client(connection);
     app->client = g_object_ref(client);
+    clawt_lrg_view_attach(app);
 
     /* everything the window holds describes the old daemon */
     g_clear_pointer(&app->agents, json_node_unref);
@@ -943,6 +945,7 @@ clawt_lrg_app_new(ClawtClient *client, ClawtConnection *connection)
     app->typing = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)g_hash_table_unref);
     app->page = CLAWT_PAGE_CHAT;
+    clawt_lrg_view_attach(app);
     app->island.spend_micros = -1;
     app->scale = 1.0;
     clawt_lrg_bind_zoom(app);
@@ -996,6 +999,7 @@ clawt_lrg_app_free(ClawtLrgApp *app)
     g_clear_object(&app->canvas);
     g_clear_object(&app->toasts);
     g_clear_object(&app->theme);
+    clawt_lrg_view_detach(app);
     g_clear_object(&app->client);
     g_clear_pointer(&app->connection, clawt_connection_free);
     g_clear_pointer(&app->appearance, clawt_appearance_free);

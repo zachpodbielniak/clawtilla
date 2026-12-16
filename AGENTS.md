@@ -452,6 +452,14 @@ Fleets link over a Cloudflare tunnel, a tailnet, a LAN or a socket (docs/federat
 - **A shared room has one host, and the host fans out.** `fan_out_room()` sends a word to every sharing fleet but the speaker's; a joined fleet's mirror (`fedroom:HOST:ROOM`) is a record that wakes nobody, and only its operator's or its agents' own words go back. A remote speaker is made a member before its word is routed or recorded -- the router's membership check is the reason, and recording into a mirror failed silently until it was. Transcripts answer only from `fed:` conversations with the asking fleet, never another room.
 - Tests: `tests/test-fed-*.c`; the two-daemon test runs every scenario over HTTP and IPC through one table, on unix sockets (loopback TCP is integration-only, `tests/test-ipc-tls.c`).
 
+## Remote view: the operator's screen, one room at a time
+
+The eye beside a client's composer offers the room's agent tools that run on the client's machine (docs/remote-view.org). Three rules keep it safe:
+
+- **A call answers late, never on the main context.** `view.rpc` is deferred and answered from `ClawtViewDesk`'s callback: the client's `view.result`, the call timeout, or the lease ending, exactly once. `ClawtViewHost` captures and talks to gowl and cmacs on workers. `tests/test-view.c` asserts that an unrelated timer keeps firing through a slow call; keep it that way.
+- **The drive table is the only list.** `clawt_view_tool_class()` decides observe or drive. gowl's half is the desktop add-on's `observing_tools[]`, never a copy; anything unknown is drive. A new endpoint tool that only looks is a row there, and in the fixture under `tests/fixtures/view/`.
+- **A lease is per room, for one named agent, on one connection.** A call with no room is off, not a guess. Calls go to the offering connection alone, and its close ends the lease (`ClawtIpcServer::client-closed`). Push a frame to one connection with `clawt_ipc_server_push_to()`, never by broadcasting.
+
 ## Shapes That Keep Recurring
 
 These are the patterns behind most of the bugs this project has had. Each has

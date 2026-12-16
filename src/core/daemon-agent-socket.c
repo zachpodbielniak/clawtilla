@@ -120,6 +120,8 @@ static const AgentVerb agent_verbs[] = {
       "clawtilla-mcp-server: the orchestration tools, token and all" },
     { "policy.check",             AGENT_VERB_ACT,  AGENT_VERB_SELF,
       "policy-hook and the relays; an ask posts a decision" },
+    { "view.rpc",                 AGENT_VERB_ACT,  AGENT_VERB_SELF,
+      "clawtilla-view relay: remote view's tools, for its own agent" },
     { "connector.refresh",        AGENT_VERB_ACT,  AGENT_VERB_CONNECTOR,
       "connector relay: renew its own connector's credential" },
     { "connector.unauthorized",   AGENT_VERB_ACT,  AGENT_VERB_CONNECTOR,

@@ -151,6 +151,10 @@ Adding a frame kind (developers): `docs/development.org` "Adding an IPC frame ki
 
 Every sidebar row is one of: taking a turn (GTK spinner, web `working` badge, libregnum shimmer), **waiting** (bold animated dots `''` `.` `..` `...` `....`, 300 ms a frame, tooltip `waiting 12m: wait: gate int6` or `waiting 12m: task: <id>`), or idle (nothing). Waiting means no turn and a clawtilla wait pending or a task open (running, or blocked on its own `waiting_on`). Team headings show the dots too and count both: `2 working, 3 waiting · 5/7`. The rule and the words are libclawt's `clawt_roster_*()` (`src/task/clawt-roster.c`); each client runs one `ClawtRosterTicker` (a single GLib timeout, only while someone is waiting); the web client animates with CSS. `clawtilla agent list` and `clawtilla task board` say `waiting` by the same rule; the office seats a waiting agent at its desk and its hovered nameplate says why. To make an agent read as busy while a gate runs, end the turn with a `clawtilla_wait_until` (give it a `job`) or keep the task open with `clawtilla_task_progress`.
 
+## Remote view
+
+clawtilla-gtk and clawtilla-lrg have an eye beside the message box. While it is on, the selected conversation's agent may see this machine's screen, and with Drive act on it. The composer is painted orange (observe) or dashed dark red (drive), and a banner says which. `clawtilla view off` is the kill switch. The web client has none. See [remote-view.md](remote-view.md).
+
 ## Point and Chat
 
 clawtilla-gtk and clawtilla-lrg have a Point and Chat bubble: the key (Super+Ctrl+period, through the GlobalShortcuts portal) or `clawtilla point` captures what the pointer is on and opens it; Enter asks an agent, Ctrl+Enter logs a work item. The web client has none (a server cannot see the operator's screen). See [point.md](point.md).

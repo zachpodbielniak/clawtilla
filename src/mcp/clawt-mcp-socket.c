@@ -201,25 +201,26 @@ handshake(GOutputStream *out, GDataInputStream *in, GError **error)
     return write_line(out, done_line, error);
 }
 
-JsonNode *
-clawt_mcp_socket_call(const gchar  *socket_path,
-                      const gchar  *tool,
-                      JsonNode     *arguments,
-                      guint         timeout_seconds,
-                      GError      **error)
+/*
+ * Connects, initialises, sends one request and closes: the one exchange
+ * both a call and a listing are.  The reply's `result` object, or NULL
+ * with @error set.
+ */
+static JsonObject *
+socket_request(const gchar  *socket_path,
+               const gchar  *method,
+               JsonObject   *params,
+               guint         timeout_seconds,
+               GError      **error)
 {
     g_autoptr(GSocketClient) client = NULL;
     g_autoptr(GSocketAddress) address = NULL;
     g_autoptr(GSocketConnection) connection = NULL;
     g_autoptr(GDataInputStream) in = NULL;
-    g_autoptr(JsonObject) call = NULL;
-    g_autoptr(JsonObject) result = NULL;
-    JsonObject *params;
+    g_autoptr(JsonObject) request = NULL;
+    JsonObject *result;
     GOutputStream *out;
     g_autofree gchar *line = NULL;
-
-    g_return_val_if_fail(socket_path != NULL, NULL);
-    g_return_val_if_fail(tool != NULL, NULL);
 
     address = g_unix_socket_address_new(socket_path);
     client = g_socket_client_new();
@@ -253,15 +254,11 @@ clawt_mcp_socket_call(const gchar  *socket_path,
     if (!handshake(out, in, error))
         return NULL;
 
-    call = request_object(2, "tools/call");
-    params = json_object_new();
-    json_object_set_string_member(params, "name", tool);
-
-    if (arguments != NULL)
-        json_object_set_member(params, "arguments", json_node_copy(arguments));
-
-    json_object_set_object_member(call, "params", params);
-    line = render(call);
+    request = request_object(2, method);
+    if (params != NULL)
+        json_object_set_object_member(request, "params",
+                                      json_object_ref(params));
+    line = render(request);
 
     if (!write_line(out, line, error))
         return NULL;
@@ -269,6 +266,31 @@ clawt_mcp_socket_call(const gchar  *socket_path,
     result = read_reply(in, 2, error);
 
     g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+
+    return result;
+}
+
+JsonNode *
+clawt_mcp_socket_call(const gchar  *socket_path,
+                      const gchar  *tool,
+                      JsonNode     *arguments,
+                      guint         timeout_seconds,
+                      GError      **error)
+{
+    g_autoptr(JsonObject) params = NULL;
+    g_autoptr(JsonObject) result = NULL;
+
+    g_return_val_if_fail(socket_path != NULL, NULL);
+    g_return_val_if_fail(tool != NULL, NULL);
+
+    params = json_object_new();
+    json_object_set_string_member(params, "name", tool);
+
+    if (arguments != NULL)
+        json_object_set_member(params, "arguments", json_node_copy(arguments));
+
+    result = socket_request(socket_path, "tools/call", params,
+                            timeout_seconds, error);
 
     if (result == NULL)
         return NULL;
@@ -303,6 +325,30 @@ clawt_mcp_socket_call(const gchar  *socket_path,
 
         return node;
     }
+}
+
+JsonNode *
+clawt_mcp_socket_list_tools(const gchar  *socket_path,
+                            guint         timeout_seconds,
+                            GError      **error)
+{
+    g_autoptr(JsonObject) result = NULL;
+    JsonNode *tools;
+
+    g_return_val_if_fail(socket_path != NULL, NULL);
+
+    result = socket_request(socket_path, "tools/list", NULL, timeout_seconds,
+                            error);
+    if (result == NULL)
+        return NULL;
+
+    tools = json_object_get_member(result, "tools");
+    if (tools == NULL || !JSON_NODE_HOLDS_ARRAY(tools)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                    "the tool server at %s listed no tools", socket_path);
+        return NULL;
+    }
+    return json_node_copy(tools);
 }
 
 /*

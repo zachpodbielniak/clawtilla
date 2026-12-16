@@ -2560,6 +2560,38 @@ office:
   # frozen.
   peer_poll_seconds: 5
 
+# Remote view: the eye beside a client's message box, which lets the
+# agent in that one conversation see the operator's own screen -- and,
+# with Drive switched on, act on it -- for as long as it stays on. The
+# tools run on the client's machine and reach the agent through the
+# clawtilla-view relay in its .mcp.json. See docs/remote-view.org.
+remote_view:
+
+  # Whether any client may turn remote view on. Off, every offer is
+  # refused and every agent's remote-view tools answer that it is off.
+  # Which agents are given those tools at all is tools.remote_view on
+  # each agent.
+  enabled: true
+
+  # Whether a client may let an agent drive: type, click, launch apps or
+  # run code on the operator's machine. Off, the Drive switch is refused
+  # and only observing tools (pictures, window lists, text) can be
+  # offered. Drive is off on every new lease either way; this is the
+  # ceiling, not the default. Each drive call is also put through
+  # policy.rules as view:ENDPOINT.TOOL with the desktop_input class.
+  allow_drive: true
+
+  # The longest a client may turn remote view on for at once, in minutes.
+  # A longer request is shortened to this. A client renews its lease
+  # while the eye stays on, so this bounds how long an offer survives a
+  # client that stopped renewing without closing.
+  max_lease_minutes: 60
+
+  # How long the operator's client has to answer one remote-view call
+  # before the agent is told it did not. A client that stops answering
+  # fails the call; it never holds the agent's turn.
+  call_timeout_seconds: 30
+
 # Federation: this fleet linked with other clawtilla fleets -- yours on
 # another machine, or other people's.
 #

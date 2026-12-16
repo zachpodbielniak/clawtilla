@@ -149,6 +149,7 @@ struct _ClawtLrgApp {
     /* ── the daemon ── */
     ClawtClient     *client;
     ClawtConnection *connection;
+    ClawtViewHost   *view_host;    /* remote view's leases and calls */
     GMainContext    *context;
 
     /* ── look ── */
@@ -406,6 +407,15 @@ void clawt_lrg_window_connection_changed(ClawtLrgApp *app);
 /* ── The page registry (each implemented in its own file) ─────────── */
 
 const ClawtLrgPage *clawt_lrg_chat_page(void);       /* lrg-chat.c */
+
+/*
+ * Remote view (lrg-chat.c, docs/remote-view.org): the host for the
+ * app's current client -- made again after a connection switch, since a
+ * lease belongs to the connection -- and the eye's redraw.
+ */
+void clawt_lrg_view_attach(ClawtLrgApp *app);
+void clawt_lrg_view_detach(ClawtLrgApp *app);
+void clawt_lrg_view_sync(ClawtLrgApp *app);
 
 /*
  * For tests (lrg-chat.c): puts @text in the composer as if it had been

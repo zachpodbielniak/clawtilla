@@ -34,6 +34,7 @@
 #endif
 
 #include <gio/gio.h>
+#include <json-glib/json-glib.h>
 
 #include "clawt-enums.h"
 #include "point/clawt-point.h"
@@ -344,6 +345,40 @@ GBytes *clawt_point_image_encode_png(GBytes   *rgba,
                                      GError  **error);
 
 /**
+ * CLAWT_POINT_FIT_LONGEST:
+ *
+ * The longest side, in pixels, of a picture of a whole window or screen
+ * (remote view's `view_screenshot`): enough to read text, small enough
+ * to cross IPC and a model's context.
+ */
+#define CLAWT_POINT_FIT_LONGEST (1600)
+
+/**
+ * clawt_point_image_encode_png_fit:
+ * @rgba: RGBA pixels, @width x @height
+ * @width: the width
+ * @height: the height
+ * @longest: the longest side the picture may have
+ * @out_width: (out) (optional): the picture's width
+ * @out_height: (out) (optional): the picture's height
+ * @error: return location for a #GError
+ *
+ * clawt_point_image_encode_png(), scaled down (never up) so neither side
+ * is longer than @longest.  Blocking: call it on a worker thread.
+ *
+ * Returns: (transfer full) (nullable): the PNG
+ *
+ * Since: 0.93.0
+ */
+GBytes *clawt_point_image_encode_png_fit(GBytes   *rgba,
+                                         gint      width,
+                                         gint      height,
+                                         gint      longest,
+                                         gint     *out_width,
+                                         gint     *out_height,
+                                         GError  **error);
+
+/**
  * clawt_point_image_decode_png:
  * @png: a PNG file's bytes
  * @out_width: (out): its width
@@ -360,6 +395,54 @@ GBytes *clawt_point_image_decode_png(GBytes   *png,
                                      gint     *out_width,
                                      gint     *out_height,
                                      GError  **error);
+
+
+/**
+ * clawt_point_gowl_list_windows:
+ * @socket_path: (nullable): gowl's IPC socket, or %NULL for
+ *   clawt_point_gowl_socket_path()
+ * @settings: for the deny list
+ * @error: return location for a #GError
+ *
+ * Every window gowl knows and each monitor's tags, with a denied
+ * window's name and title withheld (`private: true`).  Blocking.
+ *
+ * Returns: (transfer full) (nullable): `{backend, windows, monitors}`
+ *
+ * Since: 0.93.0
+ */
+JsonNode *clawt_point_gowl_list_windows(const gchar         *socket_path,
+                                        ClawtPointSettings  *settings,
+                                        GError             **error);
+
+/**
+ * clawt_point_list_windows_async:
+ * @settings: the settings: the backend and the deny list
+ * @cancellable: (nullable): cancels it
+ * @callback: called on the caller's thread-default main context
+ * @user_data: for @callback
+ *
+ * The open windows, on a worker thread: exact under gowl; under the
+ * portals, the focused window alone and a note saying why.
+ *
+ * Since: 0.93.0
+ */
+void clawt_point_list_windows_async(ClawtPointSettings  *settings,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_point_list_windows_finish:
+ * @result: the result given to the callback
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): `{backend, windows, ...}`
+ *
+ * Since: 0.93.0
+ */
+JsonNode *clawt_point_list_windows_finish(GAsyncResult  *result,
+                                          GError       **error);
 
 G_END_DECLS
 

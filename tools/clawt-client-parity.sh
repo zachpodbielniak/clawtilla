@@ -145,6 +145,8 @@ declare -A VOCABULARIES=(
 declare -A AFFORDANCE_MAY_LACK=(
     ["Point and Chat bubble|web"]="clawtilla-web is a server: it cannot capture the operator's screen or hold a desktop key, so pointing at something is the desktop clients' (docs/point.org, \"Which clients\"), as Open office is GTK's and lrg's"
     ["Point and Chat mark-up|web"]="the marks are drawn on the Point and Chat picture, which only the desktop clients take (the bubble's own entry above; docs/point.org, \"Marking the picture\")"
+    ["remote view eye|web"]="remote view serves tools on the operator's own machine, and clawtilla-web is a server: it has no screen of the person's to offer (docs/remote-view.org, \"Which clients\"), as with Point and Chat"
+    ["remote view banner|web"]="the banner marks a lease only a desktop client can hold (the eye's own entry above)"
 )
 
 declare -A AFFORDANCES=(
@@ -447,6 +449,13 @@ declare -A AFFORDANCES=(
     # The ring on the picture moved, and the user's own marks drawn on it,
     # in an editor opened from the bubble.
     ["Point and Chat mark-up"]="clawt_gtk_point_markup_open|-|clawt_lrg_point_markup_open"
+    #
+    # Remote view (VENTURE #433, docs/remote-view.org): the eye beside the
+    # composer that offers the conversation's agent this screen, and the
+    # banner in the tone's colour while it is on.
+    #
+    ["remote view eye"]="clawt_gtk_view_build_controls|-|build_view_controls"
+    ["remote view banner"]="clawt_gtk_view_build_banner|-|build_view_banner"
     ["office drawn"]="clawt_gtk_office_view_attach|clawt_web_office_view_add|clawt_lrg_office_view_add"
     ["office on and world"]="on_enabled_changed|/office/set|on_toggle"
     ["office custodial team"]="on_install_custodians|/office/custodians|on_install_custodians"

@@ -197,6 +197,23 @@ gboolean clawt_desktop_tool_is_permitted(ClawtDesktop *self,
                                          const gchar  *tool_name);
 
 /**
+ * clawt_desktop_tool_is_observing:
+ * @tool_name: a tool name
+ *
+ * Whether @tool_name only looks at the screen: a listing, a picture,
+ * a status.  Every other tool -- input, spawning, recording, and any
+ * tool this table has never heard of -- is not.
+ *
+ * A static question about the tool, answered from the table
+ * clawt_desktop_tool_is_permitted() walks.
+ *
+ * Returns: %TRUE if it only observes
+ *
+ * Since: 0.93.0
+ */
+gboolean clawt_desktop_tool_is_observing(const gchar *tool_name);
+
+/**
  * clawt_desktop_tool_is_acting:
  * @tool_name: a tool name
  *

@@ -5612,6 +5612,9 @@ on_entry_key(GtkEventControllerKey *controller, guint keyval, guint keycode,
 void
 clawt_gtk_load_history(ClawtWindow *self)
 {
+    /* Every change of conversation comes through here: the eye follows. */
+    clawt_gtk_view_sync(self);
+
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *messages;
     guint generation;
@@ -5937,6 +5940,18 @@ on_send(GtkWidget *widget, gpointer user_data)
             g_free(body);
             body = g_steal_pointer(&emoji);
         }
+    }
+
+    /*
+     * While this window has remote view on for the conversation, the
+     * message says what the operator is looking at -- the line kept
+     * fresh by gtk-view.c's timer, so sending never waits for a capture.
+     */
+    {
+        gchar *decorated = clawt_gtk_view_decorate(self, body);
+
+        g_free(body);
+        body = decorated;
     }
 
     full = body_with_attachments(self, body);
@@ -7135,6 +7150,8 @@ clawt_gtk_build_chat_page(ClawtWindow *self)
             GTK_SCROLLED_WINDOW(entry_scroll), TRUE);
         gtk_widget_add_css_class(entry_scroll, "card");
         gtk_widget_set_name(entry_scroll, "clawt-entry");
+        /* Painted in remote view's tone while it is on (gtk-view.c). */
+        self->view_entry_card = entry_scroll;
         gtk_widget_set_hexpand(entry_scroll, TRUE);
 
         gtk_overlay_set_child(GTK_OVERLAY(overlay), entry_scroll);
@@ -7147,6 +7164,7 @@ clawt_gtk_build_chat_page(ClawtWindow *self)
     gtk_widget_set_valign(attach, GTK_ALIGN_END);
     gtk_widget_set_valign(send, GTK_ALIGN_END);
     gtk_widget_set_valign(self->stop_turn, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(entry_box), clawt_gtk_view_build_controls(self));
     gtk_box_append(GTK_BOX(entry_box), files);
     gtk_box_append(GTK_BOX(entry_box), attach);
     gtk_box_append(GTK_BOX(entry_box), self->stop_turn);
@@ -7326,6 +7344,7 @@ clawt_gtk_build_chat_page(ClawtWindow *self)
         gtk_box_append(GTK_BOX(composer), self->activity_bar);
         gtk_box_append(GTK_BOX(composer), self->command_revealer);
         gtk_box_append(GTK_BOX(composer), self->attachments);
+        gtk_box_append(GTK_BOX(composer), clawt_gtk_view_build_banner(self));
         gtk_box_append(GTK_BOX(composer), entry_box);
 
         adw_clamp_set_child(ADW_CLAMP(clamp), composer);

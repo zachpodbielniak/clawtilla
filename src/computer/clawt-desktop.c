@@ -439,6 +439,26 @@ clawt_desktop_tool_is_permitted(ClawtDesktop *self, const gchar *tool_name)
 }
 
 gboolean
+clawt_desktop_tool_is_observing(const gchar *tool_name)
+{
+    gsize i;
+
+    if (tool_name == NULL)
+        return FALSE;
+
+    /*
+     * The same table the permission check walks.  Remote view asks it
+     * for gowl's tools on the operator's own screen, so a tool added
+     * here is observe-only there too -- one list, two gates.
+     */
+    for (i = 0; observing_tools[i] != NULL; i++) {
+        if (g_strcmp0(tool_name, observing_tools[i]) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+gboolean
 clawt_desktop_tool_is_acting(const gchar *tool_name)
 {
     gsize i;

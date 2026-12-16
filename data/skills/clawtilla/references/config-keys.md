@@ -541,6 +541,16 @@ see security.md).
 | `office.peers` | list of strings |  |  | Other fleets whose people visit this office, each `NAME=WHERE`: WHERE is the other daemon's socket on this machine (`work=/run/user/1000/work/d.sock`) or its tailnet address (`studio=100.64.0.7:8792`), paired once with `clawtilla office peer-pair NAME CODE` using a code `clawtilla device pair` printed on that machine. |
 | `office.peer_poll_seconds` | integer | `5` |  | How often, in seconds, each office.peers fleet is asked who is where. A fleet that has not answered for three of these is drawn empty, not frozen. |
 
+## `remote_view` ([config/remote_view.md](config/remote_view.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `remote_view` | section |  |  | Remote view: the eye beside a client's message box, which lets the agent in that one conversation see the operator's own screen -- and, with Drive switched on, act on it -- for as long as it stays on. |
+| `remote_view.enabled` | boolean | `true` |  | Whether any client may turn remote view on. |
+| `remote_view.allow_drive` | boolean | `true` |  | Whether a client may let an agent drive: type, click, launch apps or run code on the operator's machine. |
+| `remote_view.max_lease_minutes` | integer | `60` |  | The longest a client may turn remote view on for at once, in minutes. A longer request is shortened to this. |
+| `remote_view.call_timeout_seconds` | integer | `30` |  | How long the operator's client has to answer one remote-view call before the agent is told it did not. |
+
 ## `federation` ([config/federation.md](config/federation.md))
 
 | Key | Type | Default | Agent | Summary |
@@ -852,6 +862,7 @@ see security.md).
 | `agents.tools.ephemeral` | boolean | `false` |  | **D** Whether this agent may spawn ephemeral agents: temporary helpers that do one piece of work and are then reaped (clawtilla_ephemeral_spawn, clawtilla_ephemeral_reap). |
 | `agents.tools.federation` | boolean | `false` |  | **D** Whether this agent may start conversations with agents in linked fleets (clawtilla_message_agent and clawtilla_delegate with `AGENT@ALIAS`) and sees them in clawtilla_list_agents. |
 | `agents.tools.office` | boolean | `false` |  | Whether this agent may read, change and apply the office's world packs and import assets into them (clawtilla_office_*). |
+| `agents.tools.remote_view` | boolean | `true` |  | Whether this agent is given the remote-view tools (view_status, view_screenshot, view_call, ...) through a clawtilla-view entry in its .mcp.json. |
 | `agents.tools.schedule` | boolean | `true` |  | Whether this agent may schedule its own routines. |
 | `agents.tools.schedule_limit` | integer | `8` |  | How many routines may run on this agent before it can add no more of its own. |
 | `agents.tools.condition_exec_limit` | integer | `10` |  | How many command, script_file, git and crispy leaves this agent's conditional routines may hold between them. |

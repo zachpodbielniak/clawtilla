@@ -8951,6 +8951,7 @@ release_components(ClawtDaemon *self)
      */
     g_clear_object(&self->skills);
 
+    clawt_daemon_view_stop(self);
     g_clear_object(&self->ipc_server);
     g_clear_object(&self->devices);
     g_clear_object(&self->link_server);
@@ -11459,6 +11460,10 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      */
     clawt_daemon_devices_start(self);
 
+    /* Before any listener binds, for the same reason: a client's first
+     * request may be view.list. */
+    clawt_daemon_view_start(self);
+
     {
         guint16 port =
             (guint16)clawt_config_get_int(self->config, "daemon.tcp_port");
@@ -11980,6 +11985,12 @@ clawt_daemon_stop(ClawtDaemon *self)
 
     if (self->rooms != NULL)
         clawt_room_manager_flush(self->rooms);
+
+    /*
+     * Before the IPC server stops: ending the leases answers every
+     * remote-view call in flight, and those answers go out through it.
+     */
+    clawt_daemon_view_stop(self);
 
     if (self->ipc_server != NULL)
         clawt_ipc_server_stop(self->ipc_server);
@@ -14991,6 +15002,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_control,
     clawt_daemon_handle_hold,
     clawt_daemon_handle_device,
+    clawt_daemon_handle_view,
     clawt_daemon_handle_misc,
     clawt_daemon_handle_agent,
     clawt_daemon_handle_memory,

@@ -1,0 +1,283 @@
+#+title: Remote view
+#+description: Let the agent in one conversation see your screen -- and, with Drive, act on it -- while the eye beside the message box is on
+#+authors: clawtilla
+#+categories: clients desktop security
+#+created: 2026-12-16T09:00:00-05:00
+#+updated: 2026-12-16T13:30:00-05:00
+#+version: 0.93.0
+
+* Remote view
+
+Remote view lets the agent you are talking to look at what you are doing. You turn on the eye beside the message box. From then on, the agent in *that conversation* can take screenshots of your screen, list your windows and read what is focused. If you also switch on *Drive*, it can type, click and run things through gowl's or cmacs's own tools. It stops when you turn the eye off, close the window or disconnect, or when the lease you chose runs out.
+
+This is VENTURE #433. It is not the agent's own computer (=computer.desktop.*=): the agent keeps that. Remote view reaches *your* machine, the one the client runs on, and only while the eye is on.
+
+| Piece                                                    | Where                                                       |
+|----------------------------------------------------------+-------------------------------------------------------------|
+| Which tools only look, the agent's fixed tool list       | =src/view/clawt-view-tools.[ch]=                            |
+| A lease, its tone, colour and words                      | =src/view/clawt-view-lease.[ch]=                            |
+| The daemon's leases and calls in flight                  | =src/view/clawt-view-desk.[ch]=                             |
+| Who may do what: the =view.*= frames                     | =src/core/daemon-view.c=                                    |
+| The agent's MCP server (=clawtilla view relay=)          | =src/view/clawt-view-relay.[ch]=, =clients/cli/main.c=      |
+| The client's side: offering, serving, the context line   | =src/view/clawt-view-host.[ch]=                             |
+| Capture scopes, window list                              | =src/point/= (the Point and Chat backends, see [[file:point.org][point.org]]) |
+| The eye, the banner, the colour                          | =clients/gtk/gtk-view.c=, =clients/lrg/lrg-chat.c=, =clients/lrg/lrg-theme-model.c= |
+
+* Quick start
+
+1. Start =clawtilla-gtk= (or =clawtilla-lrg=) and open a conversation with an agent.
+2. Click the eye (=view-reveal=) left of the paperclip. The message box gets a thick orange border, the eye fills orange, and a banner above the box reads "Remote view: AGENT is observing your screen until HH:MM".
+3. Ask the agent about what is on your screen. It calls =view_status=, =view_context= or =view_screenshot= as it needs to.
+4. Click the eye again, or *Turn off* on the banner, to stop.
+
+To let the agent act, open the small menu beside the eye, tick *Drive*, then turn the eye on. Drive applies to that one offer: the next time you turn the eye on, it starts from observing again. While Drive is on, the border is dashed dark red and the banner says the agent "can see and control your screen".
+
+The agent's CLI needs one restart the first time, to read the =clawtilla-view= entry from its =.mcp.json= (see [[*The agent's tools][The agent's tools]]). After that, turning remote view on and off never needs a restart.
+
+* The colours, and what each one means
+
+| Tone      | Composer border       | Banner and eye  | Words                                    |
+|-----------+-----------------------+-----------------+------------------------------------------|
+| off       | the theme's own       | hidden, outline | --                                       |
+| observe   | 3 px solid =#b54d00=  | filled =#b54d00= | "AGENT is observing your screen until HH:MM" |
+| drive     | 3 px dashed =#a51d2d= | filled =#a51d2d= | "AGENT can see and control your screen until HH:MM" |
+
+The two colours are fixed. They come from =clawt_view_tone_color()= and do not follow the palette. Remote view being on must never be mistaken for an accent colour somebody picked. White text on either colour reads at better than 4.5:1, and =tests/test-view.c= measures that. Observe and drive also differ in their words and in the border style, so the difference never rests on colour alone.
+
+Both clients follow every lease the daemon reports, whoever made it. If another window, the CLI or the lease running out turns remote view on or off, the eye, border and banner change everywhere at once.
+
+* Lease life
+
+A *lease* is what turning the eye on makes. It covers:
+
+- one room;
+- the agent that room's tools are offered to;
+- the endpoints this machine offered;
+- whether the agent may drive;
+- an end time.
+
+| Step    | Who            | Frame                     |
+|---------+----------------+---------------------------|
+| on      | the client     | ~view.offer~ -> lease     |
+| renew   | the client     | ~view.renew~              |
+| off     | the client, the operator anywhere | ~view.withdraw~ |
+| list    | anyone (not an agent) | ~view.list~        |
+
+A lease ends in exactly one of these ways, and each one fails the calls in flight at once with "Remote view was turned off while this call was running":
+
+- *off*: the eye, the banner's *Turn off*, the menu's /Turn remote view off everywhere/, or =clawtilla view off=;
+- *closed*: the connection that made the lease closed (the window, the client or the network);
+- *expired*: its time ran out. The time is ~point.yaml~'s =view_minutes= (default 30), capped by =remote_view.max_lease_minutes= (default 60);
+- *replaced*: somebody turned remote view on for the same room again, from any client;
+- *stopped*: the daemon stopped.
+
+Every end is published as a ~view.withdrawn~ event with the reason, and every start as ~view.offered~.
+
+A lease is not kept across a daemon restart. The eye comes back off.
+
+* Scoping: who can reach it
+
+A call reaches the operator's machine only when all of these are true:
+
+1. the caller is the agent the lease was offered to;
+2. the call comes from the lease's room;
+3. =remote_view.enabled= is on for the fleet and ~tools.remote_view~ is on for the agent.
+
+Every other call gets this answer, word for word:
+
+#+begin_example
+Remote view is off for this conversation. Ask the operator to turn it on (the eye beside their message box) if you need to see their screen.
+#+end_example
+
+The room comes from =CLAWTILLA_ROOM_ID=, which libreclaw sets on the CLI it starts for each conversation. The relay inherits it, the same way =clawtilla-mcp-server= does. With no room (an older runtime), a call is placed only if the agent has exactly one turn running. With two, picking one would hand one conversation's screen to a call made from the other, so the call is refused instead.
+
+A group room's lease is for one agent, named when the eye is turned on. A room with more than one agent refuses an offer that names none. The other agents in the room get "off".
+
+An agent cannot offer itself a screen. Its own socket passes ~view.rpc~ and nothing else from this family (=src/core/daemon-agent-socket.c=), and =clawt_daemon_handle_view()= refuses the rest from an agent's socket again in case the filter ever changes. A paired device may make and end its own leases. Only the owner can end all of them at once.
+
+* Observe and drive
+
+Whether a tool only looks (/observe/) or acts (/drive/) is decided on the daemon by =clawt_view_tool_class()=, never by what the client says about its own tools. A tool the table does not know is drive. An endpoint that grows an input tool upstream is refused under an observe-only lease until somebody lists that tool.
+
+| Endpoint | Observe tools                                                       | Source of truth |
+|----------+---------------------------------------------------------------------+-----------------|
+| =screen= | =context=, =screenshot=, =windows=, =selection= (everything it serves) | =screen_observe[]= in =clawt-view-tools.c= |
+| =gowl=   | the desktop add-on's observing tools: listings, monitors, tags, the =screenshot_*= tools, =get_config=, =list_keybinds= | =observing_tools[]= in =src/computer/clawt-desktop.c=, via =clawt_desktop_tool_is_observing()= -- one table for the agent's own screen and yours |
+| =cmacs=  | reads: =current_view=, =list_buffers=, =get_buffer_content=, =search_buffer=, =project_*= reads, =describe_*=, the =gowl_= and =gsurf_= listings and screenshots | =cmacs_observe[]= in =clawt-view-tools.c= |
+
+Everything else is drive. That covers gowl's =send_*=, =spawn=, =macro_*= and recording, and cmacs's =eval=, =crispy_eval=, =bacon_eval=, =execute_command=, =send_keys= and every editing tool.
+
+=tests/fixtures/view/gowl-tools.txt= and =cmacs-tools.txt= hold each upstream's tool names. When either program adds a tool, refresh its file; the new tool then shows up in the diff, and stays drive until it is listed above.
+
+A drive call is refused when:
+
+- the lease's Drive is off;
+- =remote_view.allow_drive= is off (the fleet's ceiling; an offer asking for Drive is refused outright);
+- the client that serves it finds Drive off. It checks again, so one daemon bug is not enough to type on your screen.
+
+Every call is also put through =policy.rules=, under the name =view:ENDPOINT.TOOL=. Drive tools carry the =desktop_input= class and observe tools =read=. Some examples:
+
+#+begin_src yaml
+agents:
+  - id: kudu
+    policy:
+      rules:
+        - "view:*=ask"                  # ask me before any remote-view call
+        - "desktop_input=ask"           # ask before every click and keystroke, here and elsewhere
+        - "view:cmacs.eval=deny"        # never evaluate code in my editor
+        - "view:gowl.send_*=review"     # let the decision model judge typing
+#+end_src
+
+An =ask= posts the usual decision card, and the call waits for it. The decision can take as long as it takes. The call's own =remote_view.call_timeout_seconds= (default 30) starts when the frame goes to the client. Like every other door, a call is also refused in a read-only routine's turn, in a consultation's turn, and beyond a linked fleet's cap. A rehearsal's copy is always refused: what it would do on a real screen is not a copy of anything.
+
+* The agent's tools
+
+An agent with ~tools.remote_view~ on (the default) has a =clawtilla-view= entry in its =.mcp.json=:
+
+#+begin_src json
+"clawtilla-view": {
+  "command": "/usr/bin/clawtilla",
+  "args": ["--config", "...", "--socket", "<state>/agents/kudu/daemon.sock",
+           "view", "relay", "--agent", "kudu"]
+}
+#+end_src
+
+The entry carries no token. The relay dials the agent's own socket, and the socket is the identity. Turning the key off removes the entry the next time the files are written.
+
+The relay always lists the same six tools, on or off. An MCP server's tools are read when a session starts, so a list that changed with the eye would need a restart to be seen.
+
+| Tool              | Arguments                                         | What it does |
+|-------------------+---------------------------------------------------+--------------|
+| =view_status=     | none                                              | On or off, the agent, until when, the endpoints, and Drive. Answered by the daemon. |
+| =view_context=    | none                                              | The focused app, window title and selected text. No picture. |
+| =view_screenshot= | =target= (=screen= / =focused= / =window= / =pointer=), =window_id=, =monitor= | A PNG, longest side 1600 px. |
+| =view_windows=    | none                                              | The windows and monitors with their tags. A window on the deny list is listed as =private=, with no name or title. |
+| =view_list_tools= | =endpoint= (optional)                             | Each offered endpoint's tools, marked =[observe]= or =[drive]=. Answered by the daemon. |
+| =view_call=       | =endpoint=, =tool=, =arguments=                   | One tool on =screen=, =gowl= or =cmacs=. |
+
+The descriptions tell the agent that paths and window ids are yours, not its own, and that "off" means it should ask you rather than retry.
+
+* Endpoints
+
+Which endpoints the eye offers is ~point.yaml~'s =view_endpoints= (default =screen,gowl,cmacs=). Each is asked for its tool list when the eye turns on. An endpoint that does not answer within two seconds is left out, rather than offered and then failing every call.
+
+| Endpoint | What it is                                   | Found at |
+|----------+----------------------------------------------+----------|
+| =screen= | Point and Chat's capture backends, wrapped as four tools | always |
+| =gowl=   | gowl's own MCP server, passed through       | =$GOWL_MCP_SOCKET=, else =$XDG_RUNTIME_DIR/gowl-mcp.sock= |
+| =cmacs=  | cmacs's own MCP server, passed through      | =view_cmacs_socket=, else the newest =$XDG_RUNTIME_DIR/cmacs-mcp-PID.sock= whose process is alive |
+
+A passthrough call is one connection: initialise, the call, close (=clawt_mcp_socket_call()=). There is no session to go stale across a compositor or editor restart.
+
+** What =screen= can capture
+
+| Target    | gowl                          | GNOME and KDE (portals)                   |
+|-----------+-------------------------------+-------------------------------------------|
+| =screen=  | the named or focused monitor  | the monitor the ScreenCast portal shares  |
+| =focused= | the focused window, its frame only | the whole monitor, with a note saying so: the portals cannot picture one window |
+| =window=  | one window by id from =view_windows= | refused: there is no window list to pick from |
+| =pointer= | around the pointer, as Point and Chat | as Point and Chat                    |
+
+=view_windows= is exact under gowl. Under the portals it is the focused window alone, plus a note saying why. The ScreenCast restore token is Point and Chat's (=$XDG_STATE_HOME/clawtilla/point-screencast.token=), so the Share dialog appears once and never again. Each portal capture opens and closes its own ScreenCast session, so the desktop's sharing indicator flashes on for each picture.
+
+* The context line on each message
+
+While a window serves remote view for the conversation, each message you send from it starts with one line, for example:
+
+#+begin_example
+[Remote view: the operator's focused window is org.gnome.Nautilus -- "Downloads". Use view_screenshot or view_context to look.]
+#+end_example
+
+The line is refreshed every three seconds while the eye is on (=clawt_view_host_context_async()=: identify only, no picture, at most 500 ms). Sending never waits for a capture. A window on the deny list is described only as private.
+
+* Privacy
+
+- *The deny list* is Point and Chat's (=deny_apps= in ~point.yaml~: password managers, prompts, the lock screen, anything titled "password"). It is honoured before every capture:
+  - a window, focused or by id, is checked against it;
+  - a =screen= capture under gowl is refused while any visible window on that monitor is denied, and the refusal names the window;
+  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked.
+- *Under the portals* only the focused window can be named, so only the focused window is checked. A denied window that is visible but not focused can appear in a =screen= picture there. That is the portals' limit, the same one Point and Chat has. If it matters, use gowl.
+- *The client keeps a log*: =$XDG_STATE_HOME/clawtilla/view.log= (0600, appended, =O_NOFOLLOW=). It has one line per call: time, agent, room, ~endpoint.tool~ and outcome. It never holds the arguments or what came back.
+- *The daemon's event log* has ~view.offered~, ~view.withdrawn~ and ~view.call~, with the agent, room, endpoint, tool, class, outcome and milliseconds. It never holds a picture or a result. =clawtilla view status --watch= follows them live.
+
+* Kill switches
+
+- the eye itself, or the banner's *Turn off*;
+- the eye's menu: /Turn remote view off everywhere/;
+- =clawtilla view off= (all leases), =clawtilla view off --agent kudu=, or =clawtilla view off --room ROOM=. Bind it to a key for an instant off. Under gowl that is a keybind running the command; in cmacs, a key bound to a =start-process= of it; on GNOME, a custom keyboard shortcut.
+
+* The threat model
+
+- *Prompt injection is the real risk.* An agent that reads Matrix, the web or mail can be steered by what it reads. While remote view is on, that steering reaches your real screen. This is why:
+  - the offer covers one room and one agent;
+  - it has an end time;
+  - it starts as observe;
+  - drive is decided by the daemon's table and put through =policy.rules=;
+  - the composer is painted a colour nothing else uses.
+
+  For an agent that reads outside sources, use =view:*=ask= or =desktop_input=ask=.
+- *There is no confinement on your side.* The tools run as you, through your compositor and editor. A ~cmacs.eval~ with Drive on is arbitrary code as you.
+- *Paths and ids are yours.* A path the agent sees in a window title or a cmacs buffer is on your machine, not its computer. The tool descriptions say so.
+- *A paired client offers its own screen.* A laptop paired to the workstation's daemon offers the laptop's screen, not the workstation's.
+
+* The wire
+
+#+begin_example
+agent CLI --stdio--> clawtilla view relay --view.rpc (agent socket, deferred)--> daemon (ClawtViewDesk)
+daemon --view.call {lease, call_id, endpoint, request}--> the one client connection that offered the lease
+client (ClawtViewHost, workers) --> screen capture | gowl-mcp.sock | cmacs-mcp-PID.sock
+client --view.result {call_id, response}--> daemon --> the deferred view.rpc answered --> relay --> agent
+#+end_example
+
+The call reaches the client as a push, and the client's answer comes back as an ordinary request of its own. A late answer (after a timeout or withdrawal), an answer to an unknown call, and one from a different connection are all dropped. So a client cannot answer another client's call. The frames and their members are in [[file:ipc-protocol.org][ipc-protocol.org]].
+
+Nothing waits on a main loop at any hop:
+
+- the daemon defers ~view.rpc~ (=clawt_ipc_server_defer()=) and answers from the desk's callback;
+- the client captures, encodes and talks to gowl or cmacs on GTask workers;
+- the relay is its own process.
+
+=tests/test-view.c= puts a two-second answer through the whole daemon path and asserts that an unrelated 50 ms timer kept firing throughout.
+
+* Configuration
+
+| Key                                   | Default | What it does |
+|---------------------------------------+---------+--------------|
+| =remote_view.enabled=                 | true    | Whether any client may turn it on. |
+| =remote_view.allow_drive=             | true    | The ceiling on Drive. Drive is off on every new lease either way. |
+| =remote_view.max_lease_minutes=       | 60      | The longest lease. |
+| =remote_view.call_timeout_seconds=    | 30      | How long a client has to answer one call. |
+| =agents.tools.remote_view=            | true    | Whether the agent gets the relay at all. |
+
+On each client machine, ~point.yaml~ (both clients' Appearance page, beside Point and Chat) also has:
+
+| Row                 | Default             |
+|---------------------+---------------------|
+| =view_endpoints=    | =screen,gowl,cmacs= |
+| =view_minutes=      | 30                  |
+| =view_cmacs_socket= | empty: find it      |
+
+* Which clients
+
+Remote view is in clawtilla-gtk and clawtilla-lrg. clawtilla-web is a server: it has no screen of the person's to offer, so it has no eye. =make parity= records that as a decision (=AFFORDANCE_MAY_LACK=). The Android client is out of scope for the same reason.
+
+* Troubleshooting
+
+| Symptom | Cause, and what to do |
+|---------+-----------------------|
+| Every tool answers "off" with the eye on | The agent's call is from another room, or carries none and the agent has several turns running. Turn the eye on in the conversation the agent is answering. |
+| The agent has no =view_*= tools | Its CLI started before =clawtilla-view= was written. Restart the agent once. Check ~tools.remote_view~. |
+| "nothing to offer" when turning it on | No endpoint in =view_endpoints= answered. =screen= always does, so the list must be empty or only name endpoints that are not running. |
+| gowl or cmacs missing from =view_status= | Its MCP socket did not answer within two seconds when the eye was turned on. Start it, then turn the eye off and on. |
+| A screenshot is refused naming a password manager | It is on the deny list and visible. Hide it, or ask for one window instead. |
+| The Share dialog every time (GNOME) | The restore token was not saved. See [[file:point.org][point.org]]. |
+
+* Testing
+
+- =tests/test-view.c=: the table, the relay's fixed list, routing, the lease JSON, the tone colours' contrast. Plus the desk alone (two rooms, foreign and late answers, unreachable, replaced, timeout, expiry) and the daemon end to end over its socket with two offering clients and a relay:
+  - scoping with two agents and two rooms;
+  - the drive gate, the ceiling and policy rules;
+  - the slow client not blocking the loop;
+  - the timeout;
+  - disconnect, expiry, replacement and the kill switch.
+- =make parity=, =make docs-check=, =tests/test-skill.sh=.

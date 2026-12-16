@@ -57,6 +57,26 @@ static const ClawtPointSettingInfo point_settings[] = {
       "gowl, portal or pick forces one (pick asks you to select a region "
       "every time).",
       "auto", 0, 0, backend_choices },
+
+    /*
+     * Remote view's (docs/remote-view.org).  Here, beside the deny list
+     * they share, because they are this machine's: which of its own
+     * servers it offers, and for how long the eye stays on by default.
+     */
+    { "view_endpoints", CLAWT_POINT_SETTING_STRINGS, "Remote view offers",
+      "What turning remote view on offers the agent: screen (pictures, "
+      "windows and text, always only looking), gowl (gowl's own tools, "
+      "when gowl is running) and cmacs (cmacs's tools, when cmacs is "
+      "running). Tools that act are refused unless Drive is on.",
+      "screen,gowl,cmacs", 0, 0, NULL },
+    { "view_minutes", CLAWT_POINT_SETTING_INTEGER, "Remote view lasts",
+      "How many minutes remote view stays on once turned on, unless you "
+      "turn it off first. The fleet caps it (remote_view.max_lease_minutes).",
+      "30", 1, 1440, NULL },
+    { "view_cmacs_socket", CLAWT_POINT_SETTING_STRING, "cmacs MCP socket",
+      "The cmacs MCP socket remote view offers. Empty finds the newest "
+      "running cmacs's ($XDG_RUNTIME_DIR/cmacs-mcp-PID.sock).",
+      "", 0, 0, NULL },
 };
 
 struct _ClawtPointSettings {
@@ -66,7 +86,20 @@ struct _ClawtPointSettings {
     gint               crop_width;
     gint               crop_height;
     ClawtPointBackend  backend;           /* NONE: auto */
+    gchar            **view_endpoints;
+    gint               view_minutes;
+    gchar             *view_cmacs_socket; /* NULL: find it */
     GPtrArray         *problems;
+
+    /*
+     * One capture's request, never read from or written to point.yaml:
+     * a settings object is copied for every capture, which makes the
+     * copy the natural place to say what this one capture is of.
+     */
+    ClawtPointScope    scope;
+    gchar             *window_id;
+    gchar             *monitor;
+    gboolean           identify_only;
 };
 
 G_DEFINE_BOXED_TYPE(ClawtPointSettings, clawt_point_settings,
@@ -147,6 +180,13 @@ clawt_point_settings_copy(ClawtPointSettings *self)
     copy->crop_width = self->crop_width;
     copy->crop_height = self->crop_height;
     copy->backend = self->backend;
+    copy->view_endpoints = g_strdupv(self->view_endpoints);
+    copy->view_minutes = self->view_minutes;
+    copy->view_cmacs_socket = g_strdup(self->view_cmacs_socket);
+    copy->scope = self->scope;
+    copy->window_id = g_strdup(self->window_id);
+    copy->monitor = g_strdup(self->monitor);
+    copy->identify_only = self->identify_only;
     copy->problems = g_ptr_array_new_with_free_func(g_free);
     for (i = 0; i < self->problems->len; i++)
         g_ptr_array_add(copy->problems,
@@ -161,6 +201,10 @@ clawt_point_settings_free(ClawtPointSettings *self)
         return;
     g_free(self->work_preamble);
     g_strfreev(self->deny_apps);
+    g_strfreev(self->view_endpoints);
+    g_free(self->view_cmacs_socket);
+    g_free(self->window_id);
+    g_free(self->monitor);
     g_ptr_array_unref(self->problems);
     g_free(self);
 }
@@ -204,6 +248,13 @@ clawt_point_settings_get_text(ClawtPointSettings *self, const gchar *key)
         return g_strdup_printf("%d", self->crop_height);
     if (g_strcmp0(key, "backend") == 0)
         return g_strdup(backend_choices[self->backend]);
+    if (g_strcmp0(key, "view_endpoints") == 0)
+        return g_strjoinv(",", self->view_endpoints);
+    if (g_strcmp0(key, "view_minutes") == 0)
+        return g_strdup_printf("%d", self->view_minutes);
+    if (g_strcmp0(key, "view_cmacs_socket") == 0)
+        return g_strdup(self->view_cmacs_socket != NULL
+                            ? self->view_cmacs_socket : "");
     /* A key in the table with no field here is this file's bug. */
     g_return_val_if_reached(NULL);
 }
@@ -247,11 +298,40 @@ clawt_point_settings_set_text(ClawtPointSettings  *self,
         self->send_image = on;
         return TRUE;
     }
+    /*
+     * Each string key names its own field; a type shared by two keys
+     * must not decide which one is written.
+     */
     case CLAWT_POINT_SETTING_STRING:
+        if (g_strcmp0(key, "view_cmacs_socket") == 0) {
+            g_free(self->view_cmacs_socket);
+            self->view_cmacs_socket = *value != '\0' ? g_steal_pointer(&value)
+                                                     : NULL;
+            return TRUE;
+        }
         g_free(self->work_preamble);
         self->work_preamble = *value != '\0' ? g_steal_pointer(&value) : NULL;
         return TRUE;
     case CLAWT_POINT_SETTING_STRINGS:
+        if (g_strcmp0(key, "view_endpoints") == 0) {
+            g_auto(GStrv) names = split_list(value);
+            guint i;
+
+            /* A name remote view has no endpoint for is refused here,
+               not offered and refused by the daemon later. */
+            for (i = 0; names[i] != NULL; i++) {
+                if (!clawt_view_endpoint_is_known(names[i])) {
+                    g_set_error(error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "%s: '%s' is not screen, gowl or cmacs",
+                                key, names[i]);
+                    return FALSE;
+                }
+            }
+            g_strfreev(self->view_endpoints);
+            self->view_endpoints = g_steal_pointer(&names);
+            return TRUE;
+        }
         g_strfreev(self->deny_apps);
         self->deny_apps = split_list(value);
         return TRUE;
@@ -267,6 +347,8 @@ clawt_point_settings_set_text(ClawtPointSettings  *self,
         }
         if (g_strcmp0(key, "crop_width") == 0)
             self->crop_width = (gint)n;
+        else if (g_strcmp0(key, "view_minutes") == 0)
+            self->view_minutes = (gint)n;
         else
             self->crop_height = (gint)n;
         return TRUE;
@@ -576,15 +658,22 @@ clawt_point_settings_to_data(ClawtPointSettings *self)
         g_string_append_printf(out, "%s:", info->key);
         switch (info->type) {
         case CLAWT_POINT_SETTING_STRINGS: {
+            /*
+             * The key's own list.  Writing deny_apps for every list-typed
+             * key put the deny list under view_endpoints too, which the
+             * next load refused as not being endpoint names.
+             */
+            gchar **list = g_strcmp0(info->key, "view_endpoints") == 0
+                               ? self->view_endpoints : self->deny_apps;
             guint j;
 
-            if (self->deny_apps[0] == NULL)
+            if (list == NULL || list[0] == NULL)
                 g_string_append(out, " []\n");
             else {
                 g_string_append_c(out, '\n');
-                for (j = 0; self->deny_apps[j] != NULL; j++) {
+                for (j = 0; list[j] != NULL; j++) {
                     g_string_append(out, "  - ");
-                    append_yaml_string(out, self->deny_apps[j]);
+                    append_yaml_string(out, list[j]);
                     g_string_append_c(out, '\n');
                 }
             }
@@ -623,4 +712,78 @@ clawt_point_settings_save(ClawtPointSettings  *self,
         return FALSE;
     text = clawt_point_settings_to_data(self);
     return clawt_write_file_atomic(resolved, text, -1, 0600, FALSE, error);
+}
+
+/* ── Remote view, and one capture's request ──────────────────────── */
+
+const gchar *const *
+clawt_point_settings_get_view_endpoints(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return (const gchar *const *)self->view_endpoints;
+}
+
+gint
+clawt_point_settings_get_view_minutes(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, 30);
+    return self->view_minutes;
+}
+
+const gchar *
+clawt_point_settings_get_view_cmacs_socket(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return self->view_cmacs_socket;
+}
+
+void
+clawt_point_settings_set_scope(ClawtPointSettings *self,
+                               ClawtPointScope     scope,
+                               const gchar        *window_id,
+                               const gchar        *monitor)
+{
+    g_return_if_fail(self != NULL);
+
+    self->scope = scope;
+    g_free(self->window_id);
+    self->window_id = g_strdup(window_id);
+    g_free(self->monitor);
+    self->monitor = g_strdup(monitor);
+}
+
+ClawtPointScope
+clawt_point_settings_get_scope(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, CLAWT_POINT_SCOPE_POINTER);
+    return self->scope;
+}
+
+const gchar *
+clawt_point_settings_get_window_id(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return self->window_id;
+}
+
+const gchar *
+clawt_point_settings_get_monitor(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return self->monitor;
+}
+
+void
+clawt_point_settings_set_identify_only(ClawtPointSettings *self,
+                                       gboolean            identify_only)
+{
+    g_return_if_fail(self != NULL);
+    self->identify_only = identify_only;
+}
+
+gboolean
+clawt_point_settings_get_identify_only(ClawtPointSettings *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->identify_only;
 }

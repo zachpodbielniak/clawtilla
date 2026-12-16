@@ -3920,6 +3920,42 @@ static const ClawtSchemaEntry schema[] = {
   "A fleet that has not answered for three of these is drawn empty, not\n"
   "frozen.", "0.64.0" },
 
+{ "remote_view", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Remote view: the eye beside a client's message box, which lets the\n"
+  "agent in that one conversation see the operator's own screen -- and,\n"
+  "with Drive switched on, act on it -- for as long as it stays on. The\n"
+  "tools run on the client's machine and reach the agent through the\n"
+  "clawtilla-view relay in its .mcp.json. See docs/remote-view.org.", "0.93.0" },
+
+{ "remote_view.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Whether any client may turn remote view on. Off, every offer is\n"
+  "refused and every agent's remote-view tools answer that it is off.\n"
+  "Which agents are given those tools at all is tools.remote_view on\n"
+  "each agent.", "0.93.0" },
+
+{ "remote_view.allow_drive", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Whether a client may let an agent drive: type, click, launch apps or\n"
+  "run code on the operator's machine. Off, the Drive switch is refused\n"
+  "and only observing tools (pictures, window lists, text) can be\n"
+  "offered. Drive is off on every new lease either way; this is the\n"
+  "ceiling, not the default. Each drive call is also put through\n"
+  "policy.rules as view:ENDPOINT.TOOL with the desktop_input class.", "0.93.0" },
+
+{ "remote_view.max_lease_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "60", NULL,
+  "The longest a client may turn remote view on for at once, in minutes.\n"
+  "A longer request is shortened to this. A client renews its lease\n"
+  "while the eye stays on, so this bounds how long an offer survives a\n"
+  "client that stopped renewing without closing.", "0.93.0" },
+
+{ "remote_view.call_timeout_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "30", NULL,
+  "How long the operator's client has to answer one remote-view call\n"
+  "before the agent is told it did not. A client that stops answering\n"
+  "fails the call; it never holds the agent's turn.", "0.93.0" },
+
 { "federation", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Federation: this fleet linked with other clawtilla fleets -- yours on\n"
   "another machine, or other people's.\n"
@@ -6842,6 +6878,17 @@ static const ClawtSchemaEntry schema[] = {
   "helper. Writes land only under the state directory, and a change that\n"
   "would stop a pack loading is refused. See\n"
   "docs/office-custodial-team.org.", "0.58.0" },
+
+{ "agents.tools.remote_view", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "Whether this agent is given the remote-view tools (view_status,\n"
+  "view_screenshot, view_call, ...) through a clawtilla-view entry in\n"
+  "its .mcp.json. They do nothing until the operator turns remote view\n"
+  "on in a conversation with this agent, and answer that it is off\n"
+  "otherwise. Off, the entry is removed and an offer to this agent is\n"
+  "refused. A running session sees the entry appear only after a\n"
+  "restart; turning remote view on and off never needs one. See\n"
+  "docs/remote-view.org.", "0.93.0" },
 
 { "agents.tools.schedule", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "true", NULL,

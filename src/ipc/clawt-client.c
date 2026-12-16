@@ -130,6 +130,7 @@ enum {
     SIGNAL_RESYNC,
     SIGNAL_EVENT,
     SIGNAL_PUSH,
+    SIGNAL_VIEW_CALL,
     N_SIGNALS
 };
 
@@ -1011,6 +1012,16 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
             dispatch_event(self, frame);
         else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "fed.push") == 0)
             g_signal_emit(self, signals[SIGNAL_PUSH], 0,
+                          clawt_ipc_frame_get_payload(frame));
+        /*
+         * The daemon asking this client to run a remote-view call on the
+         * operator's machine.  It is not a reply, so it must not reach
+         * complete_pending(), which drops a frame whose id it does not
+         * know -- the call would vanish and the agent wait for its
+         * timeout.  The answer goes back as a request (`view.result`).
+         */
+        else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "view.call") == 0)
+            g_signal_emit(self, signals[SIGNAL_VIEW_CALL], 0,
                           clawt_ipc_frame_get_payload(frame));
         else
             complete_pending(self, frame);
@@ -2194,6 +2205,22 @@ clawt_client_class_init(ClawtClientClass *klass)
     signals[SIGNAL_PUSH] =
         g_signal_new("push", CLAWT_TYPE_CLIENT, G_SIGNAL_RUN_LAST, 0, NULL,
                      NULL, NULL, G_TYPE_NONE, 1, JSON_TYPE_OBJECT);
+
+    /**
+     * ClawtClient::view-call:
+     * @self: the client
+     * @payload: (nullable): the frame's payload: `lease`, `call_id`,
+     *   `endpoint` and `request` (a JSON-RPC request)
+     *
+     * Emitted for a `view.call` frame: the daemon asking this client to
+     * run one tool for the agent it offered remote view to.  A handler
+     * must not block -- the work goes to a worker, and the answer back
+     * as a `view.result` request.  Only a client that offered remote
+     * view (see #ClawtViewHost) is ever sent one.
+     */
+    signals[SIGNAL_VIEW_CALL] =
+        g_signal_new("view-call", CLAWT_TYPE_CLIENT, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 1, JSON_TYPE_OBJECT);
 }
 
 static void

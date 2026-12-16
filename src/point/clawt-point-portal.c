@@ -460,7 +460,19 @@ portal_identify(gpointer             data,
 {
     ClawtPointAtspiFocus focus;
 
-    (void)data; (void)state; (void)settings;
+    (void)data; (void)state;
+
+    /*
+     * The portals hand over a monitor, never a window by id: there is no
+     * window list to choose from, so a named window cannot be taken.
+     */
+    if (clawt_point_settings_get_scope(settings) == CLAWT_POINT_SCOPE_WINDOW) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "this desktop's portals cannot capture one window "
+                            "by id; ask for the focused window or the screen");
+        return FALSE;
+    }
+
     if (!atspi_read(FALSE, FALSE, 0, 0, &focus, cancellable, error)) {
         g_prefix_error(error, "could not tell which window is focused: ");
         return FALSE;
@@ -515,6 +527,34 @@ portal_picture(ClawtPointContext   *context,
         clawt_point_context_add_note(context,
             "the screen stream did not say where the pointer is, so the "
             "picture is the middle of the screen");
+
+    /*
+     * Remote view's whole-screen and focused-window captures: the portal
+     * gives a monitor and cannot say where a window is, so both are the
+     * whole frame, scaled to fit -- and the context says so for focused.
+     * The deny list was asked about the focused window only; that is
+     * the limit docs/remote-view.org states for the portals.
+     */
+    if (clawt_point_settings_get_scope(settings) != CLAWT_POINT_SCOPE_POINTER) {
+        png = clawt_point_image_encode_png_fit(frame.rgba, frame.width,
+                                               frame.height,
+                                               CLAWT_POINT_FIT_LONGEST,
+                                               NULL, NULL, &error);
+        screen_frame_clear(&frame);
+        if (png == NULL) {
+            g_autofree gchar *note = g_strdup_printf(
+                "the picture could not be encoded: %s", error->message);
+
+            clawt_point_context_add_note(context, note);
+            return;
+        }
+        if (clawt_point_settings_get_scope(settings) == CLAWT_POINT_SCOPE_FOCUSED)
+            clawt_point_context_add_note(context,
+                "this desktop cannot picture one window, so this is the "
+                "whole screen the focused window is on");
+        clawt_point_context_set_image(context, png);
+        return;
+    }
 
     clawt_point_settings_get_crop(settings, &want_w, &want_h);
     clawt_point_crop_rect(frame.width, frame.height,

@@ -350,6 +350,13 @@ struct _ClawtDaemon {
     ClawtIpcServer     *ipc_server;
 
     /*
+     * Remote view's leases and calls in flight (daemon-view.c), and the
+     * handler that ends a connection's leases when it closes.
+     */
+    struct _ClawtViewDesk *view_desk;
+    gulong                 view_closed_handler;
+
+    /*
      * Paired client devices.  NULL when <state_dir>/devices.yaml could
      * not be read, so that pairing a new device cannot write over the
      * ones a damaged file still holds.
@@ -1991,6 +1998,19 @@ clawt_daemon_handle_device(ClawtDaemon  *self,
                            JsonObject   *payload,
                            gboolean     *handled);
 void clawt_daemon_devices_start(ClawtDaemon *self);
+
+/*
+ * view.offer, view.renew, view.withdraw, view.list, view.result (a
+ * client's) and view.rpc (an agent's relay).  See src/core/daemon-view.c.
+ */
+JsonNode *
+clawt_daemon_handle_view(ClawtDaemon  *self,
+                         const gchar  *kind,
+                         JsonNode     *request,
+                         JsonObject   *payload,
+                         gboolean     *handled);
+void clawt_daemon_view_start(ClawtDaemon *self);
+void clawt_daemon_view_stop(ClawtDaemon *self);
 void clawt_daemon_devices_configure(ClawtDaemon *self);
 void clawt_daemon_devices_sweep(ClawtDaemon *self);
 

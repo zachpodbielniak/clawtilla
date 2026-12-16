@@ -2723,3 +2723,57 @@ clawt_point_mark_kind_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+GType
+clawt_point_scope_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_POINT_SCOPE_POINTER, "CLAWT_POINT_SCOPE_POINTER", "pointer" },
+            { CLAWT_POINT_SCOPE_FOCUSED, "CLAWT_POINT_SCOPE_FOCUSED", "focused" },
+            { CLAWT_POINT_SCOPE_WINDOW, "CLAWT_POINT_SCOPE_WINDOW", "window" },
+            { CLAWT_POINT_SCOPE_SCREEN, "CLAWT_POINT_SCOPE_SCREEN", "screen" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtPointScope", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+GType
+clawt_view_class_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_VIEW_CLASS_OBSERVE, "CLAWT_VIEW_CLASS_OBSERVE", "observe" },
+            { CLAWT_VIEW_CLASS_DRIVE, "CLAWT_VIEW_CLASS_DRIVE", "drive" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtViewClass", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
+GType
+clawt_view_tone_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_VIEW_TONE_OFF, "CLAWT_VIEW_TONE_OFF", "off" },
+            { CLAWT_VIEW_TONE_OBSERVE, "CLAWT_VIEW_TONE_OBSERVE", "observe" },
+            { CLAWT_VIEW_TONE_DRIVE, "CLAWT_VIEW_TONE_DRIVE", "drive" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtViewTone", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

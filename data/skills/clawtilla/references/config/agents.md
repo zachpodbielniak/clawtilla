@@ -3111,6 +3111,21 @@ helper. Writes land only under the state directory, and a change that
 would stop a pack loading is refused. See
 docs/office-custodial-team.org.
 
+### `agents.tools.remote_view`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.93.0
+
+Whether this agent is given the remote-view tools (view_status,
+view_screenshot, view_call, ...) through a clawtilla-view entry in
+its .mcp.json. They do nothing until the operator turns remote view
+on in a conversation with this agent, and answer that it is off
+otherwise. Off, the entry is removed and an offer to this agent is
+refused. A running session sees the entry appear only after a
+restart; turning remote view on and off never needs one. See
+docs/remote-view.org.
+
 ### `agents.tools.schedule`
 
 - Type: boolean

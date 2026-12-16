@@ -5409,6 +5409,9 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
                      self);
     watch_the_connection(self);
 
+    /* Leases belong to the connection: the old daemon ended them. */
+    clawt_gtk_view_attach(self);
+
     /*
      * From 0, not from the cursor the previous daemon had reached.  A
      * cursor is a position in one daemon's event stream and means
@@ -7905,6 +7908,7 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
 
     g_signal_connect(client, "event", G_CALLBACK(on_daemon_event), self);
     watch_the_connection(self);
+    clawt_gtk_view_attach(self);
 
     /*
      * Asked once, here, rather than left for a feature to discover.
@@ -7985,6 +7989,8 @@ clawt_window_dispose(GObject *object)
      * nobody decremented never reaches zero.
      */
     clawt_gtk_stop_watching_screen(self);
+
+    clawt_gtk_view_detach(self);
 
     if (self->client != NULL)
         g_signal_handlers_disconnect_by_data(self->client, self);

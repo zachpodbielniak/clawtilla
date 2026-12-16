@@ -19,6 +19,8 @@
 
 #include <unistd.h>
 #include <termios.h>
+#include <gio/gunixinputstream.h>
+#include <gio/gunixoutputstream.h>
 
 /*
  * libreclaw's umbrella header does not pull in its own version macros, so
@@ -12778,6 +12780,267 @@ cmd_mailserver(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+/* ── view: remote view ───────────────────────────────────────────── */
+
+static void
+print_view_usage(gboolean asked_for)
+{
+    static const gchar *text =
+"Usage: clawtilla view <command> [options]\n"
+"\n"
+"Remote view lets the agent in one conversation see your screen -- and,\n"
+"with Drive on, act on it -- while you have the eye beside the message\n"
+"box turned on in clawtilla-gtk or clawtilla-lrg. See docs/remote-view.org.\n"
+"\n"
+"Commands:\n"
+"  status [--watch]        every conversation with remote view on, and\n"
+"                          with --watch, each change as it happens\n"
+"  off [--room ROOM | --agent AGENT | --all]\n"
+"                          turn it off now (default: --all); bind this to\n"
+"                          a key for an instant kill switch\n"
+"  relay --agent AGENT     the agent's MCP server (started from its\n"
+"                          .mcp.json; not for running by hand)\n"
+"\n"
+"Examples:\n"
+"  clawtilla view status\n"
+"  clawtilla view off\n"
+"  clawtilla view off --agent kudu\n"
+"  clawtilla view status --watch\n";
+
+    if (asked_for)
+        g_print("%s", text);
+    else
+        g_printerr("%s", text);
+}
+
+/*
+ * The relay: an MCP server on stdio, started by the agent's own CLI.
+ * Lines in, lines out; the work is clawt_view_relay_handle_line().  The
+ * daemon is dialled lazily and again after a failure, so a relay
+ * started while the daemon restarts serves the next call rather than
+ * answering "unreachable" for the rest of the session.
+ */
+static gint
+view_relay(const gchar *agent_id)
+{
+    g_autoptr(GInputStream) raw_in = NULL;
+    g_autoptr(GDataInputStream) in = NULL;
+    g_autoptr(GOutputStream) out = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    const gchar *room = g_getenv("CLAWTILLA_ROOM_ID");
+
+    if (agent_id == NULL) {
+        g_printerr("clawtilla: view relay needs --agent\n");
+        return EXIT_FAILURE;
+    }
+
+    raw_in = g_unix_input_stream_new(STDIN_FILENO, FALSE);
+    in = g_data_input_stream_new(raw_in);
+    g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    out = g_unix_output_stream_new(STDOUT_FILENO, FALSE);
+
+    for (;;) {
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *line = NULL;
+        g_autofree gchar *answer = NULL;
+        gsize length = 0;
+
+        line = g_data_input_stream_read_line(in, &length, NULL, &error);
+        if (line == NULL) {
+            if (error != NULL) {
+                g_printerr("clawtilla view relay: read failed: %s\n",
+                           error->message);
+                return EXIT_FAILURE;
+            }
+            return EXIT_SUCCESS;
+        }
+        if (length == 0)
+            continue;
+
+        if (client != NULL && !clawt_client_is_connected(client))
+            g_clear_object(&client);
+        if (client == NULL && strstr(line, "\"tools/call\"") != NULL)
+            client = connect_to_daemon();
+
+        answer = clawt_view_relay_handle_line(client, agent_id, room, line);
+        if (answer == NULL)
+            continue;
+
+        if (!g_output_stream_write_all(out, answer, strlen(answer), NULL,
+                                       NULL, &error) ||
+            !g_output_stream_write_all(out, "\n", 1, NULL, NULL, &error) ||
+            !g_output_stream_flush(out, NULL, &error)) {
+            g_printerr("clawtilla view relay: write failed: %s\n",
+                       error->message);
+            return EXIT_FAILURE;
+        }
+    }
+}
+
+static void
+print_view_lease(JsonObject *lease)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtViewLease) parsed = clawt_view_lease_new_from_json(lease,
+                                                                      &error);
+    g_autofree gchar *label = NULL;
+
+    if (parsed == NULL) {
+        g_printerr("clawtilla: %s\n", error->message);
+        return;
+    }
+
+    label = clawt_view_lease_label(parsed);
+    g_print("%-28s %s\n", clawt_view_lease_get_room(parsed), label);
+}
+
+typedef struct {
+    GMainLoop *loop;
+} ViewWatch;
+
+static void
+on_view_event(ClawtClient *client, ClawtEvent *event, gpointer data)
+{
+    const gchar *kind = clawt_event_get_kind(event);
+    const gchar *drive = clawt_event_get_detail(event, "drive");
+
+    if (g_strcmp0(kind, "view.offered") == 0)
+        g_print("on   %s  %s  %s\n", clawt_event_get_detail(event, "agent"),
+                clawt_event_get_detail(event, "room"),
+                g_strcmp0(drive, "true") == 0 ? "observe+drive" : "observe");
+    else if (g_strcmp0(kind, "view.withdrawn") == 0)
+        g_print("off  %s  %s  (%s)\n", clawt_event_get_detail(event, "agent"),
+                clawt_event_get_detail(event, "room"),
+                clawt_event_get_detail(event, "reason"));
+    else if (g_strcmp0(kind, "view.call") == 0)
+        g_print("call %s  %s.%s  %s  %s ms\n",
+                clawt_event_get_detail(event, "agent"),
+                clawt_event_get_detail(event, "endpoint"),
+                clawt_event_get_detail(event, "tool"),
+                clawt_event_get_detail(event, "outcome"),
+                clawt_event_get_detail(event, "ms"));
+}
+
+static gint
+cmd_view(int argc, char *argv[])
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *verb = (argc > 2) ? argv[2] : "status";
+    gint arg;
+
+    if (g_strcmp0(verb, "help") == 0 || g_strcmp0(verb, "--help") == 0 ||
+        g_strcmp0(verb, "-h") == 0) {
+        print_view_usage(TRUE);
+        return EXIT_SUCCESS;
+    }
+
+    /* Before connecting: the relay speaks MCP on stdout and dials later. */
+    if (g_strcmp0(verb, "relay") == 0) {
+        const gchar *agent_id = NULL;
+
+        for (arg = 3; arg < argc; arg++) {
+            if (g_strcmp0(argv[arg], "--agent") == 0 && arg + 1 < argc)
+                agent_id = argv[++arg];
+        }
+        return view_relay(agent_id);
+    }
+
+    client = connect_to_daemon();
+    if (client == NULL)
+        return EXIT_FAILURE;
+
+    if (g_strcmp0(verb, "status") == 0 || g_strcmp0(verb, "list") == 0) {
+        gboolean watch = FALSE;
+        JsonArray *leases;
+        guint i;
+
+        for (arg = 3; arg < argc; arg++) {
+            if (g_strcmp0(argv[arg], "--watch") == 0 ||
+                g_strcmp0(argv[arg], "-w") == 0)
+                watch = TRUE;
+        }
+
+        /*
+         * Subscribed before the listing, so a change between the two is
+         * printed rather than missed.
+         */
+        if (watch) {
+            g_signal_connect(client, "event", G_CALLBACK(on_view_event), NULL);
+            if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
+                g_printerr("clawtilla: could not subscribe to the event "
+                           "stream\n");
+                return EXIT_FAILURE;
+            }
+        }
+
+        reply = call(client, "view.list", NULL);
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        leases = json_object_get_array_member(json_node_get_object(reply),
+                                              "leases");
+        if (leases == NULL || json_array_get_length(leases) == 0)
+            g_print("Remote view is off everywhere.\n");
+        for (i = 0; leases != NULL && i < json_array_get_length(leases); i++)
+            print_view_lease(json_array_get_object_element(leases, i));
+
+        if (watch) {
+            g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+
+            g_main_loop_run(loop);
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (g_strcmp0(verb, "off") == 0) {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        const gchar *room = NULL;
+        const gchar *agent = NULL;
+        JsonObject *object;
+
+        for (arg = 3; arg < argc; arg++) {
+            if (g_strcmp0(argv[arg], "--room") == 0 && arg + 1 < argc)
+                room = argv[++arg];
+            else if (g_strcmp0(argv[arg], "--agent") == 0 && arg + 1 < argc)
+                agent = argv[++arg];
+            else if (g_strcmp0(argv[arg], "--all") == 0)
+                ;
+            else {
+                print_view_usage(FALSE);
+                return EXIT_FAILURE;
+            }
+        }
+
+        /* --agent is the operator's conversation with that agent. */
+        json_builder_begin_object(builder);
+        if (room != NULL || agent != NULL) {
+            g_autofree gchar *direct = agent != NULL
+                ? clawt_room_manager_direct_id("user", agent) : NULL;
+
+            json_builder_set_member_name(builder, "room");
+            json_builder_add_string_value(builder, room != NULL ? room : direct);
+        } else {
+            json_builder_set_member_name(builder, "all");
+            json_builder_add_boolean_value(builder, TRUE);
+        }
+        json_builder_end_object(builder);
+
+        reply = call(client, "view.withdraw", json_builder_get_root(builder));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        object = json_node_get_object(reply);
+        g_print("Remote view turned off in %" G_GINT64_FORMAT
+                " conversation(s).\n",
+                json_object_get_int_member_with_default(object, "ended", 0));
+        return EXIT_SUCCESS;
+    }
+
+    print_view_usage(FALSE);
+    return EXIT_FAILURE;
+}
+
 static gint
 cmd_connector(int argc, char *argv[])
 {
@@ -17636,6 +17899,8 @@ static const ClawtVerb verbs[] = {
       cmd_integration },
     { "connector", "<verb>", "Accounts agents get tools from",
       cmd_connector },
+    { "view",    "<verb>",   "Remote view: an agent seeing your screen (status, off)",
+      cmd_view },
     { "broker",  "<verb>",   "The integration broker clawtilla runs",
       cmd_broker },
     { "inbox",   "<verb>",   "Agents' own email inboxes",

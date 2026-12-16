@@ -62,6 +62,23 @@ JsonNode *clawt_mcp_socket_call(const gchar  *socket_path,
                                 GError      **error);
 
 /**
+ * clawt_mcp_socket_list_tools:
+ * @socket_path: an MCP server's unix socket
+ * @timeout_seconds: how long to wait for the whole exchange
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Connects, initialises, asks `tools/list` once, and closes.  The first
+ * page only: the servers this is for (gowl, cmacs) answer in one.
+ *
+ * Returns: (transfer full) (nullable): the `tools` array node
+ *
+ * Since: 0.93.0
+ */
+JsonNode *clawt_mcp_socket_list_tools(const gchar  *socket_path,
+                                      guint         timeout_seconds,
+                                      GError      **error);
+
+/**
  * clawt_mcp_socket_result_image:
  * @result: (transfer none): what clawt_mcp_socket_call() returned
  *

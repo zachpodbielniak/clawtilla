@@ -1493,6 +1493,22 @@ refuses ~tools/call~.  A bare ssh entry in that file would hand an
 observe-only agent the ability to type, which is why clawtilla writes the
 entry itself and *removes* it when the grant is revoked.
 
+** Remote view
+
+Remote view ([[file:remote-view.org][remote-view.org]]) is the one feature that hands an agent the operator's *own* screen. While the eye is on, an agent that has been steered by something it read can act on the real machine. These are the walls, and the code each one is in:
+
+- *One room, one agent, a time limit.* A lease is for one room's named agent and ends at a fixed time. =clawt_view_desk_find()= answers "off" for every other agent and room, and for a call whose room is unknown.
+- *Observe by default.* Drive is off on every new lease and has to be switched on per offer. =remote_view.allow_drive= is the fleet's ceiling.
+- *The daemon decides what drives.* =clawt_view_tool_class()= decides from its own tables, and a tool it does not know is drive. The client checks again before running anything. A client's own description of its tools is never trusted.
+- *Policy applies.* Every call is judged by =policy.rules= as =view:ENDPOINT.TOOL= (=desktop_input= for drive, =read= for observe). It is also subject to read-only routines, consultations and federation caps. A rehearsal is always refused.
+- *An agent cannot offer itself a screen.* An agent socket passes ~view.rpc~ alone.
+- *One connection answers its own calls.* A ~view.call~ is pushed to the connection that offered the lease, and a ~view.result~ from any other connection is dropped.
+- *The deny list holds.* Point and Chat's =deny_apps= is checked before every capture, including gowl and cmacs screenshot tools passed through. Under the portals only the focused window can be checked; the doc says so.
+- *It is loud.* While the eye is on, the composer, the eye and a banner are painted a colour nothing else uses, and the banner says whether the agent can act.
+- *It is logged on both sides.* The client logs to ~view.log~ (0600) and the daemon to its event log. Neither keeps a picture or a result.
+
+What it does not do: confine anything on the operator's side. The tools run as the operator. ~cmacs.eval~ with Drive on is code as the operator, which is why drive is policy-gated rather than merely allowed.
+
 ** Action policy
 
 ~tools.allow~ and ~tools.deny~ decide which tools an agent has at all. Action rules decide what happens when it *uses* one: whether it runs, asks a person first, asks a decision model, hands the work back, or is refused.

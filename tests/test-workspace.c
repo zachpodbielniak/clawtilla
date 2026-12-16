@@ -1459,6 +1459,66 @@ test_mcp_config_drops_a_desktop_that_was_revoked(void)
 }
 
 /*
+ * Remote view's relay (docs/remote-view.org): there by default, named
+ * after the agent, with no token on its command line -- an argv is
+ * readable by every user on the machine -- and gone again, at the next
+ * write, when tools.remote_view is switched off.
+ */
+static void
+test_mcp_config_view_relay(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgentConfig *agent;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *text = NULL;
+    JsonObject *servers;
+    JsonObject *view;
+    JsonArray *args;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: scribe\n");
+    agent = first_agent(&fixture);
+
+    g_assert_true(clawt_workspace_scaffold(agent, &error));
+    g_assert_true(clawt_workspace_write_mcp_config(
+        fixture.config, agent, "/run/scribe.sock", fixture.state, &error));
+    g_assert_no_error(error);
+
+    path = clawt_workspace_file_path(agent, ".mcp.json");
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
+    servers = json_object_get_object_member(
+        json_node_get_object(json_parser_get_root(parser)), "mcpServers");
+    view = json_object_get_object_member(servers, CLAWT_WORKSPACE_VIEW_SERVER);
+    g_assert_nonnull(view);
+
+    args = json_object_get_array_member(view, "args");
+    {
+        g_autoptr(GString) joined = g_string_new(NULL);
+
+        for (i = 0; i < json_array_get_length(args); i++) {
+            g_string_append(joined, json_array_get_string_element(args, i));
+            g_string_append_c(joined, ' ');
+        }
+        g_assert_nonnull(strstr(joined->str, "--socket /run/scribe.sock "));
+        g_assert_nonnull(strstr(joined->str, "view relay --agent scribe "));
+        g_assert_null(strstr(joined->str, "token"));
+    }
+    g_clear_pointer(&text, g_free);
+
+    clawt_agent_config_set_string(agent, "tools.remote_view", "false");
+    g_assert_true(clawt_workspace_write_mcp_config(
+        fixture.config, agent, "/run/scribe.sock", fixture.state, &error));
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_assert_null(strstr(text, CLAWT_WORKSPACE_VIEW_SERVER));
+    g_assert_nonnull(strstr(text, "clawtilla-mcp-server"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Rewritten every start, unlike the org files: it is generated rather
  * than authored, and a stale one points at a socket that has moved.
  */
@@ -3213,6 +3273,8 @@ main(int argc, char *argv[])
                     test_mcp_config_has_no_desktop_without_a_vm);
     g_test_add_func("/workspace/mcp-config-drops-a-revoked-desktop",
                     test_mcp_config_drops_a_desktop_that_was_revoked);
+    g_test_add_func("/workspace/mcp-config/view-relay",
+                    test_mcp_config_view_relay);
     g_test_add_func("/workspace/mcp-config-regenerated",
                     test_mcp_config_is_regenerated);
     g_test_add_func("/workspace/mcp-config-keeps-your-servers",

@@ -56,6 +56,7 @@ clawtilla is a C/GLib daemon (`clawtillad`) that owns a fleet of AI agents -- ea
 | Meshy (3D) and PixelLab (pixel art): integrations, tools, approvals, results, spend | [media-generation.md](references/media-generation.md) |
 | Agent email: AgentMail and Stalwart inboxes, wake rules, the fleet's mail server | [inbox.md](references/inbox.md) |
 | Point and Chat: the pointed-context block a message ends in, work items (Ctrl+Enter), who receives it | [point.md](references/point.md) |
+| Remote view: the operator's screen while their eye is on -- the `view_*` tools, what "off" means, drive and policy, `clawtilla view status/off` | [remote-view.md](references/remote-view.md) |
 | Tokens, policy and approvals, confinement, egress, secrets | [security.md](references/security.md) |
 | Grok bots and the VENTURE mirror | [grok-and-venture.md](references/grok-and-venture.md) |
 | Routines (cron), triggers (webhooks) | [routines-and-triggers.md](references/routines-and-triggers.md) |

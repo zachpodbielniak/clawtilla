@@ -129,12 +129,19 @@ synchronous form's own comment said "which is why the daemon's own
 did; the rule was asked at one call site rather than at the context it
 is about.
 
-That route now refuses this one tool and names the MCP server in the
-agent's ~.mcp.json~ instead, because ~ClawtLink~ correlates a reply to a
-request synchronously and there is nothing to answer into later.  It is
-not a loss: the MCP server is the production route for tool calls in any
-case, since ai-glib's CLI clients drop a tool list handed to them
-directly.
+For a while that route refused this one tool, because ~ClawtLink~
+correlated a reply to a request synchronously and there was nothing to
+answer into later.  Since 0.83.8 (VENTURE #248) the link answers later
+too: ~on_agent_mcp_request()~ defers through
+~clawt_mcp_tools_call_async()~ and answers with
+~clawt_link_answer_mcp()~, so no route refuses it any more.  The MCP
+server in the agent's ~.mcp.json~ is still the production route, since
+ai-glib's CLI clients drop a tool list handed to them directly.
+
+Remote view ([[file:remote-view.org][remote-view.org]]) is not this machine at all: it reaches
+the *operator's* screen, through the client the operator turned it on
+in, and keeps the same rule -- every call is deferred, never answered
+from the main context.
 
 *** The timeout is the model's, within a bound
 

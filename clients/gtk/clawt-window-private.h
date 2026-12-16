@@ -751,6 +751,20 @@ struct _ClawtWindow {
     GtkWidget         *stop_turn;
 
     /*
+     * Remote view (gtk-view.c, docs/remote-view.org): the eye beside the
+     * composer, its options, the banner above it and the entry card the
+     * tone colour is painted on.  The host serves the calls.
+     */
+    ClawtViewHost     *view_host;
+    GtkWidget         *view_toggle;
+    GtkWidget         *view_drive;
+    GtkWidget         *view_banner;
+    GtkWidget         *view_entry_card;
+    gulong             view_toggle_handler;
+    GSource           *view_context_timer;
+    gchar             *view_context_line;
+
+    /*
      * Whether the selected agent declares `interrupt`, read from its own
      * row in the last listing.  Kept rather than re-derived, because the
      * other place that needs it -- a typing frame -- carries no caps,
@@ -2288,5 +2302,31 @@ clawt_gtk_show_exchange(
 	const gchar *agent_id,
 	const gchar *peer_id
 );
+
+/* ── Defined in gtk-view.c: remote view ──────────────────────────── */
+
+/* Makes the window's host for its current client; again after a switch. */
+void clawt_gtk_view_attach(ClawtWindow *self);
+
+/* Drops the host and its timer; the daemon ends this client's leases. */
+void clawt_gtk_view_detach(ClawtWindow *self);
+
+/* The eye and its options menu, for the composer row. */
+GtkWidget *clawt_gtk_view_build_controls(ClawtWindow *self);
+
+/* The coloured banner above the composer. */
+GtkWidget *clawt_gtk_view_build_banner(ClawtWindow *self);
+
+/* Redraws the eye, banner and tone for the selected conversation. */
+void clawt_gtk_view_sync(ClawtWindow *self);
+
+/*
+ * @body with the remote-view context line in front, when this window
+ * turned remote view on for the selected conversation; otherwise a copy.
+ */
+gchar *clawt_gtk_view_decorate(ClawtWindow *self, const gchar *body);
+
+/* The rules for the remote-view tones, appended to the structure sheet. */
+gchar *clawt_gtk_view_css(void);
 
 G_END_DECLS

@@ -247,6 +247,18 @@ crop_height: 420
 backend: auto
 #+end_src
 
+* Remote view's captures (since 0.93.0)
+
+Remote view ([[file:remote-view.org][remote-view.org]]) reuses these backends with three more scopes, set per capture with =clawt_point_settings_set_scope()= and never saved:
+
+| Scope     | gowl                                                       | portals                                |
+|-----------+------------------------------------------------------------+----------------------------------------|
+| =focused= | ~window.focused~, the frame without its shadow             | the whole monitor, with a note         |
+| =window=  | ~window.get~ by id                                         | refused: no window list                |
+| =screen=  | ~monitor.screenshot~, after ~windows.list~ is checked against the deny list | the whole monitor; only the focused window can be checked |
+
+Whole-window and whole-screen pictures are scaled so the longest side is at most =CLAWT_POINT_FIT_LONGEST= (1600) pixels (=clawt_point_image_encode_png_fit()=). An identify-only capture (=clawt_point_settings_set_identify_only()=) stops after the deny list and reads nothing; it is the context line on remote view's messages. =clawt_point_list_windows_async()= lists gowl's windows and tags, giving a denied window's name and title as =private=; under the portals it gives the focused window alone. ~point.yaml~ also holds remote view's =view_endpoints=, =view_minutes= and =view_cmacs_socket=, beside the deny list they share.
+
 * Which clients
 
 clawtilla-gtk and clawtilla-lrg both have the bubble, the key and the settings group.  clawtilla-web does not: it is a server, which can neither see the operator's screen nor hold a desktop key -- the same reasoning as /Open office/ ([[file:clients.org][clients.org]]).  =make parity= records both decisions with their reasons (=AFFORDANCE_MAY_LACK=, =WEB_MAY_NOT_WALK=) -- and the mark-up editor and its colours with them, since there is no picture there to mark -- and the Android client is out of scope for the same reason.

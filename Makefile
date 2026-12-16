@@ -266,6 +266,11 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/point/clawt-point-shortcut.h \
 	$(SRCDIR)/point/clawt-point-session.h \
 	$(SRCDIR)/point/clawt-point-markup.h \
+	$(SRCDIR)/view/clawt-view-tools.h \
+	$(SRCDIR)/view/clawt-view-lease.h \
+	$(SRCDIR)/view/clawt-view-desk.h \
+	$(SRCDIR)/view/clawt-view-relay.h \
+	$(SRCDIR)/view/clawt-view-host.h \
 	$(SRCDIR)/inbox/clawt-inbox-store.h \
 	$(SRCDIR)/inbox/clawt-inbox-backend.h \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.h \
@@ -612,6 +617,11 @@ LIB_SOURCES = \
 	$(SRCDIR)/point/clawt-point-shortcut.c \
 	$(SRCDIR)/point/clawt-point-session.c \
 	$(SRCDIR)/point/clawt-point-markup.c \
+	$(SRCDIR)/view/clawt-view-tools.c \
+	$(SRCDIR)/view/clawt-view-lease.c \
+	$(SRCDIR)/view/clawt-view-desk.c \
+	$(SRCDIR)/view/clawt-view-relay.c \
+	$(SRCDIR)/view/clawt-view-host.c \
 	$(SRCDIR)/inbox/clawt-inbox-store.c \
 	$(SRCDIR)/inbox/clawt-inbox-backend.c \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.c \
@@ -696,7 +706,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-hold.c \
 	$(SRCDIR)/core/daemon-drain.c \
 	$(SRCDIR)/core/daemon-held.c \
-	$(SRCDIR)/core/daemon-device.c
+	$(SRCDIR)/core/daemon-device.c \
+	$(SRCDIR)/core/daemon-view.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))

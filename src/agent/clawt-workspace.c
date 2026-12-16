@@ -1606,6 +1606,43 @@ clawt_workspace_connector_relay_argv(ClawtConfig *config,
     return (GStrv)g_ptr_array_free(argv, FALSE);
 }
 
+GStrv
+clawt_workspace_view_relay_argv(ClawtConfig *config,
+                                const gchar *agent_id,
+                                const gchar *daemon_socket)
+{
+    GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+    const gchar *config_path = config != NULL ? clawt_config_get_path(config)
+                                              : NULL;
+
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    g_ptr_array_add(argv, sibling_binary_path("clawtilla"));
+
+    /* Global options before the verb, as for the connector relay. */
+    if (config_path != NULL) {
+        g_ptr_array_add(argv, g_strdup("--config"));
+        g_ptr_array_add(argv, g_strdup(config_path));
+    }
+    if (daemon_socket != NULL) {
+        g_ptr_array_add(argv, g_strdup("--socket"));
+        g_ptr_array_add(argv, g_strdup(daemon_socket));
+    }
+
+    /*
+     * No token: the relay dials the agent's own socket, and the socket is
+     * the identity (the daemon pins `agent` to it).  An argv is
+     * world-readable; nothing in this one is a secret.
+     */
+    g_ptr_array_add(argv, g_strdup("view"));
+    g_ptr_array_add(argv, g_strdup("relay"));
+    g_ptr_array_add(argv, g_strdup("--agent"));
+    g_ptr_array_add(argv, g_strdup(agent_id));
+    g_ptr_array_add(argv, NULL);
+
+    return (GStrv)g_ptr_array_free(argv, FALSE);
+}
+
 static JsonObject *
 build_connector_server(ClawtConfig             *config,
                        ClawtIntegrationBinding *binding,
@@ -1868,6 +1905,37 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
                                     entry);
             }
         }
+    }
+
+    /*
+     * Remote view's relay (docs/remote-view.org), for an agent that may
+     * be shown the operator's screen.  Always the same six tools whether
+     * or not anything is offered, so the eye turning on and off never
+     * needs a session restart; only this key changing does.  Written
+     * after the integrations, so an integration somebody happened to
+     * call "view" cannot stand in for it, and never for a rehearsal's
+     * copy, which must not reach a real screen.
+     */
+    if (clawt_agent_config_get_boolean(agent, "tools.remote_view") &&
+        clawt_agent_config_get_rehearsal_id(agent) == NULL) {
+        g_auto(GStrv) argv = clawt_workspace_view_relay_argv(
+            config, clawt_agent_config_get_id(agent), daemon_socket);
+        JsonObject *entry = json_object_new();
+        JsonArray *view_args = json_array_new();
+        guint a;
+
+        json_object_set_string_member(entry, "command", argv[0]);
+        for (a = 1; argv[a] != NULL; a++)
+            json_array_add_string_element(view_args, argv[a]);
+        json_object_set_array_member(entry, "args", view_args);
+
+        if (g_hash_table_contains(wanted, CLAWT_WORKSPACE_VIEW_SERVER))
+            g_warning("workspace: an integration named \"view\" for %s is "
+                      "shadowed by remote view's own %s entry; rename it",
+                      clawt_agent_config_get_id(agent),
+                      CLAWT_WORKSPACE_VIEW_SERVER);
+        g_hash_table_insert(wanted, g_strdup(CLAWT_WORKSPACE_VIEW_SERVER),
+                            entry);
     }
 
     /*

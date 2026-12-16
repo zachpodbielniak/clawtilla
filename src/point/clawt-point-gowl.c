@@ -57,7 +57,23 @@ typedef struct {
     gint     height;
     gint     border;
     gboolean focused;
+
+    /* Remote view's scopes (0.93.0): the whole window, uncropped, or a
+       whole monitor, named here, with no window at all. */
+    ClawtPointScope scope;
+    gchar          *monitor;
 } GowlTarget;
+
+static void
+gowl_target_free(gpointer data)
+{
+    GowlTarget *target = data;
+
+    if (target == NULL)
+        return;
+    g_free(target->monitor);
+    g_free(target);
+}
 
 static void
 gowl_link_close(GowlLink *link)
@@ -257,12 +273,12 @@ read_int(JsonObject *o, const gchar *name, gint fallback)
 }
 
 static gboolean
-gowl_identify(gpointer             data,
-              gpointer            *state,
-              ClawtPointContext   *context,
-              ClawtPointSettings  *settings,
-              GCancellable        *cancellable,
-              GError             **error)
+gowl_identify_pointer(gpointer             data,
+                      gpointer            *state,
+                      ClawtPointContext   *context,
+                      ClawtPointSettings  *settings,
+                      GCancellable        *cancellable,
+                      GError             **error)
 {
     GowlLink link;
     g_autoptr(JsonNode) pointer = NULL;
@@ -334,6 +350,217 @@ gowl_identify(gpointer             data,
         json_object_get_string_member_with_default(w, "monitor", NULL));
     clawt_point_context_set_target(context, CLAWT_POINT_TARGET_WINDOW);
     return TRUE;
+}
+
+
+/*
+ * A window object from gowl, as a target and the context's labels.
+ * The pointer is wherever gowl last saw it; for a whole-window capture
+ * it is only reported, never cropped around.
+ */
+static GowlTarget *
+target_from_window(JsonObject *w, ClawtPointContext *context,
+                   ClawtPointScope scope)
+{
+    GowlTarget *target = g_new0(GowlTarget, 1);
+    JsonNode *f = json_object_get_member(w, "focused");
+    gdouble id = 0.0;
+
+    read_number(w, "id", &id);
+    target->window = (gint64)id;
+    target->scope = scope;
+    target->x = read_int(w, "x", 0);
+    target->y = read_int(w, "y", 0);
+    target->width = read_int(w, "width", 0);
+    target->height = read_int(w, "height", 0);
+    target->border = read_int(w, "border", 0);
+    target->focused = f != NULL && JSON_NODE_HOLDS_VALUE(f) &&
+                      json_node_get_value_type(f) == G_TYPE_BOOLEAN &&
+                      json_node_get_boolean(f);
+
+    clawt_point_context_set_app_id(
+        context, json_object_get_string_member_with_default(w, "app_id", NULL));
+    clawt_point_context_set_window_title(
+        context, json_object_get_string_member_with_default(w, "title", NULL));
+    clawt_point_context_set_focused_only(context, FALSE);
+    clawt_point_context_set_target(context, CLAWT_POINT_TARGET_WINDOW);
+    return target;
+}
+
+/*
+ * The focused window, or one by id.  The deny list is then asked by the
+ * driver about exactly that window, as for a pointer capture.
+ */
+static gboolean
+gowl_identify_window(gpointer             data,
+                     gpointer            *state,
+                     ClawtPointContext   *context,
+                     ClawtPointSettings  *settings,
+                     GError             **error)
+{
+    GowlLink link;
+    g_autoptr(JsonNode) window = NULL;
+    g_autoptr(JsonObject) params = NULL;
+    ClawtPointScope scope = clawt_point_settings_get_scope(settings);
+    JsonObject *w;
+
+    if (!gowl_link_open(&link, data, error))
+        return FALSE;
+
+    if (scope == CLAWT_POINT_SCOPE_FOCUSED) {
+        window = gowl_call(&link, "window.focused", NULL, NULL, error);
+    } else {
+        const gchar *id_text = clawt_point_settings_get_window_id(settings);
+        gint64 id = 0;
+
+        if (id_text == NULL ||
+            !g_ascii_string_to_signed(id_text, 10, 1, G_MAXINT64, &id, NULL)) {
+            gowl_link_close(&link);
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "a window capture needs a window id from "
+                                "the window list");
+            return FALSE;
+        }
+        params = json_object_new();
+        json_object_set_int_member(params, "id", id);
+        window = gowl_call(&link, "window.get", params, NULL, error);
+    }
+    gowl_link_close(&link);
+    if (window == NULL)
+        return FALSE;
+
+    w = JSON_NODE_HOLDS_OBJECT(window) ? json_node_get_object(window) : NULL;
+    if (w == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                            scope == CLAWT_POINT_SCOPE_FOCUSED
+                                ? "no window has the keyboard"
+                                : "there is no such window");
+        return FALSE;
+    }
+
+    *state = target_from_window(w, context, scope);
+    clawt_point_context_set_pointer(
+        context, 0, 0,
+        json_object_get_string_member_with_default(w, "monitor", NULL));
+    return TRUE;
+}
+
+/*
+ * A whole monitor.  There is no one window to ask the deny list about,
+ * so every visible window on it is asked here, before anything is read:
+ * a password manager in a corner of the screen refuses the whole
+ * picture, naming itself.
+ */
+static gboolean
+gowl_identify_screen(gpointer             data,
+                     gpointer            *state,
+                     ClawtPointContext   *context,
+                     ClawtPointSettings  *settings,
+                     GError             **error)
+{
+    GowlLink link;
+    g_autoptr(JsonObject) params = json_object_new();
+    g_autoptr(JsonObject) list_params = json_object_new();
+    g_autoptr(JsonNode) monitor = NULL;
+    g_autoptr(JsonNode) windows = NULL;
+    const gchar *wanted = clawt_point_settings_get_monitor(settings);
+    const gchar *name;
+    g_autofree gchar *title = NULL;
+    GowlTarget *target;
+    JsonObject *m;
+    guint i;
+
+    if (!gowl_link_open(&link, data, error))
+        return FALSE;
+
+    json_object_set_string_member(params, "monitor",
+                                  wanted != NULL ? wanted : "focused");
+    monitor = gowl_call(&link, "monitor.get", params, NULL, error);
+    m = (monitor != NULL && JSON_NODE_HOLDS_OBJECT(monitor))
+            ? json_node_get_object(monitor) : NULL;
+    name = m != NULL ? json_object_get_string_member_with_default(m, "name",
+                                                                  NULL)
+                     : NULL;
+    if (name == NULL) {
+        gowl_link_close(&link);
+        if (error != NULL && *error == NULL)
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                                "gowl named no such monitor");
+        return FALSE;
+    }
+
+    json_object_set_string_member(list_params, "monitor", name);
+    json_object_set_boolean_member(list_params, "visible", TRUE);
+    windows = gowl_call(&link, "windows.list", list_params, NULL, error);
+    gowl_link_close(&link);
+    if (windows == NULL || !JSON_NODE_HOLDS_ARRAY(windows)) {
+        if (error != NULL && *error == NULL)
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                                "gowl did not list the windows on that "
+                                "screen, so the deny list cannot be asked");
+        return FALSE;
+    }
+
+    for (i = 0; i < json_array_get_length(json_node_get_array(windows)); i++) {
+        JsonObject *w = json_array_get_object_element(
+            json_node_get_array(windows), i);
+        const gchar *app = w != NULL
+            ? json_object_get_string_member_with_default(w, "app_id", NULL)
+            : NULL;
+        const gchar *wt = w != NULL
+            ? json_object_get_string_member_with_default(w, "title", NULL)
+            : NULL;
+        g_autofree gchar *denied = clawt_point_settings_denies(settings, app,
+                                                               wt);
+
+        if (denied != NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                        "%s is on screen and on the deny list ('%s'); the "
+                        "screen was not captured -- ask for one window "
+                        "instead", app != NULL ? app : wt, denied);
+            return FALSE;
+        }
+    }
+
+    target = g_new0(GowlTarget, 1);
+    target->scope = CLAWT_POINT_SCOPE_SCREEN;
+    target->monitor = g_strdup(name);
+    *state = target;
+
+    title = g_strdup_printf("screen %s", name);
+    clawt_point_context_set_app_id(context, "screen");
+    clawt_point_context_set_window_title(context, title);
+    clawt_point_context_set_focused_only(context, FALSE);
+    clawt_point_context_set_pointer(context, 0, 0, name);
+    clawt_point_context_set_target(context, CLAWT_POINT_TARGET_REGION);
+    return TRUE;
+}
+
+static gboolean
+gowl_identify(gpointer             data,
+              gpointer            *state,
+              ClawtPointContext   *context,
+              ClawtPointSettings  *settings,
+              GCancellable        *cancellable,
+              GError             **error)
+{
+    ClawtPointScope scope = clawt_point_settings_get_scope(settings);
+
+    /* No default: a scope added later is a -Wswitch warning here. */
+    switch (scope) {
+    case CLAWT_POINT_SCOPE_POINTER:
+        return gowl_identify_pointer(data, state, context, settings,
+                                     cancellable, error);
+    case CLAWT_POINT_SCOPE_FOCUSED:
+    case CLAWT_POINT_SCOPE_WINDOW:
+        return gowl_identify_window(data, state, context, settings, error);
+    case CLAWT_POINT_SCOPE_SCREEN:
+        return gowl_identify_screen(data, state, context, settings, error);
+    }
+    g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                        "unknown capture scope");
+    return FALSE;
 }
 
 /*
@@ -484,6 +711,79 @@ gowl_picture(GowlLink            *link,
     return TRUE;
 }
 
+
+/*
+ * A whole window (its frame, out of the shadow) or a whole monitor,
+ * scaled to fit: remote view's screenshot.  gowl writes the picture to
+ * a file of ours, which goes whatever happens.
+ */
+static gboolean
+gowl_picture_whole(GowlLink            *link,
+                   GowlTarget          *target,
+                   ClawtPointContext   *context,
+                   GError             **error)
+{
+    g_autoptr(JsonObject) params = json_object_new();
+    g_autoptr(JsonNode) shot = NULL;
+    g_autoptr(GBytes) png = NULL;
+    g_autoptr(GBytes) rgba = NULL;
+    g_autoptr(GBytes) crop = NULL;
+    g_autoptr(GBytes) out = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *contents = NULL;
+    gsize length = 0;
+    gint fd;
+    gint shot_w = 0;
+    gint shot_h = 0;
+    gint bx = 0;
+    gint by = 0;
+    gint bw = 0;
+    gint bh = 0;
+
+    fd = g_file_open_tmp("clawt-view-XXXXXX.png", &path, error);
+    if (fd < 0)
+        return FALSE;
+    g_close(fd, NULL);
+
+    json_object_set_string_member(params, "path", path);
+    if (target->scope == CLAWT_POINT_SCOPE_SCREEN) {
+        json_object_set_string_member(params, "monitor", target->monitor);
+        shot = gowl_call(link, "monitor.screenshot", params, NULL, error);
+    } else {
+        json_object_set_int_member(params, "id", target->window);
+        shot = gowl_call(link, "window.screenshot", params, NULL, error);
+    }
+    if (shot != NULL)
+        g_file_get_contents(path, &contents, &length, error);
+    g_unlink(path);
+    if (shot == NULL || contents == NULL)
+        return FALSE;
+
+    png = g_bytes_new_take(g_steal_pointer(&contents), length);
+    rgba = clawt_point_image_decode_png(png, &shot_w, &shot_h, error);
+    if (rgba == NULL)
+        return FALSE;
+
+    /* A window's frame without its client-side shadow, when gowl says
+       where the frame is; otherwise, and for a screen, all of it. */
+    if (target->scope != CLAWT_POINT_SCOPE_SCREEN &&
+        read_box(shot, "content", shot_w, shot_h, &bx, &by, &bw, &bh)) {
+        crop = clawt_point_image_crop(rgba, shot_w, shot_h, bx, by, bw, bh);
+    } else {
+        crop = g_bytes_ref(rgba);
+        bw = shot_w;
+        bh = shot_h;
+    }
+
+    out = clawt_point_image_encode_png_fit(crop, bw, bh,
+                                           CLAWT_POINT_FIT_LONGEST, NULL,
+                                           NULL, error);
+    if (out == NULL)
+        return FALSE;
+    clawt_point_context_set_image(context, out);
+    return TRUE;
+}
+
 /* The field's selection, through window.selection.  Only the focused
    window has a field to read (text input reaches no other). */
 static void
@@ -564,8 +864,11 @@ gowl_capture(gpointer             data,
     if (!gowl_link_open(&link, data, error))
         return FALSE;
     if (want_image)
-        ok = gowl_picture(&link, target, context, settings, error);
-    if (ok)
+        ok = target->scope == CLAWT_POINT_SCOPE_POINTER
+                 ? gowl_picture(&link, target, context, settings, error)
+                 : gowl_picture_whole(&link, target, context, error);
+    /* A screen is not a field; there is no selection to read in it. */
+    if (ok && target->scope != CLAWT_POINT_SCOPE_SCREEN)
         gowl_selection(&link, target, context);
     gowl_link_close(&link);
     return ok;
@@ -575,7 +878,7 @@ static const ClawtPointBackendVTable gowl_vtable = {
     CLAWT_POINT_BACKEND_GOWL,
     gowl_identify,
     gowl_capture,
-    g_free,
+    gowl_target_free,
     g_free,
 };
 
@@ -798,4 +1101,116 @@ clawt_point_gowl_keep_on_top_finish(GAsyncResult  *result,
     g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
 
     return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+
+/* ── The window list (remote view's view_windows) ─────────────────────── */
+
+/*
+ * Every window gowl knows, with the deny list applied to each: a denied
+ * window is listed as there, by id, with its name and title withheld --
+ * the agent learns that something private is open, not what.  Plus each
+ * monitor's tags, so "which workspace" has an answer.  Blocking: the
+ * caller is a worker thread.
+ */
+JsonNode *
+clawt_point_gowl_list_windows(const gchar         *socket_path,
+                              ClawtPointSettings  *settings,
+                              GError             **error)
+{
+    GowlLink link;
+    g_autoptr(JsonNode) windows = NULL;
+    g_autoptr(JsonNode) monitors = NULL;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    guint i;
+
+    if (!gowl_link_open(&link, socket_path, error))
+        return NULL;
+    windows = gowl_call(&link, "windows.list", NULL, NULL, error);
+    if (windows != NULL)
+        monitors = gowl_call(&link, "monitors.list", NULL, NULL, NULL);
+    gowl_link_close(&link);
+    if (windows == NULL || !JSON_NODE_HOLDS_ARRAY(windows)) {
+        if (error != NULL && *error == NULL)
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                                "gowl's windows.list answered with no list");
+        return NULL;
+    }
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "backend");
+    json_builder_add_string_value(builder, "gowl");
+    json_builder_set_member_name(builder, "windows");
+    json_builder_begin_array(builder);
+    for (i = 0; i < json_array_get_length(json_node_get_array(windows)); i++) {
+        JsonObject *w = json_array_get_object_element(
+            json_node_get_array(windows), i);
+        const gchar *app;
+        const gchar *title;
+        g_autofree gchar *denied = NULL;
+        gdouble id = 0.0;
+
+        if (w == NULL || !read_number(w, "id", &id))
+            continue;
+        app = json_object_get_string_member_with_default(w, "app_id", NULL);
+        title = json_object_get_string_member_with_default(w, "title", NULL);
+        denied = clawt_point_settings_denies(settings, app, title);
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "id");
+        json_builder_add_int_value(builder, (gint64)id);
+        if (denied != NULL) {
+            json_builder_set_member_name(builder, "private");
+            json_builder_add_boolean_value(builder, TRUE);
+        } else {
+            json_builder_set_member_name(builder, "app_id");
+            json_builder_add_string_value(builder, app != NULL ? app : "");
+            json_builder_set_member_name(builder, "title");
+            json_builder_add_string_value(builder, title != NULL ? title : "");
+        }
+        json_builder_set_member_name(builder, "monitor");
+        json_builder_add_string_value(builder,
+            json_object_get_string_member_with_default(w, "monitor", ""));
+        json_builder_set_member_name(builder, "focused");
+        json_builder_add_boolean_value(builder,
+            json_object_get_boolean_member_with_default(w, "focused", FALSE));
+        json_builder_set_member_name(builder, "visible");
+        json_builder_add_boolean_value(builder,
+            json_object_get_boolean_member_with_default(w, "visible", TRUE));
+        if (json_object_has_member(w, "tags")) {
+            json_builder_set_member_name(builder, "tags");
+            json_builder_add_value(builder,
+                                   json_node_copy(json_object_get_member(w, "tags")));
+        }
+        json_builder_end_object(builder);
+    }
+    json_builder_end_array(builder);
+
+    json_builder_set_member_name(builder, "monitors");
+    json_builder_begin_array(builder);
+    for (i = 0; monitors != NULL && JSON_NODE_HOLDS_ARRAY(monitors) &&
+                i < json_array_get_length(json_node_get_array(monitors)); i++) {
+        JsonObject *m = json_array_get_object_element(
+            json_node_get_array(monitors), i);
+
+        if (m == NULL)
+            continue;
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "name");
+        json_builder_add_string_value(builder,
+            json_object_get_string_member_with_default(m, "name", ""));
+        json_builder_set_member_name(builder, "focused");
+        json_builder_add_boolean_value(builder,
+            json_object_get_boolean_member_with_default(m, "focused", FALSE));
+        if (json_object_has_member(m, "tags")) {
+            json_builder_set_member_name(builder, "tags");
+            json_builder_add_value(builder,
+                                   json_node_copy(json_object_get_member(m, "tags")));
+        }
+        json_builder_end_object(builder);
+    }
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+
+    return json_builder_get_root(builder);
 }

@@ -528,6 +528,46 @@ gboolean clawt_ipc_server_check_credential(ClawtIpcServer  *self,
                                            gchar          **device_id);
 
 /**
+ * clawt_ipc_server_get_current_client:
+ * @self: a #ClawtIpcServer
+ *
+ * The connection whose request is being handled right now, as a number
+ * that stays valid after the handler returns and is never reused: keep
+ * it to send to that one connection later with clawt_ipc_server_push_to().
+ *
+ * Only meaningful from inside a #ClawtIpcHandler.
+ *
+ * Returns: the connection's id, or 0 outside a handler
+ */
+guint64 clawt_ipc_server_get_current_client(ClawtIpcServer *self);
+
+/**
+ * clawt_ipc_server_client_is_open:
+ * @self: a #ClawtIpcServer
+ * @id: a connection id
+ *
+ * Returns: %TRUE while the connection @id is open
+ */
+gboolean clawt_ipc_server_client_is_open(ClawtIpcServer *self,
+                                         guint64         id);
+
+/**
+ * clawt_ipc_server_push_to:
+ * @self: a #ClawtIpcServer
+ * @id: a connection id from clawt_ipc_server_get_current_client()
+ * @frame: (transfer none): what to send, unchanged
+ *
+ * Sends @frame on that one connection and no other.  Nothing is
+ * broadcast and nothing is answered: a reply, if one is wanted, comes
+ * back as a request of the client's own.
+ *
+ * Returns: %TRUE when the connection was open and took the frame
+ */
+gboolean clawt_ipc_server_push_to(ClawtIpcServer *self,
+                                  guint64         id,
+                                  JsonNode       *frame);
+
+/**
  * clawt_ipc_server_get_current_device:
  * @self: a #ClawtIpcServer
  *

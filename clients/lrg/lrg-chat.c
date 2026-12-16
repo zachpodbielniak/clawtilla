@@ -96,6 +96,15 @@ typedef struct {
     LrgWidget   *editor;
     LrgWidget   *stop_button;
     LrgWidget   *send_button;
+
+    /* remote view (docs/remote-view.org): the eye, Drive, the banner */
+    LrgWidget   *view_switch;
+    LrgWidget   *view_drive;
+    LrgWidget   *view_banner;
+    LrgWidget   *view_banner_label;
+    gboolean     view_syncing;
+    GSource     *view_timer;
+    gchar       *view_context_line;
     LrgWidget   *char_probe;     /* "0000000000", for a measure in ch */
     GSimpleActionGroup *actions;
 
@@ -6043,6 +6052,256 @@ send_with_attachments(ClawtLrgApp *app, SendJob *job)
     refresh_attachment_strip(app);
 }
 
+
+/* ── Remote view ─────────────────────────────────────────────────── */
+
+/*
+ * The eye, as in clawtilla-gtk (gtk-view.c): a switch beside the
+ * composer that lets this conversation's agent see the screen, a Drive
+ * switch that lets it act too, and a banner filled with the tone's
+ * colour above the composer while it is on.  ClawtViewHost does the
+ * offering and serving; clawt_view_lease_tone() and _label() say how it
+ * is drawn, so this client and GTK cannot disagree about it.
+ */
+
+#define VIEW_CONTEXT_SECONDS (3)
+
+static ClawtViewLease *
+view_lease(ClawtLrgApp *app)
+{
+    if (app->view_host == NULL)
+        return NULL;
+    if (room_entry(app) != NULL)
+        return clawt_view_host_get_lease(app->view_host, room_entry(app));
+    if (chat.session_room != NULL)
+        return clawt_view_host_get_lease(app->view_host, chat.session_room);
+    return clawt_view_host_get_agent_lease(app->view_host, app->agent_id);
+}
+
+static void
+on_view_context(GObject *source, GAsyncResult *result, gpointer data)
+{
+    gchar *line = clawt_view_host_context_finish(CLAWT_VIEW_HOST(source),
+                                                 result);
+
+    (void)data;
+    g_free(chat.view_context_line);
+    chat.view_context_line = line;
+}
+
+static gboolean
+on_view_tick(gpointer data)
+{
+    ClawtLrgApp *app = data;
+    ClawtViewLease *lease = view_lease(app);
+
+    if (lease != NULL && clawt_view_host_is_mine(app->view_host, lease))
+        clawt_view_host_context_async(app->view_host, lease, NULL,
+                                      on_view_context, NULL);
+    else
+        g_clear_pointer(&chat.view_context_line, g_free);
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+view_timer_set(ClawtLrgApp *app, gboolean on)
+{
+    if (on && chat.view_timer == NULL) {
+        /* On the app's own context, named where the source is attached. */
+        GSource *source = g_timeout_source_new_seconds(VIEW_CONTEXT_SECONDS);
+
+        g_source_set_callback(source, on_view_tick, app, NULL);
+        g_source_attach(source, app->context);
+        chat.view_timer = source;
+        on_view_tick(app);
+    } else if (!on && chat.view_timer != NULL) {
+        g_source_destroy(chat.view_timer);
+        g_clear_pointer(&chat.view_timer, g_source_unref);
+        g_clear_pointer(&chat.view_context_line, g_free);
+    }
+}
+
+static void
+view_tone_classes(LrgWidget *widget, ClawtViewTone tone, const gchar *suffix)
+{
+    ClawtViewTone all[] = { CLAWT_VIEW_TONE_OBSERVE, CLAWT_VIEW_TONE_DRIVE };
+    guint i;
+
+    if (widget == NULL)
+        return;
+    for (i = 0; i < G_N_ELEMENTS(all); i++) {
+        g_autofree gchar *klass = g_strconcat(clawt_view_tone_css_class(all[i]),
+                                              suffix, NULL);
+
+        if (all[i] == tone)
+            lrg_widget_add_class(widget, klass);
+        else
+            lrg_widget_remove_class(widget, klass);
+    }
+}
+
+void
+clawt_lrg_view_sync(ClawtLrgApp *app)
+{
+    ClawtViewLease *lease;
+    ClawtViewTone tone;
+    g_autofree gchar *label = NULL;
+
+    if (chat.view_switch == NULL)
+        return;
+
+    lease = view_lease(app);
+    tone = clawt_view_lease_tone(lease);
+    label = clawt_view_lease_label(lease);
+
+    /* The switch follows the lease, whoever made it; no offer fires. */
+    chat.view_syncing = TRUE;
+    lrg_checkbox_set_checked(LRG_CHECKBOX(chat.view_switch), lease != NULL);
+    chat.view_syncing = FALSE;
+
+    view_tone_classes(chat.editor, tone, "");
+    view_tone_classes(chat.view_banner, tone, "-banner");
+    if (chat.view_banner_label != NULL && label != NULL)
+        lrg_label_set_text(LRG_LABEL(chat.view_banner_label), label);
+    lrg_widget_set_visible(chat.view_banner, lease != NULL);
+
+    view_timer_set(app, lease != NULL &&
+                        clawt_view_host_is_mine(app->view_host, lease));
+    app->dirty = TRUE;
+}
+
+static void
+on_view_offered(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ClawtLrgApp *app = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtViewLease) lease = clawt_view_host_offer_finish(
+        CLAWT_VIEW_HOST(source), result, &error);
+
+    if (lease == NULL) {
+        g_autofree gchar *message = g_strdup_printf(
+            "Remote view did not turn on: %s", error->message);
+
+        clawt_lrg_toast(app, message);
+    }
+    clawt_lrg_view_sync(app);
+}
+
+static void
+on_view_switch(LrgCheckbox *toggle, gboolean active, gpointer data)
+{
+    ClawtLrgApp *app = data;
+
+    if (chat.view_syncing || app->view_host == NULL)
+        return;
+
+    if (!active) {
+        clawt_view_host_withdraw(app->view_host, view_lease(app));
+        return;
+    }
+
+    if (room_entry(app) == NULL && chat.session_room == NULL &&
+        app->agent_id == NULL) {
+        clawt_lrg_view_sync(app);
+        return;
+    }
+
+    /* Drive is for this offer only: the next one starts from watching. */
+    clawt_view_host_offer_async(
+        app->view_host,
+        room_entry(app) != NULL ? room_entry(app) : chat.session_room,
+        room_entry(app) == NULL && chat.session_room == NULL ? app->agent_id
+                                                             : NULL,
+        clawt_lrg_switch_active(chat.view_drive), NULL, on_view_offered, app);
+    lrg_checkbox_set_checked(LRG_CHECKBOX(chat.view_drive), FALSE);
+}
+
+static void
+on_view_banner_off(LrgButton *button, gpointer data)
+{
+    ClawtLrgApp *app = data;
+
+    (void)button;
+    if (app->view_host != NULL)
+        clawt_view_host_withdraw(app->view_host, view_lease(app));
+}
+
+static void
+on_view_host_changed(ClawtViewHost *host, const gchar *room, gpointer data)
+{
+    (void)host;
+    (void)room;
+    clawt_lrg_view_sync(data);
+}
+
+void
+clawt_lrg_view_attach(ClawtLrgApp *app)
+{
+    clawt_lrg_view_detach(app);
+    if (app->client == NULL)
+        return;
+
+    app->view_host = clawt_view_host_new(app->client);
+    g_signal_connect(app->view_host, "changed",
+                     G_CALLBACK(on_view_host_changed), app);
+    clawt_lrg_view_sync(app);
+}
+
+void
+clawt_lrg_view_detach(ClawtLrgApp *app)
+{
+    view_timer_set(app, FALSE);
+    if (app->view_host != NULL) {
+        g_signal_handlers_disconnect_by_data(app->view_host, app);
+        g_clear_object(&app->view_host);
+    }
+}
+
+/* The message with the context line in front, while this client serves. */
+static gchar *
+view_decorate(ClawtLrgApp *app, const gchar *body)
+{
+    ClawtViewLease *lease = view_lease(app);
+
+    if (lease == NULL || chat.view_context_line == NULL ||
+        !clawt_view_host_is_mine(app->view_host, lease))
+        return g_strdup(body);
+    return g_strdup_printf("%s\n\n%s", chat.view_context_line, body);
+}
+
+static LrgWidget *
+build_view_banner(ClawtLrgApp *app)
+{
+    LrgWidget *row = clawt_lrg_hbox(px(app, 8.0f));
+
+    lrg_container_set_padding(LRG_CONTAINER(row), px(app, 10.0f));
+    chat.view_banner_label = clawt_lrg_one_line("", "heading");
+    lrg_widget_set_fill_weight(chat.view_banner_label, 1.0f);
+    clawt_lrg_add(row, chat.view_banner_label);
+    g_object_unref(chat.view_banner_label);
+    clawt_lrg_take(row, clawt_lrg_button("Turn off", "danger",
+                                         G_CALLBACK(on_view_banner_off), app));
+    lrg_widget_set_visible(row, FALSE);
+    chat.view_banner = row;
+    return row;
+}
+
+static void
+build_view_controls(ClawtLrgApp *app, LrgWidget *entry_row)
+{
+    chat.view_switch = clawt_lrg_switch("Remote view", FALSE);
+    lrg_widget_set_valign(chat.view_switch, LRG_ALIGN_END);
+    g_signal_connect(chat.view_switch, "toggled",
+                     G_CALLBACK(on_view_switch), app);
+    clawt_lrg_add(entry_row, chat.view_switch);
+    g_object_unref(chat.view_switch);
+
+    chat.view_drive = clawt_lrg_switch("Drive", FALSE);
+    lrg_widget_set_valign(chat.view_drive, LRG_ALIGN_END);
+    clawt_lrg_add(entry_row, chat.view_drive);
+    g_object_unref(chat.view_drive);
+}
+
 static void
 send_text(ClawtLrgApp *app, const gchar *text)
 {
@@ -6078,7 +6337,8 @@ send_text(ClawtLrgApp *app, const gchar *text)
     job->target = g_strdup(target);
     job->draft_key = g_strdup(chat.key);
     job->typed = editor_text();
-    job->body = g_strdup(text);
+    /* While this client serves remote view, what the operator sees. */
+    job->body = view_decorate(app, text);
     send_with_attachments(app, job);
 }
 
@@ -6296,6 +6556,8 @@ build_composer(ClawtLrgApp *app)
     clawt_lrg_add(entry_row, chat.editor);
     g_object_unref(chat.editor);
 
+    build_view_controls(app, entry_row);
+
     {
         LrgWidget *files = clawt_lrg_button("Files", "flat",
                                             G_CALLBACK(on_files_clicked),
@@ -6329,6 +6591,7 @@ build_composer(ClawtLrgApp *app)
     clawt_lrg_add(entry_row, chat.send_button);
     g_object_unref(chat.send_button);
 
+    clawt_lrg_take(composer, build_view_banner(app));
     clawt_lrg_take(composer, entry_row);
     return composer;
 }
@@ -6488,6 +6751,9 @@ refresh(ClawtLrgApp *app)
         return;
 
     notice_connection(app);
+
+    /* The eye follows the conversation on screen. */
+    clawt_lrg_view_sync(app);
 
     /* The rescue card is about the agent on screen. */
     clawt_lrg_rescue_refresh(app);

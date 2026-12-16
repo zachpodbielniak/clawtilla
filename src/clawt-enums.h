@@ -2824,4 +2824,72 @@ ClawtSection clawt_page_section(ClawtPage page);
  */
 ClawtPage clawt_page_from_nick(const gchar *nick);
 
+/**
+ * ClawtPointScope:
+ * @CLAWT_POINT_SCOPE_POINTER: around the pointer, cropped (Point and
+ *   Chat's own capture)
+ * @CLAWT_POINT_SCOPE_FOCUSED: the focused window as a whole
+ * @CLAWT_POINT_SCOPE_WINDOW: one window named by its id (gowl only)
+ * @CLAWT_POINT_SCOPE_SCREEN: a whole monitor
+ *
+ * How much of the screen a capture takes.  Point and Chat uses
+ * %CLAWT_POINT_SCOPE_POINTER; remote view's `view_screenshot` lets the
+ * agent choose (docs/remote-view.org).  Nicks: `pointer`, `focused`,
+ * `window`, `screen`.
+ *
+ * Since: 0.93.0
+ */
+typedef enum {
+    CLAWT_POINT_SCOPE_POINTER = 0,
+    CLAWT_POINT_SCOPE_FOCUSED,
+    CLAWT_POINT_SCOPE_WINDOW,
+    CLAWT_POINT_SCOPE_SCREEN
+} ClawtPointScope;
+
+#define CLAWT_TYPE_POINT_SCOPE (clawt_point_scope_get_type())
+GType clawt_point_scope_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtViewClass:
+ * @CLAWT_VIEW_CLASS_OBSERVE: only looks: a picture, a listing, text
+ * @CLAWT_VIEW_CLASS_DRIVE: acts on the operator's machine: input,
+ *   launching, evaluating code, changing configuration -- and any tool
+ *   the table does not know
+ *
+ * What a remote-view tool does, decided by the daemon from one table
+ * (clawt_view_tool_class()).  A drive tool is refused unless the lease
+ * allows driving.  Nicks: `observe`, `drive`.
+ *
+ * Since: 0.93.0
+ */
+typedef enum {
+    CLAWT_VIEW_CLASS_OBSERVE = 0,
+    CLAWT_VIEW_CLASS_DRIVE
+} ClawtViewClass;
+
+#define CLAWT_TYPE_VIEW_CLASS (clawt_view_class_get_type())
+GType clawt_view_class_get_type(void) G_GNUC_CONST;
+
+/**
+ * ClawtViewTone:
+ * @CLAWT_VIEW_TONE_OFF: no remote view in this room
+ * @CLAWT_VIEW_TONE_OBSERVE: the room's agent may see the operator's
+ *   screen
+ * @CLAWT_VIEW_TONE_DRIVE: the room's agent may also act on it
+ *
+ * How a client draws a room's remote-view state: one colour per tone,
+ * chosen by the library so every client agrees.  Nicks: `off`,
+ * `observe`, `drive`.
+ *
+ * Since: 0.93.0
+ */
+typedef enum {
+    CLAWT_VIEW_TONE_OFF = 0,
+    CLAWT_VIEW_TONE_OBSERVE,
+    CLAWT_VIEW_TONE_DRIVE
+} ClawtViewTone;
+
+#define CLAWT_TYPE_VIEW_TONE (clawt_view_tone_get_type())
+GType clawt_view_tone_get_type(void) G_GNUC_CONST;
+
 G_END_DECLS

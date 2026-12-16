@@ -692,6 +692,32 @@ gsize clawt_identity_notice_bytes(gsize limit);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtIdentitySize, clawt_identity_size_free)
 
 /**
+ * CLAWT_WORKSPACE_VIEW_SERVER:
+ *
+ * The `.mcp.json` key of remote view's relay.  Prefixed like every key
+ * clawtilla owns, so the merge drops it when tools.remote_view goes off.
+ */
+#define CLAWT_WORKSPACE_VIEW_SERVER "clawtilla-view"
+
+/**
+ * clawt_workspace_view_relay_argv:
+ * @config: (nullable): the fleet configuration, for `--config`
+ * @agent_id: the agent the relay serves
+ * @daemon_socket: (nullable): the agent's own socket
+ *
+ * Remote view's relay command line, as an agent's `.mcp.json` names it:
+ * `clawtilla [--config C] [--socket S] view relay --agent ID`.  It
+ * carries no token: the agent's own socket is the identity.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the argv
+ *
+ * Since: 0.93.0
+ */
+GStrv clawt_workspace_view_relay_argv(ClawtConfig *config,
+                                      const gchar *agent_id,
+                                      const gchar *daemon_socket);
+
+/**
  * clawt_workspace_connector_relay_argv:
  * @config: the fleet configuration
  * @connector: the connector's integration name
