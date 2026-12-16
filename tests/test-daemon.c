@@ -830,6 +830,85 @@ test_an_isolated_routine_gets_its_own_room(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #438: a routine's room is made when a run is delivered and
+ * kept in memory, so a run answered after the daemon that started it
+ * was gone -- a turn rerun after a restart -- answered into
+ * `routine:<id>` with no such room, and its progress notes and result
+ * were dropped: "there is no agent or room called 'routine:morning'".
+ * Here the room was never made in this daemon, as after a restart; both
+ * end up in its transcript.
+ */
+static gboolean
+history_has(ClawtRoom *room, const gchar *needle)
+{
+    g_autoptr(GPtrArray) history = clawt_room_get_history(room, 0);
+    guint i;
+
+    for (i = 0; history != NULL && i < history->len; i++)
+        if (strstr(clawt_message_get_body(g_ptr_array_index(history, i)),
+                   needle) != NULL)
+            return TRUE;
+
+    return FALSE;
+}
+
+static void
+test_a_routine_result_is_recorded_after_a_restart(void)
+{
+    Fixture fixture = { 0 };
+    ClawtLinkServer *links;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    ClawtAgent *worker;
+    ClawtRoom *room;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: worker\n"
+        "routines:\n"
+        "  - id: morning\n"
+        "    agent: worker\n"
+        "    instructions: \"say good morning\"\n"
+        "    schedule: manual\n"
+        "    isolate: true\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    links = clawt_daemon_get_link_server(fixture.daemon);
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    worker = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                     "worker");
+    g_assert_null(clawt_room_manager_get(
+        clawt_daemon_get_rooms(fixture.daemon), "routine:morning"));
+
+    /* The run the last daemon delivered, as this one sees it. */
+    task = clawt_task_manager_create(tasks, "routine", "worker",
+                                     "say good morning", NULL, NULL);
+    clawt_task_manager_start(tasks, clawt_task_get_id(task));
+    clawt_agent_deliver_turn(worker, "routine:morning", 0, TRUE, "routine",
+                             clawt_task_get_id(task));
+
+    g_signal_emit_by_name(links, "typing", "worker", "routine:morning",
+                          TRUE);
+    g_signal_emit_by_name(links, "message", "worker", "routine:morning",
+                          "Still working on the brief",
+                          clawt_task_get_id(task));
+    g_signal_emit_by_name(links, "typing", "worker", "routine:morning",
+                          FALSE);
+    g_signal_emit_by_name(links, "message", "worker", "routine:morning",
+                          "Good morning: three things today",
+                          clawt_task_get_id(task));
+
+    room = clawt_room_manager_get(clawt_daemon_get_rooms(fixture.daemon),
+                                  "routine:morning");
+    g_assert_nonnull(room);
+    g_assert_true(history_has(room, "Still working on the brief"));
+    g_assert_true(history_has(room, "Good morning: three things today"));
+    g_assert_true(clawt_task_is_finished(task));
+
+    fixture_teardown(&fixture);
+}
+
 /* ...and a routine that did not ask still shares the operator's room. */
 static void
 test_an_ordinary_routine_stays_in_the_conversation(void)
@@ -18286,6 +18365,8 @@ main(int argc, char *argv[])
                     test_an_attachment_is_served_as_bytes);
     g_test_add_func("/daemon/isolated-routine-gets-a-room",
                     test_an_isolated_routine_gets_its_own_room);
+    g_test_add_func("/daemon/routine/result-recorded-after-a-restart",
+                    test_a_routine_result_is_recorded_after_a_restart);
     g_test_add_func("/daemon/ordinary-routine-shares-the-room",
                     test_an_ordinary_routine_stays_in_the_conversation);
     g_test_add_func("/daemon/token-stable",

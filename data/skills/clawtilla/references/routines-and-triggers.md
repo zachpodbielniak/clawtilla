@@ -31,7 +31,7 @@ routines:
     # weekday: monday            # for weekly
     # cron: "0 */6 * * *"        # for custom
     model: haiku                 # this run's turn only; not checked against the catalogue
-    isolate: true                # room routine:<id> + own sender = own session
+    isolate: true                # room routine:<id> + own sender = own session (made at run; remade when a reply lands after a restart)
     catch_up: false
     jitter_seconds: 0            # random 0..N s delay, clamped at 3600
     max_start_failures: 3        # 0 = never turn off

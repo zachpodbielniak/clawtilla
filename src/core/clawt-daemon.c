@@ -1363,6 +1363,35 @@ routine_by_id(ClawtDaemon *self, const gchar *routine_id)
 }
 
 /*
+ * Makes sure the room a routine's or a trigger's run answers into
+ * exists before its words are recorded there.
+ *
+ * The room is made when a run is delivered and kept in memory, and a
+ * daemon start rebuilds only the declared rooms and the direct ones.  A
+ * run whose turn outlived the daemon that started it -- rerun after a
+ * restart, or answered once a new daemon had the link -- answered into
+ * `routine:<id>` with no such room, and every result and progress note
+ * was dropped with "there is no agent or room called" (VENTURE #438), so
+ * the next run could not see what the last one did.  Made again here,
+ * from the id and the agent that answered, the way the run made it; the
+ * room reads its transcript back when it is made, so nothing earlier is
+ * lost.  Any other room is left to the router.
+ */
+static void
+ensure_owned_room(ClawtDaemon *self, const gchar *room_id,
+                  const gchar *agent_id)
+{
+    if (room_id == NULL || agent_id == NULL || self->rooms == NULL ||
+        clawt_room_manager_get(self->rooms, room_id) != NULL)
+        return;
+
+    if (g_str_has_prefix(room_id, "routine:") && room_id[8] != '\0')
+        clawt_room_manager_get_routine(self->rooms, room_id + 8, agent_id);
+    else if (g_str_has_prefix(room_id, "trigger:") && room_id[8] != '\0')
+        clawt_room_manager_get_trigger(self->rooms, room_id + 8, agent_id);
+}
+
+/*
  * What the configuration says of every routine's room, told to the tools
  * (VENTURE #115).
  *
@@ -4152,6 +4181,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                 !is_operator_room(destination)) {
                 g_autoptr(GError) record_error = NULL;
 
+                ensure_owned_room(self, destination, agent_id);
                 if (!clawt_mailbox_router_record(self->router, message,
                                                  &record_error))
                     g_warning("daemon: %s's progress note was not "
@@ -4193,6 +4223,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                     agent_id, failure);
                 g_autoptr(GError) record_error = NULL;
 
+                ensure_owned_room(self, destination, agent_id);
                 if (!clawt_mailbox_router_record(self->router, message,
                                                  &record_error))
                     g_warning("daemon: %s's failed reply was not recorded: "
@@ -4238,6 +4269,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                         == NULL) {
                     g_autoptr(GError) record_error = NULL;
 
+                    ensure_owned_room(self, destination, agent_id);
                     if (!clawt_mailbox_router_record(self->router, message,
                                                      &record_error))
                         g_warning("daemon: %s's result was not recorded: "

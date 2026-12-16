@@ -81,6 +81,16 @@ turns up in the operator's chat has not been ignored; it failed to get
 its room.  Check ~clawtilla room list~ for a =routine:<id>= room before
 looking anywhere else.
 
+The room is made when a run is delivered and held in memory, so a daemon
+start does not bring it back until the routine next fires.  A run whose
+turn outlives the daemon that started it -- rerun after a restart --
+still answers into =routine:<id>=, and the daemon makes the room again,
+for the agent that answered, before it records the progress notes and
+the result there; the room reads its transcript back when it is made.
+Before VENTURE #438 those were dropped with "there is no agent or room
+called 'routine:<id>'", and the next run could not see what the last one
+did.  The same holds for an isolated trigger's =trigger:<id>= room.
+
 **The cost is where the output goes.**  The prompt and the answer are no
 longer in the operator's chat; they are in the task result and on the
 Flow tab, which is where a delegated task's output already lives.  That
