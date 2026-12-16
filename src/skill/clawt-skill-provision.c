@@ -456,6 +456,28 @@ prune_links(const gchar        *directory,
     }
 }
 
+/*
+ * One active skill as a provisioning run needs it, copied when the job
+ * is prepared: the link's name, the skill's own name, where it lives and
+ * what it says it is for.  See clawt_skill_provision_prepare().
+ */
+typedef struct {
+    gchar *name;          /* the binding's name: the link and the command */
+    gchar *skill_name;
+    gchar *directory;
+    gchar *description;   /* nullable */
+} ProvisionEntry;
+
+static void
+provision_entry_free(ProvisionEntry *entry)
+{
+    g_free(entry->name);
+    g_free(entry->skill_name);
+    g_free(entry->directory);
+    g_free(entry->description);
+    g_free(entry);
+}
+
 /* ── Command files ───────────────────────────────────────────────── */
 
 /*
@@ -467,9 +489,9 @@ prune_links(const gchar        *directory,
  * is the one substitution every harness that has commands supports.
  */
 static gchar *
-render_command(ClawtSkill *skill)
+render_command(const ProvisionEntry *entry)
 {
-    const gchar *description = clawt_skill_get_description(skill);
+    const gchar *description = entry->description;
 
     return g_strdup_printf(
         "---\n"
@@ -482,8 +504,7 @@ render_command(ClawtSkill *skill)
         "\n"
         "$ARGUMENTS\n",
         description != NULL ? description : "",
-        COMMAND_MARKER, clawt_skill_get_name(skill),
-        clawt_skill_get_name(skill));
+        COMMAND_MARKER, entry->skill_name, entry->skill_name);
 }
 
 static gboolean
@@ -502,7 +523,7 @@ command_is_ours(const gchar *path)
 
 static gboolean
 write_commands(const gchar  *directory,
-               GPtrArray    *bindings,
+               GPtrArray    *entries,
                GPtrArray    *warnings,
                GError      **error)
 {
@@ -516,18 +537,14 @@ write_commands(const gchar  *directory,
 
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
-    for (i = 0; i < bindings->len; i++) {
-        ClawtSkillBinding *binding = g_ptr_array_index(bindings, i);
+    for (i = 0; i < entries->len; i++) {
+        const ProvisionEntry *item = g_ptr_array_index(entries, i);
         g_autofree gchar *basename = NULL;
         g_autofree gchar *path = NULL;
         g_autofree gchar *text = NULL;
         g_autofree gchar *existing = NULL;
 
-        if (!clawt_skill_binding_is_active(binding))
-            continue;
-
-        basename = g_strconcat(clawt_skill_binding_get_name(binding), ".md",
-                               NULL);
+        basename = g_strconcat(item->name, ".md", NULL);
         path = g_build_filename(directory, basename, NULL);
         g_hash_table_add(wanted, g_strdup(basename));
 
@@ -536,12 +553,12 @@ write_commands(const gchar  *directory,
                 g_ptr_array_add(warnings, g_strdup_printf(
                     "%s already exists and clawtilla did not write it, so "
                     "/%s is left as you have it",
-                    path, clawt_skill_binding_get_name(binding)));
+                    path, item->name));
 
             continue;
         }
 
-        text = render_command(clawt_skill_binding_get_skill(binding));
+        text = render_command(item);
 
         /*
          * Skipped when it has not changed, so a second provision writes
@@ -587,7 +604,7 @@ write_commands(const gchar  *directory,
 static gboolean
 write_manifest(const gchar        *directory,
                const gchar *const *skills_dir,
-               GPtrArray    *bindings,
+               GPtrArray    *entries,
                GError      **error)
 {
     g_autofree gchar *path = NULL;
@@ -621,21 +638,14 @@ write_manifest(const gchar        *directory,
     json_builder_set_member_name(builder, "entries");
     json_builder_begin_array(builder);
 
-    for (i = 0; i < bindings->len; i++) {
-        ClawtSkillBinding *binding = g_ptr_array_index(bindings, i);
-        ClawtSkill *skill;
-
-        if (!clawt_skill_binding_is_active(binding))
-            continue;
-
-        skill = clawt_skill_binding_get_skill(binding);
+    for (i = 0; i < entries->len; i++) {
+        const ProvisionEntry *item = g_ptr_array_index(entries, i);
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "name");
-        json_builder_add_string_value(builder, clawt_skill_get_name(skill));
+        json_builder_add_string_value(builder, item->skill_name);
         json_builder_set_member_name(builder, "path");
-        json_builder_add_string_value(builder,
-                                      clawt_skill_get_directory(skill));
+        json_builder_add_string_value(builder, item->directory);
         json_builder_end_object(builder);
     }
 
@@ -703,7 +713,7 @@ struct _ClawtSkillProvisionJob {
     gboolean   manifest;      /* the provider reads a manifest, not links */
     GStrv      skill_dirs;
     GStrv      command_dirs;
-    GPtrArray *bindings;      /* ClawtSkillBinding, reffed */
+    GPtrArray *entries;       /* ProvisionEntry, owned; active only */
     GPtrArray *found;         /* warnings so far, owned */
 };
 
@@ -718,7 +728,7 @@ clawt_skill_provision_job_free(ClawtSkillProvisionJob *self)
     g_free(self->roots[1]);
     g_strfreev(self->skill_dirs);
     g_strfreev(self->command_dirs);
-    g_clear_pointer(&self->bindings, g_ptr_array_unref);
+    g_clear_pointer(&self->entries, g_ptr_array_unref);
     g_clear_pointer(&self->found, g_ptr_array_unref);
     g_free(self);
 }
@@ -729,6 +739,7 @@ clawt_skill_provision_prepare(ClawtConfig        *config,
                               ClawtSkillLibrary  *library)
 {
     ClawtSkillProvisionJob *job;
+    g_autoptr(GPtrArray) bindings = NULL;
     const gchar *skills_dir;
     const gchar *origin;
     guint i;
@@ -750,16 +761,37 @@ clawt_skill_provision_prepare(ClawtConfig        *config,
     }
 
     /*
-     * The bindings hold the skills by reference; nothing below reads the
-     * library, the config or the agent's configuration again, so the
-     * rest is safe on any thread.
+     * Copied, every string the run reads, here on the caller's thread.
+     * A binding holds its skill unowned so that it reports the enabled
+     * flag as it is now -- and a reload rebuilds the library, freeing
+     * every skill, while the run goes on on a worker: it formatted a
+     * freed name and took the daemon down (VENTURE #436).  Nothing after
+     * this reads the library, the config or the agent's configuration.
      */
-    job->bindings = clawt_skill_resolve_for_agent(config, agent, library);
+    bindings = clawt_skill_resolve_for_agent(config, agent, library);
+    job->entries = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)provision_entry_free);
+
+    for (i = 0; i < bindings->len; i++) {
+        ClawtSkillBinding *binding = g_ptr_array_index(bindings, i);
+        ClawtSkill *skill = clawt_skill_binding_get_skill(binding);
+        ProvisionEntry *entry;
+
+        if (!clawt_skill_binding_is_active(binding))
+            continue;
+
+        entry = g_new0(ProvisionEntry, 1);
+        entry->name = g_strdup(clawt_skill_binding_get_name(binding));
+        entry->skill_name = g_strdup(clawt_skill_get_name(skill));
+        entry->directory = g_strdup(clawt_skill_get_directory(skill));
+        entry->description = g_strdup(clawt_skill_get_description(skill));
+        g_ptr_array_add(job->entries, entry);
+    }
 
     {
         g_autoptr(GPtrArray) resolution =
             clawt_skill_bindings_warnings(
-                job->bindings, clawt_agent_config_get_id(agent));
+                bindings, clawt_agent_config_get_id(agent));
 
         for (i = 0; i < resolution->len; i++)
             g_ptr_array_add(job->found,
@@ -805,7 +837,7 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
          */
         g_autofree gchar *parent = g_path_get_dirname(job->skill_dirs[0]);
 
-        if (!write_manifest(parent, roots, job->bindings, error))
+        if (!write_manifest(parent, roots, job->entries, error))
             return FALSE;
 
         goto done;
@@ -816,17 +848,12 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
 
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
-    for (i = 0; i < job->bindings->len; i++) {
-        ClawtSkillBinding *binding = g_ptr_array_index(job->bindings, i);
+    for (i = 0; i < job->entries->len; i++) {
+        const ProvisionEntry *item = g_ptr_array_index(job->entries, i);
         g_autofree gchar *path = NULL;
-        const gchar *name;
 
-        if (!clawt_skill_binding_is_active(binding))
-            continue;
-
-        name = clawt_skill_binding_get_name(binding);
-        g_hash_table_add(wanted, g_strdup(name));
-        path = g_build_filename(job->skill_dirs[0], name, NULL);
+        g_hash_table_add(wanted, g_strdup(item->name));
+        path = g_build_filename(job->skill_dirs[0], item->name, NULL);
 
         /*
          * A real directory here is somebody's work and is never
@@ -837,17 +864,14 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
             !link_is_ours(path, roots))
             continue;
 
-        if (!ensure_link(path,
-                         clawt_skill_get_directory(
-                             clawt_skill_binding_get_skill(binding)),
-                         error))
+        if (!ensure_link(path, item->directory, error))
             return FALSE;
     }
 
     prune_links(job->skill_dirs[0], roots, wanted, job->found);
 
     if (job->command_dirs != NULL && job->command_dirs[0] != NULL) {
-        if (!write_commands(job->command_dirs[0], job->bindings, job->found,
+        if (!write_commands(job->command_dirs[0], job->entries, job->found,
                             error))
             return FALSE;
     }

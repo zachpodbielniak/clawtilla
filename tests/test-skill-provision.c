@@ -965,6 +965,78 @@ test_asking_the_paths_reads_nothing(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #436: a prepared job does not read the library again.  A reload
+ * rebuilds the library, freeing every skill, while the job runs on a
+ * worker -- and the run formatted a freed skill's name into the command
+ * file and took the daemon down.  The library is dropped between prepare
+ * and run here, and the run is on a thread of its own.  Run under ASan.
+ */
+typedef struct {
+    ClawtSkillProvisionJob *job;
+    gboolean                ok;
+    GError                 *error;
+} RunAfter;
+
+static gpointer
+run_after(gpointer data)
+{
+    RunAfter *run = data;
+
+    run->ok = clawt_skill_provision_run(run->job, NULL, &run->error);
+
+    return NULL;
+}
+
+static void
+test_a_job_outlives_the_library(void)
+{
+    const gchar *providers[] = { "claude-code", "antigravity" };
+    guint p;
+
+    for (p = 0; p < G_N_ELEMENTS(providers); p++) {
+        Fixture fixture = { 0 };
+        RunAfter run = { 0 };
+        g_autofree gchar *workspace = NULL;
+        g_autofree gchar *command = NULL;
+        g_autofree gchar *manifest = NULL;
+        g_autofree gchar *text = NULL;
+        GThread *thread;
+
+        fixture_setup(&fixture, providers[p]);
+        write_skill(&fixture, "release");
+
+        run.job = clawt_skill_provision_prepare(fixture.config,
+                                                builder(&fixture),
+                                                fixture.library);
+        /* The reload's rebuild: every skill freed before the run. */
+        g_clear_object(&fixture.library);
+
+        thread = g_thread_new("provision", run_after, &run);
+        g_thread_join(thread);
+        g_assert_no_error(run.error);
+        g_assert_true(run.ok);
+        clawt_skill_provision_job_free(run.job);
+
+        workspace = clawt_agent_config_get_workspace(builder(&fixture));
+
+        if (p == 0) {
+            command = g_build_filename(workspace,
+                                       ".claude/commands/release.md", NULL);
+            g_assert_true(g_file_get_contents(command, &text, NULL, NULL));
+            g_assert_nonnull(strstr(text, "Cut a release"));
+            g_assert_nonnull(strstr(text, "clawtilla-skill: release"));
+        } else {
+            manifest = g_build_filename(workspace, ".agents/skills.json",
+                                        NULL);
+            g_assert_true(g_file_get_contents(manifest, &text, NULL, NULL));
+            g_assert_nonnull(strstr(text, "\"release\""));
+        }
+
+        fixture_teardown(&fixture);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1006,6 +1078,8 @@ main(int argc, char *argv[])
     g_test_add_func("/skill-provision/foreign-command",
                     test_a_foreign_command_file_is_left_alone);
 
+    g_test_add_func("/skill-provision/job-outlives-the-library",
+                    test_a_job_outlives_the_library);
     g_test_add_func("/skill-provision/describe",
                     test_the_description_names_the_skills);
     g_test_add_func("/skill-provision/describe-empty",
