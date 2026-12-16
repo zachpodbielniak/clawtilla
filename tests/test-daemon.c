@@ -11819,6 +11819,51 @@ test_a_room_takes_only_real_agents(void)
 }
 
 /*
+ * VENTURE #452: routine.add took an agent that does not exist; the
+ * routine was listed with a next run and failed every time it fired.
+ * Refused at the add, as routine.run refuses it, and nothing is saved;
+ * an update naming one is refused too.
+ */
+static void
+test_a_routine_needs_a_real_agent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) orphan = NULL;
+    g_autoptr(JsonNode) real = NULL;
+    g_autoptr(JsonNode) moved = NULL;
+    ClawtConfig *config;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    config = clawt_daemon_get_config(fixture.daemon);
+
+    orphan = request(&fixture, "routine.add",
+                     "{\"id\":\"orphan\",\"agent\":\"ghost\","
+                     "\"instructions\":\"check x\",\"schedule\":\"daily\","
+                     "\"at\":\"09:00\"}");
+    g_assert_true(clawt_ipc_frame_is_error(orphan));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+                                json_node_get_object(orphan), "error"),
+                            "which is not an agent"));
+    g_assert_null(clawt_config_get_routine(config, "orphan"));
+
+    real = request(&fixture, "routine.add",
+                   "{\"id\":\"real\",\"agent\":\"alpha\","
+                   "\"instructions\":\"check x\",\"schedule\":\"daily\","
+                   "\"at\":\"09:00\"}");
+    g_assert_false(clawt_ipc_frame_is_error(real));
+
+    moved = request(&fixture, "routine.update",
+                    "{\"id\":\"real\",\"agent\":\"ghost\"}");
+    g_assert_true(clawt_ipc_frame_is_error(moved));
+    g_assert_cmpstr(clawt_routine_get_string(
+                        clawt_config_get_routine(config, "real"), "agent"),
+                    ==, "alpha");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19472,6 +19517,8 @@ main(int argc, char *argv[])
                     test_a_refused_task_create_makes_nothing);
     g_test_add_func("/daemon/a-room-takes-only-real-agents",
                     test_a_room_takes_only_real_agents);
+    g_test_add_func("/daemon/a-routine-needs-a-real-agent",
+                    test_a_routine_needs_a_real_agent);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

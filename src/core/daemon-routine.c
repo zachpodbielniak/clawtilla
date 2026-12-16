@@ -211,6 +211,26 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
+    /*
+     * The agent it runs on is one this fleet has, asked before anything
+     * is written.  An unknown one was saved, listed with a next run, and
+     * failed every time it fired; routine.run already refused it, in
+     * these words (VENTURE #452).  A routine whose agent is removed
+     * later stays: removing an agent is reversible.
+     */
+    {
+        const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+
+        if (agent != NULL && *agent != '\0' &&
+            (self->agents == NULL ||
+             clawt_agent_manager_get(self->agents, agent) == NULL)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                        "routine '%s' names '%s', which is not an agent",
+                        id != NULL ? id : "?", agent);
+            return FALSE;
+        }
+    }
+
     if (adding) {
         routine = clawt_config_add_routine(self->config, id, error);
 
