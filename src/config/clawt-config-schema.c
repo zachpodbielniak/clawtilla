@@ -3595,6 +3595,17 @@ static const ClawtSchemaEntry schema[] = {
   "Pruned at start and then hourly, whichever of this and notices.keep\n"
   "drops a notice first. 0 keeps them until notices.keep.", "0.52.0" },
 
+{ "notices.degraded_cooldown_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "600", NULL,
+  "How long after an agent's \"is degraded\" notice another is held back.\n"
+  "\n"
+  "An agent whose link drops and comes back enters degraded each time,\n"
+  "and each entry was a notice and a push: 427 in three minutes for 38\n"
+  "agents, which buried everything else. One notice per agent per\n"
+  "cooldown now; a repeat inside it still changes the agent's state in\n"
+  "every client, it just is not a notice or a push. A daemon in its stop\n"
+  "drain sends none. 0 notifies every entry.", "0.91.1" },
+
 /* ── provenance (0.82.0) ─────────────────────────────────────────── */
 { "provenance", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The provenance ledger: what `clawtilla why` reads to go from a line of\n"

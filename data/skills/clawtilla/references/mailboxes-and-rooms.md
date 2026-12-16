@@ -122,7 +122,7 @@ clawtilla attachment get ID [-o FILE|-]
 
 ## Notices (the bell) and mute
 
-The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30).
+The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30). "X is degraded" is a notice and a push once per agent per `notices.degraded_cooldown_seconds` (600) and never in the stop drain; a repeat still publishes `agent.state` (with `repeat: true`), so clients redraw the state.
 
 ```bash
 clawtilla notices [--agent A] [--all]       # --all includes dismissed

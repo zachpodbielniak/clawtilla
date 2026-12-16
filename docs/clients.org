@@ -1976,6 +1976,8 @@ The unread-conversation part repeats what the Chat tab already says.  That is de
 
 An alert can be *read* (it no longer counts on the bell) and *dismissed* (it no longer shows).  Neither deletes it; the daemon prunes by count and age (=notices.keep=, 500, and =notices.keep_days=, 30 -- at start and then hourly).
 
+An agent's "is degraded" is an alert and a push once per =notices.degraded_cooldown_seconds= (600) per agent, and never while the daemon is in its stop drain.  A link that drops and comes back puts the agent through degraded every time, and each entry used to be its own alert and push: 427 in three minutes for 38 agents (VENTURE #439).  A repeat inside the cooldown still changes the agent's state in every client -- its ~agent.state~ event carries =repeat: true= and the notice list skips it.
+
 | what you do | what is sent |
 |-------------+--------------|
 | open the panel, drawer or page | ~notice.read {all: true}~, when any alert is unread |

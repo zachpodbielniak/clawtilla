@@ -1966,6 +1966,50 @@ on_agent_removed_close_socket(ClawtAgentManager *manager,
 }
 
 /*
+ * Whether an agent entering DEGRADED now is a repeat nobody should be
+ * told about again: inside notices.degraded_cooldown_seconds of the last
+ * time it was, or while the daemon is in its stop drain.
+ *
+ * A link that drops and comes back puts the agent through DEGRADED each
+ * time, and each entry was a notice and a push -- 427 in three minutes
+ * for 38 agents during a drain (VENTURE #439).  The time is kept across
+ * a recovery on purpose: cleared when the agent came back, a flapping
+ * link would be one notice per flap again.  The state itself is still
+ * published every time; only the telling is held back.
+ */
+static gboolean
+degraded_is_repeat(ClawtDaemon *self, const gchar *agent_id)
+{
+    gint64 cooldown;
+    gint64 now = g_get_monotonic_time();
+    gint64 *last;
+
+    if (self->stop_draining)
+        return TRUE;
+
+    cooldown = clawt_config_get_int(self->config,
+                                    "notices.degraded_cooldown_seconds");
+
+    if (cooldown <= 0 || agent_id == NULL)
+        return FALSE;
+
+    if (self->degraded_said == NULL)
+        self->degraded_said = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, g_free);
+
+    last = g_hash_table_lookup(self->degraded_said, agent_id);
+
+    if (last != NULL && now - *last < cooldown * G_USEC_PER_SEC)
+        return TRUE;
+
+    last = g_new(gint64, 1);
+    *last = now;
+    g_hash_table_replace(self->degraded_said, g_strdup(agent_id), last);
+
+    return FALSE;
+}
+
+/*
  * An agent's state changed.
  *
  * Published for every state, because a client that has to poll to find
@@ -1984,16 +2028,24 @@ on_agent_state_changed(ClawtAgentManager *manager,
     ClawtAgentConfig *config;
     g_autoptr(ClawtNotification) notification = NULL;
     const gchar *nick;
+    gboolean repeat = FALSE;
 
     (void)manager;
 
     nick = clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE, state);
+
+    if (state == CLAWT_AGENT_STATE_DEGRADED)
+        repeat = degraded_is_repeat(self, agent_id);
 
     event = clawt_event_new("agent.state", agent_id);
     clawt_event_set_detail(event, "state", nick != NULL ? nick : "unknown");
 
     if (detail != NULL)
         clawt_event_set_detail(event, "detail", detail);
+
+    /* A client still redraws the state; the notice list skips it. */
+    if (repeat)
+        clawt_event_set_detail(event, "repeat", "true");
 
     clawt_event_bus_publish(self->bus, event);
 
@@ -2030,6 +2082,9 @@ on_agent_state_changed(ClawtAgentManager *manager,
      * after the hold has lasted.  One per agent here would be eight
      * notifications for one dead login.
      */
+    if (repeat)
+        return;
+
     if (state == CLAWT_AGENT_STATE_DEGRADED) {
         ClawtAgent *held = clawt_agent_manager_get(self->agents, agent_id);
 
@@ -16442,6 +16497,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->drafts, g_hash_table_unref);
     g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
+    g_clear_pointer(&self->degraded_said, g_hash_table_unref);
     g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);

@@ -1136,6 +1136,64 @@ test_a_routine_says_what_is_notified(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #439: an agent whose link flaps enters DEGRADED each time, and
+ * each entry was a notice and a push -- 427 in three minutes for 38
+ * agents.  Ten flaps inside the cooldown are one notice and one push;
+ * a second agent flapping gets its own one; every entry still reaches
+ * the clients as agent.state.
+ */
+static void
+count_agent_states(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+    (void)bus;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "agent.state") == 0)
+        (*(guint *)user_data)++;
+}
+
+static void
+test_a_flapping_agent_is_one_notice(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+    JsonArray *notices;
+    guint states = 0;
+    gulong counter;
+    guint i;
+
+    fixture_setup(&fixture);
+    counter = g_signal_connect(fixture.daemon->bus, "event",
+                               G_CALLBACK(count_agent_states), &states);
+
+    for (i = 0; i < 10; i++) {
+        g_signal_emit_by_name(fixture.daemon->agents, "agent-state-changed",
+                              "zed", (gint)CLAWT_AGENT_STATE_DEGRADED,
+                              "link lost");
+        g_signal_emit_by_name(fixture.daemon->agents, "agent-state-changed",
+                              "zed", (gint)CLAWT_AGENT_STATE_RUNNING, NULL);
+    }
+    g_signal_emit_by_name(fixture.daemon->agents, "agent-state-changed",
+                          "alpha", (gint)CLAWT_AGENT_STATE_DEGRADED,
+                          "link lost");
+    settle(&fixture);
+    g_signal_handler_disconnect(fixture.daemon->bus, counter);
+    g_assert_cmpuint(states, ==, 21);
+
+    reply = request(&fixture, "notice.list", NULL);
+    notices = json_object_get_array_member(payload_of(reply), "notices");
+    g_assert_cmpuint(json_array_get_length(notices), ==, 2);
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(notices, 1), "title"),
+                    ==, "zed is degraded");
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_array_get_object_element(notices, 0), "title"),
+                    ==, "alpha is degraded");
+    g_assert_cmpuint(fixture.notified->len, ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1161,6 +1219,8 @@ main(int argc, char *argv[])
                     test_the_daemon_prunes_to_the_config);
     g_test_add_func("/notices/daemon/sources-leave-muted-out",
                     test_sources_leave_a_muted_agent_out);
+    g_test_add_func("/notices/daemon/a-flapping-agent-is-one-notice",
+                    test_a_flapping_agent_is_one_notice);
     g_test_add_func("/notices/daemon/notify-skips-muted",
                     test_notify_skips_a_muted_agent);
     g_test_add_func("/notices/daemon/long-result-notified-whole",

@@ -485,6 +485,7 @@ see security.md).
 | `notices` | section |  |  | The notification list the daemon keeps for every client. |
 | `notices.keep` | integer | `500` |  | How many notices are kept, newest first. |
 | `notices.keep_days` | integer | `30` |  | Days a notice is kept. |
+| `notices.degraded_cooldown_seconds` | integer | `600` |  | How long after an agent's "is degraded" notice another is held back. |
 
 ## `provenance` ([config/provenance.md](config/provenance.md))
 

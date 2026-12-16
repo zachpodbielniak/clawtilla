@@ -462,6 +462,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
     if (g_strcmp0(kind, "agent.state") == 0) {
         const gchar *state = clawt_event_get_detail(event, "state");
 
+        /*
+         * The daemon marks a degraded entry inside the cooldown, or in
+         * its stop drain, as a repeat (notices.degraded_cooldown_seconds,
+         * VENTURE #439): the state is news to a client, the notice is not.
+         */
+        if (g_strcmp0(clawt_event_get_detail(event, "repeat"), "true") == 0)
+            return CLAWT_ALERT_ROUTINE;
+
         if (g_strcmp0(state, "error") == 0 ||
             g_strcmp0(state, "degraded") == 0)
             return CLAWT_ALERT_NOTICE;

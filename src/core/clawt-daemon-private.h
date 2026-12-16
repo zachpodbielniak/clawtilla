@@ -182,6 +182,8 @@ struct _ClawtDaemon {
     gboolean            tmp_sweep_running;
     /* task id -> gint64*: when its stopped assignee left it (#219) */
     GHashTable         *stop_requeued;
+    /* agent id -> gint64 (monotonic us) of its last "is degraded" notice */
+    GHashTable         *degraded_said;
     /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
     GHashTable         *importing;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */

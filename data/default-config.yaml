@@ -2259,6 +2259,16 @@ notices:
   # drops a notice first. 0 keeps them until notices.keep.
   keep_days: 30
 
+  # How long after an agent's "is degraded" notice another is held back.
+  #
+  # An agent whose link drops and comes back enters degraded each time,
+  # and each entry was a notice and a push: 427 in three minutes for 38
+  # agents, which buried everything else. One notice per agent per
+  # cooldown now; a repeat inside it still changes the agent's state in
+  # every client, it just is not a notice or a push. A daemon in its stop
+  # drain sends none. 0 notifies every entry.
+  degraded_cooldown_seconds: 600
+
 # The provenance ledger: what `clawtilla why` reads to go from a line of
 # code to the step, turn, task and request that wrote it.
 #
