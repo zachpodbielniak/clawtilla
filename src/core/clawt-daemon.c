@@ -8548,8 +8548,16 @@ clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now)
     for (i = 0; live != NULL && i < live->len; i++) {
         ClawtTask *task = g_ptr_array_index(live, i);
         const gchar *id = clawt_task_get_id(task);
-        ClawtAgent *agent = clawt_agent_manager_get(
-            self->agents, clawt_task_get_assignee(task));
+        const gchar *assignee = clawt_task_get_assignee(task);
+        /*
+         * A backlog task, or one blocked before anybody had it, has no
+         * assignee: the lookup is not asked about it.  It was, once a
+         * minute per such task, and the agent manager's precondition
+         * logged a CRITICAL each time -- for ever, for a task waiting on
+         * a cancelled blocker (VENTURE #454).
+         */
+        ClawtAgent *agent = (assignee != NULL)
+            ? clawt_agent_manager_get(self->agents, assignee) : NULL;
         gint64 *since;
 
         if (!clawt_task_state_is_active(clawt_task_get_state(task)) ||

@@ -11864,6 +11864,44 @@ test_a_routine_needs_a_real_agent(void)
 }
 
 /*
+ * VENTURE #454: the stopped-assignee sweep asked the agent manager about
+ * every live task's assignee, and a backlog or blocked task has none --
+ * a CRITICAL each minute per such task, for ever.  Criticals are fatal
+ * under GTest, so the old sweep aborts here.
+ */
+static void
+test_the_sweep_skips_unassigned_tasks(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTaskManager *tasks;
+    ClawtTask *blocker;
+    ClawtTask *waiter;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture, NULL);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+    blocker = clawt_task_manager_create(tasks, "user", NULL, "blocker",
+                                        NULL, NULL);
+    waiter = clawt_task_manager_create(tasks, "user", NULL, "waiter", NULL,
+                                       NULL);
+    g_assert_true(clawt_task_manager_link(tasks, clawt_task_get_id(waiter),
+                                          clawt_task_get_id(blocker),
+                                          &error));
+    g_assert_no_error(error);
+    clawt_task_manager_block(tasks, clawt_task_get_id(waiter));
+    clawt_task_manager_cancel(tasks, clawt_task_get_id(blocker),
+                              "not needed", "user");
+
+    g_assert_cmpuint(clawt_daemon_stopped_tasks_expire(
+                         fixture.daemon, g_get_real_time() / G_USEC_PER_SEC),
+                     ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19519,6 +19557,8 @@ main(int argc, char *argv[])
                     test_a_room_takes_only_real_agents);
     g_test_add_func("/daemon/a-routine-needs-a-real-agent",
                     test_a_routine_needs_a_real_agent);
+    g_test_add_func("/daemon/the-sweep-skips-unassigned-tasks",
+                    test_the_sweep_skips_unassigned_tasks);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);
