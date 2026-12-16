@@ -56,6 +56,21 @@ unit again after changing it.
 
 Messages one agent may send per minute. 0 disables the limit.
 
+### `orchestration.max_message_bytes`
+
+- Type: integer
+- Default: `1048576`
+- Since: 0.92.2
+
+The largest message body, in bytes. 0 is no limit beyond the IPC frame's.
+
+A message is redacted, recorded, indexed and delivered on the daemon's
+loop, and a body of several megabytes held it past the systemd
+watchdog. A larger message from a client or an agent's tool call is
+refused with its size and this limit, so it can be shortened and sent
+again; an agent's own answer is cut to the limit with a note saying
+so, because refusing it would lose the answer.
+
 ### `orchestration.daily_fleet_budget_micros`
 
 - Type: integer

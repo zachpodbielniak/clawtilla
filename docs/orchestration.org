@@ -2679,6 +2679,12 @@ path went only to the log: the two agents simply stopped, and the
 conversation appeared to trail off for no reason at all.  The GTK client
 raises it as a toast.
 
+*** max_message_bytes
+
+The largest message body, 1 MiB by default (0 is no limit beyond the IPC frame's 8 MiB).  A message is redacted, recorded, indexed and delivered on the daemon's loop, and a body of several megabytes held it past the systemd watchdog (VENTURE #444).  A larger message from a client or an agent's tool call is refused with its size and the limit, so it can be shortened, or written to a file whose path is sent instead.  An agent's own answer is never refused -- that would lose it -- but cut to the limit on a character boundary, with a line saying how many bytes it was.
+
+The redactor itself costs a bounded amount per byte since 0.92.2: one of its patterns tried a URL scheme of any length at every offset, which past PCRE2's JIT limits (between 4 and 6 MB) became a quadratic scan.
+
 *** rate_limit_per_minute
 
 A sliding sixty-second window keyed on the *sender alone* -- not per

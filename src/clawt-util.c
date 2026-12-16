@@ -1084,16 +1084,28 @@ clawt_redact_secrets(const gchar *text)
      * "\1[REDACTED]" replacement, so the line stays readable: the header
      * name and the scheme are what makes the log line worth keeping.
      */
+    /*
+     * Every pattern here costs a bounded amount per position, because
+     * the text can be megabytes long and this runs on the daemon's main
+     * loop.  The URL one was `[a-z][a-z0-9+.-]*://` tried at every
+     * offset: on a body of letters each try ran to the end of the text,
+     * and past PCRE2's JIT limits (between 4 and 6 MB) the interpreter's
+     * quadratic scan held the loop for minutes, past the watchdog
+     * (VENTURE #444).  So a scheme starts only where a token can and is
+     * at most 32 characters, a lazy scan is capped, and whitespace runs
+     * are bounded.
+     */
     static const gchar *prefixed[] = {
-        "((?i:(?:proxy-)?authorization)\\s*:\\s*"
-        "(?i:bearer|basic|token|digest)?\\s*)([^\\s\"',;)}]{8,})",
-        "((?i:bearer)\\s+)([^\\s\"',;)}]{8,})",
+        "((?i:(?:proxy-)?authorization)\\s{0,64}:\\s{0,64}"
+        "(?i:bearer|basic|token|digest)?\\s{0,64})([^\\s\"',;)}]{8,})",
+        "((?i:bearer)\\s{1,64})([^\\s\"',;)}]{8,})",
         /*
          * A URL's password: `https://user:pass@host`, which a clone or a
          * fetch command carries whole.  The scheme, the user and the
          * host stay; only what is between the colon and the @ goes.
          */
-        "((?i:[a-z][a-z0-9+.-]*)://[^\\s/?#@:]*:)([^\\s/?#@]+)(?=@)",
+        "((?<![A-Za-z0-9+.-])(?i:[a-z][a-z0-9+.-]{0,31})://"
+        "[^\\s/?#@:]*:)([^\\s/?#@]+)(?=@)",
         /*
          * curl's -u / --user user:password (VENTURE #178): the user
          * stays, the password goes.  Without a colon there is no
@@ -1108,7 +1120,7 @@ clawt_redact_secrets(const gchar *text)
          * "preserve" to everything else.
          */
         "((?:^|[\\s;&|(])(?:mysql|mariadb|mysqldump|mysqladmin|"
-        "mariadb-dump|mariadb-admin)\\b[^\\n;&|]*?\\s-p)([^\\s\"']+)",
+        "mariadb-dump|mariadb-admin)\\b[^\\n;&|]{0,512}?\\s-p)([^\\s\"']+)",
         NULL
     };
     gchar *work;
@@ -1125,7 +1137,8 @@ clawt_redact_secrets(const gchar *text)
         gchar *replaced;
 
         pattern = g_strdup_printf(
-            "((?i:%s)[\"']?\\s*[:=]\\s*[\"']?)([^\\s\"',;)}]{4,})",
+            "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?)"
+            "([^\\s\"',;)}]{4,})",
             assignment_keys[i]);
 
         regex = g_regex_new(pattern, 0, 0, NULL);

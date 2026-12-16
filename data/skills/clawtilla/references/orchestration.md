@@ -89,6 +89,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 |---|---|---|---|---|
 | `max_hops` | 8 | depth per turn (a turn is one depth; drops at a turn no delivery preceded) | new chain | hop tools (`message_agent`, `ask_agent`, `delegate`, `handoff`) NOT OFFERED; room/post/history tools stay; also caps task depth |
 | `rate_limit_per_minute` | 30 | messages per sender, sliding 60 s | time | send refused |
+| `max_message_bytes` | 1048576 | one message body's size (0.92.2) | -- | a client's or tool's message refused with the size; an agent's own answer cut with a note, never refused |
 | `task_budget_usd` | 5.0 | provider-reported spend booked on the task and every ancestor, so one budget covers a fan-out. A best-of candidate's dollars are booked on that candidate and also walk up to the group (0.82.0). The group's own guard figure is that sum | never | messages on that task, or on any task in its tree once the root is over, refused: "Stop and report what you have" |
 | `tree_message_budget` | 60 | deliberate requests per root task tree (one per call) | a task in the tree settling, except a best-of candidate; the group's finish renews once (before the settle notice) | hop tools withheld from that tree; alert `task.tree_budget` |
 | `pair_message_budget` | 12 | rounds of requests between two agents (one per sender turn); groups not counted | a person/routine/trigger writing to either, or `pair_quiet_minutes` (30) of silence | request refused (not withheld; may ask others); alert `crosstalk.pair_budget`; in memory, restart resets |

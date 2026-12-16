@@ -11401,6 +11401,101 @@ test_no_render_lands_while_an_agent_is_renamed(void)
 }
 
 /*
+ * VENTURE #444: a 7 MB message body held the daemon's loop for minutes
+ * in clawt_redact_secrets() -- one pattern's cost was quadratic once
+ * PCRE2 fell back from its JIT -- past the 60 s watchdog.  The body is
+ * refused over orchestration.max_message_bytes, at once and naming the
+ * limit, and the daemon answers straight after; an agent's own answer
+ * over the limit is cut with a note, never lost.  The redactor itself is
+ * timed on 7 MB too, since an under-limit body still goes through it.
+ *
+ * clawt-test: serial /daemon/a-huge-message-does-not-hold-the-loop
+ * Its bounds are on wall-clock time.
+ */
+static gchar *
+letters(gsize n)
+{
+    gchar *body = g_malloc(n + 1);
+
+    memset(body, 'Z', n);
+    body[n] = '\0';
+    return body;
+}
+
+static void
+test_a_huge_message_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) frame = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) status = NULL;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GPtrArray) history = NULL;
+    g_autofree gchar *huge = letters(7000000);
+    g_autofree gchar *answer = letters(2 * 1024 * 1024);
+    g_autofree gchar *redacted = NULL;
+    g_autofree gchar *dm = NULL;
+    ClawtMessage *last;
+    gint64 started;
+
+    /* The redactor's own cost, bounded on a body it used to never finish. */
+    started = g_get_monotonic_time();
+    redacted = clawt_redact_secrets(huge);
+    g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 5000);
+    g_assert_cmpstr(redacted, ==, huge);
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "target");
+    json_builder_add_string_value(builder, "kudu");
+    json_builder_set_member_name(builder, "body");
+    json_builder_add_string_value(builder, huge);
+    json_builder_end_object(builder);
+
+    frame = clawt_ipc_request_new("msg.send", "huge");
+    clawt_ipc_frame_set_payload(frame, json_builder_get_root(builder));
+
+    started = g_get_monotonic_time();
+    reply = clawt_daemon_handle_request(fixture.daemon, frame);
+    g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 1000);
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+                                json_node_get_object(reply), "error"),
+                            "orchestration.max_message_bytes"));
+
+    status = request(&fixture, "control.status", NULL);
+    g_assert_false(clawt_ipc_frame_is_error(status));
+
+    /* The agent's own answer over the limit: cut, with a note. */
+    dm = clawt_room_manager_direct_id("kudu", "user");
+    /* The conversation the operator's first message would have made. */
+    clawt_room_manager_get_direct(clawt_daemon_get_rooms(fixture.daemon),
+                                  "kudu", "user");
+    clawt_agent_deliver_turn(
+        clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                "kudu"),
+        dm, 0, TRUE, "user", NULL);
+    g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+                          "typing", "kudu", dm, TRUE);
+    g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+                          "typing", "kudu", dm, FALSE);
+    g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+                          "message", "kudu", dm, answer, NULL);
+    history = clawt_room_get_history(
+        clawt_room_manager_get_direct(clawt_daemon_get_rooms(fixture.daemon),
+                                      "kudu", "user"), 0);
+    g_assert_cmpuint(history->len, >=, 1);
+    last = g_ptr_array_index(history, history->len - 1);
+    g_assert_nonnull(strstr(clawt_message_get_body(last),
+                            "[clawtilla] This answer was 2097152 bytes"));
+    g_assert_cmpuint(strlen(clawt_message_get_body(last)), <=, 1048576);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19042,6 +19137,8 @@ main(int argc, char *argv[])
                     test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/an-import-keeps-the-loop",
                     test_an_import_keeps_the_loop);
+    g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
+                    test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);
     g_test_add_func("/daemon/an-agent-with-its-own-container-is-renamed",
                     test_an_agent_with_its_own_container_is_renamed);

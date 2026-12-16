@@ -3983,6 +3983,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
     g_autoptr(ClawtMessage) message = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *failure = NULL;
+    g_autofree gchar *fitted = NULL;   /* body, cut to the message limit */
     const gchar *destination = room_id;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
@@ -4081,6 +4082,31 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
         clawt_daemon_reaction_reply(self, agent_id, destination, thread_id,
                                     body))
         return;
+
+    /*
+     * An answer over orchestration.max_message_bytes is cut, not refused:
+     * the router would refuse it, and the person or agent waiting on it
+     * would never see any of it.  Cut on a character, with a line saying
+     * how much went (VENTURE #444).
+     */
+    {
+        gsize limit = clawt_mailbox_router_get_max_message_bytes(self->router);
+        gsize length = body != NULL ? strlen(body) : 0;
+
+        if (limit > 256 && length > limit) {
+            const gchar *end = body + limit - 256;
+
+            while (end > body && !g_utf8_validate(body, end - body, NULL))
+                end = g_utf8_find_prev_char(body, end);
+
+            fitted = g_strdup_printf(
+                "%.*s\n\n[clawtilla] This answer was %" G_GSIZE_FORMAT
+                " bytes, over orchestration.max_message_bytes (%"
+                G_GSIZE_FORMAT "); the rest was cut.",
+                (gint)(end - body), body, length, limit);
+            body = fitted;
+        }
+    }
 
     message = clawt_message_new(destination, agent_id, body);
     clawt_message_set_task_id(message, thread_id);
@@ -10382,6 +10408,25 @@ on_tool_call_observed(const gchar *agent_id, const gchar *tool,
                                       tool, args);
 }
 
+/*
+ * How large a message body the router takes (VENTURE #444).  Called from
+ * configure_limits() and again where the router is made: start runs
+ * configure_limits() before the router exists, and a limit set only on a
+ * reload was no limit until the first one.
+ */
+static void
+configure_router_limit(ClawtDaemon *self)
+{
+    if (self->router == NULL)
+        return;
+
+    clawt_mailbox_router_set_max_message_bytes(
+        self->router,
+        (gsize)MAX(clawt_config_get_int(self->config,
+                                        "orchestration.max_message_bytes"),
+                   0));
+}
+
 static void
 configure_limits(ClawtDaemon *self)
 {
@@ -10420,6 +10465,8 @@ configure_limits(ClawtDaemon *self)
     clawt_task_manager_set_max_depth(
         self->tasks,
         (guint)clawt_config_get_int(self->config, "orchestration.max_hops"));
+
+    configure_router_limit(self);
 
     /* VENTURE #194: how long an inferred result may still be amended. */
     clawt_task_manager_set_amend_minutes(
@@ -11129,6 +11176,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                                             self->guard);
     clawt_mailbox_router_set_event_bus(self->router, self->bus);
     clawt_mailbox_router_set_task_manager(self->router, self->tasks);
+    configure_router_limit(self);
     /*
      * The daily caps from figures read on workers, never from the disk
      * on this loop (VENTURE #311): seeded now when a cap is set, read

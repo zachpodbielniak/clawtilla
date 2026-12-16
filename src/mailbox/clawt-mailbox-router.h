@@ -660,6 +660,30 @@ void clawt_mailbox_router_set_transcript_index(ClawtMailboxRouter   *self,
                                                ClawtTranscriptIndex *index);
 
 /**
+ * clawt_mailbox_router_set_max_message_bytes:
+ * @self: a #ClawtMailboxRouter
+ * @max_bytes: the largest body clawt_mailbox_router_send() accepts, or 0
+ *   for no limit
+ *
+ * orchestration.max_message_bytes, set by the daemon at start and on
+ * every reload.
+ *
+ * Since: 0.92.2
+ */
+void clawt_mailbox_router_set_max_message_bytes(ClawtMailboxRouter *self,
+                                                gsize               max_bytes);
+
+/**
+ * clawt_mailbox_router_get_max_message_bytes:
+ * @self: a #ClawtMailboxRouter
+ *
+ * Returns: the largest body clawt_mailbox_router_send() accepts, or 0
+ *
+ * Since: 0.92.2
+ */
+gsize clawt_mailbox_router_get_max_message_bytes(ClawtMailboxRouter *self);
+
+/**
  * clawt_mailbox_router_send:
  * @self: a #ClawtMailboxRouter
  * @message: (transfer none): the message; its room id names the destination

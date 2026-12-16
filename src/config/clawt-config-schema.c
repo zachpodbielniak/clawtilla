@@ -853,6 +853,17 @@ static const ClawtSchemaEntry schema[] = {
   "30", NULL,
   "Messages one agent may send per minute. 0 disables the limit.", "0.1.0" },
 
+{ "orchestration.max_message_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "1048576", NULL,
+  "The largest message body, in bytes. 0 is no limit beyond the IPC frame's.\n"
+  "\n"
+  "A message is redacted, recorded, indexed and delivered on the daemon's\n"
+  "loop, and a body of several megabytes held it past the systemd\n"
+  "watchdog. A larger message from a client or an agent's tool call is\n"
+  "refused with its size and this limit, so it can be shortened and sent\n"
+  "again; an agent's own answer is cut to the limit with a note saying\n"
+  "so, because refusing it would lose the answer.", "0.92.2" },
+
 { "orchestration.daily_fleet_budget_micros", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "0", NULL,
   "Daily fleet admission cap in integer millionths of USD; 0 disables.\n"

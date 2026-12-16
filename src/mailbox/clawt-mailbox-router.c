@@ -18,6 +18,9 @@
 struct _ClawtMailboxRouter {
     GObject parent_instance;
 
+    /* orchestration.max_message_bytes; 0 is none (VENTURE #444) */
+    gsize max_message_bytes;
+
     ClawtAgentManager *agents;
     ClawtRoomManager  *rooms;
     ClawtLoopGuard    *guard;
@@ -1244,6 +1247,23 @@ record_in_room(ClawtMailboxRouter *self, ClawtRoom *room,
     }
 }
 
+void
+clawt_mailbox_router_set_max_message_bytes(ClawtMailboxRouter *self,
+                                           gsize               max_bytes)
+{
+    g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+    self->max_message_bytes = max_bytes;
+}
+
+gsize
+clawt_mailbox_router_get_max_message_bytes(ClawtMailboxRouter *self)
+{
+    g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
+
+    return self->max_message_bytes;
+}
+
 gboolean
 clawt_mailbox_router_record(ClawtMailboxRouter  *self,
                             ClawtMessage        *message,
@@ -1753,6 +1773,24 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 
     g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), -1);
     g_return_val_if_fail(message != NULL, -1);
+
+    /*
+     * Before anything reads the body: redacting, recording and indexing
+     * a body of megabytes held the daemon's loop past the watchdog
+     * (VENTURE #444).  Every door sends through here.
+     */
+    if (self->max_message_bytes > 0 &&
+        clawt_message_get_body(message) != NULL &&
+        strlen(clawt_message_get_body(message)) > self->max_message_bytes) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "this message is %" G_GSIZE_FORMAT " bytes, over the "
+                    "limit of %" G_GSIZE_FORMAT " "
+                    "(orchestration.max_message_bytes); send a shorter one, "
+                    "or put the text in a file and send its path",
+                    strlen(clawt_message_get_body(message)),
+                    self->max_message_bytes);
+        return -1;
+    }
 
     sender = clawt_message_get_sender_id(message);
 
