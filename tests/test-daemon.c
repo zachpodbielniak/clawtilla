@@ -11719,6 +11719,43 @@ test_a_backlog_task_keeps_its_reviewer(void)
 }
 
 /*
+ * VENTURE #450: task.create saved the task first and cancelled it on a
+ * later refusal, so every refused create left a "cancelled" task in the
+ * list.  A refusal now creates nothing.
+ */
+static void
+test_a_refused_task_create_makes_nothing(void)
+{
+    static const gchar *const refused[] = {
+        "{\"prompt\":\"one\",\"after\":\"task-doesnotexist\"}",
+        "{\"prompt\":\"two\",\"agent\":\"alpha\",\"review\":\"ghost\"}",
+        "{\"prompt\":\"three\",\"repo\":\"/tmp\"}",
+        "{\"prompt\":\"four\",\"project\":\"no-such-project\"}",
+        "{\"prompt\":\"five\",\"review\":\"ghost\"}",
+        "{\"prompt\":\"six\",\"review\":\"lead\"}"
+    };
+    Fixture fixture = { 0 };
+    ClawtTaskManager *tasks;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        g_autoptr(JsonNode) reply = request(&fixture, "task.create",
+                                            refused[i]);
+        g_autoptr(GPtrArray) all = clawt_task_manager_list(tasks, NULL, TRUE);
+
+        g_test_message("%s", refused[i]);
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        g_assert_cmpuint(all->len, ==, 0);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19368,6 +19405,8 @@ main(int argc, char *argv[])
                     test_a_named_hold_is_never_safe_to_restart);
     g_test_add_func("/daemon/a-backlog-task-keeps-its-reviewer",
                     test_a_backlog_task_keeps_its_reviewer);
+    g_test_add_func("/daemon/a-refused-task-create-makes-nothing",
+                    test_a_refused_task_create_makes_nothing);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

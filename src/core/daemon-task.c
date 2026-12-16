@@ -1332,6 +1332,7 @@ clawt_daemon_handle_task(
         g_auto(GStrv) tags = clawt_usage_tag_set_new(
             (const gchar *const *)given);
         g_autoptr(GError) error = NULL;
+        g_autofree gchar *reviewer = NULL;
         ClawtTask *task;
 
         if (prompt == NULL || *prompt == '\0')
@@ -1371,6 +1372,97 @@ clawt_daemon_handle_task(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no agent by that name");
 
+        /*
+         * Everything that can refuse the request is asked before the task
+         * exists.  It used to be made first and cancelled on a later
+         * refusal, so each refused create left a "cancelled" task in the
+         * list for six months, reading as though somebody had made it and
+         * changed their mind (VENTURE #450).  What can only fail once the
+         * work is under way -- a checkout's git, a budget stop at the
+         * project's admission -- still cancels, with its reason.
+         */
+        {
+            const gchar *repo = clawt_ipc_payload_string(payload, "repo");
+
+            if (repo != NULL && *repo != '\0' && agent == NULL)
+                return clawt_ipc_error_new(request,
+                    CLAWT_ERROR_INVALID_ARGUMENT,
+                    "a repository needs an agent to check it out for; "
+                    "assign the task, or leave the repository out");
+        }
+
+        {
+            const gchar *project = clawt_ipc_payload_string(payload,
+                                                            "project");
+
+            if (project != NULL && *project != '\0') {
+                g_autoptr(ClawtProjectSpec) spec = clawt_project_resolve(
+                    self->config, project, NULL, NULL, &error);
+
+                if (error != NULL)
+                    return clawt_ipc_error_new(request, error->code,
+                                               error->message);
+            }
+        }
+
+        {
+            const gchar *after = clawt_ipc_payload_string(payload, "after");
+            g_auto(GStrv) ids = (after != NULL)
+                ? g_strsplit_set(after, ", \t\n", -1) : NULL;
+            guint a;
+
+            for (a = 0; ids != NULL && ids[a] != NULL; a++) {
+                if (*ids[a] == '\0')
+                    continue;
+
+                if (clawt_task_manager_get(self->tasks, ids[a]) == NULL) {
+                    g_autofree gchar *why = g_strdup_printf(
+                        "there is no task %s", ids[a]);
+
+                    return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                               why);
+                }
+            }
+        }
+
+        /*
+         * Who reviews it: the operator's `review`, else the assignee's
+         * agents.review_by.  The delegator here is the operator, so
+         * `delegator` is the operator too.  A backlog task keeps the
+         * `review` it was given (VENTURE #449): named outright it is
+         * checked now; `lead` is whose lead, which a task with nobody on
+         * it cannot say, so it is refused rather than meaning no review.
+         * With no `review`, the assignee's review_by applies when it is
+         * assigned (task.assign).
+         */
+        {
+            const gchar *spec = clawt_ipc_payload_string(payload, "review");
+
+            if (agent == NULL && g_strcmp0(spec, "lead") == 0)
+                return clawt_ipc_error_new(request,
+                    CLAWT_ERROR_INVALID_ARGUMENT,
+                    "--review lead means the assignee's lead, and a backlog "
+                    "task has no assignee yet; give --agent, or name the "
+                    "reviewer");
+
+            if (agent != NULL && spec == NULL) {
+                ClawtAgentConfig *to = clawt_config_get_agent(self->config,
+                                                              agent);
+
+                spec = (to != NULL)
+                    ? clawt_agent_config_get_string(to, "review_by") : NULL;
+            }
+
+            if (agent != NULL || spec != NULL) {
+                reviewer = clawt_task_resolve_reviewer(self->config, spec,
+                                                       "user", agent, &error);
+
+                if (error != NULL)
+                    return clawt_ipc_error_new(request, error->code,
+                                               error->message);
+            }
+        }
+
         task = clawt_task_manager_create(self->tasks, "user", agent, prompt,
                                          NULL, &error);
 
@@ -1383,79 +1475,9 @@ clawt_daemon_handle_task(
             clawt_task_set_tags(task, (const gchar *const *)tags);
         clawt_task_manager_save(self->tasks, task, NULL);
 
-        /*
-         * Who reviews it: the operator's `review`, else the assignee's
-         * agents.review_by.  The delegator here is the operator, so
-         * `delegator` is the operator too.
-         *
-         * A backlog task keeps the `review` it was given: it used to be
-         * resolved only with an assignee, so a backlog task's review was
-         * dropped and its result accepted unreviewed (VENTURE #449).
-         * Named outright it is checked now; `lead` is whose lead, which
-         * a task with nobody on it cannot say, so it is refused rather
-         * than meaning no review.  With no `review`, the assignee's
-         * review_by applies when it is assigned (task.assign).
-         */
-        if (agent == NULL && clawt_ipc_payload_string(payload, "review") != NULL) {
-            const gchar *spec = clawt_ipc_payload_string(payload, "review");
-            g_autofree gchar *reviewer = NULL;
-
-            if (g_strcmp0(spec, "lead") == 0) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          "review lead needs an assignee",
-                                          "user");
-                return clawt_ipc_error_new(request,
-                    CLAWT_ERROR_INVALID_ARGUMENT,
-                    "--review lead means the assignee's lead, and a backlog "
-                    "task has no assignee yet; give --agent, or name the "
-                    "reviewer");
-            }
-
-            reviewer = clawt_task_resolve_reviewer(self->config, spec, "user",
-                                                   NULL, &error);
-
-            if (error != NULL) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          error->message, "user");
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-            }
-
-            if (reviewer != NULL) {
-                clawt_task_set_reviewer(task, reviewer);
-                clawt_task_manager_save(self->tasks, task, NULL);
-            }
-        }
-
-        if (agent != NULL) {
-            const gchar *spec = clawt_ipc_payload_string(payload, "review");
-            g_autofree gchar *reviewer = NULL;
-
-            if (spec == NULL) {
-                ClawtAgentConfig *to = clawt_config_get_agent(self->config,
-                                                              agent);
-
-                spec = (to != NULL)
-                    ? clawt_agent_config_get_string(to, "review_by") : NULL;
-            }
-
-            reviewer = clawt_task_resolve_reviewer(self->config, spec, "user",
-                                                   agent, &error);
-
-            if (error != NULL) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          error->message, "user");
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-            }
-
-            if (reviewer != NULL) {
-                clawt_task_set_reviewer(task, reviewer);
-                clawt_task_manager_save(self->tasks, task, NULL);
-            }
+        if (reviewer != NULL) {
+            clawt_task_set_reviewer(task, reviewer);
+            clawt_task_manager_save(self->tasks, task, NULL);
         }
 
         /*
@@ -1465,17 +1487,6 @@ clawt_daemon_handle_task(
          */
         {
             const gchar *repo = clawt_ipc_payload_string(payload, "repo");
-
-            if (repo != NULL && *repo != '\0' && agent == NULL) {
-                clawt_task_manager_cancel(self->tasks,
-                                          clawt_task_get_id(task),
-                                          "a checkout needs an assignee",
-                                          "user");
-                return clawt_ipc_error_new(request,
-                    CLAWT_ERROR_INVALID_ARGUMENT,
-                    "a repository needs an agent to check it out for; "
-                    "assign the task, or leave the repository out");
-            }
 
             if (repo != NULL && *repo != '\0') {
                 TaskCreateJob *job = g_new0(TaskCreateJob, 1);
