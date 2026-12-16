@@ -9460,12 +9460,27 @@ cmd_task(int argc, char *argv[])
 
         gboolean journal = FALSE;
 
+        gboolean as_json = FALSE;
+        gint a;
+
         if (argc < 4) {
-            g_printerr("Usage: clawtilla task show <task-id> [--journal]\n");
+            g_printerr("Usage: clawtilla task show <task-id> [--journal] "
+                       "[--json]\n");
             return EXIT_FAILURE;
         }
 
-        journal = (argc > 4 && g_strcmp0(argv[4], "--journal") == 0);
+        /* Either flag, in either order; --json was taken and ignored. */
+        for (a = 4; a < argc; a++) {
+            if (g_strcmp0(argv[a], "--journal") == 0)
+                journal = TRUE;
+            else if (g_strcmp0(argv[a], "--json") == 0)
+                as_json = TRUE;
+            else {
+                g_printerr("clawtilla: task show does not take %s\n",
+                           argv[a]);
+                return EXIT_FAILURE;
+            }
+        }
 
         {
             g_autoptr(JsonBuilder) builder = json_builder_new();
@@ -9482,6 +9497,17 @@ cmd_task(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
+        if (as_json) {
+            g_autoptr(JsonGenerator) generator = json_generator_new();
+            g_autofree gchar *text = NULL;
+
+            json_generator_set_root(generator, reply);
+            json_generator_set_pretty(generator, TRUE);
+            text = json_generator_to_data(generator, NULL);
+            g_print("%s\n", text);
+            return EXIT_SUCCESS;
+        }
+
         task = json_object_get_object_member(json_node_get_object(reply),
                                              "task");
 
@@ -9490,6 +9516,10 @@ cmd_task(int argc, char *argv[])
         g_print("from:     %s\n", member_or(task, "origin", "?"));
         g_print("to:       %s\n", member_or(task, "assignee", "?"));
         g_print("state:    %s\n", member_or(task, "state", "?"));
+
+        if (json_object_has_member(task, "reviewer"))
+            g_print("review:   %s\n",
+                    json_object_get_string_member(task, "reviewer"));
 
         {
             g_autofree gchar *stuck = clawt_task_stuck_label(

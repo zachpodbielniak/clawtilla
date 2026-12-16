@@ -11634,6 +11634,91 @@ test_a_named_hold_is_never_safe_to_restart(void)
 }
 
 /*
+ * VENTURE #449: `task create --review X` was resolved only with an
+ * assignee, so a backlog task dropped its reviewer and its result was
+ * accepted unreviewed.  It is kept through assignment now; a reviewer
+ * that does not exist is refused either way, `lead` is refused for a
+ * task with nobody on it, nobody is assigned what they review, and a
+ * backlog task given no reviewer takes its assignee's review_by.
+ */
+static const gchar *
+created_task_id(JsonNode *reply)
+{
+    return json_object_get_string_member(
+        json_object_get_object_member(clawt_ipc_frame_get_payload(reply),
+                                      "task"), "id");
+}
+
+static void
+test_a_backlog_task_keeps_its_reviewer(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) created = NULL;
+    g_autoptr(JsonNode) assigned = NULL;
+    g_autoptr(JsonNode) bogus = NULL;
+    g_autoptr(JsonNode) lead = NULL;
+    g_autoptr(JsonNode) own = NULL;
+    g_autoptr(JsonNode) plain = NULL;
+    g_autoptr(JsonNode) plain_assigned = NULL;
+    g_autofree gchar *assign = NULL;
+    g_autofree gchar *assign_plain = NULL;
+    ClawtTaskManager *tasks;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: alpha\n"
+                  "    review_by: beta\n"
+                  "  - id: beta\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+    created = request(&fixture, "task.create",
+                      "{\"prompt\":\"backlog with reviewer\","
+                      "\"review\":\"beta\"}");
+    g_assert_false(clawt_ipc_frame_is_error(created));
+    g_assert_cmpstr(clawt_task_get_reviewer(clawt_task_manager_get(
+                        tasks, created_task_id(created))), ==, "beta");
+
+    /* Nobody does what they review. */
+    assign = g_strdup_printf("{\"task\":\"%s\",\"agent\":\"beta\"}",
+                             created_task_id(created));
+    own = request(&fixture, "task.assign", assign);
+    g_assert_true(clawt_ipc_frame_is_error(own));
+
+    g_free(assign);
+    assign = g_strdup_printf("{\"task\":\"%s\",\"agent\":\"alpha\"}",
+                             created_task_id(created));
+    assigned = request(&fixture, "task.assign", assign);
+    g_assert_false(clawt_ipc_frame_is_error(assigned));
+    g_assert_cmpstr(clawt_task_get_reviewer(clawt_task_manager_get(
+                        tasks, created_task_id(created))), ==, "beta");
+
+    bogus = request(&fixture, "task.create",
+                    "{\"prompt\":\"bogus\",\"review\":\"ghost\"}");
+    g_assert_true(clawt_ipc_frame_is_error(bogus));
+
+    lead = request(&fixture, "task.create",
+                   "{\"prompt\":\"lead\",\"review\":\"lead\"}");
+    g_assert_true(clawt_ipc_frame_is_error(lead));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+                                json_node_get_object(lead), "error"),
+                            "no assignee"));
+
+    /* No review given: the assignee's review_by, at assignment. */
+    plain = request(&fixture, "task.create", "{\"prompt\":\"plain\"}");
+    g_assert_null(clawt_task_get_reviewer(clawt_task_manager_get(
+                      tasks, created_task_id(plain))));
+    assign_plain = g_strdup_printf("{\"task\":\"%s\",\"agent\":\"alpha\"}",
+                                   created_task_id(plain));
+    plain_assigned = request(&fixture, "task.assign", assign_plain);
+    g_assert_false(clawt_ipc_frame_is_error(plain_assigned));
+    g_assert_cmpstr(clawt_task_get_reviewer(clawt_task_manager_get(
+                        tasks, created_task_id(plain))), ==, "beta");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19281,6 +19366,8 @@ main(int argc, char *argv[])
                     test_a_malformed_routine_save_is_refused);
     g_test_add_func("/daemon/a-named-hold-is-never-safe-to-restart",
                     test_a_named_hold_is_never_safe_to_restart);
+    g_test_add_func("/daemon/a-backlog-task-keeps-its-reviewer",
+                    test_a_backlog_task_keeps_its_reviewer);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

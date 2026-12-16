@@ -1387,7 +1387,48 @@ clawt_daemon_handle_task(
          * Who reviews it: the operator's `review`, else the assignee's
          * agents.review_by.  The delegator here is the operator, so
          * `delegator` is the operator too.
+         *
+         * A backlog task keeps the `review` it was given: it used to be
+         * resolved only with an assignee, so a backlog task's review was
+         * dropped and its result accepted unreviewed (VENTURE #449).
+         * Named outright it is checked now; `lead` is whose lead, which
+         * a task with nobody on it cannot say, so it is refused rather
+         * than meaning no review.  With no `review`, the assignee's
+         * review_by applies when it is assigned (task.assign).
          */
+        if (agent == NULL && clawt_ipc_payload_string(payload, "review") != NULL) {
+            const gchar *spec = clawt_ipc_payload_string(payload, "review");
+            g_autofree gchar *reviewer = NULL;
+
+            if (g_strcmp0(spec, "lead") == 0) {
+                clawt_task_manager_cancel(self->tasks,
+                                          clawt_task_get_id(task),
+                                          "review lead needs an assignee",
+                                          "user");
+                return clawt_ipc_error_new(request,
+                    CLAWT_ERROR_INVALID_ARGUMENT,
+                    "--review lead means the assignee's lead, and a backlog "
+                    "task has no assignee yet; give --agent, or name the "
+                    "reviewer");
+            }
+
+            reviewer = clawt_task_resolve_reviewer(self->config, spec, "user",
+                                                   NULL, &error);
+
+            if (error != NULL) {
+                clawt_task_manager_cancel(self->tasks,
+                                          clawt_task_get_id(task),
+                                          error->message, "user");
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+            }
+
+            if (reviewer != NULL) {
+                clawt_task_set_reviewer(task, reviewer);
+                clawt_task_manager_save(self->tasks, task, NULL);
+            }
+        }
+
         if (agent != NULL) {
             const gchar *spec = clawt_ipc_payload_string(payload, "review");
             g_autofree gchar *reviewer = NULL;
@@ -1607,11 +1648,40 @@ clawt_daemon_handle_task(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no agent by that name");
 
+        /*
+         * Nobody does what they review.  A backlog task can carry its
+         * reviewer from the create (VENTURE #449).
+         */
+        task = clawt_task_manager_get(self->tasks, task_id);
+        if (task != NULL &&
+            g_strcmp0(clawt_task_get_reviewer(task), agent) == 0)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "that agent reviews this task, so it "
+                                       "cannot also do it");
+
         if (!clawt_task_manager_assign(self->tasks, task_id, agent, "user",
                                        &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         task = clawt_task_manager_get(self->tasks, task_id);
+
+        /*
+         * A task given no reviewer when it was made takes its new
+         * assignee's agents.review_by, as one assigned at create does.
+         */
+        if (task != NULL && clawt_task_get_reviewer(task) == NULL) {
+            ClawtAgentConfig *to = clawt_config_get_agent(self->config, agent);
+            const gchar *spec = (to != NULL)
+                ? clawt_agent_config_get_string(to, "review_by") : NULL;
+            g_autoptr(GError) review_error = NULL;
+            g_autofree gchar *reviewer = clawt_task_resolve_reviewer(
+                self->config, spec, "user", agent, &review_error);
+
+            if (reviewer != NULL) {
+                clawt_task_set_reviewer(task, reviewer);
+                clawt_task_manager_save(self->tasks, task, NULL);
+            }
+        }
 
         if (!clawt_daemon_deliver_operator_task(self, task, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
