@@ -1179,6 +1179,17 @@ clawt_daemon_handle_misc(
                                        "this daemon keeps no decisions");
 
         /*
+         * Refused here, in words: the store's precondition returns FALSE
+         * without an error, and the answer below read its message -- a
+         * request with no payload, or a decision that is not a string,
+         * crashed the daemon (VENTURE #445).
+         */
+        if (id == NULL || *id == '\0')
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "dismissing needs a decision: "
+                                       "\"decision\", its id");
+
+        /*
          * Read before it is dismissed, because the turn budget it was
          * holding has to be released and only the record says whose turn
          * that was.  A dismissal that did not release would leave the
@@ -1190,7 +1201,10 @@ clawt_daemon_handle_misc(
         if (!clawt_decision_store_dismiss(self->decisions, id,
                                           &dismiss_error))
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                       dismiss_error->message);
+                                       dismiss_error != NULL
+                                       ? dismiss_error->message
+                                       : "that decision could not be "
+                                         "dismissed");
 
         if (dismissed != NULL) {
             /* settle() releases its own hold; anything else is released here. */

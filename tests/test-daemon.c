@@ -191,6 +191,55 @@ request(Fixture *fixture, const gchar *kind, const gchar *payload_json)
     return clawt_daemon_handle_request(fixture->daemon, frame);
 }
 
+/*
+ * Sends @kind with each payload in @payloads (NULL-ended; the first may
+ * be NULL itself, for no payload at all -- @n counts them) and asserts
+ * every one is an error reply naming @expect, and that the daemon still
+ * answers afterwards.  For the requests whose handler read an unset
+ * GError from a store's g_return_val_if_fail() and crashed (VENTURE
+ * #445, #446).
+ */
+static void
+assert_malformed_refused(Fixture *fixture, const gchar *kind,
+                         const gchar *const *payloads, gsize n,
+                         const gchar *expect)
+{
+    g_autoptr(JsonNode) status = NULL;
+    gsize i;
+
+    for (i = 0; i < n; i++) {
+        g_autoptr(JsonNode) reply = request(fixture, kind, payloads[i]);
+
+        g_test_message("%s %s", kind,
+                       payloads[i] != NULL ? payloads[i] : "(no payload)");
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        g_assert_nonnull(strstr(json_object_get_string_member(
+                                    json_node_get_object(reply), "error"),
+                                expect));
+    }
+
+    status = request(fixture, "control.status", NULL);
+    g_assert_false(clawt_ipc_frame_is_error(status));
+}
+
+/* VENTURE #445: decision.dismiss with no string "decision". */
+static void
+test_a_malformed_decision_dismiss_is_refused(void)
+{
+    static const gchar *const payloads[] = {
+        NULL, "null", "\"decision\"", "[]", "{}",
+        "{\"decision\":7}", "{\"decision\":null}", "{\"decision\":\"\"}",
+        "{\"decision\":{}}"
+    };
+    Fixture fixture = { 0 };
+
+    fixture_setup(&fixture, NULL);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    assert_malformed_refused(&fixture, "decision.dismiss", payloads,
+                             G_N_ELEMENTS(payloads), "needs a decision");
+    fixture_teardown(&fixture);
+}
+
 /* ── Starting up ─────────────────────────────────────────────────── */
 
 static void
@@ -19137,6 +19186,8 @@ main(int argc, char *argv[])
                     test_avatar_io_keeps_the_loop);
     g_test_add_func("/daemon/an-import-keeps-the-loop",
                     test_an_import_keeps_the_loop);
+    g_test_add_func("/daemon/malformed/decision-dismiss",
+                    test_a_malformed_decision_dismiss_is_refused);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);
