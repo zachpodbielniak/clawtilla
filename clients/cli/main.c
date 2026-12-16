@@ -5687,30 +5687,53 @@ cmd_room(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "create") == 0) {
-        const gchar *members = NULL;
+        g_autoptr(GString) members = g_string_new(NULL);
         gint i;
 
         if (argc < 4) {
             g_printerr("Usage: clawtilla room create <room> "
-                       "[--members a,b]\n");
+                       "[MEMBER...] [--members a,b]\n");
             return EXIT_FAILURE;
         }
 
-        for (i = 4; i + 1 < argc; i++) {
-            if (g_strcmp0(argv[i], "--members") == 0)
-                members = argv[i + 1];
+        /*
+         * Members positionally, with --members, or both.  Positional
+         * members were dropped without a word, so `room create r1 alpha
+         * beta` made a room with neither (VENTURE #451); anything else
+         * that looks like a flag is refused rather than dropped too.
+         */
+        for (i = 4; i < argc; i++) {
+            const gchar *word = argv[i];
+
+            if (g_strcmp0(word, "--members") == 0) {
+                if (i + 1 >= argc) {
+                    g_printerr("clawtilla: --members needs a list\n");
+                    return EXIT_FAILURE;
+                }
+                word = argv[++i];
+            } else if (g_str_has_prefix(word, "-")) {
+                g_printerr("clawtilla: room create does not take %s\n",
+                           word);
+                return EXIT_FAILURE;
+            }
+
+            if (members->len > 0)
+                g_string_append_c(members, ',');
+            g_string_append(members, word);
         }
 
         reply = call(client, "room.create",
-                     build_payload("room", argv[3], "members", members,
+                     build_payload("room", argv[3], "members",
+                                   members->len > 0 ? members->str : NULL,
                                    NULL));
 
         return (reply != NULL) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (g_strcmp0(verb, "add") == 0) {
-        if (argc < 5) {
-            g_printerr("Usage: clawtilla room add <room> <agent>\n");
+        if (argc != 5) {
+            g_printerr("Usage: clawtilla room add <room> <agent>  (one agent "
+                       "at a time)\n");
             return EXIT_FAILURE;
         }
 

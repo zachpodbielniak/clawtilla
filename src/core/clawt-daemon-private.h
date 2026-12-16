@@ -3303,6 +3303,15 @@ JsonNode *clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
                                     JsonObject *payload);
 
 /*
+ * Whether @member may be put in a room: a valid id naming an agent this
+ * fleet has (daemon-room.c, VENTURE #451).  The one check room.create,
+ * room.add and an agent's clawtilla_create_room all make.
+ */
+gboolean clawt_daemon_room_member_ok(ClawtDaemon  *self,
+                                     const gchar  *member,
+                                     GError      **error);
+
+/*
  * A test hook: the podman binary agent.rename runs for an agent's own
  * container, instead of the one on PATH, so a test can answer as podman
  * without one; %NULL for the real one.  Only the rename reads it.

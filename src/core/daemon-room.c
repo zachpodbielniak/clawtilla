@@ -103,6 +103,26 @@ clawt_daemon_create_room(ClawtDaemon  *self,
         return NULL;
     }
 
+    /*
+     * Every member is an agent this fleet has, before anything is
+     * written.  room.create took any string, so a room collected members
+     * that did not exist -- an id that is no id at all written into the
+     * config -- and an agent created later under one of those names
+     * started out in rooms nobody had put it in (VENTURE #451).
+     */
+    if (members != NULL) {
+        g_auto(GStrv) parts = g_strsplit(members, ",", -1);
+        gsize i;
+
+        for (i = 0; parts[i] != NULL; i++) {
+            const gchar *member = g_strstrip(parts[i]);
+
+            if (*member != '\0' &&
+                !clawt_daemon_room_member_ok(self, member, error))
+                return NULL;
+        }
+    }
+
     if (!clawt_config_add_room(self->config, room_id, name, members, error))
         return NULL;
 
@@ -136,6 +156,31 @@ clawt_daemon_create_room(ClawtDaemon  *self,
     clawt_event_bus_emit(self->bus, "room.created", room_id);
 
     return room;
+}
+
+gboolean
+clawt_daemon_room_member_ok(ClawtDaemon  *self,
+                            const gchar  *member,
+                            GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (member == NULL || !clawt_is_valid_id(member)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not an agent id; ids hold only letters, "
+                    "digits, '-' and '_'", member != NULL ? member : "");
+        return FALSE;
+    }
+
+    if (self->agents == NULL ||
+        clawt_agent_manager_get(self->agents, member) == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no agent called '%s'; nothing was changed",
+                    member);
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 /* ── Read marks ──────────────────────────────────────────────────── */
@@ -968,6 +1013,10 @@ clawt_daemon_handle_room(
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which agent should be added?");
+
+        /* The same check a create makes (VENTURE #451). */
+        if (!clawt_daemon_room_member_ok(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         /*
          * And not into a conversation that is derived rather than

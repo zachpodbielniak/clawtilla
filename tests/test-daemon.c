@@ -11756,6 +11756,69 @@ test_a_refused_task_create_makes_nothing(void)
 }
 
 /*
+ * VENTURE #451: room.create and room.add took any string as a member --
+ * an agent that does not exist, an id that is no id -- and wrote it to
+ * the config.  Each is refused now and nothing changes; real members
+ * still work.
+ */
+static void
+test_a_room_takes_only_real_agents(void)
+{
+    static const gchar *const refused[] = {
+        "{\"room\":\"r2\",\"members\":\"alpha,ghost\"}",
+        "{\"room\":\"r3\",\"members\":\"alpha,Not An Id\"}"
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) made = NULL;
+    g_autoptr(JsonNode) phantom = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *after = NULL;
+    ClawtConfig *config;
+    ClawtRoom *room;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    config = clawt_daemon_get_config(fixture.daemon);
+
+    made = request(&fixture, "room.create",
+                   "{\"room\":\"r1\",\"members\":\"alpha,beta\"}");
+    g_assert_false(clawt_ipc_frame_is_error(made));
+    room = clawt_room_manager_get(clawt_daemon_get_rooms(fixture.daemon),
+                                  "r1");
+    g_assert_true(clawt_room_has_member(room, "alpha"));
+    g_assert_true(clawt_room_has_member(room, "beta"));
+
+    before = clawt_config_to_string(config);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        g_autoptr(JsonNode) reply = request(&fixture, "room.create",
+                                            refused[i]);
+
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+    }
+
+    phantom = request(&fixture, "room.add",
+                      "{\"room\":\"r1\",\"agent\":\"phantom\"}");
+    g_assert_true(clawt_ipc_frame_is_error(phantom));
+    g_assert_false(clawt_room_has_member(room, "phantom"));
+
+    after = clawt_config_to_string(config);
+    g_assert_cmpstr(after, ==, before);
+    g_assert_null(clawt_room_manager_get(clawt_daemon_get_rooms(
+                                             fixture.daemon), "r2"));
+
+    added = request(&fixture, "room.add",
+                    "{\"room\":\"r1\",\"agent\":\"gamma\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+    g_assert_true(clawt_room_has_member(room, "gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * VENTURE #441: agent.import copied the whole workspace inside the
  * handler, on the daemon's context; a large one held the loop past the
  * watchdog.  With the import's work slowed to 1.5 s, over the real
@@ -19407,6 +19470,8 @@ main(int argc, char *argv[])
                     test_a_backlog_task_keeps_its_reviewer);
     g_test_add_func("/daemon/a-refused-task-create-makes-nothing",
                     test_a_refused_task_create_makes_nothing);
+    g_test_add_func("/daemon/a-room-takes-only-real-agents",
+                    test_a_room_takes_only_real_agents);
     g_test_add_func("/daemon/a-huge-message-does-not-hold-the-loop",
                     test_a_huge_message_does_not_hold_the_loop);
     g_test_add_func("/daemon/an-agent-is-renamed", test_an_agent_is_renamed);

@@ -111,7 +111,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | `clawtilla mailbox ack <agent> <item>` / `requeue <agent> <item>` | settle or retry one item |
 | `clawtilla mailbox purge <agent>` | drop expired items |
 | `clawtilla room list` | rooms and members |
-| `clawtilla room create <room> [--members a,b]` | make a group room |
+| `clawtilla room create <room> [MEMBER...] [--members a,b]` | make a group room; every member must be an existing agent id (refused otherwise, nothing written). `room add <room> <agent>` takes one agent, checked the same way |
 | `clawtilla room add <room> <agent>` | add a member |
 | `clawtilla room history <room> [--ids]` | its transcript, reactions under each message; `--ids` prefixes message ids |
 | `clawtilla room react <room> <message-id> <emoji\|:shortcode:> [--remove]` | put an emoji reaction on a message, or take it back (0.83.0) |
