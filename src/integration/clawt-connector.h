@@ -59,6 +59,15 @@ G_BEGIN_DECLS
 #define CLAWT_HIGGSFIELD_MCP_URL "https://mcp.higgsfield.ai/mcp"
 
 /**
+ * CLAWT_TUBEALFRED_MCP_URL:
+ *
+ * TubeAlfred's hosted MCP server, the one thing the built-in `tubealfred`
+ * catalogue entry names: read-only YouTube data, its sign-in discovered
+ * from the server.
+ */
+#define CLAWT_TUBEALFRED_MCP_URL "https://mcp.tubealfred.com/"
+
+/**
  * clawt_connector_name_for_url:
  * @url: a remote MCP server's URL
  *
@@ -196,6 +205,27 @@ typedef struct {
     const gchar *const       *identity_keys;
     const gchar              *identity_note;
 } ClawtConnectorInfo;
+
+/**
+ * clawt_connector_sign_in_scopes:
+ * @info: (nullable): the connector's catalogue entry
+ * @configured: (nullable): the scopes the connector's own configuration
+ *   names
+ *
+ * The scopes a sign-in whose endpoints are discovered asks for, and
+ * registers its client for: @configured, else the catalogue entry's own,
+ * else %NULL -- which leaves the choice to the server's protected-resource
+ * metadata.
+ *
+ * The entry comes before the server because the server lists what it
+ * needs, not what a long-lived client does: TubeAlfred publishes
+ * `youtube.read` alone, and a sign-in that asked for only that received
+ * no refresh token, so its one-hour token could not be renewed.
+ *
+ * Returns: (transfer none) (nullable): the scopes, space-separated
+ */
+const gchar *clawt_connector_sign_in_scopes(const ClawtConnectorInfo *info,
+                                            const gchar              *configured);
 
 /**
  * clawt_connector_catalog_load:

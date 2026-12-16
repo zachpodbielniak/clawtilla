@@ -1537,6 +1537,125 @@ test_higgsfield_is_discovered_and_kept_in_a_header(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * TubeAlfred (VENTURE #425) is compiled in the way higgsfield is: it
+ * names its server and no endpoints, so the sign-in is discovered and
+ * nothing copied here can go stale.  It names its scopes as well, and
+ * must keep offline_access among them -- the server publishes
+ * youtube.read alone, its access tokens last an hour, and a refresh
+ * token comes only with offline_access.  Its credential, signed in or a
+ * pasted team API key alike, reaches the Authorization header and
+ * nothing else.
+ */
+static void
+test_tubealfred_is_discovered_and_kept_in_a_header(void)
+{
+    gsize n = 0;
+    const ClawtConnectorInfo *builtin = clawt_connector_catalog_builtin(&n);
+    const ClawtConnectorInfo *tubealfred = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-tubealfred-XXXXXX", NULL);
+    g_autofree gchar *yaml = NULL;
+    g_auto(GStrv) scopes = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    ClawtIntegrationConfig *instance;
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
+    g_autoptr(ClawtConnectorPlan) plan = NULL;
+    gsize i;
+
+    for (i = 0; i < n; i++)
+        if (g_strcmp0(builtin[i].id, "tubealfred") == 0)
+            tubealfred = &builtin[i];
+
+    g_assert_nonnull(tubealfred);
+    g_assert_cmpint(tubealfred->auth, ==, CLAWT_CONNECTOR_AUTH_PKCE);
+    g_assert_null(tubealfred->auth_url);
+    g_assert_null(tubealfred->token_url);
+    g_assert_null(tubealfred->server_command);
+    g_assert_cmpstr(tubealfred->server_url, ==, CLAWT_TUBEALFRED_MCP_URL);
+    g_assert_cmpstr(tubealfred->category, ==, "Research");
+
+    g_assert_nonnull(tubealfred->scopes);
+    scopes = g_strsplit(tubealfred->scopes, " ", -1);
+    g_assert_true(g_strv_contains((const gchar *const *)scopes,
+                                  "youtube.read"));
+    g_assert_true(g_strv_contains((const gchar *const *)scopes,
+                                  "offline_access"));
+
+    {
+        g_autofree gchar *named =
+            clawt_connector_name_for_url(CLAWT_TUBEALFRED_MCP_URL);
+
+        g_assert_cmpstr(named, ==, "tubealfred");
+    }
+
+    yaml = g_strdup_printf(
+        "daemon:\n"
+        "  state_dir: \"%s/state\"\n"
+        "integrations:\n"
+        "  - name: yt\n"
+        "    type: connector\n"
+        "    provider: tubealfred\n",
+        dir);
+
+    config = clawt_config_load_from_string(yaml, &error);
+    g_assert_no_error(error);
+
+    instance = clawt_config_get_integration(config, "yt");
+    g_assert_nonnull(instance);
+
+    binding = clawt_integration_binding_for_instance(
+        instance, clawt_integration_find("connector"), NULL);
+
+    plan = clawt_connector_plan_new(tubealfred, binding, "ta_k3ysecret",
+                                    &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpstr(plan->url, ==, CLAWT_TUBEALFRED_MCP_URL);
+    g_assert_cmpstr(plan->header_name, ==, "Authorization");
+    g_assert_cmpstr(plan->header_value, ==, "Bearer ta_k3ysecret");
+    g_assert_null(plan->argv);
+    g_assert_false(argv_contains(plan->argv, "ta_k3ysecret"));
+    g_assert_null(plan->envp);
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * The order a discovered sign-in's scopes come in: the instance's own,
+ * then the catalogue entry's, then nothing -- which leaves them to the
+ * server.  The entry's were once skipped on that path, so TubeAlfred's
+ * offline_access was never asked for.
+ */
+static void
+test_sign_in_scopes_come_from_the_instance_then_the_entry(void)
+{
+    gsize n = 0;
+    const ClawtConnectorInfo *builtin = clawt_connector_catalog_builtin(&n);
+    const ClawtConnectorInfo *tubealfred = NULL;
+    const ClawtConnectorInfo *higgsfield = NULL;
+    gsize i;
+
+    for (i = 0; i < n; i++) {
+        if (g_strcmp0(builtin[i].id, "tubealfred") == 0)
+            tubealfred = &builtin[i];
+        if (g_strcmp0(builtin[i].id, "higgsfield") == 0)
+            higgsfield = &builtin[i];
+    }
+
+    g_assert_nonnull(tubealfred);
+    g_assert_nonnull(higgsfield);
+
+    g_assert_cmpstr(clawt_connector_sign_in_scopes(tubealfred, "mine"), ==,
+                    "mine");
+    g_assert_cmpstr(clawt_connector_sign_in_scopes(tubealfred, NULL), ==,
+                    "youtube.read offline_access");
+    g_assert_cmpstr(clawt_connector_sign_in_scopes(tubealfred, ""), ==,
+                    "youtube.read offline_access");
+    g_assert_null(clawt_connector_sign_in_scopes(higgsfield, NULL));
+    g_assert_null(clawt_connector_sign_in_scopes(NULL, NULL));
+}
+
 /* ── What a connector's credential is doing ──────────────────────── */
 
 /*
@@ -1651,6 +1770,10 @@ main(int argc, char *argv[])
                     test_the_credential_goes_in_the_environment_not_the_argv);
     g_test_add_func("/connector/higgsfield",
                     test_higgsfield_is_discovered_and_kept_in_a_header);
+    g_test_add_func("/connector/tubealfred",
+                    test_tubealfred_is_discovered_and_kept_in_a_header);
+    g_test_add_func("/connector/sign-in-scopes",
+                    test_sign_in_scopes_come_from_the_instance_then_the_entry);
     g_test_add_func("/connector/credential-in-header",
                     test_a_header_connector_puts_it_in_a_header);
     g_test_add_func("/connector/integration-overrides-catalogue",

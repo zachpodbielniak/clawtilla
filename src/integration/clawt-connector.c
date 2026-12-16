@@ -256,6 +256,46 @@ static const ClawtConnectorInfo builtin[] = {
       NULL, NULL, NULL },
 
     /*
+     * Public YouTube data for any agent the operator grants it --
+     * transcripts, comments, search, channels, playlists and Shorts --
+     * through TubeAlfred's hosted MCP server (VENTURE #425).  Read-only:
+     * nothing it offers can publish, edit or delete.
+     *
+     * Like higgsfield it names the server and no endpoints, so the
+     * sign-in is discovered (RFC 9728, 8414, 7591): TubeAlfred publishes
+     * all three, a public PKCE client and revocation, and a person
+     * approves it with a Google account in the browser.  Unlike
+     * higgsfield it names its scopes, because the server lists only
+     * `youtube.read` and its access tokens last an hour -- a refresh
+     * token comes only with `offline_access`, so without asking for it
+     * the daemon could not renew the sign-in it holds
+     * (clawt_connector_sign_in_scopes()).
+     *
+     * TubeAlfred also takes a team API key as a bearer header from
+     * developer clients; `clawtilla connector key` stores one for any
+     * connector, and it travels in the same Authorization header, so a
+     * host where a browser sign-in is awkward needs no second entry.
+     * Either way the credential stays in secrets.dir and reaches an
+     * agent only through the relay.  Closed and paid: docs/tubealfred.org.
+     */
+    { "tubealfred", "TubeAlfred",
+      "Public YouTube data, read-only: transcripts, comments, search, "
+      "channels and playlists; paid, most calls spend a credit.",
+      "Research",
+      CLAWT_CONNECTOR_AUTH_PKCE,
+      NULL, NULL, NULL,
+      "youtube.read offline_access",
+      "nothing to register: the server signs you in with a Google "
+      "account; or paste a team API key from "
+      "https://tubealfred.com/app/api-keys with `clawtilla connector key`",
+      "https://tubealfred.com/auth.md",
+      NULL,
+      NULL, NULL, CLAWT_TUBEALFRED_MCP_URL,
+      NULL,
+      CLAWT_CREDENTIAL_PLACEMENT_HEADER, "Authorization", "Bearer %s",
+      NULL, NULL, NULL },
+
+    /*
      * The two that make the catalogue open rather than closed.
      *
      * Most MCP servers are not behind OAuth at all -- they want a key
@@ -1075,6 +1115,19 @@ clawt_connector_state_tone(ClawtConnectorState state)
     }
 
     return "neutral";
+}
+
+const gchar *
+clawt_connector_sign_in_scopes(const ClawtConnectorInfo *info,
+                               const gchar              *configured)
+{
+    if (configured != NULL && *configured != '\0')
+        return configured;
+
+    if (info != NULL && info->scopes != NULL && *info->scopes != '\0')
+        return info->scopes;
+
+    return NULL;
 }
 
 gchar *

@@ -13,7 +13,7 @@
 
 Higgsfield is a hosted service that runs some fifty image and video models behind one account.  clawtilla ships it as a first-party connector: any agent granted it gets Higgsfield's tools, and clawtilla holds the sign-in.  The office's asset steward is one user of it (see [[file:office.org][office.org]]); a marketing agent making a thumbnail, or a chief illustrating a report, are others.  Nothing about it is specific to the office.
 
-It is the one closed service clawtilla offers out of the box, and it costs money on every call.  Read [[#terms][What you are agreeing to]] before you connect it.
+It is one of two closed services clawtilla offers out of the box (the other is [[file:tubealfred.org][TubeAlfred]]), and it costs money on every call.  Read [[#terms][What you are agreeing to]] before you connect it.
 
 ** Connecting it
 :PROPERTIES:

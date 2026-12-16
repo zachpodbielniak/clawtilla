@@ -198,6 +198,15 @@ A URL with no ~--provider~ is the built-in ~remote~ entry (the first in every cl
 
 Three things win over anything a server publishes, because each is a decision somebody made: a catalogue entry that names ~auth_url~ and ~token_url~ (every built-in OAuth provider does), a ~client_id~ on the integration, and ~connectors.discovery: false~, which turns the whole chain off.  ~clawt_mcp_auth_plan()~ is that decision as a pure function, and =tests/test-mcp-auth.c= walks it.
 
+**** Which scopes it asks for
+:PROPERTIES:
+:CUSTOM_ID: discovered-scopes
+:END:
+
+In this order, the first that names any: ~scopes:~ on the connector itself, then the catalogue entry's own ~scopes~, then the server's protected-resource ~scopes_supported~.  The same scopes go into the RFC 7591 registration and the authorization request, so a client is never registered for less than it then asks for -- a strict server refuses that with =invalid_scope=.  The discovered metadata is kept as the server published it.
+
+The entry comes before the server because a server lists what it needs, not what a long-lived client does.  TubeAlfred publishes ~youtube.read~ alone and issues a refresh token only for ~offline_access~, so its entry names both ([[file:tubealfred.org::#offline-access][tubealfred.org]]); before 0.92.4 the entry's scopes were skipped on this path, and its one-hour token came with nothing to renew it by.  An entry with no ~scopes~ -- ~remote~, ~higgsfield~ -- still takes the server's.  ~clawt_connector_sign_in_scopes()~ is the order as one function, and =tests/test-connector-sign-in.c= runs all three cases through the daemon against a mock server.
+
 Discovery happens when somebody asks for a sign-in -- ~connector connect~, the Sign in button, or adding a connector by URL in any client, which asks straight away -- and never at daemon start.  To ask without signing in:
 
 #+begin_src bash
@@ -358,11 +367,21 @@ clawtilla connector add weather --provider api-key \
 
 *** Higgsfield
 
-~higgsfield~ is compiled in and names only its server, =https://mcp.higgsfield.ai/mcp=: the sign-in is discovered from it, exactly as for a ~remote~ connector, so nothing is registered in a console and no endpoint is copied here to go stale.  It is the one closed, paid service in the table -- every call spends credits -- so [[file:higgsfield.org][higgsfield.org]] has the terms, the approval rule worth adding, and how its asynchronous jobs work.
+~higgsfield~ is compiled in and names only its server, =https://mcp.higgsfield.ai/mcp=: the sign-in is discovered from it, exactly as for a ~remote~ connector, so nothing is registered in a console and no endpoint is copied here to go stale.  It is one of two closed, paid services in the table -- every call spends credits -- so [[file:higgsfield.org][higgsfield.org]] has the terms, the approval rule worth adding, and how its asynchronous jobs work.
 
 #+begin_src bash
 clawtilla connector add hf --provider higgsfield --scope selected --agents designer
 clawtilla connector connect hf
+#+end_src
+
+*** TubeAlfred
+
+~tubealfred~ is compiled in the same way and names only its server, =https://mcp.tubealfred.com/=: 34 read-only tools over public YouTube data -- transcripts, comments, search, channels, playlists and Shorts.  The sign-in is discovered, and the entry names its scopes, ~youtube.read offline_access~, because the server lists only the first and its one-hour tokens are renewable only with the second (see [[#discovered-scopes][Which scopes it asks for]]).  A team API key from TubeAlfred's dashboard works too, pasted with ~connector key~; both go out as =Authorization: Bearer=.  It is the other closed, paid service in the table -- most calls spend a credit, comments at least five -- so [[file:tubealfred.org][tubealfred.org]] has the costs, the terms, the approval rule worth adding and what to do when a video has no captions.
+
+#+begin_src bash
+clawtilla connector add yt --provider tubealfred --scope selected --agents researcher
+clawtilla connector connect yt        # Google sign-in in the browser
+clawtilla connector key yt            # or: paste a team API key (stdin)
 #+end_src
 
 ** VENTURE, and the writes it holds back

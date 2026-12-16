@@ -2,7 +2,7 @@
 
 A connector is an account (GitHub, a self-hosted GitLab, Notion, VENTURE, Higgsfield) whose credential clawtilla holds. Agents get the service's tools through a relay; they never get the token. It is the `connector` integration type, so scope, `per_agent` and `integration set` work as in [integrations.md](integrations.md). Keys: [config-keys.md](config-keys.md) (`connectors.*`, `integrations.*`). VENTURE's task mirror is in [grok-and-venture.md](grok-and-venture.md); approval rules in [security.md](security.md).
 
-Source docs: docs/connectors.org, docs/higgsfield.org, docs/venture-setup.org; packs in data/connectors.d/.
+Source docs: docs/connectors.org, docs/higgsfield.org, docs/tubealfred.org, docs/venture-setup.org; packs in data/connectors.d/.
 
 ## Hard rules for an agent doing this
 
@@ -54,7 +54,7 @@ After granting a connector, the agent's CLI reads its tool list at session start
 | auth code + PKCE | provider lacks device grant | register redirect `http://127.0.0.1:8765/callback` (`connectors.redirect_port`); listener is loopback only; only the newest sign-in waits; 10 min |
 | discovered (remote MCP) | `--url`, no endpoints in catalogue | RFC 9728 protected-resource -> RFC 8414 metadata -> RFC 7591 dynamic registration (as `connectors.client_name`), PKCE S256 + RFC 8707 `resource`; registration kept in `secrets.dir/connector-auth/<name>.json` |
 
-clawtilla ships no OAuth client ids; `connector catalog` says where to register (`client_id_help`). Discovery refuses redirects on every leg, plain http except loopback-from-loopback, documents about another resource/issuer, no S256, documents over 64 KiB. Catalogue `auth_url`/`token_url`, a configured `client_id`, and `connectors.discovery: false` always win over what a server publishes. A remote server answering 401 gets the relay's own refusal ("needs a sign-in ... Do not retry"), the daemon records it (`connector.unauthorized`), and every client shows *Sign in*. Credentialed HTTP never follows a redirect: set `url` to where it points.
+clawtilla ships no OAuth client ids; `connector catalog` says where to register (`client_id_help`). Discovery refuses redirects on every leg, plain http except loopback-from-loopback, documents about another resource/issuer, no S256, documents over 64 KiB. Catalogue `auth_url`/`token_url`, a configured `client_id`, and `connectors.discovery: false` always win over what a server publishes. Scopes asked for (and registered for), first that names any: the connector's own `scopes:`, then the catalogue entry's `scopes`, then the server's `scopes_supported` (since 0.92.4; before it the entry's were skipped, so a server listing too little -- TubeAlfred without `offline_access` -- gave a token with no refresh). `clawtilla connector refresh NAME` failing with "the provider issued nothing to renew with" means no refresh token was issued. A remote server answering 401 gets the relay's own refusal ("needs a sign-in ... Do not retry"), the daemon records it (`connector.unauthorized`), and every client shows *Sign in*. Credentialed HTTP never follows a redirect: set `url` to where it points.
 
 Renewal: the daemon renews within `connectors.refresh_margin_seconds` of expiry on its own timer. `expires_in` is stored as absolute `expires_at`. Requested `scopes` are never overwritten by granted ones (`granted_scopes` on `connector.list`); an empty refresh token never overwrites a good one.
 
@@ -112,6 +112,23 @@ clawtilla connector connect hf        # human signs in with their Higgsfield acc
 - Generations are jobs: `estimate_image_cost` (free, returns `quote_ref`) -> `generate_image` with `{"params": {"ref": "quote:..."}}` -> `job_status` (`jobId`, camel case; `sync: true` waits) -> fetch `results.rawUrl` into the exchange dir or workspace. Never resubmit a slow job (charged twice). `balance` is free.
 - Two billing roads for the office's own character generation (`office.asset_api`): `higgsfield-mcp` = this connector's SSO sign-in, billed to the account's app credits; `higgsfield` = the REST API with a console key pair stored by the human via `clawtilla office api-key higgsfield`, billed to a separate API balance (empty balance: `HTTP 403 not_enough_credits`). Choose the one the money is in. `office.asset_model` names models per road (they differ). Details: office-custodial.md.
 - Terms: proprietary; outputs may train their models below enterprise; free tier watermarked.
+
+## TubeAlfred (closed, paid, read-only YouTube)
+
+```bash
+clawtilla connector add yt --provider tubealfred --scope selected --agents researcher \
+    --tools youtube_search_query,youtube_url_resolve,youtube_video_get,youtube_video_transcript,youtube_comments_list
+clawtilla connector connect yt        # human signs in with Google and approves; or:
+clawtilla connector key yt            # human pastes a team API key from tubealfred.com/app/api-keys (stdin)
+clawtilla connector refresh yt        # check: succeeds only if a refresh token was issued
+```
+
+- Server `https://mcp.tubealfred.com/`, 34 read-only tools (`youtube_*`: video, transcript, comments/replies, search/trending, channel, playlist, url resolve, batch). Nothing can upload, edit or delete; no Studio analytics.
+- Sign-in discovered; the entry asks for `youtube.read offline_access` (tokens last 1 h; the refresh token needs `offline_access`). An API key and a sign-in both go out as `Authorization: Bearer`; credential in `secrets.dir/connectors/yt/token.json`, never in config, `.mcp.json`, env or argv.
+- Costs (team wallet, 50 free credits/month, then paid): most calls 1 credit; transcript 1, **free when there are no captions**; comments/replies 1 per 20 with a 100-comment minimum (**at least 5 a call**), free when empty; batch 1 per resolved id (max 50); every failure free. One question is usually several calls (search + a transcript each).
+- Put `mcp__clawtilla-yt__*=ask` on every agent but the researcher, and at least `mcp__clawtilla-yt__youtube_comments_*=ask` / `..._youtube_replies_*=ask` on the researcher.
+- No transcript = no accessible captions, or a private/restricted video: not charged, do not retry; use details or comments instead. HTTP 429 = over 60 requests/min per credential: honour `Retry-After`. Out of credits: report it; nothing in clawtilla adds credits, and do not tell anyone to buy credits for a non-credit error.
+- Terms: proprietary SaaS (the second closed service in the catalogue, after Higgsfield). Google account required; a person approves the sign-in.
 
 ## VENTURE (self-hosted ERP/CRM)
 

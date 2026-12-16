@@ -1,0 +1,150 @@
+#+title: TubeAlfred
+#+description: Read-only YouTube data for any agent -- transcripts, comments, search, channels and playlists -- through TubeAlfred's hosted MCP server
+#+authors: Zach Podbielniak
+#+categories: software documentation
+#+created: [2026-12-16 Wed]
+#+updated: [2026-12-16 Wed]
+#+version: 0.1.0
+
+* TubeAlfred
+:PROPERTIES:
+:CUSTOM_ID: tubealfred
+:END:
+
+TubeAlfred is a hosted service that reads public YouTube data: video details, available transcripts, comments and replies, search, channels, playlists, Shorts and trending lists.  clawtilla ships it as a built-in connector: any agent granted it gets TubeAlfred's 34 tools, and clawtilla holds the credential.  A research agent summarising a talk, a marketing agent reading what a channel's audience says, or a chief checking what was said in a video somebody linked are the uses it is for.
+
+It is read-only.  Nothing it offers can upload, publish, edit or delete anything on YouTube, and it cannot see private YouTube Studio analytics.
+
+It is a closed, paid service, the second clawtilla offers out of the box (the other is [[file:higgsfield.org][Higgsfield]]), and most calls spend a credit.  Read [[#terms][What you are agreeing to]] and [[#costs][What a call costs]] before you connect it.
+
+** Connecting it
+:PROPERTIES:
+:CUSTOM_ID: connecting
+:END:
+
+#+begin_src bash
+clawtilla connector catalog                       # tubealfred is listed under "Research"
+clawtilla connector add yt --provider tubealfred --scope selected --agents researcher
+clawtilla connector connect yt                    # prints a URL; sign in with Google and approve
+clawtilla connector list                          # yt: connected, 59m left
+clawtilla connector refresh yt                    # succeeds only if a refresh token was issued
+#+end_src
+
+Or in any client: Settings, Connectors, Add, TubeAlfred, then Sign in.
+
+The catalogue entry names only the server, =https://mcp.tubealfred.com/=, and no OAuth endpoints, so the sign-in is asked of the server itself -- RFC 9728 protected-resource metadata, RFC 8414 authorization-server metadata and, with no ~client_id~ configured, RFC 7591 dynamic registration -- the same path any remote MCP server takes (see [[file:connectors.org::#discovered-scopes][connectors.org]]).  Nothing is registered in a TubeAlfred console and there is no key in ~clawtilla.yaml~.  TubeAlfred signs you in with a Google account, and a person has to approve the access in the browser; it offers no way for software to claim it on your behalf.
+
+*** Two ways in
+:PROPERTIES:
+:CUSTOM_ID: routes
+:END:
+
+| Route                       | How                                                                                            | Lasts                                              | Taken back by                                                                           |
+|-----------------------------+------------------------------------------------------------------------------------------------+----------------------------------------------------+-----------------------------------------------------------------------------------------|
+| Sign-in (OAuth, PKCE)       | ~clawtilla connector connect yt~, then Google sign-in and approval in the browser              | an hour, renewed by the daemon with its refresh token | ~clawtilla connector revoke yt~, which calls TubeAlfred's revocation endpoint            |
+| Team API key                | create one at [[https://tubealfred.com/app/api-keys][tubealfred.com/app/api-keys]], then ~clawtilla connector key yt~ (paste it on standard input) | until you delete it                                | deleting it on that page; ~connector revoke~ only drops clawtilla's copy                 |
+
+The sign-in is the one to use where a browser is at hand: nothing to copy, nothing that outlives its approval, and TubeAlfred calls it the preferred route for agents.  The key is for a host where a browser sign-in is awkward.  Both reach the server in the same =Authorization: Bearer= header, so the connector, the relay and every agent are the same either way.
+
+*** Why the entry asks for ~offline_access~
+:PROPERTIES:
+:CUSTOM_ID: offline-access
+:END:
+
+TubeAlfred's access tokens last one hour, and it issues a refresh token only to a sign-in that asked for ~offline_access~.  Its protected-resource metadata lists ~youtube.read~ alone, so a sign-in that took the server's list would get a token nothing could renew, and an hour later every call would fail until somebody signed in again.  The catalogue entry therefore names ~youtube.read offline_access~, and a discovered sign-in asks for, and registers its client for, the entry's scopes ahead of the server's (since 0.92.4; before it, the entry's were ignored on this path).
+
+~clawtilla connector refresh yt~ is the check: it renews the token at once when a refresh token was issued, and otherwise answers "the provider issued nothing to renew with; connect again instead".  (~connector list~ shows the time left, then /connected, renewing/ once that runs out on a renewable sign-in, or /expired -- connect again/ on one that is not.)  A ~scopes:~ set on the connector itself still wins over the entry's, so ~scopes: youtube.read~ gets a sign-in that lasts an hour and cannot be renewed -- which is a choice, not a fault.
+
+*** Where the credential lives
+:PROPERTIES:
+:CUSTOM_ID: credential
+:END:
+
+Under =secrets.dir=, in =connectors/yt/token.json=, as every connector credential is: mode 0600, written by the daemon.  Never in ~clawtilla.yaml~, never in an agent's =.mcp.json=, environment or argv, and never in an IPC reply: ~connector key~ answers with the file's path, not the value.  An agent reaches TubeAlfred through ~clawtilla connector relay yt~, which its =.mcp.json= names, and the relay puts the header on each request.  A confined agent (~runtime.confine: bwrap~) reaches it the same way, through the connector directory its box binds.
+
+** Who gets it
+:PROPERTIES:
+:CUSTOM_ID: scope
+:END:
+
+Like any connector: ~--scope all~, ~--scope selected --agents a,b~, or an inline integration on one agent.  An agent outside the scope has no =clawtilla-yt= entry in its =.mcp.json= and never sees the tools.  ~tools:~ on the integration narrows what an agent may call, and the agent's action rules apply to every call.
+
+A research agent rarely needs all 34.  A set that covers reading videos and what is said about them:
+
+#+begin_src bash
+clawtilla connector add yt --provider tubealfred --scope selected --agents researcher \
+    --tools youtube_search_query,youtube_url_resolve,youtube_video_get,youtube_video_transcript,youtube_comments_list
+#+end_src
+
+Because calls spend the team's credits, an approval rule is the sensible default for anybody but the agent whose job this is -- and comments in particular, which cost at least five credits a call:
+
+#+begin_src yaml
+agents:
+  - id: chief
+    policy:
+      rules: ["mcp__clawtilla-yt__*=ask"]                     # a person approves each TubeAlfred call
+  - id: researcher
+    policy:
+      rules: ["mcp__clawtilla-yt__youtube_comments_*=ask",    # only the expensive ones
+              "mcp__clawtilla-yt__youtube_replies_*=ask"]
+#+end_src
+
+The rule names the connector's =.mcp.json= entry (~clawtilla-<name>~), so a second TubeAlfred account under another name needs rules of its own.
+
+** The tools
+:PROPERTIES:
+:CUSTOM_ID: tools
+:END:
+
+As TubeAlfred published them on 2026-12-16 ([[https://tubealfred.com/.well-known/tubealfred-youtube-operations.v1.json][its operations map]]); ~clawtilla connector list~ and the agent's own tool list are the truth on any later day.
+
+| Kind              | Tools                                                                                                                       | Cost                                   |
+|-------------------+-----------------------------------------------------------------------------------------------------------------------------+----------------------------------------|
+| Video             | ~youtube_video_get~, ~youtube_video_enhanced~, ~youtube_related_videos~, ~youtube_related_videos_page~                      | 1 a call                               |
+| Transcript        | ~youtube_video_transcript~                                                                                                  | 1 a call; free when there are no captions |
+| Comments          | ~youtube_comments_list~, ~youtube_comments_page~, ~youtube_replies_list~, ~youtube_replies_page~                            | 1 per 20 comments, 100-comment minimum (at least 5 a call); free when empty |
+| Search, discovery | ~youtube_search_query~, ~youtube_search_page~, ~youtube_search_suggest~, ~youtube_search_hashtag~, ~youtube_search_hashtag_page~, ~youtube_trending~, ~youtube_trending_shorts~ | 1 a call                               |
+| Channel           | ~youtube_channel_get~, ~youtube_channel_about~, and ~youtube_channel_~ ~videos~, ~streams~, ~shorts~, ~playlists~, ~community~, each with a ~_page~ form | 1 a call                               |
+| Playlist          | ~youtube_playlist_metadata~, ~youtube_playlist_get~, ~youtube_playlist_page~                                                | 1 a call                               |
+| Utility, batch    | ~youtube_url_resolve~, ~youtube_videos_batch~, ~youtube_channels_batch~                                                     | 1 a call; a batch is 1 per id it resolves, up to 50 |
+
+A transcript is the captions YouTube has, not the video: TubeAlfred reads no frames and no audio, so a video without accessible captions has no transcript at all.
+
+** What a call costs
+:PROPERTIES:
+:CUSTOM_ID: costs
+:END:
+
+From [[https://tubealfred.com/pricing.md][TubeAlfred's pricing]] on 2026-12-16; their page is authoritative when it changes.
+
+- *Plans*: 50 free credits a month on a free account, not rolled over; $15 a month for 5,000; $29 a month for 12,000; one-off packs that do not expire.  One wallet pays for the REST API and the MCP server alike.
+- *Most calls*: 1 credit.  A batch lookup is 1 per id resolved.  Comments and replies are 1 per 20 fetched, with a 100-comment minimum, so at least 5 credits a call.
+- *Free*: an unavailable transcript, an empty comment result, and every failure -- validation, authentication, permission, rate limit, unavailable data, upstream errors.
+- *One question is several calls*: "summarise the three best talks on X" is a search, then a transcript each, so 4 credits or more.  On the free tier that is a dozen questions a month.
+
+clawtilla does not see TubeAlfred's credits, so its spending reports (see [[file:spending.org][spending.org]]) do not count them; the balance is on TubeAlfred's dashboard.
+
+** What you are agreeing to
+:PROPERTIES:
+:CUSTOM_ID: terms
+:END:
+
+Stated plainly so the choice is made with open eyes; check TubeAlfred's current [[https://tubealfred.com/terms][terms]] and [[https://tubealfred.com/privacy][privacy policy]] before relying on any of it.
+
+- *It is closed.*  The service and its MCP server are proprietary, and clawtilla's preference is free software.  It is in the catalogue because it was asked for; nothing in clawtilla depends on it.
+- *It is paid*, past fifty credits a month, and a credential is the team's whole balance: any agent holding the connector can spend it.  Scope it, narrow it with ~tools:~ and put an ~ask~ rule on the expensive tools.
+- *It needs a Google account* to sign in, and the approval is a person's, in a browser.
+- *What it reads is public YouTube data*, fetched by TubeAlfred on your behalf; the questions your agents ask pass through TubeAlfred's servers.
+- *It is not the YouTube Data API.*  A native connector to Google's own API, and any write to YouTube, are out of scope here.
+
+** Troubleshooting
+:PROPERTIES:
+:CUSTOM_ID: troubleshooting
+:END:
+
+- /Every call fails an hour after signing in/, and ~connector list~ says /expired -- connect again/: the sign-in got no refresh token, which ~clawtilla connector refresh yt~ confirms.  Check that the connector sets no ~scopes:~ of its own without ~offline_access~, then ~clawtilla connector connect yt~ again.  A daemon older than 0.92.4 asks for the server's scopes only and has this problem whatever you set.
+- /"Authorization with the MCP server failed"/: the sign-in was revoked on TubeAlfred's side, or the pasted key was deleted.  ~connector connect yt~, or ~connector key yt~ with a new key.
+- /Calls refused for credits/: the wallet is empty.  The balance and top-ups are on TubeAlfred's dashboard; nothing in clawtilla can add credits.  An agent should report it rather than retry -- TubeAlfred asks agents not to suggest buying credits for errors that are not about credits, and a rate limit or an upstream failure is not.
+- /No transcript/: the video has no accessible captions, or it is private, age-restricted or unavailable.  Not charged, and not worth retrying; the agent should say so and work from the video's details or comments instead.
+- /HTTP 429/: more than 60 requests a minute on one credential.  The answer carries =Retry-After=; wait that long.  Several agents sharing one connector share the limit.
+- /The agent does not have the tools/: ~clawtilla connector list~ says which agents it reaches; an agent started before it was granted needs a restart, since a CLI reads its tool list at session start.

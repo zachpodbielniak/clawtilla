@@ -314,6 +314,13 @@ struct _ClawtDaemon {
 	 */
 	GStrv       app_call_command;
 	guint       app_call_timeout_seconds;
+
+	/*
+	 * A test's switch: a PKCE sign-in hands out its authorize URL
+	 * without binding the redirect port, because `make test` opens no
+	 * network socket.  Nothing outside tests sets it.
+	 */
+	gboolean    connector_redirect_unbound;
 	GHashTable *review_errors;
 	GSource    *review_tick;
 	guint       review_timeout_ms;

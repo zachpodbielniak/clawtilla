@@ -421,6 +421,47 @@ test_registration_request_is_a_public_pkce_client(
 	g_assert_false(json_object_has_member(object, "client_secret"));
 }
 
+/*
+ * A sign-in registers for the scopes it will ask for, which may be more
+ * than the server's protected-resource list (VENTURE #425: TubeAlfred
+ * lists youtube.read and the catalogue entry adds offline_access).  The
+ * daemon registers with a copy whose scopes are replaced: the copy's
+ * request carries them, and the metadata kept as discovered does not
+ * change.
+ */
+static void
+test_a_copy_registers_for_other_scopes(
+	void
+){
+	g_autoptr(ClawtMcpAuthMetadata) metadata = NULL;
+	g_autoptr(ClawtMcpAuthMetadata) asked = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *original = NULL;
+
+	metadata = clawt_mcp_auth_parse_server(GOOD_METADATA, -1,
+	                                       "https://auth.example",
+	                                       "https://mcp.example/mcp",
+	                                       "youtube.read", TRUE, NULL);
+	g_assert_nonnull(metadata);
+
+	asked = clawt_mcp_auth_metadata_copy(metadata);
+	g_free(asked->scopes);
+	asked->scopes = g_strdup("youtube.read offline_access");
+
+	body = clawt_mcp_auth_registration_request(
+		asked, "http://127.0.0.1:8765/callback", "fleet-a");
+	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
+	g_assert_cmpstr(json_object_get_string_member(
+	                    json_node_get_object(json_parser_get_root(parser)),
+	                    "scope"), ==, "youtube.read offline_access");
+
+	g_assert_cmpstr(metadata->scopes, ==, "youtube.read");
+	original = clawt_mcp_auth_registration_request(
+		metadata, "http://127.0.0.1:8765/callback", "fleet-a");
+	g_assert_nonnull(strstr(original, "\"scope\":\"youtube.read\""));
+}
+
 static void
 test_registration_response_is_read(
 	void
@@ -945,6 +986,8 @@ main(
 	                test_server_without_s256_is_refused);
 	g_test_add_func("/mcp-auth/server/cleartext-refused",
 	                test_server_endpoints_in_the_clear_are_refused);
+	g_test_add_func("/mcp-auth/register/copy-with-other-scopes",
+	                test_a_copy_registers_for_other_scopes);
 	g_test_add_func("/mcp-auth/register/request",
 	                test_registration_request_is_a_public_pkce_client);
 	g_test_add_func("/mcp-auth/register/response",

@@ -150,6 +150,7 @@ All under [[file:docs/][docs/]], in org-mode:
 | [[file:docs/office-adapters.org][office-adapters.org]] | drawing the office in someone else's world: the adapter interface, the built-in Tiled one, writing a module |
 | [[file:docs/office-custodial-team.org][office-custodial-team.org]] | the agents that keep the office -- worlds, assets, each agent's character -- and the office tools |
 | [[file:docs/higgsfield.org][higgsfield.org]] | image and video generation for any granted agent, through Higgsfield's hosted MCP server; terms and costs |
+| [[file:docs/tubealfred.org][tubealfred.org]] | read-only YouTube data (transcripts, comments, search, channels, playlists) for any granted agent, through TubeAlfred's hosted MCP server; costs and terms |
 | [[file:docs/integrations.org][integrations.org]] | Matrix, mail, MCP servers, notifications; scoping them |
 | [[file:docs/connectors.org][connectors.org]] | connected accounts: the credential stays here, the tools go to the agents |
 | [[file:docs/venture-setup.org][venture-setup.org]] | connecting VENTURE step by step, one confined account per agent |

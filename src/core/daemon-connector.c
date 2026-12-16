@@ -67,10 +67,12 @@ start_pkce(ClawtDaemon   *self,
      */
     clawt_daemon_connector_cancel_redirects(self, flow->id);
     flow->redirect_cancel = g_cancellable_new();
-    clawt_oauth_await_redirect_async(
-        (guint)port, state, 600, flow->redirect_cancel,
-        clawt_daemon_on_connector_redirected,
-        clawt_daemon_connector_redirect_ref_new(self, flow->id));
+
+    if (!self->connector_redirect_unbound)
+        clawt_oauth_await_redirect_async(
+            (guint)port, state, 600, flow->redirect_cancel,
+            clawt_daemon_on_connector_redirected,
+            clawt_daemon_connector_redirect_ref_new(self, flow->id));
 
     json_builder_begin_object(builder);
     clawt_daemon_add_string_member(builder, "flow", flow->id);
@@ -308,8 +310,24 @@ sign_in_continue(SignIn *sign_in)
                 (gint)clawt_config_get_int(self->config,
                                            "connectors.redirect_port"));
 
+            g_autoptr(ClawtMcpAuthMetadata) asked = NULL;
+
+            /*
+             * Registered for the scopes the authorization will ask for,
+             * not the server's list: a client registered for less than
+             * it then asks for is one a strict server refuses with
+             * invalid_scope.  A copy, because what was discovered is
+             * stored as discovered.  The request body is built before
+             * the call returns, so the copy can go with this block.
+             */
+            if (sign_in->scopes != NULL) {
+                asked = clawt_mcp_auth_metadata_copy(sign_in->metadata);
+                g_free(asked->scopes);
+                asked->scopes = g_strdup(sign_in->scopes);
+            }
+
             clawt_mcp_auth_register_async(
-                sign_in->metadata, redirect,
+                asked != NULL ? asked : sign_in->metadata, redirect,
                 clawt_config_get_string(self->config,
                                         "connectors.client_name"),
                 NULL, on_sign_in_registered, sign_in);
@@ -384,6 +402,7 @@ begin_discovered(ClawtDaemon              *self,
                  JsonNode                 *request,
                  const gchar              *name,
                  ClawtIntegrationBinding  *binding,
+                 const ClawtConnectorInfo *connector,
                  const gchar              *mcp_url,
                  gboolean                  discover_only)
 {
@@ -402,8 +421,15 @@ begin_discovered(ClawtDaemon              *self,
     sign_in->name = g_strdup(name);
     sign_in->mcp_url = g_strdup(mcp_url);
     sign_in->discover_only = discover_only;
-    sign_in->scopes =
-        g_strdup(clawt_integration_binding_get_string(binding, "scopes"));
+    /*
+     * The instance's scopes, then the catalogue entry's, then -- left
+     * NULL here -- whatever the server publishes.  The entry's used to
+     * be skipped on this path, so TubeAlfred's `offline_access` was
+     * never asked for and its one-hour token came with nothing to renew
+     * it by (VENTURE #425).
+     */
+    sign_in->scopes = g_strdup(clawt_connector_sign_in_scopes(
+        connector, clawt_integration_binding_get_string(binding, "scopes")));
     sign_in->client_id =
         g_strdup(clawt_integration_binding_get_string(binding, "client_id"));
 
@@ -1081,8 +1107,8 @@ clawt_daemon_handle_connector(
                 clawt_daemon_connector_remote_url(binding, connector);
 
             if (remote != NULL)
-                return begin_discovered(self, request, name, binding, remote,
-                                        FALSE);
+                return begin_discovered(self, request, name, binding,
+                                        connector, remote, FALSE);
         }
 
         client_id = clawt_integration_binding_get_string(binding, "client_id");
@@ -1205,7 +1231,8 @@ clawt_daemon_handle_connector(
                                           json_builder_get_root(builder));
         }
 
-        return begin_discovered(self, request, name, binding, remote, TRUE);
+        return begin_discovered(self, request, name, binding, connector,
+                                remote, TRUE);
     }
 
     /*
