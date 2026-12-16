@@ -188,6 +188,8 @@ struct _ClawtDaemon {
     GHashTable         *importing;
     /* agent ids an agent.rename is moving on the store writer (0.92.0) */
     GHashTable         *renaming;
+    /* agent ids stop_agent_internal() is stopping now (VENTURE #442) */
+    GHashTable         *stopping;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;

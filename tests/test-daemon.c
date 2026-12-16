@@ -15298,6 +15298,109 @@ test_a_stop_requeues_more_tasks_than_the_rate_limit(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #442: a stop waits for the agent's process by iterating the
+ * daemon's context, and an agent.start served in that wait -- with the
+ * computer marked stale by an `agent set` -- made a new computer and
+ * freed the one the stop was about to stop: heap-use-after-free under
+ * ASan, SIGSEGV in release.  The start is refused while the stop is
+ * still waiting, and the stop holds what it stops.
+ */
+typedef struct {
+    Fixture  *fixture;
+    gchar    *reply;
+    guint     asked;
+} StartInStop;
+
+static gboolean
+start_during_stop(gpointer data)
+{
+    StartInStop *probe = data;
+    g_autoptr(JsonNode) reply = NULL;
+
+    if (probe->asked++ > 0)
+        return G_SOURCE_REMOVE;
+
+    reply = request(probe->fixture, "agent.start", "{\"agent\":\"worker\"}");
+    probe->reply = json_to_string(reply, FALSE);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_a_start_inside_a_stop_is_refused(void)
+{
+    Fixture fixture;
+    g_autofree gchar *worker = fake_worker_config();
+    g_autofree gchar *extra = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) set = NULL;
+    StartInStop probe = { 0 };
+    GSource *timer;
+    GSource *fallback;
+
+    /* The worker takes two seconds to go after SIGTERM. */
+    extra = g_strconcat(worker, NULL);
+    {
+        gchar *at = strstr(extra, "      FAKE_LIBRECLAW_SLEEP: \"60\"\n");
+
+        g_assert_nonnull(at);
+    }
+    {
+        g_autofree gchar *with_delay = NULL;
+        GString *edited = g_string_new(extra);
+
+        g_string_replace(edited, "      FAKE_LIBRECLAW_SLEEP: \"60\"\n",
+                         "      FAKE_LIBRECLAW_SLEEP: \"60\"\n"
+                         "      FAKE_LIBRECLAW_STOP_DELAY: \"2\"\n", 1);
+        with_delay = g_string_free(edited, FALSE);
+        g_free(extra);
+        extra = g_steal_pointer(&with_delay);
+    }
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "worker", &error));
+    g_assert_no_error(error);
+
+    /* Any set marks the computer stale, so a start would build anew. */
+    set = request(&fixture, "agent.set",
+                  "{\"agent\":\"worker\",\"key\":\"description\","
+                  "\"value\":\"changed\"}");
+    g_assert_false(clawt_ipc_frame_is_error(set));
+
+    /*
+     * On whichever context the stop's wait turns: the daemon's in a
+     * running daemon, the global default in this fixture.  The probe
+     * asks once.
+     */
+    probe.fixture = &fixture;
+    timer = g_timeout_source_new(300);
+    g_source_set_callback(timer, start_during_stop, &probe, NULL);
+    g_source_attach(timer, fixture.context);
+    fallback = g_timeout_source_new(300);
+    g_source_set_callback(fallback, start_during_stop, &probe, NULL);
+    g_source_attach(fallback, NULL);
+
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "worker", TRUE));
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_source_destroy(fallback);
+    g_source_unref(fallback);
+
+    g_assert_cmpuint(probe.asked, >=, 1);
+    g_assert_nonnull(probe.reply);
+    g_assert_nonnull(strstr(probe.reply, "still stopping"));
+    g_assert_cmpint(clawt_agent_get_state(clawt_agent_manager_get(
+                        clawt_daemon_get_agents(fixture.daemon), "worker")),
+                    ==, CLAWT_AGENT_STATE_STOPPED);
+
+    g_free(probe.reply);
+    fixture_teardown(&fixture);
+}
+
 /* ...an agent removed fails its work, with a reason that says so... */
 static void
 test_a_removed_agent_fails_its_tasks(void)
@@ -18966,6 +19069,8 @@ main(int argc, char *argv[])
                     test_a_stop_requeues_its_tasks);
     g_test_add_func("/daemon/stop-requeue/more-than-the-rate-limit",
                     test_a_stop_requeues_more_tasks_than_the_rate_limit);
+    g_test_add_func("/daemon/a-start-inside-a-stop-is-refused",
+                    test_a_start_inside_a_stop_is_refused);
     g_test_add_func("/daemon/a-removed-agent-fails-its-tasks",
                     test_a_removed_agent_fails_its_tasks);
     g_test_add_func("/daemon/a-long-stop-fails-its-tasks-after-the-limit",

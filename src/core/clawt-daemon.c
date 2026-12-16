@@ -6646,6 +6646,20 @@ start_agent_prepare(ClawtDaemon    *self,
         return FALSE;
     }
 
+    /*
+     * Not while a stop of it is still waiting for its process: the stop
+     * holds the computer it is about to stop, and a start here would make
+     * another one beside it (VENTURE #442).  The agent is STOPPED by
+     * then, which is why the state alone does not say so.
+     */
+    if (self->stopping != NULL &&
+        g_hash_table_contains(self->stopping, agent_id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                    "%s is still stopping; start it again once it has "
+                    "stopped", agent_id);
+        return FALSE;
+    }
+
     config = clawt_agent_get_config(agent);
 
     /*
@@ -8557,12 +8571,24 @@ static gboolean
 stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
                     gboolean stop_machine, gboolean requeue)
 {
-    ClawtAgent *agent;
-    ClawtComputer *computer;
+    g_autoptr(ClawtAgent) agent = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autofree gchar *id = g_strdup(agent_id);
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-    agent = clawt_agent_manager_get(self->agents, agent_id);
+    /*
+     * Held, both: the stop waits for the process by iterating the
+     * daemon's context, and a request served in that iteration can
+     * replace the agent's computer -- an agent.start did, after an
+     * `agent set` had marked it stale, and the stop then stopped a freed
+     * computer (VENTURE #442) -- or drop the agent with a reload.
+     * @agent_id may be the agent's own string, so it is copied too.
+     */
+    agent = clawt_agent_manager_get(self->agents, id);
+    if (agent != NULL)
+        g_object_ref(agent);
+    agent_id = id;
 
     /*
      * Its own socket closes whatever state it is in: an agent whose
@@ -8582,6 +8608,18 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      * thing the next reader has to know.
      */
     computer = clawt_agent_get_computer(agent);
+    if (computer != NULL)
+        g_object_ref(computer);
+
+    /*
+     * And no start of it until this one is done: start_agent_prepare()
+     * refuses while it is in the set, rather than building a computer
+     * and a process under a stop that has not finished.
+     */
+    if (self->stopping == NULL)
+        self->stopping = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    g_hash_table_add(self->stopping, g_strdup(agent_id));
 
     clawt_agent_stop(agent);
 
@@ -8632,6 +8670,8 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      */
     if (requeue)
         requeue_for_stop(self, agent_id);
+
+    g_hash_table_remove(self->stopping, agent_id);
 
     return TRUE;
 }
@@ -16554,6 +16594,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->degraded_said, g_hash_table_unref);
     g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->renaming, g_hash_table_unref);
+    g_clear_pointer(&self->stopping, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     g_clear_pointer(&self->checkout_busy, g_hash_table_unref);
