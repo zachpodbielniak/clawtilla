@@ -1360,6 +1360,10 @@ const gchar *clawt_agent_get_turn_task_id_in(ClawtAgent  *self,
  * quiet -- answers %NULL rather than falling back.  Without, the task
  * every running turn agrees on, and %NULL when none is running.
  *
+ * Running means begun by clawt_agent_begin_turn() and not yet ended by
+ * its room's falling typing edge (or clawt_agent_clear_typing()), so a
+ * turn begun with no room and no typing frame counts as running.
+ *
  * Unlike clawt_agent_get_turn_task_id_in() it never answers from the
  * last turn that ran or from a delivery still waiting to start, which
  * belong to other conversations than the caller's.

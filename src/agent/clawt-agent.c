@@ -233,6 +233,18 @@ typedef struct {
 	 */
 	gint64    delivered_at;
 	gboolean  reported;
+
+	/*
+	 * Begun and not yet ended (VENTURE #459): TRUE from
+	 * clawt_agent_begin_turn() until the room's falling typing edge or
+	 * clawt_agent_clear_typing().  The entry itself outlives the turn --
+	 * the answer is judged after the indicator drops -- so presence in
+	 * `turns` says nothing about whether it still runs.  `typing_rooms`
+	 * does, but only for a turn whose rising edge was seen: a turn begun
+	 * any other way (clawt_agent_begin_turn() called directly) is running
+	 * and has no typing entry.
+	 */
+	gboolean  running;
 } TurnSetup;
 
 
@@ -913,6 +925,22 @@ static gboolean
 room_is_live(ClawtAgent *self, const gchar *room_id)
 {
     return g_hash_table_contains(self->typing_rooms, room_key(room_id));
+}
+
+/*
+ * Whether @setup, the turn kept for @room_id, is running now (VENTURE
+ * #459): begun and not ended, or its room typing.  The two agree for a
+ * turn whose rising edge the daemon saw; the flag alone covers one begun
+ * without a typing frame.
+ */
+static gboolean
+turn_is_running(ClawtAgent *self, const gchar *room_id, TurnSetup *setup)
+{
+	if (setup == NULL)
+		return FALSE;
+
+	return setup->running ||
+		g_hash_table_contains(self->typing_rooms, room_key(room_id));
 }
 
 /*
@@ -2324,26 +2352,28 @@ clawt_agent_get_running_task_id_in(ClawtAgent *self, const gchar *room_id)
      * work asked for in a Matrix room.
      */
     if (room_id != NULL) {
-        TurnSetup *setup;
+        TurnSetup *setup = turn_in(self, room_id);
 
-        if (!room_is_live(self, room_id))
-            return NULL;
-
-        setup = turn_in(self, room_id);
-        return (setup != NULL) ? setup->task_id : NULL;
+        return turn_is_running(self, room_id, setup) ? setup->task_id
+                                                     : NULL;
     }
 
     /*
      * No room: the running turns, and only when they agree -- a running
      * turn with no task disagrees (VENTURE #224).  Nothing running is
      * nothing, never the last turn or a queued one.
+     *
+     * Running is the turn's own flag, not only the typing table: a turn
+     * begun with no room (the unnamed key) and no typing frame -- a task
+     * turn handed over and begun directly -- is running, and was missed
+     * when only `typing_rooms` counted.
      */
     g_hash_table_iter_init(&iter, self->turns);
 
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         TurnSetup *setup = value;
 
-        if (!g_hash_table_contains(self->typing_rooms, key))
+        if (!turn_is_running(self, key, setup))
             continue;
 
         if (setup->task_id == NULL ||
@@ -2532,8 +2562,13 @@ clawt_agent_note_typing(ClawtAgent  *self,
 		 * typing describes no turn, and closing the room's last one
 		 * again is harmless but says something untrue.
 		 */
-		if (room_was_live)
-			close_turn_records(self, turn_in(self, room_id));
+		if (room_was_live) {
+			TurnSetup *ended = turn_in(self, room_id);
+
+			if (ended != NULL)
+				ended->running = FALSE;
+			close_turn_records(self, ended);
+		}
     }
 
     if (was_typing != (g_hash_table_size(self->typing_rooms) > 0))
@@ -2624,9 +2659,17 @@ clawt_agent_close_running_turns(
 void
 clawt_agent_clear_typing(ClawtAgent *self)
 {
+	GHashTableIter iter;
+	gpointer value;
+
     g_return_if_fail(CLAWT_IS_AGENT(self));
 
     g_hash_table_remove_all(self->typing_rooms);
+
+	/* No turn runs any more, however it was begun (VENTURE #459). */
+	g_hash_table_iter_init(&iter, self->turns);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		((TurnSetup *)value)->running = FALSE;
 }
 
 /* ── Deliveries the agent never took (VENTURE #429) ──────────────── */
@@ -2849,6 +2892,9 @@ clawt_agent_begin_turn(ClawtAgent *self, const gchar *room_id)
     /* A new id for every turn, even one taking a steered entry. */
     g_free(setup->turn_id);
     setup->turn_id = clawt_generate_id("turn");
+
+    /* Running until its falling edge (VENTURE #459). */
+    setup->running = TRUE;
 
     g_hash_table_replace(self->turns, g_strdup(key), setup);
     trim_turn_history(self);
