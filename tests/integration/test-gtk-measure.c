@@ -87,7 +87,25 @@ typedef struct {
 	gboolean       in_page_notify;
 	guint          writes_in_notify;
 	guint          writes;
+
+	/* the scrolled window's width with the spacer at 0, as allocated */
+	gint           full_width;
 } Fixture;
+
+/*
+ * The narrowest viewport any test asks for, and the screen that leaves
+ * room for it.
+ *
+ * The measure is 100% of the viewport, floored at
+ * CLAWT_APPEARANCE_MIN_MEASURE and never capped, so a viewport kept
+ * above the floor moves the column by every pixel it moves.  The steps
+ * are taken as shares of the width the window was actually given --
+ * which is the screen's on a small Xvfb, where xvfb-run's default is
+ * 640 wide and a window asks in vain for more -- so they land above the
+ * floor on any screen at least TEST_MIN_FULL_WIDTH wide.
+ */
+#define TEST_MIN_VIEWPORT   (CLAWT_APPEARANCE_MIN_MEASURE + 40)
+#define TEST_MIN_FULL_WIDTH (TEST_MIN_VIEWPORT + 40)
 
 static Column
 read_column(Fixture *fixture)
@@ -206,7 +224,7 @@ fixture_set_up(Fixture *fixture, gconstpointer data)
 	fixture->window = g_object_new(CLAWT_TYPE_WINDOW, NULL);
 	fixture->window->appearance = clawt_appearance_new();
 	clawt_appearance_set_measure(fixture->window->appearance,
-	                             CLAWT_MEASURE_PERCENT, 60);
+	                             CLAWT_MEASURE_PERCENT, 100);
 
 	fixture->spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_box_append(GTK_BOX(row), fixture->spacer);
@@ -262,6 +280,25 @@ fixture_set_up(Fixture *fixture, gconstpointer data)
 	                                     G_CALLBACK(on_after_paint),
 	                                     fixture);
 	settle(fixture);
+
+	fixture->full_width = gtk_widget_get_width(fixture->scroll);
+	g_test_message("viewport %d px wide with the spacer at 0",
+	               fixture->full_width);
+	if (fixture->full_width < TEST_MIN_FULL_WIDTH)
+		g_error("the window was given %d px; these tests need a screen "
+		        "at least %d px wide", fixture->full_width,
+		        TEST_MIN_FULL_WIDTH);
+}
+
+/*
+ * The spacer width that leaves the viewport @step @steps of the way from
+ * its full width down to TEST_MIN_VIEWPORT: 0 is the full width, @steps
+ * the narrowest.
+ */
+static gint
+spacer_for(Fixture *fixture, gint step, gint steps)
+{
+	return (fixture->full_width - TEST_MIN_VIEWPORT) * step / steps;
 }
 
 static void
@@ -338,7 +375,7 @@ test_narrow_reflows_in_one_frame(Fixture *fixture, gconstpointer data)
 {
 	(void)data;
 
-	assert_one_frame(fixture, 700);
+	assert_one_frame(fixture, spacer_for(fixture, 1, 2));
 }
 
 /* Narrowing and widening back: the maximize/unmaximize round trip. */
@@ -347,7 +384,7 @@ test_widen_reflows_in_one_frame(Fixture *fixture, gconstpointer data)
 {
 	(void)data;
 
-	assert_one_frame(fixture, 700);
+	assert_one_frame(fixture, spacer_for(fixture, 1, 2));
 	assert_one_frame(fixture, 0);
 }
 
@@ -355,12 +392,12 @@ test_widen_reflows_in_one_frame(Fixture *fixture, gconstpointer data)
 static void
 test_drag_keeps_up(Fixture *fixture, gconstpointer data)
 {
-	gint spacer;
+	gint step;
 
 	(void)data;
 
-	for (spacer = 40; spacer <= 800; spacer += 95)
-		assert_one_frame(fixture, spacer);
+	for (step = 1; step <= 8; step++)
+		assert_one_frame(fixture, spacer_for(fixture, step, 8));
 }
 
 /*
@@ -381,7 +418,8 @@ test_burst_owes_one_push(Fixture *fixture, gconstpointer data)
 
 	g_assert_cmpuint(fixture->window->measure_layout_id, ==, 0);
 
-	gtk_widget_set_size_request(fixture->spacer, 600, -1);
+	gtk_widget_set_size_request(fixture->spacer,
+	                            spacer_for(fixture, 1, 2), -1);
 	g_object_notify(adjustment, "page-size");
 	owed = fixture->window->measure_layout_id;
 	g_assert_cmpuint(owed, !=, 0);
@@ -418,7 +456,8 @@ test_destroy_with_push_owed(Fixture *fixture, gconstpointer data)
 
 	g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&window);
 
-	gtk_widget_set_size_request(fixture->spacer, 700, -1);
+	gtk_widget_set_size_request(fixture->spacer,
+	                            spacer_for(fixture, 1, 2), -1);
 	g_object_notify(G_OBJECT(gtk_scrolled_window_get_hadjustment(
 		GTK_SCROLLED_WINDOW(fixture->scroll))), "page-size");
 	owed = fixture->window->measure_layout_id;
