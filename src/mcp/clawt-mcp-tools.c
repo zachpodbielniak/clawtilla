@@ -285,9 +285,11 @@ static const ClawtParamInfo delegate_params[] = {
                             "the task your turn is working on, a task id you "
                             "delegated or were given, or \"none\" for work "
                             "of its own. Left out, it goes under the task "
-                            "your turn is working on when there is one, and "
-                            "is its own work from a plain conversation. The "
-                            "parent's budget and project are shared.", FALSE },
+                            "this turn was given to work on when there is "
+                            "one, and is its own work otherwise -- from a "
+                            "plain conversation, or a turn that is only "
+                            "reading about work you delegated. The parent's "
+                            "budget and project are shared.", FALSE },
     { "task",     "string", "What they should do. Be specific: they cannot "
                             "see this conversation.", TRUE },
     { "title",    "string", "One line that says what the work is. It is the "
@@ -3695,11 +3697,61 @@ delegate_tags(ClawtMcpTools *self, JsonObject *arguments, GStrv *out_tags,
 }
 
 /*
+ * The task the calling turn is running, when it is an open task of the
+ * caller's (VENTURE #459): given to it, or -- with @delegated_too --
+ * delegated by it as well.
+ *
+ * Only a turn running now, in the caller's own room when there is one
+ * (clawt_agent_get_running_task_id_in()).  delegating_from_task() also
+ * answers from the last turn that ran and from deliveries still queued,
+ * which is right for what it serves -- a guess at which conversation a
+ * roomless call is -- and wrong for a parent, which hangs the work under
+ * that task's budget, cancel and hand-back watch for good.
+ *
+ * Returns: (transfer none) (nullable): the task id, or %NULL
+ */
+static const gchar *
+running_task_of(ClawtMcpTools *self, const gchar *agent_id,
+                const gchar *turn_room, gboolean delegated_too)
+{
+    ClawtAgent *agent = (self->agents != NULL)
+                        ? clawt_agent_manager_get(self->agents, agent_id)
+                        : NULL;
+    const gchar *task_id = (agent != NULL)
+        ? clawt_agent_get_running_task_id_in(agent, turn_room) : NULL;
+    ClawtTask *task;
+
+    if (task_id == NULL || self->tasks == NULL)
+        return NULL;
+
+    task = clawt_task_manager_get(self->tasks, task_id);
+
+    if (task == NULL || clawt_task_is_finished(task))
+        return NULL;
+
+    if (g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0)
+        return clawt_task_get_id(task);
+
+    if (delegated_too &&
+        g_strcmp0(clawt_task_get_origin(task), agent_id) == 0)
+        return clawt_task_get_id(task);
+
+    return NULL;
+}
+
+/*
  * The parent a delegation is filed under (VENTURE #224).  `parent`:
  * "none" is work of its own; "this" is the task the calling turn works
  * on, refused when there is none; a task id must be open and the
- * caller's -- delegated by it or given to it.  Left out, the calling
- * turn's task, which is none for a turn that carries no task.
+ * caller's -- delegated by it or given to it.
+ *
+ * Left out, the task the calling turn is running *and was given to do*
+ * (VENTURE #459), else none.  Never a task from another conversation of
+ * the agent's, never one it only delegated: a delegator's turn tagged
+ * with its delegate's task (a settle or stuck notice) is reading about
+ * that work, not doing it, and filing new work under it made the
+ * delegate owe a hand-back for a child it could not see.  "this" takes
+ * the running turn's task either way, since asking is deliberate.
  *
  * Returns: the parent's id or %NULL; on a refusal %NULL with
  *   @out_refusal set
@@ -3715,13 +3767,13 @@ delegate_parent(ClawtMcpTools *self, const gchar *agent_id,
     *out_refusal = NULL;
 
     if (asked == NULL || *asked == '\0')
-        return delegating_from_task(self, agent_id, turn_room);
+        return running_task_of(self, agent_id, turn_room, FALSE);
 
     if (g_strcmp0(asked, "none") == 0)
         return NULL;
 
     if (g_strcmp0(asked, "this") == 0) {
-        const gchar *mine = delegating_from_task(self, agent_id, turn_room);
+        const gchar *mine = running_task_of(self, agent_id, turn_room, TRUE);
 
         if (mine == NULL)
             *out_refusal = g_strdup("parent: \"this\" names the task your "

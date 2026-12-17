@@ -2300,6 +2300,62 @@ clawt_agent_get_turn_task_id_in(ClawtAgent *self, const gchar *room_id)
                            : clawt_agent_get_turn_task_id(self);
 }
 
+const gchar *
+clawt_agent_get_running_task_id_in(ClawtAgent *self, const gchar *room_id)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    const gchar *found = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+    /*
+     * The named room's turn, only while it runs (VENTURE #459).
+     *
+     * A room with no turn here is not "unknown, ask around": it is a
+     * conversation the daemon never sees start -- libreclaw raises a
+     * Matrix room's typing indicator on Matrix, not on the clawtilla
+     * link -- and the fallbacks of clawt_agent_get_turn_task_id() then
+     * answered for some *other* conversation: the last clawtilla turn
+     * that ran, or the head of the queue of deliveries still waiting to
+     * start.  A stuck notice tagged with a task the agent had delegated,
+     * waiting for it in another room, became the parent of unrelated
+     * work asked for in a Matrix room.
+     */
+    if (room_id != NULL) {
+        TurnSetup *setup;
+
+        if (!room_is_live(self, room_id))
+            return NULL;
+
+        setup = turn_in(self, room_id);
+        return (setup != NULL) ? setup->task_id : NULL;
+    }
+
+    /*
+     * No room: the running turns, and only when they agree -- a running
+     * turn with no task disagrees (VENTURE #224).  Nothing running is
+     * nothing, never the last turn or a queued one.
+     */
+    g_hash_table_iter_init(&iter, self->turns);
+
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        TurnSetup *setup = value;
+
+        if (!g_hash_table_contains(self->typing_rooms, key))
+            continue;
+
+        if (setup->task_id == NULL ||
+            (found != NULL && g_strcmp0(found, setup->task_id) != 0))
+            return NULL;
+
+        found = setup->task_id;
+    }
+
+    return found;
+}
+
 gboolean
 clawt_agent_has_turn_for_task(ClawtAgent *self, const gchar *task_id)
 {

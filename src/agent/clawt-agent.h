@@ -1349,6 +1349,29 @@ const gchar *clawt_agent_get_turn_task_id_in(ClawtAgent  *self,
                                              const gchar *room_id);
 
 /**
+ * clawt_agent_get_running_task_id_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room the caller's turn runs in
+ *
+ * The task a turn that is running *now* works on, and nothing else
+ * (VENTURE #459).  With @room_id, the turn running in that room; a room
+ * with no turn running -- a conversation on one of the agent's own
+ * channels, which raises no typing frame here, or a room that has gone
+ * quiet -- answers %NULL rather than falling back.  Without, the task
+ * every running turn agrees on, and %NULL when none is running.
+ *
+ * Unlike clawt_agent_get_turn_task_id_in() it never answers from the
+ * last turn that ran or from a delivery still waiting to start, which
+ * belong to other conversations than the caller's.
+ *
+ * Returns: (transfer none) (nullable): the task id, or %NULL
+ *
+ * Since: 0.94.0
+ */
+const gchar *clawt_agent_get_running_task_id_in(ClawtAgent  *self,
+                                                const gchar *room_id);
+
+/**
  * clawt_agent_has_turn_for_task:
  * @self: a #ClawtAgent
  * @task_id: a task

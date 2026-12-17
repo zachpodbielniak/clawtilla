@@ -1638,6 +1638,123 @@ test_daemon_delegation_parent_follows_the_turn(void)
 }
 
 /*
+ * VENTURE #459: a delegation from a turn that carries no task has no
+ * parent, whatever else the agent has queued or ran last.
+ *
+ * The chief delegated P to beta.  A notice tagged with P (a stuck or
+ * settle notice) waits for the chief in room-a.  The chief then talks in
+ * a Matrix room, whose turn libreclaw never reports here (its typing
+ * indicator goes to Matrix), and delegates unrelated work with no
+ * parent.  The fold behind clawt_agent_get_turn_task_id_in() found no
+ * turn for the Matrix room and answered from the head of the queue --
+ * P -- and, once a turn tagged P had run in room-a, from that last turn.
+ * Neither is the caller's conversation, and P is not the chief's to
+ * work on: it only delegated it.
+ */
+static void
+test_daemon_delegation_parent_is_never_borrowed(void)
+{
+	static const gchar *const matrix = "!talk:example.org";
+	Daemon fixture = { 0 };
+	ClawtAgent *chief;
+	ClawtTaskManager *tasks;
+	ClawtTask *theirs;
+	ClawtTask *mine;
+	ClawtTask *made;
+	gboolean is_error = TRUE;
+	const gchar *p;
+
+	daemon_setup(&fixture);
+	chief = daemon_agent(&fixture, "chief");
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	theirs = clawt_task_manager_create(tasks, "chief", "beta", "their job",
+	                                   NULL, NULL);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(theirs)));
+	p = clawt_task_get_id(theirs);
+
+	/* A notice about P, queued for room-a and not yet started. */
+	clawt_agent_deliver_turn(chief, "room-a", 0, FALSE, CLAWT_SYSTEM_SENDER,
+	                         p);
+
+	/* From the Matrix conversation, named and not: no parent. */
+	made = delegated_from(&fixture, matrix,
+		"{\"agent_id\":\"beta\",\"task\":\"unrelated chores\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+	made = delegated_from(&fixture, NULL,
+		"{\"agent_id\":\"beta\",\"task\":\"more chores\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+
+	/* And "this" has nothing to name there. */
+	is_error = FALSE;
+	made = delegated_from(&fixture, matrix,
+		"{\"agent_id\":\"beta\",\"task\":\"x\",\"parent\":\"this\"}",
+		&is_error);
+	g_assert_true(is_error);
+
+	/* A running taskless turn in room-b, the queued notice still there. */
+	clawt_agent_deliver_turn(chief, "room-b", 0, TRUE, "user", NULL);
+	clawt_agent_note_typing(chief, "room-b", TRUE);
+	made = delegated_from(&fixture, "room-b",
+		"{\"agent_id\":\"beta\",\"task\":\"chat work\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+	made = delegated_from(&fixture, NULL,
+		"{\"agent_id\":\"beta\",\"task\":\"chat work 2\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+	clawt_agent_note_typing(chief, "room-b", FALSE);
+
+	/*
+	 * The notice's turn runs in room-a: the chief is reading about P,
+	 * not doing it.  Left out, no parent, even from room-a itself; asked
+	 * for with "this" or by id, P, since the chief delegated it.
+	 */
+	clawt_agent_note_typing(chief, "room-a", TRUE);
+	made = delegated_from(&fixture, "room-a",
+		"{\"agent_id\":\"gamma\",\"task\":\"a side job\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+	made = delegated_from(&fixture, "room-a",
+		"{\"agent_id\":\"gamma\",\"task\":\"a part of P\","
+		"\"parent\":\"this\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_parent_id(made), ==, p);
+
+	/* Ended, it is the last turn that ran: still not the Matrix room's. */
+	clawt_agent_note_typing(chief, "room-a", FALSE);
+	made = delegated_from(&fixture, matrix,
+		"{\"agent_id\":\"beta\",\"task\":\"later chores\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(clawt_task_get_parent_id(made));
+
+	/*
+	 * #24 still holds: a turn running a task the chief was given files
+	 * under it by default, from its room and from a call naming none.
+	 */
+	mine = clawt_task_manager_create(tasks, "user", "chief", "my job",
+	                                 NULL, NULL);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(mine)));
+	clawt_agent_deliver_turn(chief, "room-c", 0, TRUE, "user",
+	                         clawt_task_get_id(mine));
+	clawt_agent_note_typing(chief, "room-c", TRUE);
+	made = delegated_from(&fixture, "room-c",
+		"{\"agent_id\":\"beta\",\"task\":\"part one\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_parent_id(made), ==,
+	                clawt_task_get_id(mine));
+	made = delegated_from(&fixture, NULL,
+		"{\"agent_id\":\"beta\",\"task\":\"part two\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_parent_id(made), ==,
+	                clawt_task_get_id(mine));
+	clawt_agent_note_typing(chief, "room-c", FALSE);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A consultation's answer is marked in the room for the clients, and
  * the asker's own delivery of it is not a consultation.
  */
@@ -2067,6 +2184,8 @@ main(int argc, char **argv)
 	                test_daemon_a_note_reaches_the_task);
 	g_test_add_func("/delegation-modes/daemon/parent-follows-the-turn",
 	                test_daemon_delegation_parent_follows_the_turn);
+	g_test_add_func("/delegation-modes/daemon/parent-is-never-borrowed",
+	                test_daemon_delegation_parent_is_never_borrowed);
 	g_test_add_func("/delegation-modes/daemon-consult-answer-marked",
 		test_daemon_consult_answer_is_marked);
 	g_test_add_func("/delegation-modes/daemon-decision-routed",

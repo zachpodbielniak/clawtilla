@@ -498,6 +498,32 @@ or ~"none"~ for work of its own.  Left out, it is the calling turn's
 task, as before, which is none for a plain conversation.  Tested by
 =/delegation-modes/daemon/parent-follows-the-turn=.
 
+The default is read only from a turn that is running now (since 0.94.0,
+VENTURE #459), by =clawt_agent_get_running_task_id_in()=: the turn in the
+caller's room when the call has one, and when it has none the task every
+running turn agrees on.  It used to go through
+~clawt_agent_get_turn_task_id_in()~, whose fallbacks -- the last turn
+that ran, then the oldest delivery still waiting to start -- are a guess
+at which conversation a roomless call is, and a parent is not something
+to guess.  A conversation on one of the agent's own channels (a Matrix
+room) raises its typing indicator on that channel and never here, so
+the daemon sees no turn in that room; a delegation from it fell through
+to whatever was queued, and a stuck notice about a task the agent had
+delegated, waiting for it in another room, became the parent of
+unrelated work, whose settling then had the other task's assignee
+nudged about a child it could not see.  Now a room with no turn running
+gives no parent.
+
+And the default must be a task the caller was *given*, open.  A
+delegator's turn tagged with its delegate's task -- a settle notice, a
+stuck notice, a question about it -- is reading about that work, not
+doing it, so what it delegates by default is its own.  ~"this"~ and a
+named id still take a task the caller delegated, since asking is
+deliberate.  Other tools that default to the turn's task (the ~task_id~
+of ~clawtilla_message_agent~ and ~clawtilla_ask_decision~, a Grok
+dispatch) keep the wider fold.  Tested by
+=/delegation-modes/daemon/parent-is-never-borrowed=.
+
 **** A turn ending is not the work finishing
 
 An AI CLI cannot end a turn without writing something, so the daemon
