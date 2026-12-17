@@ -919,6 +919,10 @@ preference that does not stick.
 
 A second select in the same card, *Faces*, writes ~clawt_faces=0~ for still faces (no blink, eyes that stay put); the default, again, is no cookie. Still faces are applied by the look sheet -- ~--face-motion:0~ and a rule that stops the blink -- so a face htmx swaps in later is still at once, and the page script reads the variable before moving any eyes. A browser that asks for ~prefers-reduced-motion~ gets still faces whatever the cookie says.
 
+*** Sidebar width
+
+The conversations column can be dragged by the strip on its right edge. The width is the custom property ~--clawt-sidebar~ on the document, and the sheet's fallback is the historical ~17rem~ when the property is absent, so a browser with no script and a browser that has never dragged look the same. The number is this browser's ~localStorage~ key ~clawt_sidebar_width~, not a cookie and not ~appearance.yaml~: a cookie would be a round trip through the server and a flash, and the desktop clients' file is per machine rather than per browser. It is written when the pointer goes up after a move, when a key goes up, and cleared on a double-click; a pointer that did not move leaves the stored value alone, and a cancelled pointer puts the column back. The strip is focusable (~role=separator~, ~aria-valuenow~, ~aria-valuemin~ 180, ~aria-valuemax~ 640) and the arrows change it by 16 pixels, 32 with Shift. It sits outside ~#sidebar~, because ~sse:fleet~ replaces that element and would throw the handle away with the next agent event, the same reason the drawer checkbox lives outside it. Below 56rem the strip is ~display:none~ and the drawer rules are unchanged.
+
 *** A font family is sanitised, not escaped
 
 It comes out of a cookie, which is a string anybody can set to anything,

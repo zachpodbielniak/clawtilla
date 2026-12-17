@@ -1786,6 +1786,34 @@ on_new_room(LrgButton *button, gpointer user_data)
     clawt_lrg_new_room_dialog(user_data);
 }
 
+/*
+ * The rows are capped to the sidebar they are in.  The build sets the
+ * historical 340; a drag updates it, and only when the number changes,
+ * because set_max_size queues a layout on every call.
+ */
+void
+clawt_lrg_sidebar_set_breadth(ClawtLrgApp *app, gfloat width)
+{
+    static gfloat applied = -1.0f;
+    gfloat pad;
+    gfloat next;
+
+    if (app == NULL || sidebar.list == NULL)
+        return;
+
+    pad = 28.0f * (gfloat)app->scale;
+    next = width - pad;
+
+    if (next < 1.0f)
+        next = 1.0f;
+
+    if (next == applied)
+        return;
+
+    applied = next;
+    lrg_widget_set_max_size(sidebar.list, next, -1.0f);
+}
+
 LrgWidget *
 clawt_lrg_sidebar_build(ClawtLrgApp *app)
 {

@@ -1635,6 +1635,9 @@ test_the_narrow_sidebar_is_a_drawer(void)
     g_assert_nonnull(g_strstr_len(narrow, length, ".sidebar{display:none"));
     g_assert_nonnull(g_strstr_len(narrow, length,
                                   ".nav-toggle:checked~.sidebar"));
+    /* The desktop drag handle is not a third track on a phone. */
+    g_assert_nonnull(g_strstr_len(narrow, length,
+                                  ".sidebar-resize{display:none"));
 
     /* And the band it replaces is gone. */
     g_assert_null(g_strstr_len(narrow, length, "max-height:14rem"));
@@ -1694,6 +1697,24 @@ test_the_page_emits_the_drawer_toggle(void)
     sidebar = strstr(html, "class=\"app\"");
     g_assert_nonnull(sidebar);
     g_assert_true(toggle > sidebar);
+
+    /*
+     * The resize handle is a sibling after the sidebar and before the
+     * content, not inside the sidebar: sse:fleet replaces that aside.
+     */
+    {
+        const gchar *handle = strstr(html, "id=\"sidebar-resize\"");
+        const gchar *page = strstr(html, "class=\"content\"");
+
+        g_assert_nonnull(handle);
+        g_assert_nonnull(page);
+        g_assert_nonnull(strstr(html, "role=\"separator\""));
+        g_assert_nonnull(strstr(html, "aria-valuemin=\"180\""));
+        g_assert_nonnull(strstr(html, "aria-valuemax=\"640\""));
+        g_assert_nonnull(strstr(html, "clawt_sidebar_width"));
+        g_assert_true(handle > toggle);
+        g_assert_true(handle < page);
+    }
 }
 
 

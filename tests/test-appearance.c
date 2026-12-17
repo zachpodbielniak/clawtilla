@@ -1587,6 +1587,103 @@ test_sidebar_collapsed_round_trip(void)
 }
 
 /*
+ * The sidebar's width survives the file, the copy and a merge, defaults
+ * to 0 (each client's own width, not a pixel count), and a hand-edited
+ * extreme is clamped rather than honoured.  A typo reads as the default:
+ * `wide` must not become a width, and it must not refuse to start.
+ */
+static void
+test_sidebar_width_round_trip(void)
+{
+    g_autoptr(ClawtAppearance) appearance = clawt_appearance_new();
+    g_autoptr(ClawtAppearance) back = NULL;
+    g_autoptr(ClawtAppearance) copy = NULL;
+    g_autoptr(ClawtAppearance) typo = NULL;
+    g_autoptr(ClawtAppearance) absent = NULL;
+    g_autoptr(ClawtAppearance) low = NULL;
+    g_autoptr(ClawtAppearance) high = NULL;
+    g_autoptr(ClawtAppearance) negative = NULL;
+    g_autoptr(ClawtAppearance) base = NULL;
+    g_autoptr(ClawtAppearance) baseline = NULL;
+    g_autoptr(ClawtAppearance) edited = NULL;
+    g_autofree gchar *fresh = NULL;
+    g_autofree gchar *data = NULL;
+
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(appearance), ==, 0);
+    fresh = clawt_appearance_to_data(appearance);
+    g_assert_nonnull(strstr(fresh, "sidebar_width: 0"));
+
+    clawt_appearance_set_sidebar_width(appearance, 320);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(appearance), ==, 320);
+    data = clawt_appearance_to_data(appearance);
+    g_assert_nonnull(strstr(data, "sidebar_width: 320"));
+    back = clawt_appearance_parse(data, NULL);
+    g_assert_nonnull(back);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(back), ==, 320);
+
+    copy = clawt_appearance_copy(appearance);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(copy), ==, 320);
+
+    /*
+     * The preferences dialog copies a baseline and merges the edit.
+     * A field missing from that merge is dropped the moment the dialog
+     * opens, which looks like the width not sticking.
+     */
+    base = clawt_appearance_new();
+    baseline = clawt_appearance_new();
+    edited = clawt_appearance_new();
+    clawt_appearance_set_sidebar_width(edited, 320);
+    clawt_appearance_merge_edits(base, baseline, edited);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(base), ==, 320);
+
+    clawt_appearance_set_sidebar_width(appearance, 2);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(appearance), ==,
+                    CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH);
+    clawt_appearance_set_sidebar_width(appearance, 9000);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(appearance), ==,
+                    CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH);
+    clawt_appearance_set_sidebar_width(appearance, -4);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(appearance), ==, 0);
+
+    low = clawt_appearance_parse("sidebar_width: 2\n", NULL);
+    g_assert_nonnull(low);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(low), ==,
+                    CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH);
+
+    high = clawt_appearance_parse("sidebar_width: 9000\n", NULL);
+    g_assert_nonnull(high);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(high), ==,
+                    CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH);
+
+    negative = clawt_appearance_parse("sidebar_width: -4\n", NULL);
+    g_assert_nonnull(negative);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(negative), ==, 0);
+
+    typo = clawt_appearance_parse("sidebar_width: nope\n", NULL);
+    g_assert_nonnull(typo);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(typo), ==, 0);
+
+    absent = clawt_appearance_parse("theme: catppuccin-mocha\n", NULL);
+    g_assert_nonnull(absent);
+    g_assert_cmpint(clawt_appearance_get_sidebar_width(absent), ==, 0);
+
+    /* 0 is the sentinel, not a width to fit. */
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(0, 2000), ==, 0);
+    /* Unknown window: clamp, and do not invent a content floor. */
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(500, 0), ==, 500);
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(50, 2000), ==,
+                    CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH);
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(9000, 2000), ==,
+                    CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH);
+    /* 800 leaves 400 for the page, which is the floor. */
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(500, 800), ==, 400);
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(500, 2000), ==, 500);
+    /* Too narrow for both floors: the sidebar keeps its own. */
+    g_assert_cmpint(clawt_appearance_fit_sidebar_width(500, 500), ==,
+                    CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH);
+}
+
+/*
  * Faces move by default, survive the file and the copy when turned off,
  * and only a recognisable "off" stops them: a typo that froze every face
  * would look like the faces were broken.
@@ -2309,6 +2406,8 @@ main(int argc, char *argv[])
                     test_descriptions_emit_no_css);
     g_test_add_func("/appearance/sidebar-collapsed-round-trip",
                     test_sidebar_collapsed_round_trip);
+    g_test_add_func("/appearance/sidebar-width-round-trip",
+                    test_sidebar_width_round_trip);
     g_test_add_func("/appearance/animate-faces",
                     test_animate_faces_round_trip);
     g_test_add_func("/appearance/window-buttons/round-trip",

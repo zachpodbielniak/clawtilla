@@ -11,8 +11,10 @@
  *   canvas
  *   ├── backdrop        animated background (lrg-app.c)
  *   └── root (hbox)
- *       ├── sidebar     the fleet (lrg-sidebar.c), in the chrome material
- *       └── main (vbox)
+ *       ├── splitter    while the sidebar sits beside the page
+ *       │   ├── sidebar the fleet (lrg-sidebar.c), in the chrome material
+ *       │   └── main (vbox)
+ *       └── main        back in the row when the sidebar is hidden or a drawer
  *           ├── header  agent, section tabs, island, menu
  *           ├── subtabs a section's pages, when it has more than one
  *           ├── banner  disconnected / paused, until it is not
@@ -36,6 +38,9 @@
  * SPEND must move this too; building the page tabs asserts it).
  */
 #define N_PAGES (CLAWT_PAGE_SPEND + 1)
+
+/* The fleet list's width before it was a preference. 0 in the file. */
+#define CLAWT_LRG_SIDEBAR_DEFAULT (340.0f)
 
 /*
  * How long fleet events are gathered before the lists they invalidate
@@ -77,6 +82,10 @@ typedef struct {
     LrgWidget  *alerts_drawer;
     gfloat      column_cap;    /* the last cap set, so it is set on change */
     LrgWidget  *root;          /* the hbox the sidebar lives in when it is beside */
+    LrgSplitter *splitter;     /* sidebar | page, only while the list is beside */
+    gboolean    sidebar_applying; /* a set_position that must not be saved */
+    gboolean    sidebar_dragging;
+    gfloat      sidebar_track; /* last window width the bounds were fit to */
     LrgWidget  *sidebar_toggle;
     gboolean    narrow;        /* the window is below CLAWT_LRG_NARROW_WIDTH */
     gboolean    drawer_open;   /* narrow, and the sidebar is open over the page */
@@ -357,12 +366,269 @@ on_page_clicked(LrgButton *button, gpointer user_data)
 /* ── The sidebar: beside, hidden, or a drawer over the page ───────── */
 
 /*
- * Puts the sidebar where the current state says.  Wide: in the row,
- * shown unless the person hid it (`sidebar_collapsed`).  Narrow: never
- * in the row -- beside the page it left a column too thin to read --
- * and, while the drawer is open, a child of the canvas on top of the
- * page instead.  Moving it rather than drawing a second one keeps one
- * sidebar, with one selection and one scroll position.
+ * Move a widget to a new parent without dropping the last reference.
+ * A pane of the splitter is cleared through the splitter, because
+ * remove_child on the container does not clear the splitter's slot.
+ */
+static void
+lrg_reparent(LrgWidget *child, LrgWidget *parent, gint index)
+{
+    LrgContainer *old;
+
+    if (child == NULL || parent == NULL)
+        return;
+
+    old = lrg_widget_get_parent(child);
+
+    if (old == LRG_CONTAINER(parent))
+        return;
+
+    g_object_ref(child);
+
+    if (shell.splitter != NULL &&
+        lrg_splitter_get_start_child(shell.splitter) == child)
+        lrg_splitter_set_start_child(shell.splitter, NULL);
+    else if (shell.splitter != NULL &&
+             lrg_splitter_get_end_child(shell.splitter) == child)
+        lrg_splitter_set_end_child(shell.splitter, NULL);
+
+    old = lrg_widget_get_parent(child);
+
+    if (old != NULL)
+        lrg_container_remove_child(old, child);
+
+    if (index >= 0)
+        lrg_container_insert_child_at(LRG_CONTAINER(parent), child,
+                                      (guint)index);
+    else
+        lrg_container_add_child(LRG_CONTAINER(parent), child);
+
+    g_object_unref(child);
+}
+
+static void
+lrg_move_to_pane(LrgWidget *child, gboolean start)
+{
+    LrgWidget *current;
+
+    if (child == NULL || shell.splitter == NULL)
+        return;
+
+    current = start ? lrg_splitter_get_start_child(shell.splitter)
+                    : lrg_splitter_get_end_child(shell.splitter);
+
+    if (current == child)
+        return;
+
+    g_object_ref(child);
+
+    if (lrg_splitter_get_start_child(shell.splitter) == child)
+        lrg_splitter_set_start_child(shell.splitter, NULL);
+    else if (lrg_splitter_get_end_child(shell.splitter) == child)
+        lrg_splitter_set_end_child(shell.splitter, NULL);
+    else if (lrg_widget_get_parent(child) != NULL)
+        lrg_container_remove_child(lrg_widget_get_parent(child), child);
+
+    if (start)
+        lrg_splitter_set_start_child(shell.splitter, child);
+    else
+        lrg_splitter_set_end_child(shell.splitter, child);
+
+    g_object_unref(child);
+}
+
+/* The column back in the row, and the splitter (still holding the
+ * sidebar) out of it.  A hidden splitter still reserves its handle. */
+static void
+lrg_splitter_out(void)
+{
+    LrgWidget *split;
+
+    if (shell.splitter == NULL || shell.root == NULL)
+        return;
+
+    split = LRG_WIDGET(shell.splitter);
+
+    if (shell.main_column != NULL &&
+        lrg_splitter_get_end_child(shell.splitter) == shell.main_column) {
+        g_object_ref(shell.main_column);
+        lrg_splitter_set_end_child(shell.splitter, NULL);
+        lrg_container_insert_child_at(LRG_CONTAINER(shell.root),
+                                      shell.main_column, 0);
+        g_object_unref(shell.main_column);
+    }
+
+    if (lrg_widget_get_parent(split) == LRG_CONTAINER(shell.root))
+        lrg_container_remove_child(LRG_CONTAINER(shell.root), split);
+}
+
+/*
+ * Pixel mode at the saved width, with the content floor and the absolute
+ * max expressed as the end pane's minimum so a resize cannot crush the
+ * page or grow the list past 640.  The temporary clamp is not written
+ * back: the preference is the number the drag ended on.
+ */
+static void
+lrg_sidebar_apply_bounds(ClawtLrgApp *app, gfloat total)
+{
+    gfloat scale;
+    gfloat handle;
+    gfloat split_w;
+    gfloat avail;
+    gfloat min_start;
+    gfloat max_side;
+    gfloat content_min;
+    gfloat min_end;
+    gfloat want;
+    gint stored;
+    gint logical_total;
+
+    if (shell.splitter == NULL || app == NULL)
+        return;
+
+    scale = app->scale > 0 ? (gfloat)app->scale : 1.0f;
+    handle = lrg_splitter_get_handle_size(shell.splitter);
+    split_w = lrg_widget_get_width(LRG_WIDGET(shell.splitter));
+
+    if (split_w <= handle)
+        split_w = total;
+
+    avail = split_w - handle;
+
+    if (avail < 0.0f)
+        avail = 0.0f;
+
+    min_start = (gfloat)CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH * scale;
+    max_side = (gfloat)CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH * scale;
+    content_min = (gfloat)CLAWT_APPEARANCE_MIN_CONTENT_WIDTH * scale;
+    min_end = content_min;
+
+    if (avail - max_side > min_end)
+        min_end = avail - max_side;
+
+    lrg_splitter_set_min_sizes(shell.splitter, min_start, min_end);
+
+    if (avail > 1.0f) {
+        gfloat frac = (CLAWT_LRG_SIDEBAR_DEFAULT * scale) / avail;
+
+        if (frac > 1.0f)
+            frac = 1.0f;
+
+        lrg_splitter_set_default_fraction(shell.splitter, frac);
+    }
+
+    stored = 0;
+
+    if (app->appearance != NULL)
+        stored = clawt_appearance_get_sidebar_width(app->appearance);
+
+    logical_total = scale > 0.0f ? (gint)(total / scale) : 0;
+
+    if (stored <= 0)
+        want = CLAWT_LRG_SIDEBAR_DEFAULT * scale;
+    else
+        want = (gfloat)clawt_appearance_fit_sidebar_width(stored,
+                                                          logical_total) *
+               scale;
+
+    shell.sidebar_applying = TRUE;
+    lrg_splitter_set_position(shell.splitter, want, FALSE);
+    shell.sidebar_applying = FALSE;
+    clawt_lrg_sidebar_set_breadth(
+        app, lrg_splitter_get_position(shell.splitter));
+}
+
+/* 0 when the list is back at its historical width.  Otherwise the
+ * content width in logical pixels.  The handle is the splitter's, not
+ * part of the number GTK stores for the same column. */
+static void
+lrg_sidebar_commit(ClawtLrgApp *app)
+{
+    gfloat scale;
+    gfloat pos;
+    gfloat def;
+    gfloat delta;
+    gint logical;
+
+    if (app == NULL || app->appearance == NULL || shell.splitter == NULL)
+        return;
+
+    if (shell.narrow || shell.sidebar_over || shell.sidebar_applying)
+        return;
+
+    scale = app->scale > 0 ? (gfloat)app->scale : 1.0f;
+    pos = lrg_splitter_get_position(shell.splitter);
+    def = CLAWT_LRG_SIDEBAR_DEFAULT * scale;
+    delta = pos - def;
+
+    if (delta < 0.0f)
+        delta = -delta;
+
+    logical = (gint)((pos / scale) + 0.5f);
+
+    if (logical == (gint)CLAWT_LRG_SIDEBAR_DEFAULT || delta <= 2.0f) {
+        clawt_appearance_set_sidebar_width(app->appearance, 0);
+        shell.sidebar_applying = TRUE;
+        lrg_splitter_set_position(shell.splitter, def, FALSE);
+        shell.sidebar_applying = FALSE;
+    } else {
+        if (logical < CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH)
+            logical = CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+
+        clawt_appearance_set_sidebar_width(app->appearance, logical);
+    }
+
+    clawt_lrg_sidebar_set_breadth(app, pos);
+    clawt_lrg_appearance_save_soon(app, app->appearance);
+}
+
+static void
+on_lrg_sidebar_drag_begin(LrgSplitter *splitter, gpointer user_data)
+{
+    (void)splitter;
+    (void)user_data;
+
+    shell.sidebar_dragging = TRUE;
+}
+
+static void
+on_lrg_sidebar_drag_end(LrgSplitter *splitter, gpointer user_data)
+{
+    (void)splitter;
+
+    shell.sidebar_dragging = FALSE;
+    lrg_sidebar_commit(user_data);
+}
+
+static void
+on_lrg_sidebar_position(LrgSplitter *splitter, GParamSpec *pspec,
+                        gpointer user_data)
+{
+    ClawtLrgApp *app = user_data;
+
+    (void)pspec;
+
+    if (shell.sidebar_applying)
+        return;
+
+    if (shell.sidebar_dragging) {
+        clawt_lrg_sidebar_set_breadth(
+            app, lrg_splitter_get_position(splitter));
+        return;
+    }
+
+    /* Keyboard and the double-click reset.  A drag's motions are ignored
+     * above; the release commits once. */
+    lrg_sidebar_commit(app);
+}
+
+/*
+ * Puts the sidebar where the current state says.  Wide and shown: the
+ * start pane of the splitter, so its edge can be dragged.  Wide and
+ * hidden: the splitter leaves the row (it would keep reserving a handle)
+ * and holds the sidebar so the one list, selection and scroll survive.
+ * Narrow: never in the row, and while the drawer is open a child of the
+ * canvas on top of the page.  The drag is not available in that drawer.
  */
 static void
 place_sidebar(ClawtLrgApp *app)
@@ -372,28 +638,40 @@ place_sidebar(ClawtLrgApp *app)
     gboolean shown = shell.narrow
         ? shell.drawer_open
         : !clawt_appearance_get_sidebar_collapsed(app->appearance);
+    gboolean beside = !shell.narrow && shown;
 
-    if (sidebar == NULL || shell.root == NULL)
+    if (sidebar == NULL || shell.root == NULL || shell.splitter == NULL)
         return;
 
-    if (over != shell.sidebar_over) {
-        g_object_ref(sidebar);
-        lrg_container_remove_child(
-            LRG_CONTAINER(over ? shell.root : LRG_WIDGET(app->canvas)), sidebar);
-        if (over)
-            lrg_container_add_child(LRG_CONTAINER(app->canvas), sidebar);
-        else
-            lrg_container_insert_child_at(LRG_CONTAINER(shell.root), sidebar, 0);
-        g_object_unref(sidebar);
-        shell.sidebar_over = over;
+    if (beside) {
+        lrg_move_to_pane(sidebar, TRUE);
+
+        if (shell.main_column != NULL)
+            lrg_move_to_pane(shell.main_column, FALSE);
+
+        if (lrg_widget_get_parent(LRG_WIDGET(shell.splitter)) !=
+            LRG_CONTAINER(shell.root))
+            lrg_reparent(LRG_WIDGET(shell.splitter), shell.root, 0);
+
+        lrg_widget_set_visible(LRG_WIDGET(shell.splitter), TRUE);
+        lrg_widget_set_visible(sidebar, TRUE);
+        lrg_widget_remove_class(sidebar, "clawt-drawer");
+        shell.sidebar_track = -1.0f;
+        lrg_sidebar_apply_bounds(app, lrg_widget_get_width(shell.root));
+    } else if (over) {
+        lrg_splitter_out();
+        lrg_reparent(sidebar, LRG_WIDGET(app->canvas), -1);
+        lrg_widget_add_class(sidebar, "clawt-drawer");
+        lrg_widget_set_visible(sidebar, TRUE);
+    } else {
+        lrg_move_to_pane(sidebar, TRUE);
+        lrg_splitter_out();
+        lrg_widget_remove_class(sidebar, "clawt-drawer");
+        lrg_widget_set_visible(sidebar, FALSE);
+        lrg_widget_set_visible(LRG_WIDGET(shell.splitter), FALSE);
     }
 
-    if (over)
-        lrg_widget_add_class(sidebar, "clawt-drawer");
-    else
-        lrg_widget_remove_class(sidebar, "clawt-drawer");
-
-    lrg_widget_set_visible(sidebar, shown);
+    shell.sidebar_over = over;
 
     if (shell.sidebar_toggle != NULL)
         lrg_button_set_text(LRG_BUTTON(shell.sidebar_toggle),
@@ -468,10 +746,28 @@ clawt_lrg_window_resize(ClawtLrgApp *app, gfloat width, gfloat height)
         }
     }
 
-    /* over the page, the drawer is the window's height at its own width */
-    if (shell.sidebar_over) {
+    /* over the page, the drawer is the window's height at its own width.
+     * The dragged width is a beside-the-page preference; the drawer stays
+     * the historical column so a wide list cannot cover a narrow window. */
+    if (shell.sidebar_over && app->sidebar != NULL) {
         lrg_widget_set_position(app->sidebar, 0.0f, 0.0f);
-        lrg_widget_set_size(app->sidebar, 340.0f * (gfloat)app->scale, height);
+        lrg_widget_set_size(app->sidebar,
+                            CLAWT_LRG_SIDEBAR_DEFAULT * (gfloat)app->scale,
+                            height);
+    }
+
+    /*
+     * Refit when the window width changes, not every frame.  This runs
+     * on the frame loop; set_position and set_max_size queue layout, and
+     * doing either unconditionally was the thing that pegged a core.
+     */
+    if (!shell.narrow && shell.splitter != NULL &&
+        lrg_widget_get_parent(LRG_WIDGET(shell.splitter)) ==
+            LRG_CONTAINER(shell.root) &&
+        width != shell.sidebar_track) {
+        shell.sidebar_track = width;
+        lrg_sidebar_apply_bounds(app, width);
+        shell.column_cap = -1.0f;
     }
 
     /*
@@ -482,10 +778,21 @@ clawt_lrg_window_resize(ClawtLrgApp *app, gfloat width, gfloat height)
      * gone.  Capping it here stops that at the root, whatever page it
      * came from; the content then wraps or clips inside the column.
      */
-    /* a drawer is over the page, not beside it, and takes no width */
-    if (app->sidebar != NULL && lrg_widget_get_visible(app->sidebar) &&
-        !shell.sidebar_over)
-        lrg_widget_get_min_size(app->sidebar, &w, NULL), used += w;
+    /* a drawer is over the page, not beside it, and takes no width.
+     * Beside, the column is the splitter's position plus its handle,
+     * not the sidebar's minimum, which is only the floor. */
+    if (shell.splitter != NULL &&
+        lrg_widget_get_parent(LRG_WIDGET(shell.splitter)) ==
+            LRG_CONTAINER(shell.root) &&
+        lrg_widget_get_visible(LRG_WIDGET(shell.splitter))) {
+        used += lrg_splitter_get_position(shell.splitter);
+        used += lrg_splitter_get_handle_size(shell.splitter);
+    } else if (app->sidebar != NULL &&
+               lrg_widget_get_visible(app->sidebar) &&
+               !shell.sidebar_over) {
+        lrg_widget_get_min_size(app->sidebar, &w, NULL);
+        used += w;
+    }
 
     if (shell.alerts_drawer != NULL &&
         lrg_widget_get_visible(shell.alerts_drawer))
@@ -1260,6 +1567,7 @@ clawt_lrg_window_build(ClawtLrgApp *app)
         g_free(shell.page_badge_tones[i]);
 
     g_clear_object(&shell.actions);
+    g_clear_object(&shell.splitter);
     if (shell.refresh_source != NULL)
         g_source_destroy(shell.refresh_source);
     g_clear_pointer(&shell.refresh_source, g_source_unref);
@@ -1270,12 +1578,23 @@ clawt_lrg_window_build(ClawtLrgApp *app)
     lrg_widget_insert_action_group(LRG_WIDGET(app->canvas), "win",
                                    G_ACTION_GROUP(shell.actions));
 
-    /* the fleet */
+    /* the fleet.  min is the shared floor; max is unlimited so the
+     * splitter's position is the width, not the old forced 340. */
     app->sidebar = clawt_lrg_sidebar_build(app);
-    lrg_widget_set_min_size(app->sidebar, 340.0f * (gfloat)app->scale, 0.0f);
-    lrg_widget_set_max_size(app->sidebar, 340.0f * (gfloat)app->scale, -1.0f);
-    clawt_lrg_take(root, app->sidebar);
+    lrg_widget_set_min_size(app->sidebar,
+                            (gfloat)CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH *
+                            (gfloat)app->scale,
+                            0.0f);
+    lrg_widget_set_max_size(app->sidebar, -1.0f, -1.0f);
     shell.root = root;
+    shell.splitter = lrg_splitter_new(LRG_ORIENTATION_HORIZONTAL);
+    lrg_widget_set_fill_weight(LRG_WIDGET(shell.splitter), 1.0f);
+    g_signal_connect(shell.splitter, "drag-begin",
+                     G_CALLBACK(on_lrg_sidebar_drag_begin), app);
+    g_signal_connect(shell.splitter, "drag-end",
+                     G_CALLBACK(on_lrg_sidebar_drag_end), app);
+    g_signal_connect(shell.splitter, "notify::position",
+                     G_CALLBACK(on_lrg_sidebar_position), app);
 
     clawt_lrg_take(main_column, build_header(app));
 
@@ -1366,6 +1685,14 @@ clawt_lrg_window_build(ClawtLrgApp *app)
 
     /* as the person left it, from appearance.yaml */
     place_sidebar(app);
+
+    /*
+     * sidebar_build() returned a reference.  The splitter (or the canvas,
+     * once it is a drawer) holds it now, and app->sidebar is borrowed the
+     * way clawt_lrg_take() left it before the splitter existed.
+     */
+    if (app->sidebar != NULL && lrg_widget_get_parent(app->sidebar) != NULL)
+        g_object_unref(app->sidebar);
 
     return root;
 }

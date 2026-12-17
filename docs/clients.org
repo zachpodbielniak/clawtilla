@@ -1910,6 +1910,8 @@ this screen, not about the fleet.
 
 ~sidebar_collapsed~ beside it remembers that the agent list was hidden, for the same person at the same screen. The GTK client restores it when a window opens and saves it whenever the list is shown or hidden in a wide window; the libregnum client does the same. Either client's narrow window opens and closes the list as a drawer, which is not saved -- a small window is not a decision about the sidebar. The web client's desktop layout has no collapse and ignores the key; its sidebar is a drawer only at phone width. Only a recognisable "on" (=true=, =yes=, =1=) hides it, since a typo that took the fleet out of the window would look like the fleet had gone.
 
+~sidebar_width~ beside that is how wide the list is, in logical pixels, for the same person at the same screen. 0, the default a missing key also reads as, means each client keeps the width it had before this was a setting: the GTK client's libadwaita fraction (a quarter of the window, never under 180 and never over 280) and the libregnum client's 340. A number is clamped to 180--640, and a window that cannot also leave the page 400 pixels is narrowed for that window only -- the wider preference is what is stored, so the next wider window brings it back. Zero and anything below it store 0 rather than the floor, so a double-click that asks for the old width is not the same as a drag that stopped at 180. The write is the same debounced worker as the rest of this file, and it runs when the drag ends, not on each motion. The web client does not read this key: its column is ~--clawt-sidebar~ in that browser's local storage. A wider GTK list does not move the alerts breakpoint, which is still derived from the shipped 280, so opening alerts beside a dragged-wide list can meet the transcript sooner than the shipped layout did. The command-line client has no sidebar, so it has nothing to resize and no width key (#462).
+
 What it does /not/ hide is what an agent is doing. =working…= and =3
 waiting to be read= stand in place of the description while they apply,
 and a list that stopped saying which agents are working would answer a
@@ -3824,6 +3826,8 @@ never reached, because the disconnection they start from never happened.
 
 Below 800px the sidebar becomes a drawer.  Without that the agent list
 eats a phone-sized window and the conversation has nowhere to go.
+
+While the list sits beside the page, the trailing edge of that column can be dragged. The grip is a 6px strip drawn over the list, not a new column, and it is hidden when the split is collapsed: a drawer is not a width. The drag pins ~min-sidebar-width~ and ~max-sidebar-width~ to the same number and sets the fraction to 1, which is how ~AdwOverlaySplitView~ takes a pixel width; replacing the split with a ~GtkPaned~ would drop the breakpoint that turns the list into a drawer. Left and Right (and Up and Down) do the same 16 pixels at a time, 32 with Shift, once the grip has focus, and the release is what is saved. A double-click, two still presses inside the desktop's own double-click time, stores 0 and the libadwaita defaults come back. Collapsing and expanding again restores the dragged width. The number is ~sidebar_width~ in ~appearance.yaml~, written by the appearance worker when the drag or the key ends.
 
 Below ~CLAWT_ALERTS_PUSH_BREAKPOINT~ the alerts panel overlays the
 transcript rather than pushing it aside.  That number is *derived* rather

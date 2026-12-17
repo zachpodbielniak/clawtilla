@@ -36,6 +36,8 @@ typedef struct {
     gboolean      held;
 } GtkAppearanceGate;
 
+static void gtk_sidebar_apply_stored(ClawtWindow *self);
+
 static void
 gtk_appearance_settled(gpointer user_data)
 {
@@ -180,6 +182,8 @@ on_gtk_appearance_loaded(GObject *source, GAsyncResult *result,
         self->sidebar_transient = FALSE;
         self->sidebar_open = FALSE;
     }
+
+    gtk_sidebar_apply_stored(self);
 
     g_free(load);
 }
@@ -2172,6 +2176,341 @@ on_alerts_collapsed(GObject *object, GParamSpec *pspec, gpointer user_data)
                                             self->alerts_open);
 }
 
+/*
+ * The fleet list can be dragged only while it sits beside the page.
+ * Collapsed, the same split is an overlay drawer, and a wide pin there
+ * covers the conversation.
+ */
+static gboolean
+gtk_sidebar_beside(ClawtWindow *self)
+{
+    if (self->split == NULL)
+        return FALSE;
+
+    return !adw_overlay_split_view_get_collapsed(self->split) &&
+           adw_overlay_split_view_get_show_sidebar(self->split);
+}
+
+/*
+ * Libadwaita's shipped sidebar: a quarter of the window, never under 180
+ * and never over 280.  Those three are the properties' own defaults
+ * (AdwOverlaySplitView, 1.4).  Setting them back is what a stored 0 and
+ * a double-click mean, and what a drawer must use so a wide preference
+ * does not become an overlay the width of the page.
+ */
+static void
+gtk_sidebar_restore_default(ClawtWindow *self)
+{
+    adw_overlay_split_view_set_sidebar_width_fraction(self->split, 0.25);
+    adw_overlay_split_view_set_min_sidebar_width(self->split, 180.0);
+    adw_overlay_split_view_set_max_sidebar_width(self->split, 280.0);
+}
+
+/*
+ * Pin the split to one pixel width.  The fraction is 1 so the clamp is
+ * the min and the max, which are the same number: that is the only way
+ * AdwOverlaySplitView takes a width instead of a fraction.  Replacing
+ * the split with a GtkPaned would drop the breakpoint that turns this
+ * sidebar into a drawer, which is the behaviour the drag must not touch.
+ */
+static void
+gtk_sidebar_pin(ClawtWindow *self, gint content)
+{
+    gint total;
+    gint fitted;
+
+    total = gtk_widget_get_width(GTK_WIDGET(self));
+    fitted = clawt_appearance_fit_sidebar_width(content, total);
+
+    if (fitted <= 0)
+        fitted = CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+
+    adw_overlay_split_view_set_min_sidebar_width(self->split, (gdouble)fitted);
+    adw_overlay_split_view_set_max_sidebar_width(self->split, (gdouble)fitted);
+    adw_overlay_split_view_set_sidebar_width_fraction(self->split, 1.0);
+}
+
+static void
+gtk_sidebar_apply_stored(ClawtWindow *self)
+{
+    gint stored = 0;
+    gboolean beside;
+
+    if (self->split == NULL || self->sidebar_dragging)
+        return;
+
+    beside = gtk_sidebar_beside(self);
+
+    if (self->sidebar_handle != NULL)
+        gtk_widget_set_visible(self->sidebar_handle, beside);
+
+    if (self->appearance != NULL)
+        stored = clawt_appearance_get_sidebar_width(self->appearance);
+
+    if (!beside || stored <= 0)
+        gtk_sidebar_restore_default(self);
+    else
+        gtk_sidebar_pin(self, stored);
+}
+
+static void
+gtk_sidebar_commit(ClawtWindow *self, gint width)
+{
+    gint total;
+    gint fitted;
+
+    if (self->appearance == NULL || !gtk_sidebar_beside(self))
+        return;
+
+    total = gtk_widget_get_width(GTK_WIDGET(self));
+    fitted = clawt_appearance_fit_sidebar_width(width, total);
+
+    /*
+     * A drag always stores a pixel width.  0 is the double-click reset,
+     * and a drag that ran past the left edge must not become that reset.
+     */
+    if (fitted <= 0)
+        fitted = CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+
+    clawt_appearance_set_sidebar_width(self->appearance, fitted);
+    gtk_sidebar_apply_stored(self);
+    /* The writer debounces and writes on a worker. Not on this motion. */
+    clawt_gtk_appearance_save_soon(self);
+}
+
+static void
+on_sidebar_drag_begin(GtkGestureDrag *gesture, gdouble x, gdouble y,
+                      gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    GtkWidget *row;
+
+    (void)gesture;
+    (void)x;
+    (void)y;
+
+    self->sidebar_dragging = FALSE;
+    self->sidebar_drag_moved = FALSE;
+
+    if (!gtk_sidebar_beside(self) || self->sidebar_handle == NULL)
+        return;
+
+    row = gtk_widget_get_parent(self->sidebar_handle);
+    self->sidebar_drag_from = row != NULL ? gtk_widget_get_width(row) : 0;
+    self->sidebar_drag_offset = 0.0;
+    self->sidebar_dragging = TRUE;
+}
+
+static void
+on_sidebar_drag_update(GtkGestureDrag *gesture, gdouble offset_x,
+                       gdouble offset_y, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    gint next;
+
+    (void)gesture;
+    (void)offset_y;
+
+    if (!self->sidebar_dragging)
+        return;
+
+    self->sidebar_drag_offset = offset_x;
+
+    if (offset_x >= 1.0 || offset_x <= -1.0)
+        self->sidebar_drag_moved = TRUE;
+
+    next = (gint)(self->sidebar_drag_from + offset_x +
+                  (offset_x >= 0.0 ? 0.5 : -0.5));
+    gtk_sidebar_pin(self, next);
+}
+
+static void
+on_sidebar_drag_end(GtkGestureDrag *gesture, gdouble offset_x,
+                    gdouble offset_y, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    gint64 now;
+    gint gap = 400;
+    GtkSettings *settings;
+    gint width;
+
+    (void)gesture;
+    (void)offset_y;
+
+    if (!self->sidebar_dragging) {
+        self->sidebar_drag_moved = FALSE;
+        return;
+    }
+
+    self->sidebar_dragging = FALSE;
+    self->sidebar_drag_offset = offset_x;
+    now = g_get_monotonic_time();
+    settings = gtk_settings_get_default();
+
+    if (settings != NULL)
+        g_object_get(settings, "gtk-double-click-time", &gap, NULL);
+
+    /*
+     * A double-click is two presses that did not move, inside the
+     * desktop's own double-click time.  The click gesture cannot share
+     * this sequence with the drag: one claim denies the other.  The
+     * second press's drag-end is this call, and it must reset rather
+     * than store the width the first press already decided not to.
+     */
+    if (!self->sidebar_drag_moved && self->sidebar_still &&
+        (now - self->sidebar_still_at) <= (gint64)gap * 1000) {
+        self->sidebar_still = FALSE;
+        if (self->appearance != NULL) {
+            clawt_appearance_set_sidebar_width(self->appearance, 0);
+            gtk_sidebar_apply_stored(self);
+            clawt_gtk_appearance_save_soon(self);
+        }
+        return;
+    }
+
+    self->sidebar_still = !self->sidebar_drag_moved;
+    self->sidebar_still_at = now;
+
+    if (!self->sidebar_drag_moved)
+        return;
+
+    width = (gint)(self->sidebar_drag_from + offset_x +
+                   (offset_x >= 0.0 ? 0.5 : -0.5));
+    gtk_sidebar_commit(self, width);
+}
+
+static gboolean
+on_sidebar_key_pressed(GtkEventControllerKey *controller, guint keyval,
+                       guint keycode, GdkModifierType state,
+                       gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    GtkWidget *row;
+    gint step;
+    gint current;
+    gint next;
+    gint total;
+
+    (void)controller;
+    (void)keycode;
+
+    if (!gtk_sidebar_beside(self) || self->sidebar_handle == NULL)
+        return FALSE;
+
+    step = (state & GDK_SHIFT_MASK) ? 32 : 16;
+    row = gtk_widget_get_parent(self->sidebar_handle);
+    current = row != NULL ? gtk_widget_get_width(row) : 0;
+    total = gtk_widget_get_width(GTK_WIDGET(self));
+
+    if (current <= 0)
+        return FALSE;
+
+    switch (keyval) {
+    case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+        next = current - step;
+        break;
+    case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+        next = current + step;
+        break;
+    case GDK_KEY_Home:
+    case GDK_KEY_KP_Home:
+        next = CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+        break;
+    case GDK_KEY_End:
+    case GDK_KEY_KP_End:
+        next = clawt_appearance_fit_sidebar_width(
+            CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH, total);
+        break;
+    default:
+        return FALSE;
+    }
+
+    next = clawt_appearance_fit_sidebar_width(next, total);
+
+    if (next <= 0)
+        next = CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+
+    gtk_sidebar_pin(self, next);
+    self->sidebar_key_width = next;
+    self->sidebar_key_dirty = TRUE;
+    return TRUE;
+}
+
+static void
+on_sidebar_key_released(GtkEventControllerKey *controller, guint keyval,
+                        guint keycode, GdkModifierType state,
+                        gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)controller;
+    (void)keyval;
+    (void)keycode;
+    (void)state;
+
+    if (!self->sidebar_key_dirty)
+        return;
+
+    self->sidebar_key_dirty = FALSE;
+    gtk_sidebar_commit(self, self->sidebar_key_width);
+}
+
+static void
+on_gtk_window_width(GObject *object, GParamSpec *pspec, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    gint width;
+
+    (void)object;
+    (void)pspec;
+
+    if (self->sidebar_dragging)
+        return;
+
+    width = gtk_widget_get_width(GTK_WIDGET(self));
+
+    if (width == self->sidebar_last_width)
+        return;
+
+    self->sidebar_last_width = width;
+    gtk_sidebar_apply_stored(self);
+}
+
+static void
+gtk_sidebar_handle_css(GtkWidget *widget)
+{
+    static GtkCssProvider *provider = NULL;
+    GdkDisplay *display;
+
+    if (provider != NULL || widget == NULL)
+        return;
+
+    display = gtk_widget_get_display(widget);
+
+    if (display == NULL)
+        return;
+
+    provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(provider,
+        "#clawt-sidebar-resize {"
+        "  min-width: 6px;"
+        "  background: transparent;"
+        "}"
+        "#clawt-sidebar-resize:hover,"
+        "#clawt-sidebar-resize:focus {"
+        "  background: alpha(currentColor, 0.28);"
+        "}");
+    gtk_style_context_add_provider_for_display(
+        display, GTK_STYLE_PROVIDER(provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
 static void
 on_sidebar_collapsed(GObject *object, GParamSpec *pspec, gpointer user_data)
 {
@@ -2179,8 +2518,14 @@ on_sidebar_collapsed(GObject *object, GParamSpec *pspec, gpointer user_data)
 
     (void)pspec;
 
+    if (self->sidebar_dragging) {
+        self->sidebar_dragging = FALSE;
+        self->sidebar_drag_moved = FALSE;
+    }
+
     adw_overlay_split_view_set_show_sidebar(ADW_OVERLAY_SPLIT_VIEW(object),
                                             self->sidebar_open);
+    gtk_sidebar_apply_stored(self);
 }
 
 /* The agent list's half of the same memory. */
@@ -2210,6 +2555,8 @@ on_sidebar_shown(GObject *object, GParamSpec *pspec, gpointer user_data)
         clawt_appearance_set_sidebar_collapsed(self->appearance, !self->sidebar_open);
         clawt_gtk_appearance_save_soon(self);
     }
+
+    gtk_sidebar_apply_stored(self);
 }
 
 /*
@@ -7507,6 +7854,56 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
     clawt_gtk_build_navigation(self, sidebar_box);
     gtk_box_append(GTK_BOX(sidebar_box), sidebar_scroll);
     gtk_widget_set_name(sidebar_box, "clawt-sidebar");
+    gtk_widget_set_hexpand(sidebar_box, TRUE);
+
+    /*
+     * The handle sits on the list's trailing edge, over it rather than
+     * beside it, so it does not add a column the breakpoint math did
+     * not count.  It is focusable: Left and Right change the width and
+     * the release is what is saved, the same moment a drag ends.
+     */
+    {
+        GtkWidget *overlay = gtk_overlay_new();
+        GtkWidget *handle = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        GtkEventController *drag = GTK_EVENT_CONTROLLER(gtk_gesture_drag_new());
+        GtkEventController *keys = gtk_event_controller_key_new();
+
+        gtk_widget_set_name(handle, "clawt-sidebar-resize");
+        gtk_widget_set_size_request(handle, 6, -1);
+        gtk_widget_set_halign(handle, GTK_ALIGN_END);
+        gtk_widget_set_valign(handle, GTK_ALIGN_FILL);
+        gtk_widget_set_cursor_from_name(handle, "col-resize");
+        gtk_widget_set_focusable(handle, TRUE);
+        gtk_widget_set_can_focus(handle, TRUE);
+        gtk_widget_set_tooltip_text(handle,
+            "Drag to resize the sidebar. Double-click to reset.");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(handle),
+                                       GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                       "Resize conversations",
+                                       -1);
+        gtk_sidebar_handle_css(handle);
+
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag),
+                                      GDK_BUTTON_PRIMARY);
+        g_signal_connect(drag, "drag-begin",
+                         G_CALLBACK(on_sidebar_drag_begin), self);
+        g_signal_connect(drag, "drag-update",
+                         G_CALLBACK(on_sidebar_drag_update), self);
+        g_signal_connect(drag, "drag-end",
+                         G_CALLBACK(on_sidebar_drag_end), self);
+        gtk_widget_add_controller(handle, drag);
+
+        g_signal_connect(keys, "key-pressed",
+                         G_CALLBACK(on_sidebar_key_pressed), self);
+        g_signal_connect(keys, "key-released",
+                         G_CALLBACK(on_sidebar_key_released), self);
+        gtk_widget_add_controller(handle, keys);
+
+        gtk_overlay_set_child(GTK_OVERLAY(overlay), sidebar_box);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), handle);
+        self->sidebar_handle = handle;
+        sidebar_box = overlay;
+    }
 
     /* ── Content ── */
     build_page_stack(self);
@@ -7781,6 +8178,8 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
                      G_CALLBACK(on_sidebar_shown), self);
     g_signal_connect(self->split, "notify::collapsed",
                      G_CALLBACK(on_sidebar_collapsed), self);
+    g_signal_connect(self, "notify::width",
+                     G_CALLBACK(on_gtk_window_width), self);
 
     g_object_bind_property(sidebar_button, "active", self->split,
                            "show-sidebar",

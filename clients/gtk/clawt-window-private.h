@@ -273,6 +273,22 @@ struct _ClawtWindow {
     gboolean           sidebar_open;
     gboolean           alerts_open;
     gboolean           sidebar_transient;
+    /*
+     * The drag handle on the fleet list's trailing edge, and the drag
+     * that is in progress.  The width is remembered on drag-end, not on
+     * each motion.  sidebar_still is the previous click that did not
+     * move, so a second one inside the double-click time resets.
+     */
+    GtkWidget         *sidebar_handle;
+    gdouble            sidebar_drag_from;
+    gdouble            sidebar_drag_offset;
+    gboolean           sidebar_dragging;
+    gboolean           sidebar_drag_moved;
+    gint64             sidebar_still_at;
+    gboolean           sidebar_still;
+    gboolean           sidebar_key_dirty;
+    gint               sidebar_key_width;
+    gint               sidebar_last_width;
     GtkListBox        *sidebar;
 
     /*

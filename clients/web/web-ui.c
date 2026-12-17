@@ -2366,6 +2366,79 @@ open_document(HtmxBuilder *builder, const gchar *title,
     }
 
     /*
+     * The sidebar's width, before the first paint, from this browser's
+     * own storage.  The fleet's appearance.yaml is the desktop clients';
+     * a cookie would be a round trip and a flash.  The handle itself is
+     * bound once the page exists.  No script leaves the column at 17rem.
+     */
+    htmx_builder_begin(builder, "script");
+    htmx_builder_raw_html(builder,
+        "(function(){"
+        "var KEY='clawt_sidebar_width',MIN=180,MAX=640,CONTENT=400,STEP=16;"
+        "function read(){var n=parseInt(localStorage.getItem(KEY),10);"
+          "if(!isFinite(n)||n<MIN)return 0;if(n>MAX)return MAX;return n;}"
+        "function apply(px){if(px>0)document.documentElement.style."
+          "setProperty('--clawt-sidebar',px+'px');"
+          "else document.documentElement.style.removeProperty('--clawt-sidebar');}"
+        "function cap(px){var room=window.innerWidth-CONTENT-8;"
+          "if(room<MIN)room=MIN;if(px<MIN)px=MIN;if(px>MAX)px=MAX;"
+          "if(px>room)px=room;return px;}"
+        "function narrow(){return window.matchMedia('(max-width:56rem)').matches;}"
+        "apply(read());"
+        "function bind(){"
+          "var h=document.getElementById('sidebar-resize');"
+          "var bar=document.getElementById('sidebar');"
+          "if(!h||h.getAttribute('data-bound'))return;"
+          "h.setAttribute('data-bound','1');"
+          "var drag=null,pending=null;"
+          "function sync(){var v=read();var shown=v>0?cap(v):"
+            "(bar?Math.round(bar.getBoundingClientRect().width):272);"
+            "h.setAttribute('aria-valuemin',String(MIN));"
+            "h.setAttribute('aria-valuemax',String(MAX));"
+            "h.setAttribute('aria-valuenow',String(shown));}"
+          "sync();"
+          "h.addEventListener('pointerdown',function(e){"
+            "if(e.button!==0||narrow()||!bar)return;"
+            "drag={x:e.clientX,w:bar.getBoundingClientRect().width,start:read()};"
+            "try{h.setPointerCapture(e.pointerId);}catch(err){}"
+            "e.preventDefault();});"
+          "h.addEventListener('pointermove',function(e){"
+            "if(!drag)return;var next=cap(drag.w+(e.clientX-drag.x));"
+            "apply(next);h.setAttribute('aria-valuenow',String(next));});"
+          "function finish(e,cancel){if(!drag)return;"
+            "var dx=e.clientX-drag.x;"
+            "if(cancel||(dx<1&&dx>-1)){apply(drag.start);}"
+            "else{var next=cap(drag.w+dx);"
+              "try{localStorage.setItem(KEY,String(next));}catch(err){}"
+              "apply(next);}"
+            "drag=null;sync();}"
+          "h.addEventListener('pointerup',function(e){finish(e,false);});"
+          "h.addEventListener('pointercancel',function(e){finish(e,true);});"
+          "h.addEventListener('dblclick',function(){"
+            "try{localStorage.removeItem(KEY);}catch(err){}"
+            "apply(0);sync();});"
+          "h.addEventListener('keydown',function(e){if(narrow())return;"
+            "var step=e.shiftKey?STEP*2:STEP;"
+            "var cur=bar?Math.round(bar.getBoundingClientRect().width):MIN;"
+            "var next=null;"
+            "if(e.key==='ArrowLeft'||e.key==='ArrowDown')next=cur-step;"
+            "else if(e.key==='ArrowRight'||e.key==='ArrowUp')next=cur+step;"
+            "else if(e.key==='Home')next=MIN;"
+            "else if(e.key==='End')next=MAX;"
+            "else return;"
+            "e.preventDefault();next=cap(next);apply(next);"
+            "h.setAttribute('aria-valuenow',String(next));pending=next;});"
+          "h.addEventListener('keyup',function(){if(pending==null)return;"
+            "try{localStorage.setItem(KEY,String(pending));}catch(err){}"
+            "pending=null;});"
+        "}"
+        "if(document.readyState==='loading')"
+          "document.addEventListener('DOMContentLoaded',bind);"
+        "else bind();"
+        "})();");
+    htmx_builder_end(builder);
+
+    /*
      * Saying that something arrived while you were reading.
      *
      * The GTK client keeps a `following` flag and drives a rule in the
@@ -3168,6 +3241,32 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
     }
 
     clawt_web_add(frame, clawt_web_sidebar(app, agent_id, view, look));
+
+    /*
+     * Outside #sidebar.  sse:fleet replaces that aside's outerHTML, and a
+     * handle inside it would be thrown away with the next agent event,
+     * which is the same reason the drawer checkbox lives out here.
+     * No g_autoptr: clawt_web_add() takes the reference.
+     */
+    {
+        HtmxDiv *handle = htmx_div_new();
+
+        htmx_element_set_id(HTMX_ELEMENT(handle), "sidebar-resize");
+        htmx_element_add_class(HTMX_ELEMENT(handle), "sidebar-resize");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "role", "separator");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "tabindex", "0");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "aria-orientation",
+                                   "vertical");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "aria-valuemin",
+                                   "180");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "aria-valuemax",
+                                   "640");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "aria-valuenow",
+                                   "272");
+        htmx_element_set_attribute(HTMX_ELEMENT(handle), "aria-label",
+                                   "Resize conversations");
+        clawt_web_add(frame, handle);
+    }
 
     htmx_element_add_class(HTMX_ELEMENT(content), "content");
     clawt_web_add(content, clawt_web_topbar(app, agent_id, view));

@@ -62,8 +62,13 @@ struct _ClawtAppearance {
     /*
      * Whether the person hid the fleet sidebar.  Zero is shown, which is
      * what every client did before this was remembered.
+     *
+     * And how wide it is, in logical pixels.  Zero is each client's own
+     * default rather than a pixel count, for the same reason: a file
+     * written before the key existed must not suddenly be 180 wide.
      */
     gboolean   sidebar_collapsed;
+    gint       sidebar_width;
 
     /*
      * Whether generated faces stay still (0.53.0): no blinking, eyes
@@ -142,6 +147,7 @@ clawt_appearance_copy(ClawtAppearance *self)
     copy->run_spacing = self->run_spacing;
     copy->hide_descriptions = self->hide_descriptions;
     copy->sidebar_collapsed = self->sidebar_collapsed;
+    copy->sidebar_width = self->sidebar_width;
     copy->still_faces = self->still_faces;
     copy->window_buttons = self->window_buttons;
     copy->office_mode = self->office_mode;
@@ -239,6 +245,9 @@ clawt_appearance_merge_edits(ClawtAppearance *base,
 
     if (edited->sidebar_collapsed != baseline->sidebar_collapsed)
         base->sidebar_collapsed = edited->sidebar_collapsed;
+
+    if (edited->sidebar_width != baseline->sidebar_width)
+        base->sidebar_width = edited->sidebar_width;
 
     if (edited->still_faces != baseline->still_faces)
         base->still_faces = edited->still_faces;
@@ -781,6 +790,67 @@ clawt_appearance_set_sidebar_collapsed(ClawtAppearance *self,
     g_return_if_fail(self != NULL);
 
     self->sidebar_collapsed = collapsed ? TRUE : FALSE;
+}
+
+gint
+clawt_appearance_get_sidebar_width(ClawtAppearance *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+
+    return self->sidebar_width;
+}
+
+void
+clawt_appearance_set_sidebar_width(ClawtAppearance *self, gint pixels)
+{
+    g_return_if_fail(self != NULL);
+
+    /*
+     * Zero is the sentinel for "the client's own default", so a negative
+     * or a zero stays zero rather than becoming the minimum.  A dragged
+     * width below the floor is the floor: the setter is what a hand-edited
+     * file goes through, and a 2 here would make the list unreadable with
+     * no obvious way back.
+     */
+    if (pixels <= 0) {
+        self->sidebar_width = 0;
+        return;
+    }
+
+    self->sidebar_width = CLAMP(pixels,
+                                CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH,
+                                CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH);
+}
+
+gint
+clawt_appearance_fit_sidebar_width(gint stored, gint total)
+{
+    gint width;
+    gint room;
+
+    if (stored <= 0)
+        return 0;
+
+    width = CLAMP(stored, CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH,
+                  CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH);
+
+    if (total <= 0)
+        return width;
+
+    room = total - CLAWT_APPEARANCE_MIN_CONTENT_WIDTH;
+
+    /*
+     * A window too narrow for both floors still has to draw something.
+     * The sidebar keeps its own floor; the caller is the one that decides
+     * this is a drawer instead of a column.
+     */
+    if (room < CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH)
+        return CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH;
+
+    if (width > room)
+        return room;
+
+    return width;
 }
 
 ClawtOfficeViewMode
@@ -1941,6 +2011,27 @@ clawt_appearance_parse(const gchar *text, GError **error)
                   g_strcmp0(value, "1") == 0);
 
     /*
+     * A width that is not a number is the default, same as an absent key.
+     * A preference file is edited by hand, and refusing to start because
+     * somebody typed `sidebar_width: wide` would cost them the client.
+     */
+    value = member_string(mapping, "sidebar_width");
+
+    if (value != NULL) {
+        gchar *end = NULL;
+        gint64 n = g_ascii_strtoll(value, &end, 10);
+
+        if (end == value)
+            n = 0;
+        else if (n > G_MAXINT)
+            n = G_MAXINT;
+        else if (n < 0)
+            n = 0;
+
+        clawt_appearance_set_sidebar_width(self, (gint)n);
+    }
+
+    /*
      * An unknown spelling is "automatic", said once on stderr, for the
      * same reason as the lrg keys below: a typo must neither cost the
      * client nor quietly pick one of the other two.
@@ -2160,6 +2251,12 @@ clawt_appearance_to_data(ClawtAppearance *self)
         "# then opens it over the page rather than beside it.\n");
     g_string_append_printf(out, "sidebar_collapsed: %s\n",
                            self->sidebar_collapsed ? "true" : "false");
+    g_string_append(out,
+        "# How wide that sidebar is, in pixels. 0 is each client's own\n"
+        "# default (the GTK client's fraction, the libregnum client's 340).\n"
+        "# A number is clamped to 180..640. The web client keeps its own\n"
+        "# copy in the browser and does not read this.\n");
+    g_string_append_printf(out, "sidebar_width: %d\n", self->sidebar_width);
 
     g_string_append(out,
         "\n"

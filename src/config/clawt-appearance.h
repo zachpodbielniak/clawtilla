@@ -398,6 +398,25 @@ typedef enum {
 #define CLAWT_APPEARANCE_MAX_MEASURE 1600
 
 /**
+ * CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH:
+ * CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH:
+ * CLAWT_APPEARANCE_MIN_CONTENT_WIDTH:
+ *
+ * Bounds for `sidebar_width`, in logical pixels.
+ *
+ * 180 is the narrowest the fleet list stays readable, and it is also
+ * libadwaita's own floor, so a saved width can never ask the GTK client
+ * for a sidebar the split view will refuse.  640 is as wide as a list
+ * should get before it is a second page.  The content floor is what a
+ * conversation still needs beside the list: a wide preference on a
+ * smaller window is narrowed for that window, and the stored number is
+ * left alone so the next wider window gets it back.
+ */
+#define CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH 180
+#define CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH 640
+#define CLAWT_APPEARANCE_MIN_CONTENT_WIDTH 400
+
+/**
  * CLAWT_APPEARANCE_MIN_PERCENT:
  * CLAWT_APPEARANCE_MAX_PERCENT:
  *
@@ -764,6 +783,47 @@ gboolean clawt_appearance_get_sidebar_collapsed(ClawtAppearance *self);
  */
 void     clawt_appearance_set_sidebar_collapsed(ClawtAppearance *self,
                                                 gboolean         collapsed);
+
+/**
+ * clawt_appearance_get_sidebar_width:
+ * @self: a #ClawtAppearance
+ *
+ * The fleet sidebar's width in logical pixels, as `sidebar_width` in
+ * `appearance.yaml`.  0, the default, means each client keeps the width
+ * it had before this was a setting: the GTK client's libadwaita fraction
+ * and the libregnum client's 340.  A number is clamped to
+ * %CLAWT_APPEARANCE_MIN_SIDEBAR_WIDTH and
+ * %CLAWT_APPEARANCE_MAX_SIDEBAR_WIDTH.  The web client does not read this
+ * file; it keeps the same idea in the browser's local storage.
+ *
+ * Returns: the saved width, or 0 for the client's own default
+ */
+gint clawt_appearance_get_sidebar_width(ClawtAppearance *self);
+
+/**
+ * clawt_appearance_set_sidebar_width:
+ * @self: a #ClawtAppearance
+ * @pixels: the fleet sidebar's width, or 0 for the client's own default
+ *
+ * See clawt_appearance_get_sidebar_width().  Zero and anything below it
+ * store 0 rather than the minimum, so a reset is distinguishable from a
+ * sidebar that was dragged to the floor.
+ */
+void clawt_appearance_set_sidebar_width(ClawtAppearance *self, gint pixels);
+
+/**
+ * clawt_appearance_fit_sidebar_width:
+ * @stored: the saved width, or 0 for the client's own default
+ * @total: the window width in the same pixels, or 0 when it is not known
+ *
+ * Narrows a saved sidebar so the page beside it keeps
+ * %CLAWT_APPEARANCE_MIN_CONTENT_WIDTH.  Does not change what is stored:
+ * a window that is briefly narrow must not overwrite a wider preference.
+ * 0 stays 0.
+ *
+ * Returns: the width to apply, or 0 when @stored is 0
+ */
+gint clawt_appearance_fit_sidebar_width(gint stored, gint total);
 
 /**
  * clawt_appearance_get_office_mode:

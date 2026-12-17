@@ -195,9 +195,21 @@ clawt_web_stylesheet(void)
      * dvh drops the second and keeps the first, and there is no
      * @supports needed for that.
      */
-    ".app{display:grid;grid-template-columns:17rem 1fr;height:100vh;height:100dvh}"
-    ".sidebar{border-right:1px solid var(--line);background:var(--surface);"
+    /*
+     * The middle track is the drag handle.  17rem is the width when
+     * nothing has been dragged: --clawt-sidebar is set from the browser's
+     * own storage, and a missing variable keeps this default.  minmax
+     * on the page so a long transcript scrolls inside the column instead
+     * of widening it.
+     */
+    ".app{display:grid;grid-template-columns:var(--clawt-sidebar,17rem) 6px minmax(0,1fr);"
+      "height:100vh;height:100dvh}"
+    ".sidebar{grid-column:1;border-right:1px solid var(--line);background:var(--surface);"
       "display:flex;flex-direction:column;min-height:0;min-width:0}"
+    ".sidebar-resize{grid-column:2;cursor:col-resize;touch-action:none;"
+      "padding:0;border:0;background:transparent}"
+    ".sidebar-resize:hover,.sidebar-resize:focus{background:color-mix(in srgb,"
+      "currentColor 22%, transparent);outline:none}"
     /*
      * Wraps: the wordmark and three tabs (Memory, Settings, Alerts) are
      * wider than the 17rem column, and unwrapped the last one -- Alerts,
@@ -216,7 +228,7 @@ clawt_web_stylesheet(void)
     ".sidebar-scroll{overflow-y:auto;flex:1;min-height:0;padding:8px 0 16px}"
     ".sidebar-foot{border-top:1px solid var(--line);padding:12px;"
       "display:flex;gap:8px;flex-wrap:wrap}"
-    ".content{display:flex;flex-direction:column;min-width:0;min-height:0}"
+    ".content{grid-column:3;display:flex;flex-direction:column;min-width:0;min-height:0}"
     ".topbar{border-bottom:1px solid var(--line);background:var(--surface);"
       "padding:0 24px;display:flex;align-items:center;gap:20px;"
       "min-height:56px;flex-wrap:wrap}"
@@ -1726,6 +1738,8 @@ clawt_web_stylesheet(void)
        * viewport instead of scrolling inside it.
        */
       ".app{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}"
+      /* The handle is a desktop column. The drawer does not grow one. */
+      ".sidebar-resize{display:none}"
       /*
        * Closed by default, rather than a 14rem band above every page.
        * On a ~660px phone viewport that band was a third of the screen
