@@ -218,6 +218,22 @@ struct _ClawtWindow {
     GtkWidget         *flow_clamp;
 
     /*
+     * A measure push owed to the clamps (#479).
+     *
+     * A scrolled window learns its new width inside its own allocation,
+     * and that is no place to write a clamp's maximum-size: the write
+     * lands in a pass that has already placed the clamp.  So the width
+     * notify only records that a push is owed, as one handler on the
+     * frame clock's ::layout, run after GTK's own; the push then happens
+     * once the allocation is over and asks for one more layout in the
+     * same frame.  Non-zero while one is owed, so a drag that notifies
+     * on every step still owes one push, not one per step.  The clock is
+     * held for as long as the handler is connected to it.
+     */
+    gulong             measure_layout_id;
+    GdkFrameClock     *measure_clock;
+
+    /*
      * The decisions page reads its column from the same resolver, and
      * so needs the same pair: the clamp to size, and the scroller whose
      * viewport it resolves against.
@@ -1477,6 +1493,12 @@ clawt_gtk_on_resume_fleet(GSimpleAction *action, GVariant *parameter,
 
 void
 clawt_gtk_push_chat_measure(ClawtWindow *self);
+
+void
+clawt_gtk_queue_chat_measure(ClawtWindow *self);
+
+void
+clawt_gtk_cancel_chat_measure(ClawtWindow *self);
 
 void
 clawt_gtk_queue_scroll(ClawtWindow *self);

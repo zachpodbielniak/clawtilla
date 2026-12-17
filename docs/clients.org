@@ -1679,6 +1679,42 @@ pages of one stack and so almost always the same width, but an unshown
 page is allocated nothing at all --- so sharing a number would mean
 whichever page somebody opened first decided the column for the other.
 
+***** The notify owes the push; it does not make it
+
+~notify::page-size~ is emitted by the viewport from inside its own
+size-allocate, after it has already placed the clamp for that pass. The
+follower used to write every clamp's ~maximum-size~ right there, and in
+the full window that write did not always survive to the paint: after a
+resize (an edge drag, maximize, a compositor snap) GTK drew the frame
+without the clamp --- "Trying to snapshot AdwClamp ... without a current
+allocation", once per resize --- and the transcript stayed blank until a
+scroll or a keystroke asked for another frame (VENTURE #479).
+
+Now the notify only records that a push is owed:
+~clawt_gtk_queue_chat_measure()~ connects one handler to the frame
+clock's ~::layout~, after GTK's own, and asks for the layout phase
+again. The frame clock repeats that phase while it is requested, so the
+push runs once the allocation is over and its resize is laid out before
+the paint --- the same frame, with nothing written inside anybody's
+allocation. While a push is owed further notifies do nothing, so a drag
+owes one push however many widths it goes through; the window's dispose
+drops an owed push (~clawt_gtk_cancel_chat_measure()~). The settings
+page still pushes directly, because it is not inside a layout pass.
+
+~make test-gtk-measure~ (~tests/integration/test-gtk-measure.c~) needs a
+display and a session bus but no daemon:
+
+#+begin_src sh
+dbus-run-session -- xvfb-run -a env GDK_BACKEND=x11 GTK_A11Y=none make test-gtk-measure
+#+end_src
+
+It checks that no clamp is written while the notify is being emitted,
+that the first frame painted after a width change already shows the
+settled column (the wrapped paragraph's height included), that a burst
+of notifies owes one push, that a push owed when the window closes is
+never made, and that the measure setting still applies in the next
+frame.
+
 The gap applies to messages drawn after the change; reopening the
 conversation redraws the rest.
 

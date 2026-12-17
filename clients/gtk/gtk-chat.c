@@ -2383,8 +2383,8 @@ apply_measure(GtkWidget *clamp, gint measure)
 {
     /*
      * Setting the same value again is skipped: a clamp's maximum-size
-     * is a layout input, and writing it from inside an allocation that
-     * did not need it is work every frame for no change on screen.
+     * is a layout input, and writing one that did not change would queue
+     * a resize -- another layout pass -- for no change on screen.
      */
     if (clamp == NULL)
         return;
@@ -2398,10 +2398,13 @@ apply_measure(GtkWidget *clamp, gint measure)
 /*
  * Pushes the resolved measure onto every clamp that carries it.
  *
- * Called from the settings page and from each scrolled window's own
- * adjustment, because a share of the window has to be recomputed when
- * the window changes and AdwClamp takes a property rather than a
- * stylesheet -- so nothing recomputes it on its own.
+ * Called from the settings page, and -- by way of
+ * clawt_gtk_queue_chat_measure(), never directly -- from each scrolled
+ * window's own adjustment, because a share of the window has to be
+ * recomputed when the window changes and AdwClamp takes a property
+ * rather than a stylesheet -- so nothing recomputes it on its own.  The
+ * adjustment notifies from inside an allocation, which is no place for
+ * this write; see clawt_gtk_queue_chat_measure().
  *
  * Flow resolves against its own viewport rather than the chat's.  They
  * are pages of one stack and so are almost always the same width, but
@@ -2435,13 +2438,132 @@ clawt_gtk_push_chat_measure(ClawtWindow *self)
                               GTK_WIDGET(self->decision_scroll))));
 }
 
+/*
+ * The owed push, run from the frame clock's ::layout after GTK's own
+ * handler has allocated the window.
+ *
+ * One-shot: the handler is taken off before the push, so a push that
+ * moves a clamp -- and so asks for the layout phase again -- is not
+ * re-entered by the pass it asked for, and the next width change arms a
+ * fresh one.
+ */
+static void
+on_measure_layout(GdkFrameClock *clock, gpointer user_data)
+{
+    ClawtWindow *self = CLAWT_WINDOW(user_data);
+
+    (void)clock;
+
+    clawt_gtk_cancel_chat_measure(self);
+    clawt_gtk_push_chat_measure(self);
+}
+
+/**
+ * clawt_gtk_queue_chat_measure:
+ * @self: the window
+ *
+ * Owes the clamps a measure push, to be made once the layout pass that
+ * is running now has finished, and in the same frame (#479).
+ *
+ * The width notify that calls this is emitted from inside a scrolled
+ * window's size_allocate, after the viewport has already placed the
+ * clamp for this pass.  Writing maximum-size there queues a resize on a
+ * widget whose ancestors are mid-allocation, and whether that resize
+ * survives to be acted on before the frame is painted depends on what
+ * else the pass happens to be doing; when it does not, the clamp is
+ * left needing an allocation that nothing asks for, and GTK draws the
+ * frame without it ("Trying to snapshot AdwClamp ... without a current
+ * allocation") -- the blank column a reader sees until a scroll or a
+ * keystroke asks for another frame.
+ *
+ * So the push is owed rather than made: one handler on ::layout,
+ * connected after GTK's, and an explicit request for the layout phase.
+ * GdkFrameClock repeats the layout phase while it is requested, so the
+ * push runs after this allocation and its own resize is laid out before
+ * the paint -- the same frame, with no write inside anybody's
+ * allocation.  Calling this again while a push is owed does nothing,
+ * which is what keeps a drag at one owed push however many widths it
+ * goes through.
+ *
+ * Without a frame clock there is no layout pass running, and the push is
+ * made at once.
+ */
+void
+clawt_gtk_queue_chat_measure(ClawtWindow *self)
+{
+    GdkFrameClock *clock;
+
+    if (self == NULL)
+        return;
+
+    clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
+
+    /*
+     * Already owed on this clock: the push it will make reads the width
+     * as it is then, so there is nothing to add.  Owed on another clock
+     * (the window was unrealized and realized again) it would wait for a
+     * layout that never comes, so it is dropped and armed afresh.
+     */
+    if (self->measure_layout_id != 0) {
+        if (self->measure_clock == clock)
+            return;
+        clawt_gtk_cancel_chat_measure(self);
+    }
+
+    if (clock == NULL) {
+        clawt_gtk_push_chat_measure(self);
+        return;
+    }
+
+    /*
+     * g_signal_connect_object() as well as the held id: the handler can
+     * never outlive the window, and dispose takes it off explicitly so
+     * the clock is not held past the window either.
+     */
+    self->measure_clock = g_object_ref(clock);
+    self->measure_layout_id = g_signal_connect_object(
+        clock, "layout", G_CALLBACK(on_measure_layout), self,
+        G_CONNECT_AFTER);
+    gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_LAYOUT);
+}
+
+/**
+ * clawt_gtk_cancel_chat_measure:
+ * @self: the window
+ *
+ * Drops an owed measure push, if there is one, and lets go of the frame
+ * clock it was waiting on.  Safe to call when nothing is owed; the
+ * window's dispose calls it so a push owed when the window closes is
+ * never made.
+ */
+void
+clawt_gtk_cancel_chat_measure(ClawtWindow *self)
+{
+    if (self == NULL)
+        return;
+
+    /*
+     * Asked rather than assumed: a closing window's frame clock is
+     * disposed with its surface, which takes every handler off it, so
+     * by the time dispose gets here this one may already be gone -- and
+     * disconnecting an id that is gone is a critical.
+     */
+    if (self->measure_clock != NULL && self->measure_layout_id != 0
+        && g_signal_handler_is_connected(self->measure_clock,
+                                         self->measure_layout_id))
+        g_signal_handler_disconnect(self->measure_clock,
+                                    self->measure_layout_id);
+    self->measure_layout_id = 0;
+    g_clear_object(&self->measure_clock);
+}
+
 static void
 on_viewport_width(GObject *adjustment, GParamSpec *spec, gpointer user_data)
 {
     (void)adjustment;
     (void)spec;
 
-    clawt_gtk_push_chat_measure(user_data);
+    clawt_gtk_queue_chat_measure(user_data);
 }
 
 /*
