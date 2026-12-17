@@ -119,6 +119,10 @@ typedef struct {
 static void session_turn_began(ClawtMailboxRouter *self,
                                const gchar        *agent_id);
 
+/* A stuck notice whose stall is over; defined with the drain. */
+static const gchar *stuck_notice_is_over(ClawtMailboxRouter *self,
+                                         ClawtMailboxItem   *item);
+
 G_DEFINE_FINAL_TYPE(ClawtMailboxRouter, clawt_mailbox_router, G_TYPE_OBJECT)
 
 /* Reporting treats inaccessible paths as absent; admission must fail closed. */
@@ -2113,6 +2117,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 			clawt_message_get_one_way(message));
 		clawt_mailbox_item_set_operator_typed(item,
 			clawt_message_get_operator_typed(message));
+		clawt_mailbox_item_set_stuck_since(item,
+			clawt_message_get_stuck_since(message));
 		/*
 		 * Only the question.  An answer is marked for the clients and
 		 * nothing else: carried onto the asker's item it would make the
@@ -3503,9 +3509,14 @@ collect_digest(ClawtMailboxRouter *self, ClawtAgent *agent,
 		              clawt_mailbox_item_get_id(head)) == 0)
 			continue;
 
+		/*
+		 * Nor a stuck notice whose stall is over: left queued, it is
+		 * dropped when it reaches the head of the drain.
+		 */
 		if (!same_digest(spans, head, candidate) ||
 		    !item_is_notice(self, candidate) ||
-		    result_is_held(self, agent, candidate))
+		    result_is_held(self, agent, candidate) ||
+		    stuck_notice_is_over(self, candidate) != NULL)
 			continue;
 
 		leased = clawt_mailbox_lease_id(mailbox,
@@ -4364,6 +4375,48 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	return TRUE;
 }
 
+/*
+ * Why a stuck notice no longer says anything true (VENTURE #457), or
+ * %NULL for an item to deliver as it is.
+ *
+ * A notice is told once per stall and queued like any message, so a
+ * delegator busy in a long turn read "P is stuck" minutes after P had
+ * completed, and chased finished work.  The notice carries the stall it
+ * reports (clawt_mailbox_item_get_stuck_since()); at delivery the task
+ * must still be open and still marked stuck since that moment.  Any
+ * other mark means the stall it reported is over -- cleared to 0 when
+ * the task moved, or a later stall, which was told on its own.
+ *
+ * Read from the task manager's memory, so the drain asks no store.
+ */
+static const gchar *
+stuck_notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
+{
+	gint64 since = clawt_mailbox_item_get_stuck_since(item);
+	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+	ClawtTask *task;
+
+	if (since == 0 || task_id == NULL || self->tasks == NULL)
+		return NULL;
+
+	task = clawt_task_manager_get(self->tasks, task_id);
+
+	/*
+	 * A task the manager does not hold is not evidence either way: an
+	 * old one the store has and memory does not.  Delivered as before.
+	 */
+	if (task == NULL)
+		return NULL;
+
+	if (clawt_task_is_finished(task))
+		return "the task it reported stuck has finished";
+
+	if (clawt_task_get_stuck_since(task) != since)
+		return "the stall it reported is over";
+
+	return NULL;
+}
+
 static void
 drop_settled_assignee_items(ClawtMailboxRouter *self,
                             const gchar *agent_id,
@@ -4547,6 +4600,34 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 
         if (item == NULL)
             break;
+
+		/*
+		 * A stuck notice whose stall is over is dropped, not delivered
+		 * (VENTURE #457): dead-lettered with the reason where the
+		 * operator can still read it, in place of the acknowledgement a
+		 * delivery would have written -- one write to the in-memory copy
+		 * either way, persisted behind it by the store writer.
+		 */
+		{
+			const gchar *over = stuck_notice_is_over(self, item);
+
+			if (over != NULL) {
+				g_autoptr(GError) drop_error = NULL;
+
+				g_message("router: stuck notice %s for %s on %s not "
+				          "delivered: %s", clawt_mailbox_item_get_id(item),
+				          agent_id, clawt_mailbox_item_get_task_id(item),
+				          over);
+				if (!clawt_mailbox_drop(mailbox,
+				        clawt_mailbox_item_get_id(item), over,
+				        &drop_error)) {
+					g_message("router: %s: %s", agent_id,
+					          drop_error->message);
+					break;
+				}
+				continue;
+			}
+		}
 
 		/*
 		 * The task budget at delivery as well as admission (VENTURE #311).

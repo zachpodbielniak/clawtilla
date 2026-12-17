@@ -399,6 +399,34 @@ void clawt_message_set_operator_typed(ClawtMessage *self,
                                       gboolean      operator_typed);
 
 /**
+ * clawt_message_get_stuck_since:
+ * @self: a #ClawtMessage
+ *
+ * The stall this message reports, when it is a stuck notice: the
+ * `stuck_since` mark (Unix seconds) its task carried when it was sent.
+ *
+ * Returns: the mark, or 0 for any other message
+ *
+ * Since: 0.94.0
+ */
+gint64 clawt_message_get_stuck_since(ClawtMessage *self);
+
+/**
+ * clawt_message_set_stuck_since:
+ * @self: a #ClawtMessage
+ * @stuck_since: the task's `stuck_since` mark, or 0
+ *
+ * Makes the message's delivery conditional on its task still being
+ * stuck since @stuck_since (VENTURE #457).  The router carries it onto
+ * the mailbox item, and the drain drops an item whose task has finished
+ * or whose mark has moved since, rather than telling a delegator about
+ * a stall that is over.  Not stored in the transcript.
+ *
+ * Since: 0.94.0
+ */
+void clawt_message_set_stuck_since(ClawtMessage *self, gint64 stuck_since);
+
+/**
  * clawt_message_get_one_way:
  * @self: a #ClawtMessage
  *

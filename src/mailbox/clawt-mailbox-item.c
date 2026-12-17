@@ -37,6 +37,7 @@ struct _ClawtMailboxItem {
 	gboolean composed;
 	gboolean one_way;
 	gboolean operator_typed;
+	gint64   stuck_since;  /* the stall a stuck notice reports, or 0 */
 	gboolean consult;
 	guint    replays;
 	guint    round;
@@ -119,6 +120,7 @@ clawt_mailbox_item_copy(ClawtMailboxItem *self)
 	copy->composed = self->composed;
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
+	copy->stuck_since = self->stuck_since;
 	copy->consult = self->consult;
 	copy->replays = self->replays;
 	copy->round = self->round;
@@ -276,6 +278,25 @@ clawt_mailbox_item_set_composed(
 ){
 	g_return_if_fail(self != NULL);
 	self->composed = composed;
+}
+
+gint64
+clawt_mailbox_item_get_stuck_since(
+	ClawtMailboxItem *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+
+	return self->stuck_since;
+}
+
+void
+clawt_mailbox_item_set_stuck_since(
+	ClawtMailboxItem *self,
+	gint64            stuck_since
+){
+	g_return_if_fail(self != NULL);
+
+	self->stuck_since = MAX(stuck_since, 0);
 }
 
 gboolean

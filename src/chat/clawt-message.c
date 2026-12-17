@@ -40,6 +40,7 @@ struct _ClawtMessage {
 	gboolean      redelivery;
 	gboolean      one_way;
 	gboolean      operator_typed;
+	gint64        stuck_since;
 	gboolean      acknowledged;
 	guint         merged;
 	ClawtConsultRole consult;
@@ -158,6 +159,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->redelivery = self->redelivery;
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
+	copy->stuck_since = self->stuck_since;
 	copy->acknowledged = self->acknowledged;
 	copy->merged = self->merged;
 	copy->consult = self->consult;
@@ -729,6 +731,29 @@ clawt_message_set_operator_typed(
 	g_return_if_fail(self != NULL);
 
 	self->operator_typed = operator_typed;
+}
+
+/*
+ * The stall a stuck notice reports (VENTURE #457): only a condition on
+ * its delivery, carried onto the mailbox item by the router.
+ */
+gint64
+clawt_message_get_stuck_since(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+
+	return self->stuck_since;
+}
+
+void
+clawt_message_set_stuck_since(
+	ClawtMessage *self,
+	gint64        stuck_since
+){
+	g_return_if_fail(self != NULL);
+
+	self->stuck_since = MAX(stuck_since, 0);
 }
 
 gboolean

@@ -8443,6 +8443,15 @@ clawt_daemon_send_stuck_notice(ClawtDaemon *self, ClawtTask *task,
     clawt_message_set_one_way(message, TRUE);
     clawt_message_set_only_for(message, clawt_task_get_origin(task));
 
+    /*
+     * Delivered only while this stall lasts (VENTURE #457).  A delegator
+     * busy in a long turn takes it from the queue minutes later, and by
+     * then the task may have finished or moved; the drain drops it then
+     * (stuck_notice_is_over() in the router) rather than report a stall
+     * that is over.
+     */
+    clawt_message_set_stuck_since(message, clawt_task_get_stuck_since(task));
+
     if (clawt_mailbox_router_send(self->router, message, &error) < 0)
         g_warning("daemon: task %s is stuck and its delegator %s could not "
                   "be told: %s", clawt_task_get_id(task),

@@ -25,6 +25,7 @@
 #include "core/clawt-daemon-private.h"
 
 #include <string.h>
+#include <sys/socket.h>
 
 /* ── Driving a context ───────────────────────────────────────────── */
 
@@ -1549,6 +1550,149 @@ test_daemon_nudge_in_the_shared_room(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * A socket for @agent_id's link, as if its runtime had connected.  The
+ * far end is returned for reading what was delivered.
+ */
+static GSocket *
+connect_agent(DaemonFixture *fixture, const gchar *agent_id)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	g_autoptr(GSocket) near_end = NULL;
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(ClawtLink) link = NULL;
+	g_autoptr(GError) error = NULL;
+	GSocket *far_end;
+	int fds[2];
+
+	g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), ==, 0);
+	near_end = g_socket_new_from_fd(fds[0], &error);
+	g_assert_no_error(error);
+	far_end = g_socket_new_from_fd(fds[1], &error);
+	g_assert_no_error(error);
+
+	connection = g_socket_connection_factory_create_connection(near_end);
+	link = clawt_link_new(connection);
+	clawt_agent_set_link(agent, link);
+
+	return far_end;
+}
+
+/* Everything written to @far_end so far. */
+static gchar *
+delivered_to(GSocket *far_end)
+{
+	g_autoptr(GString) out = g_string_new(NULL);
+	gchar buffer[16384];
+
+	g_socket_set_blocking(far_end, FALSE);
+
+	for (;;) {
+		gssize got = g_socket_receive(far_end, buffer, sizeof(buffer),
+		                              NULL, NULL);
+
+		if (got <= 0)
+			break;
+		g_string_append_len(out, buffer, got);
+	}
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/*
+ * VENTURE #457: a stuck notice waits in a busy delegator's mailbox, and
+ * by the time the delegator can take it the stall may be over.  oryx
+ * delegated three tasks to kudu; all three stall and oryx is told while
+ * it has no link, so the notices wait.  Then one completes, one moves
+ * (a progress note clears its mark), and one stays stuck.  When oryx
+ * connects and the mailbox drains, only the one still stuck is
+ * delivered; the other two are dead-lettered with the reason.
+ */
+static void
+test_daemon_notice_dropped_when_the_stall_is_over(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GSocket) far_end = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	g_autofree gchar *seen = NULL;
+	g_autofree gchar *done_line = NULL;
+	g_autofree gchar *moved_line = NULL;
+	g_autofree gchar *live_line = NULL;
+	ClawtTaskManager *tasks;
+	ClawtMailbox *mailbox;
+	const gchar *done;
+	const gchar *moved;
+	const gchar *live;
+	gboolean said_done = FALSE;
+	gboolean said_moved = FALSE;
+	guint i;
+
+	daemon_setup(&fixture);
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 300, 0, 0);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "oryx"));
+	done = stuck_task(&fixture);
+	moved = stuck_task(&fixture);
+	live = stuck_task(&fixture);
+
+	/* All three stall; oryx has no link, so the notices wait. */
+	run_for(fixture.context, 900);
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 3);
+
+	/*
+	 * The stall ends for two of them, and no more are raised from here
+	 * (a re-stall would be a new, true notice, and not what this is
+	 * about).
+	 */
+	g_assert_true(clawt_task_manager_complete(tasks, done, "done"));
+	g_assert_true(clawt_task_manager_note_progress(tasks, moved,
+	                                               "back on it"));
+	clawt_stuck_watch_set_budgets(fixture.daemon->stuck, 0, 0, 0);
+	g_assert_cmpint(shown_stuck_since(&fixture, done), ==, 0);
+	g_assert_cmpint(shown_stuck_since(&fixture, moved), ==, 0);
+	g_assert_cmpint(shown_stuck_since(&fixture, live), >, 0);
+
+	/* oryx connects, and the queue drains. */
+	far_end = connect_agent(&fixture, "oryx");
+	clawt_mailbox_router_drain(clawt_daemon_get_router(fixture.daemon),
+	                           "oryx");
+	run_for(fixture.context, 300);
+	seen = delivered_to(far_end);
+
+	done_line = g_strdup_printf("kudu has been idle on %s for", done);
+	moved_line = g_strdup_printf("kudu has been idle on %s for", moved);
+	live_line = g_strdup_printf("kudu has been idle on %s for", live);
+	g_assert_nonnull(strstr(seen, live_line));
+	g_assert_null(strstr(seen, done_line));
+	g_assert_null(strstr(seen, moved_line));
+	g_assert_cmpuint(count_notices(&fixture, "oryx"), ==, 0);
+
+	/* Dead-lettered with the reason, where the operator can read them. */
+	dead = clawt_mailbox_dead_letters(mailbox);
+	for (i = 0; dead != NULL && i < dead->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(dead, i);
+		const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+		const gchar *why = clawt_mailbox_item_get_last_error(item);
+
+		if (g_strcmp0(task_id, done) == 0) {
+			g_assert_cmpstr(why, ==,
+			                "the task it reported stuck has finished");
+			said_done = TRUE;
+		} else if (g_strcmp0(task_id, moved) == 0) {
+			g_assert_cmpstr(why, ==, "the stall it reported is over");
+			said_moved = TRUE;
+		}
+	}
+	g_assert_true(said_done);
+	g_assert_true(said_moved);
+
+	clawt_agent_set_link(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "oryx"), NULL);
+	daemon_teardown(&fixture);
+}
+
 /* The configuration check refuses hung_turn and names it; defaults hold. */
 static void
 test_config_nudge_signals(void)
@@ -1616,6 +1760,8 @@ main(int argc, char **argv)
 	g_test_add_func("/stuck/daemon/hung-turn", test_daemon_hung_turn);
 	g_test_add_func("/stuck/daemon/notice-once-per-stall",
 	                test_daemon_notice_once_per_stall);
+	g_test_add_func("/stuck/daemon/notice-dropped-when-the-stall-is-over",
+	                test_daemon_notice_dropped_when_the_stall_is_over);
 	g_test_add_func("/stuck/daemon/notice-not-with-a-wait",
 	                test_daemon_notice_not_with_a_wait);
 	g_test_add_func("/stuck/daemon/stuck-is-shown",

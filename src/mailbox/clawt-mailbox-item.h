@@ -219,6 +219,30 @@ void clawt_mailbox_item_set_composed(ClawtMailboxItem *self,
                                      gboolean          composed);
 
 /**
+ * clawt_mailbox_item_get_stuck_since:
+ * @self: a #ClawtMailboxItem
+ *
+ * The stall a stuck notice reports -- see clawt_message_set_stuck_since(),
+ * which is where the value comes from.  Stored, because the notice can
+ * wait in the queue across a restart.
+ *
+ * Returns: the task's `stuck_since` mark when it was sent, or 0
+ *
+ * Since: 0.94.0
+ */
+gint64 clawt_mailbox_item_get_stuck_since(ClawtMailboxItem *self);
+
+/**
+ * clawt_mailbox_item_set_stuck_since:
+ * @self: a #ClawtMailboxItem
+ * @stuck_since: the mark, or 0 for an unconditional item
+ *
+ * Since: 0.94.0
+ */
+void clawt_mailbox_item_set_stuck_since(ClawtMailboxItem *self,
+                                        gint64            stuck_since);
+
+/**
  * clawt_mailbox_item_get_operator_typed:
  * @self: a #ClawtMailboxItem
  *
