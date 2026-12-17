@@ -357,6 +357,11 @@ const gchar *clawt_mailbox_get_agent_id(ClawtMailbox *self);
  *   turn is to be resumed in @cli_session rather than handed back.  The
  *   items stay where they are and the caller posts the note that carries
  *   the turn on.  Since VENTURE #230
+ * @resumed_with: set by clawt_mailbox_turn_recover_full(): the id of the
+ *   record that resumes this one's CLI session for it, when an older
+ *   open record of the same room already resumes the same session, or 0.
+ *   Its items stay where they are, it gets no note of its own, and the
+ *   carrying record's note quotes what it carried.  Since VENTURE #456
  *
  * One delivery an agent was handed and had not finished, as the
  * mailbox remembers it across a restart.
@@ -374,6 +379,7 @@ typedef struct {
 	gchar    *body;
 	gchar    *cli_session;
 	gboolean  resumed;
+	gint64    resumed_with;
 } ClawtTurnRecord;
 
 /**

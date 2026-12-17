@@ -14,7 +14,9 @@
  *   - resume: a turn whose agent named its CLI session is carried on in
  *     that session with a short note, not handed over again, and not a
  *     second time;
- *   - the session id itself: written to the turn record from a worker.
+ *   - the session id itself: written to the turn record from a worker;
+ *   - one resume per room and session (VENTURE #456), however many open
+ *     records a busy agent left behind in that room.
  *
  * Retrying a task a restart left with nothing carrying it is in
  * test-task-store.c, beside the reconciliation it changes.  The daemon
@@ -682,11 +684,292 @@ test_session_written_off_the_main_thread(void)
 	clawt_test_remove_tree(dir);
 }
 
+static void
+test_resume_once_per_session(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *room = clawt_room_manager_direct_id("user", "beta");
+	g_autofree gchar *handed = NULL;
+	g_autoptr(GError) error = NULL;
+	guint open_before;
+	guint depth;
+	guint resumed;
+	const gchar *at;
+	guint notes = 0;
+
+	daemon_setup(&fixture, 30);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+	give_link(&fixture, "beta");
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "beta", "first", NULL, 0, &error), >=, 0);
+	clawt_agent_note_typing(beta, room, TRUE);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "beta", "second", NULL, 0, &error), >=, 0);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "beta", "third", NULL, 0, &error), >=, 0);
+	clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room,
+		"0b6c1f3e-0000-4000-8000-000000000999", NULL));
+	open_before = clawt_mailbox_turn_count_open(mailbox);
+	g_test_message("open records before the cut: %u", open_before);
+
+	g_free(read_all(&fixture));
+	kill_process(&fixture, "beta");
+	depth = clawt_mailbox_depth(mailbox);
+	resumed = clawt_daemon_turns_recover(fixture.daemon, "beta");
+	g_test_message("resumed: %u, new items: %u", resumed,
+		clawt_mailbox_depth(mailbox) - depth);
+
+	/*
+	 * VENTURE #456 acceptance: every record settled, one note queued
+	 * and nothing handed back as a fresh item.
+	 */
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+	g_assert_cmpuint(resumed, ==, 1);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, depth + 1);
+
+	give_link(&fixture, "beta");
+	clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+	handed = read_all(&fixture);
+	for (at = handed; (at = strstr(at, "your session has been resumed")) != NULL; at++)
+		notes++;
+	g_test_message("resume notes handed: %u", notes);
+	g_assert_cmpuint(open_before, >, 1);
+	g_assert_cmpuint(notes, ==, 1);
+
+	/*
+	 * The one note quotes the two messages that waited behind the
+	 * running turn, as sections, and is not the rerun warning; the only
+	 * open record is the resumed turn's own.
+	 */
+	g_assert_nonnull(strstr(handed, "may have lost them"));
+	g_assert_nonnull(strstr(handed, "third"));
+	g_assert_nonnull(strstr(handed, "2 of 2"));
+	g_assert_null(strstr(handed, "handed to you a second time"));
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * One delivered, acknowledged item from @from in @room, and the turn
+ * record a delivery of it opens -- the state a busy agent leaves, built
+ * on the mailbox directly so the rooms and the order are exact.
+ */
+static gchar *
+open_record(
+	ClawtMailbox *mailbox,
+	const gchar  *from,
+	const gchar  *room,
+	const gchar  *body
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new(from, "beta",
+		body);
+	g_autoptr(ClawtMailboxItem) leased = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *id;
+	const gchar *ids[2] = { NULL, NULL };
+
+	clawt_mailbox_item_set_room(item, room);
+	id = clawt_mailbox_post(mailbox, item, &error);
+	g_assert_no_error(error);
+	leased = clawt_mailbox_lease_id(mailbox, id, 0);
+	g_assert_nonnull(leased);
+	g_assert_true(clawt_mailbox_ack(mailbox, id, &error));
+	g_assert_no_error(error);
+	ids[0] = id;
+	g_assert_cmpint(clawt_mailbox_turn_open(mailbox, room, ids, 0, &error),
+		>, 0);
+	g_assert_no_error(error);
+
+	return id;
+}
+
+/* The queued item whose body contains @needle, or %NULL. */
+static ClawtMailboxItem *
+queued_with(
+	GPtrArray   *queued,
+	const gchar *needle
+){
+	guint i;
+
+	for (i = 0; i < queued->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(queued, i);
+
+		if (strstr(clawt_mailbox_item_get_body(item), needle) != NULL)
+			return item;
+	}
+
+	return NULL;
+}
+
+/* How many queued items carry @needle. */
+static guint
+count_queued_with(
+	GPtrArray   *queued,
+	const gchar *needle
+){
+	guint i;
+	guint count = 0;
+
+	for (i = 0; i < queued->len; i++)
+		if (strstr(clawt_mailbox_item_get_body(
+				g_ptr_array_index(queued, i)), needle) != NULL)
+			count++;
+
+	return count;
+}
+
+/*
+ * Two rooms, each with two records in the same session id: one note per
+ * room, each quoting its own room's second message and not the other's.
+ * The id is the same string in both rooms on purpose -- the group is
+ * (room, session), so a session id met in two rooms is still two
+ * resumes.  A record opened after the session was named has none, and
+ * is handed back once as before.
+ *
+ * Two different sessions in one room cannot be left open: the record
+ * table writes a room's session on every open record of the room
+ * (clawt_mailbox_turn_set_cli_session()), so a second id replaces the
+ * first everywhere.
+ */
+static void
+test_resume_once_per_room(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *room_a = clawt_room_manager_direct_id("user", "beta");
+	g_autofree gchar *room_b = clawt_room_manager_direct_id("alpha", "beta");
+	g_autofree gchar *a1 = NULL;
+	g_autofree gchar *a2 = NULL;
+	g_autofree gchar *b1 = NULL;
+	g_autofree gchar *b2 = NULL;
+	g_autofree gchar *late = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	ClawtMailboxItem *note_a;
+	ClawtMailboxItem *note_b;
+	ClawtMailboxItem *again;
+	const gchar *session = "0b6c1f3e-0000-4000-8000-000000000456";
+
+	daemon_setup(&fixture, 30);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+
+	a1 = open_record(mailbox, "user", room_a, "room-a running turn");
+	b1 = open_record(mailbox, "alpha", room_b, "room-b running turn");
+	a2 = open_record(mailbox, "user", room_a, "room-a waiting behind");
+	b2 = open_record(mailbox, "alpha", room_b, "room-b waiting behind");
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room_a,
+		session, NULL));
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room_b,
+		session, NULL));
+	late = open_record(mailbox, "user", room_a, "room-a after the session");
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 5);
+
+	/* Two notes and one hand-back; every record settled. */
+	g_assert_cmpuint(clawt_daemon_turns_recover(fixture.daemon, "beta"),
+		==, 3);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+
+	queued = clawt_mailbox_list(mailbox, NULL);
+	g_assert_cmpuint(queued->len, ==, 3);
+	g_assert_cmpuint(count_queued_with(queued,
+		"your session has been resumed"), ==, 2);
+
+	note_a = queued_with(queued, "room-a waiting behind");
+	note_b = queued_with(queued, "room-b waiting behind");
+	g_assert_nonnull(note_a);
+	g_assert_nonnull(note_b);
+	g_assert_true(note_a != note_b);
+	g_test_message("room a's note:\n%s", clawt_mailbox_item_get_body(note_a));
+	g_assert_cmpstr(clawt_mailbox_item_get_room(note_a), ==, room_a);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(note_b), ==, room_b);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(note_a),
+		"your session has been resumed"));
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(note_b),
+		"your session has been resumed"));
+
+	/* The running turns are in their sessions: not quoted. */
+	g_assert_null(queued_with(queued, "running turn"));
+	g_assert_null(strstr(clawt_mailbox_item_get_body(note_a), "room-b"));
+	g_assert_null(strstr(clawt_mailbox_item_get_body(note_b), "room-a"));
+
+	/* The record with no session is handed back, not quoted. */
+	again = queued_with(queued, "room-a after the session");
+	g_assert_nonnull(again);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(again), ==, late);
+	g_assert_null(strstr(clawt_mailbox_item_get_body(again),
+		"your session has been resumed"));
+	g_assert_cmpuint(clawt_mailbox_item_get_replays(again), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A session whose running turn acted outward is resumed for nobody:
+ * that turn ends as interrupted, and the message waiting behind it in
+ * the same session is handed back once rather than carrying the session
+ * -- and with it the outward turn -- on.
+ */
+static void
+test_resume_not_for_an_outward_session(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *room = clawt_room_manager_direct_id("user", "beta");
+	g_autofree gchar *running = NULL;
+	g_autofree gchar *waiting = NULL;
+	g_autoptr(GPtrArray) open = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	ClawtMailboxItem *again;
+
+	daemon_setup(&fixture, 30);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+
+	running = open_record(mailbox, "user", room, "post the release notes");
+	waiting = open_record(mailbox, "user", room, "and the changelog");
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room,
+		"0b6c1f3e-0000-4000-8000-000000000457", NULL));
+
+	open = clawt_mailbox_turn_list_open(mailbox);
+	g_assert_cmpuint(open->len, ==, 2);
+	g_assert_true(clawt_mailbox_turn_mark_outward(mailbox,
+		((ClawtTurnRecord *)g_ptr_array_index(open, 0))->id,
+		"posted to a forge", NULL));
+
+	g_assert_cmpuint(clawt_daemon_turns_recover(fixture.daemon, "beta"),
+		==, 1);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+
+	queued = clawt_mailbox_list(mailbox, NULL);
+	g_assert_cmpuint(count_queued_with(queued,
+		"your session has been resumed"), ==, 0);
+	again = queued_with(queued, "and the changelog");
+	g_assert_nonnull(again);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(again), ==, waiting);
+	g_assert_null(queued_with(queued, "post the release notes"));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/restart-drain/resume/once-per-session",
+		test_resume_once_per_session);
+	g_test_add_func("/restart-drain/resume/once-per-room",
+		test_resume_once_per_room);
+	g_test_add_func("/restart-drain/resume/not-for-an-outward-session",
+		test_resume_not_for_an_outward_session);
 	g_test_add_func("/restart-drain/drain/waits-for-the-turn",
 		test_drain_waits_for_the_turn);
 	g_test_add_func("/restart-drain/drain/cap-posts-a-notice",

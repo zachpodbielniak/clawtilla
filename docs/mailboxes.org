@@ -563,6 +563,8 @@ delivered, ~clawt_daemon_turns_recover()~ settles every open record:
 | The record                                   | What happens                                                        |
 |----------------------------------------------+---------------------------------------------------------------------|
 | nothing outward, never rerun, items still there, and its CLI session known | *resumed*: its items stay where they are, and one short note is queued in the same room, for the same task -- "the daemon restarted ... your session has been resumed where it stopped. Carry on" -- counted as a replay |
+| the same, but an older open record of its room already resumes the same CLI session | *rides on that resume* (VENTURE #456): no note, no hand-back and no notice of its own; its items stay where they are and the older record's note quotes them |
+| the same, but its room's session was cut in a turn that acted outward | handed back once, as without a session: that session is resumed for no record (VENTURE #456) |
 | nothing outward, never rerun, items still there | its items go back to ~pending~ with ~replays~ raised; the agent is handed them again, opening with a ~[clawtilla]~ line saying it is a rerun and to check what it already did |
 | marked outward                                | an *interrupted* notice in its room, listing what it had done       |
 | itself a rerun (~replays~ ≥ 1)                | an interrupted notice -- never handed over a third time            |
@@ -613,6 +615,43 @@ reads next.
 - *If the note cannot be queued* the record is already gone; the task
   then has nothing carrying it, and the reconciliation that runs next
   retries it once ([[file:orchestration.org][orchestration.org]], "A restart retries a task once").
+- *One resume per room and session (VENTURE #456).*  A busy agent's
+  room can hold several open records at once: the turn that was running
+  and every message handed over behind it, each with a record of its own
+  (=open_turn_record()= in ~clawt-agent.c~).  The session id is written
+  on every open record of the room, so they all name the same session.
+  Resumed one by one they each queued a note, the agent carried the same
+  turn on once per note, and the person in the room got the same answer
+  several times.  =clawt_mailbox_turn_recover_full()= now groups the
+  records of one pass by (room, CLI session):
+  - the *carrier* is the oldest record of the group that passes every
+    rule above -- records are read in id order, so it is the turn that
+    was running.  It is ~resumed~ and gets the one note;
+  - every later record of the group that passes the rules is settled
+    with it: ~resumed_with~ names the carrier's id, the record is deleted
+    in the same transaction, its items stay acknowledged, and it gets no
+    note, no hand-back and no interrupted notice.  =settle()= logs it as
+    riding on the resume;
+  - the carrier's note quotes what those records carried.  A message
+    handed over behind a running turn waited in libreclaw's in-memory
+    queue, which died with the process, so the session may never have
+    read it: after the note comes a ~[clawtilla]~ line saying so, then
+    one section per item, built like a merged delivery
+    (=clawt_merge_append_section()=, the body as
+    =clawt_mailbox_item_dup_delivered_body()= gives it, labelled ~from
+    'sender'~), and the agent answers what it has not answered yet;
+  - a record that fails a rule on its own (its task ended, say) still
+    ends as interrupted, whichever place it has in the group;
+  - if any record of the group acted outward the session is resumed for
+    none of them: carrying that session on is carrying the outward turn
+    on, whichever record the note answers.  The outward record ends as
+    interrupted and the others are handed back once, as without a
+    session;
+  - records with no session are untouched by the grouping and are handed
+    back as before.  The same session id in two rooms is two groups.
+  Two different sessions cannot be left open in one room: naming a
+  session writes it on every open record of the room, so a second id
+  replaces the first.
 
 *A stop somebody asked for is not a crash.*  ~agent.stop~ ends every open
 turn of the agent as interrupted ("its operator stopped it") before it

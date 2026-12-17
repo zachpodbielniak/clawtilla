@@ -144,13 +144,81 @@ post_interrupted(
 	"again. If it is cut short again it will not be resumed a second time."
 
 /*
+ * What follows the note when other open records of the room rode on the
+ * resumed one (VENTURE #456).  A record behind the running turn in the
+ * same room was handed over while the turn ran and waited in the
+ * agent's own queue, which died with the process: the session may
+ * never have read it.  So its words come with the note, sectioned the
+ * way a merged delivery is, and the agent answers what it has not.
+ */
+#define RESUME_FOLDED_INTRO \
+	"[clawtilla] These messages reached you in this room while that turn " \
+	"ran, and the restart may have lost them before you read them. " \
+	"Answer any you have not already answered."
+
+/*
+ * Appends one section per item of the records in @folded, in order,
+ * labelled with its sender the way a merged delivery labels a part.
+ * An item no longer in the queue is skipped: there is nothing to quote.
+ *
+ * Returns: how many sections were written
+ */
+static guint
+append_folded(
+	GString      *body,
+	ClawtMailbox *mailbox,
+	GPtrArray    *folded
+){
+	g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	guint i;
+	guint j;
+
+	for (i = 0; folded != NULL && i < folded->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(folded, i);
+
+		for (j = 0; record->items != NULL && record->items[j] != NULL; j++) {
+			ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
+				record->items[j]);
+
+			if (item != NULL)
+				g_ptr_array_add(items, item);
+		}
+	}
+
+	if (items->len == 0)
+		return 0;
+
+	g_string_append(body, "\n\n" RESUME_FOLDED_INTRO "\n");
+
+	for (i = 0; i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+		const gchar *from = clawt_mailbox_item_get_from(item);
+		g_autofree gchar *label = g_strdup_printf("from '%s'",
+			from != NULL ? from : "?");
+		g_autofree gchar *text = clawt_mailbox_item_dup_delivered_body(item);
+
+		/*
+		 * The delivered body, as a merged part gets: escaped unless the
+		 * operator or the daemon said it, so a peer's forged
+		 * [clawtilla] line stays the peer's text.
+		 */
+		clawt_merge_append_section(body, i + 1, items->len, label, text);
+	}
+
+	return items->len;
+}
+
+/*
  * Posts the note that carries one resumed turn on, as a copy of the
  * delivery the turn was answering in everything but its text: the same
  * sender, room, task and model, so the turn's answer goes where the
  * first one would have.  Counted as a replay, so a cut of the resumed
  * turn ends as interrupted rather than being resumed again; marked with
  * #CLAWT_MAILBOX_RESUME_SUBJECT so it does not open with the rerun
- * warning a message handed over again gets.
+ * warning a message handed over again gets.  @folded, when not empty,
+ * holds the records of the same room and session that rode on this one
+ * (VENTURE #456): one note for all of them, quoting what they carried.
  *
  * Returns: %TRUE when it is queued
  */
@@ -159,11 +227,13 @@ post_resume_note(
 	ClawtDaemon     *self,
 	ClawtMailbox    *mailbox,
 	const gchar     *agent_id,
-	ClawtTurnRecord *record
+	ClawtTurnRecord *record,
+	GPtrArray       *folded
 ){
 	g_autoptr(ClawtMailboxItem) first = NULL;
 	g_autoptr(ClawtMailboxItem) note = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(GString) body = NULL;
 	g_autofree gchar *id = NULL;
 
 	(void)self;
@@ -174,8 +244,11 @@ post_resume_note(
 	if (first == NULL)
 		return FALSE;
 
+	body = g_string_new(RESUME_NOTE);
+	append_folded(body, mailbox, folded);
+
 	note = clawt_mailbox_item_new(clawt_mailbox_item_get_from(first),
-		clawt_mailbox_item_get_to(first), RESUME_NOTE);
+		clawt_mailbox_item_get_to(first), body->str);
 	clawt_mailbox_item_set_room(note, clawt_mailbox_item_get_room(first));
 	clawt_mailbox_item_set_task_id(note,
 		clawt_mailbox_item_get_task_id(first));
@@ -317,18 +390,43 @@ settle(
 		ClawtTurnRecord *record = g_ptr_array_index(settled, i);
 
 		if (record->resumed) {
+			g_autoptr(GPtrArray) folded = g_ptr_array_new();
+			guint j;
+
+			/*
+			 * The records that ride on this one (VENTURE #456): same
+			 * room, same session, settled by the same note.  Always
+			 * later in the array, since the carrier is the oldest.
+			 */
+			for (j = i + 1; j < settled->len; j++) {
+				ClawtTurnRecord *other = g_ptr_array_index(settled, j);
+
+				if (other->resumed_with == record->id)
+					g_ptr_array_add(folded, other);
+			}
+
 			/*
 			 * The record is gone by now, so a note that does not
 			 * queue leaves the turn's task with nothing carrying it
 			 * on -- which the task reconciliation then retries once
 			 * (VENTURE #230), so the loss is bounded either way.
 			 */
-			if (post_resume_note(self, mailbox, agent_id, record)) {
+			if (post_resume_note(self, mailbox, agent_id, record, folded)) {
 				g_message("%s: a turn cut short by a restart resumes its "
 					"CLI session %s (room %s)", agent_id, record->cli_session,
 					record->room != NULL ? record->room : "unnamed");
 				redelivered++;
 			}
+		} else if (record->resumed_with != 0) {
+			/*
+			 * Settled with the record that resumes its session, whose
+			 * note quotes it: no note, no hand-back and no
+			 * "interrupted" of its own (VENTURE #456).
+			 */
+			g_message("%s: a turn cut short by a restart rides on the "
+				"resume of its CLI session %s (room %s)", agent_id,
+				record->cli_session,
+				record->room != NULL ? record->room : "unnamed");
 		} else if (record->redelivered) {
 			g_message("%s: a turn cut short by a restart is handed back "
 				"once (room %s)", agent_id,

@@ -3384,6 +3384,21 @@ items_can_return(
 	return TRUE;
 }
 
+/*
+ * The key a recovery pass groups records by (VENTURE #456): the room
+ * and the CLI session, so one session id seen in two rooms is still two
+ * resumes, one per room.  Joined by a newline, which neither a room id
+ * nor a reported session id is expected to hold.
+ */
+static gchar *
+session_group_key(
+	ClawtTurnRecord *record
+){
+	return g_strdup_printf("%s\n%s",
+		record->room != NULL ? record->room : "",
+		record->cli_session != NULL ? record->cli_session : "");
+}
+
 /* Puts one acknowledged item back in the queue, counted as a replay. */
 static gboolean
 return_item(
@@ -3432,6 +3447,8 @@ clawt_mailbox_turn_recover_full(
 	GError            **error
 ){
 	g_autoptr(GPtrArray) open = NULL;
+	g_autoptr(GHashTable) carriers = NULL;
+	g_autoptr(GHashTable) outward_sessions = NULL;
 	guint i;
 	gboolean any_returned = FALSE;
 
@@ -3441,6 +3458,35 @@ clawt_mailbox_turn_recover_full(
 
 	if (open->len == 0)
 		return g_steal_pointer(&open);
+
+	/*
+	 * One resume per (room, CLI session), VENTURE #456.  The agent names
+	 * its session per room, and the record table writes it on every
+	 * open record of that room, so a busy agent's room can hold several
+	 * records in one session: the turn that was running and each message
+	 * handed over behind it.  Resuming each would post one note apiece
+	 * and the agent would carry the same turn on once per note.  The
+	 * oldest record that passes every rule below carries the resume --
+	 * records are read in id order, so that is the turn that was running
+	 * -- and the later ones are settled with it (resumed_with).
+	 *
+	 * And a session whose cut turn acted outward is not resumed for any
+	 * record of the group: carrying that session on is carrying that
+	 * turn on, whichever record the note answers.  Those records fall
+	 * back to the ordinary path, handed back once.
+	 */
+	carriers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	outward_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
+		g_free, NULL);
+
+	for (i = 0; resume && i < open->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(open, i);
+
+		if (record->outward != NULL && *record->outward != '\0' &&
+			record->cli_session != NULL && *record->cli_session != '\0')
+			g_hash_table_add(outward_sessions,
+				session_group_key(record));
+	}
 
 	/*
 	 * One transaction for the lot.  Handing an item back and deleting
@@ -3455,6 +3501,7 @@ clawt_mailbox_turn_recover_full(
 	for (i = 0; i < open->len; i++) {
 		ClawtTurnRecord *record = g_ptr_array_index(open, i);
 		const gchar *why = NULL;
+		g_autofree gchar *group = NULL;
 		guint j;
 
 		/*
@@ -3490,9 +3537,27 @@ clawt_mailbox_turn_recover_full(
 		 * a turn that acted outward is not resumed either, since a
 		 * resumed turn can repeat what it was in the middle of.
 		 */
-		if (why == NULL && resume && record->cli_session != NULL &&
-			*record->cli_session != '\0') {
-			record->resumed = TRUE;
+		if (resume && record->cli_session != NULL &&
+			*record->cli_session != '\0')
+			group = session_group_key(record);
+
+		if (why == NULL && group != NULL &&
+			!g_hash_table_contains(outward_sessions, group)) {
+			ClawtTurnRecord *carrier = g_hash_table_lookup(carriers, group);
+
+			/*
+			 * The first of its group resumes; the rest ride on it.
+			 * Their items stay acknowledged, as the carrier's do: the
+			 * one note quotes them, so nothing they said is lost and
+			 * nothing is handed over twice.
+			 */
+			if (carrier != NULL) {
+				record->resumed_with = carrier->id;
+			} else {
+				record->resumed = TRUE;
+				g_hash_table_insert(carriers, g_steal_pointer(&group),
+					record);
+			}
 		} else if (why == NULL) {
 			for (j = 0; record->items[j] != NULL; j++)
 				if (!return_item(self, record->items[j], error)) {
