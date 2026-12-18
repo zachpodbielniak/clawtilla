@@ -1017,6 +1017,17 @@ clawt_daemon_handle_misc(
         g_autoptr(GPtrArray) decisions = NULL;
         gint64 now = g_get_real_time() / G_USEC_PER_SEC;
         guint i;
+        /*
+         * Matrix verification cards are the operator's alone (VENTURE
+         * #476).  A card carries the short authentication string while
+         * somebody compares it; an agent reading it from its own socket
+         * -- any agent, or a prompt-injected tool in one -- could hand
+         * the emoji to whoever sits in the middle, which is the whole
+         * attack SAS exists to stop.  So an agent's decision.list has no
+         * card, and does not count them either.
+         */
+        gboolean operator_view = (self->ipc_server == NULL ||
+            clawt_ipc_server_get_current_agent(self->ipc_server) == NULL);
 
         if (self->decisions == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -1044,14 +1055,16 @@ clawt_daemon_handle_misc(
          * The Matrix verification cards (VENTURE #476): open while they
          * exist, and asked from no room, so a room's view has none.
          */
-        if (room == NULL)
+        if (room == NULL && operator_view)
             clawt_daemon_matrix_verify_list(self, builder, now);
 
         json_builder_end_array(builder);
         json_builder_set_member_name(builder, "open");
         json_builder_add_int_value(
             builder, clawt_decision_store_count_open(self->decisions) +
-                     clawt_daemon_matrix_verify_count_open(self));
+                     (operator_view
+                          ? clawt_daemon_matrix_verify_count_open(self)
+                          : 0));
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request,

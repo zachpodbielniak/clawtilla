@@ -36,6 +36,7 @@
 #include "clawt-test-util.h"
 
 #include "core/clawt-daemon-private.h"
+#include "core/daemon-matrix-verify.h"
 
 typedef struct {
     gchar        *dir;
@@ -1016,6 +1017,122 @@ test_routine_list_hides_another_agents_when(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A Matrix verification card shows a short authentication string while
+ * the operator compares it, so no agent reads one (VENTURE #476, round
+ * 2): every verb an agent's socket serves is asked, and no answer names
+ * a card, its emoji or its numbers -- while the operator's decision.list
+ * still has both cards.
+ */
+static void
+inject_card(Fixture *fixture, const gchar *agent_id)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    g_assert_true(json_parser_load_from_data(parser,
+        "{\"id\":\"0f3c1d2e-aaaa-bbbb-cccc-000000000009\",\"state\":\"sas\","
+        "\"other_user\":\"@zach:example.org\",\"other_device\":\"DEVXYZ\","
+        "\"we_started\":false,"
+        "\"emoji\":[{\"symbol\":\"S1\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S2\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S3\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S4\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S5\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S6\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"S7\",\"name\":\"Zebrafinch\"}],"
+        "\"decimals\":[4321,8765,9012]}", -1, NULL));
+    clawt_daemon_on_matrix_verification(NULL, agent_id,
+        json_node_get_object(json_parser_get_root(parser)),
+        fixture->daemon);
+}
+
+static void
+assert_no_card(const gchar *verb, const gchar *text)
+{
+    if (text == NULL)
+        return;
+
+    if (strstr(text, "mxv-") != NULL || strstr(text, "Zebrafinch") != NULL ||
+        strstr(text, "4321") != NULL || strstr(text, "DEVXYZ") != NULL)
+        g_error("%s on an agent socket showed a verification card: %s",
+                verb, text);
+}
+
+static void
+test_agent_reads_no_verification_card(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *operator_path = NULL;
+    g_autofree gchar *alpha_path = NULL;
+    g_autoptr(ClawtClient) operator = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+
+    inject_card(&fixture, "alpha");
+    inject_card(&fixture, "beta");
+
+    operator_path = operator_socket(&fixture);
+    alpha_path = agent_socket(&fixture, "alpha");
+    operator = connect_to(operator_path);
+    alpha = connect_to(alpha_path);
+
+    /* the operator sees both, and counts them */
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(operator, "decision.list", NULL,
+                                        &error);
+        g_autofree gchar *text = NULL;
+
+        g_assert_no_error(error);
+        text = reply_text(reply);
+        g_assert_cmpuint(clawt_test_count_substrings(text, "\"mxv-"), ==, 2);
+        g_assert_nonnull(strstr(text, "Zebrafinch"));
+        g_assert_cmpint(json_object_get_int_member(
+            json_node_get_object(reply), "open"), >=, 2);
+    }
+
+    /* the agent's decision.list: none, and none counted */
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(alpha, "decision.list", NULL, &error);
+        g_autofree gchar *text = NULL;
+
+        g_assert_no_error(error);
+        text = reply_text(reply);
+        assert_no_card("decision.list", text);
+        g_assert_cmpint(json_object_get_int_member(
+            json_node_get_object(reply), "open"), ==, 0);
+    }
+
+    /* and nothing else an agent may ask shows one either */
+    for (i = 0; clawt_daemon_agent_verb_nth(i) != NULL; i++) {
+        const gchar *verb = clawt_daemon_agent_verb_nth(i);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *text = NULL;
+
+        /* the ones that act, not read, are covered by their own tests */
+        if (g_strcmp0(verb, "tool.rpc") == 0 ||
+            g_strcmp0(verb, "policy.check") == 0 ||
+            g_strcmp0(verb, "view.rpc") == 0 ||
+            g_str_has_prefix(verb, "connector.") ||
+            g_str_has_prefix(verb, "computer.") ||
+            g_str_has_prefix(verb, "rehearsal."))
+            continue;
+
+        reply = ask(alpha, verb, NULL, &error);
+        text = (reply != NULL) ? reply_text(reply) : NULL;
+        assert_no_card(verb, text);
+        if (error != NULL)
+            assert_no_card(verb, error->message);
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* alpha's tool.rpc and policy.check, as turns in @room. */
 static void
 ask_in_room(ClawtClient *client, const gchar *token, const gchar *room,
@@ -1249,6 +1366,8 @@ main(int argc, char *argv[])
                     test_box_refuses_operator_verbs);
     g_test_add_func("/agent-socket/agent-verbs-are-served",
                     test_agent_verbs_are_served);
+    g_test_add_func("/agent-socket/no-verification-card-for-agents",
+                    test_agent_reads_no_verification_card);
     g_test_add_func("/agent-socket/rendered-clients-dial-it",
                     test_rendered_clients_dial_the_agent_socket);
     g_test_add_func("/agent-socket/one-agent-cannot-act-as-another",
