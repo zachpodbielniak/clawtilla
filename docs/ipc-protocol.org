@@ -351,6 +351,21 @@ them would differ exactly once --- on the item whose deadline had just
 gone, which is the one that matters. The raw ~reversible_until~ goes
 too, so a client can still say *when*.
 
+A Matrix device verification (since 0.94.0, VENTURE #476; ids
+~mxv-<uuid>~) is a card in the same list, carrying ~kind:
+"matrix_verification"~, ~verification~ (the flow as libreclaw reported
+it, made safe to show: ~id~, ~state~, ~other_user~, ~other_device~,
+~room_id~, ~we_started~, ~emoji~ as seven ~{symbol, name}~, ~decimals~ as
+three numbers, ~cancel_code~, ~cancel_reason~, ~hint~), ~urgent: true~,
+and ~sent~ while an answer is on its way to the agent.  Its options are
+~Accept~, ~Match~, ~Does not match~ and ~Cancel~, as the flow's state
+allows; ~decision.answer~ takes one of them (or the wire word: ~accept~,
+~match~, ~mismatch~, ~cancel~), never free text, and sends it to that
+card's agent only.  ~decision.dismiss~ and ~decision.delete~ refuse a
+card: it closes by itself when the flow ends or its agent stops.  It has
+no default and no deadline, and is answered only from an operator or
+paired-device connection.  See ~matrix.verify.*~ below.
+
 A rebuild request (~clawtilla_request_rebuild~, ids ~rebuild-<uuid>~)
 carries two more: ~kind: "rebuild"~ and ~loses~, the sentence saying what
 a rebuild destroys, which is also the question's last paragraph.  Only
@@ -393,6 +408,56 @@ chief.~ (~clawt_decision_refusal_text()~).  The check and the write run
 in one call on the daemon's main context, so two presses are ordered
 there and only the first settles.  A press on a deleted decision is
 ~NOT_FOUND~.
+
+*** matrix.verify.*
+
+Since 0.94.0 (VENTURE #476, libreclaw 0.42.0).  Matrix device
+verification for an agent whose libreclaw has an encrypted Matrix
+channel (the ~libreclaw~ executable built with ~MATRIX_GLIB=1~, Matrix
+encryption on): its link hello lists the ~matrix_verify~ feature.  Each
+verification the agent reports over its link (~matrix.verification~) is
+a card in ~decision.list~ (see ~decision.*~ above); these three verbs are
+the rest.  All three are answered later, so they need a connection
+(in-process callers are refused), and none is on an agent's own socket.
+
+| Verb | Payload | Answer |
+|------+---------+--------|
+| ~matrix.verify.start~ | ~agent~, ~user~ (a Matrix user id), ~device~ (optional) | ~agent~, ~verification~ (the new flow, as a card shows it) |
+| ~matrix.verify.bootstrap~ | ~agent~, ~password~ (the agent's Matrix account password), ~reset~ (optional boolean) | ~agent~, ~cross_signing~, ~recovery_key~, ~secret_shown_once: true~, and ~recovery_key_file~ -- or ~recovery_key_file_error~ when the copy could not be written |
+| ~matrix.verify.status~ | ~agent~ | ~agent~, ~linked~, ~can_verify~, ~open~ (its open cards), ~recovery_key_file~ (the path), ~recovery_key_saved~ |
+
+~start~ without ~device~ asks in the smallest encrypted room the agent
+shares with ~user~ (libreclaw's in-room default); with one, that device.
+The card appears from the flow's own frame, or from the answer if that
+comes first.
+
+~bootstrap~ makes the account's cross-signing keys.  The password is
+taken out of the request as it is read: copied into the one
+~matrix.verify~ frame, which is wiped once written, and the request's
+own copy overwritten; it is never logged, stored or echoed.  ~reset~
+replaces keys the account already has -- everyone who verified the
+agent then sees its identity reset -- and without it such an account is
+refused (~ALREADY_EXISTS~).  The recovery key is in this answer and no
+other: the daemon writes it, 0600 in a 0700 directory, to
+~<secrets.dir>/matrix/<agent>/recovery-key~ on a worker thread first,
+and ~matrix.verify.status~ gives only that path afterwards.
+
+Refusals carry libreclaw's reason as the code: ~unsupported~ is
+~NOT_SUPPORTED~, ~invalid~ ~INVALID_ARGUMENT~, ~not_connected~
+~NOT_CONNECTED~, ~not_found~ ~NOT_FOUND~, ~wrong_state~ ~AGENT_STATE~,
+~exists~ ~ALREADY_EXISTS~, ~plaintext_refused~ ~PERMISSION_DENIED~,
+anything else ~FAILED~.  An agent that did not list the feature, or is
+not linked, is refused before anything is sent.  An agent gets three
+minutes to answer a start or a bootstrap (~TIMEOUT~ after that); a
+card's answer gets thirty seconds, after which the card says so and
+offers its buttons again.  A link that closes fails every request
+waiting on it (~NOT_CONNECTED~) and closes the agent's cards.
+
+Every string the other side chose arrives escaped from libreclaw
+(~lc_verification_escape()~) and is shown as it arrived -- never
+unescaped -- after one more pass in the daemon that writes any control
+character, line or paragraph separator and bidirectional override that
+is still there as ~\uXXXX~.
 
 *** event.*
 

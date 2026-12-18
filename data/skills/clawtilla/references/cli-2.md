@@ -69,6 +69,9 @@ project fields through `team set` / `project set`. Every key:
 | `clawtilla integration rm <name>` / `health <agent> [name]` / `test <name>` | remove; reachability; send one notification |
 | `clawtilla integration matrix-login <name> <homeserver> <user>` | sign in (password on stdin, never stored) |
 | `clawtilla integration matrix-rooms <name>` | rooms that account is in |
+| `clawtilla matrix verify <agent> <@user:server> [DEVICE]` | start a device verification; the card is in `decision list` |
+| `clawtilla matrix bootstrap <agent> [--reset --yes]` | cross-signing; password echo-off/stdin; recovery key printed once |
+| `clawtilla matrix status <agent>` | can it verify; open cards; recovery key path (never the key) |
 | `clawtilla connector catalog` / `list` / `registry-refresh` | known services; yours; import the MCP registry (`connectors.registry_enabled`) |
 | `clawtilla connector add <name> --provider <id> [--account L] [--client-id ID] [--instance URL] [--scopes "a b"] [--scope all\|selected\|none] [--agents a,b] [--command CMD] [--url URL] [--tools a,b] [--apply-writes off\|all]` | add one; `--url` alone means any remote MCP server |
 | `clawtilla connector connect <name>` / `discover <name>` | authorize or sign in / ask a remote server how |

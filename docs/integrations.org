@@ -285,7 +285,7 @@ integrations:
 | ~backend~ | ~libsoup~, ~matrix-glib~ | unset (libreclaw's: ~libsoup~) | which channel; ~encryption: true~ means matrix-glib whatever this says |
 | ~device_id~ | string | unset (asked of the homeserver) | the device the access token belongs to |
 
-*The defaults (decision e21e4fd3).*  libreclaw has no device-verification flow yet, so the strict pair would leave an agent unable to read or be read by anybody.  By default an encrypted agent shares its room keys with every device that is not blocked, and reads messages from unverified devices too: *unverified devices are answered but never get commands* -- libreclaw hands such a message on as untrusted, so it is granted no command allow list, no guardian whitelist and no ~$OVERRIDE~.  Set ~encryption_share: verified~ and ~encryption_accept: verified~ for strict.  The two keys are written into the agent's config whenever its channel is matrix-glib, so the agent gets clawtilla's defaults whatever libreclaw's own are.  A value outside the lists is refused when the config is rendered (and shown as the binding's problem), as libreclaw refuses it: a typo is never read as a wider setting.
+*The defaults (decision e21e4fd3).*  libreclaw 0.41 had no device-verification flow (0.42.0 has one: [[*Verifying the agent's device][Verifying the agent's device]], below), so the strict pair would leave an agent unable to read or be read by anybody.  By default an encrypted agent shares its room keys with every device that is not blocked, and reads messages from unverified devices too: *unverified devices are answered but never get commands* -- libreclaw hands such a message on as untrusted, so it is granted no command allow list, no guardian whitelist and no ~$OVERRIDE~.  Set ~encryption_share: verified~ and ~encryption_accept: verified~ for strict.  The two keys are written into the agent's config whenever its channel is matrix-glib, so the agent gets clawtilla's defaults whatever libreclaw's own are.  A value outside the lists is refused when the config is rendered (and shown as the binding's problem), as libreclaw refuses it: a typo is never read as a wider setting.
 
 *It needs a libreclaw built for it, and a process of its own.*  The channel and its SQLCipher store are only in the ~libreclaw~ executable built with ~make MATRIX_GLIB=1~ ([[file:getting-started.org][getting-started.org]]).  clawtillad never links them: SQLCipher replaces plain SQLite for a whole process, and the daemon's memory store and transcript index need plain SQLite's FTS5 (decision 0b6f1393; ~tests/test-clawtillad-no-matrix-glib.sh~).  So:
 
@@ -300,6 +300,43 @@ integrations:
 - *deleting the agent with its files* (~agent.remove~ with ~remove_files~, a scratch agent, a rehearsal copy) runs ~libreclaw matrix-forget -c <state_dir>/config.yaml --yes~ first, on the store writer rather than the daemon's loop, bounded at 20 s, and only when such a directory exists.  libreclaw overwrites the root key with zeros before unlinking it, which is the one thing a plain tree removal would not do.  If it fails -- most often a libreclaw built without ~MATRIX_GLIB=1~, which has no ~matrix-forget~ -- the daemon logs why and the files are removed anyway, without the overwrite.
 
 A deleted agent is a new device if it is created again, and the people in its rooms see a new, unverified session.
+
+*** Verifying the agent's device
+
+Since 0.94.0 (libreclaw 0.42.0, VENTURE #476).  An encrypted agent's device can be verified with a person -- the short authentication string, seven emoji compared on two screens -- and its account's cross-signing set up, from the operator's own clients.  It needs the libreclaw built with ~MATRIX_GLIB=1~ and ~encryption: true~: such an agent says so when it links (the ~matrix_verify~ feature), and only then is any of this offered or sent.
+
+*Every verification is a card in Decisions.*  Whoever starts it -- the agent asked, or somebody asking the agent -- each flow the agent reports is one card in the Decisions inbox, keyed by agent and flow:
+
+- who is on the other side, and their device once known;
+- the state, in words: asked, ready, started, the emoji, matched and waiting, done or cancelled;
+- at the emoji, all seven with their names, in order, and the three numbers;
+- libreclaw's hint when it refused the peer's plaintext messages ("verify from an encrypted DM, or set encryption_verify_allow_plaintext: true").
+
+The card's buttons are what the state allows: Accept or Cancel on a request somebody sent, Match, Does not match or Cancel at the emoji, Cancel otherwise.  An answer goes to that agent and no other, as ~matrix.verify~ ~decide~; nothing typed is taken.  The card moves on with every frame and closes when the flow ends (verified or cancelled), when the agent says the flow is gone, and when the agent stops or its link drops.  It has no default and no deadline: it never settles by itself.  Only the operator's clients and paired devices can answer it; an agent's own socket never reaches ~decision.answer~, and ~clawtilla_decision_answer~ answers only decisions routed to the asking agent, which a card never is.
+
+Cards are held in the daemon's memory, never in the decision store: the agent sends every open flow again when it links, so a restarted daemon draws them again, and a flow outlives neither end.
+
+*Starting one.*  A Matrix integration's page (GTK and web: the Device verification group; lrg: the *Device verification…* button) takes the agent, the user id to verify with and, optionally, one of their device ids.  Without a device the request goes to the smallest encrypted room the agent shares with them (libreclaw's in-room default); with one, to that device.  From the CLI:
+
+#+begin_src sh
+clawtilla matrix verify chief @zach:example.org            # in-room
+clawtilla matrix verify chief @zach:example.org ABCDEFGHIJ # one device
+clawtilla decision list                                    # the emoji
+clawtilla decision answer mxv-0f3c... match
+#+end_src
+
+*Cross-signing.*  The same page bootstraps the account's cross-signing keys.  The operator types the agent's Matrix account password once; it travels only in that one request, is wiped from the client, the request and the frame to the agent once sent, and is never stored, logged or echoed.  An account that already has keys is refused unless *Replace existing cross-signing keys* is on, which asks again first: everyone who verified the agent then sees its identity reset.
+
+The answer carries the recovery key, which restores the agent's keys.  It is shown once -- a dialog in GTK and lrg, a page sent ~Cache-Control: no-store~ in web, stdout in the CLI -- and the daemon keeps a copy, 0600 in a 0700 directory, at ~<secrets.dir>/matrix/<agent>/recovery-key~ (libreclaw keeps its own under the agent's state directory).  It never crosses IPC again: the page's *Recovery key* line, and ~clawtilla matrix status~, give only that path.
+
+#+begin_src sh
+clawtilla matrix bootstrap chief              # prompts, echo off
+printf '%s\n' "$PASSWORD" | clawtilla matrix bootstrap chief
+clawtilla matrix bootstrap chief --reset --yes
+clawtilla matrix status chief                 # path only, never the key
+#+end_src
+
+The verbs are ~matrix.verify.start~, ~matrix.verify.bootstrap~ and ~matrix.verify.status~ ([[file:ipc-protocol.org][ipc-protocol.org]]); the link frames are libreclaw's ~matrix.verification~, ~matrix.verify~ and ~matrix.verify_result~ (its docs/bridge.org).
 
 ** email
 

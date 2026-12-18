@@ -98,6 +98,21 @@ clawtilla integration scope home researcher
 - Bridged rooms (Discord, Signal) are just rooms.
 - Loop safety: every agent's Matrix channel lists the fleet's other Matrix accounts as `bot_users`; libreclaw answers at most three bot messages in a row per room until a person writes, and never answers `m.notice`. Add outside bots via the agent's `libreclaw:` passthrough.
 
+### Device verification and cross-signing (0.94.0, libreclaw 0.42.0)
+
+Only for an encrypted agent (`encryption: true`, libreclaw built `MATRIX_GLIB=1`; its hello lists `matrix_verify`).
+
+```bash
+clawtilla matrix verify chief @zach:example.org [DEVICE]   # matrix.verify.start; in-room without DEVICE
+clawtilla decision list                                    # the card: 7 emoji + names, 3 numbers, hint
+clawtilla decision answer mxv-... match                    # Accept / Match / Does not match / Cancel
+clawtilla matrix bootstrap chief [--reset --yes]           # matrix.verify.bootstrap; password echo-off or stdin
+clawtilla matrix status chief                              # matrix.verify.status; key PATH only
+```
+
+- Each flow is a Decisions card (`kind: matrix_verification`, id `mxv-<uuid>`), in daemon memory only; it closes when the flow ends or the agent stops, never by default. Answers go to that agent only; agents cannot answer it; dismiss/delete are refused.
+- The password is used once, wiped, never stored or logged. The recovery key is returned once by bootstrap and written 0600 to `<secrets.dir>/matrix/<agent>/recovery-key`; afterwards only its path is given.
+
 ## email, webhook, local, cmacs
 
 - `email`: `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `username`, `password` (secret ref), `folders`. Health checks IMAP then SMTP.
