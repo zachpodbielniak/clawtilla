@@ -874,7 +874,7 @@ client_close_when_written(Client *client)
 }
 
 static void
-client_send(Client *client, JsonNode *frame)
+client_send_wiping(Client *client, JsonNode *frame, gboolean wipe)
 {
     g_autofree gchar *line = NULL;
 
@@ -889,11 +889,24 @@ client_send(Client *client, JsonNode *frame)
         strlen(line) > MAX_PENDING_BYTES) {
         g_info("ipc: a client stopped reading; closing its connection");
         client_close(client);
-        return;
+    } else {
+        g_string_append(client->pending, line);
+        flush_pending(client);
     }
 
-    g_string_append(client->pending, line);
-    flush_pending(client);
+    /*
+     * A reply carrying a secret: this serialised copy is overwritten
+     * before it is freed.  The connection's own write buffer is not
+     * (docs/ipc-protocol.org, "What the daemon cannot wipe").
+     */
+    if (wipe)
+        explicit_bzero(line, strlen(line));
+}
+
+static void
+client_send(Client *client, JsonNode *frame)
+{
+    client_send_wiping(client, frame, FALSE);
 }
 
 /* ── Deferred replies ────────────────────────────────────────────── */
@@ -903,7 +916,50 @@ struct _ClawtIpcPending {
     JsonNode *request;   /* owned */
     guint64   stamp;     /* the reply gate's stamp at dispatch */
     gboolean  gated;     /* the gate has seen it: send as it stands */
+    gchar    *secret;    /* a reply member scrubbed once sent, or NULL */
 };
+
+/* How many secret reply members have been scrubbed, for tests. */
+static gint secret_scrubs = 0;
+
+void
+clawt_ipc_pending_set_secret_member(ClawtIpcPending *self,
+                                    const gchar     *member)
+{
+    g_return_if_fail(self != NULL);
+
+    g_free(self->secret);
+    self->secret = g_strdup(member);
+}
+
+guint
+clawt_ipc_server_count_secret_scrubs(void)
+{
+    return (guint)g_atomic_int_get(&secret_scrubs);
+}
+
+/* Overwrites @member of @response's payload in place, if it is a string. */
+static void
+scrub_secret(JsonNode *response, const gchar *member)
+{
+    JsonObject *payload = clawt_ipc_frame_get_payload(response);
+    JsonNode *node;
+    const gchar *text;
+
+    if (payload == NULL || !json_object_has_member(payload, member))
+        return;
+
+    node = json_object_get_member(payload, member);
+    if (!JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+        return;
+
+    text = json_node_get_string(node);
+    if (text != NULL) {
+        explicit_bzero((gchar *)text, strlen(text));
+        g_atomic_int_inc(&secret_scrubs);
+    }
+}
 
 gboolean
 clawt_ipc_server_can_defer(ClawtIpcServer *self)
@@ -1000,12 +1056,18 @@ clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response)
     }
 
     if (response != NULL) {
-        client_send(self->client, response);
+        client_send_wiping(self->client, response, self->secret != NULL);
+
+        /* Sent (or dropped with its connection): the copy can go now. */
+        if (self->secret != NULL)
+            scrub_secret(response, self->secret);
+
         json_node_unref(response);
     }
 
     client_unref(self->client);
     json_node_unref(self->request);
+    g_free(self->secret);
     g_free(self);
 }
 

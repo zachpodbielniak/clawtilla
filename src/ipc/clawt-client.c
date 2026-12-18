@@ -320,12 +320,78 @@ clawt_client_get_cursor(ClawtClient *self)
     return self->cursor;
 }
 
+/*
+ * The wait a request gets when its caller names none.  A variable only
+ * so a test can stand in for a slow daemon without waiting two minutes.
+ */
+static gint default_timeout_seconds = REQUEST_TIMEOUT_SECONDS;
+
+void
+clawt_client_set_default_timeout(gint timeout_seconds)
+{
+    default_timeout_seconds = (timeout_seconds > 0)
+        ? timeout_seconds : REQUEST_TIMEOUT_SECONDS;
+}
+
 /* ── Wire ────────────────────────────────────────────────────────── */
+
+/*
+ * Every request's serialised line, and any tail of it queued behind a
+ * short write, is overwritten before it is freed.  Any request may carry
+ * a secret -- a Matrix account password (matrix.verify.bootstrap), a
+ * routine key, a login -- and telling them apart here would be one more
+ * list to keep current; overwriting a buffer about to be freed costs a
+ * memset.  The count is for tests.
+ */
+static gint wiped_buffers = 0;
+
+guint
+clawt_client_count_wiped_buffers(void)
+{
+    return (guint)g_atomic_int_get(&wiped_buffers);
+}
+
+typedef struct {
+    gchar *data;
+    gsize  length;
+} WipedTail;
+
+static void
+wiped_tail_free(gpointer user_data)
+{
+    WipedTail *tail = user_data;
+
+    explicit_bzero(tail->data, tail->length);
+    g_atomic_int_inc(&wiped_buffers);
+    g_free(tail->data);
+    g_free(tail);
+}
+
+/* What could not be written at once, as bytes that wipe themselves. */
+static GBytes *
+wiped_tail_new(const gchar *data, gsize length)
+{
+    WipedTail *tail = g_new0(WipedTail, 1);
+
+    tail->data = g_memdup2(data, length);
+    tail->length = length;
+
+    return g_bytes_new_with_free_func(tail->data, length, wiped_tail_free,
+                                      tail);
+}
+
+static void
+wipe_line(gchar *line, gsize length)
+{
+    explicit_bzero(line, length);
+    g_atomic_int_inc(&wiped_buffers);
+    g_free(line);
+}
 
 static gboolean
 send_frame(ClawtClient *self, JsonNode *frame, GError **error)
 {
-    g_autofree gchar *line = NULL;
+    gchar *line = NULL;
     gsize length;
     gsize written = 0;
 
@@ -359,6 +425,7 @@ send_frame(ClawtClient *self, JsonNode *frame, GError **error)
             if (!g_error_matches(local, G_IO_ERROR,
                                  G_IO_ERROR_WOULD_BLOCK)) {
                 g_propagate_error(error, g_steal_pointer(&local));
+                wipe_line(line, length);
                 return FALSE;
             }
 
@@ -367,12 +434,15 @@ send_frame(ClawtClient *self, JsonNode *frame, GError **error)
 
         written = (gsize)n;
 
-        if (written == length)
+        if (written == length) {
+            wipe_line(line, length);
             return TRUE;
+        }
     }
 
     g_queue_push_tail(self->outgoing,
-                      g_bytes_new(line + written, length - written));
+                      wiped_tail_new(line + written, length - written));
+    wipe_line(line, length);
     write_next(self);
 
     return TRUE;
@@ -1807,7 +1877,7 @@ clawt_client_request(ClawtClient  *self,
                      GError      **error)
 {
     return clawt_client_request_full(self, kind, payload,
-                                     REQUEST_TIMEOUT_SECONDS, error);
+                                     default_timeout_seconds, error);
 }
 
 /*
@@ -1839,7 +1909,7 @@ clawt_client_request_full(ClawtClient  *self,
     g_return_val_if_fail(kind != NULL, NULL);
 
     if (timeout_seconds <= 0)
-        timeout_seconds = REQUEST_TIMEOUT_SECONDS;
+        timeout_seconds = default_timeout_seconds;
 
     pending = begin_request(self, kind, payload, &id, error);
 

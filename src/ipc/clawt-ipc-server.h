@@ -191,6 +191,32 @@ gboolean clawt_ipc_server_can_defer(ClawtIpcServer *self);
 void clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response);
 
 /**
+ * clawt_ipc_pending_set_secret_member: (skip)
+ * @self: a #ClawtIpcPending
+ * @member: a string member of the reply's payload that is a secret
+ *
+ * Marks the reply as carrying a secret: once it has been written to the
+ * connection -- after the reply gate, if the gate holds it -- its
+ * serialised line and @member's string in the reply are overwritten
+ * before they are freed.  The connection's write buffer is not.
+ *
+ * Since: 0.94.0
+ */
+void clawt_ipc_pending_set_secret_member(ClawtIpcPending *self,
+                                         const gchar     *member);
+
+/**
+ * clawt_ipc_server_count_secret_scrubs: (skip)
+ *
+ * For tests: how many secret reply members this process has scrubbed.
+ *
+ * Returns: the count
+ *
+ * Since: 0.94.0
+ */
+guint clawt_ipc_server_count_secret_scrubs(void);
+
+/**
  * ClawtIpcPendingDispatch: (skip)
  * @request: the frame being answered
  * @user_data: data given with it

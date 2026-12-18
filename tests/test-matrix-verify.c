@@ -35,6 +35,7 @@
 #include "clawt-test-util.h"
 
 #include "core/clawt-daemon-private.h"
+#include "core/daemon-matrix-verify.h"
 
 /* Everything any log line said, for the password checks. */
 static GString *log_capture = NULL;
@@ -55,6 +56,27 @@ capture_writer(GLogLevelFlags   level,
 	}
 
 	return g_log_writer_default(level, fields, n_fields, user_data);
+}
+
+/*
+ * GTest prints g_message() and friends through the default log handler,
+ * which never reaches the structured writer above; so that path is
+ * captured too, and handed on to whatever GTest installed.
+ */
+static GLogFunc previous_handler = NULL;
+static gpointer previous_data = NULL;
+
+static void
+capture_handler(const gchar    *domain,
+                GLogLevelFlags  level,
+                const gchar    *message,
+                gpointer        user_data)
+{
+	(void)user_data;
+
+	g_string_append_printf(log_capture, "%s\n", message);
+	if (previous_handler != NULL)
+		previous_handler(domain, level, message, previous_data);
 }
 
 typedef struct {
@@ -441,6 +463,44 @@ send_sas(Fixture *fixture, Agent *agent)
 		"from an encrypted DM\"");
 
 	agent_send(fixture, agent, frame);
+}
+
+/*
+ * A recovery key in the shape libreclaw makes: base58 groups of four
+ * separated by spaces.  Unique per call, so a test can look for it.
+ */
+static gchar *
+make_recovery_key(void)
+{
+	static const gchar BASE58[] =
+		"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+	GString *key = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; i < 48; i++) {
+		if (i > 0 && i % 4 == 0)
+			g_string_append_c(key, ' ');
+		g_string_append_c(key, BASE58[g_random_int_range(0, 58)]);
+	}
+
+	return g_string_free(key, FALSE);
+}
+
+/* Starts a bootstrap for chief and returns the frame the agent got. */
+static JsonObject *
+start_bootstrap(Fixture *fixture, Agent *chief, const gchar *password,
+                IpcAnswer *answer, ClawtClient **client)
+{
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"agent\":\"chief\",\"password\":\"%s\"}", password);
+	JsonObject *sent;
+
+	*client = socket_request(fixture, "matrix.verify.bootstrap", payload,
+		answer);
+	sent = agent_expect(fixture, chief, "matrix.verify", 3000);
+	g_assert_nonnull(sent);
+
+	return sent;
 }
 
 /* ── The card ────────────────────────────────────────────────────── */
@@ -858,7 +918,7 @@ test_bootstrap_password_and_key(void)
 	g_autoptr(JsonObject) sent = NULL;
 	g_autofree gchar *uuid = g_uuid_string_random();
 	g_autofree gchar *password = g_strconcat("pw-", uuid, NULL);
-	g_autofree gchar *key = g_strconcat("EsT1 KEY0 ", uuid, NULL);
+	g_autofree gchar *key = make_recovery_key();
 	g_autofree gchar *payload = NULL;
 	g_autofree gchar *result = NULL;
 	g_autofree gchar *reply_text = NULL;
@@ -1135,6 +1195,303 @@ test_start_makes_a_card(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * Round 2 (VENTURE #476): characters that draw nothing -- zero width
+ * space and non-joiner, word joiner, byte order mark -- are escaped too,
+ * as libreclaw escapes them, so a peer id cannot hide text in plain
+ * sight.  The emoji's own joiner (U+200D) is left alone.
+ */
+static void
+test_invisible_characters_escaped(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	g_autoptr(GPtrArray) open = NULL;
+	const gchar *question;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+
+	agent_send(&fixture, &chief,
+		"{\"v\":1,\"kind\":\"matrix.verification\",\"payload\":"
+		"{\"id\":\"" FLOW "\",\"state\":\"requested\","
+		"\"other_user\":\"@a\\u200bb\\u200cc\\u2060d\\ufeffe:x\","
+		"\"we_started\":false}}");
+
+	open = cards(&fixture);
+	g_assert_cmpuint(open->len, ==, 1);
+	question = json_object_get_string_member(g_ptr_array_index(open, 0),
+		"question");
+	g_assert_nonnull(strstr(question,
+		"@a\\u200bb\\u200cc\\u2060d\\ufeffe:x"));
+	g_assert_null(strstr(question, "\xe2\x80\x8b"));
+	g_assert_null(strstr(question, "\xe2\x80\x8c"));
+	g_assert_null(strstr(question, "\xe2\x81\xa0"));
+	g_assert_null(strstr(question, "\xef\xbb\xbf"));
+
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A recovery key the agent sends is a recovery key or nothing: one with
+ * an escape sequence or a newline in it is refused, not echoed, and no
+ * file is written.
+ */
+static void
+test_recovery_key_must_be_one(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key_path = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+
+	sent = start_bootstrap(&fixture, &chief, "pw-escape", &bootstrap,
+		&client);
+	answer_verify(&fixture, &chief, sent,
+		"{\"action\":\"bootstrap\",\"ok\":true,\"cross_signing\":true,"
+		"\"recovery_key\":\"EsTc \\u001b[2J\\u001b]0;pwned\\u0007\\nAAAA\"}");
+	wait_answer(&fixture, &bootstrap);
+
+	g_assert_nonnull(bootstrap.error);
+	g_assert_null(bootstrap.reply);
+	g_assert_null(strchr(bootstrap.error->message, '\033'));
+	g_assert_null(strstr(bootstrap.error->message, "pwned"));
+
+	key_path = g_build_filename(fixture.dir, "secrets", "matrix", "chief",
+		"recovery-key", NULL);
+	pump(&fixture, 200);
+	g_assert_false(g_file_test(key_path, G_FILE_TEST_EXISTS));
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A bootstrap answered after its client was told it timed out still has
+ * its recovery key written: the agent made the keys, and that answer
+ * holds the only recovery key there will be.
+ */
+static void
+test_late_bootstrap_answer_is_kept(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *key_path = NULL;
+	g_autofree gchar *on_disk = NULL;
+	guint spun;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	clawt_daemon_matrix_verify_set_timings(fixture.daemon, 30000, 300,
+		60000);
+
+	sent = start_bootstrap(&fixture, &chief, "pw-late", &bootstrap, &client);
+
+	/* the client hears "timed out" first */
+	wait_answer(&fixture, &bootstrap);
+	g_assert_nonnull(bootstrap.error);
+	g_assert_nonnull(strstr(bootstrap.error->message, "in time"));
+
+	/* then the answer comes */
+	result = g_strdup_printf("{\"action\":\"bootstrap\",\"ok\":true,"
+		"\"cross_signing\":true,\"recovery_key\":\"%s\"}", key);
+	answer_verify(&fixture, &chief, sent, result);
+
+	key_path = g_build_filename(fixture.dir, "secrets", "matrix", "chief",
+		"recovery-key", NULL);
+	/* written on a worker, then said on the loop */
+	for (spun = 0; spun < 3000 &&
+	     strstr(log_capture->str, key_path) == NULL; spun++)
+		pump(&fixture, 1);
+
+	g_assert_true(g_file_get_contents(key_path, &on_disk, NULL, NULL));
+	g_assert_cmpstr(g_strstrip(on_disk), ==, key);
+	g_assert_nonnull(strstr(log_capture->str, key_path));
+	g_assert_null(strstr(log_capture->str, key));
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The bootstrap's secrets are overwritten where clawtilla holds them:
+ * the reply's recovery key once the server has written it, and the
+ * request line (with the password) in the client that sent it.
+ */
+static void
+test_secret_copies_are_wiped(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	guint scrubs_before;
+	guint wipes_before;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+
+	scrubs_before = clawt_ipc_server_count_secret_scrubs();
+	wipes_before = clawt_client_count_wiped_buffers();
+
+	sent = start_bootstrap(&fixture, &chief, "pw-wiped", &bootstrap,
+		&client);
+	g_assert_cmpuint(clawt_client_count_wiped_buffers(), >, wipes_before);
+
+	result = g_strdup_printf("{\"action\":\"bootstrap\",\"ok\":true,"
+		"\"cross_signing\":true,\"recovery_key\":\"%s\"}", key);
+	answer_verify(&fixture, &chief, sent, result);
+	wait_answer(&fixture, &bootstrap);
+	g_assert_no_error(bootstrap.error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(bootstrap.reply), "recovery_key"), ==, key);
+	g_assert_cmpuint(clawt_ipc_server_count_secret_scrubs(), ==,
+		scrubs_before + 1);
+
+	json_node_unref(bootstrap.reply);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A request too big for the socket at once: the tail queued behind the
+ * short write wipes itself when it goes, as the line it came from does.
+ */
+static gboolean
+on_quiet_incoming(GSocketService    *service,
+                  GSocketConnection *connection,
+                  GObject           *source,
+                  gpointer           user_data)
+{
+	GPtrArray *held = user_data;
+	g_autoptr(GDataInputStream) input = g_data_input_stream_new(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+	g_autofree gchar *hello = NULL;
+	g_autofree gchar *answer = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+	JsonNode *empty = json_node_new(JSON_NODE_OBJECT);
+
+	(void)service;
+	(void)source;
+
+	/*
+	 * The client's hello is already written (it waits on this context
+	 * for the answer): answered, and then nothing more is ever read, so
+	 * the client's next big write backs up.
+	 */
+	g_data_input_stream_set_newline_type(input,
+		G_DATA_STREAM_NEWLINE_TYPE_LF);
+	hello = g_data_input_stream_read_line(input, NULL, NULL, NULL);
+	g_assert_nonnull(hello);
+	request = clawt_ipc_frame_from_line(hello, NULL);
+	g_assert_nonnull(request);
+	json_node_take_object(empty, json_object_new());
+	reply = clawt_ipc_response_new(request, empty);
+	answer = clawt_ipc_frame_to_line(reply);
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), answer,
+		strlen(answer), NULL, NULL, NULL));
+
+	g_ptr_array_add(held, g_object_ref(connection));
+	return TRUE;
+}
+
+static void
+test_client_wipes_a_queued_tail(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-mxv-tail-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "quiet.sock", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GSocketService) service = g_socket_service_new();
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GPtrArray) held = g_ptr_array_new_with_free_func(
+		g_object_unref);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autofree gchar *big = g_strnfill(4 * 1024 * 1024, 'p');
+	ClawtClient *client;
+	guint before;
+	guint i;
+
+	g_main_context_push_thread_default(context);
+
+	address = g_unix_socket_address_new(path);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(service), address, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error));
+	g_assert_no_error(error);
+	g_signal_connect(service, "incoming", G_CALLBACK(on_quiet_incoming),
+		held);
+	g_socket_service_start(service);
+
+	client = clawt_client_new(path);
+	g_assert_true(clawt_client_connect(client, NULL));
+	for (i = 0; i < 200 && held->len == 0; i++)
+		g_main_context_iteration(context, FALSE);
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "password");
+	json_builder_add_string_value(builder, big);
+	json_builder_end_object(builder);
+
+	before = clawt_client_count_wiped_buffers();
+	clawt_client_request_async(client, "matrix.verify.bootstrap",
+		json_builder_get_root(builder), NULL, NULL, NULL);
+
+	/* the line, at once */
+	g_assert_cmpuint(clawt_client_count_wiped_buffers(), ==, before + 1);
+
+	/* and the tail it left queued, when the client lets it go */
+	clawt_client_disconnect(client);
+	for (i = 0; i < 200; i++)
+		g_main_context_iteration(context, FALSE);
+	g_object_unref(client);
+	for (i = 0; i < 200; i++)
+		g_main_context_iteration(context, FALSE);
+	g_assert_cmpuint(clawt_client_count_wiped_buffers(), >=, before + 2);
+
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	g_ptr_array_set_size(held, 0);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+	g_unlink(path);
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1143,6 +1500,8 @@ main(int argc, char *argv[])
 	g_log_set_writer_func(capture_writer, NULL, NULL);
 
 	clawt_test_init(&argc, &argv);
+	previous_handler = g_log_set_default_handler(capture_handler, NULL);
+	previous_data = NULL;
 
 	g_test_add_func("/matrix-verify/card-shows-the-emoji",
 		test_card_shows_the_emoji);
@@ -1164,6 +1523,17 @@ main(int argc, char *argv[])
 		test_no_feature_no_card);
 	g_test_add_func("/matrix-verify/start-makes-a-card",
 		test_start_makes_a_card);
+
+	g_test_add_func("/matrix-verify/invisible-characters-escaped",
+		test_invisible_characters_escaped);
+	g_test_add_func("/matrix-verify/recovery-key-must-be-one",
+		test_recovery_key_must_be_one);
+	g_test_add_func("/matrix-verify/late-bootstrap-answer-is-kept",
+		test_late_bootstrap_answer_is_kept);
+	g_test_add_func("/matrix-verify/secret-copies-are-wiped",
+		test_secret_copies_are_wiped);
+	g_test_add_func("/matrix-verify/client-wipes-a-queued-tail",
+		test_client_wipes_a_queued_tail);
 
 	return g_test_run();
 }

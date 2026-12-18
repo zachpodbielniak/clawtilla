@@ -39,6 +39,12 @@ G_BEGIN_DECLS
 /* How long a start or a bootstrap may wait for the homeserver. */
 #define CLAWT_MATRIX_VERIFY_REQUEST_SECONDS (180)
 
+/*
+ * How long a timed-out bootstrap is remembered: an answer arriving that
+ * late still has its recovery key written.
+ */
+#define CLAWT_MATRIX_VERIFY_LATE_SECONDS (900)
+
 void clawt_daemon_matrix_verify_setup(ClawtDaemon *self);
 void clawt_daemon_matrix_verify_teardown(ClawtDaemon *self);
 
@@ -98,5 +104,14 @@ JsonNode *clawt_daemon_handle_matrix_verify(ClawtDaemon *self,
                                             JsonNode    *request,
                                             JsonObject  *payload,
                                             gboolean    *handled);
+
+/*
+ * For tests: the three waits, in milliseconds -- a card's answer, a
+ * start or bootstrap, and how long a timed-out bootstrap is remembered.
+ */
+void clawt_daemon_matrix_verify_set_timings(ClawtDaemon *self,
+                                            guint        decide_ms,
+                                            guint        request_ms,
+                                            guint        late_ms);
 
 G_END_DECLS

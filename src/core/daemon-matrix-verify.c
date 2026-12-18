@@ -105,8 +105,38 @@ struct _ClawtMatrixVerify {
 	GHashTable *cards;      /* decision id -> VerifyCard (owned) */
 	GHashTable *by_flow;    /* "agent\x1f" "flow" -> VerifyCard (borrowed) */
 	GHashTable *requests;   /* envelope id -> VerifyRequest (owned) */
+	GHashTable *expired;    /* envelope id -> ExpiredBootstrap (owned) */
 	guint64     serial;
+
+	/* How long answers may take, in milliseconds (a test shortens them). */
+	guint       decide_ms;
+	guint       request_ms;
+	guint       late_ms;
 };
+
+/*
+ * A bootstrap whose answer did not come in time.  The agent may still
+ * have made the keys -- a slow user-interactive auth is the usual cause
+ * -- and its answer then carries the only recovery key there will ever
+ * be, so it is waited for a while longer and written if it comes.
+ */
+typedef struct {
+	gchar   *agent_id;
+	GSource *timer;          /* owned: forgets the record */
+} ExpiredBootstrap;
+
+static void
+expired_bootstrap_free(gpointer data)
+{
+	ExpiredBootstrap *expired = data;
+
+	if (expired->timer != NULL) {
+		g_source_destroy(expired->timer);
+		g_source_unref(expired->timer);
+	}
+	g_free(expired->agent_id);
+	g_free(expired);
+}
 
 static void
 verify_card_free(gpointer data)
@@ -172,6 +202,11 @@ clawt_daemon_matrix_verify_setup(ClawtDaemon *self)
 	                                       g_free, NULL);
 	state->requests = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                        NULL, verify_request_free);
+	state->expired = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                       g_free, expired_bootstrap_free);
+	state->decide_ms = CLAWT_MATRIX_VERIFY_DECIDE_SECONDS * 1000;
+	state->request_ms = CLAWT_MATRIX_VERIFY_REQUEST_SECONDS * 1000;
+	state->late_ms = CLAWT_MATRIX_VERIFY_LATE_SECONDS * 1000;
 	self->matrix_verify = state;
 }
 
@@ -190,6 +225,7 @@ clawt_daemon_matrix_verify_teardown(ClawtDaemon *self)
 
 	/* Requests first: each may still answer a client. */
 	g_hash_table_destroy(state->requests);
+	g_hash_table_destroy(state->expired);
 	g_hash_table_destroy(state->by_flow);
 	g_hash_table_destroy(state->cards);
 	g_free(state);
@@ -231,6 +267,8 @@ display_text(const gchar *text)
 		if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0) ||
 		    c == 0x2028 || c == 0x2029 || c == 0x061c ||
 		    c == 0x200e || c == 0x200f ||
+		    /* invisible: zero width space and non-joiner, word joiner, BOM */
+		    c == 0x200b || c == 0x200c || c == 0x2060 || c == 0xfeff ||
 		    (c >= 0x202a && c <= 0x202e) ||
 		    (c >= 0x2066 && c <= 0x2069))
 			g_string_append_printf(out, "\\u%04x", (guint)c);
@@ -933,6 +971,19 @@ on_key_written(GObject      *source,
 		g_message("matrix verify: %s's recovery key was not written: %s",
 		          write->agent_id, write->error->message);
 
+	/*
+	 * A late answer has nobody waiting for it: the key is only where it
+	 * was written, and the log says where (never the key).
+	 */
+	if (write->pending == NULL) {
+		if (write->error == NULL)
+			g_message("matrix verify: %s answered its bootstrap after the "
+			          "client had been told it timed out; cross-signing is "
+			          "set up and the recovery key was written to %s",
+			          write->agent_id, write->path);
+		return;
+	}
+
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "agent");
 	json_builder_add_string_value(builder, write->agent_id);
@@ -954,6 +1005,13 @@ on_key_written(GObject      *source,
 	json_builder_end_object(builder);
 
 	pending = g_steal_pointer(&write->pending);
+
+	/*
+	 * The reply's own copy is overwritten once the server has written it
+	 * out -- after the reply gate, if the gate holds it.  The server's
+	 * write buffer is beyond reach (docs/ipc-protocol.org).
+	 */
+	clawt_ipc_pending_set_secret_member(pending, "recovery_key");
 	clawt_ipc_pending_respond(pending,
 		clawt_ipc_response_new(clawt_ipc_pending_get_request(pending),
 		                       json_builder_get_root(builder)));
@@ -1062,6 +1120,72 @@ finish_start(ClawtDaemon *self, VerifyRequest *request, JsonObject *payload)
 		json_builder_get_root(builder)));
 }
 
+/*
+ * What a recovery key looks like: base58 (no 0, O, I or l) in groups
+ * separated by single spaces, bounded.  libreclaw's are twelve groups of
+ * four; anything else is not one.
+ */
+static gboolean
+recovery_key_is_valid(const gchar *key)
+{
+	static const gchar BASE58[] =
+		"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+	const gchar *p;
+	gsize length;
+
+	if (key == NULL)
+		return FALSE;
+
+	length = strlen(key);
+	if (length == 0 || length > 256 || key[0] == ' ' ||
+	    key[length - 1] == ' ')
+		return FALSE;
+
+	for (p = key; *p != '\0'; p++) {
+		if (*p == ' ') {
+			if (p[1] == ' ')
+				return FALSE;
+			continue;
+		}
+		if (strchr(BASE58, *p) == NULL)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/*
+ * Writes @key on a worker and then answers @pending with it -- or, for a
+ * late answer (@pending %NULL), only writes it and says so in the log.
+ */
+static void
+write_key(ClawtDaemon     *self,
+          const gchar     *agent_id,
+          JsonObject      *payload,
+          const gchar     *key,
+          ClawtIpcPending *pending)
+{
+	g_autoptr(GTask) task = NULL;
+	KeyWrite *write;
+
+	/*
+	 * The one copy the daemon keeps, until the answer is written: the
+	 * link wipes the frame's own once this handler returns.
+	 */
+	write = g_new0(KeyWrite, 1);
+	write->key = g_strdup(key);
+	write->agent_id = g_strdup(agent_id);
+	write->path = recovery_key_path(self, agent_id);
+	write->cross_signing = json_object_get_boolean_member_with_default(
+		payload, "cross_signing", TRUE);
+	write->pending = pending;
+
+	task = g_task_new(NULL, NULL, on_key_written, NULL);
+	g_task_set_source_tag(task, write_key);
+	g_task_set_task_data(task, write, key_write_free);
+	g_task_run_in_thread(task, key_write_thread);
+}
+
 static void
 finish_bootstrap(ClawtDaemon *self, VerifyRequest *request,
                  JsonObject *payload)
@@ -1069,8 +1193,6 @@ finish_bootstrap(ClawtDaemon *self, VerifyRequest *request,
 	ClawtIpcPending *pending = g_steal_pointer(&request->pending);
 	JsonNode *frame = clawt_ipc_pending_get_request(pending);
 	const gchar *key;
-	g_autoptr(GTask) task = NULL;
-	KeyWrite *write;
 
 	if (payload == NULL) {
 		clawt_ipc_pending_respond(pending, clawt_ipc_error_new(frame,
@@ -1095,21 +1217,23 @@ finish_bootstrap(ClawtDaemon *self, VerifyRequest *request,
 	}
 
 	/*
-	 * The one copy the daemon keeps, until the answer is written: the
-	 * link wipes the frame's own once this handler returns.
+	 * The agent chose these bytes, and they go to a terminal, a dialog
+	 * and a file: anything that is not a recovery key's alphabet -- an
+	 * escape sequence, a newline -- is refused, and nothing is written.
+	 * The refusal does not quote it.
 	 */
-	write = g_new0(KeyWrite, 1);
-	write->key = g_strdup(key);
-	write->agent_id = g_strdup(request->agent_id);
-	write->path = recovery_key_path(self, request->agent_id);
-	write->cross_signing = json_object_get_boolean_member_with_default(
-		payload, "cross_signing", TRUE);
-	write->pending = pending;
+	if (!recovery_key_is_valid(key)) {
+		g_message("matrix verify: %s sent a recovery key that is not "
+		          "one; refused, nothing written", request->agent_id);
+		clawt_ipc_pending_respond(pending, clawt_ipc_error_new(frame,
+			CLAWT_ERROR_PROTOCOL,
+			"the agent sent a recovery key that is not one (base58 "
+			"groups); nothing was written. Cross-signing may be set up: "
+			"check the agent's own copy under its state directory"));
+		return;
+	}
 
-	task = g_task_new(NULL, NULL, on_key_written, NULL);
-	g_task_set_source_tag(task, finish_bootstrap);
-	g_task_set_task_data(task, write, key_write_free);
-	g_task_run_in_thread(task, key_write_thread);
+	write_key(self, request->agent_id, payload, key, pending);
 }
 
 static void
@@ -1149,6 +1273,32 @@ clawt_daemon_on_matrix_verify_result(ClawtLinkServer *server,
 	request = g_hash_table_lookup(state->requests, envelope_id);
 
 	/*
+	 * A bootstrap answered after its client was told it timed out: the
+	 * keys exist now, and this answer has the only recovery key there
+	 * will be.  From the agent it was sent to, it is still written.
+	 */
+	if (request == NULL) {
+		ExpiredBootstrap *expired = g_hash_table_lookup(state->expired,
+		                                                envelope_id);
+
+		if (expired != NULL &&
+		    g_strcmp0(expired->agent_id, agent_id) == 0) {
+			const gchar *key = member_string(payload, "recovery_key");
+
+			if (json_object_get_boolean_member_with_default(payload, "ok",
+			                                                FALSE) &&
+			    recovery_key_is_valid(key))
+				write_key(self, agent_id, payload, key, NULL);
+			else
+				g_message("matrix verify: %s answered its bootstrap late, "
+				          "without a usable recovery key", agent_id);
+
+			g_hash_table_remove(state->expired, envelope_id);
+			return;
+		}
+	}
+
+	/*
 	 * Only the agent asked can answer: an envelope id is not a secret,
 	 * and another agent echoing one must not settle what it was not
 	 * sent.
@@ -1164,6 +1314,56 @@ clawt_daemon_on_matrix_verify_result(ClawtLinkServer *server,
 	verify_request_free(request);
 }
 
+typedef struct {
+	ClawtDaemon *daemon;
+	gchar       *envelope_id;
+} ExpiredRef;
+
+static void
+expired_ref_free(gpointer data)
+{
+	ExpiredRef *ref = data;
+
+	g_free(ref->envelope_id);
+	g_free(ref);
+}
+
+static gboolean
+on_expired_forgotten(gpointer user_data)
+{
+	ExpiredRef *ref = user_data;
+	struct _ClawtMatrixVerify *state = ref->daemon->matrix_verify;
+	ExpiredBootstrap *expired = (state != NULL)
+		? g_hash_table_lookup(state->expired, ref->envelope_id) : NULL;
+
+	/* The source is going by itself: not destroyed twice. */
+	if (expired != NULL) {
+		g_clear_pointer(&expired->timer, g_source_unref);
+		g_hash_table_remove(state->expired, ref->envelope_id);
+	}
+
+	return G_SOURCE_REMOVE;
+}
+
+/* A timed-out bootstrap, kept a while for a late answer. */
+static void
+remember_expired(ClawtDaemon *self, VerifyRequest *request)
+{
+	struct _ClawtMatrixVerify *state = self->matrix_verify;
+	ExpiredBootstrap *expired = g_new0(ExpiredBootstrap, 1);
+	ExpiredRef *ref = g_new0(ExpiredRef, 1);
+
+	ref->daemon = self;
+	ref->envelope_id = g_strdup(request->envelope_id);
+	expired->agent_id = g_strdup(request->agent_id);
+	expired->timer = g_timeout_source_new(state->late_ms);
+	g_source_set_callback(expired->timer, on_expired_forgotten, ref,
+	                      expired_ref_free);
+	g_source_attach(expired->timer, self->main_context);
+	g_hash_table_replace(state->expired, g_strdup(request->envelope_id),
+	                     expired);
+}
+
 static gboolean
 on_request_timeout(gpointer user_data)
 {
@@ -1176,6 +1376,8 @@ on_request_timeout(gpointer user_data)
 
 	if (state != NULL &&
 	    g_hash_table_steal(state->requests, request->envelope_id)) {
+		if (request->kind == REQUEST_BOOTSTRAP)
+			remember_expired(self, request);
 		finish_request(self, request, NULL);
 		verify_request_free(request);
 	}
@@ -1212,7 +1414,7 @@ send_request(ClawtDaemon    *self,
              VerifyRequest  *request,
              JsonObject     *frame,
              gboolean        secret,
-             guint           seconds,
+             guint           wait_ms,
              GError        **error)
 {
 	struct _ClawtMatrixVerify *state = self->matrix_verify;
@@ -1238,7 +1440,7 @@ send_request(ClawtDaemon    *self,
 		return FALSE;
 	}
 
-	request->timeout = g_timeout_source_new_seconds(seconds);
+	request->timeout = g_timeout_source_new(wait_ms);
 	g_source_set_callback(request->timeout, on_request_timeout, request,
 	                      NULL);
 	g_source_attach(request->timeout, self->main_context);
@@ -1403,7 +1605,7 @@ clawt_daemon_matrix_verify_answer(ClawtDaemon *self,
 	pending->decision = g_strdup(wire);
 
 	if (!send_request(self, pending, frame, FALSE,
-	                  CLAWT_MATRIX_VERIFY_DECIDE_SECONDS, &error))
+	                  self->matrix_verify->decide_ms, &error))
 		return clawt_ipc_error_new(request, error->code, error->message);
 
 	card->sent = g_strdup(wire);
@@ -1546,7 +1748,7 @@ handle_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	 * it has claimed the answer.
 	 */
 	send_request(self, pending, frame, FALSE,
-	             CLAWT_MATRIX_VERIFY_REQUEST_SECONDS, &error);
+	             self->matrix_verify->request_ms, &error);
 
 	return NULL;
 }
@@ -1599,7 +1801,7 @@ handle_bootstrap(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
 	/* A refusal is answered by send_request(), the deferred way. */
 	send_request(self, pending, frame, TRUE,
-	             CLAWT_MATRIX_VERIFY_REQUEST_SECONDS, &error);
+	             self->matrix_verify->request_ms, &error);
 	scrub_member(frame, "password");
 
 	return NULL;
@@ -1744,4 +1946,18 @@ clawt_daemon_handle_matrix_verify(ClawtDaemon *self,
 
 	*handled = FALSE;
 	return NULL;
+}
+
+void
+clawt_daemon_matrix_verify_set_timings(ClawtDaemon *self,
+                                       guint        decide_ms,
+                                       guint        request_ms,
+                                       guint        late_ms)
+{
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(self->matrix_verify != NULL);
+
+	self->matrix_verify->decide_ms = decide_ms;
+	self->matrix_verify->request_ms = request_ms;
+	self->matrix_verify->late_ms = late_ms;
 }

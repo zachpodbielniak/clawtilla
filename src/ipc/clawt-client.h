@@ -394,4 +394,28 @@ guint64 clawt_client_get_cursor(ClawtClient *self);
  */
 gchar *clawt_client_default_socket_path(void);
 
+/**
+ * clawt_client_count_wiped_buffers: (skip)
+ *
+ * For tests: how many request buffers -- serialised lines, and tails
+ * queued behind a short write -- this process has overwritten before
+ * freeing them.
+ *
+ * Returns: the count
+ *
+ * Since: 0.94.0
+ */
+guint clawt_client_count_wiped_buffers(void);
+
+/**
+ * clawt_client_set_default_timeout: (skip)
+ * @timeout_seconds: the wait a request gets when its caller names none,
+ *   or 0 for the built-in two minutes
+ *
+ * For tests: stands in for a daemon slower than the default wait.
+ *
+ * Since: 0.94.0
+ */
+void clawt_client_set_default_timeout(gint timeout_seconds);
+
 G_END_DECLS

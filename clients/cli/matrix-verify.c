@@ -193,7 +193,11 @@ do_bootstrap(int argc, char *argv[], ClawtCliConnectFunc connect,
 	}
 	json_builder_end_object(builder);
 
-	/* Read once, sent once, kept nowhere. */
+	/*
+	 * Read once, sent once.  This copy is wiped, and so is the request
+	 * line ClawtClient writes; the JSON builder's own copy is freed
+	 * unwiped.
+	 */
 	explicit_bzero(password, strlen(password));
 	free(password);
 
