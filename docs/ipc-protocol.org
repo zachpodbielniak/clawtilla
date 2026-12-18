@@ -489,8 +489,10 @@ minutes pass.  For those fifteen minutes the daemon remembers it:
   (~AGENT_STATE~) while the first may still finish -- its key and the
   one a second bootstrap shows would disagree -- unless it carries
   ~abandon_late: true~ (CLI ~--abandon-late~, a switch on every
-  client's page).  One still waiting on the agent is refused outright
-  (~MAILBOX_BUSY~).
+  client's page).  ~abandon_late~ marks the first one abandoned rather
+  than forgetting it, so a key it sends afterwards is refused and said in
+  the notification list instead of being dropped unseen.  One still
+  waiting on the agent is refused outright (~MAILBOX_BUSY~).
 - *A late key is never silent.*  An ~ok~ answer from the agent it was
   sent to, with a valid key, is written as before, and the notification
   list says so (~matrix.verify.late_key~, a notice: the agent, the file,
