@@ -1750,13 +1750,22 @@ against ~defaults.workspace_root~ and deliberately *not* against
 ~daemon.state_dir~, because a workspace can perfectly reasonably live in
 a source tree.
 
-*The files go before the config entry does.* Every one of those paths is
+*The paths are taken before the config entry goes.* Every one of them is
 derived from the agent's block in ~clawtilla.yaml~, and afterwards there
 is nothing left to derive them from.  The computer is torn down before
-that again, for the same reason.  A purge that fails partway reports
-~files: <reason>~ and the agent is still removed from the fleet -- the
-alternative is a fleet entry nobody can get rid of because a directory
-was read-only.
+that again, for the same reason.  The entry itself is dropped before the
+directories are: that queues the mailbox close, and the directories are
+removed on the store writer only once that close has been queued and any
+render of the agent has finished.  Removing them first lost the race to
+both of those writers.  A reply of ~files: removed~ means the directories
+are gone.  A purge that fails partway reports ~files: <reason>~ and the
+agent is still removed from the fleet -- the alternative is a fleet entry
+nobody can get rid of because a directory was read-only.
+
+A start that has not finished when the agent is removed is refused.  Its
+caller gets an error, nothing is launched, and the directories are not
+written back.  That refusal is logged at info.  A start that fails while
+the agent is still in the fleet is still a warning.
 
 ** What an agent is told about its team
 

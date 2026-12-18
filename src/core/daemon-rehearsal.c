@@ -1114,13 +1114,27 @@ on_copy_started(ClawtDaemon  *self,
 	if (error == NULL)
 		return;
 
-	g_warning("rehearsal %s: the copy %s did not start: %s",
-	          (const gchar *)data, agent_id, error->message);
-
 	r = find(self, data);
 	copy = (r != NULL) ? copy_named(r, agent_id) : NULL;
-	if (copy != NULL)
-		copy_remove(self, r, copy);
+
+	/*
+	 * The copy can be removed before this start finishes.  The start
+	 * is then refused, which is the removal winning, not a start that
+	 * failed on its own (VENTURE #465).  The error reached this
+	 * caller.  A copy that is still in the rehearsal warns below.
+	 */
+	if (copy == NULL ||
+	    clawt_daemon_render_is_purging(self, agent_id)) {
+		g_info("rehearsal %s: copy %s was not started: %s",
+		       (const gchar *)data,
+		       agent_id != NULL ? agent_id : "?",
+		       error->message != NULL ? error->message : "not started");
+		return;
+	}
+
+	g_warning("rehearsal %s: the copy %s did not start: %s",
+	          (const gchar *)data, agent_id, error->message);
+	copy_remove(self, r, copy);
 }
 
 /*
@@ -1513,6 +1527,13 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 	                                                 NULL);
 	g_autofree gchar *state = g_build_filename(agents_root, copy->copy, NULL);
 
+	/*
+	 * Skip renders before the stop.  The trees go after load() queues
+	 * the mailbox close, in one job, so neither writer recreates them
+	 * (VENTURE #465).  Called on the loop: it does not wait.
+	 */
+	clawt_daemon_render_skip_agent(self, copy->copy);
+
 	if (self->agents != NULL &&
 	    clawt_agent_manager_get(self->agents, copy->copy) != NULL)
 		clawt_daemon_stop_agent_for_good(self, copy->copy, FALSE,
@@ -1523,22 +1544,26 @@ copy_remove(ClawtDaemon *self, Rehearsal *r, Copy *copy)
 		clawt_egress_gate_close(self->egress_gate, copy->copy);
 	}
 
-	/* on the store writer, not this loop (VENTURE #416) */
+	if (self->config != NULL &&
+	    clawt_config_remove_scratch_agent(self->config, copy->copy)) {
+		/* agent.removed: on_agent_removed_announce() */
+		clawt_agent_manager_load(self->agents, NULL);
+	} else if (self->agents != NULL &&
+	           clawt_agent_manager_get(self->agents, copy->copy) != NULL &&
+	           (self->config == NULL ||
+	            clawt_config_get_agent(self->config, copy->copy) == NULL)) {
+		clawt_agent_manager_load(self->agents, NULL);
+	}
+
 	{
 		g_autofree gchar *what_workspace = g_strdup_printf(
 			"rehearsal %s: %s's workspace", r->id, copy->copy);
 		g_autofree gchar *what_state = g_strdup_printf(
 			"rehearsal %s: %s's state", r->id, copy->copy);
 
-		clawt_store_writer_remove_tree(copy->workspace, r->dir,
-		                               what_workspace);
-		clawt_store_writer_remove_tree(state, agents_root, what_state);
-	}
-
-	if (self->config != NULL &&
-	    clawt_config_remove_scratch_agent(self->config, copy->copy)) {
-		/* agent.removed: on_agent_removed_announce() */
-		clawt_agent_manager_load(self->agents, NULL);
+		clawt_daemon_purge_two_dirs(self, copy->copy, copy->workspace, r->dir,
+		                            what_workspace, state, agents_root,
+		                            what_state);
 	}
 
 	g_ptr_array_remove(r->copies, copy);

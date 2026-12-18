@@ -995,8 +995,16 @@ Its files are gone too.
 
 Every path removed is fenced against the root it was derived from, on the
 canonical path, so a symlink or a ~..~ in a configured workspace cannot
-carry the deletion outside it.  The files go before the config entry does,
-because afterwards there is nothing left to derive them from.
+carry the deletion outside it.  The paths are copied off the config entry
+first -- afterwards there is nothing left to derive them from -- and the
+entry is dropped before any directory is.  Dropping it queues that
+agent's mailbox close.  The directories go next, on the store writer,
+after that close and after any render of the agent has finished writing.
+A reply of ~files: removed~ means the directories are gone, not that the
+removal has been asked for.  A start still in flight is refused: its
+caller gets an error, nothing is launched, the directories stay gone, and
+the log line is info rather than a warning.  A start that fails while the
+agent is still configured is still a warning.
 
 Plain ~agent rm~ is therefore the reversible one: the agent leaves the
 fleet and its whole directory stays, so ~clawtilla agent import <id>~

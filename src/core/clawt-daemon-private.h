@@ -1298,11 +1298,106 @@ clawt_daemon_note_agent_token(ClawtDaemon *self, const gchar *agent_id,
 void
 clawt_daemon_forget_agent_token(ClawtDaemon *self, const gchar *agent_id);
 
-gboolean
-clawt_daemon_purge_agent_files(ClawtDaemon      *self,
-                               ClawtAgentConfig *config,
-                               gboolean         *out_was_linked,
-                               GError          **error);
+/*
+ * ClawtAgentPurge:
+ *
+ * Paths of one agent's files, copied while its config entry still
+ * exists (VENTURE #465).  The trees are removed later, on the store
+ * writer, after the mailbox close for that agent is already queued.
+ */
+typedef struct _ClawtAgentPurge ClawtAgentPurge;
+
+/*
+ * ClawtAgentPurgeDone:
+ * @ok: %TRUE when every tree was removed
+ * @was_linked: the workspace was a symlink; only the link was removed
+ * @error: (nullable): why a tree stayed, when @ok is %FALSE
+ * @data: what was given to clawt_daemon_agent_purge_finish_then()
+ *
+ * Runs on the daemon's context once the trees are gone.  Not called
+ * when the purge was cancelled, or when the context is gone first.
+ */
+typedef void (*ClawtAgentPurgeDone)(gboolean      ok,
+                                    gboolean      was_linked,
+                                    const GError *error,
+                                    gpointer      data);
+
+/*
+ * clawt_daemon_agent_purge_begin:
+ * @self: the daemon
+ * @config: the agent, still in the configuration
+ * @error: (out) (optional): why the paths could not be taken
+ *
+ * Copies the workspace, state directory and transcript directory off
+ * @config and tells the render worker to drop this agent's plans.
+ * Does not delete anything: the caller drops the agent (so its
+ * mailbox close is queued) and then finishes the purge.
+ *
+ * Returns: (transfer full) (nullable): the snapshot, or %NULL
+ */
+ClawtAgentPurge *clawt_daemon_agent_purge_begin(ClawtDaemon      *self,
+                                               ClawtAgentConfig *config,
+                                               GError          **error);
+
+/* Drops a snapshot that will not be finished.  Clears the render skip. */
+void clawt_daemon_agent_purge_cancel(ClawtDaemon     *self,
+                                    ClawtAgentPurge *purge);
+
+/*
+ * clawt_daemon_agent_purge_finish:
+ * @was_linked: (out) (optional): set when the workspace was a symlink
+ *
+ * Removes the snapshotted trees on the store writer and waits until
+ * that job has run.  A blocking wait: in-process callers only (a test,
+ * anything with no connection to answer later).  A request over a
+ * socket uses clawt_daemon_agent_purge_finish_then() instead.
+ * Frees @purge.
+ *
+ * Returns: %TRUE when every tree is gone
+ */
+gboolean clawt_daemon_agent_purge_finish(ClawtDaemon      *self,
+                                        ClawtAgentPurge  *purge,
+                                        gboolean         *was_linked,
+                                        GError          **error);
+
+/*
+ * Queues the removal and returns.  @done runs on the daemon's context
+ * with the outcome; @destroy releases @data after @done, or instead of
+ * it when the context is gone first.  Frees @purge from that callback.
+ */
+void clawt_daemon_agent_purge_finish_then(ClawtDaemon         *self,
+                                         ClawtAgentPurge     *purge,
+                                         ClawtAgentPurgeDone  done,
+                                         gpointer             data,
+                                         GDestroyNotify       destroy);
+
+/*
+ * Queues the removal and returns.  A failure is logged.  No callback.
+ * For a caller on the serving loop that must not wait (the reap hook).
+ */
+void clawt_daemon_agent_purge_detach(ClawtDaemon     *self,
+                                    ClawtAgentPurge *purge);
+
+/*
+ * clawt_daemon_purge_two_dirs:
+ * @agent_id: whose render must already be skipped
+ * @workspace: (nullable): removed when @workspace_root is set
+ * @state_dir: (nullable): removed when @state_root is set
+ *
+ * One store-writer job: wait until this agent's render has finished,
+ * remove both trees (a failure of one does not skip the other), then
+ * clear the skip.  Never blocks.  A failure is logged.  For a scratch
+ * agent and a rehearsal copy, whose caller is an idle on the loop and
+ * must not wait.
+ */
+void clawt_daemon_purge_two_dirs(ClawtDaemon *self,
+                                const gchar *agent_id,
+                                const gchar *workspace,
+                                const gchar *workspace_root,
+                                const gchar *what_workspace,
+                                const gchar *state_dir,
+                                const gchar *state_root,
+                                const gchar *what_state);
 
 gboolean
 clawt_daemon_quit_idle(gpointer user_data);
@@ -1796,6 +1891,42 @@ void clawt_daemon_render_set_plan_hook(ClawtDaemonRenderPlanHook hook,
 
 /* Drains the worker and releases the queue.  Safe to call twice. */
 void clawt_daemon_render_teardown(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_render_skip_agent:
+ * @agent_id: whose files are about to be removed
+ *
+ * Main context only.  Plans for @agent_id are no longer applied: one
+ * not started yet is skipped, and one queued from here on is dropped.
+ * Does not wait.  Cleared from the store-writer purge, on the main
+ * context, after the trees are gone (VENTURE #465).
+ */
+void clawt_daemon_render_skip_agent(ClawtDaemon *self,
+                                   const gchar *agent_id);
+
+/*
+ * clawt_daemon_render_quiesce_agent:
+ *
+ * Store writer only.  Waits until every render of @agent_id that was
+ * already started has finished.  Does nothing when the render queue
+ * is already torn down.  Never called on the daemon's context.
+ */
+void clawt_daemon_render_quiesce_agent(ClawtDaemon *self,
+                                      const gchar *agent_id);
+
+/* Main context only.  Plans for @agent_id apply again. */
+void clawt_daemon_render_unskip_agent(ClawtDaemon *self,
+                                     const gchar *agent_id);
+
+/*
+ * clawt_daemon_render_is_purging:
+ *
+ * %TRUE while @agent_id's files are being removed: its plans are not
+ * applied, and a start that finishes in that window is the removal,
+ * not a start that failed on its own (VENTURE #465).
+ */
+gboolean clawt_daemon_render_is_purging(ClawtDaemon *self,
+                                       const gchar *agent_id);
 
 gboolean
 clawt_daemon_setting_needs_a_new_session(const gchar *key);
@@ -2550,12 +2681,30 @@ gchar   *clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
                                       const gchar  *parent_id,
                                       JsonObject   *args,
                                       GError      **error);
-/* @caller_id NULL is the operator, who may reap any helper */
+/* @caller_id NULL is the operator, who may reap any helper.
+ * Waits until the files are gone.  In-process only: a test, or a
+ * handler that cannot defer.  A serving caller uses
+ * clawt_daemon_ephemeral_reap_later(). */
 gboolean clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
                                      const gchar  *caller_id,
                                      const gchar  *agent_id,
                                      gboolean      force,
                                      GError      **error);
+
+/*
+ * The same reap, without waiting.  The mailbox close is queued before
+ * the tree removal.  @done (nullable) runs on the daemon's context
+ * once the trees have been removed; on %FALSE @data is not taken.
+ * A %NULL @done logs a removal failure and drops it.
+ */
+gboolean clawt_daemon_ephemeral_reap_later(ClawtDaemon         *self,
+                                          const gchar         *caller_id,
+                                          const gchar         *agent_id,
+                                          gboolean             force,
+                                          ClawtAgentPurgeDone  done,
+                                          gpointer             data,
+                                          GDestroyNotify       destroy,
+                                          GError             **error);
 void     clawt_daemon_ephemeral_reparent(ClawtDaemon *self, const gchar *gone_id);
 void     clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now);
 void     clawt_daemon_ephemeral_setup(ClawtDaemon *self);

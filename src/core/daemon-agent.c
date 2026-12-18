@@ -1791,6 +1791,84 @@ import_answer(ClawtDaemon *self, JsonNode *request, ImportJob *job)
     return NULL;
 }
 
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *request;          /* owned */
+    gchar           *agent_id;
+    gchar           *computer_detail;
+} AgentRemoveAnswer;
+
+static void
+agent_remove_answer_free(gpointer data)
+{
+    AgentRemoveAnswer *answer = data;
+
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(
+            answer->pending,
+            clawt_ipc_error_new(answer->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the agent's "
+                                "files were removed"));
+    g_clear_pointer(&answer->request, json_node_unref);
+    g_free(answer->agent_id);
+    g_free(answer->computer_detail);
+    g_free(answer);
+}
+
+static JsonNode *
+agent_remove_frame(JsonNode    *request,
+                   const gchar *agent_id,
+                   const gchar *computer_detail,
+                   const gchar *files_detail,
+                   gboolean     linked_workspace)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, agent_id);
+
+    if (computer_detail != NULL) {
+        json_builder_set_member_name(builder, "computer");
+        json_builder_add_string_value(builder, computer_detail);
+    }
+
+    if (files_detail != NULL) {
+        json_builder_set_member_name(builder, "files");
+        json_builder_add_string_value(builder, files_detail);
+    }
+
+    if (linked_workspace) {
+        json_builder_set_member_name(builder, "linked_workspace");
+        json_builder_add_boolean_value(builder, TRUE);
+    }
+
+    json_builder_end_object(builder);
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+on_agent_files_purged(gboolean      ok,
+                      gboolean      was_linked,
+                      const GError *error,
+                      gpointer      data)
+{
+    AgentRemoveAnswer *answer = data;
+    const gchar *files;
+
+    if (ok)
+        files = "removed";
+    else if (error != NULL && error->message != NULL)
+        files = error->message;
+    else
+        files = "not removed";
+
+    clawt_ipc_pending_respond(
+        g_steal_pointer(&answer->pending),
+        agent_remove_frame(answer->request, answer->agent_id,
+                           answer->computer_detail, files, was_linked));
+}
+
 JsonNode *
 clawt_daemon_handle_agent(
     ClawtDaemon  *self,
@@ -2882,15 +2960,34 @@ clawt_daemon_handle_agent(
             ClawtAgentConfig *maybe = clawt_config_get_agent(self->config, agent_id);
 
             if (maybe != NULL && clawt_agent_config_is_ephemeral(maybe)) {
-                if (!clawt_daemon_ephemeral_reap(self, NULL, agent_id, TRUE, &error))
-                    return clawt_ipc_error_new(request, error->code, error->message);
-                json_builder_begin_object(builder);
-                json_builder_set_member_name(builder, "id");
-                json_builder_add_string_value(builder, agent_id);
-                json_builder_set_member_name(builder, "files");
-                json_builder_add_string_value(builder, "removed");
-                json_builder_end_object(builder);
-                return clawt_ipc_response_new(request, json_builder_get_root(builder));
+                if (self->ipc_server != NULL &&
+                    clawt_ipc_server_can_defer(self->ipc_server)) {
+                    AgentRemoveAnswer *answer = g_new0(AgentRemoveAnswer, 1);
+
+                    answer->pending = clawt_ipc_server_defer(self->ipc_server,
+                                                             request);
+                    answer->request = json_node_ref(request);
+                    answer->agent_id = g_strdup(agent_id);
+
+                    if (!clawt_daemon_ephemeral_reap_later(
+                            self, NULL, agent_id, TRUE, on_agent_files_purged,
+                            answer, agent_remove_answer_free, &error)) {
+                        clawt_ipc_pending_respond(
+                            g_steal_pointer(&answer->pending),
+                            clawt_ipc_error_new(request, error->code,
+                                                error->message));
+                        agent_remove_answer_free(answer);
+                        return NULL;
+                    }
+                    return NULL;
+                }
+
+                if (!clawt_daemon_ephemeral_reap(self, NULL, agent_id, TRUE,
+                                                 &error))
+                    return clawt_ipc_error_new(request, error->code,
+                                               error->message);
+                return agent_remove_frame(request, agent_id, NULL, "removed",
+                                          FALSE);
             }
         }
 
@@ -2972,43 +3069,44 @@ clawt_daemon_handle_agent(
             }
         }
 
-        clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
-            "the agent handling this was removed");
-
         /*
-         * The files, before the config entry goes: every path is
-         * derived from that entry, and afterwards there is nothing left
-         * to derive them from.
+         * Paths off the config entry before it goes, and the render
+         * skip with them, before the stop.  The trees themselves wait
+         * until the agent has been dropped, so the mailbox close is
+         * already queued ahead of the removal (VENTURE #465).
          */
-        if (clawt_ipc_payload_boolean(payload, "remove_files", FALSE)) {
-            ClawtAgentConfig *doomed = clawt_config_get_agent(self->config,
-                                                              agent_id);
-            g_autoptr(GError) purge_error = NULL;
-            gboolean was_linked = FALSE;
+        {
+            ClawtAgentPurge *purge = NULL;
 
-            /*
-             * Reported beside `files` rather than instead of it. `files`
-             * is the success sentinel every client already branches on,
-             * and a linked workspace genuinely was removed -- what
-             * differs is what survived, which is a sentence rather than
-             * an outcome.
-             */
-            if (doomed != NULL &&
-                !clawt_daemon_purge_agent_files(self, doomed, &was_linked,
-                                                &purge_error))
-                files_detail = g_strdup(purge_error->message);
-            else if (doomed != NULL)
-                files_detail = g_strdup("removed");
+            if (clawt_ipc_payload_boolean(payload, "remove_files", FALSE)) {
+                ClawtAgentConfig *doomed =
+                    clawt_config_get_agent(self->config, agent_id);
+                g_autoptr(GError) purge_error = NULL;
 
-            linked_workspace = was_linked;
-        }
+                if (doomed != NULL) {
+                    purge = clawt_daemon_agent_purge_begin(self, doomed,
+                                                           &purge_error);
+                    if (purge == NULL)
+                        files_detail = g_strdup(purge_error != NULL
+                                                ? purge_error->message
+                                                : "not removed");
+                }
+            }
 
-        if (!clawt_config_remove_agent(self->config, agent_id))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                       "no such agent");
+            clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
+                "the agent handling this was removed");
 
-        if (!clawt_config_save(self->config, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+            if (!clawt_config_remove_agent(self->config, agent_id)) {
+                clawt_daemon_agent_purge_cancel(self, purge);
+                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                           "no such agent");
+            }
+
+            if (!clawt_config_save(self->config, &error)) {
+                clawt_daemon_agent_purge_cancel(self, purge);
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+            }
 
         /*
          * Without remove_files the agent's state directory -- its
@@ -3033,30 +3131,48 @@ clawt_daemon_handle_agent(
         /* its helpers are the chief's now, with a notice, not reaped */
         clawt_daemon_ephemeral_reparent(self, agent_id);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_string_value(builder, agent_id);
+        /*
+         * Over a connection the reply waits until the trees are gone,
+         * so `files: removed` is not sent first.  In-process there is
+         * nobody to answer later, and the caller checks the directory
+         * when this returns, so the removal is waited for here.
+         */
+        if (purge != NULL &&
+            self->ipc_server != NULL &&
+            clawt_ipc_server_can_defer(self->ipc_server)) {
+            ClawtIpcPending *pending =
+                clawt_ipc_server_defer(self->ipc_server, request);
 
-        /* What happened to the computer, so a client can say so. */
-        if (computer_detail != NULL) {
-            json_builder_set_member_name(builder, "computer");
-            json_builder_add_string_value(builder, computer_detail);
+            if (pending != NULL) {
+                AgentRemoveAnswer *answer = g_new0(AgentRemoveAnswer, 1);
+
+                answer->pending = pending;
+                answer->request = json_node_ref(request);
+                answer->agent_id = g_strdup(agent_id);
+                answer->computer_detail = g_steal_pointer(&computer_detail);
+                clawt_daemon_agent_purge_finish_then(
+                    self, purge, on_agent_files_purged, answer,
+                    agent_remove_answer_free);
+                return NULL;
+            }
         }
 
-        /* ...and to the files, which is the irreversible half. */
-        if (files_detail != NULL) {
-            json_builder_set_member_name(builder, "files");
-            json_builder_add_string_value(builder, files_detail);
+        if (purge != NULL) {
+            g_autoptr(GError) purge_error = NULL;
+
+            if (!clawt_daemon_agent_purge_finish(self, purge,
+                                                 &linked_workspace,
+                                                 &purge_error))
+                files_detail = g_strdup(purge_error != NULL
+                                        ? purge_error->message
+                                        : "not removed");
+            else if (files_detail == NULL)
+                files_detail = g_strdup("removed");
         }
 
-        if (linked_workspace) {
-            json_builder_set_member_name(builder, "linked_workspace");
-            json_builder_add_boolean_value(builder, TRUE);
+        return agent_remove_frame(request, agent_id, computer_detail,
+                                  files_detail, linked_workspace);
         }
-
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
     if (g_strcmp0(kind, "agent.reorder") == 0) {

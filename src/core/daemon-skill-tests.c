@@ -260,26 +260,39 @@ scratch_remove(
 	                                                 "agents", NULL);
 	g_autofree gchar *state = g_build_filename(agents_root, agent_id, NULL);
 
+	/*
+	 * Drop renders before the stop, and remove the trees only after
+	 * load() has queued the mailbox close.  One job, so a render cannot
+	 * recreate the workspace between the two removes (VENTURE #465).
+	 * This runs from an idle on the loop: it must not wait.
+	 */
+	clawt_daemon_render_skip_agent(self, agent_id);
+
 	if (clawt_agent_manager_get(self->agents, agent_id) != NULL)
 		clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
 		                                 "the skill test's scratch agent "
 		                                 "was removed");
 
-	/* on the store writer, not this loop (VENTURE #416) */
+	if (self->config != NULL &&
+	    clawt_config_remove_scratch_agent(self->config, agent_id)) {
+		/* agent.removed: on_agent_removed_announce() */
+		clawt_agent_manager_load(self->agents, NULL);
+	} else if (self->agents != NULL &&
+	           clawt_agent_manager_get(self->agents, agent_id) != NULL &&
+	           (self->config == NULL ||
+	            clawt_config_get_agent(self->config, agent_id) == NULL)) {
+		clawt_agent_manager_load(self->agents, NULL);
+	}
+
 	{
 		g_autofree gchar *what_workspace = g_strdup_printf(
 			"skill test: scratch agent %s's workspace", agent_id);
 		g_autofree gchar *what_state = g_strdup_printf(
 			"skill test: scratch agent %s's state", agent_id);
 
-		clawt_store_writer_remove_tree(workspace, root, what_workspace);
-		clawt_store_writer_remove_tree(state, agents_root, what_state);
-	}
-
-	if (self->config != NULL &&
-	    clawt_config_remove_scratch_agent(self->config, agent_id)) {
-		/* agent.removed: on_agent_removed_announce() */
-		clawt_agent_manager_load(self->agents, NULL);
+		clawt_daemon_purge_two_dirs(self, agent_id, workspace, root,
+		                            what_workspace, state, agents_root,
+		                            what_state);
 	}
 }
 
@@ -300,6 +313,25 @@ on_scratch_started(
 
 	if (error == NULL)
 		return;
+
+	/*
+	 * The task can settle before this start finishes (VENTURE #358).
+	 * The removal drops the agent, and this start is refused: nothing
+	 * is launched and nothing is written back.  The error is the
+	 * refusal.  Logged at info, not warning: a warning here is the
+	 * removal winning, which is the designed outcome (VENTURE #465).
+	 * A start that failed while the agent is still in the fleet is
+	 * still a warning below.
+	 */
+	if (agent_id == NULL ||
+	    clawt_daemon_render_is_purging(self, agent_id) ||
+	    self->config == NULL ||
+	    clawt_config_get_agent(self->config, agent_id) == NULL) {
+		g_info("skill test: scratch agent %s was not started: %s",
+		       agent_id != NULL ? agent_id : "?",
+		       error->message != NULL ? error->message : "not started");
+		return;
+	}
 
 	g_warning("skill test: scratch agent %s did not start: %s", agent_id,
 	          error->message);

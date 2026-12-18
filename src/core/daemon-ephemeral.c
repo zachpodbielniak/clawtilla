@@ -471,16 +471,26 @@ open_tasks(ClawtDaemon *self, const gchar *agent_id)
     return out != NULL ? g_string_free(out, FALSE) : NULL;
 }
 
-gboolean
-clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
-                            const gchar  *caller_id,
-                            const gchar  *agent_id,
-                            gboolean      force,
-                            GError      **error)
+/*
+ * @wait: in-process only.  A serving caller passes %FALSE and either
+ * @done or a detach, so this loop does not block in the removal.
+ * On %FALSE before the job is queued, @data is not taken.
+ */
+static gboolean
+ephemeral_reap(ClawtDaemon         *self,
+               const gchar         *caller_id,
+               const gchar         *agent_id,
+               gboolean             force,
+               gboolean             wait,
+               ClawtAgentPurgeDone  done,
+               gpointer             data,
+               GDestroyNotify       destroy,
+               GError             **error)
 {
     ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
     const gchar *parent;
     g_autofree gchar *busy = NULL;
+    ClawtAgentPurge *purge = NULL;
     g_autoptr(GError) purge_error = NULL;
 
     if (agent == NULL || !clawt_agent_config_is_ephemeral(agent)) {
@@ -506,21 +516,82 @@ clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
         return FALSE;
     }
 
+    /*
+     * Paths first, while the config entry still exists, and the render
+     * skip with them.  The trees go after load() has queued the
+     * mailbox close (VENTURE #465).
+     */
+    purge = clawt_daemon_agent_purge_begin(self, agent, &purge_error);
+    if (purge == NULL)
+        g_warning("ephemeral agent %s: files not removed: %s", agent_id,
+                  purge_error != NULL ? purge_error->message : "?");
+
     clawt_daemon_stop_agent_for_good(self, agent_id, TRUE,
                                      "the helper agent handling this was "
                                      "reaped");
-    if (!clawt_daemon_purge_agent_files(self, agent, NULL, &purge_error))
-        g_warning("ephemeral agent %s: files not removed: %s", agent_id,
-                  purge_error != NULL ? purge_error->message : "?");
 
     clawt_observer_drop_agent(self->observer, agent_id);
     clawt_takeover_clear_agent(self->takeover, agent_id);
     clawt_config_remove_ephemeral_agent(self->config, agent_id);
-    if (!clawt_daemon_ephemeral_save(self, error))
+    if (!clawt_daemon_ephemeral_save(self, error)) {
+        clawt_daemon_agent_purge_cancel(self, purge);
         return FALSE;
+    }
     /* agent.removed: on_agent_removed_announce(), for every removal */
     clawt_agent_manager_load(self->agents, NULL);
+
+    if (purge == NULL) {
+        /*
+         * Nothing was queued, so a caller waiting for @done would wait
+         * for ever.  Tell it now.  @data is taken, as on the queued path.
+         */
+        if (done != NULL) {
+            done(FALSE, FALSE, purge_error, data);
+            if (destroy != NULL)
+                destroy(data);
+        }
+        return TRUE;
+    }
+
+    if (wait) {
+        if (!clawt_daemon_agent_purge_finish(self, purge, NULL, &purge_error))
+            g_warning("ephemeral agent %s: files not removed: %s", agent_id,
+                      purge_error != NULL ? purge_error->message : "?");
+        return TRUE;
+    }
+
+    if (done != NULL)
+        clawt_daemon_agent_purge_finish_then(self, purge, done, data, destroy);
+    else
+        clawt_daemon_agent_purge_detach(self, purge);
+
     return TRUE;
+}
+
+gboolean
+clawt_daemon_ephemeral_reap(ClawtDaemon  *self,
+                            const gchar  *caller_id,
+                            const gchar  *agent_id,
+                            gboolean      force,
+                            GError      **error)
+{
+    /* In-process: the caller checks the directory when this returns. */
+    return ephemeral_reap(self, caller_id, agent_id, force, TRUE,
+                          NULL, NULL, NULL, error);
+}
+
+gboolean
+clawt_daemon_ephemeral_reap_later(ClawtDaemon         *self,
+                                  const gchar         *caller_id,
+                                  const gchar         *agent_id,
+                                  gboolean             force,
+                                  ClawtAgentPurgeDone  done,
+                                  gpointer             data,
+                                  GDestroyNotify       destroy,
+                                  GError             **error)
+{
+    return ephemeral_reap(self, caller_id, agent_id, force, FALSE,
+                          done, data, destroy, error);
 }
 
 /*
@@ -716,8 +787,14 @@ hook_reap(const gchar *agent_id, JsonObject *arguments, gboolean *is_error,
         *is_error = TRUE;
         return g_strdup("agent_id is required: which of your helpers?");
     }
-    if (!clawt_daemon_ephemeral_reap(user_data, agent_id, target,
-            clawt_ipc_payload_boolean(arguments, "force", FALSE), &error)) {
+    /*
+     * Not waited on: this hook runs on the serving loop.  The mailbox
+     * close is already queued ahead of the removal.  The sentence can
+     * land before the unlink does (VENTURE #465).
+     */
+    if (!clawt_daemon_ephemeral_reap_later(user_data, agent_id, target,
+            clawt_ipc_payload_boolean(arguments, "force", FALSE),
+            NULL, NULL, NULL, &error)) {
         *is_error = TRUE;
         return g_strdup_printf("Not reaped: %s", error->message);
     }
@@ -822,6 +899,51 @@ clawt_daemon_ephemeral_describe(ClawtDaemon *self, const gchar *parent_id)
     return g_string_free(out, FALSE);
 }
 
+typedef struct {
+    ClawtIpcPending *pending;
+    JsonNode        *request;    /* owned */
+    gchar           *agent_id;
+} ReapAnswer;
+
+static void
+reap_answer_free(gpointer data)
+{
+    ReapAnswer *answer = data;
+
+    if (answer->pending != NULL)
+        clawt_ipc_pending_respond(
+            answer->pending,
+            clawt_ipc_error_new(answer->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the helper "
+                                "was reaped"));
+    g_clear_pointer(&answer->request, json_node_unref);
+    g_free(answer->agent_id);
+    g_free(answer);
+}
+
+static void
+on_reap_purged(gboolean      ok,
+               gboolean      was_linked,
+               const GError *error,
+               gpointer      data)
+{
+    ReapAnswer *answer = data;
+
+    (void)was_linked;
+
+    if (!ok)
+        g_warning("ephemeral agent %s: files not removed: %s",
+                  answer->agent_id,
+                  error != NULL ? error->message : "?");
+
+    /*
+     * The reply is the empty success it always was.  A file that would
+     * not move is a warning, not a failed reap: the helper is gone.
+     */
+    clawt_ipc_pending_respond(g_steal_pointer(&answer->pending),
+                              clawt_ipc_response_new(answer->request, NULL));
+}
+
 JsonNode *
 clawt_daemon_handle_ephemeral(ClawtDaemon *self,
                               const gchar *kind,
@@ -843,6 +965,32 @@ clawt_daemon_handle_ephemeral(ClawtDaemon *self,
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which agent?");
+
+        /*
+         * Over a connection the reply waits until the files are gone.
+         * In-process there is nobody to answer later, so reap waits.
+         */
+        if (self->ipc_server != NULL &&
+            clawt_ipc_server_can_defer(self->ipc_server)) {
+            ReapAnswer *answer = g_new0(ReapAnswer, 1);
+
+            answer->pending = clawt_ipc_server_defer(self->ipc_server, request);
+            answer->request = json_node_ref(request);
+            answer->agent_id = g_strdup(agent_id);
+
+            if (!clawt_daemon_ephemeral_reap_later(
+                    self, NULL, agent_id,
+                    clawt_ipc_payload_boolean(payload, "force", FALSE),
+                    on_reap_purged, answer, reap_answer_free, &error)) {
+                clawt_ipc_pending_respond(
+                    g_steal_pointer(&answer->pending),
+                    clawt_ipc_error_new(request, error->code, error->message));
+                reap_answer_free(answer);
+                return NULL;
+            }
+            return NULL;
+        }
+
         /* the operator may reap anybody's, but open work still needs force */
         if (!clawt_daemon_ephemeral_reap(self, NULL, agent_id,
                 clawt_ipc_payload_boolean(payload, "force", FALSE), &error))

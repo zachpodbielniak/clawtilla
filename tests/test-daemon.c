@@ -6031,6 +6031,113 @@ test_removing_an_agent_can_take_its_files(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A start that has not finished when the agent is removed is refused.
+ *
+ * The start is asynchronous (VENTURE #358): its probes and its render
+ * are still in flight when agent.remove drops the agent and deletes the
+ * trees.  The refusal is an error to the start's caller, logged at
+ * info.  Nothing is launched, and the directories stay gone
+ * (VENTURE #465).
+ */
+typedef struct {
+    gboolean  called;
+    gboolean  info;
+    gchar    *error;
+} StartRace;
+
+static void
+on_start_raced(ClawtDaemon  *self,
+               const gchar  *agent_id,
+               const GError *error,
+               gpointer      data)
+{
+    StartRace *race = data;
+
+    (void)self;
+    (void)agent_id;
+
+    race->called = TRUE;
+    race->error = (error != NULL && error->message != NULL)
+                  ? g_strdup(error->message) : NULL;
+}
+
+static void
+note_start_refusal(const gchar    *domain,
+                   GLogLevelFlags  level,
+                   const gchar    *message,
+                   gpointer        data)
+{
+    StartRace *race = data;
+
+    (void)domain;
+
+    if ((level & G_LOG_LEVEL_INFO) != 0 && message != NULL &&
+        strstr(message, "start refused") != NULL)
+        race->info = TRUE;
+}
+
+static void
+test_a_start_that_loses_to_removal_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) created = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *state = NULL;
+    StartRace race = { 0 };
+    guint handler;
+    gint spins;
+
+    fixture_setup(&fixture, NULL);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    created = request(&fixture, "agent.create",
+                      "{\"id\":\"racer\",\"start\":false}");
+    g_assert_false(clawt_ipc_frame_is_error(created));
+
+    workspace = g_build_filename(fixture.dir, "agents", "racer", NULL);
+    state = g_build_filename(fixture.dir, "state", "agents", "racer", NULL);
+    g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
+
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_INFO,
+                                note_start_refusal, &race);
+
+    /*
+     * Returns before the probes land.  The removal runs on this stack,
+     * with no turn of the loop between the two, so the start cannot
+     * finish first.
+     */
+    clawt_daemon_start_agent_then(fixture.daemon, "racer",
+                                  on_start_raced, &race, NULL);
+
+    removed = request(&fixture, "agent.remove",
+                      "{\"agent\":\"racer\",\"remove_files\":true}");
+    g_assert_false(clawt_ipc_frame_is_error(removed));
+    g_assert_cmpstr(clawt_ipc_payload_string(
+                        clawt_ipc_frame_get_payload(removed), "files"),
+                    ==, "removed");
+
+    for (spins = 0; spins < 200 && !race.called; spins++)
+        g_main_context_iteration(fixture.context, FALSE);
+
+    /* And nothing the refusal does puts the trees back. */
+    for (spins = 0; spins < 50; spins++)
+        g_main_context_iteration(fixture.context, FALSE);
+
+    g_log_remove_handler("Clawtilla", handler);
+
+    g_assert_true(race.called);
+    g_assert_nonnull(race.error);
+    g_assert_true(race.info);
+    g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+    g_assert_null(clawt_agent_manager_get(fixture.daemon->agents, "racer"));
+
+    g_free(race.error);
+    fixture_teardown(&fixture);
+}
+
 /* ...and leaves them alone when it is not asked. */
 static void
 test_removing_an_agent_keeps_its_files_by_default(void)
@@ -19316,6 +19423,8 @@ main(int argc, char *argv[])
                     test_removing_a_tree_refuses_to_leave_its_root);
     g_test_add_func("/daemon/remove-can-take-the-files",
                     test_removing_an_agent_can_take_its_files);
+    g_test_add_func("/daemon/start-lost-to-removal-is-refused",
+                    test_a_start_that_loses_to_removal_is_refused);
     g_test_add_func("/daemon/remove-keeps-files-by-default",
                     test_removing_an_agent_keeps_its_files_by_default);
     g_test_add_func("/daemon/set-rewrites-derived-files",

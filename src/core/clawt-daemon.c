@@ -4784,89 +4784,405 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
     return g_steal_pointer(&mount);
 }
 
-gboolean
-clawt_daemon_purge_agent_files(ClawtDaemon      *self,
-                               ClawtAgentConfig *config,
-                               gboolean         *out_was_linked,
-                               GError          **error)
+/*
+ * One agent's files, snapshotted before its config entry goes
+ * (VENTURE #465).
+ *
+ * The removal used to run here, on the caller, before the agent was
+ * dropped.  The mailbox open and the render worker were still creating
+ * files in those directories, so the remove either unlinked a database
+ * the writer still had open (the quarantine warning) or removed a
+ * directory the render then made again.  The snapshot is taken first.
+ * The caller drops the agent, which queues the mailbox close, and the
+ * store writer removes the trees only after that close and after any
+ * render of this agent has finished.
+ */
+struct _ClawtAgentPurge {
+    ClawtDaemon        *daemon;          /* not owned */
+    gchar              *agent_id;
+    gchar              *workspace;
+    gchar              *workspace_root;
+    gchar              *state_dir;
+    gchar              *state_root;
+    gchar              *transcripts_dir;
+    gchar              *what_workspace;   /* logged when set; else kept */
+    gchar              *what_state;
+    gboolean            transcripts;      /* walk the transcript dir */
+    gboolean            try_all;          /* a failure does not stop the rest */
+    gboolean            log_failures;
+    gboolean            ok;
+    gboolean            was_linked;
+    gchar              *error;
+    GMainContext       *context;          /* owned, where the unskip runs */
+    ClawtAgentPurgeDone done;
+    gpointer            done_data;
+    GDestroyNotify      done_destroy;
+};
+
+typedef struct {
+    ClawtDaemon *daemon;     /* owned */
+    gchar       *agent_id;
+} PurgeUnskip;
+
+static void
+clawt_agent_purge_free(gpointer data)
 {
-    const gchar *agent_id = clawt_agent_config_get_id(config);
-    g_autofree gchar *state_root = NULL;
-    g_autofree gchar *workspace = NULL;
-    g_autofree gchar *state_dir = NULL;
-    g_autofree gchar *transcripts = NULL;
+    ClawtAgentPurge *purge = data;
 
-    state_root = clawt_config_get_path_value(self->config, "daemon.state_dir");
+    if (purge == NULL)
+        return;
 
-    if (state_root == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                            "no state directory to remove anything from");
-        return FALSE;
-    }
+    if (purge->done_destroy != NULL)
+        purge->done_destroy(purge->done_data);
 
-    /*
-     * The workspace is fenced by its own root rather than by the state
-     * directory: somebody may keep agent workspaces in a source tree,
-     * and the check has to be against the root they configured.
-     */
-    workspace = clawt_agent_config_get_workspace(config);
+    g_free(purge->agent_id);
+    g_free(purge->workspace);
+    g_free(purge->workspace_root);
+    g_free(purge->state_dir);
+    g_free(purge->state_root);
+    g_free(purge->transcripts_dir);
+    g_free(purge->what_workspace);
+    g_free(purge->what_state);
+    g_free(purge->error);
+    g_clear_pointer(&purge->context, g_main_context_unref);
+    g_free(purge);
+}
 
-    /*
-     * Whether the workspace was a link, asked before it is removed.
-     *
-     * A linked agent's files are not deleted -- only the link is -- and
-     * the client's own line said "Its files are gone too" regardless,
-     * which is exactly wrong for the mode chosen precisely so they
-     * would not be.
-     */
-    if (out_was_linked != NULL)
-        *out_was_linked = (workspace != NULL &&
-                           g_file_test(workspace, G_FILE_TEST_IS_SYMLINK));
+static void
+purge_unskip_free(gpointer data)
+{
+    PurgeUnskip *later = data;
 
-    if (workspace != NULL) {
-        g_autofree gchar *workspace_root =
-            clawt_config_get_path_value(self->config, "defaults.workspace_root");
+    g_object_unref(later->daemon);
+    g_free(later->agent_id);
+    g_free(later);
+}
 
-        if (workspace_root != NULL &&
-            !clawt_remove_tree(workspace, workspace_root, error))
-            return FALSE;
-    }
+/* On the daemon's context, after the delivery idle for a skipped plan. */
+static gboolean
+purge_unskip_idle(gpointer data)
+{
+    PurgeUnskip *later = data;
 
-    state_dir = g_build_filename(state_root, "agents", agent_id, NULL);
+    clawt_daemon_render_unskip_agent(later->daemon, later->agent_id);
+    return G_SOURCE_REMOVE;
+}
 
-    if (!clawt_remove_tree(state_dir, state_root, error))
-        return FALSE;
+static void
+purge_note_failure(ClawtAgentPurge *purge,
+                   const gchar     *what,
+                   const GError    *error)
+{
+    purge->ok = FALSE;
 
-    /* Its token went with the directory; an agent made again gets a new one. */
-    clawt_daemon_forget_agent_token(self, agent_id);
+    if (purge->error == NULL && error != NULL)
+        purge->error = g_strdup(error->message);
 
-    /*
-     * Transcripts are named for the room rather than the agent, so this
-     * is the one place a name has to be matched rather than built.
-     */
-    transcripts = g_build_filename(state_root, "transcripts", NULL);
+    if (purge->log_failures && error != NULL)
+        g_message("%s was not removed: %s",
+                  what != NULL ? what : purge->agent_id,
+                  error->message);
+}
 
-    if (g_file_test(transcripts, G_FILE_TEST_IS_DIR)) {
-        g_autoptr(GDir) dir = g_dir_open(transcripts, 0, NULL);
-        g_autofree gchar *needle = g_strdup_printf(":%s:", agent_id);
-        g_autofree gchar *prefix = g_strdup_printf("%s:", agent_id);
-        const gchar *name;
+/* One tree.  A missing path is success: there was nothing to remove. */
+static gboolean
+purge_one_tree(ClawtAgentPurge *purge,
+               const gchar     *path,
+               const gchar     *root,
+               const gchar     *what)
+{
+    g_autoptr(GError) error = NULL;
 
-        while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
-            g_autofree gchar *path = NULL;
+    if (path == NULL || root == NULL)
+        return TRUE;
 
-            if (strstr(name, needle) == NULL &&
-                !g_str_has_prefix(name, prefix))
-                continue;
+    if (clawt_remove_tree(path, root, &error))
+        return TRUE;
 
-            path = g_build_filename(transcripts, name, NULL);
+    purge_note_failure(purge, what, error);
+    return FALSE;
+}
 
-            if (!clawt_remove_tree(path, state_root, error))
+/*
+ * Transcripts are named for the room, so the directory is walked and
+ * the name matched.  The walk is file I/O and stays on the writer.
+ */
+static gboolean
+purge_transcripts(ClawtAgentPurge *purge)
+{
+    g_autoptr(GDir) dir = NULL;
+    g_autofree gchar *needle = NULL;
+    g_autofree gchar *prefix = NULL;
+    const gchar *name;
+    gboolean ok = TRUE;
+
+    if (!purge->transcripts || purge->transcripts_dir == NULL ||
+        purge->state_root == NULL)
+        return TRUE;
+
+    if (!g_file_test(purge->transcripts_dir, G_FILE_TEST_IS_DIR))
+        return TRUE;
+
+    dir = g_dir_open(purge->transcripts_dir, 0, NULL);
+    needle = g_strdup_printf(":%s:", purge->agent_id);
+    prefix = g_strdup_printf("%s:", purge->agent_id);
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+
+        if (strstr(name, needle) == NULL &&
+            !g_str_has_prefix(name, prefix))
+            continue;
+
+        path = g_build_filename(purge->transcripts_dir, name, NULL);
+
+        if (!purge_one_tree(purge, path, purge->state_root, NULL)) {
+            ok = FALSE;
+            if (!purge->try_all)
                 return FALSE;
         }
     }
 
-    return TRUE;
+    return ok;
+}
+
+static gboolean
+purge_done_idle(gpointer data)
+{
+    ClawtAgentPurge *purge = data;
+    g_autoptr(GError) error = NULL;
+
+    if (!purge->ok)
+        g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            purge->error != NULL ? purge->error
+                                                 : "not removed");
+
+    if (purge->done != NULL)
+        purge->done(purge->ok, purge->was_linked, error, purge->done_data);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* On the store writer.  The mailbox close was queued before this job. */
+static void
+purge_job(gpointer data)
+{
+    ClawtAgentPurge *purge = data;
+    PurgeUnskip *later;
+
+    clawt_daemon_render_quiesce_agent(purge->daemon, purge->agent_id);
+
+    purge->ok = TRUE;
+
+    /*
+     * A linked workspace loses the link only.  Asked here, on the
+     * writer, before the link is removed: the caller reports it.
+     */
+    if (purge->workspace != NULL)
+        purge->was_linked = g_file_test(purge->workspace,
+                                        G_FILE_TEST_IS_SYMLINK);
+
+    if (!purge_one_tree(purge, purge->workspace, purge->workspace_root,
+                        purge->what_workspace) &&
+        !purge->try_all) {
+        /* the state directory and the transcripts stay */
+    } else {
+        if (!purge_one_tree(purge, purge->state_dir, purge->state_root,
+                            purge->what_state) &&
+            !purge->try_all) {
+            /* the transcripts stay */
+        } else {
+            purge_transcripts(purge);
+        }
+    }
+
+    /*
+     * The skip stays until this idle.  It is queued after the render
+     * worker's delivery idle, so a callback of a plan we skipped still
+     * sees the skip and cannot write the directories back.
+     */
+    later = g_new0(PurgeUnskip, 1);
+    later->daemon = g_object_ref(purge->daemon);
+    later->agent_id = g_strdup(purge->agent_id);
+    clawt_store_writer_return(purge->context, purge_unskip_idle, later,
+                             purge_unskip_free);
+
+    if (purge->done != NULL)
+        clawt_store_writer_return(purge->context, purge_done_idle, purge,
+                                 clawt_agent_purge_free);
+}
+
+static void
+purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
+{
+    clawt_daemon_forget_agent_token(self, purge->agent_id);
+
+    if (purge->context == NULL) {
+        if (self->main_context != NULL)
+            purge->context = g_main_context_ref(self->main_context);
+        else
+            purge->context = g_main_context_ref(g_main_context_default());
+    }
+}
+
+ClawtAgentPurge *
+clawt_daemon_agent_purge_begin(ClawtDaemon      *self,
+                               ClawtAgentConfig *config,
+                               GError          **error)
+{
+    const gchar *agent_id;
+    ClawtAgentPurge *purge;
+    g_autofree gchar *state_root = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+    g_return_val_if_fail(config != NULL, NULL);
+
+    agent_id = clawt_agent_config_get_id(config);
+    state_root = clawt_config_get_path_value(self->config, "daemon.state_dir");
+
+    if (agent_id == NULL || state_root == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "no state directory to remove anything from");
+        return NULL;
+    }
+
+    purge = g_new0(ClawtAgentPurge, 1);
+    purge->daemon = self;
+    purge->agent_id = g_strdup(agent_id);
+    purge->workspace = clawt_agent_config_get_workspace(config);
+    purge->workspace_root = clawt_config_get_path_value(
+        self->config, "defaults.workspace_root");
+    purge->state_root = g_steal_pointer(&state_root);
+    purge->state_dir = g_build_filename(purge->state_root, "agents",
+                                        agent_id, NULL);
+    purge->transcripts_dir = g_build_filename(purge->state_root,
+                                              "transcripts", NULL);
+    purge->transcripts = TRUE;
+    purge->ok = TRUE;
+
+    /* Before the caller stops the agent, so a render from that is dropped. */
+    clawt_daemon_render_skip_agent(self, agent_id);
+
+    return purge;
+}
+
+void
+clawt_daemon_agent_purge_cancel(ClawtDaemon     *self,
+                                ClawtAgentPurge *purge)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (purge == NULL)
+        return;
+
+    clawt_daemon_render_unskip_agent(self, purge->agent_id);
+    purge->done_destroy = NULL;
+    clawt_agent_purge_free(purge);
+}
+
+gboolean
+clawt_daemon_agent_purge_finish(ClawtDaemon      *self,
+                                ClawtAgentPurge  *purge,
+                                gboolean         *was_linked,
+                                GError          **error)
+{
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(purge != NULL, FALSE);
+
+    /*
+     * Blocks until the job has removed the trees.  Forbidden on a
+     * serving context: that caller defers and uses finish_then().
+     */
+    purge->done = NULL;
+    purge->log_failures = FALSE;
+    purge_arm(self, purge);
+    clawt_store_writer_push(purge_job, purge, NULL);
+    clawt_store_writer_flush();
+
+    if (was_linked != NULL)
+        *was_linked = purge->was_linked;
+
+    ok = purge->ok;
+
+    if (!ok)
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            purge->error != NULL ? purge->error
+                                                 : "not removed");
+
+    clawt_agent_purge_free(purge);
+    return ok;
+}
+
+void
+clawt_daemon_agent_purge_finish_then(ClawtDaemon         *self,
+                                     ClawtAgentPurge     *purge,
+                                     ClawtAgentPurgeDone  done,
+                                     gpointer             data,
+                                     GDestroyNotify       destroy)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(purge != NULL);
+    g_return_if_fail(done != NULL);
+
+    purge->done = done;
+    purge->done_data = data;
+    purge->done_destroy = destroy;
+    purge->log_failures = FALSE;
+    purge_arm(self, purge);
+
+    /* The done idle frees the purge.  The push must not. */
+    clawt_store_writer_push(purge_job, purge, NULL);
+}
+
+void
+clawt_daemon_agent_purge_detach(ClawtDaemon     *self,
+                                ClawtAgentPurge *purge)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(purge != NULL);
+
+    purge->done = NULL;
+    purge->done_data = NULL;
+    purge->done_destroy = NULL;
+    purge->log_failures = TRUE;
+    purge_arm(self, purge);
+    clawt_store_writer_push(purge_job, purge, clawt_agent_purge_free);
+}
+
+void
+clawt_daemon_purge_two_dirs(ClawtDaemon *self,
+                            const gchar *agent_id,
+                            const gchar *workspace,
+                            const gchar *workspace_root,
+                            const gchar *what_workspace,
+                            const gchar *state_dir,
+                            const gchar *state_root,
+                            const gchar *what_state)
+{
+    ClawtAgentPurge *purge;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(agent_id != NULL);
+
+    purge = g_new0(ClawtAgentPurge, 1);
+    purge->daemon = self;
+    purge->agent_id = g_strdup(agent_id);
+    purge->workspace = g_strdup(workspace);
+    purge->workspace_root = g_strdup(workspace_root);
+    purge->state_dir = g_strdup(state_dir);
+    purge->state_root = g_strdup(state_root);
+    purge->what_workspace = g_strdup(what_workspace);
+    purge->what_state = g_strdup(what_state);
+    purge->try_all = TRUE;
+    purge->log_failures = TRUE;
+    purge->transcripts = FALSE;
+    purge->ok = TRUE;
+    purge_arm(self, purge);
+
+    /* Freed on the writer, after the job.  No callback reads it. */
+    clawt_store_writer_push(purge_job, purge, clawt_agent_purge_free);
 }
 
 /*
@@ -7585,6 +7901,7 @@ typedef struct {
     ClawtComputer *computer;   /* NULL when there is nothing to wait on */
     gboolean       prepared;
     gboolean       rendered;   /* its render landed and was acted on */
+    gboolean       refused;    /* lost to a removal; not a start failure */
 
     /*
      * Whoever asked to be told (clawt_daemon_start_agent_then()), with
@@ -7675,7 +7992,13 @@ start_agent_worker(GTask *task, gpointer source, gpointer data,
 static void
 start_agent_job_failed(StartAgentJob *job, GError *error)
 {
-    if (job->then == NULL)
+    /*
+     * A caller that asked to be told gets the error.  A start that
+     * lost to a removal is a refusal, already logged at info where it
+     * was decided (VENTURE #465).  Anything else, with nobody waiting,
+     * is still a warning.
+     */
+    if (job->then == NULL && !job->refused)
         g_warning("agent %s did not start: %s", job->agent_id,
                   error->message);
 
@@ -7741,10 +8064,28 @@ start_agent_render_release(gpointer data)
     StartAgentJob *job = g_task_get_task_data(task);
 
     if (!job->rendered) {
-        if (job->error == NULL)
-            job->error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                                             "the daemon stopped before the "
-                                             "agent's files were written");
+        if (job->error == NULL) {
+            ClawtDaemon *daemon = CLAWT_DAEMON(
+                g_task_get_source_object(task));
+
+            /*
+             * Dropped because a purge owns the files, not because the
+             * daemon is stopping.  The caller gets the refusal
+             * (VENTURE #465).
+             */
+            if (daemon != NULL &&
+                clawt_daemon_render_is_purging(daemon, job->agent_id))
+                job->error = g_error_new_literal(
+                    CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the agent is being removed");
+            else
+                job->error = g_error_new_literal(
+                    CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the daemon stopped before the agent's files were "
+                    "written");
+        }
+        g_info("agent %s: start refused: %s", job->agent_id,
+               job->error->message);
         g_task_return_boolean(task, TRUE);
     }
     g_object_unref(task);
@@ -7765,6 +8106,23 @@ start_agent_on_rendered(ClawtDaemon                *self,
     StartRendered rendered = { 0 };
 
     job->rendered = TRUE;
+
+    /*
+     * A purge owns this agent's files (VENTURE #465).  The plan was
+     * not applied.  Launching would start a process into directories
+     * that are being removed.
+     */
+    if (clawt_daemon_render_is_purging(self, agent_id)) {
+        g_info("agent %s: start refused: the agent is being removed",
+               agent_id);
+        job->refused = TRUE;
+        start_agent_job_failed(job, g_error_new_literal(
+            CLAWT_ERROR, CLAWT_ERROR_FAILED,
+            "the agent is being removed"));
+        clawt_daemon_routine_wake_done(self, job->agent_id);
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
 
     start_agent_rendered_note(self, agent_id, outcome, &rendered);
 
@@ -7848,6 +8206,13 @@ start_agent_on_probed(GObject *source, GAsyncResult *result,
     (void)result;
 
     if (!start_probes_apply(self, job->probes, job->plan, &error)) {
+        if (clawt_daemon_render_is_purging(self, job->agent_id) ||
+            clawt_agent_manager_get(self->agents, job->agent_id) == NULL) {
+            g_info("agent %s: start refused: %s", job->agent_id,
+                   (error != NULL && error->message != NULL)
+                       ? error->message : "not started");
+            job->refused = TRUE;
+        }
         start_agent_job_failed(job, g_steal_pointer(&error));
         clawt_daemon_routine_wake_done(self, job->agent_id);
         g_task_return_boolean(task, TRUE);

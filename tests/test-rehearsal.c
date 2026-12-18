@@ -2182,6 +2182,12 @@ test_sec_rooms(gconstpointer data)
 	                                             &error), >=, 0);
 	g_assert_no_error(error);
 	drain(&fixture);
+	/*
+	 * The append only queues a store-writer job.  drain() turns the
+	 * context and does not wait for that job, so the file is not there
+	 * yet (VENTURE #465).  The assert stays: the line was accepted.
+	 */
+	clawt_store_writer_flush();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2199,6 +2205,8 @@ test_sec_rooms(gconstpointer data)
 	                                          clawt_task_get_id(root),
 	                                          "done"));
 	drain(&fixture);
+	/* Same queue as the send above: the file is durable once it runs. */
+	clawt_store_writer_flush();
 
 	g_assert_nonnull(clawt_room_manager_get(fixture.daemon->rooms, "ops"));
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2805,6 +2813,13 @@ test_sec3_mixed_room(void)
 	drain(&fixture);
 
 	g_assert_cmpuint(mailbox_items(&fixture, "worker"), ==, worker_items);
+	/*
+	 * The chief's line only queues a store-writer job.  drain() turns
+	 * the context and does not wait for that job, so ops.ndjson is not
+	 * there yet (VENTURE #465).  The assert stays: the line was accepted
+	 * and the copy's posts were not.
+	 */
+	clawt_store_writer_flush();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_get_contents(transcript, &text, NULL, NULL));

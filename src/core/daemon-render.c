@@ -73,6 +73,7 @@ typedef struct {
     gboolean              finished;    /* the worker is done with it */
     gboolean              taken;       /* run inline instead; worker frees */
     gboolean              hold;        /* no plan: released by its holder */
+    gboolean              skip;        /* do not apply; still finish it */
     ClawtFilePlanOutcome  outcome;
 } Job;
 
@@ -132,7 +133,18 @@ struct _ClawtDaemonRender {
     FleetPass    *fleet;        /* main only: the pass being planned */
     GSource      *fleet_source; /* main only: its next slice */
     GPtrArray    *fleet_again;  /* main only: holds for the pass after */
+
+    /*
+     * Agent ids whose files are being removed (VENTURE #465).  Under
+     * lock.  A plan for one of them is not applied.  The store writer
+     * waits on @cond until the ones already started have finished.
+     */
+    GHashTable   *purging;      /* agent id -> itself */
+    gboolean      dead;         /* teardown has claimed this struct */
 };
+
+/* Held across quiesce and across teardown's free of the struct. */
+static GMutex render_use_lock;
 
 static void
 callback_release(gpointer data)
@@ -219,11 +231,24 @@ render_worker(gpointer data, gpointer user_data)
     job->started = TRUE;
     if (g_hash_table_lookup(render->queued, job->agent_id) == job)
         g_hash_table_remove(render->queued, job->agent_id);
-    g_mutex_unlock(&render->lock);
 
-    g_mutex_lock(&render->exec_lock);
-    clawt_file_plan_apply(job->plan, &job->outcome);
-    g_mutex_unlock(&render->exec_lock);
+    /*
+     * A purge owns this agent's files now (VENTURE #465).  Applying
+     * would put them back beside the removal, or into a directory the
+     * removal is in the middle of.  The job still finishes: a quiesce
+     * waiting on @finished, and the delivery idle, both have to see it.
+     */
+    if (job->skip ||
+        (render->purging != NULL &&
+         g_hash_table_contains(render->purging, job->agent_id))) {
+        job->skip = TRUE;
+        g_mutex_unlock(&render->lock);
+    } else {
+        g_mutex_unlock(&render->lock);
+        g_mutex_lock(&render->exec_lock);
+        clawt_file_plan_apply(job->plan, &job->outcome);
+        g_mutex_unlock(&render->exec_lock);
+    }
 
     g_mutex_lock(&render->lock);
     job->finished = TRUE;
@@ -397,6 +422,8 @@ render_get(ClawtDaemon *self)
     g_queue_init(&render->done);
     render->waiters = g_ptr_array_new();
     render->failures = g_ptr_array_new_with_free_func(failure_free);
+    render->purging = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, NULL);
 
     /*
      * Exactly one thread, not exclusive: a pool that keeps one thread is
@@ -438,7 +465,18 @@ clawt_daemon_render_teardown(ClawtDaemon *self)
     g_thread_pool_free(render->pool, FALSE, TRUE);
     render->pool = NULL;
 
+    /*
+     * No quiesce is inside: it holds render_use_lock for the whole
+     * wait, and this takes that lock only once the worker has been
+     * joined.  A purge that has not reached its wait yet sees a NULL
+     * queue and removes the trees with nobody left writing them.
+     */
+    g_mutex_lock(&render_use_lock);
+    self->render = NULL;
+
     g_mutex_lock(&render->lock);
+    render->dead = TRUE;
+    g_cond_broadcast(&render->cond);
     if (render->deliver != NULL) {
         g_source_destroy(render->deliver);
         g_clear_pointer(&render->deliver, g_source_unref);
@@ -481,13 +519,13 @@ clawt_daemon_render_teardown(ClawtDaemon *self)
 
     g_ptr_array_unref(render->failures);
     g_hash_table_unref(render->queued);
+    g_hash_table_unref(render->purging);
     g_mutex_clear(&render->exec_lock);
     g_cond_clear(&render->cond);
     g_mutex_clear(&render->lock);
     g_main_context_unref(render->context);
     g_free(render);
-
-    self->render = NULL;
+    g_mutex_unlock(&render_use_lock);
 }
 
 /* ── Queueing ────────────────────────────────────────────────────── */
@@ -511,6 +549,126 @@ render_skips_renaming(ClawtDaemon *self, const gchar *agent_id)
 {
     return self->renaming != NULL && agent_id != NULL &&
            g_hash_table_contains(self->renaming, agent_id);
+}
+
+void
+clawt_daemon_render_skip_agent(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtDaemonRender *render;
+    GList *link;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(agent_id != NULL);
+
+    /* Main context only: render_get publishes the queue. */
+    render = render_get(self);
+
+    g_mutex_lock(&render->lock);
+    g_hash_table_replace(render->purging, g_strdup(agent_id),
+                         GINT_TO_POINTER(TRUE));
+
+    for (link = render->outstanding.head; link != NULL; link = link->next) {
+        Job *job = link->data;
+
+        if (!job->started && !job->taken &&
+            g_strcmp0(job->agent_id, agent_id) == 0)
+            job->skip = TRUE;
+    }
+    g_mutex_unlock(&render->lock);
+}
+
+void
+clawt_daemon_render_quiesce_agent(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtDaemonRender *render;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(agent_id != NULL);
+
+    /*
+     * The store writer's purge calls this.  render_use_lock is held for
+     * the whole wait so teardown cannot free the struct under it.
+     * cond_wait releases @lock only, which is what the worker needs to
+     * mark the job finished and broadcast.
+     */
+    g_mutex_lock(&render_use_lock);
+    render = self->render;
+
+    if (render == NULL || render->dead) {
+        g_mutex_unlock(&render_use_lock);
+        return;
+    }
+
+    g_mutex_lock(&render->lock);
+
+    for (;;) {
+        GList *link;
+        gboolean busy = FALSE;
+
+        if (render->dead)
+            break;
+
+        for (link = render->outstanding.head; link != NULL;
+             link = link->next) {
+            Job *job = link->data;
+
+            if (job->hold)
+                continue;
+            if (g_strcmp0(job->agent_id, agent_id) == 0 && !job->finished) {
+                busy = TRUE;
+                break;
+            }
+        }
+
+        if (!busy)
+            break;
+
+        g_cond_wait(&render->cond, &render->lock);
+    }
+
+    g_mutex_unlock(&render->lock);
+    g_mutex_unlock(&render_use_lock);
+}
+
+void
+clawt_daemon_render_unskip_agent(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtDaemonRender *render;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(agent_id != NULL);
+
+    render = self->render;
+    if (render == NULL)
+        return;
+
+    g_mutex_lock(&render->lock);
+    if (render->purging != NULL)
+        g_hash_table_remove(render->purging, agent_id);
+    g_mutex_unlock(&render->lock);
+}
+
+gboolean
+clawt_daemon_render_is_purging(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtDaemonRender *render;
+    gboolean purging = FALSE;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (agent_id == NULL)
+        return FALSE;
+
+    render = self->render;
+    if (render == NULL)
+        return FALSE;
+
+    g_mutex_lock(&render->lock);
+    if (render->purging != NULL)
+        purging = g_hash_table_contains(render->purging, agent_id);
+    g_mutex_unlock(&render->lock);
+
+    return purging;
 }
 
 guint64
@@ -548,6 +706,21 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
     }
 
     g_mutex_lock(&render->lock);
+
+    /*
+     * Not while its files are being removed: the plan names directories
+     * the purge is about to delete, and applying it afterwards makes
+     * them again (VENTURE #465).
+     */
+    if (render->purging != NULL &&
+        g_hash_table_contains(render->purging, agent_id)) {
+        g_mutex_unlock(&render->lock);
+        clawt_file_plan_free(plan);
+        if (destroy != NULL)
+            destroy(data);
+        return clawt_daemon_render_stamp(self);
+    }
+
     seq = ++render->seq;
 
     /*
@@ -629,6 +802,17 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
      * this one's over them -- and nothing of it is written again later.
      */
     g_mutex_lock(&render->lock);
+
+    /* As enqueue: a purge owns the files, so this plan is not applied. */
+    if (render->purging != NULL &&
+        g_hash_table_contains(render->purging, agent_id)) {
+        g_mutex_unlock(&render->lock);
+        clawt_file_plan_free(plan);
+        if (destroy != NULL)
+            destroy(data);
+        return FALSE;
+    }
+
     job = g_hash_table_lookup(render->queued, agent_id);
 
     if (job != NULL && !job->started && !job->taken) {

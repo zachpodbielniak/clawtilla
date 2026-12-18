@@ -552,7 +552,13 @@ between two others by setting a single number, which is the only way to
 do it in a text editor without renumbering the whole file.
 
 ~agent.remove~ takes ~remove_files~ beside ~remove_computer~ and answers
-with ~files~, which is ~removed~ or the reason it was not.
+with ~files~, which is ~removed~ or the reason it was not.  ~removed~
+means the workspace, state directory and transcripts are gone: the reply
+is held until the removal has finished.  The paths are snapshotted before
+the config entry is dropped, and the directories are removed after that
+drop so the agent's mailbox is closed first.  A start still in flight is
+refused to its caller, with nothing launched and nothing written back,
+and that refusal is logged at info.
 
 **** Ephemeral agents (since 0.55.0)
 
