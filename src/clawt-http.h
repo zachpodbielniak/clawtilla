@@ -184,6 +184,57 @@ clawt_http_send_and_read_finish(
 );
 
 /**
+ * clawt_http_send_and_read_bounded_async:
+ * @session: the session to send on
+ * @message: the message to send
+ * @max_bytes: the largest body accepted, after content decoding
+ * @io_priority: the I/O priority of the request
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with @session as the source object
+ * @user_data: (closure): data for @callback
+ *
+ * Sends @message and reads its body, never holding more than
+ * @max_bytes + 1 bytes of it.  soup_session_send_and_read_async() reads
+ * the whole body before anyone can look at its size, so a server that
+ * answers with a gigabyte has had a gigabyte of memory before the
+ * caller can refuse it.  Here a declared Content-Length over the limit
+ * is refused at the headers, and a chunked or undeclared body is read
+ * in pieces and refused at the first byte past the limit.  Either way
+ * the stream is closed and the connection is not reused.
+ *
+ * A refused redirect is an error, the same as
+ * clawt_http_send_and_read_finish().  The status is left on @message.
+ */
+void
+clawt_http_send_and_read_bounded_async(
+	SoupSession         *session,
+	SoupMessage         *message,
+	gsize                max_bytes,
+	gint                 io_priority,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+/**
+ * clawt_http_send_and_read_bounded_finish:
+ * @result: the result passed to the callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Finishes clawt_http_send_and_read_bounded_async().  A body over the
+ * limit is %CLAWT_ERROR_PROTOCOL; a refused redirect is
+ * %CLAWT_ERROR_PERMISSION_DENIED.  The returned bytes are wiped when
+ * they are freed, because a token endpoint's answer is a credential.
+ *
+ * Returns: (transfer full) (nullable): the body, or %NULL on error
+ */
+GBytes *
+clawt_http_send_and_read_bounded_finish(
+	GAsyncResult  *result,
+	GError       **error
+);
+
+/**
  * clawt_http_send_and_read:
  * @session: the session to send on
  * @message: the message to send

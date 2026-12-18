@@ -10,6 +10,8 @@
 #include "clawtilla.h"
 #include "clawt-http.h"
 
+#include <string.h>
+
 /*
  * The origin of a parsed URI, scheme://host[:port], and nothing after it.
  *
@@ -227,6 +229,247 @@ clawt_http_send_and_read_finish(
 		return NULL;
 
 	return (GBytes *)g_steal_pointer(&body);
+}
+
+/* ── Bounded response bodies ─────────────────────────────────────── */
+
+/* One read at a time; the last read asks only for what fits plus one. */
+#define BOUNDED_CHUNK ((gsize)16384)
+
+/*
+ * BoundedRead:
+ *
+ * The state of one clawt_http_send_and_read_bounded_async(), kept as the
+ * task data.  @body grows to at most max_bytes + 1: the one byte past the
+ * limit is how an undeclared body is known to be too large.
+ */
+typedef struct {
+	SoupMessage  *message;
+	GInputStream *stream;
+	GByteArray   *body;
+	gsize         filled;
+	gsize         max_bytes;
+	gint          io_priority;
+} BoundedRead;
+
+/* The body may be a token response, so it is wiped before it is freed. */
+static void
+wipe_byte_array(GByteArray *array)
+{
+	if (array == NULL)
+		return;
+
+	if (array->len > 0)
+		memset((void *volatile)array->data, 0, array->len);
+
+	g_byte_array_unref(array);
+}
+
+static void
+bounded_read_free(gpointer data)
+{
+	BoundedRead *read = data;
+
+	g_clear_object(&read->message);
+	g_clear_object(&read->stream);
+	g_clear_pointer(&read->body, wipe_byte_array);
+	g_free(read);
+}
+
+/* The bytes handed to the caller own a buffer that is wiped on the last unref. */
+typedef struct {
+	guint8 *data;
+	gsize   len;
+} WipedBuffer;
+
+static void
+wiped_buffer_free(gpointer data)
+{
+	WipedBuffer *buffer = data;
+
+	if (buffer->data != NULL && buffer->len > 0)
+		memset((void *volatile)buffer->data, 0, buffer->len);
+
+	g_free(buffer->data);
+	g_free(buffer);
+}
+
+/*
+ * Stops reading.  The stream is closed without waiting for it, which
+ * makes libsoup drop the connection rather than drain the rest of an
+ * oversize body into a connection it would reuse.
+ */
+static void
+bounded_read_abandon(BoundedRead *read)
+{
+	if (read->stream != NULL)
+		g_input_stream_close_async(read->stream, G_PRIORITY_DEFAULT, NULL,
+		                           NULL, NULL);
+}
+
+static void
+bounded_return_too_large(GTask *task, BoundedRead *read)
+{
+	bounded_read_abandon(read);
+	g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+	                        "the response is larger than %" G_GSIZE_FORMAT
+	                        " KiB, so it was not read",
+	                        read->max_bytes / 1024);
+}
+
+static void bounded_read_more(GTask *task);
+
+/*
+ * The body array is grown before each read and the read lands in its
+ * tail, so the bytes are never copied and nothing outside @body ever
+ * holds them.  @filled is how much of the array is real.
+ */
+static void
+on_bounded_bytes(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+	BoundedRead *read = g_task_get_task_data(task);
+	GError *error = NULL;
+	WipedBuffer *buffer;
+	gssize got;
+
+	got = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
+
+	if (got < 0) {
+		bounded_read_abandon(read);
+		g_task_return_error(task, error);
+		return;
+	}
+
+	read->filled += (gsize)got;
+
+	/* End of the body: hand it over, in a buffer that is wiped on free. */
+	if (got == 0) {
+		g_input_stream_close_async(read->stream, read->io_priority, NULL,
+		                           NULL, NULL);
+		g_byte_array_set_size(read->body, (guint)read->filled);
+		buffer = g_new0(WipedBuffer, 1);
+		buffer->len = read->filled;
+		buffer->data = g_byte_array_steal(read->body, NULL);
+		g_task_return_pointer(task,
+		                      g_bytes_new_with_free_func(
+		                          buffer->data, buffer->len,
+		                          wiped_buffer_free, buffer),
+		                      (GDestroyNotify)g_bytes_unref);
+		return;
+	}
+
+	if (read->filled > read->max_bytes) {
+		bounded_return_too_large(task, read);
+		return;
+	}
+
+	bounded_read_more(g_steal_pointer(&task));
+}
+
+/* Asks for no more than one byte past the limit. Takes the task ref. */
+static void
+bounded_read_more(GTask *task)
+{
+	BoundedRead *read = g_task_get_task_data(task);
+	gsize want;
+
+	want = read->max_bytes + 1 - read->filled;
+
+	if (want > BOUNDED_CHUNK)
+		want = BOUNDED_CHUNK;
+
+	g_byte_array_set_size(read->body, (guint)(read->filled + want));
+	g_input_stream_read_async(read->stream, read->body->data + read->filled,
+	                          want, read->io_priority,
+	                          g_task_get_cancellable(task),
+	                          on_bounded_bytes, task);
+}
+
+static void
+on_bounded_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+	BoundedRead *read = g_task_get_task_data(task);
+	SoupMessageHeaders *headers;
+	GError *error = NULL;
+
+	read->stream = soup_session_send_finish(SOUP_SESSION(source), result,
+	                                        &error);
+
+	if (read->stream == NULL) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/* A refused redirect is never read as the answer. */
+	if (!clawt_http_check_redirect(read->message, &error)) {
+		bounded_read_abandon(read);
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/* A declared length over the limit is refused before any byte is read. */
+	headers = soup_message_get_response_headers(read->message);
+
+	if (headers != NULL &&
+	    soup_message_headers_get_encoding(headers) ==
+	        SOUP_ENCODING_CONTENT_LENGTH &&
+	    (guint64)soup_message_headers_get_content_length(headers) >
+	        (guint64)read->max_bytes) {
+		bounded_return_too_large(task, read);
+		return;
+	}
+
+	bounded_read_more(g_steal_pointer(&task));
+}
+
+void
+clawt_http_send_and_read_bounded_async(
+	SoupSession         *session,
+	SoupMessage         *message,
+	gsize                max_bytes,
+	gint                 io_priority,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	BoundedRead *read;
+
+	g_return_if_fail(SOUP_IS_SESSION(session));
+	g_return_if_fail(SOUP_IS_MESSAGE(message));
+
+	task = g_task_new(session, cancellable, callback, user_data);
+	g_task_set_source_tag(task, clawt_http_send_and_read_bounded_async);
+
+	read = g_new0(BoundedRead, 1);
+	read->message = g_object_ref(message);
+	read->body = g_byte_array_new();
+	read->max_bytes = max_bytes;
+	read->io_priority = io_priority;
+	g_task_set_task_data(task, read, bounded_read_free);
+
+	soup_session_send_async(session, message, io_priority, cancellable,
+	                        on_bounded_sent, task);
+}
+
+GBytes *
+clawt_http_send_and_read_bounded_finish(
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(G_IS_TASK(result), NULL);
+	g_return_val_if_fail(g_task_get_source_tag(G_TASK(result)) ==
+	                     clawt_http_send_and_read_bounded_async, NULL);
+
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 GBytes *
