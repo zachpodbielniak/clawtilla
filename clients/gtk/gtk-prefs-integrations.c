@@ -52,6 +52,13 @@ typedef struct {
     GHashTable  *rows;
 
     GStrv        rooms;          /* what the picker last agreed on */
+
+    /*
+     * A Matrix sign-in waits by iterating this window's context, so a
+     * click that arrives during that wait is dispatched. While this is
+     * set, another Sign in on the same dialog or the editor is ignored.
+     */
+    gboolean     matrix_busy;
 } IntegrationDialog;
 
 /*
@@ -527,7 +534,38 @@ typedef struct {
     GtkWidget         *user_row;
     GtkWidget         *password_row;
     GPtrArray         *flows;
+    gboolean           busy;
 } MatrixSignIn;
+
+/*
+ * The wait below iterates the window context, and GTK will deliver a
+ * second click on this dialog into that iteration. Hold the dialog and
+ * the editor until the reply comes back, so that click cannot start
+ * another flow.
+ */
+static void
+matrix_sign_in_hold(MatrixSignIn *sign_in)
+{
+    sign_in->busy = TRUE;
+
+    if (sign_in->editor != NULL)
+        sign_in->editor->matrix_busy = TRUE;
+
+    if (sign_in->dialog != NULL)
+        gtk_widget_set_sensitive(GTK_WIDGET(sign_in->dialog), FALSE);
+}
+
+static void
+matrix_sign_in_release(MatrixSignIn *sign_in)
+{
+    sign_in->busy = FALSE;
+
+    if (sign_in->editor != NULL)
+        sign_in->editor->matrix_busy = FALSE;
+
+    if (sign_in->dialog != NULL)
+        gtk_widget_set_sensitive(GTK_WIDGET(sign_in->dialog), TRUE);
+}
 
 static void
 matrix_sign_in_free(gpointer data)
@@ -592,6 +630,11 @@ on_matrix_signed_in(GtkButton *button, gpointer user_data)
 
     (void)button;
 
+    if (sign_in->busy)
+        return;
+
+    matrix_sign_in_hold(sign_in);
+
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "integration");
     json_builder_add_string_value(builder, editor->name);
@@ -614,10 +657,13 @@ on_matrix_signed_in(GtkButton *button, gpointer user_data)
      */
     gtk_editable_set_text(GTK_EDITABLE(sign_in->password_row), "");
 
-    if (reply == NULL)
+    if (reply == NULL) {
+        matrix_sign_in_release(sign_in);
         return;
+    }
 
     matrix_show_signed_in(editor, json_node_get_object(reply));
+    editor->matrix_busy = FALSE;
     adw_dialog_close(sign_in->dialog);
 }
 
@@ -633,6 +679,11 @@ on_matrix_browser(GtkButton *button, gpointer user_data)
     const gchar *url;
     const gchar *flow;
 
+    if (sign_in->busy)
+        return;
+
+    matrix_sign_in_hold(sign_in);
+
     begun = clawt_window_request(
         editor->window, "integration.matrix_login",
         clawt_build_payload("integration", editor->name,
@@ -642,8 +693,10 @@ on_matrix_browser(GtkButton *button, gpointer user_data)
                                 ? choice->id : NULL,
                             NULL));
 
-    if (begun == NULL)
+    if (begun == NULL) {
+        matrix_sign_in_release(sign_in);
         return;
+    }
 
     root = json_node_get_object(begun);
     url = json_object_get_string_member_with_default(root, "authorize_url",
@@ -667,10 +720,13 @@ on_matrix_browser(GtkButton *button, gpointer user_data)
         editor->window, "integration.matrix_login_await",
         clawt_build_payload("flow", flow, NULL), 600);
 
-    if (done == NULL)
+    if (done == NULL) {
+        matrix_sign_in_release(sign_in);
         return;
+    }
 
     matrix_show_signed_in(editor, json_node_get_object(done));
+    editor->matrix_busy = FALSE;
     adw_dialog_close(sign_in->dialog);
 }
 
@@ -690,11 +746,11 @@ static void
 on_matrix_sign_in(GtkButton *button, gpointer user_data)
 {
     IntegrationDialog *editor = user_data;
-    MatrixSignIn *sign_in = g_new0(MatrixSignIn, 1);
-    AdwDialog *dialog = adw_dialog_new();
-    GtkWidget *page = adw_preferences_page_new();
-    GtkWidget *group = adw_preferences_group_new();
-    GtkWidget *toolbar = adw_toolbar_view_new();
+    MatrixSignIn *sign_in;
+    AdwDialog *dialog;
+    GtkWidget *page;
+    GtkWidget *group;
+    GtkWidget *toolbar;
     g_autoptr(JsonNode) flows_reply = NULL;
     JsonObject *flows_root;
     JsonArray *flows = NULL;
@@ -702,6 +758,15 @@ on_matrix_sign_in(GtkButton *button, gpointer user_data)
     guint i;
 
     (void)button;
+
+    if (editor->matrix_busy)
+        return;
+
+    sign_in = g_new0(MatrixSignIn, 1);
+    dialog = adw_dialog_new();
+    page = adw_preferences_page_new();
+    group = adw_preferences_group_new();
+    toolbar = adw_toolbar_view_new();
 
     sign_in->editor = editor;
     sign_in->dialog = dialog;
@@ -711,12 +776,16 @@ on_matrix_sign_in(GtkButton *button, gpointer user_data)
      * Asked before the dialog exists, so the rows match what this
      * homeserver actually offers. A failure still draws the password
      * rows: the password login itself does not repeat the discovery.
+     * The request iterates this window, so a second click is ignored
+     * until the rows are built.
      */
+    editor->matrix_busy = TRUE;
     flows_reply = clawt_window_request(
         editor->window, "integration.matrix_flows",
         clawt_build_payload("integration", editor->name,
                             "homeserver", matrix_homeserver_text(editor),
                             NULL));
+    editor->matrix_busy = FALSE;
 
     if (flows_reply != NULL) {
         flows_root = json_node_get_object(flows_reply);
