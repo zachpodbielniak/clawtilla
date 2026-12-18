@@ -242,14 +242,46 @@ well-known OIDC issuer).  ~--flow sso~ (one URL per identity provider,
 ~--idp~) and ~--flow oidc~ print a URL instead of reading a password.
 The daemon listens on ~http://127.0.0.1~ at a random port for the
 redirect, checks ~state~, and for OIDC checks the PKCE ~code_verifier~.
+Binding that port is one non-blocking syscall on the handler, the same
+bounded cost as ~connector.begin~. The page written back to the browser
+goes out with an async write, and the connection closes in that write's
+callback.
 The CLI prints the URL; GTK opens it; the web client prints it and
 links it; lrg opens it and toasts it.  The same 0600 file holds the
 access token.  When the login is OIDC and the server returned a refresh
 token, a sibling file ~<token>.refresh~ (also 0600) holds the refresh
 token, the token endpoint and the registered client id, and the daemon
-refreshes it on a worker before it expires.  The refresh token is never
+refreshes it on a worker before it expires.  The access-token file and
+that sidecar are written on a worker; the config names the file only
+after that write has returned to the daemon context.  The refresh token is never
 logged and never put in a reply.  Password login does not perform those
-discovery GETs.
+discovery GETs.  A later password or SSO login on the same name removes a
+leftover ~.refresh~ sidecar, so an older account cannot be written back
+over the new token.  Removing the integration, or an agent that has its
+own token file, deletes the access file and the sidecar.  A refresh skips
+a sidecar whose access file the config does not name.  An http homeserver
+is refused unless the host is loopback (~127.0.0.0/8~, ~::1~, or
+~localhost~).  The loopback read is capped at 8 KiB (a longer request
+line closes the connection), each accepted connection is closed after
+10 seconds if it has not sent its request line, and a connection still
+open when the wait ends is closed.  Discovery does not follow a
+redirect: a 3xx fails the whole discovery rather than falling through. The OpenID configuration
+URL keeps the issuer's path, and the document's issuer must equal the
+issuer that was announced. A token endpoint or a registration endpoint
+is accepted only on that issuer's origin, and only over https unless the
+homeserver is loopback. Discovery, login, token and refresh answers are
+capped at 256 KiB, and the cap is applied while reading: a declared
+~Content-Length~ over it is refused at the headers, and an undeclared
+body is cut off at the first byte past it, so a hostile server never gets
+more than that much of the daemon's memory.  The sidecar also stores the
+issuer, and a refresh that finds no issuer, or a token endpoint on
+another origin, is logged and not sent.  A sidecar written before the
+issuer was stored is refused the same way: sign in again to replace it.
+The refresh request is sent without holding the token files; before it
+writes, the worker reads the sidecar again, and drops its answer if a
+sign-in replaced or removed the sidecar while the request was out. The sidecar
+is built without a JSON node so the refresh token can be wiped after the
+write. json-glib's own copy of a sidecar it parses cannot be wiped.
 
 The session appears on the account's device list as
 =clawtilla (researcher)=, which is where you revoke it.
