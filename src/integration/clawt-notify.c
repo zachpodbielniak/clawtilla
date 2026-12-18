@@ -622,6 +622,18 @@ send_matrix(GTask *task, ClawtIntegrationBinding *binding,
         return;
     }
 
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
+
     base = clawt_matrix_base_url(homeserver);
 
     if (base == NULL) {

@@ -104,6 +104,39 @@ void             clawt_matrix_room_free(ClawtMatrixRoom *self);
 gchar *clawt_matrix_room_describe(ClawtMatrixRoom *self);
 
 /**
+ * clawt_matrix_cleartext_problem:
+ * @url: a homeserver or a token endpoint
+ *
+ * An http URL whose host is not loopback. 127.0.0.0/8, ::1 and
+ * localhost are loopback. https, and anything that is not http, has
+ * no cleartext problem.
+ *
+ * Returns: (transfer none) (nullable): a static sentence, or %NULL
+ * Since: 0.93.0
+ */
+const gchar *clawt_matrix_cleartext_problem(const gchar *url);
+
+/*
+ * Discovery and token documents are parsed on the daemon context.
+ * Anything larger than this is refused before that parse.
+ */
+#define CLAWT_MATRIX_HTTP_BODY_MAX ((gsize)256 * 1024)
+
+/**
+ * clawt_matrix_same_origin:
+ * @left: a URL
+ * @right: a URL
+ *
+ * Same scheme, host and port. An omitted port matches the scheme
+ * default, 443 for https and 80 for http. The path is not part of
+ * the origin.
+ *
+ * Returns: %TRUE when both URLs have that origin
+ * Since: 0.93.0
+ */
+gboolean clawt_matrix_same_origin(const gchar *left, const gchar *right);
+
+/**
  * clawt_matrix_base_url:
  * @homeserver: whatever was typed into the homeserver field
  *
@@ -114,7 +147,9 @@ gchar *clawt_matrix_room_describe(ClawtMatrixRoom *self);
  * two are the same server.  A missing scheme becomes https, a trailing
  * slash is dropped, and a path is refused rather than guessed at --
  * appending our own path to somebody's is how a request ends up at
- * `/_matrix/_matrix/client/v3/login`.
+ * `/_matrix/_matrix/client/v3/login`.  http is refused unless the host
+ * is loopback, because a login token or a bearer must not cross the
+ * network in the clear.
  *
  * Returns: (transfer full) (nullable): the base URL, or %NULL if it is
  *   not usable as one
@@ -309,11 +344,14 @@ ClawtMatrixDiscovery *clawt_matrix_parse_login_flows(const gchar *json,
 /**
  * clawt_matrix_parse_auth_metadata:
  * @json: an MSC2965 auth-metadata or OpenID configuration body
+ * @homeserver: the homeserver this document was fetched for
  * @error: (out) (optional): return location for a #GError
  *
- * Requires PKCE S256.  A public endpoint must be https.  http is
- * accepted only for 127.0.0.1, localhost and ::1, which is what a test
- * homeserver and a loopback issuer are.
+ * Requires PKCE S256 and an issuer. The token endpoint and the
+ * registration endpoint must share that issuer's origin. A public
+ * endpoint must be https. http is accepted only when @homeserver
+ * itself is loopback (127.0.0.0/8, localhost or ::1), which is what a
+ * test homeserver is.
  *
  * Returns: (transfer full) (nullable): the endpoints, or %NULL when this
  *   document is not usable OIDC
@@ -321,6 +359,7 @@ ClawtMatrixDiscovery *clawt_matrix_parse_login_flows(const gchar *json,
  * Since: 0.93.0
  */
 ClawtMatrixDiscovery *clawt_matrix_parse_auth_metadata(const gchar *json,
+                                                       const gchar *homeserver,
                                                        GError **error);
 
 /**

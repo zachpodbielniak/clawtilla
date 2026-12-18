@@ -177,7 +177,17 @@ array_has_string(JsonObject *object, const gchar *key, const gchar *want,
     array = json_object_get_array_member(object, key);
 
     for (i = 0; i < json_array_get_length(array); i++) {
-        if (g_strcmp0(json_array_get_string_element(array, i), want) == 0)
+        JsonNode *element = json_array_get_element(array, i);
+
+        /*
+         * A number or an object beside the string is not the method.
+         * get_string_element would critical on it.
+         */
+        if (element == NULL || !JSON_NODE_HOLDS_VALUE(element) ||
+            json_node_get_value_type(element) != G_TYPE_STRING)
+            continue;
+
+        if (g_strcmp0(json_node_get_string(element), want) == 0)
             return TRUE;
     }
 
@@ -209,17 +219,74 @@ endpoint_is_acceptable(const gchar *url)
     if (g_strcmp0(scheme, "http") != 0 || host == NULL)
         return FALSE;
 
-    return g_strcmp0(host, "127.0.0.1") == 0 ||
-           g_strcmp0(host, "localhost") == 0 ||
-           g_strcmp0(host, "::1") == 0;
+    return clawt_matrix_cleartext_problem(url) == NULL;
 }
 
 static gboolean
 loopback_host(const gchar *host)
 {
-    return g_strcmp0(host, "127.0.0.1") == 0 ||
-           g_strcmp0(host, "localhost") == 0 ||
-           g_strcmp0(host, "::1") == 0;
+    g_autoptr(GInetAddress) address = NULL;
+
+    if (host == NULL || host[0] == '\0')
+        return FALSE;
+
+    if (g_ascii_strcasecmp(host, "localhost") == 0)
+        return TRUE;
+
+    address = g_inet_address_new_from_string(host);
+
+    if (address == NULL)
+        return FALSE;
+
+    return g_inet_address_get_is_loopback(address);
+}
+
+/* http endpoints are allowed only when this homeserver is loopback. */
+static gboolean
+homeserver_allows_http(const gchar *homeserver)
+{
+    g_autoptr(GUri) uri = NULL;
+
+    if (homeserver == NULL || homeserver[0] == '\0')
+        return FALSE;
+
+    uri = g_uri_parse(homeserver, G_URI_FLAGS_NONE, NULL);
+
+    if (uri == NULL)
+        return FALSE;
+
+    return loopback_host(g_uri_get_host(uri));
+}
+
+/*
+ * https anywhere. http only when the homeserver itself is loopback and
+ * the endpoint host is loopback. A remote homeserver must not aim a
+ * token exchange at http://127.0.0.1.
+ */
+static gboolean
+endpoint_scheme_ok(const gchar *url, const gchar *homeserver)
+{
+    g_autoptr(GUri) uri = NULL;
+    const gchar *scheme;
+
+    if (url == NULL || url[0] == '\0')
+        return FALSE;
+
+    uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+    if (uri == NULL || g_uri_get_host(uri) == NULL)
+        return FALSE;
+
+    scheme = g_uri_get_scheme(uri);
+
+    if (g_strcmp0(scheme, "https") == 0)
+        return TRUE;
+
+    if (g_strcmp0(scheme, "http") != 0)
+        return FALSE;
+
+    return homeserver_allows_http(homeserver) &&
+           loopback_host(g_uri_get_host(uri));
 }
 
 /* ── Pure parsers ────────────────────────────────────────────────── */
@@ -311,13 +378,16 @@ clawt_matrix_parse_login_flows(const gchar *json, GError **error)
 }
 
 ClawtMatrixDiscovery *
-clawt_matrix_parse_auth_metadata(const gchar *json, GError **error)
+clawt_matrix_parse_auth_metadata(const gchar *json, const gchar *homeserver,
+                                 GError **error)
 {
     JsonObject *object;
     ClawtMatrixDiscovery *found;
+    const gchar *issuer;
     const gchar *authorization;
     const gchar *token;
     const gchar *registration;
+    const gchar *problem;
 
     g_autoptr(JsonParser) parser = json_parser_new();
 
@@ -347,20 +417,64 @@ clawt_matrix_parse_auth_metadata(const gchar *json, GError **error)
         return NULL;
     }
 
+    issuer = json_string(object, "issuer");
     authorization = json_string(object, "authorization_endpoint");
     token = json_string(object, "token_endpoint");
     registration = json_string(object, "registration_endpoint");
 
-    if (!endpoint_is_acceptable(authorization) ||
-        !endpoint_is_acceptable(token) ||
-        (registration != NULL && !endpoint_is_acceptable(registration))) {
+    if (issuer == NULL || issuer[0] == '\0') {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
-                            "an OIDC endpoint is missing or is not https");
+                            "the document names no issuer");
+        return NULL;
+    }
+
+    problem = clawt_matrix_cleartext_problem(issuer);
+
+    if (!endpoint_scheme_ok(issuer, homeserver)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            problem != NULL
+                                ? problem
+                                : "the document's issuer is not a usable URL");
+        return NULL;
+    }
+
+    /*
+     * Authorization may be a different host: the person signs in there.
+     * The token endpoint and the registration endpoint may not. A
+     * document that keeps authorization on the real IdP and points the
+     * token endpoint at somebody else is how the code and every later
+     * refresh token are stolen. http is allowed only when the homeserver
+     * itself is loopback, not merely when the endpoint host is.
+     */
+    if (!endpoint_scheme_ok(authorization, homeserver) ||
+        !endpoint_scheme_ok(token, homeserver) ||
+        (registration != NULL &&
+         !endpoint_scheme_ok(registration, homeserver))) {
+        problem = clawt_matrix_cleartext_problem(authorization);
+
+        if (problem == NULL)
+            problem = clawt_matrix_cleartext_problem(token);
+
+        if (problem == NULL && registration != NULL)
+            problem = clawt_matrix_cleartext_problem(registration);
+
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            problem != NULL
+                                ? problem
+                                : "an OIDC endpoint is missing or is not https");
+        return NULL;
+    }
+
+    if (!clawt_matrix_same_origin(token, issuer) ||
+        (registration != NULL &&
+         !clawt_matrix_same_origin(registration, issuer))) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "the token endpoint is not on the issuer's origin");
         return NULL;
     }
 
     found = discovery_new();
-    found->issuer = g_strdup(json_string(object, "issuer"));
+    found->issuer = g_strdup(issuer);
     found->authorization_endpoint = g_strdup(authorization);
     found->token_endpoint = g_strdup(token);
     found->registration_endpoint = g_strdup(registration);
@@ -395,8 +509,12 @@ clawt_matrix_parse_well_known_issuer(const gchar *json, GError **error)
     issuer = json_string(auth, "issuer");
 
     if (!endpoint_is_acceptable(issuer)) {
+        const gchar *problem = clawt_matrix_cleartext_problem(issuer);
+
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
-                            "the well-known issuer is not a usable URL");
+                            problem != NULL
+                                ? problem
+                                : "the well-known issuer is not a usable URL");
         return NULL;
     }
 
@@ -410,6 +528,9 @@ clawt_matrix_sso_redirect_url(const gchar *base, const gchar *idp,
     g_autofree gchar *root = NULL;
     g_autofree gchar *escaped_redirect = NULL;
     g_autofree gchar *escaped_idp = NULL;
+
+    if (clawt_matrix_cleartext_problem(base) != NULL)
+        return NULL;
 
     root = clawt_matrix_base_url(base);
 
@@ -561,7 +682,14 @@ finish_text(SoupSession *session, GAsyncResult *result, SoupMessage *message,
     gsize size = 0;
     const gchar *data;
 
-    body = clawt_http_send_and_read_finish(session, result, error);
+    (void)session;
+
+    /*
+     * The bounded reader stops at CLAWT_MATRIX_HTTP_BODY_MAX, before the
+     * body is in memory and before the daemon context parses it. Login
+     * and whoami bodies are small and share the cap.
+     */
+    body = clawt_http_send_and_read_bounded_finish(result, error);
 
     if (body == NULL)
         return NULL;
@@ -596,10 +724,11 @@ post_json(GTask *task, const gchar *url, const gchar *payload,
     soup_message_set_request_body_from_bytes(message, "application/json",
                                              bytes);
     g_task_set_task_data(task, message, g_object_unref);
-    soup_session_send_and_read_async(auth_session(), message,
-                                     G_PRIORITY_DEFAULT,
-                                     g_task_get_cancellable(task),
-                                     callback, task);
+    clawt_http_send_and_read_bounded_async(auth_session(), message,
+                                           CLAWT_MATRIX_HTTP_BODY_MAX,
+                                           G_PRIORITY_DEFAULT,
+                                           g_task_get_cancellable(task),
+                                           callback, task);
 }
 
 static void
@@ -652,6 +781,19 @@ clawt_matrix_login_token_async(const gchar *homeserver,
     g_autoptr(JsonNode) root = NULL;
 
     g_task_set_source_tag(task, clawt_matrix_login_token_async);
+
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
+
     base = clawt_matrix_base_url(homeserver);
 
     if (base == NULL || login_token == NULL || *login_token == '\0') {
@@ -817,6 +959,19 @@ clawt_matrix_whoami_async(const gchar *homeserver, const gchar *access_token,
     SoupMessage *message;
 
     g_task_set_source_tag(task, clawt_matrix_whoami_async);
+
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
+
     base = clawt_matrix_base_url(homeserver);
 
     if (base == NULL || access_token == NULL || *access_token == '\0') {
@@ -841,9 +996,10 @@ clawt_matrix_whoami_async(const gchar *homeserver, const gchar *access_token,
                                  "Authorization", bearer);
     memset((void *volatile)bearer, 0, strlen(bearer));
     g_task_set_task_data(task, message, g_object_unref);
-    soup_session_send_and_read_async(auth_session(), message,
-                                     G_PRIORITY_DEFAULT, cancellable,
-                                     on_whoami, task);
+    clawt_http_send_and_read_bounded_async(auth_session(), message,
+                                           CLAWT_MATRIX_HTTP_BODY_MAX,
+                                           G_PRIORITY_DEFAULT, cancellable,
+                                           on_whoami, task);
 }
 
 ClawtMatrixLogin *
@@ -907,17 +1063,81 @@ discover_fail(Discover *self, const gchar *message)
     discover_free(self);
 }
 
+/*
+ * A redirect or an oversize body is a failure even when an earlier
+ * document already listed flows. discover_fail would report success
+ * from those flows, and falling through would accept a later document.
+ */
 static void
-discover_take_metadata(Discover *self, const gchar *text)
+discover_hard_fail(Discover *self, const gchar *message)
 {
-    g_autoptr(GError) error = NULL;
+    g_task_return_new_error(self->task, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                            "%s", message);
+    g_object_unref(self->task);
+    discover_free(self);
+}
+
+/*
+ * By code, not by the words in the message. A refused redirect is
+ * CLAWT_ERROR_PERMISSION_DENIED (clawt_http_check_redirect) and an
+ * oversize body is CLAWT_ERROR_PROTOCOL (the bounded reader); nothing
+ * else on this path returns either. A network error is neither, and
+ * stays the soft fall-through to the next document.
+ */
+static gboolean
+discovery_refused(Discover *self, GError *error, guint status)
+{
+    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED) ||
+        g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL)) {
+        discover_hard_fail(self, error->message);
+        return TRUE;
+    }
+
+    if (status == SOUP_STATUS_MOVED_PERMANENTLY ||
+        status == SOUP_STATUS_FOUND ||
+        status == SOUP_STATUS_SEE_OTHER ||
+        status == SOUP_STATUS_TEMPORARY_REDIRECT ||
+        status == SOUP_STATUS_PERMANENT_REDIRECT) {
+        discover_hard_fail(self, "a discovery redirect was refused");
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * @mismatch is set when the document parsed and was otherwise usable but
+ * named a different issuer from the one announced. The caller treats
+ * that as an attack and not as a document that merely was not OIDC.
+ */
+static gboolean
+discover_take_metadata(Discover *self, const gchar *text, gboolean *mismatch,
+                       GError **error)
+{
     g_autoptr(ClawtMatrixDiscovery) meta = NULL;
     ClawtMatrixFlow *flow;
 
-    meta = clawt_matrix_parse_auth_metadata(text, &error);
+    meta = clawt_matrix_parse_auth_metadata(text, self->base, error);
 
     if (meta == NULL)
-        return;
+        return FALSE;
+
+    /*
+     * auth_metadata fetched from the homeserver has no prior issuer:
+     * the document's own issuer is the announcement, and the parser
+     * already required the token endpoint to share its origin. An
+     * OpenID configuration was fetched for a specific announced issuer
+     * and must name that issuer exactly (RFC 8414 §3.3).
+     */
+    if (self->issuer != NULL && g_strcmp0(meta->issuer, self->issuer) != 0) {
+        if (mismatch != NULL)
+            *mismatch = TRUE;
+
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "the document's issuer does not match the "
+                            "issuer that was announced");
+        return FALSE;
+    }
 
     self->found->issuer = g_steal_pointer(&meta->issuer);
     self->found->authorization_endpoint =
@@ -928,6 +1148,8 @@ discover_take_metadata(Discover *self, const gchar *text)
     flow = flow_new("oidc", self->found->issuer,
                     "Sign in with the homeserver", NULL);
     g_ptr_array_add(self->found->flows, flow);
+
+    return TRUE;
 }
 
 static void on_openid(GObject *source, GAsyncResult *result, gpointer data);
@@ -935,22 +1157,40 @@ static void on_well_known(GObject *source, GAsyncResult *result, gpointer data);
 static void on_unstable(GObject *source, GAsyncResult *result, gpointer data);
 static void on_metadata(GObject *source, GAsyncResult *result, gpointer data);
 
+/*
+ * OIDC concatenation, not RFC 8414's insert-before-path. The issuer
+ * path stays: https://example.com/issuer1 becomes
+ * https://example.com/issuer1/.well-known/openid-configuration.
+ * A query or a fragment is not an issuer URL.
+ */
 static gchar *
 openid_config_url(const gchar *issuer)
 {
     g_autoptr(GUri) uri = NULL;
-    g_autoptr(GUri) built = NULL;
+    g_autofree gchar *trimmed = NULL;
+    gsize length;
+
+    if (issuer == NULL || issuer[0] == '\0')
+        return NULL;
 
     uri = g_uri_parse(issuer, G_URI_FLAGS_NONE, NULL);
 
-    if (uri == NULL)
+    if (uri == NULL || g_uri_get_host(uri) == NULL)
         return NULL;
 
-    built = g_uri_build(G_URI_FLAGS_NONE, g_uri_get_scheme(uri), NULL,
-                        g_uri_get_host(uri), g_uri_get_port(uri),
-                        "/.well-known/openid-configuration", NULL, NULL);
+    if (g_uri_get_query(uri) != NULL || g_uri_get_fragment(uri) != NULL)
+        return NULL;
 
-    return g_uri_to_string(built);
+    trimmed = g_strdup(issuer);
+    length = strlen(trimmed);
+
+    while (length > 0 && trimmed[length - 1] == '/')
+        trimmed[--length] = '\0';
+
+    if (length == 0)
+        return NULL;
+
+    return g_strconcat(trimmed, "/.well-known/openid-configuration", NULL);
 }
 
 static void
@@ -964,8 +1204,19 @@ on_openid(GObject *source, GAsyncResult *result, gpointer data)
     text = finish_text(SOUP_SESSION(source), result, self->message, &status,
                        &error);
 
-    if (text != NULL && status == SOUP_STATUS_OK)
-        discover_take_metadata(self, text);
+    if (discovery_refused(self, error, status))
+        return;
+
+    if (text != NULL && status == SOUP_STATUS_OK) {
+        g_autoptr(GError) take_error = NULL;
+        gboolean mismatch = FALSE;
+
+        if (!discover_take_metadata(self, text, &mismatch, &take_error) &&
+            mismatch) {
+            discover_hard_fail(self, take_error->message);
+            return;
+        }
+    }
 
     if (self->found->authorization_endpoint != NULL)
         discover_succeed(self);
@@ -986,8 +1237,19 @@ on_well_known(GObject *source, GAsyncResult *result, gpointer data)
     text = finish_text(SOUP_SESSION(source), result, self->message, &status,
                        &error);
 
+    if (discovery_refused(self, error, status))
+        return;
+
     if (text != NULL && status == SOUP_STATUS_OK)
         issuer = clawt_matrix_parse_well_known_issuer(text, NULL);
+
+    /*
+     * An http issuer is only fetched when the homeserver itself is
+     * loopback. A remote homeserver must not send us to cleartext.
+     */
+    if (issuer != NULL && g_str_has_prefix(issuer, "http://") &&
+        !homeserver_allows_http(self->base))
+        g_clear_pointer(&issuer, g_free);
 
     if (issuer == NULL) {
         discover_fail(self, "this homeserver published no usable login");
@@ -1001,6 +1263,8 @@ on_well_known(GObject *source, GAsyncResult *result, gpointer data)
         return;
     }
 
+    g_free(self->issuer);
+    self->issuer = g_strdup(issuer);
     discover_metadata(self, next, on_openid);
 }
 
@@ -1016,8 +1280,11 @@ on_unstable(GObject *source, GAsyncResult *result, gpointer data)
     text = finish_text(SOUP_SESSION(source), result, self->message, &status,
                        &error);
 
+    if (discovery_refused(self, error, status))
+        return;
+
     if (text != NULL && status == SOUP_STATUS_OK)
-        discover_take_metadata(self, text);
+        discover_take_metadata(self, text, NULL, NULL);
 
     if (self->found->authorization_endpoint != NULL) {
         discover_succeed(self);
@@ -1040,8 +1307,11 @@ on_metadata(GObject *source, GAsyncResult *result, gpointer data)
     text = finish_text(SOUP_SESSION(source), result, self->message, &status,
                        &error);
 
+    if (discovery_refused(self, error, status))
+        return;
+
     if (text != NULL && status == SOUP_STATUS_OK)
-        discover_take_metadata(self, text);
+        discover_take_metadata(self, text, NULL, NULL);
 
     if (self->found->authorization_endpoint != NULL) {
         discover_succeed(self);
@@ -1068,6 +1338,9 @@ on_flows(GObject *source, GAsyncResult *result, gpointer data)
     text = finish_text(SOUP_SESSION(source), result, self->message, &status,
                        &error);
 
+    if (discovery_refused(self, error, status))
+        return;
+
     /*
      * A Matrix Authentication Service often disables /login.  That is
      * not a failure of discovery: the metadata document is the login.
@@ -1093,18 +1366,26 @@ static void
 discover_metadata(Discover *self, const gchar *url, GAsyncReadyCallback callback)
 {
     g_clear_object(&self->message);
+
+    /*
+     * CARRIES_CREDENTIALS is how a message refuses redirects. This GET
+     * carries no token. A 3xx comes back as an error from
+     * clawt_http_send_and_read_finish and discovery_refused fails the
+     * whole discovery instead of following it.
+     */
     self->message = clawt_http_message_new("GET", url,
-                                           CLAWT_HTTP_NO_CREDENTIALS);
+                                           CLAWT_HTTP_CARRIES_CREDENTIALS);
 
     if (self->message == NULL) {
         discover_fail(self, "a discovery URL was not fetchable");
         return;
     }
 
-    soup_session_send_and_read_async(auth_session(), self->message,
-                                     G_PRIORITY_DEFAULT,
-                                     g_task_get_cancellable(self->task),
-                                     callback, self);
+    clawt_http_send_and_read_bounded_async(auth_session(), self->message,
+                                           CLAWT_MATRIX_HTTP_BODY_MAX,
+                                           G_PRIORITY_DEFAULT,
+                                           g_task_get_cancellable(self->task),
+                                           callback, self);
 }
 
 void
@@ -1116,6 +1397,20 @@ clawt_matrix_discover_async(const gchar *homeserver, GCancellable *cancellable,
 
     self->task = g_task_new(NULL, cancellable, callback, user_data);
     g_task_set_source_tag(self->task, clawt_matrix_discover_async);
+
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(self->task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(self->task);
+            discover_free(self);
+            return;
+        }
+    }
+
     self->base = clawt_matrix_base_url(homeserver);
     self->found = discovery_new();
 

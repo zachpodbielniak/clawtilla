@@ -55,10 +55,8 @@ clawt_matrix_login_free(ClawtMatrixLogin *self)
         return;
 
     /*
-     * Wiped rather than merely freed.  This is the one struct in
-     * clawtilla that holds a live credential in memory, and it exists for
-     * the few milliseconds between a homeserver answering and the token
-     * reaching a 0600 file.
+     * Wiped rather than merely freed.  The store job takes its own copy
+     * before this returns, and that copy is what the worker writes.
      */
     if (self->access_token != NULL)
         memset((void *volatile)self->access_token, 0,
@@ -123,6 +121,121 @@ clawt_matrix_room_describe(ClawtMatrixRoom *self)
 
 /* ── Pure helpers ────────────────────────────────────────────────── */
 
+static const gchar *const MATRIX_CLEARTEXT_PROBLEM =
+    "refusing to send a Matrix credential over cleartext to a remote host; "
+    "use https, or http on a loopback address";
+
+/* 127.0.0.0/8, ::1, and the name localhost. Nothing else. */
+static gboolean
+matrix_host_is_loopback(const gchar *host)
+{
+    g_autoptr(GInetAddress) address = NULL;
+
+    if (host == NULL || host[0] == '\0')
+        return FALSE;
+
+    if (g_ascii_strcasecmp(host, "localhost") == 0)
+        return TRUE;
+
+    address = g_inet_address_new_from_string(host);
+
+    if (address == NULL)
+        return FALSE;
+
+    return g_inet_address_get_is_loopback(address);
+}
+
+const gchar *
+clawt_matrix_cleartext_problem(const gchar *url)
+{
+    g_autoptr(GUri) uri = NULL;
+    const gchar *scheme;
+    const gchar *host;
+
+    if (url == NULL || url[0] == '\0')
+        return NULL;
+
+    uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+
+    if (uri == NULL)
+        return NULL;
+
+    scheme = g_uri_get_scheme(uri);
+
+    if (g_strcmp0(scheme, "http") != 0)
+        return NULL;
+
+    host = g_uri_get_host(uri);
+
+    if (matrix_host_is_loopback(host))
+        return NULL;
+
+    return MATRIX_CLEARTEXT_PROBLEM;
+}
+
+/* An omitted port is the scheme default. https://host and https://host:443 match. */
+static gint
+matrix_origin_port(GUri *uri)
+{
+    gint port;
+    const gchar *scheme;
+
+    port = g_uri_get_port(uri);
+
+    if (port >= 0)
+        return port;
+
+    scheme = g_uri_get_scheme(uri);
+
+    if (g_strcmp0(scheme, "https") == 0)
+        return 443;
+
+    if (g_strcmp0(scheme, "http") == 0)
+        return 80;
+
+    return -1;
+}
+
+gboolean
+clawt_matrix_same_origin(const gchar *left, const gchar *right)
+{
+    g_autoptr(GUri) a = NULL;
+    g_autoptr(GUri) b = NULL;
+    const gchar *scheme_a;
+    const gchar *scheme_b;
+    const gchar *host_a;
+    const gchar *host_b;
+    gint port_a;
+
+    if (left == NULL || right == NULL || left[0] == '\0' || right[0] == '\0')
+        return FALSE;
+
+    a = g_uri_parse(left, G_URI_FLAGS_NONE, NULL);
+    b = g_uri_parse(right, G_URI_FLAGS_NONE, NULL);
+
+    if (a == NULL || b == NULL)
+        return FALSE;
+
+    scheme_a = g_uri_get_scheme(a);
+    scheme_b = g_uri_get_scheme(b);
+    host_a = g_uri_get_host(a);
+    host_b = g_uri_get_host(b);
+
+    if (scheme_a == NULL || scheme_b == NULL ||
+        host_a == NULL || host_b == NULL)
+        return FALSE;
+
+    if (g_ascii_strcasecmp(scheme_a, scheme_b) != 0)
+        return FALSE;
+
+    if (g_ascii_strcasecmp(host_a, host_b) != 0)
+        return FALSE;
+
+    port_a = matrix_origin_port(a);
+
+    return port_a >= 0 && port_a == matrix_origin_port(b);
+}
+
 gchar *
 clawt_matrix_base_url(const gchar *homeserver)
 {
@@ -147,6 +260,9 @@ clawt_matrix_base_url(const gchar *homeserver)
 
     if (g_strcmp0(g_uri_get_scheme(uri), "http") != 0 &&
         g_strcmp0(g_uri_get_scheme(uri), "https") != 0)
+        return NULL;
+
+    if (clawt_matrix_cleartext_problem(with_scheme) != NULL)
         return NULL;
 
     path = g_uri_get_path(uri);
@@ -187,6 +303,42 @@ clawt_matrix_base_url(const gchar *homeserver)
  * password" is the answer, and replacing it with "login failed (403)"
  * throws away the only part a person can act on.
  */
+static const gchar *
+json_member_string(JsonObject *object, const gchar *key)
+{
+    JsonNode *node;
+
+    if (object == NULL || !json_object_has_member(object, key))
+        return NULL;
+
+    node = json_object_get_member(object, key);
+
+    if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+        return NULL;
+
+    return json_node_get_string(node);
+}
+
+static gboolean
+json_member_int(JsonObject *object, const gchar *key, gint64 *out)
+{
+    JsonNode *node;
+
+    if (object == NULL || !json_object_has_member(object, key))
+        return FALSE;
+
+    node = json_object_get_member(object, key);
+
+    if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_INT64)
+        return FALSE;
+
+    *out = json_node_get_int(node);
+
+    return TRUE;
+}
+
 static void
 set_matrix_error(GError **error, guint status, const gchar *body)
 {
@@ -200,11 +352,12 @@ set_matrix_error(GError **error, guint status, const gchar *body)
         if (root != NULL && JSON_NODE_HOLDS_OBJECT(root)) {
             JsonObject *object = json_node_get_object(root);
 
-            if (json_object_has_member(object, "error"))
-                message = json_object_get_string_member(object, "error");
-
-            if (json_object_has_member(object, "errcode"))
-                code = json_object_get_string_member(object, "errcode");
+            /*
+             * A present member of the wrong type is still an error
+             * upstream. Reading it has to be a miss, not a critical.
+             */
+            message = json_member_string(object, "error");
+            code = json_member_string(object, "errcode");
         }
     }
 
@@ -264,7 +417,7 @@ clawt_matrix_parse_login(const gchar *json, GError **error)
         return NULL;
     }
 
-    if (!json_object_has_member(object, "access_token")) {
+    if (json_member_string(object, "access_token") == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
                             "the homeserver accepted the login and returned "
                             "no access token");
@@ -272,30 +425,21 @@ clawt_matrix_parse_login(const gchar *json, GError **error)
     }
 
     login = g_new0(ClawtMatrixLogin, 1);
-    login->access_token =
-        g_strdup(json_object_get_string_member(object, "access_token"));
-
-    if (json_object_has_member(object, "user_id"))
-        login->user_id =
-            g_strdup(json_object_get_string_member(object, "user_id"));
-
-    if (json_object_has_member(object, "device_id"))
-        login->device_id =
-            g_strdup(json_object_get_string_member(object, "device_id"));
-
-    if (json_object_has_member(object, "refresh_token"))
-        login->refresh_token =
-            g_strdup(json_object_get_string_member(object, "refresh_token"));
+    login->access_token = g_strdup(json_member_string(object, "access_token"));
+    login->user_id = g_strdup(json_member_string(object, "user_id"));
+    login->device_id = g_strdup(json_member_string(object, "device_id"));
+    login->refresh_token = g_strdup(json_member_string(object, "refresh_token"));
 
     /*
      * Matrix's own login response names the lifetime in milliseconds.
      * An OIDC token response uses expires_in seconds and is parsed on
-     * that path, not here.  0 means the server did not say.
+     * that path, not here.  0 means the server did not say.  A string
+     * where the number should be is the same as not saying.
      */
-    if (json_object_has_member(object, "expires_in_ms")) {
-        gint64 ms = json_object_get_int_member(object, "expires_in_ms");
+    {
+        gint64 ms = 0;
 
-        if (ms > 0)
+        if (json_member_int(object, "expires_in_ms", &ms) && ms > 0)
             login->expires_at = g_get_real_time() / G_USEC_PER_SEC +
                                 ms / 1000;
     }
@@ -451,6 +595,18 @@ clawt_matrix_login_async(const gchar         *homeserver,
     SoupMessage *message;
 
     g_task_set_source_tag(task, clawt_matrix_login_async);
+
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
 
     base = clawt_matrix_base_url(homeserver);
 
@@ -794,6 +950,18 @@ clawt_matrix_rooms_async(const gchar         *homeserver,
 
     g_task_set_source_tag(task, clawt_matrix_rooms_async);
 
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
+
     base = clawt_matrix_base_url(homeserver);
 
     if (base == NULL) {
@@ -924,6 +1092,18 @@ clawt_matrix_send_text_async(const gchar         *homeserver,
     g_task_set_source_tag(task, clawt_matrix_send_text_async);
 
     /* 1. What it needs: a server, a token, a room, something to say. */
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL) {
+            g_task_return_new_error(task, CLAWT_ERROR,
+                                    CLAWT_ERROR_INVALID_ARGUMENT,
+                                    "%s", problem);
+            g_object_unref(task);
+            return;
+        }
+    }
+
     base = clawt_matrix_base_url(homeserver);
 
     if (base == NULL) {
