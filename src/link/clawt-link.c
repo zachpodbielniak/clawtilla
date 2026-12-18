@@ -38,6 +38,8 @@ enum {
     SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
+    SIGNAL_MATRIX_VERIFICATION,
+    SIGNAL_MATRIX_VERIFY_RESULT,
     SIGNAL_TURN_SESSION,
     SIGNAL_CLOSED,
     N_SIGNALS
@@ -69,6 +71,7 @@ struct _ClawtLink {
     gboolean  can_session_fork; /* "session_fork": chat.session_fork */
     gboolean  can_reactions;    /* "reactions": chat.reaction, `reactions` */
     gboolean  can_task_scope;
+    gboolean  can_matrix_verify; /* "matrix_verify": matrix.verify (#476) */
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
     ClawtLinkMcpHandler mcp_handler;
@@ -83,17 +86,25 @@ static void start_read(ClawtLink *self);
 
 /* ── Writing ─────────────────────────────────────────────────────── */
 
+/*
+ * Serialises and writes one frame.  With @wipe the serialised line is
+ * overwritten before it is freed: a frame carrying a secret (the
+ * cross-signing password of a matrix.verify bootstrap, VENTURE #476)
+ * leaves no copy of it in memory this function owned.
+ */
 static gboolean
-send_frame(ClawtLink         *self,
-           LcBridgeFrameKind  kind,
-           const gchar       *id,
-           JsonObject        *payload,
-           GError           **error)
+send_frame_wiping(ClawtLink         *self,
+                  LcBridgeFrameKind  kind,
+                  const gchar       *id,
+                  JsonObject        *payload,
+                  gboolean           wipe,
+                  GError           **error)
 {
     g_autoptr(JsonNode) envelope = NULL;
     g_autoptr(JsonGenerator) generator = NULL;
     g_autofree gchar *line = NULL;
     gsize length = 0;
+    gboolean ok;
 
     if (!self->open || self->output == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
@@ -112,12 +123,25 @@ send_frame(ClawtLink         *self,
         return FALSE;
     }
 
-    if (!g_output_stream_write_all(self->output, line, length, NULL,
-                                   self->cancellable, error))
-        return FALSE;
+    ok = g_output_stream_write_all(self->output, line, length, NULL,
+                                   self->cancellable, error) &&
+         g_output_stream_write_all(self->output, "\n", 1, NULL,
+                                   self->cancellable, error);
 
-    return g_output_stream_write_all(self->output, "\n", 1, NULL,
-                                     self->cancellable, error);
+    if (wipe)
+        explicit_bzero(line, length);
+
+    return ok;
+}
+
+static gboolean
+send_frame(ClawtLink         *self,
+           LcBridgeFrameKind  kind,
+           const gchar       *id,
+           JsonObject        *payload,
+           GError           **error)
+{
+    return send_frame_wiping(self, kind, id, payload, FALSE, error);
 }
 
 static gboolean
@@ -196,6 +220,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_session_fork = FALSE;
     self->can_reactions = FALSE;
     self->can_task_scope = FALSE;
+    self->can_matrix_verify = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -264,6 +289,19 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "task_scope") == 0)
                     self->can_task_scope = TRUE;
+
+                /*
+                 * "matrix_verify" (libreclaw 0.42.0, VENTURE #476): it
+                 * reports Matrix device verifications and answers every
+                 * matrix.verify.  Listed only by an agent with an
+                 * encrypted Matrix channel; anything else is never asked,
+                 * since an older agent would never answer.
+                 */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "matrix_verify") == 0)
+                    self->can_matrix_verify = TRUE;
             }
         }
     }
@@ -595,6 +633,64 @@ handle_session_forked(ClawtLink *self, const LcBridgeFrame *frame)
                   from_key, at_message, new_key, mode, reason, error_text);
 }
 
+/*
+ * One matrix.verification: a Matrix device verification opened, moved
+ * on or ended (libreclaw 0.42.0, VENTURE #476).  Only from an agent that
+ * said it reports them; what the payload means is the daemon's to judge.
+ */
+static void
+handle_matrix_verification(ClawtLink *self, const LcBridgeFrame *frame)
+{
+    if (frame->payload == NULL || self->agent_id == NULL ||
+        !self->can_matrix_verify)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_VERIFICATION], 0,
+                  frame->payload);
+}
+
+/*
+ * Overwrites, in place, a string member of a parsed frame.  The parser's
+ * node owns the bytes; this is the copy a recovery key arrived in, and
+ * it is gone before the parser frees it.
+ */
+static void
+scrub_string_member(JsonObject *object, const gchar *member)
+{
+    JsonNode *node;
+    const gchar *text;
+
+    if (object == NULL || !json_object_has_member(object, member))
+        return;
+
+    node = json_object_get_member(object, member);
+
+    if (!JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING)
+        return;
+
+    text = json_node_get_string(node);
+    if (text != NULL)
+        explicit_bzero((gchar *)text, strlen(text));
+}
+
+/*
+ * The answer to one matrix.verify, echoing its envelope id.  The one
+ * answer that may carry a secret -- a bootstrap's recovery key -- has it
+ * scrubbed from the parsed frame once the daemon has taken its copy.
+ */
+static void
+handle_matrix_verify_result(ClawtLink *self, const LcBridgeFrame *frame)
+{
+    if (frame->payload == NULL || self->agent_id == NULL ||
+        !self->can_matrix_verify || frame->id == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_VERIFY_RESULT], 0, frame->id,
+                  frame->payload);
+    scrub_string_member(frame->payload, "recovery_key");
+}
+
 static void
 handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
@@ -684,6 +780,14 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
         handle_session_forked(self, frame);
         break;
 
+    case LC_BRIDGE_FRAME_MATRIX_VERIFICATION:
+        handle_matrix_verification(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT:
+        handle_matrix_verify_result(self, frame);
+        break;
+
     case LC_BRIDGE_FRAME_MCP_REQUEST:
         handle_mcp_request(self, frame);
         break;
@@ -746,9 +850,17 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
             LcBridgeFrame frame;
 
             if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
-                                       &parse_error))
+                                       &parse_error)) {
                 handle_frame(self, &frame);
-            else
+
+                /*
+                 * The line a matrix.verify_result arrived in may hold a
+                 * recovery key (VENTURE #476): wiped before it is freed,
+                 * as the parsed copy was in the handler.
+                 */
+                if (frame.kind == LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT)
+                    explicit_bzero(line, length);
+            } else
                 clawt_link_send_error(self, 400, parse_error->message);
         } else {
             /*
@@ -984,6 +1096,45 @@ clawt_link_session_drop(ClawtLink    *self,
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_SESSION_DROP, id, payload,
                       error);
+}
+
+gboolean
+clawt_link_get_can_matrix_verify(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_matrix_verify;
+}
+
+void
+clawt_link_set_can_matrix_verify(ClawtLink *self, gboolean can_matrix_verify)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_matrix_verify = can_matrix_verify;
+}
+
+gboolean
+clawt_link_matrix_verify(ClawtLink    *self,
+                         const gchar  *id,
+                         JsonObject   *payload,
+                         gboolean      secret,
+                         GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+    g_return_val_if_fail(payload != NULL, FALSE);
+
+    if (!self->can_matrix_verify) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the agent has no encrypted Matrix channel to "
+                            "verify (it needs libreclaw 0.42.0 built with "
+                            "MATRIX_GLIB=1 and Matrix encryption on)");
+        return FALSE;
+    }
+
+    return send_frame_wiping(self, LC_BRIDGE_FRAME_MATRIX_VERIFY, id, payload,
+                             secret, error);
 }
 
 gboolean
@@ -1602,6 +1753,36 @@ clawt_link_class_init(ClawtLinkClass *klass)
                      0, NULL, NULL, NULL, G_TYPE_NONE, 5,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN,
                      G_TYPE_STRING, G_TYPE_STRING);
+
+    /**
+     * ClawtLink::matrix-verification:
+     * @self: the link
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * The agent reported one Matrix device verification opened, moved
+     * on or ended (matrix.verification, libreclaw 0.42.0).  Emitted only
+     * when its hello listed "matrix_verify".  Since: 0.94.0
+     */
+    signals[SIGNAL_MATRIX_VERIFICATION] =
+        g_signal_new("matrix-verification", CLAWT_TYPE_LINK,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLink::matrix-verify-result:
+     * @self: the link
+     * @envelope_id: the id of the matrix.verify this answers
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * The agent answered one matrix.verify.  A bootstrap's recovery key
+     * is in @payload for this emission only: a handler copies what it
+     * keeps, and the link wipes the member afterwards.  Since: 0.94.0
+     */
+    signals[SIGNAL_MATRIX_VERIFY_RESULT] =
+        g_signal_new("matrix-verify-result", CLAWT_TYPE_LINK,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
 
     /**
      * ClawtLink::session-forked:

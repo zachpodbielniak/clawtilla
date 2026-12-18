@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "core/daemon-matrix-verify.h"
 #include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
 #include "mailbox/clawt-mailbox-private.h"
@@ -704,6 +705,9 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
      * answer it. Fail that wait here, or the operator's client hangs.
      */
     clawt_daemon_sessions_link_closed(self, agent_id);
+
+    /* Its Matrix verification cards close with it (VENTURE #476). */
+    clawt_daemon_matrix_verify_link_lost(self, agent_id);
     clawt_event_bus_emit(self->bus, "agent.disconnected", agent_id);
 }
 
@@ -9353,6 +9357,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
     clawt_daemon_rebuild_teardown(self);
+    clawt_daemon_matrix_verify_teardown(self);
     clawt_daemon_idle_teardown(self);
     clawt_daemon_memory_review_teardown(self);
     clawt_daemon_browser_teardown(self);
@@ -11860,6 +11865,10 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(clawt_daemon_on_session_dropped), self);
     g_signal_connect(self->link_server, "session-forked",
                      G_CALLBACK(clawt_daemon_on_session_forked), self);
+    g_signal_connect(self->link_server, "matrix-verification",
+                     G_CALLBACK(clawt_daemon_on_matrix_verification), self);
+    g_signal_connect(self->link_server, "matrix-verify-result",
+                     G_CALLBACK(clawt_daemon_on_matrix_verify_result), self);
     g_signal_connect(self->link_server, "typing",
                      G_CALLBACK(on_link_typing), self);
     g_signal_connect(self->link_server, "link-contested",
@@ -12133,6 +12142,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_crosstalk_setup(self);
     clawt_daemon_policy_setup(self);
     clawt_daemon_rebuild_setup(self);
+    clawt_daemon_matrix_verify_setup(self);
     clawt_daemon_idle_setup(self);
     clawt_daemon_memory_review_setup(self);
     clawt_daemon_browser_setup(self);
@@ -15466,6 +15476,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_design,
     clawt_daemon_handle_connector,
     clawt_daemon_handle_integration,
+    clawt_daemon_handle_matrix_verify,
     clawt_daemon_handle_routine,
     clawt_daemon_handle_wait,
     clawt_daemon_handle_trigger,

@@ -64,6 +64,8 @@ enum {
     SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
+    SIGNAL_MATRIX_VERIFICATION,
+    SIGNAL_MATRIX_VERIFY_RESULT,
     SIGNAL_LINK_CONTESTED,
     N_SIGNALS
 };
@@ -244,6 +246,31 @@ on_link_session_forked(ClawtLink   *link,
     g_signal_emit(self, signals[SIGNAL_SESSION_FORKED], 0,
                   clawt_link_get_agent_id(link), envelope_id, new_key,
                   mode, reason, error_text);
+}
+
+/* Relays one matrix.verification, with the agent the link belongs to. */
+static void
+on_link_matrix_verification(ClawtLink  *link,
+                            JsonObject *payload,
+                            gpointer    user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_VERIFICATION], 0,
+                  clawt_link_get_agent_id(link), payload);
+}
+
+/* Relays one matrix.verify_result, with the agent the link belongs to. */
+static void
+on_link_matrix_verify_result(ClawtLink   *link,
+                             const gchar *envelope_id,
+                             JsonObject  *payload,
+                             gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_VERIFY_RESULT], 0,
+                  clawt_link_get_agent_id(link), envelope_id, payload);
 }
 
 /*
@@ -495,6 +522,10 @@ on_incoming(GSocketService    *service,
                      G_CALLBACK(on_link_session_dropped), self);
     g_signal_connect(link, "session-forked",
                      G_CALLBACK(on_link_session_forked), self);
+    g_signal_connect(link, "matrix-verification",
+                     G_CALLBACK(on_link_matrix_verification), self);
+    g_signal_connect(link, "matrix-verify-result",
+                     G_CALLBACK(on_link_matrix_verify_result), self);
     g_signal_connect(link, "closed", G_CALLBACK(on_link_closed), self);
 
     /*
@@ -997,6 +1028,35 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
      * such an agent as healthy -- it has a link, it is running, and its
      * messages go to whichever process last won.
      */
+    /**
+     * ClawtLinkServer::matrix-verification:
+     * @self: the server
+     * @agent_id: the agent
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * See #ClawtLink::matrix-verification.  Since: 0.94.0
+     */
+    signals[SIGNAL_MATRIX_VERIFICATION] =
+        g_signal_new("matrix-verification", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLinkServer::matrix-verify-result:
+     * @self: the server
+     * @agent_id: the agent
+     * @envelope_id: the id of the matrix.verify this answers
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * See #ClawtLink::matrix-verify-result.  Since: 0.94.0
+     */
+    signals[SIGNAL_MATRIX_VERIFY_RESULT] =
+        g_signal_new("matrix-verify-result", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+                     G_TYPE_STRING, G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
     signals[SIGNAL_LINK_CONTESTED] =
         g_signal_new("link-contested", CLAWT_TYPE_LINK_SERVER,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,

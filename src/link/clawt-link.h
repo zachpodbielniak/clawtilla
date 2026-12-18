@@ -438,6 +438,56 @@ gboolean clawt_link_session_drop(ClawtLink    *self,
                                  GError      **error);
 
 /**
+ * clawt_link_get_can_matrix_verify:
+ * @self: a #ClawtLink
+ *
+ * Whether matrix.verify may be sent: the hello listed "matrix_verify"
+ * in features (libreclaw 0.42.0, an agent with an encrypted Matrix
+ * channel).
+ *
+ * Returns: %TRUE if clawt_link_matrix_verify() may be used
+ *
+ * Since: 0.94.0
+ */
+gboolean clawt_link_get_can_matrix_verify(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_matrix_verify:
+ * @self: a #ClawtLink
+ * @can_matrix_verify: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.94.0
+ */
+void clawt_link_set_can_matrix_verify(ClawtLink *self,
+                                      gboolean   can_matrix_verify);
+
+/**
+ * clawt_link_matrix_verify:
+ * @self: a #ClawtLink
+ * @id: the envelope id the matrix.verify_result echoes
+ * @payload: the request: `action` and its members (docs/bridge.org in
+ *   libreclaw)
+ * @secret: whether @payload holds a secret (a bootstrap's password): the
+ *   serialised line is then wiped once written
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Sends one matrix.verify.  Refused when the hello did not list
+ * "matrix_verify": such an agent would never answer.  With @secret the
+ * caller still owns, and wipes, the copy inside @payload.
+ *
+ * Returns: %TRUE if the frame reached the socket
+ *
+ * Since: 0.94.0
+ */
+gboolean clawt_link_matrix_verify(ClawtLink    *self,
+                                  const gchar  *id,
+                                  JsonObject   *payload,
+                                  gboolean      secret,
+                                  GError      **error);
+
+/**
  * clawt_link_get_can_reactions:
  * @self: a #ClawtLink
  *

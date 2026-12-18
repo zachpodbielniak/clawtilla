@@ -1062,6 +1062,14 @@ struct _ClawtDaemon {
     gboolean usage_in_flight;
     gulong   usage_event_handler;
 
+    /*
+     * Matrix device verifications the agents report, and the requests
+     * waiting on their answers (daemon-matrix-verify.c, VENTURE #476).
+     * In memory only: libreclaw sends every open flow again after each
+     * hello, and a flow outlives neither end.
+     */
+    struct _ClawtMatrixVerify *matrix_verify;
+
     gboolean running;
 };
 

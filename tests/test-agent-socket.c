@@ -419,6 +419,17 @@ test_box_refuses_operator_verbs(void)
           "\"prompt\":\"x\"}" },
 
         /*
+         * Matrix device verification is the operator's alone (VENTURE
+         * #476): an agent neither starts one nor bootstraps its own
+         * cross-signing, nor reads where its recovery key is kept.
+         */
+        { "matrix.verify.start",
+          "{\"agent\":\"alpha\",\"user\":\"@zach:example.org\"}" },
+        { "matrix.verify.bootstrap",
+          "{\"agent\":\"alpha\",\"password\":\"x\"}" },
+        { "matrix.verify.status", "{\"agent\":\"alpha\"}" },
+
+        /*
          * Reads, refused because a reply can carry a secret or another
          * agent's conversations (Zach's decision ba0011f1: agents may
          * read fleet state, never secrets).

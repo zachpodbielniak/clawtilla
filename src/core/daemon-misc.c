@@ -50,6 +50,7 @@ usage_row_by_cost(gconstpointer a, gconstpointer b)
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "core/daemon-matrix-verify.h"
 
 /*
  * Says that a decision is no longer waiting.
@@ -1039,10 +1040,18 @@ clawt_daemon_handle_misc(
             clawt_daemon_add_decision_object(
                 builder, g_ptr_array_index(decisions, i), now);
 
+        /*
+         * The Matrix verification cards (VENTURE #476): open while they
+         * exist, and asked from no room, so a room's view has none.
+         */
+        if (room == NULL)
+            clawt_daemon_matrix_verify_list(self, builder, now);
+
         json_builder_end_array(builder);
         json_builder_set_member_name(builder, "open");
         json_builder_add_int_value(
-            builder, clawt_decision_store_count_open(self->decisions));
+            builder, clawt_decision_store_count_open(self->decisions) +
+                     clawt_daemon_matrix_verify_count_open(self));
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request,
@@ -1076,6 +1085,11 @@ clawt_daemon_handle_misc(
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_INVALID_ARGUMENT,
                 "'via' is chat, inbox or cli");
+
+        /* A Matrix verification card is answered to its agent (#476). */
+        if (clawt_daemon_matrix_verify_owns(id))
+            return clawt_daemon_matrix_verify_answer(self, request, id,
+                                                     answer, via);
 
         /*
          * A skill proposal is carried out before its decision is
@@ -1189,6 +1203,9 @@ clawt_daemon_handle_misc(
                                        "dismissing needs a decision: "
                                        "\"decision\", its id");
 
+        if (clawt_daemon_matrix_verify_owns(id))
+            return clawt_daemon_matrix_verify_refuse_close(self, request, id);
+
         /*
          * Read before it is dismissed, because the turn budget it was
          * holding has to be released and only the record says whose turn
@@ -1241,6 +1258,9 @@ clawt_daemon_handle_misc(
         if (id == NULL || *id == '\0')
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "deleting needs a decision");
+
+        if (clawt_daemon_matrix_verify_owns(id))
+            return clawt_daemon_matrix_verify_refuse_close(self, request, id);
 
         /*
          * Read first, for the same reason dismiss does: an open question
