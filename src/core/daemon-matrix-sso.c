@@ -34,7 +34,9 @@
 #include <libsoup/soup.h>
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <glib/gstdio.h>
 
@@ -99,7 +101,7 @@ typedef struct {
 typedef struct {
     gchar  *secrets_dir;
     gint64  margin;
-    gchar **basenames; /* access-file basenames the config still names */
+    gchar **access_paths; /* canonical access-file paths the config names */
 } MatrixRefreshJob;
 
 /*
@@ -532,6 +534,43 @@ matrix_store_job_free(gpointer data)
     g_free(job);
 }
 
+/* Zeroes @len bytes and frees them. NULL is fine. */
+static void
+matrix_wipe_buffer(gchar *data, gsize len)
+{
+    if (data == NULL)
+        return;
+
+    memset((void *volatile)data, 0, len);
+    g_free(data);
+}
+
+/*
+ * Puts the access file back after a later step of the store failed:
+ * the previous bytes, or no file. Called with matrix_file_lock held.
+ * A failure here is logged; the store already reports its own error.
+ */
+static void
+matrix_store_roll_back(const gchar *token_path, gboolean had_previous,
+                       const gchar *previous, gsize previous_len)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *base = g_path_get_basename(token_path);
+
+    if (had_previous) {
+        if (!clawt_write_file_atomic(token_path, previous,
+                                     (gssize)previous_len, 0600, FALSE,
+                                     &error))
+            g_warning("matrix store: %s could not be put back (%s)", base,
+                      error->message);
+        return;
+    }
+
+    if (g_unlink(token_path) != 0 && errno != ENOENT)
+        g_warning("matrix store: %s could not be removed (%s)", base,
+                  g_strerror(errno));
+}
+
 /* Files only. secrets.dir and the names were copied before this ran. */
 static void
 matrix_store_thread(GTask *task, gpointer source, gpointer data,
@@ -562,54 +601,82 @@ matrix_store_thread(GTask *task, gpointer source, gpointer data,
      * there is nothing to refresh it with, so it is not stored, and the
      * previous sidecar is removed. Leaving it would let the next refresh
      * write the old account back over this login.
+     *
+     * Every failure after the access file is written puts that file back
+     * the way it was: the previous bytes when there were some, nothing
+     * when there were none. The config still names this file for the
+     * previous login, so leaving the new account's token in it would
+     * hand that login somebody else's credential.
      */
     g_mutex_lock(&matrix_file_lock);
 
-    if (!clawt_write_file_atomic(job->token_path, job->access_token, -1,
-                                 0600, FALSE, &error)) {
-        g_mutex_unlock(&matrix_file_lock);
-        g_task_return_error(task, error);
-        return;
-    }
-
-    if (job->refresh_token != NULL && job->refresh_token[0] != '\0' &&
-        job->token_endpoint != NULL && job->token_endpoint[0] != '\0') {
+    {
         g_autofree gchar *side_path = NULL;
-        g_auto(WipedText) json = NULL;
-        gboolean wrote;
+        gchar *previous = NULL;
+        gsize previous_len = 0;
+        gboolean had_previous;
+        GError *step_error = NULL;
+        gboolean stored = TRUE;
 
         side_path = g_strdup_printf("%s.refresh", job->token_path);
-        json = sidecar_json(job->refresh_token, job->expires_at,
-                            job->token_endpoint, job->client_id,
-                            job->issuer);
-        wrote = clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
-                                        &error);
-        wipe_text(json);
+        had_previous = g_file_get_contents(job->token_path, &previous,
+                                           &previous_len, NULL);
 
-        if (!wrote) {
+        if (!clawt_write_file_atomic(job->token_path, job->access_token, -1,
+                                     0600, FALSE, &error)) {
+            matrix_wipe_buffer(previous, previous_len);
             g_mutex_unlock(&matrix_file_lock);
-
-            if (error == NULL)
-                g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                                        "the refresh token was not written");
-            else
-                g_task_return_error(task, error);
+            g_task_return_error(task, error);
             return;
         }
-    } else {
-        g_autofree gchar *side_path = NULL;
-        g_autofree gchar *base = NULL;
 
-        side_path = g_strdup_printf("%s.refresh", job->token_path);
+        if (job->refresh_token != NULL && job->refresh_token[0] != '\0' &&
+            job->token_endpoint != NULL && job->token_endpoint[0] != '\0') {
+            g_auto(WipedText) json = NULL;
 
-        if (g_unlink(side_path) != 0 && errno != ENOENT) {
-            base = g_path_get_basename(side_path);
-            g_warning("matrix store: %s was not removed (%s)", base,
-                      g_strerror(errno));
+            json = sidecar_json(job->refresh_token, job->expires_at,
+                                job->token_endpoint, job->client_id,
+                                job->issuer);
+
+            if (!clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
+                                         &step_error)) {
+                stored = FALSE;
+
+                if (step_error == NULL)
+                    step_error = g_error_new_literal(
+                        CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "the refresh token was not written");
+            }
+
+            wipe_text(json);
+        } else if (g_unlink(side_path) != 0 && errno != ENOENT) {
+            g_autofree gchar *base = g_path_get_basename(side_path);
+            gint saved = errno;
+
+            /*
+             * The old sidecar is still there and would renew the old
+             * account over this login, so this login is not stored.
+             */
+            stored = FALSE;
+            step_error = g_error_new(CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                     "%s could not be removed (%s), so the "
+                                     "new login was not stored", base,
+                                     g_strerror(saved));
+        }
+
+        if (!stored)
+            matrix_store_roll_back(job->token_path, had_previous, previous,
+                                   previous_len);
+
+        matrix_wipe_buffer(previous, previous_len);
+        g_mutex_unlock(&matrix_file_lock);
+
+        if (!stored) {
+            g_task_return_error(task, step_error);
+            return;
         }
     }
 
-    g_mutex_unlock(&matrix_file_lock);
     g_task_return_boolean(task, TRUE);
 }
 
@@ -764,8 +831,23 @@ clawt_daemon_matrix_store_finish(GAsyncResult *result, gchar **user_id_out,
      * the task was created. The worker has finished. Naming the file in
      * the config happens here, not in the worker.
      */
-    if (!matrix_store_apply(self, job, error))
+    if (!matrix_store_apply(self, job, error)) {
+        g_autofree gchar *side = g_strdup_printf("%s.refresh",
+                                                 job->token_path);
+        const gchar *written[3];
+
+        /*
+         * The integration went while the worker wrote: a remove that ran
+         * its forget before these files existed. Nothing names them now,
+         * and nothing ever will, so they go the same way, on a worker
+         * and under the file lock.
+         */
+        written[0] = job->token_path;
+        written[1] = side;
+        written[2] = NULL;
+        clawt_daemon_matrix_forget_async(self, written);
         return FALSE;
+    }
 
     if (user_id_out != NULL)
         *user_id_out = g_strdup(job->user_id);
@@ -1690,36 +1772,11 @@ on_refresh_body(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 /* The form copy soup holds. Wiped when the last GBytes ref drops, after the POST. */
-typedef struct {
-    gchar *data;
-    gsize  len;
-} SecretBytes;
-
-static void
-secret_bytes_free(gpointer data)
-{
-    SecretBytes *secret = data;
-
-    if (secret->data != NULL && secret->len > 0)
-        memset((void *volatile)secret->data, 0, secret->len);
-
-    g_free(secret->data);
-    g_free(secret);
-}
-
 static GBytes *
 secret_bytes(gchar *data)
 {
-    SecretBytes *secret;
-    gsize len;
-
-    len = data != NULL ? strlen(data) : 0;
-    secret = g_new0(SecretBytes, 1);
-    secret->data = data;
-    secret->len = len;
-
-    return g_bytes_new_with_free_func(data != NULL ? data : "", len,
-                                      secret_bytes_free, secret);
+    return clawt_http_secret_bytes_new_take(data,
+                                            data != NULL ? strlen(data) : 0);
 }
 
 /*
@@ -1818,17 +1875,28 @@ refresh_post(SoupSession *session, GMainLoop *loop, const gchar *url,
     return TRUE;
 }
 
-/* NULL or an empty list names nothing, so nothing is refreshed. */
+/*
+ * NULL or an empty list names nothing, so nothing is refreshed. Both
+ * sides are compared in canonical form (g_canonicalize_filename(): no
+ * "..", no doubled separators), and as whole paths: a basename match
+ * would let a config that names /elsewhere/home-matrix-token renew the
+ * unrelated secrets.dir/home-matrix-token beside it.
+ */
 static gboolean
-basename_listed(const gchar *base, const gchar *const *basenames)
+access_path_listed(const gchar *path, const gchar *const *paths)
 {
+    g_autofree gchar *canonical = NULL;
     guint i;
 
-    if (base == NULL || basenames == NULL)
+    if (path == NULL || paths == NULL)
         return FALSE;
 
-    for (i = 0; basenames[i] != NULL; i++) {
-        if (g_strcmp0(basenames[i], base) == 0)
+    canonical = g_canonicalize_filename(path, NULL);
+
+    for (i = 0; paths[i] != NULL; i++) {
+        g_autofree gchar *listed = g_canonicalize_filename(paths[i], NULL);
+
+        if (g_strcmp0(listed, canonical) == 0)
             return TRUE;
     }
 
@@ -1837,7 +1905,7 @@ basename_listed(const gchar *base, const gchar *const *basenames)
 
 static void
 refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
-            gint64 margin, gint64 now, const gchar *const *basenames)
+            gint64 margin, gint64 now, const gchar *const *access_paths)
 {
     g_auto(WipedText) refresh = NULL;
     g_autofree gchar *endpoint = NULL;
@@ -1851,7 +1919,7 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
     g_autoptr(GError) error = NULL;
     g_autofree gchar *base = NULL;
     g_autofree gchar *side_base = NULL;
-    g_autofree gchar *access_base = NULL;
+    g_autofree gchar *access_whole = NULL;
     const gchar *next_refresh;
     gint64 expires = 0;
     guint status = 0;
@@ -1867,9 +1935,9 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
      */
     if (strlen(side_base) > suffix &&
         g_str_has_suffix(side_base, ".refresh"))
-        access_base = g_strndup(side_base, strlen(side_base) - suffix);
+        access_whole = g_strndup(side_path, strlen(side_path) - suffix);
 
-    if (!basename_listed(access_base, basenames))
+    if (!access_path_listed(access_whole, access_paths))
         return;
 
     base = g_strdup(side_base);
@@ -1999,7 +2067,8 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
 
 gboolean
 clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir, gint64 margin,
-                                const gchar *const *basenames, GError **error)
+                                const gchar *const *access_paths,
+                                GError **error)
 {
     GMainContext *context;
     GMainLoop *loop;
@@ -2040,7 +2109,7 @@ clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir, gint64 margin,
             continue;
 
         path = g_build_filename(secrets_dir, name, NULL);
-        refresh_one(session, loop, path, margin, now, basenames);
+        refresh_one(session, loop, path, margin, now, access_paths);
     }
 
     g_dir_close(dir);
@@ -2058,7 +2127,7 @@ refresh_job_free(gpointer data)
     MatrixRefreshJob *job = data;
 
     g_free(job->secrets_dir);
-    g_strfreev(job->basenames);
+    g_strfreev(job->access_paths);
     g_free(job);
 }
 
@@ -2073,7 +2142,7 @@ refresh_thread(GTask *task, gpointer source, gpointer data,
     (void)cancellable;
 
     if (!clawt_daemon_matrix_refresh_dir(job->secrets_dir, job->margin,
-                                         (const gchar *const *)job->basenames,
+                                         (const gchar *const *)job->access_paths,
                                          &error))
         g_task_return_error(task, error);
     else
@@ -2289,85 +2358,94 @@ clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self, const gchar *agent_id)
     return matrix_paths_finish(out, seen);
 }
 
-/* Basenames the refresh worker may touch. Copied here, on the daemon context. */
-static gchar **
-matrix_configured_basenames(ClawtDaemon *self)
+/*
+ * Adds @path, canonical, to @set. NULL is skipped.
+ */
+static void
+named_add(GHashTable *set, const gchar *path)
 {
-    GPtrArray *integrations;
+    if (path == NULL || path[0] == '\0')
+        return;
+
+    g_hash_table_add(set, g_canonicalize_filename(path, NULL));
+}
+
+/*
+ * Every access-token FILE the config names, canonical: each
+ * integration's own, and the override of each agent that still exists.
+ * @matrix_only keeps Matrix integrations alone (what the refresh worker
+ * may renew); otherwise every integration counts (what remove must not
+ * delete, because somebody still names it). An agent named in an
+ * integration's list but gone from the config does not keep a file.
+ * Reads the config only: no I/O. (transfer full)
+ */
+static GHashTable *
+matrix_named_paths(ClawtConfig *config, gboolean matrix_only)
+{
     GHashTable *set;
-    gchar **basenames;
+    GPtrArray *integrations;
+    GPtrArray *agents;
     guint i;
+    guint a;
 
     set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    integrations = (self != NULL && self->config != NULL)
-        ? clawt_config_get_integrations(self->config) : NULL;
 
-    if (integrations != NULL) {
-        for (i = 0; i < integrations->len; i++) {
-            ClawtIntegrationConfig *instance =
-                g_ptr_array_index(integrations, i);
-            g_autoptr(ClawtSecretRef) ref = NULL;
-            g_autofree gchar *instance_path = NULL;
-            g_autofree gchar *base = NULL;
-            GPtrArray *extra;
-            GHashTable *seen;
-            guint p;
+    if (config == NULL)
+        return set;
 
-            if (!matrix_integration_is(instance))
-                continue;
+    integrations = clawt_config_get_integrations(config);
+    agents = clawt_config_get_agents(config);
 
-            ref = clawt_integration_config_get_secret(instance, NULL,
-                                                      "access_token");
-            instance_path = matrix_token_path(self->config, ref);
+    for (i = 0; integrations != NULL && i < integrations->len; i++) {
+        ClawtIntegrationConfig *instance = g_ptr_array_index(integrations, i);
+        g_autoptr(ClawtSecretRef) ref = NULL;
+        g_autofree gchar *path = NULL;
 
-            if (instance_path != NULL) {
-                base = g_path_get_basename(instance_path);
+        if (matrix_only && !matrix_integration_is(instance))
+            continue;
 
-                if (!g_hash_table_contains(set, base))
-                    g_hash_table_add(set, g_steal_pointer(&base));
-            }
+        ref = clawt_integration_config_get_secret(instance, NULL,
+                                                  "access_token");
+        path = matrix_token_path(config, ref);
+        named_add(set, path);
 
-            extra = g_ptr_array_new_with_free_func(g_free);
-            seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                         NULL);
-            matrix_visit_agents(self->config, instance, instance_path, extra,
-                                seen);
+        for (a = 0; agents != NULL && a < agents->len; a++) {
+            ClawtAgentConfig *agent = g_ptr_array_index(agents, a);
+            g_autoptr(ClawtSecretRef) agent_ref = NULL;
+            g_autofree gchar *agent_path = NULL;
 
-            for (p = 0; p < extra->len; p++) {
-                const gchar *path = g_ptr_array_index(extra, p);
-                g_autofree gchar *one = NULL;
-
-                if (g_str_has_suffix(path, ".refresh"))
-                    continue;
-
-                one = g_path_get_basename(path);
-
-                if (!g_hash_table_contains(set, one))
-                    g_hash_table_add(set, g_steal_pointer(&one));
-            }
-
-            g_hash_table_unref(seen);
-            g_ptr_array_unref(extra);
+            agent_ref = clawt_integration_config_get_secret(
+                instance, clawt_agent_config_get_id(agent), "access_token");
+            agent_path = matrix_token_path(config, agent_ref);
+            named_add(set, agent_path);
         }
     }
 
-    basenames = g_new0(gchar *, g_hash_table_size(set) + 1);
-    {
-        GHashTableIter iter;
-        gpointer key;
-        guint n = 0;
+    return set;
+}
 
-        g_hash_table_iter_init(&iter, set);
+/* Access-file paths the refresh worker may renew. Copied here, on the daemon context. */
+static gchar **
+matrix_configured_access_paths(ClawtDaemon *self)
+{
+    g_autoptr(GHashTable) set = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    gchar **paths;
+    guint n = 0;
 
-        while (g_hash_table_iter_next(&iter, &key, NULL))
-            basenames[n++] = g_strdup((const gchar *)key);
-    }
-    g_hash_table_unref(set);
+    set = matrix_named_paths(self != NULL ? self->config : NULL, TRUE);
+    paths = g_new0(gchar *, g_hash_table_size(set) + 1);
+    g_hash_table_iter_init(&iter, set);
 
-    return basenames;
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        paths[n++] = g_strdup((const gchar *)key);
+
+    return paths;
 }
 
 typedef struct {
+    gchar  *secrets_dir;
     gchar **paths;
 } MatrixForgetJob;
 
@@ -2376,6 +2454,7 @@ forget_job_free(gpointer data)
 {
     MatrixForgetJob *job = data;
 
+    g_free(job->secrets_dir);
     g_strfreev(job->paths);
     g_free(job);
 }
@@ -2388,16 +2467,81 @@ forget_thread(GTask *task, gpointer source, gpointer data,
 
     (void)source;
     (void)cancellable;
-    clawt_daemon_matrix_forget_files((const gchar *const *)job->paths);
+    clawt_daemon_matrix_forget_files(job->secrets_dir,
+                                     (const gchar *const *)job->paths);
     g_task_return_boolean(task, TRUE);
 }
 
-void
-clawt_daemon_matrix_forget_files(const gchar *const *paths)
+/*
+ * A name the store made: "<integration>[-<agent>]-matrix-token", or its
+ * ".refresh" sidecar. Nothing else in secrets.dir is ours to delete.
+ */
+static gboolean
+matrix_store_basename(const gchar *base)
 {
+    if (base == NULL || base[0] == '\0' || strchr(base, '/') != NULL)
+        return FALSE;
+
+    if (g_str_has_suffix(base, ".refresh")) {
+        g_autofree gchar *access = g_strndup(base, strlen(base) -
+                                                   strlen(".refresh"));
+
+        return g_str_has_suffix(access, "-matrix-token") &&
+               strlen(access) > strlen("-matrix-token");
+    }
+
+    return g_str_has_suffix(base, "-matrix-token") &&
+           strlen(base) > strlen("-matrix-token");
+}
+
+/*
+ * The worker's half of the check. @path's directory, resolved through
+ * any symlinks, is secrets.dir resolved the same way, and @path itself
+ * is a regular file and not a symlink: a link named home-matrix-token
+ * that points at somebody else's file is removed by nobody.
+ */
+static gboolean
+matrix_forget_allowed(const gchar *secrets_real, const gchar *path)
+{
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *base = NULL;
+    gchar *dir_real;
+    gboolean same;
+    GStatBuf st;
+
+    base = g_path_get_basename(path);
+
+    if (!matrix_store_basename(base))
+        return FALSE;
+
+    if (g_lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return FALSE;
+
+    dir = g_path_get_dirname(path);
+    dir_real = realpath(dir, NULL);
+
+    if (dir_real == NULL)
+        return FALSE;
+
+    same = g_strcmp0(dir_real, secrets_real) == 0;
+    free(dir_real);
+
+    return same;
+}
+
+void
+clawt_daemon_matrix_forget_files(const gchar *secrets_dir,
+                                 const gchar *const *paths)
+{
+    gchar *secrets_real;
     guint i;
 
-    if (paths == NULL)
+    if (paths == NULL || secrets_dir == NULL || secrets_dir[0] == '\0')
+        return;
+
+    secrets_real = realpath(secrets_dir, NULL);
+
+    if (secrets_real == NULL)
         return;
 
     g_mutex_lock(&matrix_file_lock);
@@ -2406,28 +2550,177 @@ clawt_daemon_matrix_forget_files(const gchar *const *paths)
         if (paths[i][0] == '\0')
             continue;
 
+        if (!matrix_forget_allowed(secrets_real, paths[i]))
+            continue;
+
         if (g_unlink(paths[i]) != 0 && errno != ENOENT)
             g_warning("matrix forget: %s was not removed (%s)", paths[i],
                       g_strerror(errno));
     }
 
     g_mutex_unlock(&matrix_file_lock);
+    free(secrets_real);
 }
 
+/*
+ * The daemon-context half: what the config still names stays, and so
+ * does anything whose name is not a Matrix token's or whose directory is
+ * not secrets.dir as written. Both are config reads and string work. The
+ * symlink and realpath checks touch the disk, so the worker does them.
+ */
 void
-clawt_daemon_matrix_forget_async(const gchar *const *paths)
+clawt_daemon_matrix_forget_async(ClawtDaemon *self, const gchar *const *paths)
 {
     MatrixForgetJob *job;
     GTask *task;
+    g_autoptr(GHashTable) named = NULL;
+    g_autofree gchar *secrets = NULL;
+    g_autofree gchar *secrets_canonical = NULL;
+    GPtrArray *keep;
+    guint i;
 
-    if (paths == NULL || paths[0] == NULL)
+    if (self == NULL || self->config == NULL || paths == NULL ||
+        paths[0] == NULL)
         return;
 
+    secrets = clawt_config_get_path_value(self->config, "secrets.dir");
+
+    if (secrets == NULL || secrets[0] == '\0')
+        return;
+
+    secrets_canonical = g_canonicalize_filename(secrets, NULL);
+    named = matrix_named_paths(self->config, FALSE);
+    keep = g_ptr_array_new_with_free_func(g_free);
+
+    for (i = 0; paths[i] != NULL; i++) {
+        g_autofree gchar *canonical = g_canonicalize_filename(paths[i], NULL);
+        g_autofree gchar *dir = g_path_get_dirname(canonical);
+        g_autofree gchar *base = g_path_get_basename(canonical);
+        g_autofree gchar *access = NULL;
+
+        if (g_strcmp0(dir, secrets_canonical) != 0 ||
+            !matrix_store_basename(base))
+            continue;
+
+        /* A sidecar goes with its access file: named or not, as that is. */
+        access = g_str_has_suffix(canonical, ".refresh")
+            ? g_strndup(canonical, strlen(canonical) - strlen(".refresh"))
+            : g_strdup(canonical);
+
+        if (g_hash_table_contains(named, access))
+            continue;
+
+        g_ptr_array_add(keep, g_steal_pointer(&canonical));
+    }
+
+    if (keep->len == 0) {
+        g_ptr_array_unref(keep);
+        return;
+    }
+
+    g_ptr_array_add(keep, NULL);
     job = g_new0(MatrixForgetJob, 1);
-    job->paths = g_strdupv((gchar **)paths);
+    job->secrets_dir = g_steal_pointer(&secrets);
+    job->paths = (gchar **)g_ptr_array_free(keep, FALSE);
     task = g_task_new(NULL, NULL, NULL, NULL);
     g_task_set_task_data(task, job, forget_job_free);
     g_task_run_in_thread(task, forget_thread);
+    g_object_unref(task);
+}
+
+/*
+ * "<x>-matrix-token.tmp-XXXXXX" and "<x>-matrix-token.refresh.tmp-XXXXXX":
+ * the temporaries clawt_write_file_atomic() names with g_mkstemp(). One
+ * survives only when the process died between the write and the rename.
+ */
+static gboolean
+matrix_stray_temporary(const gchar *name)
+{
+    const gchar *mark;
+    g_autofree gchar *owner = NULL;
+
+    mark = g_strrstr(name, ".tmp-");
+
+    if (mark == NULL || strlen(mark + strlen(".tmp-")) != 6)
+        return FALSE;
+
+    owner = g_strndup(name, (gsize)(mark - name));
+
+    return matrix_store_basename(owner);
+}
+
+guint
+clawt_daemon_matrix_sweep_temporaries(const gchar *secrets_dir)
+{
+    GDir *dir;
+    const gchar *name;
+    guint removed = 0;
+
+    if (secrets_dir == NULL || secrets_dir[0] == '\0')
+        return 0;
+
+    dir = g_dir_open(secrets_dir, 0, NULL);
+
+    if (dir == NULL)
+        return 0;
+
+    g_mutex_lock(&matrix_file_lock);
+
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+        GStatBuf st;
+
+        if (!matrix_stray_temporary(name))
+            continue;
+
+        path = g_build_filename(secrets_dir, name, NULL);
+
+        /* A regular file of ours, never a link somebody planted there. */
+        if (g_lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+
+        if (g_unlink(path) == 0)
+            removed++;
+        else
+            g_warning("matrix: stray %s was not removed (%s)", name,
+                      g_strerror(errno));
+    }
+
+    g_mutex_unlock(&matrix_file_lock);
+    g_dir_close(dir);
+
+    return removed;
+}
+
+static void
+sweep_thread(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+    clawt_daemon_matrix_sweep_temporaries((const gchar *)data);
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_daemon_matrix_start(ClawtDaemon *self)
+{
+    GTask *task;
+    gchar *secrets;
+
+    if (self == NULL || self->config == NULL)
+        return;
+
+    secrets = clawt_config_get_path_value(self->config, "secrets.dir");
+
+    if (secrets == NULL || secrets[0] == '\0') {
+        g_free(secrets);
+        return;
+    }
+
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, secrets, g_free);
+    g_task_run_in_thread(task, sweep_thread);
     g_object_unref(task);
 }
 
@@ -2446,7 +2739,7 @@ clawt_daemon_matrix_on_tick(ClawtDaemon *self)
     job = g_new0(MatrixRefreshJob, 1);
     job->secrets_dir = clawt_config_get_path_value(self->config,
                                                    "secrets.dir");
-    job->basenames = matrix_configured_basenames(self);
+    job->access_paths = matrix_configured_access_paths(self);
     margin = clawt_config_get_int(self->config,
                                   "connectors.refresh_margin_seconds");
     job->margin = (margin > 0) ? margin : 120;

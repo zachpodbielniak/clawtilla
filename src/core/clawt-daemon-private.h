@@ -1746,15 +1746,16 @@ void clawt_daemon_matrix_on_tick(ClawtDaemon *self);
 
 /*
  * Renews OIDC sidecars under @secrets_dir whose expires_at is inside
- * @margin and whose access-file basename is in @basenames.  NULL or an
- * empty list refreshes nothing.  Blocking.  A worker calls it; the
+ * @margin and whose access file, as a whole path, is in @access_paths
+ * (compared after g_canonicalize_filename()).  NULL or an empty list
+ * refreshes nothing.  Blocking.  A worker calls it; the
  * daemon thread does not.  File failures are logged and skipped.  The
  * access token file stays raw bytes.  A failed refresh leaves the
  * previous files in place.
  */
 gboolean clawt_daemon_matrix_refresh_dir(const gchar         *secrets_dir,
                                          gint64               margin,
-                                         const gchar *const  *basenames,
+                                         const gchar *const  *access_paths,
                                          GError             **error);
 
 /*
@@ -1773,14 +1774,40 @@ gchar **clawt_daemon_matrix_integration_token_paths(ClawtDaemon *self,
 gchar **clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self,
                                               const gchar *agent_id);
 
-/* Blocking unlink.  A worker calls it; an IPC handler does not. */
-void clawt_daemon_matrix_forget_files(const gchar *const *paths);
+/*
+ * Blocking unlink, under the Matrix file lock.  A worker calls it; an
+ * IPC handler does not.  Only a regular file (not a symlink) whose name
+ * is a store-made "*-matrix-token" or its ".refresh", and whose
+ * directory resolves to @secrets_dir resolved, is removed.  Anything
+ * else in @paths is left alone without a word.
+ */
+void clawt_daemon_matrix_forget_files(const gchar         *secrets_dir,
+                                      const gchar *const  *paths);
 
 /*
- * Copies @paths and unlinks them on a worker.  @paths may be a
+ * Drops from @paths whatever the config still names (any integration's
+ * access file, or an existing agent's override), whatever is not
+ * directly in secrets.dir, and whatever is not a store-made name -- all
+ * config reads, on the daemon context -- then copies the rest to a
+ * worker that runs clawt_daemon_matrix_forget_files().  Call it after
+ * the integration or agent has left the config.  @paths may be a
  * g_auto(GStrv) that dies when the caller returns.
  */
-void clawt_daemon_matrix_forget_async(const gchar *const *paths);
+void clawt_daemon_matrix_forget_async(ClawtDaemon         *self,
+                                      const gchar *const  *paths);
+
+/*
+ * Removes "<x>-matrix-token[.refresh].tmp-XXXXXX" files that a crash
+ * between a write and its rename left in @secrets_dir: regular files
+ * only, under the Matrix file lock.  Blocking.  Returns how many went.
+ */
+guint clawt_daemon_matrix_sweep_temporaries(const gchar *secrets_dir);
+
+/*
+ * At daemon start: clawt_daemon_matrix_sweep_temporaries() on a
+ * worker, for secrets.dir as configured now.
+ */
+void clawt_daemon_matrix_start(ClawtDaemon *self);
 
 JsonNode *clawt_daemon_matrix_flows(ClawtDaemon *self,
                                     JsonNode    *request,

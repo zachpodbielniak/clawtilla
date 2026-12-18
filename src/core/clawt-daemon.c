@@ -12172,6 +12172,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      */
     clawt_daemon_connector_migrate_tokens(self);
 
+    /* Stray Matrix token temporaries from a crash, swept on a worker. */
+    clawt_daemon_matrix_start(self);
+
     self->running = TRUE;
 
     /*

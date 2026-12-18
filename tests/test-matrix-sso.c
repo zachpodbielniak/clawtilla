@@ -563,14 +563,35 @@ flows_have(JsonArray *flows, const gchar *type, const gchar *id)
 	return FALSE;
 }
 
+/*
+ * The worker takes whole access-file paths. A test names a file in the
+ * secrets directory by its bare name, and anything else by an absolute
+ * path, so the bare names are joined to @dir here.
+ */
 static gpointer
 refresh_thread(gpointer data)
 {
 	RefreshProbe *probe = data;
+	g_autoptr(GPtrArray) paths = NULL;
+	guint i;
 
-	probe->ok = clawt_daemon_matrix_refresh_dir(probe->dir, 120,
-	                                            probe->basenames,
-	                                            &probe->error);
+	if (probe->basenames != NULL) {
+		paths = g_ptr_array_new_with_free_func(g_free);
+
+		for (i = 0; probe->basenames[i] != NULL; i++)
+			g_ptr_array_add(paths,
+			                g_path_is_absolute(probe->basenames[i])
+			                ? g_strdup(probe->basenames[i])
+			                : g_build_filename(probe->dir,
+			                                   probe->basenames[i], NULL));
+
+		g_ptr_array_add(paths, NULL);
+	}
+
+	probe->ok = clawt_daemon_matrix_refresh_dir(
+		probe->dir, 120,
+		paths != NULL ? (const gchar *const *)paths->pdata : NULL,
+		&probe->error);
 	g_atomic_int_set(&probe->done, 1);
 	g_main_context_wakeup(probe->context);
 
@@ -1169,7 +1190,7 @@ test_forget_files_removes_both(void)
 	paths[0] = access;
 	paths[1] = side;
 	paths[2] = NULL;
-	clawt_daemon_matrix_forget_files(paths);
+	clawt_daemon_matrix_forget_files(dir, paths);
 	g_assert_false(g_file_test(access, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(side, G_FILE_TEST_EXISTS));
 	g_assert_cmpint(g_rmdir(dir), ==, 0);
@@ -1686,6 +1707,413 @@ test_an_oversize_refresh_answer_is_refused(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Round 2: what remove may delete, and store failures ────────── */
+
+/* Writes @text at @path, 0600, making the directory first. */
+static void
+put_file(const gchar *path, const gchar *text)
+{
+	g_autofree gchar *dir = g_path_get_dirname(path);
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(clawt_write_file_atomic(path, text, -1, 0600, FALSE,
+	                                      &error));
+	g_assert_no_error(error);
+}
+
+/*
+ * The integration names a token file outside secrets.dir (somebody
+ * else's). Removing the integration must not touch it. The agent's own
+ * store-made file in secrets.dir does go: waiting for that is how the
+ * test knows the forget worker has run.
+ */
+static void
+test_remove_spares_a_file_outside_secrets(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	ClawtIntegrationConfig *instance;
+	g_autofree gchar *outside = NULL;
+	g_autofree gchar *outside_side = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *own_side = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonNode *reply;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "researcher", &error));
+	g_assert_no_error(error);
+	store_expired_oidc(&fixture, "researcher", "syt_AGENT_477", &wait);
+	g_assert_true(wait.ok);
+	own = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	own_side = g_strdup_printf("%s.refresh", own);
+
+	outside = g_build_filename(fixture.dir, "elsewhere",
+	                           "home-matrix-token", NULL);
+	outside_side = g_strdup_printf("%s.refresh", outside);
+	put_file(outside, "someone-elses-token");
+	put_file(outside_side, "{}");
+	instance = clawt_config_get_integration(fixture.daemon->config, "home");
+	clawt_integration_config_set_secret(instance, NULL, "access_token",
+	                                    CLAWT_SECRET_BACKEND_FILE, outside);
+
+	reply = ask(&fixture, "integration.remove",
+	            clawt_ipc_payload_new("name", "home", NULL));
+	json_node_unref(reply);
+	assert_files_gone(fixture.context, own, own_side);
+	assert_file_is(outside, "someone-elses-token");
+	g_assert_true(g_file_test(outside_side, G_FILE_TEST_EXISTS));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Two integrations name one token file. Removing one leaves the file,
+ * because the other still names it. The removed one's agent file (only
+ * it names that) goes, which is the sign the worker has run.
+ */
+static void
+test_remove_spares_a_file_another_integration_names(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	ClawtIntegrationConfig *spare;
+	g_autofree gchar *shared = NULL;
+	g_autofree gchar *shared_side = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *own_side = NULL;
+	g_autofree gchar *base = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonNode *reply;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_SHARED_477", &wait);
+	g_assert_true(wait.ok);
+	shared = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	shared_side = g_strdup_printf("%s.refresh", shared);
+
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "researcher", &error));
+	g_assert_no_error(error);
+	store_expired_oidc(&fixture, "researcher", "syt_AGENT_477", &wait);
+	g_assert_true(wait.ok);
+	own = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	own_side = g_strdup_printf("%s.refresh", own);
+
+	spare = clawt_config_add_integration(fixture.daemon->config, "spare",
+	                                     "matrix", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(spare);
+	base = g_path_get_basename(shared);
+	clawt_integration_config_set_secret(spare, NULL, "access_token",
+	                                    CLAWT_SECRET_BACKEND_FILE, base);
+
+	reply = ask(&fixture, "integration.remove",
+	            clawt_ipc_payload_new("name", "home", NULL));
+	json_node_unref(reply);
+	assert_files_gone(fixture.context, own, own_side);
+	assert_file_is(shared, "syt_SHARED_477");
+	g_assert_true(g_file_test(shared_side, G_FILE_TEST_EXISTS));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The worker's own checks, which the config cannot make: a symlink with
+ * a token's name is not followed or removed, a path that leaves
+ * secrets.dir through ".." is refused, and a file whose name the store
+ * never makes stays. A real store-made file in the same call goes.
+ */
+static void
+test_forget_refuses_links_and_escapes(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *victim = NULL;
+	g_autofree gchar *link = NULL;
+	g_autofree gchar *escape = NULL;
+	g_autofree gchar *foreign = NULL;
+	g_autofree gchar *ours = NULL;
+	const gchar *paths[5];
+	g_autoptr(GError) error = NULL;
+
+	root = g_dir_make_tmp("clawt-matrix-forget-XXXXXX", &error);
+	g_assert_no_error(error);
+	secrets = g_build_filename(root, "secrets", NULL);
+	victim = g_build_filename(root, "other", "victim-matrix-token", NULL);
+	link = g_build_filename(secrets, "home-matrix-token", NULL);
+	escape = g_build_filename(secrets, "..", "other",
+	                          "victim-matrix-token", NULL);
+	foreign = g_build_filename(secrets, "github-token", NULL);
+	ours = g_build_filename(secrets, "work-matrix-token", NULL);
+	put_file(victim, "victim");
+	put_file(foreign, "foreign");
+	put_file(ours, "ours");
+	g_assert_cmpint(symlink(victim, link), ==, 0);
+
+	paths[0] = link;
+	paths[1] = escape;
+	paths[2] = foreign;
+	paths[3] = ours;
+	paths[4] = NULL;
+	clawt_daemon_matrix_forget_files(secrets, paths);
+
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+	assert_file_is(victim, "victim");
+	assert_file_is(foreign, "foreign");
+	g_assert_false(g_file_test(ours, G_FILE_TEST_EXISTS));
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * A sign-in still being written when its integration is removed. The
+ * remove's forget runs first and finds nothing; then the worker writes
+ * both files and the callback finds no integration. Those files are
+ * named by nothing and would never go: the callback forgets them.
+ */
+static void
+test_a_remove_during_a_store_leaves_nothing(void)
+{
+	Fixture fixture;
+	ClawtMatrixLogin *session;
+	StoreWait wait;
+	g_autofree gchar *endpoint = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	JsonNode *reply;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	endpoint = g_strdup_printf("%s/token", fixture.base);
+	secrets = g_build_filename(fixture.dir, "secrets", NULL);
+	token = g_build_filename(secrets, "home-matrix-token", NULL);
+	side = g_strdup_printf("%s.refresh", token);
+
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->access_token = g_strdup("syt_LATE_477");
+	session->refresh_token = g_strdup(SECRET_REFRESH);
+	session->expires_at = 1;
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_set_delay_ms(400);
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, endpoint,
+	                                "cid_477", fixture.base, on_store_done,
+	                                &wait);
+	clawt_matrix_login_free(session);
+
+	reply = ask(&fixture, "integration.remove",
+	            clawt_ipc_payload_new("name", "home", NULL));
+	json_node_unref(reply);
+	g_assert_false(wait.done);
+
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	clawt_daemon_matrix_store_set_delay_ms(0);
+	g_assert_false(wait.ok);
+	g_assert_error(wait.error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+	assert_files_gone(fixture.context, token, side);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	fixture_teardown(&fixture);
+}
+
+/* A password login for "home" (or @agent_id's file), waited for. */
+static gchar *
+store_password(Fixture *fixture, const gchar *agent_id, const gchar *token,
+               gboolean expect_ok)
+{
+	ClawtMatrixLogin *session;
+	StoreWait wait;
+	gchar *path;
+
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->access_token = g_strdup(token);
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture->daemon, "home", agent_id,
+	                                fixture->base, session, NULL, NULL, NULL,
+	                                on_store_done, &wait);
+	clawt_matrix_login_free(session);
+
+	while (!wait.done)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_assert_cmpint(wait.ok, ==, expect_ok);
+	path = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+
+	return path;
+}
+
+/*
+ * The sidecar write fails after the access file was written: a
+ * directory stands where the sidecar goes, so the rename onto it fails.
+ * The config still names this file for the previous login, so the file
+ * goes back to the previous login's bytes. With no previous file, the
+ * new one is removed.
+ */
+static void
+test_a_failed_sidecar_puts_the_access_file_back(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *fresh = NULL;
+	g_autoptr(GError) error = NULL;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	token = store_password(&fixture, NULL, "syt_OLD_477", TRUE);
+	side = g_strdup_printf("%s.refresh", token);
+	g_assert_cmpint(g_mkdir(side, 0700), ==, 0);
+
+	store_expired_oidc(&fixture, NULL, "syt_NEW_477", &wait);
+	g_assert_false(wait.ok);
+	g_assert_nonnull(wait.error);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	assert_file_is(token, "syt_OLD_477");
+
+	/* No previous file: the new one does not stay. */
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "researcher", &error));
+	g_assert_no_error(error);
+	fresh = g_build_filename(fixture.dir, "secrets",
+	                         "home-researcher-matrix-token", NULL);
+	{
+		g_autofree gchar *fresh_side = g_strdup_printf("%s.refresh",
+		                                               fresh);
+
+		g_assert_cmpint(g_mkdir(fresh_side, 0700), ==, 0);
+	}
+	store_expired_oidc(&fixture, "researcher", "syt_FRESH_477", &wait);
+	g_assert_false(wait.ok);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	g_assert_false(g_file_test(fresh, G_FILE_TEST_EXISTS));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A login with no refresh half must remove the old sidecar. When that
+ * removal fails (a directory stands there), the old sidecar would renew
+ * the old account over this login, so the store fails and the access
+ * file goes back to the previous bytes.
+ */
+static void
+test_a_failed_sidecar_unlink_fails_the_store(void)
+{
+	Fixture fixture;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *again = NULL;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	token = store_password(&fixture, NULL, "syt_OLD_477", TRUE);
+	side = g_strdup_printf("%s.refresh", token);
+	g_assert_cmpint(g_mkdir(side, 0700), ==, 0);
+	again = store_password(&fixture, NULL, "syt_NEW_477", FALSE);
+	assert_file_is(token, "syt_OLD_477");
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Crash leftovers: "<x>-matrix-token.tmp-XXXXXX" and the sidecar's own
+ * are removed; a temporary of some other file, a token itself, and a
+ * symlink with a leftover's name stay.
+ */
+static void
+test_stray_temporaries_are_swept(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *stray = NULL;
+	g_autofree gchar *stray_side = NULL;
+	g_autofree gchar *other_tmp = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *link = NULL;
+	g_autofree gchar *target = NULL;
+	g_autoptr(GError) error = NULL;
+
+	dir = g_dir_make_tmp("clawt-matrix-sweep-XXXXXX", &error);
+	g_assert_no_error(error);
+	stray = g_build_filename(dir, "home-matrix-token.tmp-Ab12Cd", NULL);
+	stray_side = g_build_filename(dir,
+	                              "home-matrix-token.refresh.tmp-Xy34Zw",
+	                              NULL);
+	other_tmp = g_build_filename(dir, "config.yaml.tmp-Qr56St", NULL);
+	token = g_build_filename(dir, "home-matrix-token", NULL);
+	link = g_build_filename(dir, "work-matrix-token.tmp-Lk78Mn", NULL);
+	target = g_build_filename(dir, "target", NULL);
+	put_file(stray, "half-written");
+	put_file(stray_side, "{");
+	put_file(other_tmp, "not ours");
+	put_file(token, "syt_KEEP_477");
+	put_file(target, "target");
+	g_assert_cmpint(symlink(target, link), ==, 0);
+
+	g_assert_cmpuint(clawt_daemon_matrix_sweep_temporaries(dir), ==, 2);
+	g_assert_false(g_file_test(stray, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(stray_side, G_FILE_TEST_EXISTS));
+	assert_file_is(other_tmp, "not ours");
+	assert_file_is(token, "syt_KEEP_477");
+	g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * The config names /elsewhere/home-matrix-token. secrets.dir holds an
+ * unrelated expired home-matrix-token with its sidecar: same basename,
+ * not the named file. It must not be refreshed.
+ */
+static void
+test_refresh_compares_whole_paths(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *elsewhere = NULL;
+	const gchar *paths[2];
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	secrets = g_path_get_dirname(token);
+	elsewhere = g_build_filename(fixture.dir, "elsewhere",
+	                             "home-matrix-token", NULL);
+	paths[0] = elsewhere;
+	paths[1] = NULL;
+	posts = fixture.token_posts;
+	refresh_and_join(&fixture, secrets, paths, &refresh);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1717,6 +2145,22 @@ main(int argc, char **argv)
 	                test_a_refresh_in_flight_loses_to_a_sign_in);
 	g_test_add_func("/matrix/sso/refresh-oversize",
 	                test_an_oversize_refresh_answer_is_refused);
+	g_test_add_func("/matrix/sso/remove-spares-outside-file",
+	                test_remove_spares_a_file_outside_secrets);
+	g_test_add_func("/matrix/sso/remove-spares-shared-file",
+	                test_remove_spares_a_file_another_integration_names);
+	g_test_add_func("/matrix/sso/forget-refuses-links-and-escapes",
+	                test_forget_refuses_links_and_escapes);
+	g_test_add_func("/matrix/sso/remove-during-store",
+	                test_a_remove_during_a_store_leaves_nothing);
+	g_test_add_func("/matrix/sso/failed-sidecar-rolls-back",
+	                test_a_failed_sidecar_puts_the_access_file_back);
+	g_test_add_func("/matrix/sso/failed-unlink-fails-store",
+	                test_a_failed_sidecar_unlink_fails_the_store);
+	g_test_add_func("/matrix/sso/stray-temporaries-swept",
+	                test_stray_temporaries_are_swept);
+	g_test_add_func("/matrix/sso/refresh-whole-paths",
+	                test_refresh_compares_whole_paths);
 
 	return g_test_run();
 }

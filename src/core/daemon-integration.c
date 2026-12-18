@@ -277,7 +277,8 @@ clawt_daemon_handle_integration(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        clawt_daemon_matrix_forget_async((const gchar *const *)matrix_paths);
+        clawt_daemon_matrix_forget_async(self,
+                                         (const gchar *const *)matrix_paths);
 
         if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
                                                  name, &error))

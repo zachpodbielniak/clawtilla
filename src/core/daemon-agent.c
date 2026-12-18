@@ -1797,6 +1797,7 @@ typedef struct {
     gchar           *agent_id;
     gchar           *computer_detail;
     gchar          **matrix_paths;     /* unlinked after a successful reap */
+    GWeakRef         daemon;           /* for the forget's config check */
 } AgentRemoveAnswer;
 
 static void
@@ -1814,6 +1815,7 @@ agent_remove_answer_free(gpointer data)
     g_free(answer->agent_id);
     g_free(answer->computer_detail);
     g_strfreev(answer->matrix_paths);
+    g_weak_ref_clear(&answer->daemon);
     g_free(answer);
 }
 
@@ -1870,9 +1872,13 @@ on_agent_files_purged(gboolean      ok,
      * leaves the agent, so the tokens stay. The ordinary agent.remove
      * path unlinks before this callback and leaves the pointer NULL.
      */
-    if (ok)
-        clawt_daemon_matrix_forget_async(
-            (const gchar *const *)answer->matrix_paths);
+    if (ok) {
+        g_autoptr(ClawtDaemon) self = g_weak_ref_get(&answer->daemon);
+
+        if (self != NULL)
+            clawt_daemon_matrix_forget_async(
+                self, (const gchar *const *)answer->matrix_paths);
+    }
 
     clawt_ipc_pending_respond(
         g_steal_pointer(&answer->pending),
@@ -2983,6 +2989,7 @@ clawt_daemon_handle_agent(
                     answer->request = json_node_ref(request);
                     answer->agent_id = g_strdup(agent_id);
                     answer->matrix_paths = g_steal_pointer(&matrix_paths);
+                    g_weak_ref_init(&answer->daemon, self);
 
                     if (!clawt_daemon_ephemeral_reap_later(
                             self, NULL, agent_id, TRUE, on_agent_files_purged,
@@ -3002,7 +3009,7 @@ clawt_daemon_handle_agent(
                     return clawt_ipc_error_new(request, error->code,
                                                error->message);
                 clawt_daemon_matrix_forget_async(
-                    (const gchar *const *)matrix_paths);
+                    self, (const gchar *const *)matrix_paths);
                 return agent_remove_frame(request, agent_id, NULL, "removed",
                                           FALSE);
             }
@@ -3133,7 +3140,7 @@ clawt_daemon_handle_agent(
              * integration file is not in this list.
              */
             clawt_daemon_matrix_forget_async(
-                (const gchar *const *)matrix_paths);
+                self, (const gchar *const *)matrix_paths);
 
         /*
          * Without remove_files the agent's state directory -- its
