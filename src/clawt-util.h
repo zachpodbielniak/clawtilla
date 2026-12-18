@@ -71,6 +71,10 @@ gboolean clawt_ensure_dir(const gchar  *path,
  *
  * Writes a file by creating a temporary alongside it and renaming, so a
  * crash or a full disk leaves the original intact rather than truncated.
+ * The temporary has a unique name (g_mkstemp() in the same directory), is
+ * given @mode before any byte is written, and is fsync()ed before the
+ * rename, so two threads of one process writing the same path never share
+ * a temporary and each rename puts one whole file in place.
  *
  * Returns: %TRUE on success
  */

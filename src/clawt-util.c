@@ -125,6 +125,33 @@ clawt_ensure_dir(const gchar *path, gint mode, GError **error)
     return TRUE;
 }
 
+/* Write the whole buffer. A short write is retried; EINTR is not an error. */
+static gboolean
+write_fd_all(gint fd, const gchar *contents, gsize to_write, const gchar *path,
+             GError **error)
+{
+    gsize done = 0;
+
+    while (done < to_write) {
+        gssize n = write(fd, contents + done, to_write - done);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+
+        if (n <= 0) {
+            gint saved = errno;
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not write %s: %s", path, g_strerror(saved));
+            return FALSE;
+        }
+
+        done += (gsize)n;
+    }
+
+    return TRUE;
+}
+
 gboolean
 clawt_write_file_atomic(const gchar  *path,
                         const gchar  *contents,
@@ -137,6 +164,8 @@ clawt_write_file_atomic(const gchar  *path,
     g_autofree gchar *tmp_path = NULL;
     g_autofree gchar *backup_path = NULL;
     gsize to_write;
+    gint fd;
+    gint saved;
 
     g_return_val_if_fail(path != NULL, FALSE);
     g_return_val_if_fail(contents != NULL, FALSE);
@@ -144,18 +173,55 @@ clawt_write_file_atomic(const gchar  *path,
     expanded = clawt_expand_path(path);
     to_write = (length < 0) ? strlen(contents) : (gsize)length;
 
-    tmp_path = g_strdup_printf("%s.tmp-%d", expanded, (int)getpid());
+    /*
+     * The previous name was path.tmp-<pid>. The daemon and a worker
+     * share a pid, so two writers of the same file used one temporary
+     * and one of them lost. g_mkstemp picks a name nothing else has.
+     * g_file_set_contents is not used here: it would rename through a
+     * second temporary, and the render-queue land hook keys off that
+     * rename in write_temporary().
+     */
+    tmp_path = g_strdup_printf("%s.tmp-XXXXXX", expanded);
+    fd = g_mkstemp(tmp_path);
 
-    if (!g_file_set_contents(tmp_path, contents, (gssize)to_write, error)) {
-        g_prefix_error(error, "writing %s: ", tmp_path);
+    if (fd < 0) {
+        saved = errno;
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s: %s", expanded, g_strerror(saved));
         return FALSE;
     }
 
-    if (g_chmod(tmp_path, mode) != 0) {
+    if (fchmod(fd, (mode_t)mode) != 0) {
+        saved = errno;
+        close(fd);
+        g_unlink(tmp_path);
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not set mode %o on %s: %s",
-                    (guint)mode, tmp_path, g_strerror(errno));
+                    (guint)mode, tmp_path, g_strerror(saved));
+        return FALSE;
+    }
+
+    if (to_write > 0 &&
+        !write_fd_all(fd, contents, to_write, tmp_path, error)) {
+        close(fd);
         g_unlink(tmp_path);
+        return FALSE;
+    }
+
+    if (fsync(fd) != 0) {
+        saved = errno;
+        close(fd);
+        g_unlink(tmp_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not write %s: %s", tmp_path, g_strerror(saved));
+        return FALSE;
+    }
+
+    if (close(fd) != 0) {
+        saved = errno;
+        g_unlink(tmp_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not write %s: %s", tmp_path, g_strerror(saved));
         return FALSE;
     }
 
@@ -201,11 +267,35 @@ write_temporary(const gchar *expanded, const gchar *contents, gsize length,
                 gint mode, GError **error)
 {
     g_autofree gchar *tmp_path = NULL;
+    gint fd;
+    gint saved;
 
-    tmp_path = g_strdup_printf("%s.tmp-%d", expanded, (int)getpid());
+    /*
+     * The empty file from g_mkstemp is replaced by g_file_set_contents,
+     * which renames onto a name containing ".tmp-". The render-queue
+     * land hook recognises that rename. A direct write here would not.
+     */
+    tmp_path = g_strdup_printf("%s.tmp-XXXXXX", expanded);
+    fd = g_mkstemp(tmp_path);
+
+    if (fd < 0) {
+        saved = errno;
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s: %s", expanded, g_strerror(saved));
+        return NULL;
+    }
+
+    if (close(fd) != 0) {
+        saved = errno;
+        g_unlink(tmp_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s: %s", expanded, g_strerror(saved));
+        return NULL;
+    }
 
     if (!g_file_set_contents(tmp_path, contents, (gssize)length, error)) {
         g_prefix_error(error, "writing %s: ", tmp_path);
+        g_unlink(tmp_path);
         return NULL;
     }
 
