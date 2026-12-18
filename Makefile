@@ -1736,7 +1736,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1763,6 +1763,16 @@ $(OUTDIR)/test-gtk-roster: tests/integration/test-gtk-roster.c $(GTK_SOURCES) $(
 
 test-gtk-roster: $(OUTDIR)/test-gtk-roster
 	$(OUTDIR)/test-gtk-roster
+
+# Decision rows and toasts drawn as text, never markup (VENTURE #476):
+# needs a display, never a daemon.
+$(OUTDIR)/test-gtk-markup: tests/integration/test-gtk-markup.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
+		$(filter-out $(GTK_SRCDIR)/main.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-markup: $(OUTDIR)/test-gtk-markup
+	$(OUTDIR)/test-gtk-markup
 else
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2
@@ -1772,6 +1782,9 @@ test-gtk-face:
 	@exit 1
 test-gtk-roster:
 	@echo 'GTK roster test requires gtk4-devel and libadwaita-devel.' >&2
+	@exit 1
+test-gtk-markup:
+	@echo 'GTK markup test requires gtk4-devel and libadwaita-devel.' >&2
 	@exit 1
 endif
 

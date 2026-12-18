@@ -409,6 +409,23 @@ on_dialog_closed_toast(AdwDialog *dialog, gpointer user_data)
                     pending_toast_free);
 }
 
+/*
+ * A toast, as text.  AdwToast reads its title as Pango markup unless
+ * told not to, and a toast says whatever a reply said: a daemon error
+ * quoting an agent's words, a refusal from a Matrix peer's homeserver
+ * (VENTURE #476).  Every toast this window shows is made here.
+ */
+AdwToast *
+clawt_gtk_toast_new(const gchar *text)
+{
+    AdwToast *toast = adw_toast_new("");
+
+    adw_toast_set_use_markup(toast, FALSE);
+    adw_toast_set_title(toast, text != NULL ? text : "");
+
+    return toast;
+}
+
 void
 clawt_window_toast(ClawtWindow *self, const gchar *text)
 {
@@ -457,13 +474,13 @@ clawt_window_toast(ClawtWindow *self, const gchar *text)
 
         if (ADW_IS_PREFERENCES_DIALOG(dialog)) {
             adw_preferences_dialog_add_toast(ADW_PREFERENCES_DIALOG(dialog),
-                                             adw_toast_new(text));
+                                             clawt_gtk_toast_new(text));
             return;
         }
 
         if (own != NULL) {
             adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(own),
-                                        adw_toast_new(text));
+                                        clawt_gtk_toast_new(text));
             return;
         }
 
@@ -493,7 +510,7 @@ clawt_window_toast(ClawtWindow *self, const gchar *text)
     if (where == NULL)
         return;
 
-    adw_toast_overlay_add_toast(where, adw_toast_new(text));
+    adw_toast_overlay_add_toast(where, clawt_gtk_toast_new(text));
 }
 
 JsonNode *

@@ -22,6 +22,31 @@
 /*
  * The operator answers, and the daemon routes it back to whoever asked.
  */
+/*
+ * A decision row's question and its "going ahead with" line, as text.
+ *
+ * Everything in them was written by somebody else: an agent's question,
+ * its default and reason, or -- on a Matrix verification card -- a user
+ * id a homeserver minted (VENTURE #476).  AdwPreferencesRow parses its
+ * title as Pango markup unless told not to, so a peer id like
+ * `@x <span size="1">...` drew whatever it liked over the emoji the
+ * operator was comparing.  Markup is off before either line is set.
+ */
+void
+clawt_gtk_decision_row_set_text(GtkWidget   *row,
+                                const gchar *question,
+                                const gchar *going)
+{
+    g_return_if_fail(ADW_IS_EXPANDER_ROW(row));
+
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
+                                  question != NULL ? question : "");
+
+    if (going != NULL)
+        adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(row), going);
+}
+
 static void
 on_decision_answer(GtkButton *button, gpointer user_data)
 {
@@ -573,17 +598,15 @@ refresh_decisions_once(ClawtWindow *self)
             g_autofree gchar *asked = clawt_decision_question_text(
                 clawt_json_string(decision, "question", ""),
                 is_rebuild ? loses : NULL);
+            g_autofree gchar *going = NULL;
 
-            adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), asked);
-        }
+            if (fallback != NULL)
+                going = (reason != NULL && *reason != '\0')
+                    ? g_strdup_printf("Going ahead with: %s \xe2\x80\x94 %s",
+                                      fallback, reason)
+                    : g_strdup_printf("Going ahead with: %s", fallback);
 
-        if (fallback != NULL) {
-            g_autofree gchar *going = (reason != NULL && *reason != '\0')
-                ? g_strdup_printf("Going ahead with: %s \xe2\x80\x94 %s",
-                                  fallback, reason)
-                : g_strdup_printf("Going ahead with: %s", fallback);
-
-            adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(row), going);
+            clawt_gtk_decision_row_set_text(row, asked, going);
         }
 
         if (clawt_json_boolean(decision, "urgent", FALSE))

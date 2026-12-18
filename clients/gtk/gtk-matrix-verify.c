@@ -15,10 +15,11 @@
  *
  * Every request here is asynchronous: start and bootstrap wait for the
  * agent and its homeserver, and the window's own loop is never held for
- * them.  The password is cleared from its row and wiped from this
- * client's copy as it is sent; the recovery key comes back once, in the
- * bootstrap's answer, and is shown in a dialog that is the only copy
- * this client ever has.
+ * them.  The password is cleared from its row and this client's copy of
+ * it wiped as it is sent; the recovery key comes back once, in the
+ * bootstrap's answer, and is shown in a dialog.  Neither is wiped
+ * everywhere it has been: GTK's entry and label buffers and json-glib's
+ * nodes are freed as they are (docs/ipc-protocol.org).
  */
 
 #include "clawt-window-private.h"
@@ -419,7 +420,14 @@ send_bootstrap(GtkWidget *group, gboolean reset)
 		json_builder_get_root(builder), NULL, on_bootstrapped,
 		panel_request_new(self, group, agent));
 
-	/* Entered once: no copy stays in this client, nor in the row. */
+	/*
+	 * Entered once.  This copy is wiped and the row emptied; the
+	 * request's serialised line is wiped by ClawtClient once written.
+	 * Two copies are not reachable from here and are freed unwiped: the
+	 * JSON node the request was built from, and whatever the entry's
+	 * buffer had allocated (docs/ipc-protocol.org, "What the daemon
+	 * cannot wipe").
+	 */
 	explicit_bzero(password, strlen(password));
 	gtk_editable_set_text(GTK_EDITABLE(panel->password_row), "");
 }
@@ -487,7 +495,14 @@ clawt_gtk_matrix_verify_group(ClawtWindow *self)
 		"cross-signing. The comparison itself is a card in Decisions: "
 		"match the emoji there.");
 
+	/*
+	 * Markup off on every row, constant titles included: a row whose
+	 * text is ever set from a reply must never parse it, and one rule
+	 * for all of them is the rule nobody forgets (VENTURE #476).
+	 */
 	panel->agent_row = clawt_gtk_combo_row_new();
+	adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(panel->agent_row),
+	                                   FALSE);
 	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(panel->agent_row),
 	                              "Agent");
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
@@ -514,12 +529,16 @@ clawt_gtk_matrix_verify_group(ClawtWindow *self)
 	g_signal_connect(panel->start, "clicked", G_CALLBACK(on_start), group);
 
 	panel->password_row = adw_password_entry_row_new();
+	adw_preferences_row_set_use_markup(
+		ADW_PREFERENCES_ROW(panel->password_row), FALSE);
 	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(panel->password_row),
 	                              "Account password (for cross-signing)");
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
 	                          panel->password_row);
 
 	panel->reset_row = adw_switch_row_new();
+	adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(panel->reset_row),
+	                                   FALSE);
 	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(panel->reset_row),
 	                              "Replace existing cross-signing keys");
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),

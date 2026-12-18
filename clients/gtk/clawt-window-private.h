@@ -2031,6 +2031,21 @@ clawt_gtk_find_integration(JsonNode *reply, const gchar *name);
 void
 clawt_gtk_refresh_settings_integrations(ClawtWindow *self);
 
+/* ── Plain text where markup is the default (VENTURE #476) ──────── */
+
+/*
+ * A decision row's question and "going ahead with" line, with Pango
+ * markup off (gtk-decisions.c).
+ */
+void
+clawt_gtk_decision_row_set_text(GtkWidget   *row,
+                                const gchar *question,
+                                const gchar *going);
+
+/* A toast whose title is text, never markup (clawt-window.c). */
+AdwToast *
+clawt_gtk_toast_new(const gchar *text);
+
 /* ── Defined in gtk-matrix-verify.c: Matrix device verification ──── */
 
 /*
