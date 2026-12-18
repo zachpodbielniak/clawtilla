@@ -184,6 +184,67 @@ clawt_http_send_and_read_finish(
 );
 
 /**
+ * ClawtHttpWipe:
+ * @CLAWT_HTTP_WIPE_RESPONSE: a response body, when its last holder lets go
+ * @CLAWT_HTTP_WIPE_GROWTH: a response buffer outgrown while it was read
+ * @CLAWT_HTTP_WIPE_REQUEST: a request body (a form, a JSON login)
+ * @CLAWT_HTTP_WIPE_REDIRECT_LINE: a loopback redirect's request line
+ * @CLAWT_HTTP_WIPE_N: the number of kinds
+ *
+ * What a wipe was for.  Counted per kind, so a test can tell that the
+ * copy it cares about was the one wiped.
+ */
+typedef enum {
+	CLAWT_HTTP_WIPE_RESPONSE = 0,
+	CLAWT_HTTP_WIPE_GROWTH,
+	CLAWT_HTTP_WIPE_REQUEST,
+	CLAWT_HTTP_WIPE_REDIRECT_LINE,
+	CLAWT_HTTP_WIPE_N
+} ClawtHttpWipe;
+
+/**
+ * clawt_http_wipe:
+ * @data: (nullable): bytes that held a secret
+ * @length: how many
+ * @kind: what they were
+ *
+ * Zeroes @length bytes at @data in a way the compiler may not drop, and
+ * counts it under @kind.  Does not free.
+ */
+void
+clawt_http_wipe(
+	gpointer      data,
+	gsize         length,
+	ClawtHttpWipe kind
+);
+
+/**
+ * clawt_http_wipe_count:
+ * @kind: a kind of wipe
+ *
+ * Returns: how many wipes of @kind this process has done
+ */
+guint
+clawt_http_wipe_count(ClawtHttpWipe kind);
+
+/**
+ * clawt_http_secret_bytes_new_take:
+ * @data: (transfer full) (nullable): a request body that carries a secret
+ * @length: its length
+ *
+ * Wraps @data for soup_message_set_request_body_from_bytes(): the bytes
+ * are wiped (%CLAWT_HTTP_WIPE_REQUEST) and freed when libsoup drops the
+ * last reference, after the request is sent.
+ *
+ * Returns: (transfer full): the bytes
+ */
+GBytes *
+clawt_http_secret_bytes_new_take(
+	gchar *data,
+	gsize  length
+);
+
+/**
  * clawt_http_send_and_read_bounded_async:
  * @session: the session to send on
  * @message: the message to send

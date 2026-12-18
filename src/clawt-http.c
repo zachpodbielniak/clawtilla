@@ -231,6 +231,72 @@ clawt_http_send_and_read_finish(
 	return (GBytes *)g_steal_pointer(&body);
 }
 
+/* ── Wiping secrets ──────────────────────────────────────────────── */
+
+/* How many wipes of each kind this process has done: for the tests. */
+static gint wipe_counts[CLAWT_HTTP_WIPE_N];
+
+void
+clawt_http_wipe(
+	gpointer      data,
+	gsize         length,
+	ClawtHttpWipe kind
+){
+	if (data != NULL && length > 0)
+		memset((void *volatile)data, 0, length);
+
+	if ((guint)kind < CLAWT_HTTP_WIPE_N)
+		g_atomic_int_inc(&wipe_counts[kind]);
+}
+
+guint
+clawt_http_wipe_count(ClawtHttpWipe kind)
+{
+	if ((guint)kind >= CLAWT_HTTP_WIPE_N)
+		return 0;
+
+	return (guint)g_atomic_int_get(&wipe_counts[kind]);
+}
+
+/* A buffer the caller gave away, wiped as @kind and freed on the last unref. */
+typedef struct {
+	gpointer      data;
+	gsize         len;
+	ClawtHttpWipe kind;
+} WipedBuffer;
+
+static void
+wiped_buffer_free(gpointer user_data)
+{
+	WipedBuffer *buffer = user_data;
+
+	clawt_http_wipe(buffer->data, buffer->len, buffer->kind);
+	g_free(buffer->data);
+	g_free(buffer);
+}
+
+static GBytes *
+wiped_bytes_new_take(gpointer data, gsize length, ClawtHttpWipe kind)
+{
+	WipedBuffer *buffer = g_new0(WipedBuffer, 1);
+
+	buffer->data = data;
+	buffer->len = length;
+	buffer->kind = kind;
+
+	return g_bytes_new_with_free_func(data != NULL ? data : "", length,
+	                                  wiped_buffer_free, buffer);
+}
+
+GBytes *
+clawt_http_secret_bytes_new_take(
+	gchar *data,
+	gsize  length
+){
+	return wiped_bytes_new_take(data, data != NULL ? length : 0,
+	                            CLAWT_HTTP_WIPE_REQUEST);
+}
+
 /* ── Bounded response bodies ─────────────────────────────────────── */
 
 /* One read at a time; the last read asks only for what fits plus one. */
@@ -240,30 +306,22 @@ clawt_http_send_and_read_finish(
  * BoundedRead:
  *
  * The state of one clawt_http_send_and_read_bounded_async(), kept as the
- * task data.  @body grows to at most max_bytes + 1: the one byte past the
- * limit is how an undeclared body is known to be too large.
+ * task data.  @buf is managed here rather than in a GByteArray: a
+ * GByteArray grows by realloc(), which frees the old block -- part of a
+ * token answer -- without wiping it.  Here a bigger block is allocated,
+ * the bytes copied, and the old block wiped before it is freed.  @buf
+ * never holds more than max_bytes + 1 bytes; the one byte past the limit
+ * is how an undeclared body is known to be too large.
  */
 typedef struct {
 	SoupMessage  *message;
 	GInputStream *stream;
-	GByteArray   *body;
+	guint8       *buf;
+	gsize         cap;
 	gsize         filled;
 	gsize         max_bytes;
 	gint          io_priority;
 } BoundedRead;
-
-/* The body may be a token response, so it is wiped before it is freed. */
-static void
-wipe_byte_array(GByteArray *array)
-{
-	if (array == NULL)
-		return;
-
-	if (array->len > 0)
-		memset((void *volatile)array->data, 0, array->len);
-
-	g_byte_array_unref(array);
-}
 
 static void
 bounded_read_free(gpointer data)
@@ -272,26 +330,47 @@ bounded_read_free(gpointer data)
 
 	g_clear_object(&read->message);
 	g_clear_object(&read->stream);
-	g_clear_pointer(&read->body, wipe_byte_array);
+
+	if (read->buf != NULL) {
+		clawt_http_wipe(read->buf, read->cap, CLAWT_HTTP_WIPE_RESPONSE);
+		g_free(read->buf);
+	}
+
 	g_free(read);
 }
 
-/* The bytes handed to the caller own a buffer that is wiped on the last unref. */
-typedef struct {
-	guint8 *data;
-	gsize   len;
-} WipedBuffer;
-
+/*
+ * Makes room for @want more bytes, up to max_bytes + 1 in all.  The old
+ * block is wiped (CLAWT_HTTP_WIPE_GROWTH) before it is freed.
+ */
 static void
-wiped_buffer_free(gpointer data)
+bounded_reserve(BoundedRead *read, gsize want)
 {
-	WipedBuffer *buffer = data;
+	gsize need = read->filled + want;
+	gsize cap;
+	guint8 *bigger;
 
-	if (buffer->data != NULL && buffer->len > 0)
-		memset((void *volatile)buffer->data, 0, buffer->len);
+	if (need <= read->cap)
+		return;
 
-	g_free(buffer->data);
-	g_free(buffer);
+	cap = read->cap > 0 ? read->cap : BOUNDED_CHUNK;
+
+	while (cap < need)
+		cap *= 2;
+
+	if (cap > read->max_bytes + 1)
+		cap = read->max_bytes + 1;
+
+	bigger = g_malloc(cap);
+
+	if (read->buf != NULL) {
+		memcpy(bigger, read->buf, read->filled);
+		clawt_http_wipe(read->buf, read->cap, CLAWT_HTTP_WIPE_GROWTH);
+		g_free(read->buf);
+	}
+
+	read->buf = bigger;
+	read->cap = cap;
 }
 
 /*
@@ -320,9 +399,9 @@ bounded_return_too_large(GTask *task, BoundedRead *read)
 static void bounded_read_more(GTask *task);
 
 /*
- * The body array is grown before each read and the read lands in its
- * tail, so the bytes are never copied and nothing outside @body ever
- * holds them.  @filled is how much of the array is real.
+ * Each read lands in the tail of @buf.  Apart from libsoup's own
+ * socket buffers, which this cannot reach, @buf is the only copy, and
+ * it is handed over (wiped on the last unref) or wiped here.
  */
 static void
 on_bounded_bytes(
@@ -333,8 +412,10 @@ on_bounded_bytes(
 	g_autoptr(GTask) task = user_data;
 	BoundedRead *read = g_task_get_task_data(task);
 	GError *error = NULL;
-	WipedBuffer *buffer;
 	gssize got;
+	gpointer body;
+	gsize length;
+	GBytes *whole;
 
 	got = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
 
@@ -346,19 +427,21 @@ on_bounded_bytes(
 
 	read->filled += (gsize)got;
 
-	/* End of the body: hand it over, in a buffer that is wiped on free. */
+	/* End of the body: hand the block over; it is wiped on the last unref. */
 	if (got == 0) {
 		g_input_stream_close_async(read->stream, read->io_priority, NULL,
 		                           NULL, NULL);
-		g_byte_array_set_size(read->body, (guint)read->filled);
-		buffer = g_new0(WipedBuffer, 1);
-		buffer->len = read->filled;
-		buffer->data = g_byte_array_steal(read->body, NULL);
+		body = read->buf;
+		length = read->cap;
+		read->buf = NULL;
+		read->cap = 0;
+		whole = wiped_bytes_new_take(body, length, CLAWT_HTTP_WIPE_RESPONSE);
+
+		/* The caller sees the body; the whole block is wiped with it. */
 		g_task_return_pointer(task,
-		                      g_bytes_new_with_free_func(
-		                          buffer->data, buffer->len,
-		                          wiped_buffer_free, buffer),
+		                      g_bytes_new_from_bytes(whole, 0, read->filled),
 		                      (GDestroyNotify)g_bytes_unref);
+		g_bytes_unref(whole);
 		return;
 	}
 
@@ -382,9 +465,9 @@ bounded_read_more(GTask *task)
 	if (want > BOUNDED_CHUNK)
 		want = BOUNDED_CHUNK;
 
-	g_byte_array_set_size(read->body, (guint)(read->filled + want));
-	g_input_stream_read_async(read->stream, read->body->data + read->filled,
-	                          want, read->io_priority,
+	bounded_reserve(read, want);
+	g_input_stream_read_async(read->stream, read->buf + read->filled, want,
+	                          read->io_priority,
 	                          g_task_get_cancellable(task),
 	                          on_bounded_bytes, task);
 }
@@ -451,7 +534,6 @@ clawt_http_send_and_read_bounded_async(
 
 	read = g_new0(BoundedRead, 1);
 	read->message = g_object_ref(message);
-	read->body = g_byte_array_new();
 	read->max_bytes = max_bytes;
 	read->io_priority = io_priority;
 	g_task_set_task_data(task, read, bounded_read_free);

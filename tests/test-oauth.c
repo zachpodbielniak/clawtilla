@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "clawt-test-stall.h"
+#include "clawt-http.h"
 
 static gboolean
 integration_enabled(void)
@@ -1248,6 +1249,251 @@ test_an_oversize_token_response_is_refused(void)
     exchange_against_stall(TRUE);
 }
 
+/* A plain client socket to 127.0.0.1:@port that has sent @bytes and waits. */
+static gint
+open_partial(guint16 port, const gchar *bytes)
+{
+    struct sockaddr_in addr;
+    gint fd;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    g_assert_cmpint(fd, >=, 0);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), ==, 0);
+    g_assert_cmpint(send(fd, bytes, strlen(bytes), MSG_NOSIGNAL), ==,
+                    (gssize)strlen(bytes));
+
+    return fd;
+}
+
+/* Runs @context for about @ms milliseconds, whatever happens. */
+static void
+run_for(GMainContext *context, guint ms)
+{
+    gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < until) {
+        while (g_main_context_iteration(context, FALSE))
+            ;
+        g_usleep(5000);
+    }
+}
+
+/*
+ * Sixteen half-sent requests hold every slot. The seventeenth is closed
+ * at once, unread, instead of being kept for its ten seconds. Once the
+ * sixteen go away, a real redirect still completes the wait.
+ */
+static void
+test_connections_past_the_cap_are_closed(void)
+{
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GSocketListener) probe = NULL;
+    g_autoptr(GCancellable) cancel = NULL;
+    RedirectDone done = { 0 };
+    RedirectPeer peer = { 0 };
+    GThread *thread;
+    GSource *watchdog;
+    guint16 port;
+    gint held[16];
+    guint i;
+    guint8 partial[] = "GET /callback?code=late";
+    g_autofree gchar *status = NULL;
+
+    probe = g_socket_listener_new();
+    port = g_socket_listener_add_any_inet_port(probe, NULL, NULL);
+    g_assert_cmpuint(port, !=, 0);
+    g_socket_listener_close(probe);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    watchdog = g_timeout_source_new_seconds(20);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, context);
+
+    cancel = g_cancellable_new();
+    clawt_oauth_await_redirect_async(port, "kept", 60, cancel, on_redirect_done,
+                                     &done);
+
+    /*
+     * One at a time, with the context run between them: the listen
+     * backlog is short, and a connect() past it would block this thread
+     * while nothing accepts.
+     */
+    for (i = 0; i < G_N_ELEMENTS(held); i++) {
+        held[i] = open_partial(port, "GET /callback?co");
+        run_for(context, 20);
+    }
+
+    /* Every one of the sixteen accepted and reading before the next. */
+    run_for(context, 300);
+
+    peer.port = port;
+    peer.context = context;
+    peer.bytes = partial;
+    peer.length = sizeof(partial) - 1;
+    thread = g_thread_new("over-cap", redirect_peer_thread, &peer);
+    while (!g_atomic_int_get(&peer.done))
+        g_main_context_iteration(context, TRUE);
+    g_thread_join(thread);
+    g_assert_true(g_atomic_int_get(&peer.closed));
+    g_assert_false(done.done);
+
+    for (i = 0; i < G_N_ELEMENTS(held); i++)
+        close(held[i]);
+
+    /* The listener sees each close and frees the slot. */
+    run_for(context, 300);
+
+    status = hit_redirect(context, port, "/callback?code=good&state=kept");
+    g_assert_nonnull(status);
+    g_assert_nonnull(strstr(status, " 200 "));
+    while (!done.done)
+        g_main_context_iteration(context, TRUE);
+    g_assert_no_error(done.error);
+    g_assert_cmpstr(done.code, ==, "good");
+    g_free(done.code);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
+/*
+ * The request line held the authorization code. It is wiped when the
+ * connection's last reference goes, not only freed.
+ */
+static void
+test_the_redirect_line_is_wiped(void)
+{
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GSocketListener) probe = NULL;
+    g_autoptr(GCancellable) cancel = NULL;
+    RedirectDone done = { 0 };
+    GSource *watchdog;
+    guint16 port;
+    guint before;
+    g_autofree gchar *status = NULL;
+
+    probe = g_socket_listener_new();
+    port = g_socket_listener_add_any_inet_port(probe, NULL, NULL);
+    g_assert_cmpuint(port, !=, 0);
+    g_socket_listener_close(probe);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    watchdog = g_timeout_source_new_seconds(20);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, context);
+
+    before = clawt_http_wipe_count(CLAWT_HTTP_WIPE_REDIRECT_LINE);
+    cancel = g_cancellable_new();
+    clawt_oauth_await_redirect_async(port, "kept", 60, cancel, on_redirect_done,
+                                     &done);
+    status = hit_redirect(context, port, "/callback?code=secret&state=kept");
+    g_assert_nonnull(status);
+    while (!done.done)
+        g_main_context_iteration(context, TRUE);
+    g_assert_cmpstr(done.code, ==, "secret");
+    g_free(done.code);
+    run_for(context, 200);
+    g_assert_cmpuint(clawt_http_wipe_count(CLAWT_HTTP_WIPE_REDIRECT_LINE), >,
+                     before);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
+typedef struct {
+    gboolean  done;
+    GBytes   *body;
+    GError   *error;
+} BoundedWait;
+
+static void
+on_bounded_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    BoundedWait *wait = user_data;
+
+    (void)source;
+    wait->body = clawt_http_send_and_read_bounded_finish(result, &wait->error);
+    wait->done = TRUE;
+}
+
+static void
+serve_big(SoupServer *server, SoupServerMessage *message, const char *path,
+          GHashTable *query, gpointer user_data)
+{
+    gchar *body;
+
+    (void)server;
+    (void)path;
+    (void)query;
+    (void)user_data;
+    body = g_malloc(200 * 1024);
+    memset(body, 't', 200 * 1024);
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_TAKE, body, 200 * 1024);
+}
+
+/*
+ * A 200 KiB answer outgrows the reader's first block several times.
+ * Each outgrown block held part of the answer, and each is wiped before
+ * it is freed; so is the last block, when the caller lets go of it.
+ */
+static void
+test_the_bounded_reader_wipes_what_it_outgrows(void)
+{
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(SoupSession) session = NULL;
+    g_autoptr(SoupMessage) message = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *url = NULL;
+    BoundedWait wait = { 0 };
+    GSList *uris;
+    guint grown;
+    guint answered;
+
+    soup_server_add_handler(server, NULL, serve_big, NULL, NULL);
+    g_assert_true(soup_server_listen_local(server, 0,
+                                           SOUP_SERVER_LISTEN_IPV4_ONLY,
+                                           &error));
+    g_assert_no_error(error);
+    uris = soup_server_get_uris(server);
+    url = g_strdup_printf("http://127.0.0.1:%d/big",
+                          g_uri_get_port(uris->data));
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+    session = soup_session_new();
+    message = soup_message_new("GET", url);
+    grown = clawt_http_wipe_count(CLAWT_HTTP_WIPE_GROWTH);
+    answered = clawt_http_wipe_count(CLAWT_HTTP_WIPE_RESPONSE);
+    clawt_http_send_and_read_bounded_async(session, message, 256 * 1024,
+                                           G_PRIORITY_DEFAULT, NULL,
+                                           on_bounded_done, &wait);
+    while (!wait.done)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_assert_no_error(wait.error);
+    g_assert_nonnull(wait.body);
+    g_assert_cmpuint(g_bytes_get_size(wait.body), ==, 200 * 1024);
+    g_assert_cmpuint(clawt_http_wipe_count(CLAWT_HTTP_WIPE_GROWTH) - grown,
+                     >=, 3);
+    g_bytes_unref(wait.body);
+    g_assert_cmpuint(clawt_http_wipe_count(CLAWT_HTTP_WIPE_RESPONSE) -
+                     answered, >=, 1);
+    soup_server_disconnect(server);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1310,6 +1556,12 @@ main(int argc, char *argv[])
                     test_a_silent_connection_times_out);
     g_test_add_func("/oauth/oversize-token-response",
                     test_an_oversize_token_response_is_refused);
+    g_test_add_func("/oauth/connections-past-the-cap-are-closed",
+                    test_connections_past_the_cap_are_closed);
+    g_test_add_func("/oauth/redirect-line-is-wiped",
+                    test_the_redirect_line_is_wiped);
+    g_test_add_func("/oauth/bounded-reader-wipes-growth",
+                    test_the_bounded_reader_wipes_what_it_outgrows);
 
     return g_test_run();
 }

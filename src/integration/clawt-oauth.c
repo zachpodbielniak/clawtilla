@@ -27,6 +27,13 @@
  */
 #define OAUTH_TOKEN_BODY_MAX ((gsize)256 * 1024)
 
+/*
+ * Connections one wait keeps open at once. A browser makes one or two;
+ * a local process opening thousands would otherwise hold that many fds
+ * and 8 KiB buffers until each one's timeout.
+ */
+#define REDIRECT_CONN_MAX (16)
+
 /* One accepted connection, separate from the whole-wait timer. */
 #define REDIRECT_CONN_TIMEOUT (10)
 
@@ -116,37 +123,12 @@ clawt_oauth_basic_credentials(const gchar *client_id,
     return g_strconcat("Basic ", encoded, NULL);
 }
 
-/* Owns the form body and wipes it when soup drops the last GBytes ref. */
-typedef struct {
-    gchar *data;
-    gsize  len;
-} SecretBytes;
-
-static void
-secret_bytes_free(gpointer data)
-{
-    SecretBytes *secret = data;
-
-    if (secret->data != NULL && secret->len > 0)
-        memset((void *volatile)secret->data, 0, secret->len);
-
-    g_free(secret->data);
-    g_free(secret);
-}
-
+/* The form body, wiped when soup drops the last GBytes ref (clawt-http). */
 static GBytes *
 secret_bytes(gchar *data)
 {
-    SecretBytes *secret;
-    gsize len;
-
-    len = data != NULL ? strlen(data) : 0;
-    secret = g_new0(SecretBytes, 1);
-    secret->data = data;
-    secret->len = len;
-
-    return g_bytes_new_with_free_func(data != NULL ? data : "", len,
-                                      secret_bytes_free, secret);
+    return clawt_http_secret_bytes_new_take(data,
+                                            data != NULL ? strlen(data) : 0);
 }
 
 static SoupMessage *
@@ -1420,6 +1402,9 @@ redirect_read_unref(RedirectRead *read)
     if (--read->refs > 0)
         return;
 
+    /* The line held the authorization code or the SSO loginToken. */
+    clawt_http_wipe(read->buf, sizeof(read->buf),
+                    CLAWT_HTTP_WIPE_REDIRECT_LINE);
     redirect_wait_unref(read->wait);
     g_clear_object(&read->connection);
     g_clear_object(&read->input);
@@ -1694,7 +1679,11 @@ on_incoming(GSocketService *service, GSocketConnection *connection,
     (void)service;
     (void)source_object;
 
-    if (wait->settled) {
+    /*
+     * Settled, or already holding REDIRECT_CONN_MAX connections: closed
+     * at once, unread. A real browser retries; the wait stays up.
+     */
+    if (wait->settled || wait->reads->len >= REDIRECT_CONN_MAX) {
         g_io_stream_close_async(G_IO_STREAM(connection), G_PRIORITY_DEFAULT,
                                 NULL, on_stray_closed,
                                 g_object_ref(connection));

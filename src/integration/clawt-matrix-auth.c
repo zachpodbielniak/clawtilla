@@ -720,7 +720,14 @@ post_json(GTask *task, const gchar *url, const gchar *payload,
         return;
     }
 
-    bytes = g_bytes_new(payload, strlen(payload));
+    /*
+     * A login body carries the password or the SSO loginToken. Soup's
+     * copy is ours and is wiped when soup drops it; the caller wipes
+     * @payload. json-glib's generator buffer it came from is not
+     * reachable from here: a known limit.
+     */
+    bytes = clawt_http_secret_bytes_new_take(g_strdup(payload),
+                                             strlen(payload));
     soup_message_set_request_body_from_bytes(message, "application/json",
                                              bytes);
     g_task_set_task_data(task, message, g_object_unref);

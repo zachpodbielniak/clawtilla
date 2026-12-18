@@ -16,6 +16,7 @@
 #include <libsoup/soup.h>
 
 #include "clawt-test-stall.h"
+#include "clawt-http.h"
 
 #include <string.h>
 
@@ -768,6 +769,85 @@ test_an_oversize_discovery_body_is_refused(void)
     g_clear_error(&wait.error);
 }
 
+/* ── A login body is a secret ───────────────────────────────────── */
+
+static void
+serve_login(SoupServer *server, SoupServerMessage *message, const char *path,
+            GHashTable *query, gpointer user_data)
+{
+    static const gchar answer[] =
+        "{\"access_token\":\"syt_TOKEN_477\",\"user_id\":\"@a:b\","
+        "\"device_id\":\"D\"}";
+
+    (void)server;
+    (void)path;
+    (void)query;
+    (void)user_data;
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_STATIC, answer,
+                                     sizeof(answer) - 1);
+}
+
+typedef struct {
+    gboolean          done;
+    ClawtMatrixLogin *login;
+    GError           *error;
+} LoginWait;
+
+static void
+on_token_login(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    LoginWait *wait = user_data;
+
+    (void)source;
+    wait->login = clawt_matrix_login_finish(result, &wait->error);
+    wait->done = TRUE;
+}
+
+/*
+ * The SSO loginToken goes out in a JSON body. The copy libsoup holds is
+ * wiped when libsoup lets go of it, the same as an OAuth form.
+ */
+static void
+test_the_login_token_body_is_wiped(void)
+{
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *base = NULL;
+    LoginWait wait = { 0 };
+    GSList *uris;
+    guint before;
+    gint64 until;
+
+    soup_server_add_handler(server, NULL, serve_login, NULL, NULL);
+    g_assert_true(soup_server_listen_local(server, 0,
+                                           SOUP_SERVER_LISTEN_IPV4_ONLY,
+                                           &error));
+    g_assert_no_error(error);
+    uris = soup_server_get_uris(server);
+    base = g_strdup_printf("http://127.0.0.1:%d", g_uri_get_port(uris->data));
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+    before = clawt_http_wipe_count(CLAWT_HTTP_WIPE_REQUEST);
+    clawt_matrix_login_token_async(base, "ltok_SECRET_477", NULL, NULL,
+                                   on_token_login, &wait);
+    while (!wait.done)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_no_error(wait.error);
+    g_assert_nonnull(wait.login);
+    clawt_matrix_login_free(wait.login);
+
+    /* libsoup drops the request body once the message is done with. */
+    until = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (clawt_http_wipe_count(CLAWT_HTTP_WIPE_REQUEST) == before &&
+           g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_cmpuint(clawt_http_wipe_count(CLAWT_HTTP_WIPE_REQUEST), >,
+                     before);
+    soup_server_disconnect(server);
+}
+
 /* ── Sending ─────────────────────────────────────────────────────── */
 
 /* A homeserver that keeps what it was sent, and answers @status. */
@@ -918,6 +998,8 @@ main(int argc, char *argv[])
     g_test_add_func("/matrix/http-needs-loopback-homeserver",
                     test_http_endpoints_need_a_loopback_homeserver);
     g_test_add_func("/matrix/login", test_a_successful_login_is_read);
+    g_test_add_func("/matrix/login-token-body-wiped",
+                    test_the_login_token_body_is_wiped);
     g_test_add_func("/matrix/login-wrong-types",
                     test_wrong_typed_login_fields_are_not_criticals);
     g_test_add_func("/matrix/metadata-wrong-types",
