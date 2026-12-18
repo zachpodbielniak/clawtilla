@@ -511,6 +511,13 @@ refresh_decisions_once(ClawtWindow *self)
         GtkWidget *closing = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         gboolean is_rebuild = g_strcmp0(clawt_json_string(decision, "kind", NULL),
                                         "rebuild") == 0;
+        /*
+         * A Matrix device verification (VENTURE #476): answered with its
+         * buttons only -- libreclaw takes nothing typed.
+         */
+        gboolean is_verify = g_strcmp0(clawt_json_string(decision, "kind",
+                                                         NULL),
+                                       "matrix_verification") == 0;
         const gchar *loses = clawt_json_string(decision, "loses", NULL);
         JsonObject *proposal = clawt_skill_proposal_id_is_valid(id)
                                ? proposal_for(proposals, id) : NULL;
@@ -597,6 +604,13 @@ refresh_decisions_once(ClawtWindow *self)
                 clawt_gtk_badge("rebuild", "error",
                                 "approving destroys this agent's computer and "
                                 "builds a fresh one"));
+
+        if (is_verify)
+            adw_expander_row_add_suffix(
+                ADW_EXPANDER_ROW(row),
+                clawt_gtk_badge("Matrix verification", "warning",
+                                "compare the emoji with the other screen; "
+                                "it closes by itself when the flow ends"));
 
         if (clawt_json_boolean(decision, "settled_by_default", FALSE))
             adw_expander_row_add_suffix(
@@ -727,7 +741,7 @@ refresh_decisions_once(ClawtWindow *self)
         pad_decision_row(actions);
         pad_decision_row(closing);
 
-        if (!is_rebuild) {
+        if (!is_rebuild && !is_verify) {
             adw_expander_row_add_row(ADW_EXPANDER_ROW(row), actions);
         } else {
             g_object_ref_sink(actions);

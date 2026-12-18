@@ -718,6 +718,11 @@ integration_editor(ClawtWebApp *app, const gchar *name,
 
         htmx_node_add_child(HTMX_NODE(login_body), HTMX_NODE(login_form));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(login));
+
+        /* Device verification and cross-signing (web-matrix-verify.c). */
+        htmx_node_add_child(HTMX_NODE(box),
+                            HTMX_NODE(clawt_web_matrix_verify_card(app,
+                                                                   name)));
     }
 
     return HTMX_ELEMENT(g_steal_pointer(&box));

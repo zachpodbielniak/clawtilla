@@ -233,6 +233,9 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
      */
     gboolean is_rebuild = g_strcmp0(clawt_web_member(decision, "kind", NULL),
                                     "rebuild") == 0;
+    /* A Matrix device verification (VENTURE #476): its buttons only. */
+    gboolean is_verify = g_strcmp0(clawt_web_member(decision, "kind", NULL),
+                                   "matrix_verification") == 0;
     const gchar *loses = clawt_web_member(decision, "loses", NULL);
     g_autofree gchar *deadline = deadline_text(until, now);
 
@@ -261,6 +264,9 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
 
     if (is_rebuild)
         clawt_web_add(head, clawt_web_badge("rebuild", "bad"));
+
+    if (is_verify)
+        clawt_web_add(head, clawt_web_badge("Matrix verification", "warn"));
 
     /*
      * Who it was put to first: a decision raised inside delegated work
@@ -388,7 +394,7 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
 
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(buttons));
 
-            if (!is_rebuild)
+            if (!is_rebuild && !is_verify)
                 clawt_web_add(form, clawt_web_field(
                     "Or say something else", "answer", NULL,
                     "\"neither, do X\" is a perfectly good answer"));
@@ -403,7 +409,7 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
 
                 htmx_element_add_class(HTMX_ELEMENT(actions), "btn-row");
                 htmx_element_set_attribute(HTMX_ELEMENT(send), "type", "submit");
-                if (!is_rebuild)
+                if (!is_rebuild && !is_verify)
                     htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(send));
                 htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(drop));
                 htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(actions));

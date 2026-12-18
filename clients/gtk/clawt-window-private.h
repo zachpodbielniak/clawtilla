@@ -2031,6 +2031,16 @@ clawt_gtk_find_integration(JsonNode *reply, const gchar *name);
 void
 clawt_gtk_refresh_settings_integrations(ClawtWindow *self);
 
+/* ── Defined in gtk-matrix-verify.c: Matrix device verification ──── */
+
+/*
+ * The Device verification group a Matrix integration's editor shows:
+ * start a verification, bootstrap cross-signing, where the recovery key
+ * is (VENTURE #476).
+ */
+GtkWidget *
+clawt_gtk_matrix_verify_group(ClawtWindow *self);
+
 /* ── Defined in gtk-prefs-spending.c: the spending page ──────────── */
 
 GtkWidget *

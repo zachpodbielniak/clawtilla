@@ -368,6 +368,9 @@ decision_card(JsonObject *decision, gint64 now_us)
      */
     gboolean is_rebuild = g_strcmp0(clawt_ipc_payload_string(decision, "kind"),
                                     "rebuild") == 0;
+    /* A Matrix device verification (VENTURE #476): its buttons only. */
+    gboolean is_verify = g_strcmp0(clawt_ipc_payload_string(decision, "kind"),
+                                   "matrix_verification") == 0;
     const gchar *loses = clawt_ipc_payload_string(decision, "loses");
     LrgWidget *drop;
     LrgWidget *remove;
@@ -418,6 +421,10 @@ decision_card(JsonObject *decision, gint64 now_us)
 
     if (is_rebuild)
         clawt_lrg_take(badges, clawt_lrg_badge("rebuild", "bad"));
+
+    if (is_verify)
+        clawt_lrg_take(badges, clawt_lrg_badge("Matrix verification",
+                                               "warn"));
 
     {
         LrgWidget *top = clawt_lrg_hbox(8.0f);
@@ -471,7 +478,7 @@ decision_card(JsonObject *decision, gint64 now_us)
      * action -- and made first, so the option buttons can read it: a
      * typed answer wins over a clicked option.
      */
-    if (!is_rebuild) {
+    if (!is_rebuild && !is_verify) {
         entry = clawt_lrg_entry(NULL, "\"neither, do X\" is a perfectly good "
                                       "answer");
         lrg_widget_set_fill_weight(entry, 1.0f);

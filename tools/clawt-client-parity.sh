@@ -175,6 +175,14 @@ declare -A AFFORDANCES=(
     ["session lineage"]="clawt_session_lineage_label|clawt_session_lineage_label|clawt_session_lineage_label"
     ["best-of rank"]="\"task.rank\"|\"task.rank\"|\"task.rank\""
     ["best-of pick"]="Accept the pick|Accept the pick|Accept the pick"
+    #
+    # Matrix device verification (VENTURE #476): the inbox draws a
+    # verification card with its buttons only, and a Matrix integration
+    # offers starting one and bootstrapping cross-signing (layer 1
+    # compares the matrix.verify.* kinds).
+    #
+    ["Matrix verification card"]="\"matrix_verification\"|\"matrix_verification\"|\"matrix_verification\""
+    ["Matrix device verification"]="clawt_gtk_matrix_verify_group|clawt_web_matrix_verify_card|clawt_lrg_matrix_verify_clicked"
     ["unread marker"]="unread_marker|unread-rule|unread_rule_new"
     ["live turn steps"]="clawt_gtk_steps_add|turn_steps|steps_add_live"
     ["tool run collapsing"]="clawt_turn_step_run_summary|clawt_turn_step_run_summary|clawt_turn_step_run_summary"

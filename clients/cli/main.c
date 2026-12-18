@@ -16,6 +16,7 @@
 #include <clawtilla.h>
 #include "backup.h"
 #include "routine.h"
+#include "matrix-verify.h"
 
 #include <unistd.h>
 #include <termios.h>
@@ -8805,6 +8806,13 @@ cmd_wait(
 	g_printerr("Usage: clawtilla wait list [agent]\n"
 	           "       clawtilla wait cancel <id>\n");
 	return EXIT_FAILURE;
+}
+
+/* `clawtilla matrix`: device verification (matrix-verify.c, #476). */
+static int
+cmd_matrix(int argc, char *argv[])
+{
+    return clawt_cli_matrix(argc, argv, connect_to_daemon, read_secret);
 }
 
 static int
@@ -17861,6 +17869,8 @@ static const ClawtVerb verbs[] = {
       cmd_rehearsal },
     { "decision", "<verb>",  "Answer what an agent has asked you",
       cmd_decision },
+    { "matrix",  "<verb>",   "Matrix device verification: verify, bootstrap, status",
+      cmd_matrix },
     { "wait",    "<verb>",   "What agents are waiting for (list, cancel)",
       cmd_wait },
     { "event",   "<verb>",   "The daemon's event history",

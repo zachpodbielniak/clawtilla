@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * matrix-verify.h - `clawtilla matrix`: Matrix device verification
+ *
+ * Copyright (C) 2026
+ *
+ * This file is part of clawtilla.  VENTURE #476.
+ */
+#pragma once
+
+#include <clawtilla.h>
+
+G_BEGIN_DECLS
+
+/**
+ * ClawtCliConnectFunc:
+ *
+ * Connects to the daemon the way every other verb does (main.c's
+ * connect_to_daemon(): --host, --profile, then the local socket).
+ *
+ * Returns: (transfer full) (nullable): the client, or %NULL having said
+ *   why
+ */
+typedef ClawtClient *(*ClawtCliConnectFunc)(void);
+
+/**
+ * ClawtCliSecretFunc:
+ * @prompt: what to ask on a terminal
+ *
+ * Reads one secret line: from a terminal with echo off, or from stdin.
+ *
+ * Returns: (transfer full) (nullable): the line, allocated with malloc()
+ *   -- free() it, after wiping it
+ */
+typedef gchar *(*ClawtCliSecretFunc)(const gchar *prompt);
+
+/**
+ * clawt_cli_matrix:
+ * @argc: the CLI's argc
+ * @argv: the CLI's argv; argv[1] is "matrix"
+ * @connect: how to reach the daemon
+ * @read_secret: how to read the account password
+ *
+ * `clawtilla matrix verify|bootstrap|status`.
+ *
+ * Returns: the exit status
+ */
+int clawt_cli_matrix(int                  argc,
+                     char                *argv[],
+                     ClawtCliConnectFunc  connect,
+                     ClawtCliSecretFunc   read_secret);
+
+G_END_DECLS

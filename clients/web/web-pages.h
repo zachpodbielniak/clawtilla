@@ -533,6 +533,14 @@ void clawt_web_add_memory_proposals_card(ClawtWebApp *app,
                                          const gchar *agent_id);
 void clawt_web_register_extras(HtmxRouter *router, ClawtWebApp *app);
 
+/*
+ * web-matrix-verify.c (VENTURE #476): the Device verification card a
+ * Matrix integration's page shows, and its routes.
+ */
+HtmxElement *clawt_web_matrix_verify_card(ClawtWebApp *app,
+                                          const gchar *integration);
+void clawt_web_register_matrix_verify(HtmxRouter *router, ClawtWebApp *app);
+
 /**
  * clawt_web_add_files_card:
  * @app: a #ClawtWebApp

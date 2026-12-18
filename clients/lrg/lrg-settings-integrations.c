@@ -936,6 +936,12 @@ on_editor_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_take(actions, clawt_lrg_button("Remove", "danger",
                                              G_CALLBACK(on_remove_clicked),
                                              editor));
+
+    /* Device verification and cross-signing (lrg-matrix-verify.c). */
+    if (g_strcmp0(editor->type_id, "matrix") == 0)
+        clawt_lrg_take(actions, clawt_lrg_button(
+            "Device verification\342\200\246", NULL,
+            G_CALLBACK(clawt_lrg_matrix_verify_clicked), app));
     clawt_lrg_take(content, actions);
 
     scroll = lrg_scroll_box_new();

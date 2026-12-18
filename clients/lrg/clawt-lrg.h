@@ -541,6 +541,10 @@ const ClawtLrgSettingsPage *clawt_lrg_settings_pack_page(void);         /* lrg-s
 const ClawtLrgSettingsPage *clawt_lrg_settings_spending_page(void);     /* lrg-settings-spending.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_orchestration_page(void); /* lrg-settings-orchestration.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_integrations_page(void); /* lrg-settings-integrations.c */
+
+/* lrg-matrix-verify.c (VENTURE #476): a Matrix integration editor's
+ * "Device verification…" button; @user_data is the app. */
+void clawt_lrg_matrix_verify_clicked(LrgButton *button, gpointer user_data);
 const ClawtLrgSettingsPage *clawt_lrg_settings_connectors_page(void);   /* lrg-settings-connectors.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_folders_page(void);      /* lrg-settings-folders.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_appearance_page(void);   /* lrg-settings-appearance.c */

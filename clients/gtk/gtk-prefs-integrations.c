@@ -1269,6 +1269,12 @@ open_integration_editor(ClawtWindow *self, const gchar *name,
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(actions));
 
+    /* Device verification and cross-signing (gtk-matrix-verify.c). */
+    if (g_strcmp0(dialog->type_id, "matrix") == 0)
+        adw_preferences_page_add(
+            ADW_PREFERENCES_PAGE(page),
+            ADW_PREFERENCES_GROUP(clawt_gtk_matrix_verify_group(self)));
+
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar),
                                  adw_header_bar_new());
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
