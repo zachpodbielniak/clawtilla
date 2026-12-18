@@ -258,6 +258,16 @@ clawt_daemon_handle_integration(
 
     if (g_strcmp0(kind, "integration.remove") == 0) {
         const gchar *name = clawt_ipc_payload_string(payload, "name");
+        g_auto(GStrv) matrix_paths = NULL;
+
+        /*
+         * Copied before the instance is gone. A Matrix access file and
+         * its .refresh sibling are the exception to the rule below: a
+         * leftover sidecar is renewed, so the old account would come
+         * back. Every other credential stays on disk.
+         */
+        matrix_paths = clawt_daemon_matrix_integration_token_paths(self,
+                                                                   name);
 
         if (name == NULL ||
             !clawt_config_remove_integration(self->config, name))
@@ -267,12 +277,8 @@ clawt_daemon_handle_integration(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        /*
-         * The credential file it wrote is deliberately left where it is.
-         * Removing an integration is a config change, and taking a token
-         * off disk as a side effect of it is the kind of helpfulness that
-         * is only noticed when it was wrong.
-         */
+        clawt_daemon_matrix_forget_async((const gchar *const *)matrix_paths);
+
         if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
                                                  name, &error))
             return clawt_ipc_error_new(request, error->code, error->message);

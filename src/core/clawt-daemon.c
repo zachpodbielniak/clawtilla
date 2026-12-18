@@ -14995,39 +14995,22 @@ clawt_daemon_matrix_login_free(MatrixLogin *self)
     g_free(self);
 }
 
-void
-clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
-                             gpointer user_data)
+static void
+on_password_stored(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     MatrixLogin *login = user_data;
     ClawtDaemon *self = login->daemon;
-    g_autoptr(ClawtMatrixLogin) session = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *user_id = NULL;
+    g_autofree gchar *device_id = NULL;
     g_autofree gchar *token_path = NULL;
     ClawtDaemonSaving *saving;
 
-    session = clawt_matrix_login_finish(result, &error);
+    (void)source;
 
-    if (session == NULL) {
-        clawt_ipc_pending_respond(
-            login->pending,
-            clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
-                                CLAWT_ERROR_AUTH, error->message));
-        clawt_daemon_matrix_login_free(login);
-        return;
-    }
-
-    /*
-     * The token goes to a file and the config gets a reference to it.
-     * It is never in the reply. Password login passes no token endpoint,
-     * so a refresh token in the login body is not stored: there is no
-     * Matrix refresh call for it. The file write itself is synchronous
-     * on this callback, which is where password login already wrote it.
-     */
-    if (!clawt_daemon_matrix_store(self, login->name, login->agent_id,
-                                   login->homeserver, session, NULL, NULL,
-                                   &token_path, &error)) {
+    if (!clawt_daemon_matrix_store_finish(result, &user_id, &device_id,
+                                          &token_path, &error)) {
         clawt_ipc_pending_respond(
             login->pending,
             clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
@@ -15041,6 +15024,9 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
      * when the server answers, outside the request, so nothing else is
      * collecting the save -- and the reload after it would otherwise wait
      * for the writer here, on the main loop.  Answered once both landed.
+     * The token file itself was written on the store worker.  This save
+     * is the config that names that file, and it is the same saving path
+     * password login already used.
      */
     saving = clawt_daemon_saving_begin(self);
 
@@ -15059,9 +15045,9 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "user_id");
-    json_builder_add_string_value(builder, session->user_id);
+    json_builder_add_string_value(builder, user_id);
     json_builder_set_member_name(builder, "device_id");
-    json_builder_add_string_value(builder, session->device_id);
+    json_builder_add_string_value(builder, device_id);
     json_builder_set_member_name(builder, "token_file");
     json_builder_add_string_value(builder, token_path);
     json_builder_end_object(builder);
@@ -15077,6 +15063,41 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     }
 
     clawt_daemon_matrix_login_free(login);
+}
+
+void
+clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
+                             gpointer user_data)
+{
+    MatrixLogin *login = user_data;
+    ClawtDaemon *self = login->daemon;
+    g_autoptr(ClawtMatrixLogin) session = NULL;
+    g_autoptr(GError) error = NULL;
+
+    (void)source;
+
+    session = clawt_matrix_login_finish(result, &error);
+
+    if (session == NULL) {
+        clawt_ipc_pending_respond(
+            login->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
+                                CLAWT_ERROR_AUTH, error->message));
+        clawt_daemon_matrix_login_free(login);
+        return;
+    }
+
+    /*
+     * The token goes to a file and the config gets a reference to it.
+     * It is never in the reply. Password login passes no token endpoint,
+     * so a refresh token in the login body is not stored: there is no
+     * Matrix refresh call for it. The file write is the shared worker.
+     * A synchronous failure invokes on_password_stored before this
+     * returns, and that frees login.
+     */
+    clawt_daemon_matrix_store_async(self, login->name, login->agent_id,
+                                    login->homeserver, session, NULL, NULL,
+                                    NULL, on_password_stored, login);
 }
 
 void

@@ -19,6 +19,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "clawt-test-stall.h"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -53,6 +54,8 @@ typedef struct {
 	gchar        *registration_body;
 	gchar        *code_verifier;
 	gchar        *token_redirect;
+	gboolean      hold_refresh;   /* park the next refresh POST */
+	SoupServerMessage *held;      /* the parked refresh POST */
 } Fixture;
 
 typedef struct {
@@ -64,12 +67,24 @@ typedef struct {
 } HttpProbe;
 
 typedef struct {
-	const gchar  *dir;
-	GMainContext *context;
-	gboolean      ok;
-	GError       *error;
-	gint          done;
+	const gchar        *dir;
+	const gchar *const *basenames;
+	GMainContext       *context;
+	gboolean            ok;
+	GError             *error;
+	gint                done;
 } RefreshProbe;
+
+/* The fixture integration is named home, so this is its access file. */
+static const gchar *const HOME_BASENAMES[] = {
+	"home-matrix-token",
+	NULL
+};
+
+static const gchar *const OTHER_BASENAMES[] = {
+	"other-matrix-token",
+	NULL
+};
 
 /* ── The mock homeserver and OIDC provider ───────────────────────── */
 
@@ -212,6 +227,18 @@ mock_handler(SoupServer *server, SoupServerMessage *message,
 		fixture->token_posts++;
 		body = request_text(message);
 		grant = form_item(body, "grant_type");
+
+		/*
+		 * Parked: the test answers it later, after it has done what
+		 * it wants to race with the request in flight.
+		 */
+		if (g_strcmp0(grant, "refresh_token") == 0 &&
+		    fixture->hold_refresh) {
+			fixture->hold_refresh = FALSE;
+			fixture->held = message;
+			soup_server_message_pause(message);
+			return;
+		}
 
 		if (g_strcmp0(grant, "refresh_token") == 0) {
 			json = g_strdup_printf(
@@ -542,6 +569,7 @@ refresh_thread(gpointer data)
 	RefreshProbe *probe = data;
 
 	probe->ok = clawt_daemon_matrix_refresh_dir(probe->dir, 120,
+	                                            probe->basenames,
 	                                            &probe->error);
 	g_atomic_int_set(&probe->done, 1);
 	g_main_context_wakeup(probe->context);
@@ -782,6 +810,7 @@ test_round_trip(void)
 	secrets = g_path_get_dirname(token_file);
 	memset(&refresh, 0, sizeof(refresh));
 	refresh.dir = secrets;
+	refresh.basenames = HOME_BASENAMES;
 	refresh.context = fixture.context;
 	thread = g_thread_new("matrix-refresh", refresh_thread, &refresh);
 
@@ -804,11 +833,890 @@ test_round_trip(void)
 	fixture_teardown(&fixture);
 }
 
+/* The main loop keeps dispatching while a slow token write is in flight. */
+typedef struct {
+	gint     ticks;
+	gint     ticks_at_done;
+	gboolean done;
+	gboolean ok;
+	gchar   *user_id;
+	gchar   *token_path;
+	GError  *error;
+} StoreWait;
+
+static gboolean
+store_tick(gpointer data)
+{
+	StoreWait *wait = data;
+
+	wait->ticks++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+on_store_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	StoreWait *wait = user_data;
+
+	(void)source;
+	wait->ticks_at_done = wait->ticks;
+	wait->ok = clawt_daemon_matrix_store_finish(result, &wait->user_id,
+	                                            NULL, &wait->token_path,
+	                                            &wait->error);
+	wait->done = TRUE;
+}
+
+static void
+test_store_keeps_the_loop(void)
+{
+	Fixture fixture;
+	ClawtMatrixLogin *session;
+	StoreWait wait;
+	GSource *timer;
+	g_autofree gchar *side = NULL;
+
+	memset(&fixture, 0, sizeof(fixture));
+	memset(&wait, 0, sizeof(wait));
+	fixture_setup(&fixture);
+
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->device_id = g_strdup(DEVICE_ID);
+	session->access_token = g_strdup("syt_SLOW_477");
+
+	timer = g_timeout_source_new(5);
+	g_source_set_callback(timer, store_tick, &wait, NULL);
+	g_source_attach(timer, fixture.context);
+
+	clawt_daemon_matrix_store_set_delay_ms(200);
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, NULL, NULL, NULL,
+	                                on_store_done, &wait);
+	clawt_matrix_login_free(session);
+
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_source_destroy(timer);
+	g_source_unref(timer);
+	clawt_daemon_matrix_store_set_delay_ms(0);
+
+	/*
+	 * 200 ms on a 5 ms timer is about forty ticks. A store that blocked
+	 * the context would leave one at most: the timer can only run once
+	 * the blocking write has returned.
+	 */
+	g_assert_cmpint(wait.ticks_at_done, >=, 10);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	g_assert_cmpstr(wait.user_id, ==, USER_ID);
+	assert_file_is(wait.token_path, "syt_SLOW_477");
+	side = g_strdup_printf("%s.refresh", wait.token_path);
+	g_assert_false(g_file_test(side, G_FILE_TEST_EXISTS));
+
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An OIDC sidecar must not outlive a later password login on the same
+ * name.  The refresh worker would otherwise write the old account's
+ * token back over the new one.
+ */
+static void
+test_a_password_login_drops_the_old_sidecar(void)
+{
+	Fixture fixture;
+	ClawtMatrixLogin *session;
+	StoreWait wait;
+	g_autofree gchar *token_path = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *endpoint = NULL;
+	g_autofree gchar *secrets = NULL;
+	RefreshProbe refresh;
+	GThread *thread;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	endpoint = g_strdup_printf("%s/token", fixture.base);
+
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->device_id = g_strdup(DEVICE_ID);
+	session->access_token = g_strdup("syt_OIDC_477");
+	session->refresh_token = g_strdup(SECRET_REFRESH);
+	session->expires_at = 1;
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, endpoint,
+	                                "cid_477", fixture.base, on_store_done,
+	                                &wait);
+	clawt_matrix_login_free(session);
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	token_path = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	assert_file_is(token_path, "syt_OIDC_477");
+	side = g_strdup_printf("%s.refresh", token_path);
+	g_assert_true(g_file_test(side, G_FILE_TEST_EXISTS));
+
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->device_id = g_strdup(DEVICE_ID);
+	session->access_token = g_strdup("syt_PASSWORD_477");
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, NULL, NULL, NULL,
+	                                on_store_done, &wait);
+	clawt_matrix_login_free(session);
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	assert_file_is(token_path, "syt_PASSWORD_477");
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+
+	secrets = g_path_get_dirname(token_path);
+	memset(&refresh, 0, sizeof(refresh));
+	refresh.dir = secrets;
+	refresh.basenames = HOME_BASENAMES;
+	refresh.context = fixture.context;
+	thread = g_thread_new("matrix-refresh", refresh_thread, &refresh);
+	while (!g_atomic_int_get(&refresh.done))
+		g_main_context_iteration(fixture.context, TRUE);
+	g_thread_join(thread);
+	g_assert_no_error(refresh.error);
+	g_assert_true(refresh.ok);
+	assert_file_is(token_path, "syt_PASSWORD_477");
+
+	fixture_teardown(&fixture);
+}
+
+/* An expired OIDC login. The mock token endpoint would mint SECRET_NEW. */
+static void
+store_expired_oidc(Fixture *fixture, const gchar *agent_id,
+                   const gchar *token, StoreWait *wait)
+{
+	ClawtMatrixLogin *session;
+	g_autofree gchar *endpoint = NULL;
+
+	endpoint = g_strdup_printf("%s/token", fixture->base);
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->device_id = g_strdup(DEVICE_ID);
+	session->access_token = g_strdup(token);
+	session->refresh_token = g_strdup(SECRET_REFRESH);
+	session->expires_at = 1;
+	memset(wait, 0, sizeof(*wait));
+	clawt_daemon_matrix_store_async(fixture->daemon, "home", agent_id,
+	                                fixture->base, session, endpoint,
+	                                "cid_477", fixture->base, on_store_done,
+	                                wait);
+	clawt_matrix_login_free(session);
+
+	while (!wait->done)
+		g_main_context_iteration(fixture->context, TRUE);
+}
+
+static void
+refresh_and_join(Fixture *fixture, const gchar *dir,
+                 const gchar *const *basenames, RefreshProbe *refresh)
+{
+	GThread *thread;
+
+	memset(refresh, 0, sizeof(*refresh));
+	refresh->dir = dir;
+	refresh->basenames = basenames;
+	refresh->context = fixture->context;
+	thread = g_thread_new("matrix-refresh", refresh_thread, refresh);
+
+	while (!g_atomic_int_get(&refresh->done))
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_thread_join(thread);
+}
+
+/*
+ * The unlink is queued after the reply. A short timer keeps the context
+ * iterating until the worker has removed both files.
+ */
+static gboolean
+gone_tick(gpointer data)
+{
+	gint *ticks = data;
+
+	(*ticks)++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+assert_files_gone(GMainContext *context, const gchar *access,
+                  const gchar *side)
+{
+	GSource *timer;
+	gint ticks = 0;
+
+	timer = g_timeout_source_new(5);
+	g_source_set_callback(timer, gone_tick, &ticks, NULL);
+	g_source_attach(timer, context);
+
+	while ((g_file_test(access, G_FILE_TEST_EXISTS) ||
+	        (side != NULL && g_file_test(side, G_FILE_TEST_EXISTS))) &&
+	       ticks < 400)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(timer);
+	g_source_unref(timer);
+	g_assert_cmpint(ticks, <, 400);
+	g_assert_false(g_file_test(access, G_FILE_TEST_EXISTS));
+
+	if (side != NULL)
+		g_assert_false(g_file_test(side, G_FILE_TEST_EXISTS));
+}
+
+/*
+ * A sidecar the config does not name must not be refreshed. The mock is
+ * up, so a worker that still POSTs would replace the access file with
+ * SECRET_NEW. A dead endpoint would leave the old file either way.
+ */
+static void
+test_refresh_skips_an_unnamed_sidecar(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *secrets = NULL;
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	posts = fixture.token_posts;
+	secrets = g_path_get_dirname(token);
+	refresh_and_join(&fixture, secrets, OTHER_BASENAMES, &refresh);
+	g_assert_no_error(refresh.error);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	g_clear_error(&refresh.error);
+	fixture_teardown(&fixture);
+}
+
+/* NULL is not "every sidecar". It names nothing. */
+static void
+test_refresh_null_list_refreshes_nothing(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *secrets = NULL;
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	posts = fixture.token_posts;
+	secrets = g_path_get_dirname(token);
+	refresh_and_join(&fixture, secrets, NULL, &refresh);
+	g_assert_no_error(refresh.error);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	g_clear_error(&refresh.error);
+	fixture_teardown(&fixture);
+}
+
+/* The blocking unlink, called the way a worker calls it. */
+static void
+test_forget_files_removes_both(void)
+{
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *access = NULL;
+	g_autofree gchar *side = NULL;
+	const gchar *paths[3];
+	g_autoptr(GError) error = NULL;
+
+	dir = g_dir_make_tmp("clawt-matrix-forget-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(dir);
+	access = g_build_filename(dir, "home-matrix-token", NULL);
+	side = g_strdup_printf("%s.refresh", access);
+	g_assert_true(g_file_set_contents(access, "syt_FORGET_477", -1, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_set_contents(side, "{}", -1, &error));
+	g_assert_no_error(error);
+	paths[0] = access;
+	paths[1] = side;
+	paths[2] = NULL;
+	clawt_daemon_matrix_forget_files(paths);
+	g_assert_false(g_file_test(access, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(side, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+/* Removing the integration deletes the access file and the sidecar. */
+static void
+test_integration_remove_drops_the_pair(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	JsonNode *reply;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	g_assert_true(g_file_test(side, G_FILE_TEST_EXISTS));
+	reply = ask(&fixture, "integration.remove",
+	            clawt_ipc_payload_new("name", "home", NULL));
+	json_node_unref(reply);
+	assert_files_gone(fixture.context, token, side);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An agent that shares the integration file must not take it with it.
+ * An agent that has its own file loses that file and its sidecar, and
+ * the integration file stays.
+ */
+static void
+test_agent_remove_drops_only_its_file(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	g_autofree gchar *shared = NULL;
+	g_autofree gchar *shared_side = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *own_side = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonNode *reply;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	shared = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	shared_side = g_strdup_printf("%s.refresh", shared);
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "researcher", &error));
+	g_assert_no_error(error);
+	reply = ask(&fixture, "agent.remove",
+	            clawt_ipc_payload_new("agent", "researcher", NULL));
+	json_node_unref(reply);
+	assert_file_is(shared, "syt_OIDC_477");
+	g_assert_true(g_file_test(shared_side, G_FILE_TEST_EXISTS));
+
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "researcher", &error));
+	g_assert_no_error(error);
+	store_expired_oidc(&fixture, "researcher", "syt_AGENT_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	own = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	own_side = g_strdup_printf("%s.refresh", own);
+	g_assert_true(g_str_has_suffix(own, "home-researcher-matrix-token"));
+	g_assert_true(g_file_test(own_side, G_FILE_TEST_EXISTS));
+	assert_file_is(shared, "syt_OIDC_477");
+	reply = ask(&fixture, "agent.remove",
+	            clawt_ipc_payload_new("agent", "researcher", NULL));
+	json_node_unref(reply);
+	assert_files_gone(fixture.context, own, own_side);
+	assert_file_is(shared, "syt_OIDC_477");
+	g_assert_true(g_file_test(shared_side, G_FILE_TEST_EXISTS));
+	fixture_teardown(&fixture);
+}
+
+/* A second loopback server. A hit means the refresh token was sent. */
+static guint stolen_hits;
+
+static void
+stolen_handler(SoupServer *server, SoupServerMessage *message,
+               const char *path, GHashTable *query, gpointer user_data)
+{
+	(void)server;
+	(void)path;
+	(void)query;
+	(void)user_data;
+
+	stolen_hits++;
+	respond_json(message, 200,
+	             "{\"access_token\":\"syt_STOLEN_477\","
+	             "\"token_type\":\"Bearer\",\"expires_in\":3600}");
+}
+
+/*
+ * The sidecar names the real issuer and a token endpoint on another
+ * origin. The other origin is up and would mint a new access token, so
+ * a refresh that still POSTs cannot hide as a failed request.
+ */
+static void
+test_refresh_refuses_a_tampered_endpoint(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autoptr(SoupServer) stolen = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *stolen_base = NULL;
+	g_autofree gchar *body = NULL;
+	GSList *uris;
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	stolen_hits = 0;
+	stolen = soup_server_new(NULL, NULL);
+	soup_server_add_handler(stolen, NULL, stolen_handler, NULL, NULL);
+	g_assert_true(soup_server_listen_local(stolen, 0,
+	                                       SOUP_SERVER_LISTEN_IPV4_ONLY,
+	                                       &error));
+	g_assert_no_error(error);
+	uris = soup_server_get_uris(stolen);
+	stolen_base = g_strdup_printf("http://127.0.0.1:%d",
+	                              g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_assert_no_error(wait.error);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	body = g_strdup_printf(
+		"{\"refresh_token\":\"%s\",\"expires_at\":1,"
+		"\"token_endpoint\":\"%s/token\","
+		"\"client_id\":\"cid_477\","
+		"\"issuer\":\"%s\"}",
+		SECRET_REFRESH, stolen_base, fixture.base);
+	g_assert_true(clawt_write_file_atomic(side, body, -1, 0600, FALSE,
+	                                      &error));
+	g_assert_no_error(error);
+	posts = fixture.token_posts;
+	secrets = g_path_get_dirname(token);
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*token endpoint does not match its issuer*");
+	refresh_and_join(&fixture, secrets, HOME_BASENAMES, &refresh);
+	g_test_assert_expected_messages();
+	g_assert_no_error(refresh.error);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(stolen_hits, ==, 0);
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	g_clear_error(&refresh.error);
+	fixture_teardown(&fixture);
+}
+
+/* Overwrites the fixture's sidecar with @body, as a 0600 file. */
+static void
+write_sidecar(const gchar *side, const gchar *body)
+{
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(clawt_write_file_atomic(side, body, -1, 0600, FALSE,
+	                                      &error));
+	g_assert_no_error(error);
+}
+
+/*
+ * A sidecar written before the issuer was stored has none. It is not
+ * trusted for its token endpoint: refused, logged, and nothing is sent.
+ */
+static void
+test_refresh_refuses_a_sidecar_with_no_issuer(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *body = NULL;
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	body = g_strdup_printf(
+		"{\"refresh_token\":\"%s\",\"expires_at\":1,"
+		"\"token_endpoint\":\"%s/token\",\"client_id\":\"cid_477\"}",
+		SECRET_REFRESH, fixture.base);
+	write_sidecar(side, body);
+	posts = fixture.token_posts;
+	secrets = g_path_get_dirname(token);
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*token endpoint does not match its issuer*");
+	refresh_and_join(&fixture, secrets, HOME_BASENAMES, &refresh);
+	g_test_assert_expected_messages();
+	g_assert_no_error(refresh.error);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Every member the wrong type. A sidecar is a file on disk, so it is
+ * hostile input: reading it must be an ordinary miss -- here "no token
+ * endpoint" -- and never a json-glib critical, which make test treats
+ * as fatal.
+ */
+static void
+test_a_sidecar_of_wrong_types_is_a_miss(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	guint posts;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	write_sidecar(side,
+	              "{\"refresh_token\":\"" SECRET_REFRESH "\","
+	              "\"expires_at\":1,"
+	              "\"token_endpoint\":{\"url\":1},"
+	              "\"client_id\":[1,2],"
+	              "\"issuer\":null}");
+	posts = fixture.token_posts;
+	secrets = g_path_get_dirname(token);
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*has no client id or token endpoint*");
+	refresh_and_join(&fixture, secrets, HOME_BASENAMES, &refresh);
+	g_test_assert_expected_messages();
+	g_assert_true(refresh.ok);
+
+	/* A refresh token that is not a string is no refresh token. */
+	write_sidecar(side,
+	              "{\"refresh_token\":12,\"expires_at\":\"soon\","
+	              "\"token_endpoint\":true,\"client_id\":1.5,"
+	              "\"issuer\":[]}");
+	refresh_and_join(&fixture, secrets, HOME_BASENAMES, &refresh);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	g_assert_cmpuint(fixture.token_posts, ==, posts);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The sidecar is written by hand now, not by json-glib, so its escaping
+ * is ours. A refresh token with quotes, backslashes and control bytes
+ * comes back from a real JSON parser exactly as it went in.
+ */
+static void
+test_the_sidecar_escapes_what_it_stores(void)
+{
+	Fixture fixture;
+	ClawtMatrixLogin *session;
+	StoreWait wait;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *endpoint = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	static const gchar odd[] = "rft_\"quoted\"\\back\nline\t\001\037end\xc3\xa9";
+	JsonObject *object;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	endpoint = g_strdup_printf("%s/token", fixture.base);
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->access_token = g_strdup("syt_ODD_477");
+	session->refresh_token = g_strdup(odd);
+	session->expires_at = 1234;
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, endpoint,
+	                                "cid \"477\"", fixture.base,
+	                                on_store_done, &wait);
+	clawt_matrix_login_free(session);
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_true(wait.ok);
+	side = g_strdup_printf("%s.refresh", wait.token_path);
+	g_assert_true(g_file_get_contents(side, &text, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(json_parser_load_from_data(parser, text, -1, &error));
+	g_assert_no_error(error);
+	object = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(object, "refresh_token"),
+	                ==, odd);
+	g_assert_cmpstr(json_object_get_string_member(object, "client_id"),
+	                ==, "cid \"477\"");
+	g_assert_cmpstr(json_object_get_string_member(object, "issuer"),
+	                ==, fixture.base);
+	g_assert_cmpint(json_object_get_int_member(object, "expires_at"), ==,
+	                1234);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	fixture_teardown(&fixture);
+}
+
+typedef struct {
+	Fixture      *fixture;
+	RefreshProbe  refresh;
+	GThread      *thread;
+} RaceRun;
+
+/* Starts the refresh and runs the context until its POST is parked. */
+static void
+race_start(Fixture *fixture, const gchar *secrets, RaceRun *run)
+{
+	memset(run, 0, sizeof(*run));
+	run->fixture = fixture;
+	run->refresh.dir = secrets;
+	run->refresh.basenames = HOME_BASENAMES;
+	run->refresh.context = fixture->context;
+	fixture->hold_refresh = TRUE;
+	run->thread = g_thread_new("matrix-refresh", refresh_thread,
+	                           &run->refresh);
+
+	while (fixture->held == NULL)
+		g_main_context_iteration(fixture->context, TRUE);
+}
+
+/* Answers the parked POST with SECRET_NEW and waits for the worker. */
+static void
+race_finish(RaceRun *run)
+{
+	Fixture *fixture = run->fixture;
+	g_autofree gchar *json = NULL;
+
+	json = g_strdup_printf(
+		"{\"access_token\":\"%s\",\"refresh_token\":\"rft_ROTATED_477\","
+		"\"token_type\":\"Bearer\",\"expires_in\":3600}",
+		SECRET_NEW);
+	respond_json(fixture->held, 200, json);
+	soup_server_message_unpause(fixture->held);
+	fixture->held = NULL;
+
+	while (!g_atomic_int_get(&run->refresh.done))
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_thread_join(run->thread);
+	g_assert_no_error(run->refresh.error);
+	g_assert_true(run->refresh.ok);
+}
+
+/*
+ * The refresh POST is in flight when a sign-in lands. The answer to the
+ * POST belongs to the old login: writing it would put the old account
+ * back over the new one. Twice: a password sign-in (the sidecar goes
+ * away) and an OIDC sign-in (the sidecar names a new refresh token).
+ */
+static void
+test_a_refresh_in_flight_loses_to_a_sign_in(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RaceRun run;
+	ClawtMatrixLogin *session;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *endpoint = NULL;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	endpoint = g_strdup_printf("%s/token", fixture.base);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	secrets = g_path_get_dirname(token);
+
+	/* 1. A password sign-in while the POST is out. */
+	race_start(&fixture, secrets, &run);
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->access_token = g_strdup("syt_PASSWORD_477");
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, NULL, NULL, NULL,
+	                                on_store_done, &wait);
+	clawt_matrix_login_free(session);
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_true(wait.ok);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	race_finish(&run);
+	assert_file_is(token, "syt_PASSWORD_477");
+	g_assert_false(g_file_test(side, G_FILE_TEST_EXISTS));
+
+	/* 2. An OIDC sign-in, with a new refresh token, while the POST is out. */
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	race_start(&fixture, secrets, &run);
+	session = g_new0(ClawtMatrixLogin, 1);
+	session->user_id = g_strdup(USER_ID);
+	session->access_token = g_strdup("syt_SECOND_477");
+	session->refresh_token = g_strdup("rft_SECOND_477");
+	session->expires_at = 1;
+	memset(&wait, 0, sizeof(wait));
+	clawt_daemon_matrix_store_async(fixture.daemon, "home", NULL,
+	                                fixture.base, session, endpoint,
+	                                "cid_477", fixture.base, on_store_done,
+	                                &wait);
+	clawt_matrix_login_free(session);
+	while (!wait.done)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_true(wait.ok);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	race_finish(&run);
+	assert_file_is(token, "syt_SECOND_477");
+	g_assert_true(g_file_get_contents(side, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "rft_SECOND_477"));
+	g_assert_null(strstr(text, "rft_ROTATED_477"));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The token endpoint (same origin as the stored issuer) answers the
+ * refresh with 300 KiB and stalls. The worker gives up within the cap
+ * instead of waiting for the rest, and the files stay as they were.
+ */
+static void
+test_an_oversize_refresh_answer_is_refused(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	RefreshProbe refresh;
+	ClawtTestStall *stall;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *side = NULL;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *stall_base = NULL;
+	gint64 started;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	store_expired_oidc(&fixture, NULL, "syt_OIDC_477", &wait);
+	g_assert_true(wait.ok);
+	token = g_steal_pointer(&wait.token_path);
+	g_free(wait.user_id);
+	g_clear_error(&wait.error);
+	side = g_strdup_printf("%s.refresh", token);
+	stall = clawt_test_stall_start("/token", TRUE, 300 * 1024);
+	stall_base = clawt_test_stall_base(stall);
+	body = g_strdup_printf(
+		"{\"refresh_token\":\"%s\",\"expires_at\":1,"
+		"\"token_endpoint\":\"%s/token\",\"client_id\":\"cid_477\","
+		"\"issuer\":\"%s\"}",
+		SECRET_REFRESH, stall_base, stall_base);
+	write_sidecar(side, body);
+	secrets = g_path_get_dirname(token);
+	started = g_get_monotonic_time();
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*failed (the response is larger than*");
+	refresh_and_join(&fixture, secrets, HOME_BASENAMES, &refresh);
+	g_test_assert_expected_messages();
+	clawt_test_stall_stop(stall);
+	g_assert_cmpint(g_get_monotonic_time() - started, <,
+	                5 * G_USEC_PER_SEC);
+	g_assert_true(refresh.ok);
+	assert_file_is(token, "syt_OIDC_477");
+	{
+		g_autofree gchar *text = NULL;
+
+		g_assert_true(g_file_get_contents(side, &text, NULL, NULL));
+		g_assert_cmpstr(text, ==, body);
+	}
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
 	clawt_test_init(&argc, &argv);
 	g_test_add_func("/matrix/sso/round-trip", test_round_trip);
+	g_test_add_func("/matrix/sso/store-keeps-the-loop",
+	                test_store_keeps_the_loop);
+	g_test_add_func("/matrix/sso/password-drops-sidecar",
+	                test_a_password_login_drops_the_old_sidecar);
+	g_test_add_func("/matrix/sso/refresh-skips-unnamed",
+	                test_refresh_skips_an_unnamed_sidecar);
+	g_test_add_func("/matrix/sso/refresh-null-list",
+	                test_refresh_null_list_refreshes_nothing);
+	g_test_add_func("/matrix/sso/forget-files",
+	                test_forget_files_removes_both);
+	g_test_add_func("/matrix/sso/integration-remove-drops-pair",
+	                test_integration_remove_drops_the_pair);
+	g_test_add_func("/matrix/sso/agent-remove-drops-own-file",
+	                test_agent_remove_drops_only_its_file);
+	g_test_add_func("/matrix/sso/refresh-tampered-endpoint",
+	                test_refresh_refuses_a_tampered_endpoint);
+	g_test_add_func("/matrix/sso/refresh-no-issuer",
+	                test_refresh_refuses_a_sidecar_with_no_issuer);
+	g_test_add_func("/matrix/sso/sidecar-wrong-types",
+	                test_a_sidecar_of_wrong_types_is_a_miss);
+	g_test_add_func("/matrix/sso/sidecar-escaping",
+	                test_the_sidecar_escapes_what_it_stores);
+	g_test_add_func("/matrix/sso/refresh-race",
+	                test_a_refresh_in_flight_loses_to_a_sign_in);
+	g_test_add_func("/matrix/sso/refresh-oversize",
+	                test_an_oversize_refresh_answer_is_refused);
 
 	return g_test_run();
 }

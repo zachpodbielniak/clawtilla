@@ -1701,26 +1701,42 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
                              gpointer user_data);
 
 /*
- * Writes the Matrix access token the way a password login does: raw
- * bytes, mode 0600, under secrets.dir, and a file reference in the
- * config.  Does not save.  A sidecar "{file}.refresh" is written only
- * when @session carries a refresh token and @token_endpoint is set,
- * which is the OIDC case; a password response's refresh token has no
- * Matrix refresh call here and is not stored.
+ * Copies what the store needs and writes the access token on a worker:
+ * raw bytes, mode 0600, under secrets.dir.  A sidecar "{file}.refresh"
+ * is written only when @session carries a refresh token and
+ * @token_endpoint is set, which is the OIDC case; a password response's
+ * refresh token has no Matrix refresh call here and is not stored.
+ * @issuer is written into that sidecar. A refresh refuses a sidecar
+ * with no issuer, or one whose token endpoint is not that origin.
  *
- * The file write is the same one password login already does on its
- * completion callback.
+ * secrets.dir is read on the calling context before the worker starts.
+ * The worker does not touch the daemon config.  The config update that
+ * names the file happens in clawt_daemon_matrix_store_finish(), which
+ * the GTask callback calls on that same context.  Does not save.
+ *
+ * clawt_daemon_matrix_store_set_delay_ms() stalls the worker.  Tests use
+ * it to show the main loop still runs.  Production leaves it at 0.
  */
+void clawt_daemon_matrix_store_set_delay_ms(gint delay_ms);
+
+void
+clawt_daemon_matrix_store_async(ClawtDaemon          *self,
+                                const gchar          *name,
+                                const gchar          *agent_id,
+                                const gchar          *homeserver,
+                                ClawtMatrixLogin     *session,
+                                const gchar          *token_endpoint,
+                                const gchar          *client_id,
+                                const gchar          *issuer,
+                                GAsyncReadyCallback   callback,
+                                gpointer              user_data);
+
 gboolean
-clawt_daemon_matrix_store(ClawtDaemon      *self,
-                          const gchar      *name,
-                          const gchar      *agent_id,
-                          const gchar      *homeserver,
-                          ClawtMatrixLogin *session,
-                          const gchar      *token_endpoint,
-                          const gchar      *client_id,
-                          gchar           **token_path_out,
-                          GError          **error);
+clawt_daemon_matrix_store_finish(GAsyncResult  *result,
+                                 gchar        **user_id_out,
+                                 gchar        **device_id_out,
+                                 gchar        **token_path_out,
+                                 GError       **error);
 
 /* Drops Matrix sign-in state.  Safe after the IPC server is gone. */
 void clawt_daemon_matrix_shutdown(ClawtDaemon *self);
@@ -1730,13 +1746,41 @@ void clawt_daemon_matrix_on_tick(ClawtDaemon *self);
 
 /*
  * Renews OIDC sidecars under @secrets_dir whose expires_at is inside
- * @margin.  Blocking.  A worker calls it; the daemon thread does not.
- * File failures are logged and skipped.  The access token file stays
- * raw bytes.  A failed refresh leaves the previous files in place.
+ * @margin and whose access-file basename is in @basenames.  NULL or an
+ * empty list refreshes nothing.  Blocking.  A worker calls it; the
+ * daemon thread does not.  File failures are logged and skipped.  The
+ * access token file stays raw bytes.  A failed refresh leaves the
+ * previous files in place.
  */
-gboolean clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir,
-                                         gint64       margin,
-                                         GError     **error);
+gboolean clawt_daemon_matrix_refresh_dir(const gchar         *secrets_dir,
+                                         gint64               margin,
+                                         const gchar *const  *basenames,
+                                         GError             **error);
+
+/*
+ * Full paths of the Matrix access file and its .refresh sibling for
+ * @name, including a per-agent file only when that agent has its own
+ * locator.  Copied before the integration is removed.  NULL when there
+ * is nothing to delete.  (transfer full)
+ */
+gchar **clawt_daemon_matrix_integration_token_paths(ClawtDaemon *self,
+                                                    const gchar *name);
+
+/*
+ * The same pair for @agent_id, and only when that agent's locator is
+ * not the integration's shared file.  (transfer full)
+ */
+gchar **clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self,
+                                              const gchar *agent_id);
+
+/* Blocking unlink.  A worker calls it; an IPC handler does not. */
+void clawt_daemon_matrix_forget_files(const gchar *const *paths);
+
+/*
+ * Copies @paths and unlinks them on a worker.  @paths may be a
+ * g_auto(GStrv) that dies when the caller returns.
+ */
+void clawt_daemon_matrix_forget_async(const gchar *const *paths);
 
 JsonNode *clawt_daemon_matrix_flows(ClawtDaemon *self,
                                     JsonNode    *request,

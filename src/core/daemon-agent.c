@@ -1796,6 +1796,7 @@ typedef struct {
     JsonNode        *request;          /* owned */
     gchar           *agent_id;
     gchar           *computer_detail;
+    gchar          **matrix_paths;     /* unlinked after a successful reap */
 } AgentRemoveAnswer;
 
 static void
@@ -1812,6 +1813,7 @@ agent_remove_answer_free(gpointer data)
     g_clear_pointer(&answer->request, json_node_unref);
     g_free(answer->agent_id);
     g_free(answer->computer_detail);
+    g_strfreev(answer->matrix_paths);
     g_free(answer);
 }
 
@@ -1862,6 +1864,15 @@ on_agent_files_purged(gboolean      ok,
         files = error->message;
     else
         files = "not removed";
+
+    /*
+     * Ephemeral reap stashes the Matrix token paths here. A failed reap
+     * leaves the agent, so the tokens stay. The ordinary agent.remove
+     * path unlinks before this callback and leaves the pointer NULL.
+     */
+    if (ok)
+        clawt_daemon_matrix_forget_async(
+            (const gchar *const *)answer->matrix_paths);
 
     clawt_ipc_pending_respond(
         g_steal_pointer(&answer->pending),
@@ -2960,6 +2971,9 @@ clawt_daemon_handle_agent(
             ClawtAgentConfig *maybe = clawt_config_get_agent(self->config, agent_id);
 
             if (maybe != NULL && clawt_agent_config_is_ephemeral(maybe)) {
+                g_auto(GStrv) matrix_paths =
+                    clawt_daemon_matrix_agent_token_paths(self, agent_id);
+
                 if (self->ipc_server != NULL &&
                     clawt_ipc_server_can_defer(self->ipc_server)) {
                     AgentRemoveAnswer *answer = g_new0(AgentRemoveAnswer, 1);
@@ -2968,6 +2982,7 @@ clawt_daemon_handle_agent(
                                                              request);
                     answer->request = json_node_ref(request);
                     answer->agent_id = g_strdup(agent_id);
+                    answer->matrix_paths = g_steal_pointer(&matrix_paths);
 
                     if (!clawt_daemon_ephemeral_reap_later(
                             self, NULL, agent_id, TRUE, on_agent_files_purged,
@@ -2986,6 +3001,8 @@ clawt_daemon_handle_agent(
                                                  &error))
                     return clawt_ipc_error_new(request, error->code,
                                                error->message);
+                clawt_daemon_matrix_forget_async(
+                    (const gchar *const *)matrix_paths);
                 return agent_remove_frame(request, agent_id, NULL, "removed",
                                           FALSE);
             }
@@ -3077,6 +3094,8 @@ clawt_daemon_handle_agent(
          */
         {
             ClawtAgentPurge *purge = NULL;
+            g_auto(GStrv) matrix_paths =
+                clawt_daemon_matrix_agent_token_paths(self, agent_id);
 
             if (clawt_ipc_payload_boolean(payload, "remove_files", FALSE)) {
                 ClawtAgentConfig *doomed =
@@ -3107,6 +3126,14 @@ clawt_daemon_handle_agent(
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
             }
+
+            /*
+             * Even when remove_files is false. A per-agent Matrix token
+             * left behind is renewed by the sidecar. The shared
+             * integration file is not in this list.
+             */
+            clawt_daemon_matrix_forget_async(
+                (const gchar *const *)matrix_paths);
 
         /*
          * Without remove_files the agent's state directory -- its

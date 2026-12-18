@@ -19,11 +19,12 @@
  * copies secrets.dir and the margin, then a worker with a private
  * context and its own session renews each sidecar.
  *
- * The access-token file write is the same one a password login already
- * does on its completion callback. This file does not add a new
- * main-loop file write; it calls that store from the same sort of
- * callback. The loopback bind is synchronous in the handler, the way
- * connector.begin binds its redirect port.
+ * The access-token file and the refresh sidecar are written on a
+ * worker (g_task_run_in_thread). Password login uses that same worker.
+ * The config update that names the file runs back on the daemon
+ * context, in the GTask callback. The loopback bind stays a single
+ * non-blocking syscall in the handler, the same bounded cost as
+ * connector.begin. The page written to the browser is async.
  */
 
 #include "clawtilla.h"
@@ -32,7 +33,10 @@
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 
+#include <errno.h>
 #include <string.h>
+
+#include <glib/gstdio.h>
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
@@ -63,6 +67,7 @@ typedef struct {
     gchar           *token_endpoint;
     gchar           *registration_endpoint;
     gchar           *client_id;
+    gchar           *issuer;
     gchar           *device_id;              /* ours, for the scope */
     gchar           *device_id_out;          /* the server's, for the reply */
     gchar           *access_token;
@@ -94,7 +99,40 @@ typedef struct {
 typedef struct {
     gchar  *secrets_dir;
     gint64  margin;
+    gchar **basenames; /* access-file basenames the config still names */
 } MatrixRefreshJob;
+
+/*
+ * Store, refresh and forget all rewrite the same token files. The HTTP
+ * POST stays outside this lock. The re-check after it drops a result
+ * whose sidecar changed while the request was in flight.
+ */
+static GMutex matrix_file_lock;
+
+/*
+ * Everything the worker needs, copied on the daemon context. The worker
+ * never touches the daemon or its config. The tokens are wiped when the
+ * task drops this.
+ */
+typedef struct {
+    gchar *secrets_dir;
+    gchar *file_name;
+    gchar *token_path;
+    gchar *access_token;
+    gchar *refresh_token;
+    gchar *token_endpoint;
+    gchar *client_id;
+    gchar *issuer;
+    gchar *homeserver;
+    gchar *user_id;
+    gchar *device_id;
+    gchar *name;
+    gchar *agent_id;
+    gint64 expires_at;
+} MatrixStoreJob;
+
+/* Test hook: the worker sleeps this many milliseconds. Production is 0. */
+static gint matrix_store_delay_ms;
 
 typedef struct {
     GMainLoop *loop;
@@ -117,6 +155,8 @@ static void on_whoami(GObject *source, GAsyncResult *result,
                       gpointer user_data);
 static void on_matrix_saved(ClawtDaemon *self, const GError *refused,
                             gpointer data);
+static void on_matrix_store_done(GObject *source, GAsyncResult *result,
+                                 gpointer user_data);
 static gboolean matrix_bind_listener(MatrixFlow *flow,
                                      const gchar *code_query,
                                      GError **error);
@@ -145,6 +185,26 @@ wipe_text(gchar *text)
 
     memset((void *volatile)text, 0, strlen(text));
 }
+
+/*
+ * A string that is wiped as well as freed when it goes out of scope, so
+ * a secret is not left in the heap on an early return. g_auto(WipedText)
+ * in place of g_autofree gchar *. A wipe_text() on it earlier is
+ * harmless: that only zeroes the bytes, and this frees them.
+ */
+typedef gchar *WipedText;
+
+static void
+wiped_text_free(WipedText text)
+{
+    if (text == NULL)
+        return;
+
+    memset((void *volatile)text, 0, strlen(text));
+    g_free(text);
+}
+
+G_DEFINE_AUTO_CLEANUP_FREE_FUNC(WipedText, wiped_text_free, NULL)
 
 /* ── Flow table ──────────────────────────────────────────────────── */
 
@@ -203,6 +263,7 @@ matrix_flow_free(MatrixFlow *flow)
     g_free(flow->token_endpoint);
     g_free(flow->registration_endpoint);
     g_free(flow->client_id);
+    g_free(flow->issuer);
     g_free(flow->device_id);
     g_free(flow->device_id_out);
     g_free(flow->user_id);
@@ -256,9 +317,11 @@ matrix_flow_lookup(ClawtDaemon *self, const gchar *id)
  * already handed out and nobody has asked for the result yet. That case
  * stays, failed, so a later await can still report it.
  *
- * Unpublished and with no pending: the handler itself returns the error
- * (SSO bind failed before the reply). Removing here is what frees the
- * listener.
+ * Unpublished and with no pending: nothing here answers the IPC. The
+ * SSO handler returns that error itself. A failed bind does not reach
+ * this function on the bind's stack. The redirect task completes from
+ * an idle, and that idle is what fails the flow. The randomness failure
+ * is the one call that runs inline, before a listener exists.
  */
 static void
 matrix_flow_fail(MatrixFlow *flow, const gchar *message)
@@ -372,57 +435,275 @@ matrix_begin_node(MatrixFlow *flow, JsonNode *request, const gchar *url)
 
 /* ── Storing the credential ──────────────────────────────────────── */
 
-static gchar *
-sidecar_json(const gchar *refresh, gint64 expires_at,
-             const gchar *endpoint, const gchar *client_id)
+/*
+ * One JSON string, escaped, appended to @out. The refresh token goes
+ * into the caller's buffer, which is wiped, and never into a JsonNode:
+ * json-glib would keep its own copy and free it without wiping.
+ */
+static void
+json_quote_into(GString *out, const gchar *text)
 {
-    g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonGenerator) generator = json_generator_new();
-    g_autoptr(JsonNode) root = NULL;
+    const gchar *p;
 
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "refresh_token");
-    json_builder_add_string_value(builder, refresh);
-    json_builder_set_member_name(builder, "expires_at");
-    json_builder_add_int_value(builder, expires_at);
-    json_builder_set_member_name(builder, "token_endpoint");
-    json_builder_add_string_value(builder,
-                                  endpoint != NULL ? endpoint : "");
-    json_builder_set_member_name(builder, "client_id");
-    json_builder_add_string_value(builder,
-                                  client_id != NULL ? client_id : "");
-    json_builder_end_object(builder);
+    g_string_append_c(out, '"');
 
-    root = json_builder_get_root(builder);
-    json_generator_set_root(generator, root);
+    if (text != NULL) {
+        for (p = text; *p != '\0'; p++) {
+            guchar c;
 
-    return json_generator_to_data(generator, NULL);
+            c = (guchar)*p;
+
+            if (c == '\\' || c == '"') {
+                g_string_append_c(out, '\\');
+                g_string_append_c(out, (gchar)c);
+            } else if (c == '\n') {
+                g_string_append(out, "\\n");
+            } else if (c == '\r') {
+                g_string_append(out, "\\r");
+            } else if (c == '\t') {
+                g_string_append(out, "\\t");
+            } else if (c < 0x20) {
+                g_string_append_printf(out, "\\u%04x", c);
+            } else {
+                g_string_append_c(out, (gchar)c);
+            }
+        }
+    }
+
+    g_string_append_c(out, '"');
 }
 
-gboolean
-clawt_daemon_matrix_store(ClawtDaemon *self, const gchar *name,
-                          const gchar *agent_id, const gchar *homeserver,
-                          ClawtMatrixLogin *session,
-                          const gchar *token_endpoint,
-                          const gchar *client_id, gchar **token_path_out,
-                          GError **error)
+/*
+ * The whole sidecar in one buffer, sized up front for the worst case (a
+ * \uXXXX escape is six bytes for one), so it never grows. A GString that
+ * grows frees its old block without wiping it, and that block would hold
+ * part of the refresh token. The caller wipes the result.
+ */
+static gchar *
+sidecar_json(const gchar *refresh, gint64 expires_at,
+             const gchar *endpoint, const gchar *client_id,
+             const gchar *issuer)
 {
-    g_autofree gchar *secrets_dir = NULL;
-    g_autofree gchar *file_name = NULL;
-    g_autofree gchar *token_path = NULL;
+    GString *out;
+    gsize worst;
+
+    worst = 6 * ((refresh != NULL ? strlen(refresh) : 0) +
+                 (endpoint != NULL ? strlen(endpoint) : 0) +
+                 (client_id != NULL ? strlen(client_id) : 0) +
+                 (issuer != NULL ? strlen(issuer) : 0)) + 160;
+    out = g_string_sized_new(worst);
+
+    g_string_append(out, "{\"refresh_token\":");
+    json_quote_into(out, refresh);
+    g_string_append_printf(out, ",\"expires_at\":%" G_GINT64_FORMAT,
+                           expires_at);
+    g_string_append(out, ",\"token_endpoint\":");
+    json_quote_into(out, endpoint);
+    g_string_append(out, ",\"client_id\":");
+    json_quote_into(out, client_id);
+    g_string_append(out, ",\"issuer\":");
+    json_quote_into(out, issuer);
+    g_string_append_c(out, '}');
+
+    return g_string_free(out, FALSE);
+}
+
+static void
+matrix_store_job_free(gpointer data)
+{
+    MatrixStoreJob *job = data;
+
+    if (job == NULL)
+        return;
+
+    wipe_clear(&job->access_token);
+    wipe_clear(&job->refresh_token);
+    g_free(job->secrets_dir);
+    g_free(job->file_name);
+    g_free(job->token_path);
+    g_free(job->token_endpoint);
+    g_free(job->client_id);
+    g_free(job->issuer);
+    g_free(job->homeserver);
+    g_free(job->user_id);
+    g_free(job->device_id);
+    g_free(job->name);
+    g_free(job->agent_id);
+    g_free(job);
+}
+
+/* Files only. secrets.dir and the names were copied before this ran. */
+static void
+matrix_store_thread(GTask *task, gpointer source, gpointer data,
+                    GCancellable *cancellable)
+{
+    MatrixStoreJob *job = data;
+    GError *error = NULL;
+    gint delay;
+
+    (void)source;
+    (void)cancellable;
+
+    delay = g_atomic_int_get(&matrix_store_delay_ms);
+
+    if (delay > 0)
+        g_usleep((gulong)delay * (G_USEC_PER_SEC / 1000));
+
+    if (!clawt_ensure_dir(job->secrets_dir, 0700, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    /*
+     * The sidecar is written before the callback names the access file.
+     * A failure here leaves the config pointing at the previous login,
+     * not at a token whose refresh half never landed. A password
+     * response can carry a refresh token; without a token endpoint
+     * there is nothing to refresh it with, so it is not stored, and the
+     * previous sidecar is removed. Leaving it would let the next refresh
+     * write the old account back over this login.
+     */
+    g_mutex_lock(&matrix_file_lock);
+
+    if (!clawt_write_file_atomic(job->token_path, job->access_token, -1,
+                                 0600, FALSE, &error)) {
+        g_mutex_unlock(&matrix_file_lock);
+        g_task_return_error(task, error);
+        return;
+    }
+
+    if (job->refresh_token != NULL && job->refresh_token[0] != '\0' &&
+        job->token_endpoint != NULL && job->token_endpoint[0] != '\0') {
+        g_autofree gchar *side_path = NULL;
+        g_auto(WipedText) json = NULL;
+        gboolean wrote;
+
+        side_path = g_strdup_printf("%s.refresh", job->token_path);
+        json = sidecar_json(job->refresh_token, job->expires_at,
+                            job->token_endpoint, job->client_id,
+                            job->issuer);
+        wrote = clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
+                                        &error);
+        wipe_text(json);
+
+        if (!wrote) {
+            g_mutex_unlock(&matrix_file_lock);
+
+            if (error == NULL)
+                g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                        "the refresh token was not written");
+            else
+                g_task_return_error(task, error);
+            return;
+        }
+    } else {
+        g_autofree gchar *side_path = NULL;
+        g_autofree gchar *base = NULL;
+
+        side_path = g_strdup_printf("%s.refresh", job->token_path);
+
+        if (g_unlink(side_path) != 0 && errno != ENOENT) {
+            base = g_path_get_basename(side_path);
+            g_warning("matrix store: %s was not removed (%s)", base,
+                      g_strerror(errno));
+        }
+    }
+
+    g_mutex_unlock(&matrix_file_lock);
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_daemon_matrix_store_set_delay_ms(gint delay_ms)
+{
+    g_atomic_int_set(&matrix_store_delay_ms, delay_ms);
+}
+
+void
+clawt_daemon_matrix_store_async(ClawtDaemon *self, const gchar *name,
+                                const gchar *agent_id,
+                                const gchar *homeserver,
+                                ClawtMatrixLogin *session,
+                                const gchar *token_endpoint,
+                                const gchar *client_id,
+                                const gchar *issuer,
+                                GAsyncReadyCallback callback,
+                                gpointer user_data)
+{
+    MatrixStoreJob *job;
+    GTask *task;
     ClawtIntegrationConfig *instance;
 
-    if (token_path_out != NULL)
-        *token_path_out = NULL;
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, clawt_daemon_matrix_store_async);
 
     if (session == NULL || session->access_token == NULL ||
         session->access_token[0] == '\0') {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
-                            "the homeserver returned no access token");
-        return FALSE;
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                                "the homeserver returned no access token");
+        g_object_unref(task);
+        return;
     }
 
+    /*
+     * The instance has to exist before the worker starts. The callback
+     * looks it up again by name: a pointer captured here would dangle
+     * if a reload freed it while the worker was in the write.
+     */
     instance = clawt_config_get_integration(self->config, name);
+
+    if (instance == NULL) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                                "that integration was removed while "
+                                "signing in");
+        g_object_unref(task);
+        return;
+    }
+
+    job = g_new0(MatrixStoreJob, 1);
+    job->secrets_dir = clawt_config_get_path_value(self->config,
+                                                   "secrets.dir");
+    job->name = g_strdup(name);
+    job->agent_id = g_strdup(agent_id);
+    job->homeserver = g_strdup(homeserver);
+    job->user_id = g_strdup(session->user_id);
+    job->device_id = g_strdup(session->device_id);
+    job->access_token = g_strdup(session->access_token);
+    job->refresh_token = g_strdup(session->refresh_token);
+    job->token_endpoint = g_strdup(token_endpoint);
+    job->client_id = g_strdup(client_id);
+    job->issuer = g_strdup(issuer);
+    job->expires_at = session->expires_at;
+    /*
+     * Folded the way a password login folds the name: an integration
+     * name comes from a file somebody edits, and a separator in it would
+     * put the token outside the 0700 directory.
+     */
+    job->file_name = (agent_id != NULL)
+        ? g_strdup_printf("%s-%s-matrix-token", name, agent_id)
+        : g_strdup_printf("%s-matrix-token", name);
+    g_strdelimit(job->file_name, "/\\ \t", '_');
+    job->token_path = g_build_filename(job->secrets_dir, job->file_name,
+                                       NULL);
+    g_task_set_task_data(task, job, matrix_store_job_free);
+
+    if (job->secrets_dir == NULL || job->secrets_dir[0] == '\0') {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "secrets.dir is not set");
+        g_object_unref(task);
+        return;
+    }
+
+    g_task_run_in_thread(task, matrix_store_thread);
+    g_object_unref(task);
+}
+
+static gboolean
+matrix_store_apply(ClawtDaemon *self, MatrixStoreJob *job, GError **error)
+{
+    ClawtIntegrationConfig *instance;
+
+    instance = clawt_config_get_integration(self->config, job->name);
 
     if (instance == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -430,62 +711,70 @@ clawt_daemon_matrix_store(ClawtDaemon *self, const gchar *name,
         return FALSE;
     }
 
-    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    clawt_integration_config_set_string(instance, job->agent_id, "homeserver",
+                                        job->homeserver);
 
-    if (!clawt_ensure_dir(secrets_dir, 0700, error))
-        return FALSE;
+    if (job->user_id != NULL)
+        clawt_integration_config_set_string(instance, job->agent_id, "user_id",
+                                            job->user_id);
 
-    /*
-     * Folded the way a password login folds the name: an integration
-     * name comes from a file somebody edits, and a separator in it would
-     * put the token outside the 0700 directory.
-     */
-    file_name = (agent_id != NULL)
-        ? g_strdup_printf("%s-%s-matrix-token", name, agent_id)
-        : g_strdup_printf("%s-matrix-token", name);
-    g_strdelimit(file_name, "/\\ \t", '_');
-    token_path = g_build_filename(secrets_dir, file_name, NULL);
+    clawt_integration_config_set_secret(instance, job->agent_id, "access_token",
+                                        CLAWT_SECRET_BACKEND_FILE,
+                                        job->file_name);
 
-    if (!clawt_write_file_atomic(token_path, session->access_token, -1,
-                                 0600, FALSE, error))
-        return FALSE;
+    return TRUE;
+}
 
-    /*
-     * The sidecar is written before the config names the access file.
-     * A failure here leaves the config pointing at the previous login,
-     * not at a token whose refresh half never landed. A password
-     * response can carry a refresh token; without a token endpoint
-     * there is nothing to refresh it with, so it is not stored.
-     */
-    if (session->refresh_token != NULL && session->refresh_token[0] != '\0' &&
-        token_endpoint != NULL && token_endpoint[0] != '\0') {
-        g_autofree gchar *side_path = g_strdup_printf("%s.refresh",
-                                                      token_path);
-        g_autofree gchar *json = sidecar_json(session->refresh_token,
-                                              session->expires_at,
-                                              token_endpoint, client_id);
-        gboolean wrote;
+gboolean
+clawt_daemon_matrix_store_finish(GAsyncResult *result, gchar **user_id_out,
+                                 gchar **device_id_out,
+                                 gchar **token_path_out, GError **error)
+{
+    ClawtDaemon *self;
+    MatrixStoreJob *job;
 
-        wrote = clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
-                                        error);
-        wipe_text(json);
+    if (user_id_out != NULL)
+        *user_id_out = NULL;
 
-        if (!wrote)
-            return FALSE;
-    }
-
-    clawt_integration_config_set_string(instance, agent_id, "homeserver",
-                                        homeserver);
-
-    if (session->user_id != NULL)
-        clawt_integration_config_set_string(instance, agent_id, "user_id",
-                                            session->user_id);
-
-    clawt_integration_config_set_secret(instance, agent_id, "access_token",
-                                        CLAWT_SECRET_BACKEND_FILE, file_name);
+    if (device_id_out != NULL)
+        *device_id_out = NULL;
 
     if (token_path_out != NULL)
-        *token_path_out = g_steal_pointer(&token_path);
+        *token_path_out = NULL;
+
+    /*
+     * NULL is not a wildcard. g_task_is_valid() requires the object
+     * passed here to be the task's source, and NULL means the task was
+     * created with no source. This task's source is the daemon.
+     */
+    g_return_val_if_fail(G_IS_TASK(result), FALSE);
+
+    self = (ClawtDaemon *)g_task_get_source_object(G_TASK(result));
+
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (!g_task_propagate_boolean(G_TASK(result), error))
+        return FALSE;
+
+    job = g_task_get_task_data(G_TASK(result));
+
+    /*
+     * This is the GTask callback, on the context that was current when
+     * the task was created. The worker has finished. Naming the file in
+     * the config happens here, not in the worker.
+     */
+    if (!matrix_store_apply(self, job, error))
+        return FALSE;
+
+    if (user_id_out != NULL)
+        *user_id_out = g_strdup(job->user_id);
+
+    if (device_id_out != NULL)
+        *device_id_out = g_strdup(job->device_id);
+
+    if (token_path_out != NULL)
+        *token_path_out = g_strdup(job->token_path);
 
     return TRUE;
 }
@@ -534,37 +823,62 @@ on_matrix_saved(ClawtDaemon *self, const GError *refused, gpointer data)
 }
 
 static void
-matrix_stored(MatrixFlow *flow, ClawtMatrixLogin *session,
-              const gchar *token_endpoint, const gchar *client_id)
+on_matrix_store_done(GObject *source, GAsyncResult *result, gpointer user_data)
 {
+    MatrixRef *ref = user_data;
+    g_autoptr(ClawtDaemon) self = g_weak_ref_get(&ref->daemon);
+    g_autofree gchar *id = g_strdup(ref->id);
+    MatrixFlow *flow;
+    g_autofree gchar *user_id = NULL;
+    g_autofree gchar *device_id = NULL;
     g_autofree gchar *token_path = NULL;
     g_autoptr(GError) error = NULL;
 
-    if (!clawt_daemon_matrix_store(flow->daemon, flow->name, flow->agent_id,
-                                   flow->homeserver, session, token_endpoint,
-                                   client_id, &token_path, &error)) {
-        clawt_matrix_login_free(session);
-        matrix_flow_fail(flow, error->message);
+    (void)source;
+    matrix_ref_free(ref);
+
+    flow = (self != NULL) ? matrix_flow_lookup(self, id) : NULL;
+
+    if (!clawt_daemon_matrix_store_finish(result, &user_id, &device_id,
+                                          &token_path, &error)) {
+        if (flow != NULL)
+            matrix_flow_fail(flow, error != NULL ? error->message
+                                                : "the token was not stored");
         return;
     }
 
+    if (flow == NULL)
+        return;
+
     g_free(flow->user_id);
-    flow->user_id = g_strdup(session->user_id);
+    flow->user_id = g_steal_pointer(&user_id);
     g_free(flow->device_id_out);
-    flow->device_id_out = g_strdup(session->device_id);
+    flow->device_id_out = g_steal_pointer(&device_id);
     g_free(flow->token_file);
     flow->token_file = g_steal_pointer(&token_path);
-    clawt_matrix_login_free(session);
 
     /*
      * The save callback only needs the reply fields. The secrets are
-     * already on disk.
+     * already on disk. matrix_schedule_save() is the existing config
+     * save, and it still runs on this context.
      */
     wipe_clear(&flow->access_token);
     wipe_clear(&flow->refresh_token);
     wipe_clear(&flow->verifier);
     wipe_clear(&flow->state);
     matrix_schedule_save(flow);
+}
+
+static void
+matrix_stored(MatrixFlow *flow, ClawtMatrixLogin *session,
+              const gchar *token_endpoint, const gchar *client_id)
+{
+    clawt_daemon_matrix_store_async(flow->daemon, flow->name, flow->agent_id,
+                                    flow->homeserver, session, token_endpoint,
+                                    client_id, flow->issuer,
+                                    on_matrix_store_done,
+                                    matrix_ref_new(flow->daemon, flow->id));
+    clawt_matrix_login_free(session);
 }
 
 static void
@@ -773,6 +1087,7 @@ on_oidc_discovered(GObject *source, GAsyncResult *result, gpointer user_data)
     flow->authorization_endpoint = g_strdup(found->authorization_endpoint);
     flow->token_endpoint = g_strdup(found->token_endpoint);
     flow->registration_endpoint = g_strdup(found->registration_endpoint);
+    flow->issuer = g_strdup(found->issuer);
 
     if (flow->authorization_endpoint == NULL ||
         flow->token_endpoint == NULL) {
@@ -784,7 +1099,8 @@ on_oidc_discovered(GObject *source, GAsyncResult *result, gpointer user_data)
     /*
      * Bind before registration so the URI we register is the one the
      * listener actually has, with the port stripped for loopback.
-     * Port 0 means the callback already failed the flow.
+     * Port 0 means the bind failed. The flow is still here: the failure
+     * is delivered from an idle, and only that idle may touch the flow.
      */
     if (!matrix_bind_listener(flow, NULL, NULL))
         return;
@@ -854,8 +1170,12 @@ on_redirected(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 /*
- * Listens on 127.0.0.1:<kernel port>. On failure the flow has already
- * been failed and removed; the caller must not touch it.
+ * Listens on 127.0.0.1:<kernel port>. On a bind failure the flow is
+ * still alive: g_task_return runs the callback from an idle, and that
+ * idle is what fails and removes the flow. The caller must not touch
+ * the flow after a failed bind, other than returning its own IPC error
+ * when it has not deferred one (SSO). A randomness failure is the
+ * exception and fails the flow inline, before any listener exists.
  *
  * @code_query NULL reads `code` (OIDC). "loginToken" is the SSO redirect.
  */
@@ -886,7 +1206,10 @@ matrix_bind_listener(MatrixFlow *flow, const gchar *code_query,
         flow->redirect_cancel, on_redirected,
         matrix_ref_new(flow->daemon, flow->id));
 
-    /* The callback ran inside the bind and already removed the flow. */
+    /*
+     * The bind failed and the error was returned onto an idle. The flow
+     * is still in the table. Do not fail it again here.
+     */
     if (port == 0) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                             "cannot listen on 127.0.0.1 for the browser "
@@ -1122,6 +1445,18 @@ clawt_daemon_matrix_browser_login(ClawtDaemon *self, JsonNode *request,
     if (refused != NULL)
         return refused;
 
+    /*
+     * Before a listener exists. A remote http homeserver would carry the
+     * login token in the clear, and failing here leaves no flow behind.
+     */
+    {
+        const gchar *problem = clawt_matrix_cleartext_problem(homeserver);
+
+        if (problem != NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       problem);
+    }
+
     flow = matrix_flow_start(self, name, agent_id, homeserver, method, idp);
 
     if (flow == NULL)
@@ -1258,9 +1593,16 @@ clawt_daemon_matrix_shutdown(ClawtDaemon *self)
 
 /* ── Refresh, off the daemon thread ──────────────────────────────── */
 
+/*
+ * json-glib copies the document into its own strings while parsing.
+ * Those copies are freed with the parser and cannot be wiped. The file
+ * text is wiped here, and the caller wipes the refresh buffer this
+ * returns. That leftover parser copy is a known limit.
+ */
 static gboolean
 sidecar_read(const gchar *path, gchar **refresh, gint64 *expires,
-             gchar **endpoint, gchar **client_id, GError **error)
+             gchar **endpoint, gchar **client_id, gchar **issuer,
+             GError **error)
 {
     g_autofree gchar *text = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -1271,6 +1613,7 @@ sidecar_read(const gchar *path, gchar **refresh, gint64 *expires,
     *expires = 0;
     *endpoint = NULL;
     *client_id = NULL;
+    *issuer = NULL;
 
     if (!g_file_get_contents(path, &text, NULL, error))
         return FALSE;
@@ -1298,8 +1641,17 @@ sidecar_read(const gchar *path, gchar **refresh, gint64 *expires,
         *refresh = g_strdup(json_object_get_string_member(object,
                                                           "refresh_token"));
 
-    if (json_object_has_member(object, "expires_at"))
-        *expires = json_object_get_int_member(object, "expires_at");
+    if (json_object_has_member(object, "expires_at")) {
+        JsonNode *node = json_object_get_member(object, "expires_at");
+
+        /*
+         * A string or an object is not a time. Reading it with
+         * get_int_member would be a critical on a json-glib that checks.
+         */
+        if (node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_INT64)
+            *expires = json_node_get_int(node);
+    }
 
     if (json_object_has_member(object, "token_endpoint") &&
         json_object_get_member(object, "token_endpoint") != NULL &&
@@ -1315,6 +1667,12 @@ sidecar_read(const gchar *path, gchar **refresh, gint64 *expires,
         *client_id = g_strdup(json_object_get_string_member(object,
                                                             "client_id"));
 
+    if (json_object_has_member(object, "issuer") &&
+        json_object_get_member(object, "issuer") != NULL &&
+        json_node_get_value_type(
+            json_object_get_member(object, "issuer")) == G_TYPE_STRING)
+        *issuer = g_strdup(json_object_get_string_member(object, "issuer"));
+
     return TRUE;
 }
 
@@ -1323,31 +1681,92 @@ on_refresh_body(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     RefreshHttp *http = user_data;
 
-    http->body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
-                                                 &http->error);
+    (void)source;
+    http->body = clawt_http_send_and_read_bounded_finish(result, &http->error);
     http->done = TRUE;
 
     if (g_main_loop_is_running(http->loop))
         g_main_loop_quit(http->loop);
 }
 
+/* The form copy soup holds. Wiped when the last GBytes ref drops, after the POST. */
+typedef struct {
+    gchar *data;
+    gsize  len;
+} SecretBytes;
+
+static void
+secret_bytes_free(gpointer data)
+{
+    SecretBytes *secret = data;
+
+    if (secret->data != NULL && secret->len > 0)
+        memset((void *volatile)secret->data, 0, secret->len);
+
+    g_free(secret->data);
+    g_free(secret);
+}
+
+static GBytes *
+secret_bytes(gchar *data)
+{
+    SecretBytes *secret;
+    gsize len;
+
+    len = data != NULL ? strlen(data) : 0;
+    secret = g_new0(SecretBytes, 1);
+    secret->data = data;
+    secret->len = len;
+
+    return g_bytes_new_with_free_func(data != NULL ? data : "", len,
+                                      secret_bytes_free, secret);
+}
+
 /*
  * One POST on the worker's own session. The body is the caller's; this
  * does not log it. A non-200 is a status, not a body: a token endpoint
  * can echo the refresh token in an error document.
+ *
+ * The stored token endpoint is checked against the stored issuer before
+ * anything is sent. A sidecar with no issuer, or one whose endpoint is
+ * a different origin, is refused here.
  */
 static gboolean
 refresh_post(SoupSession *session, GMainLoop *loop, const gchar *url,
-             const gchar *form, guint *status, gchar **text, GError **error)
+             const gchar *issuer, const gchar *form, guint *status,
+             gchar **text, GError **error)
 {
     SoupMessage *message;
     g_autoptr(GBytes) bytes = NULL;
     RefreshHttp http;
     gsize length = 0;
     const gchar *data;
+    const gchar *problem;
+    g_autofree gchar *owned = NULL;
 
     *status = 0;
     *text = NULL;
+
+    if (issuer == NULL || issuer[0] == '\0' ||
+        !clawt_matrix_same_origin(url, issuer)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            "the stored token endpoint is not on the "
+                            "issuer's origin");
+        return FALSE;
+    }
+
+    /*
+     * The refresh token is the credential. A remote http endpoint would
+     * send it in the clear. Loopback is the mock and a local homeserver.
+     */
+    problem = clawt_matrix_cleartext_problem(url);
+
+    if (problem != NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                            problem);
+        return FALSE;
+    }
+
     message = clawt_http_message_new("POST", url,
                                      CLAWT_HTTP_CARRIES_CREDENTIALS);
 
@@ -1357,14 +1776,22 @@ refresh_post(SoupSession *session, GMainLoop *loop, const gchar *url,
         return FALSE;
     }
 
-    bytes = g_bytes_new(form, strlen(form));
+    owned = g_strndup(form != NULL ? form : "",
+                      form != NULL ? strlen(form) : 0);
+    bytes = secret_bytes(g_steal_pointer(&owned));
     soup_message_set_request_body_from_bytes(
         message, "application/x-www-form-urlencoded", bytes);
 
     memset(&http, 0, sizeof(http));
     http.loop = loop;
-    soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT,
-                                     NULL, on_refresh_body, &http);
+    /*
+     * Bounded: an endpoint that answers with more than
+     * CLAWT_MATRIX_HTTP_BODY_MAX is refused before the body is held.
+     */
+    clawt_http_send_and_read_bounded_async(session, message,
+                                           CLAWT_MATRIX_HTTP_BODY_MAX,
+                                           G_PRIORITY_DEFAULT, NULL,
+                                           on_refresh_body, &http);
 
     if (!http.done)
         g_main_loop_run(loop);
@@ -1378,6 +1805,12 @@ refresh_post(SoupSession *session, GMainLoop *loop, const gchar *url,
         return FALSE;
     }
 
+    if (http.body == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "the token endpoint returned no body");
+        return FALSE;
+    }
+
     data = g_bytes_get_data(http.body, &length);
     *text = g_strndup(data != NULL ? data : "", length);
     g_bytes_unref(http.body);
@@ -1385,29 +1818,64 @@ refresh_post(SoupSession *session, GMainLoop *loop, const gchar *url,
     return TRUE;
 }
 
+/* NULL or an empty list names nothing, so nothing is refreshed. */
+static gboolean
+basename_listed(const gchar *base, const gchar *const *basenames)
+{
+    guint i;
+
+    if (base == NULL || basenames == NULL)
+        return FALSE;
+
+    for (i = 0; basenames[i] != NULL; i++) {
+        if (g_strcmp0(basenames[i], base) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 static void
 refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
-            gint64 margin, gint64 now)
+            gint64 margin, gint64 now, const gchar *const *basenames)
 {
-    g_autofree gchar *refresh = NULL;
+    g_auto(WipedText) refresh = NULL;
     g_autofree gchar *endpoint = NULL;
     g_autofree gchar *client_id = NULL;
+    g_autofree gchar *issuer = NULL;
     g_autofree gchar *access_path = NULL;
-    g_autofree gchar *form = NULL;
-    g_autofree gchar *text = NULL;
-    g_autofree gchar *json = NULL;
+    g_auto(WipedText) form = NULL;
+    g_auto(WipedText) text = NULL;
+    g_auto(WipedText) json = NULL;
     g_autoptr(ClawtOauthToken) token = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *base = NULL;
+    g_autofree gchar *side_base = NULL;
+    g_autofree gchar *access_base = NULL;
     const gchar *next_refresh;
     gint64 expires = 0;
     guint status = 0;
     gsize side_len;
+    gsize suffix;
 
-    base = g_path_get_basename(side_path);
+    side_base = g_path_get_basename(side_path);
+    suffix = strlen(".refresh");
+
+    /*
+     * A sidecar whose access file the config does not name is a login
+     * that was removed. Refreshing it would put that account back.
+     */
+    if (strlen(side_base) > suffix &&
+        g_str_has_suffix(side_base, ".refresh"))
+        access_base = g_strndup(side_base, strlen(side_base) - suffix);
+
+    if (!basename_listed(access_base, basenames))
+        return;
+
+    base = g_strdup(side_base);
 
     if (!sidecar_read(side_path, &refresh, &expires, &endpoint, &client_id,
-                      &error)) {
+                      &issuer, &error)) {
         g_warning("matrix refresh: %s could not be read", base);
         return;
     }
@@ -1426,9 +1894,23 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
         return;
     }
 
+    /*
+     * Refuse before the form is built. refresh_post checks again, so a
+     * sidecar whose token endpoint is not the stored issuer is never
+     * sent. The basename is what gets logged, not the token.
+     */
+    if (issuer == NULL || issuer[0] == '\0' ||
+        !clawt_matrix_same_origin(endpoint, issuer)) {
+        g_warning("matrix refresh: %s token endpoint does not match its "
+                  "issuer", base);
+        wipe_text(refresh);
+        return;
+    }
+
     form = clawt_oauth_refresh_body(client_id, NULL, refresh, NULL);
 
-    if (!refresh_post(session, loop, endpoint, form, &status, &text, &error) ||
+    if (!refresh_post(session, loop, endpoint, issuer, form, &status, &text,
+                      &error) ||
         status != SOUP_STATUS_OK) {
         /*
          * The previous files stay. Logging the body would log the
@@ -1463,28 +1945,61 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
     next_refresh = (token->refresh_token != NULL &&
                     token->refresh_token[0] != '\0')
         ? token->refresh_token : refresh;
-    json = sidecar_json(next_refresh, token->expires_at, endpoint, client_id);
 
     /*
-     * Sidecar first. If this write fails, the old refresh token and the
-     * old access token are still the pair the server issued.
+     * The POST ran without the lock. A sign-in that finished during it
+     * replaced this sidecar, or removed it. Writing now would put the
+     * old account back. Re-read under the lock and drop the result when
+     * the refresh token is no longer the one we sent.
      */
-    if (!clawt_write_file_atomic(side_path, json, -1, 0600, FALSE, &error)) {
-        g_warning("matrix refresh: %s sidecar was not replaced", base);
+    g_mutex_lock(&matrix_file_lock);
+    {
+        g_auto(WipedText) current = NULL;
+        g_autofree gchar *current_endpoint = NULL;
+        g_autofree gchar *current_client = NULL;
+        g_autofree gchar *current_issuer = NULL;
+        gint64 current_expires = 0;
+
+        if (!sidecar_read(side_path, &current, &current_expires,
+                          &current_endpoint, &current_client, &current_issuer,
+                          NULL) ||
+            g_strcmp0(current, refresh) != 0 ||
+            g_strcmp0(current_endpoint, endpoint) != 0 ||
+            g_strcmp0(current_issuer, issuer) != 0) {
+            g_mutex_unlock(&matrix_file_lock);
+            wipe_text(current);
+            return;
+        }
+
+        wipe_text(current);
+        json = sidecar_json(next_refresh, token->expires_at, endpoint,
+                            client_id, issuer);
+
+        /*
+         * Sidecar first. If this write fails, the old refresh token and
+         * the old access token are still the pair the server issued.
+         */
+        if (!clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
+                                    &error)) {
+            g_mutex_unlock(&matrix_file_lock);
+            g_warning("matrix refresh: %s sidecar was not replaced", base);
+            wipe_text(json);
+            return;
+        }
+
         wipe_text(json);
-        return;
+
+        if (!clawt_write_file_atomic(access_path, token->access_token, -1,
+                                     0600, FALSE, &error))
+            g_warning("matrix refresh: %s access token was not replaced",
+                      base);
     }
-
-    wipe_text(json);
-
-    if (!clawt_write_file_atomic(access_path, token->access_token, -1, 0600,
-                                 FALSE, &error))
-        g_warning("matrix refresh: %s access token was not replaced", base);
+    g_mutex_unlock(&matrix_file_lock);
 }
 
 gboolean
 clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir, gint64 margin,
-                                GError **error)
+                                const gchar *const *basenames, GError **error)
 {
     GMainContext *context;
     GMainLoop *loop;
@@ -1525,7 +2040,7 @@ clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir, gint64 margin,
             continue;
 
         path = g_build_filename(secrets_dir, name, NULL);
-        refresh_one(session, loop, path, margin, now);
+        refresh_one(session, loop, path, margin, now, basenames);
     }
 
     g_dir_close(dir);
@@ -1543,6 +2058,7 @@ refresh_job_free(gpointer data)
     MatrixRefreshJob *job = data;
 
     g_free(job->secrets_dir);
+    g_strfreev(job->basenames);
     g_free(job);
 }
 
@@ -1557,6 +2073,7 @@ refresh_thread(GTask *task, gpointer source, gpointer data,
     (void)cancellable;
 
     if (!clawt_daemon_matrix_refresh_dir(job->secrets_dir, job->margin,
+                                         (const gchar *const *)job->basenames,
                                          &error))
         g_task_return_error(task, error);
     else
@@ -1574,6 +2091,346 @@ on_refresh_done(GObject *source, GAsyncResult *result, gpointer user_data)
     g_object_unref(self);
 }
 
+/* A FILE locator, joined to secrets.dir when it is not already absolute. */
+static gchar *
+matrix_token_path(ClawtConfig *config, ClawtSecretRef *ref)
+{
+    const gchar *locator;
+    g_autofree gchar *secrets = NULL;
+
+    if (ref == NULL)
+        return NULL;
+
+    if (clawt_secret_ref_get_backend(ref) != CLAWT_SECRET_BACKEND_FILE)
+        return NULL;
+
+    locator = clawt_secret_ref_get_locator(ref);
+
+    if (locator == NULL || locator[0] == '\0')
+        return NULL;
+
+    if (g_path_is_absolute(locator))
+        return g_strdup(locator);
+
+    secrets = clawt_config_get_path_value(config, "secrets.dir");
+
+    if (secrets == NULL || secrets[0] == '\0')
+        return NULL;
+
+    return g_build_filename(secrets, locator, NULL);
+}
+
+static void
+matrix_add_pair(GPtrArray *out, GHashTable *seen, const gchar *path)
+{
+    g_autofree gchar *side = NULL;
+
+    if (path == NULL || g_hash_table_contains(seen, path))
+        return;
+
+    g_hash_table_add(seen, g_strdup(path));
+    g_ptr_array_add(out, g_strdup(path));
+    side = g_strdup_printf("%s.refresh", path);
+
+    if (g_hash_table_contains(seen, side))
+        return;
+
+    g_hash_table_add(seen, g_strdup(side));
+    g_ptr_array_add(out, g_strdup(side));
+}
+
+/*
+ * An agent with no override falls through to the instance secret. That
+ * shared file belongs to the integration, not to this agent, so removing
+ * the agent must not delete it.
+ */
+static void
+matrix_consider_agent(ClawtConfig *config, ClawtIntegrationConfig *instance,
+                      const gchar *agent_id, const gchar *instance_path,
+                      GPtrArray *out, GHashTable *seen)
+{
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *path = NULL;
+
+    if (agent_id == NULL || agent_id[0] == '\0')
+        return;
+
+    ref = clawt_integration_config_get_secret(instance, agent_id,
+                                              "access_token");
+    path = matrix_token_path(config, ref);
+
+    if (path == NULL)
+        return;
+
+    if (instance_path != NULL && g_strcmp0(path, instance_path) == 0)
+        return;
+
+    matrix_add_pair(out, seen, path);
+}
+
+static void
+matrix_visit_agents(ClawtConfig *config, ClawtIntegrationConfig *instance,
+                    const gchar *instance_path, GPtrArray *out,
+                    GHashTable *seen)
+{
+    GPtrArray *agents;
+    g_auto(GStrv) named = NULL;
+    guint i;
+
+    agents = clawt_config_get_agents(config);
+
+    if (agents != NULL) {
+        for (i = 0; i < agents->len; i++) {
+            ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+
+            matrix_consider_agent(config, instance,
+                                  clawt_agent_config_get_id(agent),
+                                  instance_path, out, seen);
+        }
+    }
+
+    named = clawt_integration_config_get_agents(instance);
+
+    if (named == NULL)
+        return;
+
+    for (i = 0; named[i] != NULL; i++)
+        matrix_consider_agent(config, instance, named[i], instance_path,
+                              out, seen);
+}
+
+static gboolean
+matrix_integration_is(ClawtIntegrationConfig *instance)
+{
+    return instance != NULL &&
+           g_strcmp0(clawt_integration_config_get_type_id(instance),
+                     "matrix") == 0;
+}
+
+static gchar **
+matrix_paths_finish(GPtrArray *out, GHashTable *seen)
+{
+    gchar **paths;
+
+    g_hash_table_unref(seen);
+
+    if (out->len == 0) {
+        g_ptr_array_unref(out);
+        return NULL;
+    }
+
+    g_ptr_array_add(out, NULL);
+    paths = (gchar **)g_ptr_array_free(out, FALSE);
+
+    return paths;
+}
+
+gchar **
+clawt_daemon_matrix_integration_token_paths(ClawtDaemon *self,
+                                            const gchar *name)
+{
+    ClawtIntegrationConfig *instance;
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *instance_path = NULL;
+    GPtrArray *out;
+    GHashTable *seen;
+
+    if (self == NULL || self->config == NULL || name == NULL)
+        return NULL;
+
+    instance = clawt_config_get_integration(self->config, name);
+
+    if (!matrix_integration_is(instance))
+        return NULL;
+
+    out = g_ptr_array_new();
+    seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    ref = clawt_integration_config_get_secret(instance, NULL, "access_token");
+    instance_path = matrix_token_path(self->config, ref);
+    matrix_add_pair(out, seen, instance_path);
+    matrix_visit_agents(self->config, instance, instance_path, out, seen);
+
+    return matrix_paths_finish(out, seen);
+}
+
+gchar **
+clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self, const gchar *agent_id)
+{
+    GPtrArray *integrations;
+    GPtrArray *out;
+    GHashTable *seen;
+    guint i;
+
+    if (self == NULL || self->config == NULL || agent_id == NULL)
+        return NULL;
+
+    integrations = clawt_config_get_integrations(self->config);
+    out = g_ptr_array_new();
+    seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    if (integrations != NULL) {
+        for (i = 0; i < integrations->len; i++) {
+            ClawtIntegrationConfig *instance =
+                g_ptr_array_index(integrations, i);
+            g_autoptr(ClawtSecretRef) ref = NULL;
+            g_autofree gchar *instance_path = NULL;
+
+            if (!matrix_integration_is(instance))
+                continue;
+
+            ref = clawt_integration_config_get_secret(instance, NULL,
+                                                      "access_token");
+            instance_path = matrix_token_path(self->config, ref);
+            matrix_consider_agent(self->config, instance, agent_id,
+                                  instance_path, out, seen);
+        }
+    }
+
+    return matrix_paths_finish(out, seen);
+}
+
+/* Basenames the refresh worker may touch. Copied here, on the daemon context. */
+static gchar **
+matrix_configured_basenames(ClawtDaemon *self)
+{
+    GPtrArray *integrations;
+    GHashTable *set;
+    gchar **basenames;
+    guint i;
+
+    set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    integrations = (self != NULL && self->config != NULL)
+        ? clawt_config_get_integrations(self->config) : NULL;
+
+    if (integrations != NULL) {
+        for (i = 0; i < integrations->len; i++) {
+            ClawtIntegrationConfig *instance =
+                g_ptr_array_index(integrations, i);
+            g_autoptr(ClawtSecretRef) ref = NULL;
+            g_autofree gchar *instance_path = NULL;
+            g_autofree gchar *base = NULL;
+            GPtrArray *extra;
+            GHashTable *seen;
+            guint p;
+
+            if (!matrix_integration_is(instance))
+                continue;
+
+            ref = clawt_integration_config_get_secret(instance, NULL,
+                                                      "access_token");
+            instance_path = matrix_token_path(self->config, ref);
+
+            if (instance_path != NULL) {
+                base = g_path_get_basename(instance_path);
+
+                if (!g_hash_table_contains(set, base))
+                    g_hash_table_add(set, g_steal_pointer(&base));
+            }
+
+            extra = g_ptr_array_new_with_free_func(g_free);
+            seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         NULL);
+            matrix_visit_agents(self->config, instance, instance_path, extra,
+                                seen);
+
+            for (p = 0; p < extra->len; p++) {
+                const gchar *path = g_ptr_array_index(extra, p);
+                g_autofree gchar *one = NULL;
+
+                if (g_str_has_suffix(path, ".refresh"))
+                    continue;
+
+                one = g_path_get_basename(path);
+
+                if (!g_hash_table_contains(set, one))
+                    g_hash_table_add(set, g_steal_pointer(&one));
+            }
+
+            g_hash_table_unref(seen);
+            g_ptr_array_unref(extra);
+        }
+    }
+
+    basenames = g_new0(gchar *, g_hash_table_size(set) + 1);
+    {
+        GHashTableIter iter;
+        gpointer key;
+        guint n = 0;
+
+        g_hash_table_iter_init(&iter, set);
+
+        while (g_hash_table_iter_next(&iter, &key, NULL))
+            basenames[n++] = g_strdup((const gchar *)key);
+    }
+    g_hash_table_unref(set);
+
+    return basenames;
+}
+
+typedef struct {
+    gchar **paths;
+} MatrixForgetJob;
+
+static void
+forget_job_free(gpointer data)
+{
+    MatrixForgetJob *job = data;
+
+    g_strfreev(job->paths);
+    g_free(job);
+}
+
+static void
+forget_thread(GTask *task, gpointer source, gpointer data,
+              GCancellable *cancellable)
+{
+    MatrixForgetJob *job = data;
+
+    (void)source;
+    (void)cancellable;
+    clawt_daemon_matrix_forget_files((const gchar *const *)job->paths);
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_daemon_matrix_forget_files(const gchar *const *paths)
+{
+    guint i;
+
+    if (paths == NULL)
+        return;
+
+    g_mutex_lock(&matrix_file_lock);
+
+    for (i = 0; paths[i] != NULL; i++) {
+        if (paths[i][0] == '\0')
+            continue;
+
+        if (g_unlink(paths[i]) != 0 && errno != ENOENT)
+            g_warning("matrix forget: %s was not removed (%s)", paths[i],
+                      g_strerror(errno));
+    }
+
+    g_mutex_unlock(&matrix_file_lock);
+}
+
+void
+clawt_daemon_matrix_forget_async(const gchar *const *paths)
+{
+    MatrixForgetJob *job;
+    GTask *task;
+
+    if (paths == NULL || paths[0] == NULL)
+        return;
+
+    job = g_new0(MatrixForgetJob, 1);
+    job->paths = g_strdupv((gchar **)paths);
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, job, forget_job_free);
+    g_task_run_in_thread(task, forget_thread);
+    g_object_unref(task);
+}
+
 void
 clawt_daemon_matrix_on_tick(ClawtDaemon *self)
 {
@@ -1589,6 +2446,7 @@ clawt_daemon_matrix_on_tick(ClawtDaemon *self)
     job = g_new0(MatrixRefreshJob, 1);
     job->secrets_dir = clawt_config_get_path_value(self->config,
                                                    "secrets.dir");
+    job->basenames = matrix_configured_basenames(self);
     margin = clawt_config_get_int(self->config,
                                   "connectors.refresh_margin_seconds");
     job->margin = (margin > 0) ? margin : 120;
