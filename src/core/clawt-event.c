@@ -295,6 +295,18 @@ clawt_alert_tier_for_event(ClawtEvent *event)
         return CLAWT_ALERT_ERROR;
 
     /*
+     * A Matrix bootstrap that answered after it was reported timed out
+     * (VENTURE #476).  A notice when its key was written: the operator
+     * was told it failed, and has to learn where the key went.  An error
+     * when it was not: the agent may now hold cross-signing keys nobody
+     * was shown.
+     */
+    if (g_strcmp0(kind, "matrix.verify.late_key") == 0)
+        return CLAWT_ALERT_NOTICE;
+    if (g_strcmp0(kind, "matrix.verify.late_refused") == 0)
+        return CLAWT_ALERT_ERROR;
+
+    /*
      * Two processes serving one agent id.  An error rather than a
      * notice, and the reason is the opposite of the usual one: nothing
      * about this agent looks wrong.  It is running, it has a link and

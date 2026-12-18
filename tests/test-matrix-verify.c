@@ -1312,7 +1312,7 @@ test_late_bootstrap_answer_is_kept(void)
 	/* the client hears "timed out" first */
 	wait_answer(&fixture, &bootstrap);
 	g_assert_nonnull(bootstrap.error);
-	g_assert_nonnull(strstr(bootstrap.error->message, "in time"));
+	g_assert_nonnull(strstr(bootstrap.error->message, "within"));
 
 	/* then the answer comes */
 	result = g_strdup_printf("{\"action\":\"bootstrap\",\"ok\":true,"
@@ -1492,6 +1492,394 @@ test_client_wipes_a_queued_tail(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── Round 3 (VENTURE #476) ───────────────────────────────────────── */
+
+/* One request over the daemon's socket, waited for; the reply or NULL. */
+static JsonNode *
+socket_call(Fixture *fixture, const gchar *kind, const gchar *payload_json,
+            GError **error)
+{
+	IpcAnswer answer = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = socket_request(fixture, kind,
+		payload_json, &answer);
+
+	wait_answer(fixture, &answer);
+	if (answer.error != NULL)
+		g_propagate_error(error, answer.error);
+
+	return answer.reply;
+}
+
+/*
+ * The notification list, as text, waited for until it names @needle --
+ * a notice is written by a worker after the event that makes it.
+ */
+static gchar *
+notices_naming(Fixture *fixture, const gchar *needle)
+{
+	guint spun;
+
+	for (spun = 0; spun < 50; spun++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) reply = socket_call(fixture, "notice.list",
+			"{\"limit\":50}", &error);
+		g_autofree gchar *text = (reply != NULL)
+			? json_to_string(reply, FALSE) : NULL;
+
+		if (text != NULL && strstr(text, needle) != NULL)
+			return g_steal_pointer(&text);
+		pump(fixture, 50);
+	}
+
+	return NULL;
+}
+
+static gchar *
+key_on_disk(Fixture *fixture)
+{
+	g_autofree gchar *path = g_build_filename(fixture->dir, "secrets",
+		"matrix", "chief", "recovery-key", NULL);
+	gchar *contents = NULL;
+
+	if (!g_file_get_contents(path, &contents, NULL, NULL))
+		return NULL;
+
+	return g_strstrip(contents);
+}
+
+/* Pumps until the key file holds @key, or gives up. */
+static gboolean
+wait_key(Fixture *fixture, const gchar *key)
+{
+	guint spun;
+
+	for (spun = 0; spun < 3000; spun++) {
+		g_autofree gchar *now = key_on_disk(fixture);
+
+		if (g_strcmp0(now, key) == 0)
+			return TRUE;
+		pump(fixture, 1);
+	}
+
+	return FALSE;
+}
+
+static gchar *
+ok_result(const gchar *key)
+{
+	return g_strdup_printf("{\"action\":\"bootstrap\",\"ok\":true,"
+		"\"cross_signing\":true,\"recovery_key\":\"%s\"}", key);
+}
+
+/*
+ * One bootstrap at a time.  The daemon's own timeout says not to try
+ * again; a second bootstrap is refused while the first may still finish;
+ * abandon_late lets it through -- and then the first one's late key is
+ * not written over the second's, and the list says it came.
+ */
+static void
+test_bootstrap_single_flight(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer first = { FALSE, NULL, NULL };
+	IpcAnswer third = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) first_client = NULL;
+	g_autoptr(ClawtClient) third_client = NULL;
+	g_autoptr(JsonObject) first_sent = NULL;
+	g_autoptr(JsonObject) third_sent = NULL;
+	g_autoptr(JsonObject) stray = NULL;
+	g_autofree gchar *key_a = make_recovery_key();
+	g_autofree gchar *key_b = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *on_disk = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	clawt_daemon_matrix_verify_set_timings(fixture.daemon, 30000, 300,
+		60000);
+
+	first_sent = start_bootstrap(&fixture, &chief, "pw-one", &first,
+		&first_client);
+	wait_answer(&fixture, &first);
+	g_assert_nonnull(first.error);
+	g_assert_nonnull(strstr(first.error->message,
+		"do not bootstrap again (and do not reset)"));
+
+	/* refused while the first may still finish; nothing reaches the agent */
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) reply = socket_call(&fixture,
+			"matrix.verify.bootstrap",
+			"{\"agent\":\"chief\",\"password\":\"pw-two\"}", &error);
+
+		g_assert_null(reply);
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, "abandon"));
+		stray = agent_expect(&fixture, &chief, "matrix.verify", 200);
+		g_assert_null(stray);
+	}
+
+	/* abandon_late lets the third through */
+	{
+		g_autofree gchar *payload = g_strdup(
+			"{\"agent\":\"chief\",\"password\":\"pw-three\","
+			"\"abandon_late\":true}");
+
+		third_client = socket_request(&fixture, "matrix.verify.bootstrap",
+			payload, &third);
+		third_sent = agent_expect(&fixture, &chief, "matrix.verify", 3000);
+		g_assert_nonnull(third_sent);
+	}
+
+	/* the third answers in time, with B ... */
+	result = ok_result(key_b);
+	answer_verify(&fixture, &chief, third_sent, result);
+	wait_answer(&fixture, &third);
+	g_assert_no_error(third.error);
+	g_assert_true(wait_key(&fixture, key_b));
+
+	/* ... and the first, late, with A: not written, but said */
+	g_free(result);
+	result = ok_result(key_a);
+	answer_verify(&fixture, &chief, first_sent, result);
+	listed = notices_naming(&fixture, "you bootstrapped again");
+	g_assert_nonnull(listed);
+	g_assert_null(strstr(listed, key_a));
+	on_disk = key_on_disk(&fixture);
+	g_assert_cmpstr(on_disk, ==, key_b);
+
+	g_clear_error(&first.error);
+	json_node_unref(third.reply);
+	g_clear_object(&first_client);
+	g_clear_object(&third_client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A late key is never silent: it is written, the notification list says
+ * where (and never the key), and matrix.verify.status says it came late.
+ */
+static void
+test_late_key_is_noticed(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autoptr(JsonNode) status = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *path = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	clawt_daemon_matrix_verify_set_timings(fixture.daemon, 30000, 300,
+		60000);
+
+	sent = start_bootstrap(&fixture, &chief, "pw-late", &bootstrap, &client);
+	wait_answer(&fixture, &bootstrap);
+	g_assert_nonnull(bootstrap.error);
+
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, sent, result);
+	g_assert_true(wait_key(&fixture, key));
+
+	path = g_build_filename(fixture.dir, "secrets", "matrix", "chief",
+		"recovery-key", NULL);
+	listed = notices_naming(&fixture, "arrived late");
+	g_assert_nonnull(listed);
+	g_assert_nonnull(strstr(listed, "chief"));
+	g_assert_nonnull(strstr(listed, path));
+	g_assert_null(strstr(listed, key));
+
+	status = socket_call(&fixture, "matrix.verify.status",
+		"{\"agent\":\"chief\"}", &error);
+	g_assert_no_error(error);
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(status),
+		"late_key_saved"));
+	g_assert_cmpint(json_object_get_int_member(json_node_get_object(status),
+		"late_key_saved_at"), >, 0);
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Only a well-formed late answer settles a timed-out bootstrap: junk, and
+ * a key that is not one, are ignored, and a real key arriving after them
+ * is still written.
+ */
+static void
+test_late_junk_keeps_the_slot(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	clawt_daemon_matrix_verify_set_timings(fixture.daemon, 30000, 300,
+		60000);
+
+	sent = start_bootstrap(&fixture, &chief, "pw-junk", &bootstrap, &client);
+	wait_answer(&fixture, &bootstrap);
+	g_assert_nonnull(bootstrap.error);
+
+	answer_verify(&fixture, &chief, sent, "{\"action\":\"bootstrap\"}");
+	answer_verify(&fixture, &chief, sent,
+		"{\"action\":\"bootstrap\",\"ok\":true,\"recovery_key\":\"0OIl\"}");
+	answer_verify(&fixture, &chief, sent,
+		"{\"action\":\"bootstrap\",\"ok\":false}");
+
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, sent, result);
+	g_assert_true(wait_key(&fixture, key));
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Escaped by class: every invisible, joining or filler character in a
+ * peer id comes out as \uXXXX; and an emoji slot is one emoji -- two
+ * joined by a ZWJ into one glyph are not a slot, and no emoji are shown.
+ */
+static void
+test_escape_by_class(void)
+{
+	static const struct {
+		const gchar *json;
+		const gchar *shown;
+		const gchar *raw;
+	} points[] = {
+		{ "\\u200d", "\\u200d", "\xe2\x80\x8d" },
+		{ "\\u00ad", "\\u00ad", "\xc2\xad" },
+		{ "\\u034f", "\\u034f", "\xcd\x8f" },
+		{ "\\u115f", "\\u115f", "\xe1\x85\x9f" },
+		{ "\\u1160", "\\u1160", "\xe1\x85\xa0" },
+		{ "\\u3164", "\\u3164", "\xe3\x85\xa4" },
+		{ "\\u180e", "\\u180e", "\xe1\xa0\x8e" },
+		{ "\\u2061", "\\u2061", "\xe2\x81\xa1" },
+		{ "\\u2064", "\\u2064", "\xe2\x81\xa4" },
+		{ "\\ufe00", "\\ufe00", "\xef\xb8\x80" },
+		{ "\\ufe0f", "\\ufe0f", "\xef\xb8\x8f" },
+		{ "\\udb40\\udc01", "\\ue0001", "\xf3\xa0\x80\x81" },
+		{ "\\udb40\\udc7f", "\\ue007f", "\xf3\xa0\x81\xbf" },
+	};
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	GString *user = g_string_new("@x");
+	g_autofree gchar *frame = NULL;
+	g_autoptr(GPtrArray) open = NULL;
+	const gchar *question;
+	guint i;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+
+	for (i = 0; i < G_N_ELEMENTS(points); i++)
+		g_string_append_printf(user, "%s%u", points[i].json, i);
+	g_string_append(user, ":x");
+
+	frame = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"matrix.verification\",\"payload\":"
+		"{\"id\":\"" FLOW "\",\"state\":\"requested\","
+		"\"other_user\":\"%s\",\"we_started\":false}}", user->str);
+	g_string_free(user, TRUE);
+	agent_send(&fixture, &chief, frame);
+
+	open = cards(&fixture);
+	g_assert_cmpuint(open->len, ==, 1);
+	question = json_object_get_string_member(g_ptr_array_index(open, 0),
+		"question");
+
+	for (i = 0; i < G_N_ELEMENTS(points); i++) {
+		g_autofree gchar *want = g_strdup_printf("%s%u", points[i].shown, i);
+
+		if (strstr(question, want) == NULL)
+			g_error("U+%s was not escaped: %s", points[i].shown + 2,
+			        question);
+		g_assert_null(strstr(question, points[i].raw));
+	}
+
+	/* a ZWJ pair in one slot: no emoji at all, only Cancel */
+	agent_send(&fixture, &chief,
+		"{\"v\":1,\"kind\":\"matrix.verification\",\"payload\":"
+		"{\"id\":\"" FLOW "\",\"state\":\"sas\","
+		"\"other_user\":\"@zach:example.org\",\"we_started\":false,"
+		"\"emoji\":[{\"symbol\":\"\\ud83d\\udc36\\u200d\\ud83d\\udc31\","
+		"\"name\":\"Dog\"},"
+		"{\"symbol\":\"\\ud83d\\udc31\",\"name\":\"Cat\"},"
+		"{\"symbol\":\"\\ud83e\\udd81\",\"name\":\"Lion\"},"
+		"{\"symbol\":\"\\ud83d\\udc0e\",\"name\":\"Horse\"},"
+		"{\"symbol\":\"\\ud83e\\udd84\",\"name\":\"Unicorn\"},"
+		"{\"symbol\":\"\\ud83d\\udc37\",\"name\":\"Pig\"},"
+		"{\"symbol\":\"\\u2764\\ufe0f\",\"name\":\"Heart\"}],"
+		"\"decimals\":[1234,5678,9012]}}");
+	{
+		g_autoptr(GPtrArray) again = cards(&fixture);
+		JsonObject *card = g_ptr_array_index(again, 0);
+		const gchar *shown = json_object_get_string_member(card, "question");
+
+		g_assert_null(strstr(shown, "\xe2\x80\x8d"));
+		g_assert_null(strstr(shown, "Dog"));
+		g_assert_false(json_object_has_member(
+			json_object_get_object_member(card, "verification"), "emoji"));
+		g_assert_cmpuint(json_array_get_length(
+			json_object_get_array_member(card, "options")), ==, 1);
+	}
+
+	/* the SAS table's own U+FE0F is kept on a symbol */
+	agent_send(&fixture, &chief,
+		"{\"v\":1,\"kind\":\"matrix.verification\",\"payload\":"
+		"{\"id\":\"" FLOW "\",\"state\":\"sas\","
+		"\"other_user\":\"@zach:example.org\",\"we_started\":false,"
+		"\"emoji\":[{\"symbol\":\"\\ud83d\\udc36\",\"name\":\"Dog\"},"
+		"{\"symbol\":\"\\ud83d\\udc31\",\"name\":\"Cat\"},"
+		"{\"symbol\":\"\\ud83e\\udd81\",\"name\":\"Lion\"},"
+		"{\"symbol\":\"\\ud83d\\udc0e\",\"name\":\"Horse\"},"
+		"{\"symbol\":\"\\ud83e\\udd84\",\"name\":\"Unicorn\"},"
+		"{\"symbol\":\"\\ud83d\\udc37\",\"name\":\"Pig\"},"
+		"{\"symbol\":\"\\u2764\\ufe0f\",\"name\":\"Heart\"}],"
+		"\"decimals\":[1234,5678,9012]}}");
+	{
+		g_autoptr(GPtrArray) again = cards(&fixture);
+		const gchar *shown = json_object_get_string_member(
+			g_ptr_array_index(again, 0), "question");
+
+		g_assert_nonnull(strstr(shown, "\xe2\x9d\xa4\xef\xb8\x8f Heart"));
+	}
+
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1534,6 +1922,13 @@ main(int argc, char *argv[])
 		test_secret_copies_are_wiped);
 	g_test_add_func("/matrix-verify/client-wipes-a-queued-tail",
 		test_client_wipes_a_queued_tail);
+	g_test_add_func("/matrix-verify/bootstrap-single-flight",
+		test_bootstrap_single_flight);
+	g_test_add_func("/matrix-verify/late-key-is-noticed",
+		test_late_key_is_noticed);
+	g_test_add_func("/matrix-verify/late-junk-keeps-the-slot",
+		test_late_junk_keeps_the_slot);
+	g_test_add_func("/matrix-verify/escape-by-class", test_escape_by_class);
 
 	return g_test_run();
 }

@@ -94,6 +94,7 @@ typedef struct {
 	gchar     *agent;
 	LrgWidget *password;
 	LrgWidget *reset;
+	LrgWidget *abandon;   /* abandon_late */
 } BootstrapForm;
 
 static void
@@ -104,6 +105,7 @@ bootstrap_form_free(gpointer data)
 	g_free(form->agent);
 	g_object_unref(form->password);
 	g_object_unref(form->reset);
+	g_object_unref(form->abandon);
 	g_free(form);
 }
 
@@ -145,7 +147,7 @@ on_bootstrapped(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
 static void
 send_bootstrap(ClawtLrgApp *app, const gchar *agent, const gchar *password,
-               gboolean reset)
+               gboolean reset, gboolean abandon)
 {
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 
@@ -158,6 +160,10 @@ send_bootstrap(ClawtLrgApp *app, const gchar *agent, const gchar *password,
 		json_builder_set_member_name(builder, "reset");
 		json_builder_add_boolean_value(builder, TRUE);
 	}
+	if (abandon) {
+		json_builder_set_member_name(builder, "abandon_late");
+		json_builder_add_boolean_value(builder, TRUE);
+	}
 	json_builder_end_object(builder);
 
 	clawt_lrg_request(app, "matrix.verify.bootstrap",
@@ -167,8 +173,9 @@ send_bootstrap(ClawtLrgApp *app, const gchar *agent, const gchar *password,
 
 /* The reset, once confirmed: carries the password until then. */
 typedef struct {
-	gchar *agent;
-	gchar *password;
+	gchar    *agent;
+	gchar    *password;
+	gboolean  abandon;
 } ResetAsk;
 
 static void
@@ -187,7 +194,7 @@ on_reset_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
 	ResetAsk *ask = user_data;
 
-	send_bootstrap(app, ask->agent, ask->password, TRUE);
+	send_bootstrap(app, ask->agent, ask->password, TRUE, ask->abandon);
 }
 
 static gboolean
@@ -198,6 +205,7 @@ on_bootstrap_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 	g_autofree gchar *password = g_strdup(
 		clawt_lrg_entry_text(form->password));
 	gboolean reset = clawt_lrg_switch_active(form->reset);
+	gboolean abandon = clawt_lrg_switch_active(form->abandon);
 
 	(void)dialog;
 	(void)response;
@@ -215,12 +223,13 @@ on_bootstrap_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 
 		ask->agent = g_strdup(form->agent);
 		ask->password = g_strdup(password);
+		ask->abandon = abandon;
 		clawt_lrg_confirm(app, "Reset cross-signing?",
 			"The agent gets new cross-signing keys. Everyone who verified "
 			"it sees its identity reset and has to verify it again.",
 			"Reset", TRUE, on_reset_confirmed, ask, reset_ask_free);
 	} else {
-		send_bootstrap(app, form->agent, password, FALSE);
+		send_bootstrap(app, form->agent, password, FALSE, abandon);
 	}
 
 	explicit_bzero(password, strlen(password));
@@ -248,12 +257,17 @@ on_bootstrap_clicked(LrgButton *button, gpointer user_data)
 	lrg_text_input_set_password_mode(LRG_TEXT_INPUT(form->password), TRUE);
 	form->reset = g_object_ref(clawt_lrg_switch(
 		"Replace existing cross-signing keys", FALSE));
+	form->abandon = g_object_ref(clawt_lrg_switch(
+		"Give up on a bootstrap that timed out", FALSE));
 
 	content = clawt_lrg_form_new();
 	clawt_lrg_form_add(content, "Account password", form->password,
 		"Used once, for this, and never stored");
 	clawt_lrg_form_add(content, NULL, form->reset,
 		"Everyone who verified the agent sees its identity reset");
+	clawt_lrg_form_add(content, NULL, form->abandon,
+		"Only when the last one timed out: a key it sends later is not "
+		"written");
 
 	title = g_strdup_printf("Cross-signing for %s", agent);
 	g_object_unref(clawt_lrg_dialog(app, title,

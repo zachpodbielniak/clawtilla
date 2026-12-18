@@ -106,6 +106,8 @@ struct _ClawtMatrixVerify {
 	GHashTable *by_flow;    /* "agent\x1f" "flow" -> VerifyCard (borrowed) */
 	GHashTable *requests;   /* envelope id -> VerifyRequest (owned) */
 	GHashTable *expired;    /* envelope id -> ExpiredBootstrap (owned) */
+	GHashTable *generation; /* agent -> how many keys written, as a pointer */
+	GHashTable *late_saved; /* agent -> when a late key was written (gint64*) */
 	guint64     serial;
 
 	/* How long answers may take, in milliseconds (a test shortens them). */
@@ -123,6 +125,8 @@ struct _ClawtMatrixVerify {
 typedef struct {
 	gchar   *agent_id;
 	GSource *timer;          /* owned: forgets the record */
+	guint    generation;     /* the agent's key generation when it expired */
+	gboolean abandoned;      /* the operator bootstrapped again regardless */
 } ExpiredBootstrap;
 
 static void
@@ -179,6 +183,12 @@ verify_request_free(gpointer data)
 	g_free(request);
 }
 
+/* Defined with the late answers, used by the key writer before them. */
+static guint key_generation(struct _ClawtMatrixVerify *state,
+                            const gchar               *agent_id);
+static void  publish_late(ClawtDaemon *self, const gchar *kind,
+                          const gchar *agent_id, const gchar *message);
+
 static gchar *
 flow_key(const gchar *agent_id, const gchar *flow_id)
 {
@@ -204,6 +214,10 @@ clawt_daemon_matrix_verify_setup(ClawtDaemon *self)
 	                                        NULL, verify_request_free);
 	state->expired = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                       g_free, expired_bootstrap_free);
+	state->generation = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                          g_free, NULL);
+	state->late_saved = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                          g_free, g_free);
 	state->decide_ms = CLAWT_MATRIX_VERIFY_DECIDE_SECONDS * 1000;
 	state->request_ms = CLAWT_MATRIX_VERIFY_REQUEST_SECONDS * 1000;
 	state->late_ms = CLAWT_MATRIX_VERIFY_LATE_SECONDS * 1000;
@@ -226,6 +240,8 @@ clawt_daemon_matrix_verify_teardown(ClawtDaemon *self)
 	/* Requests first: each may still answer a client. */
 	g_hash_table_destroy(state->requests);
 	g_hash_table_destroy(state->expired);
+	g_hash_table_destroy(state->generation);
+	g_hash_table_destroy(state->late_saved);
 	g_hash_table_destroy(state->by_flow);
 	g_hash_table_destroy(state->cards);
 	g_free(state);
@@ -245,8 +261,68 @@ clawt_daemon_matrix_verify_teardown(ClawtDaemon *self)
  * Returns: (transfer full) (nullable): the text to show, or %NULL for
  *   %NULL
  */
+/*
+ * Whether @c is escaped rather than drawn.  By Unicode class, not by a
+ * list (VENTURE #476 round 3): every control, format, private-use,
+ * unassigned and separator character -- zero width spaces and joiners,
+ * bidi overrides and isolates, the soft hyphen, the tag characters --
+ * plus what draws nothing although its class says otherwise: the Hangul
+ * fillers, the combining grapheme joiner, the Mongolian vowel separator
+ * and every variation selector.
+ *
+ * @emoji: the one exception, for an emoji slot's symbol: U+FE0F, the
+ *   emoji presentation selector, which libreclaw's SAS table carries on
+ *   several symbols.  Peer strings (user, device, room, hint, reason)
+ *   never get it.
+ */
+static gboolean
+must_escape(gunichar c, gboolean emoji)
+{
+	if (emoji && c == 0xfe0f)
+		return FALSE;
+
+	switch (g_unichar_type(c)) {
+	case G_UNICODE_CONTROL:
+	case G_UNICODE_FORMAT:
+	case G_UNICODE_UNASSIGNED:
+	case G_UNICODE_PRIVATE_USE:
+	case G_UNICODE_SURROGATE:
+	case G_UNICODE_LINE_SEPARATOR:
+	case G_UNICODE_PARAGRAPH_SEPARATOR:
+		return TRUE;
+	default:
+		break;
+	}
+
+	/* Hangul fillers: letters by class, blank on screen */
+	if (c == 0x115f || c == 0x1160 || c == 0x3164 || c == 0xffa0)
+		return TRUE;
+
+	/* variation selectors, both blocks */
+	if ((c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef))
+		return TRUE;
+
+	/* combining grapheme joiner; Mongolian vowel separator */
+	if (c == 0x034f || c == 0x180e)
+		return TRUE;
+
+	return FALSE;
+}
+
+/*
+ * One more escape over a string libreclaw already escaped
+ * (lc_verification_escape()): anything that could start a new line,
+ * reorder the text around it, hide in it or join it to its neighbour
+ * (must_escape()) is written as \uXXXX, the bytes that are not UTF-8 are
+ * replaced, and the length is bounded.  Nothing is ever unescaped: a
+ * backslash stays a backslash, so a string libreclaw escaped reads
+ * exactly as it did.
+ *
+ * Returns: (transfer full) (nullable): the text to show, or %NULL for
+ *   %NULL
+ */
 static gchar *
-display_text(const gchar *text)
+display_text_full(const gchar *text, gboolean emoji)
 {
 	g_autofree gchar *valid = NULL;
 	GString *out;
@@ -263,14 +339,7 @@ display_text(const gchar *text)
 	     p = g_utf8_next_char(p), count++) {
 		gunichar c = g_utf8_get_char(p);
 
-		/* C0, DEL and C1 controls; line and paragraph separators; bidi */
-		if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0) ||
-		    c == 0x2028 || c == 0x2029 || c == 0x061c ||
-		    c == 0x200e || c == 0x200f ||
-		    /* invisible: zero width space and non-joiner, word joiner, BOM */
-		    c == 0x200b || c == 0x200c || c == 0x2060 || c == 0xfeff ||
-		    (c >= 0x202a && c <= 0x202e) ||
-		    (c >= 0x2066 && c <= 0x2069))
+		if (must_escape(c, emoji))
 			g_string_append_printf(out, "\\u%04x", (guint)c);
 		else
 			g_string_append_unichar(out, c);
@@ -280,6 +349,40 @@ display_text(const gchar *text)
 		g_string_append(out, "\342\200\246");
 
 	return g_string_free(out, FALSE);
+}
+
+/* A peer string, made safe to show. */
+static gchar *
+display_text(const gchar *text)
+{
+	return display_text_full(text, FALSE);
+}
+
+/*
+ * An emoji slot's symbol: one emoji, optionally with U+FE0F after it,
+ * and nothing else.  Anything longer -- two emoji, or two joined by a
+ * ZWJ into what draws as one glyph -- is not a slot, and the set it is
+ * in is not shown at all.
+ */
+static gboolean
+emoji_symbol_is_one(const gchar *symbol)
+{
+	glong length;
+	gunichar first;
+
+	if (symbol == NULL || !g_utf8_validate(symbol, -1, NULL))
+		return FALSE;
+
+	length = g_utf8_strlen(symbol, -1);
+	if (length < 1 || length > 2)
+		return FALSE;
+
+	first = g_utf8_get_char(symbol);
+	if (must_escape(first, FALSE))
+		return FALSE;
+
+	return length == 1 ||
+	       g_utf8_get_char(g_utf8_next_char(symbol)) == 0xfe0f;
 }
 
 /* A string member, or %NULL when absent or not a string. */
@@ -375,7 +478,9 @@ safe_flow(JsonObject *payload)
 				break;
 
 			one = json_node_get_object(node);
-			symbol = display_text(member_string(one, "symbol"));
+			if (!emoji_symbol_is_one(member_string(one, "symbol")))
+				break;
+			symbol = display_text_full(member_string(one, "symbol"), TRUE);
 			name = display_text(member_string(one, "name"));
 			if (symbol == NULL || *symbol == '\0' || name == NULL)
 				break;
@@ -879,6 +984,7 @@ recovery_key_path(ClawtDaemon *self, const gchar *agent_id)
 }
 
 typedef struct {
+	ClawtDaemon     *daemon;    /* borrowed: a write ends before it does */
 	gchar           *path;
 	gchar           *key;       /* wiped before it is freed */
 	gchar           *agent_id;
@@ -976,11 +1082,37 @@ on_key_written(GObject      *source,
 	 * was written, and the log says where (never the key).
 	 */
 	if (write->pending == NULL) {
-		if (write->error == NULL)
-			g_message("matrix verify: %s answered its bootstrap after the "
-			          "client had been told it timed out; cross-signing is "
-			          "set up and the recovery key was written to %s",
-			          write->agent_id, write->path);
+		g_autofree gchar *said = NULL;
+
+		if (write->error == NULL) {
+			struct _ClawtMatrixVerify *state = write->daemon->matrix_verify;
+			gint64 *when = g_new(gint64, 1);
+
+			*when = g_get_real_time() / G_USEC_PER_SEC;
+			if (state != NULL)
+				g_hash_table_replace(state->late_saved,
+				                     g_strdup(write->agent_id), when);
+			else
+				g_free(when);
+
+			said = g_strdup_printf(
+				"%s's recovery key arrived late, after its bootstrap was "
+				"reported timed out. Cross-signing is set up, and the key "
+				"was written to %s; read it from there.",
+				write->agent_id, write->path);
+			g_message("matrix verify: %s", said);
+			publish_late(write->daemon, "matrix.verify.late_key",
+			             write->agent_id, said);
+		} else {
+			said = g_strdup_printf(
+				"%s's recovery key arrived late, after its bootstrap was "
+				"reported timed out, and could not be written: %s. "
+				"Cross-signing may be set up; the agent keeps its own copy "
+				"under its state directory.",
+				write->agent_id, write->error->message);
+			publish_late(write->daemon, "matrix.verify.late_refused",
+			             write->agent_id, said);
+		}
 		return;
 	}
 
@@ -1169,10 +1301,23 @@ write_key(ClawtDaemon     *self,
 	KeyWrite *write;
 
 	/*
+	 * A bootstrap answered in time is a newer key than any late one still
+	 * on its way: the generation moves, and a late answer that finds it
+	 * moved never overwrites this file.
+	 */
+	if (pending != NULL) {
+		struct _ClawtMatrixVerify *state = self->matrix_verify;
+
+		g_hash_table_replace(state->generation, g_strdup(agent_id),
+			GUINT_TO_POINTER(key_generation(state, agent_id) + 1));
+	}
+
+	/*
 	 * The one copy the daemon keeps, until the answer is written: the
 	 * link wipes the frame's own once this handler returns.
 	 */
 	write = g_new0(KeyWrite, 1);
+	write->daemon = self;
 	write->key = g_strdup(key);
 	write->agent_id = g_strdup(agent_id);
 	write->path = recovery_key_path(self, agent_id);
@@ -1186,6 +1331,63 @@ write_key(ClawtDaemon     *self,
 	g_task_run_in_thread(task, key_write_thread);
 }
 
+/* "3 minutes", "15 minutes", "2 seconds": a wait, in words. */
+static gchar *
+wait_words(guint ms)
+{
+	if (ms >= 60000)
+		return g_strdup_printf("%u minute%s", ms / 60000,
+		                       ms / 60000 == 1 ? "" : "s");
+
+	return g_strdup_printf("%u second%s", MAX(ms / 1000, 1),
+	                       MAX(ms / 1000, 1) == 1 ? "" : "s");
+}
+
+/*
+ * What a timed-out bootstrap says, in every client: the daemon's own
+ * error, so the warning not to try again is not one page's alone.
+ */
+static gchar *
+bootstrap_timeout_words(ClawtDaemon *self, const gchar *agent_id)
+{
+	g_autofree gchar *waited = wait_words(self->matrix_verify->request_ms);
+	g_autofree gchar *late = wait_words(self->matrix_verify->late_ms);
+
+	return g_strdup_printf(
+		"%s did not answer its bootstrap within %s. It may still finish: "
+		"do not bootstrap again (and do not reset) until it answers or %s "
+		"pass. A recovery key that arrives late is still written, and "
+		"`clawtilla matrix status %s` shows it.",
+		agent_id, waited, late, agent_id);
+}
+
+/* The agent's key generation: how many keys have been written for it. */
+static guint
+key_generation(struct _ClawtMatrixVerify *state, const gchar *agent_id)
+{
+	return GPOINTER_TO_UINT(g_hash_table_lookup(state->generation, agent_id));
+}
+
+/*
+ * Says, in Decisions and the notification list, what became of a late
+ * bootstrap answer.  Never the key: the agent, the file and what was
+ * done with it.
+ */
+static void
+publish_late(ClawtDaemon *self, const gchar *kind, const gchar *agent_id,
+             const gchar *message)
+{
+	g_autoptr(ClawtEvent) event = NULL;
+
+	if (self->bus == NULL)
+		return;
+
+	event = clawt_event_new(kind, agent_id);
+	clawt_event_set_detail(event, "agent", agent_id);
+	clawt_event_set_detail(event, "message", message);
+	clawt_event_bus_publish(self->bus, event);
+}
+
 static void
 finish_bootstrap(ClawtDaemon *self, VerifyRequest *request,
                  JsonObject *payload)
@@ -1195,8 +1397,11 @@ finish_bootstrap(ClawtDaemon *self, VerifyRequest *request,
 	const gchar *key;
 
 	if (payload == NULL) {
+		g_autofree gchar *words = bootstrap_timeout_words(self,
+		                                                  request->agent_id);
+
 		clawt_ipc_pending_respond(pending, clawt_ipc_error_new(frame,
-			CLAWT_ERROR_TIMEOUT, "the agent did not answer in time"));
+			CLAWT_ERROR_TIMEOUT, words));
 		return;
 	}
 
@@ -1254,6 +1459,84 @@ finish_request(ClawtDaemon *self, VerifyRequest *request, JsonObject *payload)
 	}
 }
 
+/*
+ * A bootstrap answered after its client was told it timed out.
+ *
+ * Only a well-formed answer settles the record: ok with a recovery key,
+ * or not ok with a reason.  Anything else -- junk, a key that is not
+ * one -- is ignored and the record waits on, so a real answer arriving
+ * second is not lost.  A key is written only if no newer one was meant
+ * to be (the operator bootstrapped again, abandoning this one, or a key
+ * was written since): otherwise it is refused, and said so.  Whatever
+ * happens is said in the notification list, never silently.
+ */
+static void
+take_late_answer(ClawtDaemon      *self,
+                 const gchar      *envelope_id,
+                 ExpiredBootstrap *expired,
+                 JsonObject       *payload)
+{
+	struct _ClawtMatrixVerify *state = self->matrix_verify;
+	g_autofree gchar *agent_id = g_strdup(expired->agent_id);
+	const gchar *key;
+	JsonNode *ok_node;
+
+	ok_node = (payload != NULL && json_object_has_member(payload, "ok"))
+		? json_object_get_member(payload, "ok") : NULL;
+
+	if (ok_node == NULL || !JSON_NODE_HOLDS_VALUE(ok_node) ||
+	    json_node_get_value_type(ok_node) != G_TYPE_BOOLEAN) {
+		g_message("matrix verify: %s sent a late bootstrap answer with no "
+		          "ok; ignored, still waiting", agent_id);
+		return;
+	}
+
+	if (!json_node_get_boolean(ok_node)) {
+		g_autofree gchar *words = NULL;
+		g_autofree gchar *said = NULL;
+
+		if (member_string(payload, "reason") == NULL) {
+			g_message("matrix verify: %s sent a late refusal with no "
+			          "reason; ignored, still waiting", agent_id);
+			return;
+		}
+
+		words = refusal_words(agent_id, payload);
+		said = g_strdup_printf("%s's bootstrap, reported timed out, ended "
+		                       "later without keys: %s", agent_id, words);
+		publish_late(self, "matrix.verify.late_refused", agent_id, said);
+		g_hash_table_remove(state->expired, envelope_id);
+		return;
+	}
+
+	key = member_string(payload, "recovery_key");
+	if (!recovery_key_is_valid(key)) {
+		g_message("matrix verify: %s sent a late recovery key that is not "
+		          "one; ignored, still waiting", agent_id);
+		return;
+	}
+
+	if (expired->abandoned ||
+	    key_generation(state, agent_id) != expired->generation) {
+		g_autofree gchar *said = g_strdup_printf(
+			"%s's recovery key from a bootstrap reported timed out arrived "
+			"late, after %s. It was not written, so the key you were shown "
+			"stays the one on disk; but the agent may have made new "
+			"cross-signing keys with it -- check its device in Matrix, and "
+			"bootstrap with reset if they disagree.", agent_id,
+			expired->abandoned ? "you bootstrapped again"
+			                   : "a newer key was written");
+
+		g_message("matrix verify: %s", said);
+		publish_late(self, "matrix.verify.late_refused", agent_id, said);
+		g_hash_table_remove(state->expired, envelope_id);
+		return;
+	}
+
+	write_key(self, agent_id, payload, key, NULL);
+	g_hash_table_remove(state->expired, envelope_id);
+}
+
 void
 clawt_daemon_on_matrix_verify_result(ClawtLinkServer *server,
                                      const gchar     *agent_id,
@@ -1283,17 +1566,7 @@ clawt_daemon_on_matrix_verify_result(ClawtLinkServer *server,
 
 		if (expired != NULL &&
 		    g_strcmp0(expired->agent_id, agent_id) == 0) {
-			const gchar *key = member_string(payload, "recovery_key");
-
-			if (json_object_get_boolean_member_with_default(payload, "ok",
-			                                                FALSE) &&
-			    recovery_key_is_valid(key))
-				write_key(self, agent_id, payload, key, NULL);
-			else
-				g_message("matrix verify: %s answered its bootstrap late, "
-				          "without a usable recovery key", agent_id);
-
-			g_hash_table_remove(state->expired, envelope_id);
+			take_late_answer(self, envelope_id, expired, payload);
 			return;
 		}
 	}
@@ -1356,6 +1629,7 @@ remember_expired(ClawtDaemon *self, VerifyRequest *request)
 	ref->daemon = self;
 	ref->envelope_id = g_strdup(request->envelope_id);
 	expired->agent_id = g_strdup(request->agent_id);
+	expired->generation = key_generation(state, request->agent_id);
 	expired->timer = g_timeout_source_new(state->late_ms);
 	g_source_set_callback(expired->timer, on_expired_forgotten, ref,
 	                      expired_ref_free);
@@ -1753,12 +2027,74 @@ handle_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	return NULL;
 }
 
+/*
+ * One bootstrap per agent at a time.  One still waiting on the agent is
+ * refused outright.  One that timed out may still finish -- its key would
+ * then disagree with whatever a second bootstrap shows -- so a second is
+ * refused until it answers or its record lapses, unless the operator
+ * says to abandon it (`abandon_late`).  An abandoned one's late key is
+ * never written, and is said to have come.
+ *
+ * Returns: (nullable): a refusal, or %NULL to go ahead
+ */
+static JsonNode *
+single_flight(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
+              gboolean abandon)
+{
+	struct _ClawtMatrixVerify *state = self->matrix_verify;
+	g_autoptr(GPtrArray) late = g_ptr_array_new();
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	g_hash_table_iter_init(&iter, state->requests);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		VerifyRequest *waiting = value;
+
+		if (waiting->kind == REQUEST_BOOTSTRAP &&
+		    g_strcmp0(waiting->agent_id, agent_id) == 0)
+			return clawt_ipc_error_new(request, CLAWT_ERROR_MAILBOX_BUSY,
+				"a bootstrap for this agent is already waiting on it");
+	}
+
+	g_hash_table_iter_init(&iter, state->expired);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		ExpiredBootstrap *expired = value;
+
+		if (!expired->abandoned &&
+		    g_strcmp0(expired->agent_id, agent_id) == 0)
+			g_ptr_array_add(late, expired);
+	}
+
+	if (late->len == 0)
+		return NULL;
+
+	if (!abandon) {
+		g_autofree gchar *lapse = wait_words(state->late_ms);
+		g_autofree gchar *said = g_strdup_printf(
+			"%s's last bootstrap timed out and may still finish: a second "
+			"one now could leave the key on disk and the key you are shown "
+			"disagreeing. Wait for it (up to %s from when it timed out), or "
+			"bootstrap with abandon_late (--abandon-late) to give up on it; "
+			"a key it sends after that is not written.", agent_id, lapse);
+
+		return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE, said);
+	}
+
+	for (i = 0; i < late->len; i++)
+		((ExpiredBootstrap *)g_ptr_array_index(late, i))->abandoned = TRUE;
+
+	return NULL;
+}
+
 static JsonNode *
 handle_bootstrap(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 {
 	const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
 	const gchar *password = member_string(payload, "password");
 	gboolean reset = clawt_ipc_payload_boolean(payload, "reset", FALSE);
+	gboolean abandon = clawt_ipc_payload_boolean(payload, "abandon_late",
+	                                             FALSE);
 	g_autoptr(JsonObject) frame = NULL;
 	g_autoptr(GError) error = NULL;
 	JsonNode *refused = NULL;
@@ -1780,6 +2116,8 @@ handle_bootstrap(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 			refused = clawt_ipc_error_new(request,
 				CLAWT_ERROR_NOT_SUPPORTED,
 				"bootstrapping is answered later, over a connection");
+		else
+			refused = single_flight(self, request, agent_id, abandon);
 	}
 
 	if (refused != NULL) {
@@ -1816,6 +2154,7 @@ typedef struct {
 	gboolean         can_verify;
 	gboolean         exists;
 	guint            open;
+	gint64           late_at;   /* a late key's write, or 0 */
 	ClawtIpcPending *pending;
 } StatusRead;
 
@@ -1873,6 +2212,10 @@ on_status_read(GObject *source, GAsyncResult *result, gpointer user_data)
 	json_builder_add_string_value(builder, read->path);
 	json_builder_set_member_name(builder, "recovery_key_saved");
 	json_builder_add_boolean_value(builder, read->exists);
+	json_builder_set_member_name(builder, "late_key_saved");
+	json_builder_add_boolean_value(builder, read->late_at != 0);
+	json_builder_set_member_name(builder, "late_key_saved_at");
+	json_builder_add_int_value(builder, read->late_at);
 	json_builder_end_object(builder);
 
 	clawt_ipc_pending_respond(pending, clawt_ipc_response_new(
@@ -1907,6 +2250,12 @@ handle_status(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	read->path = recovery_key_path(self, agent_id);
 	read->linked = link != NULL && clawt_link_is_open(link);
 	read->can_verify = read->linked && clawt_link_get_can_matrix_verify(link);
+	if (self->matrix_verify != NULL) {
+		gint64 *when = g_hash_table_lookup(self->matrix_verify->late_saved,
+		                                   agent_id);
+
+		read->late_at = (when != NULL) ? *when : 0;
+	}
 
 	if (self->matrix_verify != NULL) {
 		g_hash_table_iter_init(&iter, self->matrix_verify->cards);

@@ -34,6 +34,7 @@ typedef struct {
 	GtkWidget *start;
 	GtkWidget *password_row;  /* AdwPasswordEntryRow */
 	GtkWidget *reset_row;     /* AdwSwitchRow */
+	GtkWidget *abandon_row;   /* AdwSwitchRow: abandon_late */
 	GtkWidget *bootstrap;
 	GtkWidget *key_row;       /* AdwActionRow: where the key is */
 } VerifyPanel;
@@ -413,6 +414,10 @@ send_bootstrap(GtkWidget *group, gboolean reset)
 		json_builder_set_member_name(builder, "reset");
 		json_builder_add_boolean_value(builder, TRUE);
 	}
+	if (adw_switch_row_get_active(ADW_SWITCH_ROW(panel->abandon_row))) {
+		json_builder_set_member_name(builder, "abandon_late");
+		json_builder_add_boolean_value(builder, TRUE);
+	}
 	json_builder_end_object(builder);
 
 	gtk_widget_set_sensitive(panel->bootstrap, FALSE);
@@ -543,6 +548,22 @@ clawt_gtk_matrix_verify_group(ClawtWindow *self)
 	                              "Replace existing cross-signing keys");
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
 	                          panel->reset_row);
+
+	/*
+	 * The daemon refuses a second bootstrap while one that timed out may
+	 * still finish; this says to go ahead regardless, and a key the old
+	 * one sends afterwards is then not written (VENTURE #476).
+	 */
+	panel->abandon_row = adw_switch_row_new();
+	adw_preferences_row_set_use_markup(
+		ADW_PREFERENCES_ROW(panel->abandon_row), FALSE);
+	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(panel->abandon_row),
+	                              "Give up on a bootstrap that timed out");
+	adw_action_row_set_subtitle(ADW_ACTION_ROW(panel->abandon_row),
+		"Only when the last one timed out: a key it sends later is not "
+		"written");
+	adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+	                          panel->abandon_row);
 
 	panel->bootstrap = gtk_button_new_with_label("Bootstrap cross-signing");
 	g_signal_connect(panel->bootstrap, "clicked", G_CALLBACK(on_bootstrap),

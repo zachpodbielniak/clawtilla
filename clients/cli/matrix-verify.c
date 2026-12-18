@@ -48,13 +48,15 @@ print_help(void)
 		"      device is asked directly; without, an encrypted room you\n"
 		"      share is.  The comparison is a decision: see\n"
 		"      `clawtilla decision list`.\n"
-		"  bootstrap <agent> [--reset --yes]\n"
+		"  bootstrap <agent> [--reset --yes] [--abandon-late]\n"
 		"      Make the account's cross-signing keys and recovery key.  The\n"
 		"      account password is read from the terminal (echo off) or\n"
 		"      stdin, used once and never stored.  The recovery key is\n"
 		"      printed once and kept 0600 under secrets.dir.  --reset\n"
 		"      replaces existing keys: everyone who verified the agent sees\n"
 		"      its identity reset, so it needs --yes as well.\n"
+		"      --abandon-late bootstraps although the last one timed out and\n"
+		"      may still finish; a key it sends afterwards is not written.\n"
 		"  status <agent>\n"
 		"      Whether the agent can verify, how many verifications are\n"
 		"      open, and where its recovery key is kept (never the key).\n"
@@ -140,6 +142,7 @@ do_bootstrap(int argc, char *argv[], ClawtCliConnectFunc connect,
 	g_autofree gchar *prompt = NULL;
 	gboolean reset = FALSE;
 	gboolean yes = FALSE;
+	gboolean abandon = FALSE;
 	gchar *password;
 	JsonObject *root;
 	const gchar *key;
@@ -147,7 +150,7 @@ do_bootstrap(int argc, char *argv[], ClawtCliConnectFunc connect,
 
 	if (argc < 4) {
 		g_printerr("Usage: clawtilla matrix bootstrap <agent> "
-		           "[--reset --yes]\n");
+		           "[--reset --yes] [--abandon-late]\n");
 		return EXIT_FAILURE;
 	}
 
@@ -156,6 +159,8 @@ do_bootstrap(int argc, char *argv[], ClawtCliConnectFunc connect,
 			reset = TRUE;
 		else if (g_strcmp0(argv[i], "--yes") == 0)
 			yes = TRUE;
+		else if (g_strcmp0(argv[i], "--abandon-late") == 0)
+			abandon = TRUE;
 		else {
 			g_printerr("clawtilla: unknown option %s\n", argv[i]);
 			return EXIT_FAILURE;
@@ -189,6 +194,10 @@ do_bootstrap(int argc, char *argv[], ClawtCliConnectFunc connect,
 	json_builder_add_string_value(builder, password);
 	if (reset) {
 		json_builder_set_member_name(builder, "reset");
+		json_builder_add_boolean_value(builder, TRUE);
+	}
+	if (abandon) {
+		json_builder_set_member_name(builder, "abandon_late");
 		json_builder_add_boolean_value(builder, TRUE);
 	}
 	json_builder_end_object(builder);
