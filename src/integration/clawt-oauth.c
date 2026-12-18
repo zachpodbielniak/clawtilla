@@ -18,6 +18,18 @@
 
 #define USER_AGENT "clawtilla/" CLAWT_VERSION_STRING
 
+/* A request line longer than this is closed. It is not stored. */
+#define REDIRECT_LINE_MAX (8192)
+
+/*
+ * A token response is a few hundred bytes. Anything past this is not a
+ * token response, and is refused before it is read into memory.
+ */
+#define OAUTH_TOKEN_BODY_MAX ((gsize)256 * 1024)
+
+/* One accepted connection, separate from the whole-wait timer. */
+#define REDIRECT_CONN_TIMEOUT (10)
+
 /* A device flow that nobody completes should not poll for ever. */
 #define DEFAULT_DEVICE_INTERVAL   (5)
 #define DEFAULT_DEVICE_LIFETIME   (900)
@@ -104,19 +116,58 @@ clawt_oauth_basic_credentials(const gchar *client_id,
     return g_strconcat("Basic ", encoded, NULL);
 }
 
+/* Owns the form body and wipes it when soup drops the last GBytes ref. */
+typedef struct {
+    gchar *data;
+    gsize  len;
+} SecretBytes;
+
+static void
+secret_bytes_free(gpointer data)
+{
+    SecretBytes *secret = data;
+
+    if (secret->data != NULL && secret->len > 0)
+        memset((void *volatile)secret->data, 0, secret->len);
+
+    g_free(secret->data);
+    g_free(secret);
+}
+
+static GBytes *
+secret_bytes(gchar *data)
+{
+    SecretBytes *secret;
+    gsize len;
+
+    len = data != NULL ? strlen(data) : 0;
+    secret = g_new0(SecretBytes, 1);
+    secret->data = data;
+    secret->len = len;
+
+    return g_bytes_new_with_free_func(data != NULL ? data : "", len,
+                                      secret_bytes_free, secret);
+}
+
 static SoupMessage *
 form_post(const gchar *url, gchar *body)
 {
     SoupMessage *message = clawt_http_message_new(
         "POST", url, CLAWT_HTTP_CARRIES_CREDENTIALS);
     g_autoptr(GBytes) bytes = NULL;
+    gsize len;
 
     if (message == NULL) {
-        g_free(body);
+        if (body != NULL) {
+            len = strlen(body);
+            memset((void *volatile)body, 0, len);
+            g_free(body);
+        }
+
         return NULL;
     }
 
-    bytes = g_bytes_new_take(body, strlen(body));
+    bytes = secret_bytes(body);
     soup_message_set_request_body_from_bytes(
         message, "application/x-www-form-urlencoded", bytes);
 
@@ -1103,6 +1154,8 @@ clawt_oauth_parse_redirect(const gchar *target, gchar **out_code,
  * The listener holds one reference; every outstanding read holds
  * another.
  */
+typedef struct _RedirectRead RedirectRead;
+
 typedef struct {
     GSocketService *service;
     gchar          *expected_state;
@@ -1114,7 +1167,27 @@ typedef struct {
     gulong          cancelled_id;
     GMainContext   *context;      /* where the wait was started */
     gchar          *code_name;    /* query key; NULL means "code" */
+    GPtrArray      *reads;        /* RedirectRead *, no free func */
 } RedirectWait;
+
+/*
+ * One accepted connection.  @refs is one for the connection itself,
+ * held until it is closed or its line is answered, plus one for a read
+ * that is in flight.  The read's callback can run after the close's:
+ * the cancel and the close each finish from their own dispatch, in no
+ * promised order, so neither may free the other's memory.
+ */
+struct _RedirectRead {
+    gint               refs;
+    RedirectWait      *wait;
+    GSocketConnection *connection;
+    GInputStream      *input;
+    GCancellable      *cancellable;
+    GSource           *timer;
+    gchar              buf[REDIRECT_LINE_MAX + 1];
+    gsize              filled;
+    gboolean           closed;
+};
 
 static RedirectWait *
 redirect_wait_ref(RedirectWait *self)
@@ -1135,14 +1208,16 @@ redirect_wait_unref(RedirectWait *self)
     g_clear_object(&self->task);
     g_clear_object(&self->cancellable);
     g_clear_pointer(&self->context, g_main_context_unref);
+    g_clear_pointer(&self->reads, g_ptr_array_unref);
 
     g_free(self);
 }
 
+static void redirect_read_close(RedirectRead *read, gboolean cancel_read);
+
 /*
  * Stops listening and drops the listener's reference.  Outstanding reads
- * keep theirs until their callbacks have run, so this is safe to call
- * from either of the two paths that can finish the wait.
+ * are closed here, and each keeps its reference until that close finishes.
  */
 static void
 redirect_wait_settle(RedirectWait *self)
@@ -1162,6 +1237,16 @@ redirect_wait_settle(RedirectWait *self)
     if (self->cancelled_id != 0) {
         g_cancellable_disconnect(self->cancellable, self->cancelled_id);
         self->cancelled_id = 0;
+    }
+
+    /*
+     * A connection that has not finished its line still holds a ref and
+     * an fd. Close it. The one currently being answered was already
+     * taken off this list, so its write is not cut short.
+     */
+    if (self->reads != NULL) {
+        while (self->reads->len > 0)
+            redirect_read_close(g_ptr_array_index(self->reads, 0), TRUE);
     }
 
     redirect_wait_unref(self);
@@ -1235,11 +1320,54 @@ static const gchar *const PAGE_STALE =
     "<h1>Not this sign-in</h1><p>This link belongs to an older or different "
     "sign-in, so clawtilla ignored it. Use the newest link it printed.</p>";
 
+typedef struct {
+    GSocketConnection *connection;
+    GOutputStream     *out;
+} RespondIo;
+
 static void
-respond(GOutputStream *out, const gchar *page)
+on_respond_closed(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    g_output_stream_write_all(out, page, strlen(page), NULL, NULL, NULL);
-    g_output_stream_close(out, NULL, NULL);
+    RespondIo *io = user_data;
+
+    g_output_stream_close_finish(G_OUTPUT_STREAM(source), result, NULL);
+    g_object_unref(io->out);
+    g_object_unref(io->connection);
+    g_free(io);
+}
+
+static void
+on_respond_written(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    RespondIo *io = user_data;
+
+    g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result, NULL,
+                                     NULL);
+    g_output_stream_close_async(io->out, G_PRIORITY_DEFAULT, NULL,
+                                on_respond_closed, io);
+}
+
+/*
+ * The page is a static string, so the buffer outlives the write. The
+ * connection is only borrowed from the reader for this callback, so the
+ * write holds its own refs until the close finishes.
+ */
+static void
+respond(GSocketConnection *connection, const gchar *page)
+{
+    RespondIo *io;
+    GOutputStream *out;
+
+    if (connection == NULL || page == NULL)
+        return;
+
+    out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+    io = g_new0(RespondIo, 1);
+    io->connection = g_object_ref(connection);
+    io->out = g_object_ref(out);
+    g_output_stream_write_all_async(out, page, strlen(page),
+                                    G_PRIORITY_DEFAULT, NULL,
+                                    on_respond_written, io);
 }
 
 /* One query item. `+` is a space, the same way parse_redirect reads it. */
@@ -1278,30 +1406,114 @@ redirect_query_item(const gchar *target, const gchar *key)
     return NULL;
 }
 
-static void
-on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
+static RedirectRead *
+redirect_read_ref(RedirectRead *read)
 {
-    RedirectWait *wait = user_data;
-    GSocketConnection *connection;
-    g_autofree gchar *line = NULL;
+    read->refs++;
+
+    return read;
+}
+
+static void
+redirect_read_unref(RedirectRead *read)
+{
+    if (--read->refs > 0)
+        return;
+
+    redirect_wait_unref(read->wait);
+    g_clear_object(&read->connection);
+    g_clear_object(&read->input);
+    g_clear_object(&read->cancellable);
+    g_free(read);
+}
+
+/* The close took the connection's own ref; this drops it. */
+static void
+on_redirect_read_closed(GObject *source, GAsyncResult *result,
+                        gpointer user_data)
+{
+    RedirectRead *read = user_data;
+
+    g_io_stream_close_finish(G_IO_STREAM(source), result, NULL);
+    redirect_read_unref(read);
+}
+
+static void
+on_stray_closed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GSocketConnection *connection = user_data;
+
+    g_io_stream_close_finish(G_IO_STREAM(source), result, NULL);
+    g_object_unref(connection);
+}
+
+/*
+ * Close this connection and drop it from the wait. @cancel_read is FALSE
+ * when the caller is already inside the read callback: cancelling then
+ * would deliver that callback a second time. Set closed before the
+ * cancel, because the cancel can run the callback before it returns.
+ */
+static void
+redirect_read_close(RedirectRead *read, gboolean cancel_read)
+{
+    if (read == NULL || read->closed)
+        return;
+
+    read->closed = TRUE;
+
+    if (read->timer != NULL) {
+        g_source_destroy(read->timer);
+        g_source_unref(read->timer);
+        read->timer = NULL;
+    }
+
+    if (read->wait->reads != NULL)
+        g_ptr_array_remove(read->wait->reads, read);
+
+    if (cancel_read && read->cancellable != NULL)
+        g_cancellable_cancel(read->cancellable);
+
+    g_io_stream_close_async(G_IO_STREAM(read->connection), G_PRIORITY_DEFAULT,
+                            NULL, on_redirect_read_closed, read);
+}
+
+/*
+ * Take the read off the wait without closing. respond() still owns the
+ * socket. Marked closed, so a timeout or a settle that comes later does
+ * not close the socket respond() is writing to.
+ */
+static void
+redirect_read_release(RedirectRead *read)
+{
+    read->closed = TRUE;
+
+    if (read->timer != NULL) {
+        g_source_destroy(read->timer);
+        g_source_unref(read->timer);
+        read->timer = NULL;
+    }
+
+    if (read->wait->reads != NULL)
+        g_ptr_array_remove(read->wait->reads, read);
+}
+
+/*
+ * The request line, after the read has been taken off the wait's list.
+ * Does not unref the wait and does not close the socket: the caller
+ * frees the read, and respond() closes after it has written.
+ */
+static void
+redirect_take_line(RedirectWait *wait, GSocketConnection *connection,
+                   const gchar *line)
+{
     g_autofree gchar *code = NULL;
     g_autofree gchar *state = NULL;
     g_autofree gchar *failure = NULL;
     g_auto(GStrv) parts = NULL;
-    GOutputStream *out;
 
-    /* Borrowed: the reader holds it for as long as this callback runs. */
-    connection = g_object_get_data(G_OBJECT(source), "clawt-connection");
-
-    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
-                                                result, NULL, NULL);
-
-    if (connection == NULL || line == NULL || wait->settled) {
-        redirect_wait_unref(wait);
+    if (connection == NULL || line == NULL || wait->settled)
         return;
-    }
 
-    out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
     parts = g_strsplit(line, " ", 3);
 
     /*
@@ -1317,8 +1529,7 @@ on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
         failure = redirect_query_item(parts[1], "error");
 
         if (code == NULL && failure == NULL) {
-            respond(out, PAGE_NOT_FOUND);
-            redirect_wait_unref(wait);
+            respond(connection, PAGE_NOT_FOUND);
             return;
         }
     } else if (parts[0] == NULL || parts[1] == NULL ||
@@ -1330,8 +1541,7 @@ on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
          * with no code at all.  Anything that is not the redirect gets
          * a 404 and the listener stays up.
          */
-        respond(out, PAGE_NOT_FOUND);
-        redirect_wait_unref(wait);
+        respond(connection, PAGE_NOT_FOUND);
         return;
     }
 
@@ -1349,26 +1559,129 @@ on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
      * Continue -- and a forged request could do the same on purpose.
      */
     if (g_strcmp0(state, wait->expected_state) != 0) {
-        respond(out, PAGE_STALE);
-        redirect_wait_unref(wait);
+        respond(connection, PAGE_STALE);
         return;
     }
 
     wait->settled = TRUE;
-    respond(out, failure != NULL ? PAGE_NOT_FOUND : PAGE_OK);
+    respond(connection, failure != NULL ? PAGE_NOT_FOUND : PAGE_OK);
 
     if (failure != NULL) {
         g_task_return_new_error(wait->task, CLAWT_ERROR,
                                 CLAWT_ERROR_PERMISSION_DENIED,
                                 "the request was refused: %s", failure);
         redirect_wait_settle(wait);
-        redirect_wait_unref(wait);
         return;
     }
 
     g_task_return_pointer(wait->task, g_steal_pointer(&code), g_free);
     redirect_wait_settle(wait);
-    redirect_wait_unref(wait);
+}
+
+static void redirect_read_more(RedirectRead *read);
+
+static gboolean
+on_conn_timeout(gpointer user_data)
+{
+    RedirectRead *read = user_data;
+    GSource *timer;
+
+    /*
+     * This source is running. Drop our ref and let the context drop
+     * its own when the callback returns. Do not destroy it here.
+     */
+    timer = read->timer;
+    read->timer = NULL;
+
+    if (!read->closed)
+        redirect_read_close(read, TRUE);
+
+    if (timer != NULL)
+        g_source_unref(timer);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+redirect_read_bytes(RedirectRead *read, GObject *source, GAsyncResult *result)
+{
+    gssize n;
+    GError *error = NULL;
+    gchar *newline;
+
+    n = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
+
+    if (read->closed) {
+        g_clear_error(&error);
+        return;
+    }
+
+    if (n <= 0) {
+        g_clear_error(&error);
+        redirect_read_close(read, FALSE);
+        return;
+    }
+
+    read->filled += (gsize)n;
+    read->buf[read->filled] = '\0';
+    newline = memchr(read->buf, '\n', read->filled);
+
+    if (newline == NULL) {
+        if (read->filled >= REDIRECT_LINE_MAX)
+            redirect_read_close(read, FALSE);
+        else
+            redirect_read_more(read);
+        return;
+    }
+
+    *newline = '\0';
+
+    if (newline > read->buf && newline[-1] == '\r')
+        newline[-1] = '\0';
+
+    if (read->wait->settled) {
+        redirect_read_close(read, FALSE);
+        return;
+    }
+
+    /*
+     * Off the list before parse. A settle from this line must not close
+     * the socket respond() is about to write.
+     */
+    redirect_read_release(read);
+    redirect_take_line(read->wait, read->connection, read->buf);
+
+    /* The connection's own ref. respond() holds the socket from here. */
+    redirect_read_unref(read);
+}
+
+/* The read's ref is dropped last, whatever the bytes did to the rest. */
+static void
+on_redirect_bytes(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    RedirectRead *read = user_data;
+
+    redirect_read_bytes(read, source, result);
+    redirect_read_unref(read);
+}
+
+static void
+redirect_read_more(RedirectRead *read)
+{
+    gsize room;
+
+    if (read->closed)
+        return;
+
+    if (read->filled >= REDIRECT_LINE_MAX) {
+        redirect_read_close(read, FALSE);
+        return;
+    }
+
+    room = REDIRECT_LINE_MAX - read->filled;
+    g_input_stream_read_async(read->input, read->buf + read->filled, room,
+                              G_PRIORITY_DEFAULT, read->cancellable,
+                              on_redirect_bytes, redirect_read_ref(read));
 }
 
 static gboolean
@@ -1376,22 +1689,31 @@ on_incoming(GSocketService *service, GSocketConnection *connection,
             GObject *source_object, gpointer user_data)
 {
     RedirectWait *wait = user_data;
-    GDataInputStream *reader;
+    RedirectRead *read;
 
-    if (wait->settled)
+    (void)service;
+    (void)source_object;
+
+    if (wait->settled) {
+        g_io_stream_close_async(G_IO_STREAM(connection), G_PRIORITY_DEFAULT,
+                                NULL, on_stray_closed,
+                                g_object_ref(connection));
         return TRUE;
+    }
 
-    reader = g_data_input_stream_new(
+    read = g_new0(RedirectRead, 1);
+    read->refs = 1;
+    read->wait = redirect_wait_ref(wait);
+    read->connection = g_object_ref(connection);
+    read->input = g_object_ref(
         g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+    read->cancellable = g_cancellable_new();
+    g_ptr_array_add(wait->reads, read);
 
-    g_object_set_data_full(G_OBJECT(reader), "clawt-connection",
-                           g_object_ref(connection), g_object_unref);
-
-    g_data_input_stream_read_line_async(reader, G_PRIORITY_DEFAULT, NULL,
-                                        on_request_line,
-                                        redirect_wait_ref(wait));
-
-    g_object_unref(reader);
+    read->timer = g_timeout_source_new_seconds(REDIRECT_CONN_TIMEOUT);
+    g_source_set_callback(read->timer, on_conn_timeout, read, NULL);
+    g_source_attach(read->timer, wait->context);
+    redirect_read_more(read);
 
     return TRUE;
 }
@@ -1435,6 +1757,12 @@ clawt_oauth_await_redirect_ex_async(guint               *port,
     wait->code_name = g_strdup(code_query);
     wait->task = g_task_new(NULL, cancellable, callback, user_data);
     wait->service = g_socket_service_new();
+    wait->reads = g_ptr_array_new();
+    /*
+     * Before start. An incoming connection can be dispatched during
+     * g_socket_service_start, and that read attaches its timer here.
+     */
+    wait->context = g_main_context_ref_thread_default();
 
     /*
      * Loopback only.  A redirect carries an authorization code in a URL,
@@ -1472,8 +1800,6 @@ clawt_oauth_await_redirect_ex_async(guint               *port,
     g_signal_connect(wait->service, "incoming", G_CALLBACK(on_incoming), wait);
     g_socket_service_start(wait->service);
 
-    /* the context the timer below attaches to, captured where it is attached */
-    wait->context = g_main_context_ref_thread_default();
     if (cancellable != NULL) {
         wait->cancellable = g_object_ref(cancellable);
         wait->cancelled_id = g_cancellable_connect(cancellable,
@@ -1557,8 +1883,14 @@ on_token_response(GObject *source, GAsyncResult *result, gpointer user_data)
     const gchar *text;
     gsize length = 0;
 
-    body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
-                                           &error);
+    (void)source;
+
+    /*
+     * Read by the bounded reader: a token endpoint that answers with
+     * more than OAUTH_TOKEN_BODY_MAX is refused before the body is in
+     * memory, and the body it does return is wiped when freed.
+     */
+    body = clawt_http_send_and_read_bounded_finish(result, &error);
 
     if (body == NULL) {
         g_task_return_error(task, g_steal_pointer(&error));
@@ -1627,9 +1959,10 @@ clawt_oauth_exchange_async(const gchar         *token_url,
         return;
     }
 
-    soup_session_send_and_read_async(oauth_session(), message,
-                                     G_PRIORITY_DEFAULT, cancellable,
-                                     on_token_response, task);
+    clawt_http_send_and_read_bounded_async(oauth_session(), message,
+                                           OAUTH_TOKEN_BODY_MAX,
+                                           G_PRIORITY_DEFAULT, cancellable,
+                                           on_token_response, task);
 }
 
 ClawtOauthToken *
@@ -1679,9 +2012,10 @@ clawt_oauth_refresh_async(const gchar         *token_url,
         return;
     }
 
-    soup_session_send_and_read_async(oauth_session(), message,
-                                     G_PRIORITY_DEFAULT, cancellable,
-                                     on_token_response, task);
+    clawt_http_send_and_read_bounded_async(oauth_session(), message,
+                                           OAUTH_TOKEN_BODY_MAX,
+                                           G_PRIORITY_DEFAULT, cancellable,
+                                           on_token_response, task);
 }
 
 ClawtOauthToken *

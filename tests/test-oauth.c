@@ -26,6 +26,13 @@
 #include <string.h>
 #include <libsoup/soup.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "clawt-test-stall.h"
 
 static gboolean
 integration_enabled(void)
@@ -717,6 +724,12 @@ redirect_hit_thread(gpointer user_data)
     gchar buffer[256] = { 0 };
     gssize got;
 
+    /*
+     * No proxy lookup for a loopback address. The libproxy resolver's
+     * first lookup in a process can stall for longer than the watchdog,
+     * which read as the redirect wait never answering.
+     */
+    g_socket_client_set_enable_proxy(client, FALSE);
     connection = g_socket_client_connect_to_host(client, "127.0.0.1", hit->port, NULL, NULL);
     if (connection != NULL) {
         request = g_strdup_printf("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", hit->target);
@@ -846,6 +859,395 @@ test_a_cancelled_redirect_frees_the_port(void)
     g_main_context_pop_thread_default(context);
 }
 
+/*
+ * @context is woken when the peer is done. Without that, a test that
+ * waits for "the peer finished" in a blocking iteration can sleep
+ * through it: the peer's last act wakes nothing, and the watchdog is
+ * the next event.
+ */
+typedef struct {
+    guint16       port;
+    guint8       *bytes;
+    gsize         length;
+    gint          closed;
+    gint          done;
+    GMainContext *context;
+} RedirectPeer;
+
+static void
+redirect_peer_done(RedirectPeer *peer)
+{
+    g_atomic_int_set(&peer->done, 1);
+
+    if (peer->context != NULL)
+        g_main_context_wakeup(peer->context);
+}
+
+/* The listener runs on the test loop, so the bytes go out on another thread. */
+static gpointer
+redirect_peer_thread(gpointer user_data)
+{
+    RedirectPeer *peer = user_data;
+    struct sockaddr_in addr;
+    struct timeval tv;
+    gsize sent = 0;
+    gssize n;
+    guint8 sink[64];
+    int fd;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        redirect_peer_done(peer);
+        return NULL;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(peer->port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        redirect_peer_done(peer);
+        return NULL;
+    }
+
+    while (sent < peer->length) {
+        n = send(fd, peer->bytes + sent, peer->length - sent, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        sent += (gsize)n;
+    }
+
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    n = recv(fd, sink, sizeof(sink), 0);
+
+    /*
+     * Closed either way: a FIN, or a reset because the server closed
+     * with bytes of ours still unread (the overlong line). A timeout
+     * (EAGAIN) is the one answer that means it is still open.
+     */
+    g_atomic_int_set(&peer->closed,
+                     n == 0 || (n < 0 && errno == ECONNRESET));
+    close(fd);
+    redirect_peer_done(peer);
+    return NULL;
+}
+
+/*
+ * A line with no newline, longer than the cap, is closed. The wait stays
+ * up, and a real redirect on the next connection still completes.
+ */
+static void
+test_an_overlong_line_is_closed(void)
+{
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GSocketListener) probe = NULL;
+    g_autoptr(GCancellable) cancel = NULL;
+    RedirectDone done = { 0 };
+    RedirectPeer peer = { 0 };
+    GThread *thread;
+    GSource *watchdog;
+    guint16 port;
+    g_autofree guint8 *bytes = NULL;
+    g_autofree gchar *status = NULL;
+
+    /*
+     * Not behind CLAWT_TEST_INTEGRATION: the listener is 127.0.0.1 on a
+     * kernel-chosen port, the same as test-matrix-sso binds in make test.
+     */
+    probe = g_socket_listener_new();
+    port = g_socket_listener_add_any_inet_port(probe, NULL, NULL);
+    g_assert_cmpuint(port, !=, 0);
+    g_socket_listener_close(probe);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    watchdog = g_timeout_source_new_seconds(20);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, context);
+
+    cancel = g_cancellable_new();
+    clawt_oauth_await_redirect_async(port, "kept", 60, cancel, on_redirect_done,
+                                     &done);
+
+    bytes = g_malloc(9000);
+    memset(bytes, 'A', 9000);
+    peer.port = port;
+    peer.context = context;
+    peer.bytes = bytes;
+    peer.length = 9000;
+    thread = g_thread_new("overlong", redirect_peer_thread, &peer);
+    while (!g_atomic_int_get(&peer.done))
+        g_main_context_iteration(context, TRUE);
+    g_thread_join(thread);
+    g_assert_true(g_atomic_int_get(&peer.closed));
+    g_assert_false(done.done);
+
+    status = hit_redirect(context, port, "/callback?code=still&state=kept");
+    g_assert_nonnull(status);
+    g_assert_nonnull(strstr(status, " 200 "));
+    while (!done.done)
+        g_main_context_iteration(context, TRUE);
+    g_assert_no_error(done.error);
+    g_assert_cmpstr(done.code, ==, "still");
+    g_free(done.code);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
+/*
+ * A connection that has not finished its line when the wait ends is
+ * closed with the wait. Leaving it open kept a RedirectWait ref and an fd.
+ */
+static void
+test_a_connection_open_at_settle_is_closed(void)
+{
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GSocketListener) probe = NULL;
+    g_autoptr(GCancellable) cancel = NULL;
+    RedirectDone done = { 0 };
+    RedirectPeer peer = { 0 };
+    GThread *thread;
+    GSource *watchdog;
+    guint16 port;
+    guint8 partial[] = "GET /callback?code=x&state=kept";
+
+    probe = g_socket_listener_new();
+    port = g_socket_listener_add_any_inet_port(probe, NULL, NULL);
+    g_assert_cmpuint(port, !=, 0);
+    g_socket_listener_close(probe);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    watchdog = g_timeout_source_new_seconds(20);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, context);
+
+    cancel = g_cancellable_new();
+    clawt_oauth_await_redirect_async(port, "kept", 60, cancel, on_redirect_done,
+                                     &done);
+
+    peer.port = port;
+    peer.context = context;
+    peer.bytes = partial;
+    peer.length = sizeof(partial) - 1;
+    thread = g_thread_new("partial", redirect_peer_thread, &peer);
+    /* The accept has to land before the cancel, or there is no fd to close. */
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_usleep(50 * 1000);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_cancellable_cancel(cancel);
+    while (!done.done || !g_atomic_int_get(&peer.done))
+        g_main_context_iteration(context, TRUE);
+    g_thread_join(thread);
+    g_assert_error(done.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_true(g_atomic_int_get(&peer.closed));
+    g_clear_error(&done.error);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
+/* A browser that connects, starts a line, and goes quiet. */
+typedef struct {
+    guint16       port;
+    gint64        closed_after; /* microseconds until the server closed, or -1 */
+    gint          done;
+    GMainContext *context;      /* woken when done, as RedirectPeer */
+} SilentPeer;
+
+static void
+silent_peer_done(SilentPeer *peer)
+{
+    g_atomic_int_set(&peer->done, 1);
+    g_main_context_wakeup(peer->context);
+}
+
+static gpointer
+silent_peer_thread(gpointer user_data)
+{
+    SilentPeer *peer = user_data;
+    struct sockaddr_in addr;
+    struct timeval tv;
+    gint64 started;
+    guint8 sink[64];
+    gssize n;
+    int fd;
+
+    peer->closed_after = -1;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (fd < 0) {
+        silent_peer_done(peer);
+        return NULL;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(peer->port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        silent_peer_done(peer);
+        return NULL;
+    }
+
+    started = g_get_monotonic_time();
+    send(fd, "GET /callback?co", 16, MSG_NOSIGNAL);
+
+    /* Longer than the connection timeout, shorter than the whole wait. */
+    tv.tv_sec = 25;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    n = recv(fd, sink, sizeof(sink), 0);
+
+    if (n == 0)
+        peer->closed_after = g_get_monotonic_time() - started;
+
+    close(fd);
+    silent_peer_done(peer);
+    return NULL;
+}
+
+/*
+ * A connection that never finishes its request line is closed after
+ * about ten seconds, while the wait itself (60 s here) stays up. Without
+ * the per-connection timer the connection lives as long as the wait.
+ */
+static void
+test_a_silent_connection_times_out(void)
+{
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GSocketListener) probe = NULL;
+    g_autoptr(GCancellable) cancel = NULL;
+    RedirectDone done = { 0 };
+    SilentPeer peer = { 0 };
+    GThread *thread;
+    GSource *watchdog;
+    guint16 port;
+
+    probe = g_socket_listener_new();
+    port = g_socket_listener_add_any_inet_port(probe, NULL, NULL);
+    g_assert_cmpuint(port, !=, 0);
+    g_socket_listener_close(probe);
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+    watchdog = g_timeout_source_new_seconds(40);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, context);
+
+    cancel = g_cancellable_new();
+    clawt_oauth_await_redirect_async(port, "kept", 60, cancel, on_redirect_done,
+                                     &done);
+
+    peer.port = port;
+    peer.context = context;
+    thread = g_thread_new("silent", silent_peer_thread, &peer);
+    while (!g_atomic_int_get(&peer.done))
+        g_main_context_iteration(context, TRUE);
+    g_thread_join(thread);
+
+    g_assert_cmpint(peer.closed_after, >=, 9 * G_USEC_PER_SEC);
+    g_assert_cmpint(peer.closed_after, <, 15 * G_USEC_PER_SEC);
+    g_assert_false(done.done);
+
+    g_cancellable_cancel(cancel);
+    while (!done.done)
+        g_main_context_iteration(context, TRUE);
+    g_assert_error(done.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error(&done.error);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
+typedef struct {
+    gboolean         done;
+    ClawtOauthToken *token;
+    GError          *error;
+} ExchangeWait;
+
+static void
+on_exchanged(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ExchangeWait *wait = user_data;
+
+    (void)source;
+    wait->token = clawt_oauth_exchange_finish(result, &wait->error);
+    wait->done = TRUE;
+}
+
+/*
+ * A token endpoint that answers with 300 KiB and then stalls. A cap
+ * applied after reading waits for the rest of the body; the bounded
+ * reader refuses within the first 256 KiB.
+ */
+/*
+ * On the default context: the oauth session is process-wide and binds
+ * to the context it is first used on, so a context per call would leave
+ * the second call talking to a dead one.
+ */
+static void
+exchange_against_stall(gboolean chunked)
+{
+    ClawtTestStall *stall;
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *base = NULL;
+    ExchangeWait wait = { 0 };
+    GSource *watchdog;
+    gint64 started;
+
+    watchdog = g_timeout_source_new_seconds(10);
+    g_source_set_callback(watchdog, redirect_watchdog, NULL, NULL);
+    g_source_attach(watchdog, NULL);
+
+    stall = clawt_test_stall_start("/token", chunked, 300 * 1024);
+    base = clawt_test_stall_base(stall);
+    url = g_strdup_printf("%s/token", base);
+    started = g_get_monotonic_time();
+    clawt_oauth_exchange_async(url, "cid", NULL, "a-code",
+                               "http://127.0.0.1/callback", "verifier", NULL,
+                               FALSE, NULL, on_exchanged, &wait);
+
+    while (!wait.done)
+        g_main_context_iteration(NULL, TRUE);
+
+    clawt_test_stall_stop(stall);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 5 * G_USEC_PER_SEC);
+    g_assert_null(wait.token);
+    g_assert_error(wait.error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL);
+    g_clear_error(&wait.error);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+}
+
+static void
+test_an_oversize_token_response_is_refused(void)
+{
+    exchange_against_stall(FALSE);
+    exchange_against_stall(TRUE);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -900,6 +1302,14 @@ main(int argc, char *argv[])
     g_test_add_func("/oauth/refresh", test_a_token_is_renewed);
     g_test_add_func("/oauth/cancelled-redirect-frees-the-port",
                     test_a_cancelled_redirect_frees_the_port);
+    g_test_add_func("/oauth/overlong-line-is-closed",
+                    test_an_overlong_line_is_closed);
+    g_test_add_func("/oauth/open-connection-closes-at-settle",
+                    test_a_connection_open_at_settle_is_closed);
+    g_test_add_func("/oauth/silent-connection-times-out",
+                    test_a_silent_connection_times_out);
+    g_test_add_func("/oauth/oversize-token-response",
+                    test_an_oversize_token_response_is_refused);
 
     return g_test_run();
 }
