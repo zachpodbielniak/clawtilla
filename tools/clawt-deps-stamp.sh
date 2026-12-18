@@ -26,6 +26,15 @@
 # archive rule has no prerequisites either; a pin change is rare, and a
 # two-minute rebuild is cheaper than a wrong link.
 #
+# The build flags that change what libreclaw builds are part of the
+# record too: CLAWT_DEPS_FLAGS (the Makefile sets it to MATRIX_GLIB=1 when
+# that is on, and leaves it empty otherwise) is one more line, "flags
+# <value>".  libreclaw's own build does not notice MATRIX_GLIB being
+# flipped -- its executable is a file target that exists -- so without
+# this a build with the flag kept the executable built without it, and
+# the other way round (VENTURE #475).  Empty prints nothing, so a record
+# written before this existed still matches a default build.
+#
 # What it cannot see: uncommitted edits inside a dep.  That is a dep
 # under development, rebuilt by hand in its own tree, and recording a
 # diff here would rebuild everything on every edit.  And a tree with no
@@ -71,6 +80,12 @@ state () {
 	git -C "${dir}" submodule --quiet foreach --recursive \
 		'printf "%s %s\n" "$(git rev-parse HEAD)" "${displaypath}"' |
 		LC_ALL=C sort -k 2
+
+	# The build flags, last: see the header (CLAWT_DEPS_FLAGS).
+	if [[ -n "${CLAWT_DEPS_FLAGS:-}" ]]
+	then
+		printf 'flags %s\n' "${CLAWT_DEPS_FLAGS}"
+	fi
 }
 
 check () {
@@ -99,7 +114,10 @@ check () {
 	fi
 
 	echo "deps: ${dir} has moved since it was built; rebuilding every dep:"
-	diff "${stamp}" <(printf '%s\n' "${now}") | sed -n 's/^> [0-9a-f]* /  changed: /p'
+	diff "${stamp}" <(printf '%s\n' "${now}") |
+		sed -n -e 's/^< flags /  built with: /p' \
+		       -e 's/^> flags /  building with: /p' \
+		       -e 's/^> [0-9a-f]* /  changed: /p'
 	return 1
 }
 

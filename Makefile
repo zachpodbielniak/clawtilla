@@ -176,6 +176,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/agent/clawt-agent.h \
 	$(SRCDIR)/agent/clawt-agent-manager.h \
 	$(SRCDIR)/agent/clawt-session-clear.h \
+	$(SRCDIR)/agent/clawt-matrix-state.h \
 	$(SRCDIR)/agent/clawt-session-dir.h \
 	$(SRCDIR)/agent/clawt-workspace.h \
 	$(SRCDIR)/agent/clawt-file-plan.h \
@@ -517,6 +518,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/agent/clawt-agent.c \
 	$(SRCDIR)/agent/clawt-agent-manager.c \
 	$(SRCDIR)/agent/clawt-session-clear.c \
+	$(SRCDIR)/agent/clawt-matrix-state.c \
 	$(SRCDIR)/agent/clawt-session-dir.c \
 	$(SRCDIR)/agent/clawt-workspace.c \
 	$(SRCDIR)/agent/clawt-file-plan.c \
@@ -800,13 +802,20 @@ check-submodules:
 # submodule under it that the archives were built from; when that list
 # changes, every dep is cleaned first.  Written only after the build
 # succeeded.  See tools/clawt-deps-stamp.sh.
-.PHONY: deps  ## Build deps/libreclaw and its five bundled dependencies
+#
+# MATRIX_GLIB (config.mk) is passed down: with 1, libreclaw also builds
+# matrix-glib and links the encrypted Matrix channel into its *executable*
+# -- the one the process runtime runs -- and nothing of it into liblc,
+# which is all clawtillad links (tests/test-clawtillad-no-matrix-glib.sh).
+# The flag is part of the stamp (DEPS_FLAGS), because libreclaw's own
+# build would keep the executable it built under the other setting.
+.PHONY: deps  ## Build deps/libreclaw and its bundled dependencies (MATRIX_GLIB=1: also matrix-glib)
 deps:
 	@echo "Building libreclaw and its dependencies..."
-	@bash $(TOOLSDIR)/clawt-deps-stamp.sh check $(LIBRECLAW_DIR) $(DEPS_STAMP) || \
+	@CLAWT_DEPS_FLAGS="$(DEPS_FLAGS)" bash $(TOOLSDIR)/clawt-deps-stamp.sh check $(LIBRECLAW_DIR) $(DEPS_STAMP) || \
 		$(MAKE) --no-print-directory clean-deps
-	$(MAKE) -C $(LIBRECLAW_DIR) all DEBUG=0 ASAN=0 UBSAN=0
-	@bash $(TOOLSDIR)/clawt-deps-stamp.sh write $(LIBRECLAW_DIR) $(DEPS_STAMP)
+	$(MAKE) -C $(LIBRECLAW_DIR) all DEBUG=0 ASAN=0 UBSAN=0 MATRIX_GLIB=$(MATRIX_GLIB)
+	@CLAWT_DEPS_FLAGS="$(DEPS_FLAGS)" bash $(TOOLSDIR)/clawt-deps-stamp.sh write $(LIBRECLAW_DIR) $(DEPS_STAMP)
 
 $(LIBRECLAW_STATIC):
 	@$(MAKE) --no-print-directory deps

@@ -127,6 +127,20 @@ LIBRECLAW_DIR    = deps/libreclaw
 LIBRECLAW_OUTDIR = $(LIBRECLAW_DIR)/build/release
 LIBRECLAW_STATIC = $(LIBRECLAW_OUTDIR)/liblc-1.0.a
 
+# The encrypted Matrix channel (VENTURE #475, decision 0b6f1393).  Opt-in:
+# `make MATRIX_GLIB=1` builds libreclaw with matrix-glib, its orm-glib on
+# SQLCipher and the vodozemac shim, and links them into the `libreclaw`
+# *executable* only -- what runtime.type: process runs.  clawtillad links
+# liblc, which never carries any of it, so it stays on plain SQLite (the
+# memory store and the transcript index need FTS5, which Fedora's
+# SQLCipher lacks); tests/test-clawtillad-no-matrix-glib.sh holds that.
+# Fedora: rust cargo sqlcipher-devel libsecret-devel openssl-devel.
+MATRIX_GLIB ?= 0
+
+# What else the dep archives depend on besides commits: the flags above
+# that change what libreclaw builds.  Empty for a default build.
+DEPS_FLAGS = $(if $(filter 1,$(MATRIX_GLIB)),MATRIX_GLIB=1)
+
 # Which commits the dep archives were built from (tools/clawt-deps-stamp.sh).
 # Inside libreclaw's own build tree, so it goes with the archives: a clean
 # of that tree takes the record too, and a missing record rebuilds the lot.

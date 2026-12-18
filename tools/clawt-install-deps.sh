@@ -51,8 +51,21 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.'
 # checked against the distribution's own metadata (Fedora 45, Ubuntu
 # 24.04, Arch) on 2026-11-14.  Arch has no libpq package of its own;
 # postgresql-libs carries it.
+#
+# The cargo, sqlcipher, libsecret-1 and libcrypto rows (VENTURE #475) are
+# for `make MATRIX_GLIB=1`: the libreclaw executable with the encrypted
+# Matrix channel, whose matrix-glib links SQLCipher, libsecret, OpenSSL
+# and a Rust shim (vodozemac).  A default build does not use them; they
+# are installed anyway so that build works on the machine that ran this.
+# Their Fedora names were checked with `dnf repoquery --whatprovides
+# pkgconfig(...)` on Fedora 44 on 2026-12-18; the Debian and Arch names
+# are the ones orm-glib's and libreclaw's own build messages give.  The
+# gstreamer-*, mysqlclient and libmariadb rows are probes only: matrix-glib
+# probes MatrixRTC and orm-glib its MySQL backend, and libreclaw builds
+# both without (RTC=0, ENABLE_MYSQL=0).
 readonly PACKAGE_TABLE='
 gcc,toolchain,gcc make pkgconf-pkg-config git,build-essential pkg-config git,base-devel git
+cargo,toolchain,rust cargo,rustc cargo,rust
 glib-2.0,build,glib2-devel,libglib2.0-dev,glib2
 gobject-2.0,build,glib2-devel,libglib2.0-dev,glib2
 gio-2.0,build,glib2-devel,libglib2.0-dev,glib2
@@ -72,6 +85,15 @@ gstreamer-1.0,build,gstreamer1-devel,libgstreamer1.0-dev,gstreamer
 gstreamer-app-1.0,build,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
 yaml-0.1,build,libyaml-devel,libyaml-dev,libyaml
 gudev-1.0,build,libgudev-devel,libgudev-1.0-dev,libgudev
+sqlcipher,build,sqlcipher-devel,libsqlcipher-dev,sqlcipher
+libsecret-1,build,libsecret-devel,libsecret-1-dev,libsecret
+libcrypto,build,openssl-devel,libssl-dev,openssl
+gstreamer-base-1.0,probe,gstreamer1-devel,libgstreamer1.0-dev,gstreamer
+gstreamer-rtp-1.0,probe,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
+gstreamer-sdp-1.0,probe,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
+gstreamer-webrtc-1.0,probe,gstreamer1-plugins-bad-free-devel,libgstreamer-plugins-bad1.0-dev,gst-plugins-bad-libs
+mysqlclient,probe,mysql-devel,default-libmysqlclient-dev,mariadb-libs
+libmariadb,probe,mariadb-connector-c-devel,libmariadb-dev,mariadb-libs
 libvirt,build,libvirt-devel,libvirt-dev,libvirt
 gtk4,optional,gtk4-devel,libgtk-4-dev,gtk4
 libadwaita-1,optional,libadwaita-devel,libadwaita-1-dev,libadwaita

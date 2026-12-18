@@ -115,6 +115,33 @@ bash "${stamp}" write "${work}/top" "${record}"
 bash "${stamp}" check "${work}/top" "${record}" > "${work}/out.log" 2>&1 ||
 	fail 'the new record did not match'
 
+# ── A build flag flips (VENTURE #475) ─────────────────────────────────
+#
+# libreclaw does not rebuild its executable when MATRIX_GLIB flips, so
+# the flag is part of the record: on, then off again, each a mismatch
+# that says so; and an empty flag prints nothing, so a record from before
+# flags existed still matches a default build.
+
+CLAWT_DEPS_FLAGS='MATRIX_GLIB=1' bash "${stamp}" check "${work}/top" "${record}" \
+	> "${work}/out.log" 2>&1 &&
+	fail 'turning MATRIX_GLIB on still matched'
+grep -q 'building with: MATRIX_GLIB=1' "${work}/out.log" ||
+	fail 'the flag that was turned on was not named'
+
+CLAWT_DEPS_FLAGS='MATRIX_GLIB=1' bash "${stamp}" write "${work}/top" "${record}"
+CLAWT_DEPS_FLAGS='MATRIX_GLIB=1' bash "${stamp}" check "${work}/top" "${record}" \
+	> "${work}/out.log" 2>&1 ||
+	fail 'a record with the flag did not match the same flag'
+
+CLAWT_DEPS_FLAGS='' bash "${stamp}" check "${work}/top" "${record}" \
+	> "${work}/out.log" 2>&1 &&
+	fail 'turning MATRIX_GLIB off still matched'
+grep -q 'built with: MATRIX_GLIB=1' "${work}/out.log" ||
+	fail 'the flag that was turned off was not named'
+
+CLAWT_DEPS_FLAGS='' bash "${stamp}" write "${work}/top" "${record}"
+grep -q '^flags' "${record}" && fail 'an empty flag was written into the record'
+
 # ── No git metadata: nothing to compare ───────────────────────────────
 
 mkdir -p "${work}/exported"

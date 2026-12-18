@@ -64,8 +64,10 @@ make uninstall-skill
 Builds on the bare host. Every dependency is layered into the Hyacinth Macaw
 image, so no container is needed.
 
-`deps/libreclaw` is the only submodule, and it brings its own five
-(ai-glib, yaml-glib, podomation, mcp-glib, htmx-glib). Check them out with:
+`deps/libreclaw` is the only submodule, and it brings its own six
+(ai-glib, yaml-glib, podomation, mcp-glib, htmx-glib, and matrix-glib with
+orm-glib and vodozemac under it). A default build compiles the first five;
+matrix-glib only with `make MATRIX_GLIB=1`. Check them all out with:
 
 ```bash
 git submodule update --init --recursive
@@ -95,6 +97,10 @@ the second is what clawtilla adds:
 | `libpipewire-0.3` | `pipewire-devel` (`pipewire-libs` at runtime) | Point and Chat's portal capture: a screen frame and the pointer (optional; detected, `PIPEWIRE=0` to skip) |
 | GStreamer `pngenc`, `pngdec` | `gstreamer1-plugins-good` | Point and Chat's crop and thumbnail (runtime) |
 | `libvirt` | `libvirt-devel` | podomation's vm_virtmanager module |
+| `cargo`, `rustc` | `rust`, `cargo` | `MATRIX_GLIB=1`: matrix-glib's vodozemac shim (Rust) |
+| `sqlcipher` | `sqlcipher-devel` (`sqlcipher` at runtime) | `MATRIX_GLIB=1`: the encrypted Matrix store, in the libreclaw executable only |
+| `libsecret-1` | `libsecret-devel` | `MATRIX_GLIB=1`: matrix-glib links its desktop secret store |
+| `libcrypto` | `openssl-devel` | `MATRIX_GLIB=1`: matrix-glib's and libreclaw's crypto |
 | `virsh`, `libvirtd` | `libvirt-daemon-kvm`, `libvirt-client` | VM computers (runtime) |
 | `qemu-system-x86_64` | `qemu-system-x86-core` (+ `qemu-system-aarch64-core` on Asahi) | VM computers (runtime) |
 | `qemu-img` | `qemu-img` | VM disk creation (runtime) |
@@ -112,6 +118,13 @@ the second is what clawtilla adds:
 an ostree-booted host with the list to layer, and refuses Enterprise
 Linux rather than treating it as Fedora. `docs/getting-started.org` has
 the Debian and Arch names.
+
+`make MATRIX_GLIB=1` (VENTURE #475) builds the `libreclaw` executable with
+the encrypted Matrix channel; clawtillad never links matrix-glib, orm-glib,
+the vodozemac shim or SQLCipher (decision 0b6f1393,
+`tests/test-clawtillad-no-matrix-glib.sh`), so an encrypted Matrix agent
+runs as a libreclaw process and an embedded one is refused at render. See
+`docs/getting-started.org` and `docs/integrations.org`.
 
 Adding a dependency means adding it to `PKG_DEPS` in `config.mk`, a row
 in `tools/clawt-install-deps.sh`'s table and in `docs/getting-started.org`

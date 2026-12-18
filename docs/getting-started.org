@@ -92,6 +92,10 @@ table, and when the table can install a package this page does not name
 | ~libedit-devel~ | ~libedit-dev~ | ~libedit~ | bacon's fallback when readline's pkg-config file is absent (optional) |
 | ~gnutls-devel~ | ~libgnutls28-dev~ | ~gnutls~ | podomation's discord module (optional; the module builds without it) |
 | ~ncurses-devel~ | ~libncurses-dev~ | ~ncurses~ | ai-glib's ~ai-tui~ (optional; the library still builds without it) |
+| ~rust~ ~cargo~ | ~rustc~ ~cargo~ | ~rust~ | ~make MATRIX_GLIB=1~: matrix-glib's vodozemac shim is Rust |
+| ~sqlcipher-devel~ | ~libsqlcipher-dev~ | ~sqlcipher~ | ~make MATRIX_GLIB=1~: the encrypted Matrix store (SQLCipher), in the ~libreclaw~ executable only |
+| ~libsecret-devel~ | ~libsecret-1-dev~ | ~libsecret~ | ~make MATRIX_GLIB=1~: matrix-glib links its desktop secret store (libreclaw does not use it) |
+| ~openssl-devel~ | ~libssl-dev~ | ~openssl~ | ~make MATRIX_GLIB=1~: matrix-glib's and libreclaw's crypto (~libcrypto~) |
 
 Every one of those is needed to *build*, whether or not you will use what
 it is for: a package missing from ~PKG_DEPS~ makes ~pkg-config~ fail for
@@ -110,6 +114,8 @@ poppler-glib is optional in the same way: without it ~config.mk~ leaves ~CLAWT_H
 libpipewire is optional the same way: without it ~config.mk~ leaves ~CLAWT_HAVE_PIPEWIRE~ undefined, everything still builds, and Point and Chat's portal capture still names the focused window and reads its selection but takes no picture, saying so in the bubble (~PIPEWIRE=0~ turns it off on a host that has it; gowl's capture needs none of it).  Fedora: ~pipewire-devel~ to build, ~pipewire-libs~ at runtime.  Point and Chat also needs GStreamer's ~pngenc~ and ~pngdec~ at runtime, which are in ~gstreamer1-plugins-good~ (Debian ~gstreamer1.0-plugins-good~, Arch ~gst-plugins-good~), and the desktop's portals (~xdg-desktop-portal~ and its desktop backend) for capture outside gowl and for the key; see [[file:point.org][point.org]].
 
 Arch has no ~libpq~ package of its own; ~postgresql-libs~ carries it.
+
+The last four rows are for one opt-in build: ~make MATRIX_GLIB=1~, which gives the ~libreclaw~ executable the encrypted Matrix channel (see [[*Encrypted Matrix rooms: =MATRIX_GLIB=1=][Encrypted Matrix rooms]] below).  A default build never touches them, and ~make install-deps~ installs them anyway so that build works on the machine that ran it.  At runtime that executable needs ~sqlcipher~, ~libsecret~ and ~openssl-libs~ (Fedora).  Their Fedora names were checked with ~dnf repoquery --whatprovides~ on Fedora 44 on 2026-12-18; the Debian and Arch names are the ones orm-glib's and libreclaw's own build messages give, not checked against those distributions' metadata.  matrix-glib also probes for GStreamer's WebRTC pieces (MatrixRTC) and orm-glib for MySQL; libreclaw builds both without, so those packages are never needed.
 
 The names were checked against each distribution's own metadata (Fedora
 45, Ubuntu 24.04, Arch) on 2026-11-14.  That says the packages *exist*,
@@ -161,12 +167,14 @@ run after any ~git pull~ that moved it:
 git submodule update --init --recursive
 #+end_src
 
-~--recursive~ is not optional.  libreclaw brings five submodules of its
-own -- ai-glib, yaml-glib, mcp-glib, podomation and htmx-glib -- and
-without them the failure is a missing header several directories down
-rather than anything naming a submodule.
+~--recursive~ is not optional.  libreclaw brings six submodules of its
+own -- ai-glib, yaml-glib, mcp-glib, podomation, htmx-glib and (since
+libreclaw 0.41.0) matrix-glib, which has orm-glib and vodozemac under it
+-- and without them the failure is a missing header several directories
+down rather than anything naming a submodule.  A default build does not
+compile matrix-glib; ~make MATRIX_GLIB=1~ does (below).
 
-The first build compiles libreclaw and all five, so it takes a while.
+The first build compiles libreclaw and the five it always uses, so it takes a while.
 Later builds do not.
 
 #+begin_src bash
@@ -175,6 +183,18 @@ make test
 
 The suite is hermetic: no network, no podman, no libvirt, no gowl.  If
 something fails here, it is clawtilla and not your machine.
+
+*** Encrypted Matrix rooms: =MATRIX_GLIB=1=
+
+#+begin_src bash
+make MATRIX_GLIB=1
+#+end_src
+
+Builds the ~libreclaw~ executable in ~deps/libreclaw/build/release~ with libreclaw's second Matrix channel, on matrix-glib, which reads and writes end-to-end encrypted rooms.  An agent asks for it with ~encryption: true~ (or ~backend: matrix-glib~) on its Matrix integration -- see [[file:integrations.org][integrations.org]].  It needs the four Matrix rows above (Rust, SQLCipher, libsecret, OpenSSL), and ~cargo~ fetches the vodozemac shim's pinned crates from crates.io the first time unless matrix-glib's ~make vendor~ has filled ~deps/libreclaw/deps/matrix-glib/crypto-shim/vendor~.
+
+Only that executable changes.  SQLCipher and plain SQLite export the same ~sqlite3_*~ symbols and one wins for a whole process, and clawtillad needs plain SQLite (FTS5 for the memory store and the transcript index), so ~clawtillad~ never links matrix-glib, its orm-glib or SQLCipher, whatever ~MATRIX_GLIB~ says (~tests/test-clawtillad-no-matrix-glib.sh~ fails if it does).  The consequence: an agent with an encrypted Matrix channel must run as a libreclaw process (~runtime.type: process~, the default).  One with ~runtime.type: embedded~ is refused when its configuration is rendered, with a message naming that fix, rather than started without its Matrix channel.
+
+Switching ~MATRIX_GLIB~ between two builds rebuilds every bundled dependency once: the flag is part of the record of what the archives were built from (~tools/clawt-deps-stamp.sh~), because libreclaw's own build does not notice a flipped flag and would otherwise keep the executable it built the last time.
 
 ** Your first daemon
 
