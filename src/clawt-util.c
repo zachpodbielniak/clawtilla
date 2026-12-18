@@ -208,15 +208,13 @@ clawt_write_file_atomic(const gchar  *path,
         return FALSE;
     }
 
-    if (fsync(fd) != 0) {
-        saved = errno;
-        close(fd);
-        g_unlink(tmp_path);
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "could not write %s: %s", tmp_path, g_strerror(saved));
-        return FALSE;
-    }
-
+    /*
+     * No fsync(). The temporary this replaces was written with
+     * g_file_set_contents(), which does not sync a file that did not
+     * exist before, so this keeps the durability callers already had.
+     * Several callers still write on the daemon's main loop, and a
+     * flush there blocks every request behind it.
+     */
     if (close(fd) != 0) {
         saved = errno;
         g_unlink(tmp_path);
