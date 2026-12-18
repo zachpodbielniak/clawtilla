@@ -258,13 +258,30 @@ logged and never put in a reply.  Password login does not perform those
 discovery GETs.  A later password or SSO login on the same name removes a
 leftover ~.refresh~ sidecar, so an older account cannot be written back
 over the new token.  Removing the integration, or an agent that has its
-own token file, deletes the access file and the sidecar.  A refresh skips
-a sidecar whose access file the config does not name.  An http homeserver
+own token file, deletes the access file and the sidecar, but only a file
+the store made: directly in ~secrets.dir~ (after resolving symlinks),
+named ~<integration>[-<agent>]-matrix-token~ or its ~.refresh~, a regular
+file and not a symlink, and named by no integration that remains.  A
+token file the configuration points at elsewhere -- another tool's, or
+one a second integration shares -- is left alone.  A sign-in that is
+still being written when its integration is removed is deleted once the
+write finishes, so it cannot outlive the integration.  If the sidecar
+cannot be written, or a stale one cannot be removed, the sign-in fails
+and the access file goes back to what it held before (or is removed if
+there was none): the configuration still names it for the previous
+login.  Temporaries a crash left behind
+(~<name>-matrix-token.tmp-XXXXXX~) are removed on a worker when the
+daemon starts.  A refresh skips a sidecar whose access file, compared as
+a whole path, the config does not name.  An http homeserver
 is refused unless the host is loopback (~127.0.0.0/8~, ~::1~, or
 ~localhost~).  The loopback read is capped at 8 KiB (a longer request
 line closes the connection), each accepted connection is closed after
-10 seconds if it has not sent its request line, and a connection still
-open when the wait ends is closed.  Discovery does not follow a
+10 seconds if it has not sent its request line, no more than 16
+connections are kept open at once (another is closed unread), and a
+connection still open when the wait ends is closed.  The request line,
+which holds the code, is wiped when the connection goes, as are the
+request bodies that carry a password, a ~loginToken~ or a refresh token,
+and every block of a response the bounded reader outgrows.  Discovery does not follow a
 redirect: a 3xx fails the whole discovery rather than falling through. The OpenID configuration
 URL keeps the issuer's path, and the document's issuer must equal the
 issuer that was announced. A token endpoint or a registration endpoint
