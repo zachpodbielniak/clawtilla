@@ -2211,6 +2211,7 @@ Integrations: ~integration.types~ (the kinds, with the keys each needs);
 ~bindings~, what that one agent actually has, and every instance gains a
 ~covers~ flag); ~integration.add~, ~integration.update~,
 ~integration.remove~; ~integration.health~; ~integration.matrix_login~,
+~integration.matrix_flows~, ~integration.matrix_login_await~,
 ~integration.matrix_rooms~.
 
 Connectors: ~connector.catalog~ (the services clawtilla knows how to
@@ -2331,7 +2332,24 @@ reply carries the reference back, never the value.
 ~integration.matrix_login~ takes ~integration~, ~homeserver~, ~user~ and
 ~password~, and optionally ~agent~ to write the result under
 ~per_agent~.  It returns ~user_id~, ~device_id~ and ~token_file~ -- the
-token itself stays in the daemon.
+token itself stays in the daemon.  With ~flow~ absent or ~password~ it
+does not discover login flows.  ~flow~ ~sso~ or ~oidc~ does not take a
+password: the reply is ~flow~, ~method~ and ~authorize_url~, and the
+token is written when the browser comes back.
+
+~integration.matrix_flows~ takes ~integration~ and ~homeserver~ (and
+optionally ~agent~).  It is deferred.  The reply is ~flows~, each
+~type~, ~id~, ~name~ and ~brand~.  A homeserver that cannot be asked
+still answers one ~password~ flow, so the form is not empty.  No
+endpoint URL and no secret is in that reply.
+
+~integration.matrix_login_await~ takes ~flow~ (the id from the browser
+login reply).  It is deferred until the redirect finishes, then answers
+~user_id~, ~device_id~, ~token_file~ and ~method~.  A second waiter is
+refused.  The access token and any refresh token stay out of the reply
+and out of the log.  The access token is a 0600 file under ~secrets.dir~.
+A refreshable OIDC token also writes ~<that-file>.refresh~, mode 0600,
+and the daemon refreshes it off the main loop before it expires.
 
 ~agent~ is checked before the sign-in is attempted: it has to be a
 well-formed id and it has to name an agent that exists.  It becomes part
@@ -2953,6 +2971,7 @@ nothing happens, so this is the only honest way to check one.
 *** Some replies arrive later
 
 ~integration.health~, ~integration.matrix_login~,
+~integration.matrix_flows~, ~integration.matrix_login_await~,
 ~integration.matrix_rooms~, ~integration.notify_test~,
 ~connector.begin~, ~connector.await~, ~connector.discover~,
 ~connector.refresh~, ~connector.revoke~ and ~connector.registry_refresh~

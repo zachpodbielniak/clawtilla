@@ -474,6 +474,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/integration/clawt-connector-accounts.c \
 	$(SRCDIR)/integration/clawt-broker.c \
 	$(SRCDIR)/integration/clawt-matrix.c \
+	$(SRCDIR)/integration/clawt-matrix-auth.c \
+	$(SRCDIR)/core/daemon-matrix-sso.c \
 	$(SRCDIR)/integration/clawt-notify.c \
 	$(SRCDIR)/config/clawt-config.c \
 	$(SRCDIR)/config/clawt-config-render.c \

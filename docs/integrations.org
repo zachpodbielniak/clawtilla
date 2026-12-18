@@ -220,6 +220,8 @@ in for you.
 #+begin_src bash
 clawtilla integration add home matrix
 clawtilla integration matrix-login home matrix.example.org researcher
+clawtilla integration matrix-flows home https://matrix.example.org
+clawtilla integration matrix-login home https://matrix.example.org --flow sso --idp google
 clawtilla integration matrix-rooms home
 clawtilla integration set home rooms=!abc:example.org,!def:example.org
 clawtilla integration scope home researcher
@@ -232,6 +234,22 @@ access token, written to a file under =secrets.dir= at 0600 and referred
 to from the config by path.  *It is never returned to the client that
 asked for the login*: a secret's value has no business in an IPC
 response, and here it does not need to be in one.
+
+A homeserver on Matrix Authentication Service refuses that password
+login.  ~clawtilla integration matrix-flows~ asks the server what it
+offers (the Matrix login endpoint, then its auth metadata, then the
+well-known OIDC issuer).  ~--flow sso~ (one URL per identity provider,
+~--idp~) and ~--flow oidc~ print a URL instead of reading a password.
+The daemon listens on ~http://127.0.0.1~ at a random port for the
+redirect, checks ~state~, and for OIDC checks the PKCE ~code_verifier~.
+The CLI prints the URL; GTK opens it; the web client prints it and
+links it; lrg opens it and toasts it.  The same 0600 file holds the
+access token.  When the login is OIDC and the server returned a refresh
+token, a sibling file ~<token>.refresh~ (also 0600) holds the refresh
+token, the token endpoint and the registered client id, and the daemon
+refreshes it on a worker before it expires.  The refresh token is never
+logged and never put in a reply.  Password login does not perform those
+discovery GETs.
 
 The session appears on the account's device list as
 =clawtilla (researcher)=, which is where you revoke it.

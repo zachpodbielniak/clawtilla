@@ -499,12 +499,86 @@ on_integration_checked(GtkButton *button, gpointer user_data)
 
 /* ── Matrix sign-in ──────────────────────────────────────────────── */
 
+/*
+ * One login flow the homeserver published. Owned by MatrixSignIn.flows.
+ * id is an identity provider for SSO and the issuer for OIDC; the login
+ * request sends it as idp only for SSO.
+ */
+typedef struct {
+    gchar *type;
+    gchar *id;
+    gchar *name;
+} MatrixFlowChoice;
+
+static void
+matrix_flow_choice_free(gpointer data)
+{
+    MatrixFlowChoice *choice = data;
+
+    g_free(choice->type);
+    g_free(choice->id);
+    g_free(choice->name);
+    g_free(choice);
+}
+
 typedef struct {
     IntegrationDialog *editor;
     AdwDialog         *dialog;
     GtkWidget         *user_row;
     GtkWidget         *password_row;
+    GPtrArray         *flows;
 } MatrixSignIn;
+
+static void
+matrix_sign_in_free(gpointer data)
+{
+    MatrixSignIn *sign_in = data;
+
+    g_clear_pointer(&sign_in->flows, g_ptr_array_unref);
+    g_free(sign_in);
+}
+
+/*
+ * The same wait connector_request_slow() gives a browser sign-in, kept
+ * here because that helper is private to the connectors page. The
+ * request iterates this window's context, so the dialog stays painted
+ * while the daemon waits for the browser.
+ */
+static JsonNode *
+matrix_request_slow(ClawtWindow *self, const gchar *kind, JsonNode *payload,
+                    gint seconds)
+{
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply;
+
+    reply = clawt_client_request_full(self->client, kind, payload, seconds,
+                                      &error);
+
+    if (reply == NULL) {
+        clawt_window_toast(self, error != NULL
+                           ? error->message : "the daemon did not answer");
+        return NULL;
+    }
+
+    return reply;
+}
+
+static const gchar *
+matrix_homeserver_text(IntegrationDialog *editor)
+{
+    return gtk_editable_get_text(
+        GTK_EDITABLE(field_row(editor, "homeserver")));
+}
+
+static void
+matrix_show_signed_in(IntegrationDialog *editor, JsonObject *root)
+{
+    gtk_editable_set_text(GTK_EDITABLE(field_row(editor, "user_id")),
+                          clawt_json_string(root, "user_id", ""));
+    clawt_window_toast(editor->window,
+                       "Signed in. The token is on the daemon's disk, not "
+                       "here.");
+}
 
 static void
 on_matrix_signed_in(GtkButton *button, gpointer user_data)
@@ -522,10 +596,7 @@ on_matrix_signed_in(GtkButton *button, gpointer user_data)
     json_builder_set_member_name(builder, "integration");
     json_builder_add_string_value(builder, editor->name);
     json_builder_set_member_name(builder, "homeserver");
-    json_builder_add_string_value(
-        builder,
-        gtk_editable_get_text(
-            GTK_EDITABLE(field_row(editor, "homeserver"))));
+    json_builder_add_string_value(builder, matrix_homeserver_text(editor));
     json_builder_set_member_name(builder, "user");
     json_builder_add_string_value(
         builder, gtk_editable_get_text(GTK_EDITABLE(sign_in->user_row)));
@@ -546,17 +617,73 @@ on_matrix_signed_in(GtkButton *button, gpointer user_data)
     if (reply == NULL)
         return;
 
-    {
-        JsonObject *root = json_node_get_object(reply);
+    matrix_show_signed_in(editor, json_node_get_object(reply));
+    adw_dialog_close(sign_in->dialog);
+}
 
-        gtk_editable_set_text(GTK_EDITABLE(field_row(editor, "user_id")),
-                              clawt_json_string(root, "user_id", ""));
+static void
+on_matrix_browser(GtkButton *button, gpointer user_data)
+{
+    MatrixSignIn *sign_in = user_data;
+    MatrixFlowChoice *choice = g_object_get_data(G_OBJECT(button), "flow");
+    IntegrationDialog *editor = sign_in->editor;
+    g_autoptr(JsonNode) begun = NULL;
+    g_autoptr(JsonNode) done = NULL;
+    JsonObject *root;
+    const gchar *url;
+    const gchar *flow;
+
+    begun = clawt_window_request(
+        editor->window, "integration.matrix_login",
+        clawt_build_payload("integration", editor->name,
+                            "homeserver", matrix_homeserver_text(editor),
+                            "flow", choice->type,
+                            "idp", (g_strcmp0(choice->type, "sso") == 0)
+                                ? choice->id : NULL,
+                            NULL));
+
+    if (begun == NULL)
+        return;
+
+    root = json_node_get_object(begun);
+    url = json_object_get_string_member_with_default(root, "authorize_url",
+                                                     NULL);
+    flow = json_object_get_string_member_with_default(root, "flow", NULL);
+
+    if (url != NULL) {
+        g_autoptr(GtkUriLauncher) launcher = gtk_uri_launcher_new(url);
+
+        /*
+         * Opened, and the URL is still the thing the daemon handed back
+         * in this reply: a browser that declines to open leaves the
+         * person with the address in the toast.
+         */
+        gtk_uri_launcher_launch(launcher, GTK_WINDOW(editor->window), NULL,
+                                NULL, NULL);
+        clawt_window_toast(editor->window, url);
     }
 
-    clawt_window_toast(editor->window,
-                       "Signed in. The token is on the daemon's disk, not "
-                       "here.");
+    done = matrix_request_slow(
+        editor->window, "integration.matrix_login_await",
+        clawt_build_payload("flow", flow, NULL), 600);
+
+    if (done == NULL)
+        return;
+
+    matrix_show_signed_in(editor, json_node_get_object(done));
     adw_dialog_close(sign_in->dialog);
+}
+
+static MatrixFlowChoice *
+matrix_flow_choice_new(JsonObject *item)
+{
+    MatrixFlowChoice *choice = g_new0(MatrixFlowChoice, 1);
+
+    choice->type = g_strdup(clawt_json_string(item, "type", ""));
+    choice->id = g_strdup(clawt_json_string(item, "id", NULL));
+    choice->name = g_strdup(clawt_json_string(item, "name", NULL));
+
+    return choice;
 }
 
 static void
@@ -568,12 +695,47 @@ on_matrix_sign_in(GtkButton *button, gpointer user_data)
     GtkWidget *page = adw_preferences_page_new();
     GtkWidget *group = adw_preferences_group_new();
     GtkWidget *toolbar = adw_toolbar_view_new();
-    GtkWidget *sign_in_button;
+    g_autoptr(JsonNode) flows_reply = NULL;
+    JsonObject *flows_root;
+    JsonArray *flows = NULL;
+    gboolean want_password = TRUE;
+    guint i;
 
     (void)button;
 
     sign_in->editor = editor;
     sign_in->dialog = dialog;
+    sign_in->flows = g_ptr_array_new_with_free_func(matrix_flow_choice_free);
+
+    /*
+     * Asked before the dialog exists, so the rows match what this
+     * homeserver actually offers. A failure still draws the password
+     * rows: the password login itself does not repeat the discovery.
+     */
+    flows_reply = clawt_window_request(
+        editor->window, "integration.matrix_flows",
+        clawt_build_payload("integration", editor->name,
+                            "homeserver", matrix_homeserver_text(editor),
+                            NULL));
+
+    if (flows_reply != NULL) {
+        flows_root = json_node_get_object(flows_reply);
+        flows = json_object_has_member(flows_root, "flows")
+            ? json_object_get_array_member(flows_root, "flows") : NULL;
+
+        if (flows != NULL && json_array_get_length(flows) > 0)
+            want_password = FALSE;
+    }
+
+    for (i = 0; flows != NULL && i < json_array_get_length(flows); i++) {
+        MatrixFlowChoice *choice = matrix_flow_choice_new(
+            json_array_get_object_element(flows, i));
+
+        g_ptr_array_add(sign_in->flows, choice);
+
+        if (g_strcmp0(choice->type, "password") == 0)
+            want_password = TRUE;
+    }
 
     adw_dialog_set_title(dialog, "Sign in to Matrix");
     adw_dialog_set_content_width(dialog, 460);
@@ -582,31 +744,56 @@ on_matrix_sign_in(GtkButton *button, gpointer user_data)
                                     "Matrix account");
     adw_preferences_group_set_description(
         ADW_PREFERENCES_GROUP(group),
-        "The password is used once, by the daemon, and is never stored. "
-        "What comes back is an access token, written to a file only the "
-        "daemon can read. It appears on your account's device list as "
-        "\"clawtilla\", which is where you revoke it.");
+        "The password, when this server accepts one, is used once by the "
+        "daemon and is never stored. A browser sign-in opens the "
+        "homeserver's page; the token comes back to the daemon, written "
+        "to a file only it can read. It appears on your account's device "
+        "list as \"clawtilla\", which is where you revoke it.");
 
-    sign_in->user_row = adw_entry_row_new();
-    adw_preferences_row_set_use_markup(
-        ADW_PREFERENCES_ROW(sign_in->user_row), FALSE);
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sign_in->user_row),
-                                  "User");
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
-                              sign_in->user_row);
+    if (want_password) {
+        GtkWidget *sign_in_button;
 
-    sign_in->password_row = adw_password_entry_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sign_in->password_row),
-                                  "Password");
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
-                              sign_in->password_row);
+        sign_in->user_row = adw_entry_row_new();
+        adw_preferences_row_set_use_markup(
+            ADW_PREFERENCES_ROW(sign_in->user_row), FALSE);
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sign_in->user_row),
+                                      "User");
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+                                  sign_in->user_row);
 
-    sign_in_button = gtk_button_new_with_label("Sign in");
-    gtk_widget_add_css_class(sign_in_button, "suggested-action");
-    gtk_widget_set_margin_top(sign_in_button, 12);
-    g_signal_connect(sign_in_button, "clicked",
-                     G_CALLBACK(on_matrix_signed_in), sign_in);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), sign_in_button);
+        sign_in->password_row = adw_password_entry_row_new();
+        adw_preferences_row_set_title(
+            ADW_PREFERENCES_ROW(sign_in->password_row), "Password");
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+                                  sign_in->password_row);
+
+        sign_in_button = gtk_button_new_with_label("Sign in");
+        gtk_widget_add_css_class(sign_in_button, "suggested-action");
+        gtk_widget_set_margin_top(sign_in_button, 12);
+        g_signal_connect(sign_in_button, "clicked",
+                         G_CALLBACK(on_matrix_signed_in), sign_in);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+                                  sign_in_button);
+    }
+
+    for (i = 0; i < sign_in->flows->len; i++) {
+        MatrixFlowChoice *choice = g_ptr_array_index(sign_in->flows, i);
+        GtkWidget *browser;
+        const gchar *label;
+
+        if (g_strcmp0(choice->type, "sso") != 0 &&
+            g_strcmp0(choice->type, "oidc") != 0)
+            continue;
+
+        label = (choice->name != NULL && choice->name[0] != '\0')
+            ? choice->name : "Sign in in the browser";
+        browser = gtk_button_new_with_label(label);
+        gtk_widget_set_margin_top(browser, 12);
+        g_object_set_data(G_OBJECT(browser), "flow", choice);
+        g_signal_connect(browser, "clicked", G_CALLBACK(on_matrix_browser),
+                         sign_in);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), browser);
+    }
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(group));
@@ -616,7 +803,8 @@ on_matrix_sign_in(GtkButton *button, gpointer user_data)
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
     adw_dialog_set_child(dialog, toolbar);
 
-    g_object_set_data_full(G_OBJECT(dialog), "sign-in", sign_in, g_free);
+    g_object_set_data_full(G_OBJECT(dialog), "sign-in", sign_in,
+                           matrix_sign_in_free);
     adw_dialog_present(dialog, GTK_WIDGET(editor->window));
 }
 

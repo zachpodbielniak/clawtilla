@@ -10558,6 +10558,8 @@ on_connector_refresh_tick(gpointer user_data)
         refresh_connector(self, instance, margin);
     }
 
+    clawt_daemon_matrix_on_tick(self);
+
     return G_SOURCE_CONTINUE;
 }
 
@@ -15002,10 +15004,7 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
     g_autoptr(ClawtMatrixLogin) session = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autofree gchar *secrets_dir = NULL;
     g_autofree gchar *token_path = NULL;
-    g_autofree gchar *file_name = NULL;
-    ClawtIntegrationConfig *instance;
     ClawtDaemonSaving *saving;
 
     session = clawt_matrix_login_finish(result, &error);
@@ -15019,76 +15018,23 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
         return;
     }
 
-    instance = clawt_config_get_integration(self->config, login->name);
-
-    if (instance == NULL) {
-        clawt_ipc_pending_respond(
-            login->pending,
-            clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
-                                CLAWT_ERROR_NOT_FOUND,
-                                "that integration was removed while signing "
-                                "in"));
-        clawt_daemon_matrix_login_free(login);
-        return;
-    }
-
     /*
      * The token goes to a file and the config gets a reference to it.
-     * It is never in the reply: a client asked to sign in, and handing
-     * it back the credential would put a live Matrix token into every
-     * client's memory, and into whatever that client logs.
+     * It is never in the reply. Password login passes no token endpoint,
+     * so a refresh token in the login body is not stored: there is no
+     * Matrix refresh call for it. The file write itself is synchronous
+     * on this callback, which is where password login already wrote it.
      */
-    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-
-    if (!clawt_ensure_dir(secrets_dir, 0700, &error)) {
+    if (!clawt_daemon_matrix_store(self, login->name, login->agent_id,
+                                   login->homeserver, session, NULL, NULL,
+                                   &token_path, &error)) {
         clawt_ipc_pending_respond(
             login->pending,
             clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
-                                CLAWT_ERROR_SECRET, error->message));
+                                error->code, error->message));
         clawt_daemon_matrix_login_free(login);
         return;
     }
-
-    /*
-     * Folded the way clawt_connector_token_path() folds an instance
-     * name, and for the same reason: an integration name reaches this
-     * from a config file somebody edits by hand, so it may hold a
-     * separator that would put a live access token outside the 0700
-     * secrets directory and on top of whatever it named.  The agent id
-     * is refused rather than folded, at the handler, because an id that
-     * is not an id names no agent either.
-     */
-    file_name = (login->agent_id != NULL)
-        ? g_strdup_printf("%s-%s-matrix-token", login->name, login->agent_id)
-        : g_strdup_printf("%s-matrix-token", login->name);
-    g_strdelimit(file_name, "/\\ \t", '_');
-    token_path = g_build_filename(secrets_dir, file_name, NULL);
-
-    if (!clawt_write_file_atomic(token_path, session->access_token, -1, 0600,
-                                 FALSE, &error)) {
-        clawt_ipc_pending_respond(
-            login->pending,
-            clawt_ipc_error_new(clawt_ipc_pending_get_request(login->pending),
-                                CLAWT_ERROR_SECRET, error->message));
-        clawt_daemon_matrix_login_free(login);
-        return;
-    }
-
-    clawt_integration_config_set_string(instance, login->agent_id,
-                                        "homeserver", login->homeserver);
-
-    /*
-     * The user id is the server's, not the one that was typed.  Signing
-     * in as `agent` gives `@agent:example.org`, and the short form in the
-     * config authenticates perfectly and matches no mention.
-     */
-    if (session->user_id != NULL)
-        clawt_integration_config_set_string(instance, login->agent_id,
-                                            "user_id", session->user_id);
-
-    clawt_integration_config_set_secret(instance, login->agent_id,
-                                        "access_token",
-                                        CLAWT_SECRET_BACKEND_FILE, file_name);
 
     /*
      * Saved and reloaded in a scope of its own (VENTURE #250): this runs
@@ -17131,6 +17077,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_object(&self->automation);
     g_clear_object(&self->skills);
     g_clear_pointer(&self->model_cache, g_hash_table_unref);
+    clawt_daemon_matrix_shutdown(self);
     g_clear_pointer(&self->connector_flows, g_hash_table_unref);
     g_clear_pointer(&self->connector_sign_in_wanted, g_hash_table_unref);
     g_clear_pointer(&self->connector_catalog, g_ptr_array_unref);

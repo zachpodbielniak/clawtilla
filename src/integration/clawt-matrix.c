@@ -42,6 +42,8 @@ clawt_matrix_login_copy(ClawtMatrixLogin *self)
     copy->user_id = g_strdup(self->user_id);
     copy->device_id = g_strdup(self->device_id);
     copy->access_token = g_strdup(self->access_token);
+    copy->refresh_token = g_strdup(self->refresh_token);
+    copy->expires_at = self->expires_at;
 
     return copy;
 }
@@ -59,11 +61,16 @@ clawt_matrix_login_free(ClawtMatrixLogin *self)
      * reaching a 0600 file.
      */
     if (self->access_token != NULL)
-        memset(self->access_token, 0, strlen(self->access_token));
+        memset((void *volatile)self->access_token, 0,
+               strlen(self->access_token));
+    if (self->refresh_token != NULL)
+        memset((void *volatile)self->refresh_token, 0,
+               strlen(self->refresh_token));
 
     g_free(self->user_id);
     g_free(self->device_id);
     g_free(self->access_token);
+    g_free(self->refresh_token);
     g_free(self);
 }
 
@@ -275,6 +282,23 @@ clawt_matrix_parse_login(const gchar *json, GError **error)
     if (json_object_has_member(object, "device_id"))
         login->device_id =
             g_strdup(json_object_get_string_member(object, "device_id"));
+
+    if (json_object_has_member(object, "refresh_token"))
+        login->refresh_token =
+            g_strdup(json_object_get_string_member(object, "refresh_token"));
+
+    /*
+     * Matrix's own login response names the lifetime in milliseconds.
+     * An OIDC token response uses expires_in seconds and is parsed on
+     * that path, not here.  0 means the server did not say.
+     */
+    if (json_object_has_member(object, "expires_in_ms")) {
+        gint64 ms = json_object_get_int_member(object, "expires_in_ms");
+
+        if (ms > 0)
+            login->expires_at = g_get_real_time() / G_USEC_PER_SEC +
+                                ms / 1000;
+    }
 
     return login;
 }

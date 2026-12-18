@@ -2553,8 +2553,9 @@ static const ClawtSchemaEntry schema[] = {
   NULL, NULL,
   "matrix: the access token, as a secret reference.\n"
   "\n"
-  "`clawtilla integration matrix-login` turns a password into one of\n"
-  "these without the password ever being written down.", "0.2.0" },
+  "`clawtilla integration matrix-login` turns a password, or an SSO or\n"
+  "OIDC browser sign-in, into one of these without the password or the\n"
+  "token ever being written into the config as a literal.", "0.2.0" },
 
 { "integrations.rooms", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,

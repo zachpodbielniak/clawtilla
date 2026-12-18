@@ -201,11 +201,33 @@ add_control(Editor *editor, LrgWidget *form, const gchar *slot,
 
 /* ── Matrix sign-in ───────────────────────────────────────────────── */
 
+/*
+ * One login flow the homeserver published. id is an identity provider
+ * for SSO; OIDC does not send it.
+ */
+typedef struct {
+    gchar *type;
+    gchar *id;
+    gchar *name;
+} FlowChoice;
+
+static void
+flow_choice_free(gpointer data)
+{
+    FlowChoice *choice = data;
+
+    g_free(choice->type);
+    g_free(choice->id);
+    g_free(choice->name);
+    g_free(choice);
+}
+
 typedef struct {
     Editor    *editor;      /* a reference */
     LrgWidget *user;
     LrgWidget *password;
     LrgDialog *dialog;      /* weak */
+    GPtrArray *flows;       /* FlowChoice */
 } SignIn;
 
 static void
@@ -214,6 +236,7 @@ sign_in_clear(gpointer data)
     SignIn *sign_in = data;
 
     g_clear_weak_pointer(&sign_in->dialog);
+    g_clear_pointer(&sign_in->flows, g_ptr_array_unref);
     editor_release(sign_in->editor);
 }
 
@@ -221,6 +244,16 @@ static void
 sign_in_release(gpointer data)
 {
     g_rc_box_release_full(data, sign_in_clear);
+}
+
+static const gchar *
+sign_in_homeserver(SignIn *sign_in)
+{
+    Editor *editor = sign_in->editor;
+    LrgWidget *homeserver = (editor->dialog != NULL)
+        ? g_hash_table_lookup(editor->controls, "homeserver") : NULL;
+
+    return (homeserver != NULL) ? clawt_lrg_entry_text(homeserver) : NULL;
 }
 
 static void
@@ -232,6 +265,8 @@ on_signed_in(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     JsonObject *root = clawt_ipc_reply_object(reply);
     const gchar *path;
     g_autofree gchar *text = NULL;
+
+    (void)error;
 
     if (root == NULL)
         return;
@@ -267,11 +302,17 @@ on_sign_in_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 {
     SignIn *sign_in = user_data;
     Editor *editor = sign_in->editor;
-    LrgWidget *homeserver = (editor->dialog != NULL)
-        ? g_hash_table_lookup(editor->controls, "homeserver") : NULL;
-    g_autofree gchar *password =
-        g_strdup(clawt_lrg_entry_text(sign_in->password));
-    const gchar *user = clawt_lrg_entry_text(sign_in->user);
+    g_autofree gchar *password = NULL;
+    const gchar *user;
+
+    (void)dialog;
+    (void)response;
+
+    if (sign_in->password == NULL || sign_in->user == NULL)
+        return FALSE;
+
+    password = g_strdup(clawt_lrg_entry_text(sign_in->password));
+    user = clawt_lrg_entry_text(sign_in->user);
 
     /*
      * Cleared whatever happens: a wrong password leaves the dialog open
@@ -280,7 +321,8 @@ on_sign_in_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
      */
     lrg_text_input_set_text(LRG_TEXT_INPUT(sign_in->password), "");
 
-    if (*user == '\0' || *password == '\0') {
+    if (user == NULL || *user == '\0' || password == NULL ||
+        *password == '\0') {
         clawt_lrg_toast(app, "A user and a password, both.");
         return FALSE;
     }
@@ -288,8 +330,7 @@ on_sign_in_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     clawt_lrg_request(app, "integration.matrix_login",
                       clawt_ipc_payload_new(
                           "integration", editor->name,
-                          "homeserver", (homeserver != NULL)
-                              ? clawt_lrg_entry_text(homeserver) : NULL,
+                          "homeserver", sign_in_homeserver(sign_in),
                           "user", user,
                           "password", password,
                           NULL),
@@ -301,34 +342,176 @@ on_sign_in_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 }
 
 static void
-on_sign_in_clicked(LrgButton *button, gpointer user_data)
+on_browser_begun(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                 gpointer user_data)
 {
-    Editor *editor = user_data;
+    SignIn *sign_in = user_data;
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    const gchar *url = clawt_ipc_payload_string(root, "authorize_url");
+    const gchar *flow_id = clawt_ipc_payload_string(root, "flow");
+
+    (void)error;
+
+    if (root == NULL || flow_id == NULL)
+        return;
+
+    /*
+     * Opened, and printed: a desktop that declines to open the page
+     * still leaves the address where it can be copied.
+     */
+    if (url != NULL) {
+        clawt_lrg_open_uri(app, url);
+        clawt_lrg_toast(app, url);
+    }
+
+    clawt_lrg_request(app, "integration.matrix_login_await",
+                      clawt_ipc_payload_new("flow", flow_id, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_signed_in,
+                      g_rc_box_acquire(sign_in), sign_in_release);
+}
+
+static void
+on_browser_clicked(LrgButton *button, gpointer user_data)
+{
+    SignIn *sign_in = user_data;
+    FlowChoice *choice = g_object_get_data(G_OBJECT(button), "flow");
+    Editor *editor = sign_in->editor;
+
+    clawt_lrg_request(editor->app, "integration.matrix_login",
+                      clawt_ipc_payload_new(
+                          "integration", editor->name,
+                          "homeserver", sign_in_homeserver(sign_in),
+                          "flow", choice->type,
+                          "idp", (g_strcmp0(choice->type, "sso") == 0)
+                              ? choice->id : NULL,
+                          NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_browser_begun,
+                      g_rc_box_acquire(sign_in), sign_in_release);
+}
+
+static void
+present_matrix_sign_in(Editor *editor, JsonNode *reply)
+{
     SignIn *sign_in = g_rc_box_new0(SignIn);
-    LrgWidget *form = clawt_lrg_form_new();
+    JsonObject *root = clawt_ipc_reply_object(reply);
+    JsonArray *flows = NULL;
+    LrgWidget *form = clawt_lrg_vbox(8.0f);
     LrgDialog *dialog;
+    gboolean want_password = TRUE;
+    guint i;
 
     sign_in->editor = g_rc_box_acquire(editor);
-    sign_in->user = clawt_lrg_entry(NULL, "@agent:example.org");
-    sign_in->password = clawt_lrg_entry(NULL, "Password");
-    lrg_text_input_set_password_mode(LRG_TEXT_INPUT(sign_in->password),
-                                     TRUE);
+    sign_in->flows = g_ptr_array_new_with_free_func(flow_choice_free);
 
-    clawt_lrg_form_add(form, "User", sign_in->user, NULL);
-    clawt_lrg_form_add(form, "Password", sign_in->password, NULL);
+    if (root != NULL && json_object_has_member(root, "flows"))
+        flows = json_object_get_array_member(root, "flows");
+
+    if (flows != NULL && json_array_get_length(flows) > 0)
+        want_password = FALSE;
+
+    for (i = 0; flows != NULL && i < json_array_get_length(flows); i++) {
+        JsonObject *item = json_array_get_object_element(flows, i);
+        FlowChoice *choice = g_new0(FlowChoice, 1);
+
+        choice->type = g_strdup(clawt_ipc_payload_string(item, "type"));
+        choice->id = g_strdup(clawt_ipc_payload_string(item, "id"));
+        choice->name = g_strdup(clawt_ipc_payload_string(item, "name"));
+        g_ptr_array_add(sign_in->flows, choice);
+
+        if (g_strcmp0(choice->type, "password") == 0)
+            want_password = TRUE;
+    }
+
+    if (want_password) {
+        sign_in->user = clawt_lrg_entry(NULL, "@agent:example.org");
+        sign_in->password = clawt_lrg_entry(NULL, "Password");
+        lrg_text_input_set_password_mode(LRG_TEXT_INPUT(sign_in->password),
+                                         TRUE);
+        clawt_lrg_form_add(form, "User", sign_in->user, NULL);
+        clawt_lrg_form_add(form, "Password", sign_in->password, NULL);
+    }
+
+    for (i = 0; i < sign_in->flows->len; i++) {
+        FlowChoice *choice = g_ptr_array_index(sign_in->flows, i);
+        const gchar *label;
+        LrgWidget *browser;
+
+        if (g_strcmp0(choice->type, "sso") != 0 &&
+            g_strcmp0(choice->type, "oidc") != 0)
+            continue;
+
+        label = (choice->name != NULL && choice->name[0] != '\0')
+            ? choice->name : "Sign in in the browser";
+        browser = clawt_lrg_button(label, NULL,
+                                   G_CALLBACK(on_browser_clicked), sign_in);
+        g_object_set_data(G_OBJECT(browser), "flow", choice);
+        clawt_lrg_take(form, browser);
+    }
+
     lrg_widget_set_min_size(form, 440.0f * (gfloat)editor->app->scale, 0.0f);
 
     dialog = clawt_lrg_dialog(
         editor->app, "Sign in to Matrix",
-        "The password is used once, by the daemon, and is never stored. "
-        "What comes back is an access token, written to a file only the "
-        "daemon can read. It appears on your account's device list as "
-        "\"clawtilla\", which is where you revoke it.",
-        form, "Sign in", FALSE, on_sign_in_response, sign_in,
-        sign_in_release);
+        "The password, when this server accepts one, is used once by the "
+        "daemon and is never stored. A browser sign-in opens the "
+        "homeserver's page. The token is written to a file only the "
+        "daemon can read, and the device is \"clawtilla\" on the account.",
+        form, want_password ? "Sign in" : NULL, FALSE,
+        want_password ? on_sign_in_response : NULL,
+        sign_in, sign_in_release);
     g_set_weak_pointer(&sign_in->dialog, dialog);
     g_object_unref(dialog);
     g_object_unref(form);
+}
+
+typedef struct {
+    Editor *editor;
+} FlowsAsk;
+
+static void
+flows_ask_free(gpointer data)
+{
+    FlowsAsk *ask = data;
+
+    editor_release(ask->editor);
+    g_free(ask);
+}
+
+static void
+on_matrix_flows(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                gpointer user_data)
+{
+    FlowsAsk *ask = user_data;
+
+    (void)app;
+    (void)error;
+
+    /*
+     * A discovery that failed still opens the password form. The
+     * password login does not repeat these GETs.
+     */
+    present_matrix_sign_in(ask->editor, reply);
+}
+
+static void
+on_sign_in_clicked(LrgButton *button, gpointer user_data)
+{
+    Editor *editor = user_data;
+    FlowsAsk *ask = g_new0(FlowsAsk, 1);
+    LrgWidget *homeserver = (editor->dialog != NULL)
+        ? g_hash_table_lookup(editor->controls, "homeserver") : NULL;
+
+    (void)button;
+
+    ask->editor = g_rc_box_acquire(editor);
+    clawt_lrg_request(editor->app, "integration.matrix_flows",
+                      clawt_ipc_payload_new(
+                          "integration", editor->name,
+                          "homeserver", (homeserver != NULL)
+                              ? clawt_lrg_entry_text(homeserver) : NULL,
+                          NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_matrix_flows, ask,
+                      flows_ask_free);
 }
 
 /* ── Choosing rooms ───────────────────────────────────────────────── */

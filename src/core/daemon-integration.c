@@ -364,6 +364,12 @@ clawt_daemon_handle_integration(
         return NULL;
     }
 
+    if (g_strcmp0(kind, "integration.matrix_flows") == 0)
+        return clawt_daemon_matrix_flows(self, request, payload);
+
+    if (g_strcmp0(kind, "integration.matrix_login_await") == 0)
+        return clawt_daemon_matrix_await(self, request, payload);
+
     if (g_strcmp0(kind, "integration.matrix_login") == 0) {
         const gchar *name = clawt_ipc_payload_string(payload, "integration");
         const gchar *homeserver = clawt_ipc_payload_string(payload,
@@ -371,6 +377,7 @@ clawt_daemon_handle_integration(
         const gchar *user = clawt_ipc_payload_string(payload, "user");
         const gchar *password = clawt_ipc_payload_string(payload, "password");
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+        const gchar *flow_kind = clawt_ipc_payload_string(payload, "flow");
         ClawtIntegrationConfig *instance = (name != NULL)
             ? clawt_config_get_integration(self->config, name) : NULL;
         MatrixLogin *login;
@@ -378,6 +385,16 @@ clawt_daemon_handle_integration(
         if (instance == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no integration called that");
+
+        /*
+         * SSO and OIDC do not take a password. Password login is the
+         * path with no flow, or flow "password", and it does not discover:
+         * a mock that answers every URL with a login body would otherwise
+         * look like a successful discovery.
+         */
+        if (g_strcmp0(flow_kind, "sso") == 0 ||
+            g_strcmp0(flow_kind, "oidc") == 0)
+            return clawt_daemon_matrix_browser_login(self, request, payload);
 
         if (homeserver == NULL)
             homeserver = clawt_integration_config_get_string(instance,

@@ -161,8 +161,9 @@ covers more than one.
 
 matrix: the access token, as a secret reference.
 
-`clawtilla integration matrix-login` turns a password into one of
-these without the password ever being written down.
+`clawtilla integration matrix-login` turns a password, or an SSO or
+OIDC browser sign-in, into one of these without the password or the
+token ever being written into the config as a literal.
 
 ### `integrations.rooms`
 

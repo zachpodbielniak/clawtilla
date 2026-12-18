@@ -148,7 +148,9 @@ licence, send nothing, and exit 0.
 | ~integration types/list/show~ | what kinds exist, and what is configured |
 | ~integration add/set/scope/rm~ | one bot, some bots or all of them |
 | ~integration health <agent> [name]~ | |
+| ~integration matrix-flows <name> [homeserver]~ | the login flows that server offers |
 | ~integration matrix-login <name> <homeserver> <user>~ | password from stdin |
+| ~integration matrix-login <name> <homeserver> --flow sso\|oidc~ | print the URL to open; no password |
 | ~integration matrix-rooms <name>~ | |
 | ~integration test <name>~ | send one notification now |
 | ~routine list/add/set/rm/run/test/history~ | standing work on a schedule; ~test~ evaluates a conditional routine once and wakes nobody, ~history~ is the checks and why a true one did not fire |
@@ -656,6 +658,11 @@ Nothing secret comes back.  The token is written to a file on the
 daemon's disk and the config is given its path; the reply says which
 file, and the user id the server assigned.  See
 [[file:integrations.org][integrations.org]].
+
+A server that refuses password login is ~--flow sso~ or ~--flow oidc~.
+That prints the URL to open and waits; it does not read a password.
+~clawtilla integration matrix-flows~ lists what the server offers.  GTK,
+the web client and lrg show the same list on Sign in.
 
 ** The GTK client
 

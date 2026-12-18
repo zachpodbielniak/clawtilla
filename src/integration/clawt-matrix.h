@@ -38,6 +38,9 @@ G_BEGIN_DECLS
  * @user_id: the full user id the server says this is, e.g. `@agent:example.org`
  * @device_id: the device the server created for this session
  * @access_token: the token itself
+ * @refresh_token: (nullable): a token that can renew @access_token, when
+ *   the server issued one
+ * @expires_at: unix time the access token expires, or 0 when it does not
  *
  * What a successful login gave back.
  *
@@ -50,6 +53,8 @@ typedef struct {
     gchar *user_id;
     gchar *device_id;
     gchar *access_token;
+    gchar *refresh_token;
+    gint64 expires_at;
 } ClawtMatrixLogin;
 
 #define CLAWT_TYPE_MATRIX_LOGIN (clawt_matrix_login_get_type())
@@ -239,7 +244,278 @@ void clawt_matrix_send_text_async(const gchar         *homeserver,
 gboolean clawt_matrix_send_text_finish(GAsyncResult  *result,
                                        GError       **error);
 
+/**
+ * ClawtMatrixFlow:
+ * @type: `password`, `sso` or `oidc`
+ * @id: (nullable): the identity provider id, or the OIDC issuer
+ * @name: (nullable): what to call this on a sign-in form
+ * @brand: (nullable): the provider's brand, when it named one
+ *
+ * One way a homeserver is willing to sign a client in.
+ *
+ * Since: 0.93.0
+ */
+typedef struct _ClawtMatrixFlow ClawtMatrixFlow;
+struct _ClawtMatrixFlow {
+    gchar *type;
+    gchar *id;
+    gchar *name;
+    gchar *brand;
+};
+
+#define CLAWT_TYPE_MATRIX_FLOW (clawt_matrix_flow_get_type())
+GType clawt_matrix_flow_get_type(void) G_GNUC_CONST;
+ClawtMatrixFlow *clawt_matrix_flow_copy(ClawtMatrixFlow *self);
+void clawt_matrix_flow_free(ClawtMatrixFlow *self);
+
+/**
+ * ClawtMatrixDiscovery:
+ * @flows: (element-type ClawtMatrixFlow): the ways in
+ * @issuer: (nullable): the OIDC issuer, when one was published
+ * @authorization_endpoint: (nullable): where to send the browser
+ * @token_endpoint: (nullable): where a code is exchanged
+ * @registration_endpoint: (nullable): where a public client registers
+ *
+ * What GET /_matrix/client/v3/login and the MSC3861 metadata said.
+ *
+ * Since: 0.93.0
+ */
+typedef struct _ClawtMatrixDiscovery ClawtMatrixDiscovery;
+struct _ClawtMatrixDiscovery {
+    GPtrArray *flows;
+    gchar *issuer;
+    gchar *authorization_endpoint;
+    gchar *token_endpoint;
+    gchar *registration_endpoint;
+};
+
+#define CLAWT_TYPE_MATRIX_DISCOVERY (clawt_matrix_discovery_get_type())
+GType clawt_matrix_discovery_get_type(void) G_GNUC_CONST;
+ClawtMatrixDiscovery *clawt_matrix_discovery_copy(ClawtMatrixDiscovery *self);
+void clawt_matrix_discovery_free(ClawtMatrixDiscovery *self);
+
+/**
+ * clawt_matrix_parse_login_flows:
+ * @json: a `/_matrix/client/v3/login` GET body
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the flows, with no OIDC metadata
+ *
+ * Since: 0.93.0
+ */
+ClawtMatrixDiscovery *clawt_matrix_parse_login_flows(const gchar *json,
+                                                     GError **error);
+
+/**
+ * clawt_matrix_parse_auth_metadata:
+ * @json: an MSC2965 auth-metadata or OpenID configuration body
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Requires PKCE S256.  A public endpoint must be https.  http is
+ * accepted only for 127.0.0.1, localhost and ::1, which is what a test
+ * homeserver and a loopback issuer are.
+ *
+ * Returns: (transfer full) (nullable): the endpoints, or %NULL when this
+ *   document is not usable OIDC
+ *
+ * Since: 0.93.0
+ */
+ClawtMatrixDiscovery *clawt_matrix_parse_auth_metadata(const gchar *json,
+                                                       GError **error);
+
+/**
+ * clawt_matrix_parse_well_known_issuer:
+ * @json: a `/.well-known/matrix/client` body
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the MSC2965 issuer
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_parse_well_known_issuer(const gchar *json,
+                                            GError **error);
+
+/**
+ * clawt_matrix_sso_redirect_url:
+ * @base: the homeserver base URL
+ * @idp: (nullable): one identity provider id
+ * @redirect_url: where the homeserver should send the browser back
+ *
+ * Returns: (transfer full): the `m.login.sso` redirect URL
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_sso_redirect_url(const gchar *base,
+                                     const gchar *idp,
+                                     const gchar *redirect_url);
+
+/**
+ * clawt_matrix_registration_redirect:
+ * @redirect_uri: the loopback URI the browser will actually hit,
+ *   including its ephemeral port
+ *
+ * RFC 8252 section 7.3: a native client registers the loopback redirect
+ * without the port, so one registration serves whatever port this
+ * sign-in bound.
+ *
+ * Returns: (transfer full) (nullable): the URI to register
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_registration_redirect(const gchar *redirect_uri);
+
+/**
+ * clawt_matrix_parse_client_id:
+ * @json: a dynamic-registration response
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the client id
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_parse_client_id(const gchar *json, GError **error);
+
+/**
+ * clawt_matrix_parse_whoami:
+ * @json: a `/account/whoami` body
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): user id and device id only
+ *
+ * Since: 0.93.0
+ */
+ClawtMatrixLogin *clawt_matrix_parse_whoami(const gchar *json,
+                                            GError **error);
+
+/**
+ * clawt_matrix_device_id:
+ *
+ * Ten characters from A-Z and 0-9, for the `urn:matrix:client:device:`
+ * scope.  A display id, not a secret.
+ *
+ * Returns: (transfer full) (nullable): the id
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_device_id(void);
+
+/**
+ * clawt_matrix_discover_async:
+ * @homeserver: the homeserver, in any of the forms people type
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with a #ClawtMatrixDiscovery
+ * @user_data: data for @callback
+ *
+ * Reads `/_matrix/client/v3/login`, then `/_matrix/client/v1/auth_metadata`,
+ * then the unstable MSC2965 metadata, then `/.well-known/matrix/client`
+ * and the issuer's OpenID configuration.
+ *
+ * A classic homeserver that has flows and no metadata still succeeds.
+ * A Matrix Authentication Service that disables `/login` still succeeds
+ * when metadata does.  Both failing is an error.
+ *
+ * Since: 0.93.0
+ */
+void clawt_matrix_discover_async(const gchar *homeserver,
+                                 GCancellable *cancellable,
+                                 GAsyncReadyCallback callback,
+                                 gpointer user_data);
+
+/**
+ * clawt_matrix_discover_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): what the server published
+ *
+ * Since: 0.93.0
+ */
+ClawtMatrixDiscovery *clawt_matrix_discover_finish(GAsyncResult *result,
+                                                   GError **error);
+
+/**
+ * clawt_matrix_login_token_async:
+ * @homeserver: the homeserver
+ * @login_token: the `loginToken` from an SSO redirect
+ * @device_name: (nullable): the device list label
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with a #ClawtMatrixLogin
+ * @user_data: data for @callback
+ *
+ * Posts `m.login.token`.  Finish it with clawt_matrix_login_finish().
+ *
+ * Since: 0.93.0
+ */
+void clawt_matrix_login_token_async(const gchar *homeserver,
+                                    const gchar *login_token,
+                                    const gchar *device_name,
+                                    GCancellable *cancellable,
+                                    GAsyncReadyCallback callback,
+                                    gpointer user_data);
+
+/**
+ * clawt_matrix_register_async:
+ * @registration_endpoint: the server's registration URL
+ * @redirect_uri: the loopback URI, port already stripped
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with the client id
+ * @user_data: data for @callback
+ *
+ * Registers a public native client (RFC 7591), `token_endpoint_auth_method`
+ * `none`.
+ *
+ * Since: 0.93.0
+ */
+void clawt_matrix_register_async(const gchar *registration_endpoint,
+                                 const gchar *redirect_uri,
+                                 GCancellable *cancellable,
+                                 GAsyncReadyCallback callback,
+                                 gpointer user_data);
+
+/**
+ * clawt_matrix_register_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the client id
+ *
+ * Since: 0.93.0
+ */
+gchar *clawt_matrix_register_finish(GAsyncResult *result, GError **error);
+
+/**
+ * clawt_matrix_whoami_async:
+ * @homeserver: the homeserver
+ * @access_token: a bearer token that must not be logged
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with a #ClawtMatrixLogin
+ * @user_data: data for @callback
+ *
+ * GET `/_matrix/client/v3/account/whoami`.  The result has no access token.
+ *
+ * Since: 0.93.0
+ */
+void clawt_matrix_whoami_async(const gchar *homeserver,
+                               const gchar *access_token,
+                               GCancellable *cancellable,
+                               GAsyncReadyCallback callback,
+                               gpointer user_data);
+
+/**
+ * clawt_matrix_whoami_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the account
+ *
+ * Since: 0.93.0
+ */
+ClawtMatrixLogin *clawt_matrix_whoami_finish(GAsyncResult *result,
+                                             GError **error);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMatrixLogin, clawt_matrix_login_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMatrixRoom, clawt_matrix_room_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMatrixFlow, clawt_matrix_flow_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMatrixDiscovery, clawt_matrix_discovery_free)
 
 G_END_DECLS

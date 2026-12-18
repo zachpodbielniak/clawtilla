@@ -980,6 +980,8 @@ Each type declares the keys that must differ, and those go under
 once, and writes the access token to a 0600 file under =secrets.dir=;
 the reply names the file.  There is deliberately no ~--password~ flag,
 because an argument is in the shell history and in the process table.
+~--flow sso~ and ~--flow oidc~ do not read a password either: they print
+a URL, and the token is still only the file.
 
 *The ~user_id~ written into the config is the server's answer, not what
 you typed.*  Signing in as ~researcher~ gives ~@researcher:example.org~

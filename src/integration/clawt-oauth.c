@@ -1113,6 +1113,7 @@ typedef struct {
     GCancellable   *cancellable;
     gulong          cancelled_id;
     GMainContext   *context;      /* where the wait was started */
+    gchar          *code_name;    /* query key; NULL means "code" */
 } RedirectWait;
 
 static RedirectWait *
@@ -1130,6 +1131,7 @@ redirect_wait_unref(RedirectWait *self)
         return;
 
     g_free(self->expected_state);
+    g_free(self->code_name);
     g_clear_object(&self->task);
     g_clear_object(&self->cancellable);
     g_clear_pointer(&self->context, g_main_context_unref);
@@ -1240,6 +1242,42 @@ respond(GOutputStream *out, const gchar *page)
     g_output_stream_close(out, NULL, NULL);
 }
 
+/* One query item. `+` is a space, the same way parse_redirect reads it. */
+static gchar *
+redirect_query_item(const gchar *target, const gchar *key)
+{
+    const gchar *query;
+    g_auto(GStrv) pairs = NULL;
+    guint i;
+
+    if (target == NULL || key == NULL)
+        return NULL;
+
+    query = strchr(target, '?');
+
+    if (query == NULL)
+        return NULL;
+
+    pairs = g_strsplit(query + 1, "&", -1);
+
+    for (i = 0; pairs[i] != NULL; i++) {
+        g_auto(GStrv) kv = g_strsplit(pairs[i], "=", 2);
+        gchar *plus;
+
+        if (kv[0] == NULL || g_strcmp0(kv[0], key) != 0 || kv[1] == NULL)
+            continue;
+
+        for (plus = kv[1]; *plus != '\0'; plus++) {
+            if (*plus == '+')
+                *plus = ' ';
+        }
+
+        return g_uri_unescape_string(kv[1], NULL);
+    }
+
+    return NULL;
+}
+
 static void
 on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -1266,8 +1304,26 @@ on_request_line(GObject *source, GAsyncResult *result, gpointer user_data)
     out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
     parts = g_strsplit(line, " ", 3);
 
-    if (parts[0] == NULL || parts[1] == NULL ||
-        !clawt_oauth_parse_redirect(parts[1], &code, &state, &failure)) {
+    /*
+     * Connector redirects carry `code`.  A Matrix SSO redirect carries
+     * `loginToken` and would otherwise 404, which leaves the wait up
+     * and the sign-in unfinished.  That wait does not also accept
+     * `code`: a stray code must not finish an SSO sign-in.
+     */
+    if (parts[0] != NULL && parts[1] != NULL && wait->code_name != NULL &&
+        g_strcmp0(wait->code_name, "code") != 0) {
+        code = redirect_query_item(parts[1], wait->code_name);
+        state = redirect_query_item(parts[1], "state");
+        failure = redirect_query_item(parts[1], "error");
+
+        if (code == NULL && failure == NULL) {
+            respond(out, PAGE_NOT_FOUND);
+            redirect_wait_unref(wait);
+            return;
+        }
+    } else if (parts[0] == NULL || parts[1] == NULL ||
+               !clawt_oauth_parse_redirect(parts[1], &code, &state,
+                                           &failure)) {
         /*
          * A browser asks for /favicon.ico on its own, and answering
          * that as though it were the redirect would finish the flow
@@ -1358,21 +1414,25 @@ on_redirect_timeout(gpointer user_data)
 }
 
 void
-clawt_oauth_await_redirect_async(guint                port,
-                                 const gchar         *expected_state,
-                                 guint                timeout_seconds,
-                                 GCancellable        *cancellable,
-                                 GAsyncReadyCallback  callback,
-                                 gpointer             user_data)
+clawt_oauth_await_redirect_ex_async(guint               *port,
+                                    const gchar         *expected_state,
+                                    const gchar         *code_query,
+                                    guint                timeout_seconds,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data)
 {
     RedirectWait *wait;
     g_autoptr(GInetAddress) address = NULL;
     g_autoptr(GSocketAddress) socket_address = NULL;
+    g_autoptr(GSocketAddress) effective = NULL;
     g_autoptr(GError) error = NULL;
+    guint16 bind_port = (port != NULL) ? (guint16)*port : 0;
 
     wait = g_new0(RedirectWait, 1);
     wait->refs = 1;
     wait->expected_state = g_strdup(expected_state);
+    wait->code_name = g_strdup(code_query);
     wait->task = g_task_new(NULL, cancellable, callback, user_data);
     wait->service = g_socket_service_new();
 
@@ -1381,21 +1441,33 @@ clawt_oauth_await_redirect_async(guint                port,
      * and a listener bound to every interface offers that code to
      * whoever on the network reaches the port first -- on a laptop in a
      * cafe, that is a real thing rather than a theoretical one.
+     *
+     * Port 0 asks the kernel for a free port.  The bound port is what
+     * the authorize URL has to name, so it is written back before this
+     * returns.  The callback has not run yet on that path.
      */
     address = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
-    socket_address = g_inet_socket_address_new(address, (guint16)port);
+    socket_address = g_inet_socket_address_new(address, bind_port);
 
     if (!g_socket_listener_add_address(G_SOCKET_LISTENER(wait->service),
                                        socket_address, G_SOCKET_TYPE_STREAM,
-                                       G_SOCKET_PROTOCOL_TCP, NULL, NULL,
-                                       &error)) {
+                                       G_SOCKET_PROTOCOL_TCP, NULL,
+                                       &effective, &error)) {
+        if (port != NULL)
+            *port = 0;
+
         g_task_return_new_error(wait->task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                                 "cannot listen on 127.0.0.1:%u for the "
-                                "redirect: %s", port, error->message);
+                                "redirect: %s", (guint)bind_port,
+                                error->message);
         wait->settled = TRUE;
         redirect_wait_settle(wait);
         return;
     }
+
+    if (port != NULL && G_IS_INET_SOCKET_ADDRESS(effective))
+        *port = g_inet_socket_address_get_port(
+            G_INET_SOCKET_ADDRESS(effective));
 
     g_signal_connect(wait->service, "incoming", G_CALLBACK(on_incoming), wait);
     g_socket_service_start(wait->service);
@@ -1411,6 +1483,21 @@ clawt_oauth_await_redirect_async(guint                port,
 
     wait->timer = clawt_timeout_add_seconds(timeout_seconds,
                                             on_redirect_timeout, wait);
+}
+
+void
+clawt_oauth_await_redirect_async(guint                port,
+                                 const gchar         *expected_state,
+                                 guint                timeout_seconds,
+                                 GCancellable        *cancellable,
+                                 GAsyncReadyCallback  callback,
+                                 gpointer             user_data)
+{
+    guint bound = port;
+
+    clawt_oauth_await_redirect_ex_async(&bound, expected_state, NULL,
+                                        timeout_seconds, cancellable,
+                                        callback, user_data);
 }
 
 gchar *

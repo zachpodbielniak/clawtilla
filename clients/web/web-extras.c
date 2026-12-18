@@ -678,45 +678,117 @@ integration_editor(ClawtWebApp *app, const gchar *name,
     htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
 
     if (g_strcmp0(type, "matrix") == 0) {
+        g_autofree gchar *saved_home =
+            g_strdup(clawt_web_member(found, "homeserver", NULL));
+        g_autofree gchar *saved_user =
+            g_strdup(clawt_web_member(found, "user_id", NULL));
+        g_autoptr(ClawtWebPayload) flows_payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) flows_reply = NULL;
+        JsonArray *flows = NULL;
+        gboolean want_password = TRUE;
         g_autoptr(HtmxDiv) login = clawt_web_card(
             "Sign in to Matrix",
-            "The password is used once and never stored. What is kept is "
-            "the access token, in a 0600 file under secrets.dir -- the "
-            "config gets the path, not the token.");
+            "The password, when this server accepts one, is used once and "
+            "never stored. A browser sign-in opens the homeserver's page. "
+            "What is kept is the access token, in a 0600 file under "
+            "secrets.dir -- the config gets the path, not the token.");
         HtmxElement *login_body = clawt_web_card_body(login);
         g_autofree gchar *login_action = g_strdup_printf(
             "/settings/integrations/%s/matrix-login", escaped);
         g_autofree gchar *rooms_action = g_strdup_printf(
             "/settings/integrations/%s/matrix-rooms", escaped);
-        g_autoptr(HtmxForm) login_form = clawt_web_form(login_action);
-        g_autoptr(HtmxDiv) row = htmx_div_new();
-        g_autoptr(HtmxButton) go = clawt_web_button("Sign in", "primary");
-        g_autoptr(HtmxInput) password = htmx_input_new(HTMX_INPUT_PASSWORD);
-        g_autoptr(HtmxDiv) field = htmx_div_new();
-        g_autoptr(HtmxLabel) label = htmx_label_new_with_text("Password");
+        guint f;
 
-        clawt_web_add(login_form, clawt_web_field(
-            "Homeserver", "homeserver",
-            clawt_web_member(found, "homeserver", NULL),
-            "https://matrix.example.org"));
-        clawt_web_add(login_form, clawt_web_field(
-            "User", "user", clawt_web_member(found, "user_id", NULL),
-            "@bot:example.org"));
+        /*
+         * Copied above: this call replaces nothing the card still reads,
+         * and the list reply stays in `reply`, but the homeserver and
+         * user are what the forms post and must not depend on `found`
+         * after another request.
+         */
+        clawt_web_payload_set(flows_payload, "integration", name);
+        clawt_web_payload_set(flows_payload, "homeserver", saved_home);
+        flows_reply = clawt_web_app_call(
+            app, "integration.matrix_flows",
+            clawt_web_payload_take(g_steal_pointer(&flows_payload)));
 
-        htmx_element_add_class(HTMX_ELEMENT(field), "field");
-        htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(label));
-        htmx_input_set_name(password, "password");
-        htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(password));
-        htmx_node_add_child(HTMX_NODE(login_form), HTMX_NODE(field));
+        if (flows_reply != NULL) {
+            flows = clawt_web_member_array(clawt_web_root(flows_reply),
+                                           "flows");
 
-        htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
-        htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
-        clawt_web_add(row, clawt_web_post_button(
+            if (flows != NULL && json_array_get_length(flows) > 0)
+                want_password = FALSE;
+        }
+
+        for (f = 0; flows != NULL && f < json_array_get_length(flows); f++) {
+            JsonObject *item = json_array_get_object_element(flows, f);
+
+            if (g_strcmp0(clawt_web_member(item, "type", ""),
+                          "password") == 0)
+                want_password = TRUE;
+        }
+
+        if (want_password) {
+            g_autoptr(HtmxForm) login_form = clawt_web_form(login_action);
+            g_autoptr(HtmxDiv) row = htmx_div_new();
+            g_autoptr(HtmxButton) go = clawt_web_button("Sign in", "primary");
+            g_autoptr(HtmxInput) password =
+                htmx_input_new(HTMX_INPUT_PASSWORD);
+            g_autoptr(HtmxDiv) field = htmx_div_new();
+            g_autoptr(HtmxLabel) label =
+                htmx_label_new_with_text("Password");
+
+            clawt_web_add(login_form, clawt_web_field(
+                "Homeserver", "homeserver", saved_home,
+                "https://matrix.example.org"));
+            clawt_web_add(login_form, clawt_web_field(
+                "User", "user", saved_user, "@bot:example.org"));
+
+            htmx_element_add_class(HTMX_ELEMENT(field), "field");
+            htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(label));
+            htmx_input_set_name(password, "password");
+            htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(password));
+            htmx_node_add_child(HTMX_NODE(login_form), HTMX_NODE(field));
+
+            htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+            htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
+            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
+            htmx_node_add_child(HTMX_NODE(login_form), HTMX_NODE(row));
+            htmx_node_add_child(HTMX_NODE(login_body), HTMX_NODE(login_form));
+        }
+
+        for (f = 0; flows != NULL && f < json_array_get_length(flows); f++) {
+            JsonObject *item = json_array_get_object_element(flows, f);
+            const gchar *flow_type = clawt_web_member(item, "type", "");
+            const gchar *flow_id = clawt_web_member(item, "id", NULL);
+            const gchar *flow_name = clawt_web_member(item, "name", NULL);
+            g_autoptr(HtmxForm) browser = NULL;
+            g_autoptr(HtmxButton) go = NULL;
+
+            if (g_strcmp0(flow_type, "sso") != 0 &&
+                g_strcmp0(flow_type, "oidc") != 0)
+                continue;
+
+            browser = clawt_web_form(login_action);
+            clawt_web_add(browser, htmx_input_new_hidden("flow", flow_type));
+            clawt_web_add(browser,
+                          htmx_input_new_hidden("homeserver",
+                                                saved_home != NULL
+                                                    ? saved_home : ""));
+
+            if (g_strcmp0(flow_type, "sso") == 0 && flow_id != NULL)
+                clawt_web_add(browser, htmx_input_new_hidden("idp", flow_id));
+
+            go = clawt_web_button(
+                (flow_name != NULL && flow_name[0] != '\0')
+                    ? flow_name : "Sign in in the browser",
+                "default");
+            htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
+            clawt_web_add(browser, g_steal_pointer(&go));
+            htmx_node_add_child(HTMX_NODE(login_body), HTMX_NODE(browser));
+        }
+
+        clawt_web_add(login_body, clawt_web_post_button(
             "List its rooms", rooms_action, "default", NULL));
-        htmx_node_add_child(HTMX_NODE(login_form), HTMX_NODE(row));
-
-        htmx_node_add_child(HTMX_NODE(login_body), HTMX_NODE(login_form));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(login));
 
         /* Device verification and cross-signing (web-matrix-verify.c). */
@@ -1336,6 +1408,49 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
 }
 
 static HtmxResponse *
+matrix_browser_page(ClawtWebApp *app, HtmxRequest *request,
+                    const gchar *name, const gchar *authorize_url,
+                    const gchar *flow_id)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
+    g_autofree gchar *action = g_strdup_printf(
+        "/settings/integrations/%s/matrix-login-await", escaped);
+    g_autoptr(HtmxDiv) wrap = htmx_div_new();
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxDiv) card = clawt_web_card(
+        "Sign in to Matrix",
+        "Open this page, approve the sign-in, then confirm here. The "
+        "token is written on the daemon and is not in this page.");
+    HtmxElement *body = clawt_web_card_body(card);
+    g_autoptr(HtmxA) link = htmx_a_new_with_href(
+        authorize_url != NULL ? authorize_url : "");
+    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxButton) go = clawt_web_button("I have signed in", "primary");
+    g_autofree gchar *html = NULL;
+
+    htmx_element_add_class(HTMX_ELEMENT(wrap), "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+    htmx_element_set_attribute(HTMX_ELEMENT(link), "target", "_blank");
+    htmx_node_set_text_content(HTMX_NODE(link),
+                               authorize_url != NULL ? authorize_url
+                                                     : "(no URL)");
+    clawt_web_add(body, g_steal_pointer(&link));
+    clawt_web_add(form, htmx_input_new_hidden("flow",
+                                              flow_id != NULL ? flow_id
+                                                              : ""));
+    htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
+    clawt_web_add(form, g_steal_pointer(&go));
+    clawt_web_add(body, g_steal_pointer(&form));
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
+    htmx_node_add_child(HTMX_NODE(wrap), HTMX_NODE(pad));
+
+    html = clawt_web_shell_page(app, "Sign in to Matrix",
+                                HTMX_ELEMENT(wrap), request);
+
+    return clawt_web_html_response(html);
+}
+
+static HtmxResponse *
 on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
@@ -1344,26 +1459,96 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *url = NULL;
     g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
+    const gchar *flow = clawt_web_form_value(request, "flow");
+    gboolean browser = g_strcmp0(flow, "sso") == 0 ||
+                       g_strcmp0(flow, "oidc") == 0;
 
     clawt_web_payload_set(payload, "integration", name);
     clawt_web_payload_set(payload, "homeserver",
                           clawt_web_form_value(request, "homeserver"));
-    clawt_web_payload_set(payload, "user",
-                          clawt_web_form_value(request, "user"));
-    clawt_web_payload_set(payload, "password",
-                          clawt_web_form_value(request, "password"));
+
+    if (browser) {
+        const gchar *idp = clawt_web_form_value(request, "idp");
+
+        clawt_web_payload_set(payload, "flow", flow);
+
+        if (idp != NULL && idp[0] != '\0')
+            clawt_web_payload_set(payload, "idp", idp);
+    } else {
+        clawt_web_payload_set(payload, "user",
+                              clawt_web_form_value(request, "user"));
+        clawt_web_payload_set(payload, "password",
+                              clawt_web_form_value(request, "password"));
+    }
 
     /*
-     * The reply names the file the token was written to and never the
-     * token. Handing a live credential back to the client that asked for
-     * the login would put it in every client's memory and in every
-     * transcript of this exchange.
+     * The reply names the file the token was written to, or the URL to
+     * open, and never the token. Handing a live credential back to the
+     * client that asked for the login would put it in every client's
+     * memory and in every transcript of this exchange.
      */
     reply = clawt_web_app_call(app, "integration.matrix_login",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
-    (void)reply;
+
+    if (browser) {
+        g_autofree gchar *authorize = NULL;
+        g_autofree gchar *flow_id = NULL;
+        JsonObject *root = clawt_web_root(reply);
+
+        /*
+         * Copied before the page is built. The next request this process
+         * makes must not be what the link and the hidden field still
+         * point at.
+         */
+        if (root != NULL) {
+            authorize = g_strdup(clawt_web_member(root, "authorize_url",
+                                                  NULL));
+            flow_id = g_strdup(clawt_web_member(root, "flow", NULL));
+        }
+
+        return matrix_browser_page(app, request, name, authorize, flow_id);
+    }
 
     url = g_strdup_printf("/settings/integrations/%s", escaped);
+
+    return clawt_web_redirect(request, url);
+}
+
+static HtmxResponse *
+on_matrix_login_await(HtmxRequest *request, GHashTable *params,
+                      gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *name = clawt_web_param(params, "integration");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
+    g_autofree gchar *url = NULL;
+
+    clawt_web_payload_set(payload, "flow",
+                          clawt_web_form_value(request, "flow"));
+
+    /*
+     * Ten minutes: the person is in the homeserver's page, and the
+     * daemon's redirect listener gives up at the same bound. This does
+     * not store the reply on the app; nothing here reads it except to
+     * know the sign-in finished. The token stays on the daemon.
+     */
+    reply = clawt_web_app_request_timeout(
+        app, "integration.matrix_login_await",
+        clawt_web_payload_take(g_steal_pointer(&payload)), 600, &error);
+    (void)reply;
+
+    if (error != NULL) {
+        g_autofree gchar *problem = g_uri_escape_string(error->message, NULL,
+                                                        FALSE);
+
+        url = g_strdup_printf("/settings/integrations/%s?problem=%s",
+                              escaped, problem);
+    } else {
+        url = g_strdup_printf("/settings/integrations/%s", escaped);
+    }
 
     return clawt_web_redirect(request, url);
 }
@@ -1548,6 +1733,9 @@ clawt_web_register_extras(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router,
                      "/settings/integrations/:integration/matrix-login",
                      on_matrix_login, app);
+    htmx_router_post(router,
+                     "/settings/integrations/:integration/matrix-login-await",
+                     on_matrix_login_await, app);
     htmx_router_post(router,
                      "/settings/integrations/:integration/matrix-rooms",
                      on_matrix_rooms, app);

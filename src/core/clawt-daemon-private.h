@@ -385,6 +385,13 @@ struct _ClawtDaemon {
      */
     GHashTable *connector_sign_in_wanted;
     GSource    *connector_refresh;
+    /*
+     * Matrix SSO and OIDC sign-ins in progress (daemon-matrix-sso.c).
+     * Separate from connector_flows: those share one redirect port, and
+     * a Matrix sign-in binds its own.
+     */
+    GHashTable *matrix_flows;      /* flow id -> MatrixFlow */
+    gboolean    matrix_refreshing; /* a refresh worker is already running */
     gboolean    registry_refreshing; /* an import is already in flight */
 
     /*
@@ -1692,6 +1699,56 @@ clawt_daemon_on_ipc_lifecycle_finished(GObject *source, GAsyncResult *result,
 void
 clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
                              gpointer user_data);
+
+/*
+ * Writes the Matrix access token the way a password login does: raw
+ * bytes, mode 0600, under secrets.dir, and a file reference in the
+ * config.  Does not save.  A sidecar "{file}.refresh" is written only
+ * when @session carries a refresh token and @token_endpoint is set,
+ * which is the OIDC case; a password response's refresh token has no
+ * Matrix refresh call here and is not stored.
+ *
+ * The file write is the same one password login already does on its
+ * completion callback.
+ */
+gboolean
+clawt_daemon_matrix_store(ClawtDaemon      *self,
+                          const gchar      *name,
+                          const gchar      *agent_id,
+                          const gchar      *homeserver,
+                          ClawtMatrixLogin *session,
+                          const gchar      *token_endpoint,
+                          const gchar      *client_id,
+                          gchar           **token_path_out,
+                          GError          **error);
+
+/* Drops Matrix sign-in state.  Safe after the IPC server is gone. */
+void clawt_daemon_matrix_shutdown(ClawtDaemon *self);
+
+/* Called from the connector refresh tick: sweep, then one worker pass. */
+void clawt_daemon_matrix_on_tick(ClawtDaemon *self);
+
+/*
+ * Renews OIDC sidecars under @secrets_dir whose expires_at is inside
+ * @margin.  Blocking.  A worker calls it; the daemon thread does not.
+ * File failures are logged and skipped.  The access token file stays
+ * raw bytes.  A failed refresh leaves the previous files in place.
+ */
+gboolean clawt_daemon_matrix_refresh_dir(const gchar *secrets_dir,
+                                         gint64       margin,
+                                         GError     **error);
+
+JsonNode *clawt_daemon_matrix_flows(ClawtDaemon *self,
+                                    JsonNode    *request,
+                                    JsonObject  *payload);
+
+JsonNode *clawt_daemon_matrix_browser_login(ClawtDaemon *self,
+                                            JsonNode    *request,
+                                            JsonObject  *payload);
+
+JsonNode *clawt_daemon_matrix_await(ClawtDaemon *self,
+                                    JsonNode    *request,
+                                    JsonObject  *payload);
 
 void
 clawt_daemon_on_matrix_rooms(GObject *source, GAsyncResult *result,

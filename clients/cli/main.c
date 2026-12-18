@@ -13531,9 +13531,14 @@ print_integration_usage(gboolean asked_for)
         "  rm <name>                      remove it\n"
         "  health <agent> [name]          can it reach what it talks to\n"
         "  test <name>                    send one notification now\n"
+        "  matrix-flows <name> [homeserver]\n"
+        "                                 the login flows that server offers\n"
         "  matrix-login <name> <homeserver> <user>\n"
         "                                 sign in; the password is read from\n"
         "                                 stdin and never stored\n"
+        "  matrix-login <name> <homeserver> --flow sso|oidc [--idp <id>]\n"
+        "                                 print the URL to open; the token\n"
+        "                                 stays on the daemon\n"
         "  matrix-rooms <name>            the rooms that account is in\n"
         "\n"
         "Examples:\n"
@@ -13541,6 +13546,8 @@ print_integration_usage(gboolean asked_for)
         "      homeserver=https://matrix.example.org\n"
         "  clawtilla integration matrix-login home https://matrix.example.org "
         "agent\n"
+        "  clawtilla integration matrix-login home https://matrix.example.org "
+        "--flow sso --idp google\n"
         "  clawtilla integration scope home researcher,scribe\n"
         "  clawtilla integration add github mcp scope=all \\\n"
         "      command=npx args=-y,@modelcontextprotocol/server-github\n"
@@ -13605,6 +13612,8 @@ cmd_integration(int argc, char *argv[])
     const gchar *verb = (argc > 2) ? argv[2] : "list";
     const gchar *name = (argc > 3) ? argv[3] : NULL;
     const gchar *agent_id = NULL;
+    const gchar *flow_flag = NULL;
+    const gchar *idp_flag = NULL;
     guint i;
     int settings_start = 4;
 
@@ -13624,6 +13633,30 @@ cmd_integration(int argc, char *argv[])
             argv[a] = NULL;
             argv[a + 1] = NULL;
             break;
+        }
+    }
+
+    /*
+     * --flow and --idp select the login method. They are not config
+     * keys, so they are pulled out the same way --agent is, and the
+     * homeserver and user are whatever positional arguments remain.
+     */
+    {
+        int a;
+
+        for (a = 3; a + 1 < argc; a++) {
+            if (argv[a] == NULL)
+                continue;
+
+            if (g_strcmp0(argv[a], "--flow") == 0)
+                flow_flag = argv[a + 1];
+            else if (g_strcmp0(argv[a], "--idp") == 0)
+                idp_flag = argv[a + 1];
+            else
+                continue;
+
+            argv[a] = NULL;
+            argv[a + 1] = NULL;
         }
     }
 
@@ -13880,11 +13913,111 @@ cmd_integration(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    if (g_strcmp0(verb, "matrix-flows") == 0) {
+        const gchar *homeserver = NULL;
+        JsonArray *flows;
+        int a;
+
+        for (a = 4; a < argc; a++) {
+            if (argv[a] != NULL) {
+                homeserver = argv[a];
+                break;
+            }
+        }
+
+        if (name == NULL) {
+            g_printerr("Usage: clawtilla integration matrix-flows <name> "
+                       "[homeserver] [--agent <id>]\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "integration.matrix_flows",
+                     build_payload("integration", name,
+                                   "homeserver", homeserver,
+                                   "agent", agent_id, NULL));
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        flows = json_object_get_array_member(json_node_get_object(reply),
+                                             "flows");
+
+        for (i = 0; i < json_array_get_length(flows); i++) {
+            JsonObject *item = json_array_get_object_element(flows, i);
+
+            g_print("%-12s %-24s %s\n",
+                    member_or(item, "type", "?"),
+                    member_or(item, "id", ""),
+                    member_or(item, "name", ""));
+        }
+
+        return EXIT_SUCCESS;
+    }
+
     if (g_strcmp0(verb, "matrix-login") == 0) {
-        const gchar *homeserver = (argc > 4) ? argv[4] : NULL;
-        const gchar *user = (argc > 5) ? argv[5] : NULL;
+        const gchar *homeserver = NULL;
+        const gchar *user = NULL;
         g_autofree gchar *password = NULL;
+        gboolean browser = g_strcmp0(flow_flag, "sso") == 0 ||
+                           g_strcmp0(flow_flag, "oidc") == 0;
         JsonObject *root;
+        int a;
+
+        for (a = 4; a < argc; a++) {
+            if (argv[a] == NULL)
+                continue;
+
+            if (homeserver == NULL)
+                homeserver = argv[a];
+            else if (user == NULL)
+                user = argv[a];
+        }
+
+        if (browser) {
+            g_autofree gchar *flow_id = NULL;
+            g_autofree gchar *authorize = NULL;
+
+            if (name == NULL || homeserver == NULL) {
+                g_printerr("Usage: clawtilla integration matrix-login "
+                           "<name> <homeserver> --flow sso|oidc "
+                           "[--idp <id>] [--agent <id>]\n");
+                return EXIT_FAILURE;
+            }
+
+            reply = call_for(client, "integration.matrix_login",
+                             build_payload("integration", name,
+                                           "homeserver", homeserver,
+                                           "flow", flow_flag,
+                                           "idp", (g_strcmp0(flow_flag,
+                                                             "sso") == 0)
+                                               ? idp_flag : NULL,
+                                           "agent", agent_id, NULL),
+                             CLI_SLOW_WAIT_SECONDS);
+
+            if (reply == NULL)
+                return EXIT_FAILURE;
+
+            root = json_node_get_object(reply);
+            flow_id = g_strdup(member_or(root, "flow", NULL));
+            authorize = g_strdup(member_or(root, "authorize_url", NULL));
+
+            g_print("Open this:\n%s\n",
+                    authorize != NULL ? authorize : "(no URL)");
+
+            json_node_unref(reply);
+            reply = call_for(client, "integration.matrix_login_await",
+                             build_payload("flow", flow_id, NULL),
+                             CLI_SLOW_WAIT_SECONDS);
+
+            if (reply == NULL)
+                return EXIT_FAILURE;
+
+            root = json_node_get_object(reply);
+            g_print("Signed in as %s.\n", member_or(root, "user_id", "?"));
+            g_print("The token is in %s, and the config now refers to it.\n",
+                    member_or(root, "token_file", "?"));
+            return EXIT_SUCCESS;
+        }
 
         if (name == NULL || homeserver == NULL || user == NULL) {
             g_printerr("Usage: clawtilla integration matrix-login <name> "

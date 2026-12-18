@@ -74,7 +74,9 @@ integrations:
 | `scope <name> all\|none\|a,b` | `integration.update` | who gets it (a list means `selected`) |
 | `rm <name>` | `integration.remove` | remove; credential files it wrote stay on disk |
 | `test <name>` | `integration.notify_test` | send a test notification (ignores events and quiet hours) |
-| `matrix-login <name> <homeserver> <user> [--agent ID]` | `integration.matrix_login` | sign in; password read echo-off |
+| `matrix-flows <name> [homeserver] [--agent ID]` | `integration.matrix_flows` | the login flows that server offers |
+| `matrix-login <name> <homeserver> <user> [--agent ID]` | `integration.matrix_login` | password sign-in; password read echo-off |
+| `matrix-login <name> <homeserver> --flow sso\|oidc [--idp ID] [--agent ID]` | `integration.matrix_login` then `integration.matrix_login_await` | print the URL to open; the token stays on the daemon |
 | `matrix-rooms <name> [--agent ID]` | `integration.matrix_rooms` | the account's joined rooms, by id and name |
 | `health <agent> [integration]` | `integration.health` | connectivity checks; non-zero exit on any failure |
 
@@ -93,6 +95,7 @@ clawtilla integration scope home researcher
 ```
 
 - The daemon uses the password once and never stores it; there is no `--password` flag. The access token goes to a 0600 file under `secrets.dir`; the reply carries only its path. The device appears as `clawtilla (<agent>)` on the account; sign it out there to revoke.
+- `matrix-flows` lists password, SSO (one row per identity provider) and OIDC. `--flow sso` or `--flow oidc` prints a URL and does not read a password. The daemon runs the loopback redirect (`http://127.0.0.1` on a random port), checks `state`, and for OIDC checks the PKCE verifier. GTK, web and lrg list the same flows and open or print that URL. An OIDC refresh token is a sibling 0600 file and is refreshed by the daemon, off the main loop, before expiry. Neither token is logged or returned.
 - `user_id` written is the server's answer (`@researcher:example.org`), not what was typed.
 - Empty `rooms` = every joined room, including future invites. `require_mention` defaults **on**.
 - Bridged rooms (Discord, Signal) are just rooms.

@@ -420,6 +420,34 @@ void clawt_oauth_await_redirect_async(guint                port,
                                       gpointer             user_data);
 
 /**
+ * clawt_oauth_await_redirect_ex_async:
+ * @port: (inout): the loopback port to bind. 0 lets the kernel choose,
+ *   and the bound port is written back. 0 on return means the bind
+ *   failed and @callback has already run.
+ * @expected_state: what the provider must echo back
+ * @code_query: (nullable): query key that carries the credential, or
+ *   %NULL for `code`. Matrix SSO sends `loginToken` instead.
+ * @timeout_seconds: how long to wait before giving up
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when a code arrives or time runs out
+ * @user_data: for @callback
+ *
+ * clawt_oauth_await_redirect_async() with a chosen port and query key.
+ *
+ * A state that does not match is still refused without ending the wait.
+ * Connector redirects keep passing %NULL here, so they still read `code`.
+ *
+ * Since: 0.93.0
+ */
+void clawt_oauth_await_redirect_ex_async(guint               *port,
+                                         const gchar         *expected_state,
+                                         const gchar         *code_query,
+                                         guint                timeout_seconds,
+                                         GCancellable        *cancellable,
+                                         GAsyncReadyCallback  callback,
+                                         gpointer             user_data);
+
+/**
  * clawt_oauth_await_redirect_finish:
  * @result: the #GAsyncResult
  * @error: (out) (optional): return location for a #GError
