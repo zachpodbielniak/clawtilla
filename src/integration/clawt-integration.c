@@ -719,7 +719,99 @@ clawt_integration_binding_validate(ClawtIntegrationBinding  *self,
         }
     }
 
+    if (g_strcmp0(self->info->id, "matrix") == 0 &&
+        !clawt_integration_matrix_check(self, error))
+        return FALSE;
+
     return TRUE;
+}
+
+/* ── Matrix end-to-end encryption (VENTURE #475) ─────────────────── */
+
+/*
+ * The values libreclaw's matrix-glib channel accepts for each of its
+ * enumerated keys.  Kept beside the form's choices in
+ * clawt-integration-field.c, and checked here because libreclaw refuses
+ * anything else -- and a refused channel is an agent that starts without
+ * Matrix and says so only in its own log.
+ */
+static const gchar *const matrix_backend_values[] = {
+    "libsoup", "matrix-glib", NULL
+};
+
+static const gchar *const matrix_share_values[] = {
+    "verified", "cross_signed", "all", NULL
+};
+
+static const gchar *const matrix_accept_values[] = {
+    "verified", "unverified", NULL
+};
+
+/*
+ * A key written with a value not in @allowed.  Only a key that is
+ * *written* is checked: an unset one is libreclaw's default, and reading
+ * it would read the schema default -- `backend`'s is notify's "desktop".
+ */
+static gboolean
+matrix_check_choice(ClawtIntegrationBinding  *self,
+                    const gchar              *key,
+                    const gchar *const       *allowed,
+                    GError                  **error)
+{
+    const gchar *value;
+    g_autofree gchar *where = NULL;
+    g_autofree gchar *known = NULL;
+
+    if (!clawt_integration_binding_has_key(self, key))
+        return TRUE;
+
+    value = clawt_integration_binding_get_string(self, key);
+
+    if (value != NULL && g_strv_contains(allowed, value))
+        return TRUE;
+
+    where = describe_key(self, key);
+    known = g_strjoinv(", ", (gchar **)allowed);
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "%s: %s: '%s' is not one of %s (libreclaw refuses anything "
+                "else rather than read it as a wider setting)",
+                self->agent_id, where, value != NULL ? value : "", known);
+    return FALSE;
+}
+
+gboolean
+clawt_integration_matrix_check(ClawtIntegrationBinding  *self,
+                               GError                  **error)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (g_strcmp0(self->info->id, "matrix") != 0)
+        return TRUE;
+
+    return matrix_check_choice(self, "backend", matrix_backend_values,
+                               error) &&
+           matrix_check_choice(self, "encryption_share",
+                               matrix_share_values, error) &&
+           matrix_check_choice(self, "encryption_accept",
+                               matrix_accept_values, error);
+}
+
+gboolean
+clawt_integration_matrix_wants_glib(ClawtIntegrationBinding *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (g_strcmp0(self->info->id, "matrix") != 0)
+        return FALSE;
+
+    /* Read only when written, for the reason matrix_check_choice() gives. */
+    if (clawt_integration_binding_has_key(self, "encryption") &&
+        clawt_integration_binding_get_boolean(self, "encryption"))
+        return TRUE;
+
+    return clawt_integration_binding_has_key(self, "backend") &&
+           g_strcmp0(clawt_integration_binding_get_string(self, "backend"),
+                     "matrix-glib") == 0;
 }
 
 /* ── Legacy inline blocks ────────────────────────────────────────── */

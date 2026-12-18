@@ -6138,6 +6138,84 @@ test_a_start_that_loses_to_removal_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Deleting an agent with its files runs `libreclaw matrix-forget` first
+ * when it has Matrix encryption state (VENTURE #475): with the agent's
+ * own rendered config, while that config is still there, and with the
+ * libreclaw agents are started with.  An agent without such state runs
+ * nothing.  The forget itself runs on the store writer, in the purge job
+ * (tests/test-matrix-state.c checks it refuses the loop's thread).
+ */
+static void
+test_removing_an_agent_forgets_its_matrix_state(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) created = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autoptr(JsonNode) created_plain = NULL;
+    g_autoptr(JsonNode) removed_plain = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *config = NULL;
+    g_autofree gchar *matrix = NULL;
+    g_autofree gchar *log = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *expected = NULL;
+
+    fixture_setup(&fixture, NULL);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    log = g_build_filename(fixture.dir, "forget.log", NULL);
+    script = g_build_filename(fixture.dir, "fake-libreclaw", NULL);
+    body = g_strdup_printf(
+        "#!/bin/sh\n"
+        "echo \"$*\" >> '%s'\n"
+        "if [ -f \"$3\" ]; then echo config-present >> '%s'; fi\n"
+        "exit 0\n",
+        log, log);
+    g_assert_true(g_file_set_contents(script, body, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+    clawt_daemon_set_libreclaw_binary(fixture.daemon, script);
+
+    created = request(&fixture, "agent.create",
+                      "{\"id\":\"sealed\",\"start\":false}");
+    g_assert_false(clawt_ipc_frame_is_error(created));
+
+    state = g_build_filename(fixture.dir, "state", "agents", "sealed", NULL);
+    config = g_build_filename(state, "config.yaml", NULL);
+    matrix = clawt_matrix_state_dir(state, "sealed");
+    g_assert_cmpint(g_mkdir_with_parents(matrix, 0700), ==, 0);
+    if (!g_file_test(config, G_FILE_TEST_EXISTS))
+        g_assert_true(g_file_set_contents(config, "agent: {}\n", -1, NULL));
+
+    removed = request(&fixture, "agent.remove",
+                      "{\"agent\":\"sealed\",\"remove_files\":true}");
+    g_assert_false(clawt_ipc_frame_is_error(removed));
+    clawt_store_writer_flush();
+
+    g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
+    expected = g_strdup_printf("matrix-forget -c %s --yes\nconfig-present\n",
+                               config);
+    g_assert_cmpstr(said, ==, expected);
+    g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+
+    /* No state, nothing run. */
+    created_plain = request(&fixture, "agent.create",
+                            "{\"id\":\"plain\",\"start\":false}");
+    g_assert_false(clawt_ipc_frame_is_error(created_plain));
+    removed_plain = request(&fixture, "agent.remove",
+                            "{\"agent\":\"plain\",\"remove_files\":true}");
+    g_assert_false(clawt_ipc_frame_is_error(removed_plain));
+    clawt_store_writer_flush();
+
+    g_clear_pointer(&said, g_free);
+    g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
+    g_assert_cmpstr(said, ==, expected);
+
+    fixture_teardown(&fixture);
+}
+
 /* ...and leaves them alone when it is not asked. */
 static void
 test_removing_an_agent_keeps_its_files_by_default(void)
@@ -19427,6 +19505,8 @@ main(int argc, char *argv[])
                     test_a_start_that_loses_to_removal_is_refused);
     g_test_add_func("/daemon/remove-keeps-files-by-default",
                     test_removing_an_agent_keeps_its_files_by_default);
+    g_test_add_func("/daemon/remove-forgets-matrix-state",
+                    test_removing_an_agent_forgets_its_matrix_state);
     g_test_add_func("/daemon/set-rewrites-derived-files",
                     test_setting_a_key_rewrites_what_it_affects);
     g_test_add_func("/daemon/refused-render-is-reported",

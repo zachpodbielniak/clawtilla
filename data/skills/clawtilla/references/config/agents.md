@@ -2834,6 +2834,52 @@ Room ids to join.
 Only respond when named, so the agent is not a participant in every
 conversation in the room.
 
+### `agents.integrations.matrix.encryption`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.93.0
+
+Read and write end-to-end encrypted rooms: libreclaw's matrix-glib
+channel. Needs a `make MATRIX_GLIB=1` libreclaw and runtime.type:
+process; see integrations.encryption.
+
+### `agents.integrations.matrix.encryption_share`
+
+- Type: string
+- Default: `all`
+- Since: 0.93.0
+
+all, cross_signed or verified: who receives the room keys; see
+integrations.encryption_share.
+
+### `agents.integrations.matrix.encryption_accept`
+
+- Type: string
+- Default: `unverified`
+- Since: 0.93.0
+
+unverified or verified: which decrypted messages are read.
+Unverified devices are answered but never get commands; set verified
+for strict. See integrations.encryption_accept.
+
+### `agents.integrations.matrix.backend`
+
+- Type: string
+- Default: unset
+- Since: 0.93.0
+
+libsoup or matrix-glib: which channel implementation. Unset is
+libreclaw's default, libsoup; encryption: true means matrix-glib.
+
+### `agents.integrations.matrix.device_id`
+
+- Type: string
+- Default: unset
+- Since: 0.93.0
+
+The device the access token belongs to. Normally not needed.
+
 ## `agents.integrations.email`
 
 Email over IMAP and SMTP.

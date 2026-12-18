@@ -2572,6 +2572,57 @@ static const ClawtSchemaEntry schema[] = {
   "in it talking to each other, and an agent that takes a turn on every\n"
   "line of it is both expensive and unbearable.", "0.2.0" },
 
+{ "integrations.encryption", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "matrix: read and write end-to-end encrypted rooms.\n"
+  "\n"
+  "Rendered as `channels.matrix.encryption`, which picks libreclaw's\n"
+  "matrix-glib channel. Only the `libreclaw` executable built with\n"
+  "`make MATRIX_GLIB=1` has it: SQLCipher, its store, replaces plain\n"
+  "SQLite for a whole process, and clawtillad needs plain SQLite, so it\n"
+  "never links either. The agent must therefore be `runtime.type:\n"
+  "process`; an embedded one is refused when its config is rendered,\n"
+  "with that fix in the message, rather than started without Matrix.\n"
+  "\n"
+  "The agent's keys live in `<state_dir>/agents/<id>/sessions/agents/\n"
+  "<agent name>/matrix/` and are deleted, through `libreclaw\n"
+  "matrix-forget`, when the agent is deleted with its files.", "0.93.0" },
+
+{ "integrations.encryption_share", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "all", NULL,
+  "matrix: which devices receive the room keys of what the agent says\n"
+  "in an encrypted room -- all, cross_signed or verified.\n"
+  "\n"
+  "`all` (the default): every device that is not blocked, so the people\n"
+  "in the room can read the agent without verifying it first -- libreclaw\n"
+  "has no verification flow yet. `cross_signed`: devices the agent\n"
+  "verified and those their owner cross-signed. `verified`: only devices\n"
+  "the agent verified; set it for strict. Anything else is refused when\n"
+  "the config is rendered, as libreclaw refuses it: a typo is never read\n"
+  "as a wider setting. Rendered as `channels.matrix.encryption_share`\n"
+  "whenever the channel is encrypted, so the default here is the one the\n"
+  "agent gets whatever libreclaw's own is.", "0.93.0" },
+
+{ "integrations.encryption_accept", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  "unverified", NULL,
+  "matrix: which decrypted messages are read at all -- unverified or\n"
+  "verified.\n"
+  "\n"
+  "`unverified` (the default): also messages from a device nobody\n"
+  "verified, handed on *untrusted*: unverified devices are answered but\n"
+  "never get commands -- no allow list, no guardian whitelist, no\n"
+  "`$OVERRIDE`. `verified`: only messages from a device of the sender's\n"
+  "that the agent verified; set it for strict. Rendered as\n"
+  "`channels.matrix.encryption_accept` whenever the channel is encrypted\n"
+  "(decision e21e4fd3).", "0.93.0" },
+
+{ "integrations.device_id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "matrix: the device the access token belongs to.\n"
+  "\n"
+  "Normally not needed: libreclaw asks the homeserver (`/account/whoami`).\n"
+  "Rendered as `channels.matrix.device_id`.", "0.93.0" },
+
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },
 
@@ -2615,7 +2666,15 @@ static const ClawtSchemaEntry schema[] = {
   "read messages. `command` runs a program and hands it the text.\n"
   "`apprise` (since 0.22.0) hands it to the apprise CLI, which reaches a\n"
   "hundred-odd services -- Telegram, Signal, email, Pushover, Gotify, SMS\n"
-  "-- through one URL scheme; the URL is `apprise_url`.", "0.2.0" },
+  "-- through one URL scheme; the URL is `apprise_url`.\n"
+  "\n"
+  "matrix (since 0.93.0): which channel implementation, `libsoup` or\n"
+  "`matrix-glib`, rendered as `channels.matrix.backend`. The default above\n"
+  "is notify's: a matrix integration that does not set it gets libreclaw's\n"
+  "default, libsoup, and `encryption: true` means matrix-glib whatever this\n"
+  "says. `matrix-glib` has the same requirements as `encryption` (a\n"
+  "`make MATRIX_GLIB=1` libreclaw, `runtime.type: process`); any other\n"
+  "value is refused when the config is rendered.", "0.2.0" },
 
 { "integrations.token", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -6705,6 +6764,32 @@ static const ClawtSchemaEntry schema[] = {
   CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
   "Only respond when named, so the agent is not a participant in every\n"
   "conversation in the room.", "0.1.0" },
+
+{ "agents.integrations.matrix.encryption", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, "false", NULL,
+  "Read and write end-to-end encrypted rooms: libreclaw's matrix-glib\n"
+  "channel. Needs a `make MATRIX_GLIB=1` libreclaw and runtime.type:\n"
+  "process; see integrations.encryption.", "0.93.0" },
+
+{ "agents.integrations.matrix.encryption_share", CLAWT_SCHEMA_STRING,
+  CLAWT_SCHEMA_FLAG_NONE, "all", NULL,
+  "all, cross_signed or verified: who receives the room keys; see\n"
+  "integrations.encryption_share.", "0.93.0" },
+
+{ "agents.integrations.matrix.encryption_accept", CLAWT_SCHEMA_STRING,
+  CLAWT_SCHEMA_FLAG_NONE, "unverified", NULL,
+  "unverified or verified: which decrypted messages are read.\n"
+  "Unverified devices are answered but never get commands; set verified\n"
+  "for strict. See integrations.encryption_accept.", "0.93.0" },
+
+{ "agents.integrations.matrix.backend", CLAWT_SCHEMA_STRING,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "libsoup or matrix-glib: which channel implementation. Unset is\n"
+  "libreclaw's default, libsoup; encryption: true means matrix-glib.", "0.93.0" },
+
+{ "agents.integrations.matrix.device_id", CLAWT_SCHEMA_STRING,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The device the access token belongs to. Normally not needed.", "0.93.0" },
 
 { "agents.integrations.email", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,

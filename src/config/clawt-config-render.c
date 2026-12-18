@@ -514,6 +514,83 @@ fleet_matrix_users(ClawtConfig *config, const gchar *own)
     return (GStrv)g_ptr_array_free(g_steal_pointer(&users), FALSE);
 }
 
+/*
+ * The matrix-glib channel's keys (VENTURE #475).
+ *
+ * `encryption`, `backend` and `device_id` are written only when the
+ * integration writes them: unset is libreclaw's own default, and leaving
+ * the key out leaves the agent's `libreclaw:` passthrough free to set it
+ * instead (a key clawtilla rendered is one the passthrough may not
+ * repeat).  Reading an unset key would also read the schema's default --
+ * `backend`'s is notify's "desktop".
+ *
+ * The two trust keys are written whenever the channel is matrix-glib,
+ * at clawtilla's defaults when unset (decision e21e4fd3: share with all,
+ * accept unverified -- answered, never privileged).  So an agent gets the
+ * same policy whichever libreclaw it runs: 0.41.0's own defaults were
+ * the strict pair.
+ */
+static void
+render_matrix_encryption(GString *out, ClawtIntegrationBinding *binding)
+{
+    static const gchar *const strings[] = {
+        "backend", "device_id", NULL
+    };
+    static const struct {
+        const gchar *key;
+        const gchar *fallback;
+    } trust[] = {
+        { "encryption_share",  CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT },
+        { "encryption_accept", CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT }
+    };
+    guint i;
+
+    if (clawt_integration_binding_has_key(binding, "encryption"))
+        append_key_bool(out, 4, "encryption",
+                        clawt_integration_binding_get_boolean(binding,
+                                                              "encryption"));
+
+    if (clawt_integration_matrix_wants_glib(binding)) {
+        for (i = 0; i < G_N_ELEMENTS(trust); i++) {
+            const gchar *value = NULL;
+
+            if (clawt_integration_binding_has_key(binding, trust[i].key))
+                value = clawt_integration_binding_get_string(binding,
+                                                             trust[i].key);
+
+            append_key_value(out, 4, trust[i].key,
+                             (value != NULL && *value != '\0')
+                                 ? value : trust[i].fallback);
+        }
+    } else {
+        /* Plain channel: only what was written, for libreclaw to judge. */
+        for (i = 0; i < G_N_ELEMENTS(trust); i++) {
+            const gchar *value;
+
+            if (!clawt_integration_binding_has_key(binding, trust[i].key))
+                continue;
+
+            value = clawt_integration_binding_get_string(binding,
+                                                         trust[i].key);
+
+            if (value != NULL && *value != '\0')
+                append_key_value(out, 4, trust[i].key, value);
+        }
+    }
+
+    for (i = 0; strings[i] != NULL; i++) {
+        const gchar *value;
+
+        if (!clawt_integration_binding_has_key(binding, strings[i]))
+            continue;
+
+        value = clawt_integration_binding_get_string(binding, strings[i]);
+
+        if (value != NULL && *value != '\0')
+            append_key_value(out, 4, strings[i], value);
+    }
+}
+
 static void
 render_matrix_channel(GString                 *out,
                       ClawtConfig             *config,
@@ -542,10 +619,124 @@ render_matrix_channel(GString                 *out,
                     clawt_integration_binding_get_boolean(binding,
                                                           "require_mention"));
 
+    render_matrix_encryption(out, binding);
+
     /* The rest of the fleet, so two agents cannot answer each other for ever. */
     bots = fleet_matrix_users(config,
         clawt_integration_binding_get_string(binding, "user_id"));
     append_string_list(out, 4, "bot_users", bots);
+}
+
+/*
+ * Whether an agent's `libreclaw:` passthrough asks for the matrix-glib
+ * channel itself: `channels.matrix.encryption: true` or
+ * `channels.matrix.backend: matrix-glib`.  The passthrough's channel keys
+ * are merged into the rendered block, so this is as much the agent's
+ * Matrix channel as the integration's keys are.  Parses a string; no I/O.
+ */
+static gboolean
+passthrough_matrix_wants_glib(const gchar *passthrough)
+{
+    g_autoptr(YamlParser) parser = NULL;
+    g_autoptr(YamlDocument) document = NULL;
+    YamlNode *node;
+    YamlMapping *matrix;
+    YamlNode *value;
+
+    if (passthrough == NULL || *passthrough == '\0')
+        return FALSE;
+
+    parser = yaml_parser_new();
+
+    if (!yaml_parser_load_from_data(parser, passthrough, -1, NULL))
+        return FALSE;
+
+    document = yaml_parser_dup_document(parser, 0);
+    node = (document != NULL) ? yaml_document_get_root(document) : NULL;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return FALSE;
+
+    node = yaml_mapping_get_member(yaml_node_get_mapping(node), "channels");
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return FALSE;
+
+    node = yaml_mapping_get_member(yaml_node_get_mapping(node), "matrix");
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+        return FALSE;
+
+    matrix = yaml_node_get_mapping(node);
+
+    value = yaml_mapping_get_member(matrix, "encryption");
+
+    if (value != NULL && yaml_node_get_node_type(value) == YAML_NODE_SCALAR &&
+        yaml_node_get_boolean(value))
+        return TRUE;
+
+    value = yaml_mapping_get_member(matrix, "backend");
+
+    return value != NULL &&
+           yaml_node_get_node_type(value) == YAML_NODE_SCALAR &&
+           g_strcmp0(yaml_node_get_string(value), "matrix-glib") == 0;
+}
+
+gboolean
+clawt_config_agent_wants_matrix_glib(ClawtConfig      *config,
+                                     ClawtAgentConfig *agent)
+{
+    g_autoptr(GPtrArray) bindings = NULL;
+    g_autofree gchar *passthrough = NULL;
+    ClawtIntegrationBinding *matrix;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+    g_return_val_if_fail(agent != NULL, FALSE);
+
+    bindings = clawt_integration_resolve_for_agent(config, agent);
+    matrix = clawt_integration_find_binding(bindings, "matrix");
+
+    if (matrix != NULL && clawt_integration_matrix_wants_glib(matrix))
+        return TRUE;
+
+    passthrough = clawt_agent_config_get_raw_yaml(agent, "libreclaw");
+
+    return passthrough_matrix_wants_glib(passthrough);
+}
+
+/*
+ * The refusal for an embedded agent with the matrix-glib channel.
+ *
+ * Decision 0b6f1393: SQLCipher and plain SQLite export the same symbols
+ * and one of them serves a whole process, and clawtillad needs plain
+ * SQLite (FTS5), so the matrix-glib channel and its SQLCipher store live
+ * only in the libreclaw executable.  An embedded agent runs on the liblc
+ * inside clawtillad, where libreclaw would refuse the channel and start
+ * the agent without Matrix -- an agent that looks configured and never
+ * hears its rooms.  Refusing the render instead stops the start, and
+ * every surface that shows a render error shows the fix.
+ */
+static gboolean
+check_matrix_runtime(ClawtConfig       *config,
+                     ClawtAgentConfig  *agent,
+                     GError           **error)
+{
+    if ((ClawtRuntimeType)clawt_agent_config_get_enum(agent,
+                                                      "runtime.type") !=
+            CLAWT_RUNTIME_EMBEDDED)
+        return TRUE;
+
+    if (!clawt_config_agent_wants_matrix_glib(config, agent))
+        return TRUE;
+
+    g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "its Matrix channel asks for encrypted rooms "
+                        "(encryption: true or backend: matrix-glib), which "
+                        "only the libreclaw executable has: clawtillad never "
+                        "links matrix-glib or SQLCipher, so an embedded "
+                        "agent cannot run it. Set runtime.type: process, and "
+                        "build libreclaw with `make MATRIX_GLIB=1`");
+    return FALSE;
 }
 
 static void
@@ -1638,9 +1829,23 @@ render_agent(ClawtConfig       *config,
     {
         g_autoptr(GPtrArray) bindings =
             clawt_integration_resolve_for_agent(config, agent);
+        ClawtIntegrationBinding *matrix_binding =
+            clawt_integration_find_binding(bindings, "matrix");
+
+        /*
+         * The Matrix channel's encryption keys, before anything of it is
+         * written: a value libreclaw would refuse, and the channel on a
+         * runtime that does not have it (VENTURE #475).
+         */
+        if (matrix_binding != NULL &&
+            !clawt_integration_matrix_check(matrix_binding, error))
+            return NULL;
+
+        if (!check_matrix_runtime(config, agent, error))
+            return NULL;
 
         render_clawtilla_channel(channels, agent, link_socket, state_dir,
-            clawt_integration_find_binding(bindings, "matrix") != NULL);
+            matrix_binding != NULL);
 
         g_autofree gchar *matrix_token =
             g_build_filename(state_dir, "credentials",

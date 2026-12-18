@@ -188,6 +188,73 @@ Defaults on, unlike a clawtilla room. A Matrix room usually has people
 in it talking to each other, and an agent that takes a turn on every
 line of it is both expensive and unbearable.
 
+### `integrations.encryption`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.93.0
+
+matrix: read and write end-to-end encrypted rooms.
+
+Rendered as `channels.matrix.encryption`, which picks libreclaw's
+matrix-glib channel. Only the `libreclaw` executable built with
+`make MATRIX_GLIB=1` has it: SQLCipher, its store, replaces plain
+SQLite for a whole process, and clawtillad needs plain SQLite, so it
+never links either. The agent must therefore be `runtime.type:
+process`; an embedded one is refused when its config is rendered,
+with that fix in the message, rather than started without Matrix.
+
+The agent's keys live in `<state_dir>/agents/<id>/sessions/agents/
+<agent name>/matrix/` and are deleted, through `libreclaw
+matrix-forget`, when the agent is deleted with its files.
+
+### `integrations.encryption_share`
+
+- Type: string
+- Default: `all`
+- Since: 0.93.0
+
+matrix: which devices receive the room keys of what the agent says
+in an encrypted room -- all, cross_signed or verified.
+
+`all` (the default): every device that is not blocked, so the people
+in the room can read the agent without verifying it first -- libreclaw
+has no verification flow yet. `cross_signed`: devices the agent
+verified and those their owner cross-signed. `verified`: only devices
+the agent verified; set it for strict. Anything else is refused when
+the config is rendered, as libreclaw refuses it: a typo is never read
+as a wider setting. Rendered as `channels.matrix.encryption_share`
+whenever the channel is encrypted, so the default here is the one the
+agent gets whatever libreclaw's own is.
+
+### `integrations.encryption_accept`
+
+- Type: string
+- Default: `unverified`
+- Since: 0.93.0
+
+matrix: which decrypted messages are read at all -- unverified or
+verified.
+
+`unverified` (the default): also messages from a device nobody
+verified, handed on *untrusted*: unverified devices are answered but
+never get commands -- no allow list, no guardian whitelist, no
+`$OVERRIDE`. `verified`: only messages from a device of the sender's
+that the agent verified; set it for strict. Rendered as
+`channels.matrix.encryption_accept` whenever the channel is encrypted
+(decision e21e4fd3).
+
+### `integrations.device_id`
+
+- Type: string
+- Default: unset
+- Since: 0.93.0
+
+matrix: the device the access token belongs to.
+
+Normally not needed: libreclaw asks the homeserver (`/account/whoami`).
+Rendered as `channels.matrix.device_id`.
+
 ### `integrations.imap_host`
 
 - Type: string
@@ -274,6 +341,14 @@ read messages. `command` runs a program and hands it the text.
 `apprise` (since 0.22.0) hands it to the apprise CLI, which reaches a
 hundred-odd services -- Telegram, Signal, email, Pushover, Gotify, SMS
 -- through one URL scheme; the URL is `apprise_url`.
+
+matrix (since 0.93.0): which channel implementation, `libsoup` or
+`matrix-glib`, rendered as `channels.matrix.backend`. The default above
+is notify's: a matrix integration that does not set it gets libreclaw's
+default, libsoup, and `encryption: true` means matrix-glib whatever this
+says. `matrix-glib` has the same requirements as `encryption` (a
+`make MATRIX_GLIB=1` libreclaw, `runtime.type: process`); any other
+value is refused when the config is rendered.
 
 ### `integrations.token`
 

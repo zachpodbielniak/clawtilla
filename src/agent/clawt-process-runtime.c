@@ -465,6 +465,15 @@ resolve_libreclaw(void)
     return g_find_program_in_path("libreclaw");
 }
 
+gchar *
+clawt_process_runtime_find_libreclaw(const gchar *configured)
+{
+    if (configured != NULL && *configured != '\0')
+        return g_strdup(configured);
+
+    return resolve_libreclaw();
+}
+
 /*
  * clawtilla-relay, the in-box end of a gated network: beside the
  * running binary (installed, or build/<type>/ for the daemon), one level

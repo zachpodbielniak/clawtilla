@@ -361,6 +361,10 @@ see security.md).
 | `integrations.access_token` | secret reference |  |  | matrix: the access token, as a secret reference. |
 | `integrations.rooms` | list of strings |  |  | matrix: room ids to listen in. |
 | `integrations.require_mention` | boolean | `true` |  | matrix: only answer messages that name the agent. |
+| `integrations.encryption` | boolean | `false` |  | matrix: read and write end-to-end encrypted rooms. |
+| `integrations.encryption_share` | string | `all` |  | matrix: which devices receive the room keys of what the agent says in an encrypted room -- all, cross_signed or verified. |
+| `integrations.encryption_accept` | string | `unverified` |  | matrix: which decrypted messages are read at all -- unverified or verified. |
+| `integrations.device_id` | string |  |  | matrix: the device the access token belongs to. |
 | `integrations.imap_host` | string |  |  | email: IMAP server hostname. |
 | `integrations.imap_port` | integer | `993` |  | email: IMAP port. |
 | `integrations.smtp_host` | string |  |  | email: SMTP server hostname. |
@@ -835,6 +839,11 @@ see security.md).
 | `agents.integrations.matrix.access_token` | secret reference |  |  | Access token, as a secret reference. |
 | `agents.integrations.matrix.rooms` | list of strings |  |  | Room ids to join. |
 | `agents.integrations.matrix.require_mention` | boolean | `true` |  | Only respond when named, so the agent is not a participant in every conversation in the room. |
+| `agents.integrations.matrix.encryption` | boolean | `false` |  | Read and write end-to-end encrypted rooms: libreclaw's matrix-glib channel. |
+| `agents.integrations.matrix.encryption_share` | string | `all` |  | all, cross_signed or verified: who receives the room keys; see integrations.encryption_share. |
+| `agents.integrations.matrix.encryption_accept` | string | `unverified` |  | unverified or verified: which decrypted messages are read. Unverified devices are answered but never get commands; set verified for strict. |
+| `agents.integrations.matrix.backend` | string |  |  | libsoup or matrix-glib: which channel implementation. |
+| `agents.integrations.matrix.device_id` | string |  |  | The device the access token belongs to. |
 | `agents.integrations.email` | section |  |  | Email over IMAP and SMTP. |
 | `agents.integrations.email.enabled` | boolean | `false` |  | Whether the email channel is active. |
 | `agents.integrations.email.imap_host` | string |  |  | IMAP server hostname. |

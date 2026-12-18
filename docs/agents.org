@@ -1762,6 +1762,18 @@ are gone.  A purge that fails partway reports ~files: <reason>~ and the
 agent is still removed from the fleet -- the alternative is a fleet entry
 nobody can get rid of because a directory was read-only.
 
+*An encrypted Matrix agent's keys are forgotten by libreclaw first*
+(since 0.93.0, VENTURE #475).  When the state directory holds Matrix
+end-to-end encryption state (~sessions/agents/<name>/matrix/~, which an
+agent with ~encryption: true~ on its Matrix integration has), the same
+store-writer job runs ~libreclaw matrix-forget -c <state_dir>/config.yaml
+--yes~ before it removes anything: libreclaw overwrites the root key with
+zeros before it unlinks it, which a tree removal does not.  It runs with
+the libreclaw agents are started with, is killed after 20 s, and a
+failure -- most often a libreclaw built without ~make MATRIX_GLIB=1~ -- is
+logged and does not stop the removal.  Scratch agents and rehearsal
+copies go through the same job.  See [[file:integrations.org][integrations.org]].
+
 A start that has not finished when the agent is removed is refused.  Its
 caller gets an error, nothing is launched, and the directories are not
 written back.  That refusal is logged at info.  A start that fails while

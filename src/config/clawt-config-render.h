@@ -139,6 +139,28 @@ gchar *clawt_config_render_agent(ClawtConfig       *config,
                                  GError           **error);
 
 /**
+ * clawt_config_agent_wants_matrix_glib:
+ * @config: the fleet configuration
+ * @agent: the agent
+ *
+ * Whether @agent's Matrix channel is libreclaw's matrix-glib channel:
+ * its matrix integration sets `encryption: true` or `backend:
+ * matrix-glib` (clawt_integration_matrix_wants_glib()), or its
+ * `libreclaw:` passthrough sets either under `channels.matrix`.
+ *
+ * That channel exists only in the `libreclaw` executable built with
+ * `make MATRIX_GLIB=1` (VENTURE #475, decision 0b6f1393), so an agent
+ * for which this is %TRUE and whose `runtime.type` is embedded is refused
+ * by clawt_config_render_agent().  Reads configuration only; no I/O.
+ *
+ * Since: 0.93.0
+ *
+ * Returns: %TRUE when the agent asks for the matrix-glib channel
+ */
+gboolean clawt_config_agent_wants_matrix_glib(ClawtConfig      *config,
+                                              ClawtAgentConfig *agent);
+
+/**
  * clawt_config_render_agent_check:
  * @config: the fleet configuration
  * @agent: the agent to render

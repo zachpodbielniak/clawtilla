@@ -51,6 +51,26 @@ void clawt_process_runtime_set_binary(ClawtProcessRuntime *self,
                                       const gchar         *path);
 
 /**
+ * clawt_process_runtime_find_libreclaw:
+ * @configured: (nullable): `defaults.libreclaw_binary`, or the daemon's
+ *   override, when set
+ *
+ * The libreclaw executable a process-runtime agent would run: @configured
+ * when set, else the one beside clawtillad, else this checkout's
+ * `deps/libreclaw/build/release/libreclaw`, else the first on PATH.
+ * Also what runs `libreclaw matrix-forget` when an agent is deleted
+ * (clawt_matrix_state_forget()).
+ *
+ * Tests whether files exist: call it from a worker thread.
+ *
+ * Since: 0.93.0
+ *
+ * Returns: (transfer full) (nullable): its path, or %NULL when there is
+ *   none
+ */
+gchar *clawt_process_runtime_find_libreclaw(const gchar *configured);
+
+/**
  * clawt_process_runtime_set_environment:
  * @self: a #ClawtProcessRuntime
  * @env: (element-type utf8 utf8): variables for the child

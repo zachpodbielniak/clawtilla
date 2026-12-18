@@ -1,0 +1,236 @@
+/*
+ * clawt-matrix-state.c - An agent's Matrix end-to-end encryption state
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * libreclaw's matrix-glib channel (VENTURE #472/#473) keeps an agent's
+ * Matrix device -- identity keys, room keys, a SQLCipher store and the
+ * root key everything is sealed under -- in a directory of its own under
+ * the agent's session directory.  clawtillad never links that code
+ * (decision 0b6f1393: SQLCipher would replace the plain SQLite the daemon
+ * needs), so this file only knows where the state is and how to ask the
+ * libreclaw executable to delete it (VENTURE #475).
+ */
+
+#include "clawtilla.h"
+#include "agent/clawt-matrix-state.h"
+
+#include <string.h>
+
+/* The most of libreclaw's answer an error message carries. */
+#define FORGET_OUTPUT_LIMIT (512)
+
+gchar *
+clawt_matrix_state_dir(const gchar *agent_state_dir,
+                       const gchar *agent_name)
+{
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+	g_return_val_if_fail(agent_name != NULL, NULL);
+
+	/*
+	 * <persist_dir>/agents/<agent.name>/matrix, with persist_dir as
+	 * clawt-config-render.c writes it: <state_dir>/sessions.
+	 */
+	return g_build_filename(agent_state_dir, "sessions", "agents",
+	                        agent_name, "matrix", NULL);
+}
+
+gboolean
+clawt_matrix_state_present(const gchar *agent_state_dir)
+{
+	g_autofree gchar *agents = NULL;
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+
+	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
+
+	agents = g_build_filename(agent_state_dir, "sessions", "agents", NULL);
+	dir = g_dir_open(agents, 0, NULL);
+
+	if (dir == NULL)
+		return FALSE;
+
+	/* Any name: an agent renamed since it last ran left its state under the old one. */
+	while ((name = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *matrix = g_build_filename(agents, name, "matrix",
+		                                            NULL);
+
+		if (g_file_test(matrix, G_FILE_TEST_EXISTS) ||
+		    g_file_test(matrix, G_FILE_TEST_IS_SYMLINK))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* ── Running `libreclaw matrix-forget` ─────────────────────────────── */
+
+typedef struct {
+	GSubprocess  *process;      /* not owned */
+	GCancellable *cancellable;  /* not owned */
+	gboolean      done;
+	gboolean      timed_out;
+	gchar        *output;
+	GError       *error;
+} Forget;
+
+static void
+on_forget_communicated(GObject      *source,
+                       GAsyncResult *result,
+                       gpointer      user_data)
+{
+	Forget *forget = user_data;
+
+	g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+	                                     &forget->output, NULL,
+	                                     &forget->error);
+	forget->done = TRUE;
+}
+
+/*
+ * The deadline.  The process is killed, and the wait is cancelled too:
+ * a child of libreclaw's still holding the pipe would otherwise keep the
+ * read open after libreclaw itself was gone.
+ */
+static gboolean
+on_forget_timeout(gpointer user_data)
+{
+	Forget *forget = user_data;
+
+	forget->timed_out = TRUE;
+	g_subprocess_force_exit(forget->process);
+	g_cancellable_cancel(forget->cancellable);
+
+	return G_SOURCE_REMOVE;
+}
+
+/* libreclaw's answer, one line, bounded: it goes into a log line. */
+static gchar *
+forget_output_summary(const gchar *output)
+{
+	g_autofree gchar *copy = NULL;
+
+	if (output == NULL)
+		return g_strdup("");
+
+	copy = g_strndup(output, FORGET_OUTPUT_LIMIT);
+	g_strdelimit(copy, "\r\n", ' ');
+
+	return g_strdup(g_strstrip(copy));
+}
+
+gboolean
+clawt_matrix_state_forget(const gchar  *libreclaw,
+                          const gchar  *agent_state_dir,
+                          guint         timeout_seconds,
+                          GError      **error)
+{
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GSubprocess) process = NULL;
+	g_autoptr(GCancellable) cancellable = NULL;
+	g_autoptr(GSource) deadline = NULL;
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *said = NULL;
+	Forget forget = { NULL, NULL, FALSE, FALSE, NULL, NULL };
+	gboolean ok = FALSE;
+
+	g_return_val_if_fail(libreclaw != NULL, FALSE);
+	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
+
+	/*
+	 * The rule this whole function is shaped by: the daemon's loop never
+	 * waits on a process.  A real error rather than a g_return_val_if_fail(),
+	 * which G_DISABLE_CHECKS would compile out.
+	 */
+	if (g_main_context_is_owner(g_main_context_default())) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "libreclaw matrix-forget waits for a process; "
+		                    "it runs on a worker thread, never the "
+		                    "daemon's loop");
+		return FALSE;
+	}
+
+	if (timeout_seconds == 0)
+		timeout_seconds = CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS;
+
+	config = g_build_filename(agent_state_dir, "config.yaml", NULL);
+
+	/*
+	 * A context of this thread's own, pushed as its default, so the
+	 * communicate and the deadline both dispatch here and nowhere else.
+	 */
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDERR_MERGE |
+	                                     G_SUBPROCESS_FLAGS_STDIN_INHERIT);
+	process = g_subprocess_launcher_spawn(launcher, error, libreclaw,
+	                                      "matrix-forget", "-c", config,
+	                                      "--yes", NULL);
+
+	if (process == NULL) {
+		g_main_context_pop_thread_default(context);
+		return FALSE;
+	}
+
+	cancellable = g_cancellable_new();
+	forget.process = process;
+	forget.cancellable = cancellable;
+
+	g_subprocess_communicate_utf8_async(process, NULL, cancellable,
+	                                    on_forget_communicated, &forget);
+
+	deadline = g_timeout_source_new_seconds(timeout_seconds);
+	g_source_set_callback(deadline, on_forget_timeout, &forget, NULL);
+	g_source_attach(deadline, context);
+
+	while (!forget.done)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(deadline);
+
+	said = forget_output_summary(forget.output);
+
+	/* ── What happened ── */
+	if (forget.timed_out) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+		            "%s matrix-forget was still running after %u s and "
+		            "was killed", libreclaw, timeout_seconds);
+	} else if (forget.error != NULL) {
+		g_propagate_prefixed_error(error, g_steal_pointer(&forget.error),
+		                           "%s matrix-forget: ", libreclaw);
+	} else if (!g_subprocess_get_if_exited(process) ||
+	           g_subprocess_get_exit_status(process) != 0) {
+		/*
+		 * Most often a libreclaw built without MATRIX_GLIB=1: it has no
+		 * matrix-forget, and its own option parser refuses --yes.
+		 */
+		g_autofree gchar *how = g_subprocess_get_if_exited(process)
+			? g_strdup_printf("exit status %d",
+			                  g_subprocess_get_exit_status(process))
+			: g_strdup("killed by a signal");
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s matrix-forget failed (%s); a libreclaw built "
+		            "without `make MATRIX_GLIB=1` has no matrix-forget: %s",
+		            libreclaw, how, said);
+	} else {
+		ok = TRUE;
+	}
+
+	g_clear_error(&forget.error);
+	g_free(forget.output);
+
+	/* Anything the cancelled read left queued is dispatched here, not later. */
+	while (g_main_context_pending(context))
+		g_main_context_iteration(context, FALSE);
+
+	g_main_context_pop_thread_default(context);
+
+	return ok;
+}

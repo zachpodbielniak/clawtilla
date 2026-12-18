@@ -87,6 +87,46 @@ static const gchar *const inbox_wake_labels[] = {
     NULL
 };
 
+/*
+ * The Matrix channel's end-to-end encryption choices (VENTURE #475): the
+ * values libreclaw's matrix-glib channel accepts.  A choice's default is
+ * its first value, so the trust keys start at clawtilla's defaults
+ * (decision e21e4fd3: CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT and
+ * CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT) and end at the strict setting.
+ * clawt_integration_matrix_check() refuses anything else, as libreclaw
+ * does: a typo is never read as a wider setting.
+ */
+static const gchar *const matrix_backends[] = {
+    "libsoup", "matrix-glib", NULL
+};
+
+static const gchar *const matrix_backend_labels[] = {
+    "libsoup -- plain rooms only",
+    "matrix-glib -- also reads and writes encrypted rooms",
+    NULL
+};
+
+static const gchar *const matrix_share_modes[] = {
+    "all", "cross_signed", "verified", NULL
+};
+
+static const gchar *const matrix_share_labels[] = {
+    "Every device that is not blocked",
+    "Devices the agent verified, and those their owner cross-signed",
+    "Only devices the agent verified (strict)",
+    NULL
+};
+
+static const gchar *const matrix_accept_modes[] = {
+    "unverified", "verified", NULL
+};
+
+static const gchar *const matrix_accept_labels[] = {
+    "Everyone; unverified devices are answered but never get commands",
+    "Only verified devices (strict)",
+    NULL
+};
+
 static const gchar *const agentmail_regions[] = {
     "us", "eu", NULL
 };
@@ -138,6 +178,42 @@ static const ClawtIntegrationField fields[] = {
       "Otherwise it answers everything said in those rooms.",
       NULL,
       CLAWT_FIELD_BOOLEAN, NULL, NULL, NULL, NULL, FALSE },
+
+    /*
+     * End-to-end encryption (VENTURE #475).  Only the libreclaw
+     * executable built with `make MATRIX_GLIB=1` has it, so an embedded
+     * agent with any of it on is refused when its config is rendered.
+     */
+    { "matrix", "encryption", "Encrypted rooms",
+      "Read and write end-to-end encrypted rooms. Needs a libreclaw built "
+      "with make MATRIX_GLIB=1 and runtime.type: process.",
+      NULL,
+      CLAWT_FIELD_BOOLEAN, NULL, NULL, NULL, NULL, FALSE },
+
+    { "matrix", "encryption_share", "Share room keys with",
+      "With encrypted rooms: who can read what the agent says there.",
+      NULL,
+      CLAWT_FIELD_CHOICE, matrix_share_modes, matrix_share_labels,
+      NULL, NULL, FALSE },
+
+    { "matrix", "encryption_accept", "Read messages from",
+      "With encrypted rooms: unverified devices are answered but never "
+      "get commands; choose verified for strict.",
+      NULL,
+      CLAWT_FIELD_CHOICE, matrix_accept_modes, matrix_accept_labels,
+      NULL, NULL, FALSE },
+
+    { "matrix", "backend", "Channel",
+      "Which implementation. Encrypted rooms always use matrix-glib.",
+      NULL,
+      CLAWT_FIELD_CHOICE, matrix_backends, matrix_backend_labels,
+      NULL, NULL, FALSE },
+
+    { "matrix", "device_id", "Device ID",
+      "The device the access token belongs to. Normally found by asking "
+      "the server; set it only if that is wrong.",
+      "ABCDEFGHIJ",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
 
     /* ── libresearch ──────────────────────────────────────────────── */
 

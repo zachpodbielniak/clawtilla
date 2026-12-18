@@ -4805,6 +4805,7 @@ struct _ClawtAgentPurge {
     gchar              *state_dir;
     gchar              *state_root;
     gchar              *transcripts_dir;
+    gchar              *libreclaw;        /* configured, or NULL to find it */
     gchar              *what_workspace;   /* logged when set; else kept */
     gchar              *what_state;
     gboolean            transcripts;      /* walk the transcript dir */
@@ -4841,6 +4842,7 @@ clawt_agent_purge_free(gpointer data)
     g_free(purge->state_dir);
     g_free(purge->state_root);
     g_free(purge->transcripts_dir);
+    g_free(purge->libreclaw);
     g_free(purge->what_workspace);
     g_free(purge->what_state);
     g_free(purge->error);
@@ -4963,6 +4965,52 @@ purge_done_idle(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/*
+ * The agent's Matrix encryption state, deleted by libreclaw before the
+ * trees go (VENTURE #475).
+ *
+ * The state is inside the state directory, so the tree removal below
+ * would delete it anyway -- but only libreclaw knows to overwrite the
+ * root key everything else is sealed under before unlinking it, and that
+ * code is in the libreclaw executable alone (decision 0b6f1393), so it
+ * runs as `libreclaw matrix-forget`.  First, while the rendered
+ * config.yaml it reads is still there: the workspace removal takes it
+ * when the two directories are one.  Only when there is state to forget,
+ * so deleting an agent that never had an encrypted room runs nothing.
+ *
+ * On the store writer, like everything else here: a directory read, a
+ * spawn and a wait, none of it on the daemon's loop.  Bounded by
+ * CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS.  A failure is logged and the
+ * removal goes on: the files still go, only without the key overwrite.
+ */
+static void
+purge_matrix_forget(ClawtAgentPurge *purge)
+{
+    g_autofree gchar *libreclaw = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (purge->state_dir == NULL ||
+        !clawt_matrix_state_present(purge->state_dir))
+        return;
+
+    libreclaw = clawt_process_runtime_find_libreclaw(purge->libreclaw);
+
+    if (libreclaw == NULL) {
+        g_message("%s: no libreclaw to run matrix-forget with; its Matrix "
+                  "encryption state is removed with its files, without "
+                  "its key being overwritten first", purge->agent_id);
+        return;
+    }
+
+    if (!clawt_matrix_state_forget(libreclaw, purge->state_dir, 0, &error))
+        g_message("%s: %s; its Matrix encryption state is removed with its "
+                  "files, without its key being overwritten first",
+                  purge->agent_id, error->message);
+    else
+        g_info("%s: libreclaw deleted its Matrix encryption state",
+               purge->agent_id);
+}
+
 /* On the store writer.  The mailbox close was queued before this job. */
 static void
 purge_job(gpointer data)
@@ -4973,6 +5021,8 @@ purge_job(gpointer data)
     clawt_daemon_render_quiesce_agent(purge->daemon, purge->agent_id);
 
     purge->ok = TRUE;
+
+    purge_matrix_forget(purge);
 
     /*
      * A linked workspace loses the link only.  Asked here, on the
@@ -5016,6 +5066,18 @@ static void
 purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
 {
     clawt_daemon_forget_agent_token(self, purge->agent_id);
+
+    /*
+     * Which libreclaw runs matrix-forget: the one agents are started
+     * with.  Read here as strings; finding it on disk is the writer's.
+     */
+    if (purge->libreclaw == NULL) {
+        if (self->libreclaw_binary != NULL)
+            purge->libreclaw = g_strdup(self->libreclaw_binary);
+        else if (self->config != NULL)
+            purge->libreclaw = clawt_config_get_path_value(
+                self->config, "defaults.libreclaw_binary");
+    }
 
     if (purge->context == NULL) {
         if (self->main_context != NULL)

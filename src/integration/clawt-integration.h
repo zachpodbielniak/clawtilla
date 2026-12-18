@@ -289,6 +289,67 @@ gboolean clawt_integration_binding_validate(ClawtIntegrationBinding  *self,
                                             GError                  **error);
 
 /**
+ * CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT:
+ *
+ * `encryption_share` for an encrypted Matrix channel that does not set
+ * it: every device that is not blocked receives the agent's room keys
+ * (decision e21e4fd3).  Rendered explicitly, so the agent gets it
+ * whatever libreclaw's own default is.  `verified` is the strict setting.
+ *
+ * Since: 0.93.0
+ */
+#define CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT "all"
+
+/**
+ * CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT:
+ *
+ * `encryption_accept` for an encrypted Matrix channel that does not set
+ * it: messages from unverified devices are read and answered, but never
+ * get commands (decision e21e4fd3).  `verified` is the strict setting.
+ *
+ * Since: 0.93.0
+ */
+#define CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT "unverified"
+
+/**
+ * clawt_integration_matrix_check:
+ * @self: a #ClawtIntegrationBinding
+ * @error: (out) (optional): return location for a #GError
+ *
+ * For a matrix binding, checks the keys of libreclaw's matrix-glib
+ * channel that take one of a few words: `backend` (libsoup or
+ * matrix-glib), `encryption_share` (verified, cross_signed or all) and
+ * `encryption_accept` (verified or unverified).  Only a key that is
+ * written is checked.  Any other binding passes.
+ *
+ * libreclaw refuses any other value and starts the agent without its
+ * Matrix channel; this says so before it gets that far.
+ *
+ * Since: 0.93.0
+ *
+ * Returns: %TRUE when every such key holds a value libreclaw accepts
+ */
+gboolean clawt_integration_matrix_check(ClawtIntegrationBinding  *self,
+                                        GError                  **error);
+
+/**
+ * clawt_integration_matrix_wants_glib:
+ * @self: a #ClawtIntegrationBinding
+ *
+ * Whether this binding asks for libreclaw's matrix-glib channel:
+ * `encryption: true`, or `backend: matrix-glib`.  That channel is only in
+ * the `libreclaw` executable built with `make MATRIX_GLIB=1`, never in
+ * the liblc an embedded agent runs on (VENTURE #475).
+ *
+ * Reads configuration only; no I/O.
+ *
+ * Since: 0.93.0
+ *
+ * Returns: %TRUE for a matrix binding that asks for it
+ */
+gboolean clawt_integration_matrix_wants_glib(ClawtIntegrationBinding *self);
+
+/**
  * clawt_integration_list:
  * @n_integrations: (out): how many there are
  *
