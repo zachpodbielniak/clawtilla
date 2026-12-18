@@ -106,11 +106,12 @@ Only for an encrypted agent (`encryption: true`, libreclaw built `MATRIX_GLIB=1`
 clawtilla matrix verify chief @zach:example.org [DEVICE]   # matrix.verify.start; in-room without DEVICE
 clawtilla decision list                                    # the card: 7 emoji + names, 3 numbers, hint
 clawtilla decision answer mxv-... match                    # Accept / Match / Does not match / Cancel
-clawtilla matrix bootstrap chief [--reset --yes]           # matrix.verify.bootstrap; password echo-off or stdin
+clawtilla matrix bootstrap chief [--reset --yes] [--abandon-late]  # matrix.verify.bootstrap; password echo-off or stdin
 clawtilla matrix status chief                              # matrix.verify.status; key PATH only
 ```
 
 - Each flow is a Decisions card (`kind: matrix_verification`, id `mxv-<uuid>`), in daemon memory only; it closes when the flow ends or the agent stops, never by default. Answers go to that agent only; agents cannot answer it; dismiss/delete are refused.
+- A timed-out bootstrap may still finish: a second one is refused for 15 min unless `--abandon-late`; a late key is written, noticed (notification list, path only) and shown by `matrix status` (late_key_saved); an abandoned one's late key is not written.
 - The password is used once, wiped, never stored or logged. The recovery key is returned once by bootstrap and written 0600 to `<secrets.dir>/matrix/<agent>/recovery-key`; afterwards only its path is given.
 
 ## email, webhook, local, cmacs

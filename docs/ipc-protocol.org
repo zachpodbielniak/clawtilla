@@ -427,8 +427,8 @@ the rest.  All three are answered later, so they need a connection
 | Verb | Payload | Answer |
 |------+---------+--------|
 | ~matrix.verify.start~ | ~agent~, ~user~ (a Matrix user id), ~device~ (optional) | ~agent~, ~verification~ (the new flow, as a card shows it) |
-| ~matrix.verify.bootstrap~ | ~agent~, ~password~ (the agent's Matrix account password), ~reset~ (optional boolean) | ~agent~, ~cross_signing~, ~recovery_key~, ~secret_shown_once: true~, and ~recovery_key_file~ -- or ~recovery_key_file_error~ when the copy could not be written |
-| ~matrix.verify.status~ | ~agent~ | ~agent~, ~linked~, ~can_verify~, ~open~ (its open cards), ~recovery_key_file~ (the path), ~recovery_key_saved~ |
+| ~matrix.verify.bootstrap~ | ~agent~, ~password~ (the agent's Matrix account password), ~reset~ (optional boolean), ~abandon_late~ (optional boolean) | ~agent~, ~cross_signing~, ~recovery_key~, ~secret_shown_once: true~, and ~recovery_key_file~ -- or ~recovery_key_file_error~ when the copy could not be written |
+| ~matrix.verify.status~ | ~agent~ | ~agent~, ~linked~, ~can_verify~, ~open~ (its open cards), ~recovery_key_file~ (the path), ~recovery_key_saved~, ~late_key_saved~ and ~late_key_saved_at~ (Unix seconds, 0 for none) |
 
 ~start~ without ~device~ asks in the smallest encrypted room the agent
 shares with ~user~ (libreclaw's in-room default); with one, that device.
@@ -459,23 +459,57 @@ waiting on it (~NOT_CONNECTED~) and closes the agent's cards.
 
 Every string the other side chose arrives escaped from libreclaw
 (~lc_verification_escape()~) and is shown as it arrived -- never
-unescaped -- after one more pass in the daemon that writes any control
-character, line or paragraph separator, bidirectional override and
-invisible character (U+200B, U+200C, U+2060, U+FEFF) that is still there
-as ~\uXXXX~.  Clients draw it as text: GTK turns Pango markup off on
+unescaped -- after one more pass in the daemon that writes as ~\uXXXX~
+every character whose Unicode class is control, format, private use,
+unassigned or a line or paragraph separator (zero width spaces and
+joiners, bidi overrides and isolates, the soft hyphen, the tag
+characters), and the ones that draw nothing although their class says
+otherwise: the Hangul fillers, the combining grapheme joiner, the
+Mongolian vowel separator and every variation selector.  The one
+exception is U+FE0F on an emoji slot's symbol, which libreclaw's SAS
+table carries on several emoji; peer strings never keep it.  A slot's
+symbol is one emoji, optionally followed by U+FE0F, and nothing else: a
+set with two emoji in one slot, or two joined by a ZWJ into what draws
+as one glyph, is not shown, and the card offers only Cancel.  Clients draw it as text: GTK turns Pango markup off on
 the inbox rows and on every toast, since libadwaita reads both as markup
 by default.
 
 The recovery key is checked before it is written or answered: base58
 groups separated by single spaces, at most 256 bytes.  Anything else --
 an escape sequence, a newline -- is refused (~PROTOCOL~) without being
-quoted, and no file is written.  A bootstrap answered after its three
-minutes is remembered for fifteen more: its client was told it timed
-out, but a late ~ok~ answer from the agent it was sent to still has its
-key written, and the daemon's log says where (never the key).  The web
-client waits four minutes for these two verbs, longer than the daemon,
-on a deferred page, so the daemon's own answer is what the operator
-reads.
+quoted, and no file is written.
+
+***** A bootstrap that timed out
+
+Its ~TIMEOUT~ error says, in every client, that the agent may still
+finish and not to bootstrap again (or reset) until it answers or fifteen
+minutes pass.  For those fifteen minutes the daemon remembers it:
+
+- *One at a time.*  A second ~bootstrap~ for the same agent is refused
+  (~AGENT_STATE~) while the first may still finish -- its key and the
+  one a second bootstrap shows would disagree -- unless it carries
+  ~abandon_late: true~ (CLI ~--abandon-late~, a switch on every
+  client's page).  One still waiting on the agent is refused outright
+  (~MAILBOX_BUSY~).
+- *A late key is never silent.*  An ~ok~ answer from the agent it was
+  sent to, with a valid key, is written as before, and the notification
+  list says so (~matrix.verify.late_key~, a notice: the agent, the file,
+  "arrived late" -- never the key); ~matrix.verify.status~ reports
+  ~late_key_saved~ and when.
+- *Never over a newer key.*  If the operator abandoned it, or a key has
+  been written for the agent since it timed out (a per-agent generation
+  the daemon keeps), the late key is not written; the log and the list
+  say so (~matrix.verify.late_refused~, an error: the agent may now
+  hold cross-signing keys nobody was shown).
+- *Only a well-formed answer settles it*: ~ok~ with a valid key, or not
+  ~ok~ with a ~reason~ (said in the list too).  Anything else is ignored
+  and the record waits on, so a real key arriving second is not lost.
+
+The web client waits four minutes for start and bootstrap, longer than
+the daemon, on a deferred page, so the daemon's own answer is what the
+operator reads.  At four minutes the page is answered, the request is
+cancelled (~clawt_client_request_async_full()~), and the page lets go of
+the POST.
 
 **** What the daemon cannot wipe
 
@@ -489,7 +523,11 @@ serialised line once the server has written them
 reached, and freed as they are: json-glib's internal copies (the
 request node a client built, the parser's buffers), the IPC server's
 read buffer and per-connection write buffer, GTK's entry and label
-buffers, and the web client's HTTP request body and libsoup's buffers.
+buffers, and libsoup's own buffers.  In the web client the password
+lives in the HTTP request (its body and form fields) until the page is
+answered -- the daemon's answer, or four minutes at most -- and is then
+overwritten; htmx-glib wipes both again when the request is freed, and
+wiped libsoup's copy of the body when the handler returned.
 libreclaw documents the same limit for its side.
 
 *** event.*
