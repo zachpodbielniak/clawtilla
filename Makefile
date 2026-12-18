@@ -1054,6 +1054,17 @@ $(OUTDIR)/tests/test-web-fleet: $(WEB_SRCDIR)/web-fleet.c \
                                 $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
                                 $(WEB_SRCDIR)/clawt-web.h
 
+# test-web-matrix-verify.c #includes the verification pages and what they
+# are drawn with (VENTURE #476), with the Fleet sidebar the form helpers
+# live in.
+$(OUTDIR)/tests/test-web-matrix-verify: $(WEB_SRCDIR)/web-matrix-verify.c \
+                                $(WEB_SRCDIR)/web-fleet.c \
+                                $(WEB_SRCDIR)/web-spend.c \
+                                $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                                $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
+                                $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
+                                $(WEB_SRCDIR)/clawt-web.h
+
 # test-web-spend.c #includes the Spend page and what it is drawn with.
 $(OUTDIR)/tests/test-web-spend: $(WEB_SRCDIR)/web-spend.c \
                                 $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \

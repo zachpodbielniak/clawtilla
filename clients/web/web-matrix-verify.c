@@ -16,6 +16,15 @@
  * drawn as text, sent with Cache-Control: no-store, and never put in a
  * URL or a redirect.  The password is a password input that is never
  * filled back in.
+ *
+ * Start and bootstrap wait for the agent and its homeserver, so their
+ * pages are deferred responses (htmx-glib): the request goes out with
+ * clawt_client_request_async() and the page is answered when the daemon
+ * answers, or -- past a wait longer than the daemon's own -- with a page
+ * saying it is still going.  The server's loop never waits on them.
+ * The form's own copy of the password is htmx-glib's and the IPC
+ * client's line is wiped by ClawtClient; the HTTP request body and
+ * libsoup's buffers are beyond reach (docs/ipc-protocol.org).
  */
 
 #include "web-pages.h"
@@ -164,64 +173,76 @@ result_page(ClawtWebApp *app, HtmxRequest *request, const gchar *integration,
 	return response;
 }
 
-static HtmxResponse *
-on_start(HtmxRequest *request, GHashTable *params, gpointer user_data)
+/*
+ * How long a page waits for the daemon's answer, in milliseconds.
+ *
+ * Longer than the daemon gives the agent (three minutes,
+ * CLAWT_MATRIX_VERIFY_REQUEST_SECONDS), so the daemon's own "timed out"
+ * is what the operator reads -- never a page that gave up first while
+ * the bootstrap went on and succeeded, which is what made somebody
+ * retry with reset and reset cross-signing for everyone.  A test
+ * shortens it.
+ */
+#define WEB_MATRIX_VERIFY_WAIT_MS (240 * 1000)
+
+static guint web_wait_ms = WEB_MATRIX_VERIFY_WAIT_MS;
+
+/*
+ * One start or bootstrap in flight.  The page is a deferred response:
+ * the server keeps serving everything else while the daemon works, and
+ * the answer -- or, past web_wait_ms, a page saying it is still going --
+ * completes it.  Two holders: the request's callback and the timer.
+ */
+typedef struct {
+	ClawtWebApp  *app;          /* reffed */
+	HtmxRequest  *request;      /* reffed */
+	HtmxResponse *deferred;     /* reffed */
+	gchar        *integration;
+	gboolean      bootstrap;
+	gboolean      done;
+	GSource      *timer;        /* owned */
+} WebCall;
+
+static void
+web_call_clear(gpointer data)
 {
-	ClawtWebApp *app = user_data;
-	g_autofree gchar *name = clawt_web_param(params, "integration");
-	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-	g_autoptr(JsonNode) reply = NULL;
-	g_autoptr(HtmxDiv) card = clawt_web_card("Start a verification", NULL);
-	HtmxElement *body = clawt_web_card_body(card);
-	const gchar *device = clawt_web_form_value(request, "device");
+	WebCall *call = data;
 
-	clawt_web_payload_set(payload, "agent",
-	                      clawt_web_form_value(request, "agent"));
-	clawt_web_payload_set(payload, "user",
-	                      clawt_web_form_value(request, "user"));
-	if (device != NULL && *device != '\0')
-		clawt_web_payload_set(payload, "device", device);
-
-	reply = clawt_web_app_call(app, "matrix.verify.start",
-		clawt_web_payload_take(g_steal_pointer(&payload)));
-
-	if (reply == NULL)
-		clawt_web_add(body, clawt_web_notice(clawt_web_app_last_error(app),
-		                                     "bad"));
-	else
-		clawt_web_add(body, clawt_web_notice(
-			"Asked. The verification is in Decisions: compare the emoji "
-			"there.", "good"));
-
-	return result_page(app, request, name, HTMX_ELEMENT(card), FALSE);
+	if (call->timer != NULL) {
+		g_source_destroy(call->timer);
+		g_source_unref(call->timer);
+	}
+	g_object_unref(call->app);
+	g_object_unref(call->request);
+	g_object_unref(call->deferred);
+	g_free(call->integration);
 }
 
+/* The answer, drawn: what start and bootstrap say. */
 static HtmxResponse *
-on_bootstrap(HtmxRequest *request, GHashTable *params, gpointer user_data)
+answer_page(WebCall *call, JsonNode *reply, const GError *error)
 {
-	ClawtWebApp *app = user_data;
-	g_autofree gchar *name = clawt_web_param(params, "integration");
-	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-	g_autoptr(JsonNode) reply = NULL;
-	g_autoptr(HtmxDiv) card = clawt_web_card("Cross-signing", NULL);
+	g_autoptr(HtmxDiv) card = clawt_web_card(
+		call->bootstrap ? "Cross-signing" : "Start a verification", NULL);
 	HtmxElement *body = clawt_web_card_body(card);
 	JsonObject *root;
 	const gchar *key;
-
-	clawt_web_payload_set(payload, "agent",
-	                      clawt_web_form_value(request, "agent"));
-	clawt_web_payload_set(payload, "password",
-	                      clawt_web_form_value(request, "password"));
-	if (clawt_web_form_flag(request, "reset"))
-		clawt_web_payload_set_bool(payload, "reset", TRUE);
-
-	reply = clawt_web_app_call(app, "matrix.verify.bootstrap",
-		clawt_web_payload_take(g_steal_pointer(&payload)));
+	HtmxResponse *response;
 
 	if (reply == NULL) {
-		clawt_web_add(body, clawt_web_notice(clawt_web_app_last_error(app),
-		                                     "bad"));
-		return result_page(app, request, name, HTMX_ELEMENT(card), FALSE);
+		clawt_web_add(body, clawt_web_notice(
+			error != NULL ? error->message : "the daemon did not answer",
+			"bad"));
+		return result_page(call->app, call->request, call->integration,
+		                   HTMX_ELEMENT(card), FALSE);
+	}
+
+	if (!call->bootstrap) {
+		clawt_web_add(body, clawt_web_notice(
+			"Asked. The verification is in Decisions: compare the emoji "
+			"there.", "good"));
+		return result_page(call->app, call->request, call->integration,
+		                   HTMX_ELEMENT(card), FALSE);
 	}
 
 	root = clawt_web_root(reply);
@@ -253,16 +274,167 @@ on_bootstrap(HtmxRequest *request, GHashTable *params, gpointer user_data)
 		clawt_web_add(body, clawt_web_notice(why, "warn"));
 	}
 
-	{
-		HtmxResponse *response = result_page(app, request, name,
-		                                     HTMX_ELEMENT(card), TRUE);
+	response = result_page(call->app, call->request, call->integration,
+	                       HTMX_ELEMENT(card), TRUE);
 
-		/* The page has its own copy now; the reply's goes. */
+	/* The page has its own copy now; the reply's goes. */
+	if (key != NULL)
+		explicit_bzero((gchar *)key, strlen(key));
+
+	return response;
+}
+
+static void
+web_call_release(gpointer data)
+{
+	g_rc_box_release_full(data, web_call_clear);
+}
+
+static void
+web_call_finish(WebCall *call, HtmxResponse *final)
+{
+	call->done = TRUE;
+	htmx_response_complete(call->deferred, final);
+	g_object_unref(final);
+
+	if (call->timer != NULL) {
+		g_source_destroy(call->timer);
+		g_clear_pointer(&call->timer, g_source_unref);
+	}
+}
+
+static void
+on_call_answered(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	WebCall *call = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+
+	reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+
+	/*
+	 * Past the page's wait the operator was already told it is still
+	 * going; the answer is the daemon's to keep (a bootstrap's key is in
+	 * its file), and is dropped here.
+	 */
+	if (!call->done)
+		web_call_finish(call, answer_page(call, reply, error));
+	else if (reply != NULL && call->bootstrap) {
+		const gchar *key = clawt_web_member(clawt_web_root(reply),
+		                                    "recovery_key", NULL);
+
 		if (key != NULL)
 			explicit_bzero((gchar *)key, strlen(key));
-
-		return response;
 	}
+
+	g_rc_box_release_full(call, web_call_clear);
+}
+
+static gboolean
+on_call_waited(gpointer user_data)
+{
+	WebCall *call = user_data;
+	g_autoptr(HtmxDiv) card = NULL;
+	HtmxElement *body;
+
+	g_clear_pointer(&call->timer, g_source_unref);
+
+	if (call->done)
+		return G_SOURCE_REMOVE;
+
+	card = clawt_web_card(call->bootstrap ? "Cross-signing"
+	                                      : "Start a verification", NULL);
+	body = clawt_web_card_body(card);
+	clawt_web_add(body, clawt_web_notice(
+		call->bootstrap
+			? "No answer yet. Do not bootstrap again, and do not reset: "
+			  "the agent may still be setting cross-signing up. Check "
+			  "\"Where is its recovery key?\" in a minute -- a key that "
+			  "arrives late is still kept."
+			: "No answer yet; the agent may still be asking. Look in "
+			  "Decisions for the verification.", "warn"));
+
+	call->done = TRUE;
+	{
+		HtmxResponse *final = result_page(call->app, call->request,
+		                                  call->integration,
+		                                  HTMX_ELEMENT(card), FALSE);
+
+		htmx_response_complete(call->deferred, final);
+		g_object_unref(final);
+	}
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Sends @payload as @kind and answers the page when the daemon does --
+ * without waiting in this handler, so the web server's loop keeps
+ * serving every other page meanwhile.
+ */
+static HtmxResponse *
+deferred_call(ClawtWebApp *app, HtmxRequest *request, const gchar *integration,
+              const gchar *kind, JsonNode *payload, gboolean bootstrap)
+{
+	WebCall *call = g_rc_box_new0(WebCall);
+	HtmxResponse *deferred = htmx_response_new_deferred();
+
+	call->app = g_object_ref(app);
+	call->request = g_object_ref(request);
+	call->deferred = g_object_ref(deferred);
+	call->integration = g_strdup(integration);
+	call->bootstrap = bootstrap;
+
+	/* the timer's hold, released when its source goes */
+	call->timer = g_timeout_source_new(web_wait_ms);
+	g_source_set_callback(call->timer, on_call_waited,
+	                      g_rc_box_acquire(call),
+	                      (GDestroyNotify)web_call_release);
+	g_source_attach(call->timer, g_main_context_get_thread_default());
+
+	clawt_client_request_async(clawt_web_app_get_client(app), kind, payload,
+	                           NULL, on_call_answered, call);
+
+	return deferred;
+}
+
+static HtmxResponse *
+on_start(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+	ClawtWebApp *app = user_data;
+	g_autofree gchar *name = clawt_web_param(params, "integration");
+	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+	const gchar *device = clawt_web_form_value(request, "device");
+
+	clawt_web_payload_set(payload, "agent",
+	                      clawt_web_form_value(request, "agent"));
+	clawt_web_payload_set(payload, "user",
+	                      clawt_web_form_value(request, "user"));
+	if (device != NULL && *device != '\0')
+		clawt_web_payload_set(payload, "device", device);
+
+	return deferred_call(app, request, name, "matrix.verify.start",
+	                     clawt_web_payload_take(g_steal_pointer(&payload)),
+	                     FALSE);
+}
+
+static HtmxResponse *
+on_bootstrap(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+	ClawtWebApp *app = user_data;
+	g_autofree gchar *name = clawt_web_param(params, "integration");
+	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+
+	clawt_web_payload_set(payload, "agent",
+	                      clawt_web_form_value(request, "agent"));
+	clawt_web_payload_set(payload, "password",
+	                      clawt_web_form_value(request, "password"));
+	if (clawt_web_form_flag(request, "reset"))
+		clawt_web_payload_set_bool(payload, "reset", TRUE);
+
+	return deferred_call(app, request, name, "matrix.verify.bootstrap",
+	                     clawt_web_payload_take(g_steal_pointer(&payload)),
+	                     TRUE);
 }
 
 static HtmxResponse *
