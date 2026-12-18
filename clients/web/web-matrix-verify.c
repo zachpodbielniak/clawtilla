@@ -122,6 +122,10 @@ clawt_web_matrix_verify_card(ClawtWebApp *app, const gchar *integration)
 	clawt_web_add(bootstrap, clawt_web_switch_field(
 		"Replace existing cross-signing keys", "reset",
 		"Everyone who verified the agent sees its identity reset", FALSE));
+	clawt_web_add(bootstrap, clawt_web_switch_field(
+		"Give up on a bootstrap that timed out", "abandon_late",
+		"Only when the last one timed out: a key it sends later is not "
+		"written", FALSE));
 	htmx_node_add_child(HTMX_NODE(bootstrap), HTMX_NODE(submit_row(
 		"Bootstrap cross-signing")));
 	htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(bootstrap));
@@ -195,13 +199,50 @@ static guint web_wait_ms = WEB_MATRIX_VERIFY_WAIT_MS;
  */
 typedef struct {
 	ClawtWebApp  *app;          /* reffed */
-	HtmxRequest  *request;      /* reffed */
+	HtmxRequest  *request;      /* reffed until the page is answered */
 	HtmxResponse *deferred;     /* reffed */
+	GCancellable *cancellable;  /* ends the request when the page gives up */
 	gchar        *integration;
 	gboolean      bootstrap;
 	gboolean      done;
 	GSource      *timer;        /* owned */
 } WebCall;
+
+/* For tests: requests let go of, and requests cancelled. */
+static gint web_wiped_requests = 0;
+static gint web_cancelled_requests = 0;
+
+/*
+ * Lets go of the POST once its page is answered: the request is what
+ * holds the form, the bootstrap's password among it.  The body and the
+ * password field are overwritten here, now -- htmx-glib wipes both again
+ * when the request is freed, and the server wiped libsoup's copy when the
+ * handler returned -- so the password lives no longer than the page.
+ */
+static void
+web_call_let_go(WebCall *call)
+{
+	g_autoptr(HtmxRequest) request = g_steal_pointer(&call->request);
+	GHashTable *form;
+	const gchar *body;
+
+	if (request == NULL)
+		return;
+
+	body = htmx_request_get_body(request);
+	if (body != NULL)
+		explicit_bzero((gchar *)body, strlen(body));
+
+	form = htmx_request_get_form_data(request);
+	if (form != NULL) {
+		const gchar *password = g_hash_table_lookup(form, "password");
+
+		if (password != NULL)
+			explicit_bzero((gchar *)password, strlen(password));
+	}
+
+	g_atomic_int_inc(&web_wiped_requests);
+}
 
 static void
 web_call_clear(gpointer data)
@@ -212,8 +253,9 @@ web_call_clear(gpointer data)
 		g_source_destroy(call->timer);
 		g_source_unref(call->timer);
 	}
+	web_call_let_go(call);
 	g_object_unref(call->app);
-	g_object_unref(call->request);
+	g_clear_object(&call->cancellable);
 	g_object_unref(call->deferred);
 	g_free(call->integration);
 }
@@ -296,6 +338,7 @@ web_call_finish(WebCall *call, HtmxResponse *final)
 	call->done = TRUE;
 	htmx_response_complete(call->deferred, final);
 	g_object_unref(final);
+	web_call_let_go(call);
 
 	if (call->timer != NULL) {
 		g_source_destroy(call->timer);
@@ -312,10 +355,14 @@ on_call_answered(GObject *source, GAsyncResult *result, gpointer user_data)
 
 	reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
 
+	if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED))
+		g_atomic_int_inc(&web_cancelled_requests);
+
 	/*
 	 * Past the page's wait the operator was already told it is still
-	 * going; the answer is the daemon's to keep (a bootstrap's key is in
-	 * its file), and is dropped here.
+	 * going, and the request was cancelled then; anything that comes
+	 * later is the daemon's to keep (a late key is in its file, and in
+	 * the notification list), and is dropped here.
 	 */
 	if (!call->done)
 		web_call_finish(call, answer_page(call, reply, error));
@@ -364,6 +411,14 @@ on_call_waited(gpointer user_data)
 		g_object_unref(final);
 	}
 
+	/*
+	 * And the request goes: nothing waits on the daemon any more, and
+	 * the form -- a bootstrap's password -- is let go of now, not
+	 * whenever a daemon that never answers gets round to it.
+	 */
+	web_call_let_go(call);
+	g_cancellable_cancel(call->cancellable);
+
 	return G_SOURCE_REMOVE;
 }
 
@@ -384,6 +439,7 @@ deferred_call(ClawtWebApp *app, HtmxRequest *request, const gchar *integration,
 	call->deferred = g_object_ref(deferred);
 	call->integration = g_strdup(integration);
 	call->bootstrap = bootstrap;
+	call->cancellable = g_cancellable_new();
 
 	/* the timer's hold, released when its source goes */
 	call->timer = g_timeout_source_new(web_wait_ms);
@@ -392,8 +448,14 @@ deferred_call(ClawtWebApp *app, HtmxRequest *request, const gchar *integration,
 	                      (GDestroyNotify)web_call_release);
 	g_source_attach(call->timer, g_main_context_get_thread_default());
 
-	clawt_client_request_async(clawt_web_app_get_client(app), kind, payload,
-	                           NULL, on_call_answered, call);
+	/*
+	 * With an end of its own as well: a minute past the page's, so the
+	 * request cannot outlive the page even if the timer above were lost.
+	 */
+	clawt_client_request_async_full(clawt_web_app_get_client(app), kind,
+	                                payload, web_wait_ms / 1000 + 60,
+	                                call->cancellable, on_call_answered,
+	                                call);
 
 	return deferred;
 }
@@ -431,6 +493,8 @@ on_bootstrap(HtmxRequest *request, GHashTable *params, gpointer user_data)
 	                      clawt_web_form_value(request, "password"));
 	if (clawt_web_form_flag(request, "reset"))
 		clawt_web_payload_set_bool(payload, "reset", TRUE);
+	if (clawt_web_form_flag(request, "abandon_late"))
+		clawt_web_payload_set_bool(payload, "abandon_late", TRUE);
 
 	return deferred_call(app, request, name, "matrix.verify.bootstrap",
 	                     clawt_web_payload_take(g_steal_pointer(&payload)),

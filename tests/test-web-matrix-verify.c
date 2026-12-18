@@ -97,6 +97,7 @@ typedef struct {
 	gchar           *seen_kind;     /* what was asked */
 	GMutex           lock;
 	gboolean         stop;
+	gboolean         never;         /* take matrix.verify.* and say nothing */
 } SlowDaemon;
 
 /* Reads one line, or NULL at the end. */
@@ -153,10 +154,18 @@ slow_daemon_thread(gpointer data)
 			? clawt_ipc_frame_get_kind(frame) : NULL;
 
 		if (kind != NULL && g_str_has_prefix(kind, "matrix.verify.")) {
+			gboolean never;
+
 			g_mutex_lock(&daemon->lock);
 			g_free(daemon->seen_kind);
 			daemon->seen_kind = g_strdup(kind);
+			never = daemon->never;
 			g_mutex_unlock(&daemon->lock);
+
+			if (never) {
+				g_free(line);
+				continue;
+			}
 
 			g_usleep((gulong)daemon->delay_ms * 1000);
 			write_reply(connection, line, daemon->payload_json);
@@ -388,6 +397,50 @@ test_page_says_it_is_still_going(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A daemon that takes the bootstrap and never answers: at the page's
+ * deadline the page is answered, the request is cancelled (not left
+ * waiting on the connection for ever), and the POST holding the password
+ * is let go of -- once.
+ */
+static void
+test_never_answered_is_let_go(void)
+{
+	Fixture fixture = { 0 };
+	Final final = { FALSE, NULL };
+	g_autoptr(HtmxResponse) response = NULL;
+	gint wiped_before = g_atomic_int_get(&web_wiped_requests);
+	gint cancelled_before = g_atomic_int_get(&web_cancelled_requests);
+	guint spun;
+
+	fixture_setup(&fixture, 0, "{}");
+	fixture.daemon.never = TRUE;
+	web_wait_ms = 300;
+
+	response = ask(&fixture, "matrix.verify.bootstrap", TRUE, &final);
+	g_assert_true(htmx_response_is_deferred(response));
+
+	wait_final(&fixture, &final, 10);
+	g_assert_true(final.done);
+	g_assert_nonnull(strstr(final.content, "Do not bootstrap again"));
+
+	for (spun = 0; spun < 2000 &&
+	     g_atomic_int_get(&web_cancelled_requests) == cancelled_before;
+	     spun++) {
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+
+	g_assert_cmpint(g_atomic_int_get(&web_cancelled_requests), ==,
+	                cancelled_before + 1);
+	g_assert_cmpint(g_atomic_int_get(&web_wiped_requests), ==,
+	                wiped_before + 1);
+
+	g_free(final.content);
+	web_wait_ms = WEB_MATRIX_VERIFY_WAIT_MS;
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -399,6 +452,9 @@ main(int argc, char *argv[])
 		test_start_slower_than_the_old_limit);
 	g_test_add_func("/web-matrix-verify/page-says-it-is-still-going",
 		test_page_says_it_is_still_going);
+
+	g_test_add_func("/web-matrix-verify/never-answered-is-let-go",
+		test_never_answered_is_let_go);
 
 	return g_test_run();
 }

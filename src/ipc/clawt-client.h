@@ -340,6 +340,35 @@ void clawt_client_request_async(ClawtClient         *self,
                                 gpointer             user_data);
 
 /**
+ * clawt_client_request_async_full:
+ * @self: a #ClawtClient
+ * @kind: the request kind
+ * @payload: (transfer full) (nullable): the request body
+ * @timeout_seconds: how long to wait for the answer, or 0 to wait for as
+ *   long as the connection lasts (clawt_client_request_async())
+ * @cancellable: (nullable): ends the request when cancelled
+ * @callback: (scope async): called when the reply arrives, the deadline
+ *   passes, or @cancellable is cancelled
+ * @user_data: data for @callback
+ *
+ * clawt_client_request_async() with an end: past @timeout_seconds the
+ * request fails with %CLAWT_ERROR_TIMEOUT, and once @cancellable is
+ * cancelled with %CLAWT_ERROR_CANCELLED -- either way on this client's
+ * context, and a reply arriving afterwards is dropped.  Whoever holds
+ * what the request carried (a web page holding a password) can let it go
+ * then instead of waiting on a daemon that never answers.
+ *
+ * Since: 0.94.0
+ */
+void clawt_client_request_async_full(ClawtClient         *self,
+                                     const gchar         *kind,
+                                     JsonNode            *payload,
+                                     guint                timeout_seconds,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+
+/**
  * clawt_client_request_finish:
  * @self: a #ClawtClient
  * @result: the #GAsyncResult

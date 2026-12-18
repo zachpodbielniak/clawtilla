@@ -150,16 +150,36 @@ static void handle_disconnect(ClawtClient *self, const gchar *reason);
  * asynchronous one is handed its GTask when the reply lands.
  */
 typedef struct {
-    JsonNode *reply;        /* the whole frame, not just the payload */
-    GError   *error;
-    gboolean  done;
-    GTask    *task;         /* set for an async request */
+    JsonNode     *reply;        /* the whole frame, not just the payload */
+    GError       *error;
+    gboolean      done;
+    GTask        *task;         /* set for an async request */
+
+    /*
+     * An async request with a deadline, or a cancellable that ends it
+     * (clawt_client_request_async_full()): the timer, and the handler
+     * id, both let go with the request.
+     */
+    GSource      *deadline;
+    GCancellable *cancellable;
+    gulong        cancel_id;
 } Pending;
 
 static void
 pending_free(gpointer data)
 {
     Pending *pending = data;
+
+    if (pending->deadline != NULL) {
+        g_source_destroy(pending->deadline);
+        g_source_unref(pending->deadline);
+    }
+
+    /* never from inside the handler: that only ever schedules an idle */
+    if (pending->cancellable != NULL) {
+        g_cancellable_disconnect(pending->cancellable, pending->cancel_id);
+        g_object_unref(pending->cancellable);
+    }
 
     g_clear_pointer(&pending->reply, json_node_unref);
     g_clear_error(&pending->error);
@@ -2007,6 +2027,168 @@ clawt_client_request_async(ClawtClient         *self,
      */
     if (pending->done)
         complete_pending(self, pending->reply);
+}
+
+/*
+ * Ends one async request before its reply: its deadline passed, or its
+ * caller cancelled it.  A reply arriving afterwards finds no waiter and
+ * is dropped, as for a synchronous caller that gave up.
+ */
+typedef struct {
+    GWeakRef  client;
+    gchar    *id;
+    gint      code;
+} PendingEnd;
+
+static void
+pending_end_free(gpointer data)
+{
+    PendingEnd *end = data;
+
+    g_weak_ref_clear(&end->client);
+    g_free(end->id);
+    g_free(end);
+}
+
+static gboolean
+end_pending(gpointer data)
+{
+    PendingEnd *end = data;
+    g_autoptr(ClawtClient) self = g_weak_ref_get(&end->client);
+    Pending *pending;
+    g_autoptr(GTask) task = NULL;
+
+    if (self == NULL)
+        return G_SOURCE_REMOVE;
+
+    pending = g_hash_table_lookup(self->pending, end->id);
+    if (pending == NULL || pending->done || pending->task == NULL)
+        return G_SOURCE_REMOVE;
+
+    pending->done = TRUE;
+
+    /* The timer is the one dispatching, if it was: it goes by itself. */
+    if (end->code == CLAWT_ERROR_TIMEOUT)
+        g_clear_pointer(&pending->deadline, g_source_unref);
+
+    task = g_steal_pointer(&pending->task);
+    g_task_return_new_error(task, CLAWT_ERROR, end->code, "%s",
+                            end->code == CLAWT_ERROR_TIMEOUT
+                                ? "the daemon did not answer in time"
+                                : "the request was cancelled");
+    g_hash_table_remove(self->pending, end->id);
+
+    return G_SOURCE_REMOVE;
+}
+
+static PendingEnd *
+pending_end_new(ClawtClient *self, const gchar *id, gint code)
+{
+    PendingEnd *end = g_new0(PendingEnd, 1);
+
+    g_weak_ref_init(&end->client, self);
+    end->id = g_strdup(id);
+    end->code = code;
+
+    return end;
+}
+
+/*
+ * The cancellable's handler may run on any thread, and must not free
+ * the request it belongs to (that would disconnect it from inside its
+ * own handler): it only schedules the end on the client's context,
+ * for its next iteration.
+ */
+static void
+on_pending_cancelled(GCancellable *cancellable, gpointer user_data)
+{
+    PendingEnd *end = user_data;
+    g_autoptr(ClawtClient) self = g_weak_ref_get(&end->client);
+
+    (void)cancellable;
+
+    if (self == NULL)
+        return;
+
+    /*
+     * An idle, never g_main_context_invoke(): that runs the end at once
+     * when this thread owns the context, and the end frees the request,
+     * which disconnects this very handler -- a deadlock in GCancellable.
+     */
+    {
+        GSource *idle = g_idle_source_new();
+
+        g_source_set_callback(idle, end_pending,
+                              pending_end_new(self, end->id,
+                                              CLAWT_ERROR_CANCELLED),
+                              pending_end_free);
+        g_source_attach(idle, self->context);
+        g_source_unref(idle);
+    }
+}
+
+void
+clawt_client_request_async_full(ClawtClient         *self,
+                                const gchar         *kind,
+                                JsonNode            *payload,
+                                guint                timeout_seconds,
+                                GCancellable        *cancellable,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    g_autofree gchar *id = NULL;
+    g_autoptr(GError) error = NULL;
+    Pending *pending;
+
+    g_return_if_fail(CLAWT_IS_CLIENT(self));
+    g_return_if_fail(kind != NULL);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+
+    /*
+     * The end is ours to say: CLAWT_ERROR_CANCELLED or _TIMEOUT, as
+     * end_pending() returns it, rather than GTask replacing a cancelled
+     * request's error with GIO's own.
+     */
+    g_task_set_check_cancellable(task, FALSE);
+
+    if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+        g_clear_pointer(&payload, json_node_unref);
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
+                                "the request was cancelled");
+        return;
+    }
+
+    pending = begin_request(self, kind, payload, &id, &error);
+
+    if (pending == NULL) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    pending->task = g_object_ref(task);
+
+    if (pending->done) {
+        complete_pending(self, pending->reply);
+        return;
+    }
+
+    if (timeout_seconds > 0) {
+        pending->deadline = g_timeout_source_new_seconds(timeout_seconds);
+        g_source_set_callback(pending->deadline, end_pending,
+                              pending_end_new(self, id, CLAWT_ERROR_TIMEOUT),
+                              pending_end_free);
+        g_source_attach(pending->deadline, self->context);
+    }
+
+    if (cancellable != NULL) {
+        pending->cancellable = g_object_ref(cancellable);
+        pending->cancel_id = g_cancellable_connect(
+            cancellable, G_CALLBACK(on_pending_cancelled),
+            pending_end_new(self, id, CLAWT_ERROR_CANCELLED),
+            pending_end_free);
+    }
 }
 
 JsonNode *
