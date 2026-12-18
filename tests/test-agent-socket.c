@@ -1033,13 +1033,13 @@ inject_card(Fixture *fixture, const gchar *agent_id)
         "{\"id\":\"0f3c1d2e-aaaa-bbbb-cccc-000000000009\",\"state\":\"sas\","
         "\"other_user\":\"@zach:example.org\",\"other_device\":\"DEVXYZ\","
         "\"we_started\":false,"
-        "\"emoji\":[{\"symbol\":\"S1\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S2\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S3\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S4\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S5\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S6\",\"name\":\"Zebrafinch\"},"
-        "{\"symbol\":\"S7\",\"name\":\"Zebrafinch\"}],"
+        "\"emoji\":[{\"symbol\":\"\\ud83d\\udc36\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83d\\udc31\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83e\\udd81\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83d\\udc0e\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83e\\udd84\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83d\\udc37\",\"name\":\"Zebrafinch\"},"
+        "{\"symbol\":\"\\ud83d\\udc18\",\"name\":\"Zebrafinch\"}],"
         "\"decimals\":[4321,8765,9012]}", -1, NULL));
     clawt_daemon_on_matrix_verification(NULL, agent_id,
         json_node_get_object(json_parser_get_root(parser)),

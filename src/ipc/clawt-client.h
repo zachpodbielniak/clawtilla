@@ -340,7 +340,7 @@ void clawt_client_request_async(ClawtClient         *self,
                                 gpointer             user_data);
 
 /**
- * clawt_client_request_async_full:
+ * clawt_client_request_async_full: (finish-func clawt_client_request_finish)
  * @self: a #ClawtClient
  * @kind: the request kind
  * @payload: (transfer full) (nullable): the request body
