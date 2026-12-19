@@ -676,6 +676,34 @@ void clawt_link_send_error(ClawtLink   *self,
                            const gchar *message);
 
 /**
+ * clawt_link_get_queued_bytes:
+ * @self: a #ClawtLink
+ *
+ * Frames are written without blocking: what the agent's socket had no
+ * room for waits, in order, and is drained as the agent reads.
+ *
+ * Returns: the bytes still waiting to be written to the agent
+ */
+gsize clawt_link_get_queued_bytes(ClawtLink *self);
+
+/**
+ * clawt_link_set_write_limits:
+ * @self: a #ClawtLink
+ * @max_queued_bytes: the most that may wait to be written, or 0 for the
+ *   default (32 MiB)
+ * @stall_ms: how long waiting output may go with nothing taken before
+ *   the link is dropped, or 0 for the default (30 seconds)
+ *
+ * The bounds past which an agent that has stopped reading is dropped
+ * rather than allowed to hold the daemon's memory.  For tests, which
+ * cannot wait thirty seconds, and for an embedding host with its own
+ * idea of patience.
+ */
+void clawt_link_set_write_limits(ClawtLink *self,
+                                 gsize      max_queued_bytes,
+                                 guint      stall_ms);
+
+/**
  * clawt_link_ping:
  * @self: a #ClawtLink
  *
