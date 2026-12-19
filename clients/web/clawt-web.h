@@ -444,6 +444,21 @@ void clawt_web_app_add_stream(ClawtWebApp       *self,
  */
 guint clawt_web_app_stream_count(ClawtWebApp *self);
 
+/**
+ * clawt_web_app_verify_settled:
+ * @self: a #ClawtWebApp
+ *
+ * The Matrix verification cards that settled lately, decision id to the
+ * `answer` the daemon settled each with ("" when it gave none), kept
+ * from the `decision.settled` events as they arrive (VENTURE #716).  A
+ * verification card lives in the daemon's memory only and is gone from
+ * `decision.list` once it closes, so these events are the only place a
+ * prompt can learn how one ended.  Bounded to the most recent few.
+ *
+ * Returns: (transfer none): the table
+ */
+GHashTable *clawt_web_app_verify_settled(ClawtWebApp *self);
+
 /* ── Reading a reply ─────────────────────────────────────────────── */
 
 /**

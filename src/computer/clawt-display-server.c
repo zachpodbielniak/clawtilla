@@ -43,6 +43,8 @@
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#elif defined(__FreeBSD__)
+#include <sys/procctl.h>
 #endif
 
 #define START_TIMEOUT_MS   (20000)
@@ -66,6 +68,10 @@ die_with_parent(gpointer user_data)
 
 #if defined(__linux__)
     prctl(PR_SET_PDEATHSIG, SIGTERM);
+#elif defined(__FreeBSD__)
+    int sig = SIGTERM;
+
+    procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &sig);
 #endif
     if (extra != NULL && extra->setup != NULL)
         extra->setup(extra->data);
@@ -80,16 +86,31 @@ die_with_parent(gpointer user_data)
  * thread that ends with the call -- so a server forked there would be
  * sent SIGTERM moments after it started.  Every fork happens here
  * instead, on one thread that lives as long as the process.
+ *
+ * A request is answered one of two ways: a waiting caller is woken on
+ * @cond, and an asynchronous one (VENTURE #599: an agent's libreclaw,
+ * forked without holding the daemon's loop) has its @task returned from
+ * here, which GTask delivers on the caller's context.
  */
 typedef struct {
-    GSubprocessLauncher  *launcher;
-    const gchar * const  *argv;
+    GSubprocessLauncher  *launcher;     /* owned for an async request */
+    gchar               **argv;         /* owned for an async request */
+    ChildSetup            extra;        /* lives until the fork is done */
     GSubprocess          *child;
     GError               *error;
     gboolean              done;
     GMutex                lock;
     GCond                 cond;
+    GTask                *task;         /* NULL: a waiting caller */
 } SpawnRequest;
+
+static void
+spawn_request_free(SpawnRequest *request)
+{
+    g_clear_object(&request->launcher);
+    g_strfreev(request->argv);
+    g_free(request);
+}
 
 static gpointer
 spawner_main(gpointer data)
@@ -101,8 +122,32 @@ spawner_main(gpointer data)
         GSubprocess *child;
         GError *error = NULL;
 
-        child = g_subprocess_launcher_spawnv(request->launcher, request->argv,
-                                             &error);
+        /*
+         * The child setup points into the request, which is alive until
+         * this returns: the child has its own copy of the address space
+         * by the time the pointer is followed.
+         */
+        g_subprocess_launcher_set_child_setup(request->launcher,
+                                              die_with_parent,
+                                              &request->extra, NULL);
+        child = g_subprocess_launcher_spawnv(
+            request->launcher, (const gchar * const *)request->argv, &error);
+
+        /* The launcher must not keep a pointer into the request. */
+        g_subprocess_launcher_set_child_setup(request->launcher, NULL, NULL,
+                                              NULL);
+
+        if (request->task != NULL) {
+            GTask *task = request->task;
+
+            if (child != NULL)
+                g_task_return_pointer(task, child, g_object_unref);
+            else
+                g_task_return_error(task, error);
+            g_object_unref(task);
+            spawn_request_free(request);
+            continue;
+        }
 
         g_mutex_lock(&request->lock);
         request->child = child;
@@ -114,16 +159,11 @@ spawner_main(gpointer data)
     return NULL;
 }
 
-static GSubprocess *
-spawn_lasting_with(GSubprocessLauncher  *launcher,
-                   const gchar * const  *argv,
-                   GSpawnChildSetupFunc  setup,
-                   gpointer              setup_data,
-                   GError              **error)
+/* The spawner's queue, and the thread behind it on first use. */
+static GAsyncQueue *
+spawner_queue(void)
 {
     static GAsyncQueue *queue = NULL;
-    SpawnRequest request = { 0 };
-    ChildSetup extra = { setup, setup_data };
 
     if (g_once_init_enter(&queue)) {
         GAsyncQueue *made = g_async_queue_new();
@@ -133,21 +173,28 @@ spawn_lasting_with(GSubprocessLauncher  *launcher,
         g_once_init_leave(&queue, made);
     }
 
-    /*
-     * @extra lives on this stack frame until the spawn returns, which is
-     * after the fork: the child has its own copy of the address space by
-     * then, so the pointer stays good for it.
-     */
-    g_subprocess_launcher_set_child_setup(launcher, die_with_parent, &extra,
-                                          NULL);
+    return queue;
+}
 
+static GSubprocess *
+spawn_lasting_with(GSubprocessLauncher  *launcher,
+                   const gchar * const  *argv,
+                   GSpawnChildSetupFunc  setup,
+                   gpointer              setup_data,
+                   GError              **error)
+{
+    SpawnRequest request;
+
+    memset(&request, 0, sizeof(request));
     request.launcher = launcher;
-    request.argv = argv;
+    request.argv = (gchar **)argv;
+    request.extra.setup = setup;
+    request.extra.data = setup_data;
     g_mutex_init(&request.lock);
     g_cond_init(&request.cond);
 
     g_mutex_lock(&request.lock);
-    g_async_queue_push(queue, &request);
+    g_async_queue_push(spawner_queue(), &request);
     while (!request.done)
         g_cond_wait(&request.cond, &request.lock);
     g_mutex_unlock(&request.lock);
@@ -155,12 +202,60 @@ spawn_lasting_with(GSubprocessLauncher  *launcher,
     g_mutex_clear(&request.lock);
     g_cond_clear(&request.cond);
 
-    /* The launcher must not keep a pointer into this frame. */
-    g_subprocess_launcher_set_child_setup(launcher, NULL, NULL, NULL);
-
     if (request.error != NULL)
         g_propagate_error(error, request.error);
     return request.child;
+}
+
+GSubprocess *
+clawt_display_spawn_lasting_full(GSubprocessLauncher  *launcher,
+                                 const gchar * const  *argv,
+                                 GSpawnChildSetupFunc  child_setup,
+                                 gpointer              child_setup_data,
+                                 GError              **error)
+{
+    g_return_val_if_fail(G_IS_SUBPROCESS_LAUNCHER(launcher), NULL);
+    g_return_val_if_fail(argv != NULL && argv[0] != NULL, NULL);
+
+    return spawn_lasting_with(launcher, argv, child_setup, child_setup_data,
+                              error);
+}
+
+void
+clawt_display_spawn_lasting_async(GSubprocessLauncher  *launcher,
+                                  const gchar * const  *argv,
+                                  GSpawnChildSetupFunc  child_setup,
+                                  gpointer              child_setup_data,
+                                  GCancellable         *cancellable,
+                                  GAsyncReadyCallback   callback,
+                                  gpointer              user_data)
+{
+    SpawnRequest *request;
+    GTask *task;
+
+    g_return_if_fail(G_IS_SUBPROCESS_LAUNCHER(launcher));
+    g_return_if_fail(argv != NULL && argv[0] != NULL);
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_display_spawn_lasting_async);
+
+    request = g_new0(SpawnRequest, 1);
+    request->launcher = g_object_ref(launcher);
+    request->argv = g_strdupv((gchar **)argv);
+    request->extra.setup = child_setup;
+    request->extra.data = child_setup_data;
+    request->task = task;
+
+    g_async_queue_push(spawner_queue(), request);
+}
+
+GSubprocess *
+clawt_display_spawn_lasting_finish(GAsyncResult  *result,
+                                   GError       **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 GSubprocess *

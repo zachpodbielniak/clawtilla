@@ -69,6 +69,12 @@ cd clawtilla
 make
 #+end_src
 
+A plain =make= builds the =libreclaw= executable with the encrypted Matrix
+channel (matrix-glib) since 0.94.0, which needs Rust and SQLCipher at build
+time: =rust cargo sqlcipher-devel libsecret-devel openssl-devel= on Fedora.
+=make= says which are missing before it builds anything; =make MATRIX_GLIB=0=
+leaves the channel out.
+
 #+begin_src bash
 ./build/release/clawtilla --generate-config > ~/.clawtilla/config.yaml
 ./build/release/clawtillad --foreground

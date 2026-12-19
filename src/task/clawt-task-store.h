@@ -544,8 +544,12 @@ void clawt_venture_outbox_row_free(ClawtVentureOutboxRow *row);
  * @version: the ticket's version after the mirror's last write
  * @snapshot: (nullable): the mirror-owned fields as the mirror last
  *   wrote them, a JSON object -- its write receipt
- * @state: `synced`, `skipped` (not mirrored, and @reason says why) or
- *   `dead` (the mirror gave up; @reason says why)
+ * @state: `synced`, `bind` (%CLAWT_VENTURE_REF_BIND: @ticket_id is an
+ *   existing ticket the task was delegated to do, not yet read),
+ *   `unbound` (%CLAWT_VENTURE_REF_UNBOUND: that ticket could not be taken
+ *   over, and @reason says why), `skipped`
+ *   (not mirrored, and @reason says why) or `dead` (the mirror gave up;
+ *   @reason says why)
  * @reason: (nullable): why, for `skipped` and `dead`
  * @url: (nullable): the ticket's page
  * @updated_at: when the ref was last written
@@ -564,6 +568,25 @@ typedef struct {
     gchar  *url;
     gint64  updated_at;
 } ClawtVentureRef;
+
+/**
+ * CLAWT_VENTURE_REF_BIND:
+ *
+ * The #ClawtVentureRef state of a task bound to an existing ticket by
+ * `ticket` on clawtilla_delegate: the mirror reads that ticket and takes
+ * it over rather than filing one, then the ref is `synced`.
+ */
+#define CLAWT_VENTURE_REF_BIND "bind"
+
+/**
+ * CLAWT_VENTURE_REF_UNBOUND:
+ *
+ * The #ClawtVentureRef state of a task whose named ticket could not be
+ * taken over (not there, another's, or the delegation was refused).
+ * Final: nothing is filed in its place, since a new ticket is the
+ * duplicate naming one was meant to prevent.
+ */
+#define CLAWT_VENTURE_REF_UNBOUND "unbound"
 
 /**
  * clawt_venture_ref_free: (skip)
@@ -813,6 +836,22 @@ GHashTable *clawt_task_store_venture_live_tickets(ClawtTaskStore *self);
  */
 gchar *clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
                                                 gint64          ticket_id);
+
+/**
+ * clawt_task_store_venture_open_task_for_ticket:
+ * @self: a #ClawtTaskStore
+ * @ticket_id: a VENTURE ticket
+ *
+ * Like clawt_task_store_venture_task_for_ticket(), but only a task that
+ * has not finished.  A ref outlives its task, so a ticket put back to
+ * todo after its task ended still has one; this is the question intake
+ * asks, and it answers %NULL for that ticket.
+ *
+ * Returns: (transfer full) (nullable): the unfinished task mirrored as
+ *   it, or %NULL
+ */
+gchar *clawt_task_store_venture_open_task_for_ticket(ClawtTaskStore *self,
+                                                     gint64          ticket_id);
 
 /**
  * clawt_task_store_note:

@@ -885,6 +885,53 @@ done:
     return TRUE;
 }
 
+gchar *
+clawt_skill_provision_warnings_unsaid(const gchar *agent_id,
+                                      GPtrArray   *warnings)
+{
+    static GMutex lock;
+    static GHashTable *said = NULL;   /* "agent\nwarning", process-wide */
+    GString *line = NULL;
+    guint i;
+
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    if (warnings == NULL || warnings->len == 0)
+        return NULL;
+
+    /* any thread: provisioning runs on the store writer */
+    g_mutex_lock(&lock);
+    if (said == NULL)
+        said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
+    for (i = 0; i < warnings->len; i++) {
+        const gchar *warning = g_ptr_array_index(warnings, i);
+        gchar *key = g_strconcat(agent_id, "\n", warning, NULL);
+
+        if (g_hash_table_contains(said, key)) {
+            g_free(key);
+            continue;
+        }
+        g_hash_table_add(said, key);
+
+        if (line == NULL)
+            line = g_string_new(NULL);
+        else
+            g_string_append(line, "; ");
+        g_string_append(line, warning);
+    }
+    g_mutex_unlock(&lock);
+
+    if (line == NULL)
+        return NULL;
+
+    g_string_prepend(line, ": ");
+    g_string_prepend(line, agent_id);
+    g_string_prepend(line, "skills: ");
+
+    return g_string_free(line, FALSE);
+}
+
 gboolean
 clawt_skill_provision(ClawtConfig        *config,
                       ClawtAgentConfig   *agent,

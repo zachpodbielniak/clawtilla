@@ -806,6 +806,91 @@ clawt_web_app_stream_count(ClawtWebApp *self)
     return self->streams->len;
 }
 
+/* ── Matrix verification prompts ─────────────────────────────────── */
+
+/* How many settled verification cards are remembered for the prompts. */
+#define WEB_VERIFY_SETTLED_MAX (64)
+
+typedef struct {
+    GHashTable *answers;   /* decision id -> answer, both owned */
+    GQueue     *order;     /* decision ids, oldest first, borrowed */
+} VerifySettled;
+
+static void
+verify_settled_free(gpointer data)
+{
+    VerifySettled *settled = data;
+
+    g_queue_free(settled->order);
+    g_hash_table_unref(settled->answers);
+    g_free(settled);
+}
+
+static VerifySettled *
+verify_settled_of(ClawtWebApp *self)
+{
+    VerifySettled *settled = g_object_get_data(G_OBJECT(self),
+                                               "verify-settled");
+
+    if (settled == NULL) {
+        settled = g_new0(VerifySettled, 1);
+        settled->answers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_free);
+        settled->order = g_queue_new();
+        g_object_set_data_full(G_OBJECT(self), "verify-settled", settled,
+                               verify_settled_free);
+    }
+
+    return settled;
+}
+
+GHashTable *
+clawt_web_app_verify_settled(ClawtWebApp *self)
+{
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
+
+    return verify_settled_of(self)->answers;
+}
+
+/*
+ * Whether @event moves a Matrix verification card, and so every page's
+ * prompt slot should look again (VENTURE #716).  A settled one's answer
+ * is kept: the card is gone from decision.list the moment it closes, and
+ * "Verified" versus "Cancelled" is only ever said in this event.
+ * Nothing is asked of the daemon here -- the slot asks, from its own
+ * request, as every other fragment does.
+ */
+static gboolean
+note_verify_event(ClawtWebApp *self, ClawtEvent *event, const gchar *kind)
+{
+    const gchar *decision = clawt_event_get_detail(event, "decision");
+    VerifySettled *settled;
+    gchar *key;
+
+    if (kind == NULL || !g_str_has_prefix(kind, "decision.") ||
+        !clawt_verify_decision_id_is_one(decision))
+        return FALSE;
+
+    if (g_strcmp0(kind, "decision.settled") != 0)
+        return TRUE;
+
+    settled = verify_settled_of(self);
+
+    if (!g_hash_table_contains(settled->answers, decision)) {
+        key = g_strdup(decision);
+        g_queue_push_tail(settled->order, key);
+        g_hash_table_insert(settled->answers, key, g_strdup(
+            clawt_event_get_detail(event, "answer") != NULL
+                ? clawt_event_get_detail(event, "answer") : ""));
+    }
+
+    while (g_queue_get_length(settled->order) > WEB_VERIFY_SETTLED_MAX)
+        g_hash_table_remove(settled->answers,
+                            g_queue_pop_head(settled->order));
+
+    return TRUE;
+}
+
 /*
  * Whether @kind moves what the Spend page draws: a turn's cost, and
  * anything usage.* or spending.* (docs/spending.org, "Live updates").
@@ -837,9 +922,12 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     ClawtWebApp *self = user_data;
     const gchar *kind = clawt_event_get_kind(event);
     const gchar *subject = clawt_event_get_subject(event);
+    gboolean verify;
     guint i;
 
     (void)client;
+
+    verify = note_verify_event(self, event, kind);
 
     /*
      * A message in somebody's conversation with an agent, in a
@@ -965,6 +1053,17 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
         htmx_sse_connection_send_event(connection, kind,
                                        subject != NULL ? subject : "", NULL);
+
+        /*
+         * The Matrix verification prompt's slot listens for `verify`:
+         * undotted for the reason `step` is, and not the `fleet`
+         * umbrella, which would have every page ask decision.list on
+         * every step of every turn (VENTURE #716).
+         */
+        if (verify)
+            htmx_sse_connection_send_event(connection, "verify",
+                                           subject != NULL ? subject : "",
+                                           NULL);
 
         /*
          * session.created and the rest have a dot, and a dot in an

@@ -130,6 +130,7 @@ typedef struct {
     gchar *device_id;
     gchar *name;
     gchar *agent_id;
+    gchar *previous_path;
     gint64 expires_at;
 } MatrixStoreJob;
 
@@ -531,6 +532,7 @@ matrix_store_job_free(gpointer data)
     g_free(job->device_id);
     g_free(job->name);
     g_free(job->agent_id);
+    g_free(job->previous_path);
     g_free(job);
 }
 
@@ -620,7 +622,29 @@ matrix_store_thread(GTask *task, gpointer source, gpointer data,
 
         side_path = g_strdup_printf("%s.refresh", job->token_path);
         had_previous = g_file_get_contents(job->token_path, &previous,
-                                           &previous_len, NULL);
+                                           &previous_len, &step_error);
+
+        /*
+         * Only a file that is not there is "no previous file". Any other
+         * failure to read it (EACCES, EIO) was taken for that too, and a
+         * later failure then rolled back by unlinking a credential that
+         * was never read: the previous login, gone. Nothing is written
+         * when what would be put back is unknown.
+         */
+        if (!had_previous &&
+            !g_error_matches(step_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            g_autofree gchar *base = g_path_get_basename(job->token_path);
+
+            g_mutex_unlock(&matrix_file_lock);
+            g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                    "%s could not be read (%s), so the new "
+                                    "login was not stored", base,
+                                    step_error->message);
+            g_clear_error(&step_error);
+            return;
+        }
+
+        g_clear_error(&step_error);
 
         if (!clawt_write_file_atomic(job->token_path, job->access_token, -1,
                                      0600, FALSE, &error)) {
@@ -678,6 +702,57 @@ matrix_store_thread(GTask *task, gpointer source, gpointer data,
     }
 
     g_task_return_boolean(task, TRUE);
+}
+
+static gchar *matrix_token_path(ClawtConfig *config, ClawtSecretRef *ref);
+
+/*
+ * One part of a token file name. Lower-case letters, digits, '.' and
+ * '_' stand for themselves; every other byte is %XX in upper-case hex.
+ * '-' is escaped because it joins the parts, '%' because it starts an
+ * escape, '/' and a backslash because they would leave the 0700 directory,
+ * and upper case so two names that differ only in case cannot meet on a
+ * case-folding secrets.dir.
+ */
+static void
+token_part_escape(GString *out, const gchar *part)
+{
+    const guchar *p;
+
+    for (p = (const guchar *)part; *p != '\0'; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+            *p == '.' || *p == '_')
+            g_string_append_c(out, (gchar)*p);
+        else
+            g_string_append_printf(out, "%%%02X", (guint)*p);
+    }
+}
+
+gchar *
+clawt_daemon_matrix_token_file_name(const gchar *name, const gchar *agent_id)
+{
+    GString *out;
+
+    /*
+     * The parts were joined with '-' and only separators folded to '_',
+     * so integration ops with agent team-a and integration ops-team with
+     * agent a were one file, ops-team-a-matrix-token: one sign-in wrote
+     * over the other's token and its .refresh sidecar, and an agent
+     * acted as the wrong Matrix account (VENTURE #604). Escaped, a '-'
+     * in the name can only be the join. A name with nothing to escape
+     * keeps the file name it always had.
+     */
+    out = g_string_new(NULL);
+    token_part_escape(out, name != NULL ? name : "");
+
+    if (agent_id != NULL) {
+        g_string_append_c(out, '-');
+        token_part_escape(out, agent_id);
+    }
+
+    g_string_append(out, "-matrix-token");
+
+    return g_string_free(out, FALSE);
 }
 
 void
@@ -741,15 +816,7 @@ clawt_daemon_matrix_store_async(ClawtDaemon *self, const gchar *name,
     job->client_id = g_strdup(client_id);
     job->issuer = g_strdup(issuer);
     job->expires_at = session->expires_at;
-    /*
-     * Folded the way a password login folds the name: an integration
-     * name comes from a file somebody edits, and a separator in it would
-     * put the token outside the 0700 directory.
-     */
-    job->file_name = (agent_id != NULL)
-        ? g_strdup_printf("%s-%s-matrix-token", name, agent_id)
-        : g_strdup_printf("%s-matrix-token", name);
-    g_strdelimit(job->file_name, "/\\ \t", '_');
+    job->file_name = clawt_daemon_matrix_token_file_name(name, agent_id);
     job->token_path = g_build_filename(job->secrets_dir, job->file_name,
                                        NULL);
     g_task_set_task_data(task, job, matrix_store_job_free);
@@ -769,6 +836,7 @@ static gboolean
 matrix_store_apply(ClawtDaemon *self, MatrixStoreJob *job, GError **error)
 {
     ClawtIntegrationConfig *instance;
+    g_autoptr(ClawtSecretRef) previous = NULL;
 
     instance = clawt_config_get_integration(self->config, job->name);
 
@@ -777,6 +845,31 @@ matrix_store_apply(ClawtDaemon *self, MatrixStoreJob *job, GError **error)
                             "that integration was removed while signing in");
         return FALSE;
     }
+
+    /*
+     * The same for the agent. Removing it while its sign-in was being
+     * written ran the agent's forget before these files existed; naming
+     * them now left a token on disk and an override for an agent that
+     * is gone. Failing here sends the files the same way as above. The
+     * config is asked, not the manager: it is what the forget and the
+     * refresh read to decide whose file is whose.
+     */
+    if (job->agent_id != NULL &&
+        clawt_config_get_agent(self->config, job->agent_id) == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                            "that agent was removed while signing in");
+        return FALSE;
+    }
+
+    /*
+     * What this pair named before. A file from an older name scheme
+     * (VENTURE #604) is not this login's any more once the config names
+     * the new one; the caller forgets it unless something still names it.
+     */
+    previous = clawt_integration_config_get_secret(instance, job->agent_id,
+                                                   "access_token");
+    g_free(job->previous_path);
+    job->previous_path = matrix_token_path(self->config, previous);
 
     clawt_integration_config_set_string(instance, job->agent_id, "homeserver",
                                         job->homeserver);
@@ -847,6 +940,29 @@ clawt_daemon_matrix_store_finish(GAsyncResult *result, gchar **user_id_out,
         written[2] = NULL;
         clawt_daemon_matrix_forget_async(self, written);
         return FALSE;
+    }
+
+    /*
+     * The file this pair named before, when it is not the one just
+     * written: forget it, and the forget keeps it if anything else in
+     * the config still names it. An agent with no override reads the
+     * integration's own file, which the integration still names.
+     */
+    if (job->previous_path != NULL) {
+        g_autofree gchar *was = g_canonicalize_filename(job->previous_path,
+                                                        NULL);
+        g_autofree gchar *now = g_canonicalize_filename(job->token_path,
+                                                        NULL);
+
+        if (g_strcmp0(was, now) != 0) {
+            g_autofree gchar *side = g_strdup_printf("%s.refresh", was);
+            const gchar *stale[3];
+
+            stale[0] = was;
+            stale[1] = side;
+            stale[2] = NULL;
+            clawt_daemon_matrix_forget_async(self, stale);
+        }
     }
 
     if (user_id_out != NULL)
@@ -2447,6 +2563,7 @@ matrix_configured_access_paths(ClawtDaemon *self)
 typedef struct {
     gchar  *secrets_dir;
     gchar **paths;
+    gchar **keep;
 } MatrixForgetJob;
 
 static void
@@ -2456,6 +2573,7 @@ forget_job_free(gpointer data)
 
     g_free(job->secrets_dir);
     g_strfreev(job->paths);
+    g_strfreev(job->keep);
     g_free(job);
 }
 
@@ -2468,7 +2586,8 @@ forget_thread(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
     clawt_daemon_matrix_forget_files(job->secrets_dir,
-                                     (const gchar *const *)job->paths);
+                                     (const gchar *const *)job->paths,
+                                     (const gchar *const *)job->keep);
     g_task_return_boolean(task, TRUE);
 }
 
@@ -2529,9 +2648,40 @@ matrix_forget_allowed(const gchar *secrets_real, const gchar *path)
     return same;
 }
 
+/*
+ * TRUE when @st is the file one of @keep names, by device and inode.
+ * The daemon context compared the names as text, and two spellings of
+ * one file passed that: /home is a link to /var/home on Immutablue, so
+ * a hand-written absolute locator could name the file another way, and
+ * on a case-folding secrets.dir Home-matrix-token is home-matrix-token.
+ * Remove then deleted a credential that was still in use. A kept path
+ * that cannot be stat()ed keeps nothing; there is no file to protect.
+ */
+static gboolean
+matrix_forget_kept(const GStatBuf *st, const gchar *const *keep)
+{
+    guint i;
+
+    if (keep == NULL)
+        return FALSE;
+
+    for (i = 0; keep[i] != NULL; i++) {
+        GStatBuf other;
+
+        if (g_stat(keep[i], &other) != 0)
+            continue;
+
+        if (other.st_dev == st->st_dev && other.st_ino == st->st_ino)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 void
 clawt_daemon_matrix_forget_files(const gchar *secrets_dir,
-                                 const gchar *const *paths)
+                                 const gchar *const *paths,
+                                 const gchar *const *keep)
 {
     gchar *secrets_real;
     guint i;
@@ -2552,6 +2702,17 @@ clawt_daemon_matrix_forget_files(const gchar *secrets_dir,
 
         if (!matrix_forget_allowed(secrets_real, paths[i]))
             continue;
+
+        /* A sidecar is judged by its access file, as on the context. */
+        {
+            g_autofree gchar *access = g_str_has_suffix(paths[i], ".refresh")
+                ? g_strndup(paths[i], strlen(paths[i]) - strlen(".refresh"))
+                : g_strdup(paths[i]);
+            GStatBuf st;
+
+            if (g_lstat(access, &st) == 0 && matrix_forget_kept(&st, keep))
+                continue;
+        }
 
         if (g_unlink(paths[i]) != 0 && errno != ENOENT)
             g_warning("matrix forget: %s was not removed (%s)", paths[i],
@@ -2622,6 +2783,15 @@ clawt_daemon_matrix_forget_async(ClawtDaemon *self, const gchar *const *paths)
     job = g_new0(MatrixForgetJob, 1);
     job->secrets_dir = g_steal_pointer(&secrets);
     job->paths = (gchar **)g_ptr_array_free(keep, FALSE);
+    job->keep = (gchar **)g_hash_table_get_keys_as_array(named, NULL);
+
+    /* The array borrowed the set's keys; the job owns copies. */
+    {
+        gchar **borrowed = job->keep;
+
+        job->keep = g_strdupv(borrowed);
+        g_free(borrowed);
+    }
     task = g_task_new(NULL, NULL, NULL, NULL);
     g_task_set_task_data(task, job, forget_job_free);
     g_task_run_in_thread(task, forget_thread);

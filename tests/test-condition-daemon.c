@@ -1486,6 +1486,13 @@ wait_for_process(
  * test's answer is handed back after the daemon has been freed and
  * touches only the runner, which its task holds, and the reply it
  * holds.
+ *
+ * Its bounds are wall-clock -- the stop under four seconds, the drain's
+ * five before it warns, the sleep seen within ten -- and a loaded
+ * machine breaks them: it aborted in the parallel suite and passed
+ * alone every time (VENTURE #497).  So it runs alone after the rest.
+ *
+ * clawt-test: serial /condition-daemon/test-shutdown
  */
 static void
 test_routine_test_survives_shutdown(void)

@@ -38,6 +38,26 @@
 G_BEGIN_DECLS
 
 /*
+ * clawt_mailbox_new_on_context:
+ * @agent_id: the agent this belongs to
+ * @db_path: where to keep the queue
+ * @context: (nullable): the context its answers arrive on, or %NULL for
+ *   the calling thread's
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_mailbox_new(), safe to call on a thread that is not the one
+ * that will use the mailbox: the fleet's mailboxes are opened side by
+ * side on worker threads while a daemon starts (VENTURE #718), and a
+ * mailbox remembers the thread-default context it was made on.
+ *
+ * Returns: (transfer full) (nullable): the mailbox, or %NULL
+ */
+ClawtMailbox *clawt_mailbox_new_on_context(const gchar   *agent_id,
+                                           const gchar   *db_path,
+                                           GMainContext  *context,
+                                           GError       **error);
+
+/*
  * clawt_mailbox_post_held:
  * @self: a #ClawtMailbox
  * @item: (transfer none): the message

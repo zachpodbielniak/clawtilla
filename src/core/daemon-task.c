@@ -1980,18 +1980,21 @@ clawt_daemon_tasks_setup(
 		g_message("tasks: %u restored from %s", loaded, path);
 
 	/*
-	 * Each project's month, read now while nothing is served, so a
-	 * delegation never waits on the ledgers for it (VENTURE #242).
+	 * Each project's month, read on a worker before any agent is
+	 * started, so a delegation never waits on the ledgers for it
+	 * (VENTURE #242) and the start does not either (VENTURE #718).
 	 */
 	{
 		g_autoptr(GPtrArray) projects = clawt_config_get_projects(
 			self->config);
+		g_autoptr(GPtrArray) ids = g_ptr_array_new();
 		guint p;
 
 		for (p = 0; projects != NULL && p < projects->len; p++)
-			clawt_daemon_project_prime_spend(
-				self, ((ClawtProjectSpec *)g_ptr_array_index(
-					projects, p))->id, now);
+			g_ptr_array_add(ids, ((ClawtProjectSpec *)
+				g_ptr_array_index(projects, p))->id);
+
+		clawt_daemon_project_prime_spend(self, ids, now);
 	}
 
 	/*

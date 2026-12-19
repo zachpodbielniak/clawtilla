@@ -244,6 +244,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/decision/clawt-decision.h \
 	$(SRCDIR)/decision/clawt-decision-store.h \
 	$(SRCDIR)/decision/clawt-decision-view.h \
+	$(SRCDIR)/decision/clawt-verify-prompt.h \
 	$(SRCDIR)/chat/clawt-attachment.h \
 	$(SRCDIR)/chat/clawt-preamble.h \
 	$(SRCDIR)/chat/clawt-merge.h \
@@ -354,6 +355,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
 	$(SRCDIR)/clawt-store-writer.c \
+	$(SRCDIR)/clawt-log-queue.c \
 	$(SRCDIR)/clawt-backup.c \
 	$(SRCDIR)/clawt-qr.c \
 	$(SRCDIR)/config/clawt-config-schema.c \
@@ -595,6 +597,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/decision/clawt-decision.c \
 	$(SRCDIR)/decision/clawt-decision-store.c \
 	$(SRCDIR)/decision/clawt-decision-view.c \
+	$(SRCDIR)/decision/clawt-verify-prompt.c \
 	$(SRCDIR)/chat/clawt-attachment.c \
 	$(SRCDIR)/chat/clawt-preamble.c \
 	$(SRCDIR)/chat/clawt-merge.c \
@@ -806,14 +809,25 @@ check-submodules:
 # changes, every dep is cleaned first.  Written only after the build
 # succeeded.  See tools/clawt-deps-stamp.sh.
 #
-# MATRIX_GLIB (config.mk) is passed down: with 1, libreclaw also builds
+# MATRIX_GLIB (config.mk, 1 by default) is passed down: with 1, libreclaw also builds
 # matrix-glib and links the encrypted Matrix channel into its *executable*
 # -- the one the process runtime runs -- and nothing of it into liblc,
 # which is all clawtillad links (tests/test-clawtillad-no-matrix-glib.sh).
 # The flag is part of the stamp (DEPS_FLAGS), because libreclaw's own
 # build would keep the executable it built under the other setting.
-.PHONY: deps  ## Build deps/libreclaw and its bundled dependencies (MATRIX_GLIB=1: also matrix-glib)
-deps:
+#
+# MATRIX_GLIB=1 is the default since 0.94.0 (VENTURE #717), which made
+# cargo, rustc, SQLCipher, libsecret and OpenSSL build dependencies of a
+# plain `make`.  matrix-deps-check refuses before anything is cleaned or
+# built when one is missing, naming its package and MATRIX_GLIB=0 --
+# otherwise the first sign was a pkg-config or cargo error a minute in,
+# three sub-makes down.
+.PHONY: matrix-deps-check  ## Check the encrypted Matrix channel's build dependencies (MATRIX_GLIB=1)
+matrix-deps-check:
+	@$(if $(filter 1,$(MATRIX_GLIB)),bash $(TOOLSDIR)/clawt-matrix-deps-check.sh,:)
+
+.PHONY: deps  ## Build deps/libreclaw and its bundled dependencies (MATRIX_GLIB=1, the default: also matrix-glib)
+deps: matrix-deps-check
 	@echo "Building libreclaw and its dependencies..."
 	@CLAWT_DEPS_FLAGS="$(DEPS_FLAGS)" bash $(TOOLSDIR)/clawt-deps-stamp.sh check $(LIBRECLAW_DIR) $(DEPS_STAMP) || \
 		$(MAKE) --no-print-directory clean-deps
@@ -993,6 +1007,12 @@ $(OUTDIR)/tests/test-routine-cli: $(CLI_SRCDIR)/routine.c \
         $(CLI_SRCDIR)/routine.h
 $(OUTDIR)/tests/test-routine-cli: CFLAGS += -I$(CLI_SRCDIR)
 
+# test-matrix-verify.c #includes clients/cli/matrix-verify.c, to run
+# `matrix verify --wait`'s follow against the daemon (VENTURE #716).
+$(OUTDIR)/tests/test-matrix-verify: $(CLI_SRCDIR)/matrix-verify.c \
+        $(CLI_SRCDIR)/matrix-verify.h
+$(OUTDIR)/tests/test-matrix-verify: CFLAGS += -I$(CLI_SRCDIR)
+
 # The libregnum-linked tests compile the whole client except main.c into
 # themselves: they build pages against a canvas with no window, which is
 # the client's own code and not a copy of it.  The client's shared code
@@ -1062,6 +1082,14 @@ $(OUTDIR)/tests/test-web-fleet: $(WEB_SRCDIR)/web-fleet.c \
 $(OUTDIR)/tests/test-web-matrix-verify: $(WEB_SRCDIR)/web-matrix-verify.c \
                                 $(WEB_SRCDIR)/web-fleet.c \
                                 $(WEB_SRCDIR)/web-spend.c \
+                                $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                                $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
+                                $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
+                                $(WEB_SRCDIR)/clawt-web.h
+
+# test-web-verify-prompt.c #includes the Matrix verification prompt and
+# what it is drawn with (VENTURE #716).
+$(OUTDIR)/tests/test-web-verify-prompt: $(WEB_SRCDIR)/web-verify-prompt.c \
                                 $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
                                 $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
                                 $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
@@ -1749,7 +1777,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1795,6 +1823,27 @@ $(OUTDIR)/test-gtk-measure: tests/integration/test-gtk-measure.c $(GTK_SOURCES) 
 
 test-gtk-measure: $(OUTDIR)/test-gtk-measure
 	$(OUTDIR)/test-gtk-measure
+
+# Closing the editor while a Matrix sign-in waits (#628): a display and
+# ASAN=1; the test runs its own fake daemon.  Leak detection is off for
+# this one binary: GTK's process-lifetime caches are not what it tests,
+# a use-after-free is, and ASan reports that regardless.
+$(OUTDIR)/test-gtk-matrix-sign-in: tests/integration/test-gtk-matrix-sign-in.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-prefs-integrations.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-matrix-sign-in: $(OUTDIR)/test-gtk-matrix-sign-in
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-matrix-sign-in
+
+# The Matrix verification dialog (#716): a display; its own fake daemon.
+$(OUTDIR)/test-gtk-verify-prompt: tests/integration/test-gtk-verify-prompt.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-verify-prompt.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-verify-prompt: $(OUTDIR)/test-gtk-verify-prompt
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-verify-prompt
 else
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2

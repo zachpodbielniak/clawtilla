@@ -26,15 +26,22 @@ static GCond        store_idle;
 static guint        store_pending = 0;
 static guint        store_delay_ms = 0;
 static GThread     *store_thread = NULL;   /* set by the writer itself */
+static guint        store_flush_limit_s = 0;   /* 0: a flush waits for ever */
+static guint64      store_completed = 0;       /* jobs run, ever */
+static gboolean     store_gave_up = FALSE;     /* a bounded flush ran out... */
+static guint64      store_gave_up_at = 0;      /* ...with this many run */
 
-/* One less outstanding; the last one wakes a flush. */
+/*
+ * One less outstanding.  Every one wakes the flushes, not just the
+ * last: a bounded flush (VENTURE #719) needs to see the writer moving.
+ */
 static void
 store_done(void)
 {
 	g_mutex_lock(&store_lock);
 	store_pending--;
-	if (store_pending == 0)
-		g_cond_broadcast(&store_idle);
+	store_completed++;
+	g_cond_broadcast(&store_idle);
 	g_mutex_unlock(&store_lock);
 }
 
@@ -210,8 +217,61 @@ clawt_store_writer_flush(void)
 	g_return_if_fail(!clawt_store_writer_is_current());
 
 	g_mutex_lock(&store_lock);
-	while (store_pending > 0)
-		g_cond_wait(&store_idle, &store_lock);
+
+	if (store_flush_limit_s == 0) {
+		while (store_pending > 0)
+			g_cond_wait(&store_idle, &store_lock);
+		g_mutex_unlock(&store_lock);
+		return;
+	}
+
+	/*
+	 * Bounded (VENTURE #719).  Still stuck on the job an earlier flush
+	 * gave up on: no second wait for the same job.
+	 */
+	if (store_pending > 0 && store_gave_up &&
+	    store_completed == store_gave_up_at) {
+		g_mutex_unlock(&store_lock);
+		return;
+	}
+
+	{
+		gint64 deadline = g_get_monotonic_time() +
+		                  (gint64)store_flush_limit_s * G_USEC_PER_SEC;
+		guint pending;
+
+		while (store_pending > 0) {
+			if (!g_cond_wait_until(&store_idle, &store_lock, deadline))
+				break;
+		}
+
+		if (store_pending == 0) {
+			store_gave_up = FALSE;
+			g_mutex_unlock(&store_lock);
+			return;
+		}
+
+		store_gave_up = TRUE;
+		store_gave_up_at = store_completed;
+		pending = store_pending;
+		g_mutex_unlock(&store_lock);
+
+		/* through the log queue in clawtillad, so this cannot block too */
+		g_warning("store: %u write%s still queued after %u s; not waiting "
+		          "any longer -- what %s not written is lost, as in a "
+		          "crash", pending, pending == 1 ? "" : "s",
+		          store_flush_limit_s, pending == 1 ? "it held is" :
+		          "they held are");
+	}
+}
+
+void
+clawt_store_writer_set_flush_limit(
+	guint seconds
+){
+	g_mutex_lock(&store_lock);
+	store_flush_limit_s = seconds;
+	store_gave_up = FALSE;
 	g_mutex_unlock(&store_lock);
 }
 

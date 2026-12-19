@@ -109,4 +109,42 @@ gboolean clawt_matrix_state_forget(const gchar  *libreclaw,
                                    guint         timeout_seconds,
                                    GError      **error);
 
+/**
+ * clawt_libreclaw_has_matrix_glib:
+ * @libreclaw: the libreclaw executable an agent would run
+ * @out_has: (out): whether it has the matrix-glib channel, when this
+ *   returns %TRUE
+ * @error: (nullable): return location for an error
+ *
+ * Whether a libreclaw executable was built with the encrypted Matrix
+ * channel (`MATRIX_GLIB=1`, the default since 0.94.0), read from the
+ * file rather than by running it.
+ *
+ * A libreclaw built without the channel starts an agent whose Matrix
+ * integration says `backend: matrix-glib` or `encryption: true`, refuses
+ * the channel and runs on without its rooms -- an agent that looks
+ * configured and hears nothing (VENTURE #717).  The answer comes from
+ * the binary's text: only a build with the channel dispatches the
+ * `matrix-forget` subcommand, which clawt_matrix_state_forget() already
+ * depends on, so the word is in the file exactly when the channel is.
+ * tests/test-matrix-state.c pins that against the libreclaw this tree
+ * built, in whichever setting it was built.
+ *
+ * Two answers are kept apart, as they must be: %TRUE with @out_has set
+ * is "it said", and %FALSE with @error set is "it did not say" -- a file
+ * that is missing or unreadable.  A caller that refuses something on
+ * this refuses only on the first.
+ *
+ * Remembered per path, and read again when the file's identity, size or
+ * modification time changes, so a rebuild in place is noticed.  Reads
+ * the file once per build of it, mapped: safe from any thread.
+ *
+ * Since: 0.94.0
+ *
+ * Returns: %TRUE when @out_has holds the answer
+ */
+gboolean clawt_libreclaw_has_matrix_glib(const gchar  *libreclaw,
+                                         gboolean     *out_has,
+                                         GError      **error);
+
 G_END_DECLS

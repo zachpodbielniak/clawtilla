@@ -2035,9 +2035,11 @@ clawt_client_request_async(ClawtClient         *self,
  * is dropped, as for a synchronous caller that gave up.
  */
 typedef struct {
-    GWeakRef  client;
-    gchar    *id;
-    gint      code;
+    gatomicrefcount  refs;
+    GWeakRef         client;
+    GMainContext    *context;   /* the client's, so a cancel needs no client */
+    gchar           *id;
+    gint             code;
 } PendingEnd;
 
 static void
@@ -2045,9 +2047,22 @@ pending_end_free(gpointer data)
 {
     PendingEnd *end = data;
 
+    if (!g_atomic_ref_count_dec(&end->refs))
+        return;
+
     g_weak_ref_clear(&end->client);
+    if (end->context != NULL)
+        g_main_context_unref(end->context);
     g_free(end->id);
     g_free(end);
+}
+
+static PendingEnd *
+pending_end_ref(PendingEnd *end)
+{
+    g_atomic_ref_count_inc(&end->refs);
+
+    return end;
 }
 
 static gboolean
@@ -2086,7 +2101,10 @@ pending_end_new(ClawtClient *self, const gchar *id, gint code)
 {
     PendingEnd *end = g_new0(PendingEnd, 1);
 
+    g_atomic_ref_count_init(&end->refs);
     g_weak_ref_init(&end->client, self);
+    end->context = (self->context != NULL)
+        ? g_main_context_ref(self->context) : NULL;
     end->id = g_strdup(id);
     end->code = code;
 
@@ -2103,28 +2121,28 @@ static void
 on_pending_cancelled(GCancellable *cancellable, gpointer user_data)
 {
     PendingEnd *end = user_data;
-    g_autoptr(ClawtClient) self = g_weak_ref_get(&end->client);
+    GSource *idle;
 
     (void)cancellable;
 
-    if (self == NULL)
-        return;
-
     /*
+     * No reference on the client here.  This runs on whatever thread
+     * cancelled, and a strong ref taken here could be the last one when
+     * it is dropped -- finalizing the client, its socket and its sources
+     * off the thread that owns them.  The end shares this record (the
+     * same weak ref, the client's context held since the request began)
+     * and looks the client up on that context, where dropping it is
+     * safe.
+     *
      * An idle, never g_main_context_invoke(): that runs the end at once
      * when this thread owns the context, and the end frees the request,
      * which disconnects this very handler -- a deadlock in GCancellable.
      */
-    {
-        GSource *idle = g_idle_source_new();
-
-        g_source_set_callback(idle, end_pending,
-                              pending_end_new(self, end->id,
-                                              CLAWT_ERROR_CANCELLED),
-                              pending_end_free);
-        g_source_attach(idle, self->context);
-        g_source_unref(idle);
-    }
+    idle = g_idle_source_new();
+    g_source_set_callback(idle, end_pending, pending_end_ref(end),
+                          pending_end_free);
+    g_source_attach(idle, end->context);
+    g_source_unref(idle);
 }
 
 void

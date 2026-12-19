@@ -326,6 +326,79 @@ test_late_reply_before_deadline(void)
     fake_daemon_stop(fake);
 }
 
+typedef struct {
+    gboolean  done;
+    GError   *error;
+} AsyncEnd;
+
+static void
+on_async_end(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    AsyncEnd *end = user_data;
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+                                        &end->error);
+    end->done = TRUE;
+}
+
+static gpointer
+cancel_thread(gpointer data)
+{
+    g_cancellable_cancel(G_CANCELLABLE(data));
+
+    return NULL;
+}
+
+/*
+ * A request cancelled from another thread ends on the client's own
+ * context with CLAWT_ERROR_CANCELLED.  The cancel handler runs on the
+ * cancelling thread, and used to take a strong reference on the client
+ * there -- which, dropped last, would finalize the client off its own
+ * thread (VENTURE #627).  It now takes none: the end it schedules
+ * shares the handler's record and its hold on the client's context.
+ */
+static void
+test_cancel_from_another_thread(void)
+{
+    FakeDaemon *fake = fake_daemon_start(FAKE_SILENT);
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_autoptr(GError) error = NULL;
+    AsyncEnd end = { FALSE, NULL };
+    GThread *thread;
+
+    g_main_context_push_thread_default(context);
+    alarm(30);
+
+    client = clawt_client_new(fake->path);
+    g_assert_true(clawt_client_connect(client, &error));
+    g_assert_no_error(error);
+
+    clawt_client_request_async_full(client, "policy.check",
+                                    clawt_ipc_payload_new("tool", "Bash", NULL),
+                                    20, cancel, on_async_end, &end);
+
+    /* Registered by the call itself: the cancel has a request to end. */
+    thread = g_thread_new("canceller", cancel_thread, cancel);
+    g_thread_join(thread);
+    g_assert_false(end.done);
+
+    while (!end.done)
+        g_main_context_iteration(context, TRUE);
+
+    alarm(0);
+    g_assert_error(end.error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED);
+    g_clear_error(&end.error);
+
+    clawt_client_disconnect(client);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+    fake_daemon_stop(fake);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -335,6 +408,8 @@ main(gint argc, gchar *argv[])
                     test_silent_daemon_times_out);
     g_test_add_func("/client-deadline/late-reply-before-deadline",
                     test_late_reply_before_deadline);
+    g_test_add_func("/client-deadline/cancel-from-another-thread",
+                    test_cancel_from_another_thread);
 
     return g_test_run();
 }

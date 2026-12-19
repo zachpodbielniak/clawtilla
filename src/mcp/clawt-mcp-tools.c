@@ -325,6 +325,13 @@ static const ClawtParamInfo delegate_params[] = {
       "commas: fix,verification. Each from the fleet's cost.tags; an "
       "unknown one is refused with the list. Left out, it takes the "
       "parent task's.", FALSE },
+    /* VENTURE #609: the ticket this work already has. */
+    { "ticket",   "integer",
+      "The number of an existing VENTURE ticket this work is, when it has "
+      "one (1691 for #1691). The task is linked to that ticket and the "
+      "mirror keeps it up to date -- status, assignee, reference -- "
+      "instead of filing a new ticket for it. Leave it out for new work.",
+      FALSE },
     { "after",    "string",
       "Task ids this work must wait for, separated by commas. It is held "
       "and handed over by itself once every one of them has completed -- "
@@ -10554,6 +10561,23 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
 {
     g_autofree gchar *id = g_strdup(clawt_task_get_id(task));
     gsize len = (why != NULL) ? strlen(why) : 0;
+    ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
+    g_autoptr(ClawtVentureRef) bound = (store != NULL)
+        ? clawt_task_store_venture_ref(store, id) : NULL;
+
+    /*
+     * A ticket named with `ticket` and not yet taken over is a person's
+     * ticket: the cancel below must not become its status (VENTURE #609).
+     */
+    if (bound != NULL &&
+        g_strcmp0(bound->state, CLAWT_VENTURE_REF_BIND) == 0) {
+        g_free(bound->state);
+        bound->state = g_strdup(CLAWT_VENTURE_REF_UNBOUND);
+        g_free(bound->reason);
+        bound->reason = g_strdup("the delegation was refused; the ticket "
+                                 "was left as it was");
+        clawt_task_store_put_venture_ref(store, bound, NULL);
+    }
 
     clawt_task_manager_cancel(self->tasks, id, why, agent_id);
     *is_error = TRUE;
@@ -10564,6 +10588,53 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
                            why != NULL ? why : "it was refused",
                            (len > 0 && why[len - 1] == '.') ? "" : ".",
                            id);
+}
+
+/*
+ * Why a held delegation would be refused on the hop limit when it is
+ * released, or %NULL when it would not.
+ *
+ * A held task keeps the depth of the turn that delegated it, and its
+ * release is judged by the same rule as any delivery -- the target
+ * room's rooms.max_hops, the fleet's orchestration.max_hops otherwise.
+ * Nothing judged it when it was made, so a lead deep in a long exchange
+ * was told "held until A completes", and when A completed the task
+ * failed on the hop limit with nobody watching: the worker sat idle
+ * until somebody noticed (VENTURE #492).  The same depth and the same
+ * limit, asked now, refuse it where it arrives instead -- exactly as a
+ * delegation from that turn that is not held is refused.
+ */
+static gchar *
+held_hop_refusal(ClawtMcpTools *self, const gchar *agent_id,
+                 const gchar *target, gint depth)
+{
+    g_autofree gchar *direct = NULL;
+    ClawtRoom *room = NULL;
+    guint limit = 0;
+
+    if (self->room_manager != NULL && target != NULL) {
+        room = clawt_room_manager_get(self->room_manager, target);
+
+        if (room == NULL) {
+            direct = clawt_room_manager_direct_id(agent_id, target);
+            room = clawt_room_manager_get(self->room_manager, direct);
+        }
+    }
+
+    if (room != NULL)
+        limit = clawt_room_get_max_hops(room);
+
+    if (limit == 0 && self->guard != NULL)
+        limit = clawt_loop_guard_get_max_hops(self->guard);
+
+    if (limit == 0 || depth < (gint)limit)
+        return NULL;
+
+    return g_strdup_printf(
+        "it would be held and then refused when released: this message "
+        "is %d hops from the original request, and the limit is %u. "
+        "Delegation has gone deeper than intended; do the work yourself, "
+        "or say what is needed to the person who asked", depth, limit);
 }
 
 /*
@@ -10633,11 +10704,19 @@ delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
             g_autofree gchar *guidance =
                 clawt_task_assignment_guidance_for(task);
             g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
-            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
-                "tool", agent_id, target, delivered,
-                outbound_depth(self, agent_id, turn_room),
-                CLAWT_PRIORITY_NORMAL, turn_room);
+            gint depth = outbound_depth(self, agent_id, turn_room);
+            g_autofree gchar *too_deep = held_hop_refusal(self, agent_id,
+                                                          target, depth);
+            g_autoptr(JsonNode) held = NULL;
             g_autoptr(GString) out = g_string_new(NULL);
+
+            if (too_deep != NULL)
+                return refuse_delegation(self, task, agent_id, too_deep,
+                                         is_error);
+
+            held = clawt_task_build_held_delivery(
+                "tool", agent_id, target, delivered, depth,
+                CLAWT_PRIORITY_NORMAL, turn_room);
 
             if (!clawt_task_manager_hold_delivery(self->tasks,
                                                   clawt_task_get_id(task),
@@ -10708,6 +10787,77 @@ delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
     }
 }
 
+/*
+ * The `ticket` a delegation names, or 0 for none; -1 for a value that is
+ * not a ticket number.  An integer, or text that is one with an optional
+ * '#': a model writes "#1691" as often as 1691, and either refused would
+ * be a delegation lost over punctuation.
+ */
+static gint64
+delegate_ticket(JsonObject *arguments)
+{
+    JsonNode *node;
+    const gchar *text;
+    gchar *end = NULL;
+    gint64 value;
+
+    if (arguments == NULL || !json_object_has_member(arguments, "ticket"))
+        return 0;
+
+    node = json_object_get_member(arguments, "ticket");
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return 0;
+
+    if (!JSON_NODE_HOLDS_VALUE(node))
+        return -1;
+
+    if (json_node_get_value_type(node) == G_TYPE_INT64) {
+        value = json_node_get_int(node);
+        return value > 0 ? value : -1;
+    }
+
+    if (json_node_get_value_type(node) != G_TYPE_STRING)
+        return -1;
+
+    text = json_node_get_string(node);
+
+    if (text == NULL || *text == '\0')
+        return 0;
+
+    if (*text == '#')
+        text++;
+
+    if (!g_ascii_isdigit(*text))
+        return -1;
+
+    value = g_ascii_strtoll(text, &end, 10);
+
+    return (end != NULL && *end == '\0' && value > 0) ? value : -1;
+}
+
+/*
+ * Links a delegated task to the ticket it was named for, before anything
+ * can mirror it: the ref is written in the same main-context callback
+ * that made the task, so the mirror -- which runs on that context too --
+ * never sees the task without it and never files a ticket of its own.
+ * The mirror reads the ticket and takes it over (CLAWT_VENTURE_REF_BIND).
+ */
+static void
+delegate_bind_ticket(ClawtMcpTools *self, ClawtTask *task, gint64 ticket)
+{
+    ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
+    ClawtVentureRef ref = { 0 };
+
+    if (store == NULL || ticket <= 0)
+        return;
+
+    ref.task_id = (gchar *)clawt_task_get_id(task);
+    ref.ticket_id = ticket;
+    ref.state = (gchar *)CLAWT_VENTURE_REF_BIND;
+    clawt_task_store_put_venture_ref(store, &ref, NULL);
+}
+
 static gchar *
 tool_delegate(ClawtMcpTools *self,
               const gchar   *agent_id,
@@ -10727,14 +10877,25 @@ tool_delegate(ClawtMcpTools *self,
     g_autofree gchar *tags_refusal = NULL;
     gboolean own_thread = FALSE;
     gboolean consult = FALSE;
+    gint64 ticket = 0;
     ClawtTask *task;
     guint i;
 
     if (arguments != NULL &&
         (json_object_has_member(arguments, "candidates") ||
-         json_object_has_member(arguments, "n")))
+         json_object_has_member(arguments, "n"))) {
+        /* One ticket is one piece of work; a fan-out is several tasks. */
+        if (delegate_ticket(arguments) != 0) {
+            *is_error = TRUE;
+            return g_strdup("ticket names the one task an existing ticket "
+                            "is, and a best-of fan-out makes several. "
+                            "Nothing was delegated; delegate it without "
+                            "candidates or n.");
+        }
+
         return tool_delegate_best_of(self, agent_id, turn_room, arguments,
                                      is_error);
+    }
 
     if (assignee == NULL || work == NULL) {
         *is_error = TRUE;
@@ -10828,6 +10989,40 @@ tool_delegate(ClawtMcpTools *self,
         }
     }
 
+    /*
+     * The ticket it already has, checked before anything is made.  One
+     * whose task is still going is that task's: a second task on it
+     * would have two pieces of work writing one ticket's status.
+     */
+    ticket = delegate_ticket(arguments);
+
+    if (ticket < 0) {
+        *is_error = TRUE;
+        return g_strdup("ticket is a VENTURE ticket number, such as 1691. "
+                        "Nothing was delegated.");
+    }
+
+    if (ticket > 0) {
+        ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
+        g_autofree gchar *holder = (store != NULL)
+            ? clawt_task_store_venture_open_task_for_ticket(store, ticket)
+            : NULL;
+
+        if (store == NULL) {
+            *is_error = TRUE;
+            return g_strdup("ticket: needs the task store, and this daemon "
+                            "has none. Nothing was delegated.");
+        }
+
+        if (holder != NULL) {
+            *is_error = TRUE;
+            return g_strdup_printf("Ticket #%" G_GINT64_FORMAT " is already "
+                                   "task %s's, which is still open. Nothing "
+                                   "was delegated; work with that task, or "
+                                   "cancel it first.", ticket, holder);
+        }
+    }
+
     if (after != NULL && after[0] != NULL &&
         clawt_task_manager_get_store(self->tasks) == NULL) {
         *is_error = TRUE;
@@ -10887,6 +11082,8 @@ tool_delegate(ClawtMcpTools *self,
     clawt_task_set_title(task, title);
     if (tags != NULL)
         clawt_task_set_tags(task, (const gchar *const *)tags);
+
+    delegate_bind_ticket(self, task, ticket);
 
     /*
      * The model for the assignee's turn, carried on the task: the daemon

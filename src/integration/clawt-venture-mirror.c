@@ -199,6 +199,7 @@ typedef enum {
     STEP_WHOAMI_CREATOR,
     STEP_WHOAMI_WRITER,
     STEP_REPO,
+    STEP_BIND,
     STEP_CREATE,
     STEP_ADOPT,
     STEP_UPDATE,
@@ -689,6 +690,28 @@ ref_is_intake(const ClawtVentureRef *ref)
 }
 
 /*
+ * The status a task's ticket is given.  The state map, except for a task
+ * completed on an inference: its assignee's turn ended and nobody said
+ * the work was done, so the last thing it wrote was taken as the result.
+ * Written as `done`, that closed the ticket -- and set resolved_at --
+ * over a progress note that said most of the work was still to come,
+ * and the board showed finished work nobody had finished (VENTURE #491).
+ * `review` leaves the call to a person, in VENTURE or by the assignee's
+ * own report: an amended result clears the mark, and the next write
+ * says `done`.
+ */
+static const gchar *
+task_ticket_status(ClawtTask *task)
+{
+    if (clawt_task_get_state(task) == CLAWT_TASK_COMPLETED &&
+        clawt_task_get_result_inferred(task))
+        return "review";
+
+    return clawt_venture_mirror_ticket_status(
+        (gint)clawt_task_get_state(task));
+}
+
+/*
  * The fields the mirror owns, as it would write them now.  The title is
  * owned only on a ticket the mirror filed: an intake ticket has the
  * title its author gave it, and the task's own is "#<N> <title>" cut to
@@ -707,9 +730,7 @@ desired_fields(Job *job)
         json_object_set_string_member(o, "title",
             (title != NULL && *title != '\0') ? title
                                               : clawt_task_get_id(job->task));
-    json_object_set_string_member(o, "status",
-        clawt_venture_mirror_ticket_status(
-            (gint)clawt_task_get_state(job->task)));
+    json_object_set_string_member(o, "status", task_ticket_status(job->task));
 
     /*
      * The assignee as VENTURE knows them: the username its own token
@@ -748,6 +769,7 @@ description_of(ClawtTask *task)
 /* ── The steps ───────────────────────────────────────────────────── */
 
 static void step_run(Job *job);
+static void step_update(Job *job);
 static void on_run_cost(gint64 micros, gpointer data);
 static void step_link(Job *job);
 static void written_by(Job *job, Account *account, gint64 organization_id);
@@ -825,6 +847,163 @@ step_repo(Job *job)
     }
 
     job_send(job, job->creator, "GET", path, NULL, NULL);
+}
+
+/*
+ * The ticket a delegation named, read with the assignee's token: it is
+ * the one the work belongs to, so it is linked the way intake links a
+ * ticket it takes in, and the first update writes the reference, the
+ * status and the assignee.  Before this the mirror only ever looked a
+ * task's ticket up by the task's own reference, so a lead handing a
+ * developer an existing ticket's work got a second ticket filed for it
+ * and the first left with nothing (VENTURE #609).
+ */
+/*
+ * The named ticket is not to be had.  Not job_skip(): a skipped task is
+ * looked at again on its next save and goes the usual way, which files
+ * a ticket -- the very duplicate the caller named one to avoid.
+ */
+static void
+bind_refused(Job *job, const gchar *why)
+{
+    ClawtVentureRef ref = { 0 };
+
+    ref.task_id = job->row->task_id;
+    ref.instance = job->writer->instance;
+    ref.ticket_id = job->ref->ticket_id;
+    ref.state = (gchar *)CLAWT_VENTURE_REF_UNBOUND;
+    ref.reason = (gchar *)why;
+
+    clawt_task_store_put_venture_ref(job->mirror->store, &ref, NULL);
+    job_done(job);
+}
+
+static void
+step_bind(Job *job)
+{
+    g_autofree gchar *path = g_strdup_printf(
+        "/api/v1/ticket/%" G_GINT64_FORMAT, job->ref->ticket_id);
+
+    job->step = STEP_BIND;
+    job_send(job, job->writer, "GET", path, NULL, NULL);
+}
+
+static void
+on_bound(Job *job, guint status, const gchar *body)
+{
+    g_autoptr(JsonNode) holder = NULL;
+    g_autoptr(JsonNode) snap = NULL;
+    g_autofree gchar *ours = task_ref_text(clawt_task_get_id(job->task));
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *why = NULL;
+    gint64 ticket = job->ref->ticket_id;
+    gint64 organization_id;
+    const gchar *ext;
+    const gchar *assignee;
+    JsonObject *so;
+    JsonObject *t;
+    ClawtVentureRef ref = { 0 };
+
+    /*
+     * Refused or cancelled before the ticket was read: the ticket is a
+     * person's, and the first write would be `cancelled` over it.
+     */
+    if (clawt_task_get_state(job->task) == CLAWT_TASK_CANCELLED) {
+        why = g_strdup_printf("ticket #%" G_GINT64_FORMAT " was named for "
+                              "this task, which was cancelled before it "
+                              "was taken over; the ticket was left as it "
+                              "was", ticket);
+        bind_refused(job, why);
+        return;
+    }
+
+    /*
+     * Not there, or not visible to the assignee: nothing is filed in its
+     * place.  A new ticket is exactly the duplicate the caller named a
+     * ticket to avoid, so the task goes unmirrored and says why.
+     */
+    if (status == 404) {
+        why = g_strdup_printf("ticket #%" G_GINT64_FORMAT " was named for "
+                              "this task, and VENTURE has no such ticket "
+                              "that %s can see; nothing was filed instead",
+                              ticket, job->writer->agent_id);
+        bind_refused(job, why);
+        return;
+    }
+
+    if (status == 403) {
+        job_forbidden(job, body, "reading the ticket named for the task");
+        return;
+    }
+
+    if (status != 200) {
+        job_refused(job, status, body, "reading the ticket named for the "
+                                       "task");
+        return;
+    }
+
+    t = answer_object(body, &holder);
+
+    if (t == NULL) {
+        job_refused(job, 400, body, "reading the ticket named for the task");
+        return;
+    }
+
+    /*
+     * Another system's ticket, or another task's: taking it over would
+     * point two pieces of work at one ticket, and the other's next write
+     * would undo this one's.  Ours already (a retry) is fine.
+     */
+    ext = json_object_get_string_member_with_default(t, "external_ref", "");
+
+    if (ext != NULL && *ext != '\0' && g_strcmp0(ext, ours) != 0) {
+        why = g_strdup_printf("ticket #%" G_GINT64_FORMAT " was named for "
+                              "this task, but it already carries the "
+                              "reference %s; nothing was filed instead",
+                              ticket, ext);
+        bind_refused(job, why);
+        return;
+    }
+
+    /*
+     * The receipt is the ticket as it stands, as intake's is: the
+     * first update then writes only what the task changes -- the
+     * reference, its status, its assignee -- and never the title,
+     * which is the ticket author's (`_intake`).
+     */
+    snap = object_node_new();
+    so = json_node_get_object(snap);
+    assignee = json_object_get_string_member_with_default(t, "assignee", "");
+    json_object_set_string_member(so, "title",
+        json_object_get_string_member_with_default(t, "title", ""));
+    json_object_set_string_member(so, "status",
+        json_object_get_string_member_with_default(t, "status", ""));
+    json_object_set_string_member(so, "assignee",
+                                  assignee != NULL ? assignee : "");
+    json_object_set_boolean_member(so, "_intake", TRUE);
+    text = json_to_string(snap, FALSE);
+
+    organization_id = json_object_get_int_member_with_default(
+        t, "organization_id", 0);
+    url = clawt_venture_record_url(job->writer->base, "ticket", ticket,
+                                   organization_id);
+
+    ref.task_id = job->row->task_id;
+    ref.instance = job->writer->instance;
+    ref.ticket_id = ticket;
+    ref.organization_id = organization_id;
+    ref.version = json_object_get_int_member_with_default(t, "version", 1);
+    ref.snapshot = text;
+    ref.state = (gchar *)"synced";
+    ref.url = url;
+    clawt_task_store_put_venture_ref(job->mirror->store, &ref, NULL);
+
+    g_clear_pointer(&job->ref, clawt_venture_ref_free);
+    job->ref = clawt_task_store_venture_ref(job->mirror->store,
+                                            job->row->task_id);
+
+    step_update(job);
 }
 
 static void
@@ -1127,6 +1306,25 @@ job_next(Job *job)
     if (job->author != NULL && !job->author->known) {
         job->step = STEP_WHOAMI_WRITER;
         step_whoami(job, job->author);
+        return;
+    }
+
+    /*
+     * A task delegated to do an existing ticket's work (`ticket` on
+     * clawtilla_delegate): that ticket is read and taken over, never a
+     * second one filed beside it (VENTURE #609).
+     */
+    if (job->ref != NULL &&
+        g_strcmp0(job->ref->state, CLAWT_VENTURE_REF_BIND) == 0 &&
+        job->ref->ticket_id > 0) {
+        step_bind(job);
+        return;
+    }
+
+    /* Named a ticket that could not be had: nothing filed in its place. */
+    if (job->ref != NULL &&
+        g_strcmp0(job->ref->state, CLAWT_VENTURE_REF_UNBOUND) == 0) {
+        job_done(job);
         return;
     }
 
@@ -2160,6 +2358,9 @@ on_answer(guint status, const gchar *body, gpointer data)
         break;
     case STEP_REPO:
         on_repo(job, status, body);
+        break;
+    case STEP_BIND:
+        on_bound(job, status, body);
         break;
     case STEP_CREATE:
         on_created(job, status, body);
@@ -3297,7 +3498,13 @@ on_poll_intake(PollJob *poll, guint status, const gchar *body)
         if (ticket <= 0 || (ext != NULL && *ext != '\0'))
             continue;
 
-        known = clawt_task_store_venture_task_for_ticket(self->store, ticket);
+        /*
+         * Only a task still going holds its ticket: one that ended left
+         * its ref behind, and a ticket put back to todo with its
+         * reference cleared is work again (VENTURE #487).
+         */
+        known = clawt_task_store_venture_open_task_for_ticket(self->store,
+                                                              ticket);
 
         if (known != NULL)
             continue;
@@ -4687,8 +4894,13 @@ clawt_venture_mirror_describe(ClawtTaskStore                *store,
         state = "dead";
     else if (ref != NULL && g_strcmp0(ref->state, "dead") == 0)
         state = "dead";
-    else if (ref != NULL && g_strcmp0(ref->state, "skipped") == 0)
+    else if (ref != NULL &&
+             (g_strcmp0(ref->state, "skipped") == 0 ||
+              g_strcmp0(ref->state, CLAWT_VENTURE_REF_UNBOUND) == 0))
         state = "skipped";
+    else if (ref != NULL &&
+             g_strcmp0(ref->state, CLAWT_VENTURE_REF_BIND) == 0)
+        state = "queued";
     else if (queued > 0)
         state = "queued";
     else

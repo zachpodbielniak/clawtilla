@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "clawt-log-queue.h"
+
 static gboolean opt_foreground = FALSE;
 static gboolean opt_version = FALSE;
 static gchar   *opt_config_path = NULL;
@@ -247,6 +249,19 @@ on_reload_signal(gpointer user_data)
 static ClawtLogLevel log_ceiling = CLAWT_LOG_INFO;
 
 /*
+ * Where every line goes once it has passed the ceiling: a queue with a
+ * thread of its own, which hands it to GLib's default writer (VENTURE
+ * #720).  That writer is journald's blocking sendmsg() under systemd,
+ * and a journal that had fallen twenty minutes behind stopped the
+ * daemon's loop at every g_warning() on it -- hellos and status went
+ * unanswered for as long as journald was behind.
+ */
+static ClawtLogQueue *log_queue = NULL;
+
+/* How long a stopping daemon waits for its last lines to be written. */
+#define LOG_EXIT_FLUSH_USEC (2 * G_USEC_PER_SEC)
+
+/*
  * Everything at or above the configured level, and nothing below.
  *
  * GLib's own default already drops G_LOG_LEVEL_DEBUG unless
@@ -269,6 +284,38 @@ daemon_log_writer(GLogLevelFlags log_level, const GLogField *fields,
     if (!clawt_log_level_permits(log_ceiling, log_level))
         return G_LOG_WRITER_HANDLED;
 
+    /*
+     * What GLib's own writer would throw away (debug and info without
+     * G_MESSAGES_DEBUG naming the domain) is thrown away here, before it
+     * is copied into the queue and takes a slot a warning may need.
+     */
+    if (log_queue != NULL) {
+        const gchar *domain = NULL;
+        gsize i;
+
+        for (i = 0; i < n_fields; i++) {
+            if (g_strcmp0(fields[i].key, "GLIB_DOMAIN") == 0 &&
+                fields[i].length < 0) {
+                domain = fields[i].value;
+                break;
+            }
+        }
+        if (g_log_writer_default_would_drop(log_level, domain))
+            return G_LOG_WRITER_HANDLED;
+
+        return clawt_log_queue_write(log_level, fields, n_fields, log_queue);
+    }
+
+    return g_log_writer_default(log_level, fields, n_fields, NULL);
+}
+
+/* The queue's sink, on its thread: GLib's writer, journald or stderr. */
+static GLogWriterOutput
+daemon_log_sink(GLogLevelFlags log_level, const GLogField *fields,
+                gsize n_fields, gpointer user_data)
+{
+    (void)user_data;
+
     return g_log_writer_default(log_level, fields, n_fields, NULL);
 }
 
@@ -284,6 +331,14 @@ install_log_writer(const gchar *config_path)
 {
     g_autoptr(ClawtConfig) config = NULL;
     const gchar *level;
+
+    /*
+     * The queue first, and whatever the configuration says: a daemon
+     * whose config does not load still logs why on the way out, and
+     * that line should not wait on the journal either.
+     */
+    log_queue = clawt_log_queue_new(daemon_log_sink, NULL, 0);
+    g_log_set_writer_func(daemon_log_writer, NULL, NULL);
 
     config = clawt_config_load(config_path, NULL);
 
@@ -314,8 +369,6 @@ install_log_writer(const gchar *config_path)
         if (clawt_enum_from_nick(CLAWT_TYPE_LOG_LEVEL, level, &resolved))
             log_ceiling = (ClawtLogLevel)resolved;
     }
-
-    g_log_set_writer_func(daemon_log_writer, NULL, NULL);
 }
 
 int
@@ -325,6 +378,7 @@ main(int argc, char *argv[])
     g_autoptr(GError) error = NULL;
     g_autoptr(ClawtDaemon) daemon = NULL;
     g_autofree gchar *description = describe_defaults(argc, argv);
+    gint status;
 
     context = g_option_context_new("- the clawtilla agent orchestration daemon");
     g_option_context_add_main_entries(context, entries, NULL);
@@ -423,5 +477,19 @@ main(int argc, char *argv[])
                "only supported mode under systemd");
     }
 
-    return clawt_daemon_run(daemon);
+    status = clawt_daemon_run(daemon);
+
+    /*
+     * The last lines -- the stop's own -- written before the process
+     * goes, but not waited on for ever: a journal that is not reading is
+     * the reason they were queued, and systemd aborts a stop that takes
+     * too long.  The queue itself is left to the exit.  Nothing is
+     * said when the wait runs out: stderr is journald's socket too under
+     * systemd, and a line about the journal being stuck would block on
+     * the journal being stuck.
+     */
+    if (log_queue != NULL)
+        (void)clawt_log_queue_flush(log_queue, LOG_EXIT_FLUSH_USEC);
+
+    return status;
 }

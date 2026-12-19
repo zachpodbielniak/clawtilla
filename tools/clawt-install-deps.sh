@@ -53,10 +53,11 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.'
 # postgresql-libs carries it.
 #
 # The cargo, sqlcipher, libsecret-1 and libcrypto rows (VENTURE #475) are
-# for `make MATRIX_GLIB=1`: the libreclaw executable with the encrypted
-# Matrix channel, whose matrix-glib links SQLCipher, libsecret, OpenSSL
-# and a Rust shim (vodozemac).  A default build does not use them; they
-# are installed anyway so that build works on the machine that ran this.
+# the libreclaw executable's encrypted Matrix channel, whose matrix-glib
+# links SQLCipher, libsecret, OpenSSL and a Rust shim (vodozemac).  A
+# default build needs them since 0.94.0 (VENTURE #717, MATRIX_GLIB=1 by
+# default); `make MATRIX_GLIB=0` does not, and `make deps` names the
+# missing ones from these rows (tools/clawt-matrix-deps-check.sh).
 # Their Fedora names were checked with `dnf repoquery --whatprovides
 # pkgconfig(...)` on Fedora 44 on 2026-12-18; the Debian and Arch names
 # are the ones orm-glib's and libreclaw's own build messages give.  The
@@ -141,6 +142,8 @@ Options:
   --runtime-only        only the runtime tools for computers and browsers
   --print               print the package list and install nothing
   --keys                print every pkg-config name and command the table maps
+  --package KEY         print the package(s) the table maps KEY to for the
+                        family (--distro, or detected) and install nothing
   -y, --yes             do not ask the package manager for confirmation
   --dry-run             print the package-manager commands instead of running them
   --distro FAMILY       skip detection: fedora, debian or arch
@@ -156,6 +159,7 @@ Examples:
   make install-deps INSTALL_DEPS_FLAGS=--build-only
   tools/clawt-install-deps.sh --print          # what would be installed here
   tools/clawt-install-deps.sh --print --distro arch --build-only
+  tools/clawt-install-deps.sh --package sqlcipher --distro fedora
   tools/clawt-install-deps.sh --yes            # unattended, e.g. in a Containerfile
 EOF
 }
@@ -286,6 +290,37 @@ packages_for () {
 	done <<< "${PACKAGE_TABLE}"
 }
 
+# Print the package(s) one key maps to for one family, space-separated
+# as the table holds them.  Fails, printing nothing, for a key the table
+# does not have.
+package_for () {
+	if [[ $# -ne 2 ]]
+	then
+		echo 'package_for() requires 2 positional arguments' >&2
+		echo 'package_for <family> <key>' >&2
+		exit 1
+	fi
+
+	local family="${1}"
+	local wanted="${2}"
+	local key kind fedora debian arch
+
+	while IFS=, read -r key kind fedora debian arch
+	do
+		[[ "${key}" == "${wanted}" ]] || continue
+
+		case "${family}" in
+			fedora) echo "${fedora}" ;;
+			debian) echo "${debian}" ;;
+			arch)   echo "${arch}" ;;
+		esac
+		return 0
+	done <<< "${PACKAGE_TABLE}"
+
+	echo "clawt-install-deps: the table has no row for '${wanted}'" >&2
+	return 1
+}
+
 # Run a command as root: directly when we are root, through sudo when
 # not, and refuse rather than guess when there is no sudo.
 # Set by --dry-run: as_root prints the command it would run instead.
@@ -311,14 +346,13 @@ main () {
 	local kinds='toolchain build optional runtime'
 	local print_only=0
 	local keys_only=0
+	local package_key=''
 	local assume_yes=0
 	local family=''
 	local os_release='/etc/os-release'
 	local ostree_marker='/run/ostree-booted'
-	local machine
+	local machine=''
 	local -a packages=()
-
-	machine="$(uname -m)"
 
 	while [[ $# -gt 0 ]]
 	do
@@ -341,7 +375,7 @@ main () {
 			--dry-run)
 				dry_run=1
 				;;
-			--distro|--os-release|--ostree-marker|--arch)
+			--distro|--os-release|--ostree-marker|--arch|--package)
 				if [[ $# -lt 2 ]]
 				then
 					echo "clawt-install-deps: ${1} needs a value" >&2
@@ -352,6 +386,7 @@ main () {
 					--os-release)    os_release="${2}" ;;
 					--ostree-marker) ostree_marker="${2}" ;;
 					--arch)          machine="${2}" ;;
+					--package)       package_key="${2}" ;;
 				esac
 				shift
 				;;
@@ -399,6 +434,22 @@ main () {
 			exit 1
 			;;
 	esac
+
+	# One key's cell, for a build that refuses early and has to name
+	# what is missing (tools/clawt-matrix-deps-check.sh): asking the
+	# table keeps the package names in this one place.
+	if [[ -n "${package_key}" ]]
+	then
+		package_for "${family}" "${package_key}"
+		exit $?
+	fi
+
+	# Asked only here: --package runs from a build that may have nothing
+	# but bash on PATH, and needs no machine to name a package.
+	if [[ -z "${machine}" ]]
+	then
+		machine="$(uname -m)"
+	fi
 
 	mapfile -t packages < <(packages_for "${family}" "${kinds}" "${machine}")
 

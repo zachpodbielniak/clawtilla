@@ -40,6 +40,9 @@ typedef struct {
     guint         pings_before_ready;
     guint         pings_after_stopping;
     guint         agents_up_at_ready;
+    guint         agents_up_most;
+    guint         want_up;    /* agents to see running before quitting */
+    guint         extends_before_ready;
     gint64        ready_at;
     gint64        last_ping_at;
 
@@ -84,8 +87,13 @@ receive_one(Fixture *f)
         f->ready++;
         f->ready_at = g_get_monotonic_time();
         f->agents_up_at_ready = started_count(f->daemon);
+    } else if (g_str_has_prefix(buffer, "EXTEND_TIMEOUT_USEC=")) {
+        if (f->ready == 0)
+            f->extends_before_ready++;
     } else if (g_str_equal(buffer, "WATCHDOG=1")) {
         f->pings++;
+        f->agents_up_most = MAX(f->agents_up_most,
+                                started_count(f->daemon));
         f->last_ping_at = g_get_monotonic_time();
 
         if (f->ready == 0)
@@ -136,7 +144,7 @@ on_datagram(gint fd, GIOCondition condition, gpointer user_data)
     if (f->block && !f->blocked && f->pings >= 2)
         block_the_loop(f);
 
-    if ((!f->block && f->pings >= 5) ||
+    if ((!f->block && f->pings >= 5 && f->agents_up_most >= f->want_up) ||
         (f->blocked && f->pings >= f->pings_at_unblock + 3))
         clawt_daemon_quit(f->daemon);
 
@@ -248,9 +256,15 @@ test_ready_once_then_pings_then_stopping(void)
     fixture_clear(&f);
 }
 
-/* READY=1 waits for the autostart queue, not just for the socket. */
+/*
+ * READY=1 says the daemon serves, and the fleet comes up after it
+ * (VENTURE #718).  It used to wait for the last autostart agent, so a
+ * fleet's start held the unit in `activating` -- 37 minutes on one --
+ * with no watchdog armed.  And systemd was told the start was moving
+ * while the fleet's files were read, before READY.
+ */
 static void
-test_ready_after_agents_started(void)
+test_ready_before_agents_started(void)
 {
     Fixture f = { 0 };
     g_autofree gchar *fake =
@@ -264,11 +278,14 @@ test_ready_after_agents_started(void)
         "    runtime:\n      autostart: true\n",
         fake);
 
+    f.want_up = 2;
     run_daemon(&f, agents);
 
     g_assert_false(f.timed_out);
     g_assert_cmpuint(f.ready, ==, 1);
-    g_assert_cmpuint(f.agents_up_at_ready, ==, 2);
+    g_assert_cmpuint(f.agents_up_at_ready, ==, 0);
+    g_assert_cmpuint(f.agents_up_most, ==, 2);
+    g_assert_cmpuint(f.extends_before_ready, >=, 1);
 
     fixture_clear(&f);
 }
@@ -333,8 +350,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/daemon-notify/ready-pings-stopping",
                     test_ready_once_then_pings_then_stopping);
-    g_test_add_func("/daemon-notify/ready-after-agents",
-                    test_ready_after_agents_started);
+    g_test_add_func("/daemon-notify/ready-before-agents",
+                    test_ready_before_agents_started);
     g_test_add_func("/daemon-notify/blocked-loop",
                     test_no_ping_while_the_loop_is_blocked);
     g_test_add_func("/daemon-notify/generated-unit", test_generated_unit);

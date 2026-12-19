@@ -2404,18 +2404,21 @@ test_a_gated_agent_gets_no_url_wait(void)
 	g_assert_cmpuint(clawt_wait_manager_count(fixture.daemon->waits,
 	                                          "gated"), ==, 0);
 
-	/* Another kind is still a wait for a gated agent. */
+	/*
+	 * Another kind is still a wait for a gated agent.  The refusal is
+	 * the assertion's text, so a failure says why.
+	 */
 	reply = call_tool(&fixture, "gated", "clawtilla_wait_until",
 		"{\"label\":\"x\",\"kind\":\"file\",\"path\":\"later.txt\"}",
 		&is_error);
-	g_assert_false(is_error);
+	g_assert_cmpstr(is_error ? reply : NULL, ==, NULL);
 	g_free(reply);
 
 	/* And an open agent still gets its URL wait. */
 	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
 		"{\"label\":\"x\",\"kind\":\"url\","
 		"\"url\":\"https://example.com/\"}", &is_error);
-	g_assert_false(is_error);
+	g_assert_cmpstr(is_error ? reply : NULL, ==, NULL);
 	g_free(reply);
 
 	g_assert_null(clawt_egress_url_wait_refusal("open"));

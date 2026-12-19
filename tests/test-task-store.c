@@ -2046,6 +2046,183 @@ test_the_reviewer_can_read_what_it_reviews(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * A held delegation is judged on the hop limit when it is made, by the
+ * depth and limit its release will be judged by (VENTURE #492).  Past
+ * the limit it is refused at once, with the reason, where before it was
+ * held and then failed when what it waited for completed, with nobody
+ * watching.  Under the limit it is held and handed over on release.
+ */
+static void
+test_held_delegation_meets_the_hop_limit_when_made(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *waiter = NULL;
+	gboolean is_error = FALSE;
+	ClawtAgent *chief;
+	ClawtTask *task;
+	GPtrArray *all;
+	guint i;
+
+	fixture.dir = g_dir_make_tmp("clawt-heldhops-XXXXXX", NULL);
+	fixture.config = g_build_filename(fixture.dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"orchestration:\n  max_hops: 3\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: watcher\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n",
+		fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+	g_assert_true(g_file_set_contents(fixture.config, yaml, -1, &error));
+	daemon_start(&fixture);
+
+	blocker = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+		fixture.daemon->tasks, "user", "watcher", "build", NULL, NULL)));
+	args = g_strdup_printf("{\"agent_id\":\"watcher\",\"task\":\"ship it\","
+	                       "\"after\":\"%s\"}", blocker);
+	chief = clawt_agent_manager_get(fixture.daemon->agents, "chief");
+
+	/* two hops deep: the hand-over would be the third, and the limit */
+	clawt_agent_set_hop_depth(chief, 2);
+	clawt_agent_begin_turn(chief, NULL);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate", args, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, "the limit is 3"));
+	g_assert_null(strstr(reply, "held until"));
+	clawt_agent_clear_typing(chief);
+
+	/* one hop deep: held, then handed over when the blocker completes */
+	clawt_agent_set_hop_depth(chief, 1);
+	clawt_agent_begin_turn(chief, NULL);
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate", args, &is_error);
+	g_assert_cmpstr(is_error ? reply : NULL, ==, NULL);
+	g_assert_nonnull(strstr(reply, "held until"));
+
+	all = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	for (i = 0; i < all->len; i++) {
+		task = g_ptr_array_index(all, i);
+		if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED)
+			waiter = g_strdup(clawt_task_get_id(task));
+	}
+	g_ptr_array_unref(all);
+	g_assert_nonnull(waiter);
+
+	g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+	                                          blocker, "built"));
+	task = clawt_task_manager_get(fixture.daemon->tasks, waiter);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", waiter), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * `ticket` on clawtilla_delegate links the new task to an existing
+ * VENTURE ticket, so the mirror takes that ticket over rather than
+ * filing a second one (VENTURE #609).  The link is written as the task
+ * is made; a ticket still held by an open task, a value that is not a
+ * ticket number, and a best-of fan-out are refused with nothing made.
+ */
+static void
+test_delegation_names_a_ticket(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtVentureRef) ref = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *holder = NULL;
+	g_autofree gchar *other = NULL;
+	GPtrArray *listed = NULL;
+	gboolean is_error = TRUE;
+	guint before;
+
+	fixture.dir = g_dir_make_tmp("clawt-ticket-XXXXXX", NULL);
+	fixture.config = g_build_filename(fixture.dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: watcher\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n",
+		fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+	g_assert_true(g_file_set_contents(fixture.config, yaml, -1, &error));
+	daemon_start(&fixture);
+
+	reply = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"watcher\",\"task\":\"port the parser\","
+		"\"title\":\"#1691 Port the parser\",\"ticket\":1691}",
+		&is_error);
+	g_assert_cmpstr(is_error ? reply : NULL, ==, NULL);
+
+	holder = clawt_task_store_venture_open_task_for_ticket(
+		fixture.daemon->task_store, 1691);
+	g_assert_nonnull(holder);
+	ref = clawt_task_store_venture_ref(fixture.daemon->task_store, holder);
+	g_assert_cmpstr(ref->state, ==, CLAWT_VENTURE_REF_BIND);
+	g_assert_cmpint(ref->ticket_id, ==, 1691);
+
+	/* "#1692" is a ticket number as well */
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"watcher\",\"task\":\"lex it\","
+		"\"ticket\":\"#1692\"}", &is_error);
+	g_assert_cmpstr(is_error ? reply : NULL, ==, NULL);
+	other = clawt_task_store_venture_open_task_for_ticket(
+		fixture.daemon->task_store, 1692);
+	g_assert_nonnull(other);
+
+	/* refusals make nothing */
+	listed = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	before = listed->len;
+	g_clear_pointer(&listed, g_ptr_array_unref);
+
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"watcher\",\"task\":\"again\","
+		"\"ticket\":1691}", &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, holder));
+	g_assert_nonnull(strstr(reply, "Nothing was delegated"));
+
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"watcher\",\"task\":\"again\","
+		"\"ticket\":\"soon\"}", &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, "Nothing was delegated"));
+
+	g_clear_pointer(&reply, g_free);
+	reply = call_as(&fixture, "chief", "clawtilla_delegate",
+		"{\"agent_id\":\"watcher\",\"task\":\"again\","
+		"\"n\":2,\"ticket\":1700}", &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(reply, "Nothing was delegated"));
+
+	listed = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	g_assert_cmpuint(listed->len, ==, before);
+	g_clear_pointer(&listed, g_ptr_array_unref);
+
+	daemon_teardown(&fixture);
+}
+
 static void
 test_delegation_waits(void)
 {
@@ -6741,6 +6918,10 @@ main(
 	                test_backlog_tool_logs_and_starts_nothing);
 	g_test_add_func("/task-store/blockers/delegation",
 	                test_delegation_waits);
+	g_test_add_func("/task-store/blockers/held-delegation-meets-hop-limit",
+	                test_held_delegation_meets_the_hop_limit_when_made);
+	g_test_add_func("/task-store/delegation-names-a-ticket",
+	                test_delegation_names_a_ticket);
 	g_test_add_func("/task-store/review/resolution",
 	                test_reviewer_resolution);
 	g_test_add_func("/task-store/review/rounds", test_review_rounds);

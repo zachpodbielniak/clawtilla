@@ -342,6 +342,64 @@ test_unknown_integration_is_refused(void)
                                       "integrations.telepathy.enabled"));
 }
 
+/*
+ * Matrix turned on by the designer is a new Matrix integration, so it is
+ * on the matrix-glib channel like one added by hand (VENTURE #717) --
+ * through the field table's initial value, and through to the committed
+ * agent's channel.
+ */
+static void
+test_matrix_is_drafted_on_matrix_glib(void)
+{
+    g_autoptr(ClawtConfig) config = make_config();
+    g_autoptr(ClawtAgentDesigner) designer = clawt_agent_designer_new(config);
+    g_autoptr(AiMockProvider) provider = ai_mock_provider_new();
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *agent;
+    GHashTable *draft;
+
+    ai_mock_provider_push_tool_use(provider, "set_identity",
+                                   "{\"id\":\"talker\"}");
+    ai_mock_provider_push_tool_use(provider, "add_integration",
+                                   "{\"integration\":\"matrix\"}");
+    ai_mock_provider_push_tool_use(provider, "commit", "{}");
+    ai_mock_provider_push_text(provider, "Done.");
+
+    clawt_agent_designer_set_provider(designer, AI_PROVIDER(provider));
+    draft = clawt_agent_designer_design(designer, "a chat bot", NULL, &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpstr(g_hash_table_lookup(draft,
+                                        "integrations.matrix.backend"), ==,
+                    "matrix-glib");
+
+    /*
+     * Not committed: the designer never invents a homeserver, so a Matrix
+     * draft is refused at commit until somebody supplies one.  The draft's
+     * keys are applied by hand instead, as commit applies them, with the
+     * homeserver the person would add -- which is what shows the key is
+     * one the agent's channel actually reads.
+     */
+    agent = clawt_config_add_agent(config, "talker", &error);
+    g_assert_no_error(error);
+
+    {
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, draft);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            if (g_strcmp0(key, "id") != 0)
+                clawt_agent_config_set_string(agent, key, value);
+        }
+    }
+
+    clawt_agent_config_set_string(agent, "integrations.matrix.homeserver",
+                                  "https://matrix.example.org");
+    g_assert_true(clawt_config_agent_wants_matrix_glib(config, agent));
+}
+
 /* The preview is readable YAML naming the agent. */
 static void
 test_preview_shows_the_draft(void)
@@ -709,6 +767,8 @@ main(int argc, char *argv[])
                     test_an_invalid_commit_rolls_back);
     g_test_add_func("/designer/unknown-integration",
                     test_unknown_integration_is_refused);
+    g_test_add_func("/designer/matrix-on-matrix-glib",
+                    test_matrix_is_drafted_on_matrix_glib);
     g_test_add_func("/designer/preview", test_preview_shows_the_draft);
     g_test_add_func("/designer/writes-org-files", test_writes_the_org_files);
     g_test_add_func("/designer/pinned-identity", test_pinned_identity_wins);

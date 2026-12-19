@@ -69,7 +69,7 @@ project fields through `team set` / `project set`. Every key:
 | `clawtilla integration rm <name>` / `health <agent> [name]` / `test <name>` | remove; reachability; send one notification |
 | `clawtilla integration matrix-login <name> <homeserver> <user>` | sign in (password on stdin, never stored) |
 | `clawtilla integration matrix-rooms <name>` | rooms that account is in |
-| `clawtilla matrix verify <agent> <@user:server> [DEVICE]` | start a device verification; the card is in `decision list` |
+| `clawtilla matrix verify <agent> <@user:server> [DEVICE] [--wait\|--no-wait]` | start a device verification; `--wait` (default on a terminal) prints the 7 emoji + numbers and asks `Do they match? [y/n/c]`, exit 0 only if verified; `--no-wait` leaves the card in `decision list` |
 | `clawtilla matrix bootstrap <agent> [--reset --yes] [--abandon-late]` | cross-signing; password echo-off/stdin; recovery key printed once; refused for 15 min after a timed-out one unless --abandon-late |
 | `clawtilla matrix status <agent>` | can it verify; open cards; recovery key path (never the key) |
 | `clawtilla connector catalog` / `list` / `registry-refresh` | known services; yours; import the MCP registry (`connectors.registry_enabled`) |

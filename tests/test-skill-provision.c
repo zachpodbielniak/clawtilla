@@ -1037,6 +1037,47 @@ test_a_job_outlives_the_library(void)
     }
 }
 
+/*
+ * VENTURE #719: a workspace's own copy of a skill was a warning per skill
+ * per agent at every start and reload, written on the store writer while
+ * the stop waited on it.  Said once per process, one line per agent.
+ */
+static void
+test_warnings_are_said_once_per_agent(void)
+{
+    g_autoptr(GPtrArray) first = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) later = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *again = NULL;
+    g_autofree gchar *other = NULL;
+    g_autofree gchar *grown = NULL;
+
+    g_ptr_array_add(first, g_strdup("/w/a/skills/x already exists"));
+    g_ptr_array_add(first, g_strdup("/w/a/skills/y already exists"));
+
+    line = clawt_skill_provision_warnings_unsaid("unsaid-a", first);
+    g_assert_cmpstr(line, ==, "skills: unsaid-a: /w/a/skills/x already "
+                    "exists; /w/a/skills/y already exists");
+
+    /* the next start or reload: nothing new */
+    again = clawt_skill_provision_warnings_unsaid("unsaid-a", first);
+    g_assert_null(again);
+
+    /* the same text about another agent is another warning */
+    other = clawt_skill_provision_warnings_unsaid("unsaid-b", first);
+    g_assert_nonnull(other);
+    g_assert_true(g_str_has_prefix(other, "skills: unsaid-b: "));
+
+    /* only what is new is said */
+    g_ptr_array_add(later, g_strdup("/w/a/skills/x already exists"));
+    g_ptr_array_add(later, g_strdup("/w/a/skills/z already exists"));
+    grown = clawt_skill_provision_warnings_unsaid("unsaid-a", later);
+    g_assert_cmpstr(grown, ==, "skills: unsaid-a: /w/a/skills/z already "
+                    "exists");
+
+    g_assert_null(clawt_skill_provision_warnings_unsaid("unsaid-a", NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1077,6 +1118,8 @@ main(int argc, char *argv[])
                     test_a_removed_skill_takes_its_link_with_it);
     g_test_add_func("/skill-provision/foreign-command",
                     test_a_foreign_command_file_is_left_alone);
+    g_test_add_func("/skill-provision/warnings-said-once",
+                    test_warnings_are_said_once_per_agent);
 
     g_test_add_func("/skill-provision/job-outlives-the-library",
                     test_a_job_outlives_the_library);

@@ -545,6 +545,23 @@ const ClawtLrgSettingsPage *clawt_lrg_settings_integrations_page(void); /* lrg-s
 /* lrg-matrix-verify.c (VENTURE #476): a Matrix integration editor's
  * "Device verification…" button; @user_data is the app. */
 void clawt_lrg_matrix_verify_clicked(LrgButton *button, gpointer user_data);
+
+/*
+ * lrg-verify-prompt.c (VENTURE #716): a Matrix verification card as a
+ * modal over whatever page is open -- the seven emoji with their names,
+ * the numbers, the answers the card offers -- following the library's
+ * ClawtVerifyPrompts.  _event() is called for every event; take_list()
+ * and take_settled() are what it does with a decision.list reply and a
+ * decision.settled, public so tests/test-lrgui-widgets.c can drive them.
+ */
+void clawt_lrg_verify_prompt_event(ClawtLrgApp *app, ClawtEvent *event);
+void clawt_lrg_verify_prompt_take_list(ClawtLrgApp *app,
+                                       JsonArray   *decisions);
+void clawt_lrg_verify_prompt_take_settled(ClawtLrgApp *app,
+                                          const gchar *decision_id,
+                                          const gchar *answer);
+LrgWidget *clawt_lrg_verify_prompt_content(ClawtLrgApp       *app,
+                                           ClawtVerifyPrompt *prompt);
 const ClawtLrgSettingsPage *clawt_lrg_settings_connectors_page(void);   /* lrg-settings-connectors.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_folders_page(void);      /* lrg-settings-folders.c */
 const ClawtLrgSettingsPage *clawt_lrg_settings_appearance_page(void);   /* lrg-settings-appearance.c */

@@ -3348,10 +3348,47 @@ clawt_agent_get_link(ClawtAgent *self)
     return self->link;
 }
 
+static gboolean start_check(ClawtAgent *self, gboolean *done,
+                            GError **error);
+
 gboolean
 clawt_agent_start(ClawtAgent *self, GError **error)
 {
+    gboolean done = FALSE;
+
     g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+    if (!start_check(self, &done, error))
+        return FALSE;
+
+    if (done)
+        return TRUE;
+
+    /*
+     * Starting, not running.  The process being up is not the same as being
+     * reachable: it becomes running when its link arrives.
+     */
+    set_state(self, CLAWT_AGENT_STATE_STARTING, NULL);
+
+    if (!clawt_agent_runtime_start(self->runtime, error)) {
+        set_state(self, CLAWT_AGENT_STATE_ERROR,
+                  (error != NULL && *error != NULL) ? (*error)->message
+                                                    : "it would not start");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * The refusals a start makes before anything is launched, shared by both
+ * forms.  Returns FALSE with @error set to refuse, TRUE with @done set
+ * when there is nothing to do, and TRUE otherwise.
+ */
+static gboolean
+start_check(ClawtAgent *self, gboolean *done, GError **error)
+{
+    *done = FALSE;
 
     if (self->state == CLAWT_AGENT_STATE_SHADOW) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
@@ -3370,8 +3407,10 @@ clawt_agent_start(ClawtAgent *self, GError **error)
     }
 
     if (self->state == CLAWT_AGENT_STATE_RUNNING ||
-        self->state == CLAWT_AGENT_STATE_STARTING)
+        self->state == CLAWT_AGENT_STATE_STARTING) {
+        *done = TRUE;
         return TRUE;
+    }
 
     if (self->runtime == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
@@ -3380,20 +3419,84 @@ clawt_agent_start(ClawtAgent *self, GError **error)
         return FALSE;
     }
 
+    return TRUE;
+}
+
+/* The runtime's start has answered. */
+static void
+on_agent_runtime_started(GObject *source, GAsyncResult *result,
+                         gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtAgent *self = g_task_get_source_object(task);
+    GError *error = NULL;
+
+    if (clawt_agent_runtime_start_finish(CLAWT_AGENT_RUNTIME(source), result,
+                                         &error)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
     /*
-     * Starting, not running.  The process being up is not the same as being
-     * reachable: it becomes running when its link arrives.
+     * A stop that arrived while the start was on its way is not the
+     * start failing: the agent is stopped, as it was asked to be.  Its
+     * child, if one was forked, reports its own exit to the same state.
+     */
+    if (self->state == CLAWT_AGENT_STATE_STOPPING ||
+        self->state == CLAWT_AGENT_STATE_STOPPED)
+        set_state(self, CLAWT_AGENT_STATE_STOPPED, error->message);
+    else
+        set_state(self, CLAWT_AGENT_STATE_ERROR, error->message);
+
+    g_task_return_error(task, error);
+}
+
+void
+clawt_agent_start_async(ClawtAgent          *self,
+                        GCancellable        *cancellable,
+                        GAsyncReadyCallback  callback,
+                        gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    GError *error = NULL;
+    gboolean done = FALSE;
+
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_agent_start_async);
+
+    if (!start_check(self, &done, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    if (done) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    /*
+     * Starting until the runtime answers, and after it until the link
+     * arrives: a start in flight is not a stopped agent, and a second
+     * start meanwhile is the no-op it is for one already starting.
      */
     set_state(self, CLAWT_AGENT_STATE_STARTING, NULL);
 
-    if (!clawt_agent_runtime_start(self->runtime, error)) {
-        set_state(self, CLAWT_AGENT_STATE_ERROR,
-                  (error != NULL && *error != NULL) ? (*error)->message
-                                                    : "it would not start");
-        return FALSE;
-    }
+    clawt_agent_runtime_start_async(self->runtime, cancellable,
+                                    on_agent_runtime_started,
+                                    g_steal_pointer(&task));
+}
 
-    return TRUE;
+gboolean
+clawt_agent_start_finish(ClawtAgent    *self,
+                         GAsyncResult  *result,
+                         GError       **error)
+{
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 void

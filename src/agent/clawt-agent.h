@@ -1422,6 +1422,41 @@ gboolean clawt_agent_start(ClawtAgent  *self,
                            GError     **error);
 
 /**
+ * clawt_agent_start_async:
+ * @self: a #ClawtAgent
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called on the caller's thread-default context
+ *   once the agent is launched or has failed to
+ * @user_data: data for @callback
+ *
+ * Starts the agent without holding the caller's loop while its process
+ * is resolved and forked (VENTURE #599).  The same refusals as
+ * clawt_agent_start(), answered through @callback; the agent is
+ * STARTING from the call until its link arrives, and ERROR if the
+ * runtime refuses -- or STOPPED, when a stop arrived in between.
+ *
+ * Since: 0.94.0
+ */
+void clawt_agent_start_async(ClawtAgent          *self,
+                             GCancellable        *cancellable,
+                             GAsyncReadyCallback  callback,
+                             gpointer             user_data);
+
+/**
+ * clawt_agent_start_finish:
+ * @self: a #ClawtAgent
+ * @result: the #GAsyncResult handed to the callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Since: 0.94.0
+ *
+ * Returns: %TRUE if the agent was launched
+ */
+gboolean clawt_agent_start_finish(ClawtAgent    *self,
+                                  GAsyncResult  *result,
+                                  GError       **error);
+
+/**
  * clawt_agent_stop:
  * @self: a #ClawtAgent
  *

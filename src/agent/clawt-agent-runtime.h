@@ -44,6 +44,11 @@ G_DECLARE_DERIVABLE_TYPE(ClawtAgentRuntime, clawt_agent_runtime,
  * @is_alive: whether it is running right now
  * @get_pid: its process id, or 0 when there is no process
  * @get_caps: what this hosting arrangement makes possible
+ * @interrupt: kill the turn in flight and leave the agent up
+ * @start_async: bring the agent up without waiting on the caller's
+ *   thread; %NULL runs @start where it is called, which is right for a
+ *   runtime whose start touches no file and starts no process
+ * @start_finish: the result of @start_async
  *
  * The vtable a hosting arrangement implements.
  */
@@ -59,9 +64,16 @@ struct _ClawtAgentRuntimeClass {
     gboolean       (*interrupt) (ClawtAgentRuntime  *self,
                                  guint              *out_killed,
                                  GError            **error);
+    void           (*start_async)  (ClawtAgentRuntime   *self,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+    gboolean       (*start_finish) (ClawtAgentRuntime   *self,
+                                    GAsyncResult        *result,
+                                    GError             **error);
 
     /*< private >*/
-    gpointer _padding[7];
+    gpointer _padding[5];
 };
 
 /**
@@ -76,6 +88,56 @@ struct _ClawtAgentRuntimeClass {
  */
 gboolean clawt_agent_runtime_start(ClawtAgentRuntime  *self,
                                    GError            **error);
+
+/**
+ * clawt_agent_runtime_start_async:
+ * @self: a #ClawtAgentRuntime
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called on the thread-default context of the
+ *   caller once the agent is launched or has failed to
+ * @user_data: data for @callback
+ *
+ * Brings the agent up without holding the caller's loop (VENTURE #599).
+ * A process runtime resolves its libreclaw, probes its files and forks on
+ * other threads -- the fork on one that lasts as long as the process,
+ * because PR_SET_PDEATHSIG follows the thread that forked -- and comes
+ * back to this context to read the child.  ::started is emitted on
+ * success, as clawt_agent_runtime_start() emits it; until then
+ * clawt_agent_runtime_is_starting() answers %TRUE.
+ *
+ * Since: 0.94.0
+ */
+void clawt_agent_runtime_start_async(ClawtAgentRuntime   *self,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+
+/**
+ * clawt_agent_runtime_start_finish:
+ * @self: a #ClawtAgentRuntime
+ * @result: the #GAsyncResult handed to the callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: %TRUE if the agent was launched, with the same meaning as
+ *   clawt_agent_runtime_start()'s
+ *
+ * Since: 0.94.0
+ */
+gboolean clawt_agent_runtime_start_finish(ClawtAgentRuntime  *self,
+                                          GAsyncResult       *result,
+                                          GError            **error);
+
+/**
+ * clawt_agent_runtime_is_starting:
+ * @self: a #ClawtAgentRuntime
+ *
+ * Whether a clawt_agent_runtime_start_async() has not answered yet.
+ *
+ * Since: 0.94.0
+ *
+ * Returns: %TRUE while a start is in flight
+ */
+gboolean clawt_agent_runtime_is_starting(ClawtAgentRuntime *self);
 
 /**
  * clawt_agent_runtime_stop:

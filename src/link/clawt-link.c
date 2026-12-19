@@ -28,6 +28,23 @@
  */
 #define CLAWT_LINK_CLI_SESSION_MAX (256)
 
+/*
+ * What may wait to be written to one agent, in bytes, before the link is
+ * dropped (VENTURE #607).  A frame is written at once while the socket
+ * has room; only what an agent that has stopped reading leaves behind is
+ * held, and holding it without a bound would grow the daemon instead of
+ * blocking it.  Four of the largest frames the read side accepts.
+ */
+#define CLAWT_LINK_MAX_QUEUED_BYTES (4 * MAX_FRAME_BYTES)
+
+/*
+ * How long held output may sit without a byte of it being taken before
+ * the link is dropped.  An agent that reads at all drains its socket in
+ * well under a second; thirty of them with nothing taken is an agent
+ * that is not going to.
+ */
+#define CLAWT_LINK_WRITE_STALL_SECONDS (30)
+
 enum {
     SIGNAL_HELLO,
     SIGNAL_MESSAGE,
@@ -78,7 +95,28 @@ struct _ClawtLink {
     gpointer            mcp_data;
     GDestroyNotify      mcp_destroy;
     const gchar        *mcp_request_id; /* the frame being handled, or NULL */
+
+    /*
+     * Output the socket had no room for, in order (OutFrame), written
+     * as it drains by out_source on @context; never by blocking.
+     */
+    GMainContext *context;
+    GQueue        out_queue;
+    gsize         out_bytes;
+    GSource      *out_source;
+    GSource      *stall_source;
+    gint64        out_progress;  /* monotonic: the last byte taken */
+    gsize         out_max;       /* CLAWT_LINK_MAX_QUEUED_BYTES */
+    guint         stall_ms;      /* CLAWT_LINK_WRITE_STALL_SECONDS */
 };
+
+/* One frame, or what is left of it, waiting for room in the socket. */
+typedef struct {
+    gchar    *data;
+    gsize     length;
+    gsize     offset;
+    gboolean  wipe;    /* holds a secret: zeroed before it is freed */
+} OutFrame;
 
 G_DEFINE_FINAL_TYPE(ClawtLink, clawt_link, G_TYPE_OBJECT)
 
@@ -87,10 +125,334 @@ static void start_read(ClawtLink *self);
 /* ── Writing ─────────────────────────────────────────────────────── */
 
 /*
- * Serialises and writes one frame.  With @wipe the serialised line is
- * overwritten before it is freed: a frame carrying a secret (the
- * cross-signing password of a matrix.verify bootstrap, VENTURE #476)
- * leaves no copy of it in memory this function owned.
+ * Every frame used to be written with g_output_stream_write_all() on the
+ * daemon's main context.  An agent that stopped reading let its socket
+ * buffer fill, and the next frame to it blocked the whole daemon -- every
+ * client, every other agent, every timer -- for as long as that agent
+ * stayed wedged (VENTURE #607).  Now a frame is written without blocking
+ * while the socket has room, which is nearly always, and whatever does
+ * not fit waits in a bounded queue that a pollable source drains, in
+ * order, on the context the link was made on.  Past the bound, or with
+ * nothing taken for CLAWT_LINK_WRITE_STALL_SECONDS, the link is dropped
+ * with a warning: a dead agent costs its own connection, not the fleet.
+ *
+ * A frame is accepted when it is written or queued.  One lost with the
+ * connection after that is the same as one lost with a connection that
+ * died after the write returned, and it is recovered the same way: the
+ * deliveries no turn took go back to the mailbox when the link drops.
+ */
+
+static void
+out_frame_free(OutFrame *frame)
+{
+    if (frame == NULL)
+        return;
+
+    /* A frame carrying a secret leaves no copy of it behind (#476). */
+    if (frame->wipe && frame->data != NULL)
+        explicit_bzero(frame->data, frame->length);
+
+    g_free(frame->data);
+    g_free(frame);
+}
+
+/* Drops everything still held, wiping what must be wiped. */
+static void
+out_clear(ClawtLink *self)
+{
+    OutFrame *frame;
+
+    while ((frame = g_queue_pop_head(&self->out_queue)) != NULL)
+        out_frame_free(frame);
+
+    self->out_bytes = 0;
+
+    if (self->out_source != NULL) {
+        g_source_destroy(self->out_source);
+        g_clear_pointer(&self->out_source, g_source_unref);
+    }
+
+    if (self->stall_source != NULL) {
+        g_source_destroy(self->stall_source);
+        g_clear_pointer(&self->stall_source, g_source_unref);
+    }
+}
+
+static const gchar *
+link_name(ClawtLink *self)
+{
+    return self->agent_id != NULL ? self->agent_id : "(anonymous)";
+}
+
+/*
+ * Drops the link from inside the write path.  A reference is held across
+ * it: ::closed lets the server forget the link, which may be the last
+ * reference anybody else had, and the caller is still in a method on it.
+ */
+static void
+out_fail(ClawtLink *self, const gchar *why, gboolean wedged)
+{
+    g_autoptr(ClawtLink) hold = g_object_ref(self);
+
+    /*
+     * A wedged agent is news; one that went away is not -- its read side
+     * reports the same end a moment later, as it always has.
+     */
+    if (wedged)
+        g_warning("link %s: %s; dropping the link", link_name(self), why);
+    else
+        g_info("link %s: %s; dropping the link", link_name(self), why);
+
+    out_clear(self);
+    clawt_link_close(self, NULL);
+}
+
+/*
+ * Writes as much of @frame as the socket takes now.  TRUE when nothing
+ * went wrong -- all of it written, or the socket full -- with
+ * @frame->offset advanced; FALSE with @error for a real failure.
+ */
+static gboolean
+out_write_some(ClawtLink *self, OutFrame *frame, GError **error)
+{
+    GPollableOutputStream *pollable = G_POLLABLE_OUTPUT_STREAM(self->output);
+
+    while (frame->offset < frame->length) {
+        g_autoptr(GError) local = NULL;
+        gssize wrote;
+
+        wrote = g_pollable_output_stream_write_nonblocking(
+            pollable, frame->data + frame->offset,
+            frame->length - frame->offset, self->cancellable, &local);
+
+        if (wrote < 0) {
+            if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK))
+                return TRUE;
+
+            g_propagate_error(error, g_steal_pointer(&local));
+            return FALSE;
+        }
+
+        frame->offset += (gsize)wrote;
+        self->out_bytes -= (gsize)wrote;
+        self->out_progress = g_get_monotonic_time();
+    }
+
+    return TRUE;
+}
+
+static gboolean on_out_writable(GObject *stream, gpointer user_data);
+static gboolean on_out_stalled(gpointer user_data);
+
+/* The stall timer, counted from the last byte the agent took. */
+static void
+out_arm_stall(ClawtLink *self, gint64 remaining_ms)
+{
+    if (self->stall_source != NULL) {
+        g_source_destroy(self->stall_source);
+        g_clear_pointer(&self->stall_source, g_source_unref);
+    }
+
+    self->stall_source = g_timeout_source_new((guint)MAX(remaining_ms, 1));
+    g_source_set_callback(self->stall_source, on_out_stalled, self, NULL);
+    g_source_attach(self->stall_source, self->context);
+}
+
+/*
+ * Waits for room, on the link's own context: the thread-default when the
+ * link was made, which for an embedded daemon is the host's loop.
+ */
+static void
+out_arm(ClawtLink *self)
+{
+    if (self->out_source == NULL) {
+        self->out_source = g_pollable_output_stream_create_source(
+            G_POLLABLE_OUTPUT_STREAM(self->output), self->cancellable);
+        g_source_set_callback(self->out_source,
+                              (GSourceFunc)(void (*)(void))on_out_writable,
+                              self, NULL);
+        g_source_attach(self->out_source, self->context);
+    }
+
+    if (self->stall_source == NULL)
+        out_arm_stall(self, (gint64)self->stall_ms);
+}
+
+/* Writes what the socket will take, in order; TRUE while the link lives. */
+static gboolean
+out_flush(ClawtLink *self)
+{
+    OutFrame *frame;
+
+    while ((frame = g_queue_peek_head(&self->out_queue)) != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!out_write_some(self, frame, &error)) {
+            g_autofree gchar *why = g_strdup_printf("writing to the agent "
+                                                    "failed: %s",
+                                                    error->message);
+
+            out_fail(self, why, FALSE);
+            return FALSE;
+        }
+
+        if (frame->offset < frame->length)
+            return TRUE;
+
+        out_frame_free(g_queue_pop_head(&self->out_queue));
+    }
+
+    return TRUE;
+}
+
+static gboolean
+on_out_writable(GObject *stream, gpointer user_data)
+{
+    ClawtLink *self = user_data;
+
+    (void)stream;
+
+    if (!out_flush(self))
+        return G_SOURCE_REMOVE;   /* out_fail() already destroyed it */
+
+    if (!g_queue_is_empty(&self->out_queue))
+        return G_SOURCE_CONTINUE;
+
+    /* All of it taken: nothing to wait for, nothing to time. */
+    g_clear_pointer(&self->out_source, g_source_unref);
+
+    if (self->stall_source != NULL) {
+        g_source_destroy(self->stall_source);
+        g_clear_pointer(&self->stall_source, g_source_unref);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_out_stalled(gpointer user_data)
+{
+    ClawtLink *self = user_data;
+    gint64 idle_ms = (g_get_monotonic_time() - self->out_progress) / 1000;
+    gint64 limit_ms = (gint64)self->stall_ms;
+    g_autofree gchar *why = NULL;
+
+    /* Something was taken since: count again from then. */
+    if (idle_ms < limit_ms) {
+        g_clear_pointer(&self->stall_source, g_source_unref);
+        out_arm_stall(self, limit_ms - idle_ms);
+        return G_SOURCE_REMOVE;
+    }
+
+    why = g_strdup_printf("the agent has taken nothing for %u ms with "
+                          "%" G_GSIZE_FORMAT " bytes waiting for it",
+                          self->stall_ms, self->out_bytes);
+    g_clear_pointer(&self->stall_source, g_source_unref);
+    out_fail(self, why, TRUE);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Sends one serialised line (its newline included), taking @line.
+ * Written now as far as the socket allows; the rest is held, unless that
+ * would pass CLAWT_LINK_MAX_QUEUED_BYTES, which drops the link.
+ */
+static gboolean
+out_send(ClawtLink *self, gchar *line, gsize length, gboolean wipe,
+         GError **error)
+{
+    OutFrame *frame = g_new0(OutFrame, 1);
+
+    frame->data = line;
+    frame->length = length;
+    frame->wipe = wipe;
+
+    if (!self->open || self->output == NULL) {
+        out_frame_free(frame);
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+                            "the link is closed");
+        return FALSE;
+    }
+
+    /*
+     * Not a socket: nothing to poll, so the old blocking write.  Every
+     * link the daemon makes is a GSocketConnection, whose stream is
+     * pollable; this is for a stream somebody else built.
+     */
+    if (!G_IS_POLLABLE_OUTPUT_STREAM(self->output) ||
+        !g_pollable_output_stream_can_poll(
+            G_POLLABLE_OUTPUT_STREAM(self->output))) {
+        gboolean ok = g_output_stream_write_all(self->output, frame->data,
+                                                frame->length, NULL,
+                                                self->cancellable, error);
+
+        out_frame_free(frame);
+        return ok;
+    }
+
+    if (self->out_bytes + length > self->out_max) {
+        g_autofree gchar *why = g_strdup_printf(
+            "the agent is not reading: %" G_GSIZE_FORMAT " bytes are "
+            "waiting for it, past the %" G_GSIZE_FORMAT " it may have held",
+            self->out_bytes + length, self->out_max);
+
+        out_frame_free(frame);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+                    "%s", why);
+        out_fail(self, why, TRUE);
+        return FALSE;
+    }
+
+    self->out_bytes += length;
+
+    if (g_queue_is_empty(&self->out_queue))
+        self->out_progress = g_get_monotonic_time();
+
+    g_queue_push_tail(&self->out_queue, frame);
+
+    /* In order: only the head is ever written, so a new frame waits. */
+    if (g_queue_get_length(&self->out_queue) == 1) {
+        if (!out_flush(self)) {
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+                                "the link failed while writing");
+            return FALSE;
+        }
+    }
+
+    if (!g_queue_is_empty(&self->out_queue))
+        out_arm(self);
+
+    return TRUE;
+}
+
+/* The node as one line with its newline, or NULL. */
+static gchar *
+serialise_line(JsonNode *node, gsize *out_length)
+{
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    gchar *line;
+    gsize length = 0;
+
+    json_generator_set_root(generator, node);
+    line = json_generator_to_data(generator, &length);
+
+    if (line == NULL)
+        return NULL;
+
+    line = g_realloc(line, length + 2);
+    line[length] = '\n';
+    line[length + 1] = '\0';
+    *out_length = length + 1;
+
+    return line;
+}
+
+/*
+ * Serialises and sends one frame.  With @wipe the serialised line is
+ * overwritten before it is freed, whenever that is: a frame carrying a
+ * secret (the cross-signing password of a matrix.verify bootstrap,
+ * VENTURE #476) leaves no copy of it in memory the link owned.
  */
 static gboolean
 send_frame_wiping(ClawtLink         *self,
@@ -101,10 +463,8 @@ send_frame_wiping(ClawtLink         *self,
                   GError           **error)
 {
     g_autoptr(JsonNode) envelope = NULL;
-    g_autoptr(JsonGenerator) generator = NULL;
-    g_autofree gchar *line = NULL;
+    gchar *line;
     gsize length = 0;
-    gboolean ok;
 
     if (!self->open || self->output == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
@@ -113,9 +473,7 @@ send_frame_wiping(ClawtLink         *self,
     }
 
     envelope = lc_bridge_proto_encode(kind, id, payload);
-    generator = json_generator_new();
-    json_generator_set_root(generator, envelope);
-    line = json_generator_to_data(generator, &length);
+    line = serialise_line(envelope, &length);
 
     if (line == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
@@ -123,15 +481,7 @@ send_frame_wiping(ClawtLink         *self,
         return FALSE;
     }
 
-    ok = g_output_stream_write_all(self->output, line, length, NULL,
-                                   self->cancellable, error) &&
-         g_output_stream_write_all(self->output, "\n", 1, NULL,
-                                   self->cancellable, error);
-
-    if (wipe)
-        explicit_bzero(line, length);
-
-    return ok;
+    return out_send(self, line, length, wipe, error);
 }
 
 static gboolean
@@ -147,8 +497,7 @@ send_frame(ClawtLink         *self,
 static gboolean
 send_raw_node(ClawtLink *self, JsonNode *node, GError **error)
 {
-    g_autoptr(JsonGenerator) generator = json_generator_new();
-    g_autofree gchar *line = NULL;
+    gchar *line;
     gsize length = 0;
 
     if (!self->open || self->output == NULL) {
@@ -157,15 +506,15 @@ send_raw_node(ClawtLink *self, JsonNode *node, GError **error)
         return FALSE;
     }
 
-    json_generator_set_root(generator, node);
-    line = json_generator_to_data(generator, &length);
+    line = serialise_line(node, &length);
 
-    if (!g_output_stream_write_all(self->output, line, length, NULL,
-                                   self->cancellable, error))
+    if (line == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "could not serialise a frame");
         return FALSE;
+    }
 
-    return g_output_stream_write_all(self->output, "\n", 1, NULL,
-                                     self->cancellable, error);
+    return out_send(self, line, length, FALSE, error);
 }
 
 /* ── Reading ─────────────────────────────────────────────────────── */
@@ -913,6 +1262,12 @@ clawt_link_new(GSocketConnection *connection)
                                          G_DATA_STREAM_NEWLINE_TYPE_LF);
 
     self->output = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+
+    /*
+     * Where held output is drained and timed: the context this link was
+     * made on, captured here because a send can come from any stack.
+     */
+    self->context = g_main_context_ref_thread_default();
     self->open = TRUE;
     self->last_seen = g_get_monotonic_time();
 
@@ -945,6 +1300,9 @@ clawt_link_close(ClawtLink *self, const gchar *reason)
 
     self->open = FALSE;
     g_cancellable_cancel(self->cancellable);
+
+    /* Whatever the agent never took goes with the connection. */
+    out_clear(self);
 
     if (self->connection != NULL)
         g_io_stream_close(G_IO_STREAM(self->connection), NULL, NULL);
@@ -1474,6 +1832,27 @@ clawt_link_send_error(ClawtLink *self, gint code, const gchar *message)
     send_raw_node(self, envelope, &error);
 }
 
+gsize
+clawt_link_get_queued_bytes(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), 0);
+
+    return self->out_bytes;
+}
+
+void
+clawt_link_set_write_limits(ClawtLink *self,
+                            gsize      max_queued_bytes,
+                            guint      stall_ms)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->out_max = (max_queued_bytes > 0) ? max_queued_bytes
+                                           : CLAWT_LINK_MAX_QUEUED_BYTES;
+    self->stall_ms = (stall_ms > 0) ? stall_ms
+                                    : CLAWT_LINK_WRITE_STALL_SECONDS * 1000;
+}
+
 void
 clawt_link_ping(ClawtLink *self)
 {
@@ -1579,6 +1958,7 @@ clawt_link_dispose(GObject *object)
         self->mcp_data = NULL;
     }
 
+    out_clear(self);
     g_clear_object(&self->input);
     self->output = NULL;
 
@@ -1600,6 +1980,7 @@ clawt_link_finalize(GObject *object)
     g_clear_pointer(&self->agent_id, g_free);
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->reply_failure, g_free);
+    g_clear_pointer(&self->context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_link_parent_class)->finalize(object);
 }
@@ -1814,4 +2195,7 @@ clawt_link_init(ClawtLink *self)
 {
     self->cancellable = g_cancellable_new();
     self->open = FALSE;
+    g_queue_init(&self->out_queue);
+    self->out_max = CLAWT_LINK_MAX_QUEUED_BYTES;
+    self->stall_ms = CLAWT_LINK_WRITE_STALL_SECONDS * 1000;
 }

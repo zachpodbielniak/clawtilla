@@ -15,6 +15,139 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 
+/*
+ * Writes the field table's initial values (clawt_integration_field_initial())
+ * into a new integration, for every key the request did not name.
+ *
+ * Here, at the one door every client and the CLI create through, so a
+ * new Matrix integration says `backend: matrix-glib` whichever of them
+ * made it (VENTURE #717).  A client that wrote it itself would be one of
+ * four copies of the rule, and the CLI and a plugin would be the two
+ * that forgot.  A key the request named -- `backend=libsoup` included --
+ * is the request's answer and is left alone.
+ */
+static void
+apply_initial_values(ClawtIntegrationConfig *instance, const gchar *type_id,
+                     JsonObject *payload)
+{
+    const ClawtIntegrationField *list;
+    gsize n = 0;
+    gsize i;
+
+    list = clawt_integration_fields(type_id, &n);
+
+    for (i = 0; i < n; i++) {
+        const gchar *value = clawt_integration_field_initial(&list[i]);
+
+        if (value == NULL || json_object_has_member(payload, list[i].key) ||
+            clawt_integration_config_has_key(instance, NULL, list[i].key))
+            continue;
+
+        clawt_integration_config_set_string(instance, NULL, list[i].key,
+                                            value);
+    }
+}
+
+/*
+ * The ids of the embedded agents whose Matrix channel @instance makes
+ * libreclaw's matrix-glib one.
+ *
+ * Such an agent cannot run: clawtillad never links matrix-glib or
+ * SQLCipher (decision 0b6f1393), so its render is refused and it does not
+ * start.  With new integrations on matrix-glib by default (VENTURE #717),
+ * `integration add` with the default scope would otherwise save, report
+ * success, and stop every embedded agent it reached at its next start --
+ * a refusal the daemon could already prove at the add.
+ */
+static GPtrArray *
+matrix_glib_embedded_agents(ClawtConfig *config,
+                            ClawtIntegrationConfig *instance)
+{
+    GPtrArray *found = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *agents;
+    guint i;
+
+    if (g_strcmp0(clawt_integration_config_get_type_id(instance),
+                  "matrix") != 0)
+        return found;
+
+    agents = clawt_config_get_agents(config);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        g_autoptr(GPtrArray) bindings = NULL;
+        ClawtIntegrationBinding *matrix;
+
+        if ((ClawtRuntimeType)clawt_agent_config_get_enum(agent,
+                                                          "runtime.type") !=
+                CLAWT_RUNTIME_EMBEDDED)
+            continue;
+
+        bindings = clawt_integration_resolve_for_agent(config, agent);
+        matrix = clawt_integration_find_binding(bindings, "matrix");
+
+        /*
+         * Only when this instance is the agent's Matrix channel: an
+         * agent's own inline block, or another instance, wins over it
+         * and is not this request's doing.
+         */
+        if (matrix == NULL ||
+            g_strcmp0(clawt_integration_binding_get_name(matrix),
+                      clawt_integration_config_get_name(instance)) != 0 ||
+            !clawt_integration_matrix_wants_glib(matrix))
+            continue;
+
+        g_ptr_array_add(found, g_strdup(clawt_agent_config_get_id(agent)));
+    }
+
+    return found;
+}
+
+/*
+ * Refuses when @after names an agent @before did not: only a change that
+ * newly breaks an agent is this request's to answer for.  An integration
+ * that already reached a broken embedded agent can still have its rooms
+ * edited; the render names that agent's problem on its own.
+ */
+static gboolean
+check_matrix_glib_embedded(GPtrArray *before, GPtrArray *after,
+                           GError **error)
+{
+    g_autoptr(GPtrArray) added = g_ptr_array_new();
+    g_autofree gchar *names = NULL;
+    guint i;
+    guint j;
+
+    for (i = 0; i < after->len; i++) {
+        gboolean known = FALSE;
+
+        for (j = 0; before != NULL && j < before->len; j++) {
+            if (g_strcmp0(g_ptr_array_index(before, j),
+                          g_ptr_array_index(after, i)) == 0)
+                known = TRUE;
+        }
+
+        if (!known)
+            g_ptr_array_add(added, g_ptr_array_index(after, i));
+    }
+
+    if (added->len == 0)
+        return TRUE;
+
+    g_ptr_array_add(added, NULL);
+    names = g_strjoinv(", ", (gchar **)added->pdata);
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "this puts libreclaw's matrix-glib channel on %s, which "
+                "%s runtime.type: embedded, and clawtillad never links "
+                "matrix-glib, so %s could not start. Set runtime.type: "
+                "process on %s, or use backend=libsoup (plain rooms only)",
+                names, added->len > 2 ? "run with" : "runs with",
+                added->len > 2 ? "they" : "it",
+                added->len > 2 ? "them" : "it");
+    return FALSE;
+}
+
 JsonNode *
 clawt_daemon_handle_integration(
     ClawtDaemon  *self,
@@ -188,6 +321,19 @@ clawt_daemon_handle_integration(
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 
+        apply_initial_values(instance, type_id, payload);
+
+        {
+            g_autoptr(GPtrArray) broken =
+                matrix_glib_embedded_agents(self->config, instance);
+
+            if (!check_matrix_glib_embedded(NULL, broken, &error)) {
+                clawt_config_remove_integration(self->config, name);
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+            }
+        }
+
         /*
          * A connector given only a URL is a remote MCP server, and the
          * catalogue has the entry for exactly that -- so "add this
@@ -238,12 +384,36 @@ clawt_daemon_handle_integration(
         ClawtIntegrationConfig *instance = (name != NULL)
             ? clawt_config_get_integration(self->config, name) : NULL;
 
+        g_autoptr(GPtrArray) broken_before = NULL;
+        g_autoptr(GPtrArray) broken_after = NULL;
+
         if (instance == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no integration called that");
 
+        broken_before = matrix_glib_embedded_agents(self->config, instance);
+
         if (!clawt_daemon_apply_integration_fields(instance, payload, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
+
+        broken_after = matrix_glib_embedded_agents(self->config, instance);
+
+        if (!check_matrix_glib_embedded(broken_before, broken_after,
+                                        &error)) {
+            g_autoptr(GError) reload_error = NULL;
+
+            /*
+             * The edit is already in the instance, and an instance has no
+             * undo; the config as last saved is what this request found,
+             * so that is what memory goes back to.  Left in place, the
+             * refused change would be saved by whatever saved next.
+             */
+            if (!clawt_daemon_reload_from_saved(self, &reload_error))
+                g_warning("integration.update: undoing a refused change: %s",
+                          reload_error->message);
+
+            return clawt_ipc_error_new(request, error->code, error->message);
+        }
 
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);

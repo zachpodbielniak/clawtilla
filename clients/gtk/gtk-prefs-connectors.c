@@ -19,29 +19,70 @@
 /* ── Connectors ──────────────────────────────────────────────────── */
 
 /*
- * Authorising takes as long as a person takes.
- *
- * The request iterates the window's own main context while it waits, so
- * the dialog showing the code stays painted and the rest of the window
- * keeps working -- but the default two-minute timeout would give up
- * while somebody was still unlocking their phone.
+ * One flow in flight: the window, and the dialog showing the code by
+ * weak reference.  Authorising takes as long as a person takes -- up to
+ * fifteen minutes -- and that wait used to be a synchronous request
+ * iterating the window's context inside the click, during which the
+ * person could press Close: the dialog was freed and the code after the
+ * wait closed it again (VENTURE #628).  Both requests are asynchronous
+ * now, and an answer closes the dialog only if it is still there.
  */
-static JsonNode *
-connector_request_slow(ClawtWindow *self, const gchar *kind, JsonNode *payload,
-                       gint seconds)
+typedef struct {
+    ClawtWindow *window;   /* reffed */
+    GWeakRef     dialog;
+} ConnectorFlow;
+
+static ConnectorFlow *
+connector_flow_new(ClawtWindow *window)
 {
+    ConnectorFlow *flow = g_new0(ConnectorFlow, 1);
+
+    flow->window = g_object_ref(window);
+    g_weak_ref_init(&flow->dialog, NULL);
+
+    return flow;
+}
+
+static void
+connector_flow_free(ConnectorFlow *flow)
+{
+    g_object_unref(flow->window);
+    g_weak_ref_clear(&flow->dialog);
+    g_free(flow);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ConnectorFlow, connector_flow_free)
+
+static void
+connector_flow_toast(ConnectorFlow *flow, const GError *error,
+                     JsonNode *reply)
+{
+    g_autofree gchar *text = clawt_ipc_reply_toast_text(error, reply);
+
+    if (text != NULL)
+        clawt_window_toast(flow->window, text);
+}
+
+static void
+on_connector_awaited(GObject *source, GAsyncResult *result,
+                     gpointer user_data)
+{
+    g_autoptr(ConnectorFlow) flow = user_data;
     g_autoptr(GError) error = NULL;
-    JsonNode *reply;
+    g_autoptr(JsonNode) done = NULL;
+    g_autoptr(AdwDialog) dialog = NULL;
 
-    reply = clawt_client_request_full(self->client, kind,
-                                      payload, seconds, &error);
+    done = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+    connector_flow_toast(flow, error, done);
+    dialog = g_weak_ref_get(&flow->dialog);
 
-    if (reply == NULL) {
-        clawt_window_toast(self, error->message);
-        return NULL;
-    }
+    if (dialog != NULL)
+        adw_dialog_close(dialog);
 
-    return reply;
+    if (done != NULL)
+        clawt_window_toast(flow->window, "Connected.");
+
+    clawt_gtk_refresh_settings_connectors(flow->window);
 }
 
 /*
@@ -53,43 +94,38 @@ connector_request_slow(ClawtWindow *self, const gchar *kind, JsonNode *payload,
  * device, quite possibly across a room.
  */
 static void
-connector_run_flow(ClawtWindow *self, const gchar *name)
+on_connector_begun(GObject *source, GAsyncResult *result, gpointer user_data)
 {
+    g_autoptr(ConnectorFlow) flow = user_data;
+    g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) begun = NULL;
-    g_autoptr(JsonNode) done = NULL;
+    ClawtWindow *self = flow->window;
     JsonObject *root;
     AdwAlertDialog *dialog;
     const gchar *method;
-    const gchar *flow;
+    const gchar *flow_id;
     g_autofree gchar *body = NULL;
 
-    begun = clawt_window_request(self, "connector.begin",
-                                 clawt_build_payload("name", name, NULL));
+    begun = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+    connector_flow_toast(flow, error, begun);
 
-    if (begun == NULL)
+    if (begun == NULL || self->client == NULL)
         return;
 
-    root = json_node_get_object(begun);
-    method = json_object_get_string_member_with_default(root, "method", "");
-    flow = json_object_get_string_member_with_default(root, "flow", NULL);
+    root = clawt_payload_of(begun);
+    method = clawt_json_string(root, "method", "");
+    flow_id = clawt_json_string(root, "flow", NULL);
 
     if (g_strcmp0(method, "device") == 0) {
-        const gchar *uri =
-            json_object_get_string_member_with_default(root,
-                                                       "verification_uri",
-                                                       "the provider's page");
-        const gchar *code =
-            json_object_get_string_member_with_default(root, "user_code", "?");
+        const gchar *uri = clawt_json_string(root, "verification_uri",
+                                             "the provider's page");
+        const gchar *code = clawt_json_string(root, "user_code", "?");
 
         body = g_strdup_printf("Enter this code at\n%s", uri);
         dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(code, body));
     } else {
-        const gchar *url =
-            json_object_get_string_member_with_default(root, "authorize_url",
-                                                       NULL);
-        const gchar *server =
-            json_object_get_string_member_with_default(root, "auth_server",
-                                                       NULL);
+        const gchar *url = clawt_json_string(root, "authorize_url", NULL);
+        const gchar *server = clawt_json_string(root, "auth_server", NULL);
         g_autofree gchar *where = (server != NULL)
             ? clawt_connector_sign_in_label(server) : NULL;
 
@@ -121,6 +157,7 @@ connector_run_flow(ClawtWindow *self, const gchar *name)
 
     adw_alert_dialog_add_response(dialog, "close", "Close");
     adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    g_weak_ref_set(&flow->dialog, dialog);
 
     /*
      * Fifteen minutes, which is how long a device code is usually good
@@ -128,16 +165,24 @@ connector_run_flow(ClawtWindow *self, const gchar *name)
      * about to succeed -- and leave the daemon holding a credential
      * nobody had been told about.
      */
-    done = connector_request_slow(self, "connector.await",
-                                  clawt_build_payload("flow", flow, NULL),
-                                  900);
+    clawt_client_request_async_full(self->client, "connector.await",
+                                    clawt_build_payload("flow", flow_id,
+                                                        NULL),
+                                    900, NULL, on_connector_awaited,
+                                    g_steal_pointer(&flow));
+}
 
-    adw_dialog_close(ADW_DIALOG(dialog));
+static void
+connector_run_flow(ClawtWindow *self, const gchar *name)
+{
+    if (self->client == NULL) {
+        clawt_window_toast(self, "Not connected to the daemon");
+        return;
+    }
 
-    if (done != NULL)
-        clawt_window_toast(self, "Connected.");
-
-    clawt_gtk_refresh_settings_connectors(self);
+    clawt_client_request_async(self->client, "connector.begin",
+                               clawt_build_payload("name", name, NULL), NULL,
+                               on_connector_begun, connector_flow_new(self));
 }
 
 typedef struct {

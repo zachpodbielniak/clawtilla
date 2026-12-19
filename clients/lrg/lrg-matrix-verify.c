@@ -11,7 +11,8 @@
  * dialog starts a verification with somebody (a user id, and a device id
  * to name one device), bootstraps the account's cross-signing with its
  * password, and says where the recovery key is kept.  The comparison
- * itself is a card in Decisions, drawn by lrg-decisions.c.
+ * itself is a modal over any page (lrg-verify-prompt.c, VENTURE #716)
+ * and a card in Decisions (lrg-decisions.c).
  *
  * Every request goes through clawt_lrg_request(), which never waits in a
  * frame.  The password is cleared from its entry and wiped from this
@@ -289,8 +290,12 @@ on_started(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 	if (reply == NULL || error != NULL)
 		return;
 
-	clawt_lrg_toast(app, "Asked. The verification is in Decisions: compare "
-	                     "the emoji there.");
+	/*
+	 * The prompt opens on the card's decision.asked
+	 * (lrg-verify-prompt.c), over whatever page is showing.
+	 */
+	clawt_lrg_toast(app, "Asked. The emoji open here when they arrive; the "
+	                     "card is in Decisions too.");
 }
 
 static gboolean
@@ -377,8 +382,8 @@ on_agents(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
 	g_object_unref(clawt_lrg_dialog(app, "Device verification",
 		"Verify an agent's Matrix device with somebody, or set up its "
-		"cross-signing. The comparison itself is a card in Decisions: "
-		"match the emoji there.",
+		"cross-signing. When the emoji arrive they open over this "
+		"window to compare; the card is in Decisions too.",
 		content, "Start verification", FALSE, on_start_response, form,
 		verify_form_free));
 	g_object_unref(content);

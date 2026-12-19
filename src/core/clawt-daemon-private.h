@@ -424,6 +424,14 @@ struct _ClawtDaemon {
     guint       spend_seed_serial;
 
     /*
+     * The projects' month, read back at start on a worker too
+     * (clawt_daemon_project_prime_spend(), VENTURE #718).  Autostart
+     * waits for both reads.
+     */
+    gboolean    spend_prime_pending;
+    guint       spend_prime_serial;
+
+    /*
      * Restart recovery (VENTURE #230, daemon-task.c and daemon-replay.c).
      * restart_outward_tasks: ids of tasks whose cut turn had acted
      * outside the fleet, filled while the cut turns are settled and read
@@ -481,10 +489,24 @@ struct _ClawtDaemon {
     /* ephemeral agents (0.55.0): the reap-reminder sweep */
     GSource                 *ephemeral_sweep;
     /*
+     * Helpers whose start failed, keyed by id (VENTURE #721): how many
+     * tries so far and the timer for the next.  Made at the first start.
+     */
+    GHashTable              *ephemeral_retries;
+    /* a test's first retry delay in ms; 0 is the daemon's 5 s */
+    guint                    ephemeral_retry_ms;
+    /*
      * Set by a test: a spawned helper is made but not started, because
      * make test must not run an agent's CLI.  Never set by the daemon.
      */
     gboolean                 ephemeral_no_start;
+
+    /*
+     * How long clawt_daemon_run()'s stop waits on the store writer per
+     * flush (VENTURE #719); 0 is CLAWT_STOP_STORE_WAIT_SECONDS.  A test
+     * sets it lower.
+     */
+    guint                    stop_store_wait_seconds;
 
     /* direct character generation (0.60.0): test seams */
     struct _AiMediaGenerator *(*office_generator_factory)(ClawtDaemon *self);
@@ -1719,6 +1741,16 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
  */
 void clawt_daemon_matrix_store_set_delay_ms(gint delay_ms);
 
+/*
+ * The access-token file name for @name and @agent_id (NULL for the
+ * integration's own): each part escaped so that no two pairs share a
+ * name, even on a case-folding secrets.dir, and joined with '-', then
+ * "-matrix-token".  A part of lower-case letters, digits, '.' and '_'
+ * is unchanged.  (transfer full)
+ */
+gchar *clawt_daemon_matrix_token_file_name(const gchar *name,
+                                           const gchar *agent_id);
+
 void
 clawt_daemon_matrix_store_async(ClawtDaemon          *self,
                                 const gchar          *name,
@@ -1778,11 +1810,15 @@ gchar **clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self,
  * Blocking unlink, under the Matrix file lock.  A worker calls it; an
  * IPC handler does not.  Only a regular file (not a symlink) whose name
  * is a store-made "*-matrix-token" or its ".refresh", and whose
- * directory resolves to @secrets_dir resolved, is removed.  Anything
- * else in @paths is left alone without a word.
+ * directory resolves to @secrets_dir resolved, is removed -- and not
+ * when its access file is, by device and inode, a file one of @keep
+ * (NULL for none) names: the paths the config still names, however
+ * they are spelled.  Anything else in @paths is left alone without a
+ * word.
  */
 void clawt_daemon_matrix_forget_files(const gchar         *secrets_dir,
-                                      const gchar *const  *paths);
+                                      const gchar *const  *paths,
+                                      const gchar *const  *keep);
 
 /*
  * Drops from @paths whatever the config still names (any integration's
@@ -2689,6 +2725,13 @@ void clawt_daemon_grok_test_set_store_inline(gboolean on);
 #define CLAWT_GROK_CLOSE_WAIT_SECONDS (10)
 
 /*
+ * How long a stopping clawtillad waits for the store writer, per flush
+ * (VENTURE #719): a writer stuck on one job costs this once, and the
+ * generated unit's TimeoutStopSec is 30.
+ */
+#define CLAWT_STOP_STORE_WAIT_SECONDS (10)
+
+/*
  * clawt_daemon_grok_wait_closed: (skip)
  * @timeout_usec: the longest to wait
  *
@@ -2845,6 +2888,17 @@ void     clawt_daemon_ephemeral_reparent(ClawtDaemon *self, const gchar *gone_id
 void     clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now);
 void     clawt_daemon_ephemeral_setup(ClawtDaemon *self);
 void     clawt_daemon_ephemeral_teardown(ClawtDaemon *self);
+/*
+ * Starts helper @agent_id, and tries again with a growing delay when it
+ * does not start; after the last try its open tasks are failed and its
+ * parent told (VENTURE #721).  Nothing under ephemeral_no_start.
+ */
+void     clawt_daemon_ephemeral_start(ClawtDaemon *self, const gchar *agent_id);
+/* whether helper @agent_id has open work to be started for at daemon start */
+gboolean clawt_daemon_ephemeral_wants_start(ClawtDaemon *self,
+                                            const gchar *agent_id);
+/* every waiting retry dropped: the daemon is stopping */
+void     clawt_daemon_ephemeral_retries_cancel(ClawtDaemon *self);
 void     clawt_daemon_ephemeral_add_members(ClawtAgentConfig *agent,
                                             JsonBuilder      *builder);
 gchar   *clawt_daemon_ephemeral_describe(ClawtDaemon *self, const gchar *parent_id);
@@ -3295,12 +3349,17 @@ gboolean clawt_daemon_project_spend_known(ClawtDaemon *self,
                                           gint64       now,
                                           gint64      *out_micros);
 /*
- * Reads @project_id's month now and keeps it, waiting for the disk: at
- * start, before anything is served, so the cache is never empty after.
+ * Reads each of @project_ids' month on a worker and keeps it, at start
+ * (VENTURE #718): autostart waits for it (spend_prime_pending), and a
+ * hard-stop budget checked meanwhile says the figure is still being
+ * read.  It was read inline, on the main thread before anything was
+ * served, and on a slow disk that was most of a start systemd killed.
  */
 void clawt_daemon_project_prime_spend(ClawtDaemon *self,
-                                      const gchar *project_id,
+                                      GPtrArray   *project_ids,
                                       gint64       now);
+/* Drops the start's project read that has not landed (clawt_daemon_stop()). */
+void clawt_daemon_project_prime_cancel(ClawtDaemon *self);
 /* Drops spend reads still waiting to start.  One already on a worker finishes. */
 void clawt_daemon_project_drop_pending_spend(ClawtDaemon *self);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,

@@ -10,6 +10,8 @@
 
 #include <clawtilla.h>
 
+#include <stdio.h>
+
 G_BEGIN_DECLS
 
 /**
@@ -33,6 +35,32 @@ typedef ClawtClient *(*ClawtCliConnectFunc)(void);
  *   -- free() it, after wiping it
  */
 typedef gchar *(*ClawtCliSecretFunc)(const gchar *prompt);
+
+/**
+ * clawt_cli_matrix_follow:
+ * @client: a connected client; subscribed to the event stream here
+ * @agent: the agent whose device is being verified
+ * @flow_id: (nullable): the flow `matrix.verify.start` returned, or
+ *   %NULL for the agent's first card
+ * @in_fd: where answers are read from (stdin's descriptor), watched on
+ *   the client's context so a cancel is seen while nobody types
+ * @out: where the prompt is written (stdout)
+ * @timeout_seconds: how long to follow it at most
+ *
+ * `verify --wait`: follows one verification card over the event stream
+ * with a #ClawtVerifyPrompts, prints the emoji and the numbers when they
+ * arrive, asks "Do they match? [y/n/c]" (or Accept for an incoming
+ * request), answers the card, and prints how it ended.
+ *
+ * Returns: %EXIT_SUCCESS only when the device was verified; a mismatch,
+ *   a cancel, a timeout or the end of @in is %EXIT_FAILURE
+ */
+int clawt_cli_matrix_follow(ClawtClient *client,
+                            const gchar *agent,
+                            const gchar *flow_id,
+                            gint         in_fd,
+                            FILE        *out,
+                            guint        timeout_seconds);
 
 /**
  * clawt_cli_matrix:

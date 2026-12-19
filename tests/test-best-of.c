@@ -93,6 +93,22 @@ daemon_open(Daemon *fixture)
 	                                        NULL);
 }
 
+/*
+ * The projects' month is read on a worker since VENTURE #718, and a hard
+ * stop asked before it lands says "still being read".  These cases are
+ * about the figures, so they go on once it has, as a fleet's agents do.
+ */
+static void
+wait_for_project_spend(Daemon *fixture)
+{
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (fixture->daemon->spend_prime_pending) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture->context, TRUE);
+	}
+}
+
 /* @body is the yaml after the skills directory: teams, agents, projects. */
 static void
 daemon_load(Daemon *fixture, const gchar *body)
@@ -121,6 +137,8 @@ daemon_load(Daemon *fixture, const gchar *body)
 		clawt_daemon_start(fixture->daemon, &start_error);
 		g_assert_no_error(start_error);
 	}
+
+	wait_for_project_spend(fixture);
 }
 
 static void
@@ -168,6 +186,7 @@ daemon_start(Daemon *fixture)
 	                                   fixture->context);
 	clawt_daemon_start(fixture->daemon, &error);
 	g_assert_no_error(error);
+	wait_for_project_spend(fixture);
 }
 
 static void

@@ -19,6 +19,7 @@
 #include "computer/clawt-vm-computer-private.h"
 
 #include <glib/gstdio.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -5936,6 +5937,8 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
         g_autofree gchar *dir = NULL;
         g_autofree gchar *fake = NULL;
         g_autofree gchar *path = NULL;
+        g_autofree gchar *pidfile = NULL;
+        g_autofree gchar *script = NULL;
         const gchar *argv[] = { "true", NULL };
         gint64 started;
 
@@ -5943,8 +5946,15 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
         g_assert_nonnull(dir);
 
         fake = g_build_filename(dir, "distrobox", NULL);
-        g_assert_true(g_file_set_contents(
-            fake, "#!/bin/sh\nexec sleep 30\n", -1, NULL));
+        /*
+         * Its pid kept, so the test can end it: the module gives up at
+         * the deadline and leaves the process running, and a `sleep 30`
+         * outlived every run of this binary (VENTURE #599).
+         */
+        pidfile = g_build_filename(dir, "pid", NULL);
+        script = g_strdup_printf("#!/bin/sh\necho $$ > '%s'\n"
+                                 "exec sleep 30\n", pidfile);
+        g_assert_true(g_file_set_contents(fake, script, -1, NULL));
         g_assert_cmpint(g_chmod(fake, 0755), ==, 0);
 
         path = g_strdup_printf("%s:%s", dir, g_getenv("PATH"));
@@ -5978,6 +5988,17 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
          */
         g_assert_cmpint(g_get_monotonic_time() - started, >=,
                         G_USEC_PER_SEC / 2);
+
+        {
+            g_autofree gchar *text = NULL;
+
+            if (g_file_get_contents(pidfile, &text, NULL, NULL)) {
+                GPid pid = (GPid)g_ascii_strtoll(text, NULL, 10);
+
+                if (pid > 0)
+                    kill(pid, SIGKILL);
+            }
+        }
 
         clawt_test_remove_tree(dir);
         return;

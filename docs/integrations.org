@@ -227,6 +227,13 @@ clawtilla integration set home rooms=!abc:example.org,!def:example.org
 clawtilla integration scope home researcher
 #+end_src
 
+Since 0.94.0 the integration the first line makes says ~backend:
+matrix-glib~: the agent runs libreclaw's matrix-glib channel, which can
+also join encrypted rooms once ~encryption: true~ is set.  Add
+~backend=libsoup~ to the first line for the older channel; see
+[[*Encrypted rooms][Encrypted rooms]] for what the matrix-glib one needs and how an existing
+integration moves to it.
+
 The password is read from stdin, used once, by the daemon, and never
 stored -- there is deliberately no =--password= flag, because an argument
 is in the shell history and in the process table.  What comes back is an
@@ -247,7 +254,12 @@ bounded cost as ~connector.begin~. The page written back to the browser
 goes out with an async write, and the connection closes in that write's
 callback.
 The CLI prints the URL; GTK opens it; the web client prints it and
-links it; lrg opens it and toasts it.  The same 0600 file holds the
+links it; lrg opens it and toasts it.  GTK asks for the flows, the login
+and the ten-minute ~integration.matrix_login_await~ asynchronously, so
+the window keeps its loop; the sign-in dialog and the editor may be
+closed during the wait, and the answer then only toasts (VENTURE #628:
+the wait used to iterate the window's context inside the click, and the
+code after it wrote into the closed, freed editor).  The same 0600 file holds the
 access token.  When the login is OIDC and the server returned a refresh
 token, a sibling file ~<token>.refresh~ (also 0600) holds the refresh
 token, the token endpoint and the registered client id, and the daemon
@@ -261,15 +273,33 @@ over the new token.  Removing the integration, or an agent that has its
 own token file, deletes the access file and the sidecar, but only a file
 the store made: directly in ~secrets.dir~ (after resolving symlinks),
 named ~<integration>[-<agent>]-matrix-token~ or its ~.refresh~, a regular
-file and not a symlink, and named by no integration that remains.  A
-token file the configuration points at elsewhere -- another tool's, or
-one a second integration shares -- is left alone.  A sign-in that is
-still being written when its integration is removed is deleted once the
-write finishes, so it cannot outlive the integration.  If the sidecar
-cannot be written, or a stale one cannot be removed, the sign-in fails
-and the access file goes back to what it held before (or is removed if
-there was none): the configuration still names it for the previous
-login.  Temporaries a crash left behind
+file and not a symlink, and named by no integration that remains.  "Named"
+is decided twice: as text on the daemon context, then by device and inode
+on the worker, so a locator that reaches the same file another way (a
+link such as =/home= to =/var/home=, or a different case on a
+case-folding =secrets.dir=) still keeps it.  A token file the
+configuration points at elsewhere -- another tool's, or one a second
+integration shares -- is left alone.  A sign-in that is still being
+written when its integration, or the agent it is for, is removed is
+deleted once the write finishes, so it cannot outlive either.  If the
+sidecar cannot be written, or a stale one cannot be removed, the sign-in
+fails and the access file goes back to what it held before (or is removed
+if there was none): the configuration still names it for the previous
+login.  An access file that is there but cannot be read (a permission or
+an I/O error) fails the sign-in before anything is written, because what
+would be put back is not known.
+
+In the file name each part is escaped: lower-case letters, digits, =.=
+and =_= stand for themselves and every other byte is =%XX=, so integration
+=ops= with agent =team-a= writes ~ops-team%2Da-matrix-token~ and
+integration =ops-team= with agent =a= writes ~ops%2Dteam-a-matrix-token~.
+They used to be one file, and one sign-in replaced the other's token
+(VENTURE #604).  A name with nothing to escape -- =home= and =researcher=
+-- keeps the name it always had.  Nothing is renamed at start: the config
+names each file by path, so an existing file keeps working, and the next
+sign-in for that pair writes the escaped name, points the config at it
+and forgets the old file and its sidecar unless something else still
+names them.  Temporaries a crash left behind
 (~<name>-matrix-token.tmp-XXXXXX~) are removed on a worker when the
 daemon starts.  A refresh skips a sidecar whose access file, compared as
 a whole path, the config does not name.  An http homeserver
@@ -278,7 +308,12 @@ is refused unless the host is loopback (~127.0.0.0/8~, ~::1~, or
 line closes the connection), each accepted connection is closed after
 10 seconds if it has not sent its request line, no more than 16
 connections are kept open at once (another is closed unread), and a
-connection still open when the wait ends is closed.  The request line,
+connection still open when the wait ends is closed.  The cap bounds
+memory, not access: a local process that holds sixteen half-sent
+connections, renewing each before its ten seconds are up, keeps the
+browser's redirect from being read, so a sign-in waits out its ten
+minutes.  It cannot read the code or the token, only deny the sign-in;
+anything that can do that already runs as somebody on this machine.  The request line,
 which holds the code, is wiped when the connection goes, as are the
 request bodies that carry a password, a ~loginToken~ or a refresh token,
 and every block of a response the bounded reader outgrows.  Discovery does not follow a
@@ -349,16 +384,28 @@ integrations:
 | ~encryption~ | boolean | ~false~ | ~channels.matrix.encryption~; ~true~ picks the matrix-glib channel |
 | ~encryption_share~ | ~all~, ~cross_signed~, ~verified~ | ~all~ | which devices receive the agent's room keys; ~verified~ is strict |
 | ~encryption_accept~ | ~unverified~, ~verified~ | ~unverified~ | which decrypted messages are read; ~verified~ is strict |
-| ~backend~ | ~libsoup~, ~matrix-glib~ | unset (libreclaw's: ~libsoup~) | which channel; ~encryption: true~ means matrix-glib whatever this says |
+| ~backend~ | ~libsoup~, ~matrix-glib~ | ~matrix-glib~ on a new integration; unset is libreclaw's ~libsoup~ | which channel; ~encryption: true~ means matrix-glib whatever this says |
 | ~device_id~ | string | unset (asked of the homeserver) | the device the access token belongs to |
 
 *The defaults (decision e21e4fd3).*  libreclaw 0.41 had no device-verification flow (0.42.0 has one: [[*Verifying the agent's device][Verifying the agent's device]], below), so the strict pair would leave an agent unable to read or be read by anybody.  By default an encrypted agent shares its room keys with every device that is not blocked, and reads messages from unverified devices too: *unverified devices are answered but never get commands* -- libreclaw hands such a message on as untrusted, so it is granted no command allow list, no guardian whitelist and no ~$OVERRIDE~.  Set ~encryption_share: verified~ and ~encryption_accept: verified~ for strict.  The two keys are written into the agent's config whenever its channel is matrix-glib, so the agent gets clawtilla's defaults whatever libreclaw's own are.  A value outside the lists is refused when the config is rendered (and shown as the binding's problem), as libreclaw refuses it: a typo is never read as a wider setting.
 
-*It needs a libreclaw built for it, and a process of its own.*  The channel and its SQLCipher store are only in the ~libreclaw~ executable built with ~make MATRIX_GLIB=1~ ([[file:getting-started.org][getting-started.org]]).  clawtillad never links them: SQLCipher replaces plain SQLite for a whole process, and the daemon's memory store and transcript index need plain SQLite's FTS5 (decision 0b6f1393; ~tests/test-clawtillad-no-matrix-glib.sh~).  So:
+*New integrations use it (0.94.0, VENTURE #717).*  Every way of creating a Matrix integration -- ~clawtilla integration add NAME matrix ...~, the GTK, web and lrg editors' Add, and anything else that sends ~integration.add~ -- writes ~backend: matrix-glib~ into it unless the request names a ~backend~ itself (~backend=libsoup~ keeps the old channel).  The key is *written*, rather than libreclaw's unset default flipped, so an existing integration with no ~backend~ is left exactly as it was: it still renders no ~backend~ and runs on libsoup until somebody moves it on purpose.  The rule is one row in the field table (~clawt_integration_field_initial()~), which the daemon applies and the editors show, so the Channel choice of a new integration opens on matrix-glib and an old one's on libsoup.  The agent designer's ~add_integration~ writes the same key on the agent's own inline Matrix block.  Encryption stays opt-in: a new integration is on the matrix-glib channel in plain rooms until ~encryption: true~.
+
+*Moving an existing integration.*  Set the key, reload, restart the agent -- the restart alone does not pick the edit up, because an agent is started from the config the daemon holds and a hand edit reaches it only through a reload:
+
+#+begin_src bash
+clawtilla integration set home backend=matrix-glib   # or edit clawtilla.yaml
+clawtilla config reload                              # only after a hand edit
+clawtilla agent restart researcher
+#+end_src
+
+The agent comes back as a new Matrix *device* on the same account: its crypto store, ~store.db~, appears in the directory named under /Where its keys live/ below (~<daemon.state_dir>/agents/<id>/sessions/agents/<name>/matrix/~), and people in its rooms see an unverified session.  Run ~clawtilla matrix bootstrap <id>~ to set up the account's cross-signing, so a person verifies the agent once and that trust reaches all of their devices ([[*Verifying the agent's device][Verifying the agent's device]]).
+
+*It needs a libreclaw built for it, and a process of its own.*  The channel and its SQLCipher store are only in the ~libreclaw~ executable built with ~MATRIX_GLIB=1~ -- the default since 0.94.0 ([[file:getting-started.org][getting-started.org]]).  clawtillad never links them: SQLCipher replaces plain SQLite for a whole process, and the daemon's memory store and transcript index need plain SQLite's FTS5 (decision 0b6f1393; ~tests/test-clawtillad-no-matrix-glib.sh~).  So:
 
 - an agent with ~runtime.type: process~ (the default) runs the encrypted channel in its own libreclaw;
-- an agent with ~runtime.type: embedded~ and ~encryption: true~ or ~backend: matrix-glib~ -- in the integration or in its own =libreclaw:= passthrough under ~channels.matrix~ -- is *refused* when its config is rendered: it does not start, and the message says to set ~runtime.type: process~ and build libreclaw with ~make MATRIX_GLIB=1~.  It is never started without its Matrix channel instead;
-- a process agent run by a libreclaw built /without/ ~MATRIX_GLIB=1~ starts, and that libreclaw refuses the Matrix channel and logs ~Matrix channel refused: ...~ in the agent's log.  clawtilla cannot tell which build a binary is without running it, so this one is caught there.
+- an agent with ~runtime.type: embedded~ and ~encryption: true~ or ~backend: matrix-glib~ -- in the integration or in its own =libreclaw:= passthrough under ~channels.matrix~ -- is *refused* when its config is rendered: it does not start, and the message says to set ~runtime.type: process~.  It is never started without its Matrix channel instead.  Since 0.94.0 the same mistake is refused where it is made: ~integration.add~ and ~integration.update~ refuse a Matrix integration that would put the matrix-glib channel on an embedded agent -- naming the agent, ~runtime.type: process~ and ~backend=libsoup~ -- and change nothing.  The other way round is refused where it is made too: ~agent set <id> runtime.type embedded~ on an agent already on the matrix-glib channel is answered with the render's refusal and nothing is saved, because ~agent.set~ renders the changed agent before saving and puts the change back when it broke the render.  Only a change that newly does so is refused, so editing an integration that already reaches such an agent is not blocked by a problem it did not cause;
+- a process agent whose libreclaw was built /without/ the channel (~make MATRIX_GLIB=0~, or a distribution's build) is *refused at start* since 0.94.0, with an error naming the binary, the build and ~backend: libsoup~ -- before, it started, libreclaw refused the channel, and the agent ran without its rooms.  The daemon reads the binary rather than running it: a build with the channel carries its ~matrix-forget~ subcommand, one without does not (~clawt_libreclaw_matrix_glib_support()~, cached per file and re-read when the file changes).  A binary it cannot read is let through, with a warning in the daemon's log, rather than refused on a guess.
 
 *Where its keys live.*  libreclaw keeps the agent's device -- identity keys, room keys, its SQLCipher store and the root key they are sealed under -- in ~<session.persist_dir>/agents/<agent.name>/matrix/~, which for a clawtilla agent is ~<daemon.state_dir>/agents/<id>/sessions/agents/<name>/matrix/~ (~clawt_matrix_state_dir()~).  It is inside the agent's state directory, so:
 
@@ -383,18 +430,40 @@ The card's buttons are what the state allows: Accept or Cancel on a request some
 
 Cards are held in the daemon's memory, never in the decision store: the agent sends every open flow again when it links, so a restarted daemon draws them again, and a flow outlives neither end.
 
+*The prompt over the window* (VENTURE #716).  A string that times out in minutes is not left on a page nobody has open.  Every client prompts a card the moment it is asked -- over whatever page is showing, not only where Start was pressed:
+
+| Client | What it draws | Where it is |
+|--------+---------------+-------------|
+| GTK | an ~AdwDialog~: the seven emoji large over their names, the three numbers, the card's answers as buttons | ~clients/gtk/gtk-verify-prompt.c~ |
+| lrg | a modal over the shell: the same, emoji drawn at 44 px in rows of four and three | ~clients/lrg/lrg-verify-prompt.c~ |
+| web | a ~<dialog>~ swapped into every page's ~#verify-prompt~ slot when an SSE ~verify~ event arrives | ~clients/web/web-verify-prompt.c~ |
+| CLI | ~clawtilla matrix verify ... --wait~: the emoji and numbers printed, then ~Do they match? [y/n/c]~ | ~clients/cli/matrix-verify.c~ |
+
+What a prompt shows, which answers it offers and when it opens or closes is decided once, in libclawt (~src/decision/clawt-verify-prompt.c~: ~ClawtVerifyPrompt~ reads a card, ~ClawtVerifyPrompts~ follows them), so the four agree:
+
+- one prompt per flow, keyed by the card's decision id; a ~decision.asked~ about an ~mxv-~ card is read with ~decision.list~, asynchronously, and the prompt opens at any state that has not ended -- Accept for a request somebody sent, a wait while it is under way, the emoji at ~sas~;
+- the emoji are a complete set of seven single emoji with names, or none (the prompt then offers only Cancel); the numbers are three in the SAS range, or none; the buttons are the card's own options and no others;
+- a card already answered from somewhere (~sent~) is not prompted afresh, and a prompt the person closed is not opened again for that flow -- the Decisions card stays;
+- a republish redraws it; ~decision.settled~ closes it saying how it ended (Verified, Cancelled, the emoji did not match, Timed out, or the daemon's own words), and a card gone from two listings in a row with no settled event closes as ended.  A listing read before the close and handled after it never opens it again;
+- every peer string -- user and device ids, emoji, names, the hint -- is drawn as text: markup off in GTK, typed elements in web, labels and escaped paragraphs in lrg;
+- the answer is ~decision.answer~ sent asynchronously; no client's loop waits for the daemon or the agent.
+
+The CLI waits by default when stdin and stdout are both a terminal (~--wait~ forces it, ~--no-wait~ keeps the old return-at-once).  It reads the terminal on the same loop as the event stream, so a cancel from Element ends it while nobody is typing.  The exit status is 0 only when the device was verified; a mismatch, a cancel, a timeout (eleven minutes) or the end of input is 1.  ~clawtilla decision list~ prints a card's emoji and numbers on lines of their own as well.
+
 *Starting one.*  A Matrix integration's page (GTK and web: the Device verification group; lrg: the *Device verification…* button) takes the agent, the user id to verify with and, optionally, one of their device ids.  Without a device the request goes to the smallest encrypted room the agent shares with them (libreclaw's in-room default); with one, to that device.  From the CLI:
 
 #+begin_src sh
-clawtilla matrix verify chief @zach:example.org            # in-room
+clawtilla matrix verify chief @zach:example.org            # in-room; waits on a terminal
 clawtilla matrix verify chief @zach:example.org ABCDEFGHIJ # one device
+clawtilla matrix verify chief @zach:example.org --wait     # the emoji, then y/n/c
+clawtilla matrix verify chief @zach:example.org --no-wait  # return at once, and then:
 clawtilla decision list                                    # the emoji
 clawtilla decision answer mxv-0f3c... match
 #+end_src
 
 *Cross-signing.*  The same page bootstraps the account's cross-signing keys.  The operator types the agent's Matrix account password once; it travels only in that one request, is wiped from the client, the request and the frame to the agent once sent, and is never stored, logged or echoed.  An account that already has keys is refused unless *Replace existing cross-signing keys* is on, which asks again first: everyone who verified the agent then sees its identity reset.
 
-The answer carries the recovery key, which restores the agent's keys.  It is shown once -- a dialog in GTK and lrg, a page sent ~Cache-Control: no-store~ in web, stdout in the CLI -- and the daemon keeps a copy, 0600 in a 0700 directory, at ~<secrets.dir>/matrix/<agent>/recovery-key~ (libreclaw keeps its own under the agent's state directory).  It never crosses IPC again: the page's *Recovery key* line, and ~clawtilla matrix status~, give only that path.  A key that is not one (anything but base58 groups) is refused and not written.  If the homeserver is slow and the bootstrap answers after its three minutes, the client says it timed out, and that the agent may still finish -- do not bootstrap again, and do not reset.  The daemon refuses a second bootstrap for fifteen minutes unless you say to abandon the first (*Give up on a bootstrap that timed out*, ~--abandon-late~).  A late key is still written, the notification list says where, and ~clawtilla matrix status~ shows it; an abandoned bootstrap's late key is not written, and the list says that too.
+The answer carries the recovery key, which restores the agent's keys.  It is shown once -- a dialog in GTK and lrg, a page sent ~Cache-Control: no-store~ in web, stdout in the CLI -- and the daemon keeps a copy, 0600 in a 0700 directory, at ~<secrets.dir>/matrix/<agent>/recovery-key~ (libreclaw keeps its own under the agent's state directory).  It never crosses IPC again: the page's *Recovery key* line, and ~clawtilla matrix status~, give only that path.  A key that is not one (anything but base58 groups) is refused and not written.  If the homeserver is slow and the bootstrap answers after its three minutes, the client says it timed out, and that the agent may still finish -- do not bootstrap again, and do not reset.  The daemon refuses a second bootstrap for fifteen minutes unless you say to abandon the first (*Give up on a bootstrap that timed out*, ~--abandon-late~).  A late key is still written, the notification list says where, and ~clawtilla matrix status~ shows it until a later bootstrap answers in time and replaces it; an abandoned bootstrap's late key is not written, and the list says that too, naming the agent's recovery key file when no newer key was written.  A late refusal is said once and the wait goes on: an answer that carries a valid key is taken even when it says ~ok: false~, and anything else (junk, a key that is not one, a refusal with no reason) is ignored, the first logged and the rest counted in one line when the wait ends.  The wait lives in the daemon's memory only: a late answer that arrives after the daemon restarted is dropped without a notice, and the agent keeps its own copy of the key under its state directory.
 
 #+begin_src sh
 clawtilla matrix bootstrap chief              # prompts, echo off

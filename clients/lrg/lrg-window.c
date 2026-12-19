@@ -1323,6 +1323,10 @@ clawt_lrg_window_event(ClawtLrgApp *app, ClawtEvent *event)
     if (g_str_has_prefix(kind, "decision."))
         refresh_soon(app, REFRESH_DECISIONS);
 
+    /* a Matrix verification card prompts over any page (VENTURE #716) */
+    if (g_str_has_prefix(kind, "decision."))
+        clawt_lrg_verify_prompt_event(app, event);
+
     /* both ends of a job publish it, so the badge counts down too */
     if (g_str_has_prefix(kind, "grok."))
         refresh_soon(app, REFRESH_GROK);

@@ -48,6 +48,11 @@ ClawtAgentManager *clawt_agent_manager_new(ClawtConfig *config);
  * everything afresh, so adding one agent destroyed the live object --
  * runtime, computer and link -- of every other agent already working.
  *
+ * Unless clawt_agent_manager_set_open_deferred() is on, the new agents'
+ * mailboxes and memory stores are read whole before this returns, side
+ * by side on worker threads (VENTURE #718), with ::load-progress
+ * emitted on this thread as each agent's land.
+ *
  * Returns: %TRUE on success
  */
 gboolean clawt_agent_manager_load(ClawtAgentManager  *self,

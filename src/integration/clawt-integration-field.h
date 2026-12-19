@@ -150,6 +150,30 @@ gboolean clawt_integration_field_applies(const ClawtIntegrationField *field,
 const gchar *clawt_integration_field_default(const ClawtIntegrationField *field);
 
 /**
+ * clawt_integration_field_initial:
+ * @field: a #ClawtIntegrationField
+ *
+ * The value a *new* integration is given for @field when the request
+ * that creates it names none, or %NULL when a new one is left on
+ * clawt_integration_field_default().
+ *
+ * Not the default.  The default is what an integration with nothing
+ * written resolves to, so changing it moves every existing integration;
+ * an initial value is written into the new one by `integration.add`, and
+ * leaves the old ones as they were.  A Matrix integration's `backend` is
+ * the case it exists for: `matrix-glib` for a new one, `libsoup` for one
+ * with none written (VENTURE #717).  An editor drawing a form for an
+ * integration that does not exist yet shows this rather than the
+ * default; one editing an existing integration shows what it holds.
+ *
+ * Since: 0.94.0
+ *
+ * Returns: (nullable) (transfer none): the value, one of @field's
+ *   choices, or %NULL
+ */
+const gchar *clawt_integration_field_initial(const ClawtIntegrationField *field);
+
+/**
  * clawt_integration_needs_summary:
  * @type: an integration type id
  *

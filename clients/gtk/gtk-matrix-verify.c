@@ -11,7 +11,8 @@
  * (a user id, and a device id to name one device), bootstrap the
  * account's cross-signing with its password, and see where the recovery
  * key is kept.  The verification itself is then a card in the Decisions
- * inbox, like every other question; nothing here draws one.
+ * inbox, and a dialog over the window while it runs
+ * (gtk-verify-prompt.c, VENTURE #716); nothing here draws either.
  *
  * Every request here is asynchronous: start and bootstrap wait for the
  * agent and its homeserver, and the window's own loop is never held for
@@ -249,8 +250,8 @@ on_started(GObject *source, GAsyncResult *result, gpointer user_data)
 		clawt_window_toast(request->window, toast);
 	else if (reply != NULL)
 		clawt_window_toast(request->window,
-			"Asked. The verification is in Decisions: compare the emoji "
-			"there.");
+			"Asked. The verification opens over this window as it goes, "
+			"and stays in Decisions.");
 
 	panel_request_free(request);
 }

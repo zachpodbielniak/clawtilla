@@ -133,6 +133,16 @@ the agent.  A message from the system stays in the queue: that is the
 notice that the task ended.  A message already acknowledged for a
 running turn stays as it is.
 
+The operator's own message is the exception (since 0.94.0, VENTURE
+#493).  A pending message from ~user~ that is not the task's own brief
+-- a decision answer, which carries the asking task's id, or anything
+the operator said about the task -- is queued again without the task,
+opening with a line that the task has already ended, and the original
+is dead-lettered as delivered again.  Before, an answer that unblocked
+a whole epic was dropped because the child task it was raised on had
+finished.  The brief (recognised by its closing contract) still ends
+with its task, and every drop is logged with the item id.
+
 *** Several results, one lease each
 
 A drain that finds several results waiting in one room --- answers from

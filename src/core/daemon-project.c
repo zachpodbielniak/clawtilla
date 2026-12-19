@@ -302,23 +302,144 @@ clawt_daemon_project_drop_pending_spend(ClawtDaemon *self)
 		g_source_destroy(g_ptr_array_index(pending, i));
 }
 
+/*
+ * Every project's month, read at start (VENTURE #718).
+ *
+ * It was read inline, before anything was served, so that the cache
+ * was never empty: and the read is the task store and every agent's
+ * ledger, a SQLite file each, so on a slow disk it was most of a
+ * start that systemd's timeout then killed.  The reads go to a worker
+ * now, all projects in one, and autostart waits for them as it waits
+ * for the restored tasks' spend (spend_prime_pending): no agent takes
+ * a turn before its project's budget has a figure.  What can run in
+ * the window -- the operator, a routine, a trigger -- finds the
+ * project "still being read" where it has a hard stop, and is told to
+ * try again, as for a project added since start; and the project is
+ * marked as being read, so a budget check in the window does not start
+ * a second read beside this one.
+ */
+typedef struct {
+	GPtrArray *reads;   /* SpendRead *, owned */
+	guint      serial;
+} PrimeRead;
+
+static void
+prime_read_free(gpointer data)
+{
+	PrimeRead *prime = data;
+
+	g_ptr_array_unref(prime->reads);
+	g_free(prime);
+}
+
+static void
+prime_read_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+	PrimeRead *prime = data;
+	guint i;
+
+	(void)source;
+	(void)cancellable;
+
+	for (i = 0; i < prime->reads->len; i++)
+		spend_read_run(g_ptr_array_index(prime->reads, i));
+
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_prime_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(ClawtDaemon) self = data;
+	PrimeRead *prime = g_task_get_task_data(G_TASK(result));
+	guint i;
+
+	(void)source;
+
+	/* Overtaken by a stop. */
+	if (prime->serial != self->spend_prime_serial ||
+	    !self->spend_prime_pending)
+		return;
+
+	for (i = 0; i < prime->reads->len; i++) {
+		SpendRead *read = g_ptr_array_index(prime->reads, i);
+
+		if (self->project_spend_reading != NULL)
+			g_hash_table_remove(self->project_spend_reading,
+			                    read->project_id);
+		clawt_daemon_project_remember_spend(self, read->project_id,
+		                                    read->total, read->now);
+	}
+
+	self->spend_prime_pending = FALSE;
+	clawt_daemon_autostart_after_seed(self);
+}
+
 void
 clawt_daemon_project_prime_spend(
 	ClawtDaemon *self,
-	const gchar *project_id,
+	GPtrArray   *project_ids,
 	gint64       now
 ){
-	SpendRead *read;
+	g_autoptr(GTask) task = NULL;
+	PrimeRead *prime;
+	guint i;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-	if (project_id == NULL || self->task_store == NULL)
+	if (project_ids == NULL || project_ids->len == 0 ||
+	    self->task_store == NULL)
 		return;
 
-	read = spend_read_new(self, project_id, now);
-	spend_read_run(read);
-	clawt_daemon_project_remember_spend(self, project_id, read->total, now);
-	spend_read_free(read);
+	if (self->project_spend_reading == NULL)
+		self->project_spend_reading = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+
+	prime = g_new0(PrimeRead, 1);
+	prime->reads = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)spend_read_free);
+
+	for (i = 0; i < project_ids->len; i++) {
+		const gchar *id = g_ptr_array_index(project_ids, i);
+
+		g_ptr_array_add(prime->reads, spend_read_new(self, id, now));
+		/* NULL: the worker is out (refresh_spend()) */
+		g_hash_table_insert(self->project_spend_reading, g_strdup(id),
+		                    NULL);
+	}
+
+	prime->serial = ++self->spend_prime_serial;
+	self->spend_prime_pending = TRUE;
+
+	/*
+	 * No source object, as for spend_kick(): the daemon rides along to
+	 * the callback, on its own context.
+	 */
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+
+	task = g_task_new(NULL, NULL, on_prime_read, g_object_ref(self));
+
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+
+	g_task_set_task_data(task, prime, prime_read_free);
+	g_task_run_in_thread(task, prime_read_thread);
+}
+
+void
+clawt_daemon_project_prime_cancel(
+	ClawtDaemon *self
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (!self->spend_prime_pending)
+		return;
+
+	/* The read still lands, and finds its serial stale. */
+	self->spend_prime_serial++;
+	self->spend_prime_pending = FALSE;
 }
 
 gboolean

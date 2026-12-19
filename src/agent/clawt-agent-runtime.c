@@ -59,6 +59,9 @@ typedef struct {
     gboolean           stopping;
     gchar             *last_error;
 
+    /* A clawt_agent_runtime_start_async() has not answered yet. */
+    gboolean           starting;
+
     GQueue            *log_lines;   /* gchar*, oldest first */
 
     /*
@@ -91,31 +94,14 @@ G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE(ClawtAgentRuntime, clawt_agent_runtime,
     ((ClawtAgentRuntimePrivate *) \
      clawt_agent_runtime_get_instance_private(CLAWT_AGENT_RUNTIME(self)))
 
-gboolean
-clawt_agent_runtime_start(ClawtAgentRuntime *self, GError **error)
+/*
+ * What a start that succeeded means, whichever way it was made: counted,
+ * stamped and announced.
+ */
+static void
+note_started(ClawtAgentRuntime *self)
 {
-    ClawtAgentRuntimeClass *klass;
-    ClawtAgentRuntimePrivate *priv;
-
-    g_return_val_if_fail(CLAWT_IS_AGENT_RUNTIME(self), FALSE);
-
-    priv = PRIV(self);
-    klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
-
-    if (klass->start == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
-                            "this runtime cannot be started");
-        return FALSE;
-    }
-
-    priv->stopping = FALSE;
-
-    if (!klass->start(self, error)) {
-        g_clear_pointer(&priv->last_error, g_free);
-        if (error != NULL && *error != NULL)
-            priv->last_error = g_strdup((*error)->message);
-        return FALSE;
-    }
+    ClawtAgentRuntimePrivate *priv = PRIV(self);
 
     /*
      * Counted before the stamp is overwritten, because the stamp is the
@@ -130,8 +116,166 @@ clawt_agent_runtime_start(ClawtAgentRuntime *self, GError **error)
     priv->started_at = g_get_monotonic_time();
 
     g_signal_emit(self, signals[SIGNAL_STARTED], 0);
+}
+
+/* And one that failed: kept, for whoever asks why. */
+static void
+note_start_failed(ClawtAgentRuntime *self, const GError *error)
+{
+    ClawtAgentRuntimePrivate *priv = PRIV(self);
+
+    g_clear_pointer(&priv->last_error, g_free);
+    if (error != NULL)
+        priv->last_error = g_strdup(error->message);
+}
+
+gboolean
+clawt_agent_runtime_start(ClawtAgentRuntime *self, GError **error)
+{
+    ClawtAgentRuntimeClass *klass;
+    ClawtAgentRuntimePrivate *priv;
+    GError *local = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT_RUNTIME(self), FALSE);
+
+    priv = PRIV(self);
+    klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
+
+    if (klass->start == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "this runtime cannot be started");
+        return FALSE;
+    }
+
+    /*
+     * Refused while an asynchronous start is still on its way, rather
+     * than run beside it: two starts of one runtime are two children
+     * against one config, which is the collision the stop path waits
+     * out a child for.
+     */
+    if (priv->starting) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                            "the agent is already starting");
+        return FALSE;
+    }
+
+    priv->stopping = FALSE;
+
+    if (!klass->start(self, &local)) {
+        note_start_failed(self, local);
+        g_propagate_error(error, local);
+        return FALSE;
+    }
+
+    note_started(self);
 
     return TRUE;
+}
+
+/* The subclass's start has answered: bookkeeping, then the caller. */
+static void
+on_start_landed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ClawtAgentRuntime *self = CLAWT_AGENT_RUNTIME(source);
+    ClawtAgentRuntimeClass *klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
+    g_autoptr(GTask) task = user_data;
+    GError *error = NULL;
+    gboolean ok;
+
+    ok = (klass->start_finish != NULL)
+         ? klass->start_finish(self, result, &error)
+         : g_task_propagate_boolean(G_TASK(result), &error);
+
+    PRIV(self)->starting = FALSE;
+
+    if (!ok) {
+        note_start_failed(self, error);
+        g_task_return_error(task, error);
+        return;
+    }
+
+    note_started(self);
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * A runtime with no asynchronous start of its own: its start, here, with
+ * the answer delivered the way an asynchronous one would be.  An
+ * embedded runtime builds an LcApp in-process and forks nothing.
+ */
+static void
+start_where_called(ClawtAgentRuntime   *self,
+                   GCancellable        *cancellable,
+                   GAsyncReadyCallback  callback,
+                   gpointer             user_data)
+{
+    g_autoptr(GTask) inner = g_task_new(self, cancellable, callback,
+                                        user_data);
+    GError *error = NULL;
+
+    if (CLAWT_AGENT_RUNTIME_GET_CLASS(self)->start(self, &error))
+        g_task_return_boolean(inner, TRUE);
+    else
+        g_task_return_error(inner, error);
+}
+
+void
+clawt_agent_runtime_start_async(ClawtAgentRuntime   *self,
+                                GCancellable        *cancellable,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data)
+{
+    ClawtAgentRuntimeClass *klass;
+    ClawtAgentRuntimePrivate *priv;
+    g_autoptr(GTask) task = NULL;
+
+    g_return_if_fail(CLAWT_IS_AGENT_RUNTIME(self));
+
+    priv = PRIV(self);
+    klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_agent_runtime_start_async);
+
+    if (klass->start == NULL && klass->start_async == NULL) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                                "this runtime cannot be started");
+        return;
+    }
+
+    if (priv->starting) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                                "the agent is already starting");
+        return;
+    }
+
+    priv->stopping = FALSE;
+    priv->starting = TRUE;
+
+    if (klass->start_async != NULL)
+        klass->start_async(self, cancellable, on_start_landed,
+                           g_steal_pointer(&task));
+    else
+        start_where_called(self, cancellable, on_start_landed,
+                           g_steal_pointer(&task));
+}
+
+gboolean
+clawt_agent_runtime_start_finish(ClawtAgentRuntime  *self,
+                                 GAsyncResult       *result,
+                                 GError            **error)
+{
+    g_return_val_if_fail(CLAWT_IS_AGENT_RUNTIME(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+gboolean
+clawt_agent_runtime_is_starting(ClawtAgentRuntime *self)
+{
+    g_return_val_if_fail(CLAWT_IS_AGENT_RUNTIME(self), FALSE);
+
+    return PRIV(self)->starting;
 }
 
 void
@@ -446,25 +590,59 @@ clawt_agent_runtime_get_log_tail(ClawtAgentRuntime *self, guint max_lines)
     return (GStrv)g_ptr_array_free(out, FALSE);
 }
 
+/* A restart has answered; only a failure has anything to say. */
+static void
+on_restarted(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ClawtAgentRuntime *self = CLAWT_AGENT_RUNTIME(source);
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+
+    if (!clawt_agent_runtime_start_finish(self, result, &error))
+        g_warning("agent %s: restart failed: %s", PRIV(self)->agent_id,
+                  error->message);
+}
+
 static gboolean
 on_restart_timeout(gpointer user_data)
 {
     ClawtAgentRuntime *self = user_data;
     ClawtAgentRuntimePrivate *priv = PRIV(self);
-    g_autoptr(GError) error = NULL;
+    GMainContext *context;
 
     /*
      * The source is finishing; forget it without destroying it, or the
-     * cancel path would later destroy something already gone.
+     * cancel path would later destroy something already gone.  Its
+     * context first: dispatching a source does not make that context
+     * thread-default, and the restart's tasks must complete on the one
+     * the timer ran on, not on the process default.
      */
+    context = g_source_get_context(priv->restart_source);
+    if (context != NULL)
+        g_main_context_ref(context);
     g_clear_pointer(&priv->restart_source, g_source_unref);
 
-    if (priv->stopping)
+    if (priv->stopping) {
+        if (context != NULL)
+            g_main_context_unref(context);
         return G_SOURCE_REMOVE;
+    }
 
-    if (!clawt_agent_runtime_start(self, &error))
-        g_warning("agent %s: restart failed: %s", priv->agent_id,
-                  error->message);
+    /*
+     * Asynchronous (VENTURE #599): the restart policy runs on the
+     * daemon's loop, and a libreclaw resolved and forked from here held
+     * that loop for every file check and the fork -- under exactly the
+     * conditions, a crash-looping agent on a sick machine, where it is
+     * held most often.
+     */
+    if (context != NULL)
+        g_main_context_push_thread_default(context);
+    clawt_agent_runtime_start_async(self, NULL, on_restarted, NULL);
+    if (context != NULL) {
+        g_main_context_pop_thread_default(context);
+        g_main_context_unref(context);
+    }
 
     return G_SOURCE_REMOVE;
 }

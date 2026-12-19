@@ -25,9 +25,25 @@ set -eu
 
 # The trap before the line, so a test that has seen the line knows a
 # SIGTERM from then on is handled here rather than by the default.
+#
+# The sleep below goes first (VENTURE #599).  PR_SET_PDEATHSIG reaches
+# this shell and not what it forks, so a trap that only exited left the
+# sleep reparented to init for its full length -- once per stop and once
+# per test daemon that died, 114 of them in one worktree.
+# Asked of the job table rather than of a variable set after the fork: a
+# stop that lands between `sleep &` and the assignment ran the trap with
+# nothing to kill, and the sleep leaked one run in three.
+# shellcheck disable=SC2329 # called from the trap below
+end_children () {
+    for job in $(jobs -p)
+    do
+        kill "${job}" 2> /dev/null || true
+    done
+}
 if [ -n "${FAKE_LIBRECLAW_SLEEP:-}" ]
 then
-    trap 'sleep "${FAKE_LIBRECLAW_STOP_DELAY:-0}"; exit 0' TERM INT
+    trap 'end_children; sleep "${FAKE_LIBRECLAW_STOP_DELAY:-0}"; exit 0' \
+        TERM INT
 fi
 
 echo "${FAKE_LIBRECLAW_OUTPUT:-fake-libreclaw $$: started with $*}"

@@ -169,6 +169,7 @@ clawtilla status               # fleet summary, who is working
 
 - `interrupt` kills the CLI mid-turn and keeps the process, session, mailbox and computer; `stop` stops all of it (container stopped; turns marked interrupted). Embedded agents cannot be interrupted.
 - A `start` that arrives while a `stop` of the same agent is still waiting for its process is refused ("is still stopping"); try again once it has stopped. Before VENTURE #442 it built a new computer under the stop and the daemon crashed.
+- Starting a process agent (0.94.0): libreclaw is found and forked off the daemon's loop; `agent start` answers once it is forked, or with why not (no libreclaw, no bwrap, a libreclaw without the matrix-glib channel the agent needs), and the agent is `starting` until its link arrives, `error` with the reason if the start was refused. The restart policy's restarts go the same way. A stop sent while a start is still on its way waits for it and stops the child, so `agent restart` right after `agent start` is safe.
 - `restart: on-failure` (default) leaves an agent stopped after a clean exit; a stopped agent with QUEUE > 0 is stalled, not idle -- use `always` for mailbox-driven agents or `idle_stop_hours` (woken by the next message).
 - Out of session allowance: agent is paused until the stated reset, its mailbox is not drained, and the whole fleet on that account stops together. Do not restart things; see [operating.md](operating.md).
 - Embedded: no env/credentials of its own, no bwrap (refused/disabled), no interrupt.

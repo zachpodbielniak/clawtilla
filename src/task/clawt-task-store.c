@@ -3580,6 +3580,34 @@ clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
     return NULL;
 }
 
+gchar *
+clawt_task_store_venture_open_task_for_ticket(ClawtTaskStore *self,
+                                              gint64          ticket_id)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    /*
+     * A ref is kept after its task finishes, so asking for any task let
+     * a ticket somebody put back to todo be skipped by intake for ever
+     * (VENTURE #487).  Two refs can name one ticket once it is retaken;
+     * the open one is the answer.
+     */
+    g_hash_table_iter_init(&iter, self->refs);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const ClawtVentureRef *ref = value;
+
+        if (ref->ticket_id == ticket_id &&
+            g_hash_table_contains(self->open_tasks, ref->task_id))
+            return g_strdup(ref->task_id);
+    }
+
+    return NULL;
+}
+
 gint64
 clawt_task_store_venture_comment(ClawtTaskStore *self, gint64 note_id)
 {

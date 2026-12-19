@@ -1535,6 +1535,18 @@ path_is_memory(
 ClawtMailbox *
 clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
 {
+    g_return_val_if_fail(agent_id != NULL, NULL);
+    g_return_val_if_fail(db_path != NULL, NULL);
+
+    return clawt_mailbox_new_on_context(agent_id, db_path, NULL, error);
+}
+
+ClawtMailbox *
+clawt_mailbox_new_on_context(const gchar   *agent_id,
+                             const gchar   *db_path,
+                             GMainContext  *context,
+                             GError       **error)
+{
     ClawtMailbox *self;
     g_autofree gchar *dir = NULL;
 
@@ -1542,6 +1554,18 @@ clawt_mailbox_new(const gchar *agent_id, const gchar *db_path, GError **error)
     g_return_val_if_fail(db_path != NULL, NULL);
 
     self = g_object_new(CLAWT_TYPE_MAILBOX, NULL);
+
+    /*
+     * The context its answers arrive on, when it is not this thread's:
+     * a daemon starting opens its fleet's mailboxes on worker threads
+     * (VENTURE #718), whose thread-default is the process default, and
+     * an embedded daemon's loop is not that one.
+     */
+    if (context != NULL) {
+        g_main_context_unref(self->context);
+        self->context = g_main_context_ref(context);
+    }
+
     self->agent_id = g_strdup(agent_id);
     self->db_path = clawt_expand_path(db_path);
 

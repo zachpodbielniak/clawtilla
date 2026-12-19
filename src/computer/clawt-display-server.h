@@ -55,6 +55,68 @@ GSubprocess *clawt_display_spawn_lasting(GSubprocessLauncher *launcher,
                                          GError             **error);
 
 /**
+ * clawt_display_spawn_lasting_full:
+ * @launcher: how to start it; its child setup is replaced by one that
+ *   asks for SIGTERM when the daemon goes and then runs @child_setup
+ * @argv: (array zero-terminated=1): the command
+ * @child_setup: (scope call) (nullable): more setup for the child, run
+ *   after the death signal is armed; async-signal-safe only
+ * @child_setup_data: data for @child_setup
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_display_spawn_lasting() with a child setup of the caller's own:
+ * an agent's libreclaw enters its Landlock scope there.
+ *
+ * Since: 0.94.0
+ *
+ * Returns: (transfer full) (nullable): the child
+ */
+GSubprocess *clawt_display_spawn_lasting_full(GSubprocessLauncher  *launcher,
+                                              const gchar * const  *argv,
+                                              GSpawnChildSetupFunc  child_setup,
+                                              gpointer              child_setup_data,
+                                              GError              **error);
+
+/**
+ * clawt_display_spawn_lasting_async:
+ * @launcher: how to start it, as for clawt_display_spawn_lasting_full()
+ * @argv: (array zero-terminated=1): the command
+ * @child_setup: (scope async) (nullable): more setup for the child
+ * @child_setup_data: data for @child_setup, kept
+ *   alive by the caller until @callback runs
+ * @cancellable: (nullable): a #GCancellable; a fork already made is not
+ *   undone by it
+ * @callback: (scope async): called on the caller's thread-default
+ *   context with the child
+ * @user_data: data for @callback
+ *
+ * The same fork, on the same lasting thread, without the caller waiting
+ * for it (VENTURE #599): an agent start on the daemon's loop must not
+ * hold the loop through fork and exec of a large process image.
+ *
+ * Since: 0.94.0
+ */
+void clawt_display_spawn_lasting_async(GSubprocessLauncher  *launcher,
+                                       const gchar * const  *argv,
+                                       GSpawnChildSetupFunc  child_setup,
+                                       gpointer              child_setup_data,
+                                       GCancellable         *cancellable,
+                                       GAsyncReadyCallback   callback,
+                                       gpointer              user_data);
+
+/**
+ * clawt_display_spawn_lasting_finish:
+ * @result: the #GAsyncResult handed to the callback
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Since: 0.94.0
+ *
+ * Returns: (transfer full) (nullable): the child
+ */
+GSubprocess *clawt_display_spawn_lasting_finish(GAsyncResult  *result,
+                                                GError       **error);
+
+/**
  * clawt_display_child_alive:
  * @child: (nullable): a child
  *

@@ -10,7 +10,8 @@
  * integration's page gets a Device verification card -- start a
  * verification with somebody, bootstrap the account's cross-signing with
  * its password, and see where the recovery key is kept.  The comparison
- * itself is a card on the Decisions page, drawn by web-decisions.c.
+ * itself is a prompt over whatever page is open (web-verify-prompt.c),
+ * and a card on the Decisions page, drawn by web-decisions.c.
  *
  * The bootstrap's answer is the one page that shows the recovery key:
  * drawn as text, sent with Cache-Control: no-store, and never put in a
@@ -85,8 +86,8 @@ clawt_web_matrix_verify_card(ClawtWebApp *app, const gchar *integration)
 	g_autoptr(HtmxDiv) card = clawt_web_card(
 		"Device verification",
 		"Verify an agent's Matrix device with somebody, or set up its "
-		"cross-signing. The comparison itself is a card in Decisions: "
-		"match the emoji there.");
+		"cross-signing. The emoji open over the page when they arrive, "
+		"and the card is in Decisions too.");
 	HtmxElement *body = clawt_web_card_body(card);
 	g_autofree gchar *escaped = g_uri_escape_string(integration, NULL, FALSE);
 	g_autofree gchar *start_action = g_strdup_printf(
@@ -281,8 +282,8 @@ answer_page(WebCall *call, JsonNode *reply, const GError *error)
 
 	if (!call->bootstrap) {
 		clawt_web_add(body, clawt_web_notice(
-			"Asked. The verification is in Decisions: compare the emoji "
-			"there.", "good"));
+			"Asked. When the emoji arrive they open over this page to "
+			"compare; the card is in Decisions too.", "good"));
 		return result_page(call->app, call->request, call->integration,
 		                   HTMX_ELEMENT(card), FALSE);
 	}

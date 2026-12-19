@@ -66,6 +66,35 @@ pid_of(GSubprocess *process)
            ? (GPid)g_ascii_strtoll(identifier, NULL, 10) : 0;
 }
 
+/*
+ * Ends a tree this test made, its leaves first (VENTURE #599).
+ *
+ * g_subprocess_force_exit() kills the shell and nothing under it, and
+ * the `sleep 30` it had started was reparented to init: four of them
+ * outlived every run of this binary, under a suite that said it passed.
+ */
+static void
+end_tree(GSubprocess *process)
+{
+    GPid root = pid_of(process);
+    g_autoptr(GArray) below = NULL;
+    guint i;
+
+    if (root > 0) {
+        below = clawt_process_descendants(root);
+
+        for (i = 0; i < below->len; i++) {
+            GPid pid = g_array_index(below, GPid, i);
+
+            if (clawt_process_is_descendant_of(pid, root))
+                kill(pid, SIGKILL);
+        }
+    }
+
+    g_subprocess_force_exit(process);
+    g_subprocess_wait(process, NULL, NULL);
+}
+
 /* Whether the kernel still has this process, zombie or not. */
 static gboolean
 still_there(GPid pid)
@@ -139,8 +168,7 @@ test_a_leaf_has_no_descendants(void)
     g_assert_nonnull(found);
     g_assert_cmpuint(found->len, ==, 0);
 
-    g_subprocess_force_exit(process);
-    g_subprocess_wait(process, NULL, NULL);
+    end_tree(process);
 }
 
 /*
@@ -173,8 +201,7 @@ test_the_root_is_never_a_descendant_of_itself(void)
     g_assert_cmpuint(found->len, >, 0);
     g_assert_false(array_has(found, root));
 
-    g_subprocess_force_exit(process);
-    g_subprocess_wait(process, NULL, NULL);
+    end_tree(process);
 }
 
 /*
@@ -239,8 +266,7 @@ test_descendants_come_deepest_first(void)
         }
     }
 
-    g_subprocess_force_exit(process);
-    g_subprocess_wait(process, NULL, NULL);
+    end_tree(process);
 }
 
 /*
@@ -286,8 +312,7 @@ test_ancestry_is_checked_both_ways(void)
     g_assert_false(clawt_process_is_descendant_of(child, 0));
     g_assert_false(clawt_process_is_descendant_of(-1, -1));
 
-    g_subprocess_force_exit(process);
-    g_subprocess_wait(process, NULL, NULL);
+    end_tree(process);
 }
 
 /*
