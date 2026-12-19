@@ -3184,6 +3184,32 @@ close_document(HtmxBuilder *builder)
     htmx_builder_end(builder);  /* html */
 }
 
+/*
+ * The Matrix verification prompt's slot: empty until a `verify` event,
+ * then whatever /verify/prompt answers, which is this slot again with
+ * the dialog in it (VENTURE #716).  @page names this page's own set of
+ * prompts on the server, so two tabs each prompt once and a prompt one
+ * tab closed stays closed in that tab only.  Nothing is fetched at load:
+ * a card already open when the page was opened is on the Decisions page,
+ * and the next republish of it brings the prompt.
+ */
+HtmxElement *
+clawt_web_verify_slot_new(const gchar *page)
+{
+    HtmxDiv *slot = htmx_div_new();
+    g_autofree gchar *escaped = g_uri_escape_string(page != NULL ? page : "",
+                                                    NULL, FALSE);
+    g_autofree gchar *url = g_strdup_printf("/verify/prompt?page=%s",
+                                            escaped);
+
+    htmx_element_set_id(HTMX_ELEMENT(slot), CLAWT_WEB_VERIFY_SLOT_ID);
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-get", url);
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-trigger", "sse:verify");
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-swap", "outerHTML");
+
+    return HTMX_ELEMENT(slot);
+}
+
 gchar *
 clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
                HtmxElement *body, HtmxRequest *request)
@@ -3313,6 +3339,17 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
 
     htmx_node_add_child(HTMX_NODE(frame), HTMX_NODE(content));
 
+    /*
+     * Outside the content and the sidebar, both of which are swapped
+     * whole on fleet events: a prompt somebody is comparing emoji in
+     * must not vanish because an agent changed state.
+     */
+    {
+        g_autofree gchar *page = g_uuid_string_random();
+
+        clawt_web_add(frame, clawt_web_verify_slot_new(page));
+    }
+
     {
         g_autofree gchar *html = htmx_element_render(HTMX_ELEMENT(frame));
 
@@ -3339,6 +3376,19 @@ clawt_web_shell_page(ClawtWebApp *app, const gchar *title, HtmxElement *body,
 
     if (body != NULL) {
         g_autofree gchar *html = htmx_element_render(HTMX_ELEMENT(body));
+
+        htmx_builder_raw_html(builder, html);
+    }
+
+    /*
+     * The verification prompt's slot here too: starting a verification
+     * answers with one of these pages, and that is the page somebody is
+     * looking at when the emoji arrive (VENTURE #716).
+     */
+    {
+        g_autofree gchar *page = g_uuid_string_random();
+        g_autoptr(HtmxElement) slot = clawt_web_verify_slot_new(page);
+        g_autofree gchar *html = htmx_element_render(slot);
 
         htmx_builder_raw_html(builder, html);
     }

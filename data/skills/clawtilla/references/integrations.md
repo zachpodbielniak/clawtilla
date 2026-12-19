@@ -108,7 +108,7 @@ clawtilla integration scope home researcher
 Only for an encrypted agent (`encryption: true`, libreclaw built `MATRIX_GLIB=1`; its hello lists `matrix_verify`).
 
 ```bash
-clawtilla matrix verify chief @zach:example.org [DEVICE]   # matrix.verify.start; in-room without DEVICE
+clawtilla matrix verify chief @zach:example.org [DEVICE] [--wait|--no-wait]  # matrix.verify.start; in-room without DEVICE; waits on a TTY
 clawtilla decision list                                    # the card: 7 emoji + names, 3 numbers, hint
 clawtilla decision answer mxv-... match                    # Accept / Match / Does not match / Cancel
 clawtilla matrix bootstrap chief [--reset --yes] [--abandon-late]  # matrix.verify.bootstrap; password echo-off or stdin
@@ -116,6 +116,7 @@ clawtilla matrix status chief                              # matrix.verify.statu
 ```
 
 - Each flow is a Decisions card (`kind: matrix_verification`, id `mxv-<uuid>`), in daemon memory only; it closes when the flow ends or the agent stops, never by default. Answers go to that agent only; agents cannot answer it; dismiss/delete are refused.
+- Every client also prompts the card over whatever page is open (VENTURE #716): GTK dialog, lrg modal, web `<dialog>` via the SSE `verify` event, CLI `matrix verify --wait`. One prompt per flow; no prompt for a card already answered (`sent`) or one the person closed; it closes by itself on `decision.settled` saying Verified / Cancelled / did not match / Timed out. Rules live in libclawt `ClawtVerifyPrompt`/`ClawtVerifyPrompts` (src/decision/clawt-verify-prompt.c) -- change them there, not per client.
 - A timed-out bootstrap may still finish: a second one is refused for 15 min unless `--abandon-late`; a late key is written, noticed (notification list, path only) and shown by `matrix status` (late_key_saved, cleared once a later bootstrap answers in time); an abandoned one's late key is not written. A late refusal is noticed once and the wait continues (a valid key in any late frame is taken). The wait is in memory only: after a daemon restart a late answer is dropped silently -- the agent's own copy under its state dir is then the only one.
 - The password is used once, wiped, never stored or logged. The recovery key is returned once by bootstrap and written 0600 to `<secrets.dir>/matrix/<agent>/recovery-key`; afterwards only its path is given.
 

@@ -492,6 +492,14 @@ struct _ClawtWindow {
      */
     GHashTable        *inline_decisions;
 
+    /*
+     * Matrix verification prompts (VENTURE #716): which flows have a
+     * dialog, decided by the shared tracker, and the dialogs themselves,
+     * decision id -> AdwDialog (borrowed: each dialog is the window's).
+     */
+    ClawtVerifyPrompts *verify_prompts;
+    GHashTable        *verify_dialogs;
+
     GtkTextView       *entry;
     GtkWidget         *placeholder;
     GtkLabel          *streaming;
@@ -1606,6 +1614,28 @@ void clawt_gtk_inline_decision_append(ClawtWindow   *self,
  */
 void clawt_gtk_inline_decisions_on_event(ClawtWindow *self,
                                          ClawtEvent  *event);
+
+/**
+ * clawt_gtk_verify_prompt_open:
+ * @self: the window
+ * @prompt: a Matrix verification card
+ *
+ * Opens the verification dialog for @prompt: the emoji, the numbers and
+ * the answers it offers (gtk-verify-prompt.c, VENTURE #716).
+ */
+void clawt_gtk_verify_prompt_open(ClawtWindow       *self,
+                                  ClawtVerifyPrompt *prompt);
+
+/**
+ * clawt_gtk_verify_prompt_on_event:
+ * @self: the window
+ * @event: a `decision.*` event
+ *
+ * Follows Matrix verification cards with their dialogs: opened, redrawn
+ * and closed with how they ended.  Asynchronous throughout.
+ */
+void clawt_gtk_verify_prompt_on_event(ClawtWindow *self,
+                                      ClawtEvent  *event);
 
 void
 clawt_gtk_set_following(ClawtWindow *self, gboolean following);

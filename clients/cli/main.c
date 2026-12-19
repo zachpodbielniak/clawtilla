@@ -8871,6 +8871,26 @@ cmd_decision(int argc, char *argv[])
             g_print("  %s\n", member_or(decision, "question", ""));
 
             /*
+             * A Matrix verification card's emoji on a line of their own
+             * (VENTURE #716): in the question they were one line of a
+             * paragraph, and a string that times out in minutes should
+             * not have to be found.
+             */
+            {
+                g_autoptr(ClawtVerifyPrompt) prompt =
+                    clawt_verify_prompt_new_from_card(decision);
+                g_autofree gchar *emoji = (prompt != NULL)
+                    ? clawt_verify_prompt_emoji_line(prompt) : NULL;
+                g_autofree gchar *numbers = (prompt != NULL)
+                    ? clawt_verify_prompt_decimals_line(prompt) : NULL;
+
+                if (emoji != NULL)
+                    g_print("  emoji: %s\n", emoji);
+                if (emoji != NULL && numbers != NULL)
+                    g_print("  %s\n", numbers);
+            }
+
+            /*
              * The answers it takes.  A federation hold is settled only by
              * the word "deliver"; without this line nothing in the CLI said
              * so, while both graphical clients drew it as a button.

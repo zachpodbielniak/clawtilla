@@ -541,6 +541,18 @@ HtmxElement *clawt_web_matrix_verify_card(ClawtWebApp *app,
                                           const gchar *integration);
 void clawt_web_register_matrix_verify(HtmxRouter *router, ClawtWebApp *app);
 
+/*
+ * web-verify-prompt.c (VENTURE #716): the Matrix verification prompt, a
+ * dialog over whatever page is open.  Every full page carries an empty
+ * slot for it (clawt_web_verify_slot_new(), in web-ui.c so every page
+ * can draw one); the slot re-fetches /verify/prompt on the `verify`
+ * event, and the route answers with the slot again, holding the dialog.
+ */
+#define CLAWT_WEB_VERIFY_SLOT_ID "verify-prompt"
+
+HtmxElement *clawt_web_verify_slot_new(const gchar *page);
+void clawt_web_register_verify_prompt(HtmxRouter *router, ClawtWebApp *app);
+
 /**
  * clawt_web_add_files_card:
  * @app: a #ClawtWebApp

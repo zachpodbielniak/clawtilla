@@ -244,6 +244,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/decision/clawt-decision.h \
 	$(SRCDIR)/decision/clawt-decision-store.h \
 	$(SRCDIR)/decision/clawt-decision-view.h \
+	$(SRCDIR)/decision/clawt-verify-prompt.h \
 	$(SRCDIR)/chat/clawt-attachment.h \
 	$(SRCDIR)/chat/clawt-preamble.h \
 	$(SRCDIR)/chat/clawt-merge.h \
@@ -595,6 +596,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/decision/clawt-decision.c \
 	$(SRCDIR)/decision/clawt-decision-store.c \
 	$(SRCDIR)/decision/clawt-decision-view.c \
+	$(SRCDIR)/decision/clawt-verify-prompt.c \
 	$(SRCDIR)/chat/clawt-attachment.c \
 	$(SRCDIR)/chat/clawt-preamble.c \
 	$(SRCDIR)/chat/clawt-merge.c \
@@ -993,6 +995,12 @@ $(OUTDIR)/tests/test-routine-cli: $(CLI_SRCDIR)/routine.c \
         $(CLI_SRCDIR)/routine.h
 $(OUTDIR)/tests/test-routine-cli: CFLAGS += -I$(CLI_SRCDIR)
 
+# test-matrix-verify.c #includes clients/cli/matrix-verify.c, to run
+# `matrix verify --wait`'s follow against the daemon (VENTURE #716).
+$(OUTDIR)/tests/test-matrix-verify: $(CLI_SRCDIR)/matrix-verify.c \
+        $(CLI_SRCDIR)/matrix-verify.h
+$(OUTDIR)/tests/test-matrix-verify: CFLAGS += -I$(CLI_SRCDIR)
+
 # The libregnum-linked tests compile the whole client except main.c into
 # themselves: they build pages against a canvas with no window, which is
 # the client's own code and not a copy of it.  The client's shared code
@@ -1062,6 +1070,14 @@ $(OUTDIR)/tests/test-web-fleet: $(WEB_SRCDIR)/web-fleet.c \
 $(OUTDIR)/tests/test-web-matrix-verify: $(WEB_SRCDIR)/web-matrix-verify.c \
                                 $(WEB_SRCDIR)/web-fleet.c \
                                 $(WEB_SRCDIR)/web-spend.c \
+                                $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                                $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
+                                $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
+                                $(WEB_SRCDIR)/clawt-web.h
+
+# test-web-verify-prompt.c #includes the Matrix verification prompt and
+# what it is drawn with (VENTURE #716).
+$(OUTDIR)/tests/test-web-verify-prompt: $(WEB_SRCDIR)/web-verify-prompt.c \
                                 $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
                                 $(WEB_SRCDIR)/web-ui.c $(WEB_SRCDIR)/web-style.c \
                                 $(WEB_SRCDIR)/web-ui.h $(WEB_SRCDIR)/web-pages.h \
@@ -1749,7 +1765,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1800,13 +1816,22 @@ test-gtk-measure: $(OUTDIR)/test-gtk-measure
 # ASAN=1; the test runs its own fake daemon.  Leak detection is off for
 # this one binary: GTK's process-lifetime caches are not what it tests,
 # a use-after-free is, and ASan reports that regardless.
-$(OUTDIR)/test-gtk-matrix-sign-in: tests/integration/test-gtk-matrix-sign-in.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+$(OUTDIR)/test-gtk-matrix-sign-in: tests/integration/test-gtk-matrix-sign-in.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
 		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-prefs-integrations.c,$(GTK_SOURCES)) \
 		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
 
 test-gtk-matrix-sign-in: $(OUTDIR)/test-gtk-matrix-sign-in
 	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-matrix-sign-in
+
+# The Matrix verification dialog (#716): a display; its own fake daemon.
+$(OUTDIR)/test-gtk-verify-prompt: tests/integration/test-gtk-verify-prompt.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-verify-prompt.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-verify-prompt: $(OUTDIR)/test-gtk-verify-prompt
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-verify-prompt
 else
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2

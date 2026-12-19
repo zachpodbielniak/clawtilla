@@ -1219,6 +1219,78 @@ test_spend_page_fits_with_charts(Fixture *fixture, gconstpointer data)
     resize_to(app, 1280.0f, 800.0f);
 }
 
+/* A verification card as decision.list sends it (VENTURE #716). */
+static JsonArray *
+verify_listing(const gchar *state, gboolean with_emoji)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *json = g_strdup_printf(
+        "[{\"id\":\"mxv-lrg\",\"agent\":\"chief\","
+        "\"kind\":\"matrix_verification\",\"question\":\"q\","
+        "\"options\":%s,\"verification\":{\"id\":\"flow-lrg\","
+        "\"state\":\"%s\",\"other_user\":\"@x <b>**evil**</b>:y\","
+        "\"other_device\":\"[DEV](http://e)\",\"we_started\":true%s,"
+        "\"decimals\":[1234,5678,9012]}}]",
+        with_emoji ? "[\"Match\",\"Does not match\",\"Cancel\"]"
+                   : "[\"Cancel\"]",
+        state,
+        with_emoji
+            ? ",\"emoji\":[{\"symbol\":\"\xf0\x9f\x90\xb6\",\"name\":\"Dog\"},"
+              "{\"symbol\":\"\xf0\x9f\x9a\x80\",\"name\":\"Rocket\"},"
+              "{\"symbol\":\"\xf0\x9f\x8e\xb8\",\"name\":\"Guitar\"},"
+              "{\"symbol\":\"\xf0\x9f\x94\x91\",\"name\":\"Key\"},"
+              "{\"symbol\":\"\xf0\x9f\x8c\xb5\",\"name\":\"Cactus\"},"
+              "{\"symbol\":\"\xf0\x9f\x8e\x81\",\"name\":\"Gift\"},"
+              "{\"symbol\":\"\xf0\x9f\x90\xa7\",\"name\":\"Penguin\"}]"
+            : "");
+
+    g_assert_true(json_parser_load_from_data(parser, json, -1, NULL));
+
+    return json_array_ref(json_node_get_array(json_parser_get_root(parser)));
+}
+
+/*
+ * The verification prompt over whatever page is open: waiting first,
+ * then the seven names and the numbers with only the offered answers,
+ * the peer's id drawn exactly as sent (no markdown made of it), and
+ * gone again -- with the outcome said -- when the card settles.
+ */
+static void
+test_verify_prompt(Fixture *fixture, gconstpointer data)
+{
+    ClawtLrgApp *app = fixture->app;
+    g_autoptr(JsonArray) waiting = verify_listing("ready", FALSE);
+    g_autoptr(JsonArray) sas = verify_listing("sas", TRUE);
+    static const gchar *const names[] = {
+        "Dog", "Rocket", "Guitar", "Key", "Cactus", "Gift", "Penguin"
+    };
+    guint popups = lrg_canvas_get_popup_count(app->canvas);
+    guint i;
+
+    clawt_lrg_verify_prompt_take_list(app, waiting);
+    g_assert_cmpuint(lrg_canvas_get_popup_count(app->canvas), ==, popups + 1);
+    g_assert_true(shows(app, "Verify chief with @x <b>**evil**</b>:y, "
+                             "device [DEV](http://e)"));
+    g_assert_true(shows(app, "waiting for the emoji"));
+    g_assert_false(shows(app, "Does not match"));
+
+    /* the emoji arrive: the same modal, redrawn, not a second one */
+    clawt_lrg_verify_prompt_take_list(app, sas);
+    g_assert_cmpuint(lrg_canvas_get_popup_count(app->canvas), ==, popups + 1);
+
+    for (i = 0; i < G_N_ELEMENTS(names); i++)
+        g_assert_true(shows(app, names[i]));
+
+    g_assert_true(shows(app, "1234 5678 9012"));
+    g_assert_true(shows(app, "Match"));
+    g_assert_true(shows(app, "Does not match"));
+    g_assert_false(shows(app, "Accept"));
+
+    clawt_lrg_verify_prompt_take_settled(app, "mxv-lrg", "verified");
+    drain(app);
+    g_assert_false(shows(app, "Penguin"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1259,6 +1331,8 @@ main(int argc, char *argv[])
                test_every_settings_page_builds, fixture_tear_down);
     g_test_add("/lrgui/widgets/dialogs", Fixture, NULL, fixture_set_up,
                test_dialogs_open, fixture_tear_down);
+    g_test_add("/lrgui/widgets/verify-prompt", Fixture, NULL, fixture_set_up,
+               test_verify_prompt, fixture_tear_down);
     g_test_add("/lrgui/widgets/appearance-live", Fixture, NULL, fixture_set_up,
                test_appearance_applies_live, fixture_tear_down);
 

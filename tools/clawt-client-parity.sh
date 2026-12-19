@@ -183,6 +183,9 @@ declare -A AFFORDANCES=(
     #
     ["Matrix verification card"]="\"matrix_verification\"|\"matrix_verification\"|\"matrix_verification\""
     ["Matrix device verification"]="clawt_gtk_matrix_verify_group|clawt_web_matrix_verify_card|clawt_lrg_matrix_verify_clicked"
+    # The verification prompt (VENTURE #716): a card's emoji, numbers and
+    # answers drawn over whatever page is open, from ClawtVerifyPrompts.
+    ["Matrix verification prompt"]="clawt_gtk_verify_prompt_open|clawt_web_verify_prompt_fragment|clawt_lrg_verify_prompt_open"
     ["unread marker"]="unread_marker|unread-rule|unread_rule_new"
     ["live turn steps"]="clawt_gtk_steps_add|turn_steps|steps_add_live"
     ["tool run collapsing"]="clawt_turn_step_run_summary|clawt_turn_step_run_summary|clawt_turn_step_run_summary"

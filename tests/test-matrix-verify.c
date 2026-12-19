@@ -28,6 +28,7 @@
 
 #include <gio/gio.h>
 #include <gio/gunixsocketaddress.h>
+#include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -36,6 +37,8 @@
 
 #include "core/clawt-daemon-private.h"
 #include "core/daemon-matrix-verify.h"
+
+#include "../clients/cli/matrix-verify.c"
 
 /* Everything any log line said, for the password checks. */
 static GString *log_capture = NULL;
@@ -2011,6 +2014,195 @@ test_late_key_saved_clears(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── clawtilla matrix verify --wait ───────────────────────────────── */
+
+/*
+ * The CLI's follow, run on a thread of its own with its own context and
+ * client, the way the binary runs it; the test thread plays the daemon's
+ * context and the agent.  Answers go in through a pipe and the prompt
+ * comes out through another, as with a terminal, so the test can wait
+ * for the question before it answers or cancels.
+ */
+typedef struct {
+	gchar   *socket_path;
+	gint     in_fds[2];
+	gint     out_fds[2];
+	GString *output;
+	gint     status;
+	gint     done;
+} CliFollow;
+
+static gpointer
+cli_follow_thread(gpointer data)
+{
+	CliFollow *follow = data;
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(GError) error = NULL;
+	FILE *out;
+
+	g_main_context_push_thread_default(context);
+	client = clawt_client_new(follow->socket_path);
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+
+	out = fdopen(follow->out_fds[1], "w");
+	follow->status = clawt_cli_matrix_follow(client, "chief", FLOW,
+	                                         follow->in_fds[0], out, 30);
+	fclose(out);
+
+	clawt_client_disconnect(client);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+	g_atomic_int_set(&follow->done, TRUE);
+
+	return NULL;
+}
+
+static GThread *
+cli_follow_start(Fixture *fixture, CliFollow *follow)
+{
+	memset(follow, 0, sizeof(*follow));
+	g_assert_cmpint(pipe(follow->in_fds), ==, 0);
+	g_assert_cmpint(pipe(follow->out_fds), ==, 0);
+	g_assert_true(g_unix_set_fd_nonblocking(follow->out_fds[0], TRUE, NULL));
+	follow->socket_path = g_build_filename(fixture->dir, "daemon.sock", NULL);
+	follow->output = g_string_new(NULL);
+
+	return g_thread_new("cli-follow", cli_follow_thread, follow);
+}
+
+/* Reads what the CLI has printed so far; FALSE once it closed. */
+static gboolean
+cli_follow_read(CliFollow *follow)
+{
+	gchar buffer[512];
+	gssize got;
+
+	while ((got = read(follow->out_fds[0], buffer, sizeof(buffer))) > 0)
+		g_string_append_len(follow->output, buffer, got);
+
+	return got != 0;
+}
+
+/* Plays the daemon's side until the CLI has printed @needle. */
+static void
+cli_follow_until(Fixture *fixture, CliFollow *follow, const gchar *needle)
+{
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	while (strstr(follow->output->str, needle) == NULL) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_assert_true(cli_follow_read(follow));
+		pump(fixture, 5);
+	}
+}
+
+static void
+cli_follow_join(Fixture *fixture, CliFollow *follow, GThread *thread)
+{
+	gint64 deadline = g_get_monotonic_time() + 40 * G_USEC_PER_SEC;
+
+	while (!g_atomic_int_get(&follow->done)) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		cli_follow_read(follow);
+		pump(fixture, 5);
+	}
+
+	g_thread_join(thread);
+	g_assert_true(g_unix_set_fd_nonblocking(follow->out_fds[0], FALSE, NULL));
+	while (cli_follow_read(follow))
+		;
+	close(follow->in_fds[0]);
+	close(follow->in_fds[1]);
+	close(follow->out_fds[0]);
+	g_free(follow->socket_path);
+}
+
+/*
+ * The emoji arrive: printed with their names and the numbers, "Do they
+ * match? [y/n/c]" is asked, "y" sends `match` to the agent, and `done`
+ * from the agent ends it: "Verified.", exit 0.
+ */
+static void
+test_cli_wait_verifies(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	CliFollow follow;
+	GThread *thread;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *done = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	thread = cli_follow_start(&fixture, &follow);
+
+	send_sas(&fixture, &chief);
+	cli_follow_until(&fixture, &follow, "Do they match? [y/n/c]");
+	g_assert_cmpint(write(follow.in_fds[1], "y\n", 2), ==, 2);
+
+	sent = agent_expect(&fixture, &chief, "matrix.verify", 10000);
+	g_assert_nonnull(sent);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_object_get_object_member(sent, "payload"), "decision"), ==,
+		"match");
+	answer_verify(&fixture, &chief, sent,
+		"{\"action\":\"decide\",\"ok\":true}");
+	done = flow_frame("done", NULL);
+	agent_send(&fixture, &chief, done);
+
+	cli_follow_join(&fixture, &follow, thread);
+	g_assert_cmpint(follow.status, ==, EXIT_SUCCESS);
+	g_assert_nonnull(strstr(follow.output->str, "\xf0\x9f\x90\xb6 Dog   "));
+	g_assert_nonnull(strstr(follow.output->str, "Elephant"));
+	g_assert_nonnull(strstr(follow.output->str, "1234 5678 9012"));
+	g_assert_nonnull(strstr(follow.output->str, "Verified."));
+	g_string_free(follow.output, TRUE);
+
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Nobody has typed anything when the other side cancels: the prompt
+ * still ends at once, says so, and exits non-zero.  A blocking read of
+ * the terminal would have held the cancel back until somebody typed.
+ */
+static void
+test_cli_wait_sees_a_cancel(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	CliFollow follow;
+	GThread *thread;
+	g_autofree gchar *cancelled = NULL;
+
+	if (!fake_present())
+		return;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_verify\"");
+	thread = cli_follow_start(&fixture, &follow);
+
+	send_sas(&fixture, &chief);
+	cli_follow_until(&fixture, &follow, "Do they match? [y/n/c]");
+	cancelled = flow_frame("cancelled", "\"cancel_code\":\"m.user\"");
+	agent_send(&fixture, &chief, cancelled);
+
+	cli_follow_join(&fixture, &follow, thread);
+	g_assert_cmpint(follow.status, ==, EXIT_FAILURE);
+	g_assert_nonnull(strstr(follow.output->str, "Cancelled."));
+	g_string_free(follow.output, TRUE);
+
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
 /*
  * Escaped by class: every invisible, joining or filler character in a
  * peer id comes out as \uXXXX; and an emoji slot is one emoji -- two
@@ -2187,6 +2379,10 @@ main(int argc, char *argv[])
 		test_late_refusal_names_the_file);
 	g_test_add_func("/matrix-verify/late-key-saved-clears",
 		test_late_key_saved_clears);
+	g_test_add_func("/matrix-verify/cli-wait-verifies",
+		test_cli_wait_verifies);
+	g_test_add_func("/matrix-verify/cli-wait-sees-a-cancel",
+		test_cli_wait_sees_a_cancel);
 	g_test_add_func("/matrix-verify/escape-by-class", test_escape_by_class);
 
 	return g_test_run();

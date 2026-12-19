@@ -712,6 +712,40 @@ clawt_web_stylesheet(void)
       "background:var(--surface-2);padding:10px 12px;margin:8px 0 8px 52px}"
     ".decision-inline .decision-options{margin:8px 0}"
     ".decision-inline-settled{opacity:0.85}"
+    /*
+     * The Matrix verification prompt (VENTURE #716): a dialog over the
+     * page, fixed, so whatever page is open the emoji are in front of
+     * the person.  The emoji are large -- they are compared across a
+     * room, against another screen -- in a grid of seven, each over its
+     * name.  The spinner is CSS alone: no script, nothing fetched.
+     */
+    ".verify-backdrop{position:fixed;inset:0;z-index:60;display:flex;"
+      "align-items:center;justify-content:center;"
+      "background:rgba(0,0,0,0.45)}"
+    ".verify-prompt{position:static;max-width:640px;width:calc(100% - 32px);"
+      "max-height:calc(100vh - 32px);overflow:auto;border:1px solid var(--line);"
+      "border-radius:12px;background:var(--surface);color:var(--ink);"
+      "padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,0.35)}"
+    ".verify-heading{font-size:16px;margin:0 0 8px}"
+    ".verify-flow+.verify-flow,.verify-outcome+.verify-flow{"
+      "border-top:1px solid var(--line);margin-top:16px;padding-top:16px}"
+    ".verify-emoji{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));"
+      "gap:8px;margin:14px 0}"
+    ".verify-emoji-cell{display:flex;flex-direction:column;align-items:center;"
+      "gap:4px;text-align:center}"
+    ".verify-symbol{font-size:40px;line-height:1.1}"
+    ".verify-name{font-size:12px;color:var(--muted);overflow-wrap:anywhere}"
+    ".verify-decimals{font-family:var(--mono);color:var(--muted)}"
+    ".verify-outcome-text{font-weight:600}"
+    ".verify-spinner{display:inline-block;width:16px;height:16px;"
+      "border:2px solid var(--line-strong);border-top-color:var(--ink);"
+      "border-radius:50%;animation:verify-spin 0.9s linear infinite;"
+      "vertical-align:middle;margin-right:6px}"
+    "@keyframes verify-spin{to{transform:rotate(360deg)}}"
+    ".verify-action{display:inline}"
+    "@media (max-width:560px){.verify-emoji{"
+      "grid-template-columns:repeat(4,minmax(0,1fr))}"
+      ".verify-symbol{font-size:32px}}"
     ".field{margin-bottom:16px}"
     ".field>label{display:block;font-size:12px;letter-spacing:0.02em;"
       "color:var(--muted);margin-bottom:5px}"

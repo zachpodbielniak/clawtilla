@@ -411,11 +411,33 @@ The card's buttons are what the state allows: Accept or Cancel on a request some
 
 Cards are held in the daemon's memory, never in the decision store: the agent sends every open flow again when it links, so a restarted daemon draws them again, and a flow outlives neither end.
 
+*The prompt over the window* (VENTURE #716).  A string that times out in minutes is not left on a page nobody has open.  Every client prompts a card the moment it is asked -- over whatever page is showing, not only where Start was pressed:
+
+| Client | What it draws | Where it is |
+|--------+---------------+-------------|
+| GTK | an ~AdwDialog~: the seven emoji large over their names, the three numbers, the card's answers as buttons | ~clients/gtk/gtk-verify-prompt.c~ |
+| lrg | a modal over the shell: the same, emoji drawn at 44 px in rows of four and three | ~clients/lrg/lrg-verify-prompt.c~ |
+| web | a ~<dialog>~ swapped into every page's ~#verify-prompt~ slot when an SSE ~verify~ event arrives | ~clients/web/web-verify-prompt.c~ |
+| CLI | ~clawtilla matrix verify ... --wait~: the emoji and numbers printed, then ~Do they match? [y/n/c]~ | ~clients/cli/matrix-verify.c~ |
+
+What a prompt shows, which answers it offers and when it opens or closes is decided once, in libclawt (~src/decision/clawt-verify-prompt.c~: ~ClawtVerifyPrompt~ reads a card, ~ClawtVerifyPrompts~ follows them), so the four agree:
+
+- one prompt per flow, keyed by the card's decision id; a ~decision.asked~ about an ~mxv-~ card is read with ~decision.list~, asynchronously, and the prompt opens at any state that has not ended -- Accept for a request somebody sent, a wait while it is under way, the emoji at ~sas~;
+- the emoji are a complete set of seven single emoji with names, or none (the prompt then offers only Cancel); the numbers are three in the SAS range, or none; the buttons are the card's own options and no others;
+- a card already answered from somewhere (~sent~) is not prompted afresh, and a prompt the person closed is not opened again for that flow -- the Decisions card stays;
+- a republish redraws it; ~decision.settled~ closes it saying how it ended (Verified, Cancelled, the emoji did not match, Timed out, or the daemon's own words), and a card gone from two listings in a row with no settled event closes as ended.  A listing read before the close and handled after it never opens it again;
+- every peer string -- user and device ids, emoji, names, the hint -- is drawn as text: markup off in GTK, typed elements in web, labels and escaped paragraphs in lrg;
+- the answer is ~decision.answer~ sent asynchronously; no client's loop waits for the daemon or the agent.
+
+The CLI waits by default when stdin and stdout are both a terminal (~--wait~ forces it, ~--no-wait~ keeps the old return-at-once).  It reads the terminal on the same loop as the event stream, so a cancel from Element ends it while nobody is typing.  The exit status is 0 only when the device was verified; a mismatch, a cancel, a timeout (eleven minutes) or the end of input is 1.  ~clawtilla decision list~ prints a card's emoji and numbers on lines of their own as well.
+
 *Starting one.*  A Matrix integration's page (GTK and web: the Device verification group; lrg: the *Device verification…* button) takes the agent, the user id to verify with and, optionally, one of their device ids.  Without a device the request goes to the smallest encrypted room the agent shares with them (libreclaw's in-room default); with one, to that device.  From the CLI:
 
 #+begin_src sh
-clawtilla matrix verify chief @zach:example.org            # in-room
+clawtilla matrix verify chief @zach:example.org            # in-room; waits on a terminal
 clawtilla matrix verify chief @zach:example.org ABCDEFGHIJ # one device
+clawtilla matrix verify chief @zach:example.org --wait     # the emoji, then y/n/c
+clawtilla matrix verify chief @zach:example.org --no-wait  # return at once, and then:
 clawtilla decision list                                    # the emoji
 clawtilla decision answer mxv-0f3c... match
 #+end_src
