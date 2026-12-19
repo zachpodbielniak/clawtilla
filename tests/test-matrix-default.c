@@ -800,23 +800,6 @@ hand_edit(
 	g_assert_true(reply_ok(reloaded));
 }
 
-/*
- * The fleet-wide integration again, with no token named: a revision
- * keeps a config through clawt_redact_secrets(), which mangles the line
- * after `access_token:` whichever form it takes (`{file: x}` becomes
- * `{[REDACTED]`, a block `file: x` becomes `[REDACTED] x`), so a stored
- * version naming a token file does not parse back.  The channel's
- * backend, not its login, is what this test is about.
- */
-#define FLEET_MATRIX_BLOCK(backend) \
-	"integrations:\n" \
-	"  - name: home\n" \
-	"    type: matrix\n" \
-	"    scope: all\n" \
-	"    homeserver: https://matrix.example.org\n" \
-	"    user_id: \"@fleet:example.org\"\n" \
-	"    backend: " backend "\n"
-
 /* The id of the newest config revision. */
 static gint64
 newest_config_revision(
@@ -860,9 +843,9 @@ test_restore_refused_on_matrix_glib(
 	path = g_build_filename(fixture.dir, "config.yaml", NULL);
 	g_assert_true(g_file_get_contents(path, &original, NULL, NULL));
 
-	hand_edit(&fixture, original, FLEET_MATRIX_BLOCK("matrix-glib"));
+	hand_edit(&fixture, original, FLEET_MATRIX("matrix-glib"));
 	bad = newest_config_revision(&fixture);
-	hand_edit(&fixture, original, FLEET_MATRIX_BLOCK("libsoup"));
+	hand_edit(&fixture, original, FLEET_MATRIX("libsoup"));
 	g_assert_cmpint(newest_config_revision(&fixture), >, bad);
 
 	payload = g_strdup_printf("{\"id\":\"%" G_GINT64_FORMAT "\"}", bad);
@@ -877,6 +860,52 @@ test_restore_refused_on_matrix_glib(
 	g_assert_true(saved_has(&fixture, "backend: libsoup"));
 	g_assert_false(saved_has(&fixture, "backend: matrix-glib"));
 	g_assert_false(agent_wants_glib(&fixture, "emb"));
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+/*
+ * A version naming its token file restores (VENTURE #736): the history
+ * keeps `access_token: {file: ...}` as written, where it used to keep
+ * `{[REDACTED]`, which did not parse.
+ */
+static void
+test_restore_with_a_token_file(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) restored = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *original = NULL;
+	g_autofree gchar *payload = NULL;
+	ClawtIntegrationConfig *home;
+	gint64 wanted;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, NULL);
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &original, NULL, NULL));
+
+	hand_edit(&fixture, original, FLEET_MATRIX("libsoup"));
+	wanted = newest_config_revision(&fixture);
+	hand_edit(&fixture, original, "");
+	g_assert_null(clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home"));
+
+	payload = g_strdup_printf("{\"id\":\"%" G_GINT64_FORMAT "\"}",
+	                          wanted);
+	restored = ask(&fixture, "revision.restore", payload);
+	g_assert_cmpstr(reply_ok(restored) ? NULL : error_message(restored), ==,
+	                NULL);
+
+	home = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home");
+	g_assert_nonnull(home);
+	g_assert_true(saved_has(&fixture,
+	                        "access_token: {file: hornbill-matrix-token}"));
+	g_assert_false(saved_has(&fixture, "REDACTED"));
 
 	daemon_teardown(&fixture);
 	swallow_end(&swallowed);
@@ -1136,6 +1165,8 @@ main(
 	                test_import_allowed_on_libsoup);
 	g_test_add_func("/matrix-default/restore/embedded-refused",
 	                test_restore_refused_on_matrix_glib);
+	g_test_add_func("/matrix-default/restore/token-file",
+	                test_restore_with_a_token_file);
 	g_test_add_func("/matrix-default/existing-stays-libsoup",
 	                test_existing_without_backend_stays_libsoup);
 	g_test_add_func("/matrix-default/probe/reads-the-file",

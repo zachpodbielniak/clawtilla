@@ -8,6 +8,7 @@
  */
 
 #include <sqlite3.h>
+#include <yaml.h>
 #include <string.h>
 
 #include "clawtilla.h"
@@ -140,6 +141,289 @@ clawt_revisions_new(const gchar *path, GError **error)
     return (ClawtRevisions *)g_steal_pointer(&self);
 }
 
+/* ── What a config revision keeps (VENTURE #736) ─────────────────── */
+
+/*
+ * A config revision used to be the text through clawt_redact_secrets(),
+ * which works on lines and knows nothing of YAML: it took whatever
+ * followed `access_token:` as the secret, so `{file: x}` became
+ * `{[REDACTED]` and a block `file: x` became `[REDACTED] x`.  The value
+ * there is a reference -- a file name, a variable -- never the secret,
+ * and the version it left did not parse, so it could not be restored.
+ *
+ * So the config is read as YAML (libyaml's events carry each scalar's
+ * position) and only scalar values are replaced, in place, with a quoted
+ * "[REDACTED]": every other byte of the text, comments and layout
+ * included, is kept.  A value is replaced when
+ *
+ *   - its key is a credential by clawt_change_key_is_credential() -- the
+ *     schema's SECRET type, or a credential-shaped name, the rule fleet
+ *     export strips by -- and it is a scalar that is not a reference: a
+ *     SECRET key's bare string and a `*_file` key's value name a file or
+ *     variable and are kept, any other credential-named scalar is a
+ *     value; or
+ *   - it looks like a credential wherever it is (clawt_redact_secrets()
+ *     would change it): a key pasted under env:, a token where a
+ *     reference belongs.
+ *
+ * A reference mapping (`{file: x}`, `{env: X}`, `{command: ...}`) is
+ * walked like any other, so its locator stays unless it is itself
+ * token-shaped.  A text that is not YAML falls back to the line rule:
+ * it would not have parsed anyway.
+ */
+
+typedef struct {
+	gboolean  mapping;    /* else a sequence */
+	gboolean  want_key;   /* mapping: the next scalar is a key */
+	gchar    *key;        /* mapping: the key whose value is next */
+} RedactFrame;
+
+typedef struct {
+	gsize start;   /* byte offsets in the text */
+	gsize end;
+} RedactSpan;
+
+static void
+redact_frame_free(
+	gpointer data
+){
+	RedactFrame *frame = data;
+
+	g_free(frame->key);
+	g_free(frame);
+}
+
+/* The schema path of @frames' innermost key: mapping keys, joined. */
+static gchar *
+redact_path(
+	GPtrArray *frames
+){
+	GString *path = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; i < frames->len; i++) {
+		RedactFrame *frame = g_ptr_array_index(frames, i);
+
+		if (!frame->mapping || frame->key == NULL)
+			continue;
+		if (path->len > 0)
+			g_string_append_c(path, '.');
+		g_string_append(path, frame->key);
+	}
+
+	return g_string_free(path, FALSE);
+}
+
+/* Whether the scalar @value, the value of @key at @path, is kept out. */
+static gboolean
+redact_value(
+	const gchar *path,
+	const gchar *key,
+	const gchar *value
+){
+	g_autofree gchar *scrubbed = NULL;
+
+	if (value == NULL || *value == '\0')
+		return FALSE;
+
+	scrubbed = clawt_redact_secrets(value);
+	if (g_strcmp0(scrubbed, value) != 0)
+		return TRUE;
+
+	if (path == NULL || key == NULL ||
+	    !clawt_change_key_is_credential(path, key))
+		return FALSE;
+
+	/* A reference: a file in the secrets directory, a path, a variable. */
+	if (g_str_has_suffix(key, "_file"))
+		return FALSE;
+	{
+		const ClawtSchemaEntry *entry = clawt_config_schema_lookup(path);
+
+		if (entry != NULL && entry->type == CLAWT_SCHEMA_SECRET)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* The byte offset of character @index in @text (libyaml counts both). */
+static gsize
+redact_offset(
+	const gchar *text,
+	gsize        length,
+	gsize        index,
+	gboolean     ascii
+){
+	const gchar *at;
+
+	if (ascii)
+		return MIN(index, length);
+
+	at = g_utf8_offset_to_pointer(text, (glong)index);
+	return MIN((gsize)(at - text), length);
+}
+
+/* NULL when @text is not YAML libyaml can read whole. */
+static gchar *
+redact_config_text(
+	const gchar *text
+){
+	yaml_parser_t parser;
+	g_autoptr(GPtrArray) frames = g_ptr_array_new_with_free_func(
+		redact_frame_free);
+	g_autoptr(GArray) spans = g_array_new(FALSE, FALSE, sizeof(RedactSpan));
+	gsize length = strlen(text);
+	gboolean ascii = TRUE;
+	gboolean done = FALSE;
+	gboolean failed = FALSE;
+	GString *out;
+	gsize copied = 0;
+	gsize i;
+
+	if (!g_utf8_validate(text, (gssize)length, NULL))
+		return NULL;
+	for (i = 0; i < length && ascii; i++)
+		ascii = ((guchar)text[i] < 0x80);
+
+	if (!yaml_parser_initialize(&parser))
+		return NULL;
+	yaml_parser_set_input_string(&parser, (const guchar *)text, length);
+
+	while (!done && !failed) {
+		yaml_event_t event;
+		RedactFrame *top;
+
+		if (!yaml_parser_parse(&parser, &event)) {
+			failed = TRUE;
+			break;
+		}
+
+		top = frames->len > 0
+			? g_ptr_array_index(frames, frames->len - 1) : NULL;
+
+		switch (event.type) {
+		case YAML_MAPPING_START_EVENT:
+		case YAML_SEQUENCE_START_EVENT: {
+			RedactFrame *frame = g_new0(RedactFrame, 1);
+
+			frame->mapping = (event.type == YAML_MAPPING_START_EVENT);
+			frame->want_key = TRUE;
+			g_ptr_array_add(frames, frame);
+			break;
+		}
+
+		case YAML_MAPPING_END_EVENT:
+		case YAML_SEQUENCE_END_EVENT:
+			if (frames->len > 0)
+				g_ptr_array_set_size(frames, frames->len - 1);
+			top = frames->len > 0
+				? g_ptr_array_index(frames, frames->len - 1) : NULL;
+			/* the collection was a value: the next scalar is a key */
+			if (top != NULL && top->mapping) {
+				g_clear_pointer(&top->key, g_free);
+				top->want_key = TRUE;
+			}
+			break;
+
+		case YAML_SCALAR_EVENT: {
+			const gchar *value = (const gchar *)event.data.scalar.value;
+
+			if (top != NULL && top->mapping && top->want_key) {
+				g_free(top->key);
+				top->key = g_strdup(value);
+				top->want_key = FALSE;
+				break;
+			}
+
+			{
+				g_autofree gchar *path = (top != NULL && top->mapping)
+					? redact_path(frames) : NULL;
+				const gchar *key = (top != NULL && top->mapping)
+					? top->key : NULL;
+
+				if (redact_value(path, key, value)) {
+					RedactSpan span;
+
+					span.start = redact_offset(text, length,
+						event.start_mark.index, ascii);
+					span.end = redact_offset(text, length,
+						event.end_mark.index, ascii);
+					if (span.end > span.start)
+						g_array_append_val(spans, span);
+				}
+			}
+
+			if (top != NULL && top->mapping) {
+				g_clear_pointer(&top->key, g_free);
+				top->want_key = TRUE;
+			}
+			break;
+		}
+
+		case YAML_ALIAS_EVENT:
+			if (top != NULL && top->mapping) {
+				if (top->want_key) {
+					top->want_key = FALSE;
+				} else {
+					g_clear_pointer(&top->key, g_free);
+					top->want_key = TRUE;
+				}
+			}
+			break;
+
+		case YAML_STREAM_END_EVENT:
+			done = TRUE;
+			break;
+
+		case YAML_NO_EVENT:
+		case YAML_STREAM_START_EVENT:
+		case YAML_DOCUMENT_START_EVENT:
+		case YAML_DOCUMENT_END_EVENT:
+			break;
+		}
+
+		yaml_event_delete(&event);
+	}
+
+	yaml_parser_delete(&parser);
+
+	if (failed)
+		return NULL;
+
+	/* Spans arrive in document order and never overlap. */
+	out = g_string_sized_new(length);
+	for (i = 0; i < spans->len; i++) {
+		RedactSpan *span = &g_array_index(spans, RedactSpan, i);
+
+		if (span->start < copied)
+			continue;
+		g_string_append_len(out, text + copied,
+		                    (gssize)(span->start - copied));
+		g_string_append(out, "\"[REDACTED]\"");
+		copied = span->end;
+	}
+	g_string_append_len(out, text + copied, (gssize)(length - copied));
+
+	return g_string_free(out, FALSE);
+}
+
+/* What a revision of @kind keeps of @text. */
+static gchar *
+revision_text(
+	const gchar *kind,
+	const gchar *text
+){
+	gchar *kept;
+
+	if (g_strcmp0(kind, "config") != 0)
+		return g_strdup(text);
+
+	kept = redact_config_text(text);
+
+	return kept != NULL ? kept : clawt_redact_secrets(text);
+}
+
 /* The newest revision of a subject: its id and text, or 0. */
 static gint64
 newest(ClawtRevisions  *self,
@@ -197,9 +481,11 @@ db_record(ClawtRevisions  *self,
         return 0;
     }
 
-    /* A config's literal secret, if one slipped in, is not copied here. */
-    kept = (g_strcmp0(kind, "config") == 0) ? clawt_redact_secrets(text)
-                                            : g_strdup(text);
+    /*
+     * A config's literal secret, if one slipped in, is not copied here;
+     * its references and its shape are (VENTURE #736).
+     */
+    kept = revision_text(kind, text);
 
     last_id = newest(self, kind, subject, &last);
 

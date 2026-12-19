@@ -163,7 +163,7 @@ clawtilla task venture-retry <id>      # requeue given-up VENTURE writes (task.v
 
 ## Version history (`history`, since 0.41.0)
 
-`revisions.db` keeps every saved version of the config, each persona `.org` file, and every skill's `SKILL.md` (newest 200 per subject; >2 MiB refused; secrets redacted).
+`revisions.db` keeps every saved version of the config, each persona `.org` file, and every skill's `SKILL.md` (newest 200 per subject; >2 MiB refused; secrets redacted). A config version keeps secret references (`{file: x}`, `{env: X}`, a bare secret file name, `*_file` paths), comments and layout, and replaces only literal values -- credential-named scalars that are not references and anything token-shaped -- with `"[REDACTED]"`, so every version parses and restores (0.95.0; before, a version naming a token file could not be restored).
 ```
 clawtilla history [list] [config|persona|skill] [SUBJECT]   # persona subject: scout/SOUL.org
 clawtilla history show <id>

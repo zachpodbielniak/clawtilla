@@ -13,7 +13,9 @@
  * - the diff: identical texts, a change in the middle with context, an
  *   insertion at the top, a deletion at the end, two changes far apart as
  *   two hunks, and the size guard;
- * - a skill test's verdict: expect and reject, case-insensitively.
+ * - a skill test's verdict: expect and reject, case-insensitively;
+ * - a config version keeps its secret references and its shape, so it
+ *   parses and can be restored, and never a literal value (VENTURE #736).
  */
 
 #include "clawtilla.h"
@@ -221,12 +223,98 @@ test_skill_test_verdict(void)
     g_assert_nonnull(strstr(rejected, "\"TODO\""));
 }
 
+/*
+ * A config revision keeps references and shape and drops values
+ * (VENTURE #736).  The line rule it used before took whatever followed
+ * `access_token:` as the secret, so `{file: x}` became `{[REDACTED]` and
+ * a block `file: x` became `[REDACTED] x`: the version did not parse and
+ * could not be restored.
+ */
+#define GITHUB_TOKEN "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+#define ANTHROPIC_KEY "sk-ant-api03-abcdefghijklmnopqrstuvwxyz"
+
+static void
+test_config_redaction(void)
+{
+    g_autofree gchar *dir = NULL;
+    g_autoptr(ClawtRevisions) store = open_store(&dir);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) loaded = NULL;
+    g_autofree gchar *kept = NULL;
+    const gchar *text =
+        "# the fleet, by hand\n"
+        "agents:\n"
+        "  - id: scout   # keep this comment\n"
+        "    env:\n"
+        "      ANTHROPIC_API_KEY: " ANTHROPIC_KEY "\n"
+        "    libreclaw:\n"
+        "      tools:\n"
+        "        password: hunter2hunter2\n"
+        "        token_file: /run/secrets/tool\n"
+        "integrations:\n"
+        "  - name: home\n"
+        "    type: matrix\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@scout:example.org\"\n"
+        "    access_token: {file: hornbill-matrix-token}\n"
+        "  - name: work\n"
+        "    type: matrix\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@work:example.org\"\n"
+        "    access_token:\n"
+        "      file: work-matrix-token\n"
+        "  - name: forge\n"
+        "    type: matrix\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@forge:example.org\"\n"
+        "    access_token: " GITHUB_TOKEN "\n"
+        "  - name: plain\n"
+        "    type: matrix\n"
+        "    homeserver: https://matrix.example.org\n"
+        "    user_id: \"@plain:example.org\"\n"
+        "    access_token: plain-matrix-token\n";
+
+    g_assert_cmpint(clawt_revisions_record(store, "config", "config", text,
+                                           "user", NULL, &error), >, 0);
+    g_assert_no_error(error);
+    kept = clawt_revisions_get(store,
+        clawt_revisions_newest_id(store, "config", "config"), NULL, NULL);
+    g_assert_nonnull(kept);
+    g_test_message("kept:\n%s", kept);
+
+    /* it parses: a version that does not cannot be restored */
+    loaded = clawt_config_load_from_string(kept, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(loaded);
+
+    /* references, in either form, and the bare one, are kept */
+    g_assert_nonnull(strstr(kept, "access_token: {file: hornbill-matrix-token}\n"));
+    g_assert_nonnull(strstr(kept, "      file: work-matrix-token\n"));
+    g_assert_nonnull(strstr(kept, "access_token: plain-matrix-token\n"));
+    g_assert_nonnull(strstr(kept, "token_file: /run/secrets/tool\n"));
+
+    /* no literal value, by shape or by name, in either place */
+    g_assert_null(strstr(kept, GITHUB_TOKEN));
+    g_assert_null(strstr(kept, ANTHROPIC_KEY));
+    g_assert_null(strstr(kept, "hunter2"));
+    g_assert_nonnull(strstr(kept, "ANTHROPIC_API_KEY: \"[REDACTED]\"\n"));
+    g_assert_nonnull(strstr(kept, "password: \"[REDACTED]\"\n"));
+
+    /* and the rest of the text as it was */
+    g_assert_nonnull(strstr(kept, "# the fleet, by hand\n"));
+    g_assert_nonnull(strstr(kept, "  - id: scout   # keep this comment\n"));
+    g_assert_nonnull(strstr(kept, "homeserver: https://matrix.example.org\n"));
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/revisions/record-and-read", test_record_and_read);
+    g_test_add_func("/revisions/config-redaction", test_config_redaction);
     g_test_add_func("/revisions/skill-test-runs", test_skill_test_runs);
     g_test_add_func("/revisions/diff", test_diff);
     g_test_add_func("/revisions/skill-test-verdict", test_skill_test_verdict);
