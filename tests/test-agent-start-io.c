@@ -23,6 +23,14 @@
  * stop made while a start is still on its way must still leave nothing
  * running.
  *
+ * And the daemon's own start (VENTURE #718): it read every agent's
+ * mailbox and memory store, and every project's month from every
+ * agent's ledger, on the main thread before it served anything -- on a
+ * disk where each SQLite open waited seconds, longer than systemd's
+ * start timeout.  The mailbox's open(2) and the ledger scan are held and
+ * must not be on the main thread, and the fleet's files are opened side
+ * by side.
+ *
  * Each is made slow here by interposing the call it ends in -- bind(2),
  * mkdir(2), open(2), realpath(3), connect(2) -- for the test's own paths
  * only, so the code under test is untouched.  Every case asserts two
@@ -60,6 +68,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 /* ── Slow calls ──────────────────────────────────────────────────── */
 
@@ -986,6 +995,153 @@ test_stop_while_starting(void)
     fixture_teardown(&fixture);
 }
 
+/* ── 11. The daemon's own start (VENTURE #718) ──────────────────── */
+
+#define FLEET_SIZE (4)
+
+static gint scan_calls;       /* atomic */
+static gint scan_main_calls;  /* atomic */
+
+/* The ledger scan's seam: counted, held, and where it ran noted. */
+static void
+on_scan(const gchar *state_dir, gpointer user_data)
+{
+    (void)state_dir;
+    (void)user_data;
+
+    g_atomic_int_inc(&scan_calls);
+    if (on_main_thread())
+        g_atomic_int_inc(&scan_main_calls);
+    g_usleep(HELD_MS * 1000);
+}
+
+/* A fleet of FLEET_SIZE agents with memories, and a project. */
+static gchar *
+fleet_config(const gchar *dir)
+{
+    GString *yaml = g_string_new(NULL);
+    guint i;
+
+    g_string_append_printf(
+        yaml,
+        "daemon:\n"
+        "  tailscale: false\n"
+        "  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/daemon.sock\"\n"
+        "  automation_dir: \"%s/pods\"\n"
+        "secrets:\n  dir: \"%s/secrets\"\n"
+        "skills:\n  dir: \"%s/skills\"\n"
+        "defaults:\n"
+        "  workspace_root: \"%s/agents\"\n"
+        "projects:\n"
+        "  - id: alpha\n"
+        "    monthly_budget_usd: 10\n"
+        "agents:\n",
+        dir, dir, dir, dir, dir, dir);
+
+    for (i = 0; i < FLEET_SIZE; i++)
+        g_string_append_printf(yaml,
+                               "  - id: a%u\n"
+                               "    memories:\n"
+                               "      enabled: true\n"
+                               "    runtime:\n"
+                               "      autostart: false\n", i);
+
+    return g_string_free(yaml, FALSE);
+}
+
+static void
+test_daemon_start_opens(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-startio-XXXXXX", NULL);
+    g_autofree gchar *config_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autoptr(GError) error = NULL;
+    GMainContext *context;
+    ClawtDaemon *daemon;
+    gint64 began;
+    gint64 took;
+    gint64 deadline;
+
+    g_assert_nonnull(dir);
+    config_path = g_build_filename(dir, "config.yaml", NULL);
+    yaml = fleet_config(dir);
+    g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    /*
+     * A first start makes the files and a task in the project, so the
+     * second has mailboxes to read and a month whose spend it must
+     * read from each agent's ledger.
+     */
+    daemon = clawt_daemon_new(config_path, context);
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    g_assert_no_error(error);
+    {
+        ClawtTaskManager *tasks = clawt_daemon_get_tasks(daemon);
+        ClawtTask *task = clawt_task_manager_create(tasks, NULL, "a0",
+                                                    "count the beans",
+                                                    NULL, &error);
+
+        g_assert_no_error(error);
+        clawt_task_set_project(task, "alpha", "beans");
+        clawt_task_manager_save(tasks, task, NULL);
+    }
+    clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(&daemon);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+
+    /* The second start, with each mailbox's open and each scan held. */
+    slow_arm(SLOW_OPEN, "/mailbox.db", HELD_MS);
+    g_atomic_int_set(&scan_calls, 0);
+    g_atomic_int_set(&scan_main_calls, 0);
+    clawt_usage_set_scan_hook(on_scan, NULL);
+
+    daemon = clawt_daemon_new(config_path, context);
+    began = g_get_monotonic_time();
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    took = g_get_monotonic_time() - began;
+    g_assert_no_error(error);
+
+    g_test_message("started in %" G_GINT64_FORMAT " ms: %d mailbox opens "
+                   "(%d on the main thread)", took / 1000,
+                   g_atomic_int_get(&slow[SLOW_OPEN].calls),
+                   g_atomic_int_get(&slow[SLOW_OPEN].main_calls));
+
+    /* Every mailbox read, none on the main thread, side by side. */
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_OPEN].calls), >=,
+                    FLEET_SIZE);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_OPEN].main_calls), ==, 0);
+    g_assert_cmpint(took, <, (gint64)FLEET_SIZE * HELD_MS * 1000);
+    g_assert_cmpuint(clawt_agent_manager_list(
+                         clawt_daemon_get_agents(daemon))->len, ==,
+                     FLEET_SIZE);
+
+    /* The project's month lands later, read off the main thread. */
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (daemon->spend_prime_pending) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(context, TRUE);
+    }
+    g_assert_cmpint(g_atomic_int_get(&scan_calls), >=, 1);
+    g_assert_cmpint(g_atomic_int_get(&scan_main_calls), ==, 0);
+
+    clawt_usage_set_scan_hook(NULL, NULL);
+    slow_disarm_all();
+    clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(&daemon);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1013,6 +1169,8 @@ main(int argc, char **argv)
                     test_restart);
     g_test_add_func("/agent-start-io/stop-while-starting-leaves-nothing",
                     test_stop_while_starting);
+    g_test_add_func("/agent-start-io/daemon-start-reads-the-fleet-off-the-main-thread",
+                    test_daemon_start_opens);
 
     return g_test_run();
 }

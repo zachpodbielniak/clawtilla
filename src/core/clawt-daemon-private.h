@@ -424,6 +424,14 @@ struct _ClawtDaemon {
     guint       spend_seed_serial;
 
     /*
+     * The projects' month, read back at start on a worker too
+     * (clawt_daemon_project_prime_spend(), VENTURE #718).  Autostart
+     * waits for both reads.
+     */
+    gboolean    spend_prime_pending;
+    guint       spend_prime_serial;
+
+    /*
      * Restart recovery (VENTURE #230, daemon-task.c and daemon-replay.c).
      * restart_outward_tasks: ids of tasks whose cut turn had acted
      * outside the fleet, filled while the cut turns are settled and read
@@ -3309,12 +3317,17 @@ gboolean clawt_daemon_project_spend_known(ClawtDaemon *self,
                                           gint64       now,
                                           gint64      *out_micros);
 /*
- * Reads @project_id's month now and keeps it, waiting for the disk: at
- * start, before anything is served, so the cache is never empty after.
+ * Reads each of @project_ids' month on a worker and keeps it, at start
+ * (VENTURE #718): autostart waits for it (spend_prime_pending), and a
+ * hard-stop budget checked meanwhile says the figure is still being
+ * read.  It was read inline, on the main thread before anything was
+ * served, and on a slow disk that was most of a start systemd killed.
  */
 void clawt_daemon_project_prime_spend(ClawtDaemon *self,
-                                      const gchar *project_id,
+                                      GPtrArray   *project_ids,
                                       gint64       now);
+/* Drops the start's project read that has not landed (clawt_daemon_stop()). */
+void clawt_daemon_project_prime_cancel(ClawtDaemon *self);
 /* Drops spend reads still waiting to start.  One already on a worker finishes. */
 void clawt_daemon_project_drop_pending_spend(ClawtDaemon *self);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,

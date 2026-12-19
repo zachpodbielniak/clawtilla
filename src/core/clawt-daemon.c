@@ -11291,10 +11291,6 @@ on_autostart_tick(gpointer user_data)
         g_clear_pointer(&self->autostart_queue, g_ptr_array_unref);
         self->autostart_next = 0;
 
-        /* The last agent has been started: start-up is over. */
-        if (self->running)
-            clawt_sd_notify_ready(self->sd_notify, self->main_context);
-
         return G_SOURCE_REMOVE;
     }
 
@@ -11302,7 +11298,6 @@ on_autostart_tick(gpointer user_data)
                                  self->autostart_next);
     self->autostart_next++;
 
-    clawt_sd_notify_extend_start(self->sd_notify);
     daemon_start_agent_async(self, agent_id, autostart_next, NULL, NULL,
                              NULL);
 
@@ -11364,7 +11359,6 @@ autostart_schedule(ClawtDaemon *self)
 
     if (self->autostart_queue->len == 0) {
         g_clear_pointer(&self->autostart_queue, g_ptr_array_unref);
-        clawt_sd_notify_ready(self->sd_notify, self->main_context);
         return;
     }
 
@@ -11374,10 +11368,28 @@ autostart_schedule(ClawtDaemon *self)
     g_source_attach(self->autostart_source, self->main_context);
 }
 
+/* The fleet's files, landing one agent at a time while the daemon starts. */
+static void
+on_agents_load_progress(ClawtAgentManager *agents, guint done, guint total,
+                        gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+
+    (void)agents;
+    (void)done;
+    (void)total;
+
+    clawt_sd_notify_extend_start(self->sd_notify);
+}
+
 void
 clawt_daemon_autostart_after_seed(ClawtDaemon *self)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    /* Both reads, the restored tasks' and the projects' (VENTURE #718). */
+    if (self->spend_seed_pending || self->spend_prime_pending)
+        return;
 
     if (!self->autostart_after_seed)
         return;
@@ -11621,6 +11633,15 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     self->agents = clawt_agent_manager_new(self->config);
     clawt_agent_manager_set_state_dir(self->agents, self->state_dir);
 
+    /*
+     * Each agent's files opened is the start moving, and systemd is told
+     * so (VENTURE #718): a fleet read on a slow disk takes as long as it
+     * takes, and the start timeout is for a start that has stopped.
+     */
+    g_signal_connect(self->agents, "load-progress",
+                     G_CALLBACK(on_agents_load_progress), self);
+    clawt_sd_notify_extend_start(self->sd_notify);
+
     if (!clawt_agent_manager_load(self->agents, error)) {
         if (self->main_context != NULL)
             g_main_context_pop_thread_default(self->main_context);
@@ -11700,6 +11721,12 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * daemon left are restored without a word, so none of them is
      * reported, settled or raised a second time.
      */
+    /*
+     * The task store is read back whole next, and the revisions after:
+     * the start is moving, and systemd is told so before each of them
+     * rather than only at the end (VENTURE #718).
+     */
+    clawt_sd_notify_extend_start(self->sd_notify);
     clawt_daemon_tasks_setup(self);
 
     /*
@@ -12446,7 +12473,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * already cost, and that is read on a worker so the loop is free
      * meanwhile.  The read schedules it when it lands.
      */
-    if (self->spend_seed_pending)
+    if (self->spend_seed_pending || self->spend_prime_pending)
         self->autostart_after_seed = TRUE;
     else
         autostart_schedule(self);
@@ -12505,6 +12532,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     autostart_cancel(self);
     self->autostart_after_seed = FALSE;
     clawt_daemon_tasks_seed_cancel(self);
+    clawt_daemon_project_prime_cancel(self);
 
     /*
      * The render worker drained (VENTURE #358): every file a render
@@ -12701,6 +12729,18 @@ clawt_daemon_run(ClawtDaemon *self)
         g_clear_pointer(&self->sd_notify, clawt_sd_notify_free);
         return 1;
     }
+
+    /*
+     * READY=1 once the daemon serves, and the watchdog from then
+     * (VENTURE #718).  It used to wait for the last autostart agent, and
+     * each agent asked systemd for five more minutes: a fleet coming up
+     * held the unit in `activating` for as long as that took -- 37
+     * minutes on one -- with no watchdog armed, while `systemctl
+     * is-active` said down about a daemon already answering clients.
+     * The agents still start one after another; that is the fleet's
+     * business, reported in each agent's own state.
+     */
+    clawt_sd_notify_ready(self->sd_notify, self->main_context);
 
     while (!g_atomic_int_compare_and_exchange(&self->quit_requested,
                                               TRUE, FALSE))

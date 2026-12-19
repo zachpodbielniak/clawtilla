@@ -9,11 +9,13 @@
 
 #include "clawtilla.h"
 #include "agent/clawt-agent-manager.h"
+#include "mailbox/clawt-mailbox-private.h"
 
 enum {
     SIGNAL_AGENT_ADDED,
     SIGNAL_AGENT_REMOVED,
     SIGNAL_AGENT_STATE_CHANGED,
+    SIGNAL_LOAD_PROGRESS,
     N_SIGNALS
 };
 
@@ -355,12 +357,151 @@ on_mailbox_opened(ClawtMailbox *mailbox,
 }
 
 /*
- * Builds one agent from its configuration.
+ * One agent's two databases, opened on a worker while a daemon starts
+ * (VENTURE #718).
+ *
+ * The load at daemon start reads each file whole before anything is
+ * served -- turn recovery and the task reconcile need every record -- and
+ * it used to do that on the main thread, one agent after another: two
+ * WAL databases each, every one a write to its -shm file.  On a disk
+ * where each of those writes waited seconds, sixty agents outlasted
+ * systemd's start timeout, and the daemon was killed and restarted
+ * before it had served anything, again and again.  So the files are
+ * opened side by side on a pool, and the main thread only waits for
+ * them -- reporting each one that lands (::load-progress), which is what
+ * the daemon tells systemd the start is still moving with.
+ */
+typedef struct {
+    gchar            *agent_id;
+    gchar            *mailbox_path;
+    gchar            *memory_path;    /* NULL: its memories are off */
+    GMainContext     *context;        /* the mailbox's, owned */
+
+    ClawtMailbox     *mailbox;
+    GError           *mailbox_error;
+    ClawtMemoryStore *memory;
+    GError           *memory_error;
+} AgentOpen;
+
+static void
+agent_open_free(gpointer data)
+{
+    AgentOpen *open = data;
+
+    g_free(open->agent_id);
+    g_free(open->mailbox_path);
+    g_free(open->memory_path);
+    g_clear_pointer(&open->context, g_main_context_unref);
+    g_clear_object(&open->mailbox);
+    g_clear_error(&open->mailbox_error);
+    g_clear_object(&open->memory);
+    g_clear_error(&open->memory_error);
+    g_free(open);
+}
+
+/* How many agents' files are opened at once. */
+#define LOAD_OPEN_THREADS (8)
+
+typedef struct {
+    GMutex lock;
+    GCond  cond;
+    guint  done;
+} OpenWait;
+
+typedef struct {
+    AgentOpen *open;
+    OpenWait  *wait;
+} OpenJob;
+
+/* On a pool thread: the files, and nothing of the manager's. */
+static void
+agent_open_run(gpointer data, gpointer user_data)
+{
+    OpenJob *job = data;
+    AgentOpen *open = job->open;
+
+    (void)user_data;
+
+    open->mailbox = clawt_mailbox_new_on_context(open->agent_id,
+                                                 open->mailbox_path,
+                                                 open->context,
+                                                 &open->mailbox_error);
+
+    if (open->memory_path != NULL)
+        open->memory = clawt_memory_store_new(open->memory_path,
+                                              &open->memory_error);
+
+    g_mutex_lock(&job->wait->lock);
+    job->wait->done++;
+    g_cond_signal(&job->wait->cond);
+    g_mutex_unlock(&job->wait->lock);
+    g_free(job);
+}
+
+/*
+ * Opens @opens' files on a pool and waits for every one, emitting
+ * ::load-progress on this thread as each lands.
+ */
+static void
+open_agents(ClawtAgentManager *self, GPtrArray *opens)
+{
+    OpenWait wait;
+    GThreadPool *pool;
+    guint reported = 0;
+    guint i;
+
+    if (opens->len == 0)
+        return;
+
+    g_mutex_init(&wait.lock);
+    g_cond_init(&wait.cond);
+    wait.done = 0;
+
+    pool = g_thread_pool_new(agent_open_run, NULL,
+                             (gint)MIN(opens->len, LOAD_OPEN_THREADS), TRUE,
+                             NULL);
+
+    for (i = 0; i < opens->len; i++) {
+        OpenJob *job = g_new0(OpenJob, 1);
+
+        job->open = g_ptr_array_index(opens, i);
+        job->wait = &wait;
+        g_thread_pool_push(pool, job, NULL);
+    }
+
+    g_mutex_lock(&wait.lock);
+    while (reported < opens->len) {
+        guint done;
+
+        while (wait.done == reported)
+            g_cond_wait(&wait.cond, &wait.lock);
+
+        done = wait.done;
+        g_mutex_unlock(&wait.lock);
+
+        reported = done;
+        g_signal_emit(self, signals[SIGNAL_LOAD_PROGRESS], 0, reported,
+                      opens->len);
+
+        g_mutex_lock(&wait.lock);
+    }
+    g_mutex_unlock(&wait.lock);
+
+    /* Every job has signalled; the threads are only finishing up. */
+    g_thread_pool_free(pool, FALSE, TRUE);
+    g_mutex_clear(&wait.lock);
+    g_cond_clear(&wait.cond);
+}
+
+/*
+ * Builds one agent from its configuration, with @opened's files when it
+ * has them (opened on a worker by open_agents()), or opening them here.
  *
  * Returns: (transfer full): the agent
  */
 static ClawtAgent *
-build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
+build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config,
+            AgentOpen *opened)
 {
     const gchar *agent_id = clawt_agent_config_get_id(agent_config);
     g_autoptr(ClawtMailbox) mailbox = NULL;
@@ -377,7 +518,10 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
      * then refuses to open makes the agent a shadow, from
      * on_mailbox_opened(), as one that refuses here does.
      */
-    if (self->open_deferred) {
+    if (opened != NULL) {
+        mailbox = g_steal_pointer(&opened->mailbox);
+        mailbox_error = g_steal_pointer(&opened->mailbox_error);
+    } else if (self->open_deferred) {
         mailbox = clawt_mailbox_new_deferred(agent_id, db_path);
         if (mailbox == NULL)
             g_set_error_literal(&mailbox_error, CLAWT_ERROR,
@@ -424,9 +568,14 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config)
         memory_path = g_build_filename(self->state_dir, "agents", agent_id,
                                        "memory.db", NULL);
         /* opened where it is first used, once the daemon serves */
-        memory = self->open_deferred
-            ? clawt_memory_store_new_lazy(memory_path)
-            : clawt_memory_store_new(memory_path, &memory_error);
+        if (opened != NULL && opened->memory_path != NULL) {
+            memory = g_steal_pointer(&opened->memory);
+            memory_error = g_steal_pointer(&opened->memory_error);
+        } else {
+            memory = self->open_deferred
+                ? clawt_memory_store_new_lazy(memory_path)
+                : clawt_memory_store_new(memory_path, &memory_error);
+        }
 
         if (memory == NULL)
             g_warning("agent %s: its memory could not be opened: %s",
@@ -469,6 +618,7 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
 {
     GPtrArray *agent_configs;
     g_autoptr(GHashTable) wanted = NULL;
+    g_autoptr(GHashTable) opened = NULL;
     g_autoptr(GPtrArray) removed = g_ptr_array_new_with_free_func(
         g_object_unref);
     guint i;
@@ -479,6 +629,44 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
 
     agent_configs = clawt_config_get_agents(self->config);
     wanted = g_hash_table_new(g_str_hash, g_str_equal);
+
+    /*
+     * The new agents' files first, side by side on a pool, when they
+     * are to be read here at all (open_agents()).  Deferred, they are
+     * opened on the store writer instead, and there is nothing to wait
+     * for.
+     */
+    opened = g_hash_table_new_full(g_str_hash, g_str_equal, NULL,
+                                   agent_open_free);
+    if (!self->open_deferred) {
+        g_autoptr(GPtrArray) opens = g_ptr_array_new();
+
+        for (i = 0; i < agent_configs->len; i++) {
+            ClawtAgentConfig *agent_config =
+                g_ptr_array_index(agent_configs, i);
+            const gchar *agent_id = clawt_agent_config_get_id(agent_config);
+            AgentOpen *open;
+
+            if (g_hash_table_contains(self->by_id, agent_id) ||
+                g_hash_table_contains(opened, agent_id))
+                continue;
+
+            open = g_new0(AgentOpen, 1);
+            open->agent_id = g_strdup(agent_id);
+            open->mailbox_path = g_build_filename(
+                self->state_dir, "agents", agent_id, "mailbox.db", NULL);
+            if (clawt_agent_config_get_boolean(agent_config,
+                                               "memories.enabled"))
+                open->memory_path = g_build_filename(
+                    self->state_dir, "agents", agent_id, "memory.db", NULL);
+            open->context = g_main_context_ref_thread_default();
+
+            g_hash_table_insert(opened, open->agent_id, open);
+            g_ptr_array_add(opens, open);
+        }
+
+        open_agents(self, opens);
+    }
 
     /*
      * Reconciled against what is already here, never rebuilt.
@@ -510,7 +698,8 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
         }
 
         {
-            ClawtAgent *agent = build_agent(self, agent_config);
+            ClawtAgent *agent = build_agent(
+                self, agent_config, g_hash_table_lookup(opened, agent_id));
 
             g_ptr_array_add(self->agents, agent);
             g_hash_table_insert(self->by_id,
@@ -716,6 +905,24 @@ clawt_agent_manager_class_init(ClawtAgentManagerClass *klass)
         g_signal_new("agent-removed", CLAWT_TYPE_AGENT_MANAGER,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
                      G_TYPE_NONE, 1, G_TYPE_STRING);
+
+    /**
+     * ClawtAgentManager::load-progress:
+     * @self: the manager
+     * @done: how many new agents' files are open
+     * @total: how many there are to open
+     *
+     * Emitted on the loading thread as clawt_agent_manager_load() opens
+     * the new agents' files on worker threads, before any agent is
+     * added.  A daemon starting tells systemd from here that its start
+     * is still moving (VENTURE #718).
+     *
+     * Since: 0.94.0
+     */
+    signals[SIGNAL_LOAD_PROGRESS] =
+        g_signal_new("load-progress", CLAWT_TYPE_AGENT_MANAGER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                     G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
 
     signals[SIGNAL_AGENT_STATE_CHANGED] =
         g_signal_new("agent-state-changed", CLAWT_TYPE_AGENT_MANAGER,
