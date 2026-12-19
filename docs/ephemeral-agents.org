@@ -44,7 +44,7 @@ On top of the copy, two settings are forced off: ~tools.ephemeral~ (a helper can
 
 Three more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
 
-- *~runtime.autostart~ is written as ~false~.*  A helper never starts with the daemon by itself; one that was running across a planned restart comes back through the hold like any agent.  Written rather than removed, because an absent key falls back to ~defaults.autostart~.  Before 0.82.0 the copy tried to drop a top-level ~autostart~ the schema has never had, so a helper of an autostarting parent autostarted.
+- *~runtime.autostart~ is written as ~false~.*  A helper is never in the autostart set.  Since 0.94.0 the daemon's start starts one that has open work or that the hold says was running, through the helper's own start, which tries again when it fails ([[#start-failures][A helper that will not start]]).  Written rather than removed, because an absent key falls back to ~defaults.autostart~.  Before 0.82.0 the copy tried to drop a top-level ~autostart~ the schema has never had, so a helper of an autostarting parent autostarted.
 - *~computer.use~ is never copied.*  With it set, every other ~computer.*~ key reads from the shared machine's entry, so before 0.82.0 a helper of a parent on a shared container ran /in that container/ -- the parent's machine and setup -- whatever the table below says.  A helper of such a parent gets ~computer.type: none~, or a container of its own when it asks for one.
 - *The parent's startup steps, schedule and channels from its ~libreclaw:~ passthrough are not copied* -- ~hooks.session_start~, ~cron~, ~heartbeat~ and ~channels~, the passthrough's spelling of routines and channels.  Every other hook point (~guardian~, ~pre_prompt~, ...) is copied: it may be a restriction, and a helper never has fewer of those than its parent.  ~prompt_suffix~ is copied for the same reason.
 
@@ -110,6 +110,19 @@ Removing a helper with ~agent.remove~ (the clients' Delete, ~clawtilla agent rm~
 
 Helpers survive a daemon restart and a config reload, until they are reaped.  They are never written to ~clawtilla.yaml~ -- no save, revision, export or fleet pack contains one -- but to their own store, ~<state_dir>/ephemeral.yaml~ (mode 0600, since an entry copies its parent's settings), written on every change (on the store writer) and read back at start.  A reload carries them over from the configuration it replaces rather than reading the store again: the store's write is queued, and a reload straight after a spawn read the file before it had landed, dropped the new helper from the running fleet, and the next write of the store lost it for good (VENTURE #426).  An entry that cannot be restored or carried over (an id now taken by a file agent, a malformed entry) is skipped with a warning naming why; the rest are restored.
 
+** A helper that will not start
+:PROPERTIES:
+:CUSTOM_ID: start-failures
+:END:
+
+Before 0.94.0 (VENTURE #721) a helper whose first start failed -- a container start that timed out on a stalled podman socket, say -- was logged and left: nothing started it again, helpers are not in the autostart set, and the task its parent had delegated to it stayed pending through every restart after, with its container sitting in ~Created~.  Now:
+
+- A failed start is tried again after 5 seconds, then 10, 20, 40 and 80 (doubling, capped at 300): six attempts in all, a little over two and a half minutes.  The failure is not sorted into transient and permanent, because a timed-out socket and a missing binary look alike from here and a bounded number of tries is right for both.
+- The parent is told in its own room the first time, as a system notice that invites no reply: which helper, what the start said, and that work handed to it waits in its mailbox meanwhile.  If a later try works, it is told that too.
+- After the sixth failure the helper's open tasks are *failed*, with a reason naming the helper and the last error, which settles each back to whoever delegated it as any failed task does; the parent is told which tasks, and that it can reap the helper or spawn another.  The helper itself is left for its parent to reap.
+- At the daemon's start a helper with open work (or one the hold says was running) is started the same way, so a restart retries it too.
+- A helper started by hand meanwhile (~clawtilla agent start~) counts as started; one reaped meanwhile is forgotten; a stopping daemon drops every waiting retry.
+
 ** Configuration
 :PROPERTIES:
 :CUSTOM_ID: configuration
@@ -162,4 +175,5 @@ List and reap need no permission beyond having helpers, so an agent whose ~tools
 - *"you already have 5 ephemeral agents".*  Reap one that is done, or raise =orchestration.ephemeral_max_per_parent=.
 - *"a helper cannot have a 'host' computer when you have 'none'".*  Working as designed: a helper never gets more than its parent.  Give the parent the computer, or create a real agent.
 - *A helper is still there after a restart.*  Also working as designed; it stays until reaped.  ~clawtilla agent list~ shows whose it is.
+- *"ephemeral agent X (for P) did not start (attempt N of 6), trying again".*  Its start failed and is being retried ([[#start-failures][A helper that will not start]]).  The error at the end of the line is the start's own; fix that (an image not pulled, podman's socket not answering) and the next try picks it up.  After the sixth, its open tasks are failed and its parent is told.
 - *"teams 'ephemeral' and 'temps' both have the tag 'ephemeral'".*  Take the tag off one team; the first in the list keeps it meanwhile.

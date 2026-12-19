@@ -489,6 +489,13 @@ struct _ClawtDaemon {
     /* ephemeral agents (0.55.0): the reap-reminder sweep */
     GSource                 *ephemeral_sweep;
     /*
+     * Helpers whose start failed, keyed by id (VENTURE #721): how many
+     * tries so far and the timer for the next.  Made at the first start.
+     */
+    GHashTable              *ephemeral_retries;
+    /* a test's first retry delay in ms; 0 is the daemon's 5 s */
+    guint                    ephemeral_retry_ms;
+    /*
      * Set by a test: a spawned helper is made but not started, because
      * make test must not run an agent's CLI.  Never set by the daemon.
      */
@@ -2881,6 +2888,17 @@ void     clawt_daemon_ephemeral_reparent(ClawtDaemon *self, const gchar *gone_id
 void     clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now);
 void     clawt_daemon_ephemeral_setup(ClawtDaemon *self);
 void     clawt_daemon_ephemeral_teardown(ClawtDaemon *self);
+/*
+ * Starts helper @agent_id, and tries again with a growing delay when it
+ * does not start; after the last try its open tasks are failed and its
+ * parent told (VENTURE #721).  Nothing under ephemeral_no_start.
+ */
+void     clawt_daemon_ephemeral_start(ClawtDaemon *self, const gchar *agent_id);
+/* whether helper @agent_id has open work to be started for at daemon start */
+gboolean clawt_daemon_ephemeral_wants_start(ClawtDaemon *self,
+                                            const gchar *agent_id);
+/* every waiting retry dropped: the daemon is stopping */
+void     clawt_daemon_ephemeral_retries_cancel(ClawtDaemon *self);
 void     clawt_daemon_ephemeral_add_members(ClawtAgentConfig *agent,
                                             JsonBuilder      *builder);
 gchar   *clawt_daemon_ephemeral_describe(ClawtDaemon *self, const gchar *parent_id);

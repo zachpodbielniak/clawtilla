@@ -11323,6 +11323,8 @@ autostart_schedule(ClawtDaemon *self)
     GPtrArray *agents = clawt_agent_manager_list(self->agents);
     guint i;
 
+    g_autoptr(GPtrArray) helpers = g_ptr_array_new_with_free_func(g_free);
+
     autostart_cancel(self);
 
     self->autostart_queue = g_ptr_array_new_with_free_func(g_free);
@@ -11336,6 +11338,21 @@ autostart_schedule(ClawtDaemon *self)
 
         if (!clawt_agent_config_get_boolean(config, "enabled"))
             continue;
+
+        /*
+         * A helper is never in the autostart set, and so a helper whose
+         * start had failed held its delegated task for ever across
+         * restarts (VENTURE #721).  One with open work, or one the hold
+         * says was running, is started -- through the helper's own
+         * start, which tries again when it fails.
+         */
+        if (clawt_agent_config_is_ephemeral(config)) {
+            if (clawt_daemon_ephemeral_wants_start(self,
+                                                   clawt_agent_get_id(agent)) ||
+                clawt_daemon_hold_was_running(self, clawt_agent_get_id(agent)))
+                g_ptr_array_add(helpers, g_strdup(clawt_agent_get_id(agent)));
+            continue;
+        }
 
         /*
          * A hold records what was actually running, and that set wins
@@ -11361,6 +11378,9 @@ autostart_schedule(ClawtDaemon *self)
      * outliving the moment.
      */
     clawt_daemon_hold_forget_running(self);
+
+    for (i = 0; i < helpers->len; i++)
+        clawt_daemon_ephemeral_start(self, g_ptr_array_index(helpers, i));
 
     if (self->autostart_queue->len == 0) {
         g_clear_pointer(&self->autostart_queue, g_ptr_array_unref);
@@ -12536,6 +12556,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     autostart_cancel(self);
     self->autostart_after_seed = FALSE;
+    clawt_daemon_ephemeral_retries_cancel(self);
     clawt_daemon_tasks_seed_cancel(self);
     clawt_daemon_project_prime_cancel(self);
 

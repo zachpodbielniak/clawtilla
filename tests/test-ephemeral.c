@@ -340,8 +340,11 @@ typedef struct {
     gchar        *config_path;
     GMainContext *context;
     ClawtDaemon  *daemon;
+    gboolean      start_helpers;  /* only against a libreclaw that is not there */
+    guint         retry_ms;
 } DaemonFixture;
 
+/* Set before the start, which is where restored helpers are started. */
 static void
 daemon_start(DaemonFixture *fixture)
 {
@@ -349,9 +352,10 @@ daemon_start(DaemonFixture *fixture)
 
     fixture->context = g_main_context_new();
     fixture->daemon = clawt_daemon_new(fixture->config_path, fixture->context);
+    fixture->daemon->ephemeral_no_start = !fixture->start_helpers;
+    fixture->daemon->ephemeral_retry_ms = fixture->retry_ms;
     clawt_daemon_start(fixture->daemon, &error);
     g_assert_no_error(error);
-    fixture->daemon->ephemeral_no_start = TRUE;
 }
 
 static void
@@ -365,8 +369,13 @@ daemon_stop(DaemonFixture *fixture)
     g_clear_pointer(&fixture->context, g_main_context_unref);
 }
 
+/*
+ * @no_libreclaw: every start fails at once, because the binary is not
+ * there -- the hermetic stand-in for a container whose start timed out.
+ */
 static void
-daemon_setup(DaemonFixture *fixture, gint per_parent)
+daemon_setup_full(DaemonFixture *fixture, gint per_parent,
+                  gboolean no_libreclaw)
 {
     g_autoptr(GError) error = NULL;
     g_autofree gchar *yaml = NULL;
@@ -376,7 +385,7 @@ daemon_setup(DaemonFixture *fixture, gint per_parent)
     yaml = g_strdup_printf(
         "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
         "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
-        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n%s"
         "orchestration:\n  ephemeral_max_per_parent: %d\n"
         "teams:\n  - id: core\n"
         "agents:\n"
@@ -384,9 +393,18 @@ daemon_setup(DaemonFixture *fixture, gint per_parent)
         "  - id: kudu\n    team: core\n    team_role: member\n"
         "    tools:\n      ephemeral: true\n    runtime:\n      autostart: false\n"
         "  - id: oryx\n    team: core\n    runtime:\n      autostart: false\n",
-        fixture->dir, fixture->dir, fixture->dir, fixture->dir, per_parent);
+        fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+        no_libreclaw ? "  libreclaw_binary: \"/nonexistent/clawt-test/libreclaw\"\n"
+                     : "",
+        per_parent);
     g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1, &error));
     daemon_start(fixture);
+}
+
+static void
+daemon_setup(DaemonFixture *fixture, gint per_parent)
+{
+    daemon_setup_full(fixture, per_parent, FALSE);
 }
 
 static void
@@ -830,6 +848,184 @@ test_reminder_once(void)
     daemon_teardown(&fixture);
 }
 
+/* ── A helper that will not start (VENTURE #721) ────────────────── */
+
+typedef struct {
+    guint tries;      /* "did not start (attempt" */
+    guint gave_up;    /* "did not start after" */
+} StartWarnings;
+
+/* The start path's own warnings are expected here; the tries are counted. */
+static void
+count_start_warnings(const gchar *domain, GLogLevelFlags level,
+                     const gchar *message, gpointer user_data)
+{
+    StartWarnings *seen = user_data;
+
+    (void)domain;
+    (void)level;
+
+    if (strstr(message, "did not start (attempt") != NULL)
+        seen->tries++;
+    else if (strstr(message, "did not start after") != NULL)
+        seen->gave_up++;
+}
+
+static gboolean
+on_watchdog(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* Runs the daemon's loop until @task_id is finished, or a minute passes. */
+static ClawtTask *
+wait_for_finished(DaemonFixture *fixture, const gchar *task_id)
+{
+    gboolean expired = FALSE;
+    GSource *watchdog = g_timeout_source_new_seconds(60);
+    ClawtTask *task = NULL;
+
+    g_source_set_callback(watchdog, on_watchdog, &expired, NULL);
+    g_source_attach(watchdog, fixture->context);
+
+    while (!expired) {
+        task = clawt_task_manager_get(fixture->daemon->tasks, task_id);
+        if (task != NULL &&
+            clawt_task_state_is_finished(clawt_task_get_state(task)))
+            break;
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+
+    g_assert_false(expired);
+    return task;
+}
+
+/* Whether the parent's own room holds a notice containing @text. */
+static gboolean
+parent_was_told(DaemonFixture *fixture, const gchar *parent, const gchar *text)
+{
+    ClawtRoom *room = clawt_room_manager_get_direct(fixture->daemon->rooms,
+                                                    "user", parent);
+    g_autoptr(GPtrArray) history = NULL;
+    guint i;
+
+    if (room == NULL)
+        return FALSE;
+    history = clawt_room_get_history(room, 0);
+    for (i = 0; history != NULL && i < history->len; i++) {
+        ClawtMessage *message = g_ptr_array_index(history, i);
+
+        if (strstr(clawt_message_get_body(message), text) != NULL)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * The defect: a start that failed was logged and left, and the task
+ * handed to the helper stayed pending for ever.  It is tried again, the
+ * parent is told the first time, and after the last try its open task
+ * is failed -- which is what tells the delegator -- and the parent hears
+ * the end.
+ */
+static void
+test_a_start_that_fails_is_retried_then_settles(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *child = NULL;
+    g_autofree gchar *task_id = NULL;
+    StartWarnings seen = { 0 };
+    GLogLevelFlags fatal;
+    guint handler;
+    ClawtTask *task;
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING |
+                                G_LOG_LEVEL_MESSAGE, count_start_warnings,
+                                &seen);
+
+    fixture.start_helpers = TRUE;
+    fixture.retry_ms = 10;
+    daemon_setup_full(&fixture, 5, TRUE);
+
+    child = spawn(&fixture, "kudu", "{\"description\":\"x\"}", &error);
+    g_assert_no_error(error);
+    task = clawt_task_manager_create(fixture.daemon->tasks, "kudu", child,
+                                     "do the thing", NULL, &error);
+    g_assert_no_error(error);
+    task_id = g_strdup(clawt_task_get_id(task));
+
+    task = wait_for_finished(&fixture, task_id);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+    g_assert_nonnull(strstr(clawt_task_get_reason(task),
+                            "could not be started"));
+
+    /* five tries waited for, then the sixth gave up */
+    g_assert_cmpuint(seen.tries, ==, 5);
+    g_assert_cmpuint(seen.gave_up, ==, 1);
+    g_assert_true(parent_was_told(&fixture, "kudu", "did not start"));
+    g_assert_true(parent_was_told(&fixture, "kudu",
+                                  "could not be started after 6 attempts"));
+
+    /* the helper is still there, for its parent to reap */
+    g_assert_nonnull(agent(&fixture, child));
+
+    daemon_teardown(&fixture);
+    g_log_remove_handler(G_LOG_DOMAIN, handler);
+    g_log_set_always_fatal(fatal);
+}
+
+/*
+ * And across a restart: helpers are never in the autostart set, so one
+ * holding a task was never started again.  One with open work is.
+ */
+static void
+test_a_restart_starts_a_helper_with_work(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *child = NULL;
+    g_autofree gchar *task_id = NULL;
+    StartWarnings seen = { 0 };
+    GLogLevelFlags fatal;
+    guint handler;
+    ClawtTask *task;
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING |
+                                G_LOG_LEVEL_MESSAGE, count_start_warnings,
+                                &seen);
+
+    /* made and handed work while nothing starts it */
+    daemon_setup_full(&fixture, 5, TRUE);
+    child = spawn(&fixture, "kudu", "{\"description\":\"x\"}", &error);
+    g_assert_no_error(error);
+    task = clawt_task_manager_create(fixture.daemon->tasks, "kudu", child,
+                                     "do the thing", NULL, &error);
+    g_assert_no_error(error);
+    task_id = g_strdup(clawt_task_get_id(task));
+    g_assert_cmpuint(seen.tries, ==, 0);
+
+    daemon_stop(&fixture);
+    fixture.start_helpers = TRUE;
+    fixture.retry_ms = 10;
+    daemon_start(&fixture);
+
+    task = wait_for_finished(&fixture, task_id);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+    g_assert_nonnull(strstr(clawt_task_get_reason(task),
+                            "could not be started"));
+    g_assert_cmpuint(seen.gave_up, ==, 1);
+
+    daemon_teardown(&fixture);
+    g_log_remove_handler(G_LOG_DOMAIN, handler);
+    g_log_set_always_fatal(fatal);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -857,6 +1053,10 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/ephemeral/reload-before-the-store-lands",
                     test_reload_before_the_store_lands);
     g_test_add_func("/ephemeral/reminder-once", test_reminder_once);
+    g_test_add_func("/ephemeral/start-failure-retried-then-settles",
+                    test_a_start_that_fails_is_retried_then_settles);
+    g_test_add_func("/ephemeral/restart-starts-a-helper-with-work",
+                    test_a_restart_starts_a_helper_with_work);
 
     return g_test_run();
 }

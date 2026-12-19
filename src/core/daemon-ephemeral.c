@@ -271,18 +271,289 @@ name_taken(const gchar *name, gpointer user_data)
            clawt_agent_id_is_reserved(name);
 }
 
-/* An ephemeral agent's start, said when it did not happen. */
+/* ── Starting, and starting again (VENTURE #721) ───────────────── */
+
+/*
+ * A helper whose start failed was said in the journal and left: nothing
+ * retried it, ephemeral agents are never in the autostart set, and the
+ * task delegated to it stayed pending through six daemon restarts while
+ * its container sat in Created.  Now a failed start is tried again with
+ * a doubling delay, the parent is told the first time and the last, and
+ * a helper that still will not start after EPHEMERAL_START_ATTEMPTS has
+ * its open tasks failed -- which settles them back to whoever delegated
+ * them -- rather than holding them for ever.  The failure is not sorted
+ * into transient and permanent: "Socket I/O timed out" and a missing
+ * binary look alike from here, and a bounded number of tries is right
+ * for both.
+ */
+#define EPHEMERAL_START_ATTEMPTS        (6)
+#define EPHEMERAL_RETRY_FIRST_SECONDS   (5)
+#define EPHEMERAL_RETRY_MAX_SECONDS     (300)
+
+typedef struct {
+    ClawtDaemon *daemon;    /* not a ref: the table is the daemon's */
+    gchar       *agent_id;
+    guint        attempts;  /* starts that failed so far */
+    GSource     *timer;     /* the next try, while one is waiting */
+} EphemeralRetry;
+
+static void
+ephemeral_retry_free(gpointer data)
+{
+    EphemeralRetry *retry = data;
+
+    if (retry->timer != NULL) {
+        g_source_destroy(retry->timer);
+        g_source_unref(retry->timer);
+    }
+    g_free(retry->agent_id);
+    g_free(retry);
+}
+
+static GHashTable *
+ensure_retries(ClawtDaemon *self)
+{
+    if (self->ephemeral_retries == NULL)
+        self->ephemeral_retries = g_hash_table_new_full(
+            g_str_hash, g_str_equal, NULL, ephemeral_retry_free);
+
+    return self->ephemeral_retries;
+}
+
+/* Forgets @agent_id's retries: it started, it was reaped, or it gave up. */
+static void
+ephemeral_retry_forget(ClawtDaemon *self, const gchar *agent_id)
+{
+    if (self->ephemeral_retries != NULL)
+        g_hash_table_remove(self->ephemeral_retries, agent_id);
+}
+
+/*
+ * A word to a helper's parent in its direct room, from the system: it
+ * invites no reply, and nobody but the parent is woken by it.
+ */
+static void
+tell_parent(ClawtDaemon *self, const gchar *parent, const gchar *body)
+{
+    ClawtRoom *room;
+    g_autoptr(ClawtMessage) message = NULL;
+
+    if (parent == NULL || self->rooms == NULL || self->router == NULL)
+        return;
+
+    room = clawt_room_manager_get_direct(self->rooms, "user", parent);
+    if (room == NULL)
+        return;
+
+    message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
+                                body);
+    clawt_message_set_depth(message, 0);
+    clawt_message_set_invites_reply(message, FALSE);
+    clawt_message_set_only_for(message, parent);
+    clawt_mailbox_router_send(self->router, message, NULL);
+}
+
+/* The delay before try number @attempts + 1: 5, 10, 20 ... 300 s. */
+static guint
+retry_delay_ms(ClawtDaemon *self, guint attempts)
+{
+    guint64 delay = (self->ephemeral_retry_ms > 0)
+        ? self->ephemeral_retry_ms
+        : (guint64)EPHEMERAL_RETRY_FIRST_SECONDS * 1000;
+    guint i;
+
+    for (i = 1; i < attempts; i++)
+        delay *= 2;
+
+    return (guint)MIN(delay, (guint64)EPHEMERAL_RETRY_MAX_SECONDS * 1000);
+}
+
+static void ephemeral_start(ClawtDaemon *self, const gchar *agent_id);
+
+static gboolean
+on_retry_due(gpointer data)
+{
+    EphemeralRetry *retry = data;
+    ClawtDaemon *self = retry->daemon;
+    g_autofree gchar *agent_id = g_strdup(retry->agent_id);
+
+    g_clear_pointer(&retry->timer, g_source_unref);
+
+    if (!self->running)
+        return G_SOURCE_REMOVE;
+
+    ephemeral_start(self, agent_id);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The open tasks on @agent_id, failed with @reason.  Returns their ids,
+ * for the parent's notice, or NULL when there were none.
+ */
+static gchar *
+fail_open_tasks(ClawtDaemon *self, const gchar *agent_id, const gchar *reason)
+{
+    g_autoptr(GPtrArray) tasks = NULL;
+    GString *ids = NULL;
+    guint i;
+
+    if (self->tasks == NULL)
+        return NULL;
+
+    tasks = clawt_task_manager_list(self->tasks, agent_id, FALSE);
+    for (i = 0; tasks != NULL && i < tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(tasks, i);
+        const gchar *id = clawt_task_get_id(task);
+
+        if (clawt_task_state_is_finished(clawt_task_get_state(task)))
+            continue;
+        if (!clawt_task_manager_fail(self->tasks, id, reason))
+            continue;
+        if (ids == NULL)
+            ids = g_string_new(NULL);
+        else
+            g_string_append(ids, ", ");
+        g_string_append(ids, id);
+    }
+
+    return ids != NULL ? g_string_free(ids, FALSE) : NULL;
+}
+
+/* A helper's start, said when it did not happen, and tried again. */
 static void
 on_ephemeral_started(ClawtDaemon  *self,
                      const gchar  *agent_id,
                      const GError *error,
                      gpointer      data)
 {
-    (void)self;
+    ClawtAgentConfig *config;
+    ClawtAgent *agent;
+    EphemeralRetry *retry;
+    const gchar *parent;
 
-    if (error != NULL)
-        g_warning("ephemeral agent %s (for %s) did not start: %s", agent_id,
-                  (const gchar *)data, error->message);
+    (void)data;
+
+    if (agent_id == NULL)
+        return;
+
+    retry = self->ephemeral_retries != NULL
+        ? g_hash_table_lookup(self->ephemeral_retries, agent_id) : NULL;
+    config = self->config != NULL
+        ? clawt_config_get_agent(self->config, agent_id) : NULL;
+    parent = config != NULL
+        ? clawt_agent_config_get_ephemeral_string(config, "parent") : NULL;
+
+    /*
+     * Up -- or up anyway, because somebody started it by hand while this
+     * start was failing ("already running").  The parent was told it
+     * would not start, so it is told it did.
+     */
+    agent = self->agents != NULL
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    if (error == NULL ||
+        (agent != NULL &&
+         (clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_RUNNING ||
+          clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STARTING))) {
+        if (retry != NULL && retry->attempts > 0) {
+            g_autofree gchar *body = g_strdup_printf(
+                "Your ephemeral agent %s started after %u failed "
+                "attempt%s. Work you handed it is being delivered now.",
+                agent_id, retry->attempts, retry->attempts == 1 ? "" : "s");
+
+            tell_parent(self, parent, body);
+        }
+        ephemeral_retry_forget(self, agent_id);
+        return;
+    }
+
+    /* Reaped meanwhile, or the daemon is on its way down: nothing to do. */
+    if (config == NULL || !clawt_agent_config_is_ephemeral(config) ||
+        !self->running) {
+        ephemeral_retry_forget(self, agent_id);
+        return;
+    }
+
+    if (retry == NULL) {
+        retry = g_new0(EphemeralRetry, 1);
+        retry->daemon = self;
+        retry->agent_id = g_strdup(agent_id);
+        g_hash_table_replace(ensure_retries(self), retry->agent_id, retry);
+    }
+    retry->attempts++;
+
+    if (retry->attempts >= EPHEMERAL_START_ATTEMPTS) {
+        g_autofree gchar *reason = g_strdup_printf(
+            "the ephemeral agent %s could not be started (%u attempts; the "
+            "last said: %s)", agent_id, retry->attempts, error->message);
+        g_autofree gchar *failed = fail_open_tasks(self, agent_id, reason);
+        g_autofree gchar *body = g_strdup_printf(
+            "Your ephemeral agent %s could not be started after %u attempts; "
+            "the last said: %s. %s%s%sReap it with clawtilla_ephemeral_reap, "
+            "or spawn another for the work.", agent_id, retry->attempts,
+            error->message,
+            failed != NULL ? "Its open tasks were failed: " : "",
+            failed != NULL ? failed : "",
+            failed != NULL ? ". " : "");
+
+        g_warning("ephemeral agent %s (for %s) did not start after %u "
+                  "attempts, giving up: %s", agent_id,
+                  parent != NULL ? parent : "nobody", retry->attempts,
+                  error->message);
+        tell_parent(self, parent, body);
+        ephemeral_retry_forget(self, agent_id);
+        return;
+    }
+
+    {
+        guint delay = retry_delay_ms(self, retry->attempts);
+
+        g_warning("ephemeral agent %s (for %s) did not start (attempt %u of "
+                  "%u), trying again in %u s: %s", agent_id,
+                  parent != NULL ? parent : "nobody", retry->attempts,
+                  EPHEMERAL_START_ATTEMPTS, (delay + 999) / 1000,
+                  error->message);
+
+        /* the first failure only: the parent is told the end either way */
+        if (retry->attempts == 1) {
+            g_autofree gchar *body = g_strdup_printf(
+                "Your ephemeral agent %s did not start: %s. It will be tried "
+                "again, up to %u more times over the next few minutes; work "
+                "you hand it waits in its mailbox meanwhile. If it never "
+                "starts, its open tasks are failed and you are told.",
+                agent_id, error->message, EPHEMERAL_START_ATTEMPTS - 1);
+
+            tell_parent(self, parent, body);
+        }
+
+        if (retry->timer != NULL) {
+            g_source_destroy(retry->timer);
+            g_clear_pointer(&retry->timer, g_source_unref);
+        }
+        /* the daemon's own context, named where it is attached */
+        retry->timer = g_timeout_source_new(delay);
+        g_source_set_static_name(retry->timer, "clawt-ephemeral-retry");
+        g_source_set_callback(retry->timer, on_retry_due, retry, NULL);
+        g_source_attach(retry->timer, self->main_context);
+    }
+}
+
+/* One start of a helper, with its failure handled as above. */
+static void
+ephemeral_start(ClawtDaemon *self, const gchar *agent_id)
+{
+    if (self->ephemeral_no_start)
+        return;
+
+    clawt_daemon_start_agent_then(self, agent_id, on_ephemeral_started,
+                                  NULL, NULL);
+}
+
+void
+clawt_daemon_ephemeral_start(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_return_if_fail(agent_id != NULL);
+
+    ephemeral_start(self, agent_id);
 }
 
 gchar *
@@ -443,9 +714,7 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
      * Started without holding the loop (VENTURE #358): its files are
      * written by the render worker and its computer comes up on a thread.
      */
-    if (!self->ephemeral_no_start)
-        clawt_daemon_start_agent_then(self, id, on_ephemeral_started,
-                                      g_strdup(parent_id), g_free);
+    ephemeral_start(self, id);
     return g_steal_pointer(&id);
 }
 
@@ -532,6 +801,7 @@ ephemeral_reap(ClawtDaemon         *self,
 
     clawt_observer_drop_agent(self->observer, agent_id);
     clawt_takeover_clear_agent(self->takeover, agent_id);
+    ephemeral_retry_forget(self, agent_id);
     clawt_config_remove_ephemeral_agent(self->config, agent_id);
     if (!clawt_daemon_ephemeral_save(self, error)) {
         clawt_daemon_agent_purge_cancel(self, purge);
@@ -706,8 +976,6 @@ clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now)
             continue;
 
         {
-            ClawtRoom *room = self->rooms != NULL
-                ? clawt_room_manager_get_direct(self->rooms, "user", parent) : NULL;
             g_autofree gchar *body = g_strdup_printf(
                 "Your ephemeral agent %s has had nothing open for %" G_GINT64_FORMAT
                 " hours. If its work is done, reap it with clawtilla_ephemeral_reap; "
@@ -715,15 +983,7 @@ clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now)
                 "reminder.", id, hours);
             g_autofree gchar *stamp = g_strdup_printf("%" G_GINT64_FORMAT, now);
 
-            if (room != NULL && self->router != NULL) {
-                g_autoptr(ClawtMessage) message = clawt_message_new(
-                    clawt_room_get_id(room), CLAWT_SYSTEM_SENDER, body);
-
-                clawt_message_set_depth(message, 0);
-                clawt_message_set_invites_reply(message, FALSE);
-                clawt_message_set_only_for(message, parent);
-                clawt_mailbox_router_send(self->router, message, NULL);
-            }
+            tell_parent(self, parent, body);
             clawt_agent_config_set_ephemeral_string(helper, "reminded_at", stamp);
             changed = TRUE;
         }
@@ -829,8 +1089,28 @@ clawt_daemon_ephemeral_setup(ClawtDaemon *self)
 }
 
 void
+clawt_daemon_ephemeral_retries_cancel(ClawtDaemon *self)
+{
+    g_clear_pointer(&self->ephemeral_retries, g_hash_table_unref);
+}
+
+gboolean
+clawt_daemon_ephemeral_wants_start(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autofree gchar *busy = NULL;
+
+    if (self->tasks == NULL)
+        return FALSE;
+
+    busy = open_tasks(self, agent_id);
+    return busy != NULL;
+}
+
+void
 clawt_daemon_ephemeral_teardown(ClawtDaemon *self)
 {
+    clawt_daemon_ephemeral_retries_cancel(self);
+
     if (self->ephemeral_sweep != NULL) {
         g_source_destroy(self->ephemeral_sweep);
         g_clear_pointer(&self->ephemeral_sweep, g_source_unref);

@@ -122,7 +122,7 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 
 - Copied from the parent: `runtime` (incl. `confine`, `network`), `model`, `tools`, `skills`, limits, `prompt_suffix`, `env`, `credentials`, the `libreclaw` passthrough (minus the parts below), a computer per the table below.
 - Not copied: id, name, description, workspace, team/role, `chief_of_staff`, reviewer, `integrations`, `channels`, routines, face/colour, persona, projects, `computer.use` (a helper never runs on its parent's shared machine), and from `libreclaw:` the parent's startup steps (`hooks.session_start`), `cron`, `heartbeat` and `channels`. Other `libreclaw.hooks` (e.g. `guardian`) are kept: they may be restrictions. It still gets integrations scoped to its team.
-- Forced off: `tools.ephemeral` (no helpers of helpers), `tools.manage_fleet` (checked at offer and at call), and `runtime.autostart` (written `false`, so `defaults.autostart` cannot turn it back on).
+- Forced off: `tools.ephemeral` (no helpers of helpers), `tools.manage_fleet` (checked at offer and at call), and `runtime.autostart` (written `false`, so `defaults.autostart` cannot turn it back on). Since 0.94.0 the daemon's start starts a helper with open work (or one the hold says was running) anyway, and a failed helper start is retried 6 times in all before its open tasks are failed; the parent is told the first failure and the outcome (VENTURE #721).
 - The same strip is applied to helpers restored from `<state_dir>/ephemeral.yaml`, so ones saved before 0.82.0 are corrected on the next start.
 
 | Parent's computer | Helper default | Helper may ask for |
@@ -155,4 +155,5 @@ Never written to `clawtilla.yaml` (no save, revision, export or fleet pack). Sto
 | "you already have 5 ephemeral agents" | reap one, or raise `ephemeral_max_per_parent` |
 | "a helper cannot have a 'host' computer when you have 'none'" | by design: give the parent the computer or create a real agent |
 | helper still there after restart | by design until reaped |
+| `ephemeral agent X (for P) did not start (attempt N of 6)` | start failed; retried after 5, 10, 20, 40, 80 s; fix the cause in the error (image, podman socket) and the next try picks it up. After the 6th its open tasks are failed (settling back to the delegator) and the parent is told; reap it or spawn another |
 | two teams tagged `ephemeral` | remove the tag from one; the first keeps it meanwhile |
