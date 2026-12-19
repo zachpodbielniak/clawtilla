@@ -236,6 +236,23 @@ static const ClawtIntegrationField fields[] = {
       NULL,
       CLAWT_FIELD_BOOLEAN, NULL, NULL, "backend", "matrix-glib", FALSE },
 
+    /*
+     * VENTURE #735: the agent acting in Matrix on its own account.  Only
+     * matrix-glib has the tools, so only there is it asked.
+     */
+    { "matrix", "tools_enabled", "Matrix tools",
+      "Let the agent send, list rooms, read history, react, and move "
+      "files in Matrix when asked -- not only answer the message in front "
+      "of it.",
+      NULL,
+      CLAWT_FIELD_BOOLEAN, NULL, NULL, "backend", "matrix-glib", FALSE },
+
+    { "matrix", "tools_targets", "Also reachable by the tools",
+      "Rooms, aliases or user ids beyond the rooms above. Add your own "
+      "user id for a direct chat with you: clawtilla does not know it.",
+      "@you:example.org, !other:example.org",
+      CLAWT_FIELD_LIST, NULL, NULL, "backend", "matrix-glib", FALSE },
+
     /* ── libresearch ──────────────────────────────────────────────── */
 
     { "libresearch", "url", "Server",

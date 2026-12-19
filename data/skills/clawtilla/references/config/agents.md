@@ -2890,6 +2890,24 @@ The device the access token belongs to. Normally not needed.
 Give each Matrix thread a session of its own (matrix-glib only); see
 integrations.thread_sessions.
 
+### `agents.integrations.matrix.tools_enabled`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+Offer the agent the clawtilla_matrix_* tools (matrix-glib only); see
+integrations.tools_enabled.
+
+### `agents.integrations.matrix.tools_targets`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.95.0
+
+Rooms and user ids the Matrix tools may reach beyond rooms; see
+integrations.tools_targets.
+
 ## `agents.integrations.email`
 
 Email over IMAP and SMTP.

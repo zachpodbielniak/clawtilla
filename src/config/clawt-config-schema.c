@@ -2638,6 +2638,33 @@ static const ClawtSchemaEntry schema[] = {
   "`channels.matrix.thread_sessions` when set; libreclaw reads it again\n"
   "on a config reload.", "0.95.0" },
 
+{ "integrations.tools_enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "matrix: offer the agent the Matrix tools -- clawtilla_matrix_send,\n"
+  "_rooms, _history, _media_download, _media_upload and _react -- so it\n"
+  "can act in Matrix on its own account when asked, not only answer the\n"
+  "message that started its turn.\n"
+  "\n"
+  "Only on the matrix-glib backend, and only once the agent's libreclaw\n"
+  "(0.44.0 or newer, built with MATRIX_GLIB=1) says it has them: any\n"
+  "other agent is not offered the tools and is refused a call. Turning it\n"
+  "off takes the tools away at the agent's next start, and the daemon\n"
+  "refuses calls at once. Per agent through `per_agent`. Named\n"
+  "`tools_enabled` rather than `tools` because `tools` is already the\n"
+  "connector's tool list, and one key cannot be both.", "0.95.0" },
+
+{ "integrations.tools_targets", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "matrix: rooms and people the Matrix tools may reach beyond the\n"
+  "integration's `rooms` -- room ids (!...), aliases (#...) or user ids\n"
+  "(@...).\n"
+  "\n"
+  "By default the tools reach only the rooms in `rooms`; anything else is\n"
+  "refused, naming this key. clawtilla does not know your own Matrix\n"
+  "account, so a direct chat with you is reached only by listing your\n"
+  "user id here. A target is compared as written: list a room the way the\n"
+  "agent will name it.", "0.95.0" },
+
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },
 
@@ -6843,6 +6870,16 @@ static const ClawtSchemaEntry schema[] = {
   CLAWT_SCHEMA_FLAG_NONE, "false", NULL,
   "Give each Matrix thread a session of its own (matrix-glib only); see\n"
   "integrations.thread_sessions.", "0.95.0" },
+
+{ "agents.integrations.matrix.tools_enabled", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  "Offer the agent the clawtilla_matrix_* tools (matrix-glib only); see\n"
+  "integrations.tools_enabled.", "0.95.0" },
+
+{ "agents.integrations.matrix.tools_targets", CLAWT_SCHEMA_STRING_LIST,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Rooms and user ids the Matrix tools may reach beyond rooms; see\n"
+  "integrations.tools_targets.", "0.95.0" },
 
 { "agents.integrations.email", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,

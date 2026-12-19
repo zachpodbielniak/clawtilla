@@ -71,6 +71,7 @@ spells them `agents.<key>` (see [config-keys.md](config-keys.md)).
 | grok | a `grokbot` integration is shared with the agent |
 | connector | a `connector` integration is bound to the agent |
 | inbox | an `agentmail` or `stalwart` inbox is working for the agent |
+| matrix | Matrix integration on `backend: matrix-glib`, its `tools_enabled` on (default), and the agent's hello listed `matrix_tools` (libreclaw >= 0.44.0 built `MATRIX_GLIB=1`); a rehearsal copy is judged as its live agent |
 | never | never offered to an agent (the Grok bot's side) |
 
 **Hop tools** (marked *hop* below) are also withheld when the turn's hop depth

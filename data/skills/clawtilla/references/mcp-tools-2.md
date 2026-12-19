@@ -161,6 +161,25 @@ Offered only to an agent with a working `agentmail` or `stalwart` inbox. `inbox`
 | `clawtilla_inbox_send` | send a new message; cannot be called back | inbox, to*, cc, subject*, text* | inbox | external |
 | `clawtilla_inbox_reply` | reply in its thread | inbox, id*, text*, all | inbox | external |
 
+## Matrix (0.95.0, VENTURE #735)
+
+The agent acting in Matrix on its own account. The agent's own libreclaw does the work over its link (`matrix.tool` / `matrix.tool_result`); the daemon decides first. Deferred: answered from the agent's reply, or refused after 300 s with no answer or when its link closes ("may or may not have happened" -- check with `_history` before retrying). See [integrations.md](integrations.md) "Matrix tools".
+
+| Tool | Does | Key args (* required) | Gate | Class |
+|---|---|---|---|---|
+| `clawtilla_matrix_send` | a message, markdown by default; only `mentions` are pinged | room*, body* (<= 32 KiB), format (markdown/plain), mentions (comma-separated user ids), reply_to, thread_root, create_dm | matrix | external |
+| `clawtilla_matrix_rooms` | joined rooms: id, name, alias, encrypted, members, direct, dm_partner | -- | matrix | read |
+| `clawtilla_matrix_history` | newest messages, oldest first, decrypted where keys allow, attachments listed not fetched | room*, limit (1-50, default 20), since (ms epoch) | matrix | read |
+| `clawtilla_matrix_media_download` | an attachment into the agent's workspace | event_id + room, or mxc; path (relative to workspace), overwrite, max_bytes (default 50 MiB, max 100) | matrix | read |
+| `clawtilla_matrix_media_upload` | a workspace file as m.image/audio/video/file, encrypted where the room is | room*, path*, caption, name, reply_to, thread_root, create_dm, max_bytes | matrix | external |
+| `clawtilla_matrix_react` | a reaction | room*, event_id*, key* | matrix | external |
+
+- **Targets**: only the integration's `rooms` plus `tools_targets` (room ids, aliases, user ids), compared as written, for every tool that names a room (reads included). Anything else is refused before sending, naming `tools_targets`. clawtilla does not know the operator's Matrix user: a DM with them needs their user id in `tools_targets`. A new DM only with `create_dm: true`.
+- **Files**: `root` is always the agent's workspace, set by the daemon (an agent's `root` argument is ignored); a path leaving it (`..`, other absolute paths) is refused; libreclaw re-checks with links resolved.
+- **Rehearsal**: send/upload/react stubbed, the reads contained, all recorded; never sent.
+- **Record**: every send/upload/react that went out publishes `matrix.sent` (action, room, event_id, size, encrypted) to the event log; a success marks the turn outward.
+- `tools_enabled: false` (integration, `per_agent`, or `agents.integrations.matrix.tools_enabled`) refuses at once; the tools leave TOOLS.org at the next start. TOOLS.org is rewritten when the agent links, since start wrote it before the hello.
+
 ## Media generation (Meshy, PixelLab)
 
 Offered only to an agent with a `meshy` / `pixellab` integration. The `_generate` tools are **asked of a person by default** (price first) unless a policy rule allows them. See [media-generation.md](media-generation.md).

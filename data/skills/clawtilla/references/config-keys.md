@@ -366,6 +366,8 @@ see security.md).
 | `integrations.encryption_accept` | string | `unverified` |  | matrix: which decrypted messages are read at all -- unverified or verified. |
 | `integrations.device_id` | string |  |  | matrix: the device the access token belongs to. |
 | `integrations.thread_sessions` | boolean | `false` |  | matrix: whether a Matrix thread is a conversation of its own. |
+| `integrations.tools_enabled` | boolean | `true` |  | matrix: offer the agent the Matrix tools -- clawtilla_matrix_send, _rooms, _history, _media_download, _media_upload and _react -- so it can act in Matrix on its own account when asked, not only answer the message that started its turn. |
+| `integrations.tools_targets` | list of strings |  |  | matrix: rooms and people the Matrix tools may reach beyond the integration's `rooms` -- room ids (!...), aliases (#...) or user ids (@...). |
 | `integrations.imap_host` | string |  |  | email: IMAP server hostname. |
 | `integrations.imap_port` | integer | `993` |  | email: IMAP port. |
 | `integrations.smtp_host` | string |  |  | email: SMTP server hostname. |
@@ -848,6 +850,8 @@ see security.md).
 | `agents.integrations.matrix.backend` | string |  |  | libsoup or matrix-glib: which channel implementation. |
 | `agents.integrations.matrix.device_id` | string |  |  | The device the access token belongs to. |
 | `agents.integrations.matrix.thread_sessions` | boolean | `false` |  | Give each Matrix thread a session of its own (matrix-glib only); see integrations.thread_sessions. |
+| `agents.integrations.matrix.tools_enabled` | boolean | `true` |  | Offer the agent the clawtilla_matrix_* tools (matrix-glib only); see integrations.tools_enabled. |
+| `agents.integrations.matrix.tools_targets` | list of strings |  |  | Rooms and user ids the Matrix tools may reach beyond rooms; see integrations.tools_targets. |
 | `agents.integrations.email` | section |  |  | Email over IMAP and SMTP. |
 | `agents.integrations.email.enabled` | boolean | `false` |  | Whether the email channel is active. |
 | `agents.integrations.email.imap_host` | string |  |  | IMAP server hostname. |

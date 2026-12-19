@@ -328,6 +328,20 @@ rehearsal_of_agent(ClawtDaemon *self, const gchar *agent_id)
 	return find(self, clawt_daemon_rehearsal_of(self, agent_id));
 }
 
+const gchar *
+clawt_daemon_rehearsal_live_of(ClawtDaemon *self, const gchar *agent_id)
+{
+	Rehearsal *r;
+	Copy *copy;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+	r = rehearsal_of_agent(self, agent_id);
+	copy = (r != NULL) ? copy_named(r, agent_id) : NULL;
+
+	return (copy != NULL) ? copy->live : NULL;
+}
+
 /* ── The report ───────────────────────────────────────────────────── */
 
 static void

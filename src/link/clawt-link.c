@@ -57,6 +57,7 @@ enum {
     SIGNAL_SESSION_FORKED,
     SIGNAL_MATRIX_VERIFICATION,
     SIGNAL_MATRIX_VERIFY_RESULT,
+    SIGNAL_MATRIX_TOOL_RESULT,
     SIGNAL_TURN_SESSION,
     SIGNAL_CLOSED,
     N_SIGNALS
@@ -89,6 +90,7 @@ struct _ClawtLink {
     gboolean  can_reactions;    /* "reactions": chat.reaction, `reactions` */
     gboolean  can_task_scope;
     gboolean  can_matrix_verify; /* "matrix_verify": matrix.verify (#476) */
+    gboolean  can_matrix_tools;  /* "matrix_tools": matrix.tool (#735) */
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
     ClawtLinkMcpHandler mcp_handler;
@@ -570,6 +572,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_reactions = FALSE;
     self->can_task_scope = FALSE;
     self->can_matrix_verify = FALSE;
+    self->can_matrix_tools = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -651,6 +654,18 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "matrix_verify") == 0)
                     self->can_matrix_verify = TRUE;
+
+                /*
+                 * "matrix_tools" (libreclaw 0.44.0, VENTURE #735): it
+                 * answers every matrix.tool with one matrix.tool_result.
+                 * Listed only by an agent whose Matrix channel is
+                 * matrix-glib; any other is never asked.
+                 */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING &&
+                    g_strcmp0(json_node_get_string(element),
+                              "matrix_tools") == 0)
+                    self->can_matrix_tools = TRUE;
             }
         }
     }
@@ -1040,6 +1055,21 @@ handle_matrix_verify_result(ClawtLink *self, const LcBridgeFrame *frame)
     scrub_string_member(frame->payload, "recovery_key");
 }
 
+/*
+ * The answer to one matrix.tool, echoing its envelope id (libreclaw
+ * 0.44.0, VENTURE #735).  Only from an agent that said it answers them.
+ */
+static void
+handle_matrix_tool_result(ClawtLink *self, const LcBridgeFrame *frame)
+{
+    if (frame->payload == NULL || self->agent_id == NULL ||
+        !self->can_matrix_tools || frame->id == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_TOOL_RESULT], 0, frame->id,
+                  frame->payload);
+}
+
 static void
 handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
@@ -1135,6 +1165,10 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT:
         handle_matrix_verify_result(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT:
+        handle_matrix_tool_result(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_MCP_REQUEST:
@@ -1493,6 +1527,44 @@ clawt_link_matrix_verify(ClawtLink    *self,
 
     return send_frame_wiping(self, LC_BRIDGE_FRAME_MATRIX_VERIFY, id, payload,
                              secret, error);
+}
+
+gboolean
+clawt_link_get_can_matrix_tools(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_matrix_tools;
+}
+
+void
+clawt_link_set_can_matrix_tools(ClawtLink *self, gboolean can_matrix_tools)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_matrix_tools = can_matrix_tools;
+}
+
+gboolean
+clawt_link_matrix_tool(ClawtLink    *self,
+                       const gchar  *id,
+                       JsonObject   *payload,
+                       GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+    g_return_val_if_fail(payload != NULL, FALSE);
+
+    if (!self->can_matrix_tools) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the agent has no Matrix tools (they need "
+                            "libreclaw 0.44.0 built with MATRIX_GLIB=1 and "
+                            "the matrix-glib Matrix channel)");
+        return FALSE;
+    }
+
+    return send_frame_wiping(self, LC_BRIDGE_FRAME_MATRIX_TOOL, id, payload,
+                             FALSE, error);
 }
 
 gboolean
@@ -2161,6 +2233,21 @@ clawt_link_class_init(ClawtLinkClass *klass)
      */
     signals[SIGNAL_MATRIX_VERIFY_RESULT] =
         g_signal_new("matrix-verify-result", CLAWT_TYPE_LINK,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLink::matrix-tool-result:
+     * @self: the link
+     * @envelope_id: the id of the matrix.tool this answers
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * The agent answered one matrix.tool (libreclaw 0.44.0).  Emitted
+     * only when its hello listed "matrix_tools".  Since: 0.95.0
+     */
+    signals[SIGNAL_MATRIX_TOOL_RESULT] =
+        g_signal_new("matrix-tool-result", CLAWT_TYPE_LINK,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
                      G_TYPE_STRING,
                      JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);

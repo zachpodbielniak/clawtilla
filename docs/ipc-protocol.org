@@ -3129,6 +3129,7 @@ Every kind published, by subject.  ~agent.removed~ goes out once for every way a
 | the daemon | ~device.paired~ (~device~, ~name~), ~device.revoked~ (~device~), ~device.expired~ (~device~) |
 | an agent | ~computer.exec~ |
 | an agent | ~browser.secret_filled~ (~name~, ~kind~, ~host~, ~session~: never the value) |
+| an agent | ~matrix.sent~ (~action~ =send=, =media_upload= or =react=, ~room~, ~event_id~, ~size~ in bytes, ~encrypted~): a Matrix tool reached people (since 0.95.0, VENTURE #735; [[file:integrations.org::*Matrix tools][Matrix tools]]) |
 | an agent | ~turn.timed_out~, ~turn.repeating~, ~turn.untaken~, ~message.steered~, ~turn.steered~ |
 | an agent | ~egress.refused~ (the gate refused one of its connections; agent.show's ~egress~ has the detail) |
 | an agent | ~turn.step~ (~step_kind~, ~room_id~, ~text~, ~tool~, ~detail~, ~failed~) |

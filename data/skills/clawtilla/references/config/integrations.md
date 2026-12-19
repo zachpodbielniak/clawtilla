@@ -274,6 +274,41 @@ libreclaw's `routing_mode: agent`. Rendered as
 `channels.matrix.thread_sessions` when set; libreclaw reads it again
 on a config reload.
 
+### `integrations.tools_enabled`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+matrix: offer the agent the Matrix tools -- clawtilla_matrix_send,
+_rooms, _history, _media_download, _media_upload and _react -- so it
+can act in Matrix on its own account when asked, not only answer the
+message that started its turn.
+
+Only on the matrix-glib backend, and only once the agent's libreclaw
+(0.44.0 or newer, built with MATRIX_GLIB=1) says it has them: any
+other agent is not offered the tools and is refused a call. Turning it
+off takes the tools away at the agent's next start, and the daemon
+refuses calls at once. Per agent through `per_agent`. Named
+`tools_enabled` rather than `tools` because `tools` is already the
+connector's tool list, and one key cannot be both.
+
+### `integrations.tools_targets`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.95.0
+
+matrix: rooms and people the Matrix tools may reach beyond the
+integration's `rooms` -- room ids (!...), aliases (#...) or user ids
+(@...).
+
+By default the tools reach only the rooms in `rooms`; anything else is
+refused, naming this key. clawtilla does not know your own Matrix
+account, so a direct chat with you is reached only by listing your
+user id here. A target is compared as written: list a room the way the
+agent will name it.
+
 ### `integrations.imap_host`
 
 - Type: string

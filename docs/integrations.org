@@ -377,6 +377,49 @@ integrations:
 
 Rendered as ~channels.matrix.thread_sessions~ only when the integration writes it, so libreclaw's own default stands otherwise (and the agent's =libreclaw:= passthrough may set it).  It has no effect on the libsoup channel, nor under libreclaw's ~routing_mode: agent~, and the editors show it only for matrix-glib.  libreclaw reads it again on a config reload; no restart is needed.
 
+*** Matrix tools
+Since 0.95.0 (libreclaw 0.44.0, VENTURE #735).  An agent whose Matrix integration is on the matrix-glib channel can act in Matrix on its own account when it is asked -- "send that to my DM", "post the report in the ops room", "grab the file I sent you yesterday" -- not only answer the message that started its turn.  Six tools:
+
+| Tool | Does | Action class |
+|------+------+--------------|
+| ~clawtilla_matrix_send~ | a message (markdown by default, rendered as safe HTML beside the text; ~mentions~, ~reply_to~, ~thread_root~, ~create_dm~) | external: outward, stubbed in a rehearsal |
+| ~clawtilla_matrix_rooms~ | the rooms the account is in: id, name, alias, encrypted, members, the person for a direct chat | read |
+| ~clawtilla_matrix_history~ | the latest messages in one room (~limit~ up to 50, ~since~), decrypted where the keys allow, attachments listed | read |
+| ~clawtilla_matrix_media_download~ | an attachment, by ~event_id~ and ~room~ (the only way to an encrypted one) or by ~mxc~, into the agent's workspace | read |
+| ~clawtilla_matrix_media_upload~ | a file from the agent's workspace, as an image, audio, video or file by its type, encrypted where the room is | external |
+| ~clawtilla_matrix_react~ | a reaction on a message | external |
+
+*Who does the work.*  The agent's own libreclaw: it holds the account, the store and the crypto keys, and a second client on the daemon would be another device holding none of them, unable to read an encrypted room.  So a call goes from the agent's CLI to the daemon (~tool.rpc~), the daemon decides whether it may, and sends it to the agent's libreclaw over its link as ~matrix.tool~; the agent answers once with ~matrix.tool_result~ (libreclaw's docs/bridge.org, "Matrix tools").  The call is answered from that reply -- or after five minutes with nothing, or when the agent's link closes -- and nothing on the daemon's loop waits for it.
+
+*Who is offered them.*  An agent is offered the tools, and a call is let through, only when all three hold:
+
+1. its Matrix integration is on ~backend: matrix-glib~ (or ~encryption: true~);
+2. the integration's ~tools_enabled~ is on -- the default; per agent through ~per_agent~, or ~agents.integrations.matrix.tools_enabled~ inline;
+3. its libreclaw said it has them: the link hello lists the ~matrix_tools~ feature, which only a libreclaw 0.44.0 or newer built with ~MATRIX_GLIB=1~ does, on the matrix-glib channel.
+
+Any other agent is not offered them and a direct call is refused, naming which of the three is missing.  Turning ~tools_enabled~ off refuses at once; the tools leave the agent's =TOOLS.org= at its next start.  The list in =TOOLS.org= is rewritten when the agent links, because the one its start wrote was written before its hello said what it has.  The toggle is ~tools_enabled~ rather than ~tools~ because ~tools~ is already a connector's tool list: an integration's keys are one flat namespace, and one key cannot be both a list and a switch.
+
+*What they may reach.*  The integration's ~rooms~, and ~tools_targets~: room ids, aliases or user ids, compared as written -- list a room the way the agent will name it.  Anything else is refused before anything is sent, with a message naming ~tools_targets~.  That holds for every tool that names a room, the reads included.  *clawtilla does not know your own Matrix account*: no setting records which Matrix user is the operator, so a direct chat with you is reachable only by listing your user id in ~tools_targets~:
+
+#+begin_src yaml
+integrations:
+  - name: home
+    type: matrix
+    backend: matrix-glib
+    rooms: ["!ops:example.org"]
+    tools_targets: ["@zach:example.org"]   # a DM with you
+#+end_src
+
+A user id is answered with the direct chat that exists; a new one is made only when the call says ~create_dm: true~ (encrypted, and only for a user id that is allowed).  An empty ~rooms~ means the channel listens everywhere, but the tools reach nothing but ~tools_targets~.
+
+*Files.*  The root every file is read from and written to is the agent's own workspace, set by the daemon from the config -- an agent's own ~root~ argument is ignored.  A ~path~ is relative to the workspace (or absolute inside it); one that leaves it lexically (~..~, another absolute path) is refused here, and libreclaw resolves every link against the same root, opens without following one, and never writes through one.  A download is capped at 50 MiB by default (~max_bytes~, at most 100 MiB) and refuses to replace a file unless ~overwrite: true~.
+
+*Rehearsals.*  A rehearsal's copy of the agent is offered the tools as the agent is, and its calls never reach Matrix: a send, an upload or a reaction is stubbed, the reads are contained, and each is recorded in the rehearsal's calls ([[file:rehearsals.org][rehearsals.org]]).  The daemon also refuses a copy's call outright should one ever get past that.
+
+*The record.*  Every send, upload and reaction that went out is published as ~matrix.sent~ -- agent, ~action~, ~room~, ~event_id~, ~size~ in bytes, ~encrypted~ -- and kept in the event log ([[file:ipc-protocol.org][ipc-protocol.org]]).  Nothing in it, in a call or in an answer comes from a credential.  A successful one also marks the turn outward, so a restart does not rerun it ([[file:mailboxes.org][mailboxes.org]]).
+
+*Not here yet.*  No rate limit: a send counts against nothing.  No MIME allowlist on uploads or downloads.  Aliases are resolved by libreclaw (the joined rooms' canonical aliases, then the homeserver's directory), so an alias in ~tools_targets~ allows that alias, not the room id it names.
+
 *** Encrypted rooms
 
 Since 0.93.0 (libreclaw 0.41.0, VENTURE #475) an agent can read and write end-to-end encrypted rooms, through libreclaw's second Matrix channel, built on matrix-glib:
@@ -509,6 +552,7 @@ What one run does, in about six seconds on a warm machine (the image pull on fir
 4. *A second client*, =build/<type>/integration/clawt-matrix-peer= (=tests/integration/clawt-matrix-peer.c=, built by ~make matrix-peer~ and by every ~make~ with ~MATRIX_GLIB=1~, on the same matrix-glib archives the agent's libreclaw links).  It opens an encrypted direct chat with the agent, which joins on the invite.
 5. *Three verifications, each through* ~clawtilla matrix verify agent @peer:localhost --wait~ -- the CLI's prompt (VENTURE #716): in the room with no device named; in the room for one named device under the strict default; and, after a hand edit setting ~encryption_verify_allow_plaintext: true~, ~config reload~ and ~agent restart~, to the peer's device by to-device messages (#603).  Each time the peer accepts, and the test compares the CLI's seven emoji and three numbers with the peer's, as a person compares two screens, then answers both: Match on the peer, =y= on the CLI.  Both must end verified -- the peer reports both MACs checked and the CLI exits 0.
 6. *An encrypted message*: the peer sends ~ping-N~, and the agent's answer must arrive *encrypted* and carry ~pong-N~ -- the agent decrypted it, the model saw the plaintext, and the answer was encrypted back.
+7. *A Matrix tool* (VENTURE #735): the DM is added to the integration's ~tools_targets~ with ~integration set~, and ~clawtilla_matrix_send~ is called through the agent's own =clawtilla-mcp-server=, as its CLI would call it.  The peer must receive the message *encrypted*, the call's answer must carry an ~event_id~, and ~matrix.sent~ must reach the event log.
 
 ~CLAWT_MATRIX_LIVE_SABOTAGE=wrong-sas~ makes the peer show emoji other than the ones it computed (and confirm them anyway); ~=mismatch~ makes it deny a correct set.  Each fails the run in about two seconds -- "the two screens disagree", "CANCELLED m.mismatched_sas" -- which is the proof that the comparison and the outcome are load-bearing rather than decoration.
 

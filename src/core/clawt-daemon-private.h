@@ -1100,6 +1100,13 @@ struct _ClawtDaemon {
      */
     struct _ClawtMatrixVerify *matrix_verify;
 
+    /*
+     * The clawtilla_matrix_* calls waiting on an agent's answer
+     * (daemon-matrix-tools.c, VENTURE #735).  In memory only: a call
+     * waits on one link and ends with it.
+     */
+    struct _ClawtMatrixTools *matrix_tools;
+
     gboolean running;
 };
 
@@ -2030,6 +2037,13 @@ JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
  * the queue (VENTURE #370).  The tool list region only.
  */
 void clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id);
+
+/*
+ * Rewrites one agent's TOOLS.org tool list from the live gate, through
+ * the render queue -- for a change that alters what it is offered after
+ * its start wrote the list (a hello naming a new feature, VENTURE #735).
+ */
+void clawt_daemon_refresh_tool_list(ClawtDaemon *self, const gchar *agent_id);
 
 /*
  * Plans one agent's fleet render -- its files and every region clawtilla
@@ -3173,6 +3187,9 @@ void clawt_daemon_skill_tests_sweep(ClawtDaemon *self);
  */
 const gchar *clawt_daemon_rehearsal_of(ClawtDaemon *self,
                                        const gchar *agent_id);
+/* The live agent @agent_id is a rehearsal's copy of, or NULL. */
+const gchar *clawt_daemon_rehearsal_live_of(ClawtDaemon *self,
+                                            const gchar *agent_id);
 void clawt_daemon_rehearsal_note_call(ClawtDaemon               *self,
                                       const gchar               *agent_id,
                                       const gchar               *room,

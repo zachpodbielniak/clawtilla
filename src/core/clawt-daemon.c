@@ -17,6 +17,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "core/daemon-matrix-verify.h"
+#include "core/daemon-matrix-tools.h"
 #include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
 #include "mailbox/clawt-mailbox-private.h"
@@ -480,6 +481,9 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
     /* Whether its human-facing deliveries say a reply may be a reaction. */
     clawt_daemon_reactions_refresh_link(self, agent_id);
 
+    /* Its TOOLS.org, now that its hello said whether it has Matrix tools. */
+    clawt_daemon_matrix_tools_link_added(self, agent_id);
+
     clawt_event_bus_emit(self->bus, "agent.connected", agent_id);
 
     /*
@@ -713,6 +717,9 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 
     /* Its Matrix verification cards close with it (VENTURE #476). */
     clawt_daemon_matrix_verify_link_lost(self, agent_id);
+
+    /* And its Matrix tool calls are answered as failed (VENTURE #735). */
+    clawt_daemon_matrix_tools_link_lost(self, agent_id);
     clawt_event_bus_emit(self->bus, "agent.disconnected", agent_id);
 }
 
@@ -6723,6 +6730,38 @@ plan_agent_files(ClawtDaemon      *self,
 }
 
 void
+clawt_daemon_refresh_tool_list(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtAgent *agent;
+    ClawtAgentConfig *config;
+    g_autofree gchar *listing = NULL;
+    g_autofree gchar *prefix = NULL;
+    ClawtFilePlan *plan;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (agent_id == NULL || self->mcp_tools == NULL || self->agents == NULL)
+        return;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+    config = (agent != NULL) ? clawt_agent_get_config(agent) : NULL;
+
+    if (config == NULL || clawt_agent_config_is_shadow(config))
+        return;
+
+    listing = clawt_mcp_tools_describe_for_agent(self->mcp_tools, agent_id);
+    if (listing == NULL)
+        return;
+
+    /* Only the tool list region, through the queue, as a team change. */
+    prefix = g_strdup_printf("agent %s: ", agent_id);
+    plan = clawt_file_plan_new(agent_id);
+    clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN, prefix);
+    clawt_workspace_plan_tool_list(config, listing, plan);
+    clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
+}
+
+void
 clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id)
 {
     GPtrArray *agents;
@@ -9614,6 +9653,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_policy_teardown(self);
     clawt_daemon_rebuild_teardown(self);
     clawt_daemon_matrix_verify_teardown(self);
+    clawt_daemon_matrix_tools_teardown(self);
     clawt_daemon_idle_teardown(self);
     clawt_daemon_memory_review_teardown(self);
     clawt_daemon_browser_teardown(self);
@@ -12203,6 +12243,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(clawt_daemon_on_matrix_verification), self);
     g_signal_connect(self->link_server, "matrix-verify-result",
                      G_CALLBACK(clawt_daemon_on_matrix_verify_result), self);
+    g_signal_connect(self->link_server, "matrix-tool-result",
+                     G_CALLBACK(clawt_daemon_on_matrix_tool_result), self);
     g_signal_connect(self->link_server, "typing",
                      G_CALLBACK(on_link_typing), self);
     g_signal_connect(self->link_server, "link-contested",
@@ -12477,6 +12519,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_policy_setup(self);
     clawt_daemon_rebuild_setup(self);
     clawt_daemon_matrix_verify_setup(self);
+    clawt_daemon_matrix_tools_setup(self);
     clawt_daemon_idle_setup(self);
     clawt_daemon_memory_review_setup(self);
     clawt_daemon_browser_setup(self);

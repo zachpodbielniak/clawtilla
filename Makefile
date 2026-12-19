@@ -451,6 +451,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-untaken.c \
 	$(SRCDIR)/core/daemon-rebuild.c \
 	$(SRCDIR)/core/daemon-matrix-verify.c \
+	$(SRCDIR)/core/daemon-matrix-tools.c \
 	$(SRCDIR)/core/daemon-tree.c \
 	$(SRCDIR)/core/daemon-stuck.c \
 	$(SRCDIR)/core/clawt-event-bus.c \

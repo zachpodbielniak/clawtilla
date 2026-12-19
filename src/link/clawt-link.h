@@ -488,6 +488,53 @@ gboolean clawt_link_matrix_verify(ClawtLink    *self,
                                   GError      **error);
 
 /**
+ * clawt_link_get_can_matrix_tools:
+ * @self: a #ClawtLink
+ *
+ * Whether matrix.tool may be sent: the hello listed "matrix_tools" in
+ * features (libreclaw 0.44.0, an agent whose Matrix channel is
+ * matrix-glib).
+ *
+ * Returns: %TRUE if clawt_link_matrix_tool() may be used
+ *
+ * Since: 0.95.0
+ */
+gboolean clawt_link_get_can_matrix_tools(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_matrix_tools:
+ * @self: a #ClawtLink
+ * @can_matrix_tools: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.95.0
+ */
+void clawt_link_set_can_matrix_tools(ClawtLink *self,
+                                     gboolean   can_matrix_tools);
+
+/**
+ * clawt_link_matrix_tool:
+ * @self: a #ClawtLink
+ * @id: the envelope id the matrix.tool_result echoes
+ * @payload: the request: `action` and its members (libreclaw's
+ *   docs/bridge.org, "Matrix tools")
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Sends one matrix.tool.  Refused when the hello did not list
+ * "matrix_tools": such an agent would never answer.  What may be asked
+ * is the caller's to decide; this only carries it.
+ *
+ * Returns: %TRUE if the frame reached the socket
+ *
+ * Since: 0.95.0
+ */
+gboolean clawt_link_matrix_tool(ClawtLink    *self,
+                                const gchar  *id,
+                                JsonObject   *payload,
+                                GError      **error);
+
+/**
  * clawt_link_get_can_reactions:
  * @self: a #ClawtLink
  *

@@ -150,6 +150,8 @@ VERIFY_PID=''
 VERIFY_IN_FD=''
 PEER_IN_FD=''
 PEER_OUT_FD=''
+MCP_PID=''
+MCP_IN_FD=''
 
 cleanup () {
 	local rc=$?
@@ -162,12 +164,13 @@ cleanup () {
 	[[ -n "${VERIFY_IN_FD}" ]] && exec {VERIFY_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_IN_FD}" ]] && exec {PEER_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_OUT_FD}" ]] && exec {PEER_OUT_FD}<&- 2>/dev/null
-	for pid in "${VERIFY_PID}" "${PEER_PID}" "${DAEMON_PID}"
+	[[ -n "${MCP_IN_FD}" ]] && exec {MCP_IN_FD}>&- 2>/dev/null
+	for pid in "${MCP_PID}" "${VERIFY_PID}" "${PEER_PID}" "${DAEMON_PID}"
 	do
 		[[ -n "${pid}" ]] || continue
 		kill "${pid}" 2>/dev/null || true
 	done
-	for pid in "${VERIFY_PID}" "${PEER_PID}" "${DAEMON_PID}"
+	for pid in "${MCP_PID}" "${VERIFY_PID}" "${PEER_PID}" "${DAEMON_PID}"
 	do
 		[[ -n "${pid}" ]] || continue
 		# A child that ignores SIGTERM gets five seconds, then SIGKILL.
@@ -191,7 +194,7 @@ trap 'exit 129' HUP
 fail () {
 	echo "${NAME}: FAILED: ${1}"
 	echo "${NAME}: after $(( SECONDS - STARTED ))s"
-	for log in peer.out peer.err verify-room.out verify-device.out verify-to-device.out status.out daemon.log
+	for log in peer.out peer.err mcp.out mcp.err verify-room.out verify-device.out verify-to-device.out status.out daemon.log
 	do
 		[[ -s "${RUN}/${log}" ]] || continue
 		echo "---- ${log} (last 40 lines) ----"
@@ -465,7 +468,8 @@ peer () {
 expect "${JOIN_DEADLINE}" '^SYNCED '
 PEER_DEVICE="${LINE#SYNCED }"
 expect "${JOIN_DEADLINE}" '^ROOM '
-echo "${NAME}: encrypted DM ${LINE#ROOM }"
+DM_ROOM="${LINE#ROOM }"
+echo "${NAME}: encrypted DM ${DM_ROOM}"
 expect "${JOIN_DEADLINE}" '^JOINED$'
 echo "${NAME}: the agent joined ($(( SECONDS - STARTED ))s)"
 
@@ -624,6 +628,58 @@ expect 30 '^SENT$'
 expect "${ANSWER_DEADLINE}" "^RECV [01] .*pong-${nonce}"
 [[ "${LINE}" == "RECV 1 "* ]] || fail "the agent's answer was not encrypted: ${LINE}"
 echo "${NAME}: the agent answered '${LINE#RECV 1 }' encrypted ($(( SECONDS - STARTED ))s)"
+
+# ── 7. A Matrix tool: the agent sends on its own (VENTURE #735) ──────
+
+# clawtilla_matrix_send through the agent's own MCP server, the way its
+# CLI calls it: the daemon checks the target -- the DM, added to
+# tools_targets the operator's way -- and hands the send to the agent's
+# libreclaw over its link, which encrypts it into the room.
+ctl 'tools_targets' integration set mx "tools_targets=${DM_ROOM}"
+
+mkfifo "${RUN}/mcp.in"
+exec {MCP_IN_FD}<>"${RUN}/mcp.in"
+"${BUILD}/clawtilla-mcp-server" --agent agent --socket "${RUN}/d.sock" \
+	--token-file "${RUN}/state/agents/agent/token" \
+	< "${RUN}/mcp.in" > "${RUN}/mcp.out" 2> "${RUN}/mcp.err" &
+MCP_PID=$!
+
+tool_nonce="$(secret 6)"
+printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mx735","version":"1"}}}' \
+	'{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+	"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"${DM_ROOM}\",\"body\":\"tool-${tool_nonce}\"}}}" \
+	>&"${MCP_IN_FD}"
+
+expect "${ANSWER_DEADLINE}" "^RECV [01] .*tool-${tool_nonce}"
+[[ "${LINE}" == "RECV 1 "* ]] || fail "the tool's message was not encrypted: ${LINE}"
+
+answer_started="${SECONDS}"
+until grep -q '"id":2' "${RUN}/mcp.out" 2>/dev/null
+do
+	kill -0 "${MCP_PID}" 2>/dev/null || fail "the MCP server exited before answering"
+	(( SECONDS - answer_started < ANSWER_DEADLINE )) ||
+		fail "clawtilla_matrix_send was not answered within ${ANSWER_DEADLINE}s"
+	sleep 0.2
+done
+grep '"id":2' "${RUN}/mcp.out" | grep -q '"isError":true' &&
+	fail "clawtilla_matrix_send answered an error: $(grep '"id":2' "${RUN}/mcp.out")"
+grep -q 'event_id' "${RUN}/mcp.out" ||
+	fail "clawtilla_matrix_send's answer has no event_id: $(cat "${RUN}/mcp.out")"
+# The event log is written behind the loop: a few seconds for it to land.
+logged_started="${SECONDS}"
+until cat "${RUN}/state/events/"*.ndjson 2>/dev/null | grep -q '"matrix.sent"'
+do
+	(( SECONDS - logged_started < 10 )) || fail "no matrix.sent in the event log"
+	sleep 0.2
+done
+echo "${NAME}: clawtilla_matrix_send reached the peer encrypted ($(( SECONDS - STARTED ))s)"
+
+exec {MCP_IN_FD}>&-
+MCP_IN_FD=''
+kill "${MCP_PID}" 2>/dev/null || true
+wait "${MCP_PID}" 2>/dev/null || true
+MCP_PID=''
 
 peer quit
 echo "${NAME}: ok ($(( SECONDS - STARTED ))s)"
