@@ -815,6 +815,22 @@ gchar *clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
                                                 gint64          ticket_id);
 
 /**
+ * clawt_task_store_venture_open_task_for_ticket:
+ * @self: a #ClawtTaskStore
+ * @ticket_id: a VENTURE ticket
+ *
+ * Like clawt_task_store_venture_task_for_ticket(), but only a task that
+ * has not finished.  A ref outlives its task, so a ticket put back to
+ * todo after its task ended still has one; this is the question intake
+ * asks, and it answers %NULL for that ticket.
+ *
+ * Returns: (transfer full) (nullable): the unfinished task mirrored as
+ *   it, or %NULL
+ */
+gchar *clawt_task_store_venture_open_task_for_ticket(ClawtTaskStore *self,
+                                                     gint64          ticket_id);
+
+/**
  * clawt_task_store_note:
  * @self: a #ClawtTaskStore
  * @note_id: the note

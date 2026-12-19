@@ -3297,7 +3297,13 @@ on_poll_intake(PollJob *poll, guint status, const gchar *body)
         if (ticket <= 0 || (ext != NULL && *ext != '\0'))
             continue;
 
-        known = clawt_task_store_venture_task_for_ticket(self->store, ticket);
+        /*
+         * Only a task still going holds its ticket: one that ended left
+         * its ref behind, and a ticket put back to todo with its
+         * reference cleared is work again (VENTURE #487).
+         */
+        known = clawt_task_store_venture_open_task_for_ticket(self->store,
+                                                              ticket);
 
         if (known != NULL)
             continue;

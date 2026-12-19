@@ -1405,6 +1405,58 @@ test_intake_once_then_referenced(Fixture *fixture, gconstpointer data)
     g_assert_cmpuint(fixture->inbound->len, ==, 2);
 }
 
+static guint
+intakes_of_ticket_put_back_after_its_task_reached(Fixture        *fixture,
+                                                  ClawtTaskState  state)
+{
+    g_autoptr(ClawtTask) task = NULL;
+    guint i;
+    guint intakes = 0;
+
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    fixture->assigned = g_strdup(
+        "[{\"id\":30,\"version\":3,\"title\":\"Do X\",\"description\":\"d\","
+        "  \"status\":\"todo\",\"external_ref\":\"\"}]");
+
+    poll(fixture);
+    g_assert_true(inbound_has(fixture, "intake 30 scout Do X from lead"));
+
+    task = clawt_task_store_get(fixture->store, fixture->intake_task);
+    g_assert_nonnull(task);
+    clawt_task_set_state(task, state);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    poll(fixture);
+
+    for (i = 0; i < fixture->inbound->len; i++)
+        if (g_str_has_prefix(g_ptr_array_index(fixture->inbound, i),
+                             "intake 30 "))
+            intakes++;
+
+    return intakes;
+}
+
+static void
+test_intake_retakes_ticket_put_back_after_its_task_completed(
+    Fixture *fixture, gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
+                         fixture, CLAWT_TASK_COMPLETED), ==, 2);
+}
+
+static void
+test_intake_skips_ticket_whose_task_is_still_open(Fixture *fixture,
+                                                  gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
+                         fixture, CLAWT_TASK_RUNNING), ==, 1);
+}
+
 /* Without intake on for the account, nothing is taken in. */
 static void
 test_no_intake_without_the_switch(Fixture *fixture, gconstpointer data)
@@ -3364,6 +3416,10 @@ main(int argc, char *argv[])
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
     ADD("comments-come-back", test_comments_come_back);
     ADD("intake-once-then-referenced", test_intake_once_then_referenced);
+    ADD("intake-retakes-ticket-put-back-after-its-task-completed",
+        test_intake_retakes_ticket_put_back_after_its_task_completed);
+    ADD("intake-skips-ticket-whose-task-is-still-open",
+        test_intake_skips_ticket_whose_task_is_still_open);
     ADD("no-intake-without-the-switch", test_no_intake_without_the_switch);
     ADD("venture-notes-not-echoed", test_venture_notes_not_echoed);
     ADD("a-run-is-opened-and-closed", test_a_run_is_opened_and_closed);
