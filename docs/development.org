@@ -192,6 +192,26 @@ behind is charged to the binary that left it.  A failing test is not
 checked: its directories are the evidence.  ~tools/clawt-test-floor.sh~
 is handed the number of binaries that ran, as before.
 
+~tools/clawt-test-children.sh~ is the same check for processes (VENTURE
+#599): after each test it looks for a process still in the process
+group ~timeout~ made for the test, or carrying the test's ~TMPDIR~ or a
+~HOME~ under it, gives it five seconds to finish a SIGTERM handler, and
+then names it with its command line and kills it by pid.  A passing test
+that left one is ~LEAK~; a failing one's are killed too, since an orphan
+is no evidence and would otherwise outlive the run.  It cannot see a
+process that left the group /and/ carries neither variable -- an agent
+started by a test that does not call ~clawt_test_init()~, whose ~HOME~
+is the run's shared one.  The first run of it found 102 processes left
+per release suite, under init, from twelve binaries: the fake agents
+(~tests/fixtures/fake-libreclaw~, ~busy-libreclaw~) exited on SIGTERM
+without the ~sleep~ they had backgrounded, which ~PR_SET_PDEATHSIG~ does
+not reach because it is not inherited across ~fork()~;
+~test-interrupt~ killed the root of each process tree it made and left
+its leaves; and ~test-computer~'s slow-distrobox fake was left running
+by the module that gave up on it.  A fake that backgrounds anything now
+kills its jobs in its trap, asked of ~jobs -p~ rather than of ~$!~, which
+a stop landing between the fork and the assignment would find unset.
+
 Running side by side found two fixtures that littered only when the
 machine was busy, both because they removed their tree while something
 was still writing into it: ~test-room-rounds~ removed its directory

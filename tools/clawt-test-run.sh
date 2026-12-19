@@ -47,6 +47,11 @@
 #     starts and checks it after it passes, so litter is charged to the
 #     binary that left it.  A failing test is not checked: its
 #     directories are the evidence, exactly as before.
+#   - clawt-test-children.sh looks for a process the test left running
+#     -- still in the process group `timeout` made for it, or carrying
+#     its TMPDIR or a HOME under it -- and fails a passing test that left
+#     one (LEAK).  It kills what it finds whatever the verdict, so an
+#     orphan cannot outlive the run that made it (VENTURE #599).
 #   - clawt-test-floor.sh is handed the number of binaries that ran.
 #
 # A test that runs past --timeout is killed and reported TIMEOUT: a test
@@ -233,6 +238,11 @@ interpreter () {
 	fi
 }
 
+# The process check, from the root like the litter check.
+sh_children () {
+	bash tools/clawt-test-children.sh "$@"
+}
+
 # Run one test into its own log, and record a one-line verdict beside it.
 # The verdict file is what the summary reads, so a test whose runner died
 # before writing one is still found: it has a log and no verdict.
@@ -250,6 +260,7 @@ run_one () {
 	local end
 	local rc
 	local verdict
+	local group=0
 	local -a extra_args=()
 
 	IFS='|' read -r kind path log_name extra <<< "${spec}"
@@ -274,11 +285,16 @@ run_one () {
 			TMPDIR="${tmp}" CLAWT_BUILD_DIR="${build_dir}" \
 				CLAWT_POD_MODULE_DIR="${pod_module_dir}" \
 				timeout --kill-after=30 "${timeout_seconds}" \
-				"$(interpreter "${path}")" "${path}"
+				"$(interpreter "${path}")" "${path}" &
 		else
 			TMPDIR="${tmp}" timeout --kill-after=30 \
-				"${timeout_seconds}" "${path}" "${extra_args[@]}"
+				"${timeout_seconds}" "${path}" "${extra_args[@]}" &
 		fi
+		# Started in the background only to learn its pid: timeout
+		# makes a process group of that number, and everything the
+		# test starts is in it unless it leaves.
+		group=$!
+		wait "${group}"
 	} > "${log}" 2>&1 < /dev/null
 	rc=$?
 	end="${EPOCHREALTIME}"
@@ -307,6 +323,16 @@ run_one () {
 			fi
 			;;
 	esac
+
+	# And no process left behind (clawt-test-children.sh), whatever the
+	# verdict: one left by a failing test is killed too, so it cannot be
+	# charged to the next run, but only a passing test is failed for it.
+	# Run without the test's TMPDIR, which is part of what it looks for.
+	if ! sh_children check "${tmp}" "${group}" >> "${log}" 2>&1 &&
+		[[ "${verdict}" == 'PASS' ]]
+	then
+		verdict='LEAK'
+	fi
 
 	# Nothing to keep from a clean directory; a dirty one is evidence.
 	if [[ "${verdict}" == 'PASS' || "${verdict}" == 'SKIP' ]]
@@ -427,7 +453,7 @@ summarise () {
 			# The first line that says what went wrong, when the
 			# log has one: a GTest `not ok`, an assertion, a
 			# sanitizer report or litter.
-			grep -a -m 1 -E '^not ok|ERROR|Sanitizer|^test-litter:' \
+			grep -a -m 1 -E '^not ok|ERROR|Sanitizer|^test-litter:|^test-children:' \
 				"${line##* }" 2> /dev/null | cut -c1-200 | \
 				sed 's/^/        /'
 		done

@@ -385,6 +385,15 @@ runs on that path either. `clawt_test_remove_tree()` waits for the store
 writer first: a tree removed with transcript lines still queued was
 re-created by the writer a moment later, but only on a loaded machine.
 
+`tools/clawt-test-children.sh` fails a **green** test that left a process
+running (`LEAK`): still in the process group `timeout` gave the test, or
+carrying its `TMPDIR` or a `HOME` under it. `PR_SET_PDEATHSIG` reaches the
+process it was set in and nothing that process forks, so a fake agent
+whose trap exits without its backgrounded `sleep` orphans it to init --
+102 per release suite had been, under green runs. A fixture shell that
+backgrounds anything kills `$(jobs -p)` in its trap; a test that kills a
+tree it made kills the leaves, not just the root.
+
 `make test` runs the binaries side by side (`tools/clawt-test-run.sh`), so
 a test case asserting an upper bound on wall-clock time is marked
 `clawt-test: serial /its/path` in a comment beside it and runs alone after

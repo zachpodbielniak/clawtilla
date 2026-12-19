@@ -27,8 +27,24 @@ set -eu
 
 echo "busy-libreclaw: pretending to take a turn"
 
-# Interruptible, so an ordinary stop in the tests is not a wait.
-trap 'exit 0' TERM INT
+# Interruptible, so an ordinary stop in the tests is not a wait.  And it
+# takes the CLI and what it ran with it (VENTURE #599): a stop before the
+# interrupt, or this test's daemon dying, used to leave both under init
+# with ten minutes of `sleep 600` to run, because the death signal reaches
+# this shell and nothing it forked.
+# The CLI is asked of the job table, not of $cli: a stop landing between
+# the fork and the assignment would find the variable empty.
+end_turn () {
+    if [ -s "${BUSY_LIBRECLAW_PIDFILE}" ]
+    then
+        kill "$(cat "${BUSY_LIBRECLAW_PIDFILE}")" 2> /dev/null || true
+    fi
+    for job in $(jobs -p)
+    do
+        kill "${job}" 2> /dev/null || true
+    done
+}
+trap 'end_turn; exit 0' TERM INT
 
 # The CLI, and the thing the CLI ran.
 sh -c 'sleep 600 & echo "$!" > "$0"; wait' "${BUSY_LIBRECLAW_PIDFILE}" &

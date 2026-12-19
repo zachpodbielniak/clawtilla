@@ -7,8 +7,8 @@
 # whole reason to exist is that a failure says which binary and where
 # its log is, so that is checked against fake binaries in a tree of
 # their own: one that passes, one that fails, one that crashes, one that
-# hangs past the timeout and one that passes and leaves a temporary
-# directory behind.  Then the serial markers: a marked case is skipped
+# hangs past the timeout, one that passes and leaves a temporary
+# directory behind, and one that passes and leaves a process running.  Then the serial markers: a marked case is skipped
 # in the parallel run and run alone afterwards, and a marker naming a
 # test the binary does not have is refused before anything runs.
 #
@@ -39,7 +39,8 @@ fail () {
 mkdir -p "${fixture}/tools" "${fixture}/tests" "${fixture}/build/fake/tests" \
 	"${fixture}/runs"
 cp "${root}/tools/clawt-test-run.sh" "${root}/tools/clawt-test-litter.sh" \
-	"${root}/tools/clawt-test-floor.sh" "${fixture}/tools/"
+	"${root}/tools/clawt-test-floor.sh" "${root}/tools/clawt-test-children.sh" \
+	"${fixture}/tools/"
 bin="${fixture}/build/fake/tests"
 export CLAWT_TEST_RUN_ROOT="${fixture}/runs"
 
@@ -58,6 +59,11 @@ fake test-hang 'exec sleep 60'
 fake test-litter 'mkdir "${TMPDIR}/clawt-fake-litter-abc123"; exit 0'
 printf '%s\n' 'g_dir_make_tmp("clawt-fake-litter-XXXXXX", NULL);' \
 	> "${fixture}/tests/test-litter.c"
+# Exits with a child still running, as a fake agent's shell did when its
+# backgrounded sleep outlived it (VENTURE #599).  The pid is written so
+# this test can say whether the runner ended it.
+# shellcheck disable=SC2016 # expanded by the fake, not here
+fake test-orphan 'sleep 120 & echo "$!" > "${0}.pid"; exit 0'
 
 cd "${fixture}"
 
@@ -65,9 +71,10 @@ cd "${fixture}"
 
 if bash tools/clawt-test-run.sh -j 4 -t 3 -b build/fake \
 	"${bin}/test-good" "${bin}/test-bad" "${bin}/test-crash" \
-	"${bin}/test-hang" "${bin}/test-litter" > out.log 2>&1
+	"${bin}/test-hang" "${bin}/test-litter" "${bin}/test-orphan" \
+	> out.log 2>&1
 then
-	fail 'a run with four failures passed'
+	fail 'a run with five failures passed'
 fi
 
 logs="build/fake/test-logs"
@@ -81,6 +88,17 @@ grep -qE "test-litter +LITTER +${logs}/test-litter.log" out.log ||
 	fail 'the littering binary is not named'
 grep -q 'clawt-fake-litter-abc123' "${logs}/test-litter.log" ||
 	fail 'the litter log does not name the directory left behind'
+grep -qE "test-orphan +LEAK +${logs}/test-orphan.log" out.log ||
+	fail 'the binary that left a process running is not named'
+grep -q 'pid [0-9]*: sleep 120' "${logs}/test-orphan.log" ||
+	fail 'the leak log does not name the process left behind'
+orphan="$(cat "${bin}/test-orphan.pid")"
+if [[ -n "${orphan}" ]] && kill -0 "${orphan}" 2> /dev/null &&
+	[[ "$(tr '\0' ' ' < "/proc/${orphan}/cmdline")" == 'sleep 120 ' ]]
+then
+	kill "${orphan}"
+	fail 'the process the test left behind was not ended'
+fi
 grep -qE 'did not pass:' out.log || fail 'no failure list'
 sed -n '/did not pass:/,$p' out.log > failed.log
 if grep -q 'test-good' failed.log
@@ -93,7 +111,7 @@ grep -qx '        not ok 1 /bad/case' out.log ||
 	fail 'the summary does not quote what failed'
 grep -q '        test-litter: the suite passed but left' out.log ||
 	fail 'the summary does not say why litter failed'
-grep -q '1 passed, 0 skipped, 4 failed' out.log ||
+grep -q '1 passed, 0 skipped, 5 failed' out.log ||
 	fail 'the counts are wrong'
 
 # ── A green run still has to clear the floor ──────────────────────────
