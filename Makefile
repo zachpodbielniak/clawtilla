@@ -1749,7 +1749,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1795,6 +1795,18 @@ $(OUTDIR)/test-gtk-measure: tests/integration/test-gtk-measure.c $(GTK_SOURCES) 
 
 test-gtk-measure: $(OUTDIR)/test-gtk-measure
 	$(OUTDIR)/test-gtk-measure
+
+# Closing the editor while a Matrix sign-in waits (#628): a display and
+# ASAN=1; the test runs its own fake daemon.  Leak detection is off for
+# this one binary: GTK's process-lifetime caches are not what it tests,
+# a use-after-free is, and ASan reports that regardless.
+$(OUTDIR)/test-gtk-matrix-sign-in: tests/integration/test-gtk-matrix-sign-in.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-prefs-integrations.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-matrix-sign-in: $(OUTDIR)/test-gtk-matrix-sign-in
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-matrix-sign-in
 else
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2

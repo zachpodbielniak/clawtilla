@@ -247,7 +247,12 @@ bounded cost as ~connector.begin~. The page written back to the browser
 goes out with an async write, and the connection closes in that write's
 callback.
 The CLI prints the URL; GTK opens it; the web client prints it and
-links it; lrg opens it and toasts it.  The same 0600 file holds the
+links it; lrg opens it and toasts it.  GTK asks for the flows, the login
+and the ten-minute ~integration.matrix_login_await~ asynchronously, so
+the window keeps its loop; the sign-in dialog and the editor may be
+closed during the wait, and the answer then only toasts (VENTURE #628:
+the wait used to iterate the window's context inside the click, and the
+code after it wrote into the closed, freed editor).  The same 0600 file holds the
 access token.  When the login is OIDC and the server returned a refresh
 token, a sibling file ~<token>.refresh~ (also 0600) holds the refresh
 token, the token endpoint and the registered client id, and the daemon
