@@ -127,6 +127,26 @@ gboolean clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
                                    GError                 **error);
 
 /**
+ * clawt_skill_provision_warnings_unsaid:
+ * @agent_id: the agent the warnings are about
+ * @warnings: (nullable) (element-type utf8): what a run left alone
+ *
+ * The warnings this process has not said yet, as one line for the log,
+ * and remembered as said.  A workspace holding its own copy of a skill
+ * was warned about per skill, per agent, at every start and every
+ * reload: several hundred lines a start on one fleet, each a blocking
+ * write to a journal that had stopped reading (VENTURE #719).  The
+ * condition does not change between reloads, so neither does the
+ * warning: it is said once per process, and all of one agent's on one
+ * line.
+ *
+ * Returns: (transfer full) (nullable): the line, or %NULL when there is
+ *   nothing new to say
+ */
+gchar *clawt_skill_provision_warnings_unsaid(const gchar *agent_id,
+                                             GPtrArray   *warnings);
+
+/**
  * clawt_skill_provision_job_free: (skip)
  * @self: (nullable) (transfer full): a job
  */

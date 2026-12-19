@@ -83,6 +83,27 @@ void clawt_store_writer_return(GMainContext   *context,
 void clawt_store_writer_flush(void);
 
 /*
+ * clawt_store_writer_set_flush_limit:
+ * @seconds: the longest one flush waits; 0 for no bound (the default)
+ *
+ * For a process on its way out (VENTURE #719).  A stopping daemon
+ * waited in clawt_store_writer_flush() behind a writer stuck in a
+ * journald sendmsg(), until systemd gave up and aborted it.  With a
+ * limit set, a flush waits at most @seconds and then returns with the
+ * job still running; and once one has given up, a later flush returns
+ * at once unless the writer has finished a job since -- a writer stuck
+ * on one job costs one wait, not one per flush.  A job's data is its
+ * own, so returning early frees nothing it is using; what it had still
+ * to write is lost, as it would be in a crash.
+ *
+ * Only clawt_daemon_run() sets it, as its stop begins: every caller
+ * that reads what a flush waited for (an in-place notice, a rename)
+ * runs while the daemon serves, with no limit.  Setting it (to any
+ * value) forgets an earlier give-up.
+ */
+void clawt_store_writer_set_flush_limit(guint seconds);
+
+/*
  * clawt_store_writer_is_current:
  *
  * Returns: whether the calling thread is the writer thread

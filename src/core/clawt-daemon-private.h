@@ -494,6 +494,13 @@ struct _ClawtDaemon {
      */
     gboolean                 ephemeral_no_start;
 
+    /*
+     * How long clawt_daemon_run()'s stop waits on the store writer per
+     * flush (VENTURE #719); 0 is CLAWT_STOP_STORE_WAIT_SECONDS.  A test
+     * sets it lower.
+     */
+    guint                    stop_store_wait_seconds;
+
     /* direct character generation (0.60.0): test seams */
     struct _AiMediaGenerator *(*office_generator_factory)(ClawtDaemon *self);
     guint                    office_generate_poll_ms;
@@ -2709,6 +2716,13 @@ void clawt_daemon_grok_test_set_store_inline(gboolean on);
 
 /* How long clawt_daemon_run() waits for the Grok store worker to finish. */
 #define CLAWT_GROK_CLOSE_WAIT_SECONDS (10)
+
+/*
+ * How long a stopping clawtillad waits for the store writer, per flush
+ * (VENTURE #719): a writer stuck on one job costs this once, and the
+ * generated unit's TimeoutStopSec is 30.
+ */
+#define CLAWT_STOP_STORE_WAIT_SECONDS (10)
 
 /*
  * clawt_daemon_grok_wait_closed: (skip)

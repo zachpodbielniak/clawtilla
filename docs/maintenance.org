@@ -398,6 +398,8 @@ the agents' own shutdown: 180 in the shipped ~clawtilla.service~, and
 --generate-systemd-service~ prints.  After changing the key, generate the
 unit again and ~systemctl --user daemon-reload~.
 
+*The stop does not wait for ever on its own writes.*  Since 0.94.0 (VENTURE #719) the stop's waits for the store writer -- the thread mailbox writes, transcript lines, read marks and skill links go through -- are bounded: each waits at most 10 seconds, and once one has given up on a job the rest do not wait on that same job again.  The journal then says ~store: N writes still queued after 10 s; not waiting any longer~, and those writes are lost as they would be in a crash -- the next start's recovery is the same.  Before, a writer stuck behind a journal that was not reading held the stop until systemd's ~TimeoutStopSec~ ran out and it aborted the daemon with a core dump.  Only ~clawtillad~ bounds its stop; a daemon embedded in another program waits in full, because that program goes on and may start a daemon on the same files.  The skill-link warnings that filled that writer's queue (a line per skill per agent at every start, for a workspace holding its own copy of a skill) are now said once per run, one line per agent.
+
 *What a cut turn becomes.*  A turn the drain's cap, a crash or a SIGKILL
 cut is settled at the next start ([[file:mailboxes.org][mailboxes.org]], "A turn a restart cut
 short"): resumed in its own CLI session when the agent said which, else

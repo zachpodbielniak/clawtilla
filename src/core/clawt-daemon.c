@@ -379,14 +379,19 @@ provision_work_run(gpointer data)
 	ProvisionWork *work = data;
 	g_autoptr(GPtrArray) warnings = NULL;
 	g_autoptr(GError) error = NULL;
-	guint w;
+	g_autofree gchar *unsaid = NULL;
 
 	if (!clawt_skill_provision_run(work->job, &warnings, &error))
 		g_warning("agent %s: %s", work->agent_id, error->message);
 
-	for (w = 0; warnings != NULL && w < warnings->len; w++)
-		g_warning("skills: %s",
-		          (const gchar *)g_ptr_array_index(warnings, w));
+	/*
+	 * Once per process and one line per agent (VENTURE #719): a line per
+	 * skill per agent per start, on this thread, is what kept the writer
+	 * in journald while the stop waited on it.
+	 */
+	unsaid = clawt_skill_provision_warnings_unsaid(work->agent_id, warnings);
+	if (unsaid != NULL)
+		g_warning("%s", unsaid);
 }
 
 /*
@@ -12746,7 +12751,26 @@ clawt_daemon_run(ClawtDaemon *self)
                                               TRUE, FALSE))
         g_main_context_iteration(self->main_context, TRUE);
 
+    /*
+     * The process exits after this stop, so its flushes are bounded
+     * (VENTURE #719): a writer stuck in a journald sendmsg() held the
+     * stop in clawt_read_store_dispose() until systemd aborted the
+     * daemon.  What the writer had not written yet is lost, as it would
+     * be in a crash; an embedded host's stop is left unbounded, since
+     * its process goes on and may start a daemon on the same files.
+     */
+    clawt_store_writer_set_flush_limit(self->stop_store_wait_seconds > 0
+                                       ? self->stop_store_wait_seconds
+                                       : CLAWT_STOP_STORE_WAIT_SECONDS);
+
     clawt_daemon_stop(self);
+
+    /*
+     * Back to waiting in full, for whatever this process does next with
+     * the writer -- a test that ran a daemon, or a host that runs
+     * another.  clawtillad flushes nothing after this.
+     */
+    clawt_store_writer_set_flush_limit(0);
 
     /*
      * Stop queued the Grok store's close behind whatever was still
