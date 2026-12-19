@@ -450,7 +450,7 @@ What a prompt shows, which answers it offers and when it opens or closes is deci
 
 The CLI waits by default when stdin and stdout are both a terminal (~--wait~ forces it, ~--no-wait~ keeps the old return-at-once).  It reads the terminal on the same loop as the event stream, so a cancel from Element ends it while nobody is typing.  The exit status is 0 only when the device was verified; a mismatch, a cancel, a timeout (eleven minutes) or the end of input is 1.  ~clawtilla decision list~ prints a card's emoji and numbers on lines of their own as well.
 
-*Starting one.*  A Matrix integration's page (GTK and web: the Device verification group; lrg: the *Device verification…* button) takes the agent, the user id to verify with and, optionally, one of their device ids.  Without a device the request goes to the smallest encrypted room the agent shares with them (libreclaw's in-room default); with one, to that device.  From the CLI:
+*Starting one.*  A Matrix integration's page (GTK and web: the Device verification group; lrg: the *Device verification…* button) takes the agent, the user id to verify with and, optionally, one of their device ids.  Without a device the request goes to the smallest encrypted room the agent shares with them, or a new encrypted direct chat (libreclaw's in-room default).  With one it still goes to that room under the default -- a to-device SAS is sent in plaintext, which the agent refuses -- and only that device's answer is taken; it goes to the device itself, by to-device messages, only when the agent's =libreclaw:= passthrough sets ~channels.matrix.encryption_verify_allow_plaintext: true~ (read when the channel is built: reload and restart the agent).  Element's /Verify this session/ is such a to-device flow.  From the CLI:
 
 #+begin_src sh
 clawtilla matrix verify chief @zach:example.org            # in-room; waits on a terminal
@@ -473,6 +473,46 @@ clawtilla matrix status chief                 # path only, never the key
 #+end_src
 
 The verbs are ~matrix.verify.start~, ~matrix.verify.bootstrap~ and ~matrix.verify.status~ ([[file:ipc-protocol.org][ipc-protocol.org]]); the link frames are libreclaw's ~matrix.verification~, ~matrix.verify~ and ~matrix.verify_result~ (its docs/bridge.org).
+
+*** Testing it against a real homeserver
+
+Since 0.95.0 (VENTURE #730).  Everything above is covered by the hermetic suite against in-process peers; ~tests/test-matrix-live-integration.sh~ runs it for real, and only under ~CLAWT_TEST_INTEGRATION=1~ (~make test-integration~, or the script directly).  ~make test~ runs the script too, and it skips at once without that variable.
+
+#+begin_src sh
+make                       # MATRIX_GLIB=1 is the default: also builds the peer
+CLAWT_TEST_INTEGRATION=1 bash tests/test-matrix-live-integration.sh
+CLAWT_TEST_INTEGRATION=1 CLAWT_MATRIX_LIVE_SABOTAGE=wrong-sas bash tests/test-matrix-live-integration.sh  # must FAIL
+CLAWT_TEST_INTEGRATION=1 CLAWT_MATRIX_LIVE_SABOTAGE=mismatch bash tests/test-matrix-live-integration.sh   # must FAIL
+#+end_src
+
+What one run does, in about six seconds on a warm machine (the image pull on first use is extra):
+
+1. *A homeserver in rootless podman.*  tuwunel 2.1.1, pinned by its multi-arch index digest (~ghcr.io/matrix-construct/tuwunel@sha256:9f6c4e472b63fb0be4c81ad346c32cd596adc9a4370e7b455a7d4c481d869c42~, amd64 and arm64), published on ~127.0.0.1~ at a port podman picks, under a name unique to the run (~clawt-mx730-...~, labelled ~org.clawtilla.test=matrix-live~), its database on a tmpfs.  tuwunel because it registers an account with a registration token and no email, and answers in under a second; Synapse needs a shared-secret admin call to register without email and several seconds to start, and Conduit releases less often.  The container is removed on every exit path -- success, failure, ^C, a ~timeout~ -- by a trap that ignores a second signal while it cleans up; a tmpfs leaves no volume.
+2. *Two throwaway accounts*, ~@agent:localhost~ and ~@peer:localhost~, with passwords and a registration token drawn from =/dev/urandom= per run.
+3. *A daemon on a temporary directory* (=$XDG_RUNTIME_DIR/clawt-mx730-*=: state dir, socket, workspace root, secrets dir, skills dir and =HOME= all inside it), and an agent signed in the operator's way: ~integration add~, ~integration matrix-login~ with the password on stdin, ~integration scope~, ~agent start~.  Its AI is a fake =claude= (~runtime.cli_path~) that answers ~pong-N~ to ~ping-N~; its =libreclaw:= passthrough lists the peer in ~accept_invites_from~.
+4. *A second client*, =build/<type>/integration/clawt-matrix-peer= (=tests/integration/clawt-matrix-peer.c=, built by ~make matrix-peer~ and by every ~make~ with ~MATRIX_GLIB=1~, on the same matrix-glib archives the agent's libreclaw links).  It opens an encrypted direct chat with the agent, which joins on the invite.
+5. *Three verifications, each through* ~clawtilla matrix verify agent @peer:localhost --wait~ -- the CLI's prompt (VENTURE #716): in the room with no device named; in the room for one named device under the strict default; and, after a hand edit setting ~encryption_verify_allow_plaintext: true~, ~config reload~ and ~agent restart~, to the peer's device by to-device messages (#603).  Each time the peer accepts, and the test compares the CLI's seven emoji and three numbers with the peer's, as a person compares two screens, then answers both: Match on the peer, =y= on the CLI.  Both must end verified -- the peer reports both MACs checked and the CLI exits 0.
+6. *An encrypted message*: the peer sends ~ping-N~, and the agent's answer must arrive *encrypted* and carry ~pong-N~ -- the agent decrypted it, the model saw the plaintext, and the answer was encrypted back.
+
+~CLAWT_MATRIX_LIVE_SABOTAGE=wrong-sas~ makes the peer show emoji other than the ones it computed (and confirm them anyway); ~=mismatch~ makes it deny a correct set.  Each fails the run in about two seconds -- "the two screens disagree", "CANCELLED m.mismatched_sas" -- which is the proof that the comparison and the outcome are load-bearing rather than decoration.
+
+It skips, saying why, before starting anything: no podman, curl or yq; no daemon, CLI or peer in the build directory; a libreclaw without ~MATRIX_GLIB=1~; rootless podman not answering ~podman info~; or an image that cannot be pulled.  The probes read podman's state and touch no container.  It never reads the operator's Matrix account, tokens or clawtilla state.  Every wait has a deadline (60 s for the homeserver, 120 s for a join, a flow or an answer, ten minutes for the peer as a whole), so a broken step fails instead of hanging.
+
+What it cannot see: Element's own screens and its encryption code (the peer is matrix-glib, the same library on both sides -- two backends agreeing by accident is exactly what the manual check below is for); cross-signing (~matrix bootstrap~ is not run); the GTK, web and lrg prompts (their own tests cover them, against a fake daemon); federation (one server, federation off).
+
+*** Checking it with Element (manual)
+
+The automated test verifies matrix-glib against matrix-glib.  Element is the client people use, so before a release that touches verification, somebody runs through this with a real account and records the result (Element version, clawtilla version, the libreclaw pin, the homeserver, and a pass or fail per line) in a VENTURE comment:
+
+- [ ] *Setup.*  A clawtilla built with ~MATRIX_GLIB=1~; an agent on a Matrix integration with ~encryption: true~, signed in with ~clawtilla integration matrix-login~; your account in its ~accept_invites_from~ (=libreclaw:= passthrough under ~channels.matrix~), or join it to the room by hand.
+- [ ] *Encrypted DM.*  In Element, start a direct message with the agent (encrypted is Element's default).  The agent joins; its session shows as unverified.
+- [ ] *Verify from Element, in the DM.*  Element: the agent's profile → Verify.  A card appears in clawtilla's Decisions and the prompt opens over the window (GTK, web, lrg; ~clawtilla decision list~ from a shell).  Accept, compare the emoji with Element's, press Match on both.  Element shows the agent's session as verified; clawtilla's prompt closes with /Verified./
+- [ ] *Verify from clawtilla.*  ~clawtilla matrix verify <agent> @you:server --wait~.  Element shows the request in the DM; accept it, compare, match on both.  The CLI prints /Verified./ and exits 0.
+- [ ] *Verify this session (to-device).*  Element's device list → the agent's session → Verify.  Under the default the agent refuses the plaintext to-device messages: the card carries the hint "verify from an encrypted DM, or set encryption_verify_allow_plaintext: true", and the flow ends with cancel code ~lc.plaintext_refused~.  With that key set in the passthrough (reload, restart the agent) the same flow completes.
+- [ ] *A mismatch.*  Start one and press /They don't match/ in Element.  clawtilla's prompt closes with /The emoji did not match; not verified./; no shield turns green.
+- [ ] *An encrypted exchange.*  Write to the agent in the DM.  The answer arrives with no /Unable to decrypt/, and once verified carries no "encrypted by an unverified session" warning.
+- [ ] *A thread reply* -- once libreclaw v0.44.0 is pinned (VENTURE #723; it is not yet).  Open a thread on a message in the DM and write to the agent there.  The answer lands in that thread (Element's thread panel), not in the main timeline, in the encrypted room; a message in the main timeline is still answered in the main timeline.
+
 
 ** email
 

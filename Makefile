@@ -748,7 +748,7 @@ all:
 
 .PHONY: all-impl  ## @internal
 all-impl: gsurf-bin $(OUTDIR)/clawt-version.h shared static daemon cli mcp-server relay \
-          gtk web lrg office $(PROJECT_NAME)-1.0.pc plugins pod-modules gir
+          gtk web lrg office $(PROJECT_NAME)-1.0.pc plugins pod-modules gir matrix-peer
 
 # ── gsurf (GSURF=1) ───────────────────────────────────────────────────
 #
@@ -836,6 +836,54 @@ deps: matrix-deps-check
 
 $(LIBRECLAW_STATIC):
 	@$(MAKE) --no-print-directory deps
+
+# ── The live Matrix test's second client (VENTURE #730) ───────────────
+#
+# tests/test-matrix-live-integration.sh verifies an agent's device against
+# a real homeserver, and somebody has to stand on the other side of the
+# emoji.  clawt-matrix-peer is that somebody: a small client on the same
+# matrix-glib the agent's libreclaw runs, from the archives deps already
+# built (MATRIX_GLIB=1), so nothing is installed and nothing is fetched.
+#
+# Built with every `make all` when MATRIX_GLIB=1, so a libreclaw bump that
+# changes matrix-glib's API breaks the build rather than the next live run
+# months later.  Its own flags, not CFLAGS: the archives are release
+# builds without a sanitizer, and an ASan peer would gain nothing.
+#
+# In $(OUTDIR)/integration/, never $(OUTDIR) itself: it links SQLCipher
+# and matrix-glib, and tests/test-clawtillad-no-matrix-glib.sh refuses any
+# ELF file at the top of the build directory that does.
+MATRIX_PEER          = $(OUTDIR)/integration/clawt-matrix-peer
+MATRIX_PEER_GLIB_DIR = $(LIBRECLAW_DIR)/deps/matrix-glib
+MATRIX_PEER_ORM_DIR  = $(MATRIX_PEER_GLIB_DIR)/deps/orm-glib
+MATRIX_PEER_ARCHIVES = $(MATRIX_PEER_GLIB_DIR)/build/release/libmatrix-glib-1.0.a \
+                       $(wildcard $(MATRIX_PEER_ORM_DIR)/build/release/liborm-glib-*.a) \
+                       $(MATRIX_PEER_GLIB_DIR)/build/cargo/release/libmvz.a
+MATRIX_PEER_PKGS     = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 \
+                       libsoup-3.0 json-glib-1.0 libsecret-1
+MATRIX_PEER_CFLAGS   = $(CSTD) $(WARNINGS) -O2 -g \
+                       -I$(MATRIX_PEER_GLIB_DIR)/src -I$(MATRIX_PEER_GLIB_DIR)/build/release \
+                       -I$(MATRIX_PEER_ORM_DIR)/src \
+                       $(patsubst -I/%,-isystem /%,$(shell pkg-config --cflags $(MATRIX_PEER_PKGS) 2>/dev/null))
+# SQLCipher and libcrypto first, as libreclaw's MATRIX_LINK does, so
+# libsqlcipher answers every sqlite3_* lookup; then what the vodozemac
+# shim (a Rust staticlib) needs from the system.
+MATRIX_PEER_LIBS     = -Wl,--start-group $(MATRIX_PEER_ARCHIVES) -Wl,--end-group \
+                       $(shell pkg-config --libs sqlcipher libcrypto 2>/dev/null) \
+                       $(shell pkg-config --libs $(MATRIX_PEER_PKGS) 2>/dev/null) \
+                       -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+
+.PHONY: matrix-peer  ## Build the live Matrix test's second client (MATRIX_GLIB=1; a no-op otherwise)
+ifeq ($(MATRIX_GLIB),1)
+matrix-peer: $(MATRIX_PEER)
+else
+matrix-peer:
+	@true
+endif
+
+$(MATRIX_PEER): tests/integration/clawt-matrix-peer.c $(MATRIX_PEER_ARCHIVES) | $(OUTDIR)
+	@mkdir -p $(@D)
+	$(CC) $(MATRIX_PEER_CFLAGS) $< -o $@ $(MATRIX_PEER_LIBS)
 
 # ── podomation modules ────────────────────────────────────────────────
 #
@@ -1595,7 +1643,7 @@ test-verbose: $(TEST_BINARIES) test-plugins plugins
 # `make test` so the default suite stays hermetic and runs anywhere.  The
 # shell tests run here too: test-browser-integration.sh is one of them.
 .PHONY: test-integration  ## Run the tests needing podman/libvirt/gowl (CLAWT_TEST_INTEGRATION=1)
-test-integration: $(TEST_BINARIES)
+test-integration: $(TEST_BINARIES) matrix-peer
 	@echo "Running integration tests (CLAWT_TEST_INTEGRATION=1)..."
 	@fail=0; \
 	for t in $(TEST_BINARIES); do \
