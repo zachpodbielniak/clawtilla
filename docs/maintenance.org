@@ -351,6 +351,15 @@ journalctl --user -u clawtilla --since "1 hour ago"
 journalctl --user -u clawtilla --disk-usage
 #+end_src
 
+Since 0.94.0 (VENTURE #720) the daemon never waits for the journal.  GLib writes to journald with a blocking ~sendmsg()~, so a journal that had fallen behind -- twenty minutes, on a disk stalled under btrfs -- stopped the daemon's loop at every warning: clients timed out on ~control.hello~ and ~status~, and after READY the watchdog killed it.  ~clawtillad~ now hands each line to a queue (~src/clawt-log-queue.c~) and one thread of its own writes them, in order.  What that means when the journal is slow:
+
+- Lines arrive late, never out of order, and the daemon keeps serving.
+- The queue holds 4096 lines.  Past that a line is dropped and counted, and when the journal takes lines again the next one is preceded by ~N log lines were dropped here: the log was not taking lines as fast as they came (VENTURE #720)~ -- so a gap in the journal says it is a gap.
+- A critical or error line is written before the call returns, behind the lines already queued (waited for at most a second): it may be the process's last.
+- At exit the daemon waits at most two seconds for the queue and then exits without the rest.  Nothing is printed about it, because under systemd stderr is the journal too.
+
+A daemon embedded in another program (cmacs, a test) keeps that program's logging; only ~clawtillad~ installs the queue.
+
 ** A restart drains by itself
 :PROPERTIES:
 :CUSTOM_ID: restart-drain
