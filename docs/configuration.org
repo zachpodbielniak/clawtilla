@@ -685,6 +685,27 @@ routing unexpressible:
 
 renders beside clawtilla's own ~channels.clawtilla~ rather than over it.
 
+~hooks:~ passes through whole, since clawtilla renders no hooks of its
+own.  Since libreclaw 0.43.1 each hook command has a deadline,
+~hooks.timeout_seconds~ (default 60 s, ~0~ for none): a command still
+running then is killed with its process group and counted as failed, so
+its output is not used.  A ~post_receive~ hook that legitimately runs
+longer -- a slow classifier, a remote call -- needs the key raised in
+the agent's own block:
+
+#+begin_src yaml
+    libreclaw:
+      hooks:
+        enabled: true
+        timeout_seconds: 180
+        post_receive:
+          - "/usr/local/bin/classify-message"
+#+end_src
+
+Before 0.43.1 such a hook could hold the agent's session for ever; now
+it is cut off and logged as a warning in the agent's log, which is where
+to look when a hook's effect stops appearing.
+
 A refusal stops *that agent's* files being written and nothing else: the
 rest of the fleet is rendered, and the call that triggered it succeeds.
 The agent it names goes on running against the ~config.yaml~ it already
