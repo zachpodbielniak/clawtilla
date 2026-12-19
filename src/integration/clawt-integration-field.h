@@ -150,6 +150,25 @@ gboolean clawt_integration_field_applies(const ClawtIntegrationField *field,
 const gchar *clawt_integration_field_default(const ClawtIntegrationField *field);
 
 /**
+ * clawt_integration_field_flag_default:
+ * @field: a #ClawtIntegrationField of kind %CLAWT_FIELD_BOOLEAN
+ *
+ * Where a switch stands for an integration that does not write @field:
+ * the schema's default for `integrations.<key>`, which is what the
+ * daemon reads for it (FALSE when the schema has none).
+ *
+ * An editor's switch is saved whatever it shows, so a switch drawn at
+ * the wrong default rewrites the setting on the first save.  The clients
+ * disagreed, each with its own constant: GTK and lrg drew an unset flag
+ * on and the web client drew it off, so `require_dmarc` (on by default)
+ * was turned off by one and `thread_sessions` (off) turned on by the
+ * other two.  Since: 0.95.0
+ *
+ * Returns: the default
+ */
+gboolean clawt_integration_field_flag_default(const ClawtIntegrationField *field);
+
+/**
  * clawt_integration_field_initial:
  * @field: a #ClawtIntegrationField
  *

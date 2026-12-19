@@ -2407,6 +2407,18 @@ integrations:
     # Rendered as `channels.matrix.device_id`.
     device_id: null
 
+    # matrix: whether a Matrix thread is a conversation of its own.
+    #
+    # A message written in a thread is always answered in that thread
+    # (libreclaw 0.44.0, matrix-glib only). Off, the thread shares its
+    # room's session: it is where the answer goes, not a new context. On,
+    # each thread gets a session of its own, keyed on the room with the
+    # thread's root appended. No effect on the libsoup backend, nor under
+    # libreclaw's `routing_mode: agent`. Rendered as
+    # `channels.matrix.thread_sessions` when set; libreclaw reads it again
+    # on a config reload.
+    thread_sessions: false
+
     # email: IMAP server hostname.
     imap_host: null
 
@@ -2431,6 +2443,31 @@ integrations:
 
     # email: folders to watch. Empty means INBOX.
     folders: []
+
+    # email: trust an allowed sender only after a DMARC pass.
+    #
+    # A From line can be forged, so since libreclaw 0.44.0 an email sender
+    # is trusted -- given commands, `$OVERRIDE` and the guardian allowlist
+    # -- only when your own mail server's `Authentication-Results` header,
+    # the one naming `trusted_authserv_id`, reports a DMARC pass for the
+    # From domain. Without one the mail is still answered, untrusted.
+    #
+    # On (the default) with no `trusted_authserv_id`, nobody passes: every
+    # email sender is answered and none gets commands or `$OVERRIDE`.
+    # `false` trusts every allowed sender, as before 0.44.0 -- reasonable
+    # only for a mailbox that receives nothing your own server did not
+    # authenticate some other way. Rendered as
+    # `channels.email.require_dmarc` when set.
+    require_dmarc: true
+
+    # email: the authserv-id your own mail server writes at the start of
+    # its `Authentication-Results` header, e.g. mx.example.org.
+    #
+    # Only a header naming it is read; one naming anything else was written
+    # by somebody else, possibly the sender. Unset with `require_dmarc` on,
+    # no email sender is trusted. Rendered as
+    # `channels.email.trusted_authserv_id`.
+    trusted_authserv_id: null
 
     # webhook: the port to listen on. Must differ per agent -- two agents
     # cannot bind the same one, and the second to start simply fails.
@@ -6227,6 +6264,10 @@ agents:
         # The device the access token belongs to. Normally not needed.
         device_id: null
 
+        # Give each Matrix thread a session of its own (matrix-glib only); see
+        # integrations.thread_sessions.
+        thread_sessions: false
+
       # Email over IMAP and SMTP.
       email:
 
@@ -6253,6 +6294,14 @@ agents:
 
         # Folders to watch. Defaults to INBOX.
         folders: []
+
+        # Trust an allowed sender only after a DMARC pass reported by
+        # trusted_authserv_id; see integrations.require_dmarc.
+        require_dmarc: true
+
+        # The authserv-id your own mail server stamps; see
+        # integrations.trusted_authserv_id.
+        trusted_authserv_id: null
 
       # Inbound HTTP webhooks.
       webhook:

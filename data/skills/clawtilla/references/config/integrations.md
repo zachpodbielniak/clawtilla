@@ -257,6 +257,23 @@ matrix: the device the access token belongs to.
 Normally not needed: libreclaw asks the homeserver (`/account/whoami`).
 Rendered as `channels.matrix.device_id`.
 
+### `integrations.thread_sessions`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.95.0
+
+matrix: whether a Matrix thread is a conversation of its own.
+
+A message written in a thread is always answered in that thread
+(libreclaw 0.44.0, matrix-glib only). Off, the thread shares its
+room's session: it is where the answer goes, not a new context. On,
+each thread gets a session of its own, keyed on the room with the
+thread's root appended. No effect on the libsoup backend, nor under
+libreclaw's `routing_mode: agent`. Rendered as
+`channels.matrix.thread_sessions` when set; libreclaw reads it again
+on a config reload.
+
 ### `integrations.imap_host`
 
 - Type: string
@@ -316,6 +333,41 @@ email: the password, as a secret reference.
 - Since: 0.2.0
 
 email: folders to watch. Empty means INBOX.
+
+### `integrations.require_dmarc`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+email: trust an allowed sender only after a DMARC pass.
+
+A From line can be forged, so since libreclaw 0.44.0 an email sender
+is trusted -- given commands, `$OVERRIDE` and the guardian allowlist
+-- only when your own mail server's `Authentication-Results` header,
+the one naming `trusted_authserv_id`, reports a DMARC pass for the
+From domain. Without one the mail is still answered, untrusted.
+
+On (the default) with no `trusted_authserv_id`, nobody passes: every
+email sender is answered and none gets commands or `$OVERRIDE`.
+`false` trusts every allowed sender, as before 0.44.0 -- reasonable
+only for a mailbox that receives nothing your own server did not
+authenticate some other way. Rendered as
+`channels.email.require_dmarc` when set.
+
+### `integrations.trusted_authserv_id`
+
+- Type: string
+- Default: unset
+- Since: 0.95.0
+
+email: the authserv-id your own mail server writes at the start of
+its `Authentication-Results` header, e.g. mx.example.org.
+
+Only a header naming it is read; one naming anything else was written
+by somebody else, possibly the sender. Unset with `require_dmarc` on,
+no email sender is trusted. Rendered as
+`channels.email.trusted_authserv_id`.
 
 ### `integrations.port`
 

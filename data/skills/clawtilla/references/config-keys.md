@@ -365,6 +365,7 @@ see security.md).
 | `integrations.encryption_share` | string | `all` |  | matrix: which devices receive the room keys of what the agent says in an encrypted room -- all, cross_signed or verified. |
 | `integrations.encryption_accept` | string | `unverified` |  | matrix: which decrypted messages are read at all -- unverified or verified. |
 | `integrations.device_id` | string |  |  | matrix: the device the access token belongs to. |
+| `integrations.thread_sessions` | boolean | `false` |  | matrix: whether a Matrix thread is a conversation of its own. |
 | `integrations.imap_host` | string |  |  | email: IMAP server hostname. |
 | `integrations.imap_port` | integer | `993` |  | email: IMAP port. |
 | `integrations.smtp_host` | string |  |  | email: SMTP server hostname. |
@@ -372,6 +373,8 @@ see security.md).
 | `integrations.username` | string |  |  | email: the mailbox to log in as. |
 | `integrations.password` | secret reference |  |  | email: the password, as a secret reference. |
 | `integrations.folders` | list of strings |  |  | email: folders to watch. |
+| `integrations.require_dmarc` | boolean | `true` |  | email: trust an allowed sender only after a DMARC pass. |
+| `integrations.trusted_authserv_id` | string |  |  | email: the authserv-id your own mail server writes at the start of its `Authentication-Results` header, e.g. |
 | `integrations.port` | integer |  |  | webhook: the port to listen on. |
 | `integrations.backend` | enum | `desktop` |  | notify: how the notification reaches you. |
 | `integrations.token` | secret reference |  |  | notify: the credential for ntfy, gotify or Matrix, as a secret reference. |
@@ -844,6 +847,7 @@ see security.md).
 | `agents.integrations.matrix.encryption_accept` | string | `unverified` |  | unverified or verified: which decrypted messages are read. Unverified devices are answered but never get commands; set verified for strict. |
 | `agents.integrations.matrix.backend` | string |  |  | libsoup or matrix-glib: which channel implementation. |
 | `agents.integrations.matrix.device_id` | string |  |  | The device the access token belongs to. |
+| `agents.integrations.matrix.thread_sessions` | boolean | `false` |  | Give each Matrix thread a session of its own (matrix-glib only); see integrations.thread_sessions. |
 | `agents.integrations.email` | section |  |  | Email over IMAP and SMTP. |
 | `agents.integrations.email.enabled` | boolean | `false` |  | Whether the email channel is active. |
 | `agents.integrations.email.imap_host` | string |  |  | IMAP server hostname. |
@@ -853,6 +857,8 @@ see security.md).
 | `agents.integrations.email.username` | string |  |  | Account username. |
 | `agents.integrations.email.password` | secret reference |  |  | Account password, as a secret reference. |
 | `agents.integrations.email.folders` | list of strings |  |  | Folders to watch. |
+| `agents.integrations.email.require_dmarc` | boolean | `true` |  | Trust an allowed sender only after a DMARC pass reported by trusted_authserv_id; see integrations.require_dmarc. |
+| `agents.integrations.email.trusted_authserv_id` | string |  |  | The authserv-id your own mail server stamps; see integrations.trusted_authserv_id. |
 | `agents.integrations.webhook` | section |  |  | Inbound HTTP webhooks. |
 | `agents.integrations.webhook.enabled` | boolean | `false` |  | Whether the webhook channel is active. |
 | `agents.integrations.webhook.port` | integer | `0` |  | Port to listen on. |

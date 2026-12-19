@@ -361,6 +361,22 @@ An answer to something the agent asked a teammate /while answering in one of the
 
 Health check: a TCP connection to the homeserver.
 
+*** Threads
+Since 0.95.0 (libreclaw 0.44.0, VENTURE #723), on the matrix-glib channel only.  A message written in a Matrix thread is answered in that thread.  ~thread_sessions~ says whether the thread is also a conversation of its own:
+
+- *off* (the default): the thread shares its room's session.  The thread is where the answer goes, not a new context, so the agent remembers what was said in the room around it.
+- *on*: each thread gets a session of its own, keyed on the room with the thread's root appended.  Useful in a busy room where each thread is a separate piece of work.
+
+#+begin_src yaml
+integrations:
+  - name: home
+    type: matrix
+    backend: matrix-glib
+    thread_sessions: true
+#+end_src
+
+Rendered as ~channels.matrix.thread_sessions~ only when the integration writes it, so libreclaw's own default stands otherwise (and the agent's =libreclaw:= passthrough may set it).  It has no effect on the libsoup channel, nor under libreclaw's ~routing_mode: agent~, and the editors show it only for matrix-glib.  libreclaw reads it again on a config reload; no restart is needed.
+
 *** Encrypted rooms
 
 Since 0.93.0 (libreclaw 0.41.0, VENTURE #475) an agent can read and write end-to-end encrypted rooms, through libreclaw's second Matrix channel, built on matrix-glib:
@@ -538,6 +554,25 @@ twice.
 
 Health check: both directions.  An agent that can read mail but cannot
 send looks like it is ignoring people.
+
+*** Who is trusted: DMARC
+Since 0.95.0 (libreclaw 0.44.0, VENTURE #714).  The From line of an email can be forged by anybody, so libreclaw trusts an allowed sender -- gives it commands, ~$OVERRIDE~ and the guardian allowlist -- only after a DMARC pass for the From domain, as reported by /your own/ mail server in its =Authentication-Results= header.  Two keys:
+
+| Key                   | Default | Meaning |
+|-----------------------+---------+---------|
+| ~require_dmarc~       | on      | Trust an allowed sender only on a DMARC pass. Off trusts every allowed sender, as before libreclaw 0.44.0. |
+| ~trusted_authserv_id~ | unset   | The authserv-id your server writes at the start of its =Authentication-Results= header (usually its host name, e.g. ~mx.example.org~). Only a header naming it is read; one naming anything else was written by somebody else, possibly the sender. |
+
+*With ~require_dmarc~ on and no ~trusted_authserv_id~, no email sender is trusted*: every message is still answered, but no sender gets commands or ~$OVERRIDE~.  That is the state of every email integration that sets neither key, which is every one made before 0.95.0.  Set the authserv id to have your own mail trusted again:
+
+#+begin_src yaml
+integrations:
+  - name: support
+    type: email
+    trusted_authserv_id: mx.example.org   # require_dmarc stays on
+#+end_src
+
+Your server must stamp the header -- Postfix with OpenDMARC or rspamd both do, under the host name by default -- and should strip any =Authentication-Results= naming its own id that arrives from outside.  ~require_dmarc: false~ is reasonable only for a mailbox that receives nothing your own server did not authenticate some other way.  Both keys are rendered into ~channels.email~ only when the integration writes them; unset, libreclaw's own defaults (the ones above) apply.  libreclaw's channels.org ("Sender authentication") has the rules it reads the header by.
 
 ** webhook
 
@@ -1073,6 +1108,9 @@ Both clients resolve the deciding field to its *effective* value before
 comparing -- an instance that has never had a =backend= written is on the
 schema default, and treating that as unset would hide every field of the
 backend it is actually using.
+
+*** A switch starts at the schema's default
+An editor saves every switch it draws, so a switch drawn at the wrong place rewrites the setting the first time somebody saves anything else.  An integration that does not write a flag is drawn at the schema's default for it, ~clawt_integration_field_flag_default()~, in all three clients.  Until 0.95.0 each client had a constant of its own -- GTK and lrg drew an unset flag on, the web client off -- so ~require_dmarc~ (on by default) was switched off by a web save and ~thread_sessions~ and ~encryption~ (off) switched on by a GTK or lrg one.  =tests/test-channel-keys.c= checks the defaults.
 
 *** It is not a second copy of the schema
 

@@ -2881,6 +2881,15 @@ agent designer writes matrix-glib when it turns Matrix on (0.94.0).
 
 The device the access token belongs to. Normally not needed.
 
+### `agents.integrations.matrix.thread_sessions`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.95.0
+
+Give each Matrix thread a session of its own (matrix-glib only); see
+integrations.thread_sessions.
+
 ## `agents.integrations.email`
 
 Email over IMAP and SMTP.
@@ -2948,6 +2957,24 @@ Account password, as a secret reference.
 - Since: 0.1.0
 
 Folders to watch. Defaults to INBOX.
+
+### `agents.integrations.email.require_dmarc`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+Trust an allowed sender only after a DMARC pass reported by
+trusted_authserv_id; see integrations.require_dmarc.
+
+### `agents.integrations.email.trusted_authserv_id`
+
+- Type: string
+- Default: unset
+- Since: 0.95.0
+
+The authserv-id your own mail server stamps; see
+integrations.trusted_authserv_id.
 
 ## `agents.integrations.webhook`
 

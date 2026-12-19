@@ -2625,6 +2625,19 @@ static const ClawtSchemaEntry schema[] = {
   "Normally not needed: libreclaw asks the homeserver (`/account/whoami`).\n"
   "Rendered as `channels.matrix.device_id`.", "0.93.0" },
 
+{ "integrations.thread_sessions", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "false", NULL,
+  "matrix: whether a Matrix thread is a conversation of its own.\n"
+  "\n"
+  "A message written in a thread is always answered in that thread\n"
+  "(libreclaw 0.44.0, matrix-glib only). Off, the thread shares its\n"
+  "room's session: it is where the answer goes, not a new context. On,\n"
+  "each thread gets a session of its own, keyed on the room with the\n"
+  "thread's root appended. No effect on the libsoup backend, nor under\n"
+  "libreclaw's `routing_mode: agent`. Rendered as\n"
+  "`channels.matrix.thread_sessions` when set; libreclaw reads it again\n"
+  "on a config reload.", "0.95.0" },
+
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },
 
@@ -2651,6 +2664,33 @@ static const ClawtSchemaEntry schema[] = {
 
 { "integrations.folders", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: folders to watch. Empty means INBOX.", "0.2.0" },
+
+{ "integrations.require_dmarc", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+  "true", NULL,
+  "email: trust an allowed sender only after a DMARC pass.\n"
+  "\n"
+  "A From line can be forged, so since libreclaw 0.44.0 an email sender\n"
+  "is trusted -- given commands, `$OVERRIDE` and the guardian allowlist\n"
+  "-- only when your own mail server's `Authentication-Results` header,\n"
+  "the one naming `trusted_authserv_id`, reports a DMARC pass for the\n"
+  "From domain. Without one the mail is still answered, untrusted.\n"
+  "\n"
+  "On (the default) with no `trusted_authserv_id`, nobody passes: every\n"
+  "email sender is answered and none gets commands or `$OVERRIDE`.\n"
+  "`false` trusts every allowed sender, as before 0.44.0 -- reasonable\n"
+  "only for a mailbox that receives nothing your own server did not\n"
+  "authenticate some other way. Rendered as\n"
+  "`channels.email.require_dmarc` when set.", "0.95.0" },
+
+{ "integrations.trusted_authserv_id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+  NULL, NULL,
+  "email: the authserv-id your own mail server writes at the start of\n"
+  "its `Authentication-Results` header, e.g. mx.example.org.\n"
+  "\n"
+  "Only a header naming it is read; one naming anything else was written\n"
+  "by somebody else, possibly the sender. Unset with `require_dmarc` on,\n"
+  "no email sender is trusted. Rendered as\n"
+  "`channels.email.trusted_authserv_id`.", "0.95.0" },
 
 { "integrations.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -6799,6 +6839,11 @@ static const ClawtSchemaEntry schema[] = {
   CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The device the access token belongs to. Normally not needed.", "0.93.0" },
 
+{ "agents.integrations.matrix.thread_sessions", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, "false", NULL,
+  "Give each Matrix thread a session of its own (matrix-glib only); see\n"
+  "integrations.thread_sessions.", "0.95.0" },
+
 { "agents.integrations.email", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,
   "Email over IMAP and SMTP.", "0.1.0" },
@@ -6826,6 +6871,16 @@ static const ClawtSchemaEntry schema[] = {
 
 { "agents.integrations.email.folders", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "Folders to watch. Defaults to INBOX.", "0.1.0" },
+
+{ "agents.integrations.email.require_dmarc", CLAWT_SCHEMA_BOOLEAN,
+  CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  "Trust an allowed sender only after a DMARC pass reported by\n"
+  "trusted_authserv_id; see integrations.require_dmarc.", "0.95.0" },
+
+{ "agents.integrations.email.trusted_authserv_id", CLAWT_SCHEMA_STRING,
+  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The authserv-id your own mail server stamps; see\n"
+  "integrations.trusted_authserv_id.", "0.95.0" },
 
 { "agents.integrations.webhook", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL, "Inbound HTTP webhooks.", "0.1.0" },

@@ -524,9 +524,12 @@ add_integration_fields(HtmxElement *form, const gchar *type,
 
         switch (field->kind) {
         case CLAWT_FIELD_BOOLEAN:
+            /* An unset flag is drawn at the schema's default. */
             clawt_web_add(form, clawt_web_switch_field(
                 field->label, field->key, field->hint,
-                clawt_web_schema_flag(values, field->key)));
+                (values != NULL && json_object_has_member(values, field->key))
+                    ? clawt_web_schema_flag(values, field->key)
+                    : clawt_integration_field_flag_default(field)));
             break;
 
         case CLAWT_FIELD_SECRET:

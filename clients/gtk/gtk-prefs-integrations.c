@@ -1416,11 +1416,14 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
             row = adw_switch_row_new();
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                           field->label);
+            /* An unset flag is drawn at the schema's default. */
             adw_switch_row_set_active(
                 ADW_SWITCH_ROW(row),
-                integration == NULL ||
-                !json_object_has_member(integration, field->key) ||
-                json_object_get_boolean_member(integration, field->key));
+                (integration == NULL ||
+                 !json_object_has_member(integration, field->key))
+                    ? clawt_integration_field_flag_default(field)
+                    : json_object_get_boolean_member(integration,
+                                                     field->key));
             adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
             break;
 
