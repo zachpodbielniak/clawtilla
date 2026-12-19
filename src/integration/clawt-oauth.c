@@ -1312,7 +1312,7 @@ on_respond_closed(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     RespondIo *io = user_data;
 
-    g_output_stream_close_finish(G_OUTPUT_STREAM(source), result, NULL);
+    g_io_stream_close_finish(G_IO_STREAM(source), result, NULL);
     g_object_unref(io->out);
     g_object_unref(io->connection);
     g_free(io);
@@ -1325,8 +1325,18 @@ on_respond_written(GObject *source, GAsyncResult *result, gpointer user_data)
 
     g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result, NULL,
                                      NULL);
-    g_output_stream_close_async(io->out, G_PRIORITY_DEFAULT, NULL,
-                                on_respond_closed, io);
+
+    /*
+     * The connection, not its output stream.  A socket's output stream
+     * has no close of its own, so closing it ran GLib's default in a
+     * worker thread and closed nothing: the descriptor stayed open until
+     * the last ref went.  A wait whose context was dropped while that
+     * thread ran lost the close's task with the context and leaked this
+     * struct and the connection (test-oauth under ASan, now and then).
+     * A socket connection closes the descriptor in the call itself.
+     */
+    g_io_stream_close_async(G_IO_STREAM(io->connection), G_PRIORITY_DEFAULT,
+                            NULL, on_respond_closed, io);
 }
 
 /*

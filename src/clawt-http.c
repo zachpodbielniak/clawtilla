@@ -321,6 +321,8 @@ typedef struct {
 	gsize         filled;
 	gsize         max_bytes;
 	gint          io_priority;
+	GError       *outcome_error;
+	GBytes       *outcome_body;
 } BoundedRead;
 
 static void
@@ -330,6 +332,8 @@ bounded_read_free(gpointer data)
 
 	g_clear_object(&read->message);
 	g_clear_object(&read->stream);
+	g_clear_error(&read->outcome_error);
+	g_clear_pointer(&read->outcome_body, g_bytes_unref);
 
 	if (read->buf != NULL) {
 		clawt_http_wipe(read->buf, read->cap, CLAWT_HTTP_WIPE_RESPONSE);
@@ -373,27 +377,67 @@ bounded_reserve(BoundedRead *read, gsize want)
 	read->cap = cap;
 }
 
-/*
- * Stops reading.  The stream is closed without waiting for it, which
- * makes libsoup drop the connection rather than drain the rest of an
- * oversize body into a connection it would reuse.
- */
 static void
-bounded_read_abandon(BoundedRead *read)
+bounded_return(GTask *task, BoundedRead *read)
 {
-	if (read->stream != NULL)
-		g_input_stream_close_async(read->stream, G_PRIORITY_DEFAULT, NULL,
-		                           NULL, NULL);
+	if (read->outcome_error != NULL)
+		g_task_return_error(task, g_steal_pointer(&read->outcome_error));
+	else
+		g_task_return_pointer(task, g_steal_pointer(&read->outcome_body),
+		                      (GDestroyNotify)g_bytes_unref);
 }
 
 static void
+on_bounded_closed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+
+	g_input_stream_close_finish(G_INPUT_STREAM(source), result, NULL);
+	bounded_return(task, g_task_get_task_data(task));
+}
+
+/*
+ * Ends the read with @error or @body (both taken), after the stream is
+ * closed.  Closing an unfinished body makes libsoup skip the rest and
+ * drop the connection rather than drain it into one it would reuse.
+ *
+ * The answer waits for the close.  It used to be returned at once with
+ * the close left running, and a caller on a context of its own -- the
+ * Matrix refresh worker runs one per pass -- quit its loop on the answer
+ * and dropped the context with libsoup's close task still attached to
+ * it: context, source and task held each other, and every refresh pass
+ * leaked them (LeakSanitizer named them in test-matrix-sso on every run).
+ * Takes the task ref.
+ */
+static void
+bounded_finish(GTask *task, BoundedRead *read, GError *error, GBytes *body)
+{
+	read->outcome_error = error;
+	read->outcome_body = body;
+
+	if (read->stream == NULL || g_input_stream_is_closed(read->stream)) {
+		bounded_return(task, read);
+		g_object_unref(task);
+		return;
+	}
+
+	g_input_stream_close_async(read->stream, read->io_priority, NULL,
+	                           on_bounded_closed, task);
+}
+
+/* Takes the task ref. */
+static void
 bounded_return_too_large(GTask *task, BoundedRead *read)
 {
-	bounded_read_abandon(read);
-	g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
-	                        "the response is larger than %" G_GSIZE_FORMAT
-	                        " KiB, so it was not read",
-	                        read->max_bytes / 1024);
+	bounded_finish(task, read,
+	               g_error_new(CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+	                           "the response is larger than %" G_GSIZE_FORMAT
+	                           " KiB, so it was not read",
+	                           read->max_bytes / 1024),
+	               NULL);
 }
 
 static void bounded_read_more(GTask *task);
@@ -420,8 +464,7 @@ on_bounded_bytes(
 	got = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
 
 	if (got < 0) {
-		bounded_read_abandon(read);
-		g_task_return_error(task, error);
+		bounded_finish(g_steal_pointer(&task), read, error, NULL);
 		return;
 	}
 
@@ -429,8 +472,6 @@ on_bounded_bytes(
 
 	/* End of the body: hand the block over; it is wiped on the last unref. */
 	if (got == 0) {
-		g_input_stream_close_async(read->stream, read->io_priority, NULL,
-		                           NULL, NULL);
 		body = read->buf;
 		length = read->cap;
 		read->buf = NULL;
@@ -438,15 +479,14 @@ on_bounded_bytes(
 		whole = wiped_bytes_new_take(body, length, CLAWT_HTTP_WIPE_RESPONSE);
 
 		/* The caller sees the body; the whole block is wiped with it. */
-		g_task_return_pointer(task,
-		                      g_bytes_new_from_bytes(whole, 0, read->filled),
-		                      (GDestroyNotify)g_bytes_unref);
+		bounded_finish(g_steal_pointer(&task), read, NULL,
+		               g_bytes_new_from_bytes(whole, 0, read->filled));
 		g_bytes_unref(whole);
 		return;
 	}
 
 	if (read->filled > read->max_bytes) {
-		bounded_return_too_large(task, read);
+		bounded_return_too_large(g_steal_pointer(&task), read);
 		return;
 	}
 
@@ -493,8 +533,7 @@ on_bounded_sent(
 
 	/* A refused redirect is never read as the answer. */
 	if (!clawt_http_check_redirect(read->message, &error)) {
-		bounded_read_abandon(read);
-		g_task_return_error(task, error);
+		bounded_finish(g_steal_pointer(&task), read, error, NULL);
 		return;
 	}
 
@@ -506,7 +545,7 @@ on_bounded_sent(
 	        SOUP_ENCODING_CONTENT_LENGTH &&
 	    (guint64)soup_message_headers_get_content_length(headers) >
 	        (guint64)read->max_bytes) {
-		bounded_return_too_large(task, read);
+		bounded_return_too_large(g_steal_pointer(&task), read);
 		return;
 	}
 
