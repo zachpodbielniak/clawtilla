@@ -261,15 +261,21 @@ over the new token.  Removing the integration, or an agent that has its
 own token file, deletes the access file and the sidecar, but only a file
 the store made: directly in ~secrets.dir~ (after resolving symlinks),
 named ~<integration>[-<agent>]-matrix-token~ or its ~.refresh~, a regular
-file and not a symlink, and named by no integration that remains.  A token file the
+file and not a symlink, and named by no integration that remains.  "Named"
+is decided twice: as text on the daemon context, then by device and inode
+on the worker, so a locator that reaches the same file another way (a
+link such as =/home= to =/var/home=, or a different case on a
+case-folding =secrets.dir=) still keeps it.  A token file the
 configuration points at elsewhere -- another tool's, or one a second
 integration shares -- is left alone.  A sign-in that is still being
-written when its integration is removed is
-deleted once the write finishes, so it cannot outlive the integration.  If the
+written when its integration, or the agent it is for, is removed is
+deleted once the write finishes, so it cannot outlive either.  If the
 sidecar cannot be written, or a stale one cannot be removed, the sign-in
 fails and the access file goes back to what it held before (or is removed
 if there was none): the configuration still names it for the previous
-login.
+login.  An access file that is there but cannot be read (a permission or
+an I/O error) fails the sign-in before anything is written, because what
+would be put back is not known.
 
 In the file name each part is escaped: lower-case letters, digits, =.=
 and =_= stand for themselves and every other byte is =%XX=, so integration
@@ -290,7 +296,12 @@ is refused unless the host is loopback (~127.0.0.0/8~, ~::1~, or
 line closes the connection), each accepted connection is closed after
 10 seconds if it has not sent its request line, no more than 16
 connections are kept open at once (another is closed unread), and a
-connection still open when the wait ends is closed.  The request line,
+connection still open when the wait ends is closed.  The cap bounds
+memory, not access: a local process that holds sixteen half-sent
+connections, renewing each before its ten seconds are up, keeps the
+browser's redirect from being read, so a sign-in waits out its ten
+minutes.  It cannot read the code or the token, only deny the sign-in;
+anything that can do that already runs as somebody on this machine.  The request line,
 which holds the code, is wiped when the connection goes, as are the
 request bodies that carry a password, a ~loginToken~ or a refresh token,
 and every block of a response the bounded reader outgrows.  Discovery does not follow a

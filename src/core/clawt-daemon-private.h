@@ -1788,11 +1788,15 @@ gchar **clawt_daemon_matrix_agent_token_paths(ClawtDaemon *self,
  * Blocking unlink, under the Matrix file lock.  A worker calls it; an
  * IPC handler does not.  Only a regular file (not a symlink) whose name
  * is a store-made "*-matrix-token" or its ".refresh", and whose
- * directory resolves to @secrets_dir resolved, is removed.  Anything
- * else in @paths is left alone without a word.
+ * directory resolves to @secrets_dir resolved, is removed -- and not
+ * when its access file is, by device and inode, a file one of @keep
+ * (NULL for none) names: the paths the config still names, however
+ * they are spelled.  Anything else in @paths is left alone without a
+ * word.
  */
 void clawt_daemon_matrix_forget_files(const gchar         *secrets_dir,
-                                      const gchar *const  *paths);
+                                      const gchar *const  *paths,
+                                      const gchar *const  *keep);
 
 /*
  * Drops from @paths whatever the config still names (any integration's
