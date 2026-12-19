@@ -101,11 +101,14 @@ clawtilla integration scope home researcher
 - Remove (integration or agent) deletes a store-made token file only when nothing remaining names it -- compared by path, then by device and inode, so a symlinked or case-folded spelling still keeps it. Removing the agent or integration while its sign-in is being written fails that sign-in and deletes what it wrote. An existing but unreadable access file fails a new sign-in before anything is written.
 - Empty `rooms` = every joined room, including future invites. `require_mention` defaults **on**.
 - Bridged rooms (Discord, Signal) are just rooms.
+- Channel (0.94.0, VENTURE #717): `integration add ... matrix` (CLI, GTK, web, lrg, the designer's `add_integration`) writes `backend: matrix-glib` unless the request names `backend`. Encryption stays off until `encryption: true`. An integration with no `backend` (made before 0.94.0) is unchanged and runs on libsoup. `backend=libsoup` keeps the old channel.
+- matrix-glib needs `runtime.type: process` and a libreclaw built with `MATRIX_GLIB=1` (the default build; `make MATRIX_GLIB=0` leaves it out). Refused where it arrives: `integration add`/`set` that would put it on an embedded agent (only when the change newly does; names the agent, `runtime.type: process`, `backend=libsoup`; nothing saved); an embedded agent's render; and a process agent's start when its libreclaw binary lacks the channel (read from the file: no `matrix-forget` in it; an unreadable binary only warns).
+- Moving an old integration: `clawtilla integration set home backend=matrix-glib` (a hand edit of clawtilla.yaml also needs `clawtilla config reload`), then `clawtilla agent restart <id>` -- a restart alone does not pick up a hand edit. The agent becomes a new device: `store.db` under `<state_dir>/agents/<id>/sessions/agents/<name>/matrix/`. Then `clawtilla matrix bootstrap <id>` so a person verifies it once for all their devices.
 - Loop safety: every agent's Matrix channel lists the fleet's other Matrix accounts as `bot_users`; libreclaw answers at most three bot messages in a row per room until a person writes, and never answers `m.notice`. Add outside bots via the agent's `libreclaw:` passthrough.
 
 ### Device verification and cross-signing (0.94.0, libreclaw 0.42.0)
 
-Only for an encrypted agent (`encryption: true`, libreclaw built `MATRIX_GLIB=1`; its hello lists `matrix_verify`).
+Only for an encrypted agent (`encryption: true`, libreclaw built `MATRIX_GLIB=1` -- the default build since 0.94.0; its hello lists `matrix_verify`).
 
 ```bash
 clawtilla matrix verify chief @zach:example.org [DEVICE] [--wait|--no-wait]  # matrix.verify.start; in-room without DEVICE; waits on a TTY

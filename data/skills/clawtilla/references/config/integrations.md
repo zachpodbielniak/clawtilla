@@ -199,7 +199,8 @@ matrix: read and write end-to-end encrypted rooms.
 
 Rendered as `channels.matrix.encryption`, which picks libreclaw's
 matrix-glib channel. Only the `libreclaw` executable built with
-`make MATRIX_GLIB=1` has it: SQLCipher, its store, replaces plain
+`MATRIX_GLIB=1` (the default since 0.94.0) has it: SQLCipher, its
+store, replaces plain
 SQLite for a whole process, and clawtillad needs plain SQLite, so it
 never links either. The agent must therefore be `runtime.type:
 process`; an embedded one is refused when its config is rendered,
@@ -347,9 +348,14 @@ matrix (since 0.93.0): which channel implementation, `libsoup` or
 `matrix-glib`, rendered as `channels.matrix.backend`. The default above
 is notify's: a matrix integration that does not set it gets libreclaw's
 default, libsoup, and `encryption: true` means matrix-glib whatever this
-says. `matrix-glib` has the same requirements as `encryption` (a
-`make MATRIX_GLIB=1` libreclaw, `runtime.type: process`); any other
-value is refused when the config is rendered.
+says. Since 0.94.0 `integration add` writes `backend: matrix-glib` into
+every new matrix integration unless told otherwise, so only one made
+before then is left unset. `matrix-glib` has the same requirements as
+`encryption` (a libreclaw built with MATRIX_GLIB=1, the default;
+`runtime.type: process`): an embedded agent is refused at render and
+at `integration add`, and a libreclaw without the channel is refused at
+the agent's start. Any other value is refused when the config is
+rendered.
 
 ### `integrations.token`
 

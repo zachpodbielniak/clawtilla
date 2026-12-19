@@ -2841,8 +2841,8 @@ conversation in the room.
 - Since: 0.93.0
 
 Read and write end-to-end encrypted rooms: libreclaw's matrix-glib
-channel. Needs a `make MATRIX_GLIB=1` libreclaw and runtime.type:
-process; see integrations.encryption.
+channel. Needs a libreclaw built with MATRIX_GLIB=1 (the default) and
+runtime.type: process; see integrations.encryption.
 
 ### `agents.integrations.matrix.encryption_share`
 
@@ -2870,7 +2870,8 @@ for strict. See integrations.encryption_accept.
 - Since: 0.93.0
 
 libsoup or matrix-glib: which channel implementation. Unset is
-libreclaw's default, libsoup; encryption: true means matrix-glib.
+libreclaw's default, libsoup; encryption: true means matrix-glib. The
+agent designer writes matrix-glib when it turns Matrix on (0.94.0).
 
 ### `agents.integrations.matrix.device_id`
 

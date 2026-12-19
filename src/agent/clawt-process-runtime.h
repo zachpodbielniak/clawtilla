@@ -51,6 +51,21 @@ void clawt_process_runtime_set_binary(ClawtProcessRuntime *self,
                                       const gchar         *path);
 
 /**
+ * clawt_process_runtime_set_wants_matrix_glib:
+ * @self: a #ClawtProcessRuntime
+ * @wants: whether the agent's Matrix channel is libreclaw's matrix-glib
+ *   one (clawt_config_agent_wants_matrix_glib())
+ *
+ * Set before each start.  With @wants, a start whose libreclaw was built
+ * without the channel is refused (clawt_libreclaw_has_matrix_glib()),
+ * because that libreclaw would run the agent without its Matrix rooms.
+ *
+ * Since: 0.94.0
+ */
+void clawt_process_runtime_set_wants_matrix_glib(ClawtProcessRuntime *self,
+                                                 gboolean             wants);
+
+/**
  * clawt_process_runtime_find_libreclaw:
  * @configured: (nullable): `defaults.libreclaw_binary`, or the daemon's
  *   override, when set

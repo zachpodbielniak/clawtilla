@@ -601,6 +601,98 @@ test_a_choice_has_a_default(void)
 }
 
 /*
+ * An initial value is one of its field's choices.  A value the form
+ * cannot show would be written by integration.add and then replaced, by
+ * the first save of the editor that opened on it, with whatever the
+ * combo fell back to.
+ */
+/* Checks @type's initial values; returns how many it has. */
+static guint
+check_initial_values(const gchar *type)
+{
+    const ClawtIntegrationField *list;
+    gsize n = 0;
+    gsize i;
+    guint initial = 0;
+
+    list = clawt_integration_fields(type, &n);
+
+    for (i = 0; i < n; i++) {
+        const gchar *value = clawt_integration_field_initial(&list[i]);
+        gboolean found = FALSE;
+        gsize c;
+
+        if (value == NULL)
+            continue;
+
+        initial++;
+        g_assert_true(list[i].kind == CLAWT_FIELD_CHOICE);
+
+        for (c = 0; list[i].choices[c] != NULL; c++) {
+            if (g_strcmp0(list[i].choices[c], value) == 0)
+                found = TRUE;
+        }
+
+        if (!found)
+            g_error("%s.%s starts at '%s', which is not one of its choices",
+                    list[i].type, list[i].key, value);
+    }
+
+    return initial;
+}
+
+static void
+test_initial_values_are_choices(void)
+{
+    const ClawtIntegrationInfo *types;
+    gsize n_types = 0;
+    gsize t;
+    guint initial = 0;
+
+    types = clawt_integration_list(&n_types);
+
+    for (t = 0; t < n_types; t++)
+        initial += check_initial_values(types[t].id);
+
+    /* A walk that met no initial value has proved nothing. */
+    g_assert_cmpuint(initial, >, 0);
+}
+
+/*
+ * VENTURE #717: a new Matrix integration is on matrix-glib, and one with
+ * nothing written still resolves to libsoup -- the two answers the
+ * default and the initial value exist to keep apart.
+ */
+static void
+test_matrix_starts_on_matrix_glib(void)
+{
+    const ClawtIntegrationField *list;
+    gsize n = 0;
+    gsize i;
+    gboolean checked = FALSE;
+
+    list = clawt_integration_fields("matrix", &n);
+
+    for (i = 0; i < n; i++) {
+        if (g_strcmp0(list[i].key, "backend") != 0)
+            continue;
+
+        checked = TRUE;
+        g_assert_cmpstr(clawt_integration_field_initial(&list[i]), ==,
+                        "matrix-glib");
+        g_assert_cmpstr(clawt_integration_field_default(&list[i]), ==,
+                        "libsoup");
+    }
+
+    g_assert_true(checked);
+
+    /* Nothing else starts anywhere but its default. */
+    list = clawt_integration_fields("notify", &n);
+    for (i = 0; i < n; i++)
+        g_assert_null(clawt_integration_field_initial(&list[i]));
+}
+
+/*
  * An inbox's wake choices are ClawtInboxWake's nicks, every one of them,
  * for both inbox types: a mode added to the enum and not to the form is a
  * mode nobody can pick.
@@ -667,6 +759,10 @@ main(int argc, char *argv[])
                     test_the_notify_backends_are_the_real_ones);
     g_test_add_func("/integration-field/a-choice-has-a-default",
                     test_a_choice_has_a_default);
+    g_test_add_func("/integration-field/initial-values-are-choices",
+                    test_initial_values_are_choices);
+    g_test_add_func("/integration-field/matrix-starts-on-matrix-glib",
+                    test_matrix_starts_on_matrix_glib);
 
     return g_test_run();
 }

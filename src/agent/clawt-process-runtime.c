@@ -16,6 +16,7 @@
 #include <sys/procctl.h>
 #endif
 #include "agent/clawt-process-runtime.h"
+#include "agent/clawt-matrix-state.h"
 
 #include <string.h>
 
@@ -24,6 +25,13 @@ struct _ClawtProcessRuntime {
 
     gchar        *binary;
     gchar        *config_path;
+
+    /*
+     * Whether the agent's Matrix channel is libreclaw's matrix-glib one,
+     * set by the daemon before each start: a libreclaw built without it
+     * is then refused rather than started without its rooms.
+     */
+    gboolean      wants_matrix_glib;
     GHashTable   *environment;
     GHashTable   *display;      /* a display computer's variables, on top */
     GStrv         display_binds; /* its sockets, for the next start */
@@ -154,6 +162,59 @@ clawt_process_runtime_set_binary(ClawtProcessRuntime *self, const gchar *path)
 
     g_free(self->binary);
     self->binary = g_strdup(path);
+}
+
+void
+clawt_process_runtime_set_wants_matrix_glib(ClawtProcessRuntime *self,
+                                            gboolean             wants)
+{
+    g_return_if_fail(CLAWT_IS_PROCESS_RUNTIME(self));
+
+    self->wants_matrix_glib = wants;
+}
+
+/*
+ * Refuses a libreclaw built without the matrix-glib channel for an agent
+ * whose Matrix integration asks for it (VENTURE #717).
+ *
+ * Such a libreclaw refuses the channel and runs on, so the agent came up
+ * looking configured and never heard its rooms -- and with new Matrix
+ * integrations on matrix-glib by default, a `make MATRIX_GLIB=0` build or
+ * a distribution's libreclaw made that the ordinary result.  A binary we
+ * cannot read is let through with a warning: "it did not say" is not
+ * "it said no", and refusing every start on a permissions problem would
+ * be the wrong way round to be wrong.
+ */
+static gboolean
+check_matrix_glib_binary(ClawtProcessRuntime *self, const gchar *binary,
+                         GError **error)
+{
+    g_autoptr(GError) local = NULL;
+    gboolean has = FALSE;
+
+    if (!self->wants_matrix_glib)
+        return TRUE;
+
+    if (!clawt_libreclaw_has_matrix_glib(binary, &has, &local)) {
+        g_warning("starting an agent on the matrix-glib channel without "
+                  "knowing whether its libreclaw has it: %s",
+                  local->message);
+        return TRUE;
+    }
+
+    if (has)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "its Matrix channel is libreclaw's matrix-glib one "
+                "(backend: matrix-glib or encryption: true), and %s was "
+                "built without it, so the agent would run without its "
+                "rooms. Rebuild libreclaw with `make` (MATRIX_GLIB=1 is "
+                "the default; MATRIX_GLIB=0 leaves the channel out), set "
+                "defaults.libreclaw_binary to one that has it, or set the "
+                "integration's backend: libsoup (plain rooms only)",
+                binary);
+    return FALSE;
 }
 
 void
@@ -722,6 +783,9 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
                             "defaults.libreclaw_binary to where it is.");
         return FALSE;
     }
+
+    if (!check_matrix_glib_binary(self, binary, error))
+        return FALSE;
 
     argv[0] = binary;
     argv[1] = "-c";

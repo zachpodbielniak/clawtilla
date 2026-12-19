@@ -734,8 +734,10 @@ check_matrix_runtime(ClawtConfig       *config,
                         "(encryption: true or backend: matrix-glib), which "
                         "only the libreclaw executable has: clawtillad never "
                         "links matrix-glib or SQLCipher, so an embedded "
-                        "agent cannot run it. Set runtime.type: process, and "
-                        "build libreclaw with `make MATRIX_GLIB=1`");
+                        "agent cannot run it. Set runtime.type: process, on "
+                        "a libreclaw built with MATRIX_GLIB=1 (the default "
+                        "`make`), or set the integration's backend: "
+                        "libsoup");
     return FALSE;
 }
 

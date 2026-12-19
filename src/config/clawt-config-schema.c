@@ -2579,7 +2579,8 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Rendered as `channels.matrix.encryption`, which picks libreclaw's\n"
   "matrix-glib channel. Only the `libreclaw` executable built with\n"
-  "`make MATRIX_GLIB=1` has it: SQLCipher, its store, replaces plain\n"
+  "`MATRIX_GLIB=1` (the default since 0.94.0) has it: SQLCipher, its\n"
+  "store, replaces plain\n"
   "SQLite for a whole process, and clawtillad needs plain SQLite, so it\n"
   "never links either. The agent must therefore be `runtime.type:\n"
   "process`; an embedded one is refused when its config is rendered,\n"
@@ -2673,9 +2674,14 @@ static const ClawtSchemaEntry schema[] = {
   "`matrix-glib`, rendered as `channels.matrix.backend`. The default above\n"
   "is notify's: a matrix integration that does not set it gets libreclaw's\n"
   "default, libsoup, and `encryption: true` means matrix-glib whatever this\n"
-  "says. `matrix-glib` has the same requirements as `encryption` (a\n"
-  "`make MATRIX_GLIB=1` libreclaw, `runtime.type: process`); any other\n"
-  "value is refused when the config is rendered.", "0.2.0" },
+  "says. Since 0.94.0 `integration add` writes `backend: matrix-glib` into\n"
+  "every new matrix integration unless told otherwise, so only one made\n"
+  "before then is left unset. `matrix-glib` has the same requirements as\n"
+  "`encryption` (a libreclaw built with MATRIX_GLIB=1, the default;\n"
+  "`runtime.type: process`): an embedded agent is refused at render and\n"
+  "at `integration add`, and a libreclaw without the channel is refused at\n"
+  "the agent's start. Any other value is refused when the config is\n"
+  "rendered.", "0.2.0" },
 
 { "integrations.token", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -6769,8 +6775,8 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.integrations.matrix.encryption", CLAWT_SCHEMA_BOOLEAN,
   CLAWT_SCHEMA_FLAG_NONE, "false", NULL,
   "Read and write end-to-end encrypted rooms: libreclaw's matrix-glib\n"
-  "channel. Needs a `make MATRIX_GLIB=1` libreclaw and runtime.type:\n"
-  "process; see integrations.encryption.", "0.93.0" },
+  "channel. Needs a libreclaw built with MATRIX_GLIB=1 (the default) and\n"
+  "runtime.type: process; see integrations.encryption.", "0.93.0" },
 
 { "agents.integrations.matrix.encryption_share", CLAWT_SCHEMA_STRING,
   CLAWT_SCHEMA_FLAG_NONE, "all", NULL,
@@ -6786,7 +6792,8 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.integrations.matrix.backend", CLAWT_SCHEMA_STRING,
   CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "libsoup or matrix-glib: which channel implementation. Unset is\n"
-  "libreclaw's default, libsoup; encryption: true means matrix-glib.", "0.93.0" },
+  "libreclaw's default, libsoup; encryption: true means matrix-glib. The\n"
+  "agent designer writes matrix-glib when it turns Matrix on (0.94.0).", "0.93.0" },
 
 { "agents.integrations.matrix.device_id", CLAWT_SCHEMA_STRING,
   CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,

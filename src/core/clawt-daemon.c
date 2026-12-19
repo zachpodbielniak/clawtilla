@@ -7534,6 +7534,8 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
     clawt_process_runtime_set_binary(runtime, self->libreclaw_binary != NULL
                                                   ? self->libreclaw_binary
                                                   : configured);
+    clawt_process_runtime_set_wants_matrix_glib(
+        runtime, clawt_config_agent_wants_matrix_glib(self->config, config));
 
     env = clawt_agent_config_get_env(config);
 

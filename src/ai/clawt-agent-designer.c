@@ -445,6 +445,32 @@ tool_add_integration(AiToolUse *use, GCancellable *cancellable,
     set_draft(self, key, "true");
 
     /*
+     * What integration.add writes into a new integration, written here
+     * too: a Matrix block the designer turns on is as new as one added by
+     * hand, and without this it alone would land on libsoup (VENTURE
+     * #717).  The field table holds the rule, not this function.
+     */
+    {
+        const ClawtIntegrationField *list;
+        gsize n = 0;
+        gsize i;
+
+        list = clawt_integration_fields(id, &n);
+
+        for (i = 0; i < n; i++) {
+            const gchar *value = clawt_integration_field_initial(&list[i]);
+            g_autofree gchar *initial_key = NULL;
+
+            if (value == NULL)
+                continue;
+
+            initial_key = g_strdup_printf("integrations.%s.%s", id,
+                                          list[i].key);
+            set_draft(self, initial_key, value);
+        }
+    }
+
+    /*
      * The model is told what is still missing rather than being allowed to
      * invent a homeserver.  Credentials and endpoints are the person's to
      * supply.

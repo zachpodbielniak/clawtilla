@@ -203,8 +203,16 @@ static const ClawtIntegrationField fields[] = {
       CLAWT_FIELD_CHOICE, matrix_accept_modes, matrix_accept_labels,
       NULL, NULL, FALSE },
 
+    /*
+     * libsoup stays the first choice, so it is what an integration with
+     * no `backend` written resolves to -- libreclaw's default, and what
+     * every integration made before 0.94.0 runs on.  A *new* one starts
+     * on matrix-glib through initial_values[] below, which the daemon
+     * writes at integration.add (VENTURE #717).
+     */
     { "matrix", "backend", "Channel",
-      "Which implementation. Encrypted rooms always use matrix-glib.",
+      "Which implementation. New integrations use matrix-glib; one with "
+      "none set is on libsoup. Encrypted rooms always use matrix-glib.",
       NULL,
       CLAWT_FIELD_CHOICE, matrix_backends, matrix_backend_labels,
       NULL, NULL, FALSE },
@@ -713,6 +721,31 @@ clawt_integration_type_label(const gchar *type)
     return type;
 }
 
+/* ── What a new integration is created with ─────────────────────── */
+
+/*
+ * A value written into a *new* integration when the request that creates
+ * it names none, as distinct from a field's default, which is what an
+ * integration with nothing written resolves to.
+ *
+ * Two answers because they had to differ: VENTURE #717 moved new Matrix
+ * integrations onto libreclaw's matrix-glib channel, and flipping the
+ * default instead would have moved every existing one too -- a fleet's
+ * working libsoup integration turned into a new, unverified device on its
+ * next restart, by an upgrade nobody asked to do that.  Writing the key
+ * keeps the old ones where they are and makes the new ones say so.
+ *
+ * Each row must name a field of its type and one of that field's choices;
+ * tests/test-integration-field.c fails on a row that does not.
+ */
+static const struct {
+    const gchar *type;
+    const gchar *key;
+    const gchar *value;
+} initial_values[] = {
+    { "matrix", "backend", "matrix-glib" },
+};
+
 /* ── Lookup ──────────────────────────────────────────────────────── */
 
 const ClawtIntegrationField *
@@ -783,6 +816,22 @@ clawt_integration_field_default(const ClawtIntegrationField *field)
         return NULL;
 
     return field->choices[0];
+}
+
+const gchar *
+clawt_integration_field_initial(const ClawtIntegrationField *field)
+{
+    gsize i;
+
+    g_return_val_if_fail(field != NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(initial_values); i++) {
+        if (g_strcmp0(initial_values[i].type, field->type) == 0 &&
+            g_strcmp0(initial_values[i].key, field->key) == 0)
+            return initial_values[i].value;
+    }
+
+    return NULL;
 }
 
 gchar *
