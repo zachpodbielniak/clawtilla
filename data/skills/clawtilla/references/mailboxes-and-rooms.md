@@ -27,6 +27,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Idempotency | supported by the store, unused by the router: duplicate sends are duplicate items. |
 | Corruption | an unopenable `mailbox.db` is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"). |
 | Paused account | an agent out of session allowance is deliberately not drained (draining would consume the queue unanswered). |
+| Ended task | a pending/leased message to a finished task's assignee is dead-lettered (`the task has ended`) at the drain -- except `clawtilla`'s own notices, and (0.94.0) the operator's (`user`) messages that are not the task's brief, such as a decision answer: those are re-queued without the task, opening with "Task X has already ended". Every drop is logged with the item id. |
 
 Fleet keys `orchestration.mailbox.{max_depth,overflow,max_attempts,lease_seconds,default_ttl_seconds,backoff_seconds}`; per agent the same without `orchestration.` (`mailbox.max_depth: 50` inside the agent).
 

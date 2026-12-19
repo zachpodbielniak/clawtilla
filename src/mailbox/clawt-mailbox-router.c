@@ -4417,6 +4417,81 @@ stuck_notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
 	return NULL;
 }
 
+/*
+ * Whether @item is @task's own assignment: the brief its delegator sent,
+ * recognised by the closing contract clawt_task_assignment_guidance()
+ * writes -- the whole closing text, or the bare contract from a caller
+ * that composed without the task in hand.  That is work for the task and
+ * nothing else, so it ends with the task.
+ */
+static gboolean
+item_is_assignment(ClawtMailboxItem *item, ClawtTask *task)
+{
+	const gchar *body = clawt_mailbox_item_get_body(item);
+	g_autofree gchar *full = NULL;
+	g_autofree gchar *bare = NULL;
+
+	if (body == NULL)
+		return FALSE;
+
+	full = clawt_task_assignment_guidance_for(task);
+	bare = clawt_task_assignment_guidance(clawt_task_get_id(task));
+
+	return g_str_has_suffix(body, full) || g_str_has_suffix(body, bare);
+}
+
+/*
+ * The operator's message about a task that has ended, queued again
+ * without the task: the same words, a line saying the task is over, and
+ * no task id, so the turn it starts is not a turn of finished work.
+ * Returns the new item's id, or %NULL when it could not be queued.
+ */
+static gchar *
+requeue_without_task(ClawtMailbox *mailbox, ClawtMailboxItem *item,
+                     ClawtTask *task, GError **error)
+{
+	g_autoptr(ClawtMailboxItem) copy = NULL;
+	g_autofree gchar *body = NULL;
+
+	body = g_strdup_printf(
+		"[clawtilla] Task %s has already ended (%s), so this message about "
+		"it is not a turn of that task: read it as an instruction on its "
+		"own.\n\n%s", clawt_task_get_id(task),
+		clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+		                   clawt_task_get_state(task)),
+		clawt_mailbox_item_get_body(item));
+
+	copy = clawt_mailbox_item_new(clawt_mailbox_item_get_from(item),
+	                              clawt_mailbox_item_get_to(item), body);
+	clawt_mailbox_item_set_room(copy, clawt_mailbox_item_get_room(item));
+	clawt_mailbox_item_set_reply_to(copy,
+	                                clawt_mailbox_item_get_reply_to(item));
+	clawt_mailbox_item_set_subject(copy,
+	                               clawt_mailbox_item_get_subject(item));
+	clawt_mailbox_item_set_priority(copy,
+	                                clawt_mailbox_item_get_priority(item));
+	clawt_mailbox_item_set_depth(copy, clawt_mailbox_item_get_depth(item));
+	clawt_mailbox_item_set_invites_reply(copy,
+		clawt_mailbox_item_get_invites_reply(item));
+	clawt_mailbox_item_set_operator_typed(copy,
+		clawt_mailbox_item_get_operator_typed(item));
+	clawt_mailbox_item_set_one_way(copy,
+	                               clawt_mailbox_item_get_one_way(item));
+	clawt_mailbox_item_set_model(copy, clawt_mailbox_item_get_model(item));
+	clawt_mailbox_item_set_message_id(copy,
+		clawt_mailbox_item_get_message_id(item));
+	clawt_mailbox_item_set_round_chain(copy,
+		clawt_mailbox_item_get_round(item),
+		clawt_mailbox_item_get_chain(item));
+	/* Where it stood in the queue: it is not a newer message. */
+	clawt_mailbox_item_set_created_at(copy,
+		clawt_mailbox_item_get_created_at(item));
+	clawt_mailbox_item_set_expires_at(copy,
+		clawt_mailbox_item_get_expires_at(item));
+
+	return clawt_mailbox_post(mailbox, copy, error);
+}
+
 static void
 drop_settled_assignee_items(ClawtMailboxRouter *self,
                             const gchar *agent_id,
@@ -4463,6 +4538,54 @@ drop_settled_assignee_items(ClawtMailboxRouter *self,
 			if (task == NULL || !clawt_task_is_finished(task) ||
 			    g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
 				continue;
+
+			/*
+			 * The operator's own words are never dropped with the task
+			 * (VENTURE #493).  A decision answer carries the asking
+			 * task's id and comes from `user`, so an answer that settled
+			 * a whole epic was dead-lettered as "the task has ended"
+			 * because the research child it was raised on had finished
+			 * -- twice -- and the asker went on reporting itself blocked
+			 * on a question already answered.  Queued again without the
+			 * task instead.  Only the task's own brief ends with it, and
+			 * a leased one is left to its lease.
+			 */
+			if (g_strcmp0(clawt_mailbox_item_get_from(item), "user") == 0 &&
+			    !item_is_assignment(item, task)) {
+				g_autofree gchar *again = NULL;
+
+				if (states[s] != CLAWT_MAILBOX_PENDING)
+					continue;
+
+				again = requeue_without_task(mailbox, item, task, &error);
+
+				if (again == NULL) {
+					g_warning("mailbox %s: the operator's message %s about "
+					          "ended task %s could not be queued again, and "
+					          "stays queued with it: %s", agent_id, item_id,
+					          task_id, error != NULL ? error->message
+					                                 : "post failed");
+					continue;
+				}
+
+				g_clear_error(&error);
+				g_message("mailbox %s: the operator's message %s about "
+				          "ended task %s is delivered without it, as %s",
+				          agent_id, item_id, task_id, again);
+
+				if (!clawt_mailbox_drop(mailbox, item_id,
+				        "its task has ended; delivered again without it",
+				        &error))
+					g_warning("mailbox %s: message %s stayed queued beside "
+					          "its copy %s: %s", agent_id, item_id, again,
+					          error != NULL ? error->message
+					                        : "drop failed");
+				continue;
+			}
+
+			g_message("mailbox %s: message %s from %s dropped: its task %s "
+			          "has ended", agent_id, item_id,
+			          clawt_mailbox_item_get_from(item), task_id);
 
 			if (!clawt_mailbox_drop(mailbox, item_id,
 			                        "the task has ended", &error))

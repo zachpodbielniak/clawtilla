@@ -345,6 +345,70 @@ test_notices_in_one_window_are_one_turn(void)
 }
 
 /*
+ * The operator's answer to a decision raised on a task that has since
+ * finished reaches the asker (VENTURE #493): queued again without the
+ * task and with a line saying it ended, rather than dead-lettered as
+ * "the task has ended".  A peer's follow-up on the same finished task,
+ * and the operator's own brief for a cancelled one, are still dropped.
+ */
+static void
+test_an_operator_answer_outlives_its_task(void)
+{
+	Fixture fixture = { 0 };
+	ClawtMailbox *mailbox;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	g_autofree gchar *done_id = NULL;
+	g_autofree gchar *cancelled_id = NULL;
+	g_autofree gchar *contract = NULL;
+	g_autofree gchar *brief = NULL;
+	g_autofree gchar *delivered = NULL;
+	ClawtTask *cancelled;
+
+	fixture_setup(&fixture, DIGEST_FLEET);
+	mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(fixture.agents,
+	                                                          "dev"));
+
+	done_id = start_task(&fixture, "lead", "dev", "research the store");
+	g_assert_true(clawt_task_manager_complete(fixture.tasks, done_id,
+	                                          "three options"));
+
+	/* dev has no link yet: everything waits in its mailbox */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		"dev", "[clawtilla] Your decision was answered.\n\nThe answer "
+		"is: Yes: option 3", done_id, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	send_task(&fixture, "lead", "dev", done_id, "and check the license too");
+
+	/* the operator's own brief for a task cancelled before it started */
+	cancelled = clawt_task_manager_create(fixture.tasks, "user", "dev",
+	                                      "port it", NULL, &error);
+	g_assert_no_error(error);
+	cancelled_id = g_strdup(clawt_task_get_id(cancelled));
+	contract = clawt_task_assignment_guidance_for(cancelled);
+	brief = g_strconcat("port it", contract, NULL);
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "user",
+		"dev", brief, cancelled_id, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	g_assert_true(clawt_task_manager_cancel(fixture.tasks, cancelled_id,
+	                                        "not now", "user"));
+
+	give_agent_a_link(&fixture, "dev");
+	clawt_mailbox_router_drain(fixture.router, "dev");
+	delivered = read_all(&fixture, "dev");
+
+	g_assert_nonnull(strstr(delivered, "Yes: option 3"));
+	g_assert_nonnull(strstr(delivered, "has already ended (completed)"));
+	g_assert_null(strstr(delivered, "check the license"));
+	g_assert_null(strstr(delivered, "port it"));
+
+	dead = clawt_mailbox_dead_letters(mailbox);
+	g_assert_cmpuint(dead->len, ==, 3);
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * A stuck notice the digest holds, sent as clawt_daemon_send_stuck_notice()
  * sends one: one-way, normal priority, carrying the task's stall mark.
  */
@@ -1555,6 +1619,8 @@ main(int argc, char **argv)
 	                test_urgent_and_people_are_not_held);
 	g_test_add_func("/context-bound/digest/wait-notice-not-held",
 	                test_a_wait_notice_is_not_held);
+	g_test_add_func("/context-bound/ended-task/operator-answer-outlives-its-task",
+	                test_an_operator_answer_outlives_its_task);
 	g_test_add_func("/context-bound/digest/stuck-notice-dropped-after-completion",
 	                test_a_held_stuck_notice_is_dropped_once_its_task_completed);
 	g_test_add_func("/context-bound/digest/stuck-notice-still-stuck-delivered",
