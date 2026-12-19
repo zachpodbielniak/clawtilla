@@ -280,8 +280,15 @@ test_a_bounded_flush_waits_once_per_stuck_job(void)
 	g_mutex_unlock(&gate.lock);
 	g_thread_join(watchdog);
 
-	clawt_store_writer_flush();      /* moving again: waited for */
+	/*
+	 * Unbounded before the last flush.  Still bounded, it returned at
+	 * once whenever the opened job had not finished yet (no second wait
+	 * on the job it gave up on), and the job then read the gate in this
+	 * frame after it had returned: ASan's stack-use-after-return, in a
+	 * loaded parallel run.
+	 */
 	clawt_store_writer_set_flush_limit(0);
+	clawt_store_writer_flush();      /* moving again: waited for */
 
 	g_log_remove_handler(G_LOG_DOMAIN, handler);
 	g_log_set_always_fatal(fatal);
