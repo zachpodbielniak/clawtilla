@@ -6789,21 +6789,97 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
                            ClawtAgentConfig *agent,
                            GError          **error)
 {
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return clawt_daemon_agent_renders_in(self, self->config, agent, error);
+}
+
+/*
+ * The same question against a config that is not the daemon's yet: a
+ * fleet pack merged in, a revision about to be restored (VENTURE #731).
+ */
+gboolean
+clawt_daemon_agent_renders_in(ClawtDaemon      *self,
+                              ClawtConfig      *config,
+                              ClawtAgentConfig *agent,
+                              GError          **error)
+{
     g_autofree gchar *state_dir = NULL;
 
     g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(config != NULL, FALSE);
     g_return_val_if_fail(agent != NULL, FALSE);
 
     /*
      * Quietly: the agent is rendered for real afterwards, and that is the
      * render that reports a value it replaces -- once, not once a probe.
      */
-    state_dir = clawt_config_agent_state_dir(self->config,
+    state_dir = clawt_config_agent_state_dir(config,
                                              clawt_agent_config_get_id(agent));
 
-    return clawt_config_render_agent_check(self->config, agent,
-                                           self->link_socket, state_dir,
-                                           error);
+    return clawt_config_render_agent_check(config, agent, self->link_socket,
+                                           state_dir, error);
+}
+
+/*
+ * Whether @proposed, a whole config about to replace the daemon's, would
+ * leave an agent that cannot render -- asked before anything is saved
+ * (VENTURE #731).
+ *
+ * fleet.import and a config revision restore wrote the new text first
+ * and re-rendered after, so an agent the new text broke (an embedded one
+ * under a matrix-glib integration, a passthrough redeclaring `ai:`) was
+ * saved, reported in `refused`, and left on its old config.yaml.  Only
+ * what the new text breaks is counted, as agent.set counts only what its
+ * change breaks: an agent that does not render in the config as it
+ * stands is not this request's doing.  A shadow is never rendered, so it
+ * is not asked.
+ */
+gboolean
+clawt_daemon_config_renders(ClawtDaemon  *self,
+                            ClawtConfig  *proposed,
+                            GError      **error)
+{
+    g_autoptr(GString) broken = g_string_new(NULL);
+    GPtrArray *agents;
+    guint count = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(proposed != NULL, FALSE);
+
+    agents = clawt_config_get_agents(proposed);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        const gchar *agent_id = clawt_agent_config_get_id(agent);
+        ClawtAgentConfig *now;
+        g_autoptr(GError) refusal = NULL;
+
+        if (clawt_agent_config_is_shadow(agent) ||
+            clawt_daemon_agent_renders_in(self, proposed, agent, &refusal))
+            continue;
+
+        now = clawt_config_get_agent(self->config, agent_id);
+        if (now != NULL &&
+            (clawt_agent_config_is_shadow(now) ||
+             !clawt_daemon_agent_renders(self, now, NULL)))
+            continue;
+
+        g_string_append_printf(broken, "%s%s (%s)", count > 0 ? "; " : "",
+                               agent_id,
+                               refusal != NULL ? refusal->message
+                                               : "it would not render");
+        count++;
+    }
+
+    if (count == 0)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "nothing was saved: %s would not render with this config: %s",
+                count == 1 ? "this agent" : "these agents", broken->str);
+    return FALSE;
 }
 
 void

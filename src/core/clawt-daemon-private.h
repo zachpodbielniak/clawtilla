@@ -1893,6 +1893,23 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
                            ClawtAgentConfig *agent,
                            GError          **error);
 
+/* The same, rendered from @config rather than the daemon's own. */
+gboolean
+clawt_daemon_agent_renders_in(ClawtDaemon      *self,
+                              ClawtConfig      *config,
+                              ClawtAgentConfig *agent,
+                              GError          **error);
+
+/*
+ * FALSE, naming each agent and its refusal, when @proposed would leave an
+ * agent unrenderable that renders now (or a new one that would not).
+ * For a door that replaces the whole config: asked before it saves.
+ */
+gboolean
+clawt_daemon_config_renders(ClawtDaemon  *self,
+                            ClawtConfig  *proposed,
+                            GError      **error);
+
 GPtrArray *
 clawt_daemon_render_refusals_new(void);
 

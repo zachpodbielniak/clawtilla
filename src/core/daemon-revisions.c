@@ -326,6 +326,13 @@ restore_text(
 		if (check == NULL)
 			return FALSE;
 
+		/*
+		 * Nor one whose agents would not render with it (VENTURE #731):
+		 * refused here, naming them, with nothing saved.
+		 */
+		if (!clawt_daemon_config_renders(self, check, error))
+			return FALSE;
+
 		clawt_change_actor_push("user", NULL);
 		saved = clawt_config_save_text(self->config, text, note, error);
 		clawt_change_actor_pop();
