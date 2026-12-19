@@ -1762,6 +1762,255 @@ test_late_junk_keeps_the_slot(void)
 	fixture_teardown(&fixture);
 }
 
+static guint
+count_in_log(const gchar *needle)
+{
+	const gchar *at = log_capture->str;
+	guint n = 0;
+
+	while ((at = strstr(at, needle)) != NULL) {
+		n++;
+		at += strlen(needle);
+	}
+
+	return n;
+}
+
+/* A bootstrap that has already been reported timed out. */
+static JsonObject *
+timed_out_bootstrap(Fixture *fixture, Agent *chief, IpcAnswer *answer,
+                    ClawtClient **client)
+{
+	JsonObject *sent;
+
+	fixture_setup(fixture);
+	agent_connect(fixture, chief, "chief", "\"matrix_verify\"");
+	clawt_daemon_matrix_verify_set_timings(fixture->daemon, 30000, 300,
+		60000);
+	sent = start_bootstrap(fixture, chief, "pw-627", answer, client);
+	wait_answer(fixture, answer);
+	g_assert_nonnull(answer->error);
+
+	return sent;
+}
+
+/*
+ * VENTURE #627: a late refusal with a reason is said, and the slot stays
+ * open.  It used to settle the slot, and the agent's real key, sent
+ * after it, was then dropped -- the only recovery key there would be.
+ */
+static void
+test_late_refusal_keeps_the_slot(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *listed = NULL;
+
+	if (!fake_present())
+		return;
+
+	sent = timed_out_bootstrap(&fixture, &chief, &bootstrap, &client);
+	answer_verify(&fixture, &chief, sent,
+		"{\"action\":\"bootstrap\",\"ok\":false,"
+		"\"reason\":\"user-interactive auth was refused\"}");
+	listed = notices_naming(&fixture, "ended later without keys");
+	g_assert_nonnull(listed);
+
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, sent, result);
+	g_assert_true(wait_key(&fixture, key));
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A late frame that says ok:false but carries a valid key made keys: the
+ * key is written, and nothing says "without keys".
+ */
+static void
+test_late_refusal_with_a_key_is_written(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *frame = NULL;
+	g_autofree gchar *listed = NULL;
+
+	if (!fake_present())
+		return;
+
+	sent = timed_out_bootstrap(&fixture, &chief, &bootstrap, &client);
+	frame = g_strdup_printf("{\"action\":\"bootstrap\",\"ok\":false,"
+		"\"reason\":\"backup upload failed\",\"recovery_key\":\"%s\"}", key);
+	answer_verify(&fixture, &chief, sent, frame);
+	g_assert_true(wait_key(&fixture, key));
+	listed = notices_naming(&fixture, "arrived late");
+	g_assert_nonnull(listed);
+	g_assert_null(strstr(listed, "without keys"));
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Junk late frames: the first is logged, the rest counted, and the
+ * count logged when the slot settles -- not a line per frame.
+ */
+static void
+test_late_junk_is_logged_once(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	guint i;
+
+	if (!fake_present())
+		return;
+
+	sent = timed_out_bootstrap(&fixture, &chief, &bootstrap, &client);
+	g_string_truncate(log_capture, 0);
+
+	for (i = 0; i < 5; i++)
+		answer_verify(&fixture, &chief, sent, "{\"action\":\"bootstrap\"}");
+
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, sent, result);
+	g_assert_true(wait_key(&fixture, key));
+	g_assert_cmpuint(count_in_log("ignored, still waiting"), ==, 1);
+	g_assert_cmpuint(count_in_log("4 more late bootstrap answers from chief"),
+		==, 1);
+
+	g_clear_error(&bootstrap.error);
+	g_clear_object(&client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Abandoned, and the bootstrap that abandoned it wrote no key: nobody
+ * was shown one, so the refusal names the agent's recovery_key_file
+ * rather than "the key you were shown".
+ */
+static void
+test_late_refusal_names_the_file(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer first = { FALSE, NULL, NULL };
+	IpcAnswer second = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) first_client = NULL;
+	g_autoptr(ClawtClient) second_client = NULL;
+	g_autoptr(JsonObject) first_sent = NULL;
+	g_autoptr(JsonObject) second_sent = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *path = NULL;
+
+	if (!fake_present())
+		return;
+
+	first_sent = timed_out_bootstrap(&fixture, &chief, &first,
+		&first_client);
+	second_client = socket_request(&fixture, "matrix.verify.bootstrap",
+		"{\"agent\":\"chief\",\"password\":\"pw-two\","
+		"\"abandon_late\":true}", &second);
+	second_sent = agent_expect(&fixture, &chief, "matrix.verify", 3000);
+	g_assert_nonnull(second_sent);
+	answer_verify(&fixture, &chief, second_sent,
+		"{\"action\":\"bootstrap\",\"ok\":false,"
+		"\"reason\":\"wrong password\"}");
+	wait_answer(&fixture, &second);
+	g_assert_nonnull(second.error);
+
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, first_sent, result);
+	listed = notices_naming(&fixture, "you bootstrapped again");
+	g_assert_nonnull(listed);
+	g_assert_null(strstr(listed, "you were shown"));
+	path = g_build_filename(fixture.dir, "secrets", "matrix", "chief",
+		"recovery-key", NULL);
+	g_assert_nonnull(strstr(listed, path));
+	g_assert_null(strstr(listed, key));
+	g_assert_null(key_on_disk(&fixture));
+
+	g_clear_error(&first.error);
+	g_clear_error(&second.error);
+	g_clear_object(&first_client);
+	g_clear_object(&second_client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * late_key_saved describes the key on disk.  A later bootstrap answered
+ * in time replaces that key, and status stops saying it came late.
+ */
+static void
+test_late_key_saved_clears(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	IpcAnswer bootstrap = { FALSE, NULL, NULL };
+	IpcAnswer again = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(ClawtClient) again_client = NULL;
+	g_autoptr(JsonObject) sent = NULL;
+	g_autoptr(JsonObject) again_sent = NULL;
+	g_autoptr(JsonNode) status = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *key = make_recovery_key();
+	g_autofree gchar *newer = make_recovery_key();
+	g_autofree gchar *result = NULL;
+
+	if (!fake_present())
+		return;
+
+	sent = timed_out_bootstrap(&fixture, &chief, &bootstrap, &client);
+	result = ok_result(key);
+	answer_verify(&fixture, &chief, sent, result);
+	g_assert_true(wait_key(&fixture, key));
+
+	again_sent = start_bootstrap(&fixture, &chief, "pw-again", &again,
+		&again_client);
+	g_free(result);
+	result = ok_result(newer);
+	answer_verify(&fixture, &chief, again_sent, result);
+	wait_answer(&fixture, &again);
+	g_assert_no_error(again.error);
+	g_assert_true(wait_key(&fixture, newer));
+
+	status = socket_call(&fixture, "matrix.verify.status",
+		"{\"agent\":\"chief\"}", &error);
+	g_assert_no_error(error);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(status), "late_key_saved"));
+
+	g_clear_error(&bootstrap.error);
+	json_node_unref(again.reply);
+	g_clear_object(&client);
+	g_clear_object(&again_client);
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
 /*
  * Escaped by class: every invisible, joining or filler character in a
  * peer id comes out as \uXXXX; and an emoji slot is one emoji -- two
@@ -1928,6 +2177,16 @@ main(int argc, char *argv[])
 		test_late_key_is_noticed);
 	g_test_add_func("/matrix-verify/late-junk-keeps-the-slot",
 		test_late_junk_keeps_the_slot);
+	g_test_add_func("/matrix-verify/late-refusal-keeps-the-slot",
+		test_late_refusal_keeps_the_slot);
+	g_test_add_func("/matrix-verify/late-refusal-with-a-key-is-written",
+		test_late_refusal_with_a_key_is_written);
+	g_test_add_func("/matrix-verify/late-junk-is-logged-once",
+		test_late_junk_is_logged_once);
+	g_test_add_func("/matrix-verify/late-refusal-names-the-file",
+		test_late_refusal_names_the_file);
+	g_test_add_func("/matrix-verify/late-key-saved-clears",
+		test_late_key_saved_clears);
 	g_test_add_func("/matrix-verify/escape-by-class", test_escape_by_class);
 
 	return g_test_run();

@@ -127,12 +127,23 @@ typedef struct {
 	GSource *timer;          /* owned: forgets the record */
 	guint    generation;     /* the agent's key generation when it expired */
 	gboolean abandoned;      /* the operator bootstrapped again regardless */
+	gboolean refusal_said;   /* a late refusal was published; still waiting */
+	guint    ignored;        /* late frames not taken, the first logged */
 } ExpiredBootstrap;
 
 static void
 expired_bootstrap_free(gpointer data)
 {
 	ExpiredBootstrap *expired = data;
+
+	/*
+	 * The rest of the ignored frames, counted rather than logged one by
+	 * one: an agent repeating junk wrote a log line per frame for as
+	 * long as the slot lived.
+	 */
+	if (expired->ignored > 1)
+		g_message("matrix verify: %u more late bootstrap answers from %s "
+		          "were ignored", expired->ignored - 1, expired->agent_id);
 
 	if (expired->timer != NULL) {
 		g_source_destroy(expired->timer);
@@ -1116,6 +1127,15 @@ on_key_written(GObject      *source,
 		return;
 	}
 
+	/*
+	 * A bootstrap answered in time, and its key is on disk: whatever a
+	 * late one wrote before is no longer the key there, and status kept
+	 * saying late_key_saved for ever after.
+	 */
+	if (write->error == NULL && write->daemon->matrix_verify != NULL)
+		g_hash_table_remove(write->daemon->matrix_verify->late_saved,
+		                    write->agent_id);
+
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "agent");
 	json_builder_add_string_value(builder, write->agent_id);
@@ -1460,15 +1480,29 @@ finish_request(ClawtDaemon *self, VerifyRequest *request, JsonObject *payload)
 }
 
 /*
+ * A late frame that is not taken.  The first is logged; the rest are
+ * counted and the count is logged when the slot settles or lapses
+ * (expired_bootstrap_free()).
+ */
+static void
+late_ignored(ExpiredBootstrap *expired, const gchar *what)
+{
+	if (expired->ignored++ == 0)
+		g_message("matrix verify: %s sent a late bootstrap answer %s; "
+		          "ignored, still waiting", expired->agent_id, what);
+}
+
+/*
  * A bootstrap answered after its client was told it timed out.
  *
- * Only a well-formed answer settles the record: ok with a recovery key,
- * or not ok with a reason.  Anything else -- junk, a key that is not
- * one -- is ignored and the record waits on, so a real answer arriving
- * second is not lost.  A key is written only if no newer one was meant
- * to be (the operator bootstrapped again, abandoning this one, or a key
- * was written since): otherwise it is refused, and said so.  Whatever
- * happens is said in the notification list, never silently.
+ * Only a valid recovery key settles the record, whatever its ok says.
+ * A refusal with a reason is published once and the record waits on:
+ * removing it there let a refusal burn the slot, and a real key the
+ * agent sent after it was then ignored -- the only recovery key there
+ * would ever be.  Junk is ignored.  A key is written only if no newer one
+ * was meant to be (the operator bootstrapped again, abandoning this one,
+ * or a key was written since): otherwise it is refused, and said so.
+ * Whatever happens is said in the notification list, never silently.
  */
 static void
 take_late_answer(ClawtDaemon      *self,
@@ -1486,18 +1520,24 @@ take_late_answer(ClawtDaemon      *self,
 
 	if (ok_node == NULL || !JSON_NODE_HOLDS_VALUE(ok_node) ||
 	    json_node_get_value_type(ok_node) != G_TYPE_BOOLEAN) {
-		g_message("matrix verify: %s sent a late bootstrap answer with no "
-		          "ok; ignored, still waiting", agent_id);
+		late_ignored(expired, "with no ok");
 		return;
 	}
 
-	if (!json_node_get_boolean(ok_node)) {
+	key = member_string(payload, "recovery_key");
+
+	/* A refusal that carries a valid key made keys: the key is taken. */
+	if (!json_node_get_boolean(ok_node) && !recovery_key_is_valid(key)) {
 		g_autofree gchar *words = NULL;
 		g_autofree gchar *said = NULL;
 
 		if (member_string(payload, "reason") == NULL) {
-			g_message("matrix verify: %s sent a late refusal with no "
-			          "reason; ignored, still waiting", agent_id);
+			late_ignored(expired, "refusing with no reason");
+			return;
+		}
+
+		if (expired->refusal_said) {
+			late_ignored(expired, "refusing again");
 			return;
 		}
 
@@ -1505,27 +1545,46 @@ take_late_answer(ClawtDaemon      *self,
 		said = g_strdup_printf("%s's bootstrap, reported timed out, ended "
 		                       "later without keys: %s", agent_id, words);
 		publish_late(self, "matrix.verify.late_refused", agent_id, said);
-		g_hash_table_remove(state->expired, envelope_id);
+		expired->refusal_said = TRUE;
 		return;
 	}
 
-	key = member_string(payload, "recovery_key");
 	if (!recovery_key_is_valid(key)) {
-		g_message("matrix verify: %s sent a late recovery key that is not "
-		          "one; ignored, still waiting", agent_id);
+		late_ignored(expired, "with a recovery key that is not one");
 		return;
 	}
 
 	if (expired->abandoned ||
 	    key_generation(state, agent_id) != expired->generation) {
-		g_autofree gchar *said = g_strdup_printf(
-			"%s's recovery key from a bootstrap reported timed out arrived "
-			"late, after %s. It was not written, so the key you were shown "
-			"stays the one on disk; but the agent may have made new "
-			"cross-signing keys with it -- check its device in Matrix, and "
-			"bootstrap with reset if they disagree.", agent_id,
-			expired->abandoned ? "you bootstrapped again"
-			                   : "a newer key was written");
+		g_autofree gchar *said = NULL;
+
+		/*
+		 * "The key you were shown" is true only when a newer key was
+		 * written.  Abandoned with nothing written since, nobody was
+		 * shown one; the file is whatever it held before.
+		 */
+		if (key_generation(state, agent_id) != expired->generation) {
+			said = g_strdup_printf(
+				"%s's recovery key from a bootstrap reported timed out "
+				"arrived late, after %s. It was not written, so the key "
+				"you were shown stays the one on disk; but the agent may "
+				"have made new cross-signing keys with it -- check its "
+				"device in Matrix, and bootstrap with reset if they "
+				"disagree.", agent_id,
+				expired->abandoned ? "you bootstrapped again"
+				                   : "a newer key was written");
+		} else {
+			g_autofree gchar *path = recovery_key_path(self, agent_id);
+
+			said = g_strdup_printf(
+				"%s's recovery key from a bootstrap reported timed out "
+				"arrived late, after you bootstrapped again. It was not "
+				"written, so %s's recovery_key_file (%s) holds what it held "
+				"before; but the agent may have made new cross-signing keys "
+				"with it -- check its device in Matrix, and bootstrap with "
+				"reset if they disagree.", agent_id, agent_id,
+				path != NULL ? path : "no secrets.dir");
+		}
 
 		g_message("matrix verify: %s", said);
 		publish_late(self, "matrix.verify.late_refused", agent_id, said);
