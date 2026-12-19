@@ -1522,6 +1522,26 @@ fake_gowl_up(FakeGowl *f)
     g_assert_no_error(error);
     f->ipc_path = g_build_filename(f->dir, "gowl.sock", NULL);
     f->mcp_path = g_build_filename(f->dir, "gowl-mcp.sock", NULL);
+
+    /*
+     * One PNG encoded now, before anything is timed.  The fake answers a
+     * screenshot by encoding one, and the first encode initialises
+     * GStreamer -- which, with make test's HOME pointing nowhere, has no
+     * registry cache and rescans every plugin through gst-plugin-scanner.
+     * Under a loaded parallel run that took longer than the host's
+     * 5-second gowl socket timeout, so the first view_screenshot came
+     * back an error (test-view.c's `is_error should be FALSE`, the
+     * fake's thread found still in gst_update_registry() in the core).
+     * Reproduced with GST_PLUGIN_SCANNER pointed at a scanner that
+     * sleeps 7 s first: it fails without this, and passes with it.
+     */
+    {
+        g_autofree gchar *warm = g_build_filename(f->dir, "warm.png", NULL);
+
+        answer_png(warm);
+        g_assert_cmpint(g_unlink(warm), ==, 0);
+    }
+
     f->listener = g_socket_listener_new();
     ipc = g_unix_socket_address_new(f->ipc_path);
     mcp = g_unix_socket_address_new(f->mcp_path);
