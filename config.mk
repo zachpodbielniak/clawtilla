@@ -127,15 +127,21 @@ LIBRECLAW_DIR    = deps/libreclaw
 LIBRECLAW_OUTDIR = $(LIBRECLAW_DIR)/build/release
 LIBRECLAW_STATIC = $(LIBRECLAW_OUTDIR)/liblc-1.0.a
 
-# The encrypted Matrix channel (VENTURE #475, decision 0b6f1393).  Opt-in:
-# `make MATRIX_GLIB=1` builds libreclaw with matrix-glib, its orm-glib on
-# SQLCipher and the vodozemac shim, and links them into the `libreclaw`
-# *executable* only -- what runtime.type: process runs.  clawtillad links
-# liblc, which never carries any of it, so it stays on plain SQLite (the
-# memory store and the transcript index need FTS5, which Fedora's
-# SQLCipher lacks); tests/test-clawtillad-no-matrix-glib.sh holds that.
-# Fedora: rust cargo sqlcipher-devel libsecret-devel openssl-devel.
-MATRIX_GLIB ?= 0
+# The encrypted Matrix channel (VENTURE #475, decision 0b6f1393).  On by
+# default since 0.94.0 (VENTURE #717): `make` builds libreclaw with
+# matrix-glib, its orm-glib on SQLCipher and the vodozemac shim, and links
+# them into the `libreclaw` *executable* only -- what runtime.type:
+# process runs.  `make MATRIX_GLIB=0` opts out.  It was opt-in, and one
+# `make MATRIX_GLIB=1` followed by a plain `make` rebuilt libreclaw without
+# the channel (the flag is in the deps stamp), so a fleet lost its
+# encrypted rooms to an ordinary rebuild.  clawtillad links liblc, which
+# never carries any of it, so it stays on plain SQLite (the memory store
+# and the transcript index need FTS5, which Fedora's SQLCipher lacks);
+# tests/test-clawtillad-no-matrix-glib.sh holds that.
+# Fedora: rust cargo sqlcipher-devel libsecret-devel openssl-devel
+# (`make deps` refuses early, naming the missing ones:
+# tools/clawt-matrix-deps-check.sh).
+MATRIX_GLIB ?= 1
 
 # What else the dep archives depend on besides commits: the flags above
 # that change what libreclaw builds.  Empty for a default build.

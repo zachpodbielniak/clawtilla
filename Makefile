@@ -808,14 +808,25 @@ check-submodules:
 # changes, every dep is cleaned first.  Written only after the build
 # succeeded.  See tools/clawt-deps-stamp.sh.
 #
-# MATRIX_GLIB (config.mk) is passed down: with 1, libreclaw also builds
+# MATRIX_GLIB (config.mk, 1 by default) is passed down: with 1, libreclaw also builds
 # matrix-glib and links the encrypted Matrix channel into its *executable*
 # -- the one the process runtime runs -- and nothing of it into liblc,
 # which is all clawtillad links (tests/test-clawtillad-no-matrix-glib.sh).
 # The flag is part of the stamp (DEPS_FLAGS), because libreclaw's own
 # build would keep the executable it built under the other setting.
-.PHONY: deps  ## Build deps/libreclaw and its bundled dependencies (MATRIX_GLIB=1: also matrix-glib)
-deps:
+#
+# MATRIX_GLIB=1 is the default since 0.94.0 (VENTURE #717), which made
+# cargo, rustc, SQLCipher, libsecret and OpenSSL build dependencies of a
+# plain `make`.  matrix-deps-check refuses before anything is cleaned or
+# built when one is missing, naming its package and MATRIX_GLIB=0 --
+# otherwise the first sign was a pkg-config or cargo error a minute in,
+# three sub-makes down.
+.PHONY: matrix-deps-check  ## Check the encrypted Matrix channel's build dependencies (MATRIX_GLIB=1)
+matrix-deps-check:
+	@$(if $(filter 1,$(MATRIX_GLIB)),bash $(TOOLSDIR)/clawt-matrix-deps-check.sh,:)
+
+.PHONY: deps  ## Build deps/libreclaw and its bundled dependencies (MATRIX_GLIB=1, the default: also matrix-glib)
+deps: matrix-deps-check
 	@echo "Building libreclaw and its dependencies..."
 	@CLAWT_DEPS_FLAGS="$(DEPS_FLAGS)" bash $(TOOLSDIR)/clawt-deps-stamp.sh check $(LIBRECLAW_DIR) $(DEPS_STAMP) || \
 		$(MAKE) --no-print-directory clean-deps

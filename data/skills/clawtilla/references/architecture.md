@@ -148,7 +148,7 @@ Outside state_dir: `$XDG_DATA_HOME/clawtilla/vms/<id>/` (overlay, seed, key, `ss
 
 ## Libraries
 
-`deps/libreclaw` is the only submodule (pinned to a tag; currently 0.30.7) and brings ai-glib, yaml-glib, mcp-glib, podomation, htmx-glib. Always `git submodule update --init --recursive`. libregnum (for lrg/office) is a sibling checkout at `LRG_DIR` (default `../libregnum`), never a submodule; gsurf (browser sessions) at `GSURF_DIR` (`../gsurf`), driven over its control socket, never linked.
+`deps/libreclaw` is the only submodule (pinned to a tag; currently 0.43.1) and brings ai-glib, yaml-glib, mcp-glib, podomation, htmx-glib and matrix-glib (with orm-glib and vodozemac). Always `git submodule update --init --recursive`. libregnum (for lrg/office) is a sibling checkout at `LRG_DIR` (default `../libregnum`), never a submodule; gsurf (browser sessions) at `GSURF_DIR` (`../gsurf`), driven over its control socket, never linked.
 
 ## Build flags
 
@@ -159,6 +159,7 @@ Outside state_dir: `$XDG_DATA_HOME/clawtilla/vms/<id>/` (overlay, seed, key, `ss
 | `LRG_BACKEND=1` | builds `clawtilla-lrg` against libregnum |
 | `OFFICE=1` | builds `clawtilla-office` and the lrg Office view; implies `LRG_BACKEND=1`, needs libregnum >= 0.11.1 (its raylib decodes JPEG, a generated model's texture), `gjs-devel`, `gobject-introspection-devel` |
 | `GSURF=1` | browser sessions; needs gsurf >= 0.5.14, `Xvfb` |
+| `MATRIX_GLIB=0` | leave libreclaw's encrypted Matrix channel (matrix-glib, SQLCipher, the Rust vodozemac shim) out of the `libreclaw` executable. Default `1` since 0.94.0: needs `rust cargo sqlcipher-devel libsecret-devel openssl-devel`, checked first by `make deps` (`matrix-deps-check`), which names any missing package. `clawtillad` never links any of it either way. Without it, an agent whose Matrix integration says `backend: matrix-glib` (every new one) is refused at start |
 | `QRENCODE=0`, `POPPLER=0` | turn off auto-detected QR codes / PDF thumbnails |
 | `PREFIX=` | install prefix (default `/usr/local`) |
 
