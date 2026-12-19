@@ -97,17 +97,25 @@ grep -qF openssl-devel "${work}/one.err" && fail 'openssl-devel named although p
 # `make -n` on the check's own target: it has no $(MAKE) in its recipe,
 # so a dry run prints it and runs nothing.  deps itself is not dry-run --
 # its recipe recurses into libreclaw, which -n would execute anyway.
+#
+# Run outside whatever make is running this test: `make MATRIX_GLIB=0
+# test` exports the setting through MAKEFLAGS, and the "plain make" below
+# would then not be plain.
+dry () {
+	env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL -u MATRIX_GLIB \
+		make -s -n -C "${root}" matrix-deps-check "$@" 2>/dev/null
+}
 grep -qE '^deps:.*\bmatrix-deps-check\b' "${root}/Makefile" ||
 	fail 'deps does not depend on matrix-deps-check'
-make -s -n -C "${root}" matrix-deps-check MATRIX_GLIB=1 2>/dev/null |
+dry MATRIX_GLIB=1 |
 	grep -qF clawt-matrix-deps-check.sh ||
 	fail 'MATRIX_GLIB=1 does not run the check'
-if make -s -n -C "${root}" matrix-deps-check MATRIX_GLIB=0 2>/dev/null |
+if dry MATRIX_GLIB=0 |
 	grep -qF clawt-matrix-deps-check.sh
 then
 	fail 'MATRIX_GLIB=0 runs the check'
 fi
-make -s -n -C "${root}" matrix-deps-check 2>/dev/null |
+dry |
 	grep -qF clawt-matrix-deps-check.sh ||
 	fail 'a plain make does not run the check: is MATRIX_GLIB=1 still the default?'
 
