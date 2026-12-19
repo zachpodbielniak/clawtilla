@@ -10,11 +10,6 @@
 #include "clawtilla.h"
 
 #include <signal.h>
-#if defined(__linux__)
-#include <sys/prctl.h>
-#elif defined(__FreeBSD__)
-#include <sys/procctl.h>
-#endif
 #include "agent/clawt-process-runtime.h"
 #include "agent/clawt-matrix-state.h"
 
@@ -117,6 +112,15 @@ struct _ClawtProcessRuntime {
      * on_process_exited(); it is a diagnostic, not a control.
      */
     guint superseded_exits;
+
+    /*
+     * The asynchronous start on its way (VENTURE #599), and whether a
+     * stop that could not wait for it asked for it to be undone when it
+     * lands.  A stop waits for it first: a start that forked after the
+     * stop returned would leave a child nobody was asked to keep.
+     */
+    GTask            *start_task;
+    gboolean          start_abandoned;
 };
 
 /*
@@ -186,13 +190,13 @@ clawt_process_runtime_set_wants_matrix_glib(ClawtProcessRuntime *self,
  * be the wrong way round to be wrong.
  */
 static gboolean
-check_matrix_glib_binary(ClawtProcessRuntime *self, const gchar *binary,
+check_matrix_glib_binary(gboolean wants, const gchar *binary,
                          GError **error)
 {
     g_autoptr(GError) local = NULL;
     gboolean has = FALSE;
 
-    if (!self->wants_matrix_glib)
+    if (!wants)
         return TRUE;
 
     if (!clawt_libreclaw_has_matrix_glib(binary, &has, &local)) {
@@ -434,37 +438,17 @@ on_process_exited(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 /*
- * Asks the kernel to signal the child if this process disappears.
- *
- * Runs in the child between fork and exec, so it must be
- * async-signal-safe -- prctl(2) on Linux and procctl(2) on FreeBSD are
- * both plain syscalls.
- *
- * A daemon stopped cleanly stops its agents itself, but one that is
- * killed outright runs no handler at all, and its agents were then
- * reparented to init and left holding the ports, the session directory
- * and the sqlite database of an agent nothing was supervising. The next
- * daemon started a second copy alongside each of them, which is the
- * multi-instance collision libreclaw explicitly cannot survive. Three
- * such orphans accumulated in one afternoon of restarts.
+ * The rest of a child's setup, after clawt_display_spawn_lasting_full()
+ * has asked for the death signal: for a confined agent, the Landlock
+ * scope bwrap cannot apply (clawt_sandbox_enter()) -- the box keeps the
+ * host's network, and with it every abstract unix socket on the
+ * machine.  Runs in the child between fork and exec, so it must be
+ * async-signal-safe.
  */
 static void
-die_with_parent(gpointer user_data)
+enter_sandbox(gpointer user_data)
 {
-    /*
-     * And, for a confined agent, the Landlock scope bwrap cannot apply
-     * (clawt_sandbox_enter()): the box keeps the host's network, and with
-     * it every abstract unix socket on the machine.
-     */
     clawt_sandbox_enter((ClawtSandbox *)user_data);
-
-#if defined(__linux__)
-    prctl(PR_SET_PDEATHSIG, SIGTERM);
-#elif defined(__FreeBSD__)
-    int sig = SIGTERM;
-
-    procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &sig);
-#endif
 }
 
 /*
@@ -543,13 +527,13 @@ clawt_process_runtime_find_libreclaw(const gchar *configured)
  * given the open network instead.
  */
 static gchar *
-resolve_relay(ClawtProcessRuntime *self)
+resolve_relay(const gchar *configured)
 {
     g_autofree gchar *exe_dir = executable_dir();
 
-    if (self->relay != NULL)
-        return g_file_test(self->relay, G_FILE_TEST_IS_EXECUTABLE)
-               ? g_strdup(self->relay) : NULL;
+    if (configured != NULL)
+        return g_file_test(configured, G_FILE_TEST_IS_EXECUTABLE)
+               ? g_strdup(configured) : NULL;
 
     if (exe_dir != NULL) {
         g_autofree gchar *beside = g_build_filename(exe_dir,
@@ -591,37 +575,140 @@ grant_file(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
 }
 
 /*
+ * Everything a start reads from the runtime, copied on the calling
+ * thread, and everything it works out, for that thread to commit.
+ *
+ * The working-out reads files -- libreclaw's location and its text, the
+ * relay's, bwrap on PATH, the realpath of each and the link count of
+ * every bind -- and on a slow disk that is seconds a call.  It used to
+ * happen on the daemon's loop, inside an agent start (VENTURE #599).
+ * Now it happens on a worker against this copy, so nothing the loop
+ * changes meanwhile (a configure for the next start, a stop) is read
+ * half-way, and the two things that belong to the loop -- the broker's
+ * table of tokens and the record of which display sockets are in the box
+ * -- are written back by plan_commit() on it.
+ *
+ * The sandbox is shared rather than copied: the plan holds a reference,
+ * and nothing but the plan touches it until the start lands.  The daemon
+ * builds a new one for each start, so a configure that replaces the
+ * runtime's while this one is in flight replaces the pointer, not the
+ * object being worked on.
+ */
+typedef struct {
+    /* inputs */
+    gchar               *binary;          /* the override, or NULL */
+    gchar               *config_path;
+    gboolean             wants_matrix_glib;
+    ClawtRuntimeNetwork  network;
+    gchar               *gate_socket;
+    gchar               *relay;           /* the override, or NULL */
+    gchar               *broker_socket;   /* NULL: no broker listening */
+    gchar               *agent_id;
+    gchar               *provider;
+    GHashTable          *environment;
+    GHashTable          *display;
+    GStrv                display_binds;
+    GStrv                display_bound;
+    ClawtSandbox        *sandbox;
+
+    /* outputs */
+    GStrv                argv;
+    GStrv                envp;
+    gchar               *token;           /* minted, to register */
+    GPtrArray           *grants;          /* what the token may reach */
+} StartPlan;
+
+static void
+start_plan_free(gpointer data)
+{
+    StartPlan *plan = data;
+
+    if (plan == NULL)
+        return;
+
+    g_free(plan->binary);
+    g_free(plan->config_path);
+    g_free(plan->gate_socket);
+    g_free(plan->relay);
+    g_free(plan->broker_socket);
+    g_free(plan->agent_id);
+    g_free(plan->provider);
+    g_clear_pointer(&plan->environment, g_hash_table_unref);
+    g_clear_pointer(&plan->display, g_hash_table_unref);
+    g_strfreev(plan->display_binds);
+    g_strfreev(plan->display_bound);
+    g_clear_object(&plan->sandbox);
+    g_strfreev(plan->argv);
+    g_strfreev(plan->envp);
+    if (plan->token != NULL)
+        memset(plan->token, 0, strlen(plan->token));
+    g_free(plan->token);
+    g_clear_pointer(&plan->grants, g_ptr_array_unref);
+    g_free(plan);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(StartPlan, start_plan_free)
+
+/* The copy, on the thread that owns the runtime.  Reads no file. */
+static StartPlan *
+start_plan_new(ClawtProcessRuntime *self)
+{
+    ClawtAgentConfig *config =
+        clawt_agent_runtime_get_config(CLAWT_AGENT_RUNTIME(self));
+    StartPlan *plan = g_new0(StartPlan, 1);
+
+    plan->binary = g_strdup(self->binary);
+    plan->config_path = g_strdup(self->config_path);
+    plan->wants_matrix_glib = self->wants_matrix_glib;
+    plan->network = self->network;
+    plan->gate_socket = g_strdup(self->gate_socket);
+    plan->relay = g_strdup(self->relay);
+    if (self->broker != NULL)
+        plan->broker_socket = g_strdup(
+            clawt_egress_broker_get_socket_path(self->broker));
+    if (config != NULL) {
+        plan->agent_id = g_strdup(clawt_agent_config_get_id(config));
+        plan->provider = g_strdup(
+            clawt_agent_config_get_string(config, "model.provider"));
+    }
+    if (self->environment != NULL)
+        plan->environment = g_hash_table_ref(self->environment);
+    if (self->display != NULL)
+        plan->display = g_hash_table_ref(self->display);
+    plan->display_binds = g_strdupv(self->display_binds);
+    plan->display_bound = g_strdupv(self->display_bound);
+    if (self->sandbox != NULL)
+        plan->sandbox = g_object_ref(self->sandbox);
+
+    return plan;
+}
+
+/*
  * The network a gated or closed agent is given: the broker's token in
  * place of each key its CLI can be pointed away from, the proxy
  * variables for the gate, and the relay that makes both reachable from
  * inside a namespace with nothing but loopback in it.
  *
  * Fills @extra (the environment the child will get) and @relay_argv
- * (what goes before libreclaw's own argv).  Fails rather than give the
- * agent an open network: a missing relay, a broker that is not
+ * (what goes before libreclaw's own argv), and leaves the token and its
+ * grants on @plan for plan_commit() to register.  Fails rather than give
+ * the agent an open network: a missing relay, a broker that is not
  * listening while there are keys to broker, or a token that cannot be
  * minted are all refusals.
  */
 static gboolean
-prepare_network(ClawtProcessRuntime  *self,
-                GHashTable          **extra,
-                GPtrArray            *relay_argv,
-                GError              **error)
+prepare_network(StartPlan   *plan,
+                GHashTable **extra,
+                GPtrArray   *relay_argv,
+                GError     **error)
 {
-    ClawtAgentConfig *config =
-        clawt_agent_runtime_get_config(CLAWT_AGENT_RUNTIME(self));
-    const gchar *agent_id =
-        (config != NULL) ? clawt_agent_config_get_id(config) : NULL;
-    const gchar *provider = (config != NULL)
-        ? clawt_agent_config_get_string(config, "model.provider") : NULL;
-    g_autoptr(ClawtEgressBrokerPlan) plan = NULL;
-    g_autofree gchar *token = NULL;
+    g_autoptr(ClawtEgressBrokerPlan) broker_plan = NULL;
     g_autofree gchar *relay = NULL;
     g_autofree gchar *proxy = NULL;
     GHashTable *environment;
     gboolean brokering;
 
-    relay = resolve_relay(self);
+    relay = resolve_relay(plan->relay);
 
     /*
      * Absolute, because the box starts in the workspace: a relative
@@ -645,8 +732,8 @@ prepare_network(ClawtProcessRuntime  *self,
         return FALSE;
     }
 
-    if (self->network == CLAWT_RUNTIME_NETWORK_GATED &&
-        self->gate_socket == NULL) {
+    if (plan->network == CLAWT_RUNTIME_NETWORK_GATED &&
+        plan->gate_socket == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
                             "runtime.network: gated, and the daemon has no "
                             "egress gate for this agent");
@@ -658,14 +745,13 @@ prepare_network(ClawtProcessRuntime  *self,
      * anything to broker at all; a token is minted only when there is,
      * and only then must the broker be listening.
      */
-    plan = clawt_egress_broker_plan(self->environment, provider,
-                                    self->network, NULL);
-    brokering = plan->grants->len > 0;
-    g_clear_pointer(&plan, clawt_egress_broker_plan_free);
+    broker_plan = clawt_egress_broker_plan(plan->environment, plan->provider,
+                                           plan->network, NULL);
+    brokering = broker_plan->grants->len > 0;
+    g_clear_pointer(&broker_plan, clawt_egress_broker_plan_free);
 
     if (brokering) {
-        if (self->broker == NULL || agent_id == NULL ||
-            clawt_egress_broker_get_socket_path(self->broker) == NULL) {
+        if (plan->broker_socket == NULL || plan->agent_id == NULL) {
             g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
                                 "this agent has a provider key to broker, "
                                 "and the daemon's broker is not listening; "
@@ -674,22 +760,18 @@ prepare_network(ClawtProcessRuntime  *self,
             return FALSE;
         }
 
-        token = clawt_egress_broker_mint_token(error);
+        plan->token = clawt_egress_broker_mint_token(error);
 
-        if (token == NULL)
+        if (plan->token == NULL)
             return FALSE;
     }
 
-    plan = clawt_egress_broker_plan(self->environment, provider,
-                                    self->network, token);
-    environment = g_hash_table_ref(plan->environment);
+    broker_plan = clawt_egress_broker_plan(plan->environment, plan->provider,
+                                           plan->network, plan->token);
+    environment = g_hash_table_ref(broker_plan->environment);
 
-    if (brokering) {
-        revoke_broker_token(self);
-        clawt_egress_broker_register(self->broker, agent_id, token,
-                                     plan->grants);
-        self->broker_agent = g_strdup(agent_id);
-    }
+    if (brokering)
+        plan->grants = g_ptr_array_ref(broker_plan->grants);
 
     /*
      * Both spellings of each variable, because CLIs disagree about
@@ -698,7 +780,7 @@ prepare_network(ClawtProcessRuntime  *self,
      * on loopback, from being sent through the proxy -- which would
      * refuse it as this machine.
      */
-    if (self->network == CLAWT_RUNTIME_NETWORK_GATED) {
+    if (plan->network == CLAWT_RUNTIME_NETWORK_GATED) {
         static const gchar *const names[] = {
             "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", NULL
         };
@@ -725,24 +807,22 @@ prepare_network(ClawtProcessRuntime  *self,
                         g_strdup("127.0.0.1,localhost,::1"));
 
     /* The relay, and what it bridges. */
-    grant_file(self->sandbox, relay, FALSE);
+    grant_file(plan->sandbox, relay, FALSE);
     g_ptr_array_add(relay_argv, g_strdup(relay));
 
-    if (self->network == CLAWT_RUNTIME_NETWORK_GATED) {
-        grant_file(self->sandbox, self->gate_socket, TRUE);
+    if (plan->network == CLAWT_RUNTIME_NETWORK_GATED) {
+        grant_file(plan->sandbox, plan->gate_socket, TRUE);
         g_ptr_array_add(relay_argv, g_strdup("--forward"));
         g_ptr_array_add(relay_argv, g_strdup_printf(
-            "127.0.0.1:%d=%s", CLAWT_EGRESS_PROXY_PORT, self->gate_socket));
+            "127.0.0.1:%d=%s", CLAWT_EGRESS_PROXY_PORT, plan->gate_socket));
     }
 
     if (brokering) {
-        const gchar *broker_socket =
-            clawt_egress_broker_get_socket_path(self->broker);
-
-        grant_file(self->sandbox, broker_socket, TRUE);
+        grant_file(plan->sandbox, plan->broker_socket, TRUE);
         g_ptr_array_add(relay_argv, g_strdup("--forward"));
         g_ptr_array_add(relay_argv, g_strdup_printf(
-            "127.0.0.1:%d=%s", CLAWT_EGRESS_BROKER_PORT, broker_socket));
+            "127.0.0.1:%d=%s", CLAWT_EGRESS_BROKER_PORT,
+            plan->broker_socket));
     }
 
     g_ptr_array_add(relay_argv, g_strdup("--"));
@@ -751,11 +831,12 @@ prepare_network(ClawtProcessRuntime  *self,
     return TRUE;
 }
 
-gboolean
-clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
-                              GStrv                *out_argv,
-                              GStrv                *out_environment,
-                              GError              **error)
+/*
+ * Works the plan out: the command and its environment, into @plan's
+ * outputs.  Safe on any thread -- it reads only @plan, and the files.
+ */
+static gboolean
+start_plan_run(StartPlan *plan, GError **error)
 {
     g_autofree gchar *binary = NULL;
     g_auto(GStrv) environment = NULL;
@@ -763,15 +844,8 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
     g_autoptr(GPtrArray) relay_argv = NULL;
     const gchar *argv[4];
 
-    g_return_val_if_fail(CLAWT_IS_PROCESS_RUNTIME(self), FALSE);
-    g_return_val_if_fail(out_argv != NULL, FALSE);
-    g_return_val_if_fail(out_environment != NULL, FALSE);
-
-    *out_argv = NULL;
-    *out_environment = NULL;
-
-    binary = (self->binary != NULL)
-             ? g_strdup(self->binary)
+    binary = (plan->binary != NULL)
+             ? g_strdup(plan->binary)
              : resolve_libreclaw();
 
     if (binary == NULL) {
@@ -784,12 +858,12 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
         return FALSE;
     }
 
-    if (!check_matrix_glib_binary(self, binary, error))
+    if (!check_matrix_glib_binary(plan->wants_matrix_glib, binary, error))
         return FALSE;
 
     argv[0] = binary;
     argv[1] = "-c";
-    argv[2] = self->config_path;
+    argv[2] = plan->config_path;
     argv[3] = NULL;
 
     /*
@@ -799,8 +873,8 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
      * validator shadows an agent that asks for one without the other,
      * and this refuses rather than trusting that it did.
      */
-    if (self->network != CLAWT_RUNTIME_NETWORK_OPEN) {
-        if (self->sandbox == NULL) {
+    if (plan->network != CLAWT_RUNTIME_NETWORK_OPEN) {
+        if (plan->sandbox == NULL) {
             g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
                                 "runtime.network is not open, and only the "
                                 "sandbox (runtime.confine: bwrap) can "
@@ -811,7 +885,7 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
 
         relay_argv = g_ptr_array_new_with_free_func(g_free);
 
-        if (!prepare_network(self, &network_environment, relay_argv, error))
+        if (!prepare_network(plan, &network_environment, relay_argv, error))
             return FALSE;
     }
 
@@ -826,10 +900,10 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
      */
     {
         GHashTable *base = network_environment != NULL ? network_environment
-                                                       : self->environment;
+                                                       : plan->environment;
         g_autoptr(GHashTable) merged = NULL;
 
-        if (self->display != NULL) {
+        if (plan->display != NULL) {
             GHashTableIter iter;
             gpointer key;
             gpointer value;
@@ -842,7 +916,7 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
                     g_hash_table_insert(merged, g_strdup(key),
                                         g_strdup(value));
             }
-            g_hash_table_iter_init(&iter, self->display);
+            g_hash_table_iter_init(&iter, plan->display);
             while (g_hash_table_iter_next(&iter, &key, &value))
                 g_hash_table_insert(merged, g_strdup(key), g_strdup(value));
             base = merged;
@@ -851,9 +925,9 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
         environment = clawt_build_child_environment(base);
     }
 
-    if (self->sandbox == NULL) {
-        *out_argv = g_strdupv((gchar **)argv);
-        *out_environment = g_steal_pointer(&environment);
+    if (plan->sandbox == NULL) {
+        plan->argv = g_strdupv((gchar **)argv);
+        plan->envp = g_steal_pointer(&environment);
         return TRUE;
     }
 
@@ -881,22 +955,20 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
         /*
          * The display's sockets, exactly (0.51.4): last start's out,
          * this start's in.  Done on the sandbox here because only this
-         * start knows which screen is up now.
+         * start knows which screen is up now; plan_commit() records
+         * which are in the box.
          */
         {
             guint d;
 
-            for (d = 0; self->display_bound != NULL &&
-                        self->display_bound[d] != NULL; d++)
-                clawt_sandbox_remove_mount_path(self->sandbox,
-                                                self->display_bound[d]);
-            g_clear_pointer(&self->display_bound, g_strfreev);
-            for (d = 0; self->display_binds != NULL &&
-                        self->display_binds[d] != NULL; d++)
-                clawt_sandbox_add_mount_path(self->sandbox,
-                                             self->display_binds[d], TRUE);
-            if (self->display_binds != NULL)
-                self->display_bound = g_strdupv(self->display_binds);
+            for (d = 0; plan->display_bound != NULL &&
+                        plan->display_bound[d] != NULL; d++)
+                clawt_sandbox_remove_mount_path(plan->sandbox,
+                                                plan->display_bound[d]);
+            for (d = 0; plan->display_binds != NULL &&
+                        plan->display_binds[d] != NULL; d++)
+                clawt_sandbox_add_mount_path(plan->sandbox,
+                                             plan->display_binds[d], TRUE);
         }
 
         /*
@@ -908,17 +980,17 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
          * it twice; one installed under /usr is already there.
          */
         if (real != NULL && !clawt_path_is_within(real, "/usr")) {
-            if (!clawt_sandbox_path_is_allowed(self->sandbox, binary))
-                clawt_sandbox_add_mount_path(self->sandbox, binary, FALSE);
+            if (!clawt_sandbox_path_is_allowed(plan->sandbox, binary))
+                clawt_sandbox_add_mount_path(plan->sandbox, binary, FALSE);
 
-            if (!clawt_sandbox_path_is_allowed(self->sandbox, real))
-                clawt_sandbox_add_mount_path(self->sandbox, real, FALSE);
+            if (!clawt_sandbox_path_is_allowed(plan->sandbox, real))
+                clawt_sandbox_add_mount_path(plan->sandbox, real, FALSE);
 
             /* The name it is run by, when that is a symlink. */
-            clawt_sandbox_add_symlink(self->sandbox, binary);
+            clawt_sandbox_add_symlink(plan->sandbox, binary);
         }
 
-        if (!clawt_sandbox_check_links(self->sandbox, error))
+        if (!clawt_sandbox_check_links(plan->sandbox, error))
             return FALSE;
 
         /*
@@ -934,9 +1006,9 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
 
             g_ptr_array_add(relay_argv, NULL);
             wrapped = clawt_sandbox_wrap_argv(
-                self->sandbox, (const gchar * const *)relay_argv->pdata);
+                plan->sandbox, (const gchar * const *)relay_argv->pdata);
         } else {
-            wrapped = clawt_sandbox_wrap_argv(self->sandbox, argv);
+            wrapped = clawt_sandbox_wrap_argv(plan->sandbox, argv);
         }
 
         /*
@@ -948,62 +1020,95 @@ clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
         g_free(wrapped[0]);
         wrapped[0] = g_steal_pointer(&bwrap);
 
-        *out_argv = wrapped;
-        *out_environment = clawt_sandbox_wrap_environment(
-            self->sandbox, (const gchar * const *)environment);
+        plan->argv = wrapped;
+        plan->envp = clawt_sandbox_wrap_environment(
+            plan->sandbox, (const gchar * const *)environment);
     }
 
     return TRUE;
 }
 
-static gboolean
-process_runtime_start(ClawtAgentRuntime *runtime, GError **error)
+/*
+ * What a worked-out plan changes on the runtime, on the thread that
+ * owns it: the token registered with the broker (whose tables are the
+ * loop's), and the display sockets the box now holds.
+ */
+static void
+start_plan_commit(ClawtProcessRuntime *self, StartPlan *plan)
 {
-    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
-    g_autoptr(GSubprocessLauncher) launcher = NULL;
-    g_auto(GStrv) argv = NULL;
-    g_auto(GStrv) environment = NULL;
-
-    if (self->running) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
-                            "the agent is already running");
-        return FALSE;
+    if (plan->sandbox != NULL) {
+        g_clear_pointer(&self->display_bound, g_strfreev);
+        if (plan->display_binds != NULL)
+            self->display_bound = g_strdupv(plan->display_binds);
     }
 
-    if (!clawt_process_runtime_prepare(self, &argv, &environment, error))
-        return FALSE;
-
-    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                         G_SUBPROCESS_FLAGS_STDERR_MERGE);
-
-    /*
-     * The daemon's own environment is discarded rather than extended:
-     * the launcher gets exactly what prepare() built, which is the
-     * allowlist, the agent's own variables, and under a sandbox the
-     * TMPDIR, HOME and XDG_* the sandbox owns.
-     */
-    g_subprocess_launcher_set_environ(launcher, environment);
-    g_subprocess_launcher_set_child_setup(launcher, die_with_parent,
-                                          self->sandbox, NULL);
-
-    /*
-     * The previous one is released first.  Every restart overwrote this
-     * field while it still held the last run's GSubprocess, so a
-     * long-lived agent that occasionally crashes leaked one per cycle.
-     */
-    g_clear_object(&self->process);
-    g_mutex_lock(&self->exit_lock);
-    self->exited = FALSE;
-    g_mutex_unlock(&self->exit_lock);
-    self->process = g_subprocess_launcher_spawnv(
-        launcher, (const gchar * const *)argv, error);
-    if (self->process == NULL) {
+    if (plan->token != NULL && self->broker != NULL &&
+        plan->agent_id != NULL) {
         revoke_broker_token(self);
-        g_prefix_error(error, "starting %s: ", argv[0]);
-        return FALSE;
+        clawt_egress_broker_register(self->broker, plan->agent_id,
+                                     plan->token, plan->grants);
+        self->broker_agent = g_strdup(plan->agent_id);
     }
+}
 
-    self->confined = (self->sandbox != NULL);
+gboolean
+clawt_process_runtime_prepare(ClawtProcessRuntime  *self,
+                              GStrv                *out_argv,
+                              GStrv                *out_environment,
+                              GError              **error)
+{
+    g_autoptr(StartPlan) plan = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_PROCESS_RUNTIME(self), FALSE);
+    g_return_val_if_fail(out_argv != NULL, FALSE);
+    g_return_val_if_fail(out_environment != NULL, FALSE);
+
+    *out_argv = NULL;
+    *out_environment = NULL;
+
+    plan = start_plan_new(self);
+
+    if (!start_plan_run(plan, error))
+        return FALSE;
+
+    start_plan_commit(self, plan);
+
+    *out_argv = g_steal_pointer(&plan->argv);
+    *out_environment = g_steal_pointer(&plan->envp);
+
+    return TRUE;
+}
+
+/*
+ * The launcher for a worked-out plan.  The daemon's own environment is
+ * discarded rather than extended: the launcher gets exactly what the plan
+ * built, which is the allowlist, the agent's own variables, and under a
+ * sandbox the TMPDIR, HOME and XDG_* the sandbox owns.  The death signal
+ * is asked for by clawt_display_spawn_lasting_full(), which forks.
+ */
+static GSubprocessLauncher *
+plan_launcher(StartPlan *plan)
+{
+    GSubprocessLauncher *launcher =
+        g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                  G_SUBPROCESS_FLAGS_STDERR_MERGE);
+
+    g_subprocess_launcher_set_environ(launcher, plan->envp);
+
+    return launcher;
+}
+
+/*
+ * The child is ours: read it, wait for it.  On the context the runtime
+ * reads its children on, which a stop iterates.
+ */
+static void
+adopt_child(ClawtProcessRuntime *self, GSubprocess *process,
+            gboolean confined)
+{
+    g_clear_object(&self->process);
+    self->process = process;
+    self->confined = confined;
     self->payload = 0;
     self->running = TRUE;
     g_clear_object(&self->cancellable);
@@ -1028,13 +1133,234 @@ process_runtime_start(ClawtAgentRuntime *runtime, GError **error)
         }
     }
 
-    g_clear_pointer(&self->context, g_main_context_unref);
-    self->context = g_main_context_ref_thread_default();
-
     g_subprocess_wait_async(self->process, NULL, on_process_exited,
                             g_object_ref(self));
+}
+
+/* Clears the record of the last child before a new one is made. */
+static void
+forget_last_child(ClawtProcessRuntime *self)
+{
+    /*
+     * The previous one is released first.  Every restart overwrote this
+     * field while it still held the last run's GSubprocess, so a
+     * long-lived agent that occasionally crashes leaked one per cycle.
+     */
+    g_clear_object(&self->process);
+    g_mutex_lock(&self->exit_lock);
+    self->exited = FALSE;
+    g_mutex_unlock(&self->exit_lock);
+}
+
+static gboolean
+process_runtime_start(ClawtAgentRuntime *runtime, GError **error)
+{
+    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+    g_autoptr(StartPlan) plan = NULL;
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    GSubprocess *process;
+
+    if (self->running) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                            "the agent is already running");
+        return FALSE;
+    }
+
+    /*
+     * The waiting form, for a caller that has nothing else to serve
+     * (clawt_daemon_start_agent() in-process, a test).  The daemon's own
+     * starts and the restart policy use start_async, below.
+     */
+    plan = start_plan_new(self);
+
+    if (!start_plan_run(plan, error))
+        return FALSE;
+
+    start_plan_commit(self, plan);
+    launcher = plan_launcher(plan);
+
+    g_clear_pointer(&self->context, g_main_context_unref);
+    self->context = g_main_context_ref_thread_default();
+    forget_last_child(self);
+
+    process = clawt_display_spawn_lasting_full(
+        launcher, (const gchar * const *)plan->argv, enter_sandbox,
+        plan->sandbox, error);
+    if (process == NULL) {
+        revoke_broker_token(self);
+        g_prefix_error(error, "starting %s: ", plan->argv[0]);
+        return FALSE;
+    }
+
+    adopt_child(self, process, plan->sandbox != NULL);
 
     return TRUE;
+}
+
+/* ── Starting without holding the loop (VENTURE #599) ────────────── */
+
+/* The plan, worked out on a pool thread. */
+static void
+start_plan_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+    GError *error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    if (start_plan_run(data, &error))
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_error(task, error);
+}
+
+/* Ends the start, whichever way, and lets a waiting stop go on. */
+static void
+start_landed(ClawtProcessRuntime *self, GTask *task, GError *error)
+{
+    g_clear_object(&self->start_task);
+
+    if (error != NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+/* Forked, on the spawn thread; back here on the runtime's context. */
+static void
+on_child_spawned(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtProcessRuntime *self = g_task_get_source_object(task);
+    StartPlan *plan = g_task_get_task_data(task);
+    GError *error = NULL;
+    GSubprocess *process;
+
+    (void)source;
+
+    process = clawt_display_spawn_lasting_finish(result, &error);
+
+    if (process == NULL) {
+        revoke_broker_token(self);
+        g_prefix_error(&error, "starting %s: ", plan->argv[0]);
+        start_landed(self, task, error);
+        return;
+    }
+
+    adopt_child(self, process, plan->sandbox != NULL);
+
+    /*
+     * A stop that could not wait for this start asked for it to be
+     * undone.  The child is adopted first so its exit is seen and
+     * reported -- the stop is what made it, so not as a crash -- and
+     * then told to go.
+     */
+    if (self->start_abandoned) {
+        g_subprocess_send_signal(process, SIGTERM);
+        start_landed(self, task, g_error_new_literal(
+            CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+            "the agent was stopped while it was starting"));
+        return;
+    }
+
+    start_landed(self, task, NULL);
+}
+
+/* The plan is worked out: committed here, then forked over there. */
+static void
+on_plan_ready(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(source);
+    StartPlan *plan = g_task_get_task_data(task);
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    GCancellable *cancellable;
+    GError *error = NULL;
+
+    if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+        start_landed(self, task, error);
+        return;
+    }
+
+    if (self->start_abandoned) {
+        start_landed(self, task, g_error_new_literal(
+            CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+            "the agent was stopped while it was starting"));
+        return;
+    }
+
+    start_plan_commit(self, plan);
+    launcher = plan_launcher(plan);
+    forget_last_child(self);
+
+    /*
+     * Forked on the thread that lasts as long as the process: the
+     * death signal follows the forking *thread*, and one from the pool
+     * would SIGTERM libreclaw when that thread was retired.
+     */
+    /*
+     * The cancellable read before the task is handed over: the order a
+     * call's arguments are evaluated in is unspecified, and gcc steals
+     * the pointer first.
+     */
+    cancellable = g_task_get_cancellable(task);
+    clawt_display_spawn_lasting_async(launcher,
+                                      (const gchar * const *)plan->argv,
+                                      enter_sandbox, plan->sandbox,
+                                      cancellable, on_child_spawned,
+                                      g_steal_pointer(&task));
+}
+
+static void
+process_runtime_start_async(ClawtAgentRuntime   *runtime,
+                            GCancellable        *cancellable,
+                            GAsyncReadyCallback  callback,
+                            gpointer             user_data)
+{
+    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+    g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+                                       user_data);
+    g_autoptr(GTask) planning = NULL;
+
+    g_task_set_source_tag(task, process_runtime_start_async);
+
+    if (self->running || self->start_task != NULL) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                                "the agent is already running");
+        return;
+    }
+
+    g_task_set_task_data(task, start_plan_new(self), start_plan_free);
+
+    /*
+     * The context the child is read on and a stop iterates: this one,
+     * the caller's, which is the one the task completes on.
+     */
+    g_clear_pointer(&self->context, g_main_context_unref);
+    self->context = g_main_context_ref_thread_default();
+    self->start_abandoned = FALSE;
+    self->start_task = g_object_ref(task);
+
+    /*
+     * The plan is worked out on a pool thread: it ends there, and
+     * nothing is forked from it.  The plan is the start's, lent.
+     */
+    planning = g_task_new(self, cancellable, on_plan_ready,
+                          g_steal_pointer(&task));
+    g_task_set_task_data(planning, g_task_get_task_data(self->start_task),
+                         NULL);
+    g_task_run_in_thread(planning, start_plan_thread);
+}
+
+static gboolean
+process_runtime_start_finish(ClawtAgentRuntime  *runtime,
+                             GAsyncResult       *result,
+                             GError            **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, runtime), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 gboolean
@@ -1144,10 +1470,80 @@ wait_for_exit(ClawtProcessRuntime *self, gint64 budget_usec)
     return exited;
 }
 
+/*
+ * Waits up to @budget_usec for an asynchronous start to land, inside
+ * GLib like wait_for_exit(): its last two steps are dispatched on the
+ * runtime's context.  Returns whether it landed.  A thread that cannot
+ * own that context cannot dispatch them, and does not wait.
+ */
+static gboolean
+wait_for_start(ClawtProcessRuntime *self, gint64 budget_usec)
+{
+    GMainContext *context = self->context;
+    gint64 deadline = g_get_monotonic_time() + budget_usec;
+    GSource *ceiling = NULL;
+    gboolean fired = FALSE;
+
+    if (self->start_task == NULL)
+        return TRUE;
+
+    if (context == NULL)
+        context = g_main_context_default();
+
+    if (!g_main_context_acquire(context))
+        return FALSE;
+
+    while (self->start_task != NULL) {
+        gint64 left = deadline - g_get_monotonic_time();
+
+        if (left <= 0)
+            break;
+
+        if (ceiling == NULL || fired) {
+            if (ceiling != NULL) {
+                g_source_destroy(ceiling);
+                g_source_unref(ceiling);
+            }
+            fired = FALSE;
+            ceiling = g_timeout_source_new((guint)MAX((left + 999) / 1000, 1));
+            g_source_set_callback(ceiling, on_wait_ceiling, &fired, NULL);
+            g_source_attach(ceiling, context);
+        }
+
+        g_main_context_iteration(context, TRUE);
+    }
+
+    if (ceiling != NULL) {
+        g_source_destroy(ceiling);
+        g_source_unref(ceiling);
+    }
+    g_main_context_release(context);
+
+    return self->start_task == NULL;
+}
+
 static void
 process_runtime_stop(ClawtAgentRuntime *runtime)
 {
     ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+
+    /*
+     * A start still on its way is waited for, then stopped like any
+     * other child (VENTURE #599).  Returning at once would let it land
+     * afterwards and fork a libreclaw for an agent somebody had just
+     * stopped -- and `agent restart`, a stop and then a start, would
+     * have the second start refused as already running.  Bounded by the
+     * same grace as the child's exit: a plan stuck on a sick disk is
+     * told to undo itself when it lands, and its exit, under `stopping`,
+     * is not taken for a crash.
+     */
+    if (self->start_task != NULL && !wait_for_start(self, STOP_GRACE_USEC)) {
+        g_warning("agent runtime: a start was still on its way after %d "
+                  "seconds; it will be stopped when it lands",
+                  (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
+        self->start_abandoned = TRUE;
+        return;
+    }
 
     /*
      * The reads are NOT cancelled here.  Whatever the child says on its way
@@ -1529,6 +1925,8 @@ clawt_process_runtime_class_init(ClawtProcessRuntimeClass *klass)
     runtime_class->get_pid = process_runtime_get_pid;
     runtime_class->get_caps = process_runtime_get_caps;
     runtime_class->interrupt = process_runtime_interrupt;
+    runtime_class->start_async = process_runtime_start_async;
+    runtime_class->start_finish = process_runtime_start_finish;
 }
 
 static void

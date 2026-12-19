@@ -7601,18 +7601,35 @@ process_runtime_configure(ClawtDaemon *self, ClawtAgent *agent,
  * launching it the main loop has run, which is the whole point, and a
  * client is free to have removed it in the meantime.
  */
-static gboolean
-start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
-                   const LaunchSecrets *secrets,
-                   const gchar *config_path, GError **error)
+/*
+ * Everything a launch does before the process itself, on the main
+ * context: the runtime built or reconfigured from the configuration as
+ * it stands.  Returns the agent, or NULL with @error set; *@busy is set
+ * instead when a start of this agent is already on its way, which
+ * leaves its runtime alone -- the in-flight start works from a copy,
+ * and reconfiguring under it would describe a child it is not making.
+ */
+static ClawtAgent *
+start_agent_launch_prepare(ClawtDaemon *self, const gchar *agent_id,
+                           const LaunchSecrets *secrets,
+                           const gchar *config_path, gboolean *busy,
+                           GError **error)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
     ClawtAgentConfig *config;
 
+    *busy = FALSE;
+
     if (agent == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                     "there is no agent called '%s'", agent_id);
-        return FALSE;
+        return NULL;
+    }
+
+    if (clawt_agent_get_runtime(agent) != NULL &&
+        clawt_agent_runtime_is_starting(clawt_agent_get_runtime(agent))) {
+        *busy = TRUE;
+        return agent;
     }
 
     config = clawt_agent_get_config(agent);
@@ -7644,7 +7661,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
             !process_runtime_configure(self, agent,
                                        CLAWT_PROCESS_RUNTIME(runtime),
                                        secrets, error))
-            return FALSE;
+            return NULL;
 
         if (built != NULL)
             clawt_agent_set_runtime(agent, built);
@@ -7755,7 +7772,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
 
             clawt_agent_mark_shadow(agent, why->message);
             g_propagate_error(error, g_steal_pointer(&why));
-            return FALSE;
+            return NULL;
         }
     }
 
@@ -7793,7 +7810,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
                                                                &why)) {
                 clawt_agent_set_error(agent, why->message);
                 g_propagate_error(error, g_steal_pointer(&why));
-                return FALSE;
+                return NULL;
             }
 
             sandbox = clawt_agent_confine_build(
@@ -7805,7 +7822,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
             if (sandbox == NULL) {
                 clawt_agent_set_error(agent, why->message);
                 g_propagate_error(error, g_steal_pointer(&why));
-                return FALSE;
+                return NULL;
             }
         }
 
@@ -7823,18 +7840,131 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
                                                    &why)) {
                 clawt_agent_set_error(agent, why->message);
                 g_propagate_error(error, g_steal_pointer(&why));
-                return FALSE;
+                return NULL;
             }
         }
     }
 
 	prime_agent_usage(self, agent_id);
+
+    return agent;
+}
+
+static gboolean
+start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
+                   const LaunchSecrets *secrets,
+                   const gchar *config_path, GError **error)
+{
+    ClawtAgent *agent;
+    gboolean busy = FALSE;
+
+    agent = start_agent_launch_prepare(self, agent_id, secrets, config_path,
+                                       &busy, error);
+    if (agent == NULL)
+        return FALSE;
+
+    /*
+     * A start already on its way answers for this one, as
+     * clawt_agent_start() answers for an agent that is STARTING.
+     */
+    if (busy)
+        return TRUE;
+
     if (!clawt_agent_start(agent, error))
         return FALSE;
 
     clawt_event_bus_emit(self->bus, "agent.started", agent_id);
 
     return TRUE;
+}
+
+/* A launch that answers later (VENTURE #599). */
+typedef void (*LaunchDone)(ClawtDaemon  *self,
+                           const gchar  *agent_id,
+                           GError       *error,
+                           gpointer      data);
+
+typedef struct {
+    ClawtDaemon *daemon;
+    gchar       *agent_id;
+    LaunchDone   done;
+    gpointer     data;
+} LaunchJob;
+
+static void
+on_agent_launched(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    LaunchJob *job = user_data;
+    GError *error = NULL;
+
+    if (clawt_agent_start_finish(CLAWT_AGENT(source), result, &error))
+        clawt_event_bus_emit(job->daemon->bus, "agent.started",
+                             job->agent_id);
+    else if (job->daemon->incidents != NULL)
+        clawt_incident_desk_note_unstartable(job->daemon->incidents,
+                                             job->agent_id, error->message);
+
+    job->done(job->daemon, job->agent_id, error, job->data);
+
+    g_object_unref(job->daemon);
+    g_free(job->agent_id);
+    g_free(job);
+}
+
+/*
+ * start_agent_launch_reporting(), without holding the loop while the
+ * process is resolved and forked: the agent's runtime does that on other
+ * threads and answers here.  @done gets the error, if any (transfer
+ * full), on the main context -- before this returns when the refusal is
+ * made here.
+ */
+static void
+start_agent_launch_reporting_async(ClawtDaemon *self, const gchar *agent_id,
+                                   const LaunchSecrets *secrets,
+                                   const gchar *config_path,
+                                   LaunchDone done, gpointer data)
+{
+    LaunchJob *job;
+    ClawtAgent *agent;
+    GError *error = NULL;
+    gboolean busy = FALSE;
+
+    agent = start_agent_launch_prepare(self, agent_id, secrets, config_path,
+                                       &busy, &error);
+
+    if (agent == NULL) {
+        if (self->incidents != NULL)
+            clawt_incident_desk_note_unstartable(self->incidents, agent_id,
+                                                 error->message);
+        done(self, agent_id, error, data);
+        return;
+    }
+
+    /*
+     * Already on its way: that start reports itself.  This one has
+     * nothing to add, which is what a second start of a starting agent
+     * has always answered.
+     */
+    if (busy) {
+        done(self, agent_id, NULL, data);
+        return;
+    }
+
+    job = g_new0(LaunchJob, 1);
+    job->daemon = g_object_ref(self);
+    job->agent_id = g_strdup(agent_id);
+    job->done = done;
+    job->data = data;
+
+    /*
+     * The daemon's context, pushed: a task made here is completed on the
+     * thread-default context, and dispatching a source pushes nothing.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    clawt_agent_start_async(agent, NULL, on_agent_launched, job);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
 }
 
 /*
@@ -8077,6 +8207,46 @@ start_agent_job_failed(StartAgentJob *job, GError *error)
 }
 
 /*
+ * The start is over, whichever way: whoever asked is told, and the fleet
+ * moves on to its next agent.
+ */
+static void
+start_agent_job_finish(ClawtDaemon *self, StartAgentJob *job,
+                       GSourceFunc done)
+{
+    if (job->then != NULL)
+        job->then(self, job->agent_id, job->error, job->then_data);
+
+    if (done != NULL)
+        done(self);
+}
+
+/* What the asynchronous launch needs to finish the job it belongs to. */
+typedef struct {
+    GTask       *task;   /* the start's, holding the job */
+    GSourceFunc  done;
+} LaunchTail;
+
+/* The process is launched, or is not: the end of an asynchronous start. */
+static void
+on_start_agent_launched(ClawtDaemon *self, const gchar *agent_id,
+                        GError *error, gpointer data)
+{
+    LaunchTail *tail = data;
+    StartAgentJob *job = g_task_get_task_data(tail->task);
+
+    (void)agent_id;
+
+    if (error != NULL)
+        start_agent_job_failed(job, error);
+
+    start_agent_job_finish(self, job, tail->done);
+
+    g_object_unref(tail->task);
+    g_free(tail);
+}
+
+/*
  * Back on the main thread, whichever way the computer went.
  */
 static void
@@ -8102,22 +8272,25 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
             start_agent_job_failed(job, reported);
         }
     } else if (job->prepared) {
-        GError *launch_error = NULL;
-
         LaunchSecrets secrets = { job->credentials, job->credential_error };
+        LaunchTail *tail = g_new0(LaunchTail, 1);
 
-        if (!start_agent_launch_reporting(self, job->agent_id,
-                                          job->credential_refs != NULL
-                                              ? &secrets : NULL,
-                                          job->config_path, &launch_error))
-            start_agent_job_failed(job, launch_error);
+        /*
+         * The launch answers later (VENTURE #599): the process is
+         * resolved and forked off this loop, and the job -- held by
+         * the task -- is finished when it has been.
+         */
+        tail->task = g_object_ref(G_TASK(result));
+        tail->done = done;
+        start_agent_launch_reporting_async(self, job->agent_id,
+                                           job->credential_refs != NULL
+                                               ? &secrets : NULL,
+                                           job->config_path,
+                                           on_start_agent_launched, tail);
+        return;
     }
 
-    if (job->then != NULL)
-        job->then(self, job->agent_id, job->error, job->then_data);
-
-    if (done != NULL)
-        done(self);
+    start_agent_job_finish(self, job, done);
 }
 
 /*

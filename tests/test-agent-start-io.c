@@ -16,6 +16,13 @@
  *  - the connect() that asks whether gowl is answering;
  *  - and a stop's 50 ms g_usleep() between polls for the child's exit.
  *
+ * And then the process itself (VENTURE #599): libreclaw looked up on
+ * PATH with access(2), and the fork, both on the main context -- for an
+ * ordinary start and for the restart policy's, which runs from a timer
+ * on the same loop.  access(2) and fork(2) are held the same way, and a
+ * stop made while a start is still on its way must still leave nothing
+ * running.
+ *
  * Each is made slow here by interposing the call it ends in -- bind(2),
  * mkdir(2), open(2), realpath(3), connect(2) -- for the test's own paths
  * only, so the code under test is untouched.  Every case asserts two
@@ -47,6 +54,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -61,6 +69,8 @@ typedef enum {
     SLOW_OPEN,
     SLOW_REALPATH,
     SLOW_CONNECT,
+    SLOW_ACCESS,
+    SLOW_FORK,
     SLOW_KINDS
 } SlowKind;
 
@@ -251,6 +261,36 @@ open64(const char *path, int flags, ...)
     return open_through("open64", path, flags, mode);
 }
 
+int
+access(const char *path, int mode)
+{
+    static int (*real)(const char *, int) = NULL;
+
+    if (real == NULL)
+        real = (int (*)(const char *, int))dlsym(RTLD_NEXT, "access");
+
+    maybe_slow(SLOW_ACCESS, path);
+
+    return real(path, mode);
+}
+
+/*
+ * Every fork while armed: a fork has no path, so the match is "" and
+ * anything matches it.  Held in the parent, before the child exists.
+ */
+pid_t
+fork(void)
+{
+    static pid_t (*real)(void) = NULL;
+
+    if (real == NULL)
+        real = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+
+    maybe_slow(SLOW_FORK, "");
+
+    return real();
+}
+
 /* g_usleep() is nanosleep(2); a loop waiting in GLib is in poll(2). */
 int
 nanosleep(const struct timespec *request, struct timespec *remaining)
@@ -316,6 +356,15 @@ typedef struct {
     GMainContext *context;
     gboolean      started;
     gboolean      failed;
+
+    /*
+     * Set before fixture_setup(): libreclaw is found on PATH rather than
+     * named in the config, and the runtime block gets @runtime's lines
+     * (indented six spaces) instead of `restart: never`.
+     */
+    gboolean      on_path;
+    const gchar  *runtime;
+    gchar        *old_path;
 } Fixture;
 
 /*
@@ -336,6 +385,26 @@ fixture_setup(Fixture *fixture, const gchar *computer, const gchar *env)
     fixture->config_path = g_build_filename(fixture->dir, "config.yaml",
                                             NULL);
 
+    /*
+     * A directory of its own at the front of PATH, holding the fake as
+     * `libreclaw`: the lookup's access(2) calls are then the test's to
+     * hold.  Nothing beside the test binary or in its build tree is
+     * called libreclaw, so PATH is where the lookup ends up.
+     */
+    if (fixture->on_path) {
+        g_autofree gchar *bin = g_build_filename(fixture->dir, "bin", NULL);
+        g_autofree gchar *link = g_build_filename(bin, "libreclaw", NULL);
+        g_autofree gchar *path = NULL;
+
+        g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+        g_assert_cmpint(symlink(binary, link), ==, 0);
+        fixture->old_path = g_strdup(g_getenv("PATH"));
+        path = g_strdup_printf("%s:%s", bin,
+                               fixture->old_path != NULL
+                                   ? fixture->old_path : "/usr/bin:/bin");
+        g_setenv("PATH", path, TRUE);
+    }
+
     yaml = g_strdup_printf(
         "daemon:\n"
         "  tailscale: false\n"
@@ -347,7 +416,7 @@ fixture_setup(Fixture *fixture, const gchar *computer, const gchar *env)
         "defaults:\n"
         "  workspace_root: \"%s/agents\"\n"
         "  exchange_dir: \"%s/exchange\"\n"
-        "  libreclaw_binary: \"%s\"\n"
+        "%s%s%s"
         "memories:\n"
         "  operator_profile: true\n"
         "agents:\n"
@@ -357,12 +426,18 @@ fixture_setup(Fixture *fixture, const gchar *computer, const gchar *env)
         "%s"
         "    runtime:\n"
         "      autostart: false\n"
-        "      restart: never\n"
+        "%s"
         "    computer:\n"
         "%s",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-        fixture->dir, fixture->dir, fixture->dir, binary,
-        env != NULL ? env : "", computer);
+        fixture->dir, fixture->dir, fixture->dir,
+        fixture->on_path ? "" : "  libreclaw_binary: \"",
+        fixture->on_path ? "" : binary,
+        fixture->on_path ? "" : "\"\n",
+        env != NULL ? env : "",
+        fixture->runtime != NULL ? fixture->runtime
+                                 : "      restart: never\n",
+        computer);
 
     g_file_set_contents(fixture->config_path, yaml, -1, &error);
     g_assert_no_error(error);
@@ -395,6 +470,14 @@ fixture_teardown(Fixture *fixture)
     clawt_test_remove_tree(fixture->dir);
     g_free(fixture->dir);
     g_free(fixture->config_path);
+
+    if (fixture->on_path) {
+        if (fixture->old_path != NULL)
+            g_setenv("PATH", fixture->old_path, TRUE);
+        else
+            g_unsetenv("PATH");
+        g_clear_pointer(&fixture->old_path, g_free);
+    }
 }
 
 static void
@@ -744,6 +827,165 @@ test_stop_wait(void)
     fixture_teardown(&fixture);
 }
 
+/* ── 7. Finding libreclaw ────────────────────────────────────────── */
+
+static void
+test_libreclaw_lookup(void)
+{
+    Fixture fixture = { 0 };
+    Ticker ticker;
+    g_autofree gchar *bin = NULL;
+    ClawtAgent *agent;
+
+    fixture.on_path = TRUE;
+    fixture_setup(&fixture, "      type: none\n", NULL);
+
+    bin = g_build_filename(fixture.dir, "bin", NULL);
+    slow_arm(SLOW_ACCESS, bin, HELD_MS);
+
+    start_worker(&fixture, &ticker);
+
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_ACCESS].calls), >=, 1);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_ACCESS].main_calls), ==, 0);
+    g_assert_cmpint(ticker.longest_gap, <, LOOP_GAP_MAX_USEC);
+
+    /* Found there, and running. */
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+    g_assert_true(clawt_agent_runtime_is_alive(
+        clawt_agent_get_runtime(agent)));
+
+    clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE);
+    fixture_teardown(&fixture);
+}
+
+/* ── 8. The fork ─────────────────────────────────────────────────── */
+
+static void
+test_spawn(void)
+{
+    Fixture fixture = { 0 };
+    Ticker ticker;
+    ClawtAgent *agent;
+
+    fixture_setup(&fixture, "      type: none\n", NULL);
+    slow_arm(SLOW_FORK, "", HELD_MS);
+
+    start_worker(&fixture, &ticker);
+
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_FORK].calls), >=, 1);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_FORK].main_calls), ==, 0);
+    g_assert_cmpint(ticker.longest_gap, <, LOOP_GAP_MAX_USEC);
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+    g_assert_true(clawt_agent_runtime_is_alive(
+        clawt_agent_get_runtime(agent)));
+
+    clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE);
+    fixture_teardown(&fixture);
+}
+
+/* ── 9. The restart policy's start ───────────────────────────────── */
+
+static void
+test_restart(void)
+{
+    Fixture fixture = { 0 };
+    Ticker ticker;
+    ClawtAgent *agent;
+    ClawtAgentRuntime *runtime;
+    gint64 deadline;
+
+    /*
+     * Told to go once up, which under `always` is a restart a second
+     * later, from a timer on the daemon's loop.  SIGTERM rather than
+     * SIGKILL, so the fake takes its own sleep with it.
+     */
+    fixture.runtime = "      restart: always\n"
+                      "      backoff_seconds: 1\n"
+                      "      max_restarts: 3\n";
+    fixture_setup(&fixture, "      type: none\n", NULL);
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+    start_worker(&fixture, &ticker);
+    runtime = clawt_agent_get_runtime(agent);
+    g_assert_cmpint(clawt_agent_runtime_get_pid(runtime), >, 0);
+    g_assert_cmpint(kill(clawt_agent_runtime_get_pid(runtime), SIGTERM), ==,
+                    0);
+
+    slow_arm(SLOW_FORK, "", HELD_MS);
+    ticker_start(&ticker, fixture.context);
+
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (clawt_agent_runtime_get_restarts(runtime) < 1) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    ticker_stop(&ticker);
+
+    g_test_message("restarted: %u ticks, longest gap %" G_GINT64_FORMAT
+                   " ms", ticker.ticks, ticker.longest_gap / 1000);
+
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_FORK].calls), >=, 1);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_FORK].main_calls), ==, 0);
+    g_assert_cmpint(ticker.longest_gap, <, LOOP_GAP_MAX_USEC);
+
+    clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE);
+    fixture_teardown(&fixture);
+}
+
+/* ── 10. A stop while the start is on its way ────────────────────── */
+
+static void
+test_stop_while_starting(void)
+{
+    Fixture fixture = { 0 };
+    Ticker ticker;
+    ClawtAgent *agent;
+    ClawtAgentRuntime *runtime;
+    gint64 deadline;
+
+    fixture_setup(&fixture, "      type: none\n", NULL);
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+
+    /* Held at the fork, which is the last step before a child exists. */
+    slow_arm(SLOW_FORK, "", HELD_MS);
+    clawt_daemon_start_agent_then(fixture.daemon, "worker", on_started,
+                                  &fixture, NULL);
+
+    /* the ticker wakes the iteration; the fork is on another thread */
+    ticker_start(&ticker, fixture.context);
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (g_atomic_int_get(&slow[SLOW_FORK].calls) < 1) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    ticker_stop(&ticker);
+
+    runtime = clawt_agent_get_runtime(agent);
+    g_assert_nonnull(runtime);
+    g_assert_true(clawt_agent_runtime_is_starting(runtime));
+
+    /* The stop waits the start out, then stops what it made. */
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "worker", FALSE));
+    slow_disarm_all();
+
+    g_assert_false(clawt_agent_runtime_is_starting(runtime));
+    g_assert_false(clawt_agent_runtime_is_alive(runtime));
+    g_assert_cmpint(clawt_agent_get_state(agent), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+
+    /* And whoever asked for the start was answered. */
+    while (!fixture.started) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -763,6 +1005,14 @@ main(int argc, char **argv)
                     test_gowl_probe);
     g_test_add_func("/agent-start-io/stop-wait-keeps-the-loop-turning",
                     test_stop_wait);
+    g_test_add_func("/agent-start-io/libreclaw-lookup-keeps-the-loop-turning",
+                    test_libreclaw_lookup);
+    g_test_add_func("/agent-start-io/spawn-keeps-the-loop-turning",
+                    test_spawn);
+    g_test_add_func("/agent-start-io/restart-keeps-the-loop-turning",
+                    test_restart);
+    g_test_add_func("/agent-start-io/stop-while-starting-leaves-nothing",
+                    test_stop_while_starting);
 
     return g_test_run();
 }
