@@ -17065,6 +17065,17 @@ clawt_daemon_dispose(GObject *object)
     clawt_daemon_stop(self);
     release_components(self);
 
+    /*
+     * Releasing the components ends a running rehearsal and its copies,
+     * which queues their purge on the store writer -- a job that reads
+     * this daemon.  Stop flushed the writer before that, so the purge
+     * ran after finalize on a loaded machine and crashed in g_object_ref()
+     * (rehearsal /sec/9-checkout-no-hardlinks, two runs in three).  The
+     * writer cannot wait for itself, and nothing on it drops a daemon.
+     */
+    if (!clawt_store_writer_is_current())
+        clawt_store_writer_flush();
+
     G_OBJECT_CLASS(clawt_daemon_parent_class)->dispose(object);
 }
 
