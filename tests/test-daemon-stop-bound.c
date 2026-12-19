@@ -14,12 +14,17 @@
  * order, not time: run() must come back while the gate is still shut.
  * A watchdog opens the gate after thirty seconds, so an unbounded stop
  * fails the assertion rather than hanging the run.
+ *
+ * VENTURE #728: the usage ledger's tags have a writer of their own, and
+ * its flush in the stop stayed unbounded.  The same, with that writer
+ * held on a gate before its tag.
  */
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-store-writer.h"
+#include "usage/clawt-usage-private.h"
 
 #include <string.h>
 
@@ -96,6 +101,50 @@ jam_and_quit(
 	return G_SOURCE_REMOVE;
 }
 
+/* The ledger's writer, held the same way before its tag (#728). */
+static void
+gate_ledger_hook(
+	gpointer tag,
+	gpointer data
+){
+	(void)tag;
+	gate_job(data);
+}
+
+typedef struct {
+	ClawtDaemon *daemon;
+	Gate        *gate;
+	gchar       *ledger_path;
+} LedgerQuit;
+
+/* On the serving loop: jam the ledger's writer, then ask for the stop. */
+static gboolean
+jam_ledger_and_quit(
+	gpointer data
+){
+	LedgerQuit *quit = data;
+	g_autoptr(ClawtUsageOrigin) origin =
+		clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_OPERATOR, NULL);
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	clawt_usage_ledger_set_write_hook(gate_ledger_hook, quit->gate);
+	clawt_usage_ledger_record_queued(quit->ledger_path, 1,
+	                                 g_get_real_time() / G_USEC_PER_SEC,
+	                                 NULL, origin);
+
+	g_mutex_lock(&quit->gate->lock);
+	while (!quit->gate->entered)
+		if (!g_cond_wait_until(&quit->gate->cond, &quit->gate->lock,
+		                       deadline))
+			break;
+	g_assert_true(quit->gate->entered);
+	g_mutex_unlock(&quit->gate->lock);
+
+	clawt_daemon_quit(quit->daemon);
+
+	return G_SOURCE_REMOVE;
+}
+
 /* The give-up's own warning is the expected one; anything else counts. */
 static void
 swallow_give_up(
@@ -110,6 +159,9 @@ swallow_give_up(
 	(void)level;
 
 	if (strstr(message, "still queued after") != NULL)
+		return;
+	/* the held tag's file, written once the gate opens after the stop */
+	if (strstr(message, "is untagged in") != NULL)
 		return;
 
 	g_printerr("unexpected warning: %s\n", message);
@@ -239,6 +291,88 @@ test_a_bounded_flush_waits_once_per_stuck_job(void)
 	g_mutex_clear(&gate.lock);
 }
 
+/*
+ * The ledger's writer held on its tag: clawt_daemon_run() must come back
+ * with the gate still shut (VENTURE #728).
+ */
+static void
+test_a_stuck_ledger_writer_does_not_hold_the_stop(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-stop-bound-XXXXXX", NULL);
+	g_autofree gchar *config_path = g_build_filename(dir, "config.yaml", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) error = NULL;
+	GMainContext *context;
+	ClawtDaemon *daemon;
+	GThread *watchdog;
+	GSource *source;
+	Gate gate = { 0 };
+	LedgerQuit quit;
+	GLogLevelFlags fatal;
+	guint handler;
+	guint unexpected = 0;
+	gint status;
+
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n",
+		dir, dir, dir, dir);
+	g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
+	g_assert_no_error(error);
+
+	g_mutex_init(&gate.lock);
+	g_cond_init(&gate.cond);
+	gate.shut = TRUE;
+	watchdog = g_thread_new("watchdog", watchdog_run, &gate);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+	                            swallow_give_up, &unexpected);
+
+	context = g_main_context_new();
+	daemon = clawt_daemon_new(config_path, context);
+	daemon->stop_store_wait_seconds = 1;
+
+	quit.daemon = daemon;
+	quit.gate = &gate;
+	quit.ledger_path = g_build_filename(dir, "ledger.db", NULL);
+	source = g_idle_source_new();
+	g_source_set_callback(source, jam_ledger_and_quit, &quit, NULL);
+	g_source_attach(source, context);
+	g_source_unref(source);
+
+	status = clawt_daemon_run(daemon);
+	g_assert_cmpint(status, ==, 0);
+
+	/* back, and nobody had to open the gate: the stop gave up waiting */
+	g_mutex_lock(&gate.lock);
+	g_assert_false(gate.opened_by_watchdog);
+	gate.shut = FALSE;
+	g_cond_broadcast(&gate.cond);
+	g_mutex_unlock(&gate.lock);
+	g_thread_join(watchdog);
+
+	/* unbounded again after run(), and the held tag lands */
+	clawt_usage_ledger_flush();
+	clawt_usage_ledger_set_write_hook(NULL, NULL);
+
+	clawt_test_daemon_stopped();
+	g_object_unref(daemon);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_unref(context);
+
+	g_log_remove_handler(G_LOG_DOMAIN, handler);
+	g_log_set_always_fatal(fatal);
+	g_assert_cmpuint(unexpected, ==, 0);
+
+	g_free(quit.ledger_path);
+	g_cond_clear(&gate.cond);
+	g_mutex_clear(&gate.lock);
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -249,6 +383,8 @@ main(int argc, char **argv)
 	                test_a_stuck_writer_does_not_hold_the_stop);
 	g_test_add_func("/daemon-stop-bound/bounded-flush-waits-once",
 	                test_a_bounded_flush_waits_once_per_stuck_job);
+	g_test_add_func("/daemon-stop-bound/stuck-ledger-writer-does-not-hold-the-stop",
+	                test_a_stuck_ledger_writer_does_not_hold_the_stop);
 
 	return g_test_run();
 }

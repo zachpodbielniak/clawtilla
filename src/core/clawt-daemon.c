@@ -12813,6 +12813,15 @@ clawt_daemon_run(ClawtDaemon *self)
                                        ? self->stop_store_wait_seconds
                                        : CLAWT_STOP_STORE_WAIT_SECONDS);
 
+    /*
+     * The usage ledger's tags have a writer of their own, and its flush
+     * in the stop waited without a limit after #719 bounded the store
+     * writer's (VENTURE #728): the same bound, for the same reason.
+     */
+    clawt_usage_ledger_set_flush_limit(self->stop_store_wait_seconds > 0
+                                       ? self->stop_store_wait_seconds
+                                       : CLAWT_STOP_STORE_WAIT_SECONDS);
+
     clawt_daemon_stop(self);
 
     /*
@@ -12821,6 +12830,7 @@ clawt_daemon_run(ClawtDaemon *self)
      * another.  clawtillad flushes nothing after this.
      */
     clawt_store_writer_set_flush_limit(0);
+    clawt_usage_ledger_set_flush_limit(0);
 
     /*
      * Stop queued the Grok store's close behind whatever was still

@@ -309,6 +309,24 @@ void clawt_usage_ledger_record_queued(const gchar            *ledger_path,
 void clawt_usage_ledger_flush(void);
 
 /**
+ * clawt_usage_ledger_set_flush_limit:
+ * @seconds: the longest one flush waits; 0 for no bound (the default)
+ *
+ * For a process on its way out (VENTURE #728), as
+ * clawt_store_writer_set_flush_limit() is for the store writer: with a
+ * limit set, clawt_usage_ledger_flush() waits at most @seconds and then
+ * returns with the tag still being written, and once one has given up a
+ * later flush returns at once unless the writer has finished a tag
+ * since.  What was still queued is lost, as in a crash: those turns stay
+ * untagged.
+ *
+ * Only clawt_daemon_run() sets it, around its stop; an embedded host's
+ * stop waits in full.  Setting it (to any value) forgets an earlier
+ * give-up.
+ */
+void clawt_usage_ledger_set_flush_limit(guint seconds);
+
+/**
  * clawt_usage_ledger_set_write_delay:
  * @milliseconds: a pause before each queued write; 0 for none
  *

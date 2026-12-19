@@ -544,6 +544,21 @@ static guint        ledger_pending = 0;
 static guint        ledger_delay_ms = 0;
 static GHashTable  *ledger_dbs = NULL;   /* writer thread only */
 
+/*
+ * The stop's bound (VENTURE #728), as the store writer's (#719): a
+ * limit in seconds, 0 for none; every finished tag counted, so a flush
+ * can tell a stuck writer from a slow one; and where the last give-up
+ * left the count.  All under ledger_lock.
+ */
+static guint        ledger_flush_limit_s = 0;
+static guint64      ledger_completed = 0;
+static gboolean     ledger_gave_up = FALSE;
+static guint64      ledger_gave_up_at = 0;
+
+/* A test's hold on the writer, before each tag (clawt-usage-private.h). */
+static GFunc        ledger_write_hook = NULL;
+static gpointer     ledger_write_hook_data = NULL;
+
 static void
 writer_db_free(
 	gpointer data
@@ -643,12 +658,19 @@ write_queued(
 	g_autoptr(GError) error = NULL;
 	sqlite3 *db;
 	guint delay;
+	GFunc hook;
+	gpointer hook_data;
 
 	(void)user_data;
 
 	g_mutex_lock(&ledger_lock);
 	delay = ledger_delay_ms;
+	hook = ledger_write_hook;
+	hook_data = ledger_write_hook_data;
 	g_mutex_unlock(&ledger_lock);
+
+	if (hook != NULL)
+		hook(tag, hook_data);
 
 	if (delay > 0)
 		g_usleep((gulong)delay * 1000);
@@ -663,10 +685,14 @@ write_queued(
 
 	queued_tag_free(tag);
 
+	/*
+	 * Every finished tag wakes the waiters, not only the last: a bounded
+	 * flush (VENTURE #728) has to see that the writer is moving.
+	 */
 	g_mutex_lock(&ledger_lock);
 	ledger_pending--;
-	if (ledger_pending == 0)
-		g_cond_broadcast(&ledger_idle);
+	ledger_completed++;
+	g_cond_broadcast(&ledger_idle);
 	g_mutex_unlock(&ledger_lock);
 }
 
@@ -737,9 +763,71 @@ clawt_usage_ledger_record_queued(
 void
 clawt_usage_ledger_flush(void)
 {
+	gint64 deadline;
+	guint pending;
+
 	g_mutex_lock(&ledger_lock);
+
+	if (ledger_flush_limit_s == 0) {
+		while (ledger_pending > 0)
+			g_cond_wait(&ledger_idle, &ledger_lock);
+		g_mutex_unlock(&ledger_lock);
+		return;
+	}
+
+	/*
+	 * Bounded (VENTURE #728).  Still stuck on the tag an earlier flush
+	 * gave up on: no second wait for the same one.
+	 */
+	if (ledger_pending > 0 && ledger_gave_up &&
+	    ledger_completed == ledger_gave_up_at) {
+		g_mutex_unlock(&ledger_lock);
+		return;
+	}
+
+	deadline = g_get_monotonic_time() +
+	           (gint64)ledger_flush_limit_s * G_USEC_PER_SEC;
+
 	while (ledger_pending > 0)
-		g_cond_wait(&ledger_idle, &ledger_lock);
+		if (!g_cond_wait_until(&ledger_idle, &ledger_lock, deadline))
+			break;
+
+	if (ledger_pending == 0) {
+		ledger_gave_up = FALSE;
+		g_mutex_unlock(&ledger_lock);
+		return;
+	}
+
+	ledger_gave_up = TRUE;
+	ledger_gave_up_at = ledger_completed;
+	pending = ledger_pending;
+	g_mutex_unlock(&ledger_lock);
+
+	g_warning("usage: %u ledger tag%s still queued after %u s; not waiting "
+	          "any longer -- %s, as in a crash", pending,
+	          pending == 1 ? "" : "s", ledger_flush_limit_s,
+	          pending == 1 ? "that turn stays untagged"
+	                       : "those turns stay untagged");
+}
+
+void
+clawt_usage_ledger_set_flush_limit(
+	guint seconds
+){
+	g_mutex_lock(&ledger_lock);
+	ledger_flush_limit_s = seconds;
+	ledger_gave_up = FALSE;
+	g_mutex_unlock(&ledger_lock);
+}
+
+void
+clawt_usage_ledger_set_write_hook(
+	GFunc    hook,
+	gpointer user_data
+){
+	g_mutex_lock(&ledger_lock);
+	ledger_write_hook = hook;
+	ledger_write_hook_data = user_data;
 	g_mutex_unlock(&ledger_lock);
 }
 

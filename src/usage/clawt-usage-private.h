@@ -94,3 +94,10 @@ gboolean clawt_usage_is_primed(ClawtUsage  *self,
                                const gchar *agent_id);
 
 G_END_DECLS
+
+/*
+ * For tests only: @hook runs on the ledger's writer thread before each
+ * queued tag is written, with the tag and @user_data, so a test can hold
+ * the writer on a gate (VENTURE #728).  NULL removes it.
+ */
+void clawt_usage_ledger_set_write_hook(GFunc hook, gpointer user_data);
