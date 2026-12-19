@@ -840,6 +840,67 @@ test_stale_version_is_reread(Fixture *fixture, gconstpointer data)
         json_node_get_object(second), "status"), ==, "done");
 }
 
+/* The status member of the last PATCH to @path, or NULL for none. */
+static gchar *
+last_patched_status(Fixture *fixture, const gchar *path)
+{
+    g_autoptr(JsonNode) holder = NULL;
+    JsonObject *body;
+    Sent *last = NULL;
+    guint i;
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (g_strcmp0(sent->method, "PATCH") == 0 &&
+            g_str_has_suffix(sent->url, path))
+            last = sent;
+    }
+
+    if (last == NULL)
+        return NULL;
+
+    body = body_of(last, &holder);
+
+    return g_strdup(json_object_get_string_member_with_default(body,
+                                                               "status",
+                                                               NULL));
+}
+
+/*
+ * A task completed because its assignee's turn ended, with nobody saying
+ * the work was done, never closes its ticket: `review`, not `done`
+ * (VENTURE #491).  The assignee's own report then amends the result,
+ * which clears the mark, and only that write says `done`.
+ */
+static void
+test_inferred_completion_leaves_ticket_in_review(Fixture *fixture,
+                                                 gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autofree gchar *inferred = NULL;
+    g_autofree gchar *reported = NULL;
+
+    (void)data;
+    drain(fixture);
+
+    clawt_task_set_result_inferred(task, TRUE);
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    inferred = last_patched_status(fixture, "/api/v1/ticket/1");
+    g_assert_cmpstr(inferred, ==, "review");
+
+    clawt_task_set_result_inferred(task, FALSE);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    reported = last_patched_status(fixture, "/api/v1/ticket/1");
+    g_assert_cmpstr(reported, ==, "done");
+}
+
 /*
  * A note becomes an internal comment, written by its author, once; a
  * second progress note within ten minutes does not.
@@ -3415,6 +3476,8 @@ main(int argc, char *argv[])
     ADD("cancel-in-venture-cancels-once", test_cancel_in_venture_cancels_once);
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
     ADD("comments-come-back", test_comments_come_back);
+    ADD("inferred-completion-leaves-ticket-in-review",
+        test_inferred_completion_leaves_ticket_in_review);
     ADD("intake-once-then-referenced", test_intake_once_then_referenced);
     ADD("intake-retakes-ticket-put-back-after-its-task-completed",
         test_intake_retakes_ticket_put_back_after_its_task_completed);

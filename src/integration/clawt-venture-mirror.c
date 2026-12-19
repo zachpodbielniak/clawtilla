@@ -689,6 +689,28 @@ ref_is_intake(const ClawtVentureRef *ref)
 }
 
 /*
+ * The status a task's ticket is given.  The state map, except for a task
+ * completed on an inference: its assignee's turn ended and nobody said
+ * the work was done, so the last thing it wrote was taken as the result.
+ * Written as `done`, that closed the ticket -- and set resolved_at --
+ * over a progress note that said most of the work was still to come,
+ * and the board showed finished work nobody had finished (VENTURE #491).
+ * `review` leaves the call to a person, in VENTURE or by the assignee's
+ * own report: an amended result clears the mark, and the next write
+ * says `done`.
+ */
+static const gchar *
+task_ticket_status(ClawtTask *task)
+{
+    if (clawt_task_get_state(task) == CLAWT_TASK_COMPLETED &&
+        clawt_task_get_result_inferred(task))
+        return "review";
+
+    return clawt_venture_mirror_ticket_status(
+        (gint)clawt_task_get_state(task));
+}
+
+/*
  * The fields the mirror owns, as it would write them now.  The title is
  * owned only on a ticket the mirror filed: an intake ticket has the
  * title its author gave it, and the task's own is "#<N> <title>" cut to
@@ -707,9 +729,7 @@ desired_fields(Job *job)
         json_object_set_string_member(o, "title",
             (title != NULL && *title != '\0') ? title
                                               : clawt_task_get_id(job->task));
-    json_object_set_string_member(o, "status",
-        clawt_venture_mirror_ticket_status(
-            (gint)clawt_task_get_state(job->task)));
+    json_object_set_string_member(o, "status", task_ticket_status(job->task));
 
     /*
      * The assignee as VENTURE knows them: the username its own token

@@ -82,7 +82,10 @@ The ticket's =assignee= is the assignee's VENTURE username, learned from =GET /a
 | blocked, failed, stalled | =blocked= |
 | review | =review= |
 | completed | =done= |
+| completed on an inference | =review= |
 | cancelled | =cancelled= |
+
+*A result nobody reported is not done.*  A task completed because its assignee's turn ended without ~clawtilla_task_complete~ (the result is "inferred": the last thing the agent wrote) gives its ticket =review=, never =done=, so it is not closed and gets no =resolved_at= over a progress note that said the work was unfinished.  A person decides in VENTURE -- =done= closes it -- or the assignee's own report amends the result within ~orchestration.task_amend_minutes~, which clears the mark, and the next write is =done=.  The task itself is still =completed= in clawtilla, with the inferred caveat on its result.
 
 *Notes become internal comments* -- results, review notes and comments always; progress at most once per ten minutes per task -- each prefixed with its kind and author and carrying =external_ref= =clawtilla:<host>:note:<id>=.
 
