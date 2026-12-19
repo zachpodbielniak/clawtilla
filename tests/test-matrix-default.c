@@ -431,6 +431,86 @@ test_existing_without_backend_stays_libsoup(
 	daemon_teardown(&fixture);
 }
 
+/* ── agent.set runtime.type ──────────────────────────────────────── */
+
+/*
+ * An agent already on the matrix-glib channel made embedded is refused
+ * where it arrives, with the render's own refusal, and nothing is kept:
+ * agent.set renders the changed agent before it saves and rolls the
+ * change back when this change broke the render, so the one refusal
+ * function (the render's check_matrix_runtime()) answers here too.  The
+ * same change for an agent whose Matrix channel is libsoup is allowed.
+ * VENTURE #717's hand-back took the refusal to be at render only; this
+ * holds that it is not, so a later reordering of agent.set cannot make
+ * it so silently.
+ */
+static void
+test_set_embedded_refused_on_matrix_glib(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) allowed = NULL;
+	ClawtConfig *config;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: home\n"
+	             "    type: matrix\n"
+	             "    scope: selected\n"
+	             "    agents: [proc]\n"
+	             "    homeserver: https://matrix.example.org\n"
+	             "    user_id: \"@proc:example.org\"\n"
+	             "    access_token: {file: hornbill-matrix-token}\n"
+	             "    backend: matrix-glib\n"
+	             "  - name: plain\n"
+	             "    type: matrix\n"
+	             "    scope: selected\n"
+	             "    agents: [emb]\n"
+	             "    homeserver: https://matrix.example.org\n"
+	             "    user_id: \"@emb:example.org\"\n"
+	             "    access_token: {file: hornbill-matrix-token}\n");
+	config = clawt_daemon_get_config(fixture.daemon);
+	g_assert_true(agent_wants_glib(&fixture, "proc"));
+
+	refused = ask(&fixture, "agent.set",
+	              "{\"agent\":\"proc\",\"key\":\"runtime.type\","
+	              "\"value\":\"embedded\"}");
+	g_assert_false(reply_ok(refused));
+	g_assert_nonnull(strstr(error_message(refused),
+	                        "an embedded agent cannot run it"));
+	g_assert_nonnull(strstr(error_message(refused), "runtime.type: process"));
+	g_assert_nonnull(strstr(error_message(refused), "backend: libsoup"));
+	g_assert_cmpint(clawt_agent_config_get_enum(
+	                    clawt_config_get_agent(config, "proc"),
+	                    "runtime.type"), ==, CLAWT_RUNTIME_PROCESS);
+
+	/* nor on disk: only emb's own line says embedded */
+	{
+		g_autofree gchar *path = g_build_filename(fixture.dir,
+		                                          "config.yaml", NULL);
+		g_autofree gchar *saved = NULL;
+
+		g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+		g_assert_cmpuint(clawt_test_count_substrings(saved,
+		                                              "type: embedded"),
+		                 ==, 1);
+	}
+
+	/* libsoup's channel runs embedded: there and back is allowed */
+	allowed = ask(&fixture, "agent.set",
+	              "{\"agent\":\"emb\",\"key\":\"runtime.type\","
+	              "\"value\":\"process\"}");
+	g_assert_true(reply_ok(allowed));
+	g_clear_pointer(&allowed, json_node_unref);
+	allowed = ask(&fixture, "agent.set",
+	              "{\"agent\":\"emb\",\"key\":\"runtime.type\","
+	              "\"value\":\"embedded\"}");
+	g_assert_true(reply_ok(allowed));
+
+	daemon_teardown(&fixture);
+}
+
 /* ── The libreclaw executable ────────────────────────────────────── */
 
 /* Writes @contents to @dir/@name and returns the path. */
@@ -673,6 +753,8 @@ main(
 	                test_update_refuses_and_undoes);
 	g_test_add_func("/matrix-default/update/existing-not-blamed",
 	                test_update_is_not_blamed_for_what_was_there);
+	g_test_add_func("/matrix-default/set/embedded-refused",
+	                test_set_embedded_refused_on_matrix_glib);
 	g_test_add_func("/matrix-default/existing-stays-libsoup",
 	                test_existing_without_backend_stays_libsoup);
 	g_test_add_func("/matrix-default/probe/reads-the-file",
