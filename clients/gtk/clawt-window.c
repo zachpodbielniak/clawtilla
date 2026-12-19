@@ -2713,6 +2713,9 @@ build_alerts_panel(ClawtWindow *self)
     gtk_popover_set_has_arrow(GTK_POPOVER(self->notice_menu), FALSE);
     gtk_widget_set_halign(self->notice_menu, GTK_ALIGN_START);
     gtk_widget_set_parent(self->notice_menu, scroll);
+    /* NULL here if anything frees it first; given back in dispose */
+    g_object_add_weak_pointer(G_OBJECT(self->notice_menu),
+                              (gpointer *)&self->notice_menu);
 
     click = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click),
@@ -8422,6 +8425,23 @@ clawt_window_dispose(GObject *object)
      * documented way to hand it back.
      */
     g_clear_pointer(&self->agent_menu, gtk_widget_unparent);
+
+    /*
+     * The alerts panel's one notice menu, parented to the panel's
+     * scroller the same way, was never given back: every window closed
+     * with "Finalizing GtkScrolledWindow, but it still has children
+     * left: GtkPopoverMenu" (VENTURE #729).  Here, while the scroller is
+     * still alive -- the window's own dispose has not reached its
+     * children yet.
+     */
+    if (self->notice_menu != NULL) {
+        GtkWidget *menu = self->notice_menu;
+
+        g_object_remove_weak_pointer(G_OBJECT(menu),
+                                     (gpointer *)&self->notice_menu);
+        self->notice_menu = NULL;
+        gtk_widget_unparent(menu);
+    }
     g_clear_object(&self->agent_actions);
     g_clear_object(&self->agent_menu_teams);
     g_clear_object(&self->agent_menu_computer);
