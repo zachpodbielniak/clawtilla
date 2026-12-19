@@ -10591,6 +10591,53 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
 }
 
 /*
+ * Why a held delegation would be refused on the hop limit when it is
+ * released, or %NULL when it would not.
+ *
+ * A held task keeps the depth of the turn that delegated it, and its
+ * release is judged by the same rule as any delivery -- the target
+ * room's rooms.max_hops, the fleet's orchestration.max_hops otherwise.
+ * Nothing judged it when it was made, so a lead deep in a long exchange
+ * was told "held until A completes", and when A completed the task
+ * failed on the hop limit with nobody watching: the worker sat idle
+ * until somebody noticed (VENTURE #492).  The same depth and the same
+ * limit, asked now, refuse it where it arrives instead -- exactly as a
+ * delegation from that turn that is not held is refused.
+ */
+static gchar *
+held_hop_refusal(ClawtMcpTools *self, const gchar *agent_id,
+                 const gchar *target, gint depth)
+{
+    g_autofree gchar *direct = NULL;
+    ClawtRoom *room = NULL;
+    guint limit = 0;
+
+    if (self->room_manager != NULL && target != NULL) {
+        room = clawt_room_manager_get(self->room_manager, target);
+
+        if (room == NULL) {
+            direct = clawt_room_manager_direct_id(agent_id, target);
+            room = clawt_room_manager_get(self->room_manager, direct);
+        }
+    }
+
+    if (room != NULL)
+        limit = clawt_room_get_max_hops(room);
+
+    if (limit == 0 && self->guard != NULL)
+        limit = clawt_loop_guard_get_max_hops(self->guard);
+
+    if (limit == 0 || depth < (gint)limit)
+        return NULL;
+
+    return g_strdup_printf(
+        "it would be held and then refused when released: this message "
+        "is %d hops from the original request, and the limit is %u. "
+        "Delegation has gone deeper than intended; do the work yourself, "
+        "or say what is needed to the person who asked", depth, limit);
+}
+
+/*
  * Everything after the checkout: project, room, hold, delivery, reply.
  *
  * Shared by the blocking delegate and the async callback, so a refusal
@@ -10657,11 +10704,19 @@ delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
             g_autofree gchar *guidance =
                 clawt_task_assignment_guidance_for(task);
             g_autofree gchar *delivered = g_strconcat(work, guidance, NULL);
-            g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
-                "tool", agent_id, target, delivered,
-                outbound_depth(self, agent_id, turn_room),
-                CLAWT_PRIORITY_NORMAL, turn_room);
+            gint depth = outbound_depth(self, agent_id, turn_room);
+            g_autofree gchar *too_deep = held_hop_refusal(self, agent_id,
+                                                          target, depth);
+            g_autoptr(JsonNode) held = NULL;
             g_autoptr(GString) out = g_string_new(NULL);
+
+            if (too_deep != NULL)
+                return refuse_delegation(self, task, agent_id, too_deep,
+                                         is_error);
+
+            held = clawt_task_build_held_delivery(
+                "tool", agent_id, target, delivered, depth,
+                CLAWT_PRIORITY_NORMAL, turn_room);
 
             if (!clawt_task_manager_hold_delivery(self->tasks,
                                                   clawt_task_get_id(task),

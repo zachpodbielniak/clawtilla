@@ -70,7 +70,7 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 
 - `clawtilla_delegate` `after: "task-a,task-b"`; `clawtilla task create --after A,B`; `clawtilla task link|unlink <task> <blocker>`; agent `clawtilla_task_link` (`task_id`, `after`, `remove`) on a task it delegated that is still `blocked`.
 - Only `completed` releases, and so does a best-of winner in `chosen`. A failed/stalled/cancelled blocker keeps holding and the waiter is told once: retry it, cancel the waiter, or unlink. Removing the last blocker releases now. Held deliveries persist in `tasks.db` (`held_deliveries`).
-- Refused: unknown id, self-link, cycles, a task already handed over or ended, no task store.
+- Refused: unknown id, self-link, cycles, a task already handed over or ended, no task store. A delegation with `after` whose hand-over is already at the hop limit (the delegating turn's depth + 1 >= the target room's `rooms.max_hops`, else `orchestration.max_hops`) is refused when made (0.94.0), not held and failed on release: the held delivery keeps that depth.
 
 ## Review (since 0.38.0)
 
