@@ -840,6 +840,122 @@ test_stale_version_is_reread(Fixture *fixture, gconstpointer data)
         json_node_get_object(second), "status"), ==, "done");
 }
 
+/* Names @ticket for @task, as `ticket` on clawtilla_delegate does. */
+static void
+bind_named_ticket(Fixture *fixture, ClawtTask *task, gint64 ticket)
+{
+    ClawtVentureRef ref = { 0 };
+
+    ref.task_id = (gchar *)clawt_task_get_id(task);
+    ref.ticket_id = ticket;
+    ref.state = (gchar *)CLAWT_VENTURE_REF_BIND;
+    g_assert_true(clawt_task_store_put_venture_ref(fixture->store, &ref,
+                                                   NULL));
+}
+
+/*
+ * A task delegated to do an existing ticket's work takes that ticket
+ * over -- reads it, then writes its reference, status and assignee onto
+ * it -- and files nothing (VENTURE #609).  The ticket's title is its
+ * author's and is never written.
+ */
+static void
+test_named_ticket_is_taken_over(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autoptr(ClawtVentureRef) ref = NULL;
+    g_autoptr(JsonNode) holder = NULL;
+    g_autofree gchar *ours = NULL;
+    JsonObject *patch;
+    Sent *sent;
+
+    (void)data;
+    bind_named_ticket(fixture, task, 1691);
+    fixture->read_body = g_strdup(
+        "{\"id\":1691,\"version\":4,\"title\":\"Port the parser\","
+        "\"status\":\"todo\",\"assignee\":\"scout-bot\","
+        "\"external_ref\":\"\",\"organization_id\":2}");
+    drain(fixture);
+
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 0);
+    g_assert_nonnull(find_sent(fixture, "GET", "/api/v1/ticket/1691"));
+    sent = find_sent(fixture, "PATCH", "/api/v1/ticket/1691");
+    g_assert_nonnull(sent);
+
+    patch = body_of(sent, &holder);
+    ours = g_strdup_printf("clawtilla:%s:%s", g_get_host_name(),
+                           clawt_task_get_id(task));
+    g_assert_cmpstr(json_object_get_string_member(patch, "external_ref"), ==,
+                    ours);
+    g_assert_cmpstr(json_object_get_string_member(patch, "status"), ==,
+                    "in_progress");
+    g_assert_cmpint(json_object_get_int_member(patch, "version"), ==, 4);
+    g_assert_false(json_object_has_member(patch, "title"));
+
+    ref = clawt_task_store_venture_ref(fixture->store,
+                                       clawt_task_get_id(task));
+    g_assert_cmpstr(ref->state, ==, "synced");
+    g_assert_cmpint(ref->ticket_id, ==, 1691);
+    g_assert_cmpint(ref->organization_id, ==, 2);
+}
+
+/*
+ * A named ticket that is another's (it carries a reference already) is
+ * not taken over, and nothing is filed in its place -- not on this
+ * save, nor on the next, which is what a plain skip would have done.
+ */
+static void
+test_named_ticket_of_another_files_nothing(Fixture *fixture,
+                                           gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autoptr(ClawtVentureRef) ref = NULL;
+
+    (void)data;
+    bind_named_ticket(fixture, task, 1691);
+    fixture->read_body = g_strdup(
+        "{\"id\":1691,\"version\":4,\"title\":\"Port the parser\","
+        "\"status\":\"todo\",\"external_ref\":\"jira:ABC-1\"}");
+    drain(fixture);
+
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 0);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==, 0);
+
+    ref = clawt_task_store_venture_ref(fixture->store,
+                                       clawt_task_get_id(task));
+    g_assert_cmpstr(ref->state, ==, CLAWT_VENTURE_REF_UNBOUND);
+    g_assert_nonnull(strstr(ref->reason, "jira:ABC-1"));
+}
+
+/*
+ * Cancelled before its ticket was read -- a delegation refused after
+ * the task was made -- the person's ticket is left alone rather than
+ * given `cancelled`.
+ */
+static void
+test_named_ticket_of_a_cancelled_task_is_left(Fixture *fixture,
+                                              gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_CANCELLED);
+
+    (void)data;
+    bind_named_ticket(fixture, task, 1691);
+    fixture->read_body = g_strdup(
+        "{\"id\":1691,\"version\":4,\"title\":\"Port the parser\","
+        "\"status\":\"todo\",\"external_ref\":\"\"}");
+    drain(fixture);
+
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 0);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==, 0);
+}
+
 /* The status member of the last PATCH to @path, or NULL for none. */
 static gchar *
 last_patched_status(Fixture *fixture, const gchar *path)
@@ -3476,6 +3592,11 @@ main(int argc, char *argv[])
     ADD("cancel-in-venture-cancels-once", test_cancel_in_venture_cancels_once);
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
     ADD("comments-come-back", test_comments_come_back);
+    ADD("named-ticket-is-taken-over", test_named_ticket_is_taken_over);
+    ADD("named-ticket-of-another-files-nothing",
+        test_named_ticket_of_another_files_nothing);
+    ADD("named-ticket-of-a-cancelled-task-is-left",
+        test_named_ticket_of_a_cancelled_task_is_left);
     ADD("inferred-completion-leaves-ticket-in-review",
         test_inferred_completion_leaves_ticket_in_review);
     ADD("intake-once-then-referenced", test_intake_once_then_referenced);
