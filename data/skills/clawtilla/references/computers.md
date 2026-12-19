@@ -36,7 +36,7 @@ Desktop control is not a type: it is the `computer.desktop.*` add-on (below). A 
 
 - **A command, not a shell line.** Each argument is quoted; `>`, `|`, `&&`, `;`, `$VAR` would be literal. The tool (and `computer.exec`'s string form) **refuses** such a line naming the construct; use `bash -c '...'`. Globs are passed through unrefused. The CLI sends an argv array, so `clawtilla computer exec A -- sh -c 'a; b'` works as typed.
 - Output capped at 256 KiB per stream (`CLAWT_COMPUTER_MAX_OUTPUT_BYTES`) with a marker.
-- `timeout` (tool default 120 s, capped at 3600, 0 = none) abandons the wait on host/container/distrobox/ssh (the command may still run). On `vm` it is only an SSH ConnectTimeout (<= 30 s): bound long commands inside the guest.
+- `timeout` (tool default 120 s, capped at 3600, 0 = none) abandons the wait on container/ssh (the command may still run); host kills the process group; distrobox (0.95.0, VENTURE #725) passes it to podomation's module, which kills distrobox and its process group at the deadline ("was stopped"). A non-zero exit in a distrobox is an exit status with its output, not an error. On `vm` it is only an SSH ConnectTimeout (<= 30 s): bound long commands inside the guest.
 - Runs on a worker; the daemon never waits on its main loop.
 - `clawtilla computer exec AGENT -- CMD...` exits with the command's own status.
 
