@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "task/clawt-task-manager.h"
+#include "task/clawt-task-manager-private.h"
 
 #include <string.h>
 
@@ -296,8 +297,6 @@ clawt_task_manager_load(ClawtTaskManager  *self,
                         GError           **error)
 {
     g_autoptr(GPtrArray) tasks = NULL;
-    guint loaded = 0;
-    guint i;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
 
@@ -305,6 +304,20 @@ clawt_task_manager_load(ClawtTaskManager  *self,
         return 0;
 
     tasks = clawt_task_store_load_live(self->store, finished_since, error);
+
+    if (tasks == NULL)
+        return 0;
+
+    return clawt_task_manager_restore(self, tasks);
+}
+
+guint
+clawt_task_manager_restore(ClawtTaskManager *self, GPtrArray *tasks)
+{
+    guint loaded = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
 
     if (tasks == NULL)
         return 0;

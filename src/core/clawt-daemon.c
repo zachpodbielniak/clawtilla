@@ -11747,19 +11747,25 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * reported, settled or raised a second time.
      */
     /*
-     * The task store is read back whole next, and the revisions after:
-     * the start is moving, and systemd is told so before each of them
-     * rather than only at the end (VENTURE #718).
+     * The task store is read back whole next, and the revisions opened:
+     * both side by side, off the main thread, with systemd told the
+     * start is moving as each lands (VENTURE #718, #726).  Taken up here
+     * in the order they always were.
      */
     clawt_sd_notify_extend_start(self->sd_notify);
-    clawt_daemon_tasks_setup(self);
+    {
+        g_autoptr(ClawtDaemonStartStores) opened =
+            clawt_daemon_start_stores_open(self);
 
-    /*
-     * Before any agent starts: a team's first container asks the store
-     * for the team's SELinux level, and the store is tasks.db.
-     */
-    clawt_daemon_selinux_setup(self);
-    clawt_daemon_revisions_setup(self);
+        clawt_daemon_tasks_setup(self, opened);
+
+        /*
+         * Before any agent starts: a team's first container asks the
+         * store for the team's SELinux level, and the store is tasks.db.
+         */
+        clawt_daemon_selinux_setup(self);
+        clawt_daemon_revisions_setup(self, opened);
+    }
 	{
 		GPtrArray *loaded = clawt_agent_manager_list(self->agents);
 		guint index;

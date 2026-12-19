@@ -14,6 +14,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "task/clawt-task-manager-private.h"
 
 /*
  * Whether the operator's Retry can do anything for @incident right now.
@@ -1944,24 +1945,159 @@ clawt_daemon_handle_task(
  * survived -- the daemon runs as it always did, in memory -- because a
  * damaged file must not cost the operator their fleet.
  */
-void
-clawt_daemon_tasks_setup(
+/* ── tasks.db and revisions.db at daemon start (VENTURE #726) ──── */
+
+typedef struct {
+	GMutex lock;
+	GCond  cond;
+	guint  done;
+} StartStoresWait;
+
+typedef struct {
+	ClawtDaemonStartStores *stores;
+	StartStoresWait        *wait;
+} StartStoresJob;
+
+static void
+start_stores_landed(StartStoresWait *wait)
+{
+	g_mutex_lock(&wait->lock);
+	wait->done++;
+	g_cond_signal(&wait->cond);
+	g_mutex_unlock(&wait->lock);
+}
+
+/*
+ * tasks.db on its own thread: the open, then the live set read back
+ * through the store's own thread.  clawt_task_store_load_live() waits on
+ * a condition, not on a loop, so it may be asked from any thread.
+ */
+static gpointer
+start_stores_open_tasks(gpointer data)
+{
+	StartStoresJob *job = data;
+	ClawtDaemonStartStores *stores = job->stores;
+
+	stores->task_store = clawt_task_store_new(stores->tasks_path,
+	                                          &stores->task_error);
+	if (stores->task_store != NULL)
+		stores->tasks = clawt_task_store_load_live(stores->task_store,
+		                                           stores->finished_since,
+		                                           &stores->load_error);
+
+	start_stores_landed(job->wait);
+	return NULL;
+}
+
+static gpointer
+start_stores_open_revisions(gpointer data)
+{
+	StartStoresJob *job = data;
+	ClawtDaemonStartStores *stores = job->stores;
+
+	stores->revisions = clawt_revisions_new(stores->revisions_path,
+	                                        &stores->revisions_error);
+
+	start_stores_landed(job->wait);
+	return NULL;
+}
+
+ClawtDaemonStartStores *
+clawt_daemon_start_stores_open(
 	ClawtDaemon *self
 ){
-	g_autofree gchar *path = NULL;
-	g_autoptr(GError) error = NULL;
+	ClawtDaemonStartStores *stores;
+	StartStoresWait wait;
+	StartStoresJob job;
+	GThread *tasks_thread;
+	GThread *revisions_thread;
+	guint reported = 0;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+	stores = g_new0(ClawtDaemonStartStores, 1);
+	stores->tasks_path = g_build_filename(self->state_dir, "tasks.db", NULL);
+	stores->finished_since = g_get_real_time() / G_USEC_PER_SEC -
+		CLAWT_DAEMON_TASK_LIVE_SECONDS;
+	stores->revisions_path = g_build_filename(self->state_dir,
+	                                          "revisions.db", NULL);
+
+	g_mutex_init(&wait.lock);
+	g_cond_init(&wait.cond);
+	wait.done = 0;
+	job.stores = stores;
+	job.wait = &wait;
+
+	/*
+	 * Each thread writes only its own members of @stores, and the join
+	 * below orders every write before the main thread reads them.
+	 */
+	tasks_thread = g_thread_new("clawt-open-tasks", start_stores_open_tasks,
+	                            &job);
+	revisions_thread = g_thread_new("clawt-open-revisions",
+	                                start_stores_open_revisions, &job);
+
+	/*
+	 * Each store landing is the start moving: systemd hears so for each,
+	 * as it does for each agent's files (VENTURE #718).
+	 */
+	g_mutex_lock(&wait.lock);
+	while (reported < 2) {
+		while (wait.done == reported)
+			g_cond_wait(&wait.cond, &wait.lock);
+		reported = wait.done;
+		g_mutex_unlock(&wait.lock);
+		clawt_sd_notify_extend_start(self->sd_notify);
+		g_mutex_lock(&wait.lock);
+	}
+	g_mutex_unlock(&wait.lock);
+
+	g_thread_join(tasks_thread);
+	g_thread_join(revisions_thread);
+	g_mutex_clear(&wait.lock);
+	g_cond_clear(&wait.cond);
+
+	return stores;
+}
+
+void
+clawt_daemon_start_stores_free(
+	ClawtDaemonStartStores *stores
+){
+	if (stores == NULL)
+		return;
+
+	g_free(stores->tasks_path);
+	g_free(stores->revisions_path);
+	g_clear_object(&stores->task_store);
+	g_clear_error(&stores->task_error);
+	g_clear_pointer(&stores->tasks, g_ptr_array_unref);
+	g_clear_error(&stores->load_error);
+	g_clear_object(&stores->revisions);
+	g_clear_error(&stores->revisions_error);
+	g_free(stores);
+}
+
+void
+clawt_daemon_tasks_setup(
+	ClawtDaemon            *self,
+	ClawtDaemonStartStores *opened
+){
+	const gchar *path;
 	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 	guint loaded;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(opened != NULL);
 
-	path = g_build_filename(self->state_dir, "tasks.db", NULL);
-	self->task_store = clawt_task_store_new(path, &error);
+	path = opened->tasks_path;
+	self->task_store = g_steal_pointer(&opened->task_store);
 
 	if (self->task_store == NULL) {
 		g_warning("tasks: %s: %s; tasks and incidents are held in memory "
 		          "only until it opens", path,
-		          error != NULL ? error->message : "unknown error");
+		          opened->task_error != NULL ? opened->task_error->message
+		                                     : "unknown error");
 		return;
 	}
 
@@ -1970,12 +2106,12 @@ clawt_daemon_tasks_setup(
 	clawt_task_manager_set_store(self->tasks, self->task_store);
 	clawt_daemon_set_wire_tasks(self->tasks);
 
-	loaded = clawt_task_manager_load(
-		self->tasks, now - CLAWT_DAEMON_TASK_LIVE_SECONDS, &error);
+	/* Read on the opener's thread; adopted here, silently. */
+	loaded = clawt_task_manager_restore(self->tasks, opened->tasks);
 
-	if (error != NULL)
+	if (opened->load_error != NULL)
 		g_warning("tasks: could not read back the live tasks: %s",
-		          error->message);
+		          opened->load_error->message);
 	else if (loaded > 0)
 		g_message("tasks: %u restored from %s", loaded, path);
 

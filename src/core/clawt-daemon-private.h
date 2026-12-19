@@ -76,6 +76,7 @@ typedef void (*ClawtProviderUsageQuery)(ClawtDaemon  *self,
                                         GCancellable *cancellable);
 
 typedef struct _ClawtDaemonReadAhead ClawtDaemonReadAhead;
+typedef struct _ClawtDaemonStartStores ClawtDaemonStartStores;
 
 struct _ClawtDaemon {
     GObject parent_instance;
@@ -3191,7 +3192,12 @@ JsonNode *clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 gchar *clawt_daemon_skill_test_verdict(const gchar         *result,
                                        const gchar * const *expect,
                                        const gchar * const *reject);
-void clawt_daemon_revisions_setup(ClawtDaemon *self);
+/*
+ * @opened: what clawt_daemon_start_stores_open() read; its revisions
+ * store is taken (NULL: it would not open, and the reason is there).
+ */
+void clawt_daemon_revisions_setup(ClawtDaemon            *self,
+                                  ClawtDaemonStartStores *opened);
 void clawt_daemon_change_notes_rebase(ClawtDaemon *self);
 /*
  * Agents' inboxes (daemon-inbox.c).  setup() opens <state_dir>/inbox.db,
@@ -3906,7 +3912,42 @@ void clawt_daemon_drain_cancel(ClawtDaemon *self);
  */
 #define CLAWT_DAEMON_TASK_LIVE_SECONDS (24 * 60 * 60)
 
-void clawt_daemon_tasks_setup(ClawtDaemon *self);
+/*
+ * tasks.db and revisions.db, opened by a starting daemon (VENTURE #726).
+ *
+ * Each open is an SQLite open, a WAL switch and a schema pass -- writes
+ * to the -shm file -- and tasks.db is then read whole for the live set.
+ * They ran one after the other on the main thread inside
+ * clawt_daemon_start(), so a slow disk held the start for as long as
+ * both took, as the fleet's mailboxes did before VENTURE #718.  So
+ * clawt_daemon_start_stores_open() opens both side by side on two
+ * threads, reads the live tasks there too, and the main thread only
+ * waits -- telling systemd the start is moving as each lands.  The
+ * order is kept: the setups below run after it, in the same place, and
+ * the restore is still silent and still before anything listens.
+ */
+struct _ClawtDaemonStartStores {
+    gchar          *tasks_path;
+    gint64          finished_since;
+    gchar          *revisions_path;
+
+    ClawtTaskStore *task_store;     /* NULL: would not open */
+    GError         *task_error;
+    GPtrArray      *tasks;          /* the live set, NULL on a failed read */
+    GError         *load_error;
+    ClawtRevisions *revisions;      /* NULL: would not open */
+    GError         *revisions_error;
+};
+
+ClawtDaemonStartStores *clawt_daemon_start_stores_open(ClawtDaemon *self);
+void clawt_daemon_start_stores_free(ClawtDaemonStartStores *stores);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtDaemonStartStores,
+                              clawt_daemon_start_stores_free)
+
+/* @opened: as for clawt_daemon_revisions_setup(); its task store and
+ * live set are taken. */
+void clawt_daemon_tasks_setup(ClawtDaemon            *self,
+                              ClawtDaemonStartStores *opened);
 void clawt_daemon_set_wire_tasks(ClawtTaskManager *tasks);
 void clawt_daemon_tasks_restore_incidents(ClawtDaemon *self);
 guint clawt_daemon_tasks_reconcile(ClawtDaemon *self);
