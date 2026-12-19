@@ -16241,7 +16241,22 @@ test_an_agent_that_dies_mid_turn_is_not_left_working(void)
     clawt_agent_set_activity(agent, TRUE, "researcher");
     g_assert_true(busy_in_agent_list(&fixture, "worker"));
 
-    g_assert_cmpint(kill(pid, SIGKILL), ==, 0);
+    /*
+     * And what it forked: SIGKILL runs no trap, so the fake's own
+     * `sleep 60` would be left to init (VENTURE #599).  Stopped first,
+     * so it cannot fork between the listing and the kill.
+     */
+    {
+        g_autoptr(GArray) below = NULL;
+        guint d;
+
+        g_assert_cmpint(kill(pid, SIGSTOP), ==, 0);
+        below = clawt_process_descendants(pid);
+        g_assert_cmpint(kill(pid, SIGKILL), ==, 0);
+
+        for (d = 0; d < below->len; d++)
+            kill(g_array_index(below, GPid, d), SIGKILL);
+    }
 
     /*
      * Waited for rather than assumed: the runtime learns about the exit
