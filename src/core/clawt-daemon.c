@@ -10919,6 +10919,29 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
     }
 
     /*
+     * A config that renders, or no agent (VENTURE #727).  The new agent
+     * takes what it was not given from the fleet: under
+     * `defaults.runtime.type: embedded` and a Matrix integration on
+     * matrix-glib whose scope reaches every agent, it was created,
+     * saved and reported made, and then refused at its first render --
+     * an agent that exists and cannot start.  The render is the one
+     * refusal (check_matrix_runtime()), as agent.set asks it before it
+     * saves; asked here before anything is queued for the workspace.
+     */
+    {
+        g_autoptr(GError) render_error = NULL;
+
+        if (!clawt_daemon_agent_renders(self, created, &render_error)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "agent %s was not created: %s", agent_id,
+                        render_error != NULL ? render_error->message
+                                             : "its config would not render");
+            clawt_config_remove_agent(self->config, agent_id);
+            goto refused;
+        }
+    }
+
+    /*
      * The persona, into SOUL.org, before the save below reloads and
      * scaffolds every agent from the templates.
      *
