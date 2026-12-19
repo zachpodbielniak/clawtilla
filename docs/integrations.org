@@ -261,15 +261,27 @@ over the new token.  Removing the integration, or an agent that has its
 own token file, deletes the access file and the sidecar, but only a file
 the store made: directly in ~secrets.dir~ (after resolving symlinks),
 named ~<integration>[-<agent>]-matrix-token~ or its ~.refresh~, a regular
-file and not a symlink, and named by no integration that remains.  A
-token file the configuration points at elsewhere -- another tool's, or
-one a second integration shares -- is left alone.  A sign-in that is
-still being written when its integration is removed is deleted once the
-write finishes, so it cannot outlive the integration.  If the sidecar
-cannot be written, or a stale one cannot be removed, the sign-in fails
-and the access file goes back to what it held before (or is removed if
-there was none): the configuration still names it for the previous
-login.  Temporaries a crash left behind
+file and not a symlink, and named by no integration that remains.  A token file the
+configuration points at elsewhere -- another tool's, or one a second
+integration shares -- is left alone.  A sign-in that is still being
+written when its integration is removed is
+deleted once the write finishes, so it cannot outlive the integration.  If the
+sidecar cannot be written, or a stale one cannot be removed, the sign-in
+fails and the access file goes back to what it held before (or is removed
+if there was none): the configuration still names it for the previous
+login.
+
+In the file name each part is escaped: lower-case letters, digits, =.=
+and =_= stand for themselves and every other byte is =%XX=, so integration
+=ops= with agent =team-a= writes ~ops-team%2Da-matrix-token~ and
+integration =ops-team= with agent =a= writes ~ops%2Dteam-a-matrix-token~.
+They used to be one file, and one sign-in replaced the other's token
+(VENTURE #604).  A name with nothing to escape -- =home= and =researcher=
+-- keeps the name it always had.  Nothing is renamed at start: the config
+names each file by path, so an existing file keeps working, and the next
+sign-in for that pair writes the escaped name, points the config at it
+and forgets the old file and its sidecar unless something else still
+names them.  Temporaries a crash left behind
 (~<name>-matrix-token.tmp-XXXXXX~) are removed on a worker when the
 daemon starts.  A refresh skips a sidecar whose access file, compared as
 a whole path, the config does not name.  An http homeserver

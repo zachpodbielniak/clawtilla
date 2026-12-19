@@ -2114,6 +2114,108 @@ test_refresh_compares_whole_paths(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #604. The parts used to be joined with '-' and only separators
+ * folded, so ops/team-a and ops-team/a were one file and one sign-in
+ * replaced the other's token. Every pair below must be its own file, and
+ * also on a case-folding secrets.dir. A name with nothing to escape keeps
+ * the name it always had, so an existing fleet's files stay where they
+ * are.
+ */
+static void
+test_token_file_names_do_not_collide(void)
+{
+	static const gchar *const pairs[][2] = {
+		{ "ops", "team-a" },
+		{ "ops-team", "a" },
+		{ "ops-team-a", NULL },
+		{ "a/b", NULL },
+		{ "a_b", NULL },
+		{ "a\\b", NULL },
+		{ "Home", NULL },
+		{ "home", NULL },
+		{ "a%2Db", NULL },
+		{ "a-b", NULL },
+	};
+	guint i;
+	guint j;
+
+	for (i = 0; i < G_N_ELEMENTS(pairs); i++) {
+		g_autofree gchar *one = clawt_daemon_matrix_token_file_name(
+			pairs[i][0], pairs[i][1]);
+
+		g_assert_null(strchr(one, '/'));
+		g_assert_null(strchr(one, '\\'));
+		g_assert_true(g_str_has_suffix(one, "-matrix-token"));
+
+		for (j = i + 1; j < G_N_ELEMENTS(pairs); j++) {
+			g_autofree gchar *two = clawt_daemon_matrix_token_file_name(
+				pairs[j][0], pairs[j][1]);
+
+			if (g_ascii_strcasecmp(one, two) == 0)
+				g_error("%s/%s and %s/%s share %s", pairs[i][0],
+				        pairs[i][1] != NULL ? pairs[i][1] : "-",
+				        pairs[j][0],
+				        pairs[j][1] != NULL ? pairs[j][1] : "-", one);
+		}
+	}
+
+	{
+		g_autofree gchar *plain = clawt_daemon_matrix_token_file_name(
+			"home", "researcher");
+		g_autofree gchar *own = clawt_daemon_matrix_token_file_name(
+			"home", NULL);
+
+		g_assert_cmpstr(plain, ==, "home-researcher-matrix-token");
+		g_assert_cmpstr(own, ==, "home-matrix-token");
+	}
+}
+
+/*
+ * The config named a file made under the old scheme for this pair. A new
+ * sign-in writes the escaped name and points the config at it; the old
+ * file and its sidecar, which nothing names any more, are forgotten --
+ * a leftover sidecar would otherwise be the old account waiting.
+ */
+static void
+test_a_sign_in_forgets_the_old_name(void)
+{
+	Fixture fixture;
+	StoreWait wait;
+	ClawtIntegrationConfig *instance;
+	g_autofree gchar *secrets = NULL;
+	g_autofree gchar *legacy = NULL;
+	g_autofree gchar *legacy_side = NULL;
+	g_autoptr(GError) error = NULL;
+
+	memset(&fixture, 0, sizeof(fixture));
+	fixture_setup(&fixture);
+	g_assert_nonnull(clawt_config_add_agent(fixture.daemon->config,
+	                                        "team-a", &error));
+	g_assert_no_error(error);
+	secrets = g_build_filename(fixture.dir, "secrets", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(secrets, 0700), ==, 0);
+	legacy = g_build_filename(secrets, "home-team-a-matrix-token", NULL);
+	legacy_side = g_strdup_printf("%s.refresh", legacy);
+	put_file(legacy, "syt_LEGACY_604");
+	put_file(legacy_side, "{}");
+	instance = clawt_config_get_integration(fixture.daemon->config, "home");
+	clawt_integration_config_set_secret(instance, "team-a", "access_token",
+	                                    CLAWT_SECRET_BACKEND_FILE,
+	                                    "home-team-a-matrix-token");
+
+	store_expired_oidc(&fixture, "team-a", "syt_NEW_604", &wait);
+	g_assert_true(wait.ok);
+	g_assert_true(g_str_has_suffix(wait.token_path,
+	                               "home-team%2Da-matrix-token"));
+	assert_file_is(wait.token_path, "syt_NEW_604");
+	assert_files_gone(fixture.context, legacy, legacy_side);
+	g_free(wait.user_id);
+	g_free(wait.token_path);
+	g_clear_error(&wait.error);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2159,6 +2261,10 @@ main(int argc, char **argv)
 	                test_a_failed_sidecar_unlink_fails_the_store);
 	g_test_add_func("/matrix/sso/stray-temporaries-swept",
 	                test_stray_temporaries_are_swept);
+	g_test_add_func("/matrix/sso/token-names-do-not-collide",
+	                test_token_file_names_do_not_collide);
+	g_test_add_func("/matrix/sso/sign-in-forgets-old-name",
+	                test_a_sign_in_forgets_the_old_name);
 	g_test_add_func("/matrix/sso/refresh-whole-paths",
 	                test_refresh_compares_whole_paths);
 

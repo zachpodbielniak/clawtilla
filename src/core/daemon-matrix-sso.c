@@ -130,6 +130,7 @@ typedef struct {
     gchar *device_id;
     gchar *name;
     gchar *agent_id;
+    gchar *previous_path;
     gint64 expires_at;
 } MatrixStoreJob;
 
@@ -531,6 +532,7 @@ matrix_store_job_free(gpointer data)
     g_free(job->device_id);
     g_free(job->name);
     g_free(job->agent_id);
+    g_free(job->previous_path);
     g_free(job);
 }
 
@@ -680,6 +682,57 @@ matrix_store_thread(GTask *task, gpointer source, gpointer data,
     g_task_return_boolean(task, TRUE);
 }
 
+static gchar *matrix_token_path(ClawtConfig *config, ClawtSecretRef *ref);
+
+/*
+ * One part of a token file name. Lower-case letters, digits, '.' and
+ * '_' stand for themselves; every other byte is %XX in upper-case hex.
+ * '-' is escaped because it joins the parts, '%' because it starts an
+ * escape, '/' and a backslash because they would leave the 0700 directory,
+ * and upper case so two names that differ only in case cannot meet on a
+ * case-folding secrets.dir.
+ */
+static void
+token_part_escape(GString *out, const gchar *part)
+{
+    const guchar *p;
+
+    for (p = (const guchar *)part; *p != '\0'; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+            *p == '.' || *p == '_')
+            g_string_append_c(out, (gchar)*p);
+        else
+            g_string_append_printf(out, "%%%02X", (guint)*p);
+    }
+}
+
+gchar *
+clawt_daemon_matrix_token_file_name(const gchar *name, const gchar *agent_id)
+{
+    GString *out;
+
+    /*
+     * The parts were joined with '-' and only separators folded to '_',
+     * so integration ops with agent team-a and integration ops-team with
+     * agent a were one file, ops-team-a-matrix-token: one sign-in wrote
+     * over the other's token and its .refresh sidecar, and an agent
+     * acted as the wrong Matrix account (VENTURE #604). Escaped, a '-'
+     * in the name can only be the join. A name with nothing to escape
+     * keeps the file name it always had.
+     */
+    out = g_string_new(NULL);
+    token_part_escape(out, name != NULL ? name : "");
+
+    if (agent_id != NULL) {
+        g_string_append_c(out, '-');
+        token_part_escape(out, agent_id);
+    }
+
+    g_string_append(out, "-matrix-token");
+
+    return g_string_free(out, FALSE);
+}
+
 void
 clawt_daemon_matrix_store_set_delay_ms(gint delay_ms)
 {
@@ -741,15 +794,7 @@ clawt_daemon_matrix_store_async(ClawtDaemon *self, const gchar *name,
     job->client_id = g_strdup(client_id);
     job->issuer = g_strdup(issuer);
     job->expires_at = session->expires_at;
-    /*
-     * Folded the way a password login folds the name: an integration
-     * name comes from a file somebody edits, and a separator in it would
-     * put the token outside the 0700 directory.
-     */
-    job->file_name = (agent_id != NULL)
-        ? g_strdup_printf("%s-%s-matrix-token", name, agent_id)
-        : g_strdup_printf("%s-matrix-token", name);
-    g_strdelimit(job->file_name, "/\\ \t", '_');
+    job->file_name = clawt_daemon_matrix_token_file_name(name, agent_id);
     job->token_path = g_build_filename(job->secrets_dir, job->file_name,
                                        NULL);
     g_task_set_task_data(task, job, matrix_store_job_free);
@@ -769,6 +814,7 @@ static gboolean
 matrix_store_apply(ClawtDaemon *self, MatrixStoreJob *job, GError **error)
 {
     ClawtIntegrationConfig *instance;
+    g_autoptr(ClawtSecretRef) previous = NULL;
 
     instance = clawt_config_get_integration(self->config, job->name);
 
@@ -777,6 +823,16 @@ matrix_store_apply(ClawtDaemon *self, MatrixStoreJob *job, GError **error)
                             "that integration was removed while signing in");
         return FALSE;
     }
+
+    /*
+     * What this pair named before. A file from an older name scheme
+     * (VENTURE #604) is not this login's any more once the config names
+     * the new one; the caller forgets it unless something still names it.
+     */
+    previous = clawt_integration_config_get_secret(instance, job->agent_id,
+                                                   "access_token");
+    g_free(job->previous_path);
+    job->previous_path = matrix_token_path(self->config, previous);
 
     clawt_integration_config_set_string(instance, job->agent_id, "homeserver",
                                         job->homeserver);
@@ -847,6 +903,29 @@ clawt_daemon_matrix_store_finish(GAsyncResult *result, gchar **user_id_out,
         written[2] = NULL;
         clawt_daemon_matrix_forget_async(self, written);
         return FALSE;
+    }
+
+    /*
+     * The file this pair named before, when it is not the one just
+     * written: forget it, and the forget keeps it if anything else in
+     * the config still names it. An agent with no override reads the
+     * integration's own file, which the integration still names.
+     */
+    if (job->previous_path != NULL) {
+        g_autofree gchar *was = g_canonicalize_filename(job->previous_path,
+                                                        NULL);
+        g_autofree gchar *now = g_canonicalize_filename(job->token_path,
+                                                        NULL);
+
+        if (g_strcmp0(was, now) != 0) {
+            g_autofree gchar *side = g_strdup_printf("%s.refresh", was);
+            const gchar *stale[3];
+
+            stale[0] = was;
+            stale[1] = side;
+            stale[2] = NULL;
+            clawt_daemon_matrix_forget_async(self, stale);
+        }
     }
 
     if (user_id_out != NULL)

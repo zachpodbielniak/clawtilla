@@ -1719,6 +1719,16 @@ clawt_daemon_on_matrix_login(GObject *source, GAsyncResult *result,
  */
 void clawt_daemon_matrix_store_set_delay_ms(gint delay_ms);
 
+/*
+ * The access-token file name for @name and @agent_id (NULL for the
+ * integration's own): each part escaped so that no two pairs share a
+ * name, even on a case-folding secrets.dir, and joined with '-', then
+ * "-matrix-token".  A part of lower-case letters, digits, '.' and '_'
+ * is unchanged.  (transfer full)
+ */
+gchar *clawt_daemon_matrix_token_file_name(const gchar *name,
+                                           const gchar *agent_id);
+
 void
 clawt_daemon_matrix_store_async(ClawtDaemon          *self,
                                 const gchar          *name,
