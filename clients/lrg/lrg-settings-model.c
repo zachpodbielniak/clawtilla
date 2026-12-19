@@ -588,9 +588,11 @@ clawt_lrg_settings_field_initial(const ClawtIntegrationField *field,
 
     switch (field->kind) {
     case CLAWT_FIELD_BOOLEAN:
-        /* on unless the instance says otherwise, as GTK draws it */
-        return g_strdup(clawt_ipc_payload_boolean(integration, field->key,
-                                                  TRUE) ? "true" : "false");
+        /* the schema's default unless the instance says otherwise */
+        return g_strdup(clawt_ipc_payload_boolean(
+                            integration, field->key,
+                            clawt_integration_field_flag_default(field))
+                        ? "true" : "false");
 
     case CLAWT_FIELD_CHOICE: {
         const gchar *chosen = clawt_ipc_payload_string(integration,

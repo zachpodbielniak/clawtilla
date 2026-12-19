@@ -511,6 +511,406 @@ test_set_embedded_refused_on_matrix_glib(
 	daemon_teardown(&fixture);
 }
 
+/* ── Creating an agent under a fleet-wide matrix-glib channel ──────── */
+
+/*
+ * agent.create, clawtilla_create_agent and the custodial team all go
+ * through clawt_daemon_create_agent().  An embedded agent there (the
+ * tool takes runtime.type among its settings) under a matrix-glib
+ * integration reaching every agent could not render: it was saved,
+ * reported made, and refused at its first render.  Refused where it
+ * arrives now, with the render's own refusal and the agent's name, and
+ * nothing is kept (VENTURE #727).  A process agent under the same
+ * integration, and an embedded one on libsoup, are made.
+ */
+#define FLEET_MATRIX(backend) \
+	"integrations:\n" \
+	"  - name: home\n" \
+	"    type: matrix\n" \
+	"    scope: all\n" \
+	"    homeserver: https://matrix.example.org\n" \
+	"    user_id: \"@fleet:example.org\"\n" \
+	"    access_token: {file: hornbill-matrix-token}\n" \
+	"    backend: " backend "\n"
+
+/*
+ * The fixture's embedded agent "emb" is reached by the fleet-wide
+ * integration too, so its render is refused at start and at each
+ * reload, as it should be; that warning is true and not what these
+ * tests are about.
+ */
+static void
+swallow_warnings(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        data
+){
+	(void)domain;
+	(void)level;
+	(void)message;
+	(void)data;
+}
+
+typedef struct {
+	GLogLevelFlags was_fatal;
+	guint          handler;
+} Swallowed;
+
+static void
+swallow_begin(
+	Swallowed *swallowed
+){
+	swallowed->was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	swallowed->handler = g_log_set_handler("Clawtilla",
+	                                       G_LOG_LEVEL_WARNING |
+	                                       G_LOG_FLAG_FATAL |
+	                                       G_LOG_FLAG_RECURSION,
+	                                       swallow_warnings, NULL);
+}
+
+static void
+swallow_end(
+	Swallowed *swallowed
+){
+	g_log_remove_handler("Clawtilla", swallowed->handler);
+	g_log_set_always_fatal(swallowed->was_fatal);
+}
+
+static gboolean
+keep_waiting(
+	gpointer data
+){
+	(void)data;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * Waits for the reload after a create's save to make @agent_id, in the
+ * loop, with a timer as the ceiling of each wait and a watchdog over it.
+ */
+static void
+wait_for_agent(
+	DaemonFixture *fixture,
+	const gchar   *agent_id
+){
+	GSource *ceiling = g_timeout_source_new(50);
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	g_source_set_callback(ceiling, keep_waiting, NULL, NULL);
+	g_source_attach(ceiling, fixture->context);
+	while (clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+	                               agent_id) == NULL) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture->context, TRUE);
+	}
+	g_source_destroy(ceiling);
+	g_source_unref(ceiling);
+}
+
+/* An embedded agent named @agent_id, through the one create path. */
+static gboolean
+create_embedded(
+	DaemonFixture  *fixture,
+	const gchar    *agent_id,
+	GError        **error
+){
+	g_autoptr(GHashTable) fields = g_hash_table_new(g_str_hash,
+	                                                g_str_equal);
+
+	g_hash_table_insert(fields, (gpointer)"runtime.type",
+	                    (gpointer)"embedded");
+
+	return clawt_daemon_create_agent(fixture->daemon, agent_id, fields,
+	                                 NULL, NULL, NULL, NULL, NULL, error);
+}
+
+static void
+test_create_embedded_refused_on_matrix_glib(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) created = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *saved = NULL;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, FLEET_MATRIX("matrix-glib"));
+
+	g_assert_false(create_embedded(&fixture, "newbie", &error));
+	g_assert_nonnull(error);
+	g_test_message("refused: %s", error->message);
+	g_assert_nonnull(strstr(error->message, "newbie"));
+	g_assert_nonnull(strstr(error->message,
+	                        "an embedded agent cannot run it"));
+	g_assert_nonnull(strstr(error->message, "runtime.type: process"));
+
+	/* not in memory, not in the manager, not on disk */
+	g_assert_null(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "newbie"));
+	g_assert_null(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "newbie"));
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+	g_assert_null(strstr(saved, "newbie"));
+
+	/* agent.create makes a process agent, which runs the channel */
+	created = ask(&fixture, "agent.create", "{\"id\":\"other\"}");
+	g_assert_cmpstr(reply_ok(created) ? NULL : error_message(created), ==,
+	                NULL);
+	wait_for_agent(&fixture, "other");
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+static void
+test_create_embedded_allowed_on_libsoup(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, FLEET_MATRIX("libsoup"));
+
+	g_assert_true(create_embedded(&fixture, "newbie", &error));
+	g_assert_no_error(error);
+	wait_for_agent(&fixture, "newbie");
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+/* ── Doors that replace the whole config (VENTURE #731) ──────────── */
+
+/*
+ * fleet.import and a config revision restore save a whole config.  They
+ * used to save it and then list the agents whose render it broke; now
+ * the merged config is rendered first, and an agent it would newly break
+ * refuses the request, named, with nothing saved.
+ */
+
+/* Whether clawtilla.yaml on disk names @needle. */
+static gboolean
+saved_has(
+	DaemonFixture *fixture,
+	const gchar   *needle
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *saved = NULL;
+
+	g_assert_true(g_file_get_contents(path, &saved, NULL, NULL));
+	return strstr(saved, needle) != NULL;
+}
+
+/*
+ * The pack is the fleet itself, emb renamed emb2 on the way in: a new
+ * embedded agent, which a scope: all matrix-glib integration reaches.
+ * emb is already refused under it and is not this import's doing.
+ */
+static JsonNode *
+import_emb_as_emb2(
+	DaemonFixture *fixture
+){
+	g_autofree gchar *pack = g_build_filename(fixture->dir, "pack", NULL);
+	g_autofree gchar *payload = NULL;
+	g_autoptr(JsonNode) exported = NULL;
+
+	payload = g_strdup_printf("{\"dir\":\"%s\"}", pack);
+	exported = ask(fixture, "fleet.export", payload);
+	g_assert_true(reply_ok(exported));
+
+	g_free(payload);
+	payload = g_strdup_printf("{\"dir\":\"%s\",\"resolutions\":"
+	                          "\"agent:emb=rename:emb2,"
+	                          "agent:proc=rename:proc2\"}", pack);
+	return ask(fixture, "fleet.import", payload);
+}
+
+static void
+test_import_refused_on_matrix_glib(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) refused = NULL;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, FLEET_MATRIX("matrix-glib"));
+
+	refused = import_emb_as_emb2(&fixture);
+	g_assert_false(reply_ok(refused));
+	g_test_message("refused: %s", error_message(refused));
+	g_assert_nonnull(strstr(error_message(refused), "nothing was saved"));
+	g_assert_nonnull(strstr(error_message(refused), "emb2"));
+	g_assert_nonnull(strstr(error_message(refused),
+	                        "an embedded agent cannot run it"));
+	/* proc2 is a process agent and renders; emb was broken already */
+	g_assert_null(strstr(error_message(refused), "proc2 ("));
+	g_assert_null(strstr(error_message(refused), "emb ("));
+
+	g_assert_null(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "emb2"));
+	g_assert_false(saved_has(&fixture, "emb2"));
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+static void
+test_import_allowed_on_libsoup(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) imported = NULL;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, FLEET_MATRIX("libsoup"));
+
+	imported = import_emb_as_emb2(&fixture);
+	g_assert_cmpstr(reply_ok(imported) ? NULL : error_message(imported), ==,
+	                NULL);
+	g_assert_nonnull(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "emb2"));
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+/* clawtilla.yaml as the fixture wrote it, plus @integrations; reloaded. */
+static void
+hand_edit(
+	DaemonFixture *fixture,
+	const gchar   *original,
+	const gchar   *integrations
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *text = g_strconcat(original, integrations, NULL);
+	g_autoptr(JsonNode) reloaded = NULL;
+
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+	reloaded = ask(fixture, "control.reload", "{}");
+	g_assert_true(reply_ok(reloaded));
+}
+
+/* The id of the newest config revision. */
+static gint64
+newest_config_revision(
+	DaemonFixture *fixture
+){
+	g_autoptr(JsonNode) listed = ask(fixture, "revision.list",
+		"{\"kind\":\"config\",\"subject\":\"config\"}");
+	JsonObject *result;
+	JsonArray *revisions;
+
+	g_assert_true(reply_ok(listed));
+	result = json_object_get_object_member(json_node_get_object(listed),
+	                                       "payload");
+	g_assert_nonnull(result);
+	revisions = json_object_get_array_member(result, "revisions");
+	g_assert_cmpuint(json_array_get_length(revisions), >, 0);
+	return json_object_get_int_member(
+		json_array_get_object_element(revisions, 0), "id");
+}
+
+/*
+ * A revision that puts emb, embedded, under a scope: all matrix-glib
+ * integration -- made by hand, which is the one way to get such a
+ * version recorded, since every other door refuses it -- restored over
+ * a config where emb renders: refused, naming emb, nothing saved.
+ */
+static void
+test_restore_refused_on_matrix_glib(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) refused = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *original = NULL;
+	g_autofree gchar *payload = NULL;
+	gint64 bad;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, NULL);
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &original, NULL, NULL));
+
+	hand_edit(&fixture, original, FLEET_MATRIX("matrix-glib"));
+	bad = newest_config_revision(&fixture);
+	hand_edit(&fixture, original, FLEET_MATRIX("libsoup"));
+	g_assert_cmpint(newest_config_revision(&fixture), >, bad);
+
+	payload = g_strdup_printf("{\"id\":\"%" G_GINT64_FORMAT "\"}", bad);
+	refused = ask(&fixture, "revision.restore", payload);
+	g_assert_false(reply_ok(refused));
+	g_test_message("refused: %s", error_message(refused));
+	g_assert_nonnull(strstr(error_message(refused), "nothing was saved"));
+	g_assert_nonnull(strstr(error_message(refused), "emb ("));
+	g_assert_null(strstr(error_message(refused), "proc ("));
+
+	/* still on libsoup, in memory and on disk */
+	g_assert_true(saved_has(&fixture, "backend: libsoup"));
+	g_assert_false(saved_has(&fixture, "backend: matrix-glib"));
+	g_assert_false(agent_wants_glib(&fixture, "emb"));
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
+/*
+ * A version naming its token file restores (VENTURE #736): the history
+ * keeps `access_token: {file: ...}` as written, where it used to keep
+ * `{[REDACTED]`, which did not parse.
+ */
+static void
+test_restore_with_a_token_file(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) restored = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *original = NULL;
+	g_autofree gchar *payload = NULL;
+	ClawtIntegrationConfig *home;
+	gint64 wanted;
+	Swallowed swallowed;
+
+	swallow_begin(&swallowed);
+	daemon_setup(&fixture, NULL);
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &original, NULL, NULL));
+
+	hand_edit(&fixture, original, FLEET_MATRIX("libsoup"));
+	wanted = newest_config_revision(&fixture);
+	hand_edit(&fixture, original, "");
+	g_assert_null(clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home"));
+
+	payload = g_strdup_printf("{\"id\":\"%" G_GINT64_FORMAT "\"}",
+	                          wanted);
+	restored = ask(&fixture, "revision.restore", payload);
+	g_assert_cmpstr(reply_ok(restored) ? NULL : error_message(restored), ==,
+	                NULL);
+
+	home = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home");
+	g_assert_nonnull(home);
+	g_assert_true(saved_has(&fixture,
+	                        "access_token: {file: hornbill-matrix-token}"));
+	g_assert_false(saved_has(&fixture, "REDACTED"));
+
+	daemon_teardown(&fixture);
+	swallow_end(&swallowed);
+}
+
 /* ── The libreclaw executable ────────────────────────────────────── */
 
 /* Writes @contents to @dir/@name and returns the path. */
@@ -755,6 +1155,18 @@ main(
 	                test_update_is_not_blamed_for_what_was_there);
 	g_test_add_func("/matrix-default/set/embedded-refused",
 	                test_set_embedded_refused_on_matrix_glib);
+	g_test_add_func("/matrix-default/create/embedded-refused",
+	                test_create_embedded_refused_on_matrix_glib);
+	g_test_add_func("/matrix-default/create/embedded-on-libsoup",
+	                test_create_embedded_allowed_on_libsoup);
+	g_test_add_func("/matrix-default/import/embedded-refused",
+	                test_import_refused_on_matrix_glib);
+	g_test_add_func("/matrix-default/import/embedded-on-libsoup",
+	                test_import_allowed_on_libsoup);
+	g_test_add_func("/matrix-default/restore/embedded-refused",
+	                test_restore_refused_on_matrix_glib);
+	g_test_add_func("/matrix-default/restore/token-file",
+	                test_restore_with_a_token_file);
 	g_test_add_func("/matrix-default/existing-stays-libsoup",
 	                test_existing_without_backend_stays_libsoup);
 	g_test_add_func("/matrix-default/probe/reads-the-file",

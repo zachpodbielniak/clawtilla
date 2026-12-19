@@ -454,7 +454,10 @@ test_field_initial(void)
             clawt_lrg_settings_field_initial(boolean, NULL);
 
         g_assert_cmpstr(off, ==, "false");
-        g_assert_cmpstr(unset, ==, "true");
+        /* unset is the schema's default, as every client draws it */
+        g_assert_cmpstr(unset, ==,
+                        clawt_integration_field_flag_default(boolean)
+                            ? "true" : "false");
     }
 
     if (list != NULL) {

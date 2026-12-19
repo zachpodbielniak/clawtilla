@@ -745,6 +745,44 @@ void clawt_mcp_tools_set_inbox_hooks(ClawtMcpTools            *self,
                                      GDestroyNotify            destroy);
 
 /**
+ * ClawtMcpMatrixHooks:
+ * @available: whether the agent may use the `clawtilla_matrix_*` tools:
+ *   its Matrix integration is on the matrix-glib backend with
+ *   `tools_enabled` on, and its link listed "matrix_tools".  Asked by
+ *   the gate; the call asks again, so a toggle turned off refuses at once
+ * @call: runs one `clawtilla_matrix_*` call and answers through the
+ *   reply exactly once (the image is always %NULL), possibly much later:
+ *   the agent's libreclaw does the work
+ *
+ * What the daemon supplies so an agent can act in Matrix on its own
+ * account (VENTURE #735, since 0.95.0).  Unset, those tools are offered
+ * to nobody.
+ */
+typedef struct {
+    gboolean (*available)(const gchar *agent_id, gpointer user_data);
+    void     (*call)(const gchar        *agent_id,
+                     const gchar        *tool,
+                     JsonObject         *arguments,
+                     ClawtMcpMediaReply  reply,
+                     gpointer            reply_data,
+                     gpointer            user_data);
+} ClawtMcpMatrixHooks;
+
+/**
+ * clawt_mcp_tools_set_matrix_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ * @destroy: frees @user_data
+ *
+ * Since: 0.95.0
+ */
+void clawt_mcp_tools_set_matrix_hooks(ClawtMcpTools             *self,
+                                      const ClawtMcpMatrixHooks *hooks,
+                                      gpointer                   user_data,
+                                      GDestroyNotify             destroy);
+
+/**
  * ClawtMcpEphemeralHooks:
  * @spawn: makes a helper for the agent and answers what to tell it, with
  *   @is_error set on a refusal (transfer full)
@@ -1700,7 +1738,7 @@ void clawt_mcp_tools_set_memory_delay(guint milliseconds);
  *
  * True for a tool whose work waits: computer_exec, a routine test, recall
  * (its search is queued behind the index writes on the store writer), web,
- * inbox, browser, display, media, grok dispatch, why, and a
+ * inbox, Matrix, browser, display, media, grok dispatch, why, and a
  * clawtilla_delegate that names a repository -- its checkout is git, and
  * answering it inline stalls every other client for as long as that
  * takes.  A delegate with no repository answers from memory and stays

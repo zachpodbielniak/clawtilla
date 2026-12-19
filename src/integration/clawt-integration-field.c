@@ -21,6 +21,7 @@
  */
 
 #include "clawt-integration-field.h"
+#include "config/clawt-config-schema.h"
 
 #include <string.h>
 
@@ -222,6 +223,35 @@ static const ClawtIntegrationField fields[] = {
       "the server; set it only if that is wrong.",
       "ABCDEFGHIJ",
       CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
+
+    /*
+     * libreclaw 0.44.0 (VENTURE #723): an answer to a message written in
+     * a thread goes into the thread; this says whether the thread is
+     * also a conversation of its own.  matrix-glib only, so it is asked
+     * only there.
+     */
+    { "matrix", "thread_sessions", "A thread is its own conversation",
+      "Off, a thread shares its room's conversation and only the answer "
+      "goes into the thread. On, each thread is a separate session.",
+      NULL,
+      CLAWT_FIELD_BOOLEAN, NULL, NULL, "backend", "matrix-glib", FALSE },
+
+    /*
+     * VENTURE #735: the agent acting in Matrix on its own account.  Only
+     * matrix-glib has the tools, so only there is it asked.
+     */
+    { "matrix", "tools_enabled", "Matrix tools",
+      "Let the agent send, list rooms, read history, react, and move "
+      "files in Matrix when asked -- not only answer the message in front "
+      "of it.",
+      NULL,
+      CLAWT_FIELD_BOOLEAN, NULL, NULL, "backend", "matrix-glib", FALSE },
+
+    { "matrix", "tools_targets", "Also reachable by the tools",
+      "Rooms, aliases or user ids beyond the rooms above. Add your own "
+      "user id for a direct chat with you: clawtilla does not know it.",
+      "@you:example.org, !other:example.org",
+      CLAWT_FIELD_LIST, NULL, NULL, "backend", "matrix-glib", FALSE },
 
     /* ── libresearch ──────────────────────────────────────────────── */
 
@@ -462,6 +492,24 @@ static const ClawtIntegrationField fields[] = {
       "Which to watch. Empty means INBOX alone.",
       "INBOX, Projects",
       CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
+
+    /*
+     * libreclaw 0.44.0 (VENTURE #714).  A From line can be forged, so a
+     * sender is trusted only on a DMARC pass that the operator's own
+     * mail server reported -- and with no server named, nobody is.
+     */
+    { "email", "require_dmarc", "Trust senders only after DMARC",
+      "On, a sender gets commands and $OVERRIDE only when your mail "
+      "server reports a DMARC pass. With no authserv id below, nobody "
+      "does: every sender is answered, untrusted.",
+      NULL,
+      CLAWT_FIELD_BOOLEAN, NULL, NULL, NULL, NULL, FALSE },
+
+    { "email", "trusted_authserv_id", "Your mail server's authserv-id",
+      "The first word of the Authentication-Results header your own "
+      "server adds -- usually its host name. Only that header is read.",
+      "mx.example.org",
+      CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
 
     /* ── webhook ─────────────────────────────────────────────────── */
 
@@ -816,6 +864,25 @@ clawt_integration_field_default(const ClawtIntegrationField *field)
         return NULL;
 
     return field->choices[0];
+}
+
+gboolean
+clawt_integration_field_flag_default(const ClawtIntegrationField *field)
+{
+    g_autofree gchar *key = NULL;
+    const ClawtSchemaEntry *entry;
+
+    g_return_val_if_fail(field != NULL, FALSE);
+
+    /* The schema's spelling, read the way the daemon's getter reads it. */
+    key = g_strdup_printf("integrations.%s", field->key);
+    entry = clawt_config_schema_lookup(key);
+
+    return entry != NULL && entry->default_value != NULL &&
+           (g_ascii_strcasecmp(entry->default_value, "true") == 0 ||
+            g_ascii_strcasecmp(entry->default_value, "yes") == 0 ||
+            g_ascii_strcasecmp(entry->default_value, "on") == 0 ||
+            g_strcmp0(entry->default_value, "1") == 0);
 }
 
 const gchar *

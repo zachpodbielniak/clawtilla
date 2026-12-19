@@ -540,9 +540,15 @@ typedef struct {
     gchar        *module;
     gchar        *action;
     GHashTable   *params;
+    gboolean      keep_answer; /* a failed command's exit_code is its answer */
     GHashTable   *result;
     GError       *error;
 } ExecWait;
+
+static GHashTable *call_for(ClawtPodBridge *self, const gchar *module_name,
+                            const gchar *connection_uri, const gchar *action,
+                            GHashTable *params, gboolean keep_answer,
+                            GError **error);
 
 static ExecWait *
 exec_wait_ref(ExecWait *wait)
@@ -584,9 +590,8 @@ exec_wait_thread(gpointer data)
     GHashTable *result;
     g_autoptr(GError) error = NULL;
 
-    result = clawt_pod_bridge_call_for(wait->bridge, wait->module,
-                                       wait->connection, wait->action,
-                                       wait->params, &error);
+    result = call_for(wait->bridge, wait->module, wait->connection,
+                      wait->action, wait->params, wait->keep_answer, &error);
 
     g_mutex_lock(&wait->lock);
 
@@ -618,14 +623,15 @@ on_bounded_call_timeout(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-GHashTable *
-clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
-                              const gchar     *module_name,
-                              const gchar     *connection_uri,
-                              const gchar     *action,
-                              GHashTable      *params,
-                              guint            timeout_seconds,
-                              GError         **error)
+static GHashTable *
+call_bounded(ClawtPodBridge  *self,
+             const gchar     *module_name,
+             const gchar     *connection_uri,
+             const gchar     *action,
+             GHashTable      *params,
+             guint            timeout_seconds,
+             gboolean         keep_answer,
+             GError         **error)
 {
     g_autoptr(GMainContext) context = NULL;
     g_autoptr(GMainLoop) loop = NULL;
@@ -643,8 +649,8 @@ clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
      * deliberate unbounded command costs no thread.
      */
     if (timeout_seconds == 0)
-        return clawt_pod_bridge_call_for(self, module_name, connection_uri,
-                                         action, params, error);
+        return call_for(self, module_name, connection_uri, action, params,
+                        keep_answer, error);
 
     wait = g_new0(ExecWait, 1);
     wait->refs = 1;
@@ -654,6 +660,7 @@ clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
     wait->connection = g_strdup(connection_uri);
     wait->action = g_strdup(action);
     wait->params = g_hash_table_ref(params);
+    wait->keep_answer = keep_answer;
 
     context = g_main_context_new();
     g_main_context_push_thread_default(context);
@@ -702,6 +709,32 @@ clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
     return result;
 }
 
+GHashTable *
+clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
+                              const gchar     *module_name,
+                              const gchar     *connection_uri,
+                              const gchar     *action,
+                              GHashTable      *params,
+                              guint            timeout_seconds,
+                              GError         **error)
+{
+    return call_bounded(self, module_name, connection_uri, action, params,
+                        timeout_seconds, FALSE, error);
+}
+
+GHashTable *
+clawt_pod_bridge_call_command(ClawtPodBridge  *self,
+                              const gchar     *module_name,
+                              const gchar     *connection_uri,
+                              const gchar     *action,
+                              GHashTable      *params,
+                              guint            timeout_seconds,
+                              GError         **error)
+{
+    return call_bounded(self, module_name, connection_uri, action, params,
+                        timeout_seconds, TRUE, error);
+}
+
 
 GHashTable *
 clawt_pod_bridge_call(ClawtPodBridge  *self,
@@ -721,6 +754,19 @@ clawt_pod_bridge_call_for(ClawtPodBridge  *self,
                           const gchar     *action,
                           GHashTable      *params,
                           GError         **error)
+{
+    return call_for(self, module_name, connection_uri, action, params, FALSE,
+                    error);
+}
+
+static GHashTable *
+call_for(ClawtPodBridge  *self,
+         const gchar     *module_name,
+         const gchar     *connection_uri,
+         const gchar     *action,
+         GHashTable      *params,
+         gboolean         keep_answer,
+         GError         **error)
 {
     PodModule *module;
     g_autofree gchar *key = NULL;
@@ -791,6 +837,17 @@ clawt_pod_bridge_call_for(ClawtPodBridge  *self,
 
     if (result_variant != NULL)
         g_variant_unref(result_variant);
+
+    /*
+     * A module that ran a command says FALSE for any exit but 0 -- and
+     * for a command its deadline killed -- and still reports it:
+     * stdout, stderr and exit_code.  For a caller that asked for the
+     * command's own answer that report *is* the answer, and an error in
+     * its place turned `false` in a distrobox, or a deadline the module
+     * kept, into "exec failed: no reason given".
+     */
+    if (!ok && keep_answer && g_hash_table_contains(result, "exit_code"))
+        return result;
 
     if (!ok) {
         const gchar *detail = g_hash_table_lookup(result, "error");

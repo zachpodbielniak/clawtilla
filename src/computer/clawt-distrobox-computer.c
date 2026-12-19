@@ -10,6 +10,14 @@
 #include "clawtilla.h"
 #include "computer/clawt-distrobox-computer.h"
 
+/*
+ * How much longer than the module's own deadline the bridge waits before
+ * it gives up on the module (VENTURE #725).  The module kills the box at
+ * the deadline and then reaps it, which takes a moment; this is only the
+ * backstop for a module that never answers.
+ */
+#define CLAWT_DISTROBOX_EXEC_GRACE_SECONDS (10)
+
 struct _ClawtDistroboxComputer {
     ClawtComputer parent_instance;
 
@@ -636,19 +644,46 @@ distrobox_exec(ClawtComputer        *computer,
     g_hash_table_insert(params, g_strdup("command"), g_strdup(command));
 
     /*
-     * The deadline is held on this side.  The module runs distrobox to
-     * completion and offers none to pass down, which used to be written
-     * here as a reason not to have one -- leaving `timeout` accepted,
-     * defaulted to 120 by the tool schema, and dropped.  The same wait
-     * the container backend uses, from the same function, because two
-     * of these would differ exactly once.
+     * The deadline goes to the module (podomation 1.1.1, VENTURE #725):
+     * at it, distrobox is killed with its whole process group and the
+     * call returns `timed_out` "true".  Holding the deadline only on
+     * this side could stop the wait and nothing else -- distrobox and
+     * the command under it ran on, holding their pipes and the thread
+     * that waited on them.
+     *
+     * The bridge still holds a deadline of its own, a little later, for
+     * a module that does not keep its word: a wait that cannot end is
+     * worse than one that ends without the whole answer.  And it asks
+     * for the command's own report even when the module calls it a
+     * failure -- an exit but 0 is an answer, not an error.
      */
-    result = clawt_pod_bridge_call_bounded(self->bridge, "distrobox", NULL,
-                                           "exec", params, timeout_seconds,
-                                           error);
+    if (timeout_seconds > 0)
+        g_hash_table_insert(params, g_strdup("timeout"),
+                            g_strdup_printf("%u", timeout_seconds));
+
+    result = clawt_pod_bridge_call_command(
+        self->bridge, "distrobox", NULL, "exec", params,
+        (timeout_seconds > 0 &&
+         timeout_seconds <= G_MAXUINT - CLAWT_DISTROBOX_EXEC_GRACE_SECONDS)
+            ? timeout_seconds + CLAWT_DISTROBOX_EXEC_GRACE_SECONDS
+            : timeout_seconds,
+        error);
 
     if (result == NULL)
         return NULL;
+
+    /*
+     * Killed at its deadline: the same error every backend gives for a
+     * command that overran, saying -- unlike the bridge's own -- that
+     * nothing of it is still running.
+     */
+    if (g_strcmp0(g_hash_table_lookup(result, "timed_out"), "true") == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+                    "the command did not finish within %u seconds and was "
+                    "stopped, with everything it started",
+                    timeout_seconds);
+        return NULL;
+    }
 
     output = g_hash_table_lookup(result, "stdout");
     code = g_hash_table_lookup(result, "exit_code");

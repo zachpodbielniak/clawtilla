@@ -18,8 +18,12 @@
 # Fails on a global symbol, defined or wanted, from matrix-glib
 # (matrix_), orm-glib (orm_), the vodozemac shim (mvz_), SQLCipher's own
 # API (sqlite3_key, sqlite3_rekey, sqlcipher_) or libreclaw's encrypted
-# Matrix archive (lc_matrix_* other than liblc's lc_matrix_channel_* and
-# lc_matrix_backend_*), and on libsqlcipher in any NEEDED list.
+# Matrix archive (lc_matrix_* other than liblc's lc_matrix_channel_*,
+# lc_matrix_backend_* and, since libreclaw 0.44.0, lc_matrix_tools_* --
+# the Matrix tools' interface and file confinement, which live in liblc;
+# their matrix-glib implementation is lc_matrix_glib_*, still refused),
+# and on libsqlcipher in any NEEDED list.  The allowlist is libreclaw's
+# own test-embedded-no-matrix-glib.sh's.
 #
 # Environment: CLAWT_BUILD_DIR, the build tree (default build/release).
 # Exits 0 when clean, 1 when not, 77 (skipped) when nothing is built or
@@ -46,7 +50,7 @@ esac
 
 build_dir="${CLAWT_BUILD_DIR:-build/release}"
 forbidden='^(matrix_|lc_matrix_|orm_|mvz_|sqlite3_key|sqlite3_rekey|sqlcipher_)'
-allowed='^lc_matrix_(channel|backend)_'
+allowed='^lc_matrix_(channel|backend|tools)_'
 bad=0
 checked=()
 

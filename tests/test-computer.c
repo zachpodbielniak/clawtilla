@@ -5974,6 +5974,12 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
 
         computer = clawt_distrobox_computer_new("stuck", bridge, NULL);
 
+        /*
+         * The module warns when it kills a box at its deadline, which is
+         * exactly what this test asks it to do: not fatal here.
+         */
+        g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+
         started = g_get_monotonic_time();
         result = clawt_computer_exec(computer, argv, NULL, 1, NULL, &error);
 
@@ -5989,16 +5995,33 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
         g_assert_cmpint(g_get_monotonic_time() - started, >=,
                         G_USEC_PER_SEC / 2);
 
+        /*
+         * The deadline reached the module (VENTURE #725): it killed the
+         * box and said so, rather than the bridge giving up on a wait
+         * and leaving the box running -- whose message says "may still
+         * be running" and whose `sleep 30` is still there to find.
+         */
         {
             g_autofree gchar *text = NULL;
+            GPid pid = 0;
+            gboolean alive = FALSE;
 
-            if (g_file_get_contents(pidfile, &text, NULL, NULL)) {
-                GPid pid = (GPid)g_ascii_strtoll(text, NULL, 10);
+            if (g_file_get_contents(pidfile, &text, NULL, NULL))
+                pid = (GPid)g_ascii_strtoll(text, NULL, 10);
 
-                if (pid > 0)
+            /* Ended either way, before any assertion, so a failed run
+             * leaves nothing behind. */
+            if (pid > 0) {
+                alive = kill(pid, 0) == 0;
+                if (alive)
                     kill(pid, SIGKILL);
             }
+
+            g_assert_cmpint(pid, >, 0);
+            g_assert_false(alive);
         }
+
+        g_assert_nonnull(strstr(error->message, "was stopped"));
 
         clawt_test_remove_tree(dir);
         return;
@@ -6009,6 +6032,70 @@ test_distrobox_exec_gives_up_at_its_timeout(void)
     g_test_trap_assert_passed();
 }
 
+
+/*
+ * A command that exits non-zero in a distrobox is the command's answer.
+ *
+ * podomation's distrobox module says failure for every exit but 0 and
+ * still reports the command; the bridge turned that into "distrobox
+ * exec failed: no reason given", so `false`, `grep` finding nothing and
+ * `test -f` were errors with no output rather than an exit status.  The
+ * same fake as above, exiting 3 after writing to both streams.
+ */
+static void
+test_distrobox_exec_reports_a_failing_command(void)
+{
+    g_autoptr(ClawtPodBridge) bridge = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+    g_autoptr(ClawtExecResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *fake = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *old_path = g_strdup(g_getenv("PATH"));
+    const gchar *argv[] = { "false", NULL };
+
+    dir = g_dir_make_tmp("clawt-failing-distrobox-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+
+    fake = g_build_filename(dir, "distrobox", NULL);
+    g_assert_true(g_file_set_contents(fake,
+        "#!/bin/sh\necho said-this\necho and-this >&2\nexit 3\n", -1,
+        NULL));
+    g_assert_cmpint(g_chmod(fake, 0755), ==, 0);
+
+    path = g_strdup_printf("%s:%s", dir, old_path);
+    g_setenv("PATH", path, TRUE);
+
+    bridge = clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+
+    if (!clawt_pod_bridge_load_module(bridge, "distrobox", NULL)) {
+        g_setenv("PATH", old_path, TRUE);
+        clawt_test_remove_tree(dir);
+        g_test_skip("the podomation distrobox module is not built");
+        return;
+    }
+
+    computer = clawt_distrobox_computer_new("failing", bridge, NULL);
+
+    /* With a deadline and without: both reach the module the same way. */
+    result = clawt_computer_exec(computer, argv, NULL, 30, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(result);
+    g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 3);
+    g_assert_cmpstr(clawt_exec_result_get_stdout(result), ==, "said-this");
+    g_assert_nonnull(strstr(clawt_exec_result_get_stderr(result),
+                            "and-this"));
+    g_clear_pointer(&result, clawt_exec_result_free);
+
+    result = clawt_computer_exec(computer, argv, NULL, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(result);
+    g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 3);
+
+    g_setenv("PATH", old_path, TRUE);
+    clawt_test_remove_tree(dir);
+}
 
 /*
  * A podman that answers every request with one canned reply.
@@ -6944,6 +7031,8 @@ main(int argc, char *argv[])
                     test_container_exec_gives_up_at_its_timeout);
     g_test_add_func("/computer/distrobox/exec-gives-up-at-its-timeout",
                     test_distrobox_exec_gives_up_at_its_timeout);
+    g_test_add_func("/computer/distrobox/exec-reports-a-failing-command",
+                    test_distrobox_exec_reports_a_failing_command);
     g_test_add_func("/computer/host/file-transfer",
                     test_host_file_transfer_respects_the_boundary);
     g_test_add_func("/computer/host/description",

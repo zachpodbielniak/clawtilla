@@ -62,12 +62,27 @@ model's context.
 *** ~timeout~ means the same thing on four backends of five
 
 ~host~, ~container~, ~distrobox~ and ~ssh~ all enforce it.  A
-~timeout~ of 0 means no deadline.  ~container~ and ~distrobox~ abandon
-the wait with ~CLAWT_ERROR_TIMEOUT~ and a message saying the command
-may still be running, because that exec cannot be signalled once podman
-has it.  ~host~, and ~display~ whose commands are that same exec, kills
-the process group instead -- see [[#host-exec-timeout][What a host exec timeout kills]].
+~timeout~ of 0 means no deadline.  ~container~ abandons the wait with
+~CLAWT_ERROR_TIMEOUT~ and a message saying the command may still be
+running, because that exec cannot be signalled once podman has it.
+~host~, and ~display~ whose commands are that same exec, kills the
+process group instead -- see [[#host-exec-timeout][What a host exec timeout kills]].
 The code is the same and the message says the command was stopped.
+
+~distrobox~ (since 0.95.0, podomation 1.1.1, VENTURE #725) hands the
+timeout to podomation's distrobox module as its ~exec~ ~timeout~: at the
+deadline the module kills distrobox with its whole process group, reaps
+it and answers ~timed_out~ "true", which is reported as
+~CLAWT_ERROR_TIMEOUT~ saying the command was stopped, with everything it
+started.  The bridge keeps a deadline of its own ten seconds later, for
+a module that never answers (that one still says "may still be
+running").  What runs inside the container under conmon is the same as
+any podman exec: the module can end distrobox and its pipes, not a
+process the container's own init now holds.  A command that exits
+non-zero in a distrobox is its answer -- exit status, stdout and stderr
+-- not an error: the module calls every non-zero exit a failure and the
+bridge used to turn that into "distrobox exec failed: no reason given"
+(~clawt_pod_bridge_call_command()~).
 
 "Abandoned" still has to include abandoning the *read*.  A child's
 stdout and stderr are inherited by anything it starts, so a command

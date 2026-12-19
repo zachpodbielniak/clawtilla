@@ -29,7 +29,8 @@
  * disk where each SQLite open waited seconds, longer than systemd's
  * start timeout.  The mailbox's open(2) and the ledger scan are held and
  * must not be on the main thread, and the fleet's files are opened side
- * by side.
+ * by side.  So are tasks.db and revisions.db, which were left on the
+ * main thread after that (VENTURE #726).
  *
  * Each is made slow here by interposing the call it ends in -- bind(2),
  * mkdir(2), open(2), realpath(3), connect(2) -- for the test's own paths
@@ -93,6 +94,8 @@ typedef struct {
     gint   delay_ms;   /* under slow_lock */
     gint   calls;      /* atomic */
     gint   main_calls; /* atomic */
+    gint   in_flight;  /* atomic: held right now */
+    gint   most;       /* atomic: the most held at once */
 } Slow;
 
 static GMutex slow_lock;
@@ -117,10 +120,16 @@ maybe_slow(SlowKind kind, const gchar *path)
         return;
 
     g_mutex_lock(&slow_lock);
-    if (slow[kind].match != NULL)
-        match = (kind == SLOW_OPEN)
-            ? g_str_has_suffix(path, slow[kind].match)
-            : g_str_has_prefix(path, slow[kind].match);
+    /* For open, @match may name several suffixes, split by '|'. */
+    if (slow[kind].match != NULL && kind == SLOW_OPEN) {
+        g_auto(GStrv) suffixes = g_strsplit(slow[kind].match, "|", -1);
+        guint i;
+
+        for (i = 0; suffixes[i] != NULL && !match; i++)
+            match = g_str_has_suffix(path, suffixes[i]);
+    } else if (slow[kind].match != NULL) {
+        match = g_str_has_prefix(path, slow[kind].match);
+    }
     delay = slow[kind].delay_ms;
     g_mutex_unlock(&slow_lock);
 
@@ -131,8 +140,17 @@ maybe_slow(SlowKind kind, const gchar *path)
     if (on_main_thread())
         g_atomic_int_inc(&slow[kind].main_calls);
 
-    if (delay > 0)
+    if (delay > 0) {
+        gint now = g_atomic_int_add(&slow[kind].in_flight, 1) + 1;
+        gint most = g_atomic_int_get(&slow[kind].most);
+
+        while (now > most &&
+               !g_atomic_int_compare_and_exchange(&slow[kind].most, most, now))
+            most = g_atomic_int_get(&slow[kind].most);
+
         g_usleep((gulong)delay * 1000);
+        g_atomic_int_add(&slow[kind].in_flight, -1);
+    }
 }
 
 static void
@@ -145,6 +163,7 @@ slow_arm(SlowKind kind, const gchar *match, gint delay_ms)
     g_mutex_unlock(&slow_lock);
     g_atomic_int_set(&slow[kind].calls, 0);
     g_atomic_int_set(&slow[kind].main_calls, 0);
+    g_atomic_int_set(&slow[kind].most, 0);
 }
 
 static void
@@ -1142,6 +1161,101 @@ test_daemon_start_opens(void)
     clawt_test_remove_tree(dir);
 }
 
+/* ── 12. tasks.db and revisions.db at daemon start (VENTURE #726) ── */
+
+/*
+ * After #718 the fleet's own files were read off the main thread, and
+ * the daemon's two stores were not: tasks.db was opened and its live
+ * set read, then revisions.db opened, one after the other on the main
+ * thread.  Both opens are held here: neither may be on the main thread,
+ * they must be held at the same time, and the task the first start left
+ * must still be in the manager when start returns.
+ */
+static void
+test_daemon_start_stores(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-startio-XXXXXX", NULL);
+    g_autofree gchar *config_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *task_id = NULL;
+    g_autoptr(GError) error = NULL;
+    GMainContext *context;
+    ClawtDaemon *daemon;
+
+    g_assert_nonnull(dir);
+    config_path = g_build_filename(dir, "config.yaml", NULL);
+    yaml = g_strdup_printf(
+        "daemon:\n"
+        "  tailscale: false\n"
+        "  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/daemon.sock\"\n"
+        "  automation_dir: \"%s/pods\"\n"
+        "secrets:\n  dir: \"%s/secrets\"\n"
+        "skills:\n  dir: \"%s/skills\"\n"
+        "defaults:\n"
+        "  workspace_root: \"%s/agents\"\n"
+        "agents:\n"
+        "  - id: a0\n"
+        "    runtime:\n"
+        "      autostart: false\n",
+        dir, dir, dir, dir, dir, dir);
+    g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    /* A first start leaves a live task in tasks.db. */
+    daemon = clawt_daemon_new(config_path, context);
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    g_assert_no_error(error);
+    {
+        ClawtTaskManager *tasks = clawt_daemon_get_tasks(daemon);
+        ClawtTask *task = clawt_task_manager_create(tasks, NULL, "a0",
+                                                    "count the beans",
+                                                    NULL, &error);
+
+        g_assert_no_error(error);
+        task_id = g_strdup(clawt_task_get_id(task));
+        clawt_task_manager_save(tasks, task, NULL);
+    }
+    clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(&daemon);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+
+    /* The second, with both stores' open(2) held. */
+    slow_arm(SLOW_OPEN, "/tasks.db|/revisions.db", HELD_MS);
+
+    daemon = clawt_daemon_new(config_path, context);
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    g_assert_no_error(error);
+
+    g_test_message("%d store opens (%d on the main thread, %d at once)",
+                   g_atomic_int_get(&slow[SLOW_OPEN].calls),
+                   g_atomic_int_get(&slow[SLOW_OPEN].main_calls),
+                   g_atomic_int_get(&slow[SLOW_OPEN].most));
+
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_OPEN].calls), >=, 2);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_OPEN].main_calls), ==, 0);
+    g_assert_cmpint(g_atomic_int_get(&slow[SLOW_OPEN].most), >=, 2);
+
+    /* Restored, and the revisions store is open. */
+    g_assert_nonnull(clawt_task_manager_get(clawt_daemon_get_tasks(daemon),
+                                            task_id));
+    g_assert_nonnull(daemon->revisions);
+
+    slow_disarm_all();
+    clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(&daemon);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1171,6 +1285,8 @@ main(int argc, char **argv)
                     test_stop_while_starting);
     g_test_add_func("/agent-start-io/daemon-start-reads-the-fleet-off-the-main-thread",
                     test_daemon_start_opens);
+    g_test_add_func("/agent-start-io/daemon-start-opens-its-stores-off-the-main-thread",
+                    test_daemon_start_stores);
 
     return g_test_run();
 }

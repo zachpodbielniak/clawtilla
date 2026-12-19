@@ -152,12 +152,11 @@ clawt_daemon_revisions_watch_skills(
 
 void
 clawt_daemon_revisions_setup(
-	ClawtDaemon *self
+	ClawtDaemon            *self,
+	ClawtDaemonStartStores *opened
 ){
-	g_autofree gchar *path = NULL;
-	g_autoptr(GError) error = NULL;
-
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(opened != NULL);
 
 	/*
 	 * The observer first, and whether or not the history opens: the
@@ -168,12 +167,15 @@ clawt_daemon_revisions_setup(
 	observed = self;
 	clawt_config_set_save_observer(on_config_saved, self);
 
-	path = g_build_filename(self->state_dir, "revisions.db", NULL);
-	self->revisions = clawt_revisions_new(path, &error);
+	/* Opened beside tasks.db, off the main thread (VENTURE #726). */
+	self->revisions = g_steal_pointer(&opened->revisions);
 
 	if (self->revisions == NULL) {
 		g_warning("revisions: %s: %s; no history is kept until it opens",
-		          path, error->message);
+		          opened->revisions_path,
+		          opened->revisions_error != NULL
+		              ? opened->revisions_error->message
+		              : "unknown error");
 		return;
 	}
 
@@ -322,6 +324,13 @@ restore_text(
 		gboolean saved;
 
 		if (check == NULL)
+			return FALSE;
+
+		/*
+		 * Nor one whose agents would not render with it (VENTURE #731):
+		 * refused here, naming them, with nothing saved.
+		 */
+		if (!clawt_daemon_config_renders(self, check, error))
 			return FALSE;
 
 		clawt_change_actor_push("user", NULL);

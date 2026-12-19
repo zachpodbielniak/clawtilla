@@ -146,7 +146,13 @@ clawt_daemon_handle_fleet(
 			g_autoptr(ClawtConfig) merged = clawt_config_load_from_string(
 				text, &error);
 
+			/*
+			 * Every agent the merged config would leave unrenderable,
+			 * refused before a persona file or the config is written
+			 * (VENTURE #731), rather than saved and listed after.
+			 */
 			if (merged == NULL ||
+			    !clawt_daemon_config_renders(self, merged, &error) ||
 			    !clawt_fleet_pack_install_files(merged, self->skills, dir,
 			                                    taken, resolutions, &error))
 				return clawt_ipc_error_new(request, error->code,

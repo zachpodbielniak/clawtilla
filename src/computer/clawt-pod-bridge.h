@@ -190,6 +190,37 @@ GHashTable *clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
                                           GError         **error);
 
 /**
+ * clawt_pod_bridge_call_command:
+ * @self: a #ClawtPodBridge
+ * @module_name: which module
+ * @connection_uri: (nullable): which instance
+ * @action: the handler to invoke, an action that runs a command
+ * @params: (transfer none) (element-type utf8 utf8): named arguments
+ * @timeout_seconds: how long to wait, or 0 for no deadline
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_pod_bridge_call_bounded(), for an action that runs a command
+ * and reports it: when the module answers failure but its result still
+ * carries the command's `exit_code`, that result is returned rather
+ * than an error.  A module says failure for every exit but 0, and for a
+ * command its own deadline killed (podomation's distrobox `exec`, which
+ * then says `timed_out` "true" and `exit_code` -1), and in both cases
+ * the report is what the caller asked for.
+ *
+ * Since: 0.95.0
+ *
+ * Returns: (transfer full) (nullable) (element-type utf8 utf8): the result,
+ *   or %NULL on failure or timeout
+ */
+GHashTable *clawt_pod_bridge_call_command(ClawtPodBridge  *self,
+                                          const gchar     *module_name,
+                                          const gchar     *connection_uri,
+                                          const gchar     *action,
+                                          GHashTable      *params,
+                                          guint            timeout_seconds,
+                                          GError         **error);
+
+/**
  * clawt_pod_bridge_get_module_dir:
  * @self: a #ClawtPodBridge
  *

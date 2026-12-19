@@ -17,6 +17,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "core/daemon-matrix-verify.h"
+#include "core/daemon-matrix-tools.h"
 #include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
 #include "mailbox/clawt-mailbox-private.h"
@@ -480,6 +481,9 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
     /* Whether its human-facing deliveries say a reply may be a reaction. */
     clawt_daemon_reactions_refresh_link(self, agent_id);
 
+    /* Its TOOLS.org, now that its hello said whether it has Matrix tools. */
+    clawt_daemon_matrix_tools_link_added(self, agent_id);
+
     clawt_event_bus_emit(self->bus, "agent.connected", agent_id);
 
     /*
@@ -713,6 +717,9 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 
     /* Its Matrix verification cards close with it (VENTURE #476). */
     clawt_daemon_matrix_verify_link_lost(self, agent_id);
+
+    /* And its Matrix tool calls are answered as failed (VENTURE #735). */
+    clawt_daemon_matrix_tools_link_lost(self, agent_id);
     clawt_event_bus_emit(self->bus, "agent.disconnected", agent_id);
 }
 
@@ -6723,6 +6730,38 @@ plan_agent_files(ClawtDaemon      *self,
 }
 
 void
+clawt_daemon_refresh_tool_list(ClawtDaemon *self, const gchar *agent_id)
+{
+    ClawtAgent *agent;
+    ClawtAgentConfig *config;
+    g_autofree gchar *listing = NULL;
+    g_autofree gchar *prefix = NULL;
+    ClawtFilePlan *plan;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (agent_id == NULL || self->mcp_tools == NULL || self->agents == NULL)
+        return;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+    config = (agent != NULL) ? clawt_agent_get_config(agent) : NULL;
+
+    if (config == NULL || clawt_agent_config_is_shadow(config))
+        return;
+
+    listing = clawt_mcp_tools_describe_for_agent(self->mcp_tools, agent_id);
+    if (listing == NULL)
+        return;
+
+    /* Only the tool list region, through the queue, as a team change. */
+    prefix = g_strdup_printf("agent %s: ", agent_id);
+    plan = clawt_file_plan_new(agent_id);
+    clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_WARN, prefix);
+    clawt_workspace_plan_tool_list(config, listing, plan);
+    clawt_daemon_render_enqueue(self, plan, NULL, NULL, NULL);
+}
+
+void
 clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id)
 {
     GPtrArray *agents;
@@ -6789,21 +6828,97 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
                            ClawtAgentConfig *agent,
                            GError          **error)
 {
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return clawt_daemon_agent_renders_in(self, self->config, agent, error);
+}
+
+/*
+ * The same question against a config that is not the daemon's yet: a
+ * fleet pack merged in, a revision about to be restored (VENTURE #731).
+ */
+gboolean
+clawt_daemon_agent_renders_in(ClawtDaemon      *self,
+                              ClawtConfig      *config,
+                              ClawtAgentConfig *agent,
+                              GError          **error)
+{
     g_autofree gchar *state_dir = NULL;
 
     g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(config != NULL, FALSE);
     g_return_val_if_fail(agent != NULL, FALSE);
 
     /*
      * Quietly: the agent is rendered for real afterwards, and that is the
      * render that reports a value it replaces -- once, not once a probe.
      */
-    state_dir = clawt_config_agent_state_dir(self->config,
+    state_dir = clawt_config_agent_state_dir(config,
                                              clawt_agent_config_get_id(agent));
 
-    return clawt_config_render_agent_check(self->config, agent,
-                                           self->link_socket, state_dir,
-                                           error);
+    return clawt_config_render_agent_check(config, agent, self->link_socket,
+                                           state_dir, error);
+}
+
+/*
+ * Whether @proposed, a whole config about to replace the daemon's, would
+ * leave an agent that cannot render -- asked before anything is saved
+ * (VENTURE #731).
+ *
+ * fleet.import and a config revision restore wrote the new text first
+ * and re-rendered after, so an agent the new text broke (an embedded one
+ * under a matrix-glib integration, a passthrough redeclaring `ai:`) was
+ * saved, reported in `refused`, and left on its old config.yaml.  Only
+ * what the new text breaks is counted, as agent.set counts only what its
+ * change breaks: an agent that does not render in the config as it
+ * stands is not this request's doing.  A shadow is never rendered, so it
+ * is not asked.
+ */
+gboolean
+clawt_daemon_config_renders(ClawtDaemon  *self,
+                            ClawtConfig  *proposed,
+                            GError      **error)
+{
+    g_autoptr(GString) broken = g_string_new(NULL);
+    GPtrArray *agents;
+    guint count = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(proposed != NULL, FALSE);
+
+    agents = clawt_config_get_agents(proposed);
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        const gchar *agent_id = clawt_agent_config_get_id(agent);
+        ClawtAgentConfig *now;
+        g_autoptr(GError) refusal = NULL;
+
+        if (clawt_agent_config_is_shadow(agent) ||
+            clawt_daemon_agent_renders_in(self, proposed, agent, &refusal))
+            continue;
+
+        now = clawt_config_get_agent(self->config, agent_id);
+        if (now != NULL &&
+            (clawt_agent_config_is_shadow(now) ||
+             !clawt_daemon_agent_renders(self, now, NULL)))
+            continue;
+
+        g_string_append_printf(broken, "%s%s (%s)", count > 0 ? "; " : "",
+                               agent_id,
+                               refusal != NULL ? refusal->message
+                                               : "it would not render");
+        count++;
+    }
+
+    if (count == 0)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "nothing was saved: %s would not render with this config: %s",
+                count == 1 ? "this agent" : "these agents", broken->str);
+    return FALSE;
 }
 
 void
@@ -9538,6 +9653,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_policy_teardown(self);
     clawt_daemon_rebuild_teardown(self);
     clawt_daemon_matrix_verify_teardown(self);
+    clawt_daemon_matrix_tools_teardown(self);
     clawt_daemon_idle_teardown(self);
     clawt_daemon_memory_review_teardown(self);
     clawt_daemon_browser_teardown(self);
@@ -10919,6 +11035,29 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
     }
 
     /*
+     * A config that renders, or no agent (VENTURE #727).  The new agent
+     * takes what it was not given from the fleet: under
+     * `defaults.runtime.type: embedded` and a Matrix integration on
+     * matrix-glib whose scope reaches every agent, it was created,
+     * saved and reported made, and then refused at its first render --
+     * an agent that exists and cannot start.  The render is the one
+     * refusal (check_matrix_runtime()), as agent.set asks it before it
+     * saves; asked here before anything is queued for the workspace.
+     */
+    {
+        g_autoptr(GError) render_error = NULL;
+
+        if (!clawt_daemon_agent_renders(self, created, &render_error)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "agent %s was not created: %s", agent_id,
+                        render_error != NULL ? render_error->message
+                                             : "its config would not render");
+            clawt_config_remove_agent(self->config, agent_id);
+            goto refused;
+        }
+    }
+
+    /*
      * The persona, into SOUL.org, before the save below reloads and
      * scaffolds every agent from the templates.
      *
@@ -11747,19 +11886,25 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * reported, settled or raised a second time.
      */
     /*
-     * The task store is read back whole next, and the revisions after:
-     * the start is moving, and systemd is told so before each of them
-     * rather than only at the end (VENTURE #718).
+     * The task store is read back whole next, and the revisions opened:
+     * both side by side, off the main thread, with systemd told the
+     * start is moving as each lands (VENTURE #718, #726).  Taken up here
+     * in the order they always were.
      */
     clawt_sd_notify_extend_start(self->sd_notify);
-    clawt_daemon_tasks_setup(self);
+    {
+        g_autoptr(ClawtDaemonStartStores) opened =
+            clawt_daemon_start_stores_open(self);
 
-    /*
-     * Before any agent starts: a team's first container asks the store
-     * for the team's SELinux level, and the store is tasks.db.
-     */
-    clawt_daemon_selinux_setup(self);
-    clawt_daemon_revisions_setup(self);
+        clawt_daemon_tasks_setup(self, opened);
+
+        /*
+         * Before any agent starts: a team's first container asks the
+         * store for the team's SELinux level, and the store is tasks.db.
+         */
+        clawt_daemon_selinux_setup(self);
+        clawt_daemon_revisions_setup(self, opened);
+    }
 	{
 		GPtrArray *loaded = clawt_agent_manager_list(self->agents);
 		guint index;
@@ -12098,6 +12243,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(clawt_daemon_on_matrix_verification), self);
     g_signal_connect(self->link_server, "matrix-verify-result",
                      G_CALLBACK(clawt_daemon_on_matrix_verify_result), self);
+    g_signal_connect(self->link_server, "matrix-tool-result",
+                     G_CALLBACK(clawt_daemon_on_matrix_tool_result), self);
     g_signal_connect(self->link_server, "typing",
                      G_CALLBACK(on_link_typing), self);
     g_signal_connect(self->link_server, "link-contested",
@@ -12372,6 +12519,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_policy_setup(self);
     clawt_daemon_rebuild_setup(self);
     clawt_daemon_matrix_verify_setup(self);
+    clawt_daemon_matrix_tools_setup(self);
     clawt_daemon_idle_setup(self);
     clawt_daemon_memory_review_setup(self);
     clawt_daemon_browser_setup(self);
@@ -12784,6 +12932,15 @@ clawt_daemon_run(ClawtDaemon *self)
                                        ? self->stop_store_wait_seconds
                                        : CLAWT_STOP_STORE_WAIT_SECONDS);
 
+    /*
+     * The usage ledger's tags have a writer of their own, and its flush
+     * in the stop waited without a limit after #719 bounded the store
+     * writer's (VENTURE #728): the same bound, for the same reason.
+     */
+    clawt_usage_ledger_set_flush_limit(self->stop_store_wait_seconds > 0
+                                       ? self->stop_store_wait_seconds
+                                       : CLAWT_STOP_STORE_WAIT_SECONDS);
+
     clawt_daemon_stop(self);
 
     /*
@@ -12792,6 +12949,7 @@ clawt_daemon_run(ClawtDaemon *self)
      * another.  clawtillad flushes nothing after this.
      */
     clawt_store_writer_set_flush_limit(0);
+    clawt_usage_ledger_set_flush_limit(0);
 
     /*
      * Stop queued the Grok store's close behind whatever was still

@@ -257,6 +257,58 @@ matrix: the device the access token belongs to.
 Normally not needed: libreclaw asks the homeserver (`/account/whoami`).
 Rendered as `channels.matrix.device_id`.
 
+### `integrations.thread_sessions`
+
+- Type: boolean
+- Default: `false`
+- Since: 0.95.0
+
+matrix: whether a Matrix thread is a conversation of its own.
+
+A message written in a thread is always answered in that thread
+(libreclaw 0.44.0, matrix-glib only). Off, the thread shares its
+room's session: it is where the answer goes, not a new context. On,
+each thread gets a session of its own, keyed on the room with the
+thread's root appended. No effect on the libsoup backend, nor under
+libreclaw's `routing_mode: agent`. Rendered as
+`channels.matrix.thread_sessions` when set; libreclaw reads it again
+on a config reload.
+
+### `integrations.tools_enabled`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+matrix: offer the agent the Matrix tools -- clawtilla_matrix_send,
+_rooms, _history, _media_download, _media_upload and _react -- so it
+can act in Matrix on its own account when asked, not only answer the
+message that started its turn.
+
+Only on the matrix-glib backend, and only once the agent's libreclaw
+(0.44.0 or newer, built with MATRIX_GLIB=1) says it has them: any
+other agent is not offered the tools and is refused a call. Turning it
+off takes the tools away at the agent's next start, and the daemon
+refuses calls at once. Per agent through `per_agent`. Named
+`tools_enabled` rather than `tools` because `tools` is already the
+connector's tool list, and one key cannot be both.
+
+### `integrations.tools_targets`
+
+- Type: list of strings
+- Default: unset
+- Since: 0.95.0
+
+matrix: rooms and people the Matrix tools may reach beyond the
+integration's `rooms` -- room ids (!...), aliases (#...) or user ids
+(@...).
+
+By default the tools reach only the rooms in `rooms`; anything else is
+refused, naming this key. clawtilla does not know your own Matrix
+account, so a direct chat with you is reached only by listing your
+user id here. A target is compared as written: list a room the way the
+agent will name it.
+
 ### `integrations.imap_host`
 
 - Type: string
@@ -316,6 +368,41 @@ email: the password, as a secret reference.
 - Since: 0.2.0
 
 email: folders to watch. Empty means INBOX.
+
+### `integrations.require_dmarc`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.95.0
+
+email: trust an allowed sender only after a DMARC pass.
+
+A From line can be forged, so since libreclaw 0.44.0 an email sender
+is trusted -- given commands, `$OVERRIDE` and the guardian allowlist
+-- only when your own mail server's `Authentication-Results` header,
+the one naming `trusted_authserv_id`, reports a DMARC pass for the
+From domain. Without one the mail is still answered, untrusted.
+
+On (the default) with no `trusted_authserv_id`, nobody passes: every
+email sender is answered and none gets commands or `$OVERRIDE`.
+`false` trusts every allowed sender, as before 0.44.0 -- reasonable
+only for a mailbox that receives nothing your own server did not
+authenticate some other way. Rendered as
+`channels.email.require_dmarc` when set.
+
+### `integrations.trusted_authserv_id`
+
+- Type: string
+- Default: unset
+- Since: 0.95.0
+
+email: the authserv-id your own mail server writes at the start of
+its `Authentication-Results` header, e.g. mx.example.org.
+
+Only a header naming it is read; one naming anything else was written
+by somebody else, possibly the sender. Unset with `require_dmarc` on,
+no email sender is trusted. Rendered as
+`channels.email.trusted_authserv_id`.
 
 ### `integrations.port`
 

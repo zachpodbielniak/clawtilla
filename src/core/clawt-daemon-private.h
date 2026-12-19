@@ -76,6 +76,7 @@ typedef void (*ClawtProviderUsageQuery)(ClawtDaemon  *self,
                                         GCancellable *cancellable);
 
 typedef struct _ClawtDaemonReadAhead ClawtDaemonReadAhead;
+typedef struct _ClawtDaemonStartStores ClawtDaemonStartStores;
 
 struct _ClawtDaemon {
     GObject parent_instance;
@@ -1099,6 +1100,13 @@ struct _ClawtDaemon {
      */
     struct _ClawtMatrixVerify *matrix_verify;
 
+    /*
+     * The clawtilla_matrix_* calls waiting on an agent's answer
+     * (daemon-matrix-tools.c, VENTURE #735).  In memory only: a call
+     * waits on one link and ends with it.
+     */
+    struct _ClawtMatrixTools *matrix_tools;
+
     gboolean running;
 };
 
@@ -1892,6 +1900,23 @@ clawt_daemon_agent_renders(ClawtDaemon      *self,
                            ClawtAgentConfig *agent,
                            GError          **error);
 
+/* The same, rendered from @config rather than the daemon's own. */
+gboolean
+clawt_daemon_agent_renders_in(ClawtDaemon      *self,
+                              ClawtConfig      *config,
+                              ClawtAgentConfig *agent,
+                              GError          **error);
+
+/*
+ * FALSE, naming each agent and its refusal, when @proposed would leave an
+ * agent unrenderable that renders now (or a new one that would not).
+ * For a door that replaces the whole config: asked before it saves.
+ */
+gboolean
+clawt_daemon_config_renders(ClawtDaemon  *self,
+                            ClawtConfig  *proposed,
+                            GError      **error);
+
 GPtrArray *
 clawt_daemon_render_refusals_new(void);
 
@@ -2012,6 +2037,13 @@ JsonNode *clawt_daemon_render_settle_in_process(ClawtDaemon *self,
  * the queue (VENTURE #370).  The tool list region only.
  */
 void clawt_daemon_render_team_roster(ClawtDaemon *self, const gchar *team_id);
+
+/*
+ * Rewrites one agent's TOOLS.org tool list from the live gate, through
+ * the render queue -- for a change that alters what it is offered after
+ * its start wrote the list (a hello naming a new feature, VENTURE #735).
+ */
+void clawt_daemon_refresh_tool_list(ClawtDaemon *self, const gchar *agent_id);
 
 /*
  * Plans one agent's fleet render -- its files and every region clawtilla
@@ -3155,6 +3187,9 @@ void clawt_daemon_skill_tests_sweep(ClawtDaemon *self);
  */
 const gchar *clawt_daemon_rehearsal_of(ClawtDaemon *self,
                                        const gchar *agent_id);
+/* The live agent @agent_id is a rehearsal's copy of, or NULL. */
+const gchar *clawt_daemon_rehearsal_live_of(ClawtDaemon *self,
+                                            const gchar *agent_id);
 void clawt_daemon_rehearsal_note_call(ClawtDaemon               *self,
                                       const gchar               *agent_id,
                                       const gchar               *room,
@@ -3191,7 +3226,12 @@ JsonNode *clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 gchar *clawt_daemon_skill_test_verdict(const gchar         *result,
                                        const gchar * const *expect,
                                        const gchar * const *reject);
-void clawt_daemon_revisions_setup(ClawtDaemon *self);
+/*
+ * @opened: what clawt_daemon_start_stores_open() read; its revisions
+ * store is taken (NULL: it would not open, and the reason is there).
+ */
+void clawt_daemon_revisions_setup(ClawtDaemon            *self,
+                                  ClawtDaemonStartStores *opened);
 void clawt_daemon_change_notes_rebase(ClawtDaemon *self);
 /*
  * Agents' inboxes (daemon-inbox.c).  setup() opens <state_dir>/inbox.db,
@@ -3906,7 +3946,42 @@ void clawt_daemon_drain_cancel(ClawtDaemon *self);
  */
 #define CLAWT_DAEMON_TASK_LIVE_SECONDS (24 * 60 * 60)
 
-void clawt_daemon_tasks_setup(ClawtDaemon *self);
+/*
+ * tasks.db and revisions.db, opened by a starting daemon (VENTURE #726).
+ *
+ * Each open is an SQLite open, a WAL switch and a schema pass -- writes
+ * to the -shm file -- and tasks.db is then read whole for the live set.
+ * They ran one after the other on the main thread inside
+ * clawt_daemon_start(), so a slow disk held the start for as long as
+ * both took, as the fleet's mailboxes did before VENTURE #718.  So
+ * clawt_daemon_start_stores_open() opens both side by side on two
+ * threads, reads the live tasks there too, and the main thread only
+ * waits -- telling systemd the start is moving as each lands.  The
+ * order is kept: the setups below run after it, in the same place, and
+ * the restore is still silent and still before anything listens.
+ */
+struct _ClawtDaemonStartStores {
+    gchar          *tasks_path;
+    gint64          finished_since;
+    gchar          *revisions_path;
+
+    ClawtTaskStore *task_store;     /* NULL: would not open */
+    GError         *task_error;
+    GPtrArray      *tasks;          /* the live set, NULL on a failed read */
+    GError         *load_error;
+    ClawtRevisions *revisions;      /* NULL: would not open */
+    GError         *revisions_error;
+};
+
+ClawtDaemonStartStores *clawt_daemon_start_stores_open(ClawtDaemon *self);
+void clawt_daemon_start_stores_free(ClawtDaemonStartStores *stores);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtDaemonStartStores,
+                              clawt_daemon_start_stores_free)
+
+/* @opened: as for clawt_daemon_revisions_setup(); its task store and
+ * live set are taken. */
+void clawt_daemon_tasks_setup(ClawtDaemon            *self,
+                              ClawtDaemonStartStores *opened);
 void clawt_daemon_set_wire_tasks(ClawtTaskManager *tasks);
 void clawt_daemon_tasks_restore_incidents(ClawtDaemon *self);
 guint clawt_daemon_tasks_reconcile(ClawtDaemon *self);

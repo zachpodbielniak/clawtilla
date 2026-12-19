@@ -591,6 +591,69 @@ render_matrix_encryption(GString *out, ClawtIntegrationBinding *binding)
     }
 }
 
+/*
+ * Keys passed to libreclaw exactly as the integration writes them, and
+ * not at all when it does not: unset is libreclaw's own default, and a
+ * key left out leaves the agent's `libreclaw:` passthrough free to set
+ * it.  Each is rendered by the type its `integrations.*` schema entry
+ * declares, so a list here is only which keys, never how they read.
+ */
+static const gchar *const matrix_written_keys[] = {
+    /* libreclaw 0.44.0, matrix-glib (VENTURE #723) */
+    "thread_sessions",
+    NULL
+};
+
+static const gchar *const email_written_keys[] = {
+    /* libreclaw 0.44.0 (VENTURE #714) */
+    "require_dmarc", "trusted_authserv_id",
+    NULL
+};
+
+static void
+render_written_keys(GString                 *out,
+                    ClawtIntegrationBinding *binding,
+                    const gchar *const      *keys)
+{
+    guint i;
+
+    for (i = 0; keys[i] != NULL; i++) {
+        g_autofree gchar *schema_key = NULL;
+        const ClawtSchemaEntry *entry;
+        const gchar *value;
+
+        if (!clawt_integration_binding_has_key(binding, keys[i]))
+            continue;
+
+        schema_key = g_strdup_printf("integrations.%s", keys[i]);
+        entry = clawt_config_schema_lookup(schema_key);
+
+        if (entry == NULL) {
+            g_warning("integration key %s has no schema entry; not "
+                      "rendered", keys[i]);
+            continue;
+        }
+
+        if (entry->type == CLAWT_SCHEMA_BOOLEAN) {
+            append_key_bool(out, 4, keys[i],
+                            clawt_integration_binding_get_boolean(binding,
+                                                                  keys[i]));
+        } else if (entry->type == CLAWT_SCHEMA_INT) {
+            append_key_int(out, 4, keys[i],
+                           clawt_integration_binding_get_int(binding,
+                                                             keys[i]));
+        } else if (entry->type == CLAWT_SCHEMA_STRING) {
+            value = clawt_integration_binding_get_string(binding, keys[i]);
+            if (value != NULL && *value != '\0')
+                append_key_value(out, 4, keys[i], value);
+        } else {
+            /* A list or a secret needs its own rendering, not this. */
+            g_warning("integration key %s is not a scalar; not rendered",
+                      keys[i]);
+        }
+    }
+}
+
 static void
 render_matrix_channel(GString                 *out,
                       ClawtConfig             *config,
@@ -620,6 +683,7 @@ render_matrix_channel(GString                 *out,
                                                           "require_mention"));
 
     render_matrix_encryption(out, binding);
+    render_written_keys(out, binding, matrix_written_keys);
 
     /* The rest of the fleet, so two agents cannot answer each other for ever. */
     bots = fleet_matrix_users(config,
@@ -770,6 +834,8 @@ render_email_channel(GString                 *out,
     append_key_int(out, 4, "smtp_port",
                    clawt_integration_binding_get_int(binding, "smtp_port"));
     append_key_value(out, 4, "smtp_credentials_file", smtp_path);
+
+    render_written_keys(out, binding, email_written_keys);
 }
 
 /*

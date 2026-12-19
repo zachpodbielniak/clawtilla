@@ -66,6 +66,7 @@ enum {
     SIGNAL_SESSION_FORKED,
     SIGNAL_MATRIX_VERIFICATION,
     SIGNAL_MATRIX_VERIFY_RESULT,
+    SIGNAL_MATRIX_TOOL_RESULT,
     SIGNAL_LINK_CONTESTED,
     N_SIGNALS
 };
@@ -270,6 +271,19 @@ on_link_matrix_verify_result(ClawtLink   *link,
     ClawtLinkServer *self = user_data;
 
     g_signal_emit(self, signals[SIGNAL_MATRIX_VERIFY_RESULT], 0,
+                  clawt_link_get_agent_id(link), envelope_id, payload);
+}
+
+/* Relays one matrix.tool_result, with the agent the link belongs to. */
+static void
+on_link_matrix_tool_result(ClawtLink   *link,
+                           const gchar *envelope_id,
+                           JsonObject  *payload,
+                           gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_MATRIX_TOOL_RESULT], 0,
                   clawt_link_get_agent_id(link), envelope_id, payload);
 }
 
@@ -526,6 +540,8 @@ on_incoming(GSocketService    *service,
                      G_CALLBACK(on_link_matrix_verification), self);
     g_signal_connect(link, "matrix-verify-result",
                      G_CALLBACK(on_link_matrix_verify_result), self);
+    g_signal_connect(link, "matrix-tool-result",
+                     G_CALLBACK(on_link_matrix_tool_result), self);
     g_signal_connect(link, "closed", G_CALLBACK(on_link_closed), self);
 
     /*
@@ -1053,6 +1069,21 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
      */
     signals[SIGNAL_MATRIX_VERIFY_RESULT] =
         g_signal_new("matrix-verify-result", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+                     G_TYPE_STRING, G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLinkServer::matrix-tool-result:
+     * @self: the server
+     * @agent_id: the agent
+     * @envelope_id: the id of the matrix.tool this answers
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * See #ClawtLink::matrix-tool-result.  Since: 0.95.0
+     */
+    signals[SIGNAL_MATRIX_TOOL_RESULT] =
+        g_signal_new("matrix-tool-result", CLAWT_TYPE_LINK_SERVER,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
                      G_TYPE_STRING, G_TYPE_STRING,
                      JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);

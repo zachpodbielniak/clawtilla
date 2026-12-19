@@ -2729,6 +2729,24 @@ been routed, so the send worked and the client did not.
 It needs ~CLAWT_TEST_INTEGRATION=1~, because an X server is
 infrastructure and ~make test~ may not touch any.
 
+** Closing the GTK window logged "still has children left: GtkPopoverMenu"
+
+Every close of the GTK client's window logged ~Finalizing
+GtkScrolledWindow ..., but it still has children left: GtkPopoverMenu~.
+The alerts panel shows one menu for every notice row, parented to the
+panel's scroller with ~gtk_widget_set_parent()~ so that a refresh of
+the rows cannot free it, and nothing gave it back.  Since 0.95.0
+(VENTURE #729) the window's dispose unparents it, while the scroller is
+still alive, and holds it with a weak pointer.  A popover parented this
+way anywhere in the client needs the same: unparent it from dispose or
+its owner's ~::destroy~, never from object data, which is cleared after
+GTK counts the children.
+
+~tests/test-gtk-window-destroy.sh~ opens the window on Xvfb with
+~G_DEBUG=fatal-warnings~, closes it with ~WM_DELETE_WINDOW~ as a window
+manager would, and fails on any warning.  It too needs
+~CLAWT_TEST_INTEGRATION=1~.
+
 ** A room moved in the sidebar and jumped back
 
 Fixed.  ~fleet.reorder~ wrote the new position to ~clawtilla.yaml~ and

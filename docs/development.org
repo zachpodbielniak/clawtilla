@@ -18,6 +18,7 @@ make tests              # build every test binary and stop
 make test               # build them and run them, TEST_JOBS=N at a time
 make test-verbose
 make test-integration   # needs real podman / libvirt / gowl
+make matrix-peer        # the live Matrix test's second client (make builds it with MATRIX_GLIB=1)
 make config-files       # regenerate data/*.yaml and the docs table
 make docs-check         # undocumented public API, stale doc references
 make parity             # the two graphical clients cover the same daemon
