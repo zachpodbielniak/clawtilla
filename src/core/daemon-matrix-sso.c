@@ -2142,6 +2142,8 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
         g_autofree gchar *current_endpoint = NULL;
         g_autofree gchar *current_client = NULL;
         g_autofree gchar *current_issuer = NULL;
+        g_auto(WipedText) previous = NULL;
+        gsize previous_length = 0;
         gint64 current_expires = 0;
 
         if (!sidecar_read(side_path, &current, &current_expires,
@@ -2162,21 +2164,41 @@ refresh_one(SoupSession *session, GMainLoop *loop, const gchar *side_path,
         /*
          * Sidecar first. If this write fails, the old refresh token and
          * the old access token are still the pair the server issued.
+         * The sidecar as it was is kept, so a failed access write can
+         * put it back: left new beside the old access token, it said the
+         * token was good until the new expiry, so nothing renewed it
+         * while the agent used a token the refresh had replaced
+         * (VENTURE #828).
          */
+        if (!g_file_get_contents(side_path, &previous, &previous_length,
+                                 NULL))
+            previous = NULL;
+
         if (!clawt_write_file_atomic(side_path, json, -1, 0600, FALSE,
                                     &error)) {
             g_mutex_unlock(&matrix_file_lock);
             g_warning("matrix refresh: %s sidecar was not replaced", base);
             wipe_text(json);
+            wipe_text(previous);
             return;
         }
 
         wipe_text(json);
 
         if (!clawt_write_file_atomic(access_path, token->access_token, -1,
-                                     0600, FALSE, &error))
-            g_warning("matrix refresh: %s access token was not replaced",
-                      base);
+                                     0600, FALSE, &error)) {
+            g_clear_error(&error);
+            if (previous != NULL &&
+                clawt_write_file_atomic(side_path, previous,
+                                        (gssize)previous_length, 0600, FALSE,
+                                        &error))
+                g_warning("matrix refresh: %s access token was not replaced; "
+                          "its sidecar was put back", base);
+            else
+                g_warning("matrix refresh: %s access token was not replaced",
+                          base);
+        }
+        wipe_text(previous);
     }
     g_mutex_unlock(&matrix_file_lock);
 }

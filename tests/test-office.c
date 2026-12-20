@@ -639,6 +639,28 @@ test_daemon_file_stays_in_the_pack(void)
         g_assert_nonnull(json_object_get_string_member(clawt_ipc_frame_get_payload(reply),
                                                        "base64"));
     }
+    /*
+     * Past the import's own limit, refused by its size before it is read
+     * -- with the limit an import takes, not 32 MiB, which left assets an
+     * import accepted unservable (VENTURE #828).  Sparse: nothing is
+     * written but the size.
+     */
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("office.file", "t3");
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *big = g_build_filename(pack, "big.bin", NULL);
+        FILE *f = fopen(big, "w");
+
+        g_assert_nonnull(f);
+        g_assert_cmpint(ftruncate(fileno(f), (off_t)CLAWT_OFFICE_PACK_MAX_ASSET + 1), ==, 0);
+        fclose(f);
+        clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new("world", "good",
+                                                                 "path", "big.bin", NULL));
+        reply = clawt_daemon_handle_request(daemon, frame);
+        g_assert_true(clawt_ipc_frame_is_error(reply));
+        g_assert_nonnull(strstr(json_object_get_string_member(json_node_get_object(reply),
+                                                              "error"), "64 MiB"));
+    }
 
     clawt_daemon_stop(daemon);
     clawt_test_daemon_stopped();
@@ -1057,6 +1079,73 @@ test_shipped_worlds_seat_two_hundred(void)
     }
 }
 
+/* The names office.peers lists, as the daemon's status reads them. */
+static gchar *
+peer_names(ClawtDaemon *daemon)
+{
+    g_autoptr(JsonNode) status = office_request(daemon, "office.peers");
+    JsonArray *peers = json_object_get_array_member(clawt_ipc_frame_get_payload(status),
+                                                    "peers");
+    GString *names = g_string_new(NULL);
+    guint i;
+
+    for (i = 0; i < json_array_get_length(peers); i++)
+        g_string_append_printf(names, "%s ", json_object_get_string_member(
+                                   json_array_get_object_element(peers, i), "name"));
+    return g_string_free(names, FALSE);
+}
+
+/*
+ * office.peers is read when the peers are first wanted, and a reload
+ * that changed it changed nothing until a restart (VENTURE #828).
+ */
+static void
+test_peers_follow_a_reload(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-peers-XXXXXX", NULL);
+    g_autofree gchar *a_path = g_build_filename(dir, "a.yaml", NULL);
+    g_autofree gchar *worlds = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
+                                                "office", "worlds", NULL);
+    g_autofree gchar *a_yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/a\"\n"
+        "  socket: \"%s/a.sock\"\n  automation_dir: \"%s/a-pods\"\n"
+        "defaults:\n  workspace_root: \"%s/a-agents\"\n"
+        "office:\n  enabled: true\n  world: modern-office\n  world_dirs: [\"%s\"]\n"
+        "  peers: [\"one=%s/one.sock\"]\n  peer_poll_seconds: 3600\n"
+        "agents:\n  - id: kudu\n    runtime:\n      autostart: false\n",
+        dir, dir, dir, dir, worlds, dir);
+    g_autofree gchar *two = g_strdup_printf("two=%s/two.sock", dir);
+    const gchar *now[] = { NULL, NULL };
+    GMainContext *context = g_main_context_new();
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *after = NULL;
+    ClawtDaemon *a;
+
+    now[0] = two;
+    g_assert_true(g_file_set_contents(a_path, a_yaml, -1, &error));
+    a = clawt_daemon_new(a_path, context);
+    clawt_daemon_start(a, &error);
+    g_assert_no_error(error);
+
+    before = peer_names(a);
+    g_assert_cmpstr(before, ==, "one ");
+
+    g_assert_true(clawt_config_set_string_list(clawt_daemon_get_config(a),
+                                               "office.peers", now));
+    clawt_daemon_office_reconfigure(a);
+    after = peer_names(a);
+    g_assert_cmpstr(after, ==, "two ");
+
+    clawt_daemon_stop(a);
+    clawt_test_daemon_stopped();
+    g_object_unref(a);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_unref(context);
+    clawt_test_remove_tree(dir);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -1080,6 +1169,7 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office/peer-answers-are-sanitized", test_peer_answers_are_sanitized);
     g_test_add_func("/office/two-fleets-visit", test_two_fleets_visit);
     g_test_add_func("/office/peer-in-flight-at-stop", test_peer_in_flight_at_stop);
+    g_test_add_func("/office/peers-follow-a-reload", test_peers_follow_a_reload);
     g_test_add_func("/office/a-full-zone-stands-in-rows", test_a_full_zone_stands_in_rows);
     g_test_add_func("/office/shipped-worlds-seat-two-hundred",
                     test_shipped_worlds_seat_two_hundred);

@@ -407,7 +407,7 @@ Which zone, pose, prop and emote each activity gets.  Three layers, each replaci
 | ~office.worlds~ | ~enabled~, ~current~, ~worlds~ (~id~, ~name~, ~license~, ~has_2d~, ~has_3d~, ~warnings~) and ~refused~ (why a pack was not loaded) |
 | ~office.world~ (~world~ optional) | the pack: ~zones~, ~assets~, ~warnings~, ~districts~, relative ~map_2d~ / ~level_3d~, and the merged ~choreography~ |
 | ~office.layout~ (~world~ optional) | the director's ~placements~ (visitors from =office.peers= fleets included, as =<peer>:<id>= with ~visiting_from~) (each ~id~, ~activity~, ~zone~, ~zone_tag~, ~seat~, ~x~/~y~, ~x3~/~z3~, ~pose~, ~prop~, ~emote~, ~facing~, ~fallback~) plus ~participants~ and ~now~ |
-| ~office.file~ (~world~, ~path~) | one file of a pack as ~base64~, at most 32 MiB, only inside the pack -- for a renderer not on the daemon's machine |
+| ~office.file~ (~world~, ~path~) | one file of a pack as ~base64~, at most 64 MiB (the import's own limit, checked by size before the file is read; VENTURE #828), only inside the pack -- for a renderer not on the daemon's machine |
 | ~office.set~ (~enabled~, ~world~, ~renderer~, each optional) | writes them to clawtilla.yaml and applies them at once; answers the new ~enabled~, ~world~, ~renderer~; a world that does not exist is refused |
 | ~office.characters~ | ~characters~: each agent the custodial team has made a whole character for -- ~agent~, ~sheet~, ~sheet_sha256~, ~frame~ ([w, h]) and ~animations~ (~{name: {row, frames, fps}}~) (since 0.60.0), ~mesh~ and ~mesh_sha256~ for one with a model (since 0.62.0), and ~background~ (=corners= or =#rrggbb=) for a sheet on a backdrop the renderer keys out (since 0.62.1); and ~bodies~, the default bodies in the same shape with ~palette~ and ~head~ ([x, y, r]) (since 0.78.0) |
 | ~office.character_file~ (~agent~, ~path~, ~body~ optional) | one file of a character as ~base64~, resolved by the kernel inside =<state_dir>/office/characters/<agent>/=; with ~body: true~, of the shipped body named ~agent~ instead (since 0.78.0) |
@@ -483,7 +483,7 @@ The receiver never accumulates past the message it is assembling: a header annou
 :CUSTOM_ID: federation
 :END:
 
-Another fleet's people can visit this office.  =office.peers= names the other daemons, each ~NAME=WHERE~:
+Another fleet's people can visit this office.  =office.peers= names the other daemons, each ~NAME=WHERE~ (read again after a reload that changed it, VENTURE #828):
 
 #+begin_src yaml
 office:

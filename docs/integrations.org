@@ -263,7 +263,10 @@ code after it wrote into the closed, freed editor).  The same 0600 file holds th
 access token.  When the login is OIDC and the server returned a refresh
 token, a sibling file ~<token>.refresh~ (also 0600) holds the refresh
 token, the token endpoint and the registered client id, and the daemon
-refreshes it on a worker before it expires.  The access-token file and
+refreshes it on a worker before it expires.  A refresh writes the
+sidecar first and then the access file; when the access file cannot be
+written the sidecar is put back as it was, so it never claims a later
+expiry for a token it does not hold (VENTURE #828).  The access-token file and
 that sidecar are written on a worker; the config names the file only
 after that write has returned to the daemon context.  The refresh token is never
 logged and never put in a reply.  Password login does not perform those

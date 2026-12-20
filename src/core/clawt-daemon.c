@@ -10578,14 +10578,38 @@ clawt_daemon_on_connector_revoked(GObject *source, GAsyncResult *result,
     g_free(job);
 }
 
+/*
+ * The flow a poll or an exchange answers for, looked up again by id: the
+ * callbacks held the flow itself, which the sweep, a failed begin or the
+ * daemon's stop can free while a device poll runs for minutes -- a use
+ * after free when the answer came (VENTURE #828).  NULL once it is gone.
+ */
+static ConnectorFlow *
+connector_flow_of(ConnectorRedirectRef *ref, ClawtDaemon **out_self)
+{
+    ClawtDaemon *self = g_weak_ref_get(&ref->daemon);
+    ConnectorFlow *flow = NULL;
+
+    if (self != NULL && self->connector_flows != NULL)
+        flow = g_hash_table_lookup(self->connector_flows, ref->flow_id);
+    *out_self = self;
+    return flow;
+}
+
 static void
 on_connector_polled(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ConnectorFlow *flow = user_data;
+    ConnectorRedirectRef *ref = user_data;
+    g_autoptr(ClawtDaemon) self = NULL;
+    ConnectorFlow *flow = connector_flow_of(ref, &self);
     g_autoptr(ClawtOauthToken) token = NULL;
     g_autoptr(GError) error = NULL;
 
     token = clawt_oauth_device_poll_finish(result, &error);
+    connector_redirect_ref_free(ref);
+
+    if (flow == NULL)
+        return;
 
     if (token == NULL) {
         connector_flow_settle(flow, FALSE, error->message);
@@ -10599,11 +10623,17 @@ static void
 on_connector_exchanged(GObject *source, GAsyncResult *result,
                        gpointer user_data)
 {
-    ConnectorFlow *flow = user_data;
+    ConnectorRedirectRef *ref = user_data;
+    g_autoptr(ClawtDaemon) self = NULL;
+    ConnectorFlow *flow = connector_flow_of(ref, &self);
     g_autoptr(ClawtOauthToken) token = NULL;
     g_autoptr(GError) error = NULL;
 
     token = clawt_oauth_exchange_finish(result, &error);
+    connector_redirect_ref_free(ref);
+
+    if (flow == NULL)
+        return;
 
     if (token == NULL) {
         connector_flow_settle(flow, FALSE, error->message);
@@ -10645,7 +10675,9 @@ clawt_daemon_on_connector_redirected(GObject *source, GAsyncResult *result,
                                flow->client_secret, code, flow->redirect_uri,
                                flow->verifier, flow->resource,
                                flow->basic_auth, NULL,
-                               on_connector_exchanged, flow);
+                               on_connector_exchanged,
+                               clawt_daemon_connector_redirect_ref_new(
+                                   self, flow->id));
 }
 
 /*
@@ -10702,7 +10734,9 @@ clawt_daemon_on_connector_begun(GObject *source, GAsyncResult *result,
 
     clawt_oauth_device_poll_async(flow->token_url, flow->client_id,
                                   flow->client_secret, code, NULL,
-                                  on_connector_polled, flow);
+                                  on_connector_polled,
+                                  clawt_daemon_connector_redirect_ref_new(
+                                      flow->daemon, flow->id));
 }
 
 /*

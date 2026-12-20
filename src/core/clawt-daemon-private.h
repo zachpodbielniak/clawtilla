@@ -2875,6 +2875,8 @@ void      clawt_daemon_office_peers_merge(ClawtDaemon *self, JsonArray *particip
                                           gint64 now);
 JsonNode *clawt_daemon_office_peers_status(ClawtDaemon *self);
 void      clawt_daemon_office_peers_stop(ClawtDaemon *self);
+/* After a reload: the peers are read again if office.peers changed. */
+void      clawt_daemon_office_peers_reconfigure(ClawtDaemon *self);
 JsonNode *clawt_daemon_office_peer_pair(ClawtDaemon *self, JsonNode *request,
                                         const gchar *name, const gchar *code);
 /*
