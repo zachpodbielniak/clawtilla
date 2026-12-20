@@ -2907,6 +2907,19 @@ test_operator_checkouts(void)
 
 	/* finished, then removed: gone, branch kept, said in its history */
 	clawt_task_manager_complete(fixture.daemon->tasks, id, "fixed");
+	/*
+	 * The finish tidy claims the checkout while its worker runs, and a
+	 * removal meanwhile is refused as "being tidied" (VENTURE #828), so
+	 * it is let finish first.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture.daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture.context, FALSE);
+		g_assert_cmpuint(fixture.daemon->checkout_tidies, ==, 0);
+	}
 	{
 		g_autoptr(JsonNode) removed = ask(&fixture, "task.checkout_remove",
 			clawt_ipc_payload_new("task", id, NULL));

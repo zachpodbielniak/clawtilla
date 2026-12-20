@@ -1045,7 +1045,8 @@ test_direct_generation(void)
     while (g_get_monotonic_time() < deadline) {
         g_clear_pointer(&made, clawt_office_character_free);
         made = clawt_office_character_load(kudu, NULL);
-        if (made != NULL && made->sheet != NULL)
+        /* the import is on a worker (VENTURE #772): the sheet, then the background */
+        if (made != NULL && made->sheet != NULL && made->background != NULL)
             break;
         g_main_context_iteration(fixture.context, FALSE);
     }
@@ -1065,10 +1066,17 @@ test_direct_generation(void)
         guint i;
 
         g_assert_nonnull(room);
-        history = clawt_room_get_history(room, 0);
-        for (i = 0; history != NULL && i < history->len; i++)
-            told = told || strstr(clawt_message_get_body(g_ptr_array_index(history, i)),
-                                  "character is made") != NULL;
+        /* told once the worker's import is back on the loop */
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (!told && g_get_monotonic_time() < deadline) {
+            g_clear_pointer(&history, g_ptr_array_unref);
+            history = clawt_room_get_history(room, 0);
+            for (i = 0; history != NULL && i < history->len; i++)
+                told = told || strstr(clawt_message_get_body(g_ptr_array_index(history, i)),
+                                      "character is made") != NULL;
+            if (!told)
+                g_main_context_iteration(fixture.context, FALSE);
+        }
         g_assert_true(told);
     }
 
