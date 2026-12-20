@@ -36,6 +36,7 @@ MCP server. Its six tools are always listed, on or off:
   this call: do not retry it. Ask the operator if you need it.
 - **An action may ask them first.** A rule like `view:*=ask` makes each
   call wait for their decision. Waiting is normal.
+- **A private window stays private.** `view_windows` marks a window on their deny list `private`. While one is open, gowl's and cmacs's window listings through `view_call` are refused, and a refusal never says which window it was. Do not try another tool to learn it.
 - **Paths and window ids are theirs**, on their machine, not yours.
 - **Look only as much as the task needs.** A screenshot of the whole
   screen shows everything they have open. Prefer `view_context` or one

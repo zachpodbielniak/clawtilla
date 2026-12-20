@@ -442,6 +442,34 @@ tool_takes_picture(const gchar *tool)
             g_strcmp0(tool, "pick_color") == 0);
 }
 
+/*
+ * Whether a passthrough tool answers with windows' names or titles, and
+ * so must not run while a window on the deny list is open.
+ *
+ * gowl's and cmacs's listings are observing tools, so they run with
+ * Drive off, and they know nothing of point.yaml: list_clients returned
+ * "bank.kdbx - KeePassXC" to an agent that view_windows would have told
+ * only that something private was open (VENTURE #865).  Listed by name,
+ * gowl's and cmacs's spellings both, because the names that disclose a
+ * title do not share a word the way the picture tools do.
+ */
+static const gchar *const window_naming_tools[] = {
+    /* gowl, and gnome-desktop-mcp's spellings of the same */
+    "describe_desktop", "list_clients", "list_windows", "get_focused_client",
+    "get_window", "find_window", "get_tag_state", "get_client_process_info",
+    "list_workspaces",
+    /* cmacs's wrappers: gowl's clients and gsurf's pages are windows too */
+    "gowl_list_clients", "gowl_focused_client", "gowl_workspace_list",
+    "list_frames", "gsurf_current", "gsurf_get_title", "gsurf_list",
+    NULL
+};
+
+static gboolean
+tool_names_windows(const gchar *tool)
+{
+    return tool != NULL && g_strv_contains(window_naming_tools, tool);
+}
+
 typedef struct {
     gchar      *socket;
     gchar      *tool;
@@ -509,6 +537,50 @@ passthrough_picture_allowed(PassJob *job, GError **error)
     return TRUE;
 }
 
+/*
+ * The deny list, before a passthrough that names windows: refused while
+ * any window on it is open, visible or not, since a listing names every
+ * window.  With an empty deny list there is nothing to withhold; with
+ * one and no gowl to ask, refused -- not knowing is not permission.
+ */
+static gboolean
+passthrough_listing_allowed(PassJob *job, GError **error)
+{
+    const gchar *const *deny = clawt_point_settings_get_deny_apps(
+        job->settings);
+    g_autoptr(JsonNode) listed = NULL;
+    JsonArray *windows;
+    guint i;
+
+    if (deny == NULL || deny[0] == NULL)
+        return TRUE;
+
+    listed = clawt_point_gowl_list_windows(NULL, job->settings, error);
+    if (listed == NULL) {
+        g_prefix_error(error, "the deny list could not be checked, so "
+                              "nothing was listed: ");
+        return FALSE;
+    }
+
+    windows = json_object_get_array_member(json_node_get_object(listed),
+                                           "windows");
+    for (i = 0; windows != NULL && i < json_array_get_length(windows); i++) {
+        JsonObject *w = json_array_get_object_element(windows, i);
+
+        if (w != NULL &&
+            json_object_get_boolean_member_with_default(w, "private", FALSE)) {
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_PERMISSION_DENIED,
+                                "a window on the operator's deny list is "
+                                "open, and this tool would name it; nothing "
+                                "was listed. view_windows lists the windows "
+                                "with that one marked private");
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static void
 passthrough_thread(GTask *task, gpointer source, gpointer data,
                    GCancellable *cancellable)
@@ -523,6 +595,12 @@ passthrough_thread(GTask *task, gpointer source, gpointer data,
 
     if (tool_takes_picture(job->tool) &&
         !passthrough_picture_allowed(job, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    if (tool_names_windows(job->tool) &&
+        !passthrough_listing_allowed(job, &error)) {
         g_task_return_error(task, error);
         return;
     }

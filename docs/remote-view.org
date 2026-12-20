@@ -194,8 +194,10 @@ The line is refreshed every three seconds while the eye is on (=clawt_view_host_
 
 - *The deny list* is Point and Chat's (=deny_apps= in ~point.yaml~: password managers, prompts, the lock screen, anything titled "password"). It is honoured before every capture:
   - a window, focused or by id, is checked against it;
-  - a =screen= capture under gowl is refused while any visible window on that monitor is denied, and the refusal names the window;
-  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked.
+  - a =screen= capture under gowl is refused while any visible window on that monitor is denied;
+  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked;
+  - a gowl or cmacs tool that names windows -- gowl's =list_clients=, =get_focused_client=, =find_window=, =describe_desktop= and the like, cmacs's =gowl_list_clients=, =gowl_focused_client= and =gsurf_*= page listings -- is refused while any window on the deny list is open, visible or not, and refused when the deny list cannot be checked.  These are observing tools, so they run with Drive off, and they know nothing of ~point.yaml~: until VENTURE #865 they handed out exactly the title =view_windows= withholds.  With an empty deny list they always run.
+  - a refusal never names the window or the pattern that matched it.  It goes to the agent and its provider, and the deny list exists so that the name does not leave the machine (VENTURE #866).  The client logs the detail for you (its own log, at the =message= level).
 - *Under the portals* only the focused window can be named, so only the focused window is checked. A denied window that is visible but not focused can appear in a =screen= picture there. That is the portals' limit, the same one Point and Chat has. If it matters, use gowl.
 - *The client keeps a log*: =$XDG_STATE_HOME/clawtilla/view.log= (0600, appended, =O_NOFOLLOW=). It has one line per call: time, agent, room, ~endpoint.tool~ and outcome. It never holds the arguments or what came back.
 - *The daemon's event log* has ~view.offered~, ~view.withdrawn~ and ~view.call~, with the agent, room, endpoint, tool, class, outcome and milliseconds. It never holds a picture or a result. =clawtilla view status --watch= follows them live.

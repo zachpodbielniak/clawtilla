@@ -362,7 +362,11 @@ test_driver_denied_is_never_captured(
 	run_capture(&fake_vtable, &fake, s, &w);
 	g_assert_null(w.result);
 	g_assert_error(w.error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
-	g_assert_nonnull(strstr(w.error->message, "keepass"));
+	g_assert_nonnull(strstr(w.error->message, "deny list"));
+	/* Naming neither the window nor the pattern (VENTURE #866): this
+	   message reaches a remote-view agent and its provider. */
+	g_assert_null(strstr(w.error->message, "eepass"));
+	g_assert_null(strstr(w.error->message, "KeePassXC"));
 	g_assert_cmpint(fake.identify_calls, ==, 1);
 	g_assert_cmpint(fake.capture_calls, ==, 0);
 	g_assert_cmpint(fake.state_freed, ==, 1);

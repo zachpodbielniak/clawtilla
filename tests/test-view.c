@@ -1773,12 +1773,37 @@ test_host_serves_and_refuses(void)
      * and gowl's tool is never called.
      */
     gowl.private_on_screen = TRUE;
+    {
+        const gchar *refused = relay(&fixture, &call, "kudu", kudu_room,
+                                     "view_screenshot",
+                                     "{\"target\":\"screen\"}", &is_error);
+
+        g_assert_nonnull(strstr(refused, "deny list"));
+
+        /*
+         * Anonymous (VENTURE #866): the refusal reaches the agent and its
+         * provider, so it names neither the window nor the pattern that
+         * matched it -- view_windows says only "private" about it.
+         */
+        g_assert_null(strstr(refused, "itwarden"));
+    }
+    g_assert_true(is_error);
+    relay_call_clear(&call);
+
+    /*
+     * gowl's own window listing is refused while a private window is
+     * open (VENTURE #865).  It is an observing tool, so it ran with
+     * Drive off and handed out the title view_windows withholds; gowl's
+     * server is never called.
+     */
     g_assert_nonnull(strstr(relay(&fixture, &call, "kudu", kudu_room,
-                                  "view_screenshot", "{\"target\":\"screen\"}",
+                                  "view_call",
+                                  "{\"endpoint\":\"gowl\",\"tool\":\"list_clients\"}",
                                   &is_error),
                             "deny list"));
     g_assert_true(is_error);
     relay_call_clear(&call);
+    g_assert_cmpint(g_atomic_int_get(&gowl.mcp_calls), ==, 1);
     g_assert_nonnull(strstr(relay(&fixture, &call, "kudu", kudu_room,
                                   "view_call",
                                   "{\"endpoint\":\"gowl\",\"tool\":\"screenshot_monitor\"}",

@@ -494,13 +494,24 @@ capture_gated(CaptureJob         *job,
         job->settings, clawt_point_context_get_app_id(context),
         clawt_point_context_get_window_title(context));
     if (denied != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-            "%s is on the Point and Chat deny list ('%s'); nothing was "
-            "captured",
-            clawt_point_context_get_app_id(context) != NULL
-                ? clawt_point_context_get_app_id(context)
-                : clawt_point_context_get_window_title(context),
-            denied);
+        /*
+         * The refusal names neither the window nor the pattern.  It goes
+         * wherever the capture was asked from, and for remote view that
+         * is an agent and its provider: the deny list exists so that a
+         * private window's name does not leave the machine, and a
+         * title-matched rule would have sent the whole title -- "Reset
+         * password for alice@..." -- in the refusal (VENTURE #866).  The
+         * person at this machine reads the detail in its own log.
+         */
+        g_message("point: refused %s, which is on the deny list ('%s')",
+                  clawt_point_context_get_app_id(context) != NULL
+                      ? clawt_point_context_get_app_id(context)
+                      : clawt_point_context_get_window_title(context),
+                  denied);
+        g_set_error_literal(error, CLAWT_ERROR,
+            CLAWT_ERROR_PERMISSION_DENIED,
+            "that window is on the Point and Chat deny list; nothing was "
+            "captured");
         return NULL;
     }
 
