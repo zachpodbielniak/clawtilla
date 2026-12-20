@@ -212,6 +212,17 @@ the next failure.
 made an immediate-retry configuration wait half a minute for no stated
 reason.
 
+*An item made pending again is delivered when it falls due* (since
+0.95.3, VENTURE #755).  A nack into its backoff, a lease that ran out
+and was reclaimed, and a requeued dead letter each leave an item pending
+with nothing to say so, and the drain runs on a delivery, a connect or a
+turn's end -- so the item sat there, and later messages overtook it.
+The mailbox arms one timer on its own context for the earliest such
+item (a second at the soonest, so a delivery that keeps failing with no
+backoff cannot spin the loop) and emits ~ClawtMailbox::items-due~ when
+it fires; the router drains the agent on it.  A daemon that starts with
+items still in a backoff arms the timer as the mailbox opens.
+
 ** TTL and the sweep
 
 The daemon sweeps every agent's mailbox once a minute, expiring old

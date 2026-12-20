@@ -19,7 +19,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Behaviour | Rule |
 |---|---|
 | Lease | `attempts` counts at lease time, so a crash-looping message dead-letters instead of looping. Lease expiry returns it to `pending`. |
-| Retry | backoff `backoff_seconds` << attempts (cap 6 shifts, ~32 min at default 30) + up to 25% jitter. `backoff_seconds: 0` means zero. |
+| Retry | backoff `backoff_seconds` << attempts (cap 6 shifts, ~32 min at default 30) + up to 25% jitter. `backoff_seconds: 0` means zero. An item made pending again (nack, reclaimed lease, requeue) is delivered when due by a mailbox timer (`items-due`), not left for the next drain (0.95.3). |
 | Dead letters | after `max_attempts` (5; 0 = never dead-letter). Never swept. |
 | TTL | `default_ttl_seconds` (604800 = a week) applied to every item; 0 = live until delivered/dead. Leased items never expire mid-turn. |
 | Sweep | once a minute: expire, reclaim abandoned leases, reap `acked` rows older than 24 h. |
