@@ -2659,11 +2659,12 @@ static const ClawtSchemaEntry schema[] = {
   "integration's `rooms` -- room ids (!...), aliases (#...) or user ids\n"
   "(@...).\n"
   "\n"
-  "By default the tools reach only the rooms in `rooms`; anything else is\n"
-  "refused, naming this key. clawtilla does not know your own Matrix\n"
-  "account, so a direct chat with you is reached only by listing your\n"
-  "user id here. A target is compared as written: list a room the way the\n"
-  "agent will name it.", "0.95.0" },
+  "By default the tools reach the rooms in `rooms` and the user ids in\n"
+  "the Matrix channel's `accept_invites_from` (the agent's `libreclaw:`\n"
+  "passthrough, `channels.matrix`), each by user id -- so a direct chat\n"
+  "with you needs nothing here when you are listed there. Anything else\n"
+  "is refused, naming this key. A target is compared as written: list a\n"
+  "room the way the agent will name it.", "0.95.0" },
 
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },

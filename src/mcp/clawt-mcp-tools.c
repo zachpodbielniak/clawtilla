@@ -1459,8 +1459,9 @@ static const ClawtParamInfo inbox_reply_params[] = {
  */
 #define MATRIX_ROOM_PARAM(required_) \
     { "room", "string", "A room id (!...), alias (#...) or user id " \
-      "(@..., the direct chat with them). Only the integration's rooms " \
-      "and its tools_targets are reachable.", required_ }
+      "(@..., the direct chat with them). Only the integration's rooms, " \
+      "its tools_targets and, by user id, the people your Matrix " \
+      "channel accepts invites from are reachable.", required_ }
 
 static const ClawtParamInfo matrix_send_params[] = {
     MATRIX_ROOM_PARAM(TRUE),

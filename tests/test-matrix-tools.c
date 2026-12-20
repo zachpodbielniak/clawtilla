@@ -13,8 +13,9 @@
  *     to an agent whose Matrix integration is on matrix-glib with
  *     tools_enabled on and whose hello listed the feature; anybody else
  *     is not offered them and is refused;
- *   - the targets: the integration's rooms and tools_targets, nothing
- *     else, refused before a frame is sent, naming tools_targets;
+ *   - the targets: the integration's rooms and tools_targets, and the
+ *     user ids in the channel's accept_invites_from named as user ids,
+ *     nothing else, refused before a frame is sent, naming tools_targets;
  *   - the files: the root is the agent's workspace, decided by the
  *     daemon whatever the agent sent, and a path out of it is refused;
  *   - a rehearsal copy's send is stubbed and recorded, never sent;
@@ -126,6 +127,11 @@ fixture_setup(Fixture *fixture)
 		"    runtime:\n      type: process\n"
 		"    env:\n      FAKE_LIBRECLAW_SLEEP: \"600\"\n"
 		"    computer:\n      type: none\n"
+		"    libreclaw:\n"
+		"      channels:\n"
+		"        matrix:\n"
+		"          accept_invites_from: [\"@owner:example.org\",\n"
+		"            \"trusted.example.net\"]\n"
 		"  - id: beta\n"
 		"    enabled: true\n"
 		"    runtime:\n      type: process\n"
@@ -671,6 +677,91 @@ test_targets(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A user id in the Matrix channel's accept_invites_from (chief's
+ * `libreclaw:` passthrough) is a target without being listed again: the
+ * operator's direct chat, by their user id, which libreclaw resolves.
+ * Nothing else that list could be taken to mean is: another user on the
+ * same server, a user on a server the list names only as a server, and
+ * the direct chat's own room id, which the daemon cannot tell apart from
+ * any other room -- even after the agent's own answer named it.
+ */
+static void
+test_targets_accept_invites_from(void)
+{
+	Fixture fixture = { 0 };
+	Agent chief = { 0 };
+	static const gchar *const refused[] = {
+		"@stranger:example.org", "@someone:trusted.example.net",
+		"!ownerdm:example.org", NULL
+	};
+	g_autoptr(JsonObject) frame = NULL;
+	g_autofree gchar *answer = NULL;
+	JsonObject *payload;
+	Call call;
+	guint i;
+
+	fixture_setup(&fixture);
+	agent_connect(&fixture, &chief, "chief", "\"matrix_tools\"");
+
+	/* The operator, by user id: sent as that user id, for libreclaw. */
+	call_start(&fixture, &call, "chief", "clawtilla_matrix_send",
+	           "{\"room\":\"@owner:example.org\",\"body\":\"done\"}");
+	frame = agent_expect(&fixture, &chief, "matrix.tool", 2000);
+	g_assert_nonnull(frame);
+	payload = json_object_get_object_member(frame, "payload");
+	g_assert_cmpstr(json_object_get_string_member(payload, "room"), ==,
+	                "@owner:example.org");
+
+	answer = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"matrix.tool_result\",\"id\":\"%s\","
+		"\"payload\":{\"action\":\"send\",\"ok\":true,"
+		"\"room_id\":\"!ownerdm:example.org\",\"event_id\":\"$x\","
+		"\"encrypted\":true}}",
+		json_object_get_string_member(frame, "id"));
+	agent_send(&fixture, &chief, answer);
+	call_wait(&fixture, &call);
+	g_assert_false(call.is_error);
+	call_clear(&call);
+
+	/* A read of the same chat by user id is let through as well. */
+	{
+		g_autoptr(JsonObject) history = NULL;
+
+		call_start(&fixture, &call, "chief", "clawtilla_matrix_history",
+		           "{\"room\":\"@owner:example.org\"}");
+		history = agent_expect(&fixture, &chief, "matrix.tool", 2000);
+		g_assert_nonnull(history);
+		g_free(answer);
+		answer = g_strdup_printf(
+			"{\"v\":1,\"kind\":\"matrix.tool_result\",\"id\":\"%s\","
+			"\"payload\":{\"action\":\"history\",\"ok\":true,"
+			"\"room_id\":\"!ownerdm:example.org\",\"messages\":[]}}",
+			json_object_get_string_member(history, "id"));
+		agent_send(&fixture, &chief, answer);
+		call_wait(&fixture, &call);
+		g_assert_false(call.is_error);
+		call_clear(&call);
+	}
+
+	for (i = 0; refused[i] != NULL; i++) {
+		g_autofree gchar *arguments = g_strdup_printf(
+			"{\"room\":\"%s\",\"body\":\"hi\"}", refused[i]);
+
+		call_start(&fixture, &call, "chief", "clawtilla_matrix_send",
+		           arguments);
+		call_wait(&fixture, &call);
+		g_assert_true(call.is_error);
+		g_assert_nonnull(strstr(call.text, "accept_invites_from"));
+		g_assert_nonnull(strstr(call.text, "tools_targets"));
+		call_clear(&call);
+		g_assert_null(agent_expect(&fixture, &chief, "matrix.tool", 50));
+	}
+
+	agent_close(&chief);
+	fixture_teardown(&fixture);
+}
+
 /* ── The files ───────────────────────────────────────────────────── */
 
 /*
@@ -1030,6 +1121,8 @@ main(int argc, char **argv)
 	g_test_add_func("/matrix-tools/gate-needs-the-feature",
 	                test_gate_needs_the_feature);
 	g_test_add_func("/matrix-tools/targets", test_targets);
+	g_test_add_func("/matrix-tools/targets-accept-invites-from",
+	                test_targets_accept_invites_from);
 	g_test_add_func("/matrix-tools/root-is-the-workspace",
 	                test_root_is_the_workspace);
 	g_test_add_func("/matrix-tools/rehearsal-stubs", test_rehearsal_stubs);

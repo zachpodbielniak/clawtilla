@@ -27,9 +27,12 @@
  *     "matrix_tools".  The same predicate offers the tools and refuses a
  *     call, so a toggle turned off refuses at once;
  *   - the targets: the integration's `rooms` and its `tools_targets`,
- *     compared as written.  clawtilla does not know the operator's own
- *     Matrix account, so a direct chat with them is reachable only by
- *     listing their user id in tools_targets -- said in the refusal;
+ *     compared as written, and every user id in the Matrix channel's
+ *     `accept_invites_from` -- the people the agent already joins on an
+ *     invite, the operator among them -- named as that user id, which
+ *     libreclaw resolves to the direct chat with them.  A room id is
+ *     never allowed by that rule: the daemon cannot tell which room is
+ *     whose direct chat without asking the homeserver as the agent;
  *   - the files: `root` is the agent's own workspace, from the config,
  *     never from the agent; a path that leaves it lexically is refused
  *     here, and libreclaw resolves every link against the same root;
@@ -211,13 +214,56 @@ clawt_daemon_matrix_tools_available(ClawtDaemon  *self,
 /* ── The targets ─────────────────────────────────────────────────── */
 
 /*
- * Whether @target may be reached: it is in the integration's `rooms` or
- * its `tools_targets`, as written.  Compared as written, because the
- * daemon cannot resolve an alias or a user's direct chat without asking
- * the homeserver -- and asking would be the agent's account doing it.
+ * Whether @target is a user id listed in the agent's Matrix channel's
+ * `accept_invites_from` (VENTURE #735).  That list is the people the
+ * agent joins on an invite -- the operator, usually -- so a direct chat
+ * with one of them is a target without a second list naming them again.
+ * No new key: the list is `channels.matrix.accept_invites_from` in the
+ * agent's `libreclaw:` passthrough, whose keys libreclaw merges into the
+ * channel block the integration renders, so it is the integration's
+ * channel's list either way.
+ *
+ * Only a user id entry counts, compared byte for byte the way libreclaw
+ * compares it: a bare server name lets the agent *join* anyone on that
+ * server's invite, which is not the same as letting it write to them.
+ * And only @target spelled as that user id: libreclaw resolves it to the
+ * existing direct chat, but a room id that happens to be that chat is
+ * not recognisable here without asking the homeserver as the agent.
  */
 static gboolean
-target_allowed(ClawtIntegrationBinding *binding, const gchar *target)
+target_is_invite_user(ClawtAgent *agent, const gchar *target)
+{
+	g_auto(GStrv) listed = NULL;
+	guint i;
+
+	if (agent == NULL || target == NULL || target[0] != '@')
+		return FALSE;
+
+	listed = clawt_agent_config_get_string_list(
+		clawt_agent_get_config(agent),
+		"libreclaw.channels.matrix.accept_invites_from");
+
+	for (i = 0; listed != NULL && listed[i] != NULL; i++) {
+		const gchar *entry = g_strstrip(listed[i]);
+
+		if (entry[0] == '@' && strcmp(entry, target) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * Whether @target may be reached: it is in the integration's `rooms` or
+ * its `tools_targets`, as written, or it is the user id of somebody the
+ * agent accepts invites from (target_is_invite_user()).  Compared as
+ * written, because the daemon cannot resolve an alias or a user's direct
+ * chat without asking the homeserver -- and asking would be the agent's
+ * account doing it.
+ */
+static gboolean
+target_allowed(ClawtAgent *agent, ClawtIntegrationBinding *binding,
+               const gchar *target)
 {
 	static const gchar *const keys[] = { "rooms", "tools_targets", NULL };
 	guint k;
@@ -232,7 +278,7 @@ target_allowed(ClawtIntegrationBinding *binding, const gchar *target)
 				return TRUE;
 	}
 
-	return FALSE;
+	return target_is_invite_user(agent, target);
 }
 
 /* ── The request ─────────────────────────────────────────────────── */
@@ -563,13 +609,14 @@ matrix_call(const gchar        *agent_id,
 		return;
 	}
 
-	if (room != NULL && !target_allowed(binding, room)) {
+	if (room != NULL && !target_allowed(agent, binding, room)) {
 		g_autofree gchar *text = g_strdup_printf(
 			"%s is not one of the rooms or people your Matrix tools may "
-			"reach: only the integration's rooms and its tools_targets "
-			"are. Ask the operator to add it to tools_targets -- for a "
-			"direct chat with them, their own user id, which clawtilla "
-			"does not know otherwise.", room);
+			"reach: only the integration's rooms, its tools_targets and "
+			"the user ids in your Matrix channel's accept_invites_from "
+			"are. A direct chat with one of those people is reached by "
+			"their user id, not by the room's id. For anything else, ask "
+			"the operator to add it to tools_targets.", room);
 
 		answer(request, text, TRUE);
 		tool_request_free(request);
