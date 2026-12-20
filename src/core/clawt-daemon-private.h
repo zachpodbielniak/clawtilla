@@ -3236,6 +3236,16 @@ const gchar *clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
                                           const gchar  *started_by,
                                           GError      **error);
 void clawt_daemon_rehearsal_settled(ClawtDaemon *self, ClawtTask *task);
+
+/*
+ * clawt_daemon_rehearsal_test_drain: (skip)
+ *
+ * Test only.  Runs the daemon's context until every finished
+ * rehearsal's diffs are collected and its report written: the diffs are
+ * taken on a worker (VENTURE #768), so the report lands a little after
+ * the rehearsal ends.
+ */
+void clawt_daemon_rehearsal_test_drain(ClawtDaemon *self);
 void clawt_daemon_rehearsal_turn_began(ClawtDaemon *self,
                                        const gchar *agent_id);
 gboolean clawt_daemon_rehearsal_charge(ClawtDaemon *self,
