@@ -2195,6 +2195,70 @@ test_brokered_credential_not_written(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * Render planned from the credentials alone, the runtime from env: and
+ * credentials together.  A cleartext ANTHROPIC_BASE_URL in env: makes
+ * the runtime keep the key unbrokered (it will not send a real key in
+ * clear text), and render, not seeing the base URL, deleted the
+ * credential file as brokered: the two answers to one question
+ * disagreed (VENTURE #874).  And a lower-case env: key was not even
+ * reported as unbrokered.
+ */
+static void
+test_render_and_runtime_plan_alike(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GHashTable) names = NULL;
+	g_autoptr(GHashTable) lower = NULL;
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *anthropic = NULL;
+	g_autofree gchar *agent_state = NULL;
+	ClawtEgressBrokerPlan *plan;
+	ClawtAgentConfig *agent;
+
+	fixture_setup(&fixture);
+
+	secret = g_build_filename(fixture.base, "secret", NULL);
+	g_assert_true(g_file_set_contents(secret, "sk-ant-real", -1, NULL));
+
+	yaml = g_strdup_printf(
+		"    runtime:\n      confine: bwrap\n      network: gated\n"
+		"    env:\n      ANTHROPIC_BASE_URL: \"http://litellm.lan\"\n"
+		"    credentials:\n"
+		"      anthropic_api_key: {file: \"%s\"}\n", secret);
+	config = load(&fixture, "defaults:\n  workspace_root: \"/nonexistent\"\n",
+	              yaml);
+	agent = clawt_config_get_agent(config, "boxed");
+
+	/* The names the runtime plans from: both halves, upper-cased key. */
+	names = clawt_agent_config_broker_names(agent);
+	g_assert_cmpstr(g_hash_table_lookup(names, "ANTHROPIC_BASE_URL"), ==,
+	                "http://litellm.lan");
+	g_assert_true(g_hash_table_contains(names, "ANTHROPIC_API_KEY"));
+
+	agent_state = clawt_config_agent_state_dir(config, "boxed");
+	g_assert_true(clawt_config_write_agent_files(
+		config, agent, "/nonexistent/agents.sock", NULL, &error));
+	g_assert_no_error(error);
+
+	/* Not brokered at runtime, so not deleted at render. */
+	anthropic = g_build_filename(agent_state, "credentials",
+	                             "anthropic_api_key", NULL);
+	g_assert_true(g_file_test(anthropic, G_FILE_TEST_EXISTS));
+
+	/* A lower-case key in env: is reported, not passed over in silence. */
+	lower = environment_with("github_token", "ghp-real", NULL);
+	plan = clawt_egress_broker_plan(lower, "claude-code",
+	                                CLAWT_RUNTIME_NETWORK_GATED, "t");
+	g_assert_nonnull(find_key(plan, "github_token"));
+	clawt_egress_broker_plan_free(plan);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -2233,6 +2297,8 @@ main(
 	g_test_add_func("/egress/runtime/gated", test_prepare_gated);
 	g_test_add_func("/egress/runtime/none", test_prepare_none);
 	g_test_add_func("/egress/runtime/refuses", test_prepare_refuses);
+	g_test_add_func("/egress/render/plans-like-the-runtime",
+	                test_render_and_runtime_plan_alike);
 	g_test_add_func("/egress/render/brokered-credential",
 	                test_brokered_credential_not_written);
 

@@ -4240,6 +4240,42 @@ clawt_secret_refs_resolve_credentials(GHashTable   *credentials,
 }
 
 GHashTable *
+clawt_agent_config_broker_names(ClawtAgentConfig *self)
+{
+    g_autoptr(GHashTable) env = NULL;
+    g_autoptr(GHashTable) credentials = NULL;
+    GHashTable *out;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    env = clawt_agent_config_get_env(self);
+    credentials = clawt_agent_config_get_credentials(self);
+
+    if (env != NULL) {
+        g_hash_table_iter_init(&iter, env);
+
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            g_hash_table_insert(out, g_strdup(key),
+                                g_str_has_suffix(key, "_BASE_URL")
+                                ? g_strdup(value) : g_strdup("x"));
+    }
+
+    /* After env:, as the daemon builds the child's environment. */
+    if (credentials != NULL) {
+        g_hash_table_iter_init(&iter, credentials);
+
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            g_hash_table_insert(out, g_ascii_strup(key, -1), g_strdup("x"));
+    }
+
+    return out;
+}
+
+GHashTable *
 clawt_agent_config_resolve_credentials(ClawtAgentConfig  *self,
                                        const gchar       *secrets_dir,
                                        guint              timeout_seconds,

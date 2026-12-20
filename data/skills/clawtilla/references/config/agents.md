@@ -2771,6 +2771,10 @@ Secret references for this agent, written to credential files at 0600.
     anthropic_api_key: {env: ANTHROPIC_API_KEY}
     matrix_token: {file: ~/.clawtilla/secrets/matrix-chief}
 
+Each also reaches the agent's process as an environment variable named
+after its key in capitals: `anthropic_api_key` is `ANTHROPIC_API_KEY`,
+which is the name the egress broker plans from.
+
 Values are never echoed back over IPC; clients see only which keys are
 configured.
 

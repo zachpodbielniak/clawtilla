@@ -6825,6 +6825,10 @@ static const ClawtSchemaEntry schema[] = {
   "    anthropic_api_key: {env: ANTHROPIC_API_KEY}\n"
   "    matrix_token: {file: ~/.clawtilla/secrets/matrix-chief}\n"
   "\n"
+  "Each also reaches the agent's process as an environment variable named\n"
+  "after its key in capitals: `anthropic_api_key` is `ANTHROPIC_API_KEY`,\n"
+  "which is the name the egress broker plans from.\n"
+  "\n"
   "Values are never echoed back over IPC; clients see only which keys are\n"
   "configured.", "0.1.0" },
 

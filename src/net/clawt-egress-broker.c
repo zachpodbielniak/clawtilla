@@ -115,8 +115,11 @@ cli_reads(
  */
 static gboolean
 looks_like_key(
-	const gchar *name
+	const gchar *variable
 ){
+	/* An env: entry may be spelled in lower case and is a key all the same. */
+	g_autofree gchar *name = g_ascii_strup(variable, -1);
+
 	return g_str_has_suffix(name, "_API_KEY") ||
 	       g_str_has_suffix(name, "_AUTH_TOKEN") ||
 	       g_str_has_suffix(name, "_ACCESS_TOKEN") ||
