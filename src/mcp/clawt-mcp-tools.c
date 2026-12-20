@@ -12148,11 +12148,24 @@ task_refusal_for(ClawtMcpTools *self, const gchar *task_id,
             "clawtilla_message_agent reaches them.", task_id,
             assignee != NULL ? assignee : "somebody");
 
+    /*
+     * Not a permission, and not worded as one (VENTURE #906 item 8).
+     * Every agent may read fleet state, task prompts, results and notes
+     * included (Zach's decision ba0011f1): `clawtilla task show` on the
+     * agent's own socket answers this same task.  These tools keep to
+     * an agent's own work so a status or a result read here is one it is
+     * part of -- and so a result still in review is not acted on by its
+     * delegator before it is accepted.  The refusal used to say "not
+     * yours to read", a rule the socket did not hold.
+     */
     return g_strdup_printf(
-        "Task %s is not yours to read -- %s is doing it for %s. Use "
-        "clawtilla_task_list to see the tasks you handed out or were "
-        "given.", task_id, assignee != NULL ? assignee : "somebody",
-        origin != NULL ? origin : "somebody");
+        "Task %s is not one of yours -- %s is doing it for %s -- and these "
+        "task tools answer only for tasks you gave, were given or review. "
+        "This is a scope, not a permission: tasks are fleet state every "
+        "agent may read, and `clawtilla task show %s` shows it. Use "
+        "clawtilla_task_list for the tasks you handed out or were given.",
+        task_id, assignee != NULL ? assignee : "somebody",
+        origin != NULL ? origin : "somebody", task_id);
 }
 
 /*

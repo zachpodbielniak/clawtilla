@@ -4851,15 +4851,23 @@ test_a_stranger_cannot_read_a_task(void)
 
     status = call_tool(&fixture, "stranger", "clawtilla_task_status", args);
 
+    /*
+     * Refused as out of scope, never as a permission: the agent socket's
+     * task.show answers any agent (decision ba0011f1), so "not yours to
+     * read" claimed a rule nothing held (VENTURE #906 item 8).
+     */
     g_assert_nonnull(strstr(response_text(status, &is_error),
-                            "not yours to read"));
+                            "not one of yours"));
+    g_assert_nonnull(strstr(response_text(status, NULL),
+                            "a scope, not a permission"));
+    g_assert_null(strstr(response_text(status, NULL), "not yours to read"));
     g_assert_true(is_error);
 
     result = call_tool(&fixture, "stranger", "clawtilla_task_result", args);
 
     g_assert_true(is_error);
     g_assert_nonnull(strstr(response_text(result, &is_error),
-                            "not yours to read"));
+                            "clawtilla task show"));
 
     fixture_teardown(&fixture);
 }
