@@ -2719,6 +2719,8 @@ on_kick(gpointer data)
 #define CLAWT_VENTURE_MIRROR_POLL_SECONDS   (60)
 #define CLAWT_VENTURE_MIRROR_POLL_LIMIT     (100)
 #define CLAWT_VENTURE_MIRROR_INTAKE_PER_HOUR (10)
+#define CLAWT_VENTURE_MIRROR_INTAKE_PAGE     (10)
+#define CLAWT_VENTURE_MIRROR_INTAKE_PAGES    (10)
 #define CLAWT_VENTURE_MIRROR_OVERLAP        (120)
 
 typedef enum {
@@ -2752,6 +2754,10 @@ typedef struct {
     GHashTable         *live;        /* ticket id text -> task id */
     GPtrArray          *context;     /* "milestone:<id>"/"goal:<id>" left */
     GPtrArray          *intake;      /* JsonNode tickets to take in */
+    gboolean            intake_ours; /* reading tickets that carry our ref */
+    guint               intake_pages; /* pages of those read */
+    gint64              intake_last; /* the last ticket id they listed */
+    gboolean            intake_capped; /* the hourly cap stopped the read */
     GPtrArray          *team;        /* JsonNode team tickets to take in */
     GHashTable         *teams;       /* "base#team" -> GPtrArray of agents */
     const gchar        *team_agent;  /* who takes team->pdata[0]; in teams */
@@ -3275,7 +3281,15 @@ intake_allowed(ClawtVentureMirror *self, const gchar *agent_id)
     return TRUE;
 }
 
-/* This account's tickets, assigned to its user and not yet started. */
+/*
+ * This account's tickets, assigned to its user and not yet started, in
+ * two reads (VENTURE #844).  First those that carry no reference at all
+ * (`external_ref=` is VENTURE's "none": null or blank), so tickets held
+ * by this agent's pending tasks -- todo, and referenced -- can never fill
+ * the page ahead of new work.  Then those that carry this host's own
+ * reference, a page at a time, for one put back to todo after its task
+ * ended (poll_intake_ours()).
+ */
 static void
 poll_intake(PollJob *poll)
 {
@@ -3290,10 +3304,52 @@ poll_intake(PollJob *poll)
         return;
     }
 
+    if (poll->intake != NULL)
+        g_ptr_array_unref(poll->intake);
+    poll->intake = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)json_node_unref);
+    poll->intake_ours = FALSE;
+    poll->intake_pages = 0;
+    poll->intake_last = 0;
+    poll->intake_capped = FALSE;
+
     user = g_uri_escape_string(poll->account->user, NULL, FALSE);
     scope = organization_param(poll_organization(poll));
     path = g_strdup_printf("/api/v1/ticket?assignee=%s&status=todo"
-                           "&kind=internal&order=id&limit=10%s", user, scope);
+                           "&kind=internal&external_ref=&order=id&limit=%d%s",
+                           user, CLAWT_VENTURE_MIRROR_INTAKE_PAGE, scope);
+    poll->step = POLL_INTAKE;
+    poll_send(poll, path);
+}
+
+/*
+ * The next page of this account's todo tickets that carry this host's
+ * reference.  Most are tickets of its tasks still pending; the one
+ * intake wants is a ticket somebody put back to todo after its task
+ * ended, reference and all (VENTURE #844).  Paged by id, as the team
+ * read is, up to a bound: a backlog of pending tasks past it is a
+ * backlog, and the next pass reads it again.
+ */
+static void
+poll_intake_ours(PollJob *poll)
+{
+    g_autofree gchar *user = NULL;
+    g_autofree gchar *scope = NULL;
+    g_autofree gchar *like = g_strdup_printf("clawtilla:%s:%%",
+                                             g_get_host_name());
+    g_autofree gchar *like_q = g_uri_escape_string(like, NULL, FALSE);
+    g_autofree gchar *path = NULL;
+
+    poll->intake_ours = TRUE;
+    poll->intake_pages++;
+
+    user = g_uri_escape_string(poll->account->user, NULL, FALSE);
+    scope = organization_param(poll_organization(poll));
+    path = g_strdup_printf("/api/v1/ticket?assignee=%s&status=todo"
+                           "&kind=internal&external_ref__like=%s"
+                           "&id__gt=%" G_GINT64_FORMAT "&order=id&limit=%d%s",
+                           user, like_q, poll->intake_last,
+                           CLAWT_VENTURE_MIRROR_INTAKE_PAGE, scope);
     poll->step = POLL_INTAKE;
     poll_send(poll, path);
 }
@@ -3475,45 +3531,166 @@ on_poll_intake_who(PollJob *poll, guint status, const gchar *body)
     poll_intake_next(poll);
 }
 
+/*
+ * Whether a task of ours that held @ticket has finished but the mirror
+ * has not yet written that ending onto it.  Until it has, VENTURE still
+ * shows the ticket as the task last left it -- todo, when the task ended
+ * before its first update went out -- and the ticket looks exactly like
+ * one a person put back: taking it then would do the finished work a
+ * second time.  The receipt is what the mirror last wrote, so the ending
+ * is written once the receipt's status is the finished task's.  A task
+ * the store cannot give back says nothing either way.
+ */
+static gboolean
+ticket_end_unwritten(ClawtVentureMirror *self, gint64 ticket)
+{
+    g_autoptr(GPtrArray) tasks =
+        clawt_task_store_venture_tasks_for_ticket(self->store, ticket);
+    guint i;
+
+    for (i = 0; i < tasks->len; i++) {
+        const gchar *task_id = g_ptr_array_index(tasks, i);
+        g_autoptr(ClawtVentureRef) ref =
+            clawt_task_store_venture_ref(self->store, task_id);
+        g_autoptr(ClawtTask) task = NULL;
+        g_autoptr(JsonNode) snap = NULL;
+        const gchar *written = NULL;
+
+        if (ref == NULL)
+            continue;
+
+        task = lookup_task(self, task_id);
+
+        if (task == NULL || !clawt_task_is_finished(task))
+            continue;
+
+        snap = (ref->snapshot != NULL) ? json_from_string(ref->snapshot, NULL)
+                                       : NULL;
+        if (snap != NULL && JSON_NODE_HOLDS_OBJECT(snap))
+            written = json_object_get_string_member_with_default(
+                json_node_get_object(snap), "status", NULL);
+
+        if (g_strcmp0(written, clawt_venture_mirror_ticket_status(
+                          clawt_task_get_state(task))) != 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Whether @ticket is queued already in this pass's intake. */
+static gboolean
+intake_queued(PollJob *poll, gint64 ticket)
+{
+    guint i;
+
+    for (i = 0; i < poll->intake->len; i++) {
+        JsonObject *t = json_node_get_object(g_ptr_array_index(poll->intake,
+                                                               i));
+
+        if (json_object_get_int_member_with_default(t, "id", 0) == ticket)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether intake may take @t, a todo ticket assigned to this account's
+ * user.  A reference from another system or another host is somebody
+ * else's.  This host's own is taken only when it names a task of ours
+ * linked to this very ticket: that task has ended, or the open-task test
+ * below would hold the ticket, so the ticket was put back to todo with
+ * its reference kept (VENTURE #844) -- as good as cleared (VENTURE #487).
+ * A reference this store cannot vouch for, or a `note:` one, is left
+ * alone.  Either way a task still open holds the ticket, and an ending
+ * not yet written waits for the outbox.
+ */
+static gboolean
+intake_may_take(PollJob *poll, JsonObject *t)
+{
+    ClawtVentureMirror *self = poll->mirror;
+    gint64 ticket = json_object_get_int_member_with_default(t, "id", 0);
+    const gchar *ext = json_object_get_string_member_with_default(
+        t, "external_ref", "");
+    g_autofree gchar *prefix = g_strdup_printf("clawtilla:%s:",
+                                               g_get_host_name());
+    g_autofree gchar *known = NULL;
+
+    if (ticket <= 0 || intake_queued(poll, ticket))
+        return FALSE;
+
+    if (ext != NULL && *ext != '\0') {
+        const gchar *task_id;
+        g_autoptr(ClawtVentureRef) ref = NULL;
+
+        if (!g_str_has_prefix(ext, prefix))
+            return FALSE;
+
+        task_id = ext + strlen(prefix);
+
+        if (g_str_has_prefix(task_id, "note:"))
+            return FALSE;
+
+        ref = clawt_task_store_venture_ref(self->store, task_id);
+
+        if (ref == NULL || ref->ticket_id != ticket)
+            return FALSE;
+    }
+
+    /*
+     * Only a task still going holds its ticket: one that ended left
+     * its ref behind, and a ticket put back to todo is work again
+     * (VENTURE #487, #844).
+     */
+    known = clawt_task_store_venture_open_task_for_ticket(self->store, ticket);
+
+    if (known != NULL)
+        return FALSE;
+
+    if (ticket_end_unwritten(self, ticket)) {
+        g_debug("venture mirror: ticket #%" G_GINT64_FORMAT " is todo but "
+                "its task's ending is not written yet; not taken", ticket);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void
 on_poll_intake(PollJob *poll, guint status, const gchar *body)
 {
     ClawtVentureMirror *self = poll->mirror;
     g_autoptr(JsonNode) holder = NULL;
     JsonArray *rows;
+    guint n;
     guint i;
 
+    /*
+     * A refused read takes nothing from it; the unreferenced read refused
+     * still leaves this host's own to read, and what was queued is taken.
+     */
     if (status != 200) {
-        poll_team(poll);
+        if (!poll->intake_ours && intake_has_room(self,
+                                                   poll->account->agent_id)) {
+            poll_intake_ours(poll);
+            return;
+        }
+        poll_intake_next(poll);
         return;
     }
 
     rows = answer_array(body, &holder);
-    if (poll->intake != NULL)
-        g_ptr_array_unref(poll->intake);
-    poll->intake = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)json_node_unref);
+    n = (rows != NULL) ? json_array_get_length(rows) : 0;
 
-    for (i = 0; rows != NULL && i < json_array_get_length(rows); i++) {
+    for (i = 0; i < n; i++) {
         JsonObject *t = json_array_get_object_element(rows, i);
         gint64 ticket = json_object_get_int_member_with_default(t, "id", 0);
-        g_autofree gchar *known = NULL;
-        const gchar *ext = json_object_get_string_member_with_default(
-            t, "external_ref", "");
 
-        /* From another system, or already ours: not intake. */
-        if (ticket <= 0 || (ext != NULL && *ext != '\0'))
-            continue;
+        if (poll->intake_ours && ticket > poll->intake_last)
+            poll->intake_last = ticket;
 
-        /*
-         * Only a task still going holds its ticket: one that ended left
-         * its ref behind, and a ticket put back to todo with its
-         * reference cleared is work again (VENTURE #487).
-         */
-        known = clawt_task_store_venture_open_task_for_ticket(self->store,
-                                                              ticket);
-
-        if (known != NULL)
+        if (!intake_may_take(poll, t))
             continue;
 
         if (!intake_allowed(self, poll->account->agent_id)) {
@@ -3521,11 +3698,26 @@ on_poll_intake(PollJob *poll, guint status, const gchar *body)
                       "ticket #%" G_GINT64_FORMAT " waits for the next",
                       poll->account->agent_id,
                       CLAWT_VENTURE_MIRROR_INTAKE_PER_HOUR, ticket);
+            poll->intake_capped = TRUE;
             break;
         }
 
         g_ptr_array_add(poll->intake, json_node_copy(
             json_array_get_element(rows, i)));
+    }
+
+    /*
+     * Then this host's own references: from the start after the
+     * unreferenced read, from the last id after a full page of them,
+     * while the hour has room and up to the bound.
+     */
+    if (!poll->intake_capped &&
+        intake_has_room(self, poll->account->agent_id) &&
+        (!poll->intake_ours ||
+         (n >= CLAWT_VENTURE_MIRROR_INTAKE_PAGE &&
+          poll->intake_pages < CLAWT_VENTURE_MIRROR_INTAKE_PAGES))) {
+        poll_intake_ours(poll);
+        return;
     }
 
     poll_intake_next(poll);
@@ -3944,6 +4136,10 @@ on_poll_team(PollJob *poll, guint status, const gchar *body)
             team_linked_add(self, poll->account->base, ticket);
             continue;
         }
+
+        /* a task that ended before its ending reached the ticket (#844) */
+        if (ticket_end_unwritten(self, ticket))
+            continue;
 
         g_ptr_array_add(poll->team, json_node_copy(
             json_array_get_element(rows, i)));

@@ -172,6 +172,65 @@ fake_page(const gchar *rows, const gchar *path)
     return json_to_string(out, FALSE);
 }
 
+/*
+ * An assignee's ticket list, as VENTURE answers it (VENTURE #844):
+ * `external_ref=` keeps the tickets with no reference (null, missing or
+ * blank), `external_ref__like=P%` those whose reference starts with P,
+ * `id__gt=N` those after N, and `limit` cuts the page.  Rows are given in
+ * id order, which is the order intake asks for.
+ */
+static gchar *
+fake_assigned(const gchar *rows, const gchar *path)
+{
+    g_autoptr(JsonNode) node = json_from_string(rows, NULL);
+    g_autoptr(JsonNode) out = json_node_new(JSON_NODE_ARRAY);
+    JsonArray *page = json_array_new();
+    JsonArray *all;
+    const gchar *gt = strstr(path, "id__gt=");
+    gint64 after = (gt != NULL) ? g_ascii_strtoll(gt + 7, NULL, 10) : 0;
+    const gchar *lim = strstr(path, "limit=");
+    guint limit = (lim != NULL) ? (guint)g_ascii_strtoull(lim + 6, NULL, 10)
+                                : 0;
+    gboolean none = strstr(path, "&external_ref=&") != NULL;
+    const gchar *like = strstr(path, "external_ref__like=");
+    g_autofree gchar *prefix = NULL;
+    guint i;
+
+    if (like != NULL) {
+        g_autofree gchar *raw = g_strndup(like + 19, strcspn(like + 19, "&"));
+
+        prefix = g_uri_unescape_string(raw, NULL);
+        g_assert_nonnull(prefix);
+        g_assert_true(g_str_has_suffix(prefix, "%"));
+        prefix[strlen(prefix) - 1] = '\0';
+    }
+
+    g_assert_nonnull(node);
+    all = JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node)
+        : json_object_get_array_member(json_node_get_object(node), "records");
+
+    for (i = 0; i < json_array_get_length(all) &&
+                (limit == 0 || json_array_get_length(page) < limit); i++) {
+        JsonObject *t = json_array_get_object_element(all, i);
+        const gchar *ext = NULL;
+
+        if (json_object_has_member(t, "external_ref") &&
+            !json_object_get_null_member(t, "external_ref"))
+            ext = json_object_get_string_member(t, "external_ref");
+
+        if (json_object_get_int_member(t, "id") <= after ||
+            (none && ext != NULL && *ext != '\0') ||
+            (prefix != NULL && (ext == NULL || !g_str_has_prefix(ext, prefix))))
+            continue;
+
+        json_array_add_element(page,
+            json_node_copy(json_array_get_element(all, i)));
+    }
+
+    json_node_take_array(out, page);
+    return json_to_string(out, FALSE);
+}
+
 static void
 fake_send(ClawtVentureMirror     *mirror,
           const gchar            *method,
@@ -314,8 +373,9 @@ fake_send(ClawtVentureMirror     *mirror,
     } else if (g_str_has_prefix(path, "/api/v1/ticket?assignee=")) {
         const gchar *rows = in_second ? fixture->assigned_2 : fixture->assigned;
 
-        answer->body = g_strdup(strstr(path, "assignee=scout-bot") != NULL &&
-                                rows != NULL ? rows : "[]");
+        answer->body = (strstr(path, "assignee=scout-bot") != NULL &&
+                        rows != NULL) ? fake_assigned(rows, path)
+                                      : g_strdup("[]");
     } else if (g_strcmp0(method, "GET") == 0 &&
                g_str_has_prefix(path, "/api/v1/ticket?external_ref=")) {
         answer->body = g_strdup(adoptable
@@ -1608,23 +1668,78 @@ test_intake_once_then_referenced(Fixture *fixture, gconstpointer data)
     g_assert_cmpuint(fixture->inbound->len, ==, 2);
 }
 
+/* How many times intake took @ticket, by the line the recorder kept. */
 static guint
-intakes_of_ticket_put_back_after_its_task_reached(Fixture        *fixture,
-                                                  ClawtTaskState  state)
+count_intakes_of(Fixture *fixture, gint64 ticket)
 {
-    g_autoptr(ClawtTask) task = NULL;
+    g_autofree gchar *head = g_strdup_printf("intake %" G_GINT64_FORMAT " ",
+                                             ticket);
     guint i;
     guint intakes = 0;
+
+    for (i = 0; i < fixture->inbound->len; i++)
+        if (g_str_has_prefix(g_ptr_array_index(fixture->inbound, i), head))
+            intakes++;
+
+    return intakes;
+}
+
+/* Ticket 30 as VENTURE lists it: todo, carrying @ext (NULL: none). */
+static gchar *
+ticket_30(const gchar *ext)
+{
+    return g_strdup_printf(
+        "{\"id\":30,\"version\":9,\"title\":\"Do X\",\"description\":\"d\","
+        " \"status\":\"todo\",\"external_ref\":\"%s\"}",
+        ext != NULL ? ext : "");
+}
+
+/*
+ * Ticket 30 is taken in, its task reaches @state, and the ticket is todo
+ * again for the next pass, with its reference cleared or, @keep_ref, as
+ * the mirror wrote it.  @end_written FALSE: VENTURE refuses the write of
+ * the task's ending, so the ticket still shows what the task last was.
+ * @pending: tickets of this many pending tasks of the same agent, todo and
+ * referenced, listed ahead of it.  Returns how many times intake took 30.
+ */
+static guint
+intakes_of_ticket_put_back(Fixture        *fixture,
+                           ClawtTaskState  state,
+                           gboolean        keep_ref,
+                           gboolean        end_written,
+                           guint           pending)
+{
+    g_autoptr(ClawtTask) task = NULL;
+    g_autoptr(GString) rows = g_string_new("[");
+    g_autofree gchar *ref = NULL;
+    g_autofree gchar *again = NULL;
+    guint i;
 
     clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
                                      TRUE);
     clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
-    fixture->assigned = g_strdup(
-        "[{\"id\":30,\"version\":3,\"title\":\"Do X\",\"description\":\"d\","
-        "  \"status\":\"todo\",\"external_ref\":\"\"}]");
+    again = ticket_30(NULL);
+    fixture->assigned = g_strdup_printf("[%s]", again);
+    g_clear_pointer(&again, g_free);
 
     poll(fixture);
-    g_assert_true(inbound_has(fixture, "intake 30 scout Do X from lead"));
+    g_assert_cmpuint(count_intakes_of(fixture, 30), ==, 1);
+
+    /* the agent's pending tasks: each files its ticket and references it */
+    for (i = 0; i < pending; i++) {
+        g_autoptr(ClawtTask) other = save_task(fixture, "lead", "scout",
+                                               CLAWT_TASK_PENDING);
+
+        drain(fixture);
+        g_string_append_printf(rows,
+            "{\"id\":%" G_GINT64_FORMAT ",\"version\":2,\"title\":\"Queued\","
+            " \"status\":\"todo\",\"external_ref\":\"clawtilla:%s:%s\"},",
+            fixture->next_ticket, g_get_host_name(),
+            clawt_task_get_id(other));
+    }
+
+    if (!end_written)
+        fixture->patch_status = 503;
 
     task = clawt_task_store_get(fixture->store, fixture->intake_task);
     g_assert_nonnull(task);
@@ -1632,14 +1747,22 @@ intakes_of_ticket_put_back_after_its_task_reached(Fixture        *fixture,
     g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
     drain(fixture);
 
+    ref = g_strdup_printf("clawtilla:%s:%s", g_get_host_name(),
+                          clawt_task_get_id(task));
+    again = ticket_30(keep_ref ? ref : NULL);
+    g_string_append_printf(rows, "%s]", again);
+    g_free(fixture->assigned);
+    fixture->assigned = g_string_free(g_steal_pointer(&rows), FALSE);
+
     poll(fixture);
+    return count_intakes_of(fixture, 30);
+}
 
-    for (i = 0; i < fixture->inbound->len; i++)
-        if (g_str_has_prefix(g_ptr_array_index(fixture->inbound, i),
-                             "intake 30 "))
-            intakes++;
-
-    return intakes;
+static guint
+intakes_of_ticket_put_back_after_its_task_reached(Fixture        *fixture,
+                                                  ClawtTaskState  state)
+{
+    return intakes_of_ticket_put_back(fixture, state, FALSE, TRUE, 0);
 }
 
 static void
@@ -1658,6 +1781,110 @@ test_intake_skips_ticket_whose_task_is_still_open(Fixture *fixture,
     (void)data;
     g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
                          fixture, CLAWT_TASK_RUNNING), ==, 1);
+}
+
+/*
+ * VENTURE #844, case 1: a ticket put back to todo after its task ended,
+ * with the reference the mirror wrote still on it, is work again -- as
+ * one whose reference was cleared is (VENTURE #487).  Before, intake
+ * skipped every referenced row without a word, and the person waited on
+ * a todo ticket nobody would take.
+ */
+static void
+test_intake_retakes_ticket_reopened_with_its_reference(Fixture *fixture,
+                                                       gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back(fixture, CLAWT_TASK_COMPLETED,
+                                                TRUE, TRUE, 0), ==, 2);
+}
+
+/* The same ticket while its task is still going: held, not taken again. */
+static void
+test_intake_skips_referenced_ticket_whose_task_is_open(Fixture *fixture,
+                                                       gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back(fixture, CLAWT_TASK_RUNNING,
+                                                TRUE, TRUE, 0), ==, 1);
+}
+
+/*
+ * A task that finished before the mirror wrote its ending leaves its
+ * ticket todo in VENTURE, exactly like a ticket a person put back.  Taking
+ * it then would do finished work twice: intake waits until the ending is
+ * written, with the reference kept and with it cleared.
+ */
+static void
+test_intake_waits_for_the_tasks_ending_to_be_written(Fixture *fixture,
+                                                     gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back(fixture, CLAWT_TASK_COMPLETED,
+                                                TRUE, FALSE, 0), ==, 1);
+}
+
+static void
+test_intake_waits_for_the_ending_with_the_reference_cleared(
+    Fixture *fixture, gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back(fixture, CLAWT_TASK_COMPLETED,
+                                                FALSE, FALSE, 0), ==, 1);
+}
+
+/*
+ * VENTURE #844, case 1 behind a backlog: ten of the agent's pending
+ * tasks hold todo tickets with this host's reference, older than the one
+ * put back.  The read of our own references pages past them.
+ */
+static void
+test_intake_retakes_reopened_ticket_behind_ten_pending_ones(
+    Fixture *fixture, gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back(fixture, CLAWT_TASK_COMPLETED,
+                                                TRUE, TRUE, 10), ==, 2);
+}
+
+/*
+ * VENTURE #844, case 2: an unreferenced todo ticket is read however many
+ * older referenced ones its assignee has.  Intake asked for ten by id and
+ * dropped referenced rows after the page came back, so ten older ones --
+ * another system's or another host's here -- hid it for good.
+ */
+static void
+test_intake_takes_unreferenced_ticket_behind_ten_referenced_ones(
+    Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(GString) rows = g_string_new("[");
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+
+    for (i = 0; i < 10; i++)
+        g_string_append_printf(rows,
+            "{\"id\":%u,\"version\":1,\"title\":\"Elsewhere\","
+            " \"status\":\"todo\",\"external_ref\":\"%s\"},",
+            20 + i, (i % 2 == 0) ? "jira:ABC-1" : "clawtilla:elsewhere:t");
+
+    g_string_append(rows,
+        "{\"id\":40,\"version\":1,\"title\":\"Mine\",\"status\":\"todo\","
+        " \"external_ref\":\"\"}]");
+    fixture->assigned = g_string_free(g_steal_pointer(&rows), FALSE);
+
+    poll(fixture);
+    g_assert_cmpuint(count_intakes_of(fixture, 40), ==, 1);
+    for (i = 0; i < 10; i++)
+        g_assert_cmpuint(count_intakes_of(fixture, 20 + i), ==, 0);
+
+    /* the unreferenced read names it: VENTURE does the filtering */
+    g_assert_nonnull(find_sent(fixture, "GET",
+        "/api/v1/ticket?assignee=scout-bot&status=todo&kind=internal"
+        "&external_ref=&order=id"));
 }
 
 /* Without intake on for the account, nothing is taken in. */
@@ -2480,18 +2707,24 @@ test_intake_reads_every_organization(Fixture *fixture, gconstpointer data)
     g_assert_cmpuint(fixture->inbound->len, ==, 2);
     g_assert_nonnull(find_sent(fixture, "GET",
         "/api/v1/ticket?assignee=scout-bot&status=todo&kind=internal"
-        "&order=id&limit=10&organization_id=2"));
+        "&external_ref=&order=id&limit=10&organization_id=2"));
 
     /* taken in once, whichever organization it came from */
     poll(fixture);
     g_assert_cmpuint(fixture->inbound->len, ==, 2);
 }
 
-/* Without memberships in whoami, the one list is asked as it always was. */
+/*
+ * Without memberships in whoami, the lists are asked once each, as they
+ * always were, and name no organization: the unreferenced tickets, then
+ * those carrying this host's reference (VENTURE #844).
+ */
 static void
 test_intake_without_memberships_asks_once(Fixture *fixture,
                                           gconstpointer data)
 {
+    guint i;
+
     (void)data;
     clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
                                      TRUE);
@@ -2503,9 +2736,20 @@ test_intake_without_memberships_asks_once(Fixture *fixture,
 
     g_assert_true(inbound_has(fixture, "intake 30 scout Do X from lead"));
     g_assert_cmpuint(count_sent(fixture, "GET",
-        "/api/v1/ticket?assignee=scout-bot"), ==, 1);
-    g_assert_null(strstr(find_sent(fixture, "GET",
-        "/api/v1/ticket?assignee=scout-bot")->url, "organization_id"));
+        "/api/v1/ticket?assignee=scout-bot&status=todo&kind=internal"
+        "&external_ref=&"), ==, 1);
+    g_assert_cmpuint(count_sent(fixture, "GET",
+        "/api/v1/ticket?assignee=scout-bot&status=todo&kind=internal"
+        "&external_ref__like="), ==, 1);
+    g_assert_cmpuint(count_sent(fixture, "GET",
+        "/api/v1/ticket?assignee=scout-bot"), ==, 2);
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (g_str_has_prefix(sent->url, "/api/v1/ticket?assignee="))
+            g_assert_null(strstr(sent->url, "organization_id"));
+    }
 }
 
 /* Ten an hour is the agent's, not ten an hour in each organization. */
@@ -3682,6 +3926,18 @@ main(int argc, char *argv[])
     ADD("intake-once-then-referenced", test_intake_once_then_referenced);
     ADD("intake-retakes-ticket-put-back-after-its-task-completed",
         test_intake_retakes_ticket_put_back_after_its_task_completed);
+    ADD("intake-retakes-ticket-reopened-with-its-reference",
+        test_intake_retakes_ticket_reopened_with_its_reference);
+    ADD("intake-skips-referenced-ticket-whose-task-is-open",
+        test_intake_skips_referenced_ticket_whose_task_is_open);
+    ADD("intake-waits-for-the-tasks-ending-to-be-written",
+        test_intake_waits_for_the_tasks_ending_to_be_written);
+    ADD("intake-waits-for-the-ending-with-the-reference-cleared",
+        test_intake_waits_for_the_ending_with_the_reference_cleared);
+    ADD("intake-retakes-reopened-ticket-behind-ten-pending-ones",
+        test_intake_retakes_reopened_ticket_behind_ten_pending_ones);
+    ADD("intake-takes-unreferenced-ticket-behind-ten-referenced-ones",
+        test_intake_takes_unreferenced_ticket_behind_ten_referenced_ones);
     ADD("intake-skips-ticket-whose-task-is-still-open",
         test_intake_skips_ticket_whose_task_is_still_open);
     ADD("no-intake-without-the-switch", test_no_intake_without_the_switch);

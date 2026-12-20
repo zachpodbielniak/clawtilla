@@ -838,6 +838,21 @@ gchar *clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
                                                 gint64          ticket_id);
 
 /**
+ * clawt_task_store_venture_tasks_for_ticket:
+ * @self: a #ClawtTaskStore
+ * @ticket_id: a VENTURE ticket
+ *
+ * Every task mirrored as @ticket_id, open or finished.  A ticket taken
+ * in again after its task ended is named by two refs or more; intake
+ * asks each whether the mirror has written its ending yet.
+ *
+ * Returns: (transfer full) (element-type utf8): the task ids, empty when
+ *   none
+ */
+GPtrArray *clawt_task_store_venture_tasks_for_ticket(ClawtTaskStore *self,
+                                                     gint64          ticket_id);
+
+/**
  * clawt_task_store_venture_open_task_for_ticket:
  * @self: a #ClawtTaskStore
  * @ticket_id: a VENTURE ticket

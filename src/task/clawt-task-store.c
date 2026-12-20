@@ -3622,6 +3622,29 @@ clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
     return NULL;
 }
 
+GPtrArray *
+clawt_task_store_venture_tasks_for_ticket(ClawtTaskStore *self,
+                                          gint64          ticket_id)
+{
+    GPtrArray *tasks;
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    tasks = g_ptr_array_new_with_free_func(g_free);
+    g_hash_table_iter_init(&iter, self->refs);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const ClawtVentureRef *ref = value;
+
+        if (ref->ticket_id == ticket_id)
+            g_ptr_array_add(tasks, g_strdup(ref->task_id));
+    }
+
+    return tasks;
+}
+
 gchar *
 clawt_task_store_venture_open_task_for_ticket(ClawtTaskStore *self,
                                               gint64          ticket_id)
