@@ -2659,6 +2659,7 @@ struct _ClawtMcpTools {
 
     ClawtMcpEphemeralHooks  ephemeral;
     ClawtMcpOfficeHooks     office;
+    ClawtMcpOfficeAsyncFunc office_async;
     gpointer                office_data;
     GDestroyNotify          office_destroy;
     gpointer                ephemeral_data;
@@ -3099,6 +3100,23 @@ clawt_mcp_tools_set_office_hooks(ClawtMcpTools             *self,
 
     self->office_data = user_data;
     self->office_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_office_async(ClawtMcpTools           *self,
+                                 ClawtMcpOfficeAsyncFunc  call_async)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    self->office_async = call_async;
+}
+
+/* Whether @tool is the office call that runs off the loop (#906). */
+static gboolean
+office_call_defers(ClawtMcpTools *self, const gchar *tool)
+{
+    return self->office_async != NULL && self->office.call != NULL &&
+           g_strcmp0(tool, "clawtilla_office_asset_import") == 0;
 }
 
 void
@@ -15495,6 +15513,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
     }
 
     if (!delegate_git && !attaches &&
+        !office_call_defers(self, tool_name) &&
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         !is_computer_file_tool(tool_name) &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
@@ -18431,6 +18450,18 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
 
     if (g_str_has_prefix(tool != NULL ? tool : "", "clawtilla_inbox_")) {
         inbox_call_start(self, agent_id, tool, arguments, request_id, outer);
+        return;
+    }
+
+    /* An office import's file work, off the loop (VENTURE #906). */
+    if (office_call_defers(self, tool)) {
+        MediaAsync *office = g_new0(MediaAsync, 1);
+
+        office->outer = outer;
+        office->request_id = (request_id != NULL) ? json_node_ref(request_id)
+                                                  : NULL;
+        self->office_async(agent_id, tool, arguments, on_media_answered,
+                           office, self->office_data);
         return;
     }
 

@@ -774,12 +774,8 @@ relative_below(const gchar *root, const gchar *source)
  * Returns: (transfer full) (nullable): the file's bytes
  */
 static GBytes *
-read_agents_own(ClawtDaemon *self, const gchar *agent_id, const gchar *source,
-                GError **error)
+read_agents_own(const gchar *workspace, const gchar *source, GError **error)
 {
-    ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
-    g_autofree gchar *workspace = agent != NULL ? clawt_agent_config_get_workspace(agent)
-                                                : NULL;
     g_autofree gchar *real_root = workspace != NULL ? realpath(workspace, NULL) : NULL;
     g_autofree gchar *relative = NULL;
     g_auto(GStrv) parts = NULL;
@@ -881,9 +877,9 @@ read_agents_own(ClawtDaemon *self, const gchar *agent_id, const gchar *source,
  * the name it reads must not be one an agent can change under it.
  */
 static gchar *
-stage_import(ClawtDaemon *self, GBytes *bytes, GError **error)
+stage_import(const gchar *state_dir, GBytes *bytes, GError **error)
 {
-    g_autofree gchar *dir = g_build_filename(self->state_dir, "office", NULL);
+    g_autofree gchar *dir = g_build_filename(state_dir, "office", NULL);
     g_autofree gchar *path = NULL;
     gsize length;
     gconstpointer data = g_bytes_get_data(bytes, &length);
@@ -905,64 +901,245 @@ stage_import(ClawtDaemon *self, GBytes *bytes, GError **error)
     return g_steal_pointer(&path);
 }
 
-static gchar *
-tool_asset_import(ClawtDaemon *self, const gchar *agent_id, JsonObject *args,
-                  gboolean *is_error)
+/*
+ * One asset import: what the loop resolves from the daemon's state, then
+ * the file work -- the read from the agent's workspace, the staged copy
+ * and the import into the pack -- which may run on a worker (VENTURE #906
+ * item 6: up to a pack's largest asset read and written durably on the
+ * loop, against the #772 rule).
+ */
+typedef struct {
+    gchar      *workspace;
+    gchar      *state_dir;
+    gchar      *source;
+    gchar      *path;
+    gchar      *license;
+    gchar      *provenance;
+    gchar      *pack;            /* a world's writable pack, or NULL */
+    gchar      *characters;      /* the characters root, for a character */
+    gchar      *character;
+    gchar      *changed;         /* what office.changed names */
+    gchar      *text;            /* the answer */
+    gboolean    is_error;
+} AssetImport;
+
+static void
+asset_import_free(gpointer data)
+{
+    AssetImport *job = data;
+
+    g_free(job->workspace);
+    g_free(job->state_dir);
+    g_free(job->source);
+    g_free(job->path);
+    g_free(job->license);
+    g_free(job->provenance);
+    g_free(job->pack);
+    g_free(job->characters);
+    g_free(job->character);
+    g_free(job->changed);
+    g_free(job->text);
+    g_free(job);
+}
+
+/* The daemon-state half, on its context.  NULL with @refusal set if refused. */
+static AssetImport *
+asset_import_prepare(ClawtDaemon *self, const gchar *agent_id, JsonObject *args,
+                     gchar **refusal)
 {
     const gchar *world = clawt_ipc_payload_string(args, "world");
     const gchar *character = clawt_ipc_payload_string(args, "character");
     const gchar *source = clawt_ipc_payload_string(args, "source");
     const gchar *path = clawt_ipc_payload_string(args, "path");
+    ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *pack = NULL;
-    g_autofree gchar *sum = NULL;
-    g_autoptr(GBytes) bytes = NULL;
-    g_autofree gchar *staged = NULL;
+    AssetImport *job;
 
     if ((world == NULL) == (character == NULL) || source == NULL || path == NULL) {
-        *is_error = TRUE;
-        return g_strdup("Name a world or a character (one of them), the source file "
-                        "and the path it takes inside.");
+        *refusal = g_strdup("Name a world or a character (one of them), the source "
+                            "file and the path it takes inside.");
+        return NULL;
     }
-    bytes = read_agents_own(self, agent_id, source, &error);
-    if (bytes == NULL)
-        goto failed;
-    staged = stage_import(self, bytes, &error);
-    if (staged == NULL)
-        goto failed;
-    source = staged;
+
+    job = g_new0(AssetImport, 1);
+    job->workspace = agent != NULL ? clawt_agent_config_get_workspace(agent) : NULL;
+    job->state_dir = g_strdup(self->state_dir);
+    job->source = g_strdup(source);
+    job->path = g_strdup(path);
+    job->license = g_strdup(clawt_ipc_payload_string(args, "license"));
+    job->provenance = g_strdup(clawt_ipc_payload_string(args, "provenance"));
+    job->changed = g_strdup(world != NULL ? world : character);
+
     if (world != NULL) {
-        pack = writable_pack(self, world, NULL, NULL, &error);
-        if (pack == NULL ||
-            !clawt_office_pack_import_asset(pack, source, path,
-                                            clawt_ipc_payload_string(args, "license"),
-                                            clawt_ipc_payload_string(args, "provenance"),
-                                            &sum, &error))
-            goto failed;
-    } else {
-        g_autofree gchar *root = clawt_daemon_office_characters_dir(self);
-
-        if (clawt_config_get_agent(self->config, character) == NULL) {
-            g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-                        "there is no agent '%s' to make a character for", character);
-            goto failed;
+        job->pack = writable_pack(self, world, NULL, NULL, &error);
+        if (job->pack == NULL) {
+            *refusal = g_strdup(error->message);
+            asset_import_free(job);
+            return NULL;
         }
-        if (!clawt_office_character_import_asset(root, character, source, path,
-                clawt_ipc_payload_string(args, "license"),
-                clawt_ipc_payload_string(args, "provenance"), &sum, &error))
-            goto failed;
+    } else {
+        if (clawt_config_get_agent(self->config, character) == NULL) {
+            *refusal = g_strdup_printf("there is no agent '%s' to make a "
+                                       "character for", character);
+            asset_import_free(job);
+            return NULL;
+        }
+        job->characters = clawt_daemon_office_characters_dir(self);
+        job->character = g_strdup(character);
     }
-    clawt_event_bus_emit(self->bus, "office.changed", world != NULL ? world : character);
-    g_unlink(staged);
-    return g_strdup_printf("Imported %s into %s %s (sha256 %s).", path,
-                           world != NULL ? "world" : "the character of",
-                           world != NULL ? world : character, sum);
 
-failed:
+    return job;
+}
+
+/* The file half: no daemon state, so a worker may run it. */
+static void
+asset_import_run(AssetImport *job)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree gchar *staged = NULL;
+    g_autofree gchar *sum = NULL;
+    gboolean ok;
+
+    bytes = read_agents_own(job->workspace, job->source, &error);
+    if (bytes != NULL)
+        staged = stage_import(job->state_dir, bytes, &error);
+
+    if (staged == NULL)
+        ok = FALSE;
+    else if (job->pack != NULL)
+        ok = clawt_office_pack_import_asset(job->pack, staged, job->path,
+                                            job->license, job->provenance,
+                                            &sum, &error);
+    else
+        ok = clawt_office_character_import_asset(job->characters,
+                                                 job->character, staged,
+                                                 job->path, job->license,
+                                                 job->provenance, &sum,
+                                                 &error);
+
     if (staged != NULL)
         g_unlink(staged);
-    *is_error = TRUE;
-    return g_strdup(error->message);
+
+    if (!ok) {
+        job->is_error = TRUE;
+        job->text = g_strdup(error != NULL ? error->message : "the import failed");
+        return;
+    }
+
+    job->text = g_strdup_printf("Imported %s into %s %s (sha256 %s).", job->path,
+                                job->pack != NULL ? "world" : "the character of",
+                                job->changed, sum);
+}
+
+static gchar *
+tool_asset_import(ClawtDaemon *self, const gchar *agent_id, JsonObject *args,
+                  gboolean *is_error)
+{
+    AssetImport *job;
+    gchar *refusal = NULL;
+    gchar *text;
+
+    job = asset_import_prepare(self, agent_id, args, &refusal);
+    if (job == NULL) {
+        *is_error = TRUE;
+        return refusal;
+    }
+
+    asset_import_run(job);
+    if (!job->is_error)
+        clawt_event_bus_emit(self->bus, "office.changed", job->changed);
+    *is_error = job->is_error;
+    text = g_steal_pointer(&job->text);
+    asset_import_free(job);
+
+    return text;
+}
+
+/* The import on a worker, answered on the daemon's context. */
+typedef struct {
+    ClawtDaemon        *self;     /* owned */
+    AssetImport        *job;
+    ClawtMcpMediaReply  reply;
+    gpointer            reply_data;
+} AssetImportCall;
+
+static void
+asset_import_call_free(gpointer data)
+{
+    AssetImportCall *call = data;
+
+    g_clear_object(&call->self);
+    if (call->job != NULL)
+        asset_import_free(call->job);
+    g_free(call);
+}
+
+static void
+asset_import_thread(GTask *task, gpointer source, gpointer data,
+                    GCancellable *cancellable)
+{
+    AssetImportCall *call = data;
+
+    (void)source;
+    (void)cancellable;
+    asset_import_run(call->job);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_asset_imported(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    AssetImportCall *call = g_task_get_task_data(G_TASK(result));
+
+    (void)source;
+    (void)user_data;
+    if (!call->job->is_error)
+        clawt_event_bus_emit(call->self->bus, "office.changed", call->job->changed);
+    call->reply(call->job->text, NULL, call->job->is_error, call->reply_data);
+}
+
+static void
+hook_call_async(const gchar        *agent_id,
+                const gchar        *tool,
+                JsonObject         *arguments,
+                ClawtMcpMediaReply  reply,
+                gpointer            reply_data,
+                gpointer            user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autoptr(GTask) task = NULL;
+    AssetImportCall *call;
+    gchar *refusal = NULL;
+    AssetImport *job;
+
+    if (g_strcmp0(tool, "clawtilla_office_asset_import") != 0) {
+        g_autofree gchar *text = g_strdup_printf("%s is not an office tool that "
+                                                 "runs this way.", tool);
+
+        reply(text, NULL, TRUE, reply_data);
+        return;
+    }
+
+    job = asset_import_prepare(self, agent_id, arguments, &refusal);
+    if (job == NULL) {
+        reply(refusal, NULL, TRUE, reply_data);
+        g_free(refusal);
+        return;
+    }
+
+    call = g_new0(AssetImportCall, 1);
+    call->self = g_object_ref(self);
+    call->job = job;
+    call->reply = reply;
+    call->reply_data = reply_data;
+
+    /* Pushed around g_task_new(), which captures the answer's context. */
+    g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_asset_imported, NULL);
+    g_main_context_pop_thread_default(self->main_context);
+    g_task_set_task_data(task, call, asset_import_call_free);
+    g_task_run_in_thread(task, asset_import_thread);
 }
 
 static gchar *
@@ -1098,6 +1275,8 @@ clawt_daemon_office_custodial_setup(ClawtDaemon *self)
 {
     static const ClawtMcpOfficeHooks hooks = { hook_call };
 
-    if (self->mcp_tools != NULL)
+    if (self->mcp_tools != NULL) {
         clawt_mcp_tools_set_office_hooks(self->mcp_tools, &hooks, self, NULL);
+        clawt_mcp_tools_set_office_async(self->mcp_tools, hook_call_async);
+    }
 }

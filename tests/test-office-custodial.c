@@ -623,6 +623,80 @@ test_import_only_from_own_workspace(void)
 }
 
 /*
+ * The import's file work runs off the daemon's loop (VENTURE #906 item
+ * 6): the call defers, is answered on the daemon's context, and lands
+ * the asset.  It read up to a pack's largest asset and wrote a durable
+ * staged copy on the loop, against the rule #772 had just applied to
+ * media, restyles and generation.
+ */
+typedef struct {
+    gboolean  arrived;
+    JsonNode *response;
+} ImportProbe;
+
+static void
+on_import_answered(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ImportProbe *probe = data;
+
+    probe->response = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source),
+                                                  result);
+    probe->arrived = TRUE;
+}
+
+static void
+test_import_runs_off_the_loop(void)
+{
+    DaemonFixture fixture = { 0 };
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *inside = NULL;
+    g_autofree gchar *request = NULL;
+    g_autofree gchar *landed = NULL;
+    ImportProbe probe = { FALSE, NULL };
+    JsonObject *result;
+    gint64 deadline;
+
+    daemon_setup(&fixture, "");
+    workspace = clawt_agent_config_get_workspace(
+        clawt_config_get_agent(fixture.daemon->config, "chief"));
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    inside = g_build_filename(workspace, "run.png", NULL);
+    g_assert_true(g_file_set_contents(inside, "w", -1, NULL));
+
+    request = g_strdup_printf(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_office_asset_import\","
+        "\"arguments\":{\"character\":\"kudu\",\"source\":\"%s\","
+        "\"path\":\"sprites/run.png\",\"provenance\":\"test\"}}}", inside);
+    g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
+    g_assert_true(clawt_mcp_tools_call_defers(fixture.daemon->mcp_tools, "chief",
+                                              json_parser_get_root(parser)));
+
+    g_main_context_push_thread_default(fixture.context);
+    clawt_mcp_tools_call_async(fixture.daemon->mcp_tools, "chief", NULL,
+                               json_parser_get_root(parser),
+                               on_import_answered, &probe);
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (!probe.arrived && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture.context, FALSE);
+    g_main_context_pop_thread_default(fixture.context);
+
+    g_assert_true(probe.arrived);
+    g_assert_nonnull(probe.response);
+    result = json_object_get_object_member(json_node_get_object(probe.response),
+                                           "result");
+    g_assert_false(json_object_get_boolean_member_with_default(result, "isError",
+                                                               FALSE));
+    landed = g_build_filename(fixture.dir, "state", "office", "characters", "kudu",
+                              "sprites", "run.png", NULL);
+    g_assert_true(g_file_test(landed, G_FILE_TEST_IS_REGULAR));
+
+    json_node_unref(probe.response);
+    daemon_teardown(&fixture);
+}
+
+/*
  * The install makes a tagged team of three, refuses a second, and gives
  * the steward an approval rule on the generator.
  */
@@ -1445,6 +1519,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office-custodial/write-copies-under-state", test_write_copies_under_state);
     g_test_add_func("/office-custodial/import-only-from-own-workspace",
                     test_import_only_from_own_workspace);
+    g_test_add_func("/office-custodial/import-runs-off-the-loop",
+                    test_import_runs_off_the_loop);
     g_test_add_func("/office-custodial/install", test_install);
     g_test_add_func("/office-custodial/commission-character", test_commission_character);
     g_test_add_func("/office-custodial/no-generator-no-character",
