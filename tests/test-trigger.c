@@ -1625,12 +1625,6 @@ test_replay_snapshot_and_reservation_survive_reopen(void)
  * the rate counted every receipt.  And they are kept to a minute's
  * limit's worth, since nothing else bounds them now.
  */
-/*
- * Refusals are not deliveries (VENTURE #784).  Sixty requests that did
- * not authenticate held the trigger at 429 for its real sender, because
- * the rate counted every receipt.  And they are kept to a minute's
- * limit's worth, since nothing else bounds them now.
- */
 /* A trigger loaded broken warns at load; that warning is the point. */
 static gboolean
 not_fatal_at_load(const gchar *domain, GLogLevelFlags level,
@@ -1711,6 +1705,35 @@ test_interrupted_reservations_are_settled_on_open(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A trigger naming more agents than max_pending can never run, since a
+ * run takes a slot for each at once (VENTURE #829).  It is a
+ * configuration error, not a 429 on every delivery.
+ */
+static void
+test_more_agents_than_max_pending_is_refused(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtTrigger *trigger;
+
+    g_test_log_set_fatal_handler(not_fatal_at_load, NULL);
+    config = config_with("  - id: wide\n    agent: builder\n"
+                         "    agents: [a, b, c]\n    max_pending: 2\n"
+                         "    instructions: 'Go'\n");
+    g_test_log_set_fatal_handler(NULL, NULL);
+    trigger = clawt_config_get_trigger(config, "wide");
+    g_assert_nonnull(trigger);
+    g_assert_false(clawt_trigger_validate(trigger, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(error->message, "max_pending is 2"));
+    g_clear_error(&error);
+
+    clawt_trigger_set_int(trigger, "max_pending", 4);
+    g_assert_true(clawt_trigger_validate(trigger, &error));
+    g_assert_no_error(error);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1720,6 +1743,8 @@ main(int argc, char *argv[])
                     test_refusals_do_not_count_against_the_rate);
     g_test_add_func("/trigger/interrupted-reservations-settled",
                     test_interrupted_reservations_are_settled_on_open);
+    g_test_add_func("/trigger/more-agents-than-max-pending",
+                    test_more_agents_than_max_pending_is_refused);
 
     g_test_add_func("/trigger/secure-equals",
                     test_secure_equals_answers_like_a_comparison);

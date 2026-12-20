@@ -1324,7 +1324,10 @@ And two that answer 429 rather than 200:
   trigger (four unless set), recorded as =dropped=.  A run that never
   finishes holds a slot, so a trigger that has quietly stopped firing
   after exactly that many deliveries is this: check ~clawtilla task
-  list~ for the tasks that never ended.  And the
+  list~ for the tasks that never ended.  A fan-out reserves a slot for
+  every agent before it starts any, so a trigger naming more agents
+  than =max_pending= could never run; it is a configuration error,
+  refused at ~config check~ and answered 503 (since 0.95.3).  And the
   reservations a daemon that stopped mid-fan-out left behind are
   settled when the store opens, so they no longer hold their slots
   until the seven-day prune; their delivery ids stay, so the sender's

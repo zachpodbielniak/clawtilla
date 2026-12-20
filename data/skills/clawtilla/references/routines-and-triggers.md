@@ -212,7 +212,7 @@ Key absent = header sniffing (Forgejo, Gitea, GitHub, GitLab order). `provider: 
 - Template placeholders: `{{event}} {{repo}} {{ref}} {{actor}} {{title}} {{url}} {{number}} {{kind}}`; known-but-empty expands to nothing, unknown (`{{repoo}}`) left as typed. Expanded by hand, never printf.
 - The payload follows in a nine-backtick `untrusted-event-payload` fence telling the agent it is data and not to memorise it. It is a prompt, not a control: point triggers at agents whose confinement you would trust with attacker input ([security.md](security.md)).
 - `mode: post` + `room: <room-or-agent-id>`: records the delivery into the room, runs nothing (no task, no cost); post without a room is refused.
-- `directory` / `worktree` / `isolate` as routines (room `trigger:<id>`); `room` overrides. `agents: [a, b]` fans out to extra recipients (`agent` still required); the batch must fit `max_pending` (default 4, 1..50). Reservations a stopped daemon left mid-fan-out are settled when the store opens (their ids stay deduped).
+- `directory` / `worktree` / `isolate` as routines (room `trigger:<id>`); `room` overrides. `agents: [a, b]` fans out to extra recipients (`agent` still required); the batch must fit `max_pending` (default 4, 1..50); more agents than `max_pending` is a config error (503, `config check`; 0.95.3). Reservations a stopped daemon left mid-fan-out are settled when the store opens (their ids stay deduped).
 - VENTURE: `replay_connector` + `organization_id` catch up the business-event feed; see [grok-and-venture.md](grok-and-venture.md).
 
 ### Receipts and limits
