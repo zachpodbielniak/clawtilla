@@ -1619,11 +1619,65 @@ test_replay_snapshot_and_reservation_survive_reopen(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Refusals are not deliveries (VENTURE #784).  Sixty requests that did
+ * not authenticate held the trigger at 429 for its real sender, because
+ * the rate counted every receipt.  And they are kept to a minute's
+ * limit's worth, since nothing else bounds them now.
+ */
+/*
+ * Refusals are not deliveries (VENTURE #784).  Sixty requests that did
+ * not authenticate held the trigger at 429 for its real sender, because
+ * the rate counted every receipt.  And they are kept to a minute's
+ * limit's worth, since nothing else bounds them now.
+ */
+/* A trigger loaded broken warns at load; that warning is the point. */
+static gboolean
+not_fatal_at_load(const gchar *domain, GLogLevelFlags level,
+                  const gchar *message, gpointer user_data)
+{
+    (void)domain;
+    (void)message;
+    (void)user_data;
+
+    return (level & G_LOG_LEVEL_WARNING) == 0;
+}
+
+static void
+test_refusals_do_not_count_against_the_rate(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTriggerEvent) event = filled_event();
+    g_autoptr(GPtrArray) rows = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+
+    for (i = 0; i < CLAWT_TRIGGER_REFUSALS_KEPT + 20; i++)
+        clawt_trigger_store_record(fixture.store, "t", NULL,
+                                   CLAWT_DELIVERY_REFUSED,
+                                   "it did not authenticate", NULL);
+
+    g_assert_cmpuint(clawt_trigger_store_recent_count(fixture.store, "t", 60),
+                     ==, 0);
+    rows = clawt_trigger_store_list_deliveries(fixture.store, "t", 1000);
+    g_assert_cmpuint(rows->len, ==, CLAWT_TRIGGER_REFUSALS_KEPT);
+
+    clawt_trigger_store_record(fixture.store, "t", event,
+                               CLAWT_DELIVERY_IGNORED, "not wanted", NULL);
+    g_assert_cmpuint(clawt_trigger_store_recent_count(fixture.store, "t", 60),
+                     ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/trigger/replay-store", test_replay_snapshot_and_reservation_survive_reopen);
+    g_test_add_func("/trigger/refusals-do-not-count",
+                    test_refusals_do_not_count_against_the_rate);
 
     g_test_add_func("/trigger/secure-equals",
                     test_secure_equals_answers_like_a_comparison);

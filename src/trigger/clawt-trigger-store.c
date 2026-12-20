@@ -781,6 +781,32 @@ clawt_trigger_store_seen_delivery(ClawtTriggerStore *self,
     return seen;
 }
 
+/* Refusal receipts for @trigger_id written in the last minute. */
+static guint
+recent_refusals(ClawtTriggerStore *self, const gchar *trigger_id)
+{
+    sqlite3_stmt *stmt = NULL;
+    guint count = 0;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "SELECT COUNT(*) FROM deliveries"
+                           " WHERE trigger_id = ? AND created_at >= ?"
+                           " AND outcome = ?",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return 0;
+
+    sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, (g_get_real_time() / G_USEC_PER_SEC) - 60);
+    sqlite3_bind_int(stmt, 3, CLAWT_DELIVERY_REFUSED);
+
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        count = (guint)sqlite3_column_int(stmt, 0);
+
+    sqlite3_finalize(stmt);
+
+    return count;
+}
+
 static void record_receipt(ClawtTriggerStore *self, const gchar *trigger_id,
                            ClawtTriggerEvent *event,
                            ClawtDeliveryOutcome outcome, const gchar *detail,
@@ -838,6 +864,17 @@ record_receipt(ClawtTriggerStore    *self,
 
     if (event != NULL && outcome != CLAWT_DELIVERY_REFUSED)
         snapshot = event_snapshot(event);
+
+    /*
+     * Refusals are kept to a minute's rate limit's worth.  They are no
+     * longer counted against the limit, so nothing else bounds them, and
+     * a flood of bad requests grew the table until the next start pruned
+     * it (VENTURE #784).  Past that many in a minute another row says
+     * nothing a reader of the receipts needs.
+     */
+    if (outcome == CLAWT_DELIVERY_REFUSED &&
+        recent_refusals(self, trigger_id) >= CLAWT_TRIGGER_REFUSALS_KEPT)
+        return;
 
     /*
      * OR IGNORE, so a receipt that collides with the partial unique
@@ -1055,15 +1092,24 @@ clawt_trigger_store_recent_count(ClawtTriggerStore *self,
     g_return_val_if_fail(CLAWT_IS_TRIGGER_STORE(self), 0);
     g_return_val_if_fail(trigger_id != NULL, 0);
 
+    /*
+     * What was taken in, not what knocked.  A refusal -- a request that
+     * did not authenticate, or one already told to slow down -- is not a
+     * delivery: counting them let anybody who knows the URL hold the
+     * trigger at 429 for its real sender with sixty bad requests a minute
+     * (VENTURE #784), and let a sender's own retries keep the window full.
+     */
     if (sqlite3_prepare_v2(self->db,
                            "SELECT COUNT(*) FROM deliveries"
-                           " WHERE trigger_id = ? AND created_at >= ? AND parent_key IS NULL",
+                           " WHERE trigger_id = ? AND created_at >= ? AND parent_key IS NULL"
+                           " AND outcome <> ?",
                            -1, &stmt, NULL) != SQLITE_OK)
         return 0;
 
     sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2,
                        (g_get_real_time() / G_USEC_PER_SEC) - within_seconds);
+    sqlite3_bind_int(stmt, 3, CLAWT_DELIVERY_REFUSED);
 
     if (sqlite3_step(stmt) == SQLITE_ROW)
         count = (guint)sqlite3_column_int(stmt, 0);

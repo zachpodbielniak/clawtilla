@@ -970,7 +970,14 @@ can run it by hand once there is room.
 
 The rate limit's 429 does not take the delivery id either (since
 0.95.3, VENTURE #757): a catch-up page past the limit lost every event
-after the sixtieth, each retry answered "already had that one". 
+after the sixtieth, each retry answered "already had that one".  And
+the limit counts what was taken in, not what knocked: a =refused=
+receipt -- a request that did not authenticate, or one already told to
+slow down -- does not count against it (VENTURE #784), so sixty bad
+requests a minute from somebody who knows the URL no longer hold the
+trigger at 429 for its real sender.  Refusal receipts are kept to
+=CLAWT_TRIGGER_REFUSALS_KEPT= (60) a minute per trigger, since nothing
+else bounds them.
 
 The two 429s are recorded under different outcomes: the rate limit is
 =refused=, the cap is =dropped=.  One is a caller sending too fast, the
