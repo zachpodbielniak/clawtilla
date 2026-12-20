@@ -604,6 +604,82 @@ test_restyle(void)
 	g_clear_object(&the_mock);
 }
 
+/*
+ * One assembly per world name at a time (VENTURE #906 item 4).  Two
+ * restyles of one name reached assembly together, on workers, and
+ * interleaved on one .NAME.making directory.  With the name held -- as
+ * a first restyle still assembling holds it -- an approved one is told
+ * so and makes nothing.
+ */
+static void
+on_restyle_message(const gchar *domain, GLogLevelFlags level,
+                   const gchar *message, gpointer data)
+{
+	(void)domain;
+	(void)level;
+	if (strstr(message, "another restyle of that name is being put together"))
+		*(gboolean *)data = TRUE;
+}
+
+static void
+test_one_assembly_per_name(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) asked = NULL;
+	g_autofree gchar *made = NULL;
+	GSource *watchdog;
+	gboolean told = FALSE;
+	const gchar *decision;
+	guint handler;
+
+	the_mock = g_object_new(mock_media_get_type(), NULL);
+	setup(&fixture);
+	if (!clawt_office_sheet_available()) {
+		teardown(&fixture);
+		g_clear_object(&the_mock);
+		g_test_skip("no cairo: the tiles are refused up front");
+		return;
+	}
+
+	asked = restyle(&fixture, "modern-office", "held", "held style", TRUE);
+	g_assert_false(clawt_ipc_frame_is_error(asked));
+	decision = json_object_get_string_member(
+		clawt_ipc_frame_get_payload(asked), "decision");
+
+	g_assert_true(clawt_daemon_office_restyle_claim(fixture.daemon, "held"));
+	g_assert_false(clawt_daemon_office_restyle_claim(fixture.daemon, "held"));
+
+	handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_MESSAGE,
+	                            on_restyle_message, &told);
+	{
+		g_autoptr(JsonNode) reply = request(&fixture, "decision.answer",
+			clawt_ipc_payload_new("decision", decision, "answer", "approve",
+			                      NULL));
+
+		g_assert_false(clawt_ipc_frame_is_error(reply));
+	}
+
+	watchdog = g_timeout_source_new_seconds(30);
+	g_source_set_callback(watchdog, on_watchdog, NULL, NULL);
+	g_source_attach(watchdog, fixture.context);
+	while (!told)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+	g_log_remove_handler("Clawtilla", handler);
+
+	made = g_build_filename(fixture.daemon->state_dir, "office", "worlds", "held",
+	                        NULL);
+	g_assert_false(g_file_test(made, G_FILE_TEST_EXISTS));
+
+	clawt_daemon_office_restyle_release(fixture.daemon, "held");
+	g_assert_true(clawt_daemon_office_restyle_claim(fixture.daemon, "held"));
+	clawt_daemon_office_restyle_release(fixture.daemon, "held");
+
+	teardown(&fixture);
+	g_clear_object(&the_mock);
+}
+
 /* What is refused, where whoever asked reads it. */
 static void
 test_refusals(void)
@@ -920,6 +996,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-restyle/records-its-spend",
 	                test_restyle_records_its_spend);
 	g_test_add_func("/office-restyle/refusals", test_refusals);
+	g_test_add_func("/office-restyle/one-assembly-per-name",
+	                test_one_assembly_per_name);
 
 	return g_test_run();
 }

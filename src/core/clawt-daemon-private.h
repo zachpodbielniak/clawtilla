@@ -3377,6 +3377,18 @@ gchar *clawt_daemon_office_restyle_ask(ClawtDaemon  *self,
                                        const gchar  *asked_by,
                                        GError      **error);
 void clawt_daemon_office_restyle_start(ClawtDaemon *self, const gchar *decision_id);
+
+/*
+ * The office world @name is being assembled (VENTURE #906 item 4):
+ * claimed before a restyle's assembly goes to its worker, released when
+ * it is told.  FALSE when another restyle of that name holds it -- two
+ * workers otherwise interleaved removing, copying and renaming one
+ * .NAME.making directory.  On the daemon's context only.
+ */
+gboolean clawt_daemon_office_restyle_claim(ClawtDaemon *self,
+                                           const gchar *name);
+void     clawt_daemon_office_restyle_release(ClawtDaemon *self,
+                                             const gchar *name);
 void clawt_daemon_change_notes_saved(ClawtDaemon *self, const gchar *text);
 void clawt_daemon_change_notes_teardown(ClawtDaemon *self);
 void clawt_daemon_revisions_teardown(ClawtDaemon *self);
