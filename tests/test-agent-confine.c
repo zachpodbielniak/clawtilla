@@ -1346,7 +1346,7 @@ test_notice(void)
  * signal to *it*, through bwrap, which forwards nothing.
  */
 static void
-test_integration_real_box(void)
+check_real_box(gboolean by_dispose)
 {
     Fixture fixture = { 0 };
     g_autoptr(ClawtConfig) config = NULL;
@@ -1449,12 +1449,42 @@ test_integration_real_box(void)
         g_assert_cmpstr(g_strstrip(comm), !=, "bwrap");
     }
 
-    clawt_agent_runtime_stop(CLAWT_AGENT_RUNTIME(runtime));
+    if (!by_dispose) {
+        clawt_agent_runtime_stop(CLAWT_AGENT_RUNTIME(runtime));
+    } else {
+        /*
+         * Dropped without a stop -- a daemon going away, an agent
+         * removed (VENTURE #829); disposed explicitly, since the wait in
+         * flight holds a reference.  Dispose sent SIGTERM to bwrap, which
+         * forwards nothing: libreclaw died by --die-with-parent's SIGKILL
+         * and never closed its channels.  Bounded, since nothing here
+         * waits for the exit.
+         */
+        g_object_run_dispose(G_OBJECT(runtime));
+        g_clear_object(&runtime);
+
+        for (waited = 0; waited < 100 &&
+                         !g_file_test(terminated, G_FILE_TEST_EXISTS);
+             waited++)
+            g_usleep(100 * 1000);
+    }
 
     /* SIGTERM reached the payload, which bwrap alone would not do. */
     g_assert_true(g_file_test(terminated, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);
+}
+
+static void
+test_integration_real_box(void)
+{
+    check_real_box(FALSE);
+}
+
+static void
+test_integration_real_box_dispose(void)
+{
+    check_real_box(TRUE);
 }
 
 int
@@ -1496,6 +1526,8 @@ main(int argc, char *argv[])
                     test_display_box_has_no_screen_directories);
     g_test_add_func("/agent-confine/prepare-binds-the-screen-socket-alone",
                     test_prepare_binds_the_screen_socket_alone);
+    g_test_add_func("/agent-confine/integration-real-box-dispose",
+                    test_integration_real_box_dispose);
     g_test_add_func("/agent-confine/integration-real-box",
                     test_integration_real_box);
 

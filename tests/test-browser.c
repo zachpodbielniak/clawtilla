@@ -17,6 +17,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -1067,6 +1068,58 @@ test_extras_replace_the_allowlist(void)
     g_assert_cmpuint(seen, ==, 1);
 }
 
+/*
+ * A control socket a dead gsurf left behind is removed before a start, and
+ * a live one is not (VENTURE #829).  The start waits for the path to
+ * exist, so a stale file used to end the wait at once and hand the
+ * session to a socket nothing listened on.
+ */
+static void
+test_a_stale_control_socket_is_removed(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-sock-XXXXXX", NULL);
+    g_autofree gchar *stale = g_build_filename(dir, "stale.sock", NULL);
+    g_autofree gchar *live = g_build_filename(dir, "live.sock", NULL);
+    g_autofree gchar *plain = g_build_filename(dir, "plain", NULL);
+    g_autoptr(GSocket) dead = NULL;
+    g_autoptr(GSocket) listening = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GSocketAddress) live_address = NULL;
+    g_autoptr(GError) error = NULL;
+
+    /* Bound, then closed without unlinking: what a killed gsurf leaves. */
+    dead = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                        G_SOCKET_PROTOCOL_DEFAULT, &error);
+    g_assert_no_error(error);
+    address = g_unix_socket_address_new(stale);
+    g_assert_true(g_socket_bind(dead, address, FALSE, &error));
+    g_socket_close(dead, NULL);
+    g_assert_true(g_file_test(stale, G_FILE_TEST_EXISTS));
+
+    g_assert_true(clawt_remove_stale_socket(stale, &error));
+    g_assert_no_error(error);
+    g_assert_false(g_file_test(stale, G_FILE_TEST_EXISTS));
+
+    /* Somebody listening keeps their socket. */
+    listening = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                             G_SOCKET_PROTOCOL_DEFAULT, &error);
+    live_address = g_unix_socket_address_new(live);
+    g_assert_true(g_socket_bind(listening, live_address, FALSE, &error));
+    g_assert_true(g_socket_listen(listening, &error));
+    g_assert_false(clawt_remove_stale_socket(live, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS);
+    g_clear_error(&error);
+    g_assert_true(g_file_test(live, G_FILE_TEST_EXISTS));
+    g_socket_close(listening, NULL);
+
+    /* And a file that is not a socket is none of its business. */
+    g_assert_true(g_file_set_contents(plain, "x", -1, NULL));
+    g_assert_true(clawt_remove_stale_socket(plain, &error));
+    g_assert_true(g_file_test(plain, G_FILE_TEST_EXISTS));
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1091,6 +1144,8 @@ main(int argc, char *argv[])
     g_test_add_func("/browser/tools/eval-with-allow-scripts",
                     test_eval_runs_with_allow_scripts);
     g_test_add_func("/browser/tools/secrets-never-seen", test_secrets_never_seen);
+    g_test_add_func("/browser/start/stale-control-socket-removed",
+                    test_a_stale_control_socket_is_removed);
     g_test_add_func("/browser/env/extras-replace-the-allowlist",
                     test_extras_replace_the_allowlist);
 

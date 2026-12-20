@@ -356,6 +356,24 @@ gchar *clawt_generate_token(GError **error);
 gboolean clawt_check_socket_path(const gchar *path, GError **error);
 
 /**
+ * clawt_remove_stale_socket:
+ * @path: a unix socket path somebody is about to bind, or wait for
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Removes a socket file nothing is listening on, so that waiting for the
+ * path to appear waits for the new listener rather than finding the old
+ * file at once.  Only a connection that is *refused* counts as nothing
+ * listening: a listener that is merely busy still accepts at the kernel,
+ * and is left alone.  Anything at @path that is not a socket is left
+ * alone too.
+ *
+ * Returns: %TRUE when nothing stale is left at @path; %FALSE with
+ *   %CLAWT_ERROR_ALREADY_EXISTS when something is listening on it, or
+ *   another error when it could not be removed
+ */
+gboolean clawt_remove_stale_socket(const gchar *path, GError **error);
+
+/**
  * clawt_build_child_environment:
  * @extra: (element-type utf8 utf8) (nullable): variables to add
  *

@@ -203,6 +203,54 @@ test_a_file_is_overridden_by_flags(void)
 	g_rmdir(dir);
 }
 
+/*
+ * A number where the id belongs is refused, not dereferenced (VENTURE
+ * #829): `id: 2024` in a file is a YAML integer, and reading it as a
+ * string gave NULL, which the check indexed.
+ */
+static void
+test_a_numeric_id_in_a_file_is_refused(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-routine-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "routine.yaml", NULL);
+	g_autofree gchar *agent_path = g_build_filename(dir, "agent.yaml", NULL);
+	g_autoptr(GError) error = NULL;
+	JsonNode *node = NULL;
+	const gchar *method = NULL;
+	gchar *argv[] = { "clawtilla", "routine", "add", "--file", NULL, NULL };
+	gint status;
+
+	g_assert_true(g_file_set_contents(path,
+	                                  "id: 2024\n"
+	                                  "agent: scribe\n"
+	                                  "every: 30m\n"
+	                                  "instructions: Look\n", -1, NULL));
+	argv[4] = path;
+
+	status = clawt_cli_routine_change_payload(G_N_ELEMENTS(argv) - 1, argv,
+	                                          &node, &method, &error);
+	g_assert_cmpint(status, ==, -1);
+	g_assert_null(node);
+	g_assert_nonnull(strstr(error->message, "id must be text"));
+	g_clear_error(&error);
+
+	g_assert_true(g_file_set_contents(agent_path,
+	                                  "id: gate\n"
+	                                  "agent: 42\n"
+	                                  "every: 30m\n"
+	                                  "instructions: Look\n", -1, NULL));
+	argv[4] = agent_path;
+
+	status = clawt_cli_routine_change_payload(G_N_ELEMENTS(argv) - 1, argv,
+	                                          &node, &method, &error);
+	g_assert_cmpint(status, ==, -1);
+	g_assert_nonnull(strstr(error->message, "agent must be text"));
+
+	g_unlink(path);
+	g_unlink(agent_path);
+	g_rmdir(dir);
+}
+
 static void
 test_conditional_without_when_is_refused_on_add_only(void)
 {
@@ -354,6 +402,8 @@ main(int argc, char **argv)
 	                test_a_bad_regex_names_its_path);
 	g_test_add_func("/cli/routine/file",
 	                test_a_file_is_overridden_by_flags);
+	g_test_add_func("/cli/routine/numeric-id-refused",
+	                test_a_numeric_id_in_a_file_is_refused);
 	g_test_add_func("/cli/routine/when-required-on-add",
 	                test_conditional_without_when_is_refused_on_add_only);
 	g_test_add_func("/cli/routine/history-text",

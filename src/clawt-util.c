@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "clawt-util.h"
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <errno.h>
 
@@ -946,6 +947,50 @@ clawt_build_child_environment(GHashTable *extra)
     g_ptr_array_add(out, NULL);
 
     return (GStrv)g_ptr_array_free(g_steal_pointer(&out), FALSE);
+}
+
+gboolean
+clawt_remove_stale_socket(const gchar *path, GError **error)
+{
+    g_autoptr(GSocket) probe = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) refused = NULL;
+    struct stat st;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode))
+        return TRUE;
+
+    probe = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                         G_SOCKET_PROTOCOL_DEFAULT, error);
+    if (probe == NULL)
+        return FALSE;
+
+    address = g_unix_socket_address_new(path);
+
+    if (g_socket_connect(probe, address, NULL, &refused)) {
+        g_socket_close(probe, NULL);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "something is already listening on %s", path);
+        return FALSE;
+    }
+
+    if (!g_error_matches(refused, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not tell whether %s is in use: %s", path,
+                    refused->message);
+        return FALSE;
+    }
+
+    if (g_unlink(path) != 0 && errno != ENOENT) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not remove the stale socket %s: %s", path,
+                    g_strerror(errno));
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 gboolean
