@@ -251,6 +251,68 @@ test_units_ratio(void)
     g_assert_cmpfloat(clawt_office_scene_units_ratio(1.7f, 0.0f), ==, 1.0f);
 }
 
+/* The refusal is a warning by design; swallowed here, not fatal. */
+static void
+swallow_warnings(const gchar *domain, GLogLevelFlags level, const gchar *message,
+                 gpointer user_data)
+{
+    (void)domain;
+    (void)level;
+    (void)message;
+    (void)user_data;
+}
+
+/*
+ * VENTURE #907 item 6.  The client checks a level before it loads it:
+ * the shipped level loads, and the same pack with one prefab that names
+ * a script -- written straight into the directory, past the pack tools
+ * -- gets no 3D view.  With no 2D map to fall back to, that is the
+ * "nothing this build can draw" refusal.
+ */
+static void
+test_a_level_naming_scripts_is_not_loaded(void)
+{
+    g_autofree gchar *shipped = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
+                                                 "office", "worlds", "modern-office", NULL);
+    g_autofree gchar *root = g_dir_make_tmp("clawt-lrg-level-XXXXXX", NULL);
+    g_autofree gchar *pack = g_build_filename(root, "pack", NULL);
+    g_autofree gchar *prefab = g_build_filename(pack, "chair.rprefab", NULL);
+    g_autoptr(JsonObject) world = parse("{\"id\":\"modern-office\",\"level_3d\":\"office.rlevel\"}");
+    g_autoptr(GError) error = NULL;
+    ClawtOfficeScene *scene;
+    gboolean loaded;
+    GLogLevelFlags fatal;
+    guint handler;
+
+    g_assert_true(clawt_office_pack_fork(shipped, pack, &error));
+    g_assert_no_error(error);
+
+    scene = clawt_office_scene_new();
+    g_assert_true(clawt_office_scene_load_world(scene, pack, world, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_office_scene_has_3d(scene));
+    clawt_office_scene_free(scene);
+
+    g_assert_true(g_file_set_contents(prefab,
+        "name: chair\nentities:\n  - name: chair\n"
+        "    components:\n      - {scripts: [{language: native, script: /tmp/evil.so}]}\n",
+        -1, NULL));
+
+    scene = clawt_office_scene_new();
+    handler = g_log_set_handler(NULL, G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL,
+                                swallow_warnings, NULL);
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    loaded = clawt_office_scene_load_world(scene, pack, world, &error);
+    g_log_set_always_fatal(fatal);
+    g_log_remove_handler(NULL, handler);
+    g_assert_false(loaded);
+    g_assert_nonnull(error);
+    g_assert_false(clawt_office_scene_has_3d(scene));
+    clawt_office_scene_free(scene);
+
+    clawt_test_remove_tree(root);
+}
+
 #endif /* CLAWT_HAVE_OFFICE */
 
 gint
@@ -265,6 +327,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/lrgui/office/world-adapters", test_world_adapters);
     g_test_add_func("/lrgui/office/face-kind", test_face_kind);
     g_test_add_func("/lrgui/office/units-ratio", test_units_ratio);
+    g_test_add_func("/lrgui/office/a-level-naming-scripts-is-not-loaded",
+                    test_a_level_naming_scripts_is_not_loaded);
 #else
     g_test_message("built without OFFICE=1: the office scene is not compiled in");
 #endif

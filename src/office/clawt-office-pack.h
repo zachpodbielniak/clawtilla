@@ -73,6 +73,32 @@ gboolean clawt_office_level_check(const gchar  *contents,
                                   GError      **error);
 
 /**
+ * clawt_office_pack_check_levels:
+ * @pack: the world pack's directory
+ * @level: (nullable): the level about to be loaded, as a path; it may be
+ *   outside @pack
+ * @error: return location for a #GError
+ *
+ * clawt_office_level_check() at the client's door: on @level, and on
+ * every other level and prefab (`.rlevel`, `.rprefab`) in @pack, because
+ * a level instantiates prefabs it names by path and those are pack files
+ * too.  The daemon checks a level when an agent writes one through the
+ * pack tools, but a pack directory is a directory, and a file put there
+ * any other way was never checked (VENTURE #907).
+ *
+ * Directories are walked without following links and at most eight
+ * deep; a level or prefab that is a link is read through it, so what is
+ * checked is what libregnum would load.  A file larger than
+ * %CLAWT_OFFICE_PACK_MAX_TEXT, or one that cannot be read, is refused:
+ * it cannot be checked either.
+ *
+ * Returns: %TRUE when nothing the level could load names scripts
+ */
+gboolean clawt_office_pack_check_levels(const gchar  *pack,
+                                        const gchar  *level,
+                                        GError      **error);
+
+/**
  * clawt_office_pack_fork:
  * @source: a pack's directory
  * @destination: where the copy goes; must not exist

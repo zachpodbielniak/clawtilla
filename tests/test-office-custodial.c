@@ -204,6 +204,81 @@ test_a_level_may_not_name_scripts(void)
     clawt_test_remove_tree(root);
 }
 
+/*
+ * The client's door (VENTURE #907 item 6): a level that names scripts is
+ * refused however it reached the pack -- written straight into the
+ * directory here, past both pack tools -- and so is one the level could
+ * instantiate: a prefab anywhere in the pack, or a level outside it.  A
+ * link to a directory is not walked; a link that is a level is read
+ * through, since libregnum would.
+ */
+static void
+test_the_client_checks_every_level(void)
+{
+    g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+    g_autofree gchar *pack = make_pack(root, "test");
+    g_autofree gchar *levels = g_build_filename(pack, "levels", NULL);
+    g_autofree gchar *prefabs = g_build_filename(pack, "levels", "prefabs", NULL);
+    g_autofree gchar *level = g_build_filename(levels, "office.rlevel", NULL);
+    g_autofree gchar *prefab = g_build_filename(prefabs, "desk.rprefab", NULL);
+    g_autofree gchar *outside = g_build_filename(root, "outside", NULL);
+    g_autofree gchar *outside_level = g_build_filename(outside, "evil.rprefab", NULL);
+    g_autofree gchar *dir_link = g_build_filename(pack, "elsewhere", NULL);
+    g_autofree gchar *file_link = g_build_filename(levels, "linked.rlevel", NULL);
+    static const gchar plain[] =
+        "name: office\nentities:\n  - name: desk\n    position: [0, 0, 0]\n";
+    static const gchar evil[] =
+        "name: office\nentities:\n  - name: desk\n"
+        "    components:\n      - {scripts: [{language: native, "
+        "script: /tmp/evil.so}]}\n";
+    g_autoptr(GError) error = NULL;
+
+    g_assert_cmpint(g_mkdir_with_parents(prefabs, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(outside, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(level, plain, -1, NULL));
+    g_assert_true(g_file_set_contents(prefab, plain, -1, NULL));
+    g_assert_true(clawt_office_pack_check_levels(pack, level, &error));
+    g_assert_no_error(error);
+
+    /* the level itself */
+    g_assert_true(g_file_set_contents(level, evil, -1, NULL));
+    g_assert_false(clawt_office_pack_check_levels(pack, level, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_assert_true(g_file_set_contents(level, plain, -1, NULL));
+
+    /* a prefab two directories down */
+    g_assert_true(g_file_set_contents(prefab, evil, -1, NULL));
+    g_assert_false(clawt_office_pack_check_levels(pack, level, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_assert_nonnull(strstr(error->message, "desk.rprefab"));
+    g_clear_error(&error);
+    g_assert_true(g_file_set_contents(prefab, plain, -1, NULL));
+
+    /* a level named outside the pack is checked; a linked directory is not walked */
+    g_assert_true(g_file_set_contents(outside_level, evil, -1, NULL));
+    g_assert_cmpint(symlink(outside, dir_link), ==, 0);
+    g_assert_true(clawt_office_pack_check_levels(pack, level, &error));
+    g_assert_no_error(error);
+    g_assert_false(clawt_office_pack_check_levels(pack, outside_level, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+
+    /* a level that is a link is read through */
+    g_assert_cmpint(symlink(outside_level, file_link), ==, 0);
+    g_assert_false(clawt_office_pack_check_levels(pack, level, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_assert_cmpint(g_unlink(file_link), ==, 0);
+
+    /* one that does not parse cannot be checked */
+    g_assert_true(g_file_set_contents(prefab, "a: [unclosed\n", -1, NULL));
+    g_assert_false(clawt_office_pack_check_levels(pack, NULL, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+
+    clawt_test_remove_tree(root);
+}
+
 /* A fork copies files and directories and never a link. */
 static void
 test_fork(void)
@@ -1576,6 +1651,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office-custodial/link-does-not-escape", test_link_does_not_escape);
     g_test_add_func("/office-custodial/level-may-not-name-scripts",
                     test_a_level_may_not_name_scripts);
+    g_test_add_func("/office-custodial/the-client-checks-every-level",
+                    test_the_client_checks_every_level);
     g_test_add_func("/office-custodial/fork", test_fork);
     g_test_add_func("/office-custodial/import-asset", test_import_asset);
     g_test_add_func("/office-custodial/imports-at-once-are-all-kept",

@@ -2391,6 +2391,31 @@ Turn this off for an image that already has a login and a key.
 Take a snapshot each time the VM starts, so a session can be rolled back.
 libvirt backend only.
 
+Taken while the guest is still shut off, just before it boots: an
+internal snapshot of the disks inside the qcow2, named session-<id>,
+with no memory and no new file. A guest found already running, or
+resumed from paused, is not a new session and gets none. A snapshot
+that fails is a warning, never a failed start.
+
+Before 0.97.0 it was taken after the boot, as an external snapshot: a
+file named overlay.session-<id> beside the disk per boot. Those are
+not removed for you; docs/computers.org says how.
+
+### `agents.computer.vm.snapshot_keep`
+
+- Type: integer
+- Default: `5`
+- Since: 0.97.0
+
+How many start snapshots (computer.vm.snapshot_on_start) to keep. 0
+keeps every one.
+
+After a start snapshot is taken, the session-<id> snapshots beyond the
+newest this many are deleted, oldest first. Each one holds every disk
+block the guest has rewritten since, so without a limit the qcow2
+grows with every boot. A snapshot made by hand, under any other name,
+is never counted or deleted. Read at the next start.
+
 ## `agents.computer.vm.desktop`
 
 How the guest's graphical session is built.

@@ -893,10 +893,7 @@ create_for(ClawtAgentConfig  *agent_config,
             clawt_agent_config_get_boolean(agent_config,
                                            "computer.vm.cloud_init"));
 
-        clawt_vm_computer_set_snapshot_on_start(
-            CLAWT_VM_COMPUTER(computer),
-            clawt_agent_config_get_boolean(agent_config,
-                                           "computer.vm.snapshot_on_start"));
+        /* snapshot_on_start and snapshot_keep: clawt_computer_factory_refresh() */
 
         {
             g_autoptr(ClawtGuestDesktop) desktop =
@@ -1073,6 +1070,22 @@ clawt_computer_factory_refresh(ClawtAgentConfig  *agent_config,
         clawt_computer_type_starts_lazily(type) &&
         clawt_agent_config_get_enum(agent_config, "computer.start") ==
             CLAWT_COMPUTER_START_ON_FIRST_USE);
+
+    /*
+     * Both are read by the next start that boots the guest, so a kept
+     * computer takes them in place rather than waiting for a rebuild.
+     */
+    if (CLAWT_IS_VM_COMPUTER(computer)) {
+        gint64 keep = clawt_agent_config_get_int(agent_config,
+                                                 "computer.vm.snapshot_keep");
+
+        clawt_vm_computer_set_snapshot_on_start(
+            CLAWT_VM_COMPUTER(computer),
+            clawt_agent_config_get_boolean(agent_config,
+                                           "computer.vm.snapshot_on_start"));
+        clawt_vm_computer_set_snapshot_keep(CLAWT_VM_COMPUTER(computer),
+                                            (guint)CLAMP(keep, 0, G_MAXUINT));
+    }
 
     if (type == CLAWT_COMPUTER_CONTAINER || type == CLAWT_COMPUTER_DISTROBOX) {
         g_autoptr(GPtrArray) refusals = g_ptr_array_new_with_free_func(g_free);

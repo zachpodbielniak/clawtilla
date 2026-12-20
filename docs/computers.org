@@ -1984,7 +1984,8 @@ undefining a domain you might care about.  Without one libvirt invents a fresh U
 then refuses the name it already holds -- ~domain 'clawt-x' already
 exists with uuid ...~ -- which meant an agent could be provisioned once
 and never started again.  ~snapshot_on_start: true~ is worth having -- an
-agent that breaks its VM can be put back rather than rebuilt.
+agent that breaks its VM can be put back rather than rebuilt (see
+[[*Start snapshots][Start snapshots]]).
 
 The domain is *persistent*: it is defined once and survives the agent
 stopping, which is what makes snapshots and ~virsh~ useful against it.
@@ -2010,6 +2011,81 @@ Without ~--with-computer~ the domain stays defined under
 virsh -c qemu:///session undefine clawt-<agent>
 #+end_src
 
+**** Start snapshots
+
+With ~snapshot_on_start: true~, every start that boots the guest takes a
+snapshot named ~session-<id>~ first, so an agent that breaks its VM can
+be put back to how it was when the session began:
+
+#+begin_src bash
+virsh -c qemu:///session snapshot-list clawt-<agent>
+virsh -c qemu:///session snapshot-revert clawt-<agent> session-<id>
+#+end_src
+
+It is taken while the guest is still shut off -- after the definition
+gets this boot's VNC password, just before libvirt starts it.  On a
+shut-off domain libvirt takes an /internal/ snapshot: the disks only,
+kept inside ~overlay.qcow2~, with no memory and no new file.  A guest
+found already running, or resumed from paused, is not a new session
+and gets none.  A snapshot libvirt refuses is a warning in the daemon's
+log, never a failed start: the guest boots, without a point to roll
+back to.
+
+Each internal snapshot holds on to every disk block the guest has
+rewritten since, so one per boot would grow the qcow2 for ever.  After
+a new one is taken, the ~session-<id>~ snapshots beyond the newest
+~snapshot_keep~ (default 5; 0 keeps every one) are deleted, oldest
+first.  Only names clawtilla made -- ~session-~ and a generated id --
+are counted or deleted; a snapshot you take by hand under any other
+name is left alone.  Both keys are read at the next start, without a
+rebuild.
+
+***** Overlays left by an older clawtilla
+
+Before 0.97.0 the snapshot was taken /after/ the boot, and podomation
+then made a disk-only snapshot of a running domain, which libvirt can
+only do /externally/: a new file beside the disk per boot, with the
+domain switched onto it.  Those files are not removed for you, because
+the newest one is the guest's live disk.  You have them if:
+
+- the state directory (~$XDG_DATA_HOME/clawtilla/vms/<agent>/~) holds
+  files named ~overlay.session-<id>~ beside ~overlay.qcow2~;
+- ~virsh -c qemu:///session domblklist clawt-<agent>~ names one of them
+  rather than ~overlay.qcow2~;
+- ~virsh -c qemu:///session snapshot-list clawt-<agent>~ lists
+  ~session-<id>~ snapshots in the ~disk-snapshot~ state, and
+  ~qemu-img info --backing-chain~ on the disk ~domblklist~ names shows
+  ~overlay.qcow2~ several layers down.
+
+Pruning cannot delete these on a libvirt that refuses to delete an
+external snapshot, and says so in a warning at each start until they
+are gone.  To remove them, stop the agent and then choose:
+
+- *If you do not need the guest's contents*: ~clawtilla computer
+  rebuild <agent>~, then delete the ~overlay.session-*~ files from the
+  state directory.  A rebuild removes only the files clawtilla named,
+  so these stay until you remove them.
+- *To keep the guest's contents*: copy the state directory aside
+  first.  Then, with the domain shut off, commit the whole chain into
+  ~overlay.qcow2~, point the domain back at it, and drop the snapshot
+  records:
+
+  #+begin_src bash
+  cd ~/.local/share/clawtilla/vms/<agent>
+  active=$(virsh -c qemu:///session domblklist clawt-<agent> | awk '/overlay\.session-/ {print $2}')
+  qemu-img commit -b overlay.qcow2 "$active"
+  virsh -c qemu:///session edit clawt-<agent>   # <source file=...> back to overlay.qcow2
+  virsh -c qemu:///session snapshot-list clawt-<agent> --name \
+      | grep '^session-' \
+      | while read -r snap; do
+          virsh -c qemu:///session snapshot-delete clawt-<agent> "$snap" --metadata
+        done
+  qemu-img info --backing-chain overlay.qcow2   # one overlay on the base image
+  #+end_src
+
+  Start the agent, check the guest, and only then delete the
+  ~overlay.session-*~ files and the copy.
+
 *** qemu (fallback)
 
 Spawns ~qemu-system-*~ directly and drives QMP over a unix socket.  A
@@ -2030,6 +2106,7 @@ Everything for one guest, under
 | ~id_ed25519~ | the generated key, when ~ssh_key~ is unset |
 | ~ssh-port~ | the forwarded port: kept across restarts, re-read before every dial |
 | ~known_hosts~ | this agent's guests, kept out of yours |
+| ~overlay.session-<id>~ | only on a guest started with ~snapshot_on_start~ before 0.97.0: an external snapshot layer per boot (see [[*Overlays left by an older clawtilla][above]]); never made now, and never removed for you |
 
 Deleting the directory starts the guest over from the base image.
 

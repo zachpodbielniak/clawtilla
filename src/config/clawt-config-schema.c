@@ -6552,7 +6552,28 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.computer.vm.snapshot_on_start", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "false", NULL,
   "Take a snapshot each time the VM starts, so a session can be rolled back.\n"
-  "libvirt backend only.", "0.1.0" },
+  "libvirt backend only.\n"
+  "\n"
+  "Taken while the guest is still shut off, just before it boots: an\n"
+  "internal snapshot of the disks inside the qcow2, named session-<id>,\n"
+  "with no memory and no new file. A guest found already running, or\n"
+  "resumed from paused, is not a new session and gets none. A snapshot\n"
+  "that fails is a warning, never a failed start.\n"
+  "\n"
+  "Before 0.97.0 it was taken after the boot, as an external snapshot: a\n"
+  "file named overlay.session-<id> beside the disk per boot. Those are\n"
+  "not removed for you; docs/computers.org says how.", "0.1.0" },
+
+{ "agents.computer.vm.snapshot_keep", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "5", NULL,
+  "How many start snapshots (computer.vm.snapshot_on_start) to keep. 0\n"
+  "keeps every one.\n"
+  "\n"
+  "After a start snapshot is taken, the session-<id> snapshots beyond the\n"
+  "newest this many are deleted, oldest first. Each one holds every disk\n"
+  "block the guest has rewritten since, so without a limit the qcow2\n"
+  "grows with every boot. A snapshot made by hand, under any other name,\n"
+  "is never counted or deleted. Read at the next start.", "0.97.0" },
 
 /* ── agents.computer.vm.desktop ──────────────────────────────────── */
 { "agents.computer.vm.desktop", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE,
