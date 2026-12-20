@@ -94,6 +94,7 @@ The agent's prompt is the instructions plus a note that nobody is waiting: do th
 
 - `model`: rides the mailbox item, applied by libreclaw when the turn starts, agent's own model restored after. Unknown names fail the run, not the save.
 - `worktree: true` (0.39.0+): `directory` must be a git repo on the host; each run gets `tasks/<task>` in the agent workspace on branch `clawtilla/<task>` (git worktree when unconfined on host, hard-linked clone for bwrap/container/VM/distrobox). Checkout failure fails the run. Not for ssh hosts or remote podman. Removed after `orchestration.checkout_keep_days` unless dirty; branch kept. `clawtilla task diff` shows the changes. See [tasks-and-projects.md](tasks-and-projects.md).
+- A routine's or trigger's prompt is never the operator's typed words: it goes with `overrides: false`, so a `$OVERRIDE(...)` in it stays text and (libreclaw 0.45.0, clawtilla 0.96.0) no libreclaw command runs from it -- no `!mark`, no config `commands:` entry; `!help` lists only what may run. Use `model` for a per-run model; run commands by typing them.
 - `jitter_seconds`: delays scheduled runs only; `routine run` and catch-up start at once; survives a reload (holds the id).
 
 ### Conditional routines
