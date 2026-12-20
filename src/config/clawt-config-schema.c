@@ -4177,7 +4177,7 @@ static const ClawtSchemaEntry schema[] = {
 { "federation.clock_skew_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "300", NULL,
   "How far another fleet's clock may be from this one's before its\n"
   "signed requests are refused as stale. Each nonce is remembered for\n"
-  "this long, across restarts.", "0.66.0" },
+  "this long, across restarts. Zero or less is taken as 300.", "0.66.0" },
 
 { "federation.max_body_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "1048576", NULL,
   "The largest request another fleet may send, in bytes. Refused before\n"

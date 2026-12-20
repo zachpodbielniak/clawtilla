@@ -24,6 +24,7 @@
 
 #include <string.h>
 
+#include "core/clawt-daemon-private.h"
 #include "clawt-test-util.h"
 
 static gboolean
@@ -1018,6 +1019,81 @@ test_grok_routes_receive_the_whole_body(void)
 	g_free(capture.job);
 }
 
+static gboolean
+note_gap(gpointer data)
+{
+    gint64 *last_and_gap = data;
+    gint64 now = g_get_monotonic_time();
+
+    if (now - last_and_gap[0] > last_and_gap[1])
+        last_and_gap[1] = now - last_and_gap[0];
+    last_and_gap[0] = now;
+    return G_SOURCE_CONTINUE;
+}
+
+/*
+ * A trigger whose secret is a command: the command waits (a locked pass
+ * store does), and it was run on the loop for every delivery -- before
+ * anything was authenticated, so anybody who could reach the port could
+ * hold the daemon (VENTURE #771).  Resolved on a worker now: a 20 ms
+ * timer keeps firing through a one-second command, and the delivery
+ * still authenticates against what the command printed.
+ *
+ * clawt-test: serial /webhook/command-secret-keeps-the-loop
+ * Its bound is on wall-clock time.
+ */
+static void
+test_a_command_secret_keeps_the_loop(void)
+{
+    EndToEnd fixture = { 0 };
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *minted = NULL;
+    gint64 last_and_gap[2] = { 0, 0 };
+    GSource *tick;
+    guint status;
+    static const gchar body[] =
+        "{\"ref\": \"refs/heads/master\","
+        " \"repository\": {\"full_name\": \"zach/clawtilla\"}}";
+
+    if (!integration_enabled()) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION; opens a loopback socket");
+        return;
+    }
+
+    end_to_end_setup(&fixture, NULL);
+    minted = add_trigger(&fixture,
+                         "{\"id\": \"slow\", \"agent\": \"builder\","
+                         " \"instructions\": \"go\","
+                         " \"provider\": \"forgejo\"}");
+    g_assert_nonnull(minted);
+    clawt_trigger_set_secret(
+        clawt_config_get_trigger(fixture.daemon->config, "slow"), "secret",
+        CLAWT_SECRET_BACKEND_COMMAND, "sh -c 'sleep 1; printf s3cret'");
+    endpoint = clawt_trigger_store_endpoint_for(fixture.daemon->trigger_store,
+                                                "slow", TRUE, NULL);
+    g_assert_nonnull(endpoint);
+    path = g_strdup_printf("/hooks/%s", endpoint);
+
+    tick = g_timeout_source_new(20);
+    g_source_set_callback(tick, note_gap, last_and_gap, NULL);
+    g_source_attach(tick, fixture.context);
+    last_and_gap[0] = g_get_monotonic_time();
+    {
+        g_autoptr(GHashTable) headers = signed_headers("s3cret", body, "d-1");
+
+        status = post(&fixture, path, headers, body);
+    }
+    g_source_destroy(tick);
+    g_source_unref(tick);
+
+    g_test_message("longest gap %" G_GINT64_FORMAT " us", last_and_gap[1]);
+    g_assert_cmpuint(status, ==, SOUP_STATUS_OK);
+    g_assert_cmpint(last_and_gap[1], <, 500 * 1000);
+
+    end_to_end_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1040,6 +1116,8 @@ main(int argc, char *argv[])
     g_test_add_func("/webhook/unstarted-listens-nowhere",
                     test_an_unstarted_ingress_is_listening_nowhere);
     g_test_add_func("/webhook/end-to-end", test_the_delivery_path_end_to_end);
+    g_test_add_func("/webhook/command-secret-keeps-the-loop",
+                    test_a_command_secret_keeps_the_loop);
     g_test_add_func("/webhook/capability-url",
                     test_a_capability_url_opens_a_generic_trigger);
 

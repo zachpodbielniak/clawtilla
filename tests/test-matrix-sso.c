@@ -598,6 +598,16 @@ refresh_thread(gpointer data)
 	return NULL;
 }
 
+static void
+swallow_log(const gchar *domain, GLogLevelFlags level, const gchar *message,
+            gpointer data)
+{
+	(void)domain;
+	(void)level;
+	(void)message;
+	(void)data;
+}
+
 /*
  * Password, then SSO, then OIDC, on one daemon. The Matrix sessions are
  * process-lifetime and bind to the first thread-default they see, so
@@ -849,6 +859,58 @@ test_round_trip(void)
 		g_assert_true(g_file_get_contents(side_path, &side, NULL, NULL));
 		g_assert_nonnull(strstr(side, SECRET_REFRESH));
 		g_assert_null(strstr(side, SECRET_NEW));
+	}
+
+	/*
+	 * A renewal whose access file cannot be written puts the sidecar
+	 * back: left with the new expiry beside the old access token, it
+	 * said the token was good, and nothing renewed it again (VENTURE
+	 * #828).  The access file is a directory here, so its write fails.
+	 */
+	{
+		g_autofree gchar *text = NULL;
+		g_autofree gchar *after = NULL;
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autoptr(JsonParser) reread = json_parser_new();
+		g_autoptr(JsonGenerator) generator = json_generator_new();
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *out = NULL;
+		GLogLevelFlags was_fatal;
+		guint handler;
+
+		g_assert_true(g_file_get_contents(side_path, &text, NULL, &error));
+		g_assert_true(json_parser_load_from_data(parser, text, -1, &error));
+		json_object_set_int_member(
+			json_node_get_object(json_parser_get_root(parser)),
+			"expires_at", 1);
+		json_generator_set_root(generator, json_parser_get_root(parser));
+		out = json_generator_to_data(generator, NULL);
+		g_assert_true(clawt_write_file_atomic(side_path, out, -1, 0600,
+		                                      FALSE, &error));
+		g_assert_cmpint(g_unlink(token_file), ==, 0);
+		g_assert_cmpint(g_mkdir(token_file, 0700), ==, 0);
+
+		was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+		handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING |
+		                            G_LOG_FLAG_FATAL, swallow_log, NULL);
+		memset(&refresh, 0, sizeof(refresh));
+		refresh.dir = secrets;
+		refresh.basenames = HOME_BASENAMES;
+		refresh.context = fixture.context;
+		thread = g_thread_new("matrix-refresh", refresh_thread, &refresh);
+		while (!g_atomic_int_get(&refresh.done))
+			g_main_context_iteration(fixture.context, TRUE);
+		g_thread_join(thread);
+		g_log_remove_handler("Clawtilla", handler);
+		g_log_set_always_fatal(was_fatal);
+		g_clear_error(&refresh.error);
+
+		g_assert_true(g_file_get_contents(side_path, &after, NULL, NULL));
+		g_assert_true(json_parser_load_from_data(reread, after, -1, NULL));
+		g_assert_cmpint(json_object_get_int_member(
+			json_node_get_object(json_parser_get_root(reread)),
+			"expires_at"), ==, 1);
+		g_assert_cmpint(g_rmdir(token_file), ==, 0);
 	}
 
 	fixture_teardown(&fixture);

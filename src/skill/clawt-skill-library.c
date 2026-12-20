@@ -14,7 +14,10 @@
 #include "skill/clawt-skill-scan.h"
 
 #include <glib/gstdio.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <yaml-glib.h>
 
@@ -923,6 +926,45 @@ is_importable(const gchar *basename)
            g_str_has_suffix(basename, ".markdown");
 }
 
+/* The most a sibling document of an imported skill may be. */
+#define IMPORT_SIBLING_MAX (1024 * 1024)
+
+/*
+ * A file beside an imported SKILL.md, read only if it is a regular file
+ * itself: opened with O_NOFOLLOW and checked on its descriptor.  It was
+ * g_file_test(IS_REGULAR), which follows a link, so `notes.md ->
+ * ~/.ssh/id_ed25519` in a downloaded skill copied the key into the
+ * library (VENTURE #828).
+ */
+static gboolean
+read_sibling(const gchar *path, gchar **contents, gsize *length)
+{
+    struct stat st;
+    gchar *data;
+    gssize got;
+    gsize done = 0;
+    gint fd;
+
+    fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return FALSE;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size > IMPORT_SIBLING_MAX) {
+        close(fd);
+        return FALSE;
+    }
+
+    data = g_malloc((gsize)st.st_size + 1);
+    while (done < (gsize)st.st_size &&
+           (got = read(fd, data + done, (gsize)st.st_size - done)) > 0)
+        done += (gsize)got;
+    close(fd);
+    data[done] = '\0';
+    *contents = data;
+    *length = done;
+    return TRUE;
+}
+
 ClawtSkill *
 clawt_skill_library_import(ClawtSkillLibrary  *self,
                            const gchar        *source,
@@ -1016,10 +1058,15 @@ clawt_skill_library_import(ClawtSkillLibrary  *self,
     dir = g_dir_open(source_dir, 0, NULL);
 
     while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = NULL;
+        GStatBuf st;
+
         if (g_strcmp0(entry, "SKILL.md") == 0)
             continue;
 
-        if (is_importable(entry))
+        /* a link is listed as left behind, never followed */
+        path = g_build_filename(source_dir, entry, NULL);
+        if (is_importable(entry) && g_lstat(path, &st) == 0 && S_ISREG(st.st_mode))
             continue;
 
         clawt_skill_add_skipped(skill, entry);
@@ -1047,10 +1094,7 @@ clawt_skill_library_import(ClawtSkillLibrary  *self,
 
             from = g_build_filename(source_dir, entry, NULL);
 
-            if (!g_file_test(from, G_FILE_TEST_IS_REGULAR))
-                continue;
-
-            if (!g_file_get_contents(from, &contents, &length, NULL))
+            if (!read_sibling(from, &contents, &length))
                 continue;
 
             to = g_build_filename(directory, entry, NULL);

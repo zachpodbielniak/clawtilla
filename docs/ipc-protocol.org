@@ -2687,15 +2687,15 @@ and =posted=.
 
 ~grok.remove~ takes ~job~ (its id) and answers ~job~, ~removed~ and ~cancelled~.  A settled job is deleted and nobody is told.  An open one is first settled as ~expired~ -- the same one-statement settle a report races, so the bot's late report is refused -- and its agent is sent a message from ~grok:<bot>~ saying the operator cancelled it and it should stop waiting; then it is deleted.  ~cancelled~ says which happened.  Publishes ~grok.job_updated~.  An unknown id is ~not_found~.
 
-~grok.send~ takes ~agent~ (whose job it is; its answer goes to that agent's conversation with its operator), ~bot~ (resolved by name, case or unique prefix among the bots shared with that agent), ~instructions~, and optional ~context~ and ~timeout_minutes~.  It is answered later: after Grok has said whether it started a run, with ~job~ -- or with an error whose message says why it was not started.
+~grok.send~ takes ~agent~ (whose job it is; its answer goes to that agent's conversation with its operator), ~bot~ (resolved by name, case or unique prefix among the bots shared with that agent), ~instructions~, and optional ~context~ and ~timeout_minutes~.  It is answered later: after Grok has said whether it started a run, with ~job~ -- or with an error whose message says why it was not started.  Made in-process (an embedder, a test), it is waited for on the daemon's context like the store-worker requests, rather than refused as not deferrable (VENTURE #828).
 
-~grok.routine_prompt~ takes ~bot~ and returns ~text~, the standing instructions for the bot's routine.  ~grok.mcp_key~ takes ~bot~, mints a key for the MCP endpoint and returns ~key~ with ~secret_shown_once~, and ~mcp_url~ when reachable.  Only the digest is kept; minting again replaces it.
+~grok.routine_prompt~ takes ~bot~ and returns ~text~, the standing instructions for the bot's routine.  ~grok.mcp_key~ takes ~bot~, mints a key for the MCP endpoint and returns ~key~ with ~secret_shown_once~, and ~mcp_url~ when reachable.  Only the digest is kept, with the bot's configured name beside it in the key file, so a bot whose name folds (~grok.chief~ has the file =grok_chief.mcp-key=) is still named by its own name on the MCP route (VENTURE #777); minting again replaces it.  Refused with ~invalid_argument~ for a bot whose name folds to the same key-file name as another configured bot's, as ~grok.setup~ is.
 
 ~grok.setup~ (VENTURE #349) takes ~bot~, ~routine_url~ (the routine's webhook address, http or https) and ~routine_key~ (the key itself, or a secret reference =file:=, =env:= or =command:=).  It sets the bot's grokbot integration's ~url~ and ~token~ -- a key that is not a reference is written 0600 to =<state_dir>/grok/<bot>.routine-key= and the token names that file (git-ignored by clawtilla's =.gitignore= block, with =grok/*.mcp-key=; VENTURE #417) -- mints an MCP key exactly as ~grok.mcp_key~ does, and returns ~text~ (one block: the routine prompt, naming the MCP route, then the MCP URL and key), ~key~ with ~secret_shown_once~, ~mcp_url~, ~routine_url~, ~routine_key_ref~ (the reference the token now holds, never the key), and ~rotated~ (the bot had an MCP key, which no longer works), with a ~notice~ saying so when it is true.  It is deferred, and ordered: the config is changed on the daemon's thread and saved by the config writer; only once that save has landed do the key file and the mint run on the Grok store worker, and the answer comes from that.  A refused save is answered as the refusal with nothing written or minted, so the old MCP key keeps working.  (A request made in-process, which cannot be deferred, queues the mint at once and its own save wait turns a refused save into the refusal.)  Refused with ~not_found~ for a bot no agent can reach, ~invalid_argument~ for an address that is not http(s), an empty or multi-line key, or a bot whose name folds to the same key-file name as another configured bot's (the message names both), and ~not_supported~ when the MCP endpoint cannot be reached (the listener is not on the tailnet; the message is the reason a send would give) -- in each case before anything is written or minted.  Publishes ~grok.bots_changed~ and ~integration.changed~.
 
 ~grok.job_updated~ is published whenever a job changes -- sent, accepted, a progress note, settled or expired -- with ~bot~, ~agent~ and ~state~, so a client's count goes down as well as up.  ~grok.bots_changed~ is published when an MCP key is minted, by ~grok.mcp_key~ or ~grok.setup~.  See [[file:grok.org][grok.org]].
 
-~grok.jobs~, ~grok.remove~, ~grok.mcp_key~ and ~grok.setup~ are deferred (since VENTURE #374): the store reads and writes, and the key file, are done by the Grok store worker, and the answer is sent from its completion.  Over a connection nothing changes for a client but that other requests are answered meanwhile.
+~grok.remove~ that cancelled an open job and then failed to delete it still tells the agent the job was cancelled -- the cancel is a settle, and its late report is refused either way -- and answers the failure (VENTURE #828).  ~grok.jobs~, ~grok.remove~, ~grok.mcp_key~ and ~grok.setup~ are deferred (since VENTURE #374): the store reads and writes, and the key file, are done by the Grok store worker, and the answer is sent from its completion.  Over a connection nothing changes for a client but that other requests are answered meanwhile.
 
 *** skill.*
 
@@ -2845,7 +2845,11 @@ immediately; waiting for the whole thing before showing anything would
 be no use to anybody.
 
 ~connector.await~ takes the ~flow~ and is deferred until the person has
-approved, refused, or run out of time.  Clients must ask for a longer
+approved, refused, or run out of time.  One client waits on a flow at a
+time: a second ~await~ while the first is waiting is refused with
+~failed~ ("a client is already waiting"), as ~integration.matrix_await~
+is -- it used to replace the first, whose reply was then never sent
+(VENTURE #770).  Clients must ask for a longer
 timeout than the default -- ~clawt_client_request_full()~ exists for
 this, and 900 seconds matches a device code's usual life.
 

@@ -5424,6 +5424,224 @@ test_setup_cli_reads_the_key_from_stdin(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A send held for tailscaled's answer is answered once when the daemon
+ * stops: done consumes its data, so the release must not run too.  It
+ * did, and grok.send was answered twice and its pending freed twice
+ * (VENTURE #758).
+ */
+typedef struct {
+    gint answered;
+    gint released;
+} HeldCount;
+
+static void
+held_answered(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
+{
+    HeldCount *count = user_data;
+
+    (void)job;
+    g_assert_nonnull(refusal);
+    count->answered++;
+}
+
+static void
+held_released(gpointer user_data)
+{
+    HeldCount *count = user_data;
+
+    count->released++;
+}
+
+static void
+test_stop_answers_a_held_send_once(void)
+{
+    Fixture fixture = { 0 };
+    HeldCount count = { 0, 0 };
+    HeldCount bare = { 0, 0 };
+
+    fixture_setup(&fixture);
+
+    clawt_daemon_grok_test_hold_send(fixture.daemon, held_answered, &count,
+                                     held_released);
+    /* no done at all: the release is the only answer */
+    clawt_daemon_grok_test_hold_send(fixture.daemon, NULL, &bare,
+                                     held_released);
+
+    fixture_teardown(&fixture);
+
+    g_assert_cmpint(count.answered, ==, 1);
+    g_assert_cmpint(count.released, ==, 0);
+    g_assert_cmpint(bare.answered, ==, 0);
+    g_assert_cmpint(bare.released, ==, 1);
+}
+
+/*
+ * A bot whose name has a character a file name cannot keep: its key file
+ * is grok_chief.mcp-key, and the MCP route named the caller by that
+ * folded name -- so every report on grok.chief's own job was refused as
+ * another bot's (VENTURE #777).  Checked on the minted key and again
+ * after a restart, which reads the key file.
+ */
+static void
+report_as(Fixture *fixture, const gchar *key, const gchar *job,
+          const gchar *token, gboolean expect_ok)
+{
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *reply = NULL;
+    guint status = 0;
+
+    body = g_strdup_printf("{\"jsonrpc\":\"2.0\",\"id\":4,"
+                           "\"method\":\"tools/call\",\"params\":{"
+                           "\"name\":\"clawtilla_grok_progress\","
+                           "\"arguments\":{\"job_id\":\"%s\","
+                           "\"job_token\":\"%s\","
+                           "\"note\":\"working\"}}}", job, token);
+    reply = mcp(fixture, key, body, &status);
+    g_assert_cmpuint(status, ==, 200);
+    g_test_message("%s", reply);
+    if (expect_ok)
+        g_assert_nonnull(strstr(reply, "\"isError\":false"));
+    else
+        g_assert_nonnull(strstr(reply, "another bot"));
+}
+
+static void
+test_a_dotted_bot_reports_its_own_jobs(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *key = NULL;
+    g_autoptr(GError) error = NULL;
+    gint64 later = g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC;
+
+    fixture_more_bots =
+        "  - name: grok.chief\n"
+        "    type: grokbot\n"
+        "    url: \"https://grok.invalid/automations/webhook/9\"\n"
+        "    token: \"crsr_dotted\"\n"
+        "    scope: selected\n"
+        "    agents: [oryx]\n";
+    fixture_setup(&fixture);
+    fixture_more_bots = NULL;
+
+    key = mint(&fixture, "grok.chief");
+    add_job(&fixture, "gj-d", "grok.chief", "td", later);
+    add_job(&fixture, "gj-o", "ops", "to", later);
+
+    report_as(&fixture, key, "gj-d", "td", TRUE);
+    report_as(&fixture, key, "gj-o", "to", FALSE);
+
+    /* A start reads the key file: the name must come back with it. */
+    g_signal_handlers_disconnect_by_data(fixture.daemon->bus, &fixture);
+    clawt_daemon_stop(fixture.daemon);
+    g_clear_object(&fixture.daemon);
+    fixture.daemon = clawt_daemon_new(fixture.config_path, fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    g_signal_connect(fixture.daemon->bus, "event", G_CALLBACK(on_event),
+                     &fixture);
+
+    report_as(&fixture, key, "gj-d", "td", TRUE);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * grok.mcp_key for a bot whose name folds onto another's key file is
+ * refused, as grok.setup already was: minting it overwrote the other
+ * bot's key (VENTURE #777).
+ */
+static void
+test_mcp_key_refuses_a_bot_sharing_files(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("grok.mcp_key", "v1");
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *path = NULL;
+
+    fixture_more_bots =
+        "  - name: c.hief\n"
+        "    type: grokbot\n"
+        "    url: \"https://grok.invalid/automations/webhook/8\"\n"
+        "    token: \"crsr_a\"\n"
+        "    scope: selected\n"
+        "    agents: [oryx]\n"
+        "  - name: c_hief\n"
+        "    type: grokbot\n"
+        "    url: \"https://grok.invalid/automations/webhook/7\"\n"
+        "    token: \"crsr_b\"\n"
+        "    scope: selected\n"
+        "    agents: [oryx]\n";
+    fixture_setup(&fixture);
+    fixture_more_bots = NULL;
+
+    clawt_ipc_frame_set_payload(frame,
+        json_from_string("{\"bot\":\"c.hief\"}", NULL));
+    reply = clawt_daemon_handle_request(fixture.daemon, frame);
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+
+    path = g_build_filename(fixture.daemon->state_dir, "grok",
+                            "c_hief.mcp-key", NULL);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A cancel is a settle: when the delete after it failed, grok.remove
+ * answered the failure and never told the agent its job was cancelled,
+ * so it waited for an answer the settle had already refused (VENTURE
+ * #828 item 13).
+ */
+static void
+test_a_failed_remove_still_tells_the_agent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) reply = NULL;
+
+    fixture_setup(&fixture);
+    add_job(&fixture, "gj-live", "chief", "tok2",
+            g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC);
+
+    clawt_daemon_grok_test_fail_next_remove();
+    g_assert_null(remove_job(&fixture, "gj-live", &reply));
+    g_assert_cmpuint(fixture.messages->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(fixture.messages, 0), ==,
+                    "grok:chief");
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * grok.send made in-process deferred unconditionally, so every embedder
+ * and test got "the request could not be deferred" instead of the send's
+ * own answer (VENTURE #828 item 14).  Here the answer is the send's own
+ * refusal: no callback host, since the fixture is off the tailnet.
+ */
+static void
+test_grok_send_answers_in_process(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("grok.send", "v1");
+    g_autoptr(JsonNode) reply = NULL;
+    const gchar *message;
+
+    fixture_setup(&fixture);
+
+    clawt_ipc_frame_set_payload(frame,
+        json_from_string("{\"agent\":\"oryx\",\"bot\":\"chief\","
+                         "\"instructions\":\"look into it\"}", NULL));
+    reply = clawt_daemon_handle_request(fixture.daemon, frame);
+    g_assert_nonnull(reply);
+    g_assert_true(clawt_ipc_frame_is_error(reply));
+    message = json_object_get_string_member(json_node_get_object(reply),
+                                            "error");
+    g_test_message("%s", message);
+    g_assert_null(strstr(message, "deferred"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5447,6 +5665,16 @@ main(int argc, char **argv)
 
     clawt_test_init(&argc, &argv);
 
+    g_test_add_func("/grok/mcp/dotted-bot-reports-its-own-jobs",
+                    test_a_dotted_bot_reports_its_own_jobs);
+    g_test_add_func("/grok/mcp/key-refuses-a-bot-sharing-files",
+                    test_mcp_key_refuses_a_bot_sharing_files);
+    g_test_add_func("/grok/remove/failed-remove-still-tells-the-agent",
+                    test_a_failed_remove_still_tells_the_agent);
+    g_test_add_func("/grok/send/answers-in-process",
+                    test_grok_send_answers_in_process);
+    g_test_add_func("/grok/stop/held-send-answered-once",
+                    test_stop_answers_a_held_send_once);
     g_test_add_func("/grok/bot/name-case-prefix",
                     test_a_bot_is_found_by_name_case_and_prefix);
     g_test_add_func("/grok/bot/ambiguous-prefix",

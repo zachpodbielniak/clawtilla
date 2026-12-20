@@ -404,6 +404,19 @@ mint_secret(ClawtDaemon *self, ClawtTrigger *trigger, GError **error)
     return secret;
 }
 
+/*
+ * A trigger.add whose save was refused added nothing, so its freshly
+ * minted secret goes too: it was left behind, a credential for an
+ * endpoint that does not exist (VENTURE #828).
+ */
+static void
+on_add_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    (void)self;
+    if (refused != NULL)
+        g_unlink((const gchar *)data);
+}
+
 /* ── Delivery ────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -439,60 +452,74 @@ finish(Answer answer, guint *out_status)
  *      and shown rather than run.
  *   6. Only then does anything start.
  */
-static gchar *
-on_delivery(const gchar  *endpoint,
-            GHashTable   *headers,
-            const gchar  *presented,
-            const guchar *body,
-            gsize         body_length,
-            gpointer      user_data,
-            guint        *out_status)
+/*
+ * Steps 1 of on_delivery()'s order, on the loop and with nothing to
+ * wait for: the endpoint, its trigger, and whether it is on (or still
+ * waiting for its first delivery).  NULL with @answer set when the
+ * delivery ends here.
+ */
+static ClawtTrigger *
+delivery_trigger(ClawtDaemon *self, const gchar *endpoint, gchar **out_id,
+                 Answer *answer)
 {
-    ClawtDaemon *self = user_data;
     g_autofree gchar *trigger_id = NULL;
     ClawtTrigger *trigger;
-    ClawtTriggerProvider provider;
-    ClawtTriggerHandler *handler;
-    g_autofree gchar *secret = NULL;
-    g_autoptr(ClawtTriggerEvent) event = NULL;
-    g_autoptr(GError) error = NULL;
 
-    if (self->trigger_store == NULL)
-        return finish((Answer){ 503,
-                                "no trigger store\n" }, out_status);
+    if (self->trigger_store == NULL) {
+        *answer = (Answer){ 503, "no trigger store\n" };
+        return NULL;
+    }
 
     trigger_id = clawt_trigger_store_trigger_for_endpoint(self->trigger_store,
                                                           endpoint);
 
-    if (trigger_id == NULL)
-        return finish((Answer){ 404, "no such endpoint\n" }, out_status);
+    if (trigger_id == NULL) {
+        *answer = (Answer){ 404, "no such endpoint\n" };
+        return NULL;
+    }
 
     trigger = clawt_config_get_trigger(self->config, trigger_id);
 
-    if (trigger == NULL)
-        return finish((Answer){ 404, "no such endpoint\n" }, out_status);
+    if (trigger == NULL) {
+        *answer = (Answer){ 404, "no such endpoint\n" };
+        return NULL;
+    }
 
     /*
      * A trigger that is switched off answers exactly as one that never
-     * existed.  Distinguishing them would tell a caller which endpoints
-     * are real, and turning a trigger off would announce it.
-     *
-     * Except while it is still waiting for its first delivery.
-     *
-     * `trigger.add` deliberately creates one disabled, and the handshake
-     * is that the first authenticated delivery is captured and shown --
-     * so refusing every delivery to a disabled trigger would mean the
-     * capture could never happen, the pending flag could never clear,
-     * and the trigger could never be switched on. Each half was right
-     * and together they reached nobody; the end-to-end test is what
-     * found it, because from outside it looked exactly like a forge
-     * that had not been pointed at the right URL.
+     * existed, except while it waits for its first delivery (see
+     * on_delivery()).
      */
     if (!clawt_trigger_get_boolean(trigger, "enabled") &&
-        (self->trigger_store == NULL ||
-         !clawt_trigger_store_is_pending_verification(self->trigger_store,
-                                                      trigger_id)))
-        return finish((Answer){ 404, "no such endpoint\n" }, out_status);
+        !clawt_trigger_store_is_pending_verification(self->trigger_store,
+                                                     trigger_id)) {
+        *answer = (Answer){ 404, "no such endpoint\n" };
+        return NULL;
+    }
+
+    *out_id = g_steal_pointer(&trigger_id);
+    return trigger;
+}
+
+/*
+ * Steps 2 to 6 of on_delivery()'s order, once the secret is in hand:
+ * authentication over the raw bytes, then everything after it.
+ */
+static gchar *
+delivery_with_secret(ClawtDaemon  *self,
+                     ClawtTrigger *trigger,
+                     const gchar  *trigger_id,
+                     GHashTable   *headers,
+                     const gchar  *presented,
+                     const guchar *body,
+                     gsize         body_length,
+                     const gchar  *secret,
+                     guint        *out_status)
+{
+    ClawtTriggerProvider provider;
+    ClawtTriggerHandler *handler;
+    g_autoptr(ClawtTriggerEvent) event = NULL;
+    g_autoptr(GError) error = NULL;
 
     provider = clawt_trigger_get_provider(trigger);
 
@@ -512,7 +539,6 @@ on_delivery(const gchar  *endpoint,
     }
 
     handler = clawt_trigger_handler_for(provider);
-    secret = resolve_secret(self, trigger);
 
     /*
      * A capability URL first, and only where it is allowed.
@@ -578,6 +604,187 @@ on_delivery(const gchar  *endpoint,
 
         return g_strdup(text);
     }
+}
+
+/*
+ * One delivery, from the socket to a queued run.
+ *
+ * The order of the checks is the security, and it is this:
+ *
+ *   1. Is there an endpoint by that name, and a trigger behind it, and
+ *      is it switched on?  All three answer 404, so scanning learns
+ *      nothing and a disabled trigger does not advertise that it exists.
+ *      (A trigger still waiting for its first delivery is let through:
+ *      the capture is how it gets switched on.)
+ *   2. Does it authenticate?  Before anything is parsed, over the raw
+ *      bytes, in constant time.
+ *   3. Is it a duplicate?  Before the pending cap, so a retry of
+ *      accepted work stays idempotent even when the queue is full.
+ *   4. Is it wanted -- the event list, the repository and branch
+ *      filters?
+ *   5. Is this the handshake?  The first authenticated delivery is held
+ *      and shown rather than run.
+ *   6. Only then does anything start.
+ *
+ * The synchronous door, for a listener with no async func (the daemon
+ * sets one: on_delivery_async()).
+ */
+static gchar *
+on_delivery(const gchar  *endpoint,
+            GHashTable   *headers,
+            const gchar  *presented,
+            const guchar *body,
+            gsize         body_length,
+            gpointer      user_data,
+            guint        *out_status)
+{
+    ClawtDaemon *self = user_data;
+    g_autofree gchar *trigger_id = NULL;
+    g_autofree gchar *secret = NULL;
+    Answer answer = { 0, NULL };
+    ClawtTrigger *trigger = delivery_trigger(self, endpoint, &trigger_id,
+                                             &answer);
+
+    if (trigger == NULL)
+        return finish(answer, out_status);
+
+    secret = resolve_secret(self, trigger);
+    return delivery_with_secret(self, trigger, trigger_id, headers, presented,
+                                body, body_length, secret, out_status);
+}
+
+/*
+ * Secrets being resolved for deliveries at once.  Each may be a command
+ * waiting on a locked password manager, and the callers are not yet
+ * authenticated: past this, a delivery is answered 503 rather than
+ * starting another (VENTURE #771).
+ */
+#define DELIVERY_RESOLVES_MAX (8)
+
+typedef struct {
+    ClawtDaemon *daemon;    /* reffed */
+    gchar       *trigger_id;
+    GHashTable  *headers;
+    gchar       *presented;
+    GBytes      *body;
+    gpointer     message;   /* the paused SoupServerMessage, owned */
+} DeliveryWait;
+
+static void
+delivery_wait_free(DeliveryWait *wait)
+{
+    wait->daemon->trigger_resolving--;
+    g_object_unref(wait->daemon);
+    g_free(wait->trigger_id);
+    g_hash_table_unref(wait->headers);
+    g_free(wait->presented);
+    g_bytes_unref(wait->body);
+    g_free(wait);
+}
+
+/* The secret is in: authenticate and deliver, on the daemon's loop. */
+static void
+on_delivery_secret(GObject *source, GAsyncResult *result, gpointer data)
+{
+    DeliveryWait *wait = data;
+    ClawtDaemon *self = wait->daemon;
+    g_autofree gchar *secret = clawt_secret_ref_resolve_finish(result, NULL);
+    g_autofree gchar *text = NULL;
+    ClawtTrigger *trigger;
+    guint status = 404;
+    gsize length = 0;
+    gconstpointer bytes = g_bytes_get_data(wait->body, &length);
+
+    (void)source;
+
+    /* Read again: the configuration may have moved on while it waited. */
+    trigger = self->config != NULL
+        ? clawt_config_get_trigger(self->config, wait->trigger_id) : NULL;
+    if (trigger == NULL)
+        text = g_strdup("no such endpoint\n");
+    else
+        text = delivery_with_secret(self, trigger, wait->trigger_id,
+                                    wait->headers, wait->presented, bytes,
+                                    length, secret, &status);
+
+    if (secret != NULL)
+        memset(secret, 0, strlen(secret));
+    clawt_webhook_ingress_answer(wait->message, status, text);
+    delivery_wait_free(wait);
+}
+
+/*
+ * The listener's door: on_delivery()'s order, with the secret resolved
+ * on a worker after the checks that need nothing (step 1).  It was
+ * resolved on the loop before them: a locked pass store held the daemon
+ * for the command's whole timeout on every request, and anybody who
+ * could reach the port could repeat it (VENTURE #771).
+ */
+static void
+on_delivery_async(const gchar *endpoint,
+                  GHashTable  *headers,
+                  const gchar *presented,
+                  GBytes      *body,
+                  gpointer     message,
+                  gpointer     user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autofree gchar *trigger_id = NULL;
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *secrets_dir = NULL;
+    Answer answer = { 0, NULL };
+    ClawtTrigger *trigger = delivery_trigger(self, endpoint, &trigger_id,
+                                             &answer);
+    DeliveryWait *wait;
+
+    if (trigger == NULL) {
+        clawt_webhook_ingress_answer(message, answer.status, answer.body);
+        g_hash_table_unref(headers);
+        g_bytes_unref(body);
+        return;
+    }
+
+    ref = clawt_trigger_get_secret(trigger, "secret");
+
+    /* No secret to fetch: nothing waits, so it is decided now. */
+    if (ref == NULL) {
+        guint status = 0;
+        gsize length = 0;
+        gconstpointer bytes = g_bytes_get_data(body, &length);
+        g_autofree gchar *text = delivery_with_secret(self, trigger,
+                                                      trigger_id, headers,
+                                                      presented, bytes, length,
+                                                      NULL, &status);
+
+        clawt_webhook_ingress_answer(message, status, text);
+        g_hash_table_unref(headers);
+        g_bytes_unref(body);
+        return;
+    }
+
+    if (self->trigger_resolving >= DELIVERY_RESOLVES_MAX) {
+        clawt_webhook_ingress_answer(message, 503, "busy; try again\n");
+        g_hash_table_unref(headers);
+        g_bytes_unref(body);
+        return;
+    }
+
+    wait = g_new0(DeliveryWait, 1);
+    wait->daemon = g_object_ref(self);
+    wait->trigger_id = g_steal_pointer(&trigger_id);
+    wait->headers = headers;
+    wait->presented = g_strdup(presented);
+    wait->body = body;
+    wait->message = message;
+    self->trigger_resolving++;
+
+    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    g_main_context_push_thread_default(self->main_context);
+    clawt_secret_ref_resolve_async(ref, secrets_dir,
+        (guint)clawt_config_get_int(self->config,
+                                    "secrets.command_timeout_seconds"),
+        NULL, on_delivery_secret, wait);
+    g_main_context_pop_thread_default(self->main_context);
 }
 
 /*
@@ -882,6 +1089,8 @@ clawt_daemon_triggers_start(ClawtDaemon *self)
     self->ingress = clawt_webhook_ingress_new(port, MAX_DELIVERY_BYTES);
 
     clawt_webhook_ingress_set_deliver_func(self->ingress, on_delivery, self);
+    clawt_webhook_ingress_set_deliver_async_func(self->ingress,
+                                                 on_delivery_async, self);
 
     if (!clawt_webhook_ingress_start(
             self->ingress,
@@ -1411,8 +1620,6 @@ clawt_daemon_handle_trigger(
                                            "that");
         }
 
-        apply_trigger_fields(trigger, payload);
-
         /*
          * An enabled trigger can never be pending.
          *
@@ -1428,12 +1635,19 @@ clawt_daemon_handle_trigger(
          * refusal that does not say what to do next is a refusal
          * somebody works around.
          */
-        if (!adding && clawt_trigger_get_boolean(trigger, "enabled") &&
+        /*
+         * Decided from the payload before anything is applied: the
+         * fields used to be applied first, so a refused update left its
+         * other changes in memory, saved by whatever saved next
+         * (VENTURE #828).
+         */
+        if (!adding &&
+            clawt_ipc_payload_boolean(payload, "enabled",
+                                      clawt_trigger_get_boolean(trigger,
+                                                                "enabled")) &&
             self->trigger_store != NULL &&
             clawt_trigger_store_is_pending_verification(self->trigger_store,
                                                         id)) {
-            clawt_trigger_set_boolean(trigger, "enabled", FALSE);
-
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_AGENT_STATE,
                 "that trigger has not had a delivery yet, so it cannot be "
@@ -1441,6 +1655,8 @@ clawt_daemon_handle_trigger(
                 "arrive, read it with `clawtilla trigger capture`, and "
                 "then switch it on");
         }
+
+        apply_trigger_fields(trigger, payload);
 
         if (adding) {
             /*
@@ -1461,11 +1677,35 @@ clawt_daemon_handle_trigger(
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
             }
+
+            /* and taken back if the save that adds the trigger is refused */
+            {
+                g_autoptr(ClawtSecretRef) minted =
+                    clawt_trigger_get_secret(trigger, "secret");
+
+                if (minted != NULL)
+                    clawt_daemon_after_save(
+                        self, on_add_saved,
+                        g_strdup(clawt_secret_ref_get_locator(minted)), g_free);
+            }
         }
 
         if (!clawt_config_save(self->config, &error)) {
-            if (adding)
+            /*
+             * The trigger is not added, so neither is its secret: the
+             * minted file was left behind, a credential for an endpoint
+             * that does not exist (VENTURE #828).
+             */
+            if (adding) {
+                g_autoptr(ClawtSecretRef) minted =
+                    clawt_trigger_get_secret(trigger, "secret");
+
+                if (minted != NULL &&
+                    clawt_secret_ref_get_backend(minted) ==
+                        CLAWT_SECRET_BACKEND_FILE)
+                    g_unlink(clawt_secret_ref_get_locator(minted));
                 clawt_config_remove_trigger(self->config, id);
+            }
 
             return clawt_ipc_error_new(request, error->code, error->message);
         }

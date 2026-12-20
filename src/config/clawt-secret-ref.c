@@ -861,6 +861,84 @@ clawt_secret_ref_resolve(ClawtSecretRef  *self,
     }
 }
 
+typedef struct {
+    ClawtSecretRef *ref;
+    gchar          *base_dir;
+    guint           timeout;
+} ResolveJob;
+
+static void
+resolve_job_free(gpointer data)
+{
+    ResolveJob *job = data;
+
+    clawt_secret_ref_free(job->ref);
+    g_free(job->base_dir);
+    g_free(job);
+}
+
+/* The secret is zeroed when nobody takes it. */
+static void
+secret_free(gpointer data)
+{
+    gchar *secret = data;
+
+    if (secret != NULL)
+        memset(secret, 0, strlen(secret));
+    g_free(secret);
+}
+
+static void
+resolve_thread(GTask *task, gpointer source, gpointer data,
+               GCancellable *cancellable)
+{
+    ResolveJob *job = data;
+    GError *error = NULL;
+    gchar *secret;
+
+    (void)source;
+    (void)cancellable;
+
+    secret = clawt_secret_ref_resolve(job->ref, job->base_dir, job->timeout,
+                                      &error);
+    if (secret == NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_pointer(task, secret, secret_free);
+}
+
+void
+clawt_secret_ref_resolve_async(ClawtSecretRef      *self,
+                               const gchar         *base_dir,
+                               guint                command_timeout_seconds,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    ResolveJob *job;
+
+    g_return_if_fail(self != NULL);
+
+    job = g_new0(ResolveJob, 1);
+    job->ref = clawt_secret_ref_copy(self);
+    job->base_dir = g_strdup(base_dir);
+    job->timeout = command_timeout_seconds;
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_secret_ref_resolve_async);
+    g_task_set_task_data(task, job, resolve_job_free);
+    g_task_run_in_thread(task, resolve_thread);
+}
+
+gchar *
+clawt_secret_ref_resolve_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
 gchar *
 clawt_secret_ref_describe(ClawtSecretRef *self)
 {

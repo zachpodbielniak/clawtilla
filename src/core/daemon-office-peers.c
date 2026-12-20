@@ -31,6 +31,7 @@
 #include "clawt-daemon-private.h"
 
 #include <glib/gstdio.h>
+#include <errno.h>
 #include <string.h>
 
 #define PEER_MAX_PARTICIPANTS (200)
@@ -383,6 +384,17 @@ on_poll(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+/* office.peers as last read, to tell a reload that changed it. */
+#define PEERS_READ "clawt-office-peers-read"
+
+static gchar *
+peers_spec(ClawtDaemon *self)
+{
+    g_auto(GStrv) entries = clawt_config_get_string_list(self->config, "office.peers");
+
+    return entries != NULL ? g_strjoinv("\n", entries) : g_strdup("");
+}
+
 void
 clawt_daemon_office_peers_touch(ClawtDaemon *self)
 {
@@ -392,6 +404,7 @@ clawt_daemon_office_peers_touch(ClawtDaemon *self)
 
     if (self->office_peers != NULL)
         return;
+    g_object_set_data_full(G_OBJECT(self), PEERS_READ, peers_spec(self), g_free);
     self->office_peers = g_ptr_array_new_with_free_func((GDestroyNotify)peer_free);
     entries = clawt_config_get_string_list(self->config, "office.peers");
     for (i = 0; entries != NULL && entries[i] != NULL; i++) {
@@ -504,6 +517,17 @@ clawt_daemon_office_peers_status(ClawtDaemon *self)
 }
 
 void
+clawt_daemon_office_peers_reconfigure(ClawtDaemon *self)
+{
+    g_autofree gchar *now = peers_spec(self);
+    const gchar *was = g_object_get_data(G_OBJECT(self), PEERS_READ);
+
+    if (self->office_peers == NULL || g_strcmp0(now, was) == 0)
+        return;
+    clawt_daemon_office_peers_stop(self);
+}
+
+void
 clawt_daemon_office_peers_stop(ClawtDaemon *self)
 {
     if (self->office_peer_tick != NULL) {
@@ -551,11 +575,30 @@ on_paired(GObject *source, GAsyncResult *result, gpointer user_data)
     }
     token = clawt_client_get_token(p->client);
     dir = path != NULL ? g_path_get_dirname(path) : NULL;
-    if (token == NULL || dir == NULL || g_mkdir_with_parents(dir, 0700) != 0 ||
-        !g_file_set_contents_full(path, token, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
+    /*
+     * Each failure in its own words: a directory that could not be made
+     * was reported as "the peer gave no token", which sends somebody to
+     * the other daemon for a fault on this one (VENTURE #828).
+     */
+    if (token == NULL || dir == NULL) {
+        clawt_ipc_pending_respond(p->pending, clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+            "the peer gave no token"));
+        pairing_free(p);
+        return;
+    }
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        g_autofree gchar *why = g_strdup_printf("could not make %s: %s", dir,
+                                                g_strerror(errno));
+
+        clawt_ipc_pending_respond(p->pending, clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                                                  why));
+        pairing_free(p);
+        return;
+    }
+    if (!g_file_set_contents_full(path, token, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600,
                                   &error)) {
         clawt_ipc_pending_respond(p->pending, clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-            error != NULL ? error->message : "the peer gave no token"));
+                                                                  error->message));
         pairing_free(p);
         return;
     }

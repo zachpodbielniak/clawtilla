@@ -362,6 +362,87 @@ test_configured_scopes_beat_the_entrys(
 	fixture_teardown(&fixture);
 }
 
+/*
+ * connector.await had no rule for a second waiter: it overwrote the
+ * first, whose deferred reply was then never sent and whose pending --
+ * a reference on its client -- leaked.  matrix's await refused a second
+ * one; this one does now too (VENTURE #770).  The first waiter is ended
+ * by its own cancellable, so nothing here waits for a person.
+ */
+static void
+on_first_await(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(GError) error = NULL;
+
+	reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+	                                    &error);
+	*(gboolean *)user_data = TRUE;
+}
+
+static void
+test_a_second_waiter_is_refused(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *socket_path = NULL;
+	g_autoptr(ClawtClient) first = NULL;
+	g_autoptr(ClawtClient) second = NULL;
+	g_autoptr(GCancellable) cancellable = g_cancellable_new();
+	g_autoptr(JsonNode) begun = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *await = NULL;
+	gboolean first_done = FALSE;
+	gint64 deadline;
+
+	fixture_setup(&fixture);
+	socket_path = g_build_filename(fixture.dir, "d.sock", NULL);
+	first = clawt_client_new(socket_path);
+	second = clawt_client_new(socket_path);
+	g_assert_true(clawt_client_connect(first, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_client_connect(second, &error));
+	g_assert_no_error(error);
+
+	begun = clawt_client_request_full(first, "connector.begin",
+	                                  json_from_string("{\"name\":\"yt\"}",
+	                                                   NULL), 30, &error);
+	g_assert_no_error(error);
+	await = g_strdup_printf("{\"flow\":\"%s\"}",
+	                        json_object_get_string_member(
+	                            json_node_get_object(begun), "flow"));
+
+	clawt_client_request_async_full(first, "connector.await",
+	                                json_from_string(await, NULL), 0,
+	                                cancellable, on_first_await,
+	                                &first_done);
+	/* the first is waiting at the daemon before the second asks */
+	deadline = g_get_monotonic_time() + G_USEC_PER_SEC / 2;
+	while (g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, FALSE);
+
+	refused = clawt_client_request_full(second, "connector.await",
+	                                    json_from_string(await, NULL), 10,
+	                                    &error);
+	g_assert_null(refused);
+	g_assert_nonnull(error);
+	g_assert_nonnull(strstr(error->message, "already waiting"));
+
+	g_cancellable_cancel(cancellable);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!first_done && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, FALSE);
+	g_assert_true(first_done);
+
+	clawt_client_disconnect(first);
+	clawt_client_disconnect(second);
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -369,6 +450,8 @@ main(
 ){
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/connector-sign-in/a-second-waiter-is-refused",
+	                test_a_second_waiter_is_refused);
 	g_test_add_func("/connector-sign-in/the-entrys-scopes-are-asked-for",
 	                test_the_entrys_scopes_are_asked_for);
 	g_test_add_func("/connector-sign-in/with-none-the-servers-scopes-apply",

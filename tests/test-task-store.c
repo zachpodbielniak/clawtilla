@@ -3092,6 +3092,19 @@ test_operator_checkouts(void)
 
 	/* finished, then removed: gone, branch kept, said in its history */
 	clawt_task_manager_complete(fixture.daemon->tasks, id, "fixed");
+	/*
+	 * The finish tidy claims the checkout while its worker runs, and a
+	 * removal meanwhile is refused as "being tidied" (VENTURE #828), so
+	 * it is let finish first.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture.daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture.context, FALSE);
+		g_assert_cmpuint(fixture.daemon->checkout_tidies, ==, 0);
+	}
 	{
 		g_autoptr(JsonNode) removed = ask(&fixture, "task.checkout_remove",
 			clawt_ipc_payload_new("task", id, NULL));
@@ -4094,6 +4107,19 @@ finished_task_with_checkout(
 	                                       "task");
 	id = g_strdup(json_object_get_string_member(object, "id"));
 	clawt_task_manager_complete(fixture->daemon->tasks, id, "fixed");
+	/*
+	 * The finish tidy holds the checkout while its worker runs, and a
+	 * removal then is refused as "being tidied" (VENTURE #828): the
+	 * tests that remove it start once the tidy is done.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture->daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture->context, FALSE);
+		g_assert_cmpuint(fixture->daemon->checkout_tidies, ==, 0);
+	}
 
 	return id;
 }
@@ -4220,6 +4246,53 @@ test_checkout_remove_refuses_dirty(void)
 }
 
 /*
+ * A checkout the finish tidy or the sweep holds is not removed under it:
+ * task.checkout_remove ran git in a directory one of them could be
+ * deleting at the same moment (VENTURE #828).
+ */
+static void
+test_checkout_remove_waits_for_a_claim(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+
+	/* as the sweep holds one while its worker runs */
+	if (fixture.daemon->checkout_busy == NULL)
+		fixture.daemon->checkout_busy = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+	g_hash_table_add(fixture.daemon->checkout_busy, g_strdup(path));
+
+	refused = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(refused), "error"), "being tidied"));
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	g_hash_table_remove(fixture.daemon->checkout_busy, path);
+	removed = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	assert_checkout_removed(removed, path);
+	g_assert_false(g_hash_table_contains(fixture.daemon->checkout_busy, path));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * task.diff decides on its worker whether the checkout is still there
  * (VENTURE #411; the stat used to be on the loop): a live checkout is
  * diffed as it stands, uncommitted work included, and a removed one
@@ -4269,6 +4342,15 @@ test_diff_checkout_and_branch(void)
 	}
 
 	clawt_task_manager_complete(fixture.daemon->tasks, id, "fixed");
+	/* the finish tidy holds the checkout until its worker is done (#828) */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture.daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture.context, FALSE);
+		g_assert_cmpuint(fixture.daemon->checkout_tidies, ==, 0);
+	}
 	{
 		g_autoptr(JsonNode) removed = ask(&fixture, "task.checkout_remove",
 			clawt_ipc_payload_new("task", id, "force", "true", NULL));
@@ -7146,6 +7228,8 @@ main(
 	                     test_checkout_remove_keeps_the_loop);
 	g_test_add_func("/task-store/checkouts/remove-refuses-dirty",
 	                test_checkout_remove_refuses_dirty);
+	g_test_add_func("/task-store/checkout-remove-waits-for-a-claim",
+	                test_checkout_remove_waits_for_a_claim);
 	g_test_add_func("/task-store/checkouts/diff-checkout-and-branch",
 	                test_diff_checkout_and_branch);
 	g_test_add_func("/task-store/checkouts/tidy-on-finish",

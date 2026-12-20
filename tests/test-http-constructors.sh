@@ -35,7 +35,10 @@ grep -q 'SOUP_MESSAGE_NO_REDIRECT' src/clawt-http.c
 # iteration, and libsoup then hangs the request or aborts the process
 # (VENTURE #396).  Re-arming it with soup_session_set_idle_timeout() or an
 # "idle-timeout" property is the same session made by hand.
-pattern='soup_session_new(_with_options)?[[:space:]]*\(|soup_session_set_idle_timeout[[:space:]]*\(|"idle-timeout"'
+#
+# g_object_new(SOUP_TYPE_SESSION, ...) is a session made by hand too: the
+# federation link built its two that way and kept the timer (VENTURE #791).
+pattern='soup_session_new(_with_options)?[[:space:]]*\(|soup_session_set_idle_timeout[[:space:]]*\(|"idle-timeout"|g_object_new[[:space:]]*\([[:space:]]*SOUP_TYPE_SESSION'
 offenders="$(grep -rnE --include='*.c' --include='*.h' "${pattern}" src clients plugins \
 	| grep -v '^src/clawt-http\.[ch]:' || true)"
 

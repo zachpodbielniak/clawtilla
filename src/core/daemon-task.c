@@ -2829,6 +2829,9 @@ remove_in_thread(
 	g_task_return_boolean(task, TRUE);
 }
 
+static gboolean checkout_claim(ClawtDaemon *self, const gchar *path);
+static void checkout_release_claim(ClawtDaemon *self, const gchar *path);
+
 /* Back on the loop: the history line, then whoever asked. */
 static void
 on_remove_done(
@@ -2841,6 +2844,8 @@ on_remove_done(
 
 	(void)source;
 	(void)user_data;
+
+	checkout_release_claim(job->daemon, job->path);
 
 	if (g_task_propagate_boolean(G_TASK(result), &error) &&
 	    job->daemon->tasks != NULL) {
@@ -2909,6 +2914,18 @@ clawt_daemon_tasks_remove_checkout_start(
 		            "%s, whose workspace holds the checkout, is no longer "
 		            "configured; remove %s by hand",
 		            clawt_task_get_assignee(task), path);
+		return FALSE;
+	}
+
+	/*
+	 * Claimed, as the finish tidy and the hourly sweep claim a checkout:
+	 * the removal ran git in a directory one of those could be deleting
+	 * at the same moment (VENTURE #828).  Released in on_remove_done().
+	 */
+	if (!checkout_claim(self, path)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+		            "the checkout of task %s is being tidied; try again in "
+		            "a moment", clawt_task_get_id(task));
 		return FALSE;
 	}
 

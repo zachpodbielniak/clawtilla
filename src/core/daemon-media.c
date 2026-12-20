@@ -729,34 +729,100 @@ finish_saving(
 	answer(call, text->str, call->files->len == 0);
 }
 
-/* Writes one fetched result into the job's directory. */
+/* One fetched result, written on a worker. */
+typedef struct {
+	MediaCall *call;
+	gchar     *file_name;
+	gchar     *path;
+	GBytes    *bytes;
+} KeepJob;
+
+static void
+keep_job_free(gpointer data)
+{
+	KeepJob *job = data;
+
+	g_free(job->file_name);
+	g_free(job->path);
+	g_bytes_unref(job->bytes);
+	g_free(job);
+}
+
+static void
+keep_thread(GTask *task, gpointer source, gpointer data,
+            GCancellable *cancellable)
+{
+	KeepJob *job = data;
+	GError *error = NULL;
+	gsize size = 0;
+	gconstpointer bytes = g_bytes_get_data(job->bytes, &size);
+
+	(void)source;
+	(void)cancellable;
+
+	if (!clawt_write_file_atomic(job->path, bytes, (gssize)size, 0600, FALSE,
+	                             &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the loop: the result recorded, and the next one fetched. */
+static void
+on_kept(GObject *source, GAsyncResult *result, gpointer data)
+{
+	KeepJob *job = g_task_get_task_data(G_TASK(result));
+	MediaCall *call = job->call;
+	g_autoptr(GError) error = NULL;
+	gsize size = g_bytes_get_size(job->bytes);
+
+	(void)source;
+	(void)data;
+
+	if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+		g_autofree gchar *was = call->failures;
+
+		call->failures = g_strdup_printf("%s%s%s (%s)", was != NULL ? was : "",
+		                                 was != NULL ? ", " : "",
+		                                 job->file_name, error->message);
+	} else {
+		g_ptr_array_add(call->files, g_strdup(job->file_name));
+
+		/* The first small PNG is shown to the agent as well as saved. */
+		if (call->preview == NULL && g_str_has_suffix(job->file_name, ".png") &&
+		    size <= 1024 * 1024)
+			call->preview = g_bytes_ref(job->bytes);
+	}
+
+	call->at++;
+	fetch_next(call);
+}
+
+/*
+ * Writes one fetched result into the job's directory, on a worker, and
+ * goes on to the next: a result is up to 200 MB, and the write held the
+ * daemon's loop for all of it (VENTURE #772).
+ */
 static void
 keep_result(
 	MediaCall   *call,
 	const gchar *file_name,
 	GBytes      *bytes
 ){
-	g_autofree gchar *path = g_build_filename(call->dir, file_name, NULL);
-	g_autoptr(GError) error = NULL;
-	gsize size = 0;
-	gconstpointer data = g_bytes_get_data(bytes, &size);
+	ClawtDaemon *self = call->daemon;
+	KeepJob *job = g_new0(KeepJob, 1);
+	g_autoptr(GTask) task = NULL;
 
-	if (!clawt_write_file_atomic(path, data, (gssize)size, 0600, FALSE,
-	                             &error)) {
-		g_autofree gchar *was = call->failures;
+	job->call = call;
+	job->file_name = g_strdup(file_name);
+	job->path = g_build_filename(call->dir, file_name, NULL);
+	job->bytes = g_bytes_ref(bytes);
 
-		call->failures = g_strdup_printf("%s%s%s (%s)", was != NULL ? was : "",
-		                                 was != NULL ? ", " : "", file_name,
-		                                 error->message);
-		return;
-	}
-
-	g_ptr_array_add(call->files, g_strdup(file_name));
-
-	/* The first small PNG is shown to the agent as well as saved. */
-	if (call->preview == NULL && g_str_has_suffix(file_name, ".png") &&
-	    size <= 1024 * 1024)
-		call->preview = g_bytes_ref(bytes);
+	g_main_context_push_thread_default(self->main_context);
+	task = g_task_new(NULL, NULL, on_kept, NULL);
+	g_main_context_pop_thread_default(self->main_context);
+	g_task_set_task_data(task, job, keep_job_free);
+	g_task_run_in_thread(task, keep_thread);
 }
 
 static void
@@ -789,8 +855,11 @@ on_result_decoded(
 		note_failure(call, file_name, error->message);
 	else if (g_bytes_get_size(bytes) > clawt_media_max_bytes_for(file_name))
 		note_failure(call, file_name, "larger than a result may be");
-	else
+	else {
+		/* written on a worker, which goes on to the next */
 		keep_result(call, file_name, bytes);
+		return;
+	}
 
 	call->at++;
 	fetch_next(call);
@@ -813,8 +882,11 @@ on_result_fetched(
 
 	if (bytes == NULL)
 		note_failure(call, file_name, error->message);
-	else
+	else {
+		/* written on a worker, which goes on to the next */
 		keep_result(call, file_name, bytes);
+		return;
+	}
 
 	call->at++;
 	fetch_next(call);

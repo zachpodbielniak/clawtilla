@@ -1054,6 +1054,7 @@ test_budget(void)
 	while (g_main_context_iteration(fixture.context, FALSE))
 		;
 
+	clawt_daemon_rehearsal_test_drain(fixture.daemon);
 	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
 	                               "report.json", NULL);
 	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
@@ -1123,6 +1124,7 @@ test_report_and_teardown(void)
 	while (g_main_context_iteration(fixture.context, FALSE))
 		;
 
+	clawt_daemon_rehearsal_test_drain(fixture.daemon);
 	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
 	                               "report.json", NULL);
 	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
@@ -1291,6 +1293,7 @@ test_turn_limit(void)
 	while (g_main_context_iteration(fixture.context, FALSE))
 		;
 
+	clawt_daemon_rehearsal_test_drain(fixture.daemon);
 	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
 	                               "report.json", NULL);
 	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
@@ -1432,6 +1435,7 @@ test_real_rehearsal(void)
 	                                   &error);
 	g_assert_no_error(error);
 
+	clawt_daemon_rehearsal_test_drain(fixture.daemon);
 	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
 	                               "report.json", NULL);
 	deadline = g_get_monotonic_time() + 300 * G_TIME_SPAN_SECOND;
@@ -1471,6 +1475,8 @@ drain(Fixture *fixture)
 {
 	while (g_main_context_iteration(fixture->context, FALSE))
 		;
+	/* and a finished rehearsal's report, written off the loop (#768) */
+	clawt_daemon_rehearsal_test_drain(fixture->daemon);
 }
 
 static guint
@@ -1723,6 +1729,7 @@ diffs:
 	                                          clawt_task_get_id(root),
 	                                          "done"));
 	drain(&fixture);
+	clawt_daemon_rehearsal_test_drain(fixture.daemon);
 	report_path = g_build_filename(fixture.dir, "state", "rehearsals", rid,
 	                               "report.json", NULL);
 	g_assert_true(g_file_get_contents(report_path, &report_text, NULL, NULL));
@@ -3148,6 +3155,168 @@ test_sec2_crosstalk(gconstpointer data)
 	fixture_teardown(&fixture);
 }
 
+/* A relay that never reads its stdin, as a wedged one does. */
+static gchar *deaf_relay[] = { (gchar *)"sleep", (gchar *)"600", NULL };
+
+static gint relay_test_done;
+
+/* Fails the test, rather than hanging it, when the loop never returns. */
+static gpointer
+relay_watchdog(gpointer data)
+{
+	gint64 deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+
+	(void)data;
+	while (!g_atomic_int_get(&relay_test_done)) {
+		if (g_get_monotonic_time() > deadline)
+			g_error("the daemon's loop is stuck writing to a relay");
+		g_usleep(50000);
+	}
+	return NULL;
+}
+
+/*
+ * VENTURE #750: a relay that stops reading filled the 64 KiB pipe, and
+ * the write on the daemon's loop then blocked for good.  Writes are
+ * queued and made asynchronously now, so a request to a deaf relay is
+ * answered (a notification at once) and the loop carries on.
+ */
+static void
+test_a_deaf_relay_does_not_stop_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *pad = g_strnfill(200 * 1024, 'a');
+	g_autofree gchar *message = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/big\","
+		"\"params\":{\"pad\":\"%s\"}}", pad);
+	GThread *watchdog;
+	guint i;
+
+	fixture_setup(&fixture);
+	fixture.daemon->rehearsal_relay_argv = deaf_relay;
+	copy = begin(&fixture, "worker", NULL, NULL);
+
+	g_atomic_int_set(&relay_test_done, 0);
+	watchdog = g_thread_new("relay-watchdog", relay_watchdog, NULL);
+
+	for (i = 0; i < 3; i++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) reply = ask_connector(&fixture, copy, "s0",
+		                                          message, &error);
+
+		g_assert_no_error(error);
+		g_assert_nonnull(reply);
+	}
+
+	g_atomic_int_set(&relay_test_done, 1);
+	g_thread_join(watchdog);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * One rehearsal of chief whose copy wrote @lead then a long run of a
+ * two-byte character; ended by its turn limit.  Returns its report.
+ */
+static JsonObject *
+rehearse_a_big_file(Fixture *fixture, const gchar *lead)
+{
+	g_autofree gchar *copy = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *report_path = NULL;
+	g_autoptr(GString) text = g_string_new(lead);
+	g_autoptr(JsonParser) parser = json_parser_new();
+	const gchar *rid = NULL;
+	guint i;
+
+	copy = begin(fixture, "chief", "\"max_turns\":1", &rid);
+	workspace = clawt_agent_config_get_workspace(
+		clawt_config_get_agent(fixture->daemon->config, copy));
+	for (i = 0; i < 200000; i++)
+		g_string_append(text, "\xc3\xa9");
+	file = g_build_filename(workspace, "big.txt", NULL);
+	g_assert_true(g_file_set_contents(file, text->str, (gssize)text->len,
+	                                  NULL));
+
+	for (i = 0; i < 2; i++)
+		clawt_daemon_rehearsal_turn_began(fixture->daemon, copy);
+
+	/*
+	 * Ended, but its diffs are on a worker: the final report is not
+	 * written until the loop turns (what is on disk is the running one).
+	 */
+	report_path = g_build_filename(fixture->dir, "state", "rehearsals", rid,
+	                               "report.json", NULL);
+	if (g_file_test(report_path, G_FILE_TEST_EXISTS)) {
+		g_autoptr(JsonParser) early = json_parser_new();
+
+		g_assert_true(json_parser_load_from_file(early, report_path, NULL));
+		g_assert_cmpstr(json_object_get_string_member(
+		                    json_node_get_object(json_parser_get_root(early)),
+		                    "state"), !=, "over_turns");
+	}
+
+	drain(fixture);
+	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
+	return json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+}
+
+/* The diff of big.txt in @report, which must be there. */
+static const gchar *
+big_diff(JsonObject *report)
+{
+	JsonArray *copies = json_object_get_array_member(report, "workspace_diffs");
+	guint i;
+	guint j;
+
+	for (i = 0; i < json_array_get_length(copies); i++) {
+		JsonArray *files = json_object_get_array_member(
+			json_array_get_object_element(copies, i), "files");
+
+		for (j = 0; j < json_array_get_length(files); j++) {
+			JsonObject *file = json_array_get_object_element(files, j);
+
+			if (g_strcmp0(json_object_get_string_member(file, "path"),
+			              "big.txt") == 0)
+				return json_object_get_string_member_with_default(file,
+				                                                  "diff",
+				                                                  NULL);
+		}
+	}
+	return NULL;
+}
+
+/*
+ * VENTURE #768: the copies' diffs ran on the loop, read each git diff
+ * whole and clipped it to the budget at a byte, which could be half of
+ * a character.  Now on a worker (the report is not there the moment the
+ * rehearsal ends), read only to the budget, and cut at a character: with
+ * the file starting at either parity, the diff is UTF-8 and within it.
+ */
+static void
+test_diffs_off_the_loop_and_cut_at_a_character(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *leads[] = { "", "a" };
+	guint i;
+
+	fixture_setup(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(leads); i++) {
+		g_autoptr(JsonObject) report = rehearse_a_big_file(&fixture,
+		                                                   leads[i]);
+		const gchar *diff = big_diff(report);
+
+		g_assert_nonnull(diff);
+		g_assert_true(g_utf8_validate(diff, -1, NULL));
+		g_assert_cmpuint(strlen(diff), <=, 256 * 1024);
+		g_assert_cmpuint(strlen(diff), >, 255 * 1024);
+	}
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3211,6 +3380,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/rehearsal/sec/5-read-verbs", test_sec_read_verbs);
 	g_test_add_func("/rehearsal/sec/6-budget-finite", test_sec_budget_finite);
 	g_test_add_func("/rehearsal/sec/7-relay-cap", test_sec_relay_cap);
+	g_test_add_func("/rehearsal/diffs-off-the-loop-cut-at-a-character",
+	                test_diffs_off_the_loop_and_cut_at_a_character);
+	g_test_add_func("/rehearsal/deaf-relay-does-not-stop-the-loop",
+	                test_a_deaf_relay_does_not_stop_the_loop);
 	g_test_add_data_func("/rehearsal/sec/8-live-room-refused",
 	                     GINT_TO_POINTER(FALSE), test_sec_rooms);
 	g_test_add_data_func("/rehearsal/sec/8-live-room-kept",

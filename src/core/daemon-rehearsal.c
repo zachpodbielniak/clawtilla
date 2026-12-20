@@ -39,6 +39,8 @@
 
 #include <math.h>
 #include <string.h>
+#include <gio/gunixoutputstream.h>
+#include <glib-unix.h>
 #include <sqlite3.h>
 #include <glib/gstdio.h>
 
@@ -126,6 +128,13 @@ typedef struct {
 	GPtrArray         *waiting;      /* PipeWait */
 	gboolean           reading;
 	gint64             used_at;      /* monotonic, its last request */
+	/*
+	 * What is still to be written to the relay, in order, and how many
+	 * bytes that is (VENTURE #750).  One async write at a time.
+	 */
+	GQueue             outbox;       /* GBytes */
+	gsize              outbox_bytes;
+	gboolean           writing;
 } Pipe;
 
 static void
@@ -151,6 +160,7 @@ pipe_free(Pipe *pipe)
 		g_subprocess_force_exit(pipe->process);
 
 	g_ptr_array_unref(pipe->waiting);
+	g_queue_clear_full(&pipe->outbox, (GDestroyNotify)g_bytes_unref);
 	g_clear_object(&pipe->to_server);
 	g_clear_object(&pipe->from_server);
 	g_clear_object(&pipe->process);
@@ -1952,20 +1962,116 @@ collect_steps(ClawtDaemon *self, Rehearsal *r)
 }
 
 /*
+ * One copy's workspace as the diff worker sees it: copies of the paths
+ * and of its manifest, so nothing the loop owns is read off it.
+ */
+typedef struct {
+	gchar      *live;
+	gchar      *copy;
+	gchar      *workspace;
+	gchar      *live_workspace;
+	GHashTable *manifest;
+} DiffCopy;
+
+static void
+diff_copy_free(gpointer data)
+{
+	DiffCopy *copy = data;
+
+	g_free(copy->live);
+	g_free(copy->copy);
+	g_free(copy->workspace);
+	g_free(copy->live_workspace);
+	g_clear_pointer(&copy->manifest, g_hash_table_unref);
+	g_free(copy);
+}
+
+/*
+ * @text cut to at most @budget bytes, at a character boundary: a cut in
+ * the middle of a character left the report with half of one, which is
+ * not UTF-8 (VENTURE #768).
+ */
+static void
+clip_utf8(gchar *text, gsize budget)
+{
+	gchar *end;
+
+	if (strlen(text) <= budget)
+		return;
+
+	end = text + budget;
+	while (end > text && ((guchar)*end & 0xC0) == 0x80)
+		end--;
+	*end = '\0';
+}
+
+/*
+ * `git diff --no-index` of @theirs against @mine, at most @cap bytes of
+ * it: the rest is not read, and the diff is stopped.  It was read whole
+ * with g_subprocess_communicate_utf8() and clipped afterwards, so a
+ * multi-gigabyte file was read into memory to keep 256 KiB of it -- and
+ * refused entirely when it was not UTF-8.  Worker only.
+ */
+static gchar *
+bounded_diff(const gchar *theirs, const gchar *mine, gsize cap)
+{
+	g_autoptr(GSubprocess) diff = NULL;
+	g_autoptr(GString) out = g_string_new(NULL);
+	GInputStream *stream;
+	gchar chunk[8192];
+	gboolean cut = FALSE;
+
+	diff = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                        G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
+	                        "git", "diff", "--no-index", "--no-color", "--",
+	                        theirs, mine, NULL);
+	if (diff == NULL)
+		return NULL;
+
+	stream = g_subprocess_get_stdout_pipe(diff);
+	for (;;) {
+		gssize got = g_input_stream_read(stream, chunk, sizeof chunk, NULL,
+		                                 NULL);
+
+		if (got <= 0)
+			break;
+		g_string_append_len(out, chunk, got);
+		if (out->len >= cap) {
+			g_string_truncate(out, cap);
+			cut = TRUE;
+			break;
+		}
+	}
+
+	if (cut)
+		g_subprocess_force_exit(diff);
+	g_subprocess_wait(diff, NULL, NULL);
+
+	return g_utf8_make_valid(out->str, (gssize)out->len);
+}
+
+/*
  * What changed in each copy's workspace: the files whose size or time
  * moved since the clone, new ones and removed ones, with a diff of each
  * against the live file (read-only, through git diff --no-index),
- * redacted before it is clipped to the budget.
+ * redacted before it is clipped to the budget.  On the rehearsal's
+ * diff worker (VENTURE #768): up to 400 git processes a copy, each run
+ * on the loop, held the daemon for as long as they took.
  */
 static JsonArray *
-collect_diffs(Rehearsal *r, GPtrArray *secrets)
+collect_diffs(GPtrArray *copies, GPtrArray *secrets)
 {
 	JsonArray *out = json_array_new();
 	gsize budget = REHEARSAL_DIFF_MAX;
+	gsize longest = 0;
 	guint i;
 
-	for (i = 0; i < r->copies->len; i++) {
-		Copy *copy = g_ptr_array_index(r->copies, i);
+	/* Read past the budget by the longest secret, so none is cut in two. */
+	for (i = 0; secrets != NULL && i < secrets->len; i++)
+		longest = MAX(longest, strlen(g_ptr_array_index(secrets, i)));
+
+	for (i = 0; i < copies->len; i++) {
+		DiffCopy *copy = g_ptr_array_index(copies, i);
 		g_autoptr(GHashTable) now = g_hash_table_new_full(g_str_hash,
 		                                                  g_str_equal,
 		                                                  g_free, g_free);
@@ -1999,21 +2105,13 @@ collect_diffs(Rehearsal *r, GPtrArray *secrets)
 				g_autofree gchar *theirs = (before != NULL)
 					? g_build_filename(copy->live_workspace, key, NULL)
 					: g_strdup("/dev/null");
-				g_autoptr(GSubprocess) diff = g_subprocess_new(
-					G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-					G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
-					"git", "diff", "--no-index", "--no-color", "--",
-					theirs, mine, NULL);
-				g_autofree gchar *raw = NULL;
+				g_autofree gchar *raw = bounded_diff(theirs, mine,
+				                                     budget + longest);
 				g_autofree gchar *text = NULL;
 
-				if (diff != NULL &&
-				    g_subprocess_communicate_utf8(diff, NULL, NULL, &raw,
-				                                  NULL, NULL) &&
-				    raw != NULL) {
+				if (raw != NULL) {
 					text = redact(raw, secrets);
-					if (strlen(text) > budget)
-						text[budget] = '\0';
+					clip_utf8(text, budget);
 					budget -= strlen(text);
 					json_object_set_string_member(file, "diff", text);
 				}
@@ -2172,6 +2270,167 @@ teardown_idle(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+static void rehearsal_report(ClawtDaemon *self, Rehearsal *r,
+                             JsonArray *diffs);
+
+/*
+ * Diff jobs whose report has not been written yet, counted on the
+ * daemon itself (main context only), for the tests' drain.
+ */
+#define DIFFS_OUT "clawt-rehearsal-diffs-out"
+
+static void
+diffs_out_add(ClawtDaemon *self, gint by)
+{
+	gint now = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(self), DIFFS_OUT));
+
+	g_object_set_data(G_OBJECT(self), DIFFS_OUT, GINT_TO_POINTER(now + by));
+}
+
+typedef struct {
+	ClawtDaemon *daemon;    /* reffed */
+	gchar       *id;
+	GPtrArray   *copies;    /* DiffCopy */
+	GPtrArray   *secrets;
+	JsonArray   *diffs;     /* the worker's answer */
+} DiffJob;
+
+static void
+diff_job_free(gpointer data)
+{
+	DiffJob *job = data;
+
+	g_object_unref(job->daemon);
+	g_free(job->id);
+	g_ptr_array_unref(job->copies);
+	g_ptr_array_unref(job->secrets);
+	g_clear_pointer(&job->diffs, json_array_unref);
+	g_free(job);
+}
+
+static void
+diffs_thread(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+	DiffJob *job = data;
+
+	(void)source;
+	(void)cancellable;
+	job->diffs = collect_diffs(job->copies, job->secrets);
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_diffs(GObject *source, GAsyncResult *result, gpointer data)
+{
+	DiffJob *job = g_task_get_task_data(G_TASK(result));
+	Rehearsal *r = find(job->daemon, job->id);
+
+	(void)source;
+	(void)data;
+
+	/* Gone with the daemon's stop: nothing left to report to. */
+	if (r != NULL)
+		rehearsal_report(job->daemon, r, g_steal_pointer(&job->diffs));
+	diffs_out_add(job->daemon, -1);
+}
+
+/*
+ * Collects the copies' diffs on a worker, then writes the report --
+ * or, when the daemon is stopping (@now), here and at once: the copies
+ * are removed straight after, and the loop will not run again.
+ */
+static void
+diffs_start(ClawtDaemon *self, Rehearsal *r, gboolean now)
+{
+	g_autoptr(GTask) task = NULL;
+	DiffJob *job = g_new0(DiffJob, 1);
+	guint i;
+
+	job->daemon = g_object_ref(self);
+	job->id = g_strdup(r->id);
+	job->secrets = rehearsal_secrets(r);
+	job->copies = g_ptr_array_new_with_free_func(diff_copy_free);
+
+	for (i = 0; i < r->copies->len; i++) {
+		Copy *copy = g_ptr_array_index(r->copies, i);
+		DiffCopy *one = g_new0(DiffCopy, 1);
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+
+		one->live = g_strdup(copy->live);
+		one->copy = g_strdup(copy->copy);
+		one->workspace = g_strdup(copy->workspace);
+		one->live_workspace = g_strdup(copy->live_workspace);
+		one->manifest = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                                      g_free, g_free);
+		g_hash_table_iter_init(&iter, copy->manifest);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+			g_hash_table_insert(one->manifest, g_strdup(key),
+			                    g_strdup(value));
+		g_ptr_array_add(job->copies, one);
+	}
+
+	if (now) {
+		JsonArray *diffs = collect_diffs(job->copies, job->secrets);
+
+		rehearsal_report(self, r, diffs);
+		diff_job_free(job);
+		return;
+	}
+
+	diffs_out_add(self, 1);
+	g_main_context_push_thread_default(self->main_context);
+	task = g_task_new(NULL, NULL, on_diffs, NULL);
+	g_main_context_pop_thread_default(self->main_context);
+	g_task_set_task_data(task, job, diff_job_free);
+	g_task_run_in_thread(task, diffs_thread);
+}
+
+static gboolean
+diffs_wait_bound(gpointer data)
+{
+	(void)data;
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Runs the daemon's context until every diff job has reported, pushed
+ * as the daemon runs it.  The tests' drain, and the stop: a job still on
+ * its worker holds the daemon, and its completion needs the loop.
+ */
+static void
+diffs_wait(ClawtDaemon *self)
+{
+	gint64 deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+
+	g_main_context_push_thread_default(self->main_context);
+	while (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(self), DIFFS_OUT)) > 0 &&
+	       g_get_monotonic_time() < deadline) {
+		/* bounded: each turn waits at most 50 ms for anything */
+		GSource *bound = g_timeout_source_new(50);
+
+		g_source_set_callback(bound, diffs_wait_bound, NULL, NULL);
+		g_source_attach(bound, self->main_context);
+		g_main_context_iteration(self->main_context, TRUE);
+		g_source_destroy(bound);
+		g_source_unref(bound);
+	}
+	g_main_context_pop_thread_default(self->main_context);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_rehearsal_test_drain(ClawtDaemon *self)
+{
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	diffs_wait(self);
+	while (g_main_context_iteration(self->main_context, FALSE))
+		;
+}
+
 /*
  * The end of a rehearsal, however it came: its root task settled, it
  * was cancelled, or the watchdog stopped it.  Its work is stopped, its
@@ -2180,18 +2439,9 @@ teardown_idle(gpointer data)
  * returned.  Called again, it does nothing.
  */
 static void
-rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
-                 const gchar *reason)
+rehearsal_finish_full(ClawtDaemon *self, Rehearsal *r, const gchar *state,
+                      const gchar *reason, gboolean now)
 {
-	g_autoptr(JsonNode) report = NULL;
-	g_autoptr(GError) error = NULL;
-	g_autoptr(GPtrArray) secrets = NULL;
-	g_autofree gchar *path = NULL;
-	JsonArray *conclusions;
-	JsonArray *steps;
-	JsonArray *diffs;
-	JsonArray *transcripts;
-	Teardown *teardown;
 	guint i;
 
 	if (r->finishing)
@@ -2266,10 +2516,39 @@ rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 		r->save_source = 0;
 	}
 
+	diffs_start(self, r, now);
+}
+
+static void
+rehearsal_finish(ClawtDaemon *self, Rehearsal *r, const gchar *state,
+                 const gchar *reason)
+{
+	rehearsal_finish_full(self, r, state, reason, FALSE);
+}
+
+/*
+ * The second half of a rehearsal's end, once its diffs are in: the
+ * report built and written, the asker told, the copies torn down -- the
+ * teardown waits for the diffs, which read the copies' workspaces.
+ */
+static void
+rehearsal_report(ClawtDaemon *self, Rehearsal *r, JsonArray *diffs)
+{
+	g_autoptr(JsonNode) report = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) secrets = NULL;
+	g_autofree gchar *path = NULL;
+	const gchar *state = r->state;
+	const gchar *reason = r->reason;
+	JsonArray *conclusions;
+	JsonArray *steps;
+	JsonArray *transcripts;
+	Teardown *teardown;
+	guint i;
+
 	secrets = rehearsal_secrets(r);
 	conclusions = collect_conclusions(self, r, secrets);
 	steps = collect_steps(self, r);
-	diffs = collect_diffs(r, secrets);
 	transcripts = collect_transcripts(self, r, secrets);
 
 	report = report_build(r, conclusions, steps, diffs, transcripts);
@@ -3278,6 +3557,15 @@ pipe_for(ClawtDaemon  *self,
 	}
 
 	pipe->to_server = g_object_ref(g_subprocess_get_stdin_pipe(pipe->process));
+	/*
+	 * Non-blocking, or the async write is not: GUnixOutputStream writes a
+	 * whole buffer once poll says there is any room, and on a blocking
+	 * pipe that write() waits for the rest.
+	 */
+	if (G_IS_UNIX_OUTPUT_STREAM(pipe->to_server))
+		g_unix_set_fd_nonblocking(
+			g_unix_output_stream_get_fd(G_UNIX_OUTPUT_STREAM(pipe->to_server)),
+			TRUE, NULL);
 	pipe->from_server = g_data_input_stream_new(
 		g_subprocess_get_stdout_pipe(pipe->process));
 	g_data_input_stream_set_newline_type(pipe->from_server,
@@ -3285,6 +3573,94 @@ pipe_for(ClawtDaemon  *self,
 
 	g_hash_table_insert(r->pipes, pipe->key, pipe);
 	return pipe;
+}
+
+/*
+ * The most a relay may have waiting to be written to it.  A relay that
+ * does not read its stdin is wedged; past this, a request is refused
+ * rather than held in memory without end.
+ */
+#define PIPE_OUTBOX_MAX ((gsize)(4 * 1024 * 1024))
+
+static void pipe_write_next(Pipe *pipe);
+
+static void
+on_pipe_written(GObject *source, GAsyncResult *result, gpointer data)
+{
+	Pipe *pipe = data;
+	g_autoptr(GError) error = NULL;
+	GBytes *sent;
+
+	/* Cancelled: the pipe was freed, and is not to be touched. */
+	if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result,
+	                                      NULL, &error) &&
+	    g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		return;
+
+	pipe->writing = FALSE;
+	sent = g_queue_pop_head(&pipe->outbox);
+	if (sent != NULL) {
+		pipe->outbox_bytes -= g_bytes_get_size(sent);
+		g_bytes_unref(sent);
+	}
+
+	if (error != NULL) {
+		Rehearsal *r = find(pipe->daemon, pipe->rehearsal_id);
+
+		/* The relay is gone: everything waiting is told, the pipe goes. */
+		g_message("rehearsal: the %s relay of %s took no more: %s",
+		          pipe->connector, pipe->copy, error->message);
+		if (r != NULL)
+			g_hash_table_remove(r->pipes, pipe->key);
+		return;
+	}
+
+	pipe_write_next(pipe);
+}
+
+/* Starts writing the head of the outbox, unless a write is under way. */
+static void
+pipe_write_next(Pipe *pipe)
+{
+	GBytes *next;
+	gsize length;
+	gconstpointer bytes;
+
+	if (pipe->writing || (next = g_queue_peek_head(&pipe->outbox)) == NULL)
+		return;
+
+	pipe->writing = TRUE;
+	bytes = g_bytes_get_data(next, &length);
+	g_output_stream_write_all_async(pipe->to_server, bytes, length,
+	                                G_PRIORITY_DEFAULT, pipe->cancellable,
+	                                on_pipe_written, pipe);
+}
+
+/*
+ * Queues one line for the relay and returns at once.  It used to be
+ * written with g_output_stream_write_all() on the loop: a relay that
+ * stopped reading filled the 64 KiB pipe and the whole daemon stopped
+ * with it (VENTURE #750, the shape of #607).
+ */
+static gboolean
+pipe_send(Pipe *pipe, const gchar *line, GError **error)
+{
+	gsize length = strlen(line);
+	gchar *framed;
+
+	if (pipe->outbox_bytes + length + 1 > PIPE_OUTBOX_MAX) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "the %s relay is not reading what it is sent", pipe->connector);
+		return FALSE;
+	}
+
+	framed = g_malloc(length + 1);
+	memcpy(framed, line, length);
+	framed[length] = '\n';
+	g_queue_push_tail(&pipe->outbox, g_bytes_new_take(framed, length + 1));
+	pipe->outbox_bytes += length + 1;
+	pipe_write_next(pipe);
+	return TRUE;
 }
 
 /* Whether @connector is one of the live agent's, for its copy. */
@@ -3358,15 +3734,9 @@ handle_connector(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 	object = json_node_get_object(message);
 	line = json_to_string(message, FALSE);
 
-	if (!g_output_stream_write_all(pipe->to_server, line, strlen(line), NULL,
-	                               NULL, &error) ||
-	    !g_output_stream_write_all(pipe->to_server, "\n", 1, NULL, NULL,
-	                               &error) ||
-	    !g_output_stream_flush(pipe->to_server, NULL, &error)) {
-		g_hash_table_remove(r->pipes, pipe->key);
+	if (!pipe_send(pipe, line, &error))
 		return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
 		                           error->message);
-	}
 
 	/* A notification has no answer: said so at once. */
 	if (!json_object_has_member(object, "id")) {
@@ -4043,6 +4413,9 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 		return;
 	}
 
+	/* Reports already on their way are written first: they read copies. */
+	diffs_wait(self);
+
 	/*
 	 * Every running one ends with the daemon, its report written; and
 	 * every copy goes now, not on an idle that will never run.
@@ -4052,7 +4425,8 @@ clawt_daemon_rehearsal_teardown(ClawtDaemon *self)
 		Rehearsal *r = l->data;
 
 		if (rehearsal_is_running(r))
-			rehearsal_finish(self, r, "cancelled", "the daemon stopped");
+			rehearsal_finish_full(self, r, "cancelled", "the daemon stopped",
+			                      TRUE);
 
 		g_hash_table_remove_all(r->pipes);
 		while (r->copies->len > 0)

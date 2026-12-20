@@ -12,13 +12,44 @@
  * tests do: no network, no service, no key.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-store-writer.h"
 
+#include <dlfcn.h>
 #include <glib/gstdio.h>
 #include <string.h>
+
+/*
+ * A slow disk for one file name: rename(2) onto a path ending in
+ * @slow_name sleeps first.  Every atomic write ends in that rename, so a
+ * write made on the loop holds it for the delay.
+ */
+static gchar *slow_name;
+static gint slow_ms;
+static gint slowed;
+
+int
+rename(const char *from, const char *to)
+{
+	static int (*real_rename)(const char *, const char *) = NULL;
+	gint delay = g_atomic_int_get(&slow_ms);
+
+	if (real_rename == NULL)
+		real_rename = (int (*)(const char *, const char *))
+			dlsym(RTLD_NEXT, "rename");
+	if (delay > 0 && to != NULL && slow_name != NULL &&
+	    g_str_has_suffix(to, slow_name)) {
+		g_atomic_int_inc(&slowed);
+		g_usleep((gulong)delay * 1000);
+	}
+	return real_rename(from, to);
+}
 
 /* A 1x1 PNG, as PixelLab answers a picture: inline, as a data URL. */
 #define PNG_B64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
@@ -711,6 +742,64 @@ test_newest_id(void)
 	teardown(&fixture);
 }
 
+static gboolean
+note_tick(gpointer data)
+{
+	gint64 *last_and_gap = data;
+	gint64 now = g_get_monotonic_time();
+
+	if (now - last_and_gap[0] > last_and_gap[1])
+		last_and_gap[1] = now - last_and_gap[0];
+	last_and_gap[0] = now;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * VENTURE #772: a result was written with clawt_write_file_atomic() on
+ * the daemon's loop -- up to 200 MB of it.  With its rename held for
+ * 400 ms, a 20 ms timer keeps firing while the result is saved, and the
+ * file is still there when the call answers.
+ *
+ * clawt-test: serial /media/daemon/result-saved-off-the-loop
+ * Its bound is on wall-clock time.
+ */
+static void
+test_result_saved_off_the_loop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *text = NULL;
+	gint64 last_and_gap[2] = { 0, 0 };
+	GSource *tick;
+
+	setup(&fixture, "    policy:\n      rules: [\"clawtilla_pixellab_*=allow\"]\n");
+
+	slow_name = g_strdup("/image.png");
+	g_atomic_int_set(&slow_ms, 400);
+	tick = g_timeout_source_new(20);
+	g_source_set_callback(tick, note_tick, last_and_gap, NULL);
+	g_source_attach(tick, fixture.context);
+	last_and_gap[0] = g_get_monotonic_time();
+
+	response = call_async(&fixture, "alpha", "clawtilla_pixellab_generate",
+	                      "{\"operation\":\"image\",\"prompt\":\"a slow desk\"}");
+	/* the stretch since the last tick counts too: none at all is a stall */
+	note_tick(last_and_gap);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	g_atomic_int_set(&slow_ms, 0);
+	g_clear_pointer(&slow_name, g_free);
+
+	text = response_text(response);
+	g_assert_nonnull(strstr(text, "image.png"));
+	g_test_message("longest gap %" G_GINT64_FORMAT " us, %d writes slowed",
+	               last_and_gap[1], g_atomic_int_get(&slowed));
+	g_assert_cmpint(g_atomic_int_get(&slowed), >, 0);
+	g_assert_cmpint(last_and_gap[1], <, 250 * 1000);
+
+	teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -728,6 +817,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/media/daemon/asks-by-default", test_asks_by_default);
 	g_test_add_func("/media/daemon/paid-tools-say-they-wait", test_paid_tools_say_they_wait);
 	g_test_add_func("/media/daemon/generate-saves", test_generate_saves);
+	g_test_add_func("/media/daemon/result-saved-off-the-loop",
+	                test_result_saved_off_the_loop);
 	g_test_add_func("/media/daemon/job-is-its-own", test_job_is_its_own);
 	g_test_add_func("/media/daemon/images-stay-inside", test_images_stay_inside);
 	g_test_add_func("/media/daemon/newest-id", test_newest_id);
