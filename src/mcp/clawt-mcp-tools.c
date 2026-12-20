@@ -6453,6 +6453,9 @@ response_text(const gchar *text)
 /* The computer's file tools (VENTURE #431); defined with them below. */
 static gboolean is_computer_file_tool(const gchar *tool);
 
+/* Another fleet's words, fenced (VENTURE #862); defined with recall. */
+static gchar *quoted_body(const gchar *sender, const gchar *body);
+
 static JsonNode *
 make_response(JsonNode *request_id, const gchar *text, gboolean is_error)
 {
@@ -13152,13 +13155,18 @@ tool_mailbox_list(ClawtMcpTools *self, const gchar *agent_id,
 
     for (i = 0; i < items->len; i++) {
         ClawtMailboxItem *item = g_ptr_array_index(items, i);
+        g_autofree gchar *body =
+            clawt_mailbox_item_get_composed(item)
+                ? g_strdup(clawt_mailbox_item_get_body(item))
+                : quoted_body(clawt_mailbox_item_get_from(item),
+                              clawt_mailbox_item_get_body(item));
 
         g_string_append_printf(out, "%s from %s [%s]: %s\n",
                                clawt_mailbox_item_get_id(item),
                                clawt_mailbox_item_get_from(item),
                                clawt_enum_to_nick(CLAWT_TYPE_PRIORITY,
                                    clawt_mailbox_item_get_priority(item)),
-                               clawt_mailbox_item_get_body(item));
+                               body);
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
@@ -13961,6 +13969,28 @@ rooms_visible_to(ClawtMcpTools *self, const gchar *agent_id)
 }
 
 /*
+ * Somebody's words as a listing quotes them (VENTURE #862).  Every tool's
+ * answer has its `[clawtilla]` markers escaped by response_text(), but
+ * another fleet's words are owed more than that: the federation rule is
+ * that remote text reaches an agent only inside clawt_fed_fence(), and
+ * room history, recall and the mailbox handed a `fed:` room's and a
+ * shared room's raw text over unfenced.  Keyed on the sender, not the
+ * room, because a shared room records remote words under its own id.
+ */
+static gchar *
+quoted_body(const gchar *sender, const gchar *body)
+{
+    g_autofree gchar *label = NULL;
+
+    if (sender == NULL || !g_str_has_prefix(sender, "fleet:"))
+        return g_strdup(body != NULL ? body : "");
+
+    label = clawt_fed_sender_label(sender);
+
+    return clawt_fed_fence(label, body);
+}
+
+/*
  * What a recall found, as the agent reads it.  @rooms is what was
  * searched, so an empty answer can say why it is empty.
  */
@@ -13992,6 +14022,7 @@ recall_text(GPtrArray *hits, const gchar * const *rooms)
         ClawtTranscriptHit *hit = g_ptr_array_index(hits, i);
         g_autoptr(GDateTime) when = NULL;
         g_autofree gchar *stamp = NULL;
+        g_autofree gchar *body = quoted_body(hit->sender_id, hit->body);
 
         when = g_date_time_new_from_unix_local(hit->timestamp);
         stamp = (when != NULL) ? g_date_time_format(when, "%Y-%m-%d %H:%M")
@@ -14001,7 +14032,7 @@ recall_text(GPtrArray *hits, const gchar * const *rooms)
                                stamp != NULL ? stamp : "?",
                                hit->sender_name != NULL
                                ? hit->sender_name : hit->sender_id,
-                               hit->room_id, hit->body);
+                               hit->room_id, body);
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
@@ -14564,11 +14595,14 @@ tool_room_history(ClawtMcpTools *self, const gchar *agent_id,
         ClawtMessage *message = g_ptr_array_index(history, i);
         g_autofree gchar *reactions =
             clawt_reaction_summary(clawt_message_get_reactions(message));
+        g_autofree gchar *body =
+            quoted_body(clawt_message_get_sender_id(message),
+                        clawt_message_get_body(message));
 
         g_string_append_printf(out, "[%s] %s: %s\n",
                                clawt_message_get_id(message),
                                clawt_message_get_sender_id(message),
-                               clawt_message_get_body(message));
+                               body);
         if (reactions != NULL)
             g_string_append_printf(out, "    reactions: %s\n", reactions);
     }
@@ -14614,13 +14648,27 @@ tool_mailbox_read(ClawtMcpTools *self, const gchar *agent_id,
                                message_id);
     }
 
-    return g_strdup_printf("From %s%s%s:\n\n%s",
-                           clawt_mailbox_item_get_from(item),
-                           clawt_mailbox_item_get_room(item) != NULL
-                               ? " in " : "",
-                           clawt_mailbox_item_get_room(item) != NULL
-                               ? clawt_mailbox_item_get_room(item) : "",
-                           clawt_mailbox_item_get_body(item));
+    /*
+     * The body as a delivery hands it over, not as it was stored: a
+     * composed notice keeps its own lines, and anybody else's words are
+     * escaped and, for another fleet, fenced (VENTURE #862).
+     */
+    {
+        g_autofree gchar *delivered =
+            clawt_mailbox_item_dup_delivered_body(item);
+        g_autofree gchar *body =
+            clawt_mailbox_item_get_composed(item)
+                ? g_strdup(delivered)
+                : quoted_body(clawt_mailbox_item_get_from(item), delivered);
+
+        return g_strdup_printf("From %s%s%s:\n\n%s",
+                               clawt_mailbox_item_get_from(item),
+                               clawt_mailbox_item_get_room(item) != NULL
+                                   ? " in " : "",
+                               clawt_mailbox_item_get_room(item) != NULL
+                                   ? clawt_mailbox_item_get_room(item) : "",
+                               body);
+    }
 }
 
 static gchar *
