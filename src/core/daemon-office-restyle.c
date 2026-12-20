@@ -606,6 +606,90 @@ step_trouble(
 	step_next(run);
 }
 
+/* One fetched part, written on a worker (VENTURE #772). */
+typedef struct {
+	Run    *run;
+	gchar  *path;
+	gchar  *dir;
+	GBytes *bytes;
+} PartSave;
+
+static void
+part_save_free(gpointer data)
+{
+	PartSave *save = data;
+
+	g_free(save->path);
+	g_free(save->dir);
+	g_bytes_unref(save->bytes);
+	g_free(save);
+}
+
+static void
+part_save_thread(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+	PartSave *save = data;
+	GError *error = NULL;
+	gsize size = 0;
+	gconstpointer bytes = g_bytes_get_data(save->bytes, &size);
+
+	(void)source;
+	(void)cancellable;
+
+	if (g_mkdir_with_parents(save->dir, 0700) != 0) {
+		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                        "could not make %s: %s", save->dir,
+		                        g_strerror(errno));
+		return;
+	}
+	if (!clawt_write_file_atomic(save->path, bytes, (gssize)size, 0600, FALSE,
+	                             &error)) {
+		g_task_return_error(task, error);
+		return;
+	}
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_part_saved(GObject *source, GAsyncResult *result, gpointer data)
+{
+	PartSave *save = g_task_get_task_data(G_TASK(result));
+	Run *run = save->run;
+	JsonObject *step = json_array_get_object_element(run->steps, run->at);
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+	(void)data;
+
+	if (!g_task_propagate_boolean(G_TASK(result), &error)) {
+		step_trouble(run, step, "not saved", error);
+		return;
+	}
+
+	g_clear_object(&run->client);
+	run->at++;
+	step_next(run);
+}
+
+static void
+part_save_start(Run *run, const gchar *path, const gchar *dir, GBytes *bytes)
+{
+	g_autoptr(GTask) task = NULL;
+	PartSave *save = g_new0(PartSave, 1);
+
+	save->run = run;
+	save->path = g_strdup(path);
+	save->dir = g_strdup(dir);
+	save->bytes = g_bytes_ref(bytes);
+
+	g_main_context_push_thread_default(run->self->main_context);
+	task = g_task_new(NULL, NULL, on_part_saved, NULL);
+	g_main_context_pop_thread_default(run->self->main_context);
+	g_task_set_task_data(task, save, part_save_free);
+	g_task_run_in_thread(task, part_save_thread);
+}
+
 static void
 on_part_fetched(
 	GObject      *source,
@@ -628,15 +712,9 @@ on_part_fetched(
 		return;
 	}
 	data_ptr = g_bytes_get_data(bytes, &size);
-	if (g_mkdir_with_parents(dir, 0700) != 0 ||
-	    !clawt_write_file_atomic(path, data_ptr, (gssize)size, 0600, FALSE, &error)) {
-		step_trouble(run, step, "not saved", error);
-		return;
-	}
-
-	g_clear_object(&run->client);
-	run->at++;
-	step_next(run);
+	(void)data_ptr;
+	(void)size;
+	part_save_start(run, path, dir, bytes);
 }
 
 static void
@@ -830,8 +908,8 @@ add_asset(
  * provenance and manifest replaced, in a hidden directory renamed into
  * place once it loads and every checksum holds.
  */
-static void
-assemble(
+static gchar *
+assemble_work(
 	Run *run
 ){
 	ClawtDaemon *self = run->self;
@@ -897,9 +975,7 @@ assemble(
 	if (g_hash_table_size(drawn) == 0 && json_object_get_size(models) == 0) {
 		body = g_strdup_printf("The office world '%s' was not made: nothing was "
 		                       "drawn (%s).", run->name, run->trouble->str);
-		tell(run, body);
-		run_free(run);
-		return;
+		return g_steal_pointer(&body);
 	}
 
 	/* the base, copied whole, so files the restyle does not touch come too */
@@ -1068,17 +1144,52 @@ assemble(
 	                       json_object_get_size(models) == 1 ? "" : "s", run->style,
 	                       run->trouble->len > 0 ? ". Left as they were: " : "",
 	                       run->trouble->str, run->name);
-	tell(run, body);
-	run_free(run);
-	return;
+	return g_steal_pointer(&body);
 
 failed:
 	clawt_remove_tree(tmp, worlds, NULL);
 	body = g_strdup_printf("The office world '%s' was not made: %s. The parts made "
 	                       "so far are kept; asking again picks up from them.",
 	                       run->name, error != NULL ? error->message : "unknown");
+	return g_steal_pointer(&body);
+}
+
+/*
+ * The world put together on a worker: the base copied whole, the sheets
+ * built, every file written -- seconds of file work that held the
+ * daemon's loop (VENTURE #772).  What it made is told on the loop.
+ */
+static void
+assemble_thread(GTask *task, gpointer source, gpointer data,
+                GCancellable *cancellable)
+{
+	(void)source;
+	(void)cancellable;
+	g_task_return_pointer(task, assemble_work(data), g_free);
+}
+
+static void
+on_assembled(GObject *source, GAsyncResult *result, gpointer data)
+{
+	Run *run = data;
+	g_autofree gchar *body = g_task_propagate_pointer(G_TASK(result), NULL);
+
+	(void)source;
 	tell(run, body);
 	run_free(run);
+}
+
+static void
+assemble(
+	Run *run
+){
+	g_autoptr(GTask) task = NULL;
+
+	g_main_context_push_thread_default(run->self->main_context);
+	task = g_task_new(NULL, NULL, on_assembled, run);
+	g_main_context_pop_thread_default(run->self->main_context);
+	g_task_set_task_data(task, run, NULL);
+	g_task_run_in_thread(task, assemble_thread);
 }
 
 void
