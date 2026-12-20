@@ -140,6 +140,8 @@ typedef gint64 (*ClawtLinkServerClockFunc)(gpointer user_data);
  * A connection that has not sent control.hello by then is closed.
  * Keepalives reach identified links only, so without this a connection
  * that never said hello was held for as long as its peer kept it open.
+ *
+ * Since: 0.96.0
  */
 void clawt_link_server_set_hello_timeout(ClawtLinkServer *self,
                                          guint            timeout_ms);

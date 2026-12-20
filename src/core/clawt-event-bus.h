@@ -128,6 +128,8 @@ GPtrArray *clawt_event_bus_replay(ClawtEventBus *self,
  * keeps both and is told it did not resume when the epoch has changed.
  *
  * Returns: (transfer none): the epoch
+ *
+ * Since: 0.96.0
  */
 const gchar *clawt_event_bus_get_epoch(ClawtEventBus *self);
 

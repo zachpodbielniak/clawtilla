@@ -416,6 +416,8 @@ gboolean clawt_sandbox_path_is_allowed(ClawtSandbox *self,
  * directory a command runs in when it names none.
  *
  * Returns: (transfer none) (nullable): the root, or %NULL for none
+ *
+ * Since: 0.96.0
  */
 const gchar *clawt_sandbox_get_root(ClawtSandbox *self);
 
@@ -436,6 +438,8 @@ const gchar *clawt_sandbox_get_root(ClawtSandbox *self);
  * wrong mode (VENTURE #753).
  *
  * Returns: %TRUE if @path is reachable at all
+ *
+ * Since: 0.96.0
  */
 gboolean clawt_sandbox_path_grant(ClawtSandbox *self,
                                   const gchar  *path,

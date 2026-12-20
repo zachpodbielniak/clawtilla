@@ -129,7 +129,7 @@ gboolean clawt_trigger_store_finish_post(ClawtTriggerStore *self,
  *
  * How many refusal receipts one trigger keeps a minute.  Refusals do not
  * count against the delivery rate, so this is what bounds them (since
- * 0.95.3).
+ * 0.96.0).
  */
 #define CLAWT_TRIGGER_REFUSALS_KEPT (60)
 

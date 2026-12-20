@@ -4247,7 +4247,7 @@ clawt_mailbox_class_init(ClawtMailboxClass *klass)
      * that made the item pending, so a handler may drain.  The router
      * drains the agent on it.
      *
-     * Since: 0.95.3
+     * Since: 0.96.0
      */
     signals[SIGNAL_ITEMS_DUE] =
         g_signal_new("items-due", CLAWT_TYPE_MAILBOX, G_SIGNAL_RUN_LAST,

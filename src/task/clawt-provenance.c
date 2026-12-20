@@ -74,7 +74,7 @@ static const gchar *const SCHEMA =
     ");"
     "CREATE INDEX IF NOT EXISTS commits_recorded ON commits(recorded);"
     /*
-     * The highest step id ever written (0.95.3).  `steps` is not
+     * The highest step id ever written (0.96.0).  `steps` is not
      * AUTOINCREMENT, so once a prune took every row the next id was 1
      * again, and a client paging by id read new steps as old ones
      * (VENTURE #829).

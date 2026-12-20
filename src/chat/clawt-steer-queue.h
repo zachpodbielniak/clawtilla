@@ -126,7 +126,7 @@ gchar *clawt_steer_queue_drain(ClawtSteerQueue  *self,
  * Returns: (transfer full) (nullable): the joined text, or %NULL when
  *   nothing is held there
  *
- * Since: 0.95.3
+ * Since: 0.96.0
  */
 gchar *clawt_steer_queue_drain_thread(ClawtSteerQueue *self,
                                       const gchar     *agent_id,

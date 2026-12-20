@@ -973,7 +973,7 @@ was.  A dropped receipt keeps the event, so ~trigger replay <n> --run~
 can run it by hand once there is room.
 
 The rate limit's 429 does not take the delivery id either (since
-0.95.3, VENTURE #757): a catch-up page past the limit lost every event
+0.96.0, VENTURE #757): a catch-up page past the limit lost every event
 after the sixtieth, each retry answered "already had that one".  And
 the limit counts what was taken in, not what knocked: a =refused=
 receipt -- a request that did not authenticate, or one already told to
@@ -1341,7 +1341,7 @@ And two that answer 429 rather than 200:
   list~ for the tasks that never ended.  A fan-out reserves a slot for
   every agent before it starts any, so a trigger naming more agents
   than =max_pending= could never run; it is a configuration error,
-  refused at ~config check~ and answered 503 (since 0.95.3).  And the
+  refused at ~config check~ and answered 503 (since 0.96.0).  And the
   reservations a daemon that stopped mid-fan-out left behind are
   settled when the store opens, so they no longer hold their slots
   until the seven-day prune (VENTURE #780).  A batch none of whose

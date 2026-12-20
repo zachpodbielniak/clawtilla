@@ -3372,7 +3372,7 @@ conversation releases what you typed there, even while the agent is
 still working in a peer's.  It used to wait for the agent's last turn
 anywhere, and the next message you typed -- not held, since your
 conversation was idle -- went straight in and was answered first
-(since 0.95.3, VENTURE #769).  For the same reason a message is held
+(since 0.96.0, VENTURE #769).  For the same reason a message is held
 behind one already held for its conversation, whatever the conversation
 is doing.  In agent mode every room is one session, and the agent's
 last turn is still the edge.
@@ -3536,7 +3536,7 @@ get.
 
 The notice closes with the same assignment text a delegation of that
 task carries (~clawt_task_assignment_guidance_for()~): the project's
-brief, the checkout paragraph and the contract.  Until 0.95.3 it carried
+brief, the checkout paragraph and the contract.  Until 0.96.0 it carried
 the contract alone (VENTURE #781), so the new owner of a project task
 with a checkout was told neither what the work was for nor where to do
 it.

@@ -106,7 +106,7 @@ clawt_secret_ref_resolve(ClawtSecretRef  *self,
  * whole of it (VENTURE #771).  The caller pushes the context it wants
  * the answer on.
  *
- * Since: 0.95
+ * Since: 0.96.0
  */
 void
 clawt_secret_ref_resolve_async(ClawtSecretRef      *self,
@@ -123,7 +123,7 @@ clawt_secret_ref_resolve_async(ClawtSecretRef      *self,
  *
  * Returns: (transfer full) (nullable): the secret, or %NULL on error
  *
- * Since: 0.95
+ * Since: 0.96.0
  */
 gchar *
 clawt_secret_ref_resolve_finish(GAsyncResult  *result,

@@ -692,7 +692,7 @@ on_condition_probed(
 	 */
 	/*
 	 * What this look observed is what the next one compares with.
-	 * Passing NULL every time, as this did until 0.95.3, meant every
+	 * Passing NULL every time, as this did until 0.96.0, meant every
 	 * look was the first: `changed`, `for: N`, an agent's `minutes`,
 	 * an event or a git ref that moved never held, and the wait ran
 	 * until it expired (VENTURE #779).

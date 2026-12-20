@@ -2285,7 +2285,7 @@ An agent's id is in a lot of places: its workspace directory, its state director
 - the state directory (mailbox, sessions, memories, rendered config), its own exchange directory (=<exchange>/<id>=, since 0.92.1) and the workspace, when the workspace is where clawtilla put it.  A =workspace:= you set yourself stays where you set it;
 - the rooms whose id carries the agent -- =dm:=, =session:= and =inbox:= -- under their new ids, with each transcript line's =room= and the agent's own =sender= rewritten; in every other room it is a member under the new id;
 - every task that names it -- asked for, assigned, reviewing, waiting on, its owner history -- finished ones included, since the same agent did that work; and its named sessions in ~sessions.db~;
-- its pending waits (since 0.95.3, VENTURE #785), with the room each one's notice goes to renamed the same way.  Before, they stayed under the old id and were dropped at their next look as an agent that no longer existed, telling nobody.
+- its pending waits (since 0.96.0, VENTURE #785), with the room each one's notice goes to renamed the same way.  Before, they stayed under the old id and were dropped at their next look as an agent that no longer existed, telling nobody.
 
 The files move on the daemon's store writer, after anything still queued for those transcripts and after every render of the agent's files already queued; no new render is queued for it until the rename is done, so nothing writes into the old workspace after it has moved.  The request is answered when they have: the daemon never waits on the disk.  A step that fails undoes the ones before it, and nothing is moved over anything already there.
 

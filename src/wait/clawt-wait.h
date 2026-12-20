@@ -181,7 +181,7 @@ typedef struct _ClawtWait ClawtWait;
  * @prior: (nullable): for %CLAWT_WAIT_CONDITION, the leaf observations
  *   the last look returned, as JSON text, handed to the next look --
  *   what `changed`, `for` and an agent's `minutes` compare against
- *   (since 0.95.3)
+ *   (since 0.96.0)
  * @prior_changed: the last look changed @prior, so the record is
  *   written even when what it saw did not change; not stored
  * @created_at: when it was set, in µs since the epoch

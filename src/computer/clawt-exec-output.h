@@ -32,12 +32,16 @@ typedef struct _ClawtExecOutput ClawtExecOutput;
  * @limit: the bytes kept; 0 keeps everything
  *
  * Returns: (transfer full): an empty accumulator
+ *
+ * Since: 0.96.0
  */
 ClawtExecOutput *clawt_exec_output_new(gsize limit);
 
 /*
  * clawt_exec_output_free:
  * @self: (nullable): the accumulator
+ *
+ * Since: 0.96.0
  */
 void clawt_exec_output_free(ClawtExecOutput *self);
 
@@ -48,6 +52,8 @@ void clawt_exec_output_free(ClawtExecOutput *self);
  * @length: how many
  *
  * Keeps what fits under the limit, counts all of it.
+ *
+ * Since: 0.96.0
  */
 void clawt_exec_output_append(ClawtExecOutput *self,
                               const void      *data,
@@ -58,6 +64,8 @@ void clawt_exec_output_append(ClawtExecOutput *self,
  * @self: the accumulator
  *
  * Returns: every byte appended, kept or not
+ *
+ * Since: 0.96.0
  */
 guint64 clawt_exec_output_get_produced(ClawtExecOutput *self);
 
@@ -74,6 +82,8 @@ guint64 clawt_exec_output_get_produced(ClawtExecOutput *self);
  *
  * Returns: (transfer full) (nullable): the text, or %NULL when what was
  *   kept is not valid UTF-8 (and @which was given)
+ *
+ * Since: 0.96.0
  */
 gchar *clawt_exec_output_finish(ClawtExecOutput  *self,
                                 const gchar      *which,
@@ -107,6 +117,8 @@ gchar *clawt_exec_output_finish(ClawtExecOutput  *self,
  * Returns: %TRUE if it ran and exited; %FALSE with %CLAWT_ERROR_TIMEOUT
  *   at the deadline, %G_IO_ERROR_CANCELLED when cancelled, or another
  *   error if it could not be started or wrote invalid UTF-8
+ *
+ * Since: 0.96.0
  */
 gboolean clawt_exec_run(const gchar * const  *argv,
                         const gchar * const  *envp,

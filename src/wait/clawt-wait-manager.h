@@ -272,7 +272,7 @@ clawt_wait_manager_drop_agent(
  *
  * Returns: how many were moved
  *
- * Since: 0.95.3
+ * Since: 0.96.0
  */
 guint
 clawt_wait_manager_rename_agent(

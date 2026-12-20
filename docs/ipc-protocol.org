@@ -351,7 +351,7 @@ The id is checked by =clawt_attachment_path()= before any file is opened: ~../x.
 ~decisions~ and an ~open~ count. ~decision.answer~ takes ~decision~ and
 a free-text ~answer~; ~decision.dismiss~ takes ~decision~, and refuses
 one that is no longer open with =FAILED= and the sentence saying how it
-was settled, the way a second answer is (since 0.95.3, VENTURE #783:
+was settled, the way a second answer is (since 0.96.0, VENTURE #783:
 before, a stale view dismissed an answered decision, announced a second
 settle and released a turn hold another question held).
 ~decision.delete~ takes ~decision~ and answers with ~deleted~ (the id):
@@ -1022,7 +1022,7 @@ never created this" is a thing people say about directories they later
 want back.  It refuses an id the configuration still has, naming
 ~agent.remove~ instead.
 
-~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.95.3), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
+~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
 
 ~agent.import~ (~id~, ~from~, ~mode~, ~keep_git~) adopts an existing
 workspace and answers with ~id~, ~workspace~, ~files~, ~mode~ and

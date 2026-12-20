@@ -1260,7 +1260,7 @@ clawt_wait_from_json(
 		wait->condition = json_generator_to_data(generator, NULL);
 	}
 
-	/* absent before 0.95.3, which is a first look */
+	/* absent before 0.96.0, which is a first look */
 	wait->prior = dup_member(object, "prior");
 
 	wait->created_at = int_member(object, "created_at");

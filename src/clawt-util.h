@@ -370,6 +370,8 @@ gboolean clawt_check_socket_path(const gchar *path, GError **error);
  * Returns: %TRUE when nothing stale is left at @path; %FALSE with
  *   %CLAWT_ERROR_ALREADY_EXISTS when something is listening on it, or
  *   another error when it could not be removed
+ *
+ * Since: 0.96.0
  */
 gboolean clawt_remove_stale_socket(const gchar *path, GError **error);
 

@@ -524,6 +524,8 @@ void clawt_ipc_server_set_write_timeout(ClawtIpcServer *self,
  * reached the one that has waited longest is closed to admit the next --
  * so a flood cannot keep a real client, which says hello at once, out.  A unix connection is authenticated by
  * the socket's permissions and is never counted.
+ *
+ * Since: 0.96.0
  */
 void clawt_ipc_server_set_admission(ClawtIpcServer *self,
                                     guint           hello_timeout_ms,

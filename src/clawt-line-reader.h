@@ -40,6 +40,8 @@ typedef struct _ClawtLineReader ClawtLineReader;
  * @CLAWT_LINE_READER_TOO_LONG: a line passed the limit and was dropped.
  *   When it had no newline yet the reader skips everything up to the next
  *   one; a caller that cannot carry on closes the connection instead.
+ *
+ * Since: 0.96.0
  */
 typedef enum {
     CLAWT_LINE_READER_MORE,
@@ -52,6 +54,8 @@ typedef enum {
  * @max_line: the longest line accepted, in bytes, without its newline
  *
  * Returns: (transfer full): an empty reader
+ *
+ * Since: 0.96.0
  */
 ClawtLineReader *clawt_line_reader_new(gsize max_line);
 
@@ -60,6 +64,8 @@ ClawtLineReader *clawt_line_reader_new(gsize max_line);
  * @self: (nullable): the reader
  *
  * Wipes what it still holds and frees it.
+ *
+ * Since: 0.96.0
  */
 void clawt_line_reader_free(ClawtLineReader *self);
 
@@ -71,6 +77,8 @@ void clawt_line_reader_free(ClawtLineReader *self);
  *
  * Takes bytes on.  While skipping the rest of an over-long line, bytes up
  * to and including its newline are dropped here.
+ *
+ * Since: 0.96.0
  */
 void clawt_line_reader_append(ClawtLineReader *self,
                               const void      *data,
@@ -88,6 +96,8 @@ void clawt_line_reader_append(ClawtLineReader *self,
  * %CLAWT_LINE_READER_MORE after every append.
  *
  * Returns: what was found
+ *
+ * Since: 0.96.0
  */
 ClawtLineReaderResult clawt_line_reader_next(ClawtLineReader  *self,
                                              gchar           **line,
@@ -98,6 +108,8 @@ ClawtLineReaderResult clawt_line_reader_next(ClawtLineReader  *self,
  * @self: the reader
  *
  * Returns: the bytes held that are not yet part of a returned line
+ *
+ * Since: 0.96.0
  */
 gsize clawt_line_reader_held(ClawtLineReader *self);
 

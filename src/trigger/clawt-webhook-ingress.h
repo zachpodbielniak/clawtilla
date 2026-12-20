@@ -137,7 +137,7 @@ typedef gchar *(*ClawtWebhookDeliverFunc)(const gchar  *endpoint,
  * and ends with clawt_webhook_ingress_answer().  For a receiver whose
  * checks wait -- a trigger secret that is a command (VENTURE #771).
  *
- * Since: 0.95
+ * Since: 0.96.0
  */
 typedef void (*ClawtWebhookDeliverAsyncFunc)(const gchar *endpoint,
                                              GHashTable  *headers,
@@ -233,7 +233,7 @@ void clawt_webhook_ingress_set_deliver_func(ClawtWebhookIngress     *self,
  * When set, a delivery is paused and handed here instead of the
  * #ClawtWebhookDeliverFunc.
  *
- * Since: 0.95
+ * Since: 0.96.0
  */
 void clawt_webhook_ingress_set_deliver_async_func(ClawtWebhookIngress          *self,
                                                   ClawtWebhookDeliverAsyncFunc  func,
@@ -247,7 +247,7 @@ void clawt_webhook_ingress_set_deliver_async_func(ClawtWebhookIngress          *
  *
  * Answers, unpauses and releases @message.
  *
- * Since: 0.95
+ * Since: 0.96.0
  */
 void clawt_webhook_ingress_answer(gpointer     message,
                                   guint        status,
