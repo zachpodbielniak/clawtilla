@@ -727,12 +727,27 @@ agentmail_send_async(
 
 /* ── poll ────────────────────────────────────────────────────────── */
 
+/*
+ * A cursor that says a poll ran out of pages before it reached the last
+ * one.  AgentMail lists newest first, so the messages between the page
+ * budget's end and the old cursor were never returned by any later poll
+ * either -- each starts again from the newest -- and the cursor had
+ * already moved past them: an arrival beyond the 250th was lost for good
+ * (VENTURE #907 item 1).  The resume cursor keeps the page token and
+ * both ends of the gap, and the next poll pages on from there.
+ *
+ *   resume <TAB> newest seen <TAB> old cursor <TAB> page token
+ */
+#define RESUME_PREFIX "resume\t"
+
 typedef struct {
 	gint64     since;    /* the cursor: newest arrival already seen */
 	gint64     newest;   /* the newest seen this poll */
 	gboolean   first;    /* no cursor: only establish one */
 	guint      pages;
 	GPtrArray *found;    /* newer than @since, newest first */
+	gchar     *resume;   /* the page token a resumed poll starts from */
+	gchar     *next;     /* the token to resume from, when cut short */
 } PollCall;
 
 static void
@@ -742,6 +757,8 @@ poll_call_free(
 	PollCall *call = data;
 
 	g_clear_pointer(&call->found, g_ptr_array_unref);
+	g_free(call->resume);
+	g_free(call->next);
 	g_free(call);
 }
 
@@ -756,6 +773,7 @@ poll_return(
 	GPtrArray *arrivals = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_inbox_message_unref);
 	gint64 cursor = MAX(call->newest, call->since);
+	gchar *text;
 	guint i;
 
 	if (cursor <= 0)
@@ -765,8 +783,16 @@ poll_return(
 		g_ptr_array_add(arrivals,
 		                clawt_inbox_message_ref(g_ptr_array_index(call->found, i - 1)));
 
-	clawt_inbox_backend_return_listing(g_object_ref(task), arrivals,
-	                                   clawt_inbox_time_to_iso8601(cursor));
+	if (call->next != NULL) {
+		g_autofree gchar *newest = clawt_inbox_time_to_iso8601(cursor);
+		g_autofree gchar *since = clawt_inbox_time_to_iso8601(call->since);
+
+		text = g_strconcat(RESUME_PREFIX, newest, "\t", since, "\t",
+		                   call->next, NULL);
+	} else
+		text = clawt_inbox_time_to_iso8601(cursor);
+
+	clawt_inbox_backend_return_listing(g_object_ref(task), arrivals, text);
 	g_object_unref(task);
 }
 
@@ -784,12 +810,26 @@ on_poll_page(
 	g_autoptr(GPtrArray) page = NULL;
 	g_autofree gchar *token = NULL;
 	gboolean reached_old = FALSE;
+	guint status = 0;
 	guint i;
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = clawt_inbox_http_json_finish(result, &status, &error);
 	if (root == NULL) {
+		/*
+		 * A page token the service no longer honours ends the resume
+		 * rather than failing every poll after it: the gap is given up,
+		 * said once, and polling goes on from the newest seen.
+		 */
+		if (call->resume != NULL && call->pages == 0 &&
+		    status >= 400 && status < 500) {
+			g_warning("inbox %s: could not page on from where the last "
+			          "poll stopped (%s); messages in that gap are not "
+			          "woken for", self->address, error->message);
+			poll_return(task);
+			return;
+		}
 		g_task_return_error(task, g_steal_pointer(&error));
 		g_object_unref(task);
 		return;
@@ -820,10 +860,13 @@ on_poll_page(
 	}
 
 	token = next_token_of(root);
-	if (!call->first && !reached_old && token != NULL &&
-	    call->pages < POLL_MAX_PAGES) {
-		poll_page(task, token);
-		return;
+	if (!call->first && !reached_old && token != NULL) {
+		if (call->pages < POLL_MAX_PAGES) {
+			poll_page(task, token);
+			return;
+		}
+		/* out of pages with the old cursor not reached: resume next time */
+		call->next = g_steal_pointer(&token);
 	}
 
 	poll_return(task);
@@ -863,11 +906,32 @@ agentmail_poll_async(
 	GTask *task = g_task_new(self, cancellable, callback, user_data);
 	PollCall *call = g_new0(PollCall, 1);
 
-	call->since = clawt_inbox_time_from_iso8601(cursor);
-	call->first = cursor == NULL || call->since <= 0;
 	call->found = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_inbox_message_unref);
 	g_task_set_task_data(task, call, poll_call_free);
+
+	/*
+	 * A resumed poll pages on from the token, bounded by the old cursor,
+	 * and finishes with the newest the interrupted poll had seen: what
+	 * arrived meanwhile is newer than that and comes with the next poll.
+	 */
+	if (cursor != NULL && g_str_has_prefix(cursor, RESUME_PREFIX)) {
+		g_auto(GStrv) parts = g_strsplit(cursor + strlen(RESUME_PREFIX),
+		                                 "\t", 3);
+
+		if (g_strv_length(parts) == 3 && *parts[2] != '\0') {
+			call->newest = clawt_inbox_time_from_iso8601(parts[0]);
+			call->since = clawt_inbox_time_from_iso8601(parts[1]);
+			call->resume = g_strdup(parts[2]);
+			call->first = call->since <= 0;
+			poll_page(task, call->first ? NULL : call->resume);
+			return;
+		}
+		cursor = NULL;
+	}
+
+	call->since = clawt_inbox_time_from_iso8601(cursor);
+	call->first = cursor == NULL || call->since <= 0;
 
 	poll_page(task, NULL);
 }

@@ -169,7 +169,6 @@ handle_rest(
 	guint p;
 
 	(void)server;
-	(void)query;
 	(void)data;
 
 	/* the inbox key, and nothing else, opens it */
@@ -193,9 +192,28 @@ handle_rest(
 
 	if (g_strcmp0(rest, "/messages") == 0 && g_strcmp0(method, "GET") == 0) {
 		JsonObject *listing = json_object_new();
+		JsonArray *page = json_array_new();
+		const gchar *limit_text = query != NULL
+			? g_hash_table_lookup(query, "limit") : NULL;
+		const gchar *token = query != NULL
+			? g_hash_table_lookup(query, "page_token") : NULL;
+		guint total = json_array_get_length(fake.messages);
+		guint offset = token != NULL ? (guint)g_ascii_strtoull(token, NULL, 10)
+		                             : 0;
+		guint limit = limit_text != NULL
+			? (guint)g_ascii_strtoull(limit_text, NULL, 10) : total;
+		guint i;
 
-		json_object_set_array_member(listing, "messages",
-		                             json_array_ref(fake.messages));
+		/* newest first, a page at a time, as the service pages */
+		for (i = offset; i < total && i < offset + limit; i++)
+			json_array_add_element(page, json_node_copy(
+				json_array_get_element(fake.messages, i)));
+		json_object_set_array_member(listing, "messages", page);
+		if (offset + limit < total) {
+			g_autofree gchar *next = g_strdup_printf("%u", offset + limit);
+
+			json_object_set_string_member(listing, "next_page_token", next);
+		}
 		reply_object(message, 200, listing);
 		return;
 	}
@@ -353,6 +371,35 @@ typedef struct {
 	ClawtDaemon  *daemon;
 } Fixture;
 
+/* The token line; a test may name another credential. */
+static const gchar *token_yaml =
+	"    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+
+static gchar *
+config_text(
+	const gchar *dir,
+	const gchar *wake_yaml
+){
+	return g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"secrets:\n  dir: \"%s/secrets\"\n"
+		"skills:\n  dir: \"%s/skills\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"  exchange_dir: \"%s/exchange\"\n"
+		"integrations:\n"
+		"  - name: mail\n    type: agentmail\n    scope: selected\n"
+		"    agents: [alpha]\n    address: \"" INBOX "\"\n"
+		"%s"
+		"    url: \"http://127.0.0.1:1\"\n%s"
+		"agents:\n"
+		"  - id: alpha\n    computer:\n      type: none\n"
+		"    runtime:\n      autostart: false\n"
+		"  - id: beta\n    computer:\n      type: none\n"
+		"    runtime:\n      autostart: false\n",
+		dir, dir, dir, dir, dir, dir, dir, token_yaml, wake_yaml);
+}
+
 static void
 setup(
 	Fixture     *fixture,
@@ -364,25 +411,7 @@ setup(
 
 	fixture->dir = g_dir_make_tmp("clawt-inbox-daemon-XXXXXX", NULL);
 	path = g_build_filename(fixture->dir, "config.yaml", NULL);
-	yaml = g_strdup_printf(
-		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
-		"  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
-		"secrets:\n  dir: \"%s/secrets\"\n"
-		"skills:\n  dir: \"%s/skills\"\n"
-		"defaults:\n  workspace_root: \"%s/agents\"\n"
-		"  exchange_dir: \"%s/exchange\"\n"
-		"integrations:\n"
-		"  - name: mail\n    type: agentmail\n    scope: selected\n"
-		"    agents: [alpha]\n    address: \"" INBOX "\"\n"
-		"    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n"
-		"    url: \"http://127.0.0.1:1\"\n%s"
-		"agents:\n"
-		"  - id: alpha\n    computer:\n      type: none\n"
-		"    runtime:\n      autostart: false\n"
-		"  - id: beta\n    computer:\n      type: none\n"
-		"    runtime:\n      autostart: false\n",
-		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-		fixture->dir, fixture->dir, fixture->dir, wake_yaml);
+	yaml = config_text(fixture->dir, wake_yaml);
 	g_assert_true(g_file_set_contents(path, yaml, -1, &error));
 
 	fixture->context = g_main_context_new();
@@ -886,6 +915,220 @@ test_ipc_list(
 	teardown(&fixture);
 }
 
+/* ── A flood larger than one poll reads ──────────────────────────── */
+
+typedef struct {
+	gboolean   done;
+	GPtrArray *arrivals;
+	gchar     *cursor;
+	GError    *error;
+} PollWait;
+
+static void
+on_polled(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	PollWait *wait = data;
+
+	wait->arrivals = clawt_inbox_backend_poll_finish(
+		CLAWT_INBOX_BACKEND(source), result, &wait->cursor, &wait->error);
+	wait->done = TRUE;
+}
+
+static gboolean
+on_poll_watchdog(
+	gpointer data
+){
+	*(gboolean *)data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+static void
+poll_once(
+	ClawtInboxBackend *backend,
+	const gchar       *cursor,
+	PollWait          *wait
+){
+	gboolean fired = FALSE;
+	GSource *watchdog = g_timeout_source_new_seconds(20);
+
+	memset(wait, 0, sizeof *wait);
+	g_source_set_callback(watchdog, on_poll_watchdog, &fired, NULL);
+	g_source_attach(watchdog, NULL);
+	clawt_inbox_backend_poll_async(backend, cursor, NULL, on_polled, wait);
+	while (!wait->done && !fired)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+	g_assert_false(fired);
+}
+
+/*
+ * Three hundred messages since the last poll, and a poll reads five
+ * pages of fifty (VENTURE #907 item 1).  The cursor used to jump to the
+ * newest seen, so the fifty oldest -- newer than the old cursor, older
+ * than page five -- were returned by no poll ever again.  The poll that
+ * runs out of pages leaves a cursor to resume from, and the next one
+ * pages on to the old cursor and returns the rest.
+ */
+static void
+test_a_flood_is_read_over_two_polls(
+	void
+){
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(ClawtInboxAgentmail) backend = NULL;
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+	                                                   g_str_equal,
+	                                                   g_free, NULL);
+	PollWait wait;
+	g_autofree gchar *cursor = NULL;
+	guint i;
+
+	fake_start();
+	session = fake_session(NULL);
+	backend = clawt_inbox_agentmail_new(session, "http://agentmail.test",
+	                                    NULL, INBOX, KEY);
+
+	fake_add("old", "jane@x.test", "before", "already seen");
+	poll_once(CLAWT_INBOX_BACKEND(backend), NULL, &wait);
+	g_assert_no_error(wait.error);
+	cursor = g_steal_pointer(&wait.cursor);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	for (i = 0; i < 300; i++) {
+		g_autofree gchar *id = g_strdup_printf("m%03u", i);
+		g_autofree gchar *when = iso_now(10 + i);
+
+		fake_add(id, "jane@x.test", id, "flood");
+		json_object_set_string_member(
+			json_array_get_object_element(fake.messages, 0), "timestamp",
+			when);
+	}
+
+	for (i = 0; i < 2; i++) {
+		guint m;
+
+		poll_once(CLAWT_INBOX_BACKEND(backend), cursor, &wait);
+		g_assert_no_error(wait.error);
+		for (m = 0; m < wait.arrivals->len; m++)
+			g_hash_table_add(seen, g_strdup(clawt_inbox_message_get_id(
+				g_ptr_array_index(wait.arrivals, m))));
+		g_free(cursor);
+		cursor = g_steal_pointer(&wait.cursor);
+		g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+	}
+
+	/* every one of the three hundred, and not the one seen before */
+	g_assert_cmpuint(g_hash_table_size(seen), ==, 300);
+	g_assert_true(g_hash_table_contains(seen, "m000"));
+	g_assert_false(g_hash_table_contains(seen, "old"));
+
+	/* and the cursor is an ordinary one again, at the newest */
+	g_assert_false(g_str_has_prefix(cursor, "resume"));
+	poll_once(CLAWT_INBOX_BACKEND(backend), cursor, &wait);
+	g_assert_no_error(wait.error);
+	g_assert_cmpuint(wait.arrivals->len, ==, 0);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+	g_clear_pointer(&wait.cursor, g_free);
+
+	g_clear_object(&backend);
+	fake_stop();
+}
+
+/* ── Credentials that take a while, and ones that fail ──────────── */
+
+static gboolean
+on_resolve_watchdog(
+	gpointer data
+){
+	*(gboolean *)data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/* Iterates until no credential is resolving, or ten seconds. */
+static void
+wait_for_resolutions(
+	Fixture *fixture
+){
+	gboolean fired = FALSE;
+	GSource *watchdog = g_timeout_source_new_seconds(10);
+	GHashTable *pending;
+
+	g_source_set_callback(watchdog, on_resolve_watchdog, &fired, NULL);
+	g_source_attach(watchdog, fixture->context);
+	for (;;) {
+		pending = g_object_get_data(G_OBJECT(fixture->daemon),
+		                            "clawt-inbox-pending");
+		if (fired || pending == NULL || g_hash_table_size(pending) == 0)
+			break;
+		g_main_context_iteration(fixture->context, TRUE);
+	}
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+	g_assert_false(fired);
+}
+
+/*
+ * A `command:` credential is resolved off the daemon's loop (VENTURE
+ * #907 item 3): the account is not there when start returns, and is
+ * once the command has answered.  Start used to run the command in
+ * place, once per account, for up to secrets.command_timeout_seconds.
+ */
+static void
+test_a_command_credential_does_not_hold_the_loop(
+	void
+){
+	Fixture fixture = { 0 };
+
+	token_yaml = "    token: {command: \"printf " KEY "\"}\n";
+	setup(&fixture, "");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 0);
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
+
+	teardown(&fixture);
+}
+
+/*
+ * A working account survives a rebuild whose credential fails (VENTURE
+ * #907 item 4).  A reload that changed one setting while the secret
+ * command failed once took the running account away until the next
+ * reload; it keeps running on its previous settings instead.
+ */
+static void
+test_a_failed_rebuild_keeps_the_running_account(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	GLogLevelFlags fatal;
+
+	setup(&fixture, "");
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
+
+	token_yaml = "    token: {command: \"false\"}\n";
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	yaml = config_text(fixture.dir, "    wake: delayed\n");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+
+	/* the failure is warned about; g_test_init() makes warnings fatal */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	wait_for_resolutions(&fixture);
+	g_log_set_always_fatal(fatal);
+
+	/* still there, on the settings it had */
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
+
+	teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -894,6 +1137,12 @@ main(
 	g_setenv("CLAWT_TEST_AGENTMAIL_KEY", KEY, TRUE);
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/inbox-agentmail/flood-over-two-polls",
+	                test_a_flood_is_read_over_two_polls);
+	g_test_add_func("/inbox-agentmail/command-credential-off-the-loop",
+	                test_a_command_credential_does_not_hold_the_loop);
+	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
+	                test_a_failed_rebuild_keeps_the_running_account);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
 	g_test_add_func("/inbox-agentmail/tools", test_tools);
 	g_test_add_func("/inbox-agentmail/delayed-wake", test_delayed_wake);
