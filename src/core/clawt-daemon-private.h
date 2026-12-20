@@ -2012,9 +2012,14 @@ void clawt_daemon_render_after(ClawtDaemon            *self,
  */
 void clawt_daemon_render_flush(ClawtDaemon *self);
 
-/* RenderRefusal* for writes that failed on the worker since @stamp. */
-GPtrArray *clawt_daemon_render_failures_since(ClawtDaemon *self,
-                                              guint64      stamp);
+/*
+ * RenderRefusal* for writes that failed on the worker for the requests
+ * numbered after @stamp and up to @until: a reply's own, never those of
+ * a request that came after it (VENTURE #828).
+ */
+GPtrArray *clawt_daemon_render_failures_between(ClawtDaemon *self,
+                                                guint64      stamp,
+                                                guint64      until);
 
 /* The IPC server's reply gate (clawt_ipc_server_set_reply_gate()). */
 guint64 clawt_daemon_render_reply_stamp(gpointer user_data);
@@ -2101,8 +2106,9 @@ void clawt_daemon_render_teardown(ClawtDaemon *self);
  * @agent_id: whose files are about to be removed
  *
  * Main context only.  Plans for @agent_id are no longer applied: one
- * not started yet is skipped, and one queued from here on is dropped.
- * Does not wait.  Cleared from the store-writer purge, on the main
+ * not started yet is skipped, and one queued from here on is not
+ * written -- but its @done still runs, from the delivery idle, as for
+ * any skipped job (VENTURE #760).  Does not wait.  Cleared from the store-writer purge, on the main
  * context, after the trees are gone (VENTURE #465).
  */
 void clawt_daemon_render_skip_agent(ClawtDaemon *self,

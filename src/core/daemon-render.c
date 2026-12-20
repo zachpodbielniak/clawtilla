@@ -69,6 +69,13 @@ typedef struct {
     GPtrArray            *callbacks;   /* Callback*, owned */
     guint64               min_seq;
     guint64               max_seq;
+    /*
+     * The requests its failures are reported to, by sequence number:
+     * its own, or for a plan a fleet pass queued, the pass's holds --
+     * the replies that pass was asked for (VENTURE #828).
+     */
+    guint64               for_min;
+    guint64               for_max;
     gboolean              started;     /* the worker has it */
     gboolean              finished;    /* the worker is done with it */
     gboolean              taken;       /* run inline instead; worker frees */
@@ -105,6 +112,7 @@ typedef struct {
     guint        next;      /* the next of @ids to plan */
     GPtrArray   *holds;     /* render holds; released, never freed here */
     guint64      seq;       /* the newest hold's number */
+    guint64      first_seq; /* the oldest hold's number */
     guint        pending;   /* plans queued and not yet landed */
     gboolean     planned;   /* every agent of @ids planned */
 } FleetPass;
@@ -131,6 +139,7 @@ struct _ClawtDaemonRender {
     gboolean      delivering;   /* main only */
 
     FleetPass    *fleet;        /* main only: the pass being planned */
+    FleetPass    *planning;     /* main only: the pass inside plan_agent */
     GSource      *fleet_source; /* main only: its next slice */
     GPtrArray    *fleet_again;  /* main only: holds for the pass after */
 
@@ -306,8 +315,8 @@ report_failures(ClawtDaemonRender *render, Job *job)
             g_warning("%s%s", prefix, failure->error->message);
 
         kept = g_new0(Failure, 1);
-        kept->min_seq = job->min_seq;
-        kept->max_seq = job->max_seq;
+        kept->min_seq = job->for_min;
+        kept->max_seq = job->for_max;
         kept->agent_id = g_strdup(job->agent_id);
         kept->message = g_strdup(failure->error->message);
         kept->report = failure->report;
@@ -682,6 +691,9 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
     const gchar *agent_id;
     Job *job;
     guint64 seq;
+    guint64 for_min;
+    guint64 for_max;
+    gboolean skip;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
     g_return_val_if_fail(plan != NULL, 0);
@@ -698,12 +710,7 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
      * reload did, in a test, a write the rename had just moved out from
      * under.  The rename's own reload renders it under the new id.
      */
-    if (render_skips_renaming(self, agent_id)) {
-        clawt_file_plan_free(plan);
-        if (destroy != NULL)
-            destroy(data);
-        return clawt_daemon_render_stamp(self);
-    }
+    skip = render_skips_renaming(self, agent_id);
 
     g_mutex_lock(&render->lock);
 
@@ -713,15 +720,43 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
      * them again (VENTURE #465).
      */
     if (render->purging != NULL &&
-        g_hash_table_contains(render->purging, agent_id)) {
-        g_mutex_unlock(&render->lock);
-        clawt_file_plan_free(plan);
-        if (destroy != NULL)
-            destroy(data);
-        return clawt_daemon_render_stamp(self);
-    }
+        g_hash_table_contains(render->purging, agent_id))
+        skip = TRUE;
 
     seq = ++render->seq;
+
+    /*
+     * Skipped, but still finished and delivered as the worker finishes a
+     * job it skips: @done runs, from the delivery idle, with nothing
+     * written.  Only @destroy ran here once, so whoever counted on @done
+     * waited for ever -- a fleet pass planning an agent being purged
+     * never settled, and every later reply the gate held hung with it
+     * (VENTURE #760).
+     */
+    if (skip) {
+        job = g_new0(Job, 1);
+        job->agent_id = g_strdup(agent_id);
+        job->callbacks = g_ptr_array_new_with_free_func(callback_release);
+        g_ptr_array_add(job->callbacks, callback_new(done, data, destroy));
+        job->min_seq = job->max_seq = seq;
+        job->for_min = job->for_max = seq;
+        job->skip = TRUE;
+        job->started = TRUE;
+        job->finished = TRUE;
+        g_queue_push_tail(&render->outstanding, job);
+        g_queue_push_tail(&render->done, job);
+        schedule_delivery(render);
+        g_mutex_unlock(&render->lock);
+
+        clawt_file_plan_free(plan);
+        return seq;
+    }
+
+    for_min = for_max = seq;
+    if (render->planning != NULL) {
+        for_min = render->planning->first_seq;
+        for_max = render->planning->seq;
+    }
 
     /*
      * Folded into this agent's plan that has not started yet, if there
@@ -734,6 +769,8 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
         clawt_file_plan_absorb(job->plan, plan);
         g_ptr_array_add(job->callbacks, callback_new(done, data, destroy));
         job->max_seq = seq;
+        job->for_min = MIN(job->for_min, for_min);
+        job->for_max = MAX(job->for_max, for_max);
         g_mutex_unlock(&render->lock);
 
         return seq;
@@ -746,6 +783,8 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
     g_ptr_array_add(job->callbacks, callback_new(done, data, destroy));
     job->min_seq = seq;
     job->max_seq = seq;
+    job->for_min = for_min;
+    job->for_max = for_max;
 
     g_hash_table_replace(render->queued, g_strdup(agent_id), job);
     g_queue_push_tail(&render->outstanding, job);
@@ -768,6 +807,9 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     g_autoptr(GPtrArray) callbacks = NULL;
     ClawtFilePlanOutcome outcome;
     gboolean ok;
+    gboolean skip;
+    guint64 seq;
+    guint64 for_min;
     Job *job;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
@@ -786,15 +828,14 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     if (agent_id == NULL)
         agent_id = g_strdup("");
 
-    /* As clawt_daemon_render_enqueue(): not while its files move. */
-    if (render_skips_renaming(self, agent_id)) {
-        clawt_file_plan_free(plan);
-        if (destroy != NULL)
-            destroy(data);
-        return FALSE;
-    }
-
     callbacks = g_ptr_array_new_with_free_func(callback_release);
+
+    /*
+     * As clawt_daemon_render_enqueue(): not while its files move, and
+     * not while a purge owns them.  @done still runs, with nothing
+     * written, so a caller reading what it left gets an answer.
+     */
+    skip = render_skips_renaming(self, agent_id);
 
     /*
      * This agent's plan that has not started yet comes with it, so the
@@ -803,16 +844,28 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
      */
     g_mutex_lock(&render->lock);
 
-    /* As enqueue: a purge owns the files, so this plan is not applied. */
     if (render->purging != NULL &&
-        g_hash_table_contains(render->purging, agent_id)) {
+        g_hash_table_contains(render->purging, agent_id))
+        skip = TRUE;
+
+    /*
+     * Numbered like a queued job, so its failures reach the replies
+     * stamped before it: with no number they were 0, below every stamp,
+     * and no reply's `refused` list could carry them (VENTURE #828).
+     */
+    seq = ++render->seq;
+
+    if (skip) {
         g_mutex_unlock(&render->lock);
         clawt_file_plan_free(plan);
-        if (destroy != NULL)
-            destroy(data);
+        g_ptr_array_add(callbacks, callback_new(done, data, destroy));
+        memset(&outcome, 0, sizeof outcome);
+        run_callbacks(render, agent_id, callbacks, &outcome);
+        run_waiters(render);
         return FALSE;
     }
 
+    for_min = seq;
     job = g_hash_table_lookup(render->queued, agent_id);
 
     if (job != NULL && !job->started && !job->taken) {
@@ -821,6 +874,7 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
         job->taken = TRUE;
         g_hash_table_remove(render->queued, agent_id);
         g_queue_remove(&render->outstanding, job);
+        for_min = MIN(job->for_min, seq);
 
         while (job->callbacks->len > 0)
             g_ptr_array_add(callbacks,
@@ -849,6 +903,8 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
 
         reported.agent_id = agent_id;
         reported.outcome = outcome;
+        reported.min_seq = reported.for_min = for_min;
+        reported.max_seq = reported.for_max = seq;
         report_failures(render, &reported);
     }
 
@@ -856,6 +912,13 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
     run_callbacks(render, agent_id, callbacks, &outcome);
     ok = outcome.failures->len == 0;
     clawt_file_plan_outcome_clear(&outcome);
+
+    /*
+     * A queued job taken here left the queue without a delivery, so a
+     * waiter that was waiting only for it is run now rather than at
+     * whichever unrelated delivery comes next (VENTURE #828).
+     */
+    run_waiters(render);
 
     return ok;
 }
@@ -884,6 +947,7 @@ clawt_daemon_render_hold(ClawtDaemon *self)
 
     g_mutex_lock(&render->lock);
     job->min_seq = job->max_seq = ++render->seq;
+    job->for_min = job->for_max = job->min_seq;
     g_queue_push_tail(&render->outstanding, job);
     g_mutex_unlock(&render->lock);
 
@@ -971,6 +1035,8 @@ fleet_pass_add_hold(FleetPass *pass, gpointer hold)
 
     g_ptr_array_add(pass->holds, hold);
     pass->seq = MAX(pass->seq, job->max_seq);
+    pass->first_seq = (pass->first_seq == 0)
+        ? job->min_seq : MIN(pass->first_seq, job->min_seq);
 }
 
 /* Both over -- every agent planned, every plan landed: holds let go. */
@@ -1016,7 +1082,8 @@ fleet_note_refusal(ClawtDaemonRender *render, FleetPass *pass,
 {
     Failure *kept = g_new0(Failure, 1);
 
-    kept->min_seq = kept->max_seq = pass->seq;
+    kept->min_seq = pass->first_seq;
+    kept->max_seq = pass->seq;
     kept->agent_id = g_strdup(agent_id);
     kept->message = g_strdup(message);
     kept->report = CLAWT_FILE_PLAN_REPORT_REFUSE;
@@ -1056,6 +1123,7 @@ fleet_plan_next(ClawtDaemonRender *render, FleetPass *pass)
 {
     const gchar *agent_id;
     g_autofree gchar *refused = NULL;
+    gboolean taken;
 
     if (pass->ids == NULL)
         fleet_pass_begin(pass);
@@ -1071,10 +1139,15 @@ fleet_plan_next(ClawtDaemonRender *render, FleetPass *pass)
 
     /* Counted first: nothing lands inside the call, but say so anyway. */
     pass->pending++;
-    if (!clawt_daemon_render_plan_agent(render->daemon, agent_id,
-                                        on_fleet_plan_landed,
-                                        fleet_pass_ref(pass),
-                                        fleet_pass_unref, &refused)) {
+    render->planning = pass;
+    taken = clawt_daemon_render_plan_agent(render->daemon, agent_id,
+                                           on_fleet_plan_landed,
+                                           fleet_pass_ref(pass),
+                                           fleet_pass_unref, &refused);
+    render->planning = NULL;
+
+    /* FALSE is "not taken" on every path: the reference is still ours. */
+    if (!taken) {
         pass->pending--;
         fleet_pass_unref(pass);
     }
@@ -1375,7 +1448,9 @@ clawt_daemon_render_flush(ClawtDaemon *self)
 }
 
 GPtrArray *
-clawt_daemon_render_failures_since(ClawtDaemon *self, guint64 stamp)
+clawt_daemon_render_failures_between(ClawtDaemon *self,
+                                     guint64      stamp,
+                                     guint64      until)
 {
     GPtrArray *out;
     guint i;
@@ -1391,7 +1466,13 @@ clawt_daemon_render_failures_since(ClawtDaemon *self, guint64 stamp)
         Failure *failure = g_ptr_array_index(self->render->failures, i);
         RenderRefusal *refusal;
 
-        if (failure->max_seq <= stamp ||
+        /*
+         * Attributed to requests stamp+1..until: a failure numbered for
+         * a later request is that request's, and a held reply used to
+         * carry every failure that landed while it waited, whoever's it
+         * was.
+         */
+        if (failure->max_seq <= stamp || failure->min_seq > until ||
             failure->report != CLAWT_FILE_PLAN_REPORT_REFUSE)
             continue;
 
@@ -1413,7 +1494,8 @@ clawt_daemon_render_failures_since(ClawtDaemon *self, guint64 stamp)
  * worker is a refusal exactly as one that failed inline was.
  */
 static void
-add_late_refusals(ClawtDaemon *self, JsonNode *reply, guint64 stamp)
+add_late_refusals(ClawtDaemon *self, JsonNode *reply, guint64 stamp,
+                  guint64 until)
 {
     g_autoptr(GPtrArray) refusals = NULL;
     JsonObject *frame;
@@ -1435,7 +1517,7 @@ add_late_refusals(ClawtDaemon *self, JsonNode *reply, guint64 stamp)
         return;
 
     refused = json_object_get_array_member(payload, "refused");
-    refusals = clawt_daemon_render_failures_since(self, stamp);
+    refusals = clawt_daemon_render_failures_between(self, stamp, until);
 
     for (i = 0; i < refusals->len; i++) {
         RenderRefusal *refusal = g_ptr_array_index(refusals, i);
@@ -1451,6 +1533,7 @@ typedef struct {
     ClawtIpcPending *pending;
     JsonNode        *reply;
     guint64          stamp;
+    guint64          until;   /* the newest request the reply describes */
 } HeldReply;
 
 static void
@@ -1471,7 +1554,7 @@ on_held_reply_rendered(ClawtDaemon *self, gpointer data)
 {
     HeldReply *held = data;
 
-    add_late_refusals(self, held->reply, held->stamp);
+    add_late_refusals(self, held->reply, held->stamp, held->until);
     clawt_ipc_pending_respond(g_steal_pointer(&held->pending),
                               g_steal_pointer(&held->reply));
 }
@@ -1500,7 +1583,8 @@ clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
      * pending" is not "nothing refused" (VENTURE #370).
      */
     if (!clawt_daemon_render_pending_since(self, stamp)) {
-        add_late_refusals(self, response, stamp);
+        add_late_refusals(self, response, stamp,
+                          clawt_daemon_render_stamp(self));
         return FALSE;
     }
 
@@ -1508,9 +1592,10 @@ clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
     held->pending = pending;
     held->reply = response;
     held->stamp = stamp;
+    held->until = clawt_daemon_render_stamp(self);
 
     /* Until everything queued *now* has landed: what the reply implies. */
-    clawt_daemon_render_after(self, clawt_daemon_render_stamp(self),
+    clawt_daemon_render_after(self, held->until,
                               on_held_reply_rendered, held,
                               held_reply_release);
     return TRUE;
@@ -1521,6 +1606,8 @@ clawt_daemon_render_settle_in_process(ClawtDaemon *self,
                                       guint64      stamp,
                                       JsonNode    *reply)
 {
+    guint64 until;
+
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), reply);
 
     if (reply == NULL)
@@ -1533,9 +1620,10 @@ clawt_daemon_render_settle_in_process(ClawtDaemon *self,
      * this is reached -- which, under load, left agent.set answering an
      * empty `refused` list one run in seven (VENTURE #370).
      */
+    until = clawt_daemon_render_stamp(self);
     if (clawt_daemon_render_pending_since(self, stamp))
         clawt_daemon_render_flush(self);
-    add_late_refusals(self, reply, stamp);
+    add_late_refusals(self, reply, stamp, until);
 
     return reply;
 }

@@ -7006,14 +7006,14 @@ clawt_daemon_render_plan_agent(ClawtDaemon           *self,
     /*
      * Nor one agent.rename is moving: planning alone queues its skill
      * links into the old workspace (plan_agent_regions()), and the
-     * rename's own reload plans it again under the new id.
+     * rename's own reload plans it again under the new id.  FALSE with
+     * @data not taken, as for an agent that is gone: this path used to
+     * release it too, and the fleet pass -- reading FALSE as not taken
+     * -- released its reference a second time (VENTURE #759).
      */
     if (self->renaming != NULL &&
-        g_hash_table_contains(self->renaming, agent_id)) {
-        if (destroy != NULL)
-            destroy(data);
+        g_hash_table_contains(self->renaming, agent_id))
         return FALSE;
-    }
 
     /*
      * Planned here, from the config; written by the render worker
