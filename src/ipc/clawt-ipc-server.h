@@ -508,6 +508,28 @@ void clawt_ipc_server_set_write_timeout(ClawtIpcServer *self,
                                         guint timeout_ms);
 
 /**
+ * clawt_ipc_server_set_admission:
+ * @self: a #ClawtIpcServer
+ * @hello_timeout_ms: how long a network connection may go without
+ *   proving who it is, in milliseconds; 0 restores the default of 10
+ *   seconds
+ * @max_unauthenticated: how many network connections may be waiting to
+ *   prove it at once; 0 restores the default of 64
+ *
+ * A network connection proves who it is with control.hello and a token,
+ * device.redeem, or fed.hello.  Until it does it holds a frame's worth of
+ * buffer and a socket, and opening one costs the peer nothing, so both
+ * the time it may take and the number that may wait are bounded: one
+ * past the time is closed when the time runs out, and when the number is
+ * reached the one that has waited longest is closed to admit the next --
+ * so a flood cannot keep a real client, which says hello at once, out.  A unix connection is authenticated by
+ * the socket's permissions and is never counted.
+ */
+void clawt_ipc_server_set_admission(ClawtIpcServer *self,
+                                    guint           hello_timeout_ms,
+                                    guint           max_unauthenticated);
+
+/**
  * clawt_ipc_server_count_clients:
  * @self: a #ClawtIpcServer
  *

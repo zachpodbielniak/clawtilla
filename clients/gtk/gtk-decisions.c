@@ -381,7 +381,10 @@ clawt_gtk_proposal_review(ClawtWindow *self, GtkWidget *row,
     GtkWidget *note = gtk_entry_new();
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *edit;
+    g_autofree gchar *note_key = g_strconcat("note:", id, NULL);
     guint w;
+
+    clawt_gtk_draft_key(note, note_key);
 
     {
         const gchar *end = strchr(question, '\n');
@@ -505,6 +508,15 @@ refresh_decisions_once(ClawtWindow *self)
     guint i;
     guint open = 0;
 
+    /*
+     * Rebuilt on every decision.* event, so an answer half typed, a
+     * review note and an open card went with the rows each time anybody
+     * anywhere settled anything (VENTURE #797).  Read out first and put
+     * back after, as the lrg client keeps its widgets.
+     */
+    g_autoptr(ClawtGtkDrafts) drafts =
+        clawt_gtk_drafts_capture(GTK_WIDGET(self->decision_list));
+
     clawt_gtk_clear_list(self->decision_list);
 
     reply = clawt_window_request(self, "decision.list", NULL);
@@ -528,6 +540,8 @@ refresh_decisions_once(ClawtWindow *self)
         JsonArray *options = json_object_get_array_member(decision,
                                                           "options");
         GtkWidget *entry = gtk_entry_new();
+        g_autofree gchar *answer_key = g_strconcat("answer:", id, NULL);
+        g_autofree gchar *row_key = g_strconcat("decision:", id, NULL);
         GtkWidget *choices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         GtkWidget *answer = gtk_button_new_with_label("Answer");
@@ -547,6 +561,10 @@ refresh_decisions_once(ClawtWindow *self)
         JsonObject *proposal = clawt_skill_proposal_id_is_valid(id)
                                ? proposal_for(proposals, id) : NULL;
         guint o;
+
+        /* What a rebuild keeps: what was typed, and the card left open. */
+        clawt_gtk_draft_key(entry, answer_key);
+        clawt_gtk_draft_key(row, row_key);
 
         /*
          * A skill proposal draws its own card; only the two ways of
@@ -774,6 +792,8 @@ refresh_decisions_once(ClawtWindow *self)
 
         gtk_list_box_append(self->decision_list, row);
     }
+
+    clawt_gtk_drafts_restore(drafts, GTK_WIDGET(self->decision_list));
 
     /*
      * The badge is what makes this a surface rather than a page nobody

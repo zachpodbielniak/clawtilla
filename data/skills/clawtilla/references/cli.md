@@ -24,7 +24,8 @@ can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 | `-p, --profile NAME` | a saved connection (`clawtilla remote list`) |
 | `-H, --host HOST` | reach a daemon at this address, not the local socket |
 | `--port PORT` | port for `--host` (default 8792) |
-| `--token TOKEN` | bearer token for `--host` |
+| `--token TOKEN` | bearer token for `--host` (visible in the process list) |
+| `--token-file FILE` | read the `--host` token from FILE (`-` = stdin); prefer it |
 | `-V, --version` | clawtilla and libreclaw versions |
 | `--license` | AGPL-3.0-or-later notice |
 | `--generate-config` | print a starter config YAML (data/default-config.yaml) |
@@ -52,7 +53,7 @@ runs the same daemon in the foreground.
 | `clawtilla daemon` | run the daemon in the foreground (same code as clawtillad) |
 | `clawtilla [-c FILE] daemon token` | print the TCP/tailnet bearer token, read from `daemon.token_file` or `<state_dir>/tcp-token` of the loaded config (never over IPC); with `-s` and no `-c` it refuses, since it cannot read the token of the daemon at that socket |
 | `clawtilla remote list` | saved connections (`connections.yaml`; tokens never printed) |
-| `clawtilla remote add <name> <host> [--port N] [--token T] [--tls] [--insecure]` | save a connection |
+| `clawtilla remote add <name> <host> [--port N] [--token-file F \| --ask-token] [--tls] [--insecure]` | save a connection; the token from a file (`-` = stdin) or a no-echo prompt. `--token` and unknown flags are refused (VENTURE #798): a token in argv is readable by every user |
 | `clawtilla remote pair <name> <host[:port]> <code> [--device-name N] [--tls] [--insecure]` | trade a pairing code for a device token |
 | `clawtilla remote rm <name>` | forget one |
 | `clawtilla device list` | paired devices (never tokens) |

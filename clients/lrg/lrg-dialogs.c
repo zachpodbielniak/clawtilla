@@ -1198,14 +1198,15 @@ on_discovered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     for (i = 0; found != NULL && i < json_array_get_length(found); i++) {
         JsonObject *entry = json_array_get_object_element(found, i);
         const gchar *agent_id = clawt_ipc_payload_string(entry, "id");
+        g_autofree gchar *subtitle = NULL;
         LrgWidget *row;
         LrgWidget *adopt;
 
         if (agent_id == NULL)
             continue;
 
-        row = clawt_lrg_row(agent_id,
-                            clawt_lrg_create_found_subtitle(entry));
+        subtitle = clawt_lrg_create_found_subtitle(entry);
+        row = clawt_lrg_row(agent_id, subtitle);
         adopt = clawt_lrg_button("Import", "primary",
                                  G_CALLBACK(on_adopt_clicked), import);
         g_object_set_data_full(G_OBJECT(adopt), "clawt-agent",

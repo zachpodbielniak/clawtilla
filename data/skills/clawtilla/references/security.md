@@ -28,6 +28,8 @@ Single-user. The daemon runs as you; sockets are 0600 in 0700 directories; anyth
 | another fleet, `fed.hello` on the IPC port (`federation.ipc`) | with federation | a signed stamp from a linked fleet's key; that connection may send `fed.*` frames only and gets no events |
 | the federation listener (`federation.listen`, `unix:<state_dir>/federation.sock`) | with federation | every request a signed envelope; see [federation.md](federation.md) |
 
+A network connection must prove itself (`control.hello` with a token, `device.redeem`, `fed.hello`) within 10 s, and at most 64 may wait at once -- the oldest waiting one is dropped to admit the next. Frames are capped at 8 MiB as they arrive, on the IPC port and on the agent link alike; a link connection that has not said hello within 30 s is closed (VENTURE #741, #766, #828).
+
 Only the operator, clawtilla itself and integrations (`grok:`, `venture:`) may write into a room they are not members of; every agent -- this fleet's or another's (`fleet:ALIAS:AGENT`) -- is held to membership (0.66.0; before, any sender that was not a local agent had the operator's reach).
 
 Owner token: `daemon.token_file`, else generated into `<state_dir>/tcp-token` (0600) the first time a listener needs one; `clawtilla daemon token` prints it. It never expires and is checked first, independently of devices.

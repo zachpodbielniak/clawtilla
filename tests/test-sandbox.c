@@ -100,6 +100,189 @@ test_dotdot_traversal_is_refused(void)
 }
 
 /*
+ * ".." after a component that does not exist yet (VENTURE #740).
+ *
+ * clawt_canonicalize_missing() resolved the deepest existing parent and
+ * glued the rest back on as text, ".." and all, so
+ * "<ws>/new/../../elsewhere/loot" came back starting with "<ws>/" and was
+ * judged inside the workspace, while the kernel takes it to the sibling
+ * directory.  A write to it escaped, and so did a glob.  Climbing out of
+ * the missing part into a symlink that does exist must resolve the link.
+ */
+static void
+test_dotdot_after_a_missing_component_is_refused(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autofree gchar *escape = NULL;
+    g_autofree gchar *deep = NULL;
+    g_autofree gchar *staying = NULL;
+    g_autofree gchar *resolved = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *link_path = NULL;
+    g_autofree gchar *through_link = NULL;
+    g_autofree gchar *real_outside = NULL;
+
+    paths_setup(&paths);
+    sandbox = workspace_sandbox(&paths);
+
+    escape = g_build_filename(paths.root, "new", "..", "..", "elsewhere",
+                              "loot", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, escape));
+
+    deep = g_build_filename(paths.root, "a", "b", "..", "..", "..", "..",
+                            "etc", "passwd", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, deep));
+
+    /* Collapsing inside the workspace is still inside it. */
+    staying = g_build_filename(paths.root, "new", "..", "kept.txt", NULL);
+    g_assert_true(clawt_sandbox_path_is_allowed(sandbox, staying));
+
+    resolved = clawt_canonicalize_missing(escape);
+    real_outside = clawt_canonicalize_missing(paths.outside);
+    expected = g_build_filename(real_outside, "loot", NULL);
+    g_assert_cmpstr(resolved, ==, expected);
+    g_assert_null(strstr(resolved, ".."));
+
+    link_path = g_build_filename(paths.root, "shortcut", NULL);
+
+    if (symlink(paths.outside, link_path) != 0) {
+        g_test_skip("symlinks are not available here");
+        paths_teardown(&paths);
+        return;
+    }
+
+    through_link = g_build_filename(paths.root, "new", "..", "shortcut",
+                                    "loot", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, through_link));
+
+    g_unlink(link_path);
+    paths_teardown(&paths);
+}
+
+/*
+ * A path glued to a short option is a path (VENTURE #787).  The whole
+ * word used to be checked, as a relative path starting "-C" -- inside
+ * the workspace -- while tar went on to archive ~/secret.  A long run of
+ * letters before the slash is the option's own value and stays allowed.
+ */
+static void
+test_a_path_glued_to_an_option_is_checked(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *outside_opt = NULL;
+    const gchar *home[] = { "tar", "-cf", "out.tar", "-C~/secret", ".",
+                            NULL };
+    const gchar *parent[] = { "tar", "-cf", "out.tar", "-C..", ".", NULL };
+    const gchar *bundled[] = { "tar", "-xvf/etc/passwd", NULL };
+    const gchar *include[] = { "gcc", "-Iinclude/foo", "-c", "x.c", NULL };
+    const gchar *outside[] = { "cp", "x", NULL, NULL };
+
+    paths_setup(&paths);
+    sandbox = workspace_sandbox(&paths);
+
+    g_assert_false(clawt_sandbox_check_argv(sandbox, home, &error));
+    g_clear_error(&error);
+    g_assert_false(clawt_sandbox_check_argv(sandbox, parent, &error));
+    g_clear_error(&error);
+    g_assert_false(clawt_sandbox_check_argv(sandbox, bundled, &error));
+    g_clear_error(&error);
+
+    outside_opt = g_strconcat("-t", paths.outside, NULL);
+    outside[2] = outside_opt;
+    g_assert_false(clawt_sandbox_check_argv(sandbox, outside, &error));
+    g_clear_error(&error);
+
+    g_assert_true(clawt_sandbox_check_argv(sandbox, include, &error));
+    g_assert_no_error(error);
+
+    paths_teardown(&paths);
+}
+
+/*
+ * A relative path is the root's (VENTURE #751): a command runs there, so
+ * that is where "notes.txt" is.  It used to be resolved against the
+ * daemon's own directory -- the operator's home under systemd --user.
+ */
+static void
+test_a_relative_path_is_the_roots(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+
+    paths_setup(&paths);
+    sandbox = workspace_sandbox(&paths);
+
+    g_assert_true(clawt_sandbox_path_is_allowed(sandbox, "notes.txt"));
+    g_assert_true(clawt_sandbox_path_is_allowed(sandbox, "secrets/x"));
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, "../elsewhere"));
+
+    paths_teardown(&paths);
+}
+
+/*
+ * Mounts go into a box general to specific, whatever order they were
+ * declared in (VENTURE #788): bwrap applies binds in order, and
+ * `[{proj/keys ro}, {proj rw}]` used to leave the keys writable.  And
+ * one path added twice -- the host backend adds its mounts at every
+ * start -- is one bind (VENTURE #829).
+ */
+static void
+test_mounts_go_general_to_specific(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_auto(GStrv) wrapped = NULL;
+    g_autofree gchar *keys = NULL;
+    g_autofree gchar *real_outside = NULL;
+    g_autofree gchar *real_keys = NULL;
+    const gchar *argv[] = { "true", NULL };
+    gint keys_at = -1;
+    gint project_at = -1;
+    guint project_binds = 0;
+    gboolean writable = TRUE;
+    guint i;
+
+    paths_setup(&paths);
+    keys = g_build_filename(paths.outside, "keys", NULL);
+    g_mkdir_with_parents(keys, 0700);
+    real_outside = clawt_canonicalize_missing(paths.outside);
+    real_keys = clawt_canonicalize_missing(keys);
+
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_BWRAP, paths.root);
+    clawt_sandbox_add_mount_path(sandbox, keys, FALSE);
+    clawt_sandbox_add_mount_path(sandbox, paths.outside, TRUE);
+    clawt_sandbox_add_mount_path(sandbox, paths.outside, TRUE);
+
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+
+    for (i = 0; wrapped[i] != NULL && wrapped[i + 1] != NULL; i++) {
+        if (g_strcmp0(wrapped[i], "--ro-bind") == 0 &&
+            g_strcmp0(wrapped[i + 1], real_keys) == 0)
+            keys_at = (gint)i;
+
+        if (g_strcmp0(wrapped[i], "--bind") == 0 &&
+            g_strcmp0(wrapped[i + 1], real_outside) == 0) {
+            project_at = (gint)i;
+            project_binds++;
+        }
+    }
+
+    g_assert_cmpint(project_at, >=, 0);
+    g_assert_cmpint(keys_at, >, project_at);
+    g_assert_cmpuint(project_binds, ==, 1);
+
+    /* And the predicate agrees: the most specific grant decides. */
+    g_assert_true(clawt_sandbox_path_grant(sandbox, keys, &writable));
+    g_assert_false(writable);
+
+    g_rmdir(keys);
+    paths_teardown(&paths);
+}
+
+/*
  * Nor is a symlink.  This is the one that makes checking the literal string
  * insufficient: the path is inside the workspace and the file is not.
  */
@@ -1077,6 +1260,14 @@ main(int argc, char *argv[])
 
     g_test_add_func("/sandbox/workspace-confines", test_workspace_confines_to_root);
     g_test_add_func("/sandbox/dotdot", test_dotdot_traversal_is_refused);
+    g_test_add_func("/sandbox/glued-option-path",
+                    test_a_path_glued_to_an_option_is_checked);
+    g_test_add_func("/sandbox/relative-is-the-roots",
+                    test_a_relative_path_is_the_roots);
+    g_test_add_func("/sandbox/mounts-general-to-specific",
+                    test_mounts_go_general_to_specific);
+    g_test_add_func("/sandbox/dotdot-after-missing",
+                    test_dotdot_after_a_missing_component_is_refused);
     g_test_add_func("/sandbox/symlink", test_symlink_escape_is_refused);
     g_test_add_func("/sandbox/prefix-not-containment",
                     test_prefix_is_not_containment);

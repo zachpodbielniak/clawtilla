@@ -137,17 +137,103 @@ test_other_methods_pass_untouched(void)
 }
 
 /*
- * A message neither end has told us about is far more likely to be a
- * newer MCP than an attack, and swallowing it surfaces as the client
- * hanging on a reply that never comes.
+ * A line the relay cannot read is refused, not passed on (VENTURE #739).
+ *
+ * This test used to assert the opposite, under a comment about forward
+ * compatibility: "a message neither end has told us about is far more
+ * likely to be a newer MCP than an attack".  It was an attack.  A refused
+ * tools/call followed by a CR and one more character is not JSON to
+ * json-glib, so nothing looked inside it -- and a Python MCP server reads
+ * its stdin with universal newlines, splits the line at the CR and runs
+ * the call.
  */
 static void
-test_unparseable_input_is_passed_on(void)
+test_unparseable_input_is_refused(void)
 {
     g_auto(GStrv) permitted = observing_only();
+    g_autofree gchar *refusal = NULL;
+    g_autofree gchar *smuggled_refusal = NULL;
+    g_autofree gchar *blank_refusal = NULL;
+    const gchar *smuggled =
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"click\"}}\rx";
 
-    g_assert_true(clawt_desktop_relay_filter_outbound("not json at all",
-                                                      permitted, NULL));
+    g_assert_false(clawt_desktop_relay_filter_outbound("not json at all",
+                                                       permitted, &refusal));
+    g_assert_nonnull(refusal);
+    g_assert_nonnull(strstr(refusal, "-32700"));
+
+    g_assert_false(clawt_desktop_relay_filter_outbound(smuggled, permitted,
+                                                       &smuggled_refusal));
+    g_assert_nonnull(smuggled_refusal);
+
+    /* A bare JSON value is not a message either. */
+    g_assert_false(clawt_desktop_relay_filter_outbound("\"tools/call\"",
+                                                       permitted, NULL));
+
+    /* A blank line has nothing in it to answer: dropped, silently. */
+    g_assert_false(clawt_desktop_relay_filter_outbound(" \r", permitted,
+                                                       &blank_refusal));
+    g_assert_null(blank_refusal);
+}
+
+static gboolean
+gate_allows_all(const gchar  *tool,
+                JsonObject   *arguments,
+                gchar       **denied,
+                gpointer      user_data)
+{
+    guint *calls = user_data;
+
+    (void)tool;
+    (void)arguments;
+    (void)denied;
+    (*calls)++;
+
+    return TRUE;
+}
+
+/*
+ * The same hole at the policy, for every kind of policy and not only the
+ * permitted list: a gate-only connector judged nothing it could not parse,
+ * so the smuggled call reached the server without the gate ever being
+ * asked.  A relay with no policy at all is a pipe and stays one.
+ */
+static void
+test_policy_refuses_unparseable_lines(void)
+{
+    ClawtMcpRelayPolicy policy = { 0 };
+    ClawtMcpRelayPolicy none = { 0 };
+    guint calls = 0;
+    const gchar *smuggled =
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"delete_repo\"}}\rx";
+    g_autofree gchar *to_server = NULL;
+    g_autofree gchar *to_client = NULL;
+    g_autofree gchar *blank_server = NULL;
+    g_autofree gchar *blank_client = NULL;
+    g_autofree gchar *pipe_server = NULL;
+    g_autofree gchar *pipe_client = NULL;
+
+    policy.gate = gate_allows_all;
+    policy.gate_data = &calls;
+
+    clawt_mcp_relay_policy_outbound(&policy, smuggled, &to_server,
+                                    &to_client);
+    g_assert_null(to_server);
+    g_assert_nonnull(to_client);
+    g_assert_nonnull(strstr(to_client, "-32700"));
+
+    clawt_mcp_relay_policy_outbound(&policy, "", &blank_server,
+                                    &blank_client);
+    g_assert_null(blank_server);
+    g_assert_null(blank_client);
+    g_assert_cmpuint(calls, ==, 0);
+
+    clawt_mcp_relay_policy_outbound(&none, smuggled, &pipe_server,
+                                    &pipe_client);
+    g_assert_cmpstr(pipe_server, ==, smuggled);
+    g_assert_null(pipe_client);
 }
 
 /*
@@ -352,8 +438,10 @@ main(int argc, char *argv[])
                     test_a_refused_notification_is_dropped_silently);
     g_test_add_func("/desktop-relay/outbound/other-methods",
                     test_other_methods_pass_untouched);
+    g_test_add_func("/desktop-relay/outbound/policy-unparseable",
+                    test_policy_refuses_unparseable_lines);
     g_test_add_func("/desktop-relay/outbound/unparseable",
-                    test_unparseable_input_is_passed_on);
+                    test_unparseable_input_is_refused);
     g_test_add_func("/desktop-relay/outbound/batch", test_a_batch_is_refused);
     g_test_add_func("/desktop-relay/outbound/fails-closed",
                     test_no_permitted_tools_refuses_everything);

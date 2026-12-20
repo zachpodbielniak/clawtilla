@@ -1323,6 +1323,14 @@ typedef struct {
      * agent.restart among them -- so this is not a hypothetical shape.
      */
     gboolean      no_payload;
+
+    /*
+     * A daemon that restarted between the two connections (VENTURE
+     * #749): each says resumed, and each names a different epoch.  A
+     * daemon that compared cursors alone said exactly this, because a
+     * cursor from a previous run looked current to it.
+     */
+    gboolean      restarted;
 } FakeDaemon;
 
 static void
@@ -1384,6 +1392,14 @@ on_fake_incoming(GSocketService *service, GSocketConnection *connection,
             g_atomic_int_inc(&fake->subscribes);
             json_builder_set_member_name(builder, "cursor");
             json_builder_add_int_value(builder, 7);
+
+            if (fake->restarted) {
+                json_builder_set_member_name(builder, "epoch");
+                json_builder_add_string_value(builder, which == 1
+                                                       ? "first-run"
+                                                       : "second-run");
+            }
+
             json_builder_set_member_name(builder, "resumed");
 
             /*
@@ -1391,7 +1407,8 @@ on_fake_incoming(GSocketService *service, GSocketConnection *connection,
              * without it a client that emitted ::resync on every
              * subscribe would pass.
              */
-            json_builder_add_boolean_value(builder, which == 1);
+            json_builder_add_boolean_value(builder,
+                                           which == 1 || fake->restarted);
         } else {
             json_builder_set_member_name(builder, "version");
             json_builder_add_string_value(builder, CLAWT_VERSION_STRING);
@@ -1725,7 +1742,7 @@ give_up_waiting(gpointer user_data)
  * say so.  Both graphical clients answer ::resync by re-reading.
  */
 static void
-test_a_reconnect_that_cannot_resume_says_so(void)
+check_reconnect_resyncs(gboolean restarted)
 {
     g_autofree gchar *dir = g_dir_make_tmp("clawt-resync-XXXXXX", NULL);
     g_autoptr(GMainContext) context = g_main_context_new();
@@ -1736,6 +1753,9 @@ test_a_reconnect_that_cannot_resume_says_so(void)
     GLogLevelFlags fatal;
     GSource *watchdog;
     gint64 deadline;
+
+    /* Read by the fake's thread only once a connection arrives. */
+    fake->restarted = restarted;
 
     client = clawt_client_new(fake->path);
 
@@ -1800,6 +1820,29 @@ test_a_reconnect_that_cannot_resume_says_so(void)
     disconnect_and_drain(client, NULL);
     fake_daemon_stop(fake);
     clawt_test_remove_tree(dir);
+}
+
+static void
+test_a_reconnect_that_cannot_resume_says_so(void)
+{
+    check_reconnect_resyncs(FALSE);
+}
+
+/*
+ * A reconnect to a daemon that restarted says so too, even when that
+ * daemon claims to have resumed (VENTURE #749).
+ *
+ * Cursors count from 1 in every daemon, so a client holding 5000 that
+ * reconnected to a fresh daemon at 10 was "at or beyond the newest
+ * event" -- missed nothing, by that reading -- and carried on without the
+ * events it had missed.  The epoch is what tells the runs apart; the
+ * client compares it whatever the reply's `resumed` says, because an
+ * older daemon that ignores the epoch it was sent still says TRUE.
+ */
+static void
+test_a_reconnect_to_a_restarted_daemon_says_so(void)
+{
+    check_reconnect_resyncs(TRUE);
 }
 
 
@@ -2763,6 +2806,8 @@ main(int argc, char *argv[])
                     test_a_client_reconnects_on_its_own_context);
     g_test_add_func("/connection/reconnect-that-cannot-resume-says-so",
                     test_a_reconnect_that_cannot_resume_says_so);
+    g_test_add_func("/connection/reconnect-to-restarted-daemon-resyncs",
+                    test_a_reconnect_to_a_restarted_daemon_says_so);
     g_test_add_func("/connection/auto-reconnect-can-be-turned-off",
                     test_auto_reconnect_can_be_turned_off_mid_flight);
     g_test_add_func("/connection/refusal-is-not-silence",

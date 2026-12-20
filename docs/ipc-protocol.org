@@ -22,6 +22,29 @@ Newline-delimited JSON.  One object per line, UTF-8.
 
 A frame is capped at 8 MiB.  The bound is not optional: without it a peer
 that never sends a newline makes the daemon buy memory until it is killed.
+It is applied to what accumulates, as the bytes arrive, by the reader the
+IPC server and the agent link share (=src/clawt-line-reader.c=): a frame
+with no newline is refused the moment it passes the cap, and the reader
+remembers how far it has looked for a newline, so a frame arriving in many
+reads is scanned once (VENTURE #741, #766).  The IPC server answers an
+over-long frame with an error and closes the connection; the link answers
+=413= and skips the rest of the line.
+
+A network connection that has not proved who it is -- ~control.hello~ with
+a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
+most 64 may be waiting at once; past that the one that has waited longest
+is closed to admit the next, so a flood cannot keep out a real client,
+which says hello in its first round trip (VENTURE #766,
+~clawt_ipc_server_set_admission()~).  A unix connection is authenticated
+by the socket's permissions and is never counted.  On the agent link a
+connection that has not said ~control.hello~ within thirty seconds is
+closed (~clawt_link_server_set_hello_timeout()~).
+
+Every connection's reads, writes and write timer run on the context the
+server was started on, whatever stack a frame is sent from (VENTURE
+#767): in an embedded daemon a write started from an event published by
+a timer that pushed no context used to complete on the global default,
+which nobody iterates.
 
 ** The envelope
 
@@ -77,7 +100,7 @@ anyway.
 |------+---------+-------|
 | ~control.hello~ | ~token~ (TCP only): the owner token or a paired device's | ~version~, ~daemon~ |
 | ~control.status~ | | ~version~, ~config~, ~agents~, ~connected~, ~clients~, ~cursor~ |
-| ~control.subscribe~ | ~cursor~ | ~cursor~, ~resumed~, then a replay |
+| ~control.subscribe~ | ~cursor~, ~epoch~ (optional) | ~cursor~, ~epoch~, ~resumed~, then a replay |
 | ~control.reload~ | | ~refused~ -- see below |
 | ~control.pause~ | ~agent~ (optional) | ~hold~ |
 | ~control.resume~ | ~agent~ (optional) | ~hold~ |
@@ -3444,10 +3467,24 @@ Every event has a sequence number.  A client subscribes with the last one
 it saw:
 
 #+begin_src json
-{"v":1,"kind":"control.subscribe","id":"r1","payload":{"cursor":41}}
+{"v":1,"kind":"control.subscribe","id":"r1","payload":{"cursor":41,"epoch":"1797000000000000-1a2b3c4d"}}
 {"v":1,"kind":"control.subscribe","id":"r1","ok":true,
- "payload":{"cursor":57,"resumed":true}}
+ "payload":{"cursor":57,"epoch":"1797000000000000-1a2b3c4d","resumed":true}}
 #+end_src
+
+A cursor means something only on the event bus it came from: cursors
+count from 1 in every daemon run (VENTURE #749).  So the reply names the
+bus's ~epoch~, different for every daemon start, and a client sends back
+the one its cursor came from.  When they differ the daemon replays
+nothing and answers ~resumed: false~; and a cursor *past* the newest one
+is never a resume either, which covers a client that sends no epoch.
+~ClawtClient~ keeps the epoch, compares it with each reply whatever
+~resumed~ says (an older daemon ignores the epoch it is sent and compared
+cursors only), emits ~::resync~ when it changed, and takes the new
+daemon's cursor as its own.  The GTK, web and lrg clients all answer
+~::resync~ by re-reading.  Before this a client holding cursor 5000 that
+reconnected to a restarted daemon at 10 was told it had resumed, and
+never heard of the events it missed.
 
 ~resumed: false~ means the cursor had already fallen out of the daemon's
 buffer and events are missing.  *A client that gets that must re-fetch

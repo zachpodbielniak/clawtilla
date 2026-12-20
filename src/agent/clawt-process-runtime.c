@@ -142,6 +142,7 @@ G_DEFINE_FINAL_TYPE(ClawtProcessRuntime, clawt_process_runtime,
 
 static GPid spawned_pid(ClawtProcessRuntime *self);
 static GPid confined_payload(ClawtProcessRuntime *self);
+static void send_term(ClawtProcessRuntime *self);
 
 ClawtProcessRuntime *
 clawt_process_runtime_new(ClawtAgentConfig *config, const gchar *config_path)
@@ -1257,7 +1258,7 @@ on_child_spawned(GObject *source, GAsyncResult *result, gpointer user_data)
      * then told to go.
      */
     if (self->start_abandoned) {
-        g_subprocess_send_signal(process, SIGTERM);
+        send_term(self);
         start_landed(self, task, g_error_new_literal(
             CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
             "the agent was stopped while it was starting"));
@@ -1564,15 +1565,7 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
      * through --die-with-parent.  bwrap exits when its child does, so
      * the wait below still sees the exit it is waiting for.
      */
-    {
-        GPid payload = self->confined ? confined_payload(self) : 0;
-
-        if (payload > 0 &&
-            clawt_process_is_descendant_of(payload, spawned_pid(self)))
-            kill(payload, SIGTERM);
-        else
-            g_subprocess_send_signal(self->process, SIGTERM);
-    }
+    send_term(self);
 
     /*
      * ...and then wait for it, which this did not do.
@@ -1726,6 +1719,33 @@ confined_payload(ClawtProcessRuntime *self)
     return self->payload;
 }
 
+/*
+ * SIGTERM to the agent's process: libreclaw inside a sandbox, not bwrap.
+ *
+ * One function for every path that ends a child, because stop() had the
+ * rule and an abandoned start and dispose did not (VENTURE #829): each
+ * sent SIGTERM to the pid GSubprocess knows, which under a sandbox is
+ * bwrap, so libreclaw died by --die-with-parent's SIGKILL without closing
+ * its channels.  Before libreclaw has been exec'd there is only bwrap to
+ * signal, and that is what gets it.
+ */
+static void
+send_term(ClawtProcessRuntime *self)
+{
+    GPid payload;
+
+    if (self->process == NULL)
+        return;
+
+    payload = self->confined ? confined_payload(self) : 0;
+
+    if (payload > 0 &&
+        clawt_process_is_descendant_of(payload, spawned_pid(self)))
+        kill(payload, SIGTERM);
+    else
+        g_subprocess_send_signal(self->process, SIGTERM);
+}
+
 static GPid
 process_runtime_get_pid(ClawtAgentRuntime *runtime)
 {
@@ -1877,7 +1897,7 @@ clawt_process_runtime_dispose(GObject *object)
         g_cancellable_cancel(self->cancellable);
 
     if (self->process != NULL) {
-        g_subprocess_send_signal(self->process, SIGTERM);
+        send_term(self);
         g_clear_object(&self->process);
     }
 

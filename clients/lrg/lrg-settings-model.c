@@ -1470,16 +1470,42 @@ clawt_lrg_create_created_text(JsonObject *reply, const gchar *agent_id)
 
 /* ── Import ───────────────────────────────────────────────────────── */
 
-const gchar *
+gchar *
 clawt_lrg_create_found_subtitle(JsonObject *entry)
 {
-    const gchar *holds = nonempty(entry, "holds");
+    g_autoptr(GString) holds = g_string_new(NULL);
     const gchar *path = clawt_ipc_payload_string(entry, "path");
 
-    if (holds != NULL)
-        return holds;
+    /*
+     * `holds` is an array of the files found -- agent.discover writes it
+     * with json_builder_begin_array() -- and it was read with the string
+     * reader, which answers NULL for an array, so every row showed its
+     * path and never what was in it (VENTURE #829).  The test asserted
+     * the string form, encoding the defect as the intention.
+     */
+    if (entry != NULL && json_object_has_member(entry, "holds") &&
+        JSON_NODE_HOLDS_ARRAY(json_object_get_member(entry, "holds"))) {
+        JsonArray *files = json_object_get_array_member(entry, "holds");
+        guint i;
 
-    return (path != NULL) ? path : "";
+        for (i = 0; i < json_array_get_length(files); i++) {
+            JsonNode *file = json_array_get_element(files, i);
+
+            if (!JSON_NODE_HOLDS_VALUE(file) ||
+                json_node_get_value_type(file) != G_TYPE_STRING)
+                continue;
+
+            if (holds->len > 0)
+                g_string_append(holds, ", ");
+
+            g_string_append(holds, json_node_get_string(file));
+        }
+    }
+
+    if (holds->len > 0)
+        return g_string_free(g_steal_pointer(&holds), FALSE);
+
+    return g_strdup((path != NULL) ? path : "");
 }
 
 JsonNode *

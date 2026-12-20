@@ -234,6 +234,9 @@ gint64 clawt_id_get_time_ms(const gchar *id);
  * yet, which is most write targets.  Resolving the deepest existing
  * parent and re-appending the rest gives a file about to be created the
  * same protection: the symlinks and ".." in its parents are collapsed.
+ * A "." or ".." in the part that does not exist is collapsed by text
+ * against the resolved parent, and the result resolved again, so the
+ * answer never carries a ".." for a prefix comparison to misread.
  *
  * Returns: (transfer full): the resolved path
  */
@@ -351,6 +354,24 @@ gchar *clawt_generate_token(GError **error);
  * Returns: %TRUE if the path can be used
  */
 gboolean clawt_check_socket_path(const gchar *path, GError **error);
+
+/**
+ * clawt_remove_stale_socket:
+ * @path: a unix socket path somebody is about to bind, or wait for
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Removes a socket file nothing is listening on, so that waiting for the
+ * path to appear waits for the new listener rather than finding the old
+ * file at once.  Only a connection that is *refused* counts as nothing
+ * listening: a listener that is merely busy still accepts at the kernel,
+ * and is left alone.  Anything at @path that is not a socket is left
+ * alone too.
+ *
+ * Returns: %TRUE when nothing stale is left at @path; %FALSE with
+ *   %CLAWT_ERROR_ALREADY_EXISTS when something is listening on it, or
+ *   another error when it could not be removed
+ */
+gboolean clawt_remove_stale_socket(const gchar *path, GError **error);
 
 /**
  * clawt_build_child_environment:

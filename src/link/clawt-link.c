@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "link/clawt-link.h"
+#include "clawt-line-reader.h"
 
 #include <string.h>
 
@@ -18,8 +19,17 @@
  * Without a bound, one agent sending an unterminated line makes the daemon
  * allocate until it is killed -- taking every other agent with it.  Eight
  * megabytes is far above any real message and far below trouble.
+ *
+ * Applied to what accumulates, by a ClawtLineReader (VENTURE #741).  It
+ * used to be compared with the length read_line_async() returned, which
+ * grows its buffer until it finds a newline: by then the daemon had
+ * allocated the whole line, and the link socket is bound into every
+ * bwrap box, before any hello.
  */
 #define MAX_FRAME_BYTES (8 * 1024 * 1024)
+
+/* How much is read from the socket at a time; not a limit on anything. */
+#define LINK_READ_CHUNK_BYTES (64 * 1024)
 
 /*
  * The longest CLI session id a typing frame may name (VENTURE #230).
@@ -69,8 +79,10 @@ struct _ClawtLink {
     GObject parent_instance;
 
     GSocketConnection *connection;
-    GDataInputStream  *input;
+    GInputStream      *input;
     GOutputStream     *output;
+    ClawtLineReader   *reader;
+    guint8            *chunk;
     GCancellable      *cancellable;
 
     gchar    *agent_id;
@@ -1186,20 +1198,84 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
     }
 }
 
+/*
+ * Wipes a recovery key from a parsed frame the handler never saw: one
+ * whose envelope did not decode (VENTURE #828).  The handler scrubs its
+ * own copy; this is the copy that never reached it.
+ */
 static void
-on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
+scrub_undecoded(JsonNode *root)
+{
+    JsonObject *object;
+
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return;
+
+    object = json_node_get_object(root);
+
+    if (object == NULL || !json_object_has_member(object, "payload") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "payload")))
+        return;
+
+    scrub_string_member(json_object_get_object_member(object, "payload"),
+                        "recovery_key");
+}
+
+/* One whole line from the agent. */
+static void
+handle_line(ClawtLink *self, gchar *line, gsize length)
+{
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GError) parse_error = NULL;
+
+    if (length == 0)
+        return;
+
+    parser = json_parser_new();
+
+    if (json_parser_load_from_data(parser, line, (gssize)length,
+                                   &parse_error)) {
+        LcBridgeFrame frame;
+
+        if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
+                                   &parse_error)) {
+            handle_frame(self, &frame);
+        } else {
+            scrub_undecoded(json_parser_get_root(parser));
+            clawt_link_send_error(self, 400, parse_error->message);
+        }
+    } else {
+        /*
+         * One bad line does not end the connection.  The next is very
+         * likely fine, and dropping an agent mid-conversation over a
+         * truncated frame costs more than skipping it.
+         */
+        g_debug("link %s: unparseable frame ignored",
+                self->agent_id != NULL ? self->agent_id : "(anonymous)");
+        clawt_link_send_error(self, 400, "unparseable frame");
+    }
+
+    /*
+     * The line a matrix.verify_result arrived in may hold a recovery key
+     * (VENTURE #476).  Every line is wiped before it is freed, not only
+     * one that decoded as that kind: one that did not decode still held
+     * the key, and was freed with it (VENTURE #828).
+     */
+    explicit_bzero(line, length);
+}
+
+static void
+on_bytes_read(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(ClawtLink) self = user_data;   /* balances the ref in start_read */
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *line = NULL;
-    gsize length = 0;
+    gssize got;
 
     self->reading = FALSE;
 
-    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
-                                                result, &length, &error);
+    got = g_input_stream_read_finish(G_INPUT_STREAM(source), result, &error);
 
-    if (error != NULL) {
+    if (got < 0) {
         if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             g_debug("link %s: read failed: %s",
                     self->agent_id != NULL ? self->agent_id : "(anonymous)",
@@ -1209,52 +1285,43 @@ on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
-    if (line == NULL) {
+    if (got == 0) {
         /* Clean end of stream: the agent went away. */
         clawt_link_close(self, NULL);
         return;
     }
 
-    if (length > MAX_FRAME_BYTES) {
-        g_warning("link %s: refusing a %" G_GSIZE_FORMAT " byte frame",
-                  self->agent_id != NULL ? self->agent_id : "(anonymous)",
-                  length);
-        clawt_link_send_error(self, 413, "frame too large");
-        start_read(self);
+    if (self->reader == NULL)
         return;
-    }
 
-    if (length > 0) {
-        g_autoptr(JsonParser) parser = json_parser_new();
-        g_autoptr(GError) parse_error = NULL;
+    clawt_line_reader_append(self->reader, self->chunk, (gsize)got);
+    explicit_bzero(self->chunk, (gsize)got);
 
-        if (json_parser_load_from_data(parser, line, (gssize)length,
-                                       &parse_error)) {
-            LcBridgeFrame frame;
+    for (;;) {
+        g_autofree gchar *line = NULL;
+        gsize length = 0;
+        ClawtLineReaderResult found;
 
-            if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
-                                       &parse_error)) {
-                handle_frame(self, &frame);
+        /* A handler may have closed the link. */
+        if (!self->open || self->reader == NULL)
+            return;
 
-                /*
-                 * The line a matrix.verify_result arrived in may hold a
-                 * recovery key (VENTURE #476): wiped before it is freed,
-                 * as the parsed copy was in the handler.
-                 */
-                if (frame.kind == LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT)
-                    explicit_bzero(line, length);
-            } else
-                clawt_link_send_error(self, 400, parse_error->message);
-        } else {
-            /*
-             * One bad line does not end the connection.  The next is very
-             * likely fine, and dropping an agent mid-conversation over a
-             * truncated frame costs more than skipping it.
-             */
-            g_debug("link %s: unparseable frame ignored",
-                    self->agent_id != NULL ? self->agent_id : "(anonymous)");
-            clawt_link_send_error(self, 400, "unparseable frame");
+        found = clawt_line_reader_next(self->reader, &line, &length);
+
+        if (found == CLAWT_LINE_READER_MORE)
+            break;
+
+        if (found == CLAWT_LINE_READER_TOO_LONG) {
+            g_warning("link %s: refusing a frame of more than %"
+                      G_GSIZE_FORMAT " bytes",
+                      self->agent_id != NULL ? self->agent_id
+                                             : "(anonymous)",
+                      length);
+            clawt_link_send_error(self, 413, "frame too large");
+            continue;
         }
+
+        handle_line(self, line, length);
     }
 
     start_read(self);
@@ -1271,11 +1338,18 @@ start_read(ClawtLink *self)
     /*
      * The read holds a reference.  Without it, a link dropped from the
      * server's table while a read is in flight is finalized under the
-     * callback, and on_line_read touches freed memory.
+     * callback, and on_bytes_read touches freed memory.
+     *
+     * Started with the link's own context pushed: an async read attaches
+     * to the thread-default, and a read re-armed from a handler reached
+     * through another context would otherwise complete on a loop nobody
+     * runs.
      */
-    g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
-                                        self->cancellable, on_line_read,
-                                        g_object_ref(self));
+    g_main_context_push_thread_default(self->context);
+    g_input_stream_read_async(self->input, self->chunk, LINK_READ_CHUNK_BYTES,
+                              G_PRIORITY_DEFAULT, self->cancellable,
+                              on_bytes_read, g_object_ref(self));
+    g_main_context_pop_thread_default(self->context);
 }
 
 /* ── Public API ──────────────────────────────────────────────────── */
@@ -1290,10 +1364,10 @@ clawt_link_new(GSocketConnection *connection)
     self = g_object_new(CLAWT_TYPE_LINK, NULL);
     self->connection = g_object_ref(connection);
 
-    self->input = g_data_input_stream_new(
+    self->input = g_object_ref(
         g_io_stream_get_input_stream(G_IO_STREAM(connection)));
-    g_data_input_stream_set_newline_type(self->input,
-                                         G_DATA_STREAM_NEWLINE_TYPE_LF);
+    self->reader = clawt_line_reader_new(MAX_FRAME_BYTES);
+    self->chunk = g_malloc(LINK_READ_CHUNK_BYTES);
 
     self->output = g_io_stream_get_output_stream(G_IO_STREAM(connection));
 
@@ -2032,6 +2106,7 @@ clawt_link_dispose(GObject *object)
 
     out_clear(self);
     g_clear_object(&self->input);
+    g_clear_pointer(&self->reader, clawt_line_reader_free);
     self->output = NULL;
 
     if (self->connection != NULL) {
@@ -2053,6 +2128,9 @@ clawt_link_finalize(GObject *object)
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->reply_failure, g_free);
     g_clear_pointer(&self->context, g_main_context_unref);
+
+    /* Here, not in dispose: a read in flight writes into it until then. */
+    g_clear_pointer(&self->chunk, g_free);
 
     G_OBJECT_CLASS(clawt_link_parent_class)->finalize(object);
 }

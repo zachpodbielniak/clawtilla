@@ -513,6 +513,17 @@ start_locked(ClawtBrowser *self, GError **error)
     if (!clawt_check_socket_path(socket_path, error))
         return FALSE;
 
+    /*
+     * A control socket left by a gsurf that died (VENTURE #829): the
+     * wait below asks only whether the path exists, so it found the old
+     * file at once and the session was handed to a socket nothing was
+     * listening on -- every call refused until a restart happened to
+     * remove it.  Gone before the browser starts, so the wait waits for
+     * this one.
+     */
+    if (!clawt_remove_stale_socket(socket_path, error))
+        return FALSE;
+
     /* The X server: its own display, its stderr kept for the reason it died. */
     g_mutex_lock(&self->state);
     screen = g_strdup_printf("%dx%dx24", self->width, self->height);

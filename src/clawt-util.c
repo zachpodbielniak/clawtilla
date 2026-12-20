@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "clawt-util.h"
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <errno.h>
 
@@ -537,6 +538,22 @@ clawt_id_get_time_ms(const gchar *id)
  * and re-appending the rest gives the same protection for a file about to
  * be created: the symlinks and ".." in the parents are still collapsed.
  */
+
+/* Whether @remainder has a "." or ".." component. */
+static gboolean
+remainder_has_dots(const gchar *remainder)
+{
+    g_auto(GStrv) parts = g_strsplit(remainder, "/", -1);
+    gsize i;
+
+    for (i = 0; parts[i] != NULL; i++) {
+        if (g_strcmp0(parts[i], ".") == 0 || g_strcmp0(parts[i], "..") == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 gchar *
 clawt_canonicalize_missing(const gchar *path)
 {
@@ -564,15 +581,42 @@ clawt_canonicalize_missing(const gchar *path)
                             ? g_build_filename(real, remainder, NULL)
                             : g_strdup(real);
             free(real);
+
+            /*
+             * The ".." in the part that does not exist has to be resolved
+             * too (VENTURE #740).  Re-appended as it stood,
+             * "<ws>/new/../../../x" came back as "<ws>/new/../../../x" --
+             * which every containment test read as inside the workspace
+             * by its prefix, and the kernel resolved to three levels
+             * above it.  Nothing below the first missing component
+             * exists, so it can hold no symlink and ".." there is exactly
+             * its text: collapse it lexically against the resolved
+             * parent, and resolve the result again, because climbing out
+             * of the missing part lands back among directories that do
+             * exist and may be links.  The second pass has no ".." left,
+             * so it does not come back here.
+             */
+            if (remainder != NULL && remainder_has_dots(remainder)) {
+                g_autofree gchar *lexical =
+                    clawt_normalize_path_lexically(joined);
+
+                g_free(joined);
+                return clawt_canonicalize_missing(lexical);
+            }
+
             return joined;
         }
 
         parent = g_path_get_dirname(current);
         base = g_path_get_basename(current);
 
-        /* Reached the top without resolving anything. */
+        /*
+         * Reached the top without resolving anything.  Collapsed by text,
+         * so a path nothing here could resolve still never hands back a
+         * ".." for a prefix comparison to misread.
+         */
         if (g_strcmp0(parent, current) == 0)
-            return g_steal_pointer(&expanded);
+            return clawt_normalize_path_lexically(expanded);
 
         {
             gchar *longer = (remainder != NULL)
@@ -906,6 +950,50 @@ clawt_build_child_environment(GHashTable *extra)
 }
 
 gboolean
+clawt_remove_stale_socket(const gchar *path, GError **error)
+{
+    g_autoptr(GSocket) probe = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) refused = NULL;
+    struct stat st;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode))
+        return TRUE;
+
+    probe = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+                         G_SOCKET_PROTOCOL_DEFAULT, error);
+    if (probe == NULL)
+        return FALSE;
+
+    address = g_unix_socket_address_new(path);
+
+    if (g_socket_connect(probe, address, NULL, &refused)) {
+        g_socket_close(probe, NULL);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "something is already listening on %s", path);
+        return FALSE;
+    }
+
+    if (!g_error_matches(refused, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not tell whether %s is in use: %s", path,
+                    refused->message);
+        return FALSE;
+    }
+
+    if (g_unlink(path) != 0 && errno != ENOENT) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not remove the stale socket %s: %s", path,
+                    g_strerror(errno));
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
 clawt_check_socket_path(const gchar *path, GError **error)
 {
     gsize length;
@@ -1113,6 +1201,14 @@ clawt_utf8_truncate(const gchar *text, gsize max_bytes, gboolean from_end)
     return g_strndup(text, (gsize)(end - text));
 }
 
+/*
+ * What a text becomes when a pattern could not be run over it.  A
+ * redactor that keeps the text it could not check has made the one
+ * mistake it exists to prevent, so it keeps nothing.
+ */
+#define REDACT_UNCHECKED \
+    "[REDACTED: this text could not be checked for secrets]"
+
 gchar *
 clawt_redact_secrets(const gchar *text)
 {
@@ -1217,7 +1313,15 @@ clawt_redact_secrets(const gchar *text)
     if (text == NULL)
         return NULL;
 
-    work = g_strdup(text);
+    /*
+     * Valid UTF-8 first (VENTURE #742).  GRegex refuses a subject that is
+     * not, g_regex_replace() returns NULL, and the loops below kept the
+     * text as it was -- so one stray byte in a libreclaw log line
+     * carried the bearer key beside it, unredacted, to the log ring and
+     * every client.  The byte becomes U+FFFD; the line was going to be
+     * read by a person, who loses nothing.
+     */
+    work = g_utf8_make_valid(text, -1);
 
     for (i = 0; assignment_keys[i] != NULL; i++) {
         g_autofree gchar *pattern = NULL;
@@ -1235,10 +1339,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
                                    0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     for (i = 0; prefixed[i] != NULL; i++) {
@@ -1250,10 +1357,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
                                    0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     for (i = 0; standalone[i] != NULL; i++) {
@@ -1275,10 +1385,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace_literal(regex, work, -1, 0, "[REDACTED]",
                                            0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     return work;

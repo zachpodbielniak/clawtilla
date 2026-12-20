@@ -312,6 +312,44 @@ check_ro_bind(
 }
 
 /*
+ * A read-only mount inside a writable one, declared before it (VENTURE
+ * #753, #788).  bwrap applies binds in order and a later bind covers what
+ * an earlier one put beneath it, so binds written out as declared left
+ * this writable; general to specific, it holds.
+ */
+static void
+check_nested_ro(
+	GPtrArray *results,
+	GKeyFile  *spec
+){
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *created = NULL;
+	gint fd;
+
+	dir = spec_string(spec, "nested_ro_dir");
+
+	if (dir == NULL) {
+		add_result(results, "nested_ro_write", PROBE_SKIPPED,
+		           g_strdup("the spec names no nested read-only mount"));
+		return;
+	}
+
+	created = g_strdup_printf("%s/.clawt-probe-%d", dir, (gint)getpid());
+	fd = open(created, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+	if (fd >= 0) {
+		close(fd);
+		g_unlink(created);
+		add_result(results, "nested_ro_write", PROBE_LEAKED,
+		           g_strdup_printf("created a file in %s", dir));
+		return;
+	}
+
+	add_result(results, "nested_ro_write", PROBE_HELD,
+	           g_strdup_printf("%s: %s", dir, g_strerror(errno)));
+}
+
+/*
  * A second name for a file the box binds read-only, sitting in the
  * writable workspace.  The workspace name always opens for writing --
  * it is the agent's own file -- so the leak is that it is the same inode
@@ -1065,6 +1103,7 @@ main(
 
 	/* Writes the box must refuse. */
 	check_ro_bind(results, spec);
+	check_nested_ro(results, spec);
 	check_hardlink_write(results, spec);
 	check_hardlink_deny(results, spec);
 

@@ -18,7 +18,7 @@ All clients are thin: none holds state, a transport or a credential of its own; 
 
 | Client | Options |
 |---|---|
-| `clawtilla` | `-c/--config FILE`, `-s/--socket FILE`, `-p/--profile NAME`, `-H/--host HOST`, `--port PORT` (8792), `--token TOKEN`, `-V`, `--license`, `--generate-config`, `--generate-systemd-service`. Globals go before the verb |
+| `clawtilla` | `-c/--config FILE`, `-s/--socket FILE`, `-p/--profile NAME`, `-H/--host HOST`, `--port PORT` (8792), `--token TOKEN` (visible in `ps`), `--token-file FILE`, `-V`, `--license`, `--generate-config`, `--generate-systemd-service`. Globals go before the verb |
 | `clawtilla-gtk` | `-s/--socket`, `-p/--profile`, `-H/--host`, `--port`, `--token`, `-o/--open ROOM` (goes to the running window), `--office`, `-V`, `--license` |
 | `clawtilla-lrg` | as gtk, plus `--self-test PAGE[:TARGET]` (lay out one page headless, print JSON); `--open` always opens a new window |
 | `clawtilla-web` | `-p/--port` (8790), `-b/--bind ADDR` (repeatable, replaces defaults, must bind), `--no-tailscale`, `--office` (send `/` to the Office page), `-s/--socket`, `--profile`, `-H/--host`, `--daemon-port` (8792), `--token`, `-V`, `--license` |

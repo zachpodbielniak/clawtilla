@@ -382,21 +382,32 @@ refuse_socket_exposure(ClawtAgentConfig *config,
  * check is how a path written by the agent (.mcp.json, VENTURE #90)
  * put daemon.sock in its own box.
  *
- * Binds a path when it exists and the sandbox does not already reach it.
- * Asked of the sandbox's own predicate, so a program inside the workspace
- * is not bound a second time read-only over the writable bind -- which
- * would make the agent's own files unwritable for no reason anybody could
- * see from the configuration.
+ * Binds a path when it exists and the sandbox does not already reach it
+ * *in the same mode*.  A program inside the workspace is not bound a
+ * second time read-only over the writable bind -- which would make the
+ * agent's own files unwritable for no reason anybody could see from the
+ * configuration.
+ *
+ * But "already reachable" is not "already bound as asked" (VENTURE #753).
+ * The exchange root is read-only with `shared/` and the agent's own
+ * directory writable inside it; asked only whether they were reachable,
+ * both were skipped, so every bwrap agent got them read-only while
+ * clawt_computer_describe_mounts() said read-write.  And a read-only
+ * mount under the workspace was skipped as covered, and stayed writable.
+ * A bind whose mode differs from the grant that covers it is added, and
+ * the sandbox writes binds out general to specific, so it stands.
  */
 static void
 bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
 {
     g_autofree gchar *real = NULL;
+    gboolean covered_writable = FALSE;
 
     if (path == NULL || *path == '\0' || !g_file_test(path, G_FILE_TEST_EXISTS))
         return;
 
-    if (clawt_sandbox_path_is_allowed(sandbox, path))
+    if (clawt_sandbox_path_grant(sandbox, path, &covered_writable) &&
+        covered_writable == writable)
         return;
 
     /*

@@ -356,6 +356,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-net.c \
 	$(SRCDIR)/clawt-store-writer.c \
 	$(SRCDIR)/clawt-log-queue.c \
+	$(SRCDIR)/clawt-line-reader.c \
 	$(SRCDIR)/clawt-backup.c \
 	$(SRCDIR)/clawt-qr.c \
 	$(SRCDIR)/config/clawt-config-schema.c \
@@ -565,6 +566,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/computer/clawt-takeover.c \
 	$(SRCDIR)/computer/clawt-observer.c \
 	$(SRCDIR)/computer/clawt-computer.c \
+	$(SRCDIR)/computer/clawt-exec-output.c \
 	$(SRCDIR)/computer/clawt-null-computer.c \
 	$(SRCDIR)/computer/clawt-host-computer.c \
 	$(SRCDIR)/computer/clawt-display-server.c \
@@ -1826,7 +1828,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt test-gtk-drafts
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1863,6 +1865,16 @@ $(OUTDIR)/test-gtk-markup: tests/integration/test-gtk-markup.c $(GTK_SOURCES) $(
 
 test-gtk-markup: $(OUTDIR)/test-gtk-markup
 	$(OUTDIR)/test-gtk-markup
+
+# What was typed into Activity and Decisions survives their rebuilds
+# (VENTURE #797): a display, no daemon.
+$(OUTDIR)/test-gtk-drafts: tests/integration/test-gtk-drafts.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
+		$(filter-out $(GTK_SRCDIR)/main.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-drafts: $(OUTDIR)/test-gtk-drafts
+	$(OUTDIR)/test-gtk-drafts
 
 # The chat column reflowing in the frame of a resize (#479): a display, no daemon.
 $(OUTDIR)/test-gtk-measure: tests/integration/test-gtk-measure.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h

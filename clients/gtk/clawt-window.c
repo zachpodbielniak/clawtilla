@@ -682,6 +682,126 @@ clawt_gtk_clear_list(GtkListBox *list)
     }
 }
 
+#define DRAFT_KEY "clawt-draft-key"
+
+struct _ClawtGtkDrafts {
+    GHashTable *text;       /* key -> what was typed */
+    GHashTable *expanded;   /* keys of expanders left open */
+    gchar      *focused;    /* the key whose editable had the keyboard */
+    gint        position;   /* its cursor */
+};
+
+void
+clawt_gtk_draft_key(GtkWidget *widget, const gchar *key)
+{
+    g_object_set_data_full(G_OBJECT(widget), DRAFT_KEY, g_strdup(key),
+                           g_free);
+}
+
+static void
+drafts_walk_capture(ClawtGtkDrafts *drafts, GtkWidget *widget)
+{
+    const gchar *key = g_object_get_data(G_OBJECT(widget), DRAFT_KEY);
+    GtkWidget *child;
+
+    if (key != NULL && GTK_IS_EDITABLE(widget)) {
+        const gchar *text = gtk_editable_get_text(GTK_EDITABLE(widget));
+
+        if (text != NULL && *text != '\0')
+            g_hash_table_replace(drafts->text, g_strdup(key),
+                                 g_strdup(text));
+    }
+
+    if (key != NULL && ADW_IS_EXPANDER_ROW(widget) &&
+        adw_expander_row_get_expanded(ADW_EXPANDER_ROW(widget)))
+        g_hash_table_add(drafts->expanded, g_strdup(key));
+
+    for (child = gtk_widget_get_first_child(widget); child != NULL;
+         child = gtk_widget_get_next_sibling(child))
+        drafts_walk_capture(drafts, child);
+}
+
+ClawtGtkDrafts *
+clawt_gtk_drafts_capture(GtkWidget *root)
+{
+    ClawtGtkDrafts *drafts = g_new0(ClawtGtkDrafts, 1);
+    GtkRoot *window = gtk_widget_get_root(root);
+    GtkWidget *focus = (window != NULL) ? gtk_root_get_focus(window) : NULL;
+
+    drafts->text = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         g_free);
+    drafts->expanded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                             NULL);
+    drafts_walk_capture(drafts, root);
+
+    /*
+     * The focus is on the GtkText inside an entry, not the entry, so the
+     * key is looked for on the way up -- and only inside @root.
+     */
+    for (; focus != NULL && focus != root &&
+           gtk_widget_is_ancestor(focus, root);
+         focus = gtk_widget_get_parent(focus)) {
+        const gchar *key = g_object_get_data(G_OBJECT(focus), DRAFT_KEY);
+
+        if (key != NULL && GTK_IS_EDITABLE(focus)) {
+            drafts->focused = g_strdup(key);
+            drafts->position = gtk_editable_get_position(GTK_EDITABLE(focus));
+            break;
+        }
+    }
+
+    return drafts;
+}
+
+static void
+drafts_walk_restore(ClawtGtkDrafts *drafts, GtkWidget *widget)
+{
+    const gchar *key = g_object_get_data(G_OBJECT(widget), DRAFT_KEY);
+    GtkWidget *child;
+
+    if (key != NULL && GTK_IS_EDITABLE(widget)) {
+        const gchar *text = g_hash_table_lookup(drafts->text, key);
+
+        if (text != NULL)
+            gtk_editable_set_text(GTK_EDITABLE(widget), text);
+
+        if (g_strcmp0(drafts->focused, key) == 0) {
+            gtk_widget_grab_focus(widget);
+            gtk_editable_set_position(GTK_EDITABLE(widget),
+                                      drafts->position);
+        }
+    }
+
+    if (key != NULL && ADW_IS_EXPANDER_ROW(widget) &&
+        g_hash_table_contains(drafts->expanded, key))
+        adw_expander_row_set_expanded(ADW_EXPANDER_ROW(widget), TRUE);
+
+    for (child = gtk_widget_get_first_child(widget); child != NULL;
+         child = gtk_widget_get_next_sibling(child))
+        drafts_walk_restore(drafts, child);
+}
+
+void
+clawt_gtk_drafts_restore(ClawtGtkDrafts *drafts, GtkWidget *root)
+{
+    if (drafts == NULL || root == NULL)
+        return;
+
+    drafts_walk_restore(drafts, root);
+}
+
+void
+clawt_gtk_drafts_free(ClawtGtkDrafts *drafts)
+{
+    if (drafts == NULL)
+        return;
+
+    g_hash_table_unref(drafts->text);
+    g_hash_table_unref(drafts->expanded);
+    g_free(drafts->focused);
+    g_free(drafts);
+}
+
 void
 clawt_gtk_clear_box(GtkBox *box)
 {
@@ -4935,13 +5055,40 @@ import_dialog_fill_found(ImportAgentDialog *dialog)
     for (i = 0; i < json_array_get_length(found); i++) {
         JsonObject *entry = json_array_get_object_element(found, i);
         const gchar *agent_id = clawt_json_string(entry, "id", NULL);
-        const gchar *holds = clawt_json_string(entry, "holds", NULL);
+        g_autoptr(GString) files = g_string_new(NULL);
+        const gchar *holds;
         const gchar *path = clawt_json_string(entry, "path", NULL);
         GtkWidget *row = adw_action_row_new();
         GtkWidget *button = gtk_button_new_with_label("Import");
 
         if (agent_id == NULL)
             continue;
+
+        /*
+         * `holds` is an array of the files found, and was read with the
+         * string reader -- NULL for an array -- so every row showed its
+         * path instead (VENTURE #829).
+         */
+        if (json_object_has_member(entry, "holds") &&
+            JSON_NODE_HOLDS_ARRAY(json_object_get_member(entry, "holds"))) {
+            JsonArray *held = json_object_get_array_member(entry, "holds");
+            guint j;
+
+            for (j = 0; j < json_array_get_length(held); j++) {
+                JsonNode *file = json_array_get_element(held, j);
+
+                if (!JSON_NODE_HOLDS_VALUE(file) ||
+                    json_node_get_value_type(file) != G_TYPE_STRING)
+                    continue;
+
+                if (files->len > 0)
+                    g_string_append(files, ", ");
+
+                g_string_append(files, json_node_get_string(file));
+            }
+        }
+
+        holds = files->str;
 
         adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), agent_id);
