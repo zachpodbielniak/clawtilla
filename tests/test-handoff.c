@@ -661,6 +661,54 @@ test_a_forged_line_in_a_handoff_reason_is_escaped(void)
 }
 
 /*
+ * A handoff closes with the same assignment text a delegation of that
+ * task carries (VENTURE #781): the project brief and the checkout
+ * paragraph as well as the contract.  The bare contract left the new
+ * owner not knowing what the work was for or where to do it.
+ */
+static void
+test_a_handoff_carries_the_whole_assignment(void)
+{
+	Fixture fixture = { 0 };
+	ClawtTask *task;
+	ClawtAgent *worker;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *answer = NULL;
+	g_autofree gchar *delivered = NULL;
+	g_autofree gchar *closing = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	gboolean is_error = TRUE;
+
+	fixture_setup(&fixture, TWO_AGENTS);
+
+	task = make_task(&fixture, "chief", "chief");
+	clawt_task_set_project(task, "atlas",
+	                       "This task is part of the project Atlas: map "
+	                       "every pasture.");
+	clawt_task_manager_save(clawt_daemon_get_tasks(fixture.daemon), task, NULL);
+	arguments = handoff_json(clawt_task_get_id(task), "worker");
+
+	answer = call_tool(&fixture, "chief", "clawtilla_handoff", arguments,
+	                   &is_error);
+	g_assert_false(is_error);
+	clawt_daemon_turn_settle(fixture.daemon, "chief");
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+
+	worker = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                                 "worker");
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(worker), NULL);
+	g_assert_cmpuint(items->len, ==, 1);
+	delivered = clawt_mailbox_item_dup_delivered_body(
+		g_ptr_array_index(items, 0));
+
+	closing = clawt_task_assignment_guidance_for(task);
+	g_assert_true(g_str_has_suffix(delivered, closing));
+	g_assert_nonnull(strstr(delivered, "map every pasture"));
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * The exchange is visible in the pair's room and in both agents' own
  * threads.
  *
@@ -1180,6 +1228,8 @@ main(int argc, char *argv[])
                     test_a_handoff_runs_when_the_source_turn_settles);
 	g_test_add_func("/handoff/a-forged-line-in-a-handoff-reason-is-escaped",
 		test_a_forged_line_in_a_handoff_reason_is_escaped);
+    g_test_add_func("/handoff/carries-the-whole-assignment",
+                    test_a_handoff_carries_the_whole_assignment);
     g_test_add_func("/handoff/mirrored-into-the-rooms",
                     test_the_exchange_is_mirrored_where_it_can_be_seen);
     g_test_add_func("/handoff/busy-retried-then-reported",

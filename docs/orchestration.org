@@ -3523,6 +3523,13 @@ on me" is the first thing its new owner needs.  They cannot see the
 conversation it was decided in, so the reason is the only context they
 get.
 
+The notice closes with the same assignment text a delegation of that
+task carries (~clawt_task_assignment_guidance_for()~): the project's
+brief, the checkout paragraph and the contract.  Until 0.95.3 it carried
+the contract alone (VENTURE #781), so the new owner of a project task
+with a checkout was told neither what the work was for nor where to do
+it.
+
 *** It runs when your turn ends, not when you call it
 
 The call queues and answers immediately.  Waiting for the recipient would

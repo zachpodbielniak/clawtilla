@@ -183,7 +183,7 @@ One brief, N attempts, one reasoned pick. `clawtilla_delegate` takes `candidates
 
 ## Handoffs (`clawtilla_handoff`)
 
-Moves an existing task and its responsibility; delegation creates new work and keeps you responsible. Offered like assignment. Queued; runs at the caller's turn end (`clawt_daemon_turn_settle()`), everything re-read first; an interrupt drops the queue (`dropped`). Receipts in `<state_dir>/handoffs.db`, read via `clawtilla_task_status`: `done`, `busy_gave_up` (still yours), `denied` (team rule, or a best-of group or candidate: cancel it and delegate again), `dropped`, `failed` (usually hop limit), `error`. Limits: `orchestration.handoff_max_per_turn` (4 waiting), `handoff_busy_retries` (3 turn boundaries, not seconds), `handoff_receipt_days` (2).
+Moves an existing task and its responsibility; delegation creates new work and keeps you responsible. Offered like assignment. Queued; runs at the caller's turn end (`clawt_daemon_turn_settle()`), everything re-read first; an interrupt drops the queue (`dropped`). The notice closes with the task's whole assignment text -- project brief, checkout paragraph, contract (0.95.3). Receipts in `<state_dir>/handoffs.db`, read via `clawtilla_task_status`: `done`, `busy_gave_up` (still yours), `denied` (team rule, or a best-of group or candidate: cancel it and delegate again), `dropped`, `failed` (usually hop limit), `error`. Limits: `orchestration.handoff_max_per_turn` (4 waiting), `handoff_busy_retries` (3 turn boundaries, not seconds), `handoff_receipt_days` (2).
 
 ## Incidents: broken runs reach the lead
 
