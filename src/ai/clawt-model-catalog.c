@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "ai/clawt-model-catalog.h"
+#include "ai/clawt-model-catalog-private.h"
 
 #include <ai-glib.h>
 
@@ -288,20 +289,54 @@ clawt_model_catalog_default_provider(void)
 
 /* ── Asking the provider ─────────────────────────────────────────── */
 
+/*
+ * One synchronous fetch's state, on the heap and counted: the wait and
+ * the provider's callback each hold a reference.  It was a struct on
+ * the caller's stack, and a timeout returned with the provider's call
+ * still pending on it -- an answer arriving later wrote into a frame
+ * that was gone (VENTURE #907 item 15).
+ */
 typedef struct {
-    GList    *models;
-    GError   *error;
-    gboolean  done;
+    gint          refs;
+    GList        *models;
+    GError       *error;
+    gboolean      done;
+    GCancellable *cancellable;
 } FetchResult;
+
+static void
+fetch_result_unref(FetchResult *fetch)
+{
+    if (!g_atomic_int_dec_and_test(&fetch->refs))
+        return;
+
+    g_list_free_full(fetch->models, g_free);
+    g_clear_error(&fetch->error);
+    g_clear_object(&fetch->cancellable);
+    g_free(fetch);
+}
 
 static void
 on_models_listed(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     FetchResult *fetch = user_data;
+    GError *error = NULL;
+    GList *models;
 
-    fetch->models = ai_provider_list_models_finish(AI_PROVIDER(source),
-                                                    result, &fetch->error);
-    fetch->done = TRUE;
+    models = ai_provider_list_models_finish(AI_PROVIDER(source), result,
+                                            &error);
+
+    /* a timeout already answered: this is late, and only freed */
+    if (fetch->done) {
+        g_list_free_full(models, g_free);
+        g_clear_error(&error);
+    } else {
+        fetch->models = models;
+        fetch->error = error;
+        fetch->done = TRUE;
+    }
+
+    fetch_result_unref(fetch);
 }
 
 static gboolean
@@ -313,9 +348,79 @@ on_fetch_timeout(gpointer user_data)
         fetch->done = TRUE;
         g_set_error_literal(&fetch->error, CLAWT_ERROR, CLAWT_ERROR_AI,
                             "the provider did not answer in time");
+        g_cancellable_cancel(fetch->cancellable);
     }
 
     return G_SOURCE_REMOVE;
+}
+
+GStrv
+clawt_model_catalog_fetch_models_from(AiProvider    *provider,
+                                      const gchar   *provider_id,
+                                      GMainContext  *context,
+                                      guint          timeout_seconds,
+                                      GError       **error)
+{
+    g_autoptr(GPtrArray) names = NULL;
+    g_autoptr(GMainContext) waited = NULL;
+    FetchResult *fetch;
+    GSource *timeout;
+    GList *l;
+
+    g_return_val_if_fail(AI_IS_PROVIDER(provider), NULL);
+
+    waited = (context != NULL) ? g_main_context_ref(context)
+                               : g_main_context_ref_thread_default();
+
+    fetch = g_new0(FetchResult, 1);
+    fetch->refs = 2;   /* this wait's, and the callback's */
+    fetch->cancellable = g_cancellable_new();
+
+    /*
+     * The call is made with the context it is waited on pushed: the
+     * provider's GTask, and its HTTP session's answer, arrive on the
+     * thread-default, and a call made under none was answered on the
+     * global default while this iterated @context -- for an embedded
+     * daemon a loop nobody runs, so every fetch timed out.
+     */
+    g_main_context_push_thread_default(waited);
+    ai_provider_list_models_async(provider, fetch->cancellable,
+                                  on_models_listed, fetch);
+    g_main_context_pop_thread_default(waited);
+
+    /*
+     * A bound, because a provider that never answers would otherwise
+     * hang the daemon's IPC handler and every client waiting on it.
+     */
+    timeout = g_timeout_source_new_seconds(
+        timeout_seconds > 0 ? timeout_seconds : 15);
+    g_source_set_callback(timeout, on_fetch_timeout, fetch, NULL);
+    g_source_attach(timeout, waited);
+
+    while (!fetch->done)
+        g_main_context_iteration(waited, TRUE);
+
+    g_source_destroy(timeout);
+    g_source_unref(timeout);
+
+    if (fetch->error != NULL) {
+        g_propagate_prefixed_error(error, g_steal_pointer(&fetch->error),
+                                   "%s: ", provider_id);
+        fetch_result_unref(fetch);
+        return NULL;
+    }
+
+    names = g_ptr_array_new_with_free_func(g_free);
+
+    for (l = fetch->models; l != NULL; l = l->next) {
+        if (l->data != NULL)
+            g_ptr_array_add(names, g_strdup(l->data));
+    }
+
+    fetch_result_unref(fetch);
+    g_ptr_array_add(names, NULL);
+
+    return (GStrv)g_ptr_array_free(g_steal_pointer(&names), FALSE);
 }
 
 GStrv
@@ -325,60 +430,29 @@ clawt_model_catalog_fetch_models(const gchar   *provider_id,
                                  GError       **error)
 {
     g_autoptr(AiConfig) ai_config = NULL;
-    g_autoptr(GPtrArray) names = NULL;
-    GObject *provider;
-    FetchResult fetch = { 0 };
-    GSource *timeout;
-    GList *l;
+    g_autoptr(GObject) provider = NULL;
+    g_autoptr(GMainContext) waited = NULL;
 
     g_return_val_if_fail(provider_id != NULL, NULL);
 
+    waited = (context != NULL) ? g_main_context_ref(context)
+                               : g_main_context_ref_thread_default();
+
+    /* made under the context it will answer on, as its session must be */
     ai_config = ai_config_new();
+    g_main_context_push_thread_default(waited);
     provider = ai_provider_factory_new_from_string(provider_id, ai_config,
-                                                    error);
+                                                   error);
+    g_main_context_pop_thread_default(waited);
 
     if (provider == NULL) {
         g_prefix_error(error, "%s: ", provider_id);
         return NULL;
     }
 
-    ai_provider_list_models_async(AI_PROVIDER(provider), NULL,
-                                   on_models_listed, &fetch);
-
-    /*
-     * A bound, because a provider that never answers would otherwise
-     * hang the daemon's IPC handler and every client waiting on it.
-     * Attached to the caller's context, not the default one -- an
-     * embedded daemon has no default context running.
-     */
-    timeout = g_timeout_source_new_seconds(
-        timeout_seconds > 0 ? timeout_seconds : 15);
-    g_source_set_callback(timeout, on_fetch_timeout, &fetch, NULL);
-    g_source_attach(timeout, context);
-
-    while (!fetch.done)
-        g_main_context_iteration(context, TRUE);
-
-    g_source_destroy(timeout);
-    g_source_unref(timeout);
-    g_object_unref(provider);
-
-    if (fetch.error != NULL) {
-        g_propagate_prefixed_error(error, fetch.error, "%s: ", provider_id);
-        return NULL;
-    }
-
-    names = g_ptr_array_new_with_free_func(g_free);
-
-    for (l = fetch.models; l != NULL; l = l->next) {
-        if (l->data != NULL)
-            g_ptr_array_add(names, g_strdup(l->data));
-    }
-
-    g_list_free_full(fetch.models, g_free);
-    g_ptr_array_add(names, NULL);
-
-    return (GStrv)g_ptr_array_free(g_steal_pointer(&names), FALSE);
+    return clawt_model_catalog_fetch_models_from(AI_PROVIDER(provider),
+                                                 provider_id, waited,
+                                                 timeout_seconds, error);
 }
 
 /* ── Asking without waiting ──────────────────────────────────────── */

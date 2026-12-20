@@ -39,6 +39,9 @@ struct _ClawtTestProvider {
 	guint           calls;
 	GThread        *owner;           /* the thread that made the provider */
 	guint           calls_off_owner; /* requests from any other thread */
+	gboolean        hold_models;     /* list_models never answers by itself */
+	GTask          *held_models;     /* the listing being held, if any */
+	GMainContext   *models_asked_on; /* thread-default at list_models */
 };
 
 /* One scripted answer: a tool call when @tool is set, else text. */
@@ -166,6 +169,51 @@ clawt_test_provider_chat_finish(AiProvider *provider, GAsyncResult *result,
 }
 
 static void
+clawt_test_provider_list_models_async(AiProvider *provider,
+                                      GCancellable *cancellable,
+                                      GAsyncReadyCallback callback,
+                                      gpointer user_data)
+{
+	ClawtTestProvider *self = CLAWT_TEST_PROVIDER(provider);
+	GTask *task = g_task_new(self, cancellable, callback, user_data);
+
+	self->models_asked_on = g_main_context_get_thread_default();
+
+	if (self->hold_models) {
+		g_clear_object(&self->held_models);
+		self->held_models = task;
+		return;
+	}
+
+	g_task_return_pointer(task,
+	                      g_list_append(NULL, g_strdup("clawt-test-model")),
+	                      NULL);
+	g_object_unref(task);
+}
+
+static GList *
+clawt_test_provider_list_models_finish(AiProvider *provider,
+                                       GAsyncResult *result, GError **error)
+{
+	(void)provider;
+
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* Answers a held listing now, as a provider that was merely slow. */
+static inline void
+clawt_test_provider_release_models(ClawtTestProvider *self)
+{
+	GTask *task = g_steal_pointer(&self->held_models);
+
+	if (task == NULL)
+		return;
+	g_task_return_pointer(task,
+	                      g_list_append(NULL, g_strdup("late-model")), NULL);
+	g_object_unref(task);
+}
+
+static void
 clawt_test_provider_iface_init(AiProviderInterface *iface)
 {
 	iface->get_provider_type = clawt_test_provider_type;
@@ -173,6 +221,8 @@ clawt_test_provider_iface_init(AiProviderInterface *iface)
 	iface->get_default_model = clawt_test_provider_model;
 	iface->chat_async = clawt_test_provider_chat_async;
 	iface->chat_finish = clawt_test_provider_chat_finish;
+	iface->list_models_async = clawt_test_provider_list_models_async;
+	iface->list_models_finish = clawt_test_provider_list_models_finish;
 }
 
 static void
@@ -184,6 +234,7 @@ clawt_test_provider_dispose(GObject *object)
 		g_queue_free_full(self->script, clawt_test_provider_reply_free);
 		self->script = NULL;
 	}
+	g_clear_object(&self->held_models);
 
 	G_OBJECT_CLASS(clawt_test_provider_parent_class)->dispose(object);
 }

@@ -12,6 +12,8 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "clawt-test-provider.h"
+#include "ai/clawt-model-catalog-private.h"
 
 /*
  * The `agent` column is checked against libreclaw rather than against a
@@ -441,11 +443,53 @@ test_an_acp_agents_command_is_rendered(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * The synchronous fetch asks under the context it waits on, and a
+ * provider that answers after the timeout writes into nothing that has
+ * gone (VENTURE #907 item 15).  The call was made with no context
+ * pushed, so its answer went to the global default while this iterated
+ * another -- an embedded daemon's every fetch timed out -- and the state
+ * the late answer wrote into was on the returned function's stack.
+ */
+static void
+test_fetch_waits_on_its_context_and_outlives_a_late_answer(void)
+{
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(0);
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) names = NULL;
+
+    names = clawt_model_catalog_fetch_models_from(AI_PROVIDER(provider),
+                                                  "test", context, 5,
+                                                  &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(names);
+    g_assert_cmpstr(names[0], ==, "clawt-test-model");
+    g_assert_true(provider->models_asked_on == context);
+
+    provider->hold_models = TRUE;
+    g_clear_pointer(&names, g_strfreev);
+    names = clawt_model_catalog_fetch_models_from(AI_PROVIDER(provider),
+                                                  "test", context, 1,
+                                                  &error);
+    g_assert_null(names);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AI);
+
+    /* the answer arrives after the wait has returned */
+    g_main_context_push_thread_default(context);
+    clawt_test_provider_release_models(provider);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/model-catalog/fetch-waits-on-its-context",
+                    test_fetch_waits_on_its_context_and_outlives_a_late_answer);
     g_test_add_func("/model-catalog/acp-is-an-agent",
                     test_acp_is_an_agent_with_its_own_default);
     g_test_add_func("/model-catalog/acp-command-is-rendered",
