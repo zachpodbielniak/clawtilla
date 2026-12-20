@@ -30,7 +30,11 @@
 #      the route of #603 and of Element's "verify this session";
 #   7. the peer sends an encrypted message, the agent (a fake `claude` that
 #      echoes a nonce) answers, and the answer must arrive encrypted and
-#      carry the nonce -- so the agent read the plaintext, and wrote back.
+#      carry the nonce -- so the agent read the plaintext, and wrote back;
+#   8. clawtilla_matrix_send, through the agent's own MCP server, names
+#      the peer by user id with nothing in tools_targets: allowed by
+#      accept_invites_from alone, it must land encrypted in the DM the
+#      peer opened; a user nobody listed must be refused.
 #
 # The homeserver is tuwunel (the maintained successor of conduwuit and
 # Conduit), pinned by its multi-arch index digest: it registers an
@@ -44,6 +48,9 @@
 # not the one it computed, and confirm it anyway; =mismatch makes it deny
 # a correct one.  Either must make this test FAIL, promptly, and is how it
 # was shown to catch a broken verification rather than only to pass.
+# =no-invite-grant takes the peer out of the agent's accept_invites_from
+# before step 7 (VENTURE #735, #738), which must FAIL the Matrix-tool
+# send by user id.
 #
 # Behind CLAWT_TEST_INTEGRATION: it needs podman, a pull on first use,
 # and the MATRIX_GLIB=1 libreclaw.  Every missing piece is a skip with a
@@ -125,9 +132,12 @@ done
 grep -aq 'matrix-forget' "${LIBRECLAW}" ||
 	skip "${LIBRECLAW} was built without MATRIX_GLIB=1"
 case "${SABOTAGE}" in
-	''|wrong-sas|mismatch) ;;
-	*) echo "${NAME}: CLAWT_MATRIX_LIVE_SABOTAGE must be wrong-sas or mismatch"; exit 2 ;;
+	''|wrong-sas|mismatch|no-invite-grant) ;;
+	*) echo "${NAME}: CLAWT_MATRIX_LIVE_SABOTAGE must be wrong-sas, mismatch or no-invite-grant"; exit 2 ;;
 esac
+# The peer's own sabotage, when it is one: no-invite-grant is the test's.
+PEER_SABOTAGE=''
+[[ "${SABOTAGE}" == 'no-invite-grant' ]] || PEER_SABOTAGE="${SABOTAGE}"
 # Reads podman's own state; lists, starts and touches no container.
 timeout 30 podman info >/dev/null 2>&1 || skip "rootless podman does not answer"
 if ! podman image exists "${IMAGE}"
@@ -405,7 +415,7 @@ exec {PEER_OUT_FD}<>"${RUN}/peer.pipe"
 "${PEER_BIN}" --homeserver "${HS}" --user "${PEER_MXID}" \
 	--token-file "${RUN}/peer.token" --agent "${AGENT_MXID}" \
 	--deadline "${PEER_DEADLINE}" --allow-plaintext \
-	${SABOTAGE:+--sabotage="${SABOTAGE}"} \
+	${PEER_SABOTAGE:+--sabotage="${PEER_SABOTAGE}"} \
 	< "${RUN}/peer.in" > "${RUN}/peer.pipe" 2> "${RUN}/peer.err" &
 PEER_PID=$!
 
@@ -629,22 +639,31 @@ expect "${ANSWER_DEADLINE}" "^RECV [01] .*pong-${nonce}"
 [[ "${LINE}" == "RECV 1 "* ]] || fail "the agent's answer was not encrypted: ${LINE}"
 echo "${NAME}: the agent answered '${LINE#RECV 1 }' encrypted ($(( SECONDS - STARTED ))s)"
 
-# ── 7. A Matrix tool: the agent sends on its own (VENTURE #735) ──────
+# ── 7. A Matrix tool: the agent sends on its own (VENTURE #735, #738) ─
 
 # clawtilla_matrix_send through the agent's own MCP server, the way its
-# CLI calls it.  Two calls:
+# CLI calls it, with nothing in tools_targets.  Two calls:
 #
-#   a. to the peer by user id, with nothing in tools_targets: the daemon
-#      must let it through, because the peer is in the agent's
-#      accept_invites_from.  Whether libreclaw then finds the DM is its
-#      own business: it looks the user up in the agent's m.direct, and
-#      libreclaw 0.44.1 does not record a DM it joined on an invite
-#      there, so today it answers no_dm.  Either answer is accepted;
-#      the daemon's refusal is not.  When libreclaw records the DM, the
-#      message must arrive encrypted.
-#   b. to the DM by room id, added to tools_targets the operator's way:
-#      the room id is not allowed by accept_invites_from, and the send
+#   a. to the peer by user id: the daemon lets it through because the
+#      peer is in the agent's accept_invites_from, and libreclaw (0.44.2
+#      and newer) finds the DM the peer opened -- the agent joined it on
+#      an is_direct invite, which it now records in m.direct.  The send
 #      must reach the peer encrypted, with an event id and matrix.sent.
+#      Before #738 this answered no_dm and needed the DM's room id in
+#      tools_targets; that is the regression this guards.
+#   b. to a user nobody listed: refused by the daemon before anything is
+#      sent, so accept_invites_from is a list, not a door left open.
+#
+# CLAWT_MATRIX_LIVE_SABOTAGE=no-invite-grant takes the peer out of
+# accept_invites_from here, after the DM is joined, the operator's way
+# (an edit and a reload): call a must then be refused and the test FAIL.
+
+if [[ "${SABOTAGE}" == 'no-invite-grant' ]]
+then
+	yq -i "(.agents[] | select(.id == \"agent\") | .libreclaw.channels.matrix.accept_invites_from) = [\"@nobody:${SERVER_NAME}\"]" \
+		"${RUN}/clawtilla.yaml" || fail "editing clawtilla.yaml"
+	ctl 'config reload' config reload
+fi
 
 mkfifo "${RUN}/mcp.in"
 exec {MCP_IN_FD}<>"${RUN}/mcp.in"
@@ -677,33 +696,16 @@ printf '%s\n' \
 	>&"${MCP_IN_FD}"
 mcp_answer 2
 [[ "${ANSWER}" == *"is not one of the rooms or people"* ]] &&
-	fail "the daemon refused the peer's user id, which is in accept_invites_from: ${ANSWER}"
-if [[ "${ANSWER}" == *'"isError":true'* ]]
-then
-	[[ "${ANSWER}" == *"no_dm"* ]] ||
-		fail "sending to the peer by user id failed: ${ANSWER}"
-	echo "${NAME}: by user id: allowed by accept_invites_from; libreclaw has no m.direct entry for the invited DM (no_dm)"
-else
-	expect "${ANSWER_DEADLINE}" "^RECV [01] .*user-${user_nonce}"
-	[[ "${LINE}" == "RECV 1 "* ]] || fail "the user-id send was not encrypted: ${LINE}"
-	echo "${NAME}: by user id: allowed by accept_invites_from and delivered encrypted"
-fi
-
-# b. By the DM's room id, which only tools_targets allows.
-ctl 'tools_targets' integration set mx "tools_targets=${DM_ROOM}"
-tool_nonce="$(secret 6)"
-printf '%s\n' \
-	"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"${DM_ROOM}\",\"body\":\"tool-${tool_nonce}\"}}}" \
-	>&"${MCP_IN_FD}"
-
-expect "${ANSWER_DEADLINE}" "^RECV [01] .*tool-${tool_nonce}"
-[[ "${LINE}" == "RECV 1 "* ]] || fail "the tool's message was not encrypted: ${LINE}"
-
-mcp_answer 3
+	fail "the daemon refused the peer's user id, which should be in accept_invites_from: ${ANSWER}"
+[[ "${ANSWER}" == *"no_dm"* ]] &&
+	fail "libreclaw found no DM for the peer, who opened one the agent joined (VENTURE #738): ${ANSWER}"
 [[ "${ANSWER}" == *'"isError":true'* ]] &&
-	fail "clawtilla_matrix_send answered an error: ${ANSWER}"
+	fail "sending to the peer by user id failed: ${ANSWER}"
 [[ "${ANSWER}" == *event_id* ]] ||
 	fail "clawtilla_matrix_send's answer has no event_id: ${ANSWER}"
+
+expect "${ANSWER_DEADLINE}" "^RECV [01] .*user-${user_nonce}"
+[[ "${LINE}" == "RECV 1 "* ]] || fail "the user-id send was not encrypted: ${LINE}"
 # The event log is written behind the loop: a few seconds for it to land.
 logged_started="${SECONDS}"
 until cat "${RUN}/state/events/"*.ndjson 2>/dev/null | grep -q '"matrix.sent"'
@@ -711,7 +713,16 @@ do
 	(( SECONDS - logged_started < 10 )) || fail "no matrix.sent in the event log"
 	sleep 0.2
 done
-echo "${NAME}: clawtilla_matrix_send reached the peer encrypted ($(( SECONDS - STARTED ))s)"
+echo "${NAME}: by user id, through accept_invites_from alone: delivered encrypted into the peer's DM ($(( SECONDS - STARTED ))s)"
+
+# b. A user nobody listed: refused before anything is sent.
+printf '%s\n' \
+	"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"@stranger:${SERVER_NAME}\",\"body\":\"never\"}}}" \
+	>&"${MCP_IN_FD}"
+mcp_answer 3
+[[ "${ANSWER}" == *'"isError":true'* && "${ANSWER}" == *"is not one of the rooms or people"* ]] ||
+	fail "a user not in accept_invites_from was not refused by the daemon: ${ANSWER}"
+echo "${NAME}: a user not in accept_invites_from is refused"
 
 exec {MCP_IN_FD}>&-
 MCP_IN_FD=''
