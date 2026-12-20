@@ -22,6 +22,19 @@ struct _ClawtPodBridge {
 
     /* Where ::module-event is emitted: the context the bridge was made on. */
     GMainContext *context;
+
+    /*
+     * The container module's request timeout: how long a podman socket
+     * may stay silent before a read fails (podomation 1.1.4, VENTURE
+     * #764).  @request_timeout is the bound when no exec is running;
+     * @execs holds, per instance key, the deadline of each exec running
+     * there (a GArray of guint, 0 for none), which raises it while they
+     * run.  Both under @silence_lock, which also serialises configuring
+     * the module.
+     */
+    GMutex        silence_lock;
+    guint         request_timeout;
+    GHashTable   *execs;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtPodBridge, clawt_pod_bridge, G_TYPE_OBJECT)
@@ -260,6 +273,158 @@ instance_key(const gchar *module_name, const gchar *connection_uri)
     return g_strdup_printf("%s@%s", module_name, connection_uri);
 }
 
+/* ── The container module's silence bound ──────────────────────────── */
+
+/*
+ * podomation 1.1.4 (VENTURE #764) fails an exec whose command writes
+ * nothing for the module's request_timeout_seconds -- 60 by default --
+ * with "may still be running".  Before, the timeout was taken for the end
+ * of the output and reported as success, so the old behaviour was wrong;
+ * but the new one fails every command that is quiet for a minute: a
+ * build, a `sleep`, a test suite that prints at the end, each well inside
+ * the deadline its caller gave.  podomation offers no per-exec timeout,
+ * only the module-wide one, which it reads when it opens each request's
+ * connection.  So for as long as an exec runs, the module's bound is
+ * raised to cover that exec's own deadline (the longest of those running
+ * on the instance, or none when one has no deadline) and put back after.
+ * The caller's deadline still ends the wait; this only keeps the module
+ * from ending it earlier.
+ */
+
+/* Seconds past an exec's own deadline, so that deadline speaks first. */
+#define EXEC_SILENCE_SLACK_SECONDS (5)
+
+/* Whether @module_name has a request timeout to set: only `container`. */
+static gboolean
+has_request_timeout(const gchar *module_name)
+{
+    return g_strcmp0(module_name, "container") == 0;
+}
+
+/*
+ * Sets @module's request timeout through its configure vfunc, the only
+ * door podomation offers.  configure() also applies the socket, the
+ * named connection and the reconnect settings it is given, so those are
+ * given as the module already has them (and the socket and connection as
+ * NULL, which it skips): a fresh PodConfig names /run/podman/podman.sock
+ * and would move the instance off the connection it was loaded for.
+ */
+static void
+apply_request_timeout(PodModule *module, guint seconds)
+{
+    g_autoptr(PodConfig) config = pod_config_new();
+    PodContainerConfig *container = &config->modules.container;
+    guint delay = 0;
+    guint reconnects = 0;
+
+    g_object_get(module, "reconnect-delay-ms", &delay,
+                 "max-reconnects", &reconnects, NULL);
+
+    g_clear_pointer(&container->socket_path, g_free);
+    g_clear_pointer(&container->default_connection, g_free);
+    container->reconnect_delay_ms = (gint)MIN(delay, (guint)G_MAXINT);
+    container->max_reconnects = (gint)MIN(reconnects, (guint)G_MAXINT);
+    container->request_timeout_seconds = (gint)MIN(seconds, (guint)G_MAXINT);
+
+    pod_module_configure(module, config);
+}
+
+/*
+ * The bound @key's instance should have now, and sets it.  Called with
+ * @silence_lock held.  0 is "wait for ever", to podomation as here.
+ */
+static void
+silence_refresh_locked(ClawtPodBridge *self, const gchar *key)
+{
+    PodModule *module = g_hash_table_lookup(self->modules, key);
+    GArray *running = g_hash_table_lookup(self->execs, key);
+    guint seconds = self->request_timeout;
+    guint i;
+
+    if (module == NULL)
+        return;
+
+    for (i = 0; running != NULL && i < running->len; i++) {
+        guint deadline = g_array_index(running, guint, i);
+
+        if (deadline == 0 || seconds == 0) {
+            seconds = 0;
+            break;
+        }
+
+        if (deadline > G_MAXUINT - EXEC_SILENCE_SLACK_SECONDS)
+            deadline = G_MAXUINT - EXEC_SILENCE_SLACK_SECONDS;
+
+        seconds = MAX(seconds, deadline + EXEC_SILENCE_SLACK_SECONDS);
+    }
+
+    apply_request_timeout(module, seconds);
+}
+
+/* An exec with @deadline (0: none) begins on @module_name/@connection_uri. */
+static void
+silence_exec_begin(ClawtPodBridge *self,
+                   const gchar    *module_name,
+                   const gchar    *connection_uri,
+                   guint           deadline)
+{
+    g_autofree gchar *key = NULL;
+    GArray *running;
+
+    if (!has_request_timeout(module_name))
+        return;
+
+    key = instance_key(module_name, connection_uri);
+
+    g_mutex_lock(&self->silence_lock);
+
+    running = g_hash_table_lookup(self->execs, key);
+    if (running == NULL) {
+        running = g_array_new(FALSE, FALSE, sizeof(guint));
+        g_hash_table_insert(self->execs, g_strdup(key), running);
+    }
+    g_array_append_val(running, deadline);
+
+    silence_refresh_locked(self, key);
+
+    g_mutex_unlock(&self->silence_lock);
+}
+
+/*
+ * ...and has ended.  Lowering the bound cannot cut short another exec
+ * still running: podomation reads it when a request's connection opens,
+ * and every exec still running opened its own before this.
+ */
+static void
+silence_exec_end(ClawtPodBridge *self,
+                 const gchar    *module_name,
+                 const gchar    *connection_uri,
+                 guint           deadline)
+{
+    g_autofree gchar *key = NULL;
+    GArray *running;
+    guint i;
+
+    if (!has_request_timeout(module_name))
+        return;
+
+    key = instance_key(module_name, connection_uri);
+
+    g_mutex_lock(&self->silence_lock);
+
+    running = g_hash_table_lookup(self->execs, key);
+    for (i = 0; running != NULL && i < running->len; i++) {
+        if (g_array_index(running, guint, i) == deadline) {
+            g_array_remove_index_fast(running, i);
+            break;
+        }
+    }
+
+    silence_refresh_locked(self, key);
+
+    g_mutex_unlock(&self->silence_lock);
+}
+
 gboolean
 clawt_pod_bridge_load_module(ClawtPodBridge  *self,
                              const gchar     *module_name,
@@ -425,7 +590,16 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
         }
     }
 
-    g_hash_table_insert(self->modules, g_steal_pointer(&key), instance);
+    /*
+     * Inserted under the silence lock and given its bound at once, so an
+     * exec that began before the module was loaded -- call_for() loads
+     * lazily -- has it raised for its own request too.
+     */
+    g_mutex_lock(&self->silence_lock);
+    g_hash_table_insert(self->modules, g_strdup(key), instance);
+    if (has_request_timeout(module_name))
+        silence_refresh_locked(self, key);
+    g_mutex_unlock(&self->silence_lock);
 
     return TRUE;
 }
@@ -541,6 +715,8 @@ typedef struct {
     gchar        *action;
     GHashTable   *params;
     gboolean      keep_answer; /* a failed command's exit_code is its answer */
+    gboolean      exec;        /* raise the module's silence bound to timeout */
+    guint         timeout;
     GHashTable   *result;
     GError       *error;
 } ExecWait;
@@ -590,8 +766,17 @@ exec_wait_thread(gpointer data)
     GHashTable *result;
     g_autoptr(GError) error = NULL;
 
+    if (wait->exec)
+        silence_exec_begin(wait->bridge, wait->module, wait->connection,
+                           wait->timeout);
+
     result = call_for(wait->bridge, wait->module, wait->connection,
                       wait->action, wait->params, wait->keep_answer, &error);
+
+    /* When the module call returns, not when the caller stopped waiting. */
+    if (wait->exec)
+        silence_exec_end(wait->bridge, wait->module, wait->connection,
+                         wait->timeout);
 
     g_mutex_lock(&wait->lock);
 
@@ -631,6 +816,7 @@ call_bounded(ClawtPodBridge  *self,
              GHashTable      *params,
              guint            timeout_seconds,
              gboolean         keep_answer,
+             gboolean         exec,
              GError         **error)
 {
     g_autoptr(GMainContext) context = NULL;
@@ -648,9 +834,18 @@ call_bounded(ClawtPodBridge  *self,
      * agreement every other backend keeps.  Straight through, so a
      * deliberate unbounded command costs no thread.
      */
-    if (timeout_seconds == 0)
-        return call_for(self, module_name, connection_uri, action, params,
-                        keep_answer, error);
+    if (timeout_seconds == 0) {
+        if (!exec)
+            return call_for(self, module_name, connection_uri, action,
+                            params, keep_answer, error);
+
+        silence_exec_begin(self, module_name, connection_uri, 0);
+        result = call_for(self, module_name, connection_uri, action, params,
+                          keep_answer, error);
+        silence_exec_end(self, module_name, connection_uri, 0);
+
+        return result;
+    }
 
     wait = g_new0(ExecWait, 1);
     wait->refs = 1;
@@ -661,6 +856,8 @@ call_bounded(ClawtPodBridge  *self,
     wait->action = g_strdup(action);
     wait->params = g_hash_table_ref(params);
     wait->keep_answer = keep_answer;
+    wait->exec = exec;
+    wait->timeout = timeout_seconds;
 
     context = g_main_context_new();
     g_main_context_push_thread_default(context);
@@ -719,7 +916,57 @@ clawt_pod_bridge_call_bounded(ClawtPodBridge  *self,
                               GError         **error)
 {
     return call_bounded(self, module_name, connection_uri, action, params,
-                        timeout_seconds, FALSE, error);
+                        timeout_seconds, FALSE, FALSE, error);
+}
+
+GHashTable *
+clawt_pod_bridge_call_exec(ClawtPodBridge  *self,
+                           const gchar     *module_name,
+                           const gchar     *connection_uri,
+                           const gchar     *action,
+                           GHashTable      *params,
+                           guint            timeout_seconds,
+                           GError         **error)
+{
+    return call_bounded(self, module_name, connection_uri, action, params,
+                        timeout_seconds, FALSE, TRUE, error);
+}
+
+void
+clawt_pod_bridge_set_request_timeout(ClawtPodBridge *self, guint seconds)
+{
+    GHashTableIter iter;
+    gpointer key;
+
+    g_return_if_fail(CLAWT_IS_POD_BRIDGE(self));
+
+    g_mutex_lock(&self->silence_lock);
+
+    self->request_timeout = seconds;
+
+    /* Every container instance loaded, whatever its connection. */
+    g_hash_table_iter_init(&iter, self->modules);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        if (g_strcmp0(key, "container") == 0 ||
+            g_str_has_prefix(key, "container@"))
+            silence_refresh_locked(self, key);
+    }
+
+    g_mutex_unlock(&self->silence_lock);
+}
+
+guint
+clawt_pod_bridge_get_request_timeout(ClawtPodBridge *self)
+{
+    guint seconds;
+
+    g_return_val_if_fail(CLAWT_IS_POD_BRIDGE(self), 0);
+
+    g_mutex_lock(&self->silence_lock);
+    seconds = self->request_timeout;
+    g_mutex_unlock(&self->silence_lock);
+
+    return seconds;
 }
 
 GHashTable *
@@ -732,7 +979,7 @@ clawt_pod_bridge_call_command(ClawtPodBridge  *self,
                               GError         **error)
 {
     return call_bounded(self, module_name, connection_uri, action, params,
-                        timeout_seconds, TRUE, error);
+                        timeout_seconds, TRUE, FALSE, error);
 }
 
 
@@ -882,6 +1129,8 @@ clawt_pod_bridge_finalize(GObject *object)
     ClawtPodBridge *self = CLAWT_POD_BRIDGE(object);
 
     g_clear_pointer(&self->modules, g_hash_table_unref);
+    g_clear_pointer(&self->execs, g_hash_table_unref);
+    g_mutex_clear(&self->silence_lock);
     g_clear_pointer(&self->search_path, g_strfreev);
     g_clear_pointer(&self->context, g_main_context_unref);
 
@@ -920,4 +1169,8 @@ clawt_pod_bridge_init(ClawtPodBridge *self)
 {
     self->modules = g_hash_table_new_full(g_str_hash, g_str_equal,
                                           g_free, g_object_unref);
+    self->execs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        (GDestroyNotify)g_array_unref);
+    g_mutex_init(&self->silence_lock);
+    self->request_timeout = CLAWT_POD_REQUEST_TIMEOUT_DEFAULT;
 }

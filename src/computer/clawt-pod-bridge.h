@@ -221,6 +221,77 @@ GHashTable *clawt_pod_bridge_call_command(ClawtPodBridge  *self,
                                           GError         **error);
 
 /**
+ * clawt_pod_bridge_call_exec:
+ * @self: a #ClawtPodBridge
+ * @module_name: which module
+ * @connection_uri: (nullable): which instance
+ * @action: the handler to invoke, an action that runs a command
+ * @params: (transfer none) (element-type utf8 utf8): named arguments
+ * @timeout_seconds: how long to wait, or 0 for no deadline
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_pod_bridge_call_bounded(), for a command that may be quiet for
+ * most of @timeout_seconds.  podomation's container module fails a read
+ * that sees nothing for its request timeout (60 s by default, podomation
+ * 1.1.4), which would end a quiet exec long before its deadline; while
+ * this call's module call runs, that instance's request timeout is
+ * raised to @timeout_seconds and a few seconds more -- or to no limit,
+ * when @timeout_seconds is 0 -- and put back afterwards.  For any other
+ * module it is clawt_pod_bridge_call_bounded().
+ *
+ * Since: 0.96.0
+ *
+ * Returns: (transfer full) (nullable) (element-type utf8 utf8): the result,
+ *   or %NULL on failure or timeout
+ */
+GHashTable *clawt_pod_bridge_call_exec(ClawtPodBridge  *self,
+                                       const gchar     *module_name,
+                                       const gchar     *connection_uri,
+                                       const gchar     *action,
+                                       GHashTable      *params,
+                                       guint            timeout_seconds,
+                                       GError         **error);
+
+/**
+ * CLAWT_POD_REQUEST_TIMEOUT_DEFAULT:
+ *
+ * The container module's request timeout when no exec is running, in
+ * seconds: podomation's own default, so a bridge nobody configures
+ * behaves as podomation does.
+ *
+ * Since: 0.96.0
+ */
+#define CLAWT_POD_REQUEST_TIMEOUT_DEFAULT (60)
+
+/**
+ * clawt_pod_bridge_set_request_timeout:
+ * @self: a #ClawtPodBridge
+ * @seconds: how long a container module's podman socket may stay silent
+ *   before a request fails, or 0 to wait for ever
+ *
+ * Sets the request timeout every container module instance has when no
+ * exec is running on it (an exec raises it for itself, see
+ * clawt_pod_bridge_call_exec()), for the instances loaded now and those
+ * loaded later.  It bounds silence, not work: the clock restarts with
+ * every byte.  Defaults to %CLAWT_POD_REQUEST_TIMEOUT_DEFAULT.
+ *
+ * Since: 0.96.0
+ */
+void clawt_pod_bridge_set_request_timeout(ClawtPodBridge *self,
+                                          guint           seconds);
+
+/**
+ * clawt_pod_bridge_get_request_timeout:
+ * @self: a #ClawtPodBridge
+ *
+ * Returns: the request timeout set with
+ *   clawt_pod_bridge_set_request_timeout()
+ *
+ * Since: 0.96.0
+ */
+guint clawt_pod_bridge_get_request_timeout(ClawtPodBridge *self);
+
+/**
  * clawt_pod_bridge_get_module_dir:
  * @self: a #ClawtPodBridge
  *

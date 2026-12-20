@@ -77,6 +77,21 @@ running, because that exec cannot be signalled once podman has it.
 process group instead -- see [[#host-exec-timeout][What a host exec timeout kills]].
 The code is the same and the message says the command was stopped.
 
+A ~container~ command may be quiet for its whole deadline.  podomation
+1.1.4 (VENTURE #764) fails a read of the podman socket that sees nothing
+for the container module's request timeout -- 60 s, the clock restarting
+with every byte -- and an exec is such a read: a build or a test suite
+that prints only at the end failed after a minute with "the exec wrote
+nothing for 60 seconds ... and may still be running", whatever ~timeout~
+it was given.  Since 0.96.0 the bridge raises the module's bound to the
+exec's own ~timeout~ plus five seconds (no bound for a ~timeout~ of 0)
+for as long as that exec runs (~clawt_pod_bridge_call_exec()~), so the
+deadline above is what ends it.  podomation offers only the module-wide
+setting, so while a long exec runs every request on the same podman
+connection has the raised bound; it is put back when the last one ends.
+Anything else -- a create, a start, an inspect -- is still failed after
+60 s of silence (~clawt_pod_bridge_set_request_timeout()~).
+
 ~distrobox~ (since 0.95.0, podomation 1.1.1, VENTURE #725) hands the
 timeout to podomation's distrobox module as its ~exec~ ~timeout~: at the
 deadline the module kills distrobox with its whole process group, reaps

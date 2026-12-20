@@ -2007,10 +2007,16 @@ container_exec(ClawtComputer        *computer,
      * completion and has none to pass down.  Shared with the distrobox
      * backend, which has exactly the same problem -- two copies of a
      * wait-with-a-lock would differ once, in the case nobody looked at.
+     *
+     * call_exec rather than call_bounded: since podomation 1.1.4 an exec
+     * that writes nothing for the module's request timeout (60 s) fails
+     * with "may still be running" (VENTURE #764), so a quiet build or
+     * test run given ten minutes was cut off at one.  The bridge raises
+     * the module's bound to this exec's own deadline while it runs.
      */
-    result = clawt_pod_bridge_call_bounded(self->bridge, "container",
-                                           self->connection, "exec", params,
-                                           timeout_seconds, error);
+    result = clawt_pod_bridge_call_exec(self->bridge, "container",
+                                        self->connection, "exec", params,
+                                        timeout_seconds, error);
 
     if (result == NULL)
         return NULL;

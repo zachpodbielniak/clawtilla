@@ -367,6 +367,10 @@ typedef struct {
 	guint            removes;
 	guint            starts;
 	guint            inspects;
+
+	/* An exec's start writes nothing for this long, then "done". */
+	guint            exec_quiet_ms;
+	guint            execs;
 } Podman;
 
 /* One HTTP reply with a JSON body, or none. */
@@ -397,7 +401,16 @@ podman_answer(
 
 	g_mutex_lock(&podman->lock);
 
-	if (g_strcmp0(method, "GET") == 0 &&
+	/* An exec: its create and, once it has run, its inspect. */
+	if (g_strcmp0(method, "POST") == 0 &&
+	    strstr(path, "/libpod/containers/") != NULL &&
+	    g_str_has_suffix(path, "/exec")) {
+		podman->execs++;
+		reply = http_reply(201, "{\"Id\":\"exec0001\"}");
+	} else if (g_strcmp0(method, "GET") == 0 &&
+	           g_str_has_suffix(path, "/libpod/exec/exec0001/json")) {
+		reply = http_reply(200, "{\"ExitCode\":0,\"Running\":false}");
+	} else if (g_strcmp0(method, "GET") == 0 &&
 	    g_str_has_suffix(path, "/json") &&
 	    strstr(path, "/libpod/containers/") != NULL &&
 	    !g_str_has_suffix(path, "/containers/json")) {
@@ -511,6 +524,41 @@ podman_serve(
 		}
 
 		words = g_strsplit(request != NULL ? request : "", " ", 3);
+
+		/*
+		 * An exec's start: podman hijacks the connection and streams the
+		 * command's output down it, multiplexed.  Headers at once, then
+		 * nothing for exec_quiet_ms -- a quiet command -- then "done" on
+		 * stdout and the end.  The quiet is waited out in slices, so a
+		 * stop is never held up by it.
+		 */
+		if (words[0] != NULL && words[1] != NULL &&
+		    g_str_has_suffix(words[1], "/libpod/exec/exec0001/start")) {
+			static const gchar head[] =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: application/vnd.docker.raw-stream\r\n"
+				"\r\n";
+			static const guint8 frame[] = {
+				1, 0, 0, 0, 0, 0, 0, 5, 'd', 'o', 'n', 'e', '\n'
+			};
+			GOutputStream *out =
+				g_io_stream_get_output_stream(G_IO_STREAM(conn));
+			guint waited = 0;
+
+			g_output_stream_write_all(out, head, strlen(head), NULL,
+			                          NULL, NULL);
+			g_output_stream_flush(out, NULL, NULL);
+			while (waited < podman->exec_quiet_ms &&
+			       !g_cancellable_is_cancelled(podman->cancel)) {
+				g_usleep(50 * 1000);
+				waited += 50;
+			}
+			g_output_stream_write_all(out, frame, sizeof frame, NULL,
+			                          NULL, NULL);
+			g_io_stream_close(G_IO_STREAM(conn), NULL, NULL);
+			continue;
+		}
+
 		reply = podman_answer(podman, words[0],
 		                      (words[0] != NULL && words[1] != NULL)
 		                      ? words[1] : "");
@@ -1026,6 +1074,71 @@ out:
 	clawt_test_remove_tree(dir);
 }
 
+/* ── A quiet exec (podomation 1.1.4, VENTURE #764) ──────────────────── */
+
+/*
+ * A command quiet for longer than the container module's request
+ * timeout, and well inside its own deadline, still runs to its answer.
+ *
+ * podomation 1.1.4 fails a read that sees nothing for request_timeout
+ * (60 s by default), so a quiet build given ten minutes was cut off at
+ * one with "may still be running".  The fake's exec is quiet for 2.5 s
+ * against a bound of 1 s, which the bridge is told so that the test runs
+ * in seconds: with the exec's own 10 s deadline passed down it answers;
+ * with the module's bound left as it was it fails.
+ *
+ * Then the same quiet exec through a plain bounded call -- not an exec --
+ * fails at the 1 s bound: so the fake really is quiet enough to trip it,
+ * and the raise did not outlive the exec that asked for it.
+ */
+static void
+test_quiet_exec_within_deadline(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(ClawtExecResult) result = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GHashTable) answer = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { "make", "check", NULL };
+	Podman *podman = podman_start();
+
+	podman->exists = TRUE;
+	podman->exec_quiet_ms = 2500;
+
+	computer = fresh_keeper(podman, &bridge, NULL);
+	if (computer == NULL)
+		goto out;
+
+	clawt_pod_bridge_set_request_timeout(bridge, 1);
+	g_assert_cmpuint(clawt_pod_bridge_get_request_timeout(bridge), ==, 1);
+
+	/* The container computer's exec: its deadline reaches the module. */
+	result = clawt_computer_exec(computer, argv, NULL, 10, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 0);
+	g_assert_nonnull(strstr(clawt_exec_result_get_stdout(result), "done"));
+
+	/* And afterwards the bound is the bridge's again. */
+	params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_insert(params, g_strdup("target"), g_strdup("keeper"));
+	g_hash_table_insert(params, g_strdup("command"), g_strdup("make check"));
+	answer = clawt_pod_bridge_call_bounded(bridge, "container", podman->uri,
+	                                       "exec", params, 10, &error);
+	g_assert_null(answer);
+	g_assert_nonnull(error);
+	g_assert_nonnull(strstr(error->message, "may still be running"));
+
+	g_mutex_lock(&podman->lock);
+	g_assert_cmpuint(podman->execs, ==, 2);
+	g_mutex_unlock(&podman->lock);
+
+out:
+	podman_stop(podman);
+}
+
 /* ── podman's init as PID 1 (VENTURE #20) ──────────────────────────── */
 
 /*
@@ -1387,6 +1500,8 @@ main(
 	                test_recreate_when_init_changed);
 	g_test_add_func("/container-keep/nothing-there-is-created",
 	                test_nothing_there_is_created);
+	g_test_add_func("/container-keep/exec/quiet-within-deadline",
+	                test_quiet_exec_within_deadline);
 
 	status = g_test_run();
 
