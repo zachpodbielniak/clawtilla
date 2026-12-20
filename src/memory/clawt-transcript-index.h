@@ -148,7 +148,7 @@ void clawt_transcript_index_add_queued(ClawtTranscriptIndex *self,
  * @messages: (element-type ClawtMessage): fill with copies of the messages
  * @user_data: data passed to clawt_transcript_index_seed_queued()
  *
- * Collects what an empty index should be seeded with.  Runs on the
+ * Collects what an unseeded index should be seeded with.  Runs on the
  * context given to clawt_transcript_index_seed_queued(), never on the
  * writer, so it may read the daemon's rooms.
  */
@@ -163,15 +163,18 @@ typedef void (*ClawtTranscriptGatherFunc)(GPtrArray *room_ids,
  * @gather: (scope notified): collects the messages to seed with
  * @user_data: data for @gather
  * @destroy: (nullable): frees @user_data -- on @context after @gather,
- *   or on the store writer when the index was not empty and @gather never
- *   ran, so it must be safe on any thread
+ *   or on the store writer when the index was already seeded and @gather
+ *   never ran, so it must be safe on any thread
  *
- * Seeds an empty index with the messages already on disk -- the daemon's
+ * Seeds the index with the messages already on disk -- the daemon's
  * start-time re-index of transcripts that predate the index, which used
- * to count and insert on the main context (VENTURE #416).  The count runs
- * on the store writer; only when the index is empty is @gather called,
- * back on @context, and its messages inserted on the writer.  An index
- * that has rows costs one query and nothing on @context.
+ * to count and insert on the main context (VENTURE #416).  The check runs
+ * on the store writer; only when no seed has finished into this file is
+ * @gather called, back on @context, and its messages inserted on the
+ * writer, after which the file is marked seeded.  It used to seed only
+ * an empty index, so a seed cut short or one live message indexed first
+ * left the rest of history unindexed for good (VENTURE #907).  A seeded
+ * index costs one query and nothing on @context.
  */
 void clawt_transcript_index_seed_queued(ClawtTranscriptIndex      *self,
                                         GMainContext              *context,

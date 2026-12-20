@@ -465,12 +465,79 @@ test_waits_for_a_writer(void)
     clawt_test_remove_tree(dir);
 }
 
+/* ── Seeding ─────────────────────────────────────────────────────── */
+
+static void
+gather_three(GPtrArray *room_ids, GPtrArray *messages, gpointer user_data)
+{
+    guint i;
+
+    (*(guint *)user_data)++;
+
+    for (i = 0; i < 3; i++) {
+        g_autofree gchar *id = g_strdup_printf("old-%u", i);
+        ClawtMessage *message = clawt_message_new("room-a", "kudu",
+                                                  "history from before");
+
+        clawt_message_set_id(message, id);
+        clawt_message_set_timestamp(message, 1000 + i);
+        g_ptr_array_add(room_ids, g_strdup("room-a"));
+        g_ptr_array_add(messages, message);
+    }
+}
+
+/* Runs one seed to its end: writer, gather on the context, writer. */
+static void
+seed_now(Fixture *fixture, GMainContext *context, guint *gathers)
+{
+    clawt_transcript_index_seed_queued(fixture->index, context,
+                                       gather_three, gathers, NULL);
+    clawt_store_writer_flush();
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    clawt_store_writer_flush();
+}
+
+/*
+ * History is seeded even when a live message got there first (VENTURE
+ * #907 item 13), and a finished seed is not run again.  The seed used to
+ * run only while the index was completely empty, so one message routed
+ * before the seed's turn -- or a seed a restart cut short -- left every
+ * older message out of recall for good.
+ */
+static void
+test_history_is_seeded_after_a_live_message(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GMainContext) context = g_main_context_new();
+    guint gathers = 0;
+
+    fixture_setup(&fixture);
+
+    said(&fixture, "room-a", "kudu", "the first live message", 2000);
+    g_assert_cmpuint(clawt_transcript_index_count(fixture.index), ==, 1);
+
+    seed_now(&fixture, context, &gathers);
+    g_assert_cmpuint(gathers, ==, 1);
+    g_assert_cmpuint(clawt_transcript_index_count(fixture.index), ==, 4);
+
+    /* seeded once: a later start does not gather again */
+    said(&fixture, "room-a", "kudu", "another", 3000);
+    seed_now(&fixture, context, &gathers);
+    g_assert_cmpuint(gathers, ==, 1);
+    g_assert_cmpuint(clawt_transcript_index_count(fixture.index), ==, 5);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/transcript/waits-for-a-writer", test_waits_for_a_writer);
+    g_test_add_func("/transcript/seeded-after-a-live-message",
+                    test_history_is_seeded_after_a_live_message);
     g_test_add_func("/transcript/across-rooms",
                     test_recall_reaches_across_rooms);
     g_test_add_func("/transcript/room-permission",

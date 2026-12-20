@@ -765,12 +765,7 @@ on the query rather than on the result -- a hit fetched and then dropped
 would still have spent the caller's limit.  An agent in no rooms gets
 nothing, and is told that is why rather than "nothing matched".
 
-On the first start after the index appears, the daemon walks the
-transcripts already on disk and indexes them once.  Only when the index
-is empty: every message from then on is indexed as it is routed, and
-re-walking every room on every start would cost a large fleet seconds of
-a daemon that answers nothing, to write rows it already has.  Deleting
-~transcripts.db~ is therefore how a rebuild is asked for.
+On the first start after the index appears, the daemon walks the transcripts already on disk and indexes them once, and marks the file seeded when it has finished.  Only once: every message from then on is indexed as it is routed, and re-walking every room on every start would cost a large fleet seconds of a daemon that answers nothing, to write rows it already has.  The marker, not an empty table, is what says it is done -- the seed used to run only while the index was empty, so one live message indexed first, or a seed a restart cut short, left the rest of the history out of recall for good (VENTURE #907).  Deleting ~transcripts.db~ is therefore how a rebuild is asked for.
 
 ** Summarising finished work
 
