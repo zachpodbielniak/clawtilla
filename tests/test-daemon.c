@@ -17054,6 +17054,13 @@ test_a_failed_trigger_add_leaves_no_secret(void)
     g_assert_cmpint(g_mkdir_with_parents(secrets_dir, 0700), ==, 0);
     secret = clawt_trigger_secret_path(secrets_dir, "ci");
 
+    /*
+     * Start queued builder's skill provisioning on the store writer; let
+     * it finish before the directory goes read-only, or its mkdir fails
+     * inside the window and the warning is fatal -- only when the writer
+     * is slow, which the parallel gate made it.
+     */
+    clawt_store_writer_flush();
     g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
     added = request(&fixture, "trigger.add",
                     "{\"id\": \"ci\", \"agent\": \"builder\","
