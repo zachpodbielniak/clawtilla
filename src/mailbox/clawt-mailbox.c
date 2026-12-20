@@ -2255,6 +2255,35 @@ clawt_mailbox_is_held(ClawtMailbox *self,
 	return held;
 }
 
+/*
+ * A GTask whose callback lands on the mailbox's context.
+ *
+ * g_task_new() takes the thread-default context, and under an embedded
+ * daemon that is the global default nobody iterates: msg.send's and a
+ * delegation's deferred replies were never sent, and each task kept the
+ * reference it held for ever (VENTURE #782).  The mailbox knows where
+ * its answers belong, so the context is named here, where the task is
+ * made, rather than at each caller.
+ */
+static GTask *
+task_on_context(ClawtMailbox        *self,
+                gpointer             source,
+                GAsyncReadyCallback  callback,
+                gpointer             user_data)
+{
+	GTask *task;
+
+	if (self->context != NULL)
+		g_main_context_push_thread_default(self->context);
+
+	task = g_task_new(source, NULL, callback, user_data);
+
+	if (self->context != NULL)
+		g_main_context_pop_thread_default(self->context);
+
+	return task;
+}
+
 void
 clawt_mailbox_landed_async(ClawtMailbox        *self,
                            const gchar         *id,
@@ -2270,7 +2299,7 @@ clawt_mailbox_landed_async(ClawtMailbox        *self,
 	 * No source object: a sender waiting on a post must not keep the
 	 * mailbox alive, and finalize answers whoever is still waiting.
 	 */
-	task = g_task_new(NULL, NULL, callback, user_data);
+	task = task_on_context(self, NULL, callback, user_data);
 	g_task_set_source_tag(task, clawt_mailbox_landed_async);
 
 	g_mutex_lock(&self->held->lock);
@@ -3666,7 +3695,7 @@ static void
 cli_session_written_run(
 	gpointer data
 ){
-	/* GTask returns to the context the call was made on */
+	/* GTask returns to the mailbox's context (task_on_context()) */
 	g_task_return_boolean(G_TASK(data), TRUE);
 }
 
@@ -3684,7 +3713,7 @@ clawt_mailbox_turn_set_cli_session_async(
 	g_return_if_fail(CLAWT_IS_MAILBOX(self));
 	g_return_if_fail(cli_session != NULL);
 
-	task = g_task_new(self, NULL, callback, user_data);
+	task = task_on_context(self, self, callback, user_data);
 	g_task_set_source_tag(task, clawt_mailbox_turn_set_cli_session_async);
 
 	if (self->file == NULL) {
