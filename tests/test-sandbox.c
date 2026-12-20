@@ -100,6 +100,67 @@ test_dotdot_traversal_is_refused(void)
 }
 
 /*
+ * ".." after a component that does not exist yet (VENTURE #740).
+ *
+ * clawt_canonicalize_missing() resolved the deepest existing parent and
+ * glued the rest back on as text, ".." and all, so
+ * "<ws>/new/../../elsewhere/loot" came back starting with "<ws>/" and was
+ * judged inside the workspace, while the kernel takes it to the sibling
+ * directory.  A write to it escaped, and so did a glob.  Climbing out of
+ * the missing part into a symlink that does exist must resolve the link.
+ */
+static void
+test_dotdot_after_a_missing_component_is_refused(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autofree gchar *escape = NULL;
+    g_autofree gchar *deep = NULL;
+    g_autofree gchar *staying = NULL;
+    g_autofree gchar *resolved = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *link_path = NULL;
+    g_autofree gchar *through_link = NULL;
+    g_autofree gchar *real_outside = NULL;
+
+    paths_setup(&paths);
+    sandbox = workspace_sandbox(&paths);
+
+    escape = g_build_filename(paths.root, "new", "..", "..", "elsewhere",
+                              "loot", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, escape));
+
+    deep = g_build_filename(paths.root, "a", "b", "..", "..", "..", "..",
+                            "etc", "passwd", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, deep));
+
+    /* Collapsing inside the workspace is still inside it. */
+    staying = g_build_filename(paths.root, "new", "..", "kept.txt", NULL);
+    g_assert_true(clawt_sandbox_path_is_allowed(sandbox, staying));
+
+    resolved = clawt_canonicalize_missing(escape);
+    real_outside = clawt_canonicalize_missing(paths.outside);
+    expected = g_build_filename(real_outside, "loot", NULL);
+    g_assert_cmpstr(resolved, ==, expected);
+    g_assert_null(strstr(resolved, ".."));
+
+    link_path = g_build_filename(paths.root, "shortcut", NULL);
+
+    if (symlink(paths.outside, link_path) != 0) {
+        g_test_skip("symlinks are not available here");
+        paths_teardown(&paths);
+        return;
+    }
+
+    through_link = g_build_filename(paths.root, "new", "..", "shortcut",
+                                    "loot", NULL);
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, through_link));
+
+    g_unlink(link_path);
+    paths_teardown(&paths);
+}
+
+/*
  * Nor is a symlink.  This is the one that makes checking the literal string
  * insufficient: the path is inside the workspace and the file is not.
  */
@@ -1077,6 +1138,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/sandbox/workspace-confines", test_workspace_confines_to_root);
     g_test_add_func("/sandbox/dotdot", test_dotdot_traversal_is_refused);
+    g_test_add_func("/sandbox/dotdot-after-missing",
+                    test_dotdot_after_a_missing_component_is_refused);
     g_test_add_func("/sandbox/symlink", test_symlink_escape_is_refused);
     g_test_add_func("/sandbox/prefix-not-containment",
                     test_prefix_is_not_containment);

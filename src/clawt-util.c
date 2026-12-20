@@ -537,6 +537,22 @@ clawt_id_get_time_ms(const gchar *id)
  * and re-appending the rest gives the same protection for a file about to
  * be created: the symlinks and ".." in the parents are still collapsed.
  */
+
+/* Whether @remainder has a "." or ".." component. */
+static gboolean
+remainder_has_dots(const gchar *remainder)
+{
+    g_auto(GStrv) parts = g_strsplit(remainder, "/", -1);
+    gsize i;
+
+    for (i = 0; parts[i] != NULL; i++) {
+        if (g_strcmp0(parts[i], ".") == 0 || g_strcmp0(parts[i], "..") == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 gchar *
 clawt_canonicalize_missing(const gchar *path)
 {
@@ -564,15 +580,42 @@ clawt_canonicalize_missing(const gchar *path)
                             ? g_build_filename(real, remainder, NULL)
                             : g_strdup(real);
             free(real);
+
+            /*
+             * The ".." in the part that does not exist has to be resolved
+             * too (VENTURE #740).  Re-appended as it stood,
+             * "<ws>/new/../../../x" came back as "<ws>/new/../../../x" --
+             * which every containment test read as inside the workspace
+             * by its prefix, and the kernel resolved to three levels
+             * above it.  Nothing below the first missing component
+             * exists, so it can hold no symlink and ".." there is exactly
+             * its text: collapse it lexically against the resolved
+             * parent, and resolve the result again, because climbing out
+             * of the missing part lands back among directories that do
+             * exist and may be links.  The second pass has no ".." left,
+             * so it does not come back here.
+             */
+            if (remainder != NULL && remainder_has_dots(remainder)) {
+                g_autofree gchar *lexical =
+                    clawt_normalize_path_lexically(joined);
+
+                g_free(joined);
+                return clawt_canonicalize_missing(lexical);
+            }
+
             return joined;
         }
 
         parent = g_path_get_dirname(current);
         base = g_path_get_basename(current);
 
-        /* Reached the top without resolving anything. */
+        /*
+         * Reached the top without resolving anything.  Collapsed by text,
+         * so a path nothing here could resolve still never hands back a
+         * ".." for a prefix comparison to misread.
+         */
         if (g_strcmp0(parent, current) == 0)
-            return g_steal_pointer(&expanded);
+            return clawt_normalize_path_lexically(expanded);
 
         {
             gchar *longer = (remainder != NULL)

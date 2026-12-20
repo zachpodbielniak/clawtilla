@@ -234,6 +234,9 @@ gint64 clawt_id_get_time_ms(const gchar *id);
  * yet, which is most write targets.  Resolving the deepest existing
  * parent and re-appending the rest gives a file about to be created the
  * same protection: the symlinks and ".." in its parents are collapsed.
+ * A "." or ".." in the part that does not exist is collapsed by text
+ * against the resolved parent, and the result resolved again, so the
+ * answer never carries a ".." for a prefix comparison to misread.
  *
  * Returns: (transfer full): the resolved path
  */
