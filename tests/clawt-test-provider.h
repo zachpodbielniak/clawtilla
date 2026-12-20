@@ -168,6 +168,13 @@ clawt_test_provider_chat_finish(AiProvider *provider, GAsyncResult *result,
 	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
+/* A model list a cancelled task drops unread is freed, not leaked. */
+static void
+clawt_test_provider_free_models(gpointer data)
+{
+	g_list_free_full(data, g_free);
+}
+
 static void
 clawt_test_provider_list_models_async(AiProvider *provider,
                                       GCancellable *cancellable,
@@ -187,7 +194,7 @@ clawt_test_provider_list_models_async(AiProvider *provider,
 
 	g_task_return_pointer(task,
 	                      g_list_append(NULL, g_strdup("clawt-test-model")),
-	                      NULL);
+	                      clawt_test_provider_free_models);
 	g_object_unref(task);
 }
 
@@ -209,7 +216,8 @@ clawt_test_provider_release_models(ClawtTestProvider *self)
 	if (task == NULL)
 		return;
 	g_task_return_pointer(task,
-	                      g_list_append(NULL, g_strdup("late-model")), NULL);
+	                      g_list_append(NULL, g_strdup("late-model")),
+	                      clawt_test_provider_free_models);
 	g_object_unref(task);
 }
 
