@@ -247,10 +247,20 @@ test_replay_guard(void)
     g_assert_false(clawt_fed_replay_guard_admit(after, "fleeta", "n1", now, now + 10));
     g_assert_false(clawt_fed_replay_guard_admit(after, "fleetb", "n1", now, now + 10));
 
+    /*
+     * Bounded -- and a nonce evicted while it could still pass the time
+     * check is not forgotten: anything no newer than it is refused.  The
+     * eviction used to be all there was, so the oldest nonce could be
+     * replayed once the table was full (VENTURE #828).  A peer's stamps
+     * advance with its clock, so the bulk is spread over 256 seconds.
+     */
     for (i = 0; i < CLAWT_FED_NONCES_PER_PEER + 50; i++) {
         g_autofree gchar *n = g_strdup_printf("bulk%u", i);
-        g_assert_true(clawt_fed_replay_guard_admit(guard, "fleetc", n, now, now));
+        g_assert_true(clawt_fed_replay_guard_admit(guard, "fleetc", n,
+                                                   now - 290 + (gint64)(i / 16), now));
     }
+    g_assert_false(clawt_fed_replay_guard_admit(guard, "fleetc", "bulk0", now - 290, now));
+    g_assert_true(clawt_fed_replay_guard_admit(guard, "fleetc", "fresh", now, now));
     clawt_test_remove_tree(dir);
 }
 

@@ -5527,6 +5527,27 @@ void clawt_daemon_federation_teardown(ClawtDaemon *self);
 void clawt_daemon_federation_flush_files(ClawtDaemon *self);
 
 /*
+ * clawt_daemon_federation_test_push: (skip)
+ * @alias: our alias for a fleet that dials us
+ * @key: the key to sign with -- a retired one, to test a rotation
+ * @key_index: the index the fleet knows @key by
+ * @copies: how many times the one signed envelope is sent down each pipe
+ *
+ * Test only.  Pushes @body as push_envelope() does, but signed with
+ * @key and sent @copies times, so a test can replay a push (VENTURE
+ * #790) or push a rotation signed by a retired key (VENTURE #754).
+ *
+ * Returns: how many sends were made
+ */
+guint clawt_daemon_federation_test_push(ClawtDaemon   *self,
+                                        const gchar   *alias,
+                                        ClawtFleetKey *key,
+                                        guint          key_index,
+                                        const gchar   *kind,
+                                        const gchar   *body,
+                                        guint          copies);
+
+/*
  * clawt_daemon_federation_set_file_delay_for_testing:
  * @self: the daemon
  * @delay_ms: how long the file worker waits before each write

@@ -32,6 +32,8 @@ struct _ClawtFedLink {
     GMainContext      *context;
 
     ClawtFedPeer      *peer;          /* nullable, a copy */
+    ClawtFedLinkAdmit  push_admit;    /* nullable */
+    gpointer           push_admit_data;
     gboolean           seal;
     gchar             *access_id;
     gchar             *access_secret;
@@ -262,16 +264,22 @@ clawt_fed_link_new(
         g_main_context_push_thread_default(self->context);
     if (socket != NULL) {
         g_autoptr(GSocketAddress) address = g_unix_socket_address_new(socket);
-        self->session = g_object_new(SOUP_TYPE_SESSION,
-                                     "remote-connectable", address,
-                                     "timeout", REQUEST_TIMEOUT_SECONDS,
-                                     "user-agent", "clawtilla-federation", NULL);
+        /*
+         * Through clawt_http_session_new_with_options(), like every
+         * session: made by hand it kept libsoup's idle timer, and a link
+         * pinging every 30 seconds hit the hang or abort of VENTURE #396
+         * (#791).
+         */
+        self->session = clawt_http_session_new_with_options(
+            "remote-connectable", address,
+            "timeout", REQUEST_TIMEOUT_SECONDS,
+            "user-agent", "clawtilla-federation", NULL);
         self->base_url = g_strdup("http://localhost");
     } else {
         gsize len;
-        self->session = g_object_new(SOUP_TYPE_SESSION,
-                                     "timeout", REQUEST_TIMEOUT_SECONDS,
-                                     "user-agent", "clawtilla-federation", NULL);
+        self->session = clawt_http_session_new_with_options(
+            "timeout", REQUEST_TIMEOUT_SECONDS,
+            "user-agent", "clawtilla-federation", NULL);
         self->base_url = g_strdup(endpoint);
         len = strlen(self->base_url);
         while (len > 0 && self->base_url[len - 1] == '/')
@@ -280,6 +288,18 @@ clawt_fed_link_new(
     if (self->context != NULL)
         g_main_context_pop_thread_default(self->context);
     return g_steal_pointer(&self);
+}
+
+void
+clawt_fed_link_set_push_admit(
+    ClawtFedLink      *self,
+    ClawtFedLinkAdmit  admit,
+    gpointer           user_data
+){
+    g_return_if_fail(CLAWT_IS_FED_LINK(self));
+
+    self->push_admit = admit;
+    self->push_admit_data = user_data;
 }
 
 void
@@ -494,6 +514,8 @@ verify_push(
         || !clawt_fed_peer_public_key(self->peer, stamp->key_index, now, key)
         || !clawt_fed_stamp_check(stamp, key, self->our_fleet, body, binding, now,
                                   CLAWT_FED_DEFAULT_SKEW_SECONDS, NULL))
+        return;
+    if (self->push_admit != NULL && !self->push_admit(self, stamp, self->push_admit_data))
         return;
     if (clawt_fed_body_is_sealed(body)) {
         if (self->peer->seal_key == NULL || !clawt_fed_decode_key(self->peer->seal_key, seal))
