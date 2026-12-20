@@ -299,6 +299,17 @@ on_timeout(gpointer user_data)
 {
     Run *run = user_data;
 
+    /*
+     * A command that has exited finished in time (VENTURE #906 item 3).
+     * The loop can still be running for the drain after exit -- a
+     * grandchild holding the pipes keeps it up to DRAIN_AFTER_EXIT_MS --
+     * and a deadline falling in that window turned a finished run into
+     * a timeout with its exit status and output thrown away.  The drain
+     * deadline ends that wait on its own.
+     */
+    if (run->exited)
+        return G_SOURCE_REMOVE;
+
     run->timed_out = TRUE;
     run_begin_kill(run);
 

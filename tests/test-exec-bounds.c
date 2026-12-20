@@ -153,6 +153,39 @@ test_a_grandchild_does_not_hold_the_wait(void)
     g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 15000);
 }
 
+/*
+ * A deadline that falls after the command exited, while a grandchild
+ * still holds its pipes, is not a timeout (VENTURE #906 item 3): the
+ * command finished, and its output and status are the answer.  The
+ * command exits at once; its grandchild keeps stdout open past the one
+ * second deadline, inside the two seconds the pipes are drained after
+ * an exit.
+ *
+ * clawt-test: serial /exec-bounds/deadline-after-exit-is-not-a-timeout
+ * (it needs the command to exit well inside its one-second deadline)
+ */
+static void
+test_a_deadline_after_exit_is_not_a_timeout(void)
+{
+    const gchar *argv[] = { "/bin/sh", "-c",
+                            "sleep 30 & echo $!; echo done; exit 3", NULL };
+    g_autofree gchar *out = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *rest = NULL;
+    gint status = 0;
+    gint64 pid;
+
+    g_assert_true(clawt_exec_run(argv, NULL, NULL, 1, 1, NULL, &status,
+                                 &out, NULL, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(status, ==, 3);
+
+    pid = g_ascii_strtoll(out, &rest, 10);
+    g_assert_cmpint(pid, >, 0);
+    kill((pid_t)pid, SIGKILL);
+    g_assert_cmpstr(rest, ==, "\ndone\n");
+}
+
 /* A directory with a fake `ssh` in it, first on PATH. */
 typedef struct {
     gchar *dir;
@@ -338,6 +371,8 @@ main(int argc, char *argv[])
                     test_run_bounds_the_output);
     g_test_add_func("/exec-bounds/run-enforces-deadline",
                     test_run_enforces_the_deadline);
+    g_test_add_func("/exec-bounds/deadline-after-exit-is-not-a-timeout",
+                    test_a_deadline_after_exit_is_not_a_timeout);
     g_test_add_func("/exec-bounds/grandchild-does-not-hold",
                     test_a_grandchild_does_not_hold_the_wait);
     g_test_add_func("/exec-bounds/vm-deadline",
