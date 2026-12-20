@@ -118,6 +118,7 @@ typedef struct {
 	GObject  parent_instance;
 	GString *submitted;   /* each operation, space-separated */
 	gchar   *rig_input;   /* what the rig was asked to rig */
+	gchar   *rig_skeleton; /* and on which skeleton */
 	gchar   *walk_for;    /* which character the walk was for */
 	gchar   *walk_mode;   /* the walk's animation mode */
 	gchar   *walk_template; /* and its template */
@@ -145,6 +146,7 @@ mock_media_finalize(GObject *object)
 
 	g_string_free(self->submitted, TRUE);
 	g_free(self->rig_input);
+	g_free(self->rig_skeleton);
 	g_free(self->walk_for);
 	g_free(self->walk_mode);
 	g_free(self->walk_template);
@@ -229,10 +231,13 @@ mock_submit_async(AiMediaGenerator *self, AiMediaRequest *request,
 		id = "character-animate:char9:g1:j2";
 	} else if (g_strcmp0(operation, "image-to-3d") == 0 ||
 	           g_strcmp0(operation, "text-to-3d") == 0)
-		id = "text-to-3d:prev1:task5";
+		/* ai-glib 0.24+: one task, `<operation>:<task>` (API v2) */
+		id = "text-to-3d:task5";
 	else if (g_strcmp0(operation, "rig") == 0) {
 		g_free(mock->rig_input);
 		mock->rig_input = param(request, "input_task_id");
+		g_free(mock->rig_skeleton);
+		mock->rig_skeleton = param(request, "skeleton_template");
 		id = "rig:task6";
 	}
 	g_task_return_pointer(task, g_strdup(id), g_free);
@@ -559,6 +564,12 @@ test_both_roads(void)
 	g_assert_nonnull(made);
 	g_assert_cmpstr(made->mesh, ==, "generated/model.glb");
 	g_assert_cmpstr(the_mock->rig_input, ==, "task5");
+	/*
+	 * VENTURE #915: Meshy's API v2 rigs on the mixamo skeleton unless
+	 * told otherwise; the office's scene and every character made so far
+	 * use Meshy's own (v1's), so the rig asks for it.
+	 */
+	g_assert_cmpstr(the_mock->rig_skeleton, ==, "meshyrig");
 	/* both roads ended, back on the daemon's context, before the stop */
 	g_assert_cmpint(wait_for_spend(&fixture, 1), >, 0);
 

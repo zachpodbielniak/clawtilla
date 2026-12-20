@@ -227,6 +227,16 @@ meshy_rig(
 	ai_media_request_set_param_string(request, "operation", "rig");
 	ai_media_request_set_param_string(request, "input_task_id", task_id);
 	ai_media_request_set_param_string(request, "animation_type", "biped");
+	/*
+	 * Meshy's API v2 rigs on the 28-bone `mixamo` skeleton in metres by
+	 * default; v1, which every office character so far was made with,
+	 * used Meshy's own bone names at 1.7 m.  The scene finds the head by
+	 * the bone called "Head" (office-scene.c) and scales the mesh to the
+	 * skeleton, so the office asks for v1's rig rather than mixing two
+	 * skeletons in one room.
+	 */
+	ai_media_request_set_param_string(request, "skeleton_template", "meshyrig");
+	ai_media_request_set_param_double(request, "height_meters", 1.7);
 	return request;
 }
 
