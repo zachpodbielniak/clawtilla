@@ -5164,6 +5164,63 @@ test_a_forged_runtime_room_buys_nothing(void)
 }
 
 /*
+ * The same, when the room named has a *finished* turn (VENTURE #863).
+ * The per-room getters keep a room's last turn after it ends -- the
+ * daemon judges a posted answer by it -- so the test above, whose idle
+ * room had never had a turn, could not see that naming the operator's
+ * room after a depth-0 turn there bought depth 0, origin `user` (the
+ * peer-turn guard off) and that turn's task.
+ */
+static void
+test_a_finished_turns_room_buys_nothing(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) response = NULL;
+    g_autoptr(JsonNode) to_user = NULL;
+    ClawtAgent *chief;
+    gboolean is_error = FALSE;
+
+    fixture_setup(&fixture,
+        "orchestration:\n  max_hops: 8\n"
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: researcher\n");
+
+    chief = clawt_agent_manager_get(fixture.agents, "chief");
+    g_assert_nonnull(chief);
+
+    /* The operator's turn: depth 0, and over. */
+    clawt_agent_deliver_turn(chief, "dm:chief:user", 0, TRUE, "user", NULL);
+    clawt_agent_note_typing(chief, "dm:chief:user", TRUE);
+    clawt_agent_note_typing(chief, "dm:chief:user", FALSE);
+
+    /* A deep exchange with a peer, running now. */
+    clawt_agent_deliver_turn(chief, "dm:chief:researcher", 4, TRUE,
+                             "researcher", NULL);
+    clawt_agent_note_typing(chief, "dm:chief:researcher", TRUE);
+
+    /* The premise: the finished room still answers its own turn. */
+    g_assert_cmpint(clawt_agent_get_hop_depth_in(chief, "dm:chief:user"),
+                    ==, 0);
+
+    response = call_tool_in(&fixture, "chief", "dm:chief:user",
+                            "clawtilla_message_agent",
+                            "{\"agent_id\":\"researcher\","
+                            "\"body\":\"and another thing\"}");
+    response_text(response, &is_error);
+    g_assert_false(is_error);
+    g_assert_cmpint(fixture.last_depth, ==, 5);
+
+    /* And the peer's turn still keeps it from writing to the operator. */
+    to_user = call_tool_in(&fixture, "chief", "dm:chief:user",
+                           "clawtilla_message_user",
+                           "{\"body\":\"Done, boss.\"}");
+    response_text(to_user, &is_error);
+    g_assert_true(is_error);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * And the room is still recorded as the delegation's own, which is the
  * one thing an unrunning room is right about and the reason checking it
  * would cost more than it bought.
@@ -6323,6 +6380,8 @@ main(int argc, char *argv[])
                     test_message_agent_will_not_address_a_room);
     g_test_add_func("/mcp-tools/turn-room/idle-room-buys-nothing",
                     test_a_forged_runtime_room_buys_nothing);
+    g_test_add_func("/mcp-tools/turn-room/finished-room-buys-nothing",
+                    test_a_finished_turns_room_buys_nothing);
     g_test_add_func("/mcp-tools/turn-room/records-the-room",
                     test_the_runtime_room_is_kept_when_no_turn_is_running);
 

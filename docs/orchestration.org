@@ -3131,7 +3131,14 @@ that ~call_room()~ resolves in this order:
    spawns per turn, so it is refreshed before each one.  The CLI passes it
    to the ~clawtilla-mcp-server~ it starts from ~.mcp.json~, which puts it
    in the ~tool.rpc~ frame beside the agent and the token.  One room per
-   session, and nothing the model touches.
+   session.  Taken unchecked as the call's room -- an agent's own bash
+   can set the variable -- but judged by only while a turn runs there
+   (~state_room()~, VENTURE #863): the per-room getters keep a finished
+   turn's entry, so an idle room with a depth-0 operator turn behind it
+   used to answer depth 0, origin =user= and that turn's task, which
+   reset ~max_hops~ and switched off ~clawtilla_message_user~'s
+   peer-turn guard for an agent four hops deep in another room.  An idle
+   room folds, as naming none does.
 2. **The agent.**  A peer delivery's preamble names the room and asks for
    it back as ~turn_room~ -- named that, not ~room_id~, because several
    tools already take a room to act *on* and the two are different

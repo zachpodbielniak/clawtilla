@@ -3669,6 +3669,29 @@ find_provider(ClawtMcpTools *self, const gchar *tool_name)
  * literal 1, which made the hop limit unreachable: a chain twenty agents
  * long still looked like twenty separate first messages.
  */
+/*
+ * The room whose turn state a call may be judged by: @turn_room while a
+ * turn is running there, else %NULL, which makes the per-room getters
+ * fold across the running turns (VENTURE #863).
+ *
+ * The getters answer from a room's *last* turn after it ends -- the
+ * daemon needs that to judge an answer posted after the indicator drops
+ * -- so an idle room is not "no turn": it is a finished one, at its own
+ * depth, with its own origin and task.  An agent four hops deep in one
+ * room that named its operator room (a runtime room is taken unchecked,
+ * and its bash can set CLAWTILLA_ROOM_ID) got depth 1, origin `user` and
+ * the operator turn's task.  The room is still the call's label; only
+ * the judging goes through here.
+ */
+static const gchar *
+state_room(ClawtAgent *agent, const gchar *turn_room)
+{
+    if (agent == NULL || turn_room == NULL)
+        return NULL;
+
+    return clawt_agent_is_typing_in(agent, turn_room) ? turn_room : NULL;
+}
+
 static gint
 outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
                const gchar *turn_room)
@@ -3678,7 +3701,9 @@ outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
                         : NULL;
 
     return (agent != NULL)
-           ? clawt_agent_get_hop_depth_in(agent, turn_room) + 1 : 1;
+           ? clawt_agent_get_hop_depth_in(agent,
+                                          state_room(agent, turn_room)) + 1
+           : 1;
 }
 
 static const gchar *argument_string(JsonObject *arguments,
@@ -3705,23 +3730,22 @@ static const gchar *argument_string(JsonObject *arguments,
  *      trying its luck, since a shallower room would buy it a lower hop
  *      depth.
  *
- * The first is not checked, and this is deliberate rather than an
+ * The first is not checked here, and this is deliberate rather than an
  * oversight -- it is worth saying which, because "nothing the model
  * touches" is not the reason.  CLAWTILLA_ROOM_ID is an environment
  * variable read by clawtilla-mcp-server, and an agent's own bash runs on
  * the *host*: it can set that variable and run the same binary, or speak
- * tool.rpc on the socket itself.  The reason the claim needs no check is
- * downstream of here: every per-room getter --
- * clawt_agent_get_hop_depth_in(), _get_turn_task_id_in(),
- * _get_turn_origin_in(), _get_turn_replies_in() -- falls back to the
- * agent-wide fold when the room it is given has no turn, and the fold
- * picks the safe direction (deepest depth, any peer origin, a task id
- * only when the running turns agree).  So naming an idle room answers
- * exactly what naming nothing answers, and there is no shallower reading
- * to buy.  Checking it anyway would cost the room *label* a delegation
+ * tool.rpc on the socket itself.  The check is made where the room is
+ * used to judge: state_room() hands the per-room getters the room only
+ * while a turn runs there, and %NULL otherwise, so they fold across the
+ * running turns in the safe direction (deepest depth, any peer origin, a
+ * task id only when the running turns agree).  The getters alone do not
+ * fold for an idle room -- they keep a finished turn's entry, which is
+ * how VENTURE #863 bought a shallower depth -- so naming an idle room
+ * answers what naming nothing answers only because of state_room().
+ * Checking here instead would cost the room *label* a delegation
  * records, which is the one thing an unrunning room can still be right
- * about.  tests/test-mcp-tools.c pins that property, because it is what
- * makes the missing check safe rather than lucky.
+ * about.  tests/test-mcp-tools.c pins both halves.
  *
  * Neither being available is not a failure.  Falling through to %NULL
  * makes the getters fold across every turn the agent has running, which
@@ -3782,7 +3806,8 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
                         : NULL;
     const gchar *task_id =
         (agent != NULL)
-        ? clawt_agent_get_turn_task_id_in(agent, turn_room) : NULL;
+        ? clawt_agent_get_turn_task_id_in(agent, state_room(agent, turn_room))
+        : NULL;
     ClawtTask *task;
 
     if (task_id == NULL || self->tasks == NULL)
@@ -13226,7 +13251,9 @@ tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
                          ? clawt_agent_manager_get(self->agents, agent_id)
                          : NULL;
         const gchar *asked_by = (me != NULL)
-                                ? clawt_agent_get_turn_origin_in(me, turn_room) : NULL;
+                                ? clawt_agent_get_turn_origin_in(
+                                      me, state_room(me, turn_room))
+                                : NULL;
 
         if (asked_by != NULL && self->agents != NULL &&
             clawt_agent_manager_get(self->agents, asked_by) != NULL) {
