@@ -11307,6 +11307,7 @@ test_an_agent_is_renamed(void)
     g_autofree gchar *new_dm = NULL;
     g_autoptr(ClawtMessage) said = NULL;
     g_autofree gchar *handed = NULL;
+    g_autofree gchar *wait_id = NULL;
     const gchar *exchange_root;
     ClawtRoomManager *rooms;
     ClawtConfig *config;
@@ -11365,6 +11366,23 @@ test_an_agent_is_renamed(void)
         g_assert_cmpint(g_mkdir_with_parents(own, 0700), ==, 0);
     }
     g_assert_true(g_file_set_contents(handed, "for kudu\n", -1, NULL));
+
+    /*
+     * A wait it set from its conversation (VENTURE #785): it follows
+     * the agent rather than being dropped as an agent's that is gone.
+     */
+    {
+        g_autoptr(ClawtWait) wait = clawt_wait_new(CLAWT_WAIT_FILE);
+
+        wait->agent_id = g_strdup("kudu");
+        wait->room_id = g_strdup(old_dm);
+        wait->label = g_strdup("the report");
+        wait->path = g_strdup("report.txt");
+        g_assert_true(clawt_wait_manager_add(fixture.daemon->waits, wait, 1,
+                                             0, g_get_real_time(), &error));
+        g_assert_no_error(error);
+        wait_id = g_strdup(wait->id);
+    }
 
     /* Work waiting in its mailbox: refused until it lands. */
     queued = request(&fixture, "msg.send",
@@ -11463,6 +11481,20 @@ test_an_agent_is_renamed(void)
     /* Its work. */
     g_assert_cmpstr(clawt_task_get_assignee(task), ==, "zebra");
     g_assert_cmpstr(clawt_task_get_origin(task), ==, "oryx");
+
+    /* Its wait, still pending, under the new id and room. */
+    {
+        ClawtWait *moved = clawt_wait_manager_get(fixture.daemon->waits,
+                                                  wait_id);
+
+        g_assert_nonnull(moved);
+        g_assert_cmpint(moved->state, ==, CLAWT_WAIT_PENDING);
+        g_assert_cmpstr(moved->agent_id, ==, "zebra");
+        g_assert_cmpstr(moved->room_id, ==, new_dm);
+        g_assert_cmpuint(clawt_wait_manager_count(fixture.daemon->waits,
+                                                  "kudu"), ==, 0);
+    }
+    g_assert_nonnull(strstr(reply, "\"waits\":1"));
 
     g_source_destroy(ticker);
     g_source_unref(ticker);

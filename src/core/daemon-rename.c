@@ -510,6 +510,7 @@ rename_finish(RenameJob *job)
     guint references = 0;
     guint rooms = 0;
     guint tasks = 0;
+    guint waits = 0;
 
     if (self->renaming != NULL)
         g_hash_table_remove(self->renaming, job->from);
@@ -565,6 +566,15 @@ rename_finish(RenameJob *job)
         tasks = clawt_task_manager_rename_agent(self->tasks, job->from,
                                                 job->to);
 
+    /*
+     * Its waits too: left under the old id they were dropped at their
+     * next look as an agent that no longer exists, and the agent was
+     * never told (VENTURE #785).
+     */
+    if (self->waits != NULL)
+        waits = clawt_wait_manager_rename_agent(self->waits, job->from,
+                                                job->to);
+
     if (self->sessions != NULL &&
         !clawt_session_store_rename_agent(self->sessions, job->from, job->to,
                                           &error)) {
@@ -584,9 +594,11 @@ rename_finish(RenameJob *job)
                                              &error))
         return clawt_ipc_error_new(job->request, error->code, error->message);
 
-    g_message("rename: %s is now %s (%u reference%s, %u room%s, %u task%s)",
+    g_message("rename: %s is now %s (%u reference%s, %u room%s, %u task%s, "
+              "%u wait%s)",
               job->from, job->to, references, references == 1 ? "" : "s",
-              rooms, rooms == 1 ? "" : "s", tasks, tasks == 1 ? "" : "s");
+              rooms, rooms == 1 ? "" : "s", tasks, tasks == 1 ? "" : "s",
+              waits, waits == 1 ? "" : "s");
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "from");
@@ -601,6 +613,8 @@ rename_finish(RenameJob *job)
     json_builder_add_int_value(builder, rooms);
     json_builder_set_member_name(builder, "tasks");
     json_builder_add_int_value(builder, tasks);
+    json_builder_set_member_name(builder, "waits");
+    json_builder_add_int_value(builder, waits);
 
     if (job->snapshot != NULL) {
         json_builder_set_member_name(builder, "image");

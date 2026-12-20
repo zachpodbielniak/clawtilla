@@ -601,6 +601,53 @@ clawt_wait_manager_drop_agent(
 	return theirs->len;
 }
 
+guint
+clawt_wait_manager_rename_agent(
+	ClawtWaitManager *self,
+	const gchar      *from,
+	const gchar      *to
+){
+	g_autoptr(GPtrArray) theirs = NULL;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_WAIT_MANAGER(self), 0);
+	g_return_val_if_fail(from != NULL && to != NULL, 0);
+
+	theirs = clawt_wait_manager_list(self, from);
+
+	for (i = 0; i < theirs->len; i++) {
+		ClawtWait *wait = g_ptr_array_index(theirs, i);
+
+		if (wait->state != CLAWT_WAIT_PENDING)
+			continue;
+
+		g_free(wait->agent_id);
+		wait->agent_id = g_strdup(to);
+
+		/*
+		 * A clawtilla room whose id carries the agent -- its direct
+		 * room with the operator, a named session -- is renamed by the
+		 * room manager in the same rename, so the notice follows it.
+		 * A Matrix conversation (@channel set) is Matrix's id, and is
+		 * left alone.
+		 */
+		if (wait->channel == NULL && wait->room_id != NULL) {
+			gchar *room = clawt_room_id_rename_agent(wait->room_id, from,
+			                                         to);
+
+			if (room != NULL) {
+				g_free(wait->room_id);
+				wait->room_id = room;
+			}
+		}
+
+		save_or_warn(self, wait);
+		emit_changed(self, wait);
+	}
+
+	return theirs->len;
+}
+
 void
 clawt_wait_manager_tick(
 	ClawtWaitManager *self,
