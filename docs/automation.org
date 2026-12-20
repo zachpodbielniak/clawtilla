@@ -79,7 +79,11 @@ The same rule makes an *action* that names no agent unscoped, for the
 same reason and with the opposite feel: ~post_room~, ~run_routine~ and a
 ~notify~ without ~agent:~ are checked against nothing, so a pod scoped to
 one agent can still post in any room and run any routine.  The scope is a
-fence around the agents, not around the daemon.
+fence around the agents, not around the daemon -- so a room is not a way
+round it (VENTURE #906): ~post_room~ names a room, and an agent id given
+as one is refused for every pod ("message_agent reaches an agent"), and a
+scoped pod may not post in a direct room (=dm:A:B=) of an agent outside
+its scope, which is messaging that agent as the operator.
 
 ** Events
 

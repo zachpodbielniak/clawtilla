@@ -767,6 +767,34 @@ clawt_pod_handle_event(PodEventHandler *handler, const gchar *event_name,
         return FALSE;
     }
 
+    /*
+     * A direct room is one agent's conversation, so posting in it is
+     * messaging that agent (VENTURE #906 item 9): `post_room` carries no
+     * `agent`, and a pod scoped to scribe reached researcher, as the
+     * operator, through dm:researcher:user while message_agent to it was
+     * refused.  Each agent half of the room must be in scope.  A bare
+     * agent id named as a room is refused by the daemon for every pod.
+     */
+    if (g_strcmp0(event_name, "post_room") == 0) {
+        const gchar *room = g_hash_table_lookup(arguments, "room");
+
+        if (room != NULL && g_str_has_prefix(room, "dm:")) {
+            g_auto(GStrv) halves = g_strsplit(room + 3, ":", -1);
+            guint i;
+
+            for (i = 0; halves[i] != NULL; i++) {
+                if (g_strcmp0(halves[i], "user") == 0 ||
+                    clawt_pod_module_covers(self, halves[i]))
+                    continue;
+
+                g_warning("Clawtilla: this pod is scoped to particular "
+                          "agents and the direct room '%s' is '%s''s, who "
+                          "is not one of them", room, halves[i]);
+                return FALSE;
+            }
+        }
+    }
+
     if (!self->action(event_name, arguments, &produced, self->action_data,
                       &error)) {
         g_warning("Clawtilla: %s: %s", event_name,
