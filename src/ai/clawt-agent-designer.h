@@ -162,12 +162,47 @@ void clawt_agent_designer_set_max_turns(ClawtAgentDesigner *self,
  * Nothing is written: the draft has to be committed separately, so a
  * person sees the result before it becomes an agent.
  *
+ * It blocks, iterating the calling thread's thread-default context until
+ * the model is done; the daemon uses clawt_agent_designer_design_async().
+ *
  * Returns: (transfer none) (nullable): the draft, or %NULL on failure
  */
 GHashTable *clawt_agent_designer_design(ClawtAgentDesigner  *self,
                                         const gchar         *description,
                                         GCancellable        *cancellable,
                                         GError             **error);
+
+/**
+ * clawt_agent_designer_design_async:
+ * @self: a #ClawtAgentDesigner
+ * @description: what the agent should be, in words
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the draft is settled
+ * @user_data: data for @callback
+ *
+ * clawt_agent_designer_design() without blocking: the conversation runs
+ * on the thread-default context at the time of the call, with no thread
+ * of its own, and @callback is dispatched there.  Build the provider
+ * under that same context -- an API provider's HTTP session answers only
+ * on the context it was made on.
+ */
+void clawt_agent_designer_design_async(ClawtAgentDesigner  *self,
+                                       const gchar         *description,
+                                       GCancellable        *cancellable,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/**
+ * clawt_agent_designer_design_finish:
+ * @self: a #ClawtAgentDesigner
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer none) (nullable): the draft, or %NULL on failure
+ */
+GHashTable *clawt_agent_designer_design_finish(ClawtAgentDesigner  *self,
+                                               GAsyncResult        *result,
+                                               GError             **error);
 
 /**
  * clawt_agent_designer_get_draft:

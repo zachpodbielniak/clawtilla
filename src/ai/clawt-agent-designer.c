@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "ai/clawt-agent-designer.h"
+#include "ai/clawt-ai-run-private.h"
 
 #include <string.h>
 
@@ -161,8 +162,9 @@ clawt_agent_designer_set_provider_by_name(ClawtAgentDesigner  *self,
 
     g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), FALSE);
 
+    /* The schema's default; a CLI is refused at design anyway. */
     if (provider_name == NULL || *provider_name == '\0')
-        provider_name = "claude-code";
+        provider_name = "claude";
 
     ai_config = ai_config_new();
 
@@ -753,19 +755,13 @@ clawt_agent_designer_preview(ClawtAgentDesigner *self)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-GHashTable *
-clawt_agent_designer_design(ClawtAgentDesigner *self,
-                            const gchar *description,
-                            GCancellable *cancellable, GError **error)
+/*
+ * The system prompt for one design conversation, after the refusals that
+ * need no model call; NULL with @error set when there is nothing to run.
+ */
+static gchar *
+design_prepare(ClawtAgentDesigner *self, GError **error)
 {
-    g_autoptr(AiMessage) message = NULL;
-    g_autofree gchar *reply = NULL;
-    g_autofree gchar *system_prompt = NULL;
-    GList *messages = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), NULL);
-    g_return_val_if_fail(description != NULL, NULL);
-
     if (self->provider == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AI,
                             "no AI provider is configured; set "
@@ -800,7 +796,7 @@ clawt_agent_designer_design(ClawtAgentDesigner *self,
         return NULL;
     }
 
-    system_prompt = g_strdup_printf(
+    return g_strdup_printf(
         "You are designing one agent for a clawtilla fleet.\n"
         "\n"
         "clawtilla runs a fleet of agents. Each has a configuration, a\n"
@@ -862,20 +858,17 @@ clawt_agent_designer_design(ClawtAgentDesigner *self,
         "There %s already %u agent(s) in this fleet.",
         clawt_config_get_agents(self->config)->len == 1 ? "is" : "are",
         clawt_config_get_agents(self->config)->len);
+}
 
-    message = ai_message_new_user(description);
-    messages = g_list_append(NULL, message);
-
-    reply = ai_tool_executor_run(self->executor, self->provider, messages,
-                                 system_prompt, 0, cancellable, error);
-
-    g_list_free(messages);
-
-    if (reply == NULL)
-        return NULL;
-
+/*
+ * What the model's answer amounts to: the draft, or why there is none.
+ * Takes @reply.
+ */
+static GHashTable *
+design_conclude(ClawtAgentDesigner *self, gchar *reply, GError **error)
+{
     g_free(self->transcript);
-    self->transcript = g_steal_pointer(&reply);
+    self->transcript = reply;
 
     if (g_hash_table_lookup(self->draft, "id") == NULL) {
         /*
@@ -897,6 +890,124 @@ clawt_agent_designer_design(ClawtAgentDesigner *self,
                     ? self->transcript : "(nothing)");
         return NULL;
     }
+
+    return self->draft;
+}
+
+GHashTable *
+clawt_agent_designer_design(ClawtAgentDesigner *self,
+                            const gchar *description,
+                            GCancellable *cancellable, GError **error)
+{
+    g_autoptr(AiMessage) message = NULL;
+    g_autofree gchar *system_prompt = NULL;
+    gchar *reply;
+    GList *messages;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), NULL);
+    g_return_val_if_fail(description != NULL, NULL);
+
+    system_prompt = design_prepare(self, error);
+
+    if (system_prompt == NULL)
+        return NULL;
+
+    message = ai_message_new_user(description);
+    messages = g_list_append(NULL, message);
+
+    /*
+     * With the turn cap.  ai_tool_executor_run() has none -- its fifth
+     * argument is max_tokens, given 0 here -- so ai_assist.max_turns,
+     * documented as the designer's cap, was read, stored and never used
+     * (VENTURE #907).
+     */
+    reply = clawt_ai_run_tools(self->executor, self->provider, messages,
+                               system_prompt, self->max_turns, cancellable,
+                               error);
+
+    g_list_free(messages);
+
+    if (reply == NULL)
+        return NULL;
+
+    return design_conclude(self, reply, error);
+}
+
+static void
+on_design_run_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtAgentDesigner *self = g_task_get_source_object(task);
+    GError *error = NULL;
+    gchar *reply;
+
+    reply = ai_tool_executor_run_finish(AI_TOOL_EXECUTOR(source), result,
+                                        &error);
+
+    if (reply == NULL) {
+        if (error == NULL)
+            error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_AI,
+                                        "the model's conversation ended "
+                                        "with no answer");
+        g_task_return_error(task, error);
+        return;
+    }
+
+    if (design_conclude(self, reply, &error) == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_agent_designer_design_async(ClawtAgentDesigner  *self,
+                                  const gchar         *description,
+                                  GCancellable        *cancellable,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    g_autoptr(AiMessage) message = NULL;
+    g_autofree gchar *system_prompt = NULL;
+    GError *error = NULL;
+    GList *messages;
+
+    g_return_if_fail(CLAWT_IS_AGENT_DESIGNER(self));
+    g_return_if_fail(description != NULL);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_agent_designer_design_async);
+
+    system_prompt = design_prepare(self, &error);
+
+    if (system_prompt == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    message = ai_message_new_user(description);
+    messages = g_list_append(NULL, message);
+
+    ai_tool_executor_run_async(self->executor, self->provider, messages,
+                               system_prompt, 0, (gint)self->max_turns,
+                               cancellable, on_design_run_done,
+                               g_object_ref(task));
+
+    g_list_free(messages);
+}
+
+GHashTable *
+clawt_agent_designer_design_finish(ClawtAgentDesigner  *self,
+                                   GAsyncResult        *result,
+                                   GError             **error)
+{
+    g_return_val_if_fail(CLAWT_IS_AGENT_DESIGNER(self), NULL);
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    if (!g_task_propagate_boolean(G_TASK(result), error))
+        return NULL;
 
     return self->draft;
 }
@@ -941,8 +1052,15 @@ clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
         if (g_strcmp0(key, "id") == 0)
             continue;
 
-        clawt_agent_config_set_string(agent, key,
-                                      g_hash_table_lookup(self->draft, key));
+        /*
+         * As whatever the schema says the key is.  tools.allow and
+         * tools.deny are lists, and the model gives them as one
+         * comma-separated string: written as a scalar, a deny of two
+         * tools was one entry naming neither and denied nothing, and an
+         * allow of two withheld every orchestration tool (VENTURE #871).
+         */
+        clawt_agent_config_set_from_string(
+            agent, key, g_hash_table_lookup(self->draft, key));
     }
 
     /* Validated before anything is planned, so a refusal plans nothing. */

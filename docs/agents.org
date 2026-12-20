@@ -2112,6 +2112,8 @@ same pair, labelled /Designed by/.
 
 Unset falls back to ~ai_assist.provider~ and ~ai_assist.model~.
 
+The conversation runs on the daemon's context without blocking it: ~design.agent~ defers its reply and answers when the model is done, so the rest of the fleet keeps being served while it drafts (VENTURE #872; it used to wait in a nested loop inside the request handler).  It is capped at ~ai_assist.max_turns~ rounds, which until VENTURE #907 was read and never applied.  ~tools.allow~ and ~tools.deny~ are committed as lists: the model gives them comma-separated, and a draft once stored that as one entry naming no tool at all, so a deny denied nothing (VENTURE #871).
+
 *** Only an HTTP provider can design
 
 The designer works entirely through tool calls, and ai-glib's
@@ -2132,15 +2134,7 @@ clawtilla agent new --designer grok --designer-model grok-4.7
 Each needs its key in the daemon's environment, the same as an agent
 using it would.
 
-*Nothing refuses a CLI provider here.*  ~--designer claude-code~ is
-built and used, and the design then comes back as prose with nothing
-set, because the tool list was dropped on the way in.  An empty
-~--designer~ falls back to ~claude-code~ for the same reason -- the
-string is handed straight to ai-glib's factory, which knows that name.
-The ~tools~ column exists and is reported, and the designer path does
-not consult it.  Until it does, the GTK client's /Designed by/ list is
-the only thing keeping somebody on a provider that works; from the CLI,
-pick one of the five above.
+*A CLI provider is refused before the call.*  ~--designer claude-code~ is answered with an error naming the five above, rather than spending a round trip on a model that was never given the tools.  An empty ~--designer~ and an empty ~ai_assist.provider~ both mean the schema's default, ~claude~; the designer, the skill synthesizer and the summariser each used to turn an empty name into ~claude-code~, a provider all three refuse.
 
 Agents themselves run perfectly well on a CLI provider; this affects
 designing only.

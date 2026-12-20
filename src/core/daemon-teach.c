@@ -298,35 +298,20 @@ synthesis_job_free(SynthesisJob *job)
 }
 
 static void
-synthesis_worker(GTask *task, gpointer source, gpointer data,
-                 GCancellable *cancellable)
+on_synthesised(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    SynthesisJob *job = data;
+    SynthesisJob *job = user_data;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
     g_autoptr(GError) error = NULL;
+    GHashTable *draft;
 
-    (void)source;
-    (void)cancellable;
-
-    if (clawt_skill_synthesizer_synthesize(job->synthesizer, job->trace,
-                                            NULL, &error) != NULL) {
+    if (clawt_skill_synthesizer_synthesize_finish(
+            CLAWT_SKILL_SYNTHESIZER(source), result, &error) != NULL) {
         job->ok = TRUE;
         job->preview = clawt_skill_synthesizer_preview(job->synthesizer);
     } else {
         job->message = g_strdup(error->message);
     }
-
-    g_task_return_boolean(task, TRUE);
-}
-
-static void
-on_synthesised(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-    SynthesisJob *job = user_data;
-    g_autoptr(JsonBuilder) builder = json_builder_new();
-    GHashTable *draft;
-
-    (void)source;
-    (void)result;
 
     if (!job->ok) {
         clawt_ipc_pending_respond(
@@ -741,9 +726,9 @@ clawt_daemon_handle_teach(
         const gchar *id = clawt_ipc_payload_string(payload, "id");
         g_autofree gchar *directory = teach_directory(self, id);
         g_autoptr(ClawtTeachTrace) trace = NULL;
-        g_autoptr(GTask) task = NULL;
         ClawtTeachRecorder *recorder;
         SynthesisJob *job;
+        gboolean built;
 
         if (self->skills == NULL)
             return clawt_ipc_error_new(
@@ -775,22 +760,55 @@ clawt_daemon_handle_teach(
         job->synthesizer = clawt_skill_synthesizer_new(self->skills,
                                                        self->config);
 
-        if (clawt_ipc_payload_string(payload, "provider") != NULL) {
-            if (!clawt_skill_synthesizer_set_provider_by_name(
-                    job->synthesizer,
-                    clawt_ipc_payload_string(payload, "provider"),
-                    clawt_ipc_payload_string(payload, "model"), &error)) {
-                synthesis_job_free(job);
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-            }
-        } else if (!clawt_skill_synthesizer_use_configured_provider(
-                       job->synthesizer, &error)) {
+        /*
+         * Pushed for the provider and the run alike.  An API provider
+         * makes its HTTP session when it is built, and the session
+         * answers only on the context that was thread-default then; the
+         * run then leaves its callbacks on the context it was started
+         * under, and the reply goes out from on_synthesised() on it.
+         * Named rather than taken from whatever the IPC reader happened
+         * to push: a reply scheduled on the global default is a reply an
+         * embedded daemon never sends.
+         */
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
+
+        if (clawt_daemon_ai_test_get_provider() != NULL) {
+            clawt_skill_synthesizer_set_provider(
+                job->synthesizer, clawt_daemon_ai_test_get_provider());
+            built = TRUE;
+        } else if (clawt_ipc_payload_string(payload, "provider") != NULL)
+            built = clawt_skill_synthesizer_set_provider_by_name(
+                job->synthesizer,
+                clawt_ipc_payload_string(payload, "provider"),
+                clawt_ipc_payload_string(payload, "model"), &error);
+        else
+            built = clawt_skill_synthesizer_use_configured_provider(
+                job->synthesizer, &error);
+
+        if (built)
+            job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+        /*
+         * No worker.  This ran the synchronous conversation on one, and
+         * ai-glib's synchronous run spins a loop on the thread-default
+         * context -- on a worker, the global default, which is the loop
+         * clawtillad runs -- so for the whole synthesis the worker and
+         * the main thread took turns dispatching the daemon's IPC, link,
+         * timer and store sources (VENTURE #851).  The asynchronous run
+         * needs no thread at all.
+         */
+        if (built && job->pending != NULL)
+            clawt_skill_synthesizer_synthesize_async(
+                job->synthesizer, job->trace, NULL, on_synthesised, job);
+
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
+
+        if (!built) {
             synthesis_job_free(job);
             return clawt_ipc_error_new(request, error->code, error->message);
         }
-
-        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
 
         if (job->pending == NULL) {
             synthesis_job_free(job);
@@ -798,30 +816,6 @@ clawt_daemon_handle_teach(
                                        "this request cannot be answered "
                                        "later");
         }
-
-        /*
-         * On a worker, because this is a model call.  design.agent
-         * still does the same work on the daemon's own context, which
-         * is why pressing its button stalls the whole fleet; this one
-         * does not repeat that.
-         *
-         * The context is pushed around g_task_new() by name, as every
-         * other g_task_new() the daemon makes does.  It captures the
-         * thread-default, and the only reason that was the right loop
-         * here is that the IPC reader reaches this handler from a GTask
-         * callback of its own, which pushes it.  A reply scheduled on
-         * the global default is a reply an embedded daemon never sends.
-         */
-        if (self->main_context != NULL)
-            g_main_context_push_thread_default(self->main_context);
-
-        task = g_task_new(self, NULL, on_synthesised, job);
-
-        if (self->main_context != NULL)
-            g_main_context_pop_thread_default(self->main_context);
-
-        g_task_set_task_data(task, job, NULL);
-        g_task_run_in_thread(task, synthesis_worker);
 
         return NULL;
     }

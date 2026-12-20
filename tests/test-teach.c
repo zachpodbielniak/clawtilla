@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "clawt-test-provider.h"
 
 static gchar *test_root = NULL;
 
@@ -1271,6 +1272,36 @@ test_the_synthesizer_has_no_shell(void)
 }
 
 /*
+ * A reply has room for a skill (VENTURE #850).  The turn cap -- twelve,
+ * or ai_assist.max_turns -- used to be passed where ai-glib takes
+ * max_tokens, so every reply from a real provider was cut at that many
+ * tokens and no write_body fitted.  AiMockProvider ignores max_tokens,
+ * which is why every other test here passed regardless.
+ */
+static void
+test_a_reply_has_room_for_a_skill(void)
+{
+    g_autoptr(ClawtSkillLibrary) library = make_library("lib-budget");
+    g_autoptr(ClawtSkillSynthesizer) synth =
+        clawt_skill_synthesizer_new(library, NULL);
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(0);
+    g_autoptr(ClawtTeachTrace) trace = make_demo_trace();
+    g_autoptr(GError) error = NULL;
+
+    clawt_test_provider_push_tool_use(provider, "set_name",
+                                      "{\"name\":\"release\"}");
+    clawt_test_provider_push_text(provider, "Named it.");
+
+    clawt_skill_synthesizer_set_provider(synth, AI_PROVIDER(provider));
+    clawt_skill_synthesizer_set_max_turns(synth, 12);
+
+    g_assert_nonnull(clawt_skill_synthesizer_synthesize(synth, trace, NULL,
+                                                         &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(provider->last_max_tokens, >, 100);
+}
+
+/*
  * No provider is a message naming the setting, not a crash and not a
  * silent nothing.
  */
@@ -1377,6 +1408,7 @@ main(int argc, char *argv[])
                     test_the_model_cannot_name_a_skill_anything);
     g_test_add_func("/teach/no-shell", test_the_synthesizer_has_no_shell);
     g_test_add_func("/teach/no-provider", test_no_provider_says_what_to_set);
+    g_test_add_func("/teach/reply-budget", test_a_reply_has_room_for_a_skill);
     g_test_add_func("/teach/rendering-caveat",
                     test_the_trace_rendering_carries_the_caveat);
 

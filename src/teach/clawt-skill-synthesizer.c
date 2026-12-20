@@ -11,6 +11,7 @@
 #include "teach/clawt-skill-synthesizer.h"
 
 #include "skill/clawt-skill-scan.h"
+#include "ai/clawt-ai-run-private.h"
 
 #include <string.h>
 
@@ -93,8 +94,9 @@ clawt_skill_synthesizer_set_provider_by_name(ClawtSkillSynthesizer  *self,
 
     g_return_val_if_fail(CLAWT_IS_SKILL_SYNTHESIZER(self), FALSE);
 
+    /* The schema's default; a CLI is refused at synthesis anyway. */
     if (provider_name == NULL || *provider_name == '\0')
-        provider_name = "claude-code";
+        provider_name = "claude";
 
     ai_config = ai_config_new();
 
@@ -476,20 +478,17 @@ build_system_prompt(ClawtTeachTrace *trace)
                              "captured.\n");
 }
 
-GHashTable *
-clawt_skill_synthesizer_synthesize(ClawtSkillSynthesizer  *self,
-                                   ClawtTeachTrace        *trace,
-                                   GCancellable           *cancellable,
-                                   GError                **error)
+/*
+ * Everything one drafting conversation sends, after the refusals that
+ * need no model call.  NULL with @error set when there is nothing to run.
+ */
+static gchar *
+synthesis_prepare(ClawtSkillSynthesizer  *self,
+                  ClawtTeachTrace        *trace,
+                  AiMessage             **message,
+                  GError                **error)
 {
-    g_autoptr(AiMessage) message = NULL;
-    g_autofree gchar *reply = NULL;
-    g_autofree gchar *system_prompt = NULL;
     g_autofree gchar *rendered_trace = NULL;
-    GList *messages = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_SKILL_SYNTHESIZER(self), NULL);
-    g_return_val_if_fail(trace != NULL, NULL);
 
     if (self->provider == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AI,
@@ -522,23 +521,23 @@ clawt_skill_synthesizer_synthesize(ClawtSkillSynthesizer  *self,
     self->origin = g_strdup_printf("teach:%s",
                                    clawt_teach_trace_get_id(trace));
 
-    system_prompt = build_system_prompt(trace);
     rendered_trace = clawt_teach_trace_render(trace, SYNTHESIS_MAX_STEPS);
+    *message = ai_message_new_user(rendered_trace);
 
-    message = ai_message_new_user(rendered_trace);
-    messages = g_list_append(NULL, message);
+    return build_system_prompt(trace);
+}
 
-    reply = ai_tool_executor_run(self->executor, self->provider, messages,
-                                 system_prompt, self->max_turns, cancellable,
-                                 error);
-
-    g_list_free(messages);
-
-    if (reply == NULL)
-        return NULL;
-
+/*
+ * What the model's answer amounts to: the draft, or why there is none.
+ * Takes @reply.
+ */
+static GHashTable *
+synthesis_conclude(ClawtSkillSynthesizer  *self,
+                   gchar                  *reply,
+                   GError                **error)
+{
     g_free(self->transcript);
-    self->transcript = g_steal_pointer(&reply);
+    self->transcript = reply;
 
     if (g_hash_table_lookup(self->draft, "name") == NULL) {
         /*
@@ -555,6 +554,132 @@ clawt_skill_synthesizer_synthesize(ClawtSkillSynthesizer  *self,
                     ? self->transcript : "(nothing)");
         return NULL;
     }
+
+    return self->draft;
+}
+
+GHashTable *
+clawt_skill_synthesizer_synthesize(ClawtSkillSynthesizer  *self,
+                                   ClawtTeachTrace        *trace,
+                                   GCancellable           *cancellable,
+                                   GError                **error)
+{
+    g_autoptr(AiMessage) message = NULL;
+    g_autofree gchar *system_prompt = NULL;
+    gchar *reply;
+    GList *messages;
+
+    g_return_val_if_fail(CLAWT_IS_SKILL_SYNTHESIZER(self), NULL);
+    g_return_val_if_fail(trace != NULL, NULL);
+
+    system_prompt = synthesis_prepare(self, trace, &message, error);
+
+    if (system_prompt == NULL)
+        return NULL;
+
+    messages = g_list_append(NULL, message);
+
+    /*
+     * Not ai_tool_executor_run(): its fifth argument is max_tokens, and
+     * the turn cap passed there held every reply to twenty tokens, which
+     * no write_body fits in (VENTURE #850).
+     */
+    reply = clawt_ai_run_tools(self->executor, self->provider, messages,
+                               system_prompt, self->max_turns, cancellable,
+                               error);
+
+    g_list_free(messages);
+
+    if (reply == NULL)
+        return NULL;
+
+    return synthesis_conclude(self, reply, error);
+}
+
+static void
+on_synthesis_run_done(GObject *source, GAsyncResult *result,
+                      gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtSkillSynthesizer *self = g_task_get_source_object(task);
+    GError *error = NULL;
+    gchar *reply;
+
+    reply = ai_tool_executor_run_finish(AI_TOOL_EXECUTOR(source), result,
+                                        &error);
+
+    if (reply == NULL) {
+        if (error == NULL)
+            error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_AI,
+                                        "the model's conversation ended "
+                                        "with no answer");
+        g_task_return_error(task, error);
+        return;
+    }
+
+    if (synthesis_conclude(self, reply, &error) == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_skill_synthesizer_synthesize_async(ClawtSkillSynthesizer *self,
+                                         ClawtTeachTrace       *trace,
+                                         GCancellable          *cancellable,
+                                         GAsyncReadyCallback    callback,
+                                         gpointer               user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    g_autoptr(AiMessage) message = NULL;
+    g_autofree gchar *system_prompt = NULL;
+    GError *error = NULL;
+    GList *messages;
+
+    g_return_if_fail(CLAWT_IS_SKILL_SYNTHESIZER(self));
+    g_return_if_fail(trace != NULL);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_skill_synthesizer_synthesize_async);
+
+    system_prompt = synthesis_prepare(self, trace, &message, &error);
+
+    if (system_prompt == NULL) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    messages = g_list_append(NULL, message);
+
+    /*
+     * On the caller's thread-default context, with no thread.  The
+     * daemon used to run the synchronous form on a worker, whose nested
+     * loop then iterated the global default -- clawtillad's own loop --
+     * from the worker for the whole conversation, dispatching IPC, link
+     * and timer sources there (VENTURE #851).  The asynchronous run
+     * leaves its callbacks pending on the context it was started under,
+     * which is also the one the provider's HTTP session was made on.
+     */
+    ai_tool_executor_run_async(self->executor, self->provider, messages,
+                               system_prompt, 0, (gint)self->max_turns,
+                               cancellable, on_synthesis_run_done,
+                               g_object_ref(task));
+
+    g_list_free(messages);
+}
+
+GHashTable *
+clawt_skill_synthesizer_synthesize_finish(ClawtSkillSynthesizer  *self,
+                                          GAsyncResult           *result,
+                                          GError                **error)
+{
+    g_return_val_if_fail(CLAWT_IS_SKILL_SYNTHESIZER(self), NULL);
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    if (!g_task_propagate_boolean(G_TASK(result), error))
+        return NULL;
 
     return self->draft;
 }

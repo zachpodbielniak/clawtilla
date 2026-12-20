@@ -15,6 +15,137 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 
+/* Test only; see clawt_daemon_ai_test_set_provider(). */
+static AiProvider *test_provider;
+
+void
+clawt_daemon_ai_test_set_provider(AiProvider *provider)
+{
+    g_clear_object(&test_provider);
+
+    if (provider != NULL)
+        test_provider = g_object_ref(provider);
+}
+
+AiProvider *
+clawt_daemon_ai_test_get_provider(void)
+{
+    return test_provider;
+}
+
+typedef struct {
+    ClawtDaemon        *daemon;     /* owned */
+    ClawtAgentDesigner *designer;   /* owned */
+    ClawtIpcPending    *pending;
+} DesignJob;
+
+static void
+design_job_free(DesignJob *job)
+{
+    g_clear_object(&job->daemon);
+    g_clear_object(&job->designer);
+    g_free(job);
+}
+
+/*
+ * The design conversation's answer, on the daemon's context, and the
+ * reply design.agent deferred.
+ */
+static void
+on_designed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DesignJob *job = user_data;
+    ClawtAgentDesigner *designer = job->designer;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *preview = NULL;
+    g_autofree gchar *draft_id = NULL;
+    GHashTable *draft;
+
+    draft = clawt_agent_designer_design_finish(
+        CLAWT_AGENT_DESIGNER(source), result, &error);
+
+    if (draft == NULL) {
+        clawt_ipc_pending_respond(
+            job->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(job->pending),
+                                error->code, error->message));
+        design_job_free(job);
+        return;
+    }
+
+    preview = clawt_agent_designer_preview(designer);
+
+    /*
+     * Kept so design.commit creates exactly what was reviewed.
+     * Bounded, because a client that designs and walks away should
+     * not grow the daemon without limit.
+     */
+    draft_id = clawt_generate_token(NULL);
+
+    if (draft_id == NULL)
+        draft_id = g_strdup(g_hash_table_lookup(draft, "id"));
+
+    if (g_hash_table_size(job->daemon->drafts) >= MAX_PENDING_DRAFTS) {
+        GHashTableIter iter;
+        gpointer oldest = NULL;
+
+        g_hash_table_iter_init(&iter, job->daemon->drafts);
+
+        if (g_hash_table_iter_next(&iter, &oldest, NULL))
+            g_hash_table_remove(job->daemon->drafts, oldest);
+    }
+
+    g_hash_table_insert(job->daemon->drafts, g_strdup(draft_id),
+                        g_object_ref(designer));
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "draft");
+    json_builder_add_string_value(builder, draft_id);
+    json_builder_set_member_name(builder, "yaml");
+    json_builder_add_string_value(builder, preview);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder,
+                                  g_hash_table_lookup(draft, "id"));
+
+    /* The org files the model wrote, so a client can show them. */
+    {
+        GHashTable *files = clawt_agent_designer_get_files(designer);
+        g_autoptr(GList) names = g_hash_table_get_keys(files);
+        GList *f;
+
+        names = g_list_sort(names, (GCompareFunc)g_strcmp0);
+
+        json_builder_set_member_name(builder, "files");
+        json_builder_begin_array(builder);
+
+        for (f = names; f != NULL; f = f->next) {
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "name");
+            json_builder_add_string_value(builder, f->data);
+            json_builder_set_member_name(builder, "content");
+            json_builder_add_string_value(
+                builder, g_hash_table_lookup(files, f->data));
+            json_builder_end_object(builder);
+        }
+
+        json_builder_end_array(builder);
+    }
+
+    json_builder_set_member_name(builder, "committed");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "notes");
+    json_builder_add_string_value(
+        builder, clawt_agent_designer_get_transcript(designer));
+    json_builder_end_object(builder);
+
+    clawt_ipc_pending_respond(
+        job->pending,
+        clawt_ipc_response_new(clawt_ipc_pending_get_request(job->pending),
+                               json_builder_get_root(builder)));
+    design_job_free(job);
+}
+
 JsonNode *
 clawt_daemon_handle_design(
     ClawtDaemon  *self,
@@ -59,9 +190,8 @@ clawt_daemon_handle_design(
                                                             "description");
         g_autoptr(GString) brief = g_string_new(NULL);
         g_autoptr(ClawtAgentDesigner) designer = NULL;
-        g_autofree gchar *preview = NULL;
-        g_autofree gchar *draft_id = NULL;
-        GHashTable *draft;
+        DesignJob *job;
+        gboolean built;
         gsize i;
 
         for (i = 0; questions[i].field != NULL; i++) {
@@ -153,96 +283,70 @@ clawt_daemon_handle_design(
          * want their best model for the first and a cheap one for the
          * second.
          */
-        if (clawt_ipc_payload_string(payload, "provider") != NULL) {
-            if (!clawt_config_get_boolean(self->config, "ai_assist.enabled"))
-                return clawt_ipc_error_new(
-                    request, CLAWT_ERROR_NOT_SUPPORTED,
-                    "AI-assisted agent creation is turned off; set "
-                    "ai_assist.enabled: true");
-
-            if (!clawt_agent_designer_set_provider_by_name(
-                    designer,
-                    clawt_ipc_payload_string(payload, "provider"),
-                    clawt_ipc_payload_string(payload, "model"), &error))
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-        } else if (!clawt_agent_designer_use_configured_provider(designer,
-                                                                 &error)) {
-            return clawt_ipc_error_new(request, error->code, error->message);
-        }
-
-        draft = clawt_agent_designer_design(designer, brief->str, NULL,
-                                            &error);
-
-        if (draft == NULL)
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        preview = clawt_agent_designer_preview(designer);
+        if (clawt_ipc_payload_string(payload, "provider") != NULL &&
+            !clawt_config_get_boolean(self->config, "ai_assist.enabled"))
+            return clawt_ipc_error_new(
+                request, CLAWT_ERROR_NOT_SUPPORTED,
+                "AI-assisted agent creation is turned off; set "
+                "ai_assist.enabled: true");
 
         /*
-         * Kept so design.commit creates exactly what was reviewed.
-         * Bounded, because a client that designs and walks away should
-         * not grow the daemon without limit.
+         * Built under the daemon's context: an API provider makes its
+         * HTTP session when it is constructed, and the session answers
+         * only on the context that was thread-default then -- the one
+         * the conversation below runs on.
          */
-        draft_id = clawt_generate_token(NULL);
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
 
-        if (draft_id == NULL)
-            draft_id = g_strdup(g_hash_table_lookup(draft, "id"));
+        if (test_provider != NULL) {
+            clawt_agent_designer_set_provider(designer, test_provider);
+            built = TRUE;
+        } else if (clawt_ipc_payload_string(payload, "provider") != NULL)
+            built = clawt_agent_designer_set_provider_by_name(
+                designer, clawt_ipc_payload_string(payload, "provider"),
+                clawt_ipc_payload_string(payload, "model"), &error);
+        else
+            built = clawt_agent_designer_use_configured_provider(designer,
+                                                                 &error);
 
-        if (g_hash_table_size(self->drafts) >= MAX_PENDING_DRAFTS) {
-            GHashTableIter iter;
-            gpointer oldest = NULL;
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
 
-            g_hash_table_iter_init(&iter, self->drafts);
+        if (!built)
+            return clawt_ipc_error_new(request, error->code, error->message);
 
-            if (g_hash_table_iter_next(&iter, &oldest, NULL))
-                g_hash_table_remove(self->drafts, oldest);
+        job = g_new0(DesignJob, 1);
+        job->daemon = g_object_ref(self);
+        job->designer = g_object_ref(designer);
+        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+        if (job->pending == NULL) {
+            design_job_free(job);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "this request cannot be answered "
+                                       "later");
         }
 
-        g_hash_table_insert(self->drafts, g_strdup(draft_id),
-                            g_object_ref(designer));
+        /*
+         * Answered later, from on_designed().  This ran the whole model
+         * conversation -- up to ai_assist.max_turns round trips --
+         * inside the IPC handler, in a nested loop on the daemon's
+         * context: every client waited, and every other source re-entered
+         * underneath it, a config reload or a second design.agent among
+         * them (VENTURE #872).  The run is asynchronous on the daemon's
+         * context instead, pushed by name like the provider above.
+         */
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "draft");
-        json_builder_add_string_value(builder, draft_id);
-        json_builder_set_member_name(builder, "yaml");
-        json_builder_add_string_value(builder, preview);
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_string_value(builder,
-                                      g_hash_table_lookup(draft, "id"));
+        clawt_agent_designer_design_async(designer, brief->str, NULL,
+                                          on_designed, job);
 
-        /* The org files the model wrote, so a client can show them. */
-        {
-            GHashTable *files = clawt_agent_designer_get_files(designer);
-            g_autoptr(GList) names = g_hash_table_get_keys(files);
-            GList *f;
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
 
-            names = g_list_sort(names, (GCompareFunc)g_strcmp0);
-
-            json_builder_set_member_name(builder, "files");
-            json_builder_begin_array(builder);
-
-            for (f = names; f != NULL; f = f->next) {
-                json_builder_begin_object(builder);
-                json_builder_set_member_name(builder, "name");
-                json_builder_add_string_value(builder, f->data);
-                json_builder_set_member_name(builder, "content");
-                json_builder_add_string_value(
-                    builder, g_hash_table_lookup(files, f->data));
-                json_builder_end_object(builder);
-            }
-
-            json_builder_end_array(builder);
-        }
-
-        json_builder_set_member_name(builder, "committed");
-        json_builder_add_boolean_value(builder, FALSE);
-        json_builder_set_member_name(builder, "notes");
-        json_builder_add_string_value(
-            builder, clawt_agent_designer_get_transcript(designer));
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return NULL;
     }
 
     if (g_strcmp0(kind, "design.commit") == 0) {

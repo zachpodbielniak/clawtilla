@@ -176,6 +176,8 @@ set of tools -- ~set_name~, ~set_description~, ~write_body~, ~preview~,
 list of steps does not need a shell, and this one has just been handed a
 transcript of somebody's keyboard.
 
+The conversation runs asynchronously on the daemon's own context and ~teach.synthesize~ answers when it ends.  It used to run on a worker thread, where ai-glib's synchronous loop iterated the global default context -- clawtillad's own loop -- from the worker for the whole synthesis (VENTURE #851).  It is capped at ~ai_assist.max_turns~ rounds; the cap was once passed where ai-glib takes a reply length, so every reply from a real provider stopped at twenty tokens and no skill body fitted (VENTURE #850).
+
 The model is asked to write the *procedure*, not a narrative of the
 recording: to generalise the paths and names that were specific to one
 run, to say when a gap is a gap rather than filling it in, and never to

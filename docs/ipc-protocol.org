@@ -3053,7 +3053,7 @@ entry would read as "it did not happen".
 ~provider~ and ~model~ naming which model does the designing.  A single
 ~description~ is still accepted, so an older client keeps working.  It
 returns ~draft~ (a token), ~yaml~, ~id~, ~files~ (the org files the model
-wrote) and ~notes~.
+wrote) and ~notes~.  The reply is deferred: the conversation runs asynchronously on the daemon's context and the answer goes out when it ends, so other requests are served meanwhile.  ~teach.synthesize~ answers the same way, with no worker thread.
 
 ~design.commit~ (~draft~) creates exactly what was reviewed.  The
 designer is held on the daemon between the two calls rather than the

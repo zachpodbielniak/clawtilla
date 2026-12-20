@@ -80,6 +80,10 @@ clawt_test_provider_reply_free(gpointer data)
 {
 	ClawtTestProviderReply *reply = data;
 
+	/* NULL once the script has run out. */
+	if (reply == NULL)
+		return;
+
 	g_free(reply->tool);
 	g_free(reply->text);
 	g_free(reply);
