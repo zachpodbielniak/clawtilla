@@ -126,14 +126,6 @@ mark_form(GObject *control, gpointer user_data)
 	editor->form_dirty = TRUE;
 }
 
-static gchar *
-opt_text(JsonObject *object, const gchar *key, const gchar *fallback)
-{
-	const gchar *text = clawt_ipc_payload_string(object, key);
-
-	return g_strdup(text != NULL ? text : fallback);
-}
-
 static void
 pull_live(CondEditor *editor)
 {

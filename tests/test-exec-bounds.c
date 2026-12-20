@@ -23,6 +23,7 @@
 #include "clawt-test-util.h"
 
 #include <glib/gstdio.h>
+#include <signal.h>
 #include <string.h>
 
 /* The accumulator keeps the limit and counts the rest. */
@@ -101,10 +102,13 @@ test_run_bounds_the_output(void)
 static void
 test_run_enforces_the_deadline(void)
 {
-    const gchar *argv[] = { "/bin/sh", "-c",
-                            "trap '' TERM; sleep 30 & wait; sleep 30",
-                            NULL };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-deadline-XXXXXX", NULL);
+    g_autofree gchar *pid_file = g_build_filename(dir, "pid", NULL);
+    g_autofree gchar *script = g_strdup_printf(
+        "trap '' TERM; sleep 30 & echo $! > '%s'; wait; sleep 30", pid_file);
+    const gchar *argv[] = { "/bin/sh", "-c", script, NULL };
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *pid_text = NULL;
     gint64 started = g_get_monotonic_time();
     gint64 took_ms;
 
@@ -114,6 +118,12 @@ test_run_enforces_the_deadline(void)
 
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT);
     g_assert_cmpint(took_ms, <, 15000);
+
+    /* The grandchild that held the pipes is the test's to end. */
+    if (g_file_get_contents(pid_file, &pid_text, NULL, NULL))
+        kill((pid_t)g_ascii_strtoll(pid_text, NULL, 10), SIGKILL);
+
+    clawt_test_remove_tree(dir);
 }
 
 /*
@@ -123,15 +133,23 @@ test_run_enforces_the_deadline(void)
 static void
 test_a_grandchild_does_not_hold_the_wait(void)
 {
-    const gchar *argv[] = { "/bin/sh", "-c", "sleep 30 & echo done", NULL };
+    const gchar *argv[] = { "/bin/sh", "-c", "sleep 30 & echo $!; echo done",
+                            NULL };
     g_autofree gchar *out = NULL;
     g_autoptr(GError) error = NULL;
     gint64 started = g_get_monotonic_time();
+    gchar *rest = NULL;
+    gint64 pid;
 
     g_assert_true(clawt_exec_run(argv, NULL, NULL, 60, 1, NULL, NULL, &out,
                                  NULL, NULL, &error));
     g_assert_no_error(error);
-    g_assert_cmpstr(out, ==, "done\n");
+
+    /* The grandchild's pid first, so the test can end it. */
+    pid = g_ascii_strtoll(out, &rest, 10);
+    g_assert_cmpint(pid, >, 0);
+    kill((pid_t)pid, SIGKILL);
+    g_assert_cmpstr(rest, ==, "\ndone\n");
     g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 15000);
 }
 
