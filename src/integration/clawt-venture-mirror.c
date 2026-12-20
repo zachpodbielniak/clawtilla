@@ -699,12 +699,19 @@ ref_is_intake(const ClawtVentureRef *ref)
  * `review` leaves the call to a person, in VENTURE or by the assignee's
  * own report: an amended result clears the mark, and the next write
  * says `done`.
+ *
+ * Since 0.95.1 an inference puts the task itself in `review` with its
+ * delegator as reviewer, which the state map already writes as `review`;
+ * this rule is left for the inferences that still complete (nobody here
+ * to judge them).  A completed task with a reviewer was *accepted*, and
+ * an accepted result is done even when it began as last words.
  */
 static const gchar *
 task_ticket_status(ClawtTask *task)
 {
     if (clawt_task_get_state(task) == CLAWT_TASK_COMPLETED &&
-        clawt_task_get_result_inferred(task))
+        clawt_task_get_result_inferred(task) &&
+        clawt_task_get_reviewer(task) == NULL)
         return "review";
 
     return clawt_venture_mirror_ticket_status(

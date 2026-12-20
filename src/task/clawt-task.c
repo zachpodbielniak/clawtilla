@@ -207,6 +207,14 @@ struct _ClawtTask {
     gint64 kept_open_at;
     gboolean result_inferred;
 
+    /*
+     * The reviewer was set because a result was inferred (VENTURE #491):
+     * the delegator, asked to judge the assignee's last words.  It
+     * judges inferences only, so the assignee's own report takes it
+     * away again -- see clawt_task_manager_complete_on_turn_end().
+     */
+    gboolean review_inferred;
+
     ClawtTaskState state;
     gint           depth;
     gint64         created_at;
@@ -351,6 +359,7 @@ clawt_task_copy(ClawtTask *self)
     copy->hold_armed_at = self->hold_armed_at;
     copy->kept_open_at = self->kept_open_at;
     copy->result_inferred = self->result_inferred;
+    copy->review_inferred = self->review_inferred;
     copy->group_id = g_strdup(self->group_id);
     copy->candidate_index = self->candidate_index;
     copy->best_of = self->best_of;
@@ -504,6 +513,15 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     self->result_inferred = FALSE;
     self->finished_at = 0;
 
+    /*
+     * A reviewer the last attempt's inference brought in goes with the
+     * inference; one somebody configured stays.
+     */
+    if (self->review_inferred) {
+        g_clear_pointer(&self->reviewer, g_free);
+        self->review_inferred = FALSE;
+    }
+
     /* Through the setter, so the state's time and the phase move too. */
     clawt_task_set_state(self, CLAWT_TASK_PENDING);
 
@@ -548,11 +566,12 @@ clawt_task_assignment_guidance(const gchar *task_id)
      * its turn, which under the old lifecycle reached nobody.
      */
     return g_strdup_printf(
-        "\n\n[clawtilla] This is task %s. When the work is done, just "
-        "finish your turn -- your final message becomes the result and "
-        "the delegator is notified automatically -- or call "
-        "clawtilla_task_complete to say so explicitly. If you are "
-        "stopping with work still open, call clawtilla_task_progress. "
+        "\n\n[clawtilla] This is task %s. When the work is done, call "
+        "clawtilla_task_complete with the result. If you just finish your "
+        "turn instead, your final message becomes the result, unconfirmed: "
+        "the delegator is asked to review it, since you did not say the "
+        "work was done. If you are stopping with work still open, call "
+        "clawtilla_task_progress. "
         "Do not send status updates as messages: progress goes on the "
         "task, where it can be read without costing anybody a turn.",
         task_id);
@@ -651,6 +670,22 @@ clawt_task_set_result_inferred(ClawtTask *self, gboolean inferred)
     g_return_if_fail(self != NULL);
 
     self->result_inferred = inferred;
+}
+
+gboolean
+clawt_task_get_review_inferred(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return self->review_inferred;
+}
+
+void
+clawt_task_set_review_inferred(ClawtTask *self, gboolean inferred)
+{
+    g_return_if_fail(self != NULL);
+
+    self->review_inferred = inferred;
 }
 
 ClawtTaskState
@@ -1499,6 +1534,7 @@ clawt_task_to_json(ClawtTask *self)
     add_bool(builder, "consult", self->consult);
     add_bool(builder, "holds_completion", self->holds_completion);
     add_bool(builder, "result_inferred", self->result_inferred);
+    add_bool(builder, "review_inferred", self->review_inferred);
     add_bool(builder, "retried_after_restart", self->retried_after_restart);
 
     add_int(builder, "retries", self->retries);
@@ -1719,6 +1755,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->consult = bool_member(object, "consult");
     self->holds_completion = bool_member(object, "holds_completion");
     self->result_inferred = bool_member(object, "result_inferred");
+    self->review_inferred = bool_member(object, "review_inferred");
     self->retried_after_restart = bool_member(object,
                                               "retried_after_restart");
 

@@ -2279,6 +2279,39 @@ summarise_finished_work(ClawtDaemon *self, ClawtTask *task)
 }
 
 /*
+ * Whether an assignee's reply about a task in @state can still be its
+ * result, and so crosses a closed exchange.  Not once the task has
+ * ended -- the settle notice carries the result -- and not while a
+ * result is with its reviewer (VENTURE #491): the review notice or the
+ * inbox decision quotes it, and what the assignee writes after is a
+ * sign-off.  Every state named, so -Wswitch asks about the next one.
+ */
+static gboolean
+reply_may_carry_result(ClawtTaskState state)
+{
+    switch (state) {
+    case CLAWT_TASK_PENDING:
+    case CLAWT_TASK_RUNNING:
+    case CLAWT_TASK_UNASSIGNED:
+    case CLAWT_TASK_BLOCKED:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+        return TRUE;
+
+    case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_FAILED:
+    case CLAWT_TASK_CANCELLED:
+    case CLAWT_TASK_STALLED:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
+        return FALSE;
+    }
+
+    return FALSE;
+}
+
+/*
  * Who a settling task's notice is for, or NULL for no notice.
  *
  * The delegator, when the delegator is an agent that still exists and
@@ -2690,6 +2723,14 @@ on_task_changed(ClawtTaskManager *manager,
      */
     if (clawt_task_state_is_finished((ClawtTaskState)state))
         clawt_daemon_tasks_checkout_finished(self, task_id);
+
+    /*
+     * A finished task has no review left to answer, however it finished:
+     * its assignee reporting an inferred result done (VENTURE #491), a
+     * cancel, a failure.  A verdict withdraws the decision itself.
+     */
+    if (clawt_task_state_is_finished((ClawtTaskState)state))
+        clawt_daemon_tasks_withdraw_review(self, task_id);
 
     {
         g_autoptr(ClawtEvent) event = clawt_event_new("task.changed",
@@ -4397,13 +4438,18 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                  * anywhere, so the reply itself stays on the record.
                  * With a notice, the notice quotes the result into the
                  * same room, and recording the raw reply as well would
-                 * show it twice.  Operator rooms fall through to
-                 * ordinary routing either way.
+                 * show it twice.  A result that went to review instead
+                 * (VENTURE #491, or a reviewed task) is quoted by the
+                 * reviewer's notice or decision, and is not the
+                 * delegator's answer yet: routed, it reached the
+                 * delegator as if it were.  Operator rooms fall through
+                 * to ordinary routing either way.
                  */
                 if (task != NULL && !is_operator_room(destination) &&
-                    settle_notice_target(self, task,
-                                         clawt_task_get_state(task))
-                        == NULL) {
+                    (!clawt_task_is_finished(task) ||
+                     settle_notice_target(self, task,
+                                          clawt_task_get_state(task))
+                         == NULL)) {
                     g_autoptr(GError) record_error = NULL;
 
                     ensure_owned_room(self, destination, agent_id);
@@ -4483,7 +4529,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
             carries_the_result =
                 (task == NULL) ||
                 (g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0 &&
-                 !clawt_task_is_finished(task));
+                 reply_may_carry_result(clawt_task_get_state(task)));
         }
 
         /*
@@ -11995,6 +12041,9 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(clawt_daemon_tasks_on_blockers_changed), self);
     g_signal_connect(self->tasks, "review-requested",
                      G_CALLBACK(clawt_daemon_tasks_on_review_requested), self);
+    /* VENTURE #491: an inferred result goes to its delegator for review. */
+    clawt_task_manager_set_inferred_reviewer_func(
+        self->tasks, clawt_daemon_tasks_inferred_reviewer, self, NULL);
 
     self->router = clawt_mailbox_router_new(self->agents, self->rooms,
                                             self->guard);

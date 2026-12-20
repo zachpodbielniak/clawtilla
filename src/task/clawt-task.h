@@ -615,6 +615,31 @@ gboolean clawt_task_get_result_inferred(ClawtTask *self);
 void clawt_task_set_result_inferred(ClawtTask *self, gboolean inferred);
 
 /**
+ * clawt_task_get_review_inferred:
+ * @self: a #ClawtTask
+ *
+ * Whether the task's reviewer was brought in by an inferred result
+ * (VENTURE #491) rather than configured: the delegator, asked whether
+ * the assignee's last words are the result.  Such a reviewer judges
+ * inferences only, so the assignee's own clawtilla_task_complete takes
+ * it away and settles the task as an ordinary completion.
+ *
+ * Since: 0.95.1
+ *
+ * Returns: %TRUE if the reviewer came from an inference
+ */
+gboolean clawt_task_get_review_inferred(ClawtTask *self);
+
+/**
+ * clawt_task_set_review_inferred:
+ * @self: a #ClawtTask
+ * @inferred: %TRUE if the reviewer was set because of an inference
+ *
+ * Since: 0.95.1
+ */
+void clawt_task_set_review_inferred(ClawtTask *self, gboolean inferred);
+
+/**
  * clawt_task_is_finished:
  * @self: a #ClawtTask
  *

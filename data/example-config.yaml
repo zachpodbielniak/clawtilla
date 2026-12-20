@@ -1324,8 +1324,13 @@ orchestration:
   # How long after a task was closed by its assignee's turn ending the
   # assignee may still replace the result, in minutes.
   #
-  # A turn that ends without clawtilla_task_complete or
-  # clawtilla_task_progress closes its task with the turn's last words as
+  # Since 0.95.1 a turn that ends without clawtilla_task_complete puts its
+  # task in review with its delegator as reviewer, and the assignee's own
+  # report settles it there with no window. This key covers the inferences
+  # that still close a task -- work nobody here waits to judge: a routine's
+  # or trigger's run, work done for another fleet, a rehearsal's copy.
+  #
+  # Such a turn closes its task with the turn's last words as
   # the result: an inference, marked as one in the settle notice. When
   # the inference was wrong -- the turn's text reached the daemon in
   # pieces, or the assignee was not finished -- its clawtilla_task_complete

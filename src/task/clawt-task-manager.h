@@ -343,13 +343,54 @@ gboolean clawt_task_manager_note_turn_work(ClawtTaskManager *self,
  * assignee set from a turn on the task is still pending
  * (clawt_task_manager_set_pending_waits_func()).
  *
- * Returns: %TRUE if the task was completed
+ * Past every veto the result is an inference, marked so
+ * (clawt_task_get_result_inferred()), and since 0.95.1 it is not taken
+ * as the work being done (VENTURE #491): the task goes to `review`, its
+ * reviewer the one it already has or else whoever delegated it, as
+ * clawt_task_manager_set_inferred_reviewer_func() names them -- marked
+ * clawt_task_get_review_inferred().  Only when nobody is named (a
+ * routine's run, another fleet's work, a best-of candidate, a manager
+ * with no function) does it complete on the inference, as before.
+ *
+ * Returns: %TRUE if the task was settled -- completed, or put in review
  */
 gboolean clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
                                                  const gchar       *task_id,
                                                  const gchar       *who,
                                                  const gchar       *result,
                                                  gchar            **held_reason);
+
+/**
+ * clawt_task_manager_report_in_review:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task in review on an inferred result
+ * @who: who is reporting -- must be the task's assignee
+ * @result: the report
+ * @phase: the phase reported with it, or %CLAWT_TASK_PHASE_NONE
+ * @error: (out) (optional): why it was refused
+ *
+ * The assignee's clawtilla_task_complete while the result
+ * clawt_task_manager_complete_on_turn_end() inferred is waiting for its
+ * reviewer (VENTURE #491).  The report replaces the turn's last words
+ * and clears the inferred mark.  When the review was brought in by the
+ * inference (clawt_task_get_review_inferred()) the reviewer goes too and
+ * the task completes, an ordinary completion with the usual settle
+ * notice; when the task has a reviewer of its own it stays in review and
+ * that reviewer is asked again (::review-requested), about the report.
+ *
+ * Refused for anybody but the assignee, and for a task that is not in
+ * review on an inferred result.
+ *
+ * Since: 0.95.1
+ *
+ * Returns: %TRUE if the report was taken
+ */
+gboolean clawt_task_manager_report_in_review(ClawtTaskManager  *self,
+                                             const gchar       *task_id,
+                                             const gchar       *who,
+                                             const gchar       *result,
+                                             ClawtTaskPhase     phase,
+                                             GError           **error);
 
 /**
  * clawt_task_manager_get_open_in_room:
@@ -716,6 +757,46 @@ void clawt_task_manager_set_pending_waits_func(ClawtTaskManager          *self,
                                                GDestroyNotify             destroy);
 
 /**
+ * ClawtTaskInferredReviewerFunc:
+ * @task: an open task whose assignee's turn just ended without a report
+ * @user_data: the data given to
+ *   clawt_task_manager_set_inferred_reviewer_func()
+ *
+ * Who judges a result inferred from the end of a turn: the agent that
+ * delegated @task, `user` when the operator or a person did, or %NULL
+ * when nobody here is waiting to judge it (a routine's run, another
+ * fleet's work, a rehearsal's copy).
+ *
+ * Since: 0.95.1
+ *
+ * Returns: (transfer full) (nullable): the reviewer, or %NULL
+ */
+typedef gchar *(*ClawtTaskInferredReviewerFunc)(ClawtTask *task,
+                                                gpointer   user_data);
+
+/**
+ * clawt_task_manager_set_inferred_reviewer_func:
+ * @self: a #ClawtTaskManager
+ * @func: (nullable) (scope notified) (closure user_data): names the
+ *   reviewer of an inferred result, or %NULL for none
+ * @user_data: passed to @func
+ * @destroy: (nullable): frees @user_data when @func is replaced or the
+ *   manager is finalized
+ *
+ * Sets who clawt_task_manager_complete_on_turn_end() hands an inferred
+ * result to (VENTURE #491).  A task with a reviewer of its own keeps
+ * it; a manager without a function, or a %NULL answer, completes the
+ * task on the inference as before.
+ *
+ * Since: 0.95.1
+ */
+void clawt_task_manager_set_inferred_reviewer_func(
+    ClawtTaskManager              *self,
+    ClawtTaskInferredReviewerFunc  func,
+    gpointer                       user_data,
+    GDestroyNotify                 destroy);
+
+/**
  * clawt_task_manager_set_amend_minutes:
  * @self: a #ClawtTaskManager
  * @minutes: how long after a task was closed by its assignee's turn
@@ -754,6 +835,13 @@ guint clawt_task_manager_get_amend_minutes(ClawtTaskManager *self);
  * closed the task, and the assignee's real report, sent later, was
  * refused because the task "may have already finished".  The work was
  * done and the record said it was an opening sentence.
+ *
+ * Since 0.95.1 an inference usually puts the task in review instead
+ * (VENTURE #491), and the assignee's report then goes through
+ * clawt_task_manager_report_in_review().  This is for the inferences
+ * that still complete: tasks nobody here is waiting to judge -- a
+ * routine's or trigger's run, work done for another fleet (whose
+ * amendment crosses back to it), a rehearsal's copy.
  *
  * Accepted only while all of these hold, and refused with a message
  * that names the one that does not:

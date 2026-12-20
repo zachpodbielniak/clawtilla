@@ -90,6 +90,16 @@ struct _ClawtTaskManager {
     ClawtTaskPendingWaitsFunc pending_waits;
     gpointer                  pending_waits_data;
     GDestroyNotify            pending_waits_destroy;
+
+    /*
+     * Who judges a result inferred from a turn's end (VENTURE #491): the
+     * delegator, which only the daemon can name -- a routine's run and
+     * another fleet's work have none here.  NULL, as in a manager built
+     * without a daemon, completes on the inference as before.
+     */
+    ClawtTaskInferredReviewerFunc inferred_reviewer;
+    gpointer                      inferred_reviewer_data;
+    GDestroyNotify                inferred_reviewer_destroy;
 };
 
 /*
@@ -162,6 +172,23 @@ clawt_task_manager_set_pending_waits_func(ClawtTaskManager          *self,
     self->pending_waits = func;
     self->pending_waits_data = user_data;
     self->pending_waits_destroy = destroy;
+}
+
+void
+clawt_task_manager_set_inferred_reviewer_func(
+    ClawtTaskManager              *self,
+    ClawtTaskInferredReviewerFunc  func,
+    gpointer                       user_data,
+    GDestroyNotify                 destroy)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    if (self->inferred_reviewer_destroy != NULL)
+        self->inferred_reviewer_destroy(self->inferred_reviewer_data);
+
+    self->inferred_reviewer = func;
+    self->inferred_reviewer_data = user_data;
+    self->inferred_reviewer_destroy = destroy;
 }
 
 guint
@@ -1100,6 +1127,19 @@ clawt_task_manager_complete(ClawtTaskManager *self,
                                                 CLAWT_TASK_PHASE_NONE);
 }
 
+/*
+ * The assignee's result arriving, whether it said so (@inferred FALSE:
+ * clawtilla_task_complete, another fleet's report) or its turn simply
+ * ended (@inferred TRUE, from clawt_task_manager_complete_on_turn_end(),
+ * which has set the marks and any reviewer already).
+ */
+static gboolean
+settle_result(ClawtTaskManager *self,
+              ClawtTask        *task,
+              const gchar      *result,
+              ClawtTaskPhase    phase,
+              gboolean          inferred);
+
 gboolean
 clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
                                      const gchar      *task_id,
@@ -1110,6 +1150,18 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
 
     if (task == NULL)
         return FALSE;
+
+    return settle_result(self, task, result, phase, FALSE);
+}
+
+static gboolean
+settle_result(ClawtTaskManager *self,
+              ClawtTask        *task,
+              const gchar      *result,
+              ClawtTaskPhase    phase,
+              gboolean          inferred)
+{
+    const gchar *task_id = clawt_task_get_id(task);
 
     /*
      * A best-of group is finished by ranking, or by every candidate
@@ -1144,6 +1196,18 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
     if (phase != CLAWT_TASK_PHASE_NONE)
         clawt_task_set_phase(task, phase, 0);
 
+    /*
+     * The assignee's own word, on a task an earlier inference brought a
+     * reviewer to (VENTURE #491) -- sent back, and now reported.  That
+     * reviewer judged the inference and nothing else, so it goes, and
+     * this completes as any report does.  (The send-back already took
+     * the inference's mark: see clawt_task_manager_review().)
+     */
+    if (!inferred && clawt_task_get_review_inferred(task)) {
+        clawt_task_set_reviewer(task, NULL);
+        clawt_task_set_review_inferred(task, FALSE);
+    }
+
     clawt_task_set_result(task, result);
     note(self, task, clawt_task_get_assignee(task), CLAWT_TASK_NOTE_RESULT,
          result);
@@ -1167,7 +1231,9 @@ clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
             clawt_task_set_reviewer(task, "user");
 
         what = g_strdup_printf(
-            "finished by %s; with %s for review",
+            inferred ? "%s's turn ended without a report; its last words "
+                       "are with %s for review"
+                     : "finished by %s; with %s for review",
             clawt_task_get_assignee(task) != NULL
                 ? clawt_task_get_assignee(task) : "its assignee",
             g_strcmp0(clawt_task_get_reviewer(task), "user") == 0
@@ -1568,6 +1634,7 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     ClawtTask *task;
     guint unfinished;
     guint waits;
+    gboolean brought_in = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
     g_return_val_if_fail(who != NULL, FALSE);
@@ -1667,15 +1734,46 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     }
 
     /*
-     * Marked before the completion, not after: clawt_task_manager_complete()
-     * emits ::task-changed, and a client that reads the task from that
-     * signal would otherwise see the flag still clear on the one
-     * notification that tells it the task ended.
+     * An inference is not a settle (VENTURE #491).  Completing on it told
+     * the delegator the work was done, and the VENTURE intake closed a
+     * ticket over a progress note that said most of the work was still
+     * to come.  So the result goes to review, with whoever delegated the
+     * task as its reviewer -- the agent, or the operator through the
+     * decisions inbox -- by the review path every reviewed task already
+     * takes: one review-requested, an accept that completes, a send-back
+     * that returns it.  A reviewer the task already has wins.  Nobody to
+     * judge it (a routine's run, another fleet's work, a candidate the
+     * ranking reads) completes it on the inference, as before, and
+     * clawt_task_manager_amend_result() still lets its assignee correct
+     * that.
+     */
+    if (clawt_task_get_reviewer(task) == NULL &&
+        !clawt_task_is_best_of_candidate(task) &&
+        self->inferred_reviewer != NULL) {
+        g_autofree gchar *reviewer =
+            self->inferred_reviewer(task, self->inferred_reviewer_data);
+
+        if (reviewer != NULL && *reviewer != '\0') {
+            clawt_task_set_reviewer(task, reviewer);
+            clawt_task_set_review_inferred(task, TRUE);
+            brought_in = TRUE;
+        }
+    }
+
+    /*
+     * Marked before the settle, not after: it emits ::task-changed, and a
+     * client (or the review notice) that reads the task from that signal
+     * would otherwise see the flag still clear on the one notification
+     * that tells it what happened.
      */
     clawt_task_set_result_inferred(task, TRUE);
 
-    if (!clawt_task_manager_complete(self, task_id, result)) {
+    if (!settle_result(self, task, result, CLAWT_TASK_PHASE_NONE, TRUE)) {
         clawt_task_set_result_inferred(task, FALSE);
+        if (brought_in) {
+            clawt_task_set_reviewer(task, NULL);
+            clawt_task_set_review_inferred(task, FALSE);
+        }
         return FALSE;
     }
 
@@ -1824,6 +1922,91 @@ clawt_task_manager_amend_result(ClawtTaskManager  *self,
     persist(self, task, what);
 
     g_signal_emit(self, signals[SIGNAL_TASK_AMENDED], 0, task_id, who);
+
+    return TRUE;
+}
+
+/*
+ * The assignee's report while its inferred result waits for review
+ * (VENTURE #491).  See the header.
+ */
+gboolean
+clawt_task_manager_report_in_review(ClawtTaskManager  *self,
+                                    const gchar       *task_id,
+                                    const gchar       *who,
+                                    const gchar       *result,
+                                    ClawtTaskPhase     phase,
+                                    GError           **error)
+{
+    ClawtTask *task;
+    g_autofree gchar *what = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = task_id != NULL ? clawt_task_manager_get(self, task_id) : NULL;
+
+    if (task == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no task %s", task_id != NULL ? task_id : "");
+        return FALSE;
+    }
+
+    if (who == NULL || result == NULL ||
+        g_strcmp0(clawt_task_get_assignee(task), who) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "task %s is %s's, and only its assignee may report on "
+                    "it", task_id,
+                    clawt_task_get_assignee(task) != NULL
+                        ? clawt_task_get_assignee(task) : "nobody");
+        return FALSE;
+    }
+
+    /*
+     * Only a result that is the turn's last words.  A report already
+     * under review is the reviewer's to judge, and the assignee does not
+     * get to replace it while they are reading.
+     */
+    if (clawt_task_get_state(task) != CLAWT_TASK_REVIEW ||
+        !clawt_task_get_result_inferred(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is not waiting for review of an inferred "
+                    "result", task_id);
+        return FALSE;
+    }
+
+    if (phase != CLAWT_TASK_PHASE_NONE)
+        clawt_task_set_phase(task, phase, 0);
+
+    clawt_task_set_result(task, result);
+    clawt_task_set_result_inferred(task, FALSE);
+    note(self, task, who, CLAWT_TASK_NOTE_RESULT, result);
+
+    /*
+     * The review was there only because nobody had said the work was
+     * done, and now its assignee has: an ordinary completion, so the
+     * delegator gets the usual settle notice, with no reviewer on it to
+     * suppress it.
+     */
+    if (clawt_task_get_review_inferred(task)) {
+        clawt_task_set_reviewer(task, NULL);
+        clawt_task_set_review_inferred(task, FALSE);
+        clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+        what = g_strdup_printf("reported done by %s; its inferred result "
+                               "no longer needs review", who);
+        emit_changed(self, task, what);
+        return TRUE;
+    }
+
+    /*
+     * A reviewer somebody chose: an ordinary completion of a reviewed
+     * task goes to them, so they are asked again, about the report.
+     */
+    what = g_strdup_printf("reported by %s; with %s for review", who,
+                           g_strcmp0(clawt_task_get_reviewer(task), "user") == 0
+                               ? "the operator"
+                               : clawt_task_get_reviewer(task));
+    emit_changed(self, task, what);
+    g_signal_emit(self, signals[SIGNAL_REVIEW_REQUESTED], 0, task_id);
 
     return TRUE;
 }
@@ -2552,6 +2735,12 @@ clawt_task_manager_review(ClawtTaskManager  *self,
     }
 
     what = g_strdup_printf("changes requested by %s (round %u)", who, round);
+    /*
+     * The result under review was judged and sent back, so whatever comes
+     * next is a new result: an inferred mark left on the task would call
+     * the assignee's next report "not written as a report" (VENTURE #491).
+     */
+    clawt_task_set_result_inferred(task, FALSE);
     clawt_task_set_state(task, CLAWT_TASK_PENDING);
     emit_changed(self, task, what);
 
@@ -3204,6 +3393,7 @@ clawt_task_manager_finalize(GObject *object)
     g_clear_pointer(&self->tasks, g_hash_table_unref);
     g_clear_object(&self->store);
     clawt_task_manager_set_pending_waits_func(self, NULL, NULL, NULL);
+    clawt_task_manager_set_inferred_reviewer_func(self, NULL, NULL, NULL);
 
     G_OBJECT_CLASS(clawt_task_manager_parent_class)->finalize(object);
 }
