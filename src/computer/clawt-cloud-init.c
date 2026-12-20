@@ -11,6 +11,9 @@
 #include "computer/clawt-cloud-init.h"
 #include "computer/clawt-guest-desktop.h"
 
+#include <errno.h>
+#include <glib/gstdio.h>
+
 /*
  * The label NoCloud looks for.  cloud-init finds the seed by filesystem
  * label and nothing else, so this is not a name we are free to choose.
@@ -391,6 +394,10 @@ clawt_cloud_init_write_seed(const gchar        *dir,
     g_autofree gchar *meta_data_path = NULL;
     g_autofree gchar *iso_path = NULL;
     g_autofree gchar *existing = NULL;
+    g_autofree gchar *partial_path = NULL;
+    g_autofree gchar *stamp_path = NULL;
+    g_autofree gchar *stamp = NULL;
+    g_autofree gchar *errors = NULL;
     g_auto(GStrv) argv = NULL;
     g_autoptr(GSubprocess) process = NULL;
     const gchar *tool;
@@ -411,15 +418,31 @@ clawt_cloud_init_write_seed(const gchar        *dir,
     user_data_path = g_build_filename(seed_dir, "user-data", NULL);
     meta_data_path = g_build_filename(seed_dir, "meta-data", NULL);
     iso_path = g_build_filename(dir, "seed.iso", NULL);
+    partial_path = g_build_filename(dir, "seed.iso.part", NULL);
+    stamp_path = g_build_filename(dir, "seed.iso.built", NULL);
+    stamp = g_strconcat(meta_data, "\n", user_data, NULL);
 
     /*
      * Rebuilding an identical seed on every start would be wasted work,
-     * and would keep handing the guest a new image to notice.
+     * and would keep handing the guest a new image to notice.  The
+     * question is what the ISO was *built from*, so it is answered by a
+     * stamp written after the ISO is in place -- never by user-data,
+     * which is written before the ISO writer runs: a writer that failed
+     * left the new user-data beside the old seed.iso, and the next start
+     * took that as current and booted the old seed (VENTURE #880).
      */
-    if (g_file_get_contents(user_data_path, &existing, NULL, NULL) &&
-        g_strcmp0(existing, user_data) == 0 &&
+    if (g_file_get_contents(stamp_path, &existing, NULL, NULL) &&
+        g_strcmp0(existing, stamp) == 0 &&
         g_file_test(iso_path, G_FILE_TEST_EXISTS))
         return g_steal_pointer(&iso_path);
+
+    /* Gone first, so nothing that fails below can leave it claiming. */
+    if (g_unlink(stamp_path) != 0 && errno != ENOENT) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "could not remove %s: %s", stamp_path,
+                    g_strerror(errno));
+        return NULL;
+    }
 
     if (!clawt_write_file_atomic(user_data_path, user_data, -1, 0600, FALSE,
                                  error))
@@ -442,7 +465,12 @@ clawt_cloud_init_write_seed(const gchar        *dir,
         return NULL;
     }
 
-    argv = clawt_cloud_init_build_iso_argv(tool, iso_path, seed_dir);
+    /*
+     * Built under a temporary name and renamed: a writer that dies
+     * halfway must not leave a truncated seed.iso a VM then boots.
+     */
+    g_unlink(partial_path);
+    argv = clawt_cloud_init_build_iso_argv(tool, partial_path, seed_dir);
 
     process = g_subprocess_newv((const gchar * const *)argv,
                                 G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
@@ -454,10 +482,36 @@ clawt_cloud_init_write_seed(const gchar        *dir,
         return NULL;
     }
 
-    if (!g_subprocess_wait_check(process, NULL, error)) {
+    /* Read, so a chatty writer cannot fill the pipe and wait for ever. */
+    if (!g_subprocess_communicate_utf8(process, NULL, NULL, NULL,
+                                       &errors, error)) {
+        g_unlink(partial_path);
         g_prefix_error(error, "%s could not build %s: ", tool, iso_path);
         return NULL;
     }
+
+    if (!g_subprocess_get_successful(process)) {
+        g_unlink(partial_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "%s could not build %s (exit %d)%s%s", tool, iso_path,
+                    g_subprocess_get_if_exited(process)
+                        ? g_subprocess_get_exit_status(process) : -1,
+                    (errors != NULL && *g_strstrip(errors) != '\0')
+                        ? ": " : "",
+                    errors != NULL ? errors : "");
+        return NULL;
+    }
+
+    if (g_rename(partial_path, iso_path) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "could not move %s into place: %s", iso_path,
+                    g_strerror(errno));
+        g_unlink(partial_path);
+        return NULL;
+    }
+
+    if (!clawt_write_file_atomic(stamp_path, stamp, -1, 0600, FALSE, error))
+        return NULL;
 
     return g_steal_pointer(&iso_path);
 }

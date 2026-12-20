@@ -3769,7 +3769,7 @@ vm_teardown(ClawtComputer *computer, GError **error)
     g_autoptr(GError) local = NULL;
     static const gchar *const leftovers[] = {
         "overlay.qcow2", "overlay-superseded.qcow2", "seed.iso",
-        "known_hosts", "ssh-port", "id_ed25519", "id_ed25519.pub", NULL
+        "seed.iso.built", "seed.iso.part", "known_hosts", "ssh-port", "id_ed25519", "id_ed25519.pub", NULL
     };
     gsize i;
 

@@ -2022,6 +2022,7 @@ Everything for one guest, under
 |------+------------|
 | ~overlay.qcow2~ | the writable disk, backed by ~image~ |
 | ~seed.iso~ | the cloud-init seed, labelled ~cidata~ |
+| ~seed.iso.built~ | what ~seed.iso~ was built from, written only once the ISO writer succeeded and the ISO was renamed into place; a start whose seed differs, or finds no stamp, rebuilds |
 | ~cloud-init/~ | the ~user-data~ and ~meta-data~ inside it |
 | ~id_ed25519~ | the generated key, when ~ssh_key~ is unset |
 | ~ssh-port~ | the forwarded port: kept across restarts, re-read before every dial |

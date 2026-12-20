@@ -9,6 +9,7 @@
 
 #include <clawtilla.h>
 
+#include <glib/gstdio.h>
 #include <string.h>
 
 #include "clawt-test-util.h"
@@ -211,6 +212,107 @@ test_write_seed_builds_a_labelled_image(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A fake ISO writer: "-o OUT ... DIR".  It copies DIR/user-data to OUT,
+ * or -- while a file called `fail` sits beside it -- writes half a file
+ * and exits 5, as a full disk or a killed xorrisofs would.
+ */
+static gchar *
+fake_iso_writer(const gchar *bin)
+{
+    g_autofree gchar *path = g_build_filename(bin, "xorrisofs", NULL);
+    g_autofree gchar *script = g_strdup_printf(
+        "#!/bin/sh\n"
+        "out=$2\n"
+        "for last in \"$@\"; do :; done\n"
+        "if [ -e '%s/fail' ]; then printf half > \"$out\"; "
+        "echo 'xorriso : FAILURE : no space left' >&2; exit 5; fi\n"
+        "cat \"$last/user-data\" > \"$out\"\n", bin);
+
+    g_assert_true(g_file_set_contents(path, script, -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0755), ==, 0);
+
+    return g_strdup(bin);
+}
+
+/*
+ * user-data was written before the ISO writer ran, and "unchanged" was
+ * judged by user-data: so a writer that failed once left the new
+ * user-data beside the old seed.iso, and the retry returned the old seed
+ * at once -- a VM rebuilt to add postgresql booted without it, saying
+ * nothing (VENTURE #880).  The retry must rebuild, the failure must
+ * leave no half-written seed.iso, and the error must carry the writer's
+ * own words.
+ */
+static void
+test_write_seed_failure_is_not_current(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-seed-XXXXXX", NULL);
+    g_autofree gchar *bin = g_build_filename(dir, "bin", NULL);
+    g_autofree gchar *vm = g_build_filename(dir, "vm", NULL);
+    g_autofree gchar *fail = g_build_filename(bin, "fail", NULL);
+    g_autofree gchar *old_path = g_strdup(g_getenv("PATH"));
+    g_autofree gchar *iso = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *first[] = { "htop", NULL };
+    const gchar *second[] = { "htop", "postgresql", NULL };
+    gboolean said_why;
+
+    g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(vm, 0700), ==, 0);
+    g_free(fake_iso_writer(bin));
+    {
+        /* The fake first; the shell's own tools after it. */
+        g_autofree gchar *path = g_strconcat(bin, ":/usr/bin:/bin", NULL);
+
+        g_setenv("PATH", path, TRUE);
+    }
+
+    iso = clawt_cloud_init_write_seed(vm, "clawt-x", "root",
+                                      "ssh-ed25519 AAAA k", "clawt-x",
+                                      NULL, NULL, first, &error);
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(iso, &contents, NULL, NULL));
+    g_assert_null(strstr(contents, "postgresql"));
+    g_clear_pointer(&iso, g_free);
+    g_clear_pointer(&contents, g_free);
+
+    /* The rebuild's writer fails. */
+    g_assert_true(g_file_set_contents(fail, "", 0, NULL));
+    iso = clawt_cloud_init_write_seed(vm, "clawt-x", "root",
+                                      "ssh-ed25519 AAAA k", "clawt-x",
+                                      NULL, NULL, second, &error);
+    g_assert_null(iso);
+    g_assert_nonnull(error);
+    said_why = strstr(error->message, "no space left") != NULL;
+    g_clear_error(&error);
+
+    /* The old seed is whole, never half a new one. */
+    {
+        g_autofree gchar *seed = g_build_filename(vm, "seed.iso", NULL);
+
+        g_assert_true(g_file_get_contents(seed, &contents, NULL, NULL));
+        g_assert_cmpstr(contents, !=, "half");
+        g_clear_pointer(&contents, g_free);
+    }
+
+    /* The retry, with a writer that works, builds the new seed. */
+    g_assert_cmpint(g_unlink(fail), ==, 0);
+    iso = clawt_cloud_init_write_seed(vm, "clawt-x", "root",
+                                      "ssh-ed25519 AAAA k", "clawt-x",
+                                      NULL, NULL, second, &error);
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(iso, &contents, NULL, NULL));
+    g_assert_nonnull(strstr(contents, "postgresql"));
+
+    /* And the failure carried the writer's own words. */
+    g_assert_true(said_why);
+
+    g_setenv("PATH", old_path, TRUE);
+    clawt_test_remove_tree(dir);
+}
+
 
 /* ── Shares the guest actually mounts ────────────────────────────── */
 
@@ -410,6 +512,8 @@ main(int argc, char *argv[])
                     test_iso_argv_labels_the_volume_cidata);
     g_test_add_func("/cloud-init/seed/builds-and-reuses",
                     test_write_seed_builds_a_labelled_image);
+    g_test_add_func("/cloud-init/seed/failure-is-not-current",
+                    test_write_seed_failure_is_not_current);
 
     return g_test_run();
 }
