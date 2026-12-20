@@ -299,6 +299,43 @@ clawt_egress_gate_set_dial_func(
 );
 
 /**
+ * CLAWT_EGRESS_HEAD_DEADLINE_SECONDS:
+ *
+ * How long a gated connection may take from accept to a joined tunnel:
+ * its request head, the resolve and the connect.
+ */
+#define CLAWT_EGRESS_HEAD_DEADLINE_SECONDS (30)
+
+/**
+ * CLAWT_EGRESS_TUNNEL_IDLE_SECONDS:
+ *
+ * How long a joined tunnel may carry no byte either way before it is
+ * cut.  Generous: a provider's stream sends keep-alives far more often,
+ * and a CLI reconnects a pooled connection that was closed.
+ */
+#define CLAWT_EGRESS_TUNNEL_IDLE_SECONDS (600)
+
+/**
+ * clawt_egress_gate_set_deadlines:
+ * @self: a #ClawtEgressGate
+ * @head_ms: accept to joined tunnel, at most; 0 for none
+ * @idle_ms: a joined tunnel with no traffic, at most; 0 for none
+ *
+ * Replaces %CLAWT_EGRESS_HEAD_DEADLINE_SECONDS and
+ * %CLAWT_EGRESS_TUNNEL_IDLE_SECONDS for connections accepted after the
+ * call.  Every connection holds one of its agent's 256 slots, so one
+ * that sends no head, or a tunnel nobody uses, would otherwise hold it
+ * for ever and the agent's own traffic would be answered 503 (VENTURE
+ * #906 item 11).  For tests, which cannot wait half a minute.
+ */
+void
+clawt_egress_gate_set_deadlines(
+	ClawtEgressGate *self,
+	guint            head_ms,
+	guint            idle_ms
+);
+
+/**
  * clawt_egress_gate_set_only_hosts:
  * @self: a #ClawtEgressGate
  * @agent_id: an agent

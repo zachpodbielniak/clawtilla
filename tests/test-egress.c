@@ -898,6 +898,137 @@ test_gate_falls_through_to_the_next_address(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── A connection that does nothing gives its slot back (#906) ───── */
+
+/* A connected socket to @agent's gate, non-blocking. */
+static GSocket *
+gate_connect(
+	ClawtEgressGate *gate,
+	const gchar     *agent
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = clawt_egress_gate_open(gate, agent, &error);
+	g_autoptr(GSocketAddress) address = NULL;
+	GSocket *socket;
+
+	g_assert_no_error(error);
+	address = g_unix_socket_address_new(path);
+	socket = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+	                      G_SOCKET_PROTOCOL_DEFAULT, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_socket_connect(socket, address, NULL, &error));
+	g_socket_set_blocking(socket, FALSE);
+	return socket;
+}
+
+static gboolean
+on_flag(
+	gpointer user_data
+){
+	*(gboolean *)user_data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Reads @socket, iterating the default context, until @needle has
+ * arrived (TRUE), or -- with @needle NULL -- until the far end closes
+ * (TRUE).  FALSE after five seconds of neither.
+ */
+static gboolean
+socket_wait(
+	GSocket     *socket,
+	const gchar *needle
+){
+	g_autoptr(GString) got = g_string_new(NULL);
+	gboolean expired = FALSE;
+	GSource *deadline = g_timeout_source_new_seconds(5);
+	gboolean ok = FALSE;
+
+	g_source_set_callback(deadline, on_flag, &expired, NULL);
+	g_source_attach(deadline, NULL);
+
+	while (!expired) {
+		g_autoptr(GError) error = NULL;
+		gchar buffer[256];
+		gssize n = g_socket_receive(socket, buffer, sizeof(buffer), NULL,
+		                            &error);
+
+		if (n > 0) {
+			g_string_append_len(got, buffer, n);
+			if (needle != NULL && strstr(got->str, needle) != NULL) {
+				ok = TRUE;
+				break;
+			}
+			continue;
+		}
+
+		if (n == 0 || !g_error_matches(error, G_IO_ERROR,
+		                               G_IO_ERROR_WOULD_BLOCK)) {
+			ok = (needle == NULL);
+			break;
+		}
+
+		g_main_context_iteration(NULL, TRUE);
+	}
+
+	g_source_destroy(deadline);
+	g_source_unref(deadline);
+	return ok;
+}
+
+/*
+ * Every connection holds one of its agent's 256 slots, and nothing
+ * bounded one that did nothing: a head that never ended stayed open for
+ * ever, and so did a joined tunnel nobody used, so a looping tool could
+ * fill the slots and every later connection -- the agent's own provider
+ * traffic -- was answered 503 until it restarted (VENTURE #906 item
+ * 11).  Here a silent connection is closed at the head deadline, and a
+ * tunnel carries bytes both ways and is then cut when idle.
+ */
+static void
+test_gate_bounds_idle_connections(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autoptr(ClawtEgressGate) gate = clawt_egress_gate_new(NULL, dir);
+	g_autoptr(GSocket) silent = NULL;
+	g_autoptr(GSocket) tunnel = NULL;
+	g_autoptr(GError) error = NULL;
+	Dialler dialler = { 0 };
+	static const gchar connect[] =
+		"CONNECT 93.184.216.34:443 HTTP/1.1\r\n"
+		"Host: 93.184.216.34:443\r\n\r\n";
+
+	dialler.tried = g_ptr_array_new_with_free_func(g_free);
+	clawt_egress_gate_set_dial_func(gate, fake_dial, &dialler, NULL);
+	clawt_egress_gate_set_deadlines(gate, 200, 300);
+
+	/* No head at all: closed at the deadline. */
+	silent = gate_connect(gate, "kudu");
+	g_assert_true(socket_wait(silent, NULL));
+
+	/* A tunnel: bytes cross both ways ... */
+	tunnel = gate_connect(gate, "kudu");
+	g_assert_cmpint(g_socket_send(tunnel, connect, strlen(connect), NULL,
+	                              &error), ==, (gssize)strlen(connect));
+	g_assert_true(socket_wait(tunnel, "200 Connection Established\r\n\r\n"));
+	g_assert_nonnull(dialler.peer);
+	g_socket_set_blocking(dialler.peer, FALSE);
+	g_assert_cmpint(g_socket_send(tunnel, "hello", 5, NULL, &error), ==, 5);
+	g_assert_true(socket_wait(dialler.peer, "hello"));
+	g_assert_cmpint(g_socket_send(dialler.peer, "world", 5, NULL, &error),
+	                ==, 5);
+	g_assert_true(socket_wait(tunnel, "world"));
+
+	/* ... and with none for the idle bound, it is cut. */
+	g_assert_true(socket_wait(tunnel, NULL));
+
+	clawt_egress_gate_stop(gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	dialler_clear(&dialler);
+	clawt_test_remove_tree(dir);
+}
+
 /* ── The broker forwarding, with the upstream on a unix socket ───── */
 
 typedef struct {
@@ -2279,6 +2410,8 @@ main(
 	                test_gate_counts_refusals_per_agent);
 	g_test_add_func("/egress/gate/rechecks-the-connected-address",
 	                test_gate_rechecks_the_connected_address);
+	g_test_add_func("/egress/gate/bounds-idle-connections",
+	                test_gate_bounds_idle_connections);
 	g_test_add_func("/egress/gate/next-address",
 	                test_gate_falls_through_to_the_next_address);
 	g_test_add_func("/egress/clients/words", test_client_words);

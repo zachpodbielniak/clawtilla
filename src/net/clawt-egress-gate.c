@@ -363,6 +363,9 @@ struct _ClawtEgressGate {
 	ClawtEgressDialFunc   dial;
 	gpointer              dial_data;
 	GDestroyNotify        dial_destroy;
+
+	guint                 head_ms;     /* accept to tunnel, at most */
+	guint                 idle_ms;     /* a tunnel with no bytes, at most */
 };
 
 enum {
@@ -493,6 +496,20 @@ clawt_egress_gate_init(
 	self->agents = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                     agent_gate_free);
 	self->cancellable = g_cancellable_new();
+	self->head_ms = CLAWT_EGRESS_HEAD_DEADLINE_SECONDS * 1000u;
+	self->idle_ms = CLAWT_EGRESS_TUNNEL_IDLE_SECONDS * 1000u;
+}
+
+void
+clawt_egress_gate_set_deadlines(
+	ClawtEgressGate *self,
+	guint            head_ms,
+	guint            idle_ms
+){
+	g_return_if_fail(CLAWT_IS_EGRESS_GATE(self));
+
+	self->head_ms = head_ms;
+	self->idle_ms = idle_ms;
 }
 
 ClawtEgressGate *
@@ -674,6 +691,18 @@ typedef struct {
 	GInetAddress       *reached;     /* where the upstream socket went */
 	gchar              *last_error;
 	gboolean            counted;
+
+	/*
+	 * Bounds on a connection that holds one of its agent's
+	 * MAX_CONNECTIONS slots and does nothing (VENTURE #906 item 11): a
+	 * head that never ends, or a tunnel no byte crosses.  Two hundred
+	 * and fifty-six of either answered 503 to the agent's own provider
+	 * traffic until it restarted.
+	 */
+	GSource            *deadline;      /* until the tunnel is joined */
+	GSource            *idle_check;    /* while it is */
+	gint64              last_activity; /* monotonic, a byte either way */
+	guint               pumps;         /* directions still open */
 } Conn;
 
 static void
@@ -686,6 +715,16 @@ conn_free(
 
 		if (agent != NULL && agent->connections > 0)
 			agent->connections--;
+	}
+
+	if (conn->deadline != NULL) {
+		g_source_destroy(conn->deadline);
+		g_clear_pointer(&conn->deadline, g_source_unref);
+	}
+
+	if (conn->idle_check != NULL) {
+		g_source_destroy(conn->idle_check);
+		g_clear_pointer(&conn->idle_check, g_source_unref);
 	}
 
 	g_clear_object(&conn->upstream);
@@ -780,30 +819,177 @@ conn_refuse(
 	conn_answer(conn, 403, "Forbidden", reason);
 }
 
+/*
+ * One direction of a joined tunnel.  g_io_stream_splice_async() cannot
+ * say when the last byte crossed, so the tunnel is pumped here: each
+ * chunk read is written whole before the next read, and stamps the
+ * connection's activity for the idle check.
+ */
+typedef struct {
+	Conn          *conn;
+	GInputStream  *in;
+	GOutputStream *out;
+	GIOStream     *out_stream;  /* whose write side ends with @in */
+	guint8         buffer[16384];
+} Pump;
+
+static void pump_read(Pump *pump);
+
+/* Both directions done, or the tunnel cut: close both and free. */
 static void
-on_spliced(
+pump_done(
+	Pump *pump
+){
+	Conn *conn = pump->conn;
+
+	g_free(pump);
+
+	if (--conn->pumps > 0) {
+		/*
+		 * The other direction may still be waiting on a peer that will
+		 * never write again; it ends when that peer closes, the idle
+		 * check fires, or the gate stops.
+		 */
+		return;
+	}
+
+	g_io_stream_close(G_IO_STREAM(conn->client), NULL, NULL);
+	g_io_stream_close(conn->upstream, NULL, NULL);
+	conn_free(conn);
+}
+
+/*
+ * One direction has ended: pass the end on as a half-close where the
+ * other side is a socket, so a client that shuts its write side still
+ * reads the answer -- what G_IO_STREAM_SPLICE_WAIT_FOR_BOTH did.
+ */
+static void
+pump_half_close(
+	Pump *pump
+){
+	if (G_IS_SOCKET_CONNECTION(pump->out_stream))
+		g_socket_shutdown(g_socket_connection_get_socket(
+			G_SOCKET_CONNECTION(pump->out_stream)), FALSE, TRUE, NULL);
+	else
+		g_output_stream_close(pump->out, NULL, NULL);
+}
+
+static void
+on_pump_written(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
-	Conn *conn = user_data;
+	Pump *pump = user_data;
 
-	g_io_stream_splice_finish(result, NULL);
-	conn_free(conn);
+	if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result,
+	                                      NULL, NULL)) {
+		g_cancellable_cancel(pump->conn->cancellable);
+		pump_done(pump);
+		return;
+	}
+
+	pump->conn->last_activity = g_get_monotonic_time();
+	pump_read(pump);
+}
+
+static void
+on_pump_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Pump *pump = user_data;
+	gssize count;
+
+	count = g_input_stream_read_finish(G_INPUT_STREAM(source), result, NULL);
+
+	if (count < 0) {
+		/* An error one way is the end of both. */
+		g_cancellable_cancel(pump->conn->cancellable);
+		pump_done(pump);
+		return;
+	}
+
+	if (count == 0) {
+		pump_half_close(pump);
+		pump_done(pump);
+		return;
+	}
+
+	pump->conn->last_activity = g_get_monotonic_time();
+
+	WITH_CONTEXT(pump->conn->gate,
+		g_output_stream_write_all_async(pump->out, pump->buffer,
+		                                (gsize)count, G_PRIORITY_DEFAULT,
+		                                pump->conn->cancellable,
+		                                on_pump_written, pump));
+}
+
+static void
+pump_read(
+	Pump *pump
+){
+	WITH_CONTEXT(pump->conn->gate,
+		g_input_stream_read_async(pump->in, pump->buffer,
+		                          sizeof(pump->buffer), G_PRIORITY_DEFAULT,
+		                          pump->conn->cancellable, on_pump_read,
+		                          pump));
+}
+
+/* A tunnel no byte has crossed for the gate's idle bound is cut. */
+static gboolean
+on_idle_check(
+	gpointer user_data
+){
+	Conn *conn = user_data;
+	gint64 idle_us = (gint64)conn->gate->idle_ms * 1000;
+
+	if (g_get_monotonic_time() - conn->last_activity >= idle_us) {
+		g_cancellable_cancel(conn->cancellable);
+		g_clear_pointer(&conn->idle_check, g_source_unref);
+		return G_SOURCE_REMOVE;
+	}
+
+	return G_SOURCE_CONTINUE;
 }
 
 static void
 conn_splice(
 	Conn *conn
 ){
-	WITH_CONTEXT(conn->gate,
-		g_io_stream_splice_async(G_IO_STREAM(conn->client),
-		                         G_IO_STREAM(conn->upstream),
-		                         G_IO_STREAM_SPLICE_CLOSE_STREAM1 |
-		                         G_IO_STREAM_SPLICE_CLOSE_STREAM2 |
-		                         G_IO_STREAM_SPLICE_WAIT_FOR_BOTH,
-		                         G_PRIORITY_DEFAULT, conn->cancellable,
-		                         on_spliced, conn));
+	Pump *up = g_new0(Pump, 1);
+	Pump *down = g_new0(Pump, 1);
+	guint interval;
+
+	/* Joined: the setup deadline is done with, the idle bound begins. */
+	if (conn->deadline != NULL) {
+		g_source_destroy(conn->deadline);
+		g_clear_pointer(&conn->deadline, g_source_unref);
+	}
+
+	conn->last_activity = g_get_monotonic_time();
+
+	if (conn->gate->idle_ms > 0) {
+		interval = MAX(conn->gate->idle_ms / 4, 10u);
+		conn->idle_check = g_timeout_source_new(interval);
+		g_source_set_callback(conn->idle_check, on_idle_check, conn, NULL);
+		g_source_attach(conn->idle_check, conn->gate->context);
+	}
+
+	up->conn = conn;
+	up->in = g_io_stream_get_input_stream(G_IO_STREAM(conn->client));
+	up->out = g_io_stream_get_output_stream(conn->upstream);
+	up->out_stream = conn->upstream;
+
+	down->conn = conn;
+	down->in = g_io_stream_get_input_stream(conn->upstream);
+	down->out = g_io_stream_get_output_stream(G_IO_STREAM(conn->client));
+	down->out_stream = G_IO_STREAM(conn->client);
+
+	conn->pumps = 2;
+	pump_read(up);
+	pump_read(down);
 }
 
 /*
@@ -1287,6 +1473,17 @@ conn_read(
 }
 
 static gboolean
+on_conn_deadline(
+	gpointer user_data
+){
+	Conn *conn = user_data;
+
+	g_cancellable_cancel(conn->cancellable);
+	g_clear_pointer(&conn->deadline, g_source_unref);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
 on_incoming(
 	GSocketService    *service,
 	GSocketConnection *connection,
@@ -1320,6 +1517,18 @@ on_incoming(
 
 	agent->connections++;
 	conn->counted = TRUE;
+
+	/*
+	 * Until the tunnel is joined -- the head, the resolve, the connect --
+	 * at most the gate's head deadline; past it the connection is
+	 * cancelled, which every step below reads as the end.
+	 */
+	if (self->head_ms > 0) {
+		conn->deadline = g_timeout_source_new(self->head_ms);
+		g_source_set_callback(conn->deadline, on_conn_deadline, conn, NULL);
+		g_source_attach(conn->deadline, self->context);
+	}
+
 	conn_read(conn);
 
 	return TRUE;
