@@ -35,7 +35,7 @@ There is no API for driving a Grok bot. There is a Grok *routine* with a *webhoo
    ```
    `token` must be a reference. One integration per routine (two pointing at one routine make jobs indistinguishable). Not `one_per_agent`, no identity keys. Health is on paper only (calling the webhook would start a run).
 4. `clawtilla grok routine-prompt chief` -- the human pastes it into the routine once (re-paste after upgrades and after step 5).
-5. Optional: `clawtilla grok mcp-key chief` mints a key, printed **once**, with the URL `http://<host>:8788/mcp/grok`; the human gives both to the bot as a remote MCP connection. Minting again replaces it. Do not echo it into chat or files.
+5. Optional: `clawtilla grok mcp-key chief` mints a key, printed **once**, with the URL `http://<host>:8788/mcp/grok`; the human gives both to the bot as a remote MCP connection. Minting again replaces it. Do not echo it into chat or files. Refused for a bot whose name folds to another bot's key-file name (`a.b` and `a_b`): rename one first.
 6. `clawtilla grok test chief --agent oryx` (asks for `pong`, 10-minute deadline), then `clawtilla grok jobs --bot chief`.
 
 ### CLI (`clawtilla grok help`)

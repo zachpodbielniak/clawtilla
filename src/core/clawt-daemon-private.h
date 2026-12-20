@@ -2715,6 +2715,14 @@ gboolean clawt_daemon_grok_test_report_worker_waiting(void);
 void clawt_daemon_grok_test_hold_store_worker(gboolean hold);
 
 /*
+ * clawt_daemon_grok_test_fail_next_remove: (skip)
+ *
+ * Test only.  The next grok.remove's delete fails as a store error
+ * would, after any cancel it made.
+ */
+void clawt_daemon_grok_test_fail_next_remove(void);
+
+/*
  * clawt_daemon_grok_test_hold_send: (skip)
  * @daemon: a started daemon with Grok jobs
  * @done: answered with the stop's refusal, consuming @done_data

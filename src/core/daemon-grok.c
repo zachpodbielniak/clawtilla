@@ -136,7 +136,7 @@ struct _ClawtDaemonGrok {
      * so it has a lock of its own and no file is read on a request.
      */
     GMutex          keys_lock;
-    GHashTable     *keys;         /* keys_lock: folded bot -> digest */
+    GHashTable     *keys;         /* keys_lock: folded bot -> KeyEntry */
 
     /*
      * The jobs whose state asks for somebody, id -> ClawtGrokJob, for
@@ -653,18 +653,93 @@ grok_bot_has_key(Grok *self, const gchar *bot)
     return found;
 }
 
+/*
+ * One bot's MCP key: its digest, and the bot's name as configured.  The
+ * cache is keyed by the folded file name, and a bot called "grok.chief"
+ * folds to "grok_chief" -- which names no bot, so every report and
+ * progress call it made was refused as another bot's job, and its
+ * listings were empty (VENTURE #777).  The key file carries the real
+ * name on its second line; one written before that has none, and its
+ * folded name is all there is.
+ */
+typedef struct {
+    gchar *digest;
+    gchar *bot;
+} KeyEntry;
+
+static void
+key_entry_free(gpointer data)
+{
+    KeyEntry *entry = data;
+
+    g_free(entry->digest);
+    g_free(entry->bot);
+    g_free(entry);
+}
+
+static KeyEntry *
+key_entry_new(const gchar *digest, const gchar *bot)
+{
+    KeyEntry *entry = g_new0(KeyEntry, 1);
+
+    entry->digest = g_strdup(digest);
+    entry->bot = g_strdup(bot);
+
+    return entry;
+}
+
+/*
+ * What a key file holds: the digest, then the bot's configured name.
+ * Parsed back by key_file_parse().
+ */
+static gchar *
+key_file_text(const gchar *digest, const gchar *bot)
+{
+    return g_strdup_printf("%s\n%s\n", digest, bot);
+}
+
+static KeyEntry *
+key_file_parse(const gchar *text, const gchar *folded)
+{
+    g_auto(GStrv) lines = g_strsplit(text, "\n", 3);
+    const gchar *bot = NULL;
+    g_autofree gchar *digest = NULL;
+
+    if (lines[0] == NULL)
+        return NULL;
+
+    digest = g_strstrip(g_strdup(lines[0]));
+    if (*digest == '\0')
+        return NULL;
+
+    /* Believed only if it folds to the file's own name. */
+    if (lines[1] != NULL) {
+        g_autofree gchar *refolded = NULL;
+
+        g_strstrip(lines[1]);
+        refolded = fold_bot_name(lines[1]);
+        if (*lines[1] != '\0' && g_strcmp0(refolded, folded) == 0)
+            bot = lines[1];
+    }
+
+    return key_entry_new(digest, bot != NULL ? bot : folded);
+}
+
 /* Replaces, or with a NULL @digest forgets, one bot's key.  Any thread. */
 static void
-grok_set_key(Grok *self, const gchar *folded, const gchar *digest)
+grok_set_key(Grok *self, const gchar *folded, const gchar *digest,
+             const gchar *bot)
 {
     g_mutex_lock(&self->keys_lock);
 
     if (self->keys == NULL)
         self->keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                           g_free);
+                                           key_entry_free);
 
     if (digest != NULL)
-        g_hash_table_replace(self->keys, g_strdup(folded), g_strdup(digest));
+        g_hash_table_replace(self->keys, g_strdup(folded),
+                             key_entry_new(digest,
+                                           bot != NULL ? bot : folded));
     else
         g_hash_table_remove(self->keys, folded);
 
@@ -683,8 +758,7 @@ grok_bot_for_key(Grok *self, const gchar *presented)
 {
     g_autofree gchar *offered = NULL;
     GHashTableIter iter;
-    gpointer name;
-    gpointer digest;
+    gpointer value;
     gchar *found = NULL;
 
     if (self == NULL || presented == NULL || *presented == '\0')
@@ -696,9 +770,11 @@ grok_bot_for_key(Grok *self, const gchar *presented)
     if (self->keys != NULL) {
         g_hash_table_iter_init(&iter, self->keys);
 
-        while (g_hash_table_iter_next(&iter, &name, &digest)) {
-            if (clawt_secure_equals(digest, offered) && found == NULL)
-                found = g_strdup(name);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            KeyEntry *entry = value;
+
+            if (clawt_secure_equals(entry->digest, offered) && found == NULL)
+                found = g_strdup(entry->bot);
         }
     }
 
@@ -719,26 +795,28 @@ grok_load_keys(Grok *self, const gchar *dir)
     g_autoptr(GHashTable) keys = NULL;
     const gchar *entry;
 
-    keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                 key_entry_free);
     listing = g_dir_open(dir, 0, NULL);
 
     while (listing != NULL && (entry = g_dir_read_name(listing)) != NULL) {
         g_autofree gchar *path = NULL;
-        g_autofree gchar *digest = NULL;
+        g_autofree gchar *text = NULL;
+        g_autofree gchar *folded = NULL;
+        KeyEntry *parsed;
 
         if (!g_str_has_suffix(entry, ".mcp-key"))
             continue;
 
         path = g_build_filename(dir, entry, NULL);
 
-        if (!g_file_get_contents(path, &digest, NULL, NULL))
+        if (!g_file_get_contents(path, &text, NULL, NULL))
             continue;
 
-        g_strstrip(digest);
-        g_hash_table_replace(keys,
-                             g_strndup(entry,
-                                       strlen(entry) - strlen(".mcp-key")),
-                             g_steal_pointer(&digest));
+        folded = g_strndup(entry, strlen(entry) - strlen(".mcp-key"));
+        parsed = key_file_parse(text, folded);
+        if (parsed != NULL)
+            g_hash_table_replace(keys, g_steal_pointer(&folded), parsed);
     }
 
     g_mutex_lock(&self->keys_lock);
@@ -5455,51 +5533,6 @@ clawt_daemon_grok_stop(ClawtDaemon *daemon)
 
 /* ── IPC ─────────────────────────────────────────────────────────── */
 
-typedef struct {
-    ClawtIpcPending *pending;
-} SendPending;
-
-static void
-on_ipc_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
-{
-    SendPending *pending = user_data;
-    JsonNode *request = clawt_ipc_pending_get_request(pending->pending);
-
-    if (refusal != NULL || job == NULL) {
-        clawt_ipc_pending_respond(
-            pending->pending,
-            clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                refusal != NULL ? refusal : "it failed"));
-    } else {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "job");
-        clawt_grok_job_to_json(job, builder);
-        json_builder_end_object(builder);
-
-        clawt_ipc_pending_respond(
-            pending->pending,
-            clawt_ipc_response_new(request, json_builder_get_root(builder)));
-    }
-
-    g_free(pending);
-}
-
-/*
- * Stopped first.  The IPC server may already be gone, so no frame is
- * sent: the deferred request is let go (a NULL answer frees it without
- * reading the server), and its client is closing with the daemon.
- */
-static void
-ipc_send_release(gpointer user_data)
-{
-    SendPending *pending = user_data;
-
-    clawt_ipc_pending_respond(pending->pending, NULL);
-    g_free(pending);
-}
-
 /*
  * Every bot in the fleet, with the agents it is shared with -- walked
  * from each agent's resolved bindings, so a bot scoped to nobody is not
@@ -5760,6 +5793,60 @@ grok_ipc_finish(ClawtDaemon *daemon, GrokIpc *ipc, gboolean waited)
     return reply;
 }
 
+/*
+ * grok.send's answer, through the same GrokIpc as the store-worker asks:
+ * deferred over a connection, waited for in-process.  It used to defer
+ * unconditionally, so an in-process grok.send -- an embedder, a test --
+ * was refused as "could not be deferred" (VENTURE #828).
+ */
+static void
+on_ipc_sent(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
+{
+    GrokIpc *ipc = user_data;
+
+    if (refusal != NULL || job == NULL) {
+        grok_ipc_answer(ipc, clawt_ipc_error_new(ipc->request,
+                                                 CLAWT_ERROR_FAILED,
+                                                 refusal != NULL
+                                                     ? refusal
+                                                     : "it failed"));
+    } else {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "job");
+        clawt_grok_job_to_json(job, builder);
+        json_builder_end_object(builder);
+
+        grok_ipc_answer(ipc, clawt_ipc_response_new(
+                                 ipc->request,
+                                 json_builder_get_root(builder)));
+    }
+}
+
+/*
+ * Stopped first.  The IPC server may already be gone, so no frame is
+ * sent: the deferred request is let go (a NULL answer frees it without
+ * reading the server), and its client is closing with the daemon.  An
+ * in-process caller is waiting, so it is told.
+ */
+static void
+ipc_send_release(gpointer user_data)
+{
+    GrokIpc *ipc = user_data;
+
+    if (ipc->waited) {
+        grok_ipc_answer(ipc, clawt_ipc_error_new(ipc->request,
+                                                 CLAWT_ERROR_NOT_SUPPORTED,
+                                                 "the daemon stopped before "
+                                                 "the job was sent"));
+        return;
+    }
+
+    clawt_ipc_pending_respond(g_steal_pointer(&ipc->pending), NULL);
+    grok_ipc_free(ipc);
+}
+
 /* One grok.* request on the store worker: what, and for whom. */
 typedef struct {
     Grok     *grok;          /* reffed */
@@ -5859,6 +5946,7 @@ ask_mint(Grok *self, GrokAsk *ask, GrokAsked *asked)
     g_autofree gchar *digest = NULL;
     g_autofree gchar *dir = NULL;
     g_autofree gchar *folded = NULL;
+    g_autofree gchar *text = NULL;
     gchar *key;
 
     key = clawt_generate_token(&error);
@@ -5870,9 +5958,10 @@ ask_mint(Grok *self, GrokAsk *ask, GrokAsked *asked)
 
     digest = clawt_grok_token_digest(key);
     dir = g_path_get_dirname(ask->key_path);
+    text = key_file_text(digest, ask->bot);
 
     if (!clawt_ensure_dir(dir, 0700, &error) ||
-        !clawt_write_file_atomic(ask->key_path, digest, -1, 0600, FALSE,
+        !clawt_write_file_atomic(ask->key_path, text, -1, 0600, FALSE,
                                  &error)) {
         secret_clear(key);
         g_free(key);
@@ -5881,7 +5970,7 @@ ask_mint(Grok *self, GrokAsk *ask, GrokAsked *asked)
     }
 
     folded = fold_bot_name(ask->bot);
-    grok_set_key(self, folded, digest);
+    grok_set_key(self, folded, digest, ask->bot);
     asked->key = key;
 }
 
@@ -5932,6 +6021,15 @@ ask_setup(Grok *self, GrokAsk *ask, GrokAsked *asked)
     }
 }
 
+/* Test only: the next grok.remove's delete fails, as a store error would. */
+static gint fail_next_remove;
+
+void
+clawt_daemon_grok_test_fail_next_remove(void)
+{
+    g_atomic_int_set(&fail_next_remove, 1);
+}
+
 /*
  * grok.remove on the worker.  An open job is cancelled first: settled
  * as unanswered, so the one statement that settles refuses the bot's
@@ -5955,7 +6053,8 @@ ask_remove(Grok *self, GrokAsk *ask, GrokAsked *asked)
             self->store, ask->job, CLAWT_GROK_JOB_EXPIRED,
             "cancelled by the operator", g_get_real_time(), NULL);
 
-    if (!clawt_grok_store_remove(self->store, ask->job))
+    if (g_atomic_int_compare_and_exchange(&fail_next_remove, 1, 0) ||
+        !clawt_grok_store_remove(self->store, ask->job))
         asked_refuse(asked, CLAWT_ERROR_FAILED,
                      "the job could not be removed");
 }
@@ -6044,14 +6143,15 @@ answer_jobs(ClawtDaemon *self, JsonNode *request, GPtrArray *jobs)
     return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
-/* grok.remove's answer: tell the agent, publish, answer. */
-static JsonNode *
-answer_remove(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
-              GrokAsked *asked)
+/*
+ * A job grok.remove cancelled: its agent is told, whether or not the
+ * delete that followed worked.  A cancel is a settle, so a failed delete
+ * still left the job expired and its late report refused -- and the
+ * agent, told nothing, waited for ever (VENTURE #828).
+ */
+static gboolean
+remove_tell_cancelled(ClawtDaemon *self, GrokAsked *asked)
 {
-    g_autoptr(JsonBuilder) builder = json_builder_new();
-    gboolean cancelled = FALSE;
-
     if (asked->cancelled != NULL) {
         g_autofree gchar *summary = asked_summary(asked->cancelled);
         g_autofree gchar *body = g_strdup_printf(
@@ -6062,8 +6162,21 @@ answer_remove(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
             clawt_grok_job_get_bot(asked->cancelled), summary);
 
         deliver_body(self, asked->cancelled, body);
-        cancelled = TRUE;
+        return TRUE;
     }
+
+    return FALSE;
+}
+
+/* grok.remove's answer: tell the agent, publish, answer. */
+static JsonNode *
+answer_remove(ClawtDaemon *self, JsonNode *request, GrokAsk *ask,
+              GrokAsked *asked)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    gboolean cancelled;
+
+    cancelled = remove_tell_cancelled(self, asked);
 
     /*
      * Gone from the store, so gone from the badge -- before the event,
@@ -6213,9 +6326,13 @@ on_grok_asked(GObject *source, GAsyncResult *result, gpointer user_data)
                                     error != NULL
                                         ? error->message
                                         : "Grok jobs are not available");
-    else if (asked->error != NULL)
+    else if (asked->error != NULL) {
+        /* Cancelled and then not deleted: still settled, still told. */
+        if (g_strcmp0(ask->kind, "grok.remove") == 0 &&
+            remove_tell_cancelled(daemon, asked))
+            publish(daemon, asked->cancelled);
         reply = clawt_ipc_error_new(ipc->request, asked->code, asked->error);
-    else if (g_strcmp0(ask->kind, "grok.setup") == 0) {
+    } else if (g_strcmp0(ask->kind, "grok.setup") == 0) {
         reply = setup_reply(ipc->request, ask, asked);
         clawt_event_bus_emit(daemon->bus, "grok.bots_changed", ask->bot);
     } else if (g_strcmp0(ask->kind, "grok.jobs") == 0)
@@ -6556,21 +6673,17 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
 
     if (g_strcmp0(kind, "grok.send") == 0) {
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
-        SendPending *pending;
+        GrokIpc *ipc;
+        gboolean waited;
 
         if (agent == NULL || clawt_config_get_agent(self->config, agent) == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "say which agent the job is for: its "
                                        "answer comes back to that agent");
 
-        pending = g_new0(SendPending, 1);
-        pending->pending = clawt_ipc_server_defer(self->ipc_server, request);
-
-        if (pending->pending == NULL) {
-            g_free(pending);
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       "the request could not be deferred");
-        }
+        /* @waited is read now: the send may answer before it returns. */
+        ipc = grok_ipc_new(self, request);
+        waited = ipc->waited;
 
         /*
          * The answer comes back to the agent's conversation with its
@@ -6584,9 +6697,9 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
                                clawt_ipc_payload_string(payload, "context"),
                                clawt_ipc_payload_int(payload,
                                                      "timeout_minutes", 0),
-                               on_ipc_sent, pending, ipc_send_release);
+                               on_ipc_sent, ipc, ipc_send_release);
 
-        return NULL;
+        return grok_ipc_finish(self, ipc, waited);
     }
 
     if (g_strcmp0(kind, "grok.remove") == 0) {
@@ -6656,6 +6769,26 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
         if (self->grok == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                        "Grok jobs are not available");
+
+        /*
+         * As grok.setup: a bot whose name folds to another's key-file
+         * name would overwrite that bot's key, and the MCP route would
+         * then answer the other bot's calls as this one (VENTURE #777).
+         */
+        {
+            g_autofree gchar *other = bot_sharing_files_with(self, bot);
+            g_autofree gchar *message = NULL;
+
+            if (other != NULL) {
+                message = g_strdup_printf("the bots \"%s\" and \"%s\" "
+                                          "would share one key file; "
+                                          "rename one of them first",
+                                          bot, other);
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
+            }
+        }
 
         /*
          * Minted, written and cached on the store worker, which is also

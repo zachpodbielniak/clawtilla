@@ -146,7 +146,7 @@ prints the standing instructions for the routine: the input is a =clawtilla=, do
 clawtilla grok mcp-key chief
 #+end_src
 
-mints a key and prints it *once* with the endpoint's URL (=http://<host>:8788/mcp/grok=).  In Grok, ask the bot to add a remote MCP connection with that URL and API key.  The bot can then report with a tool call -- =clawtilla_grok_report= -- instead of composing an HTTP request, which is less to get wrong.  Minting again replaces the key, and the old one stops working at once.  Only the key's digest is kept, in =<state_dir>/grok/<bot>.mcp-key=; the daemon reads those files when it starts and checks keys from memory after that.  Run =routine-prompt= again afterwards: it now names the MCP route.
+mints a key and prints it *once* with the endpoint's URL (=http://<host>:8788/mcp/grok=).  In Grok, ask the bot to add a remote MCP connection with that URL and API key.  The bot can then report with a tool call -- =clawtilla_grok_report= -- instead of composing an HTTP request, which is less to get wrong.  Minting again replaces the key, and the old one stops working at once.  Only the key's digest is kept, in =<state_dir>/grok/<bot>.mcp-key=, with the bot's configured name on the line after it -- the file name is folded (=grok.chief= is =grok_chief.mcp-key=), and the MCP route names the caller by the bot's own name, or every report a dotted bot made was refused as another bot's (VENTURE #777).  A bot whose name folds onto another's file name is refused, as =setup= refuses it; the daemon reads those files when it starts and checks keys from memory after that.  Run =routine-prompt= again afterwards: it now names the MCP route.
 
 *** 6. Check it end to end
 
