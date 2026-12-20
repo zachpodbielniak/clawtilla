@@ -2596,15 +2596,17 @@ static const ClawtSchemaEntry schema[] = {
   "matrix-forget`, when the agent is deleted with its files.", "0.93.0" },
 
 { "integrations.encryption_share", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
-  "all", NULL,
+  "verified", NULL,
   "matrix: which devices receive the room keys of what the agent says\n"
-  "in an encrypted room -- all, cross_signed or verified.\n"
+  "in an encrypted room -- verified, cross_signed or all.\n"
   "\n"
-  "`all` (the default): every device that is not blocked, so the people\n"
-  "in the room can read the agent without verifying it first -- libreclaw\n"
-  "has no verification flow yet. `cross_signed`: devices the agent\n"
-  "verified and those their owner cross-signed. `verified`: only devices\n"
-  "the agent verified; set it for strict. Anything else is refused when\n"
+  "`verified` (the default since 0.96.0): only devices the agent\n"
+  "verified, so a person on a device it has not verified sees its\n"
+  "messages as undecryptable until the device is verified (a decision\n"
+  "card, or `libreclaw matrix-verify`). `cross_signed`: also devices\n"
+  "their owner cross-signed. `all`: every device that is not blocked --\n"
+  "the default before 0.96.0, from when libreclaw could not verify\n"
+  "devices; set it to keep that behaviour. Anything else is refused when\n"
   "the config is rendered, as libreclaw refuses it: a typo is never read\n"
   "as a wider setting. Rendered as `channels.matrix.encryption_share`\n"
   "whenever the channel is encrypted, so the default here is the one the\n"
@@ -6852,8 +6854,8 @@ static const ClawtSchemaEntry schema[] = {
   "runtime.type: process; see integrations.encryption.", "0.93.0" },
 
 { "agents.integrations.matrix.encryption_share", CLAWT_SCHEMA_STRING,
-  CLAWT_SCHEMA_FLAG_NONE, "all", NULL,
-  "all, cross_signed or verified: who receives the room keys; see\n"
+  CLAWT_SCHEMA_FLAG_NONE, "verified", NULL,
+  "verified, cross_signed or all: who receives the room keys; see\n"
   "integrations.encryption_share.", "0.93.0" },
 
 { "agents.integrations.matrix.encryption_accept", CLAWT_SCHEMA_STRING,

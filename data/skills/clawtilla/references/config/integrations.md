@@ -213,17 +213,19 @@ matrix-forget`, when the agent is deleted with its files.
 ### `integrations.encryption_share`
 
 - Type: string
-- Default: `all`
+- Default: `verified`
 - Since: 0.93.0
 
 matrix: which devices receive the room keys of what the agent says
-in an encrypted room -- all, cross_signed or verified.
+in an encrypted room -- verified, cross_signed or all.
 
-`all` (the default): every device that is not blocked, so the people
-in the room can read the agent without verifying it first -- libreclaw
-has no verification flow yet. `cross_signed`: devices the agent
-verified and those their owner cross-signed. `verified`: only devices
-the agent verified; set it for strict. Anything else is refused when
+`verified` (the default since 0.96.0): only devices the agent
+verified, so a person on a device it has not verified sees its
+messages as undecryptable until the device is verified (a decision
+card, or `libreclaw matrix-verify`). `cross_signed`: also devices
+their owner cross-signed. `all`: every device that is not blocked --
+the default before 0.96.0, from when libreclaw could not verify
+devices; set it to keep that behaviour. Anything else is refused when
 the config is rendered, as libreclaw refuses it: a typo is never read
 as a wider setting. Rendered as `channels.matrix.encryption_share`
 whenever the channel is encrypted, so the default here is the one the

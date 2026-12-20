@@ -131,7 +131,7 @@ rendered_value(const gchar *yaml, const gchar *section, const gchar *sub,
 
 /*
  * encryption: true reaches channels.matrix, with the trust keys at
- * clawtilla's defaults (all, unverified) although the integration does
+ * clawtilla's defaults (verified, unverified) although the integration does
  * not set them, and device_id as written.
  */
 static void
@@ -164,7 +164,8 @@ test_render_encrypted_defaults(void)
 	backend = rendered_value(yaml, "channels", "matrix", "backend");
 
 	g_assert_cmpstr(encryption, ==, "true");
-	g_assert_cmpstr(share, ==, "all");
+	/* Strict since 0.96.0 (VENTURE #806), as libreclaw 0.45.0's own. */
+	g_assert_cmpstr(share, ==, "verified");
 	g_assert_cmpstr(accept, ==, "unverified");
 	g_assert_cmpstr(device, ==, "ABCDEFGHIJ");
 	/* Not written: libreclaw's own default stands. */

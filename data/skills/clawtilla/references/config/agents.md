@@ -2847,10 +2847,10 @@ runtime.type: process; see integrations.encryption.
 ### `agents.integrations.matrix.encryption_share`
 
 - Type: string
-- Default: `all`
+- Default: `verified`
 - Since: 0.93.0
 
-all, cross_signed or verified: who receives the room keys; see
+verified, cross_signed or all: who receives the room keys; see
 integrations.encryption_share.
 
 ### `agents.integrations.matrix.encryption_accept`

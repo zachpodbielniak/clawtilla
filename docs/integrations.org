@@ -451,19 +451,21 @@ integrations:
     user_id: "@researcher:example.org"
     access_token: {file: ~/.clawtilla/secrets/matrix.token}
     encryption: true
-    # encryption_share: all          # the default
+    # encryption_share: verified     # the default (since 0.96.0)
     # encryption_accept: unverified  # the default
 #+end_src
 
 | Key | Values | Default | Rendered as |
 |-----+--------+---------+-------------|
 | ~encryption~ | boolean | ~false~ | ~channels.matrix.encryption~; ~true~ picks the matrix-glib channel |
-| ~encryption_share~ | ~all~, ~cross_signed~, ~verified~ | ~all~ | which devices receive the agent's room keys; ~verified~ is strict |
+| ~encryption_share~ | ~verified~, ~cross_signed~, ~all~ | ~verified~ (~all~ before 0.96.0) | which devices receive the agent's room keys; ~verified~ is strict |
 | ~encryption_accept~ | ~unverified~, ~verified~ | ~unverified~ | which decrypted messages are read; ~verified~ is strict |
 | ~backend~ | ~libsoup~, ~matrix-glib~ | ~matrix-glib~ on a new integration; unset is libreclaw's ~libsoup~ | which channel; ~encryption: true~ means matrix-glib whatever this says |
 | ~device_id~ | string | unset (asked of the homeserver) | the device the access token belongs to |
 
-*The defaults (decision e21e4fd3).*  libreclaw 0.41 had no device-verification flow (0.42.0 has one: [[*Verifying the agent's device][Verifying the agent's device]], below), so the strict pair would leave an agent unable to read or be read by anybody.  By default an encrypted agent shares its room keys with every device that is not blocked, and reads messages from unverified devices too: *unverified devices are answered but never get commands* -- libreclaw hands such a message on as untrusted, so it is granted no command allow list, no guardian whitelist and no ~$OVERRIDE~.  Set ~encryption_share: verified~ and ~encryption_accept: verified~ for strict.  The two keys are written into the agent's config whenever its channel is matrix-glib, so the agent gets clawtilla's defaults whatever libreclaw's own are.  A value outside the lists is refused when the config is rendered (and shown as the binding's problem), as libreclaw refuses it: a typo is never read as a wider setting.
+*The defaults.*  An encrypted agent shares its room keys only with devices it verified (~encryption_share: verified~), and reads messages from unverified devices too (~encryption_accept: unverified~): *unverified devices are answered but never get commands* -- libreclaw hands such a message on as untrusted, so it is granted no command allow list, no guardian whitelist and no ~$OVERRIDE~.  Set ~encryption_accept: verified~ as well for strict.  The two keys are written into the agent's config whenever its channel is matrix-glib, so the agent gets clawtilla's defaults whatever libreclaw's own are.  A value outside the lists is refused when the config is rendered (and shown as the binding's problem), as libreclaw refuses it: a typo is never read as a wider setting.
+
+*Upgrading from before 0.96.0 (VENTURE #806).*  ~encryption_share~ defaulted to ~all~ (decision e21e4fd3), because libreclaw 0.41 had no device-verification flow and keys for verified devices only would have left an agent unable to be read by anybody.  libreclaw 0.42.0 can verify ([[*Verifying the agent's device][Verifying the agent's device]], below), and libreclaw 0.45.0 made ~verified~ its own default; clawtilla renders the key explicitly, so its own default had to move too or no clawtilla agent would have had the stricter one.  An encrypted agent that relied on the old default now writes only to devices it has verified: a person on any other device sees its messages as undecryptable until that device is verified (a card in Decisions, or ~clawtilla matrix verify~).  Write ~encryption_share: all~ on the integration to keep the old behaviour.
 
 *New integrations use it (0.94.0, VENTURE #717).*  Every way of creating a Matrix integration -- ~clawtilla integration add NAME matrix ...~, the GTK, web and lrg editors' Add, and anything else that sends ~integration.add~ -- writes ~backend: matrix-glib~ into it unless the request names a ~backend~ itself (~backend=libsoup~ keeps the old channel).  The key is *written*, rather than libreclaw's unset default flipped, so an existing integration with no ~backend~ is left exactly as it was: it still renders no ~backend~ and runs on libsoup until somebody moves it on purpose.  The rule is one row in the field table (~clawt_integration_field_initial()~), which the daemon applies and the editors show, so the Channel choice of a new integration opens on matrix-glib and an old one's on libsoup.  The agent designer's ~add_integration~ writes the same key on the agent's own inline Matrix block.  Encryption stays opt-in: a new integration is on the matrix-glib channel in plain rooms until ~encryption: true~.
 

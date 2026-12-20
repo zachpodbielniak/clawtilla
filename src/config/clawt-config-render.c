@@ -525,10 +525,13 @@ fleet_matrix_users(ClawtConfig *config, const gchar *own)
  * `backend`'s is notify's "desktop".
  *
  * The two trust keys are written whenever the channel is matrix-glib,
- * at clawtilla's defaults when unset (decision e21e4fd3: share with all,
- * accept unverified -- answered, never privileged).  So an agent gets the
- * same policy whichever libreclaw it runs: 0.41.0's own defaults were
- * the strict pair.
+ * at clawtilla's defaults when unset: share with verified devices only
+ * (since 0.96.0, VENTURE #806; `all` before, decision e21e4fd3, from when
+ * libreclaw could not verify devices) and accept unverified -- answered,
+ * never privileged.  So an agent gets the same policy whichever libreclaw
+ * it runs -- which is also why clawtilla's default had to move with
+ * libreclaw 0.45.0's: rendered as `all`, it kept the strict default from
+ * every clawtilla agent.
  */
 static void
 render_matrix_encryption(GString *out, ClawtIntegrationBinding *binding)

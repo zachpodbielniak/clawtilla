@@ -92,8 +92,8 @@ static const gchar *const inbox_wake_labels[] = {
  * The Matrix channel's end-to-end encryption choices (VENTURE #475): the
  * values libreclaw's matrix-glib channel accepts.  A choice's default is
  * its first value, so the trust keys start at clawtilla's defaults
- * (decision e21e4fd3: CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT and
- * CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT) and end at the strict setting.
+ * (CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT, strict since 0.96.0, VENTURE
+ * #806; CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT, decision e21e4fd3).
  * clawt_integration_matrix_check() refuses anything else, as libreclaw
  * does: a typo is never read as a wider setting.
  */
@@ -108,13 +108,13 @@ static const gchar *const matrix_backend_labels[] = {
 };
 
 static const gchar *const matrix_share_modes[] = {
-    "all", "cross_signed", "verified", NULL
+    "verified", "cross_signed", "all", NULL
 };
 
 static const gchar *const matrix_share_labels[] = {
-    "Every device that is not blocked",
-    "Devices the agent verified, and those their owner cross-signed",
     "Only devices the agent verified (strict)",
+    "Devices the agent verified, and those their owner cross-signed",
+    "Every device that is not blocked",
     NULL
 };
 
