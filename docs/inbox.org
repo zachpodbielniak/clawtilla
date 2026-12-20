@@ -160,6 +160,8 @@ clawtilla runs nothing, and uses the administrator only to make accounts.  Witho
 
 Plain http to a Stalwart is accepted only on loopback or a tailnet (100.64.0.0/10) address: an inbox credential sent in the clear over a LAN is somebody else's to read.  Stalwart advertises its own public hostname in its session; clawtilla keeps the paths and re-bases them on the URL it was given, so a server reached on loopback or the tailnet works however it names itself.
 
+New mail is found with =Email/changes= (up to five pages of 200) and read with =Email/get=, in batches no larger than the session's =maxObjectsInGet= (100 when the server does not say).  One request for all of them was refused by a server whose limit is lower, and because a failed poll keeps its cursor every later poll asked for the same ids and failed the same way -- the inbox stopped waking its agent for good (VENTURE #867).  The session itself is fetched again when a response's =sessionState= differs from it, or when the API answers 401, 403 or 404, so a rotated credential or a moved account is picked up on the next call rather than at the next restart (VENTURE #907).
+
 *** Stalwart without a public MX
 
 A server on a home machine has no public MX: mail from the internet cannot reach it, and mail it sends directly is refused or junked by most of the internet.  Both directions need a public machine:
