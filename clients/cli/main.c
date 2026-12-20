@@ -19,6 +19,8 @@
 #include "matrix-verify.h"
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <termios.h>
 #include <gio/gunixinputstream.h>
 #include <gio/gunixoutputstream.h>
@@ -71,7 +73,8 @@ static GOptionEntry entries[] = {
     },
     {
         "host", 'H', 0, G_OPTION_ARG_STRING, &opt_host,
-        "Reach a daemon at this address instead of the local socket", "HOST"
+        "Reach a daemon at this address instead of the local socket "
+        "(plain text: for TLS save it with `remote add --tls`)", "HOST"
     },
     {
         "port", 0, 0, G_OPTION_ARG_INT, &opt_port,
@@ -1064,7 +1067,8 @@ face_set(ClawtClient *client, const gchar *agent_id, const gchar *key,
                                                    "key", key,
                                                    "value", value, NULL));
 
-    return reply != NULL;
+    /* Saved and not rendered is a refusal too (VENTURE #908). */
+    return reply != NULL && !report_refusals(reply);
 }
 
 static gint
@@ -2656,6 +2660,19 @@ cmd_agent(int argc, char *argv[])
         JsonArray *files;
         guint i;
 
+        /*
+         * The paths are the daemon's machine's; the editor runs here.
+         * Against a remote daemon a missing path was created locally and
+         * the edit "succeeded" where the agent never sees it (VENTURE
+         * #908 item 2).
+         */
+        if (g_strcmp0(verb, "edit") == 0 && cli_daemon_is_remote()) {
+            g_printerr("clawtilla: agent edit opens the workspace files "
+                       "in an editor on this machine, and this daemon is "
+                       "on another; run it there.\n");
+            return EXIT_FAILURE;
+        }
+
         if (target == NULL) {
             g_printerr("Usage: clawtilla agent %s <agent> [FILE...]\n", verb);
             g_printerr("  e.g. clawtilla agent edit researcher TOOLS.org\n");
@@ -2872,6 +2889,7 @@ cmd_send(int argc, char *argv[])
         gboolean steered =
             json_object_has_member(payload, "steered") &&
             json_object_get_boolean_member(payload, "steered");
+        gboolean steering = member_flag(payload, "steering", FALSE);
         const gchar *state =
             json_object_has_member(payload, "target_state")
             ? json_object_get_string_member(payload, "target_state") : NULL;
@@ -2889,6 +2907,15 @@ cmd_send(int argc, char *argv[])
         if (steered)
             g_print("Held: %s is mid-turn. It will be sent when this turn "
                     "ends, and is not in the transcript until then.\n",
+                    argv[2]);
+        /*
+         * Under agents.steer: all it went into the turn already running:
+         * "queued" would send the reader to wait for a turn of its own
+         * that is never coming (VENTURE #908 item 5).
+         */
+        else if (steering && queued > 0)
+            g_print("Sent into %s's running turn (agents.steer: all): it "
+                    "reads this before it answers, rather than after.\n",
                     argv[2]);
         /* Another fleet's agent: it went to the outbox of that link. */
         else if (json_object_has_member(payload, "room"))
@@ -3980,6 +4007,13 @@ cmd_folders(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
+        /*
+         * The fleet is re-rendered for a shared folder; an agent left on
+         * its old config.yaml is not a clean success (VENTURE #908).
+         */
+        if (report_refusals(reply))
+            return EXIT_FAILURE;
+
         if (teams->len > 0 || agents->len > 0)
             g_print("Shared with the agents you named, and with any agent "
                     "that joins a\nteam you named.\n");
@@ -4004,6 +4038,9 @@ cmd_folders(int argc, char *argv[])
                      build_payload("target", target, NULL));
 
         if (reply == NULL)
+            return EXIT_FAILURE;
+
+        if (report_refusals(reply))
             return EXIT_FAILURE;
 
         g_print("No longer shared.\n");
@@ -5109,6 +5146,8 @@ cmd_team(int argc, char *argv[])
 
             set_reply = call(client, "team.set", json_builder_get_root(builder));
             if (set_reply == NULL)
+                return EXIT_FAILURE;
+            if (report_refusals(set_reply))
                 return EXIT_FAILURE;
             g_print("%s %s the tag %s.\n", argv[4],
                     g_strcmp0(action, "add") == 0 ? "now has" : "no longer has",
@@ -10932,6 +10971,27 @@ cmd_config(int argc, char *argv[])
         const gchar *editor = g_getenv("EDITOR");
         gint status = 0;
 
+        /*
+         * The file is this machine's and the reload goes to whichever
+         * daemon -p/-H/-s names: `clawtilla -p workstation config edit`
+         * edited the laptop's file and told the workstation to reload
+         * its own, reported as success (VENTURE #908 item 1).  Refused
+         * where the two cannot be the same daemon, as `daemon token`
+         * refuses -s without -c.
+         */
+        if (cli_daemon_is_remote()) {
+            g_printerr("clawtilla: config edit opens this machine's "
+                       "file; that daemon reads its own. Edit it on that "
+                       "machine.\n");
+            return EXIT_FAILURE;
+        }
+
+        if (opt_socket_path != NULL && opt_config_path == NULL) {
+            g_printerr("clawtilla: -s names a daemon whose config file "
+                       "this cannot know; give it with -c as well.\n");
+            return EXIT_FAILURE;
+        }
+
         path = clawt_expand_path(opt_config_path != NULL
                                  ? opt_config_path
                                  : "~/.clawtilla/config.yaml");
@@ -10970,6 +11030,14 @@ cmd_config(int argc, char *argv[])
                            error->message);
                 return EXIT_FAILURE;
             }
+        }
+
+        /* `:cq` is not a save: nothing is reloaded. */
+        if (!g_spawn_check_wait_status(status, &error)) {
+            g_printerr("clawtilla: %s did not finish cleanly (%s); the "
+                       "daemon was not asked to reload.\n", editor,
+                       error->message);
+            return EXIT_FAILURE;
         }
 
         client = connect_to_daemon();
@@ -16009,9 +16077,41 @@ cmd_attachment(int argc, char *argv[])
         name = g_path_get_basename(
             member_or(json_node_get_object(reply), "name", what));
 
-        if (!g_file_set_contents(output != NULL ? output : name,
-                                 (const gchar *)bytes, (gssize)length,
-                                 &error)) {
+        /*
+         * The default name is the sender's choice, so it may not replace
+         * anything: a file posted as `.bashrc` was saved over the one in
+         * the current directory, and the next shell ran the sender's code
+         * (VENTURE #908 item 7).  A leading dot is refused, and an
+         * existing file is never overwritten without -o naming it.
+         */
+        if (output == NULL) {
+            gint fd;
+
+            if (name[0] == '.') {
+                g_printerr("clawtilla: the attachment is called %s, a "
+                           "hidden name that could replace a dotfile; "
+                           "choose where it goes with -o\n", name);
+                return EXIT_FAILURE;
+            }
+
+            fd = g_open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                        O_CLOEXEC, 0600);
+
+            if (fd < 0) {
+                g_printerr("clawtilla: %s: %s; choose where it goes with "
+                           "-o\n", name, g_strerror(errno));
+                return EXIT_FAILURE;
+            }
+
+            if (write(fd, bytes, length) != (gssize)length) {
+                g_printerr("clawtilla: %s: %s\n", name, g_strerror(errno));
+                close(fd);
+                return EXIT_FAILURE;
+            }
+
+            close(fd);
+        } else if (!g_file_set_contents(output, (const gchar *)bytes,
+                                        (gssize)length, &error)) {
             g_printerr("clawtilla: %s\n", error->message);
             return EXIT_FAILURE;
         }
@@ -18225,7 +18325,7 @@ static const ClawtVerb verbs[] = {
       cmd_policy_hook },
     { "task",    "<verb>",   "Tasks: list, board, show, create, assign, comment, link, unlink, review, diff, checkout-remove, venture-retry, cancel, unblock, retry, incidents",
       cmd_task },
-    { "why",     "<file>[:<line>[-<line>]] [--json] [--tree]",
+    { "why",     "<file>[:<line>[-<line>]] [--json] [--tree] [--cost]",
       "Who wrote a line, in which turn, asked by whom, saying what",
       cmd_why },
     { "rehearse", "--agent ID \"BRIEF\" | --routine ID | --trigger ID | --task ID",
@@ -18304,6 +18404,33 @@ static const ClawtVerb verbs[] = {
 /*
  * Returns: the index of the first verb in @argv, or 0 if there is none
  */
+/* Whether @word is a global option whose value is the next word. */
+static gboolean
+global_option_takes_value(const gchar *word)
+{
+    gsize k;
+
+    if (word == NULL || word[0] != '-' || strchr(word, '=') != NULL)
+        return FALSE;
+
+    for (k = 0; entries[k].long_name != NULL; k++) {
+        gboolean named;
+
+        if (entries[k].arg == G_OPTION_ARG_NONE)
+            continue;
+
+        named = (word[1] == '-')
+            ? g_strcmp0(word + 2, entries[k].long_name) == 0
+            : (entries[k].short_name != 0 && word[1] == entries[k].short_name
+               && word[2] == '\0');
+
+        if (named)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 static gint
 find_verb(gint argc, gchar **argv)
 {
@@ -18311,6 +18438,18 @@ find_verb(gint argc, gchar **argv)
 
     for (i = 1; i < argc; i++) {
         gsize j;
+
+        /*
+         * The word after an option that takes a value is that value, not
+         * a verb: `clawtilla -p office status` named the profile
+         * `office`, and `office` is a verb (VENTURE #908 item 4).  Read
+         * off the option table, so a new option is covered by being
+         * declared.  `--name=value` is one word and needs nothing.
+         */
+        if (global_option_takes_value(argv[i])) {
+            i++;
+            continue;
+        }
 
         for (j = 0; verbs[j].name != NULL; j++) {
             if (g_strcmp0(argv[i], verbs[j].name) == 0)

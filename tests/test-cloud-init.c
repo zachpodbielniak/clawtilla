@@ -313,6 +313,55 @@ test_write_seed_failure_is_not_current(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * VENTURE #908 items 8, 15 and 16, all in what the seed says.
+ *
+ * A headless Arch guest refreshed its index and installed without an
+ * upgrade -- the partial upgrade pacman warns about -- while the desktop
+ * path knew better.  A CR at the end of a .pub file copied from Windows
+ * went into the seed raw.  And a share whose target holds a space was
+ * written into fstab, which splits fields on whitespace.
+ */
+static void
+test_the_seed_says_what_it_means(void)
+{
+    const gchar *packages[] = { "htop", NULL };
+    g_autofree gchar *arch = clawt_cloud_init_build_user_data_flavour(
+        "root", NULL, "clawt-x", NULL, NULL, packages,
+        CLAWT_GUEST_FLAVOUR_ARCH);
+    g_autofree gchar *fedora = clawt_cloud_init_build_user_data_flavour(
+        "root", NULL, "clawt-x", NULL, NULL, packages,
+        CLAWT_GUEST_FLAVOUR_FEDORA);
+    g_autofree gchar *keyed = clawt_cloud_init_build_user_data(
+        "root", "ssh-ed25519 AAAA me@windows\r\n", "clawt-x", NULL);
+    g_autoptr(GString) quoted = g_string_new(NULL);
+    g_autoptr(GPtrArray) mounts =
+        g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+    g_autofree gchar *mounted = NULL;
+    ClawtMount *mount;
+
+    g_assert_nonnull(strstr(arch, "package_upgrade: true"));
+    g_assert_null(strstr(fedora, "package_upgrade"));
+
+    g_assert_null(strchr(keyed, '\r'));
+    g_assert_nonnull(strstr(keyed, "me@windows\\r\\n\""));
+    clawt_cloud_init_append_quoted(quoted, "a\tb\001\"\\");
+    g_assert_cmpstr(quoted->str, ==, "\"a\\tb\\x01\\\"\\\\\"");
+
+    mount = clawt_mount_new("/host/my docs", "/mnt/my docs");
+    clawt_mount_set_mount_type(mount, CLAWT_MOUNT_VIRTIOFS);
+    g_ptr_array_add(mounts, mount);
+    mount = clawt_mount_new("/host/plain", "/mnt/plain");
+    clawt_mount_set_mount_type(mount, CLAWT_MOUNT_VIRTIOFS);
+    g_ptr_array_add(mounts, mount);
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING, "*whitespace*");
+    mounted = clawt_cloud_init_build_user_data_full("root", NULL, "clawt-x",
+                                                    NULL, mounts);
+    g_test_assert_expected_messages();
+    g_assert_null(strstr(mounted, "/mnt/my docs"));
+    g_assert_nonnull(strstr(mounted, "/mnt/plain"));
+}
+
 
 /* ── Shares the guest actually mounts ────────────────────────────── */
 
@@ -512,6 +561,8 @@ main(int argc, char *argv[])
                     test_iso_argv_labels_the_volume_cidata);
     g_test_add_func("/cloud-init/seed/builds-and-reuses",
                     test_write_seed_builds_a_labelled_image);
+    g_test_add_func("/cloud-init/seed/says-what-it-means",
+                    test_the_seed_says_what_it_means);
     g_test_add_func("/cloud-init/seed/failure-is-not-current",
                     test_write_seed_failure_is_not_current);
 

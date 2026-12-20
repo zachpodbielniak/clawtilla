@@ -2268,15 +2268,14 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
     if (!ensure_ssh_key(self, error))
         return FALSE;
 
-    seed = clawt_cloud_init_write_seed(state_dir, self->domain,
-                                       self->ssh_user != NULL
-                                           ? self->ssh_user : "root",
-                                       self->ssh_pubkey, self->domain,
-                                       self->desktop,
-                                       clawt_computer_get_mounts(
-                                           CLAWT_COMPUTER(self)),
-                                       (const gchar *const *)self->packages,
-                                       error);
+    /* The family from the image, for a guest the desktop does not place. */
+    seed = clawt_cloud_init_write_seed_flavour(
+        state_dir, self->domain,
+        self->ssh_user != NULL ? self->ssh_user : "root",
+        self->ssh_pubkey, self->domain, self->desktop,
+        clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
+        (const gchar *const *)self->packages,
+        clawt_vm_image_flavour(self->image), error);
 
     if (seed == NULL)
         return FALSE;

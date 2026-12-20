@@ -1805,6 +1805,24 @@ clawt_agent_config_validate_computer(ClawtAgentConfig *self, GError **error)
         }
     }
 
+    /*
+     * GDM will not log root in, so a guest given root as its desktop
+     * account stopped at a login prompt with nothing said on the host
+     * (VENTURE #908 item 13).  Unset, the account is chosen for you.
+     */
+    if (g_strcmp0(clawt_agent_config_get_string(self,
+                                                "computer.vm.desktop.user"),
+                  "root") == 0) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "computer.vm.desktop.user cannot be root: GDM "
+                            "refuses to log root in, so the guest would "
+                            "stop at a login prompt. Leave it unset (the "
+                            "account is then `clawt`, or computer.vm."
+                            "ssh_user when that is not root) or name "
+                            "another account.");
+        return FALSE;
+    }
+
     image = clawt_agent_config_get_path_value(self, "computer.vm.image");
 
     if (image != NULL && *image != '\0')

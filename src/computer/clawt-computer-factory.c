@@ -260,11 +260,28 @@ build_guest_desktop(ClawtAgentConfig *agent_config)
          * and invisible from the host.
          */
         if (flavour == CLAWT_GUEST_FLAVOUR_AUTO) {
+            /*
+             * The choices from the enum, never typed out: the hand-kept
+             * sentence named three of five families (VENTURE #908).
+             */
+            g_autoptr(GEnumClass) klass =
+                g_type_class_ref(CLAWT_TYPE_GUEST_FLAVOUR);
+            g_autoptr(GString) choices = g_string_new(NULL);
+            guint i;
+
+            for (i = 0; i < klass->n_values; i++) {
+                if (klass->values[i].value == CLAWT_GUEST_FLAVOUR_AUTO)
+                    continue;
+                if (choices->len > 0)
+                    g_string_append(choices, ", ");
+                g_string_append(choices, klass->values[i].value_nick);
+            }
+
             g_warning("cannot tell which distribution '%s' is; installing "
                       "the desktop with Fedora package names. Set "
-                      "computer.vm.desktop.flavour to fedora, enterprise "
-                      "or debian to settle it",
-                      image != NULL ? image : "(no image)");
+                      "computer.vm.desktop.flavour to one of %s to "
+                      "settle it",
+                      image != NULL ? image : "(no image)", choices->str);
 
             flavour = CLAWT_GUEST_FLAVOUR_FEDORA;
         }

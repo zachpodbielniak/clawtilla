@@ -6015,7 +6015,7 @@ agents:
           # refuses to log root in, so a VM whose ssh_user is root -- the default
           # -- gets a separate `clawt` account for the session and keeps running
           # commands as root. Both are created by cloud-init and both authorise
-          # the same key.
+          # the same key. Naming root here is refused, for the same reason.
           #
           # cloud-init acts on first boot only, so changing this later means
           # deleting the overlay rather than restarting.

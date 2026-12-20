@@ -213,6 +213,20 @@ ClawtGuestFlavour clawt_guest_desktop_resolve_flavour(const gchar *configured,
 void clawt_guest_desktop_set_flavour(ClawtGuestDesktop *self,
                                      ClawtGuestFlavour  flavour);
 
+/**
+ * clawt_guest_flavour_upgrades_before_install:
+ * @flavour: a family
+ *
+ * Whether installing anything into a guest of @flavour needs a full
+ * upgrade first (`package_upgrade: true`): Arch, where refreshing the
+ * index without upgrading is the partial upgrade pacman warns about.
+ * From the same table the desktop's own package list reads, so a guest
+ * with no desktop is told the same thing (VENTURE #908 item 8).
+ *
+ * Returns: %TRUE for a family that must upgrade before it installs
+ */
+gboolean clawt_guest_flavour_upgrades_before_install(ClawtGuestFlavour flavour);
+
 ClawtGuestFlavour clawt_guest_desktop_get_flavour(ClawtGuestDesktop *self);
 
 /**

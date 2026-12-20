@@ -110,6 +110,48 @@ gchar *clawt_cloud_init_build_user_data_packages(
     const gchar * const *packages);
 
 /**
+ * clawt_cloud_init_build_user_data_flavour:
+ * @user: the login to create in the guest
+ * @authorized_key: (nullable): one OpenSSH public key line
+ * @hostname: (nullable): the guest's hostname
+ * @desktop: (nullable): a graphical session to install
+ * @mounts: (nullable) (element-type ClawtMount): the shares the domain
+ *   carries
+ * @packages: (nullable) (array zero-terminated=1): packages to install at
+ *   first boot
+ * @flavour: the guest's family, or %CLAWT_GUEST_FLAVOUR_AUTO
+ *
+ * As clawt_cloud_init_build_user_data_packages(), for a guest whose
+ * family is known: a guest with no desktop on Arch upgrades before it
+ * installs @packages, as a desktop guest already did.
+ *
+ * Returns: (transfer full): the `#cloud-config` document
+ */
+gchar *clawt_cloud_init_build_user_data_flavour(
+    const gchar         *user,
+    const gchar         *authorized_key,
+    const gchar         *hostname,
+    ClawtGuestDesktop   *desktop,
+    GPtrArray           *mounts,
+    const gchar * const *packages,
+    ClawtGuestFlavour    flavour);
+
+/**
+ * clawt_cloud_init_append_quoted:
+ * @out: where to append
+ * @value: (nullable): any text
+ *
+ * Appends @value as a YAML double-quoted scalar, for anything in a seed
+ * that came from outside: a key's comment, a hostname, a package name, a
+ * repository URL.  Backslash and quote are escaped, and so is every
+ * control character -- a CR or a tab in a .pub file or a package name
+ * used to go in raw and break the document (VENTURE #908 item 15).  One
+ * copy, used by the seed and by the desktop's renderer, which kept a
+ * second.
+ */
+void clawt_cloud_init_append_quoted(GString *out, const gchar *value);
+
+/**
  * clawt_cloud_init_build_meta_data:
  * @instance_id: identifies this instance to cloud-init
  * @hostname: (nullable): the guest's hostname
@@ -174,6 +216,36 @@ gchar *clawt_cloud_init_write_seed(const gchar        *dir,
                                    GPtrArray          *mounts,
                                    const gchar *const *packages,
                                    GError            **error);
+
+/**
+ * clawt_cloud_init_write_seed_flavour:
+ * @dir: the VM's state directory
+ * @instance_id: identifies this instance to cloud-init
+ * @user: the login to create in the guest
+ * @authorized_key: (nullable): one OpenSSH public key line
+ * @hostname: (nullable): the guest's hostname
+ * @desktop: (nullable): a graphical session to install
+ * @mounts: (nullable) (element-type ClawtMount): the shares to write
+ *   fstab entries for
+ * @packages: (nullable) (array zero-terminated=1): packages to install
+ * @flavour: the guest's family, or %CLAWT_GUEST_FLAVOUR_AUTO
+ * @error: return location for a #GError
+ *
+ * As clawt_cloud_init_write_seed(), with the document from
+ * clawt_cloud_init_build_user_data_flavour().
+ *
+ * Returns: (transfer full) (nullable): the path to the ISO, or %NULL
+ */
+gchar *clawt_cloud_init_write_seed_flavour(const gchar        *dir,
+                                           const gchar        *instance_id,
+                                           const gchar        *user,
+                                           const gchar        *authorized_key,
+                                           const gchar        *hostname,
+                                           ClawtGuestDesktop  *desktop,
+                                           GPtrArray          *mounts,
+                                           const gchar *const *packages,
+                                           ClawtGuestFlavour   flavour,
+                                           GError            **error);
 
 /**
  * clawt_cloud_init_public_key:

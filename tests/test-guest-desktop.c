@@ -215,7 +215,7 @@ test_autologin_can_be_turned_off(void)
      * whether or not anybody is logged in automatically -- so a bare
      * substring match here failed the moment it was added.
      */
-    g_assert_null(strstr(data, "systemctl, enable, --now"));
+    g_assert_null(strstr(data, "systemctl enable --now gdm"));
 }
 
 /*
@@ -491,7 +491,7 @@ test_arch_upgrades_before_it_installs(void)
      */
     g_assert_nonnull(strstr(arch, "- \"glib2-devel\""));
 
-    g_assert_nonnull(strstr(arch, "[systemctl, enable, --now, gdm.service]"));
+    g_assert_nonnull(strstr(arch, "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     /*
      * And a point release does not pay for an upgrade it does not need:
@@ -616,7 +616,13 @@ test_a_debian_guest_gets_debian_names(void)
     /* And none of Fedora's spellings for the same things. */
     g_assert_null(strstr(data, "- \"gdm\""));
     g_assert_null(strstr(data, "- \"python3-gobject\""));
-    g_assert_null(strstr(data, "[systemctl, enable, --now, gdm.service]"));
+    /*
+     * gdm3's own name first; gdm.service only if that is refused, as an
+     * alias name is (VENTURE #908 item 10).
+     */
+    g_assert_nonnull(strstr(data, "[sh, -c, \"systemctl enable --now "
+                                  "gdm3.service || systemctl enable --now "
+                                  "gdm.service\"]"));
 }
 
 static void
@@ -627,7 +633,7 @@ test_a_fedora_guest_gets_fedora_names(void)
     g_assert_nonnull(strstr(data, "- \"gdm\""));
     g_assert_nonnull(strstr(data, "- \"python3-gobject\""));
     g_assert_nonnull(strstr(data,
-                            "[systemctl, enable, --now, gdm.service]"));
+                            "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     g_assert_null(strstr(data, "- \"gdm3\""));
     g_assert_null(strstr(data, "- \"python3-gi\""));
@@ -646,7 +652,7 @@ test_enterprise_asks_for_nothing_fedora_only(void)
     g_assert_nonnull(strstr(data, "- \"gdm\""));
     g_assert_nonnull(strstr(data, "- \"gnome-shell\""));
     g_assert_nonnull(strstr(data,
-                            "[systemctl, enable, --now, gdm.service]"));
+                            "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     g_assert_null(strstr(data, "gnome-console"));
     g_assert_null(strstr(data, "gnome-text-editor"));
@@ -880,6 +886,18 @@ test_the_launcher_says_when_there_is_no_session(void)
 
     g_assert_nonnull(strstr(data, "^WAYLAND_DISPLAY="));
     g_assert_nonnull(strstr(data, "has no graphical session yet"));
+
+    /*
+     * Not piped into grep -q under pipefail: grep's early exit could
+     * SIGPIPE systemctl and read as no session (VENTURE #908 item 14).
+     */
+    g_assert_null(strstr(data, "| grep -q"));
+
+    /*
+     * runuser is root's; a non-root caller who is not the session's
+     * account goes through sudo (VENTURE #908 item 12).
+     */
+    g_assert_nonnull(strstr(data, "exec sudo -n -u \"$user\""));
 }
 
 /*
