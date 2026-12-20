@@ -968,6 +968,10 @@ never happen at all.  The sender's id is in the detail instead
 was.  A dropped receipt keeps the event, so ~trigger replay <n> --run~
 can run it by hand once there is room.
 
+The rate limit's 429 does not take the delivery id either (since
+0.95.3, VENTURE #757): a catch-up page past the limit lost every event
+after the sixtieth, each retry answered "already had that one". 
+
 The two 429s are recorded under different outcomes: the rate limit is
 =refused=, the cap is =dropped=.  One is a caller sending too fast, the
 other is this fleet not keeping up -- and a trigger quietly sitting at

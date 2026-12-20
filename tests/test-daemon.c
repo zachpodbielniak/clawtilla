@@ -17443,6 +17443,18 @@ test_trigger_refuses_misconfigured_and_too_fast(void)
 		                "refused");
 		g_assert_nonnull(strstr(detail, "rate limit"));
 		g_assert_cmpuint(count_tasks(&fixture), ==, before);
+
+		/*
+		 * Told to come back, so not kept as seen (VENTURE #757): the
+		 * retry is judged again -- still too fast -- rather than
+		 * answered "already had that one" and dropped.
+		 */
+		g_assert_false(clawt_trigger_store_seen_delivery(
+			fixture.daemon->trigger_store, "busy", "flood-wanted"));
+		g_assert_cmpuint(clawt_daemon_trigger_deliver(fixture.daemon,
+			clawt_config_get_trigger(fixture.daemon->config, "busy"),
+			wanted, &said), ==, 429);
+		g_assert_cmpstr(said, ==, "slow down\n");
 	}
 
 	fixture_teardown(&fixture);
