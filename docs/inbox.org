@@ -104,6 +104,10 @@ By hand instead: make the inbox and an inbox-scoped key in AgentMail's console, 
 
 Read and unread are labels there: reading adds =read= and removes =unread=.  A message with neither label is taken as read, which cannot start a turn -- the safe way round to be wrong.
 
+A poll reads the listing newest first, up to five pages of fifty.  When that runs out before it reaches the last poll's cursor -- a flood, or a daemon that was down -- the cursor it keeps says where it stopped (=resume=, with the page token and both ends of the gap), and the next poll pages on from there to the old cursor before going back to the newest.  It used to jump to the newest it had seen, so everything past the 250th was returned by no poll ever again (VENTURE #907).  A page token the service no longer honours ends the resume with a warning rather than failing every poll after it.
+
+AgentMail's message id is the mail's own Message-ID, which the sender chose, so it is shown inside the fence with the rest of what the sender wrote, never in the line above it (VENTURE #907).
+
 ** Stalwart
 
 A =stalwart= inbox is an account on a Stalwart server, reached over JMAP (RFC 8620/8621) with push over its WebSocket (RFC 8887).  Nothing here is Stalwart's alone except provisioning: any JMAP server with the websocket capability works for reading and sending.
@@ -160,6 +164,8 @@ clawtilla runs nothing, and uses the administrator only to make accounts.  Witho
 
 Plain http to a Stalwart is accepted only on loopback or a tailnet (100.64.0.0/10) address: an inbox credential sent in the clear over a LAN is somebody else's to read.  Stalwart advertises its own public hostname in its session; clawtilla keeps the paths and re-bases them on the URL it was given, so a server reached on loopback or the tailnet works however it names itself.
 
+New mail is found with =Email/changes= (up to five pages of 200) and read with =Email/get=, in batches no larger than the session's =maxObjectsInGet= (100 when the server does not say).  One request for all of them was refused by a server whose limit is lower, and because a failed poll keeps its cursor every later poll asked for the same ids and failed the same way -- the inbox stopped waking its agent for good (VENTURE #867).  The session itself is fetched again when a response's =sessionState= differs from it, or when the API answers 401, 403 or 404, so a rotated credential or a moved account is picked up on the next call rather than at the next restart (VENTURE #907).
+
 *** Stalwart without a public MX
 
 A server on a home machine has no public MX: mail from the internet cannot reach it, and mail it sends directly is refused or junked by most of the internet.  Both directions need a public machine:
@@ -191,6 +197,8 @@ Every key, its type and default: [[file:configuration-options.org][configuration
 | =username=             |         | Stalwart: the login, when =token= is a password           |
 
 An agent may have several inboxes -- a sign-ups inbox and a work inbox -- told apart by =account=; two that fold to the same label (=Work=, =work!=) are a warning and only the first is used.  A change to any of these keys rebuilds that inbox's account at the next reload and nothing else; its schedule and cursor are in the store and survive.
+
+A credential given as a =command:= is resolved on a worker, and the account is made when it answers: start and reload never wait for a password manager on the daemon's loop (VENTURE #907).  A file or an environment variable is read in place.  When an account that is running is rebuilt and its credential cannot be resolved, it keeps running on its previous settings, the failure is warned about, and the rebuild is tried again a minute later -- a command that timed out once used to take a working inbox away until somebody reloaded.  An account that has never run is not watched until its credential resolves.
 
 ** The clients and the CLI
 

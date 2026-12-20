@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "memory/clawt-summariser.h"
+#include "ai/clawt-ai-run-private.h"
 
 #include <string.h>
 
@@ -34,10 +35,9 @@ struct _ClawtSummariser {
     /*
      * Set for the length of one summary, and one is all there may be.
      *
-     * The tool callback writes into @collected rather than into a store,
-     * because the model call happens on a worker thread and the store is
-     * the daemon's: the memories are written back on the daemon's own
-     * context, in _finish(), where every other write to it happens.
+     * The tool callback writes into @collected rather than into a store:
+     * the memories are written in one place, commit(), once the run has
+     * answered, so a run that fails half-way writes none of them.
      */
     gboolean          running;
     GPtrArray        *collected;   /* ClawtMemory*, owned */
@@ -215,19 +215,55 @@ clawt_summariser_use_configured_provider(ClawtSummariser *self,
                                             "ai_assist.provider");
     model = clawt_config_get_string(self->config, "ai_assist.model");
 
+    /*
+     * The schema's default, not a CLI's.  This said "claude-code" while
+     * the schema documents "claude", so a fleet that cleared the key got
+     * a provider that cannot summarise at all (below).
+     */
     if (provider_name == NULL || *provider_name == '\0')
-        provider_name = "claude-code";
+        provider_name = "claude";
 
     ai_config = ai_config_new();
 
     if (model != NULL && *model != '\0')
         ai_config_set_default_model(ai_config, model);
 
+    /*
+     * Made under the daemon's context: an ai-glib API client makes its
+     * HTTP session when it is constructed, and a libsoup session answers
+     * only on the context that was thread-default then.  The summary
+     * runs on that same context (clawt_summariser_summarise_async()).
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
     provider = ai_provider_factory_new_from_string(provider_name, ai_config,
                                                    error);
 
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
     if (provider == NULL) {
         g_prefix_error(error, "AI provider '%s': ", provider_name);
+        return FALSE;
+    }
+
+    /*
+     * Refused here, as the designer and the synthesizer refuse.  ai-glib's
+     * CLI clients drop the tool list, so a CLI provider was never offered
+     * `remember`: every summary ran, cost a model call, answered in prose
+     * and wrote nothing -- which is also what a summary with nothing
+     * worth keeping looks like, so nothing ever said why.
+     */
+    if (AI_IS_CLI_CLIENT(provider)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                    "%s runs through a command-line tool, which ai-glib "
+                    "cannot pass tool definitions to, and summarising "
+                    "records memories entirely through a tool. Set "
+                    "ai_assist.provider to an API provider -- claude, "
+                    "openai, gemini or grok -- and give it a key.",
+                    G_OBJECT_TYPE_NAME(provider));
+        g_object_unref(provider);
         return FALSE;
     }
 
@@ -256,21 +292,19 @@ clawt_summariser_get_budget_bytes(ClawtSummariser *self)
 /* ── Running one summary ─────────────────────────────────────────── */
 
 /*
- * Runs the model and leaves what it wrote in @self->collected.
+ * Everything one summary sends: the system prompt, and the transcript
+ * as the one user message.  Also stamps the range the `remember` tool
+ * files each memory under.
  *
- * No store is touched here, because this runs on a worker thread on the
- * asynchronous path and the store belongs to the daemon's own context.
+ * @source is borrowed into @self->source for the length of the run, so
+ * the caller keeps it alive until the run has finished.
  */
-static gboolean
-distil(ClawtSummariser *self, const gchar *source, const gchar *transcript,
-       gint64 from_at, gint64 to_at, GCancellable *cancellable,
-       GError **error)
+static gchar *
+distil_prepare(ClawtSummariser *self, const gchar *source,
+               const gchar *transcript, gint64 from_at, gint64 to_at,
+               AiMessage **message)
 {
-    g_autofree gchar *system_prompt = NULL;
     g_autofree gchar *trimmed = NULL;
-    g_autofree gchar *reply = NULL;
-    g_autoptr(AiMessage) message = NULL;
-    GList *messages = NULL;
 
     /*
      * Cut to the most recent budget rather than the first: what a piece
@@ -293,7 +327,9 @@ distil(ClawtSummariser *self, const gchar *source, const gchar *transcript,
     self->range = g_strdup_printf("transcript:%" G_GINT64_FORMAT
                                   "-%" G_GINT64_FORMAT, from_at, to_at);
 
-    system_prompt = g_strdup_printf(
+    *message = ai_message_new_user(trimmed);
+
+    return g_strdup_printf(
         "You are reading a finished piece of work and recording what is "
         "worth knowing next time.\n"
         "\n"
@@ -311,24 +347,6 @@ distil(ClawtSummariser *self, const gchar *source, const gchar *transcript,
         "This work is identified as '%s'.",
         clawt_memory_provenance_rule(),
         source != NULL ? source : "unknown");
-
-    message = ai_message_new_user(trimmed);
-    messages = g_list_append(NULL, message);
-
-    reply = ai_tool_executor_run(self->executor, self->provider, messages,
-                                 system_prompt, self->max_turns, cancellable,
-                                 error);
-
-    g_list_free(messages);
-    self->source = NULL;
-
-    /*
-     * A model that wrote nothing is not a failure.  There is often
-     * nothing in a piece of work worth remembering, and a summariser
-     * that treated that as an error would fill a fleet's log with
-     * reports of it working correctly.
-     */
-    return reply != NULL;
 }
 
 /*
@@ -415,11 +433,34 @@ clawt_summariser_summarise(ClawtSummariser *self, ClawtMemoryStore *into,
     if (!claim(self, into, error))
         return 0;
 
-    if (!distil(self, source, transcript, from_at, to_at, cancellable,
-                error)) {
-        self->running = FALSE;
-        g_ptr_array_set_size(self->collected, 0);
-        return 0;
+    {
+        g_autoptr(AiMessage) message = NULL;
+        g_autofree gchar *system_prompt = NULL;
+        g_autofree gchar *reply = NULL;
+        GList *messages;
+
+        system_prompt = distil_prepare(self, source, transcript, from_at,
+                                       to_at, &message);
+        messages = g_list_append(NULL, message);
+
+        /*
+         * A model that wrote nothing is not a failure.  There is often
+         * nothing in a piece of work worth remembering, and a summariser
+         * that treated that as an error would fill a fleet's log with
+         * reports of it working correctly.
+         */
+        reply = clawt_ai_run_tools(self->executor, self->provider, messages,
+                                   system_prompt, self->max_turns,
+                                   cancellable, error);
+
+        g_list_free(messages);
+        self->source = NULL;
+
+        if (reply == NULL) {
+            self->running = FALSE;
+            g_ptr_array_set_size(self->collected, 0);
+            return 0;
+        }
     }
 
     written = commit(self, into);
@@ -449,16 +490,28 @@ summary_job_free(gpointer data)
     g_free(job);
 }
 
+/*
+ * The model's answer, on the context the run was started on -- the
+ * daemon's.  The memories themselves are written in _finish(), which
+ * the same context dispatches.
+ */
 static void
-summarise_worker(GTask *task, gpointer source_object, gpointer task_data,
-                 GCancellable *cancellable)
+on_run_done(GObject *source_object, GAsyncResult *result, gpointer user_data)
 {
-    ClawtSummariser *self = source_object;
-    SummaryJob *job = task_data;
+    g_autoptr(GTask) task = user_data;
+    ClawtSummariser *self = g_task_get_source_object(task);
+    g_autofree gchar *reply = NULL;
     GError *error = NULL;
 
-    if (!distil(self, job->source, job->transcript, job->from_at, job->to_at,
-                cancellable, &error)) {
+    reply = ai_tool_executor_run_finish(AI_TOOL_EXECUTOR(source_object),
+                                        result, &error);
+    self->source = NULL;
+
+    if (reply == NULL) {
+        if (error == NULL)
+            error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_AI,
+                                        "the model's conversation ended "
+                                        "with no answer");
         g_task_return_error(task, error);
         return;
     }
@@ -521,7 +574,45 @@ clawt_summariser_summarise_async(ClawtSummariser *self,
     job->to_at = to_at;
 
     g_task_set_task_data(task, job, summary_job_free);
-    g_task_run_in_thread(task, summarise_worker);
+
+    {
+        g_autoptr(AiMessage) message = NULL;
+        g_autofree gchar *system_prompt = NULL;
+        GList *messages;
+
+        system_prompt = distil_prepare(self, job->source, job->transcript,
+                                       job->from_at, job->to_at, &message);
+        messages = g_list_append(NULL, message);
+
+        /*
+         * On the daemon's own context, not a worker.  ai-glib's
+         * synchronous run spins a loop on the thread-default context,
+         * which on a worker is the global default -- the loop clawtillad
+         * itself runs -- so for the length of a model call the worker
+         * and the main thread took turns dispatching the daemon's IPC,
+         * link and timer sources.  The asynchronous run needs no thread:
+         * it leaves callbacks pending on the context it was started
+         * under, which is the one the provider's HTTP session was made
+         * on too (clawt_summariser_use_configured_provider() pushes it).
+         *
+         * And it takes a turn cap.  The synchronous call's fifth
+         * argument is max_tokens, where the turn cap used to go: two
+         * tokens, so a real model was cut off before it could call
+         * `remember` and summarising wrote nothing, looking healthy.
+         */
+        if (self->main_context != NULL)
+            g_main_context_push_thread_default(self->main_context);
+
+        ai_tool_executor_run_async(self->executor, self->provider, messages,
+                                   system_prompt, 0, (gint)self->max_turns,
+                                   cancellable, on_run_done,
+                                   g_object_ref(task));
+
+        if (self->main_context != NULL)
+            g_main_context_pop_thread_default(self->main_context);
+
+        g_list_free(messages);
+    }
 }
 
 guint
@@ -551,9 +642,9 @@ clawt_summariser_summarise_finish(ClawtSummariser *self, GAsyncResult *result,
     }
 
     /*
-     * Written from here rather than from the worker: this runs on the
-     * context the task was created on, which is the daemon's, and that
-     * is the thread every other write to this store happens on.
+     * Written from here: this runs on the context the task was created
+     * on, which is the daemon's, and that is the thread every other
+     * write to this store happens on.
      */
     written = commit(self, job->into);
     self->running = FALSE;

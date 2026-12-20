@@ -18,6 +18,8 @@ Inside an `agents[]` entry a key is written without the `agents.` prefix (`compu
 | `memories.{enabled,max_results,readers,scope,recall,summarise,nudge_turns}` | same name at top level |
 | `max_waits`, `daily_agent_budget_micros`, `crosstalk_summary`, `crosstalk_summary_to` | `orchestration.max_waits_per_agent`, `orchestration.*` |
 
+`memories.summarise` runs through the fleet's `ai_assist` provider, which must be an API provider (claude, openai, gemini, grok, ollama): a CLI provider such as `claude-code` is refused with a warning in the daemon log, because a CLI client cannot be handed the `remember` tool and would write nothing.
+
 ## The important per-agent keys
 
 | Key | Notes |
@@ -138,6 +140,8 @@ clawtilla agent forget ghost             # renames to <path>.discarded; deletes 
 clawtilla agent rm researcher [--with-computer] [--purge]
 clawtilla agent git-init [agent]
 ```
+
+`agent new` designs through an HTTP API provider only (`claude`, `openai`, `gemini`, `grok`, `ollama`; `--designer` or `ai_assist.provider`); a CLI provider is refused, and an empty name means `claude`. The design is capped at `ai_assist.max_turns` rounds and answers when done without holding the daemon; a drafted `tools.allow`/`tools.deny` is committed as a list.
 
 `import --from`/`--git` copies or clones on a worker and answers when done (the CLI waits up to 4 h); the copy is staged as `<workspace>.importing-XXXXXX`, renamed into place when whole, removed on failure, and a leftover is cleared by the next import of that id. The agent enters the config only after the workspace is in place; an existing workspace is refused in every mode. `clawtilla agent rename OLD NEW` (0.92.0) changes a stopped agent's id and keeps everything: files, conversations, tasks, sessions, pending waits (0.96.0) and every config value naming it. Editing the id in `clawtilla.yaml` instead is remove + add (empty workspace, history under the old id). An agent with its own container keeps it: committed, set aside as `<name>.before-rename`, and its image pointed at the commit (0.92.1). It refuses a distrobox or VM of its own; a fed:ALIAS:... room keeps the old id (both fleets key it). `create` starts the agent (a computer is built only at first start). `--computer vm` needs `--vm-image`. `rm` keeps mailbox/transcripts; `--with-computer` destroys its own container/VM (never a shared machine); `--purge` deletes workspace, `<state_dir>/agents/<id>` and its transcripts (irreversible; a `--link` workspace keeps the target). Adding to `clawtilla.yaml` by hand needs `config reload`.
 

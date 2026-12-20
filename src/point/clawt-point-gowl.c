@@ -515,10 +515,14 @@ gowl_identify_screen(gpointer             data,
                                                                wt);
 
         if (denied != NULL) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                        "%s is on screen and on the deny list ('%s'); the "
-                        "screen was not captured -- ask for one window "
-                        "instead", app != NULL ? app : wt, denied);
+            /* Anonymous, as the capture's own refusal is (VENTURE #866). */
+            g_message("point: refused the screen: %s is on it and on the "
+                      "deny list ('%s')", app != NULL ? app : wt, denied);
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_PERMISSION_DENIED,
+                                "a window on the deny list is on screen; "
+                                "the screen was not captured -- ask for "
+                                "one window instead");
             return FALSE;
         }
     }

@@ -265,10 +265,17 @@ rpc_reply(JsonNode *request, JsonNode *rpc)
  * Which of the agent's conversations a call came from.
  *
  * The relay sends CLAWTILLA_ROOM_ID, which libreclaw sets on the CLI it
- * spawns for that conversation -- the runtime's answer, not the model's.
- * With none (an older runtime), a call is placed only when the agent has
- * exactly one turn running: with two, picking one would hand one
- * conversation's screen to a call made from the other.
+ * spawns for that conversation -- but the agent's own bash runs on the
+ * host, so it can set that variable and run the same relay itself.  A
+ * lease is looked up by room, so naming the leased room *is* the grant:
+ * the claim was trusted, and a turn in another conversation -- an
+ * inbox, a peer-started room, a read-only routine -- could reach the
+ * operator's screen through a lease offered for their DM (VENTURE #864).
+ * The claim is believed only while the agent has a turn running in that
+ * room, the rule turn_room is held to.  With no claim, a call is placed
+ * only when the agent has exactly one turn running: with two, picking
+ * one would hand one conversation's screen to a call made from the
+ * other.
  */
 static const gchar *
 call_room(ClawtDaemon *self, const gchar *agent_id, const gchar *given,
@@ -276,9 +283,7 @@ call_room(ClawtDaemon *self, const gchar *agent_id, const gchar *given,
 {
     ClawtAgent *agent;
     g_autoptr(GPtrArray) rooms = NULL;
-
-    if (given != NULL && *given != '\0')
-        return given;
+    guint i;
 
     agent = self->agents != NULL
                 ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
@@ -286,7 +291,19 @@ call_room(ClawtDaemon *self, const gchar *agent_id, const gchar *given,
         return NULL;
 
     rooms = clawt_agent_dup_running_rooms(agent);
-    if (rooms == NULL || rooms->len != 1)
+    if (rooms == NULL)
+        return NULL;
+
+    if (given != NULL && *given != '\0') {
+        for (i = 0; i < rooms->len; i++) {
+            if (g_strcmp0(g_ptr_array_index(rooms, i), given) == 0)
+                return given;
+        }
+
+        return NULL;
+    }
+
+    if (rooms->len != 1)
         return NULL;
 
     *owned = g_strdup(g_ptr_array_index(rooms, 0));

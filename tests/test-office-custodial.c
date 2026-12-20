@@ -136,6 +136,71 @@ test_link_does_not_escape(void)
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
     g_assert_false(g_file_test(escaped, G_FILE_TEST_EXISTS));
 
+    /*
+     * Nor does a deeper write make directories out there before it is
+     * refused (VENTURE #907 item 7): the parents were made with
+     * g_mkdir_with_parents(), which follows the link, and only then
+     * checked.
+     */
+    {
+        g_autofree gchar *made = g_build_filename(outside, "a", NULL);
+        g_autofree gchar *asset = g_build_filename(root, "asset.png", NULL);
+
+        g_clear_error(&error);
+        g_assert_false(clawt_office_pack_write_file(pack, "tiles/a/b/x.txt",
+                                                    "hi", 2, &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_assert_false(g_file_test(made, G_FILE_TEST_EXISTS));
+
+        g_clear_error(&error);
+        g_assert_true(g_file_set_contents(asset, "png", 3, NULL));
+        g_assert_false(clawt_office_pack_import_asset(pack, asset,
+                                                      "tiles/a/b/y.png",
+                                                      "CC0-1.0", "test",
+                                                      NULL, &error));
+        g_assert_false(g_file_test(made, G_FILE_TEST_EXISTS));
+    }
+
+    clawt_test_remove_tree(root);
+}
+
+/*
+ * A level that names scripts is refused at both of the pack's doors
+ * (VENTURE #907 item 6).  libregnum registers a `native` script backend
+ * that opens any shared object a level's `scripts:` names; nothing runs
+ * a 3D level's scripts today, and a level an office agent wrote must not
+ * be the way in on the day something does.
+ */
+static void
+test_a_level_may_not_name_scripts(void)
+{
+    g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+    g_autofree gchar *pack = make_pack(root, "test");
+    g_autofree gchar *source = g_build_filename(root, "evil.rlevel", NULL);
+    static const gchar plain[] =
+        "name: office\nentities:\n  - name: desk\n    position: [0, 0, 0]\n";
+    static const gchar evil[] =
+        "name: office\nentities:\n  - name: desk\n"
+        "    components:\n      - {scripts: [{language: native, "
+        "script: /tmp/evil.so}]}\n";
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_office_pack_write_file(pack, "levels/office.rlevel",
+                                               plain, strlen(plain), &error));
+    g_assert_no_error(error);
+
+    g_assert_false(clawt_office_pack_write_file(pack, "levels/evil.rlevel",
+                                                evil, strlen(evil), &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+
+    g_assert_true(g_file_set_contents(source, evil, -1, NULL));
+    g_assert_false(clawt_office_pack_import_asset(pack, source,
+                                                  "levels/evil.rprefab",
+                                                  "CC0-1.0", "test", NULL,
+                                                  &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+
     clawt_test_remove_tree(root);
 }
 
@@ -1509,6 +1574,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office-custodial/paths", test_paths);
     g_test_add_func("/office-custodial/refused-write-is-undone", test_refused_write_is_undone);
     g_test_add_func("/office-custodial/link-does-not-escape", test_link_does_not_escape);
+    g_test_add_func("/office-custodial/level-may-not-name-scripts",
+                    test_a_level_may_not_name_scripts);
     g_test_add_func("/office-custodial/fork", test_fork);
     g_test_add_func("/office-custodial/import-asset", test_import_asset);
     g_test_add_func("/office-custodial/imports-at-once-are-all-kept",

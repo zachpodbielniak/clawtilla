@@ -89,7 +89,7 @@ Every other call gets this answer, word for word:
 Remote view is off for this conversation. Ask the operator to turn it on (the eye beside their message box) if you need to see their screen.
 #+end_example
 
-The room comes from =CLAWTILLA_ROOM_ID=, which libreclaw sets on the CLI it starts for each conversation. The relay inherits it, the same way =clawtilla-mcp-server= does. With no room (an older runtime), a call is placed only if the agent has exactly one turn running. With two, picking one would hand one conversation's screen to a call made from the other, so the call is refused instead.
+The room comes from =CLAWTILLA_ROOM_ID=, which libreclaw sets on the CLI it starts for each conversation. The relay inherits it, the same way =clawtilla-mcp-server= does. It is a claim, not proof -- the agent's own shell runs on the host and can set the variable and run the relay itself -- so the daemon believes it only while the agent has a turn running in that room, and otherwise answers as if the eye were off (VENTURE #864). Without that check a turn in another conversation, an inbox or a peer-started room driven by whatever text reached it, could name the operator's DM and be served their screen. With no room (an older runtime), a call is placed only if the agent has exactly one turn running. With two, picking one would hand one conversation's screen to a call made from the other, so the call is refused instead.
 
 A group room's lease is for one agent, named when the eye is turned on. A room with more than one agent refuses an offer that names none. The other agents in the room get "off".
 
@@ -194,8 +194,10 @@ The line is refreshed every three seconds while the eye is on (=clawt_view_host_
 
 - *The deny list* is Point and Chat's (=deny_apps= in ~point.yaml~: password managers, prompts, the lock screen, anything titled "password"). It is honoured before every capture:
   - a window, focused or by id, is checked against it;
-  - a =screen= capture under gowl is refused while any visible window on that monitor is denied, and the refusal names the window;
-  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked.
+  - a =screen= capture under gowl is refused while any visible window on that monitor is denied;
+  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked;
+  - a gowl or cmacs tool that names windows -- gowl's =list_clients=, =get_focused_client=, =find_window=, =describe_desktop= and the like, cmacs's =gowl_list_clients=, =gowl_focused_client= and =gsurf_*= page listings -- is refused while any window on the deny list is open, visible or not, and refused when the deny list cannot be checked.  These are observing tools, so they run with Drive off, and they know nothing of ~point.yaml~: until VENTURE #865 they handed out exactly the title =view_windows= withholds.  With an empty deny list they always run.
+  - a refusal never names the window or the pattern that matched it.  It goes to the agent and its provider, and the deny list exists so that the name does not leave the machine (VENTURE #866).  The client logs the detail for you (its own log, at the =message= level).
 - *Under the portals* only the focused window can be named, so only the focused window is checked. A denied window that is visible but not focused can appear in a =screen= picture there. That is the portals' limit, the same one Point and Chat has. If it matters, use gowl.
 - *The client keeps a log*: =$XDG_STATE_HOME/clawtilla/view.log= (0600, appended, =O_NOFOLLOW=). It has one line per call: time, agent, room, ~endpoint.tool~ and outcome. It never holds the arguments or what came back.
 - *The daemon's event log* has ~view.offered~, ~view.withdrawn~ and ~view.call~, with the agent, room, endpoint, tool, class, outcome and milliseconds. It never holds a picture or a result. =clawtilla view status --watch= follows them live.

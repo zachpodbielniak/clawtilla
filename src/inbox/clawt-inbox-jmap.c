@@ -28,6 +28,13 @@
 #define CATCH_UP_PAGE    (50)
 #define MAX_CHANGE_PAGES (5)
 
+/*
+ * How many ids one Email/get asks for when the session does not say.
+ * RFC 8620 makes maxObjectsInGet a required core capability and suggests
+ * a floor of 500, so this is only for a server that leaves it out.
+ */
+#define DEFAULT_MAX_OBJECTS_IN_GET (100)
+
 /* What a listing asks for: enough to describe, nothing of the body. */
 static const gchar *const LIST_PROPERTIES[] = {
 	"id", "threadId", "mailboxIds", "keywords", "from", "to", "subject",
@@ -58,6 +65,8 @@ struct _ClawtInboxJmap {
 	gchar            *inbox_mailbox;
 	gchar            *sent_mailbox;
 	gchar            *identity_id;
+	gchar            *session_state;
+	guint             max_objects_in_get;
 
 	ClawtInboxSocket *socket;
 };
@@ -97,6 +106,7 @@ clawt_inbox_jmap_finalize(
 	g_free(self->inbox_mailbox);
 	g_free(self->sent_mailbox);
 	g_free(self->identity_id);
+	g_free(self->session_state);
 
 	G_OBJECT_CLASS(clawt_inbox_jmap_parent_class)->finalize(object);
 }
@@ -623,12 +633,32 @@ on_session(
 	g_clear_pointer(&self->inbox_mailbox, g_free);
 	g_clear_pointer(&self->sent_mailbox, g_free);
 	g_clear_pointer(&self->identity_id, g_free);
+	g_clear_pointer(&self->session_state, g_free);
+	self->session_state = g_strdup(string_member(session, "state"));
 	self->account_id = g_strdup(string_member(accounts, JMAP_MAIL));
 	self->api_url = clawt_inbox_jmap_rebase_url(string_member(session, "apiUrl"),
 	                                            self->base_url);
 
 	capabilities = object_member(session, "capabilities");
 	websocket = object_member(capabilities, JMAP_WEBSOCKET);
+
+	/*
+	 * The most ids one Email/get may name.  A poll collects up to a
+	 * thousand created ids, and a server that answers requestTooLarge
+	 * to them answers it on every poll after, since the cursor does not
+	 * move past a failed one: the inbox stopped waking its agent for
+	 * good, with one warning per poll (VENTURE #867).
+	 */
+	{
+		JsonObject *core = object_member(capabilities, JMAP_CORE);
+		JsonNode *limit = core != NULL
+			? json_object_get_member(core, "maxObjectsInGet") : NULL;
+		gint64 most = (limit != NULL && JSON_NODE_HOLDS_VALUE(limit))
+			? json_node_get_int(limit) : 0;
+
+		self->max_objects_in_get = (most > 0 && most < G_MAXUINT)
+			? (guint)most : DEFAULT_MAX_OBJECTS_IN_GET;
+	}
 	self->ws_url = clawt_inbox_jmap_rebase_url(string_member(websocket, "url"),
 	                                           self->base_url);
 
@@ -652,6 +682,44 @@ on_session(
 
 	/* the reference taken for on_session passes to on_mailboxes */
 	send_request(self, calls, NULL, on_mailboxes, self);
+}
+
+/*
+ * Finishes an API call, and notices when the session it was made under
+ * has gone.  Discovery used to happen once for the life of the account:
+ * a credential rotated, an apiUrl moved or an account re-created left
+ * every call failing against the old one until the daemon restarted
+ * (VENTURE #907).  RFC 8620 has a client fetch the session again when a
+ * response's sessionState differs from the session's, and an API that
+ * answers 401, 403 or 404 is one this session no longer describes; both
+ * clear `ready`, so the next operation discovers afresh.  The call that
+ * noticed still fails -- it was made against the old session.
+ */
+static JsonNode *
+api_finish(
+	GTask         *task,
+	GAsyncResult  *result,
+	GError       **error
+){
+	ClawtInboxJmap *self = g_task_get_source_object(task);
+	guint status = 0;
+	JsonNode *root;
+	const gchar *state;
+
+	root = clawt_inbox_http_json_finish(result, &status, error);
+
+	if (status == 401 || status == 403 || status == 404) {
+		self->ready = FALSE;
+		return root;
+	}
+
+	state = (root != NULL && JSON_NODE_HOLDS_OBJECT(root))
+		? string_member(json_node_get_object(root), "sessionState") : NULL;
+	if (state != NULL && self->session_state != NULL &&
+	    g_strcmp0(state, self->session_state) != 0)
+		self->ready = FALSE;
+
+	return root;
 }
 
 /*
@@ -757,7 +825,7 @@ on_listed(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	query = root != NULL ? response_for(root, "q", &error) : NULL;
 	got = query != NULL ? response_for(root, "g", &error) : NULL;
 	if (got == NULL) {
@@ -904,7 +972,7 @@ on_got(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	got = root != NULL ? response_for(root, "g", &error) : NULL;
 	list = array_member(got, "list");
 	if (got != NULL && (list == NULL || json_array_get_length(list) == 0 ||
@@ -1025,7 +1093,7 @@ on_read_set(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	set = root != NULL ? response_for(root, "s", &error) : NULL;
 	if (set == NULL) {
 		g_task_return_error(task, g_steal_pointer(&error));
@@ -1165,7 +1233,7 @@ on_submitted(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	set = root != NULL ? response_for(root, "e", &error) : NULL;
 	if (set == NULL) {
 		g_task_return_error(task, g_steal_pointer(&error));
@@ -1368,7 +1436,7 @@ on_original(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	got = root != NULL ? response_for(root, "o", &error) : NULL;
 	list = array_member(got, "list");
 	if (got != NULL && (list == NULL || json_array_get_length(list) == 0))
@@ -1485,6 +1553,8 @@ typedef struct {
 	gchar     *state;
 	guint      pages;
 	GPtrArray *created;    /* gchar *, ids */
+	guint      fetched;    /* how many of @created have been asked for */
+	GPtrArray *arrivals;   /* ClawtInboxMessage *, gathered batch by batch */
 } PollCall;
 
 static void
@@ -1496,10 +1566,12 @@ poll_call_free(
 	g_free(call->since);
 	g_free(call->state);
 	g_clear_pointer(&call->created, g_ptr_array_unref);
+	g_clear_pointer(&call->arrivals, g_ptr_array_unref);
 	g_free(call);
 }
 
 static void poll_changes(GTask *task);
+static void fetch_created(GTask *task);
 
 /* The new messages, fetched: keep the ones in the inbox, oldest first. */
 static void
@@ -1520,7 +1592,7 @@ on_poll_fetched(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	got = root != NULL ? response_for(root, "g", &error) : NULL;
 	if (got == NULL) {
 		g_task_return_error(task, g_steal_pointer(&error));
@@ -1528,8 +1600,7 @@ on_poll_fetched(
 		return;
 	}
 
-	arrivals = g_ptr_array_new_with_free_func(
-		(GDestroyNotify)clawt_inbox_message_unref);
+	arrivals = call->arrivals;
 	list = array_member(got, "list");
 
 	/* only what landed in the inbox: a filed or sent message is not news */
@@ -1550,6 +1621,12 @@ on_poll_fetched(
 			g_ptr_array_add(arrivals, message);
 	}
 
+	/* the next batch, if there is one */
+	if (call->fetched < call->created->len) {
+		fetch_created(task);
+		return;
+	}
+
 	/* oldest first, by arrival: an insertion sort over a short list */
 	for (i = 1; i < arrivals->len; i++) {
 		guint b;
@@ -1566,6 +1643,7 @@ on_poll_fetched(
 		}
 	}
 
+	call->arrivals = NULL;
 	clawt_inbox_backend_return_listing(task, arrivals, g_strdup(call->state));
 }
 
@@ -1586,14 +1664,34 @@ fetch_created(
 		return;
 	}
 
-	g_ptr_array_add(call->created, NULL);
-	calls = json_builder_new();
-	json_builder_begin_array(calls);
-	begin_call(calls, self, "Email/get");
-	add_strings(calls, "ids", (const gchar *const *)call->created->pdata);
-	add_strings(calls, "properties", LIST_PROPERTIES);
-	end_call(calls, "g");
-	g_ptr_array_remove_index(call->created, call->created->len - 1);
+	if (call->arrivals == NULL)
+		call->arrivals = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)clawt_inbox_message_unref);
+
+	/*
+	 * At most maxObjectsInGet ids per request, in as many requests as
+	 * it takes; on_poll_fetched() asks for the next batch and returns
+	 * the listing after the last.
+	 */
+	{
+		guint batch = MIN(call->created->len - call->fetched,
+		                  self->max_objects_in_get > 0
+		                  ? self->max_objects_in_get
+		                  : DEFAULT_MAX_OBJECTS_IN_GET);
+		g_autofree const gchar **ids = g_new0(const gchar *, batch + 1);
+		guint i;
+
+		for (i = 0; i < batch; i++)
+			ids[i] = g_ptr_array_index(call->created, call->fetched + i);
+		call->fetched += batch;
+
+		calls = json_builder_new();
+		json_builder_begin_array(calls);
+		begin_call(calls, self, "Email/get");
+		add_strings(calls, "ids", ids);
+		add_strings(calls, "properties", LIST_PROPERTIES);
+		end_call(calls, "g");
+	}
 
 	send_request(self, calls, g_task_get_cancellable(task), on_poll_fetched, task);
 }
@@ -1620,7 +1718,7 @@ on_catch_up(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	query = root != NULL ? response_for(root, "q", &error) : NULL;
 	state = query != NULL ? response_for(root, "s", &error) : NULL;
 	if (state == NULL) {
@@ -1690,7 +1788,7 @@ on_changes(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	changes = root != NULL ? response_for(root, "c", &error) : NULL;
 	if (changes == NULL) {
 		/* RFC 8620 5.2: the state is too old to diff from */
@@ -1738,7 +1836,7 @@ on_first_state(
 
 	(void)source;
 
-	root = clawt_inbox_http_json_finish(result, NULL, &error);
+	root = api_finish(task, result, &error);
 	state = root != NULL ? response_for(root, "s", &error) : NULL;
 	if (state == NULL || string_member(state, "state") == NULL) {
 		if (error == NULL)

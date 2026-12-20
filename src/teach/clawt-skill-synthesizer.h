@@ -117,8 +117,10 @@ void clawt_skill_synthesizer_set_max_turns(ClawtSkillSynthesizer *self,
  * trace it was written from may contain a password, and the draft is
  * where that would surface.
  *
- * **It blocks**, so it belongs on a worker thread; the daemon's
- * `teach.synthesize` defers.
+ * **It blocks**, iterating the calling thread's thread-default context
+ * until the model is done; the daemon uses
+ * clawt_skill_synthesizer_synthesize_async() instead.  Do not call it
+ * from a worker with no context pushed: that is the global default.
  *
  * Returns: (transfer none) (nullable) (element-type utf8 utf8): the
  *   draft as `name`, `description` and `body`
@@ -127,6 +129,41 @@ GHashTable *clawt_skill_synthesizer_synthesize(
     ClawtSkillSynthesizer  *self,
     ClawtTeachTrace        *trace,
     GCancellable           *cancellable,
+    GError                **error);
+
+/**
+ * clawt_skill_synthesizer_synthesize_async:
+ * @self: a #ClawtSkillSynthesizer
+ * @trace: (transfer none): what was recorded
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the draft is settled
+ * @user_data: data for @callback
+ *
+ * clawt_skill_synthesizer_synthesize() without blocking: the
+ * conversation runs on the thread-default context at the time of the
+ * call, with no thread of its own, and @callback is dispatched there.
+ * Build the provider under that same context -- an API provider's HTTP
+ * session answers only on the context it was made on.
+ */
+void clawt_skill_synthesizer_synthesize_async(
+    ClawtSkillSynthesizer *self,
+    ClawtTeachTrace       *trace,
+    GCancellable          *cancellable,
+    GAsyncReadyCallback    callback,
+    gpointer               user_data);
+
+/**
+ * clawt_skill_synthesizer_synthesize_finish:
+ * @self: a #ClawtSkillSynthesizer
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer none) (nullable) (element-type utf8 utf8): the
+ *   draft as `name`, `description` and `body`
+ */
+GHashTable *clawt_skill_synthesizer_synthesize_finish(
+    ClawtSkillSynthesizer  *self,
+    GAsyncResult           *result,
     GError                **error);
 
 /**

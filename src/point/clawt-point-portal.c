@@ -149,6 +149,15 @@ on_request_timeout(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+/* Wakes the wait below when the request is cancelled from elsewhere. */
+static gboolean
+on_request_cancelled(GCancellable *cancellable, gpointer user_data)
+{
+    (void)cancellable;
+    (void)user_data;
+    return G_SOURCE_REMOVE;
+}
+
 GVariant *
 clawt_point_portal_request(GDBusConnection  *bus,
                            const gchar      *interface,
@@ -165,6 +174,7 @@ clawt_point_portal_request(GDBusConnection  *bus,
     g_autoptr(GVariant) reply = NULL;
     GMainContext *context = g_main_context_ref_thread_default();
     GSource *timeout;
+    GSource *cancel_source = NULL;
     PortalResponse r = { FALSE, FALSE, 0, NULL };
     guint subscription;
     gchar *p;
@@ -196,15 +206,54 @@ clawt_point_portal_request(GDBusConnection  *bus,
     timeout = g_timeout_source_new(timeout_ms);
     g_source_set_callback(timeout, on_request_timeout, &r, NULL);
     g_source_attach(timeout, context);
+
+    /*
+     * A cancel made on another thread has to wake this wait: nothing
+     * else on this context would, so remote view's cancel held the
+     * worker -- and the operator's Share dialog -- for the whole two
+     * minutes, and then said the request was not answered in time
+     * (VENTURE #907).
+     */
+    if (cancellable != NULL) {
+        cancel_source = g_cancellable_source_new(cancellable);
+        g_source_set_callback(cancel_source,
+                              (GSourceFunc)(void (*)(void))on_request_cancelled,
+                              NULL, NULL);
+        g_source_attach(cancel_source, context);
+    }
+
     while (!r.done && !r.timed_out &&
            (cancellable == NULL || !g_cancellable_is_cancelled(cancellable)))
         g_main_context_iteration(context, TRUE);
     g_source_destroy(timeout);
     g_source_unref(timeout);
+    if (cancel_source != NULL) {
+        g_source_destroy(cancel_source);
+        g_source_unref(cancel_source);
+    }
     g_dbus_connection_signal_unsubscribe(bus, subscription);
     g_main_context_unref(context);
 
     if (!r.done) {
+        /*
+         * Withdrawn, so the portal takes its dialog down rather than
+         * leaving it on the operator's screen asking about a request
+         * nobody is waiting for.  No reply is wanted.
+         */
+        const gchar *handle = NULL;
+
+        g_variant_get(reply, "(&o)", &handle);
+        g_dbus_connection_call(bus, PORTAL_BUS, handle,
+                               "org.freedesktop.portal.Request", "Close",
+                               NULL, NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START,
+                               -1, NULL, NULL, NULL);
+
+        if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                        "%s.%s was cancelled before it was answered",
+                        interface, method);
+            return NULL;
+        }
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
                     "%s.%s was not answered in time", interface, method);
         return NULL;

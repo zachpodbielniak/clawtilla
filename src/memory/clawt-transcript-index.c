@@ -86,7 +86,11 @@ static const gchar SCHEMA[] =
     ");"
     "CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id, ts DESC);"
     "CREATE INDEX IF NOT EXISTS messages_sender"
-    "  ON messages(sender_id, ts DESC);";
+    "  ON messages(sender_id, ts DESC);"
+    "CREATE TABLE IF NOT EXISTS meta ("
+    "  key   TEXT PRIMARY KEY,"
+    "  value TEXT"
+    ");";
 
 /*
  * A standalone FTS5 table, not an external-content one, for the same
@@ -420,6 +424,41 @@ seed_job_free(gpointer data)
     g_free(job);
 }
 
+/*
+ * Whether history on disk has been indexed into this file once already.
+ *
+ * The seed used to run only while the index was completely empty, so a
+ * seed a restart cut short, or one live message indexed before the seed
+ * got its turn, left the count above zero and the rest of the history
+ * was never indexed or recalled (VENTURE #907).  A marker written when a
+ * seed finishes says it finished; re-indexing is idempotent (INSERT OR
+ * REPLACE, and the FTS row deleted first), so a seed run again over an
+ * index that already holds some of it costs time and nothing else.
+ */
+static gboolean
+is_seeded(ClawtTranscriptIndex *self)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean seeded = FALSE;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "SELECT 1 FROM meta WHERE key = 'seeded'", -1,
+                           &stmt, NULL) != SQLITE_OK)
+        return FALSE;
+    seeded = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+
+    return seeded;
+}
+
+static void
+mark_seeded(ClawtTranscriptIndex *self)
+{
+    sqlite3_exec(self->db,
+                 "INSERT OR REPLACE INTO meta (key, value) "
+                 "VALUES ('seeded', '1')", NULL, NULL, NULL);
+}
+
 /* On the writer: the messages gathered on the context, inserted. */
 static void
 seed_insert_run(gpointer data)
@@ -438,6 +477,9 @@ seed_insert_run(gpointer data)
     if (indexed > 0)
         g_message("transcripts: indexed %u message(s) already on disk",
                   indexed);
+
+    /* only once every message gathered has been through */
+    mark_seeded(job->self);
 }
 
 /* Back on the context: the index was empty, so gather and send it over. */
@@ -455,8 +497,8 @@ seed_gather(gpointer data)
 
     job->gather(insert->room_ids, insert->messages, job->user_data);
 
-    if (insert->messages->len == 0 ||
-        insert->messages->len != insert->room_ids->len) {
+    /* a gather that does not pair up is not a seed, and marks nothing */
+    if (insert->messages->len != insert->room_ids->len) {
         index_job_free(insert);
         return G_SOURCE_REMOVE;
     }
@@ -465,13 +507,13 @@ seed_gather(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-/* On the writer: only an empty index is seeded. */
+/* On the writer: only an index no seed has finished is seeded. */
 static void
 seed_count_run(gpointer data)
 {
     SeedJob *job = data;
 
-    if (clawt_transcript_index_count(job->self) != 0) {
+    if (is_seeded(job->self)) {
         /* freed here, on the writer: @destroy must not need the context */
         seed_job_free(job);
         return;

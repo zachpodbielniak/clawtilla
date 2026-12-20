@@ -157,7 +157,7 @@ clawtilla teach rm <id>                       # delete recording and frames
 
 - An `agent` trace does **not** include the agent's own CLI bash/read/write (they never reach clawtilla).
 - **A demo is a keylogger.** gowl pauses only on lock and on deny-listed app-ids/titles (add patterns with gowl's `input-recording-deny-apps`); a password typed into an ordinary window **is recorded**. The guest pauses on shell password entries but not inside app windows. Review traces as credential material; `teach rm` when done.
-- Bounds: `skills.teach_max_seconds` (900, also passed to the compositor), `skills.teach_max_events` (20000, earliest kept, drops counted). Pointer motion is never a step.
+- Bounds: `skills.teach_max_seconds` (900, also passed to the compositor), `skills.teach_max_events` (20000, earliest kept, drops counted). Pointer motion is never a step. At most 32 recordings are kept, counted on disk under `<state_dir>/teach/`; `teach start` is refused past that until `teach rm` frees one, and `teach rm` is refused while a recording is still stopping.
 - `draft` uses the `ai_assist` provider with only `set_name`, `set_description`, `write_body`, `preview`, `commit` tools (empty executor); the draft is validated before commit and gets the same checks as an import.
 
 ## Troubleshooting

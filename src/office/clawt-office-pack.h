@@ -49,6 +49,30 @@ G_BEGIN_DECLS
 gboolean clawt_office_pack_path_is_safe(const gchar *relative);
 
 /**
+ * clawt_office_level_check:
+ * @contents: a 3D level or prefab (`.rlevel`, `.rprefab`) as written
+ * @length: its length in bytes, or -1 when NUL-terminated
+ * @error: return location for a #GError
+ *
+ * Refuses a level that names scripts, anywhere in it.
+ *
+ * A level is pack content an office agent may write, and libregnum's
+ * scripting registers a `native` backend that opens whatever shared
+ * object a `scripts:` entry names.  The client does not run 3D script
+ * setup today, so nothing is loaded yet -- but a libregnum that wires it
+ * up would give a confined custodial agent code running as the operator,
+ * outside its box (VENTURE #907).  Refused at the pack's door and again
+ * by the client before it loads a level, rather than left to the day
+ * that changes.  A level that does not parse is refused too: it cannot
+ * be checked.
+ *
+ * Returns: %TRUE when the level names no scripts
+ */
+gboolean clawt_office_level_check(const gchar  *contents,
+                                  gssize        length,
+                                  GError      **error);
+
+/**
  * clawt_office_pack_fork:
  * @source: a pack's directory
  * @destination: where the copy goes; must not exist

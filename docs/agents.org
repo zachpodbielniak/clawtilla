@@ -765,12 +765,7 @@ on the query rather than on the result -- a hit fetched and then dropped
 would still have spent the caller's limit.  An agent in no rooms gets
 nothing, and is told that is why rather than "nothing matched".
 
-On the first start after the index appears, the daemon walks the
-transcripts already on disk and indexes them once.  Only when the index
-is empty: every message from then on is indexed as it is routed, and
-re-walking every room on every start would cost a large fleet seconds of
-a daemon that answers nothing, to write rows it already has.  Deleting
-~transcripts.db~ is therefore how a rebuild is asked for.
+On the first start after the index appears, the daemon walks the transcripts already on disk and indexes them once, and marks the file seeded when it has finished.  Only once: every message from then on is indexed as it is routed, and re-walking every room on every start would cost a large fleet seconds of a daemon that answers nothing, to write rows it already has.  The marker, not an empty table, is what says it is done -- the seed used to run only while the index was empty, so one live message indexed first, or a seed a restart cut short, left the rest of the history out of recall for good (VENTURE #907).  Deleting ~transcripts.db~ is therefore how a rebuild is asked for.
 
 ** Summarising finished work
 
@@ -785,12 +780,9 @@ executor is built with ~ai_tool_executor_new_empty()~ rather than
 and ~edit~ and cannot take them back -- and this runs unattended after
 every task that finishes.
 
-The call leaves the daemon's thread.  A completion is an HTTP round trip
-and a task finishing is a signal handler on the main context, so the
-model runs on a worker and the memories are written back on the daemon's
-own context.  One summary at a time: a second while one is running is
-skipped, saying so, because the per-summary state would otherwise file
-each summary under the other's transcript.
+The call never blocks the daemon.  A completion is an HTTP round trip and a task finishing is a signal handler on the main context, so the conversation runs asynchronously on the daemon's own context -- not on a worker, whose synchronous model loop would iterate the global default context, which is the daemon's loop, from another thread (VENTURE #907) -- and the memories are written on that same context when it answers.  It is capped at two turns and given ai-glib's normal reply length; the cap was once passed where ai-glib takes a reply length, so a real model got two tokens and never recorded anything (VENTURE #849).  One summary at a time: a second while one is running is skipped, saying so, because the per-summary state would otherwise file each summary under the other's transcript.
+
+The provider has to take tool definitions.  A CLI provider (~claude-code~ and the other agent CLIs) is refused when the summariser is built, as the designer refuses it: ai-glib's CLI clients drop the tool list, so the model was never offered ~remember~ and every summary cost a call and wrote nothing.  An empty ~ai_assist.provider~ means the schema's default, ~claude~.
 
 A summary that produced nothing is the common answer and not a failure.
 Most finished work establishes nothing worth remembering, and a
@@ -828,6 +820,8 @@ than only a newly created one: a fleet that learnt something in March and
 told only the agents made after it has two halves that know different
 things and no way to tell which is which.  Turning the setting off
 removes the region again.
+
+What a memory says cannot end the region.  Any agent with ~memories.scope: fleet~ can add an operator memory, and one holding a line ~# END clawtilla operator profile~ used to end the region early: each start left the rest of the old region outside the new one, so ~USER.org~ grew on every start and the text outlived the memory (VENTURE #868).  Every region splice now quotes any ~# BEGIN clawtilla~ or ~# END clawtilla~ inside a region's body (it is written ~# (quoted) END clawtilla ...~), so the only markers left are the two that frame it.  This holds for every managed region -- tools, skills, projects, integrations, the computer -- not only this one.
 
 Readable and editable as text, in both clients and in an editor.  A model
 of a person that the person cannot read is not something to build.
@@ -2115,6 +2109,8 @@ same pair, labelled /Designed by/.
 
 Unset falls back to ~ai_assist.provider~ and ~ai_assist.model~.
 
+The conversation runs on the daemon's context without blocking it: ~design.agent~ defers its reply and answers when the model is done, so the rest of the fleet keeps being served while it drafts (VENTURE #872; it used to wait in a nested loop inside the request handler).  It is capped at ~ai_assist.max_turns~ rounds, which until VENTURE #907 was read and never applied.  ~tools.allow~ and ~tools.deny~ are committed as lists: the model gives them comma-separated, and a draft once stored that as one entry naming no tool at all, so a deny denied nothing (VENTURE #871).
+
 *** Only an HTTP provider can design
 
 The designer works entirely through tool calls, and ai-glib's
@@ -2135,15 +2131,7 @@ clawtilla agent new --designer grok --designer-model grok-4.7
 Each needs its key in the daemon's environment, the same as an agent
 using it would.
 
-*Nothing refuses a CLI provider here.*  ~--designer claude-code~ is
-built and used, and the design then comes back as prose with nothing
-set, because the tool list was dropped on the way in.  An empty
-~--designer~ falls back to ~claude-code~ for the same reason -- the
-string is handed straight to ai-glib's factory, which knows that name.
-The ~tools~ column exists and is reported, and the designer path does
-not consult it.  Until it does, the GTK client's /Designed by/ list is
-the only thing keeping somebody on a provider that works; from the CLI,
-pick one of the five above.
+*A CLI provider is refused before the call.*  ~--designer claude-code~ is answered with an error naming the five above, rather than spending a round trip on a model that was never given the tools.  An empty ~--designer~ and an empty ~ai_assist.provider~ both mean the schema's default, ~claude~; the designer, the skill synthesizer and the summariser each used to turn an empty name into ~claude-code~, a provider all three refuse.
 
 Agents themselves run perfectly well on a CLI provider; this affects
 designing only.

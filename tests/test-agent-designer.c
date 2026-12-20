@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "clawt-test-provider.h"
 
 /*
  * Where the agents this test designs are actually written.
@@ -742,6 +743,84 @@ test_commit_into_plans_and_writes_nothing(void)
     g_assert_true(g_file_test(tools_path, G_FILE_TEST_EXISTS));
 }
 
+/* ── Lists and limits ────────────────────────────────────────────── */
+
+/*
+ * tools.allow and tools.deny are lists, and the model writes each as one
+ * comma-separated string (VENTURE #871).  Committed as a scalar, "never
+ * delegate or message me" became one deny entry naming neither tool, and
+ * node_to_strv() read it back as the default: both still offered.
+ */
+static void
+test_tool_lists_are_committed_as_lists(void)
+{
+    g_autoptr(ClawtConfig) config = make_config();
+    g_autoptr(ClawtAgentDesigner) designer = clawt_agent_designer_new(config);
+    g_autoptr(AiMockProvider) provider = ai_mock_provider_new();
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) deny = NULL;
+    g_auto(GStrv) allow = NULL;
+    ClawtAgentConfig *agent;
+
+    ai_mock_provider_push_tool_use(
+        provider, "set_identity", "{\"id\":\"quiet\",\"name\":\"Quiet\"}");
+    ai_mock_provider_push_tool_use(
+        provider, "set_tools",
+        "{\"allow\":\"clawtilla_memory_add, clawtilla_task_list\","
+        "\"deny\":\"clawtilla_delegate,clawtilla_message_user\"}");
+    ai_mock_provider_push_tool_use(provider, "commit", "{}");
+    ai_mock_provider_push_text(provider, "Done.");
+
+    clawt_agent_designer_set_provider(designer, AI_PROVIDER(provider));
+    g_assert_nonnull(clawt_agent_designer_design(designer, "a quiet one",
+                                                 NULL, &error));
+
+    agent = clawt_agent_designer_commit(designer, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(agent);
+
+    deny = clawt_agent_config_get_string_list(agent, "tools.deny");
+    g_assert_nonnull(deny);
+    g_assert_cmpuint(g_strv_length(deny), ==, 2);
+    g_assert_cmpstr(deny[0], ==, "clawtilla_delegate");
+    g_assert_cmpstr(deny[1], ==, "clawtilla_message_user");
+
+    allow = clawt_agent_config_get_string_list(agent, "tools.allow");
+    g_assert_nonnull(allow);
+    g_assert_cmpuint(g_strv_length(allow), ==, 2);
+    g_assert_cmpstr(allow[1], ==, "clawtilla_task_list");
+}
+
+/*
+ * ai_assist.max_turns is the designer's turn cap (VENTURE #907 item 14).
+ * It was read and stored and never used: the synchronous run took 0 as
+ * a reply length and has a fixed cap of twenty.  A model that never
+ * stops calling tools must be cut off at the cap, and a reply must not
+ * be held to the cap's number of tokens.
+ */
+static void
+test_max_turns_is_a_turn_cap(void)
+{
+    g_autoptr(ClawtConfig) config = make_config();
+    g_autoptr(ClawtAgentDesigner) designer = clawt_agent_designer_new(config);
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(0);
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+
+    for (i = 0; i < 10; i++)
+        clawt_test_provider_push_tool_use(provider, "preview", "{}");
+
+    clawt_agent_designer_set_provider(designer, AI_PROVIDER(provider));
+    clawt_agent_designer_set_max_turns(designer, 3);
+
+    g_assert_null(clawt_agent_designer_design(designer, "loops for ever",
+                                              NULL, &error));
+    g_assert_nonnull(error);
+    g_assert_cmpuint(provider->calls, <=, 4);
+    g_assert_cmpint(provider->last_max_tokens, >, 100);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -749,6 +828,10 @@ main(int argc, char *argv[])
 
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/designer/tool-lists-are-lists",
+                    test_tool_lists_are_committed_as_lists);
+    g_test_add_func("/designer/max-turns-is-a-turn-cap",
+                    test_max_turns_is_a_turn_cap);
     g_test_add_func("/designer/commit-into-plans-only",
                     test_commit_into_plans_and_writes_nothing);
     g_test_add_func("/designer/designs", test_designs_an_agent);

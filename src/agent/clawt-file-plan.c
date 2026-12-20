@@ -785,6 +785,72 @@ fill_slot(Op *op)
     return section;
 }
 
+/*
+ * Every clawtilla region marker begins with one of these.  The body of a
+ * region may hold text nobody vetted -- an operator-profile memory any
+ * fleet-scope agent can add, a skill's description, a project brief --
+ * and a line in it reading "# END clawtilla operator profile" ended the
+ * region early: the next splice took everything up to that line as the
+ * region and left the rest outside it, so the file grew on every start
+ * and the injected text outlived the memory that wrote it (VENTURE #868).
+ */
+static const gchar *const MARKER_PREFIXES[] = {
+    "# BEGIN clawtilla", "# END clawtilla", NULL
+};
+
+/*
+ * @section with every marker between its own first and last line made
+ * inert, so the only markers left are the two that frame it.  The text
+ * stays readable; it simply no longer matches what the splice looks for.
+ */
+static gchar *
+defang_markers(const gchar *section, const gchar *begin_marker,
+               const gchar *end_marker)
+{
+    const gchar *body;
+    const gchar *body_end;
+    GString *out;
+    gsize i;
+
+    body = strstr(section, begin_marker);
+    body = (body != NULL) ? body + strlen(begin_marker) : section;
+    body_end = g_strrstr(body, end_marker);
+    if (body_end == NULL)
+        body_end = body + strlen(body);
+
+    out = g_string_new_len(section, body - section);
+
+    while (body < body_end) {
+        const gchar *hit = NULL;
+        gsize hit_len = 0;
+
+        for (i = 0; MARKER_PREFIXES[i] != NULL; i++) {
+            const gchar *at = g_strstr_len(body, body_end - body,
+                                           MARKER_PREFIXES[i]);
+
+            if (at != NULL && (hit == NULL || at < hit)) {
+                hit = at;
+                hit_len = strlen(MARKER_PREFIXES[i]);
+            }
+        }
+
+        if (hit == NULL) {
+            g_string_append_len(out, body, body_end - body);
+            break;
+        }
+
+        /* "# END clawtilla" becomes "# (quoted) END clawtilla". */
+        g_string_append_len(out, body, hit - body);
+        g_string_append(out, "# (quoted) ");
+        g_string_append_len(out, hit + 2, hit_len - 2);
+        body = hit + hit_len;
+    }
+
+    g_string_append(out, body_end);
+
+    return g_string_free(out, FALSE);
+}
+
 /* How often a region is spliced again into a file that kept changing. */
 #define REGION_ATTEMPTS (3)
 
@@ -801,6 +867,13 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
             section = g_strdup("");
     } else {
         section = fill_slot(op);
+    }
+
+    if (*section != '\0') {
+        gchar *defanged = defang_markers(section, op->begin, op->end);
+
+        g_free(section);
+        section = defanged;
     }
 
     /*
