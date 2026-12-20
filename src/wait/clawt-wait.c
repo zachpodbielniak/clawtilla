@@ -54,6 +54,7 @@ wait_clear(
 	g_free(self->task_id);
 	g_free(self->command);
 	g_free(self->condition);
+	g_free(self->prior);
 	g_free(self->last_result);
 	g_free(self->quoted);
 }
@@ -464,7 +465,16 @@ clawt_wait_open_in_workspace(
 			continue;
 
 		last = component_is_last(parts, i);
-		flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+
+		/*
+		 * O_NONBLOCK because open() of a FIFO for reading waits for
+		 * a writer, on the daemon's main loop: a `mkfifo out.log`
+		 * in the workspace hung the whole daemon on the first probe
+		 * (VENTURE #743).  It changes nothing for a directory or a
+		 * regular file, and what the last component turns out to
+		 * be is checked below, before anybody reads from it.
+		 */
+		flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
 
 		if (!last || want_directory)
 			flags |= O_DIRECTORY;
@@ -517,6 +527,36 @@ clawt_wait_open_in_workspace(
 
 		close(fd);
 		fd = next;
+
+		/*
+		 * Only a regular file or a directory is something a
+		 * condition can look at.  A FIFO, a socket or a device
+		 * would block a read, or mean nothing to stat, so it is
+		 * refused here, at the one open every stat and read goes
+		 * through, rather than after a caller has started reading.
+		 */
+		if (last && !want_directory) {
+			GStatBuf info;
+
+			if (fstat(fd, &info) != 0) {
+				gint saved = errno;
+
+				close(fd);
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "%s cannot be examined: %s", path,
+				            g_strerror(saved));
+				return -1;
+			}
+
+			if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) {
+				close(fd);
+				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+				            "%s is not a regular file or a directory, "
+				            "and a condition does not open a pipe, a "
+				            "socket or a device", path);
+				return -1;
+			}
+		}
 	}
 
 	return fd;
@@ -1066,6 +1106,7 @@ clawt_wait_to_json(
 	add_string(builder, "command", self->command);
 	add_int(builder, "exit_status", self->exit_status);
 	add_string(builder, "condition", self->condition);
+	add_string(builder, "prior", self->prior);
 
 	add_int(builder, "created_at", self->created_at);
 	add_int(builder, "expires_at", self->expires_at);
@@ -1218,6 +1259,9 @@ clawt_wait_from_json(
 		json_generator_set_root(generator, held);
 		wait->condition = json_generator_to_data(generator, NULL);
 	}
+
+	/* absent before 0.96.0, which is a first look */
+	wait->prior = dup_member(object, "prior");
 
 	wait->created_at = int_member(object, "created_at");
 	wait->expires_at = int_member(object, "expires_at");

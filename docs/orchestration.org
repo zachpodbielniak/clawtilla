@@ -2193,7 +2193,7 @@ agents:
 | anywhere else: a routine's room, a task's, a room you are not in | your chat |
 | nowhere known: an exchange somebody else began, or one picked up after a restart | your chat |
 
-Only the agent whose turn began the exchange posts at the source.  Another agent in it that is told (=crosstalk_summary=) is told in your chat with it -- it was not asked in that Matrix room.  Notes for different destinations are separate notes: a burst that came from Matrix and one that came from your chat are not coalesced into one.
+Only the agent whose turn began the exchange posts at the source.  Its Matrix access token is resolved on a worker: a =command:= secret held the daemon's loop until it answered, for every summary (VENTURE #771).  Another agent in it that is told (=crosstalk_summary=) is told in your chat with it -- it was not asked in that Matrix room.  Notes for different destinations are separate notes: a burst that came from Matrix and one that came from your chat are not coalesced into one.
 
 *Matrix.*  The note is posted with ~clawt_matrix_send_text_async()~, using the homeserver and =access_token= of the agent's =matrix= integration, resolved when the note is posted.  It is an ~m.notice~ -- the message type bots use for reports, which clients draw apart and other bots do not answer -- and its transaction id is made from the agent, the room and the exchanges' first messages, so a retried post is one message.  A post that fails -- the token does not resolve, the account has left the room, the homeserver refuses -- is not lost: the note comes to your chat with a line naming the Matrix room and the reason, and the daemon log says the same.  The Flow links of a note are clawtilla's; in Matrix the note is text.
 
@@ -3366,6 +3366,17 @@ On settle every held message for that conversation is delivered as one
 follow-up turn, joined by newlines.  Two sentences typed three seconds
 apart are one turn, not two.
 
+The settle is the conversation's own when it is a session of its own
+(any ~session.routing_mode~ but =agent=): the turn ending in your
+conversation releases what you typed there, even while the agent is
+still working in a peer's.  It used to wait for the agent's last turn
+anywhere, and the next message you typed -- not held, since your
+conversation was idle -- went straight in and was answered first
+(since 0.96.0, VENTURE #769).  For the same reason a message is held
+behind one already held for its conversation, whatever the conversation
+is doing.  In agent mode every room is one session, and the agent's
+last turn is still the edge.
+
 **It survives an interrupt.**  Queue a correction, press stop, the
 correction runs --- that is the feature.  Pressing stop is how somebody
 says "not that, this", and dropping the "this" would leave them having
@@ -3522,6 +3533,13 @@ arrives as somebody else's half-finished task, and "why has this landed
 on me" is the first thing its new owner needs.  They cannot see the
 conversation it was decided in, so the reason is the only context they
 get.
+
+The notice closes with the same assignment text a delegation of that
+task carries (~clawt_task_assignment_guidance_for()~): the project's
+brief, the checkout paragraph and the contract.  Until 0.96.0 it carried
+the contract alone (VENTURE #781), so the new owner of a project task
+with a checkout was told neither what the work was for nor where to do
+it.
 
 *** It runs when your turn ends, not when you call it
 
@@ -3716,5 +3734,6 @@ Since 0.83.2 (VENTURE #180) the rule is the other way round: a delivery goes wit
 - *What is typed.*  ~msg.send~ on the operator socket -- every client's composer and ~clawtilla send~ -- marks its message =operator_typed=, the router carries the mark onto the mailbox item (and the mailbox keeps it across a restart), and only such an item is delivered with overrides allowed, as before.  ~msg.send~ is not an agent-socket verb, so an agent cannot reach it.  Everything else -- a peer, the daemon's notices, triggers, routines, incidents, Grok, federation, a merged batch of results -- goes with =overrides: false=, and libreclaw leaves any =$OVERRIDE(= in it as text.
 - *What is put in front of typed words is defused.*  A group room's catch-up (members' lines and, since #180, the daemon's own lines, which can quote a merge note or an interrupted turn), the session brief and the acknowledgement notes all have =$OVERRIDE(= rewritten to =$ OVERRIDE(=, so the operator's own directive is still the first one libreclaw finds.  =clawt_preamble_escape()= and =clawt_preamble_escape_all()= defuse as well as escape, so every composer that quotes outside text defuses it too.
 - *A routine's or a trigger's prompt the operator wrote* can no longer carry a working =$OVERRIDE(=: give the routine a =model= instead (docs/routines.org, "A model of its own"), which is sent on its own for that turn.
+- *No command runs from it either* (libreclaw 0.45.0, its VENTURE #805; clawtilla 0.96.0).  The same =overrides: false= now stops libreclaw's commands as well: no built-in (=!sessions=, =!mark= and the rest), no config =commands:= entry and no plugin command that has not opted in to untrusted senders, and =!help= answers with only what such a message may run.  Before, a relayed body beginning =!mark= -- a bot's message, a trigger's payload -- ran the operator's command with the agent's authority.  clawtilla itself sends no command text on any of these paths, so nothing of its own changes; a routine or trigger prompt written as a libreclaw command no longer runs it.  Only words the operator typed into a client run commands.
 
 Tested by =/peer-reply/only-typed-words-carry-an-override=, =/group/catchup/system-line-override-is-defused= and =/preamble/quoted-override-is-defused=.

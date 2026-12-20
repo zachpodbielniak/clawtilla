@@ -769,6 +769,69 @@ test_passthrough_channels_are_merged(void)
 }
 
 /*
+ * The webhook body cap reaches libreclaw (0.96.0, libreclaw 0.45.0): at
+ * the schema's default when nothing sets it, and as written on an inline
+ * block or a named instance -- 0, no cap, included, since a getter that
+ * took 0 for "unset" would render the default over it.
+ */
+static void
+test_webhook_body_cap_rendered(void)
+{
+    Fixture fixture = { 0 };
+    static const struct {
+        const gchar *agent;
+        const gchar *expected;
+    } cases[] = {
+        { "chief", "    max_body_bytes: 1048576\n" },
+        { "scout", "    max_body_bytes: 4096\n" },
+        { "relay", "    max_body_bytes: 0\n" }
+    };
+    guint i;
+
+    fixture_setup(&fixture,
+        "integrations:\n"
+        "  - name: hooks\n"
+        "    type: webhook\n"
+        "    scope: selected\n"
+        "    agents: [relay]\n"
+        "    port: 9103\n"
+        "    max_body_bytes: 0\n"
+        "agents:\n"
+        "  - id: chief\n"
+        "    integrations:\n"
+        "      webhook:\n"
+        "        enabled: true\n"
+        "        port: 9101\n"
+        "  - id: scout\n"
+        "    integrations:\n"
+        "      webhook:\n"
+        "        enabled: true\n"
+        "        port: 9102\n"
+        "        max_body_bytes: 4096\n"
+        "  - id: relay\n");
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *body = g_strdup_printf("{\"agent\":\"%s\"}",
+                                                 cases[i].agent);
+        const gchar *rendered;
+        const gchar *webhook;
+
+        reply = request(&fixture, "config.render", body);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        rendered = json_object_get_string_member(payload_of(reply), "yaml");
+
+        webhook = strstr(rendered, "  webhook:\n");
+        g_assert_nonnull(webhook);
+        g_assert_nonnull(strstr(webhook, cases[i].expected));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * ...and a key clawtilla writes itself is still refused, by name.
  *
  * That is the whole reason the section was refused wholesale: a
@@ -11307,6 +11370,7 @@ test_an_agent_is_renamed(void)
     g_autofree gchar *new_dm = NULL;
     g_autoptr(ClawtMessage) said = NULL;
     g_autofree gchar *handed = NULL;
+    g_autofree gchar *wait_id = NULL;
     const gchar *exchange_root;
     ClawtRoomManager *rooms;
     ClawtConfig *config;
@@ -11365,6 +11429,23 @@ test_an_agent_is_renamed(void)
         g_assert_cmpint(g_mkdir_with_parents(own, 0700), ==, 0);
     }
     g_assert_true(g_file_set_contents(handed, "for kudu\n", -1, NULL));
+
+    /*
+     * A wait it set from its conversation (VENTURE #785): it follows
+     * the agent rather than being dropped as an agent's that is gone.
+     */
+    {
+        g_autoptr(ClawtWait) wait = clawt_wait_new(CLAWT_WAIT_FILE);
+
+        wait->agent_id = g_strdup("kudu");
+        wait->room_id = g_strdup(old_dm);
+        wait->label = g_strdup("the report");
+        wait->path = g_strdup("report.txt");
+        g_assert_true(clawt_wait_manager_add(fixture.daemon->waits, wait, 1,
+                                             0, g_get_real_time(), &error));
+        g_assert_no_error(error);
+        wait_id = g_strdup(wait->id);
+    }
 
     /* Work waiting in its mailbox: refused until it lands. */
     queued = request(&fixture, "msg.send",
@@ -11463,6 +11544,20 @@ test_an_agent_is_renamed(void)
     /* Its work. */
     g_assert_cmpstr(clawt_task_get_assignee(task), ==, "zebra");
     g_assert_cmpstr(clawt_task_get_origin(task), ==, "oryx");
+
+    /* Its wait, still pending, under the new id and room. */
+    {
+        ClawtWait *moved = clawt_wait_manager_get(fixture.daemon->waits,
+                                                  wait_id);
+
+        g_assert_nonnull(moved);
+        g_assert_cmpint(moved->state, ==, CLAWT_WAIT_PENDING);
+        g_assert_cmpstr(moved->agent_id, ==, "zebra");
+        g_assert_cmpstr(moved->room_id, ==, new_dm);
+        g_assert_cmpuint(clawt_wait_manager_count(fixture.daemon->waits,
+                                                  "kudu"), ==, 0);
+    }
+    g_assert_nonnull(strstr(reply, "\"waits\":1"));
 
     g_source_destroy(ticker);
     g_source_unref(ticker);
@@ -16758,6 +16853,42 @@ test_a_listing_never_carries_the_secret(void)
 }
 
 /*
+ * A trigger.add whose save fails adds nothing -- not even its secret.
+ * The trigger was taken out again but the minted secret file stayed, a
+ * credential for an endpoint that does not exist (VENTURE #828).  The
+ * save fails here because the config's directory is read-only.
+ */
+static void
+test_a_failed_trigger_add_leaves_no_secret(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *secret = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    secrets_dir = clawt_config_get_path_value(fixture.daemon->config,
+                                              "secrets.dir");
+    g_assert_cmpint(g_mkdir_with_parents(secrets_dir, 0700), ==, 0);
+    secret = clawt_trigger_secret_path(secrets_dir, "ci");
+
+    g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_cmpint(g_chmod(fixture.dir, 0700), ==, 0);
+
+    g_assert_true(clawt_ipc_frame_is_error(added));
+    g_assert_null(clawt_config_get_trigger(fixture.daemon->config, "ci"));
+    g_assert_false(g_file_test(secret, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A trigger cannot be switched on before it has ever been called.
  *
  * The two states together are a lie: the listing would say "on" and the
@@ -16786,7 +16917,8 @@ test_enabling_before_the_first_delivery_is_refused(void)
     g_assert_false(clawt_ipc_frame_is_error(added));
 
     enabled = request(&fixture, "trigger.update",
-                      "{\"id\": \"ci\", \"enabled\": true}");
+                      "{\"id\": \"ci\", \"enabled\": true,"
+                      " \"instructions\": \"changed meanwhile\"}");
 
     g_assert_true(clawt_ipc_frame_is_error(enabled));
 
@@ -16804,6 +16936,15 @@ test_enabling_before_the_first_delivery_is_refused(void)
     trigger = json_array_get_object_element(
         json_object_get_array_member(payload_of(listed), "triggers"), 0);
     g_assert_false(json_object_get_boolean_member(trigger, "enabled"));
+    /*
+     * And nothing else in the refused update was applied: the fields used
+     * to be set before the refusal, and the next save kept them (VENTURE
+     * #828).
+     */
+    g_assert_null(strstr(clawt_trigger_get_string(
+                             clawt_config_get_trigger(fixture.daemon->config,
+                                                      "ci"), "instructions"),
+                         "changed meanwhile"));
 
     fixture_teardown(&fixture);
 }
@@ -17411,6 +17552,18 @@ test_trigger_refuses_misconfigured_and_too_fast(void)
 		                "refused");
 		g_assert_nonnull(strstr(detail, "rate limit"));
 		g_assert_cmpuint(count_tasks(&fixture), ==, before);
+
+		/*
+		 * Told to come back, so not kept as seen (VENTURE #757): the
+		 * retry is judged again -- still too fast -- rather than
+		 * answered "already had that one" and dropped.
+		 */
+		g_assert_false(clawt_trigger_store_seen_delivery(
+			fixture.daemon->trigger_store, "busy", "flood-wanted"));
+		g_assert_cmpuint(clawt_daemon_trigger_deliver(fixture.daemon,
+			clawt_config_get_trigger(fixture.daemon->config, "busy"),
+			wanted, &said), ==, 429);
+		g_assert_cmpstr(said, ==, "slow down\n");
 	}
 
 	fixture_teardown(&fixture);
@@ -19554,6 +19707,8 @@ main(int argc, char *argv[])
     g_test_add_func("/daemon/passthrough", test_passthrough_reaches_the_agent);
     g_test_add_func("/daemon/passthrough-channels-merge",
                     test_passthrough_channels_are_merged);
+    g_test_add_func("/daemon/webhook-body-cap-rendered",
+                    test_webhook_body_cap_rendered);
     g_test_add_func("/daemon/passthrough-channel-key-collides",
                     test_a_colliding_channel_key_is_refused);
     g_test_add_func("/daemon/event-log-readable",
@@ -19850,6 +20005,8 @@ main(int argc, char *argv[])
                     test_a_listing_never_carries_the_secret);
     g_test_add_func("/daemon/trigger/enable-before-verified",
                     test_enabling_before_the_first_delivery_is_refused);
+    g_test_add_func("/daemon/trigger/failed-add-leaves-no-secret",
+                    test_a_failed_trigger_add_leaves_no_secret);
     g_test_add_func("/daemon/trigger/rotate",
                     test_rotating_changes_the_secret_and_the_address);
     g_test_add_func("/daemon/trigger/test-previews",

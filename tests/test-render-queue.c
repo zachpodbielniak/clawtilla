@@ -1188,11 +1188,288 @@ test_flush_pushes_the_context(void)
     fixture_teardown(&fixture);
 }
 
+/* ── A plan that is skipped still finishes ───────────────────────── */
+
+static void
+on_after(ClawtDaemon *daemon, gpointer data)
+{
+    (void)daemon;
+    *(gboolean *)data = TRUE;
+}
+
+static gboolean
+wait_for_flag(Fixture *fixture, gboolean *flag)
+{
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+    while (!*flag && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture->context, FALSE);
+
+    return *flag;
+}
+
+/*
+ * A fleet pass planning an agent whose files are being removed: the
+ * enqueue released the pass's reference and never ran @done, so the pass
+ * waited for that landing for ever, its holds were never let go, and
+ * every reply the gate held from then on waited with it (VENTURE #760).
+ */
+static void
+test_a_purging_agent_lets_the_pass_settle(void)
+{
+    Fixture fixture = { 0 };
+    gboolean settled = FALSE;
+
+    fleet_fixture(&fixture, 4);
+
+    clawt_daemon_render_skip_agent(fixture.daemon, "agent02");
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    clawt_daemon_render_after(fixture.daemon,
+                              clawt_daemon_render_stamp(fixture.daemon),
+                              on_after, &settled, NULL);
+
+    g_assert_true(wait_for_flag(&fixture, &settled));
+
+    clawt_daemon_render_unskip_agent(fixture.daemon, "agent02");
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The same pass planning an agent agent.rename is moving: plan_agent
+ * released the reference and said FALSE, and the pass -- reading FALSE
+ * as not taken -- released it again, so the pass was freed while the
+ * queue and the other agents' plans still used it (VENTURE #759; ASan
+ * reports the use after free).
+ */
+static void
+test_a_renaming_agent_is_released_once(void)
+{
+    Fixture fixture = { 0 };
+    gboolean settled = FALSE;
+
+    fleet_fixture(&fixture, 4);
+
+    if (fixture.daemon->renaming == NULL)
+        fixture.daemon->renaming = g_hash_table_new_full(g_str_hash,
+                                                         g_str_equal,
+                                                         g_free, NULL);
+    g_hash_table_add(fixture.daemon->renaming, g_strdup("agent01"));
+    g_hash_table_add(fixture.daemon->renaming, g_strdup("agent03"));
+
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    clawt_daemon_render_after(fixture.daemon,
+                              clawt_daemon_render_stamp(fixture.daemon),
+                              on_after, &settled, NULL);
+    g_assert_true(wait_for_flag(&fixture, &settled));
+
+    g_hash_table_remove(fixture.daemon->renaming, "agent01");
+    g_hash_table_remove(fixture.daemon->renaming, "agent03");
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A plan applied inline (run_now) for an agent being purged runs its
+ * @done with nothing written, as a skipped queued one does: an
+ * in-process agent.files reads its answer from there.
+ */
+static void
+on_inline_done(ClawtDaemon *daemon, const gchar *agent_id,
+               const ClawtFilePlanOutcome *outcome, gpointer data)
+{
+    (void)daemon;
+    (void)agent_id;
+    g_assert_true(outcome->failures == NULL || outcome->failures->len == 0);
+    (*(guint *)data)++;
+}
+
+static void
+test_a_skipped_inline_plan_still_answers(void)
+{
+    Fixture fixture = { 0 };
+    guint ran = 0;
+
+    fleet_fixture(&fixture, 1);
+
+    clawt_daemon_render_skip_agent(fixture.daemon, "agent00");
+    g_assert_false(clawt_daemon_render_run_now(fixture.daemon,
+        clawt_file_plan_new("agent00"), on_inline_done, &ran, NULL));
+    g_assert_cmpuint(ran, ==, 1);
+
+    clawt_daemon_render_enqueue(fixture.daemon,
+        clawt_file_plan_new("agent00"), on_inline_done, &ran, NULL);
+    settle(&fixture);
+    g_assert_cmpuint(ran, ==, 2);
+
+    clawt_daemon_render_unskip_agent(fixture.daemon, "agent00");
+    fixture_teardown(&fixture);
+}
+
+/* ── A reply carries its own refusals, and only those ────────────── */
+
+static guint
+refused_count(JsonNode *reply)
+{
+    JsonObject *payload = clawt_ipc_frame_get_payload(reply);
+
+    return json_array_get_length(json_object_get_array_member(payload,
+                                                              "refused"));
+}
+
+typedef struct {
+    ClawtDaemon *daemon;
+    gboolean     queued;
+} LaterRequest;
+
+/* The first plan of the pass: another request re-renders the fleet. */
+static void
+on_plan_queue_another(gpointer data)
+{
+    LaterRequest *later = data;
+
+    if (later->queued)
+        return;
+    later->queued = TRUE;
+    clawt_daemon_render_fleet_queue(later->daemon);
+}
+
+/*
+ * A reply waiting for its renders carried every refusal that landed
+ * while it waited: a fleet pass another request queued meanwhile
+ * refused the same agent again, and both refusals went into the first
+ * reply (VENTURE #828 item 12).  The first pass's writes are slowed so
+ * the second pass plans, and refuses, before the first lands.
+ */
+static void
+test_a_reply_carries_only_its_own_refusals(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) request = NULL;
+    JsonNode *reply;
+    g_autofree gchar *scope = NULL;
+    LaterRequest later = { 0 };
+    GLogLevelFlags was_fatal;
+    guint handler;
+    guint warned = 0;
+    guint64 stamp;
+
+    fixture_setup(&fixture,
+        "agents:\n"
+        "  - id: healthy\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "  - id: broken\n"
+        "    runtime:\n      autostart: false\n"
+        "    computer:\n      type: none\n"
+        "    libreclaw:\n"
+        "      session:\n"
+        "        persist_dir: /tmp/somewhere-else\n");
+
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla",
+                                G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+                                G_LOG_FLAG_RECURSION,
+                                count_refused_warnings, &warned);
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    scope = g_build_filename(fixture.dir, "state", NULL);
+    slow_disk(scope, 300);
+    later.daemon = fixture.daemon;
+    clawt_daemon_render_set_plan_hook(on_plan_queue_another, &later);
+
+    request = clawt_ipc_request_new("control.reload", "t1");
+    reply = clawt_ipc_response_new(request,
+        json_from_string("{\"refused\":[]}", NULL));
+    stamp = clawt_daemon_render_stamp(fixture.daemon);
+    clawt_daemon_render_fleet_queue(fixture.daemon);
+    reply = clawt_daemon_render_settle_in_process(fixture.daemon, stamp,
+                                                  reply);
+    clawt_daemon_render_set_plan_hook(NULL, NULL);
+    slow_disk(NULL, 0);
+
+    g_assert_true(later.queued);
+    g_assert_cmpuint(refused_count(reply), ==, 1);
+    json_node_unref(reply);
+
+    settle(&fixture);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A plan applied inline numbered its failures 0, below every stamp, so
+ * no reply could carry them (VENTURE #828 item 11).
+ */
+static void
+test_an_inline_failure_reaches_the_reply(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) request = NULL;
+    JsonNode *reply;
+    g_autofree gchar *blocker = NULL;
+    g_autofree gchar *target = NULL;
+    ClawtFilePlan *plan;
+    GLogLevelFlags was_fatal;
+    guint handler;
+    guint warned = 0;
+    guint64 stamp;
+
+    fleet_fixture(&fixture, 1);
+
+    /* A file where a directory must be: the write cannot happen. */
+    blocker = g_build_filename(fixture.dir, "blocker", NULL);
+    g_assert_true(g_file_set_contents(blocker, "x", -1, NULL));
+    target = g_build_filename(blocker, "inside", "file.txt", NULL);
+
+    plan = clawt_file_plan_new("agent00");
+    clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_REFUSE, NULL);
+    clawt_file_plan_write(plan, target, "text", 0600, FALSE, 0700);
+
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla",
+                                G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+                                G_LOG_FLAG_RECURSION,
+                                count_refused_warnings, &warned);
+
+    stamp = clawt_daemon_render_stamp(fixture.daemon);
+    g_assert_false(clawt_daemon_render_run_now(fixture.daemon, plan, NULL,
+                                               NULL, NULL));
+
+    request = clawt_ipc_request_new("control.reload", "t1");
+    reply = clawt_ipc_response_new(request,
+        json_from_string("{\"refused\":[]}", NULL));
+    reply = clawt_daemon_render_settle_in_process(fixture.daemon, stamp,
+                                                  reply);
+
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+
+    g_assert_cmpuint(warned, >=, 1);
+    g_assert_cmpuint(refused_count(reply), ==, 1);
+    json_node_unref(reply);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
     clawt_test_init(&argc, &argv);
 
+    g_test_add_func("/render-queue/reply-carries-only-its-own-refusals",
+                    test_a_reply_carries_only_its_own_refusals);
+    g_test_add_func("/render-queue/inline-failure-reaches-the-reply",
+                    test_an_inline_failure_reaches_the_reply);
+    g_test_add_func("/render-queue/purging-agent-lets-the-pass-settle",
+                    test_a_purging_agent_lets_the_pass_settle);
+    g_test_add_func("/render-queue/renaming-agent-released-once",
+                    test_a_renaming_agent_is_released_once);
+    g_test_add_func("/render-queue/skipped-inline-plan-answers",
+                    test_a_skipped_inline_plan_still_answers);
     g_test_add_func("/render-queue/fleet-render-keeps-the-loop-turning",
                     test_fleet_render_keeps_the_loop_turning);
     g_test_add_func("/render-queue/fleet-planning-keeps-the-loop-turning",

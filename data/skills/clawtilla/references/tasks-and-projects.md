@@ -46,7 +46,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 - Every transition written by `ClawtTaskManager` before `task-changed` is emitted. Fields set outside it need `clawt_task_manager_save()` (AGENTS.md).
 - Journal per task: `clawtilla task show <id> --journal`. Thread (notes: progress, result, comments, review verdicts) emits `task.noted`, never `task.changed`.
 - Live set = unfinished + finished in the last day (`task.list`, clients). Older: `clawtilla task list --history [--state S] [--agent A] [--before UNIX] [--limit N]`. Still answerable by id.
-- Retention `orchestration.task_retention_days` (180; 0 keeps all). Unfinished tasks are never pruned.
+- Retention `orchestration.task_retention_days` (180; 0 keeps all). Unfinished tasks are never pruned, nor any ancestor of a task that stays; a prune takes the task's notes, links, held delivery and VENTURE outbox/comment rows with it, and note ids are never reused. A restart loads every ancestor of an open task (0.96.0).
 - Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no turn ended on one with no turn working since, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
 - Task spend is reseeded from usage ledgers so `task_budget_usd` keeps counting.
 - If `tasks.db` will not open the daemon runs in memory and lists say "held in memory" (`clawt_task_list_caption()`).
@@ -108,7 +108,7 @@ projects:
     agents: [builder, tester]         # only whose PROJECTS.org lists it; empty = everyone
     monthly_budget_usd: 40            # 0 = no budget (spend still shown)
     budget_warn_percent: 80           # one `budget` notification a month
-    budget_hard_stop: true            # refuse NEW work once spent
+    budget_hard_stop: true            # refuse NEW work once spent (delegate, create, task.assign from the backlog)
 ```
 
 - Membership decided once at creation: explicit `project` (unknown id refuses), else parent's, else by directory/remote match (`clawt_git_remote_canonical()`), else none.

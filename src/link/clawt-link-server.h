@@ -132,6 +132,21 @@ guint clawt_link_server_count_links(ClawtLinkServer *self);
 typedef gint64 (*ClawtLinkServerClockFunc)(gpointer user_data);
 
 /**
+ * clawt_link_server_set_hello_timeout:
+ * @self: a #ClawtLinkServer
+ * @timeout_ms: how long a connection may go without saying who it is,
+ *   in milliseconds; 0 restores the default of 30 seconds
+ *
+ * A connection that has not sent control.hello by then is closed.
+ * Keepalives reach identified links only, so without this a connection
+ * that never said hello was held for as long as its peer kept it open.
+ *
+ * Since: 0.96.0
+ */
+void clawt_link_server_set_hello_timeout(ClawtLinkServer *self,
+                                         guint            timeout_ms);
+
+/**
  * clawt_link_server_set_clock:
  * @self: a #ClawtLinkServer
  * @clock: (nullable) (scope notified) (closure user_data): where the time

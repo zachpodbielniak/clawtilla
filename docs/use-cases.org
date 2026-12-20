@@ -1329,7 +1329,7 @@ clawtilla daemon token
 On the machine you are sitting at:
 
 #+begin_src bash
-clawtilla remote add workstation 100.72.0.41 --token "PASTE-IT-HERE"
+clawtilla remote add workstation 100.72.0.41 --ask-token   # paste it at the prompt
 clawtilla remote list
 clawtilla --profile workstation agent list
 clawtilla --profile workstation send researcher "how far did you get?"

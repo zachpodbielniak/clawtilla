@@ -259,6 +259,29 @@ clawt_wait_manager_drop_agent(
 );
 
 /**
+ * clawt_wait_manager_rename_agent:
+ * @self: a #ClawtWaitManager
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * Moves every pending wait @from set to @to, with the room its notice
+ * goes to renamed the way the room manager renames it, and writes each
+ * record.  An agent rename that left them under the old id had them
+ * dropped at the next look, telling nobody, because no agent had that
+ * id any more.
+ *
+ * Returns: how many were moved
+ *
+ * Since: 0.96.0
+ */
+guint
+clawt_wait_manager_rename_agent(
+	ClawtWaitManager *self,
+	const gchar      *from,
+	const gchar      *to
+);
+
+/**
  * clawt_wait_manager_tick:
  * @self: a #ClawtWaitManager
  * @now: the current time, in µs

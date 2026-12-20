@@ -283,7 +283,7 @@ clawtilla: there is already a github account here ('gh-work'); give this one an 
 
 The first account may go without; it has nothing to be told apart from yet, and its prefix falls back to its name if a second arrives.  A configuration written before this rule keeps loading: the check is on *adding*, never on reading.  Every client shows the label on the connector's row (~github -- work~), and the add form says it is required for a second account.
 
-Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.
+Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.  A revocation is sent with the connector's client secret when it has one, as its token requests are; it was sent without, and a provider that wants a confidential client's secret refused it (VENTURE #828).
 
 ** Client IDs
 
@@ -1017,7 +1017,11 @@ release the HTTP bridge applied the permitted list and skipped the
 action-rule gate entirely; both transports now go through one function,
 ~clawt_mcp_relay_policy_outbound()~.  A JSON-RPC batch is refused
 whenever a gate or a directory is in the path, since either reads one
-call per line and a batch would carry its calls past both.
+call per line and a batch would carry its calls past both.  A line that is
+not one readable JSON object is refused with a JSON-RPC parse error under
+any policy at all (VENTURE #739): a server may read it differently from
+json-glib -- a Python server splits it at a CR -- and run a call nothing
+here checked.
 
 *** Big tool lists arrive in pages
 

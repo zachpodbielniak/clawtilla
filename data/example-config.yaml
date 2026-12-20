@@ -2381,18 +2381,20 @@ integrations:
     encryption: false
 
     # matrix: which devices receive the room keys of what the agent says
-    # in an encrypted room -- all, cross_signed or verified.
+    # in an encrypted room -- verified, cross_signed or all.
     #
-    # `all` (the default): every device that is not blocked, so the people
-    # in the room can read the agent without verifying it first -- libreclaw
-    # has no verification flow yet. `cross_signed`: devices the agent
-    # verified and those their owner cross-signed. `verified`: only devices
-    # the agent verified; set it for strict. Anything else is refused when
+    # `verified` (the default since 0.96.0): only devices the agent
+    # verified, so a person on a device it has not verified sees its
+    # messages as undecryptable until the device is verified (a decision
+    # card, or `libreclaw matrix-verify`). `cross_signed`: also devices
+    # their owner cross-signed. `all`: every device that is not blocked --
+    # the default before 0.96.0, from when libreclaw could not verify
+    # devices; set it to keep that behaviour. Anything else is refused when
     # the config is rendered, as libreclaw refuses it: a typo is never read
     # as a wider setting. Rendered as `channels.matrix.encryption_share`
     # whenever the channel is encrypted, so the default here is the one the
     # agent gets whatever libreclaw's own is.
-    encryption_share: "all"
+    encryption_share: "verified"
 
     # matrix: which decrypted messages are read at all -- unverified or
     # verified.
@@ -2503,6 +2505,16 @@ integrations:
     # webhook: the port to listen on. Must differ per agent -- two agents
     # cannot bind the same one, and the second to start simply fails.
     port: null
+
+    # webhook: the largest request body the listener takes, in bytes; 0 is
+    # no cap.
+    #
+    # A body declared larger is answered 413 before it is read and before
+    # its token is checked, so a sender who knows the URL cannot make the
+    # agent hold an arbitrary amount in memory. The default is libreclaw's
+    # own (1 MiB, since libreclaw 0.45.0). Rendered as
+    # `channels.webhook.max_body_bytes`.
+    max_body_bytes: 1048576
 
     # notify: how the notification reaches you.
     #
@@ -3819,7 +3831,7 @@ federation:
 
   # How far another fleet's clock may be from this one's before its
   # signed requests are refused as stale. Each nonce is remembered for
-  # this long, across restarts.
+  # this long, across restarts. Zero or less is taken as 300.
   clock_skew_seconds: 300
 
   # The largest request another fleet may send, in bytes. Refused before
@@ -6278,9 +6290,9 @@ agents:
         # runtime.type: process; see integrations.encryption.
         encryption: false
 
-        # all, cross_signed or verified: who receives the room keys; see
+        # verified, cross_signed or all: who receives the room keys; see
         # integrations.encryption_share.
-        encryption_share: "all"
+        encryption_share: "verified"
 
         # unverified or verified: which decrypted messages are read.
         # Unverified devices are answered but never get commands; set verified
@@ -6352,6 +6364,10 @@ agents:
         # want with several agents: a fixed port means the second agent to start
         # fails to bind.
         port: 0
+
+        # The largest request body taken, in bytes; 0 is no cap. See
+        # integrations.max_body_bytes.
+        max_body_bytes: 1048576
 
         # Which address to listen on.
         #

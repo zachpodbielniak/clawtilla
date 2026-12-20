@@ -144,7 +144,7 @@ otherwise. An invite is single-use.
 
 How far another fleet's clock may be from this one's before its
 signed requests are refused as stale. Each nonce is remembered for
-this long, across restarts.
+this long, across restarts. Zero or less is taken as 300.
 
 ### `federation.max_body_bytes`
 

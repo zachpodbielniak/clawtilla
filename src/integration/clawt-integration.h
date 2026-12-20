@@ -292,13 +292,15 @@ gboolean clawt_integration_binding_validate(ClawtIntegrationBinding  *self,
  * CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT:
  *
  * `encryption_share` for an encrypted Matrix channel that does not set
- * it: every device that is not blocked receives the agent's room keys
- * (decision e21e4fd3).  Rendered explicitly, so the agent gets it
- * whatever libreclaw's own default is.  `verified` is the strict setting.
+ * it: only devices the agent verified receive its room keys.  It was
+ * `all` (decision e21e4fd3) while libreclaw could not verify devices;
+ * libreclaw 0.42.0 can, and 0.45.0 made `verified` its own default
+ * (VENTURE #806) -- which this, rendered explicitly, would otherwise have
+ * kept from every clawtilla agent.  `all` keeps the old behaviour.
  *
  * Since: 0.93.0
  */
-#define CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT "all"
+#define CLAWT_MATRIX_ENCRYPTION_SHARE_DEFAULT "verified"
 
 /**
  * CLAWT_MATRIX_ENCRYPTION_ACCEPT_DEFAULT:

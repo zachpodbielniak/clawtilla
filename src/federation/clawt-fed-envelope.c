@@ -417,6 +417,12 @@ struct _ClawtFedReplayGuard {
     gint        ref_count;
     guint       skew;
     GHashTable *peers;     /* fleet id -> GHashTable(nonce -> expiry) */
+    /*
+     * fleet id -> the latest expiry of a nonce evicted while it could
+     * still pass the time check.  A stamp whose own expiry is no later
+     * could be that nonce again, so it is refused (VENTURE #828).
+     */
+    GHashTable *floors;
 };
 
 G_DEFINE_BOXED_TYPE(ClawtFedReplayGuard, clawt_fed_replay_guard,
@@ -433,6 +439,7 @@ clawt_fed_replay_guard_new(
     guard->skew = skew;
     guard->peers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                          (GDestroyNotify)g_hash_table_unref);
+    guard->floors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     return guard;
 }
 
@@ -452,12 +459,18 @@ clawt_fed_replay_guard_unref(
         return;
     if (g_atomic_int_dec_and_test(&guard->ref_count)) {
         g_hash_table_unref(guard->peers);
+        g_hash_table_unref(guard->floors);
         g_free(guard);
     }
 }
 
-/* Drops expired nonces; if still at the bound, the one expiring first. */
-static void
+/*
+ * Drops expired nonces; if still at the bound, the one expiring first --
+ * which has not expired, so its expiry is returned for the floor, or 0
+ * when nothing live was evicted.  Evicting it used to be the whole of
+ * it, and the evicted nonce could then be replayed (VENTURE #828).
+ */
+static gint64
 prune(
     GHashTable *nonces,
     gint64      now
@@ -475,7 +488,7 @@ prune(
             g_hash_table_iter_remove(&iter);
     }
     if (g_hash_table_size(nonces) < CLAWT_FED_NONCES_PER_PEER)
-        return;
+        return 0;
     g_hash_table_iter_init(&iter, nonces);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         gint64 expiry = *(gint64 *)value;
@@ -484,8 +497,10 @@ prune(
             oldest = key;
         }
     }
-    if (oldest != NULL)
-        g_hash_table_remove(nonces, oldest);
+    if (oldest == NULL)
+        return 0;
+    g_hash_table_remove(nonces, oldest);
+    return oldest_expiry;
 }
 
 static void
@@ -517,16 +532,28 @@ clawt_fed_replay_guard_admit(
     gint64               now
 ){
     GHashTable *nonces;
+    gint64 *floor;
     gint64 drift;
+    gint64 evicted;
 
     drift = now - time;
     if (drift > (gint64)guard->skew || -drift > (gint64)guard->skew)
+        return FALSE;
+    /* No later than a nonce already forgotten: it may be that one. */
+    floor = g_hash_table_lookup(guard->floors, peer);
+    if (floor != NULL && time + (gint64)guard->skew + 1 <= *floor)
         return FALSE;
     nonces = g_hash_table_lookup(guard->peers, peer);
     if (nonces != NULL) {
         if (g_hash_table_contains(nonces, nonce))
             return FALSE;
-        prune(nonces, now);
+        evicted = prune(nonces, now);
+        if (evicted != 0 && (floor == NULL || evicted > *floor)) {
+            gint64 *slot = g_new(gint64, 1);
+
+            *slot = evicted;
+            g_hash_table_replace(guard->floors, g_strdup(peer), slot);
+        }
     }
     /* Remembered until it could no longer pass the time check anyway. */
     remember(guard, peer, nonce, time + guard->skew + 1);

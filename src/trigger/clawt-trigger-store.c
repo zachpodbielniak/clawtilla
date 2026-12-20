@@ -457,6 +457,68 @@ clawt_trigger_store_init(ClawtTriggerStore *self)
     (void)self;
 }
 
+/*
+ * Reservations a previous daemon made and never recorded an outcome for.
+ *
+ * A fan-out reserves every recipient's row (finished 0, no task) before
+ * it starts anything, and records each outcome after.  A daemon that
+ * died in between left rows that held max_pending slots until the
+ * seven-day prune, while the startup cleanup -- which matches on task --
+ * could not see them (VENTURE #780).  Nothing can be running for them
+ * now, since the store opens before any delivery is taken.
+ *
+ * A batch none of whose rows got a task never started anything, so it
+ * is the rule for interrupted work -- rerun once if nothing outward is
+ * known of it: settled as not run, with its delivery ids released, so
+ * the sender's retry is taken and runs once.  A batch where any row got
+ * a task did start something, so its ids stay and the retry is still a
+ * duplicate; its task-less rows only give their slots back.
+ */
+static const gchar *const SETTLE_SQL[] = {
+    /* Nothing in the batch started: not run, and the ids let go. */
+    "UPDATE deliveries SET finished = 1, delivery_id = NULL, detail ="
+    " 'reserved, and the daemon stopped before any run started; the"
+    " delivery was let go so the sender''s retry runs'"
+    " WHERE finished = 0 AND (task_id IS NULL OR task_id = '')"
+    " AND NOT EXISTS (SELECT 1 FROM deliveries AS other"
+    "   WHERE other.trigger_id = deliveries.trigger_id"
+    "     AND COALESCE(other.parent_key, other.delivery_id) ="
+    "         COALESCE(deliveries.parent_key, deliveries.delivery_id)"
+    "     AND other.task_id IS NOT NULL AND other.task_id <> '')",
+    /* Part of the batch started: the slots back, the ids kept. */
+    "UPDATE deliveries SET finished = 1, detail ="
+    " 'reserved, and the daemon stopped before it recorded this"
+    " recipient''s run; another in the batch started, so the delivery"
+    " is kept'"
+    " WHERE finished = 0 AND (task_id IS NULL OR task_id = '')",
+};
+
+static void
+settle_reservations(ClawtTriggerStore *self)
+{
+    gint changed = 0;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(SETTLE_SQL); i++) {
+        gchar *message = NULL;
+
+        if (sqlite3_exec(self->db, SETTLE_SQL[i], NULL, NULL,
+                         &message) != SQLITE_OK) {
+            g_warning("triggers: interrupted reservations could not be "
+                      "settled: %s", message != NULL ? message : "unknown");
+            sqlite3_free(message);
+            return;
+        }
+
+        changed += sqlite3_changes(self->db);
+    }
+
+    if (changed > 0)
+        g_message("triggers: settled %d reservation%s a stopped daemon "
+                  "left without an outcome", changed,
+                  changed == 1 ? "" : "s");
+}
+
 ClawtTriggerStore *
 clawt_trigger_store_new(const gchar *path, GError **error)
 {
@@ -494,6 +556,8 @@ clawt_trigger_store_new(const gchar *path, GError **error)
 
     /* Deliveries name repositories and people; nobody else reads them. */
     g_chmod(self->path, 0600);
+
+    settle_reservations(self);
 
     return self;
 }
@@ -781,6 +845,32 @@ clawt_trigger_store_seen_delivery(ClawtTriggerStore *self,
     return seen;
 }
 
+/* Refusal receipts for @trigger_id written in the last minute. */
+static guint
+recent_refusals(ClawtTriggerStore *self, const gchar *trigger_id)
+{
+    sqlite3_stmt *stmt = NULL;
+    guint count = 0;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "SELECT COUNT(*) FROM deliveries"
+                           " WHERE trigger_id = ? AND created_at >= ?"
+                           " AND outcome = ?",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return 0;
+
+    sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, (g_get_real_time() / G_USEC_PER_SEC) - 60);
+    sqlite3_bind_int(stmt, 3, CLAWT_DELIVERY_REFUSED);
+
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        count = (guint)sqlite3_column_int(stmt, 0);
+
+    sqlite3_finalize(stmt);
+
+    return count;
+}
+
 static void record_receipt(ClawtTriggerStore *self, const gchar *trigger_id,
                            ClawtTriggerEvent *event,
                            ClawtDeliveryOutcome outcome, const gchar *detail,
@@ -838,6 +928,17 @@ record_receipt(ClawtTriggerStore    *self,
 
     if (event != NULL && outcome != CLAWT_DELIVERY_REFUSED)
         snapshot = event_snapshot(event);
+
+    /*
+     * Refusals are kept to a minute's rate limit's worth.  They are no
+     * longer counted against the limit, so nothing else bounds them, and
+     * a flood of bad requests grew the table until the next start pruned
+     * it (VENTURE #784).  Past that many in a minute another row says
+     * nothing a reader of the receipts needs.
+     */
+    if (outcome == CLAWT_DELIVERY_REFUSED &&
+        recent_refusals(self, trigger_id) >= CLAWT_TRIGGER_REFUSALS_KEPT)
+        return;
 
     /*
      * OR IGNORE, so a receipt that collides with the partial unique
@@ -1055,15 +1156,24 @@ clawt_trigger_store_recent_count(ClawtTriggerStore *self,
     g_return_val_if_fail(CLAWT_IS_TRIGGER_STORE(self), 0);
     g_return_val_if_fail(trigger_id != NULL, 0);
 
+    /*
+     * What was taken in, not what knocked.  A refusal -- a request that
+     * did not authenticate, or one already told to slow down -- is not a
+     * delivery: counting them let anybody who knows the URL hold the
+     * trigger at 429 for its real sender with sixty bad requests a minute
+     * (VENTURE #784), and let a sender's own retries keep the window full.
+     */
     if (sqlite3_prepare_v2(self->db,
                            "SELECT COUNT(*) FROM deliveries"
-                           " WHERE trigger_id = ? AND created_at >= ? AND parent_key IS NULL",
+                           " WHERE trigger_id = ? AND created_at >= ? AND parent_key IS NULL"
+                           " AND outcome <> ?",
                            -1, &stmt, NULL) != SQLITE_OK)
         return 0;
 
     sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2,
                        (g_get_real_time() / G_USEC_PER_SEC) - within_seconds);
+    sqlite3_bind_int(stmt, 3, CLAWT_DELIVERY_REFUSED);
 
     if (sqlite3_step(stmt) == SQLITE_ROW)
         count = (guint)sqlite3_column_int(stmt, 0);

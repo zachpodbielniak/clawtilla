@@ -701,10 +701,21 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
      * reaches that client for free and this one not at all, and the
      * symptom is a setting somebody can only reach from a browser.
      */
-    dialog->jitter_row = clawt_gtk_add_entry(
-        when, "Jitter (seconds)",
-        existing != NULL ? clawt_json_string(existing, "jitter_seconds", "0")
-                         : "0");
+    /*
+     * An integer on the wire (routine.list), read with the int reader:
+     * the string reader answered "0" for it, so opening a routine and
+     * saving an unrelated change wrote its jitter back as 0 (VENTURE
+     * #796).
+     */
+    {
+        g_autofree gchar *jitter = g_strdup_printf(
+            "%" G_GINT64_FORMAT,
+            existing != NULL ? clawt_json_int(existing, "jitter_seconds", 0)
+                             : (gint64)0);
+
+        dialog->jitter_row = clawt_gtk_add_entry(when, "Jitter (seconds)",
+                                                 jitter);
+    }
     clawt_gtk_set_row_hint(
         dialog->jitter_row,
         "Hold each scheduled run back by up to this long, chosen at "

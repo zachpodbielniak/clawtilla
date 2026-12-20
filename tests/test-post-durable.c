@@ -910,6 +910,92 @@ test_close_answers_the_waiting_sender(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * The answer lands on the mailbox's context, not the thread-default
+ * one (VENTURE #782).  An embedded daemon's loop is not the global
+ * default, and nothing is pushed when msg.send asks: the GTask went to
+ * a context nobody iterates, the deferred reply was never sent, and the
+ * task kept its mailbox reference.  Nothing is pushed here either, and
+ * only the mailbox's own context is iterated.
+ */
+static void
+on_session_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Landed *landed = user_data;
+
+	landed->ok = clawt_mailbox_turn_set_cli_session_finish(
+		CLAWT_MAILBOX(source), result, &landed->error);
+	landed->done = TRUE;
+}
+
+static gboolean
+wake_tick(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
+/* run_until(), with a ticker so a callback that never comes cannot hang. */
+static void
+run_until_ticking(
+	GMainContext   *context,
+	const gboolean *flag
+){
+	GSource *tick = g_timeout_source_new(20);
+	gint64 give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	g_source_set_callback(tick, wake_tick, NULL, NULL);
+	g_source_attach(tick, context);
+
+	while (!*flag && g_get_monotonic_time() < give_up)
+		g_main_context_iteration(context, TRUE);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+}
+
+static void
+test_answers_land_on_the_mailbox_context(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-held-ctx-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	Landed landed = { 0 };
+	Landed written = { 0 };
+
+	mailbox = clawt_mailbox_new_on_context("worker", path, context, &error);
+	g_assert_no_error(error);
+
+	item = clawt_mailbox_item_new("user", "worker", "elsewhere");
+	id = clawt_mailbox_post_held(mailbox, item, &error);
+	g_assert_no_error(error);
+
+	clawt_mailbox_landed_async(mailbox, id, on_landed, &landed);
+	run_until_ticking(context, &landed.done);
+	g_assert_true(landed.done);
+	g_assert_true(landed.ok);
+
+	clawt_mailbox_turn_set_cli_session_async(mailbox, "dm:user:worker",
+		"0b6c1f3e-0000-4000-8000-000000000782", on_session_written,
+		&written);
+	run_until_ticking(context, &written.done);
+	g_assert_true(written.done);
+	g_assert_no_error(written.error);
+
+	g_clear_object(&mailbox);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	clawt_test_remove_tree(dir);
+}
+
 #endif /* POST_DURABLE_BASE */
 
 int
@@ -938,6 +1024,8 @@ main(int argc, char *argv[])
 	                test_refused_post_is_withdrawn);
 	g_test_add_func("/post-durable/mailbox/close-answers-the-waiting-sender",
 	                test_close_answers_the_waiting_sender);
+	g_test_add_func("/post-durable/mailbox/answers-on-its-context",
+	                test_answers_land_on_the_mailbox_context);
 #endif
 
 	return g_test_run();

@@ -2847,10 +2847,10 @@ runtime.type: process; see integrations.encryption.
 ### `agents.integrations.matrix.encryption_share`
 
 - Type: string
-- Default: `all`
+- Default: `verified`
 - Since: 0.93.0
 
-all, cross_signed or verified: who receives the room keys; see
+verified, cross_signed or all: who receives the room keys; see
 integrations.encryption_share.
 
 ### `agents.integrations.matrix.encryption_accept`
@@ -3015,6 +3015,15 @@ Whether the webhook channel is active.
 Port to listen on. 0 asks the kernel for a free one, which is what you
 want with several agents: a fixed port means the second agent to start
 fails to bind.
+
+### `agents.integrations.webhook.max_body_bytes`
+
+- Type: integer
+- Default: `1048576`
+- Since: 0.96.0
+
+The largest request body taken, in bytes; 0 is no cap. See
+integrations.max_body_bytes.
 
 ### `agents.integrations.webhook.bind_address`
 

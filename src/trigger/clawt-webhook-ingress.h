@@ -123,6 +123,30 @@ typedef gchar *(*ClawtWebhookDeliverFunc)(const gchar  *endpoint,
                                           guint        *out_status);
 
 /**
+ * ClawtWebhookDeliverAsyncFunc:
+ * @endpoint: the endpoint the delivery arrived at
+ * @headers: (transfer full) (element-type utf8 utf8): the request's
+ *   headers, names lowercased
+ * @presented: (nullable): the `token` query parameter, if any
+ * @body: (transfer full): the raw body
+ * @message: (transfer full): the paused SoupServerMessage, as a gpointer
+ *   so this header does not depend on libsoup
+ * @user_data: data passed to clawt_webhook_ingress_set_deliver_async_func()
+ *
+ * A delivery answered later: the func owns @headers, @body and @message,
+ * and ends with clawt_webhook_ingress_answer().  For a receiver whose
+ * checks wait -- a trigger secret that is a command (VENTURE #771).
+ *
+ * Since: 0.96.0
+ */
+typedef void (*ClawtWebhookDeliverAsyncFunc)(const gchar *endpoint,
+                                             GHashTable  *headers,
+                                             const gchar *presented,
+                                             GBytes      *body,
+                                             gpointer     message,
+                                             gpointer     user_data);
+
+/**
  * ClawtWebhookGrokFunc:
  * @route: %CLAWT_WEBHOOK_ROUTE_GROK_REPORT or %CLAWT_WEBHOOK_ROUTE_GROK_MCP
  * @job_id: (nullable): the job, for a report
@@ -199,6 +223,35 @@ ClawtWebhookIngress *clawt_webhook_ingress_new(guint16 port,
 void clawt_webhook_ingress_set_deliver_func(ClawtWebhookIngress     *self,
                                             ClawtWebhookDeliverFunc  func,
                                             gpointer                 user_data);
+
+/**
+ * clawt_webhook_ingress_set_deliver_async_func:
+ * @self: a #ClawtWebhookIngress
+ * @func: (scope forever) (nullable): what to do with a delivery, later
+ * @user_data: data for @func
+ *
+ * When set, a delivery is paused and handed here instead of the
+ * #ClawtWebhookDeliverFunc.
+ *
+ * Since: 0.96.0
+ */
+void clawt_webhook_ingress_set_deliver_async_func(ClawtWebhookIngress          *self,
+                                                  ClawtWebhookDeliverAsyncFunc  func,
+                                                  gpointer                      user_data);
+
+/**
+ * clawt_webhook_ingress_answer:
+ * @message: the paused message a #ClawtWebhookDeliverAsyncFunc was given
+ * @status: the HTTP status
+ * @text: (nullable): a short body
+ *
+ * Answers, unpauses and releases @message.
+ *
+ * Since: 0.96.0
+ */
+void clawt_webhook_ingress_answer(gpointer     message,
+                                  guint        status,
+                                  const gchar *text);
 
 /**
  * clawt_webhook_ingress_set_grok_func:

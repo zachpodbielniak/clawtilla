@@ -56,7 +56,7 @@ Matching is on the sender's address, never the display name: ="boss@example.com"
 
 This is what makes "sign up, then wait for the activation mail" cost one turn instead of two:
 
-1. A push from the service (or the fallback poll) says something arrived.  clawtilla asks the service for what is new since the inbox's cursor -- the push is a wake-up, never the record.
+1. A push from the service (or the fallback poll) says something arrived.  clawtilla asks the service for what is new since the inbox's cursor -- the push is a wake-up, never the record.  The cursor moves only once every arrival of that poll is in the store; one the store refused (a busy or full disk) keeps it where it was, so the next poll brings that arrival back and the dedupe skips the rest (since 0.96.0, VENTURE #756: before, the cursor moved past it and the mail was never seen).
 2. Each arrival is recorded in =<state_dir>/inbox.db= and decided once: ignored (the inbox sent it), recorded, or scheduled for =received + wake_delay_minutes=.  The first sighting decides; a push and a poll reporting the same message are one arrival.
 3. When the time comes, clawtilla asks the *mail service* whether the message is still unread.  Read anywhere -- the agent's own ~clawtilla_inbox_read~, a person in webmail, another client -- and nothing happens.  Unread, and one notice goes to the agent.
 4. A service that does not answer is asked again (a minute, then two), and on the third failure the agent is woken anyway, told the read state could not be confirmed.  "It did not say" is never taken for "it was read".

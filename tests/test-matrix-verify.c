@@ -2321,6 +2321,44 @@ test_escape_by_class(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * matrix.verify.status reads on a worker, and its GTask was made with
+ * whatever context was thread-default (VENTURE #774).  The daemon's
+ * context is iterated here with another one pushed, as an embedder's
+ * may be.  A guard, not a reproduction: today the IPC handler runs inside
+ * GInputStream's GTask callback, which pushes the daemon's context, so
+ * the answer came by luck -- the shape AGENTS.md says is not a plan.
+ */
+static void
+test_status_answers_with_nothing_pushed(void)
+{
+	Fixture fixture = { 0 };
+	IpcAnswer answer = { FALSE, NULL, NULL };
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(GMainContext) elsewhere = g_main_context_new();
+	guint spun;
+
+	fixture_setup(&fixture);
+
+	client = socket_request(&fixture, "matrix.verify.status",
+		"{\"agent\":\"chief\"}", &answer);
+
+	/* An embedder's thread-default: a context nobody iterates. */
+	g_main_context_push_thread_default(elsewhere);
+	for (spun = 0; spun < 3000 && !answer.done; spun++) {
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+	g_main_context_pop_thread_default(elsewhere);
+
+	g_assert_true(answer.done);
+	g_assert_no_error(answer.error);
+	g_clear_pointer(&answer.reply, json_node_unref);
+
+	g_clear_object(&client);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2332,6 +2370,8 @@ main(int argc, char *argv[])
 	previous_handler = g_log_set_default_handler(capture_handler, NULL);
 	previous_data = NULL;
 
+	g_test_add_func("/matrix-verify/status-answers-with-nothing-pushed",
+		test_status_answers_with_nothing_pushed);
 	g_test_add_func("/matrix-verify/card-shows-the-emoji",
 		test_card_shows_the_emoji);
 	g_test_add_func("/matrix-verify/peer-strings-stay-escaped",

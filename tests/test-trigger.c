@@ -1619,11 +1619,160 @@ test_replay_snapshot_and_reservation_survive_reopen(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * Refusals are not deliveries (VENTURE #784).  Sixty requests that did
+ * not authenticate held the trigger at 429 for its real sender, because
+ * the rate counted every receipt.  And they are kept to a minute's
+ * limit's worth, since nothing else bounds them now.
+ */
+/* A trigger loaded broken warns at load; that warning is the point. */
+static gboolean
+not_fatal_at_load(const gchar *domain, GLogLevelFlags level,
+                  const gchar *message, gpointer user_data)
+{
+    (void)domain;
+    (void)message;
+    (void)user_data;
+
+    return (level & G_LOG_LEVEL_WARNING) == 0;
+}
+
+static void
+test_refusals_do_not_count_against_the_rate(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTriggerEvent) event = filled_event();
+    g_autoptr(GPtrArray) rows = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+
+    for (i = 0; i < CLAWT_TRIGGER_REFUSALS_KEPT + 20; i++)
+        clawt_trigger_store_record(fixture.store, "t", NULL,
+                                   CLAWT_DELIVERY_REFUSED,
+                                   "it did not authenticate", NULL);
+
+    g_assert_cmpuint(clawt_trigger_store_recent_count(fixture.store, "t", 60),
+                     ==, 0);
+    rows = clawt_trigger_store_list_deliveries(fixture.store, "t", 1000);
+    g_assert_cmpuint(rows->len, ==, CLAWT_TRIGGER_REFUSALS_KEPT);
+
+    clawt_trigger_store_record(fixture.store, "t", event,
+                               CLAWT_DELIVERY_IGNORED, "not wanted", NULL);
+    g_assert_cmpuint(clawt_trigger_store_recent_count(fixture.store, "t", 60),
+                     ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A fan-out's reservations that a stopped daemon never settled are
+ * settled when the store opens again (VENTURE #780).  They held
+ * max_pending slots for the seven days until the prune, and the
+ * startup cleanup, which matches on a task, could not see them.
+ *
+ * A batch that got no task never ran, so its delivery is let go and the
+ * sender's retry is taken.  One where a recipient got a task did run,
+ * so its delivery is kept and the retry is still a duplicate.
+ */
+static void
+test_interrupted_reservations_are_settled_on_open(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTriggerEvent) event = filled_event();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_auto(GStrv) unrun = NULL;
+    g_auto(GStrv) started = NULL;
+    g_auto(GStrv) retried = NULL;
+    const gchar *recipients[] = { "alpha", "beta", NULL };
+
+    fixture_setup(&fixture);
+    unrun = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                            "delivery-780", recipients, 8,
+                                            &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(unrun);
+    started = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                              "delivery-781", recipients, 8,
+                                              &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(started);
+
+    /* The second batch's beta got a task before the daemon died. */
+    g_assert_true(clawt_trigger_store_finish_replay(fixture.store, "t",
+                                                    started[1], "task-9",
+                                                    "agent beta: queued",
+                                                    &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
+                     ==, 4);
+
+    path = g_build_filename(fixture.dir, "triggers.db", NULL);
+    g_clear_object(&fixture.store);
+    fixture.store = clawt_trigger_store_new(path, &error);
+    g_assert_no_error(error);
+
+    /* Only beta's real run still holds a slot. */
+    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
+                     ==, 1);
+
+    /* Nothing ran: the retry is taken. */
+    g_assert_false(clawt_trigger_store_seen_delivery(fixture.store, "t",
+                                                     "delivery-780"));
+    retried = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                              "delivery-780", recipients, 8,
+                                              &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(retried);
+
+    /* Something ran: still a duplicate. */
+    g_assert_true(clawt_trigger_store_seen_delivery(fixture.store, "t",
+                                                    "delivery-781"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A trigger naming more agents than max_pending can never run, since a
+ * run takes a slot for each at once (VENTURE #829).  It is a
+ * configuration error, not a 429 on every delivery.
+ */
+static void
+test_more_agents_than_max_pending_is_refused(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtTrigger *trigger;
+
+    g_test_log_set_fatal_handler(not_fatal_at_load, NULL);
+    config = config_with("  - id: wide\n    agent: builder\n"
+                         "    agents: [a, b, c]\n    max_pending: 2\n"
+                         "    instructions: 'Go'\n");
+    g_test_log_set_fatal_handler(NULL, NULL);
+    trigger = clawt_config_get_trigger(config, "wide");
+    g_assert_nonnull(trigger);
+    g_assert_false(clawt_trigger_validate(trigger, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(error->message, "max_pending is 2"));
+    g_clear_error(&error);
+
+    clawt_trigger_set_int(trigger, "max_pending", 4);
+    g_assert_true(clawt_trigger_validate(trigger, &error));
+    g_assert_no_error(error);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/trigger/replay-store", test_replay_snapshot_and_reservation_survive_reopen);
+    g_test_add_func("/trigger/refusals-do-not-count",
+                    test_refusals_do_not_count_against_the_rate);
+    g_test_add_func("/trigger/interrupted-reservations-settled",
+                    test_interrupted_reservations_are_settled_on_open);
+    g_test_add_func("/trigger/more-agents-than-max-pending",
+                    test_more_agents_than_max_pending_is_refused);
 
     g_test_add_func("/trigger/secure-equals",
                     test_secure_equals_answers_like_a_comparison);

@@ -12,6 +12,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-host-computer.h"
+#include "computer/clawt-exec-output.h"
 #include "computer/clawt-observable.h"
 #include "computer/clawt-screen.h"
 #include "mcp/clawt-mcp-socket.h"
@@ -693,7 +694,13 @@ typedef struct {
     gint         fd;
     gboolean     eof;
     gint         read_errno;
-    GString     *text;
+
+    /*
+     * Bounded as it is read (VENTURE #786).  It was a GString cut to
+     * CLAWT_COMPUTER_MAX_OUTPUT_BYTES after the command ended, so `yes`
+     * grew the daemon until it ran out of memory.
+     */
+    ClawtExecOutput *text;
     GSource     *source;
     const gchar *which;
 } ExecPipe;
@@ -758,15 +765,8 @@ host_exec_exit_code(gint wait_status)
 static void
 host_exec_clear_text(ExecWait *wait)
 {
-    if (wait->out.text != NULL) {
-        g_string_free(wait->out.text, TRUE);
-        wait->out.text = NULL;
-    }
-
-    if (wait->err.text != NULL) {
-        g_string_free(wait->err.text, TRUE);
-        wait->err.text = NULL;
-    }
+    g_clear_pointer(&wait->out.text, clawt_exec_output_free);
+    g_clear_pointer(&wait->err.text, clawt_exec_output_free);
 }
 
 /*
@@ -1091,7 +1091,7 @@ host_exec_on_pipe(gint fd, GIOCondition condition, gpointer user_data)
         n = read(fd, buffer, sizeof(buffer));
 
         if (n > 0) {
-            g_string_append_len(pipe->text, buffer, n);
+            clawt_exec_output_append(pipe->text, buffer, (gsize)n);
             continue;
         }
 
@@ -1307,37 +1307,6 @@ host_exec_finish_wait(ExecWait *wait, GCancellable *cancellable,
     g_clear_pointer(&wait->loop, g_main_loop_unref);
 }
 
-static gchar *
-host_exec_steal_utf8(const gchar *which, GString **text, GError **error)
-{
-    const gchar *bad = NULL;
-    gchar *str;
-    gsize len;
-
-    if (text == NULL || *text == NULL)
-        return g_strdup("");
-
-    len = (*text)->len;
-    str = g_string_free(*text, FALSE);
-    *text = NULL;
-
-    /*
-     * The length, not -1.  An interior NUL is not valid UTF-8 of this
-     * many bytes, and g_utf8_validate(-1) would stop at the first one
-     * and call the prefix valid.
-     */
-    if (!g_utf8_validate_len(str, len, &bad)) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    "Invalid UTF-8 in child %s at offset %" G_GSIZE_FORMAT,
-                    which,
-                    (gsize)(bad != NULL ? (bad - str) : 0));
-        g_free(str);
-        return NULL;
-    }
-
-    return str;
-}
-
 /*
  * Parent side of the group, then wait on a private context.
  *
@@ -1501,12 +1470,16 @@ mount_is_read_only(ClawtComputer *computer, const gchar *path)
     GPtrArray *mounts = clawt_computer_get_mounts(computer);
     g_autofree gchar *resolved = clawt_canonicalize_missing(path);
     gboolean read_only = FALSE;
+    gsize best = 0;
+    gboolean found = FALSE;
     guint i;
 
     for (i = 0; mounts != NULL && i < mounts->len; i++) {
         ClawtMount *mount = g_ptr_array_index(mounts, i);
         g_autofree gchar *source =
             clawt_canonicalize_missing(clawt_mount_get_source(mount));
+        gboolean ro = (clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RO);
+        gsize length;
 
         if (source == NULL || !clawt_path_is_within(resolved, source))
             continue;
@@ -1514,9 +1487,19 @@ mount_is_read_only(ClawtComputer *computer, const gchar *path)
         /*
          * The most specific grant wins, so a read-write mount nested
          * inside a read-only one -- which is how the exchange gives an
-         * agent its own directory -- still permits writing.
+         * agent its own directory -- still permits writing, and a
+         * read-only one nested inside a read-write one forbids it.  It
+         * used to be whichever matched *last*, which is the declaration
+         * order: `[{~/proj/keys ro}, {~/proj rw}]` left the keys
+         * writable to put_file (VENTURE #788).  On a tie, read-only.
          */
-        read_only = (clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RO);
+        length = strlen(source);
+
+        if (!found || length > best || (length == best && ro)) {
+            found = TRUE;
+            best = length;
+            read_only = ro;
+        }
     }
 
     return read_only;
@@ -1650,8 +1633,6 @@ host_exec_full(ClawtComputer        *computer,
     g_auto(GStrv) environment = NULL;
     g_auto(GStrv) boxed = NULL;
     g_autofree gchar *cwd = NULL;
-    g_autofree gchar *stdout_text = NULL;
-    g_autofree gchar *stderr_text = NULL;
     g_autofree gchar *bounded_stdout = NULL;
     g_autofree gchar *bounded_stderr = NULL;
     ExecWait wait;
@@ -1710,15 +1691,51 @@ host_exec_full(ClawtComputer        *computer,
     boxed = clawt_sandbox_wrap_environment(
         self->sandbox, (const gchar * const *)environment);
 
-    if (working_dir != NULL) {
-        cwd = clawt_expand_path(working_dir);
+    /*
+     * The working directory is the root unless the call names another
+     * (VENTURE #751).  With none named it used to be the daemon's own --
+     * $HOME under systemd --user -- so `cat .netrc`, which has no slash
+     * for the argument check to look at, read the operator's file under
+     * `confine: workspace`.  docs/computers.org said it was pinned to the
+     * root; now it is.  A relative directory is the root's too, as a
+     * relative argument is (clawt_sandbox_path_is_allowed()).
+     */
+    {
+        const gchar *root = clawt_sandbox_get_root(self->sandbox);
 
-        if (!clawt_sandbox_path_is_allowed(self->sandbox, cwd)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
-                        "'%s' is outside what this agent may reach",
-                        cwd);
-            return NULL;
-        }
+        if (working_dir == NULL)
+            cwd = g_strdup(root);
+        else if (root != NULL && working_dir[0] != '/' &&
+                 working_dir[0] != '~')
+            cwd = g_build_filename(root, working_dir, NULL);
+        else
+            cwd = clawt_expand_path(working_dir);
+    }
+
+    if (cwd != NULL && !clawt_sandbox_path_is_allowed(self->sandbox, cwd)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                    "'%s' is outside what this agent may reach",
+                    cwd);
+        return NULL;
+    }
+
+    /*
+     * A root that is not there is refused, not swapped for the daemon's
+     * own directory: that is the hole this closes.  Unconfined, there is
+     * nothing to close -- the command may go anywhere -- so a workspace
+     * not made yet leaves it where the daemon is, as before.
+     */
+    if (cwd != NULL && working_dir == NULL &&
+        !g_file_test(cwd, G_FILE_TEST_IS_DIR) &&
+        clawt_sandbox_get_mode(self->sandbox) == CLAWT_CONFINE_NONE)
+        g_clear_pointer(&cwd, g_free);
+
+    if (cwd != NULL && working_dir == NULL &&
+        !g_file_test(cwd, G_FILE_TEST_IS_DIR)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_EXEC,
+                    "this agent's working directory '%s' does not exist, so "
+                    "the command was not run anywhere else instead", cwd);
+        return NULL;
     }
 
     memset(&wait, 0, sizeof(wait));
@@ -1731,8 +1748,8 @@ host_exec_full(ClawtComputer        *computer,
     wait.err.wait = &wait;
     wait.out.which = "stdout";
     wait.err.which = "stderr";
-    wait.out.text = g_string_new(NULL);
-    wait.err.text = g_string_new(NULL);
+    wait.out.text = clawt_exec_output_new(CLAWT_COMPUTER_MAX_OUTPUT_BYTES);
+    wait.err.text = clawt_exec_output_new(CLAWT_COMPUTER_MAX_OUTPUT_BYTES);
 
     /*
      * stdin from /dev/null, the same as GSubprocess with neither
@@ -1828,25 +1845,22 @@ host_exec_full(ClawtComputer        *computer,
         return NULL;
     }
 
-    stdout_text = host_exec_steal_utf8("stdout", &wait.out.text, error);
+    bounded_stdout = clawt_exec_output_finish(
+        g_steal_pointer(&wait.out.text), "stdout", &truncated, error);
 
-    if (stdout_text == NULL) {
+    if (bounded_stdout == NULL) {
         host_exec_clear_text(&wait);
         g_main_context_unref(wait.context);
         return NULL;
     }
 
-    stderr_text = host_exec_steal_utf8("stderr", &wait.err.text, error);
+    bounded_stderr = clawt_exec_output_finish(
+        g_steal_pointer(&wait.err.text), "stderr", &stderr_truncated, error);
 
-    if (stderr_text == NULL) {
+    if (bounded_stderr == NULL) {
         g_main_context_unref(wait.context);
         return NULL;
     }
-
-    bounded_stdout = clawt_computer_truncate_output(
-        stdout_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &truncated);
-    bounded_stderr = clawt_computer_truncate_output(
-        stderr_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &stderr_truncated);
 
     result = clawt_exec_result_new(host_exec_exit_code(wait.wait_status),
                                    bounded_stdout, bounded_stderr);

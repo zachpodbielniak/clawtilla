@@ -634,6 +634,13 @@ credentials:
   ~STRIPE_KEY=~ (anchored, so "bypass" and "keyboard" are not keys).
   =tests/test-redaction.c= asserts both the catches and the lines left
   untouched
+- the text is made valid UTF-8 before any pattern runs (VENTURE #742): a
+  stray byte made GRegex refuse the whole subject, the replacement came
+  back NULL, and the line was kept as it was -- so a libreclaw log line
+  with one bad byte carried its bearer key unredacted to the log ring and
+  every client.  The byte becomes U+FFFD.  A pattern that still cannot
+  run over a text replaces the whole text with a note saying it could not
+  be checked, rather than keeping what it could not check
 - a credential the integration's own type table declares --- a Matrix
   ~access_token~, an email ~password~ --- is *required* at the point the
   credential file would be written, whether the integration is an inline
@@ -1823,7 +1830,12 @@ component with ~O_NOFOLLOW~ from that directory fd, and ~fstat~ or
 ~fdopendir~ the final fd.  A symlink is refused ("a condition does not
 follow links"), including one swapped in after the workspace fd is
 open and before the component walk.  The walk never sees the names
-inside the link's target.
+inside the link's target.  Every component is opened with
+~O_NONBLOCK~, and a final component that is neither a regular file nor
+a directory -- a FIFO, a socket, a device -- is refused before anything
+reads it: an ~open()~ of a FIFO waits for a writer, and the probe runs
+on the daemon's main loop, so a ~mkfifo~ in a workspace once hung the
+whole daemon.
 
 ~tools.manage_fleet~ is off by default: an agent that can create agents
 can create agents that create agents, and the hop limit does not apply to

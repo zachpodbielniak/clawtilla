@@ -101,6 +101,15 @@ struct _ClawtClient {
      */
     gboolean subscribe_wanted;
     guint64  cursor;
+
+    /*
+     * The event bus @cursor came from (VENTURE #749).  Cursors count from
+     * 1 again when the daemon restarts, so a cursor alone made a client
+     * holding 5000 look resumed against a fresh daemon at 10.  Sent with
+     * each subscribe; a reply naming another epoch means this client did
+     * not resume, and its cursor starts again from the new daemon's.
+     */
+    gchar   *epoch;
     guint    request_serial;
 
     /*
@@ -995,6 +1004,75 @@ schedule_reconnect(ClawtClient *self)
     g_source_attach(self->reconnect_source,
                     (self->context != NULL) ? self->context
                                             : g_main_context_default());
+}
+
+/*
+ * Reads what a subscribe reply says about the stream, and keeps the
+ * epoch and cursor it names.
+ *
+ * Returns: whether this client resumed without a gap
+ */
+static gboolean
+adopt_subscribe_reply(ClawtClient *self, JsonObject *object)
+{
+    gboolean resumed;
+    const gchar *epoch;
+
+    /*
+     * Absent means resumed: a daemon too old to say has not lost
+     * anything, and reporting a gap it never had would send a client
+     * refetching history on every subscribe.
+     */
+    resumed = (object != NULL && json_object_has_member(object, "resumed"))
+              ? json_object_get_boolean_member(object, "resumed")
+              : TRUE;
+
+    epoch = (object != NULL)
+        ? json_object_get_string_member_with_default(object, "epoch", NULL)
+        : NULL;
+
+    if (epoch == NULL)
+        return resumed;
+
+    /*
+     * Another daemon than the one our cursor came from, whatever it said
+     * about resuming: an older daemon that does not read the epoch we
+     * sent compared cursors only, and a cursor from a previous run can
+     * look current to it.  Our cursor is the new daemon's from here.
+     */
+    if (self->epoch != NULL && g_strcmp0(self->epoch, epoch) != 0)
+        resumed = FALSE;
+
+    if (g_strcmp0(self->epoch, epoch) != 0) {
+        g_free(self->epoch);
+        self->epoch = g_strdup(epoch);
+
+        if (json_object_has_member(object, "cursor"))
+            self->cursor =
+                (guint64)json_object_get_int_member(object, "cursor");
+    }
+
+    return resumed;
+}
+
+/* The subscribe payload: the cursor, and the epoch it came from. */
+static JsonNode *
+build_subscribe_payload(ClawtClient *self, guint64 cursor)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "cursor");
+    json_builder_add_int_value(builder, (gint64)cursor);
+
+    if (self->epoch != NULL) {
+        json_builder_set_member_name(builder, "epoch");
+        json_builder_add_string_value(builder, self->epoch);
+    }
+
+    json_builder_end_object(builder);
+
+    return json_builder_get_root(builder);
 }
 
 static gboolean
@@ -2225,17 +2303,14 @@ clawt_client_subscribe(ClawtClient  *self,
                        gboolean     *out_resumed,
                        GError      **error)
 {
-    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(JsonNode) payload = NULL;
     g_autoptr(JsonNode) reply = NULL;
     JsonObject *object;
+    gboolean resumed;
 
     g_return_val_if_fail(CLAWT_IS_CLIENT(self), FALSE);
 
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "cursor");
-    json_builder_add_int_value(builder, (gint64)cursor);
-    json_builder_end_object(builder);
+    payload = build_subscribe_payload(self, cursor);
 
     /*
      * Recorded before the request, not after it.  Asking for the event
@@ -2246,17 +2321,17 @@ clawt_client_subscribe(ClawtClient  *self,
     self->subscribe_wanted = TRUE;
 
     reply = clawt_client_request(self, "control.subscribe",
-                                 json_builder_get_root(builder), error);
+                                 g_steal_pointer(&payload), error);
 
     if (reply == NULL)
         return FALSE;
 
-    object = json_node_get_object(reply);
+    object = JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply)
+                                           : NULL;
+    resumed = adopt_subscribe_reply(self, object);
 
     if (out_resumed != NULL)
-        *out_resumed = json_object_has_member(object, "resumed")
-                       ? json_object_get_boolean_member(object, "resumed")
-                       : TRUE;
+        *out_resumed = resumed;
 
     return TRUE;
 }
@@ -2292,16 +2367,9 @@ on_subscribe_finished(GObject *source, GAsyncResult *result,
         return;
     }
 
-    object = json_node_get_object(reply);
-
-    /*
-     * Absent means resumed: a daemon too old to say has not lost
-     * anything, and reporting a gap it never had would send a client
-     * refetching history on every subscribe.
-     */
-    resumed = (object != NULL && json_object_has_member(object, "resumed"))
-              ? json_object_get_boolean_member(object, "resumed")
-              : TRUE;
+    object = JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply)
+                                           : NULL;
+    resumed = adopt_subscribe_reply(self, object);
 
     g_task_return_boolean(task, resumed);
 }
@@ -2314,24 +2382,21 @@ clawt_client_subscribe_async(ClawtClient         *self,
                              gpointer             user_data)
 {
     g_autoptr(GTask) task = NULL;
-    g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(JsonNode) payload = NULL;
 
     g_return_if_fail(CLAWT_IS_CLIENT(self));
 
     task = g_task_new(self, cancellable, callback, user_data);
     g_task_set_source_tag(task, clawt_client_subscribe_async);
 
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "cursor");
-    json_builder_add_int_value(builder, (gint64)cursor);
-    json_builder_end_object(builder);
+    payload = build_subscribe_payload(self, cursor);
 
     self->subscribe_wanted = TRUE;
 
     clawt_client_request_async(self, "control.subscribe",
-                               json_builder_get_root(builder), cancellable,
-                               on_subscribe_finished, g_steal_pointer(&task));
+                               g_steal_pointer(&payload),
+                               cancellable, on_subscribe_finished,
+                               g_steal_pointer(&task));
 }
 
 gboolean
@@ -2408,6 +2473,7 @@ clawt_client_finalize(GObject *object)
     g_free(self->pair_name);
     g_free(self->device_id);
     g_free(self->tls_pin);
+    g_free(self->epoch);
     if (self->hello_destroy != NULL && self->hello_data != NULL)
         self->hello_destroy(self->hello_data);
 

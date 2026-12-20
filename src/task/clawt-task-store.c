@@ -679,9 +679,24 @@ db_load_live(ClawtTaskStore  *self,
      * fan-out creates several tasks in one: the order they were made is
      * what "oldest first" means.
      */
+    /*
+     * And every ancestor of a task still open, however long ago it
+     * finished.  Only the last day's finished tasks were read, so a live
+     * child under a parent that finished before that came back with a
+     * parent the manager did not have: the cancel cascade and the tree's
+     * depth stopped at it, and its settle notice went nowhere (VENTURE
+     * #829).
+     */
     if (sqlite3_prepare_v2(self->db,
+            "WITH RECURSIVE up(id) AS ("
+            "  SELECT parent_id FROM tasks"
+            "   WHERE finished_at = 0 AND parent_id IS NOT NULL"
+            "  UNION"
+            "  SELECT t.parent_id FROM tasks t JOIN up u ON t.id = u.id"
+            "   WHERE t.parent_id IS NOT NULL) "
             "SELECT id, data FROM tasks "
-            "WHERE finished_at = 0 OR finished_at >= ? "
+            "WHERE finished_at = 0 OR finished_at >= ?1 "
+            "   OR id IN (SELECT id FROM up) "
             "ORDER BY created_at ASC, rowid ASC", -1, &stmt,
             NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "reading the live tasks");
@@ -818,6 +833,26 @@ db_journal(ClawtTaskStore  *self,
     return json_builder_get_root(builder);
 }
 
+/*
+ * The prune deletes these, in this order, for the tasks in temp.pruned:
+ * everything that names a task before the task itself.  The mirror's
+ * outbox, its note references and held deliveries were left behind
+ * (VENTURE #829), and a held delivery or a comment reference for a task
+ * that no longer exists is a row nothing will ever read.
+ */
+static const gchar *const PRUNE_DEPENDENTS[] = {
+    "DELETE FROM task_journal WHERE task_id IN (SELECT id FROM temp.pruned)",
+    "DELETE FROM task_notes WHERE task_id IN (SELECT id FROM temp.pruned)",
+    "DELETE FROM task_links WHERE blocker IN (SELECT id FROM temp.pruned)"
+    " OR blocked IN (SELECT id FROM temp.pruned)",
+    "DELETE FROM held_deliveries WHERE task_id IN"
+    " (SELECT id FROM temp.pruned)",
+    "DELETE FROM venture_outbox WHERE task_id IN (SELECT id FROM temp.pruned)",
+    "DELETE FROM venture_note_refs WHERE task_id IN"
+    " (SELECT id FROM temp.pruned)",
+    "DELETE FROM tasks WHERE id IN (SELECT id FROM temp.pruned)",
+};
+
 static guint
 db_prune(ClawtTaskStore  *self,
                        gint64           finished_before,
@@ -825,67 +860,59 @@ db_prune(ClawtTaskStore  *self,
 {
     sqlite3_stmt *stmt = NULL;
     guint removed = 0;
+    guint i;
 
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    if (!exec(self, "CREATE TEMP TABLE IF NOT EXISTS pruned "
+                    "(id TEXT PRIMARY KEY)", error))
+        return 0;
 
     if (!exec(self, "BEGIN IMMEDIATE", error))
         return 0;
 
-    /* The journals and notes first, while the rows that name them exist. */
-    if (sqlite3_prepare_v2(self->db,
-            "DELETE FROM task_journal WHERE task_id IN ("
-            "  SELECT id FROM tasks WHERE finished_at > 0 "
-            "  AND finished_at < ?)", -1, &stmt, NULL) != SQLITE_OK ||
-        (sqlite3_bind_int64(stmt, 1, finished_before),
-         sqlite3_step(stmt) != SQLITE_DONE)) {
-        set_sqlite_error(error, self->db, "pruning task journals");
+    if (!exec(self, "DELETE FROM temp.pruned", error))
         goto fail;
-    }
 
-    g_clear_pointer(&stmt, sqlite3_finalize);
-
+    /*
+     * Which tasks go: finished before the cutoff, and not an ancestor of
+     * a task that stays.  A finished parent pruned under a live child
+     * left the child naming a parent nobody could read, so the cancel
+     * cascade, the tree's depth and the settle notice found nothing
+     * above it (VENTURE #829).  A tree goes when all of it is old.
+     */
     if (sqlite3_prepare_v2(self->db,
-            "DELETE FROM task_notes WHERE task_id IN ("
-            "  SELECT id FROM tasks WHERE finished_at > 0 "
-            "  AND finished_at < ?)", -1, &stmt, NULL) != SQLITE_OK ||
-        (sqlite3_bind_int64(stmt, 1, finished_before),
-         sqlite3_step(stmt) != SQLITE_DONE)) {
-        set_sqlite_error(error, self->db, "pruning task notes");
-        goto fail;
-    }
-
-    g_clear_pointer(&stmt, sqlite3_finalize);
-
-    /* Links and held deliveries that name a task about to go. */
-    if (sqlite3_prepare_v2(self->db,
-            "DELETE FROM task_links WHERE blocker IN ("
-            "  SELECT id FROM tasks WHERE finished_at > 0 AND finished_at < ?)"
-            " OR blocked IN ("
-            "  SELECT id FROM tasks WHERE finished_at > 0 AND finished_at < ?)",
-            -1, &stmt, NULL) != SQLITE_OK ||
-        (sqlite3_bind_int64(stmt, 1, finished_before),
-         sqlite3_bind_int64(stmt, 2, finished_before),
-         sqlite3_step(stmt) != SQLITE_DONE)) {
-        set_sqlite_error(error, self->db, "pruning task links");
-        goto fail;
-    }
-
-    g_clear_pointer(&stmt, sqlite3_finalize);
-
-    if (sqlite3_prepare_v2(self->db,
-            "DELETE FROM tasks WHERE finished_at > 0 AND finished_at < ?",
+            "INSERT INTO temp.pruned (id) "
+            "SELECT id FROM tasks WHERE finished_at > 0 AND finished_at < ?1 "
+            "AND id NOT IN ("
+            "  WITH RECURSIVE kept(id) AS ("
+            "    SELECT parent_id FROM tasks"
+            "     WHERE (finished_at = 0 OR finished_at >= ?1)"
+            "       AND parent_id IS NOT NULL"
+            "    UNION"
+            "    SELECT t.parent_id FROM tasks t JOIN kept k ON t.id = k.id"
+            "     WHERE t.parent_id IS NOT NULL)"
+            "  SELECT id FROM kept)",
             -1, &stmt, NULL) != SQLITE_OK ||
         (sqlite3_bind_int64(stmt, 1, finished_before),
          sqlite3_step(stmt) != SQLITE_DONE)) {
-        set_sqlite_error(error, self->db, "pruning tasks");
+        set_sqlite_error(error, self->db, "choosing the tasks to prune");
         goto fail;
     }
 
+    g_clear_pointer(&stmt, sqlite3_finalize);
+
+    for (i = 0; i < G_N_ELEMENTS(PRUNE_DEPENDENTS); i++) {
+        if (!exec(self, PRUNE_DEPENDENTS[i], error))
+            goto fail;
+    }
+
+    /* The last statement is the tasks themselves. */
     removed = (guint)sqlite3_changes(self->db);
-    g_clear_pointer(&stmt, sqlite3_finalize);
 
-    if (!exec(self, "COMMIT", error))
-        return 0;
+    if (!exec(self, "DELETE FROM temp.pruned", error) ||
+        !exec(self, "COMMIT", error))
+        goto fail;
 
     return removed;
 
@@ -2348,6 +2375,21 @@ run_load_caches(ClawtTaskStore *self, gpointer args, GError **error)
 
     if ((stmt = prepare(self, "SELECT MAX(id) FROM task_notes"))) {
         if (sqlite3_step(stmt) == SQLITE_ROW)
+            c->next_note_id = sqlite3_column_int64(stmt, 0) + 1;
+        sqlite3_finalize(stmt);
+    }
+
+    /*
+     * And never below the highest id ever handed out.  The table is
+     * AUTOINCREMENT, so sqlite_sequence remembers it after the notes that
+     * held it are pruned; MAX(id) alone gave a pruned note's id to the
+     * next note, and the VENTURE mirror, keyed on note ids, took the new
+     * note for one already posted (VENTURE #829).
+     */
+    if ((stmt = prepare(self, "SELECT seq FROM sqlite_sequence "
+                              "WHERE name = 'task_notes'"))) {
+        if (sqlite3_step(stmt) == SQLITE_ROW &&
+            sqlite3_column_int64(stmt, 0) + 1 > c->next_note_id)
             c->next_note_id = sqlite3_column_int64(stmt, 0) + 1;
         sqlite3_finalize(stmt);
     }

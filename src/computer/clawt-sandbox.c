@@ -94,8 +94,25 @@ G_DEFINE_FINAL_TYPE(ClawtSandbox, clawt_sandbox, G_TYPE_OBJECT)
 static gchar *
 sandbox_normalize(ClawtSandbox *self, const gchar *path)
 {
-    if (!self->remote)
+    /*
+     * A relative path here is relative to the root, as it is over there:
+     * a command runs with the root as its working directory (VENTURE
+     * #751).  Resolved against the daemon's own cwd -- the operator's home
+     * under systemd --user -- a relative argument was judged as a path
+     * the command would never open, in either direction.  The root
+     * itself is never joined to itself.
+     */
+    if (!self->remote) {
+        if (path != NULL && path != self->root && path[0] != '/' &&
+            path[0] != '~' && self->root != NULL) {
+            g_autofree gchar *joined = g_build_filename(self->root, path,
+                                                        NULL);
+
+            return clawt_canonicalize_missing(joined);
+        }
+
         return clawt_canonicalize_missing(path);
+    }
 
     /*
      * A relative path is relative to the remote working directory, which
@@ -293,6 +310,29 @@ clawt_sandbox_add_mount_path(ClawtSandbox *self, const gchar *path,
 
     if (path == NULL)
         return;
+
+    /*
+     * One entry per path (VENTURE #829): the host backend adds its mounts
+     * at every start, and each start used to append them again, so a
+     * long-lived computer's box carried every mount once per start.  A
+     * second add of the same path takes the newer mode.
+     */
+    {
+        g_autofree gchar *normal = g_atomic_int_get(&self->pending)
+            ? g_strdup(path) : sandbox_normalize(self, path);
+        guint i;
+
+        for (i = 0; i < self->mount_paths->len; i++) {
+            if (g_strcmp0(g_ptr_array_index(self->mount_paths, i),
+                          normal) != 0)
+                continue;
+
+            if (i < self->mount_writable->len)
+                g_array_index(self->mount_writable, gboolean, i) = writable;
+
+            return;
+        }
+    }
 
     store_path(self, self->mount_paths, path);
     g_array_append_val(self->mount_writable, writable);
@@ -866,6 +906,80 @@ clawt_sandbox_path_is_allowed(ClawtSandbox *self, const gchar *path)
     return FALSE;
 }
 
+const gchar *
+clawt_sandbox_get_root(ClawtSandbox *self)
+{
+    g_return_val_if_fail(CLAWT_IS_SANDBOX(self), NULL);
+
+    ensure_resolved(self);
+
+    return self->root;
+}
+
+gboolean
+clawt_sandbox_path_grant(ClawtSandbox *self,
+                         const gchar  *path,
+                         gboolean     *out_writable)
+{
+    g_autofree gchar *resolved = NULL;
+    gsize best = 0;
+    gboolean found = FALSE;
+    gboolean writable = FALSE;
+    guint i;
+
+    if (out_writable != NULL)
+        *out_writable = FALSE;
+
+    g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
+
+    ensure_resolved(self);
+
+    if (path == NULL || self->mode == CLAWT_CONFINE_NONE)
+        return FALSE;
+
+    if (!clawt_sandbox_path_is_allowed(self, path))
+        return FALSE;
+
+    resolved = sandbox_normalize(self, path);
+
+/*
+ * The longest grant containing the path is the one that decides its
+ * mode, as bwrap applies them general to specific; on a tie, read-only.
+ */
+#define CONSIDER(grant, grant_writable)                                     \
+    do {                                                                    \
+        const gchar *g_ = (grant);                                          \
+        gsize len_ = (g_ != NULL) ? strlen(g_) : 0;                         \
+                                                                            \
+        if (g_ != NULL && clawt_path_is_within(resolved, g_) &&             \
+            (!found || len_ > best ||                                       \
+             (len_ == best && !(grant_writable)))) {                        \
+            found = TRUE;                                                   \
+            best = len_;                                                    \
+            writable = (grant_writable);                                    \
+        }                                                                   \
+    } while (0)
+
+    CONSIDER(self->root, TRUE);
+
+    for (i = 0; i < self->mount_paths->len; i++)
+        CONSIDER(g_ptr_array_index(self->mount_paths, i),
+                 i < self->mount_writable->len &&
+                 g_array_index(self->mount_writable, gboolean, i));
+
+    if (self->mode != CLAWT_CONFINE_WORKSPACE) {
+        for (i = 0; i < self->allow_paths->len; i++)
+            CONSIDER(g_ptr_array_index(self->allow_paths, i), TRUE);
+    }
+
+#undef CONSIDER
+
+    if (out_writable != NULL)
+        *out_writable = writable;
+
+    return found;
+}
+
 /*
  * Whether an argument looks like a path worth checking.
  *
@@ -880,9 +994,17 @@ argument_looks_like_a_path(const gchar *argument)
     if (argument == NULL || *argument == '\0')
         return FALSE;
 
-    /* Options are not paths, though "--file=/etc/x" contains one. */
-    if (argument[0] == '-' && strchr(argument, '/') == NULL)
-        return FALSE;
+    /*
+     * Options are not paths, though "--file=/etc/x" contains one -- and so
+     * does "-C~" or "-C..", which name a directory with no slash in it
+     * (VENTURE #787).
+     */
+    if (argument[0] == '-')
+        return strchr(argument, '/') != NULL ||
+               strchr(argument, '~') != NULL ||
+               (argument[1] != '-' && argument[1] != '\0' &&
+                (g_strcmp0(argument + 2, "..") == 0 ||
+                 g_strcmp0(argument + 2, ".") == 0));
 
     /*
      * "." and ".." are paths with no separator in them.  Treating them as
@@ -896,21 +1018,74 @@ argument_looks_like_a_path(const gchar *argument)
     return strchr(argument, '/') != NULL || argument[0] == '~';
 }
 
-/*
- * Pulls the path out of "--option=/some/path", so the check sees the path
- * rather than the whole argument.
- */
-static const gchar *
-path_part_of(const gchar *argument)
+/* Whether a value glued to an option names a path. */
+static gboolean
+value_is_a_path(const gchar *value)
 {
-    const gchar *equals;
+    return value != NULL && *value != '\0' &&
+           (strchr(value, '/') != NULL || value[0] == '~' ||
+            g_strcmp0(value, ".") == 0 || g_strcmp0(value, "..") == 0);
+}
 
-    if (argument[0] != '-')
-        return argument;
+/*
+ * Every path an argument may name, so the check sees each of them rather
+ * than the argument whole.
+ *
+ * "--option=/some/path" names what follows the "=".  A short option may
+ * carry its value glued on -- "-C~/secret", "-o/etc/x", "-t/tmp" -- and
+ * that value used to be checked as part of the whole word, a relative
+ * path starting "-C", which was judged in bounds while the program
+ * opened ~/secret (VENTURE #787).  So the value after the option letter
+ * is a candidate too, and so is one after a short bundle of flags
+ * ("-xvf/etc/x"), up to three letters long: a longer run of letters
+ * before the slash is a value of its own ("-Iinclude/foo") and is
+ * already a candidate as the value after the first letter.
+ *
+ * Returns: (transfer container): pointers into @argument
+ */
+static GPtrArray *
+path_candidates(const gchar *argument)
+{
+    GPtrArray *out = g_ptr_array_new();
+    const gchar *equals;
+    const gchar *start;
+    const gchar *p;
+
+    if (argument[0] != '-') {
+        g_ptr_array_add(out, (gpointer)argument);
+        return out;
+    }
 
     equals = strchr(argument, '=');
 
-    return (equals != NULL) ? equals + 1 : argument;
+    if (equals != NULL && equals[1] != '\0')
+        g_ptr_array_add(out, (gpointer)(equals + 1));
+
+    if (argument[1] == '-' || argument[1] == '\0')
+        return out;
+
+    if (value_is_a_path(argument + 2))
+        g_ptr_array_add(out, (gpointer)(argument + 2));
+
+    start = NULL;
+    for (p = argument + 1; *p != '\0'; p++) {
+        if (*p == '/' || *p == '~') {
+            start = p;
+            break;
+        }
+
+        if (!g_ascii_isalpha(*p))
+            break;
+    }
+
+    if (start != NULL && start - argument > 2 && start - argument <= 4)
+        g_ptr_array_add(out, (gpointer)start);
+
+    /* Nothing recognisable: the word itself, as before. */
+    if (out->len == 0)
+        g_ptr_array_add(out, (gpointer)argument);
+
+    return out;
 }
 
 /*
@@ -1031,17 +1206,25 @@ clawt_sandbox_check_argv(ClawtSandbox        *self,
     for (i = 1; argv[i] != NULL; i++) {
         const gchar *candidate;
 
+        g_autoptr(GPtrArray) candidates = NULL;
+        guint c;
+
         if (!argument_looks_like_a_path(argv[i]))
             continue;
 
-        candidate = path_part_of(argv[i]);
+        candidates = path_candidates(argv[i]);
 
-        if (clawt_sandbox_path_is_allowed(self, candidate))
-            continue;
+        for (c = 0; c < candidates->len; c++) {
+            candidate = g_ptr_array_index(candidates, c);
 
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
-                    "'%s' is outside what this agent may reach", candidate);
-        return FALSE;
+            if (clawt_sandbox_path_is_allowed(self, candidate))
+                continue;
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                        "'%s' is outside what this agent may reach",
+                        candidate);
+            return FALSE;
+        }
     }
 
     return TRUE;
@@ -1092,6 +1275,73 @@ bwrap_path_is_visible(ClawtSandbox *self, const gchar *path)
     }
 
     return FALSE;
+}
+
+/* One bind of a box, for sorting before it is written out. */
+typedef struct {
+    gchar    *source;
+    gchar    *dest;
+    gboolean  writable;
+    guint     depth;
+    guint     order;
+} SandboxBind;
+
+static SandboxBind *
+sandbox_bind_new(const gchar *source, const gchar *dest, gboolean writable)
+{
+    SandboxBind *bind = g_new0(SandboxBind, 1);
+    const gchar *p;
+
+    bind->source = g_strdup(source);
+    bind->dest = g_strdup(dest);
+    bind->writable = writable;
+
+    /* Components, not characters: "/a/bb" is not inside "/a/b". */
+    for (p = dest; *p != '\0'; p++) {
+        if (*p == '/' && p[1] != '/' && p[1] != '\0')
+            bind->depth++;
+    }
+
+    return bind;
+}
+
+static void
+sandbox_bind_free(gpointer data)
+{
+    SandboxBind *bind = data;
+
+    g_free(bind->source);
+    g_free(bind->dest);
+    g_free(bind);
+}
+
+static gint
+sandbox_bind_compare(gconstpointer a, gconstpointer b)
+{
+    const SandboxBind *x = *(const SandboxBind * const *)a;
+    const SandboxBind *y = *(const SandboxBind * const *)b;
+
+    if (x->depth != y->depth)
+        return (x->depth < y->depth) ? -1 : 1;
+
+    /* The same place twice: read-only last, so it is the one that holds. */
+    if (g_strcmp0(x->dest, y->dest) == 0 && x->writable != y->writable)
+        return x->writable ? -1 : 1;
+
+    /* Otherwise as declared: g_ptr_array_sort() is not stable. */
+    return (x->order < y->order) ? -1 : (x->order > y->order) ? 1 : 0;
+}
+
+/* General to specific, ties in the order they were declared. */
+static void
+sandbox_binds_sort(GPtrArray *binds)
+{
+    guint i;
+
+    for (i = 0; i < binds->len; i++)
+        ((SandboxBind *)g_ptr_array_index(binds, i))->order = i;
+
+    g_ptr_array_sort(binds, sandbox_bind_compare);
 }
 
 GStrv
@@ -1242,70 +1492,92 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
         g_ptr_array_add(out, g_strdup(sandbox_runtime_dir()));
     }
 
-    if (self->root != NULL) {
-        g_autofree gchar *bound = mutated(self,
-                                          CLAWT_SANDBOX_MUTATE_WIDEN_ROOT)
-            ? g_path_get_dirname(self->root) : g_strdup(self->root);
+    /*
+     * Every bind, in one list sorted from general to specific (VENTURE
+     * #753, #788), because bwrap applies them in order and a later bind
+     * covers whatever an earlier one put beneath it.  They used to go out
+     * by kind and then in the order declared -- the root, the allowed
+     * paths, the daemon's binds, the mounts -- so `[{~/proj/keys ro},
+     * {~/proj rw}]` left the keys writable, and a read-only mount above
+     * the workspace made the workspace read-only.  Sorted by depth, a
+     * parent always comes before what is inside it; at the same path the
+     * read-only bind comes last, so it is the one that stands.
+     */
+    {
+        g_autoptr(GPtrArray) binds =
+            g_ptr_array_new_with_free_func(sandbox_bind_free);
 
-        g_ptr_array_add(out, g_strdup("--bind"));
-        g_ptr_array_add(out, g_strdup(bound));
-        g_ptr_array_add(out, g_strdup(bound));
+        if (self->root != NULL) {
+            g_autofree gchar *bound = mutated(self,
+                                              CLAWT_SANDBOX_MUTATE_WIDEN_ROOT)
+                ? g_path_get_dirname(self->root) : g_strdup(self->root);
+
+            g_ptr_array_add(binds, sandbox_bind_new(bound, bound, TRUE));
+        }
+
+        for (i = 0; i < self->allow_paths->len; i++) {
+            const gchar *path = g_ptr_array_index(self->allow_paths, i);
+
+            g_ptr_array_add(binds, sandbox_bind_new(path, path, TRUE));
+        }
+
+        /*
+         * Each path bound somewhere else: a mount of a path beneath one
+         * of these (the CLI's own program, installed under its login
+         * directory) is deeper, so it is bound over it rather than
+         * hidden by it.
+         */
+        for (i = 0; i < self->bind_sources->len; i++)
+            g_ptr_array_add(binds, sandbox_bind_new(
+                g_ptr_array_index(self->bind_sources, i),
+                g_ptr_array_index(self->bind_dests, i),
+                g_array_index(self->bind_writable, gboolean, i)));
+
+        /*
+         * And the mounts, which used to be bound nowhere.
+         *
+         * clawt_sandbox_path_is_allowed() honours a mount in every mode
+         * -- "declaring one is an explicit grant" -- and this wall was
+         * built without a door for it, so under `confine: bwrap` the
+         * argument check passed the path, clawt_computer_describe_mounts()
+         * told the agent it was there, and the sandbox did not contain it
+         * at all.  `computer.exchange` is on by default, so that was
+         * every bwrap agent ever handed a file: "No such file or
+         * directory", which reads as the exchange being broken rather
+         * than as a mount that was never applied.  The identical shape as
+         * the deny_paths gap below, one list along.
+         *
+         * Read-only when the operator wrote `mode: ro`, because a grant
+         * bound wider than it was declared is the one direction that
+         * costs something.
+         */
+        for (i = 0; i < self->mount_paths->len; i++) {
+            const gchar *path = g_ptr_array_index(self->mount_paths, i);
+            gboolean writable = (i < self->mount_writable->len)
+                ? g_array_index(self->mount_writable, gboolean, i) : FALSE;
+
+            if (mutated(self, CLAWT_SANDBOX_MUTATE_RO_WRITABLE))
+                writable = TRUE;
+
+            g_ptr_array_add(binds, sandbox_bind_new(path, path, writable));
+        }
+
+        if (!mutated(self, CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS))
+            sandbox_binds_sort(binds);
+
+        for (i = 0; i < binds->len; i++) {
+            SandboxBind *bind = g_ptr_array_index(binds, i);
+
+            g_ptr_array_add(out, g_strdup(bind->writable ? "--bind"
+                                                         : "--ro-bind"));
+            g_ptr_array_add(out, g_strdup(bind->source));
+            g_ptr_array_add(out, g_strdup(bind->dest));
+        }
+    }
+
+    if (self->root != NULL) {
         g_ptr_array_add(out, g_strdup("--chdir"));
         g_ptr_array_add(out, g_strdup(self->root));
-    }
-
-    for (i = 0; i < self->allow_paths->len; i++) {
-        const gchar *path = g_ptr_array_index(self->allow_paths, i);
-
-        g_ptr_array_add(out, g_strdup("--bind"));
-        g_ptr_array_add(out, g_strdup(path));
-        g_ptr_array_add(out, g_strdup(path));
-    }
-
-    /*
-     * Each path bound somewhere else, before the mounts: a mount of a
-     * path beneath one of these (the CLI's own program, installed under
-     * its login directory) is then bound over it rather than hidden by
-     * it.
-     */
-    for (i = 0; i < self->bind_sources->len; i++) {
-        gboolean writable = g_array_index(self->bind_writable, gboolean, i);
-
-        g_ptr_array_add(out, g_strdup(writable ? "--bind" : "--ro-bind"));
-        g_ptr_array_add(out, g_strdup(g_ptr_array_index(self->bind_sources,
-                                                        i)));
-        g_ptr_array_add(out, g_strdup(g_ptr_array_index(self->bind_dests, i)));
-    }
-
-    /*
-     * And the mounts, which used to be bound nowhere.
-     *
-     * clawt_sandbox_path_is_allowed() honours a mount in every mode --
-     * "declaring one is an explicit grant" -- and this wall was built
-     * without a door for it, so under `confine: bwrap` the argument
-     * check passed the path, clawt_computer_describe_mounts() told the
-     * agent it was there, and the sandbox did not contain it at all.
-     * `computer.exchange` is on by default, so that was every bwrap
-     * agent ever handed a file: "No such file or directory", which
-     * reads as the exchange being broken rather than as a mount that was
-     * never applied.  The identical shape as the deny_paths gap below,
-     * one list along.
-     *
-     * Read-only when the operator wrote `mode: ro`, because a grant
-     * bound wider than it was declared is the one direction that costs
-     * something.
-     */
-    for (i = 0; i < self->mount_paths->len; i++) {
-        const gchar *path = g_ptr_array_index(self->mount_paths, i);
-        gboolean writable = (i < self->mount_writable->len)
-            ? g_array_index(self->mount_writable, gboolean, i) : FALSE;
-
-        if (mutated(self, CLAWT_SANDBOX_MUTATE_RO_WRITABLE))
-            writable = TRUE;
-
-        g_ptr_array_add(out, g_strdup(writable ? "--bind" : "--ro-bind"));
-        g_ptr_array_add(out, g_strdup(path));
-        g_ptr_array_add(out, g_strdup(path));
     }
 
     /*

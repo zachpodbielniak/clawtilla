@@ -168,7 +168,7 @@ The agent acting in Matrix on its own account. The agent's own libreclaw does th
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
 | `clawtilla_matrix_send` | a message, markdown by default; only `mentions` are pinged | room*, body* (<= 32 KiB), format (markdown/plain), mentions (comma-separated user ids), reply_to, thread_root, create_dm | matrix | external |
-| `clawtilla_matrix_rooms` | joined rooms: id, name, alias, encrypted, members, direct, dm_partner | -- | matrix | read |
+| `clawtilla_matrix_rooms` | joined rooms: id, name, alias, encrypted, members, direct, dm_partner; refused `not_connected` (never an empty list) before the first sync or while reconnecting (libreclaw 0.45.1) | -- | matrix | read |
 | `clawtilla_matrix_history` | newest messages, oldest first, decrypted where keys allow, attachments listed not fetched | room*, limit (1-50, default 20), since (ms epoch) | matrix | read |
 | `clawtilla_matrix_media_download` | an attachment into the agent's workspace | event_id + room, or mxc; path (relative to workspace), overwrite, max_bytes (default 50 MiB, max 100) | matrix | read |
 | `clawtilla_matrix_media_upload` | a workspace file as m.image/audio/video/file, encrypted where the room is | room*, path*, caption, name, reply_to, thread_root, create_dm, max_bytes | matrix | external |

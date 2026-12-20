@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-ssh-computer.h"
+#include "computer/clawt-exec-output.h"
 
 #include <signal.h>
 #include <string.h>
@@ -529,76 +530,20 @@ clawt_ssh_computer_build_argv(ClawtSshComputer    *self,
 
 /* ── Running one command ─────────────────────────────────────────── */
 
-typedef struct {
-    GSubprocess  *process;
-    GMainLoop    *loop;
-    GMainContext *context;
-    gboolean      timed_out;
-    GSource      *kill_source;
-    gchar        *stdout_text;
-    gchar        *stderr_text;
-    GError       *error;
-} ExecWait;
-
 /*
- * The second stage.  SIGTERM asked; this insists.
- */
-static gboolean
-on_kill_deadline(gpointer user_data)
-{
-    ExecWait *wait = user_data;
-
-    g_subprocess_force_exit(wait->process);
-
-    return G_SOURCE_REMOVE;
-}
-
-/*
- * The first stage.
- *
- * SIGTERM rather than SIGKILL, because a killed ssh never gets to close
- * its channel and the multiplexing master is left holding one -- which
- * the *next* command inherits.  The grace period is attached to the same
- * context this loop is running, not added with g_timeout_add_seconds():
- * that helper attaches to the default context, which nothing here runs,
- * so the second stage would never fire and a wedged ssh would be waited
- * on for ever.
- */
-static gboolean
-on_exec_timeout(gpointer user_data)
-{
-    ExecWait *wait = user_data;
-
-    wait->timed_out = TRUE;
-    g_subprocess_send_signal(wait->process, SIGTERM);
-
-    wait->kill_source = g_timeout_source_new_seconds(TERM_GRACE_SECONDS);
-    g_source_set_callback(wait->kill_source, on_kill_deadline, wait, NULL);
-    g_source_attach(wait->kill_source, wait->context);
-
-    return G_SOURCE_REMOVE;
-}
-
-static void
-on_exec_done(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-    ExecWait *wait = user_data;
-
-    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                         &wait->stdout_text,
-                                         &wait->stderr_text,
-                                         &wait->error);
-    g_main_loop_quit(wait->loop);
-}
-
-/*
- * Spawns a prepared command line and waits for it, on a context of its
- * own.
+ * Spawns a prepared command line and waits for it.
  *
  * Shared by exec and by every probe, so the timeout, the two-stage kill
  * and the output bound cannot differ between "what the agent ran" and
  * "what clawtilla asked to find out" -- two of these would disagree
- * exactly once, on the case nobody drives.
+ * exactly once, on the case nobody drives.  And shared with the VM
+ * backend through clawt_exec_run(), which bounds each stream as it is
+ * read (VENTURE #786): this used g_subprocess_communicate_utf8(), which
+ * holds everything the command prints until it exits.
+ *
+ * The kill is SIGTERM, then SIGKILL TERM_GRACE_SECONDS later: a killed
+ * ssh never gets to close its channel and the multiplexing master is
+ * left holding one, which the next command inherits.
  */
 static gboolean
 run_prepared(const gchar * const *command,
@@ -608,20 +553,10 @@ run_prepared(const gchar * const *command,
              gint                *exit_status_out,
              gchar              **stdout_out,
              gchar              **stderr_out,
+             gboolean            *truncated_out,
              GError             **error)
 {
-    g_autoptr(GSubprocessLauncher) launcher = NULL;
-    g_autoptr(GMainContext) context = NULL;
-    g_autoptr(GMainLoop) loop = NULL;
-    ExecWait wait;
-    GSource *timeout_source = NULL;
-    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                             G_SUBPROCESS_FLAGS_STDERR_PIPE;
-
-    if (stdin_text != NULL)
-        flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
-
-    launcher = g_subprocess_launcher_new(flags);
+    g_autoptr(GError) local = NULL;
 
     /*
      * The allowlisted environment, not the daemon's.  ssh reads
@@ -630,82 +565,26 @@ run_prepared(const gchar * const *command,
      * every key that agent holds -- the rule the host backend already
      * had to learn.
      */
-    {
-        g_auto(GStrv) environment = clawt_build_child_environment(NULL);
+    g_auto(GStrv) environment = clawt_build_child_environment(NULL);
 
-        g_subprocess_launcher_set_environ(launcher, environment);
-    }
+    if (clawt_exec_run(command, (const gchar * const *)environment,
+                       stdin_text, timeout_seconds, TERM_GRACE_SECONDS,
+                       cancellable, exit_status_out, stdout_out, stderr_out,
+                       truncated_out, &local))
+        return TRUE;
 
-    memset(&wait, 0, sizeof(wait));
-
-    wait.process = g_subprocess_launcher_spawnv(launcher, command, error);
-
-    if (wait.process == NULL)
-        return FALSE;
-
-    context = g_main_context_new();
-    g_main_context_push_thread_default(context);
-    loop = g_main_loop_new(context, FALSE);
-    wait.loop = loop;
-    wait.context = context;
-
-    if (timeout_seconds > 0) {
-        timeout_source = g_timeout_source_new_seconds(timeout_seconds);
-        g_source_set_callback(timeout_source, on_exec_timeout, &wait, NULL);
-        g_source_attach(timeout_source, context);
-    }
-
-    g_subprocess_communicate_utf8_async(wait.process, stdin_text, cancellable,
-                                        on_exec_done, &wait);
-    g_main_loop_run(loop);
-
-    if (timeout_source != NULL) {
-        g_source_destroy(timeout_source);
-        g_source_unref(timeout_source);
-    }
-
-    if (wait.kill_source != NULL) {
-        g_source_destroy(wait.kill_source);
-        g_source_unref(wait.kill_source);
-    }
-
-    g_main_context_pop_thread_default(context);
-
-    if (wait.error != NULL) {
-        g_propagate_error(error, wait.error);
-        g_clear_object(&wait.process);
-        g_free(wait.stdout_text);
-        g_free(wait.stderr_text);
-        return FALSE;
-    }
-
-    if (wait.timed_out) {
+    if (g_error_matches(local, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
                     "the command did not finish within %u seconds and was "
                     "stopped. Note that clawtilla can only stop its end: "
                     "without a terminal the far side is not signalled, so "
                     "anything still running over there is still running.",
                     timeout_seconds);
-        g_clear_object(&wait.process);
-        g_free(wait.stdout_text);
-        g_free(wait.stderr_text);
         return FALSE;
     }
 
-    if (exit_status_out != NULL)
-        *exit_status_out = g_subprocess_get_exit_status(wait.process);
-
-    if (stdout_out != NULL)
-        *stdout_out = g_steal_pointer(&wait.stdout_text);
-
-    if (stderr_out != NULL)
-        *stderr_out = g_steal_pointer(&wait.stderr_text);
-
-    g_clear_object(&wait.process);
-    g_free(wait.stdout_text);
-    g_free(wait.stderr_text);
-
-    return TRUE;
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
 }
 
 /*
@@ -727,7 +606,7 @@ run_remote_line(ClawtSshComputer *self, const gchar *line,
 
     return run_prepared((const gchar * const *)command, NULL,
                         timeout_seconds, NULL, exit_status_out,
-                        stdout_out, stderr_out, error);
+                        stdout_out, stderr_out, NULL, error);
 }
 
 /*
@@ -1012,7 +891,7 @@ ssh_wake_if_asleep(ClawtSshComputer *self, gint64 *waited_usec,
 
         if (run_prepared((const gchar * const *)argv, NULL,
                          PROBE_TIMEOUT_SECONDS, NULL, &exit_status, NULL,
-                         NULL, NULL) &&
+                         NULL, NULL, NULL) &&
             exit_status == 0)
             return TRUE;
     }
@@ -1320,15 +1199,12 @@ ssh_exec_full(ClawtComputer        *computer,
     g_autofree gchar *line = NULL;
     g_autofree gchar *stdout_text = NULL;
     g_autofree gchar *stderr_text = NULL;
-    g_autofree gchar *bounded_stdout = NULL;
-    g_autofree gchar *bounded_stderr = NULL;
     g_auto(GStrv) command = NULL;
     ClawtExecResult *result;
     const gchar *directory;
     gint exit_status = 0;
     gint64 waited = 0;
     gboolean truncated = FALSE;
-    gboolean stderr_truncated = FALSE;
 
     if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
@@ -1379,19 +1255,12 @@ ssh_exec_full(ClawtComputer        *computer,
     /* Input crosses the connection on ssh's own stdin; none is /dev/null. */
     if (!run_prepared((const gchar * const *)command, input, timeout_seconds,
                       cancellable, &exit_status, &stdout_text, &stderr_text,
-                      error))
+                      &truncated, error))
         return NULL;
 
-    bounded_stdout = clawt_computer_truncate_output(stdout_text,
-                                                    CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                                                    &truncated);
-    bounded_stderr = clawt_computer_truncate_output(stderr_text,
-                                                    CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                                                    &stderr_truncated);
-
-    result = clawt_exec_result_new(exit_status, bounded_stdout,
-                                   bounded_stderr);
-    clawt_exec_result_set_truncated(result, truncated || stderr_truncated);
+    /* Bounded as it was read, with the marker already on what was cut. */
+    result = clawt_exec_result_new(exit_status, stdout_text, stderr_text);
+    clawt_exec_result_set_truncated(result, truncated);
     clawt_exec_result_set_wake_usec(result, waited);
 
     return result;
@@ -1472,7 +1341,7 @@ ssh_transfer(ClawtSshComputer *self, const gchar *command,
 
     if (!run_prepared((const gchar * const *)full, batch,
                       PROBE_TIMEOUT_SECONDS, NULL, &exit_status, NULL,
-                      &errors, error))
+                      &errors, NULL, error))
         return FALSE;
 
     if (exit_status != 0) {

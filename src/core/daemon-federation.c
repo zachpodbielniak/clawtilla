@@ -41,6 +41,8 @@
 #define WEATHER_SLOTS (12)
 #define WEATHER_BUCKET (300)
 #define FED_PROTOCOL_VERSION (1)
+/* Tasks from one fleet held for the operator at once, whatever the grant. */
+#define FED_TASK_HOLDS_MAX (64)
 
 typedef struct {
     ClawtDaemon     *daemon;        /* not owned */
@@ -77,6 +79,12 @@ typedef struct {
     guint            roster_out_epoch;
     gchar           *roster_out_key;
     gboolean         roster_building; /* a worker is building it (VENTURE #233) */
+    /*
+     * The key index the push being handled was signed with, set by
+     * admit_push() just before the link hands the push on, so a pushed
+     * rotation is judged by the key that signed it (VENTURE #754).
+     */
+    guint            push_key_index;
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -147,6 +155,7 @@ peer_state_free(
 ){
     if (ps->link != NULL) {
         g_signal_handlers_disconnect_by_data(ps->link, ps);
+        clawt_fed_link_set_push_admit(ps->link, NULL, NULL);
         clawt_fed_link_close(ps->link);
         g_object_unref(ps->link);
     }
@@ -177,6 +186,69 @@ static gint64
 now_s(void)
 {
     return g_get_real_time() / G_USEC_PER_SEC;
+}
+
+/*
+ * federation.clock_skew_seconds as a window.  The key is an int and the
+ * readers cast it to guint, so a negative value became a window of 136
+ * years -- every stale stamp accepted, every nonce remembered for ever
+ * (VENTURE #828).  Zero or less is the documented default.
+ */
+static guint
+fed_skew(
+    ClawtDaemon *self
+){
+    gint64 skew = clawt_config_get_int(self->config, "federation.clock_skew_seconds");
+
+    if (skew <= 0) {
+        static gboolean warned;
+
+        if (!warned) {
+            g_warning("federation.clock_skew_seconds is %" G_GINT64_FORMAT
+                      "; using 300 -- the window must be positive", skew);
+            warned = TRUE;
+        }
+        return 300;
+    }
+    return (guint)MIN(skew, (gint64)G_MAXINT);
+}
+
+/*
+ * The replay guard, and the record of it that outlives a restart, in
+ * one step: every door that admits a stamp goes through here.  The
+ * hello on the IPC port, the WebSocket upgrade and the invite accept
+ * admitted the nonce and never stored it, so each could be replayed once
+ * after a restart, and pushed envelopes were not admitted at all
+ * (VENTURE #790, #828).
+ */
+static gboolean
+admit_nonce(
+    ClawtDaemon         *self,
+    const ClawtFedStamp *stamp,
+    gint64               now
+){
+    if (!clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce, stamp->time, now))
+        return FALSE;
+    /* remembered across a restart, in federation.db (0.73.0) */
+    if (self->fed_store != NULL)
+        clawt_fed_store_nonce_add(self->fed_store, stamp->from, stamp->nonce, stamp->time);
+    return TRUE;
+}
+
+/*
+ * Whether the key @peer signed with at @key_index may change its keys:
+ * only the newest, never one already retired into its grace period.  A
+ * leaked old key could otherwise rotate in a key of its own, and the
+ * real new one would expire 24 hours later (VENTURE #754).
+ */
+static gboolean
+key_may_rotate(
+    const ClawtFedPeer *peer,
+    guint               key_index
+){
+    if (peer->keys->len == 0 || key_index != peer->keys->len - 1)
+        return FALSE;
+    return g_array_index(peer->key_until, gint64, key_index) == 0;
 }
 
 static gboolean
@@ -1874,17 +1946,21 @@ on_peer_socket_closed(
  * Returns: how many pipes it went down; 0 means nothing reached it
  */
 static guint
-push_envelope(
-    ClawtDaemon  *self,
-    ClawtFedPeer *peer,
-    PeerState    *ps,
-    const gchar  *kind,
-    const gchar  *text
+push_envelope_as(
+    ClawtDaemon   *self,
+    ClawtFedPeer  *peer,
+    PeerState     *ps,
+    ClawtFleetKey *key,
+    guint          key_index,
+    const gchar   *kind,
+    const gchar   *text,
+    guint          copies
 ){
     g_autofree gchar *body = g_strdup(text);
     guint8 seal[CLAWT_FLEET_KEY_SIZE];
     guint sent = 0;
     guint i;
+    guint c;
 
     if (peer->seal_key != NULL && clawt_fed_decode_key(peer->seal_key, seal)) {
         gchar *sealed = clawt_fed_seal(self->fed_key, seal, body, NULL);
@@ -1895,14 +1971,15 @@ push_envelope(
     }
     if (self->ipc_server != NULL) {
         g_autoptr(ClawtFedStamp) stamp = clawt_fed_stamp_sign(
-            self->fed_key, self->fed_key_index, kind, self->fed_fleet_id, peer->fleet_id,
+            key, key_index, kind, self->fed_fleet_id, peer->fleet_id,
             body, "IPC fed.push", NULL);
         if (stamp != NULL) {
             g_autoptr(JsonNode) frame = clawt_ipc_request_new("fed.push", NULL);
             JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
             json_node_take_object(payload, clawt_fed_envelope_build(stamp, body));
             clawt_ipc_frame_set_payload(frame, payload);
-            sent += clawt_ipc_server_push_to_fleet(self->ipc_server, peer->fleet_id, frame);
+            for (c = 0; c < copies; c++)
+                sent += clawt_ipc_server_push_to_fleet(self->ipc_server, peer->fleet_id, frame);
         }
     }
     for (i = 0; ps != NULL && ps->sockets != NULL && i < ps->sockets->len; i++) {
@@ -1913,17 +1990,52 @@ push_envelope(
 
         if (soup_websocket_connection_get_state(socket) != SOUP_WEBSOCKET_STATE_OPEN)
             continue;
-        stamp = clawt_fed_stamp_sign(self->fed_key, self->fed_key_index, kind,
+        stamp = clawt_fed_stamp_sign(key, key_index, kind,
                                      self->fed_fleet_id, peer->fleet_id, body, "WS fed.push",
                                      NULL);
         if (stamp == NULL)
             continue;
         envelope = clawt_fed_envelope_build(stamp, body);
         wire = object_text(envelope);
-        soup_websocket_connection_send_text(socket, wire);
-        sent++;
+        for (c = 0; c < copies; c++) {
+            soup_websocket_connection_send_text(socket, wire);
+            sent++;
+        }
     }
     return sent;
+}
+
+static guint
+push_envelope(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    PeerState    *ps,
+    const gchar  *kind,
+    const gchar  *text
+){
+    return push_envelope_as(self, peer, ps, self->fed_key, self->fed_key_index, kind, text, 1);
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+guint
+clawt_daemon_federation_test_push(
+    ClawtDaemon   *self,
+    const gchar   *alias,
+    ClawtFleetKey *key,
+    guint          key_index,
+    const gchar   *kind,
+    const gchar   *body,
+    guint          copies
+){
+    ClawtFedPeer *peer;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), 0);
+
+    peer = fed_on(self) ? clawt_fed_registry_get(self->fed_registry, alias) : NULL;
+    if (peer == NULL)
+        return 0;
+    return push_envelope_as(self, peer, state_of(self, alias), key, key_index, kind, body,
+                            copies);
 }
 
 /*
@@ -2327,10 +2439,8 @@ receive_invite(
     fingerprint = clawt_fleet_key_fingerprint(raw);
     if (g_strcmp0(fingerprint, stamp->from) != 0
         || !clawt_fed_stamp_check(stamp, raw, self->fed_fleet_id, body, binding, now,
-                                  (guint)clawt_config_get_int(self->config, "federation.clock_skew_seconds"),
-                                  &error)
-        || !clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce,
-                                         stamp->time, now)) {
+                                  fed_skew(self), &error)
+        || !admit_nonce(self, stamp, now)) {
         answer_error(answer, 401, "not signed by the fleet it claims to be");
         return;
     }
@@ -2349,7 +2459,7 @@ receive_invite(
         gint64 proof_time = (t != NULL && JSON_NODE_HOLDS_VALUE(t)
                              && json_node_get_value_type(t) == G_TYPE_INT64)
                             ? json_node_get_int(t) : 0;
-        gint64 skew = clawt_config_get_int(self->config, "federation.clock_skew_seconds");
+        gint64 skew = (gint64)fed_skew(self);
         if (proof_time - now > skew || now - proof_time > skew) {
             answer_error(answer, 403, "that invite was used, revoked or has expired");
             return;
@@ -2409,11 +2519,15 @@ receive_invite(
     publish_peer(self, alias, "added");
 }
 
-/* A signed rotation: the old key vouches for the new one. */
+/*
+ * A signed rotation: the old key vouches for the new one -- and only the
+ * fleet's newest key may vouch.  @key_index is the key that signed it.
+ */
 static void
 receive_rotate(
     ClawtDaemon  *self,
     ClawtFedPeer *peer,
+    guint         key_index,
     JsonObject   *o,
     Answer       *answer
 ){
@@ -2438,6 +2552,16 @@ receive_rotate(
             answer_set(answer, 200, g_strdup("{\"ok\":true}"));
             return;
         }
+    /*
+     * A retried notice is answered above whichever key signed it: the
+     * first one retired the key that signs the retry.  Anything new needs
+     * the newest key.
+     */
+    if (!key_may_rotate(peer, key_index)) {
+        audit(self, "in", peer->alias, "rotate", "refused", "signed by a retired key");
+        answer_error(answer, 403, "only the fleet's newest key may rotate it");
+        return;
+    }
     clawt_fed_peer_rotate(peer, key, now_s());
     if (obj_str(o, "seal_key") != NULL && clawt_fed_decode_key(obj_str(o, "seal_key"), raw)) {
         g_free(peer->seal_key);
@@ -2701,7 +2825,7 @@ receive(
     PeerState *ps;
     guint8 key[CLAWT_FLEET_KEY_SIZE];
     gint64 now = now_s();
-    guint skew = (guint)clawt_config_get_int(self->config, "federation.clock_skew_seconds");
+    guint skew = fed_skew(self);
 
     if (stamp == NULL) {
         answer_error(answer, 401, "unsigned");
@@ -2735,13 +2859,10 @@ receive(
         answer_error(answer, 401, "the signature did not check out");
         return;
     }
-    if (!clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce, stamp->time, now)) {
+    if (!admit_nonce(self, stamp, now)) {
         answer_error(answer, 401, "replayed");
         return;
     }
-    /* remembered across a restart, in federation.db (0.73.0) */
-    if (self->fed_store != NULL)
-        clawt_fed_store_nonce_add(self->fed_store, stamp->from, stamp->nonce, stamp->time);
     if (g_strcmp0(peer->status, "revoked") == 0) {
         /*
          * VENTURE #363: the revoke itself is best effort -- pushed once,
@@ -2803,7 +2924,7 @@ receive(
         apply_revoke(self, peer);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
     } else if (g_strcmp0(stamp->kind, "rotate") == 0) {
-        receive_rotate(self, peer, o, answer);
+        receive_rotate(self, peer, stamp->key_index, o, answer);
     } else if (g_strcmp0(stamp->kind, "message") == 0) {
         receive_message(self, peer, ps, o, answer);
     } else if (g_strcmp0(stamp->kind, "delivery") == 0) {
@@ -2914,11 +3035,8 @@ on_socket(
     if (peer == NULL || g_strcmp0(peer->status, "active") != 0
         || !clawt_fed_peer_public_key(peer, stamp->key_index, now, key)
         || !clawt_fed_stamp_check(stamp, key, self->fed_fleet_id, "", "GET /fed/v1/events", now,
-                                  (guint)clawt_config_get_int(self->config,
-                                                              "federation.clock_skew_seconds"),
-                                  NULL)
-        || !clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce,
-                                         stamp->time, now)) {
+                                  fed_skew(self), NULL)
+        || !admit_nonce(self, stamp, now)) {
         audit(self, "in", peer != NULL ? peer->alias : stamp != NULL ? stamp->from : "?",
               "events", "refused", "websocket");
         return FALSE;
@@ -2997,11 +3115,8 @@ on_ipc_federation(
         if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0
             && clawt_fed_peer_public_key(peer, stamp->key_index, now, key)
             && clawt_fed_stamp_check(stamp, key, self->fed_fleet_id, body, "IPC fed.hello", now,
-                                     (guint)clawt_config_get_int(self->config,
-                                                                 "federation.clock_skew_seconds"),
-                                     NULL)
-            && clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce,
-                                            stamp->time, now)) {
+                                     fed_skew(self), NULL)
+            && admit_nonce(self, stamp, now)) {
             PeerState *ps = state_of(self, peer->alias);
             json_builder_add_boolean_value(b, TRUE);
             *out_peer_fleet = g_strdup(stamp->from);
@@ -3110,7 +3225,7 @@ on_link_push(
             Answer ignored = { 0 };
 
             if (o != NULL)
-                receive_rotate(daemon, peer, o, &ignored);
+                receive_rotate(daemon, peer, ps->push_key_index, o, &ignored);
             if (ignored.status != 200)
                 g_warning("federation: %s pushed a key rotation that was refused: %s",
                           alias, ignored.body != NULL ? ignored.body : "(no reason)");
@@ -3120,6 +3235,28 @@ on_link_push(
         return;
     }
     audit(ps->daemon, "in", ps->alias, kind, "ok", "push");
+}
+
+/*
+ * A push the link has checked, judged as receive() judges a request: the
+ * replay guard and its record (VENTURE #790), and the key that signed it
+ * kept for a pushed rotation (VENTURE #754).
+ */
+static gboolean
+admit_push(
+    ClawtFedLink        *link,
+    const ClawtFedStamp *stamp,
+    gpointer             user_data
+){
+    PeerState *ps = user_data;
+
+    (void)link;
+    if (!admit_nonce(ps->daemon, stamp, now_s())) {
+        audit(ps->daemon, "in", ps->alias, stamp->kind, "refused", "replayed push");
+        return FALSE;
+    }
+    ps->push_key_index = stamp->key_index;
+    return TRUE;
 }
 
 static ClawtFedLink *
@@ -3202,6 +3339,7 @@ clawt_daemon_federation_refresh_links(
         /* Rebuilt when the endpoint or keys changed: simplest to always. */
         if (ps->link != NULL) {
             g_signal_handlers_disconnect_by_data(ps->link, ps);
+            clawt_fed_link_set_push_admit(ps->link, NULL, NULL);
             clawt_fed_link_close(ps->link);
             g_clear_object(&ps->link);
         }
@@ -3213,6 +3351,7 @@ clawt_daemon_federation_refresh_links(
             continue;
         }
         g_signal_connect(ps->link, "push", G_CALLBACK(on_link_push), ps);
+        clawt_fed_link_set_push_admit(ps->link, admit_push, ps);
         ps->next_try = 0;
         ps->backoff = 0;
     }
@@ -3587,8 +3726,7 @@ clawt_daemon_federation_setup(
             g_hash_table_replace(self->fed_access, g_strdup(peer->alias), secret);
         }
     }
-    self->fed_guard = clawt_fed_replay_guard_new(
-        (guint)clawt_config_get_int(self->config, "federation.clock_skew_seconds"));
+    self->fed_guard = clawt_fed_replay_guard_new(fed_skew(self));
     /*
      * federation.db (0.73.0): the record federation keeps.  What earlier
      * releases kept in files is taken in once and the files renamed, so a
@@ -3609,7 +3747,7 @@ clawt_daemon_federation_setup(
     if (self->fed_store != NULL) {
         g_autoptr(JsonArray) seen = NULL;
         gint64 now = now_s();
-        guint skew = (guint)clawt_config_get_int(self->config, "federation.clock_skew_seconds");
+        guint skew = fed_skew(self);
         guint k;
 
         import_legacy(self);
@@ -3812,6 +3950,20 @@ save_outbox(
     }
 }
 
+/*
+ * fed_sent's key: the fleet a message went to, and its id.  Keyed by the
+ * id alone, a delivery from any linked fleet naming that id was applied
+ * -- another fleet could mark our message to somebody else delivered,
+ * refused or held, and write a note into its conversation (VENTURE #828).
+ */
+static gchar *
+sent_key(
+    const gchar *alias,
+    const gchar *id
+){
+    return g_strdup_printf("%s\n%s", alias != NULL ? alias : "", id);
+}
+
 static void
 load_outbox(
     ClawtDaemon *self
@@ -3838,7 +3990,8 @@ load_outbox(
         out->queued = json_object_get_int_member_with_default(o, "queued", now_s());
         g_ptr_array_add(self->fed_outbox, out);
         if (out->room != NULL)
-            g_hash_table_replace(self->fed_sent, g_strdup(out->id), g_strdup(out->room));
+            g_hash_table_replace(self->fed_sent, sent_key(out->alias, out->id),
+                                 g_strdup(out->room));
     }
 }
 
@@ -3897,7 +4050,8 @@ apply_delivery(
     const gchar *state,
     const gchar *detail
 ){
-    const gchar *room = id != NULL ? g_hash_table_lookup(self->fed_sent, id) : NULL;
+    g_autofree gchar *key = id != NULL ? sent_key(alias, id) : NULL;
+    const gchar *room = key != NULL ? g_hash_table_lookup(self->fed_sent, key) : NULL;
     ClawtFedPeer *peer = clawt_fed_registry_get(self->fed_registry, alias);
     const gchar *who = peer != NULL && peer->label != NULL ? peer->label : alias;
     g_autofree gchar *note = NULL;
@@ -3928,8 +4082,8 @@ apply_delivery(
     if (note != NULL && room != NULL && self->router != NULL)
         clawt_mailbox_router_note(self->router, room, note, NULL);
     /* held is not the end: a delivery follows when its operator answers */
-    if (id != NULL && g_strcmp0(state, "held") != 0)
-        g_hash_table_remove(self->fed_sent, id);
+    if (key != NULL && g_strcmp0(state, "held") != 0)
+        g_hash_table_remove(self->fed_sent, key);
 }
 
 static void
@@ -3951,7 +4105,7 @@ enqueue(
     out->queued = now_s();
     g_ptr_array_add(self->fed_outbox, out);
     if (room != NULL)
-        g_hash_table_replace(self->fed_sent, g_strdup(id), g_strdup(room));
+        g_hash_table_replace(self->fed_sent, sent_key(alias, id), g_strdup(room));
     /* the message's first tick: waiting to go (0.73.0) */
     if (room != NULL && g_strcmp0(kind, "message") == 0 && self->fed_store != NULL)
         clawt_fed_store_delivery_set(self->fed_store, id, room, "queued", NULL);
@@ -5059,6 +5213,36 @@ start_remote_task(
  * (budget_cents_per_day), then the grant's `delegate` mode -- allow runs
  * it, deny declines, anything that asks holds it for the operator.
  */
+/*
+ * The tasks from @alias held for our operator: how many, in @out_count,
+ * and whether one of them is @id.
+ */
+static gboolean
+held_tasks_from(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *id,
+    guint       *out_count
+){
+    GHashTableIter iter;
+    gpointer value;
+    gboolean found = FALSE;
+
+    *out_count = 0;
+    g_hash_table_iter_init(&iter, self->fed_holds);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        JsonObject *held = value;
+
+        if (g_strcmp0(obj_str(held, "kind"), "task") != 0
+            || g_strcmp0(obj_str(held, "alias"), alias) != 0)
+            continue;
+        (*out_count)++;
+        if (g_strcmp0(obj_str(held, "id"), id) == 0)
+            found = TRUE;
+    }
+    return found;
+}
+
 static void
 receive_task(
     ClawtDaemon  *self,
@@ -5080,6 +5264,7 @@ receive_task(
     ClawtAgentConfig *config;
     const gchar *team;
     guint running = 0;
+    guint waiting = 0;
     gdouble spent = 0.0;
 
     (void)ps;
@@ -5117,8 +5302,25 @@ receive_task(
         return;
     }
 
+    /*
+     * Asked about already: the same answer, not a second decision.  Held
+     * requests count as work, too -- each was a decision and a row, and
+     * none of them counted to max_concurrent_tasks, so a fleet whose
+     * grant asks first could file thousands (VENTURE #794).
+     */
+    if (held_tasks_from(self, peer->alias, id, &waiting)) {
+        settle_task(self, peer, answer, id, "held", NULL);
+        return;
+    }
+    if (waiting >= FED_TASK_HOLDS_MAX) {
+        settle_task(self, peer, answer, id, "refused",
+                    "this fleet's operator already has too many of your tasks to look at");
+        return;
+    }
+
     /* What this fleet already does for them. */
     peer_work_stats(self, peer->alias, &running, &spent);
+    running += waiting;
     if (grant->max_concurrent_tasks > 0 && running >= (guint)grant->max_concurrent_tasks) {
         g_autofree gchar *why = g_strdup_printf("this fleet runs %d of your tasks at a time",
                                                 grant->max_concurrent_tasks);
@@ -5731,11 +5933,20 @@ clawt_daemon_federation_cap(
 #define TRANSCRIPT_MAX (200)
 
 /* @room's last @limit messages, bounded, as another fleet may read them. */
+/*
+ * @only_task: the task whose messages are wanted, or NULL for all.
+ * @only_said: for a conversation with another fleet, the local member
+ *   who speaks for us there: only its words and the other fleet's own
+ *   are returned -- what crossed the link.  NULL for a task's room.
+ * clawtilla's own notes never are: they were never forwarded, and a
+ * transcript is not the way to read them (VENTURE #828).
+ */
 static JsonObject *
 room_excerpt(
-    ClawtRoom *room,
-    guint      limit,
-    const gchar *only_task
+    ClawtRoom   *room,
+    guint        limit,
+    const gchar *only_task,
+    const gchar *only_said
 ){
     g_autoptr(GPtrArray) history = clawt_room_get_history(room, only_task != NULL ? 0 : limit);
     JsonObject *o = json_object_new();
@@ -5753,6 +5964,12 @@ room_excerpt(
         JsonObject *e;
 
         if (only_task != NULL && g_strcmp0(clawt_message_get_task_id(m), only_task) != 0)
+            continue;
+        if (g_strcmp0(clawt_message_get_sender_id(m), CLAWT_SYSTEM_SENDER) == 0)
+            continue;
+        if (only_said != NULL
+            && g_strcmp0(clawt_message_get_sender_id(m), only_said) != 0
+            && clawt_sender_kind_of(clawt_message_get_sender_id(m)) != CLAWT_SENDER_REMOTE)
             continue;
         cut = body != NULL ? g_utf8_substring(body, 0, MIN(g_utf8_strlen(body, -1), 8000))
                            : g_strdup("");
@@ -5817,7 +6034,7 @@ receive_transcript(
             ? clawt_room_manager_get(self->rooms, clawt_task_get_room(task)) : NULL;
         if (room != NULL)
             json_array_add_object_element(rooms, room_excerpt(room, limit,
-                                                              clawt_task_get_id(task)));
+                                                              clawt_task_get_id(task), NULL));
     } else {
         g_autoptr(GPtrArray) all = NULL;
         g_autofree gchar *prefix = g_strdup_printf("fed:%s:", peer->alias);
@@ -5838,7 +6055,7 @@ receive_transcript(
                 || g_strcmp0(local, "user") == 0
                 || (agent_id != NULL && g_strcmp0(local, agent_id) != 0))
                 continue;
-            json_array_add_object_element(rooms, room_excerpt(room, limit, NULL));
+            json_array_add_object_element(rooms, room_excerpt(room, limit, NULL, local));
         }
     }
     audit(self, "in", peer->alias, "transcript", "ok", task_id != NULL ? task_id : agent_id);
@@ -6153,6 +6370,22 @@ clawt_daemon_federation_share_reaction(
  * except the one that said it -- the host fans out, so the fleets that
  * joined never need to know of each other.
  */
+/*
+ * The depth a word in a shared room goes out at: a person starts afresh;
+ * an agent carries on from the post that woke it in that room, so the
+ * receiving fleet's max_hops_in can see a chain of posts (VENTURE #793).
+ */
+static gint
+room_post_depth(
+    ClawtDaemon *self,
+    const gchar *room,
+    const gchar *from
+){
+    if (from == NULL || clawt_sender_kind_of(from) == CLAWT_SENDER_OPERATOR)
+        return 0;
+    return GPOINTER_TO_INT(g_hash_table_lookup(self->fed_room_depth, room));
+}
+
 static void
 fan_out_room(
     ClawtDaemon *self,
@@ -6183,6 +6416,7 @@ fan_out_room(
             json_object_set_string_member(o, "id", id);
             json_object_set_string_member(o, "from", from);
             json_object_set_string_member(o, "body", text);
+            json_object_set_int_member(o, "depth", room_post_depth(self, room, from));
             json_object_set_object_member(o, "author", sign_post(self, host_room, id, from, text));
             body = object_text(o);
             enqueue(self, host, "room.post", id, body, room);
@@ -6212,6 +6446,7 @@ fan_out_room(
         json_object_set_string_member(o, "id", id);
         json_object_set_string_member(o, "from", who);
         json_object_set_string_member(o, "body", text);
+        json_object_set_int_member(o, "depth", room_post_depth(self, room, from));
         /* Who wrote it, signed by their own fleet: relayed as it came, or ours. */
         {
             JsonObject *relayed = g_hash_table_lookup(self->fed_post_authors, id);
@@ -6248,6 +6483,66 @@ fan_out_room(
  * from the host, recorded in the mirror; from a joined fleet, delivered
  * into the host's room by its rules, fenced for its agents.
  */
+/*
+ * Who a host names as a room's speaker: `user`, an agent id, or one of
+ * those `@` the alias of the fleet it relayed the word from.  Only the
+ * length was checked on the mirror's side, and the name goes into the
+ * preamble and the fence's label, so a newline in it put text of the
+ * host's choosing outside the fence (VENTURE #792).
+ */
+static gboolean
+speaker_ok(
+    const gchar *from
+){
+    const gchar *at;
+    g_autofree gchar *who = NULL;
+
+    if (from == NULL)
+        return FALSE;
+    at = strchr(from, '@');
+    if (at == NULL)
+        return g_strcmp0(from, "user") == 0 || clawt_is_valid_id(from);
+    if (strchr(at + 1, '@') != NULL || !clawt_is_valid_id(at + 1))
+        return FALSE;
+    who = g_strndup(from, (gsize)(at - from));
+    return g_strcmp0(who, "user") == 0 || clawt_is_valid_id(who);
+}
+
+/*
+ * Whether a post from @peer may wake our agents, judged by our grant as
+ * a message is (receive_message()): the message mode, max_hops_in on the
+ * depth the post carries, and messages_per_hour.  A post that may not is
+ * still recorded -- the room is a record -- but starts no turn.  Room
+ * posts used to wake agents whatever the grant said, so a fleet with
+ * `message: deny` and `join_rooms` could loop posts mentioning an agent,
+ * a turn each (VENTURE #793).  Returns why not, or NULL.
+ */
+static const gchar *
+room_post_wake_refusal(
+    ClawtDaemon   *self,
+    ClawtFedPeer  *peer,
+    ClawtFedGrant *grant,
+    gint           depth
+){
+    PeerState *ps = state_of(self, peer->alias);
+    gint64 now = now_s();
+
+    if (grant->message != CLAWT_POLICY_ALLOW)
+        return "this fleet's grant does not let yours start a conversation here";
+    if (grant->max_hops_in > 0 && depth + 1 > grant->max_hops_in)
+        return "the exchange has gone back and forth more times than this fleet allows";
+    if (ps != NULL) {
+        if (now - ps->msg_window >= 3600) {
+            ps->msg_window = now;
+            ps->msg_count = 0;
+        }
+        if (grant->messages_per_hour > 0 && ps->msg_count >= (guint)grant->messages_per_hour)
+            return "this fleet takes no more messages an hour from yours";
+        ps->msg_count++;
+    }
+    return NULL;
+}
+
 static void
 receive_room(
     ClawtDaemon  *self,
@@ -6309,7 +6604,7 @@ receive_room(
         g_autoptr(GError) error = NULL;
 
         if (from == NULL || id == NULL || emoji == NULL || strlen(emoji) > 64
-            || strlen(from) > 140 || !g_utf8_validate(emoji, -1, NULL)) {
+            || strlen(from) > 140 || !speaker_ok(from) || !g_utf8_validate(emoji, -1, NULL)) {
             if (answer != NULL)
                 answer_error(answer, 400, "not a reaction");
             return;
@@ -6343,11 +6638,13 @@ receive_room(
     if (g_strcmp0(kind, "room.post") == 0) {
         const gchar *from = obj_str(o, "from");
         const gchar *text = obj_str(o, "body");
+        gint depth = (gint)json_object_get_int_member_with_default(o, "depth", 0);
         g_autofree gchar *mirror = clawt_fed_shared_room_id(peer->alias, room);
         ClawtRoom *as_mirror = clawt_room_manager_get(self->rooms, mirror);
 
         if (from == NULL || text == NULL || !g_utf8_validate(text, -1, NULL)
-            || strlen(text) > FED_MESSAGE_MAX || strlen(from) > 140) {
+            || strlen(text) > FED_MESSAGE_MAX || strlen(from) > 140 || !speaker_ok(from)
+            || depth < 0) {
             if (answer != NULL)
                 answer_error(answer, 400, "not a post");
             return;
@@ -6419,6 +6716,14 @@ receive_room(
                 }
             }
             if (wake->len > 0) {
+                const gchar *why = room_post_wake_refusal(self, peer, grant, depth);
+
+                if (why != NULL) {
+                    audit(self, "in", peer->alias, kind, "recorded", why);
+                    g_string_truncate(wake, 0);
+                }
+            }
+            if (wake->len > 0) {
                 g_autofree gchar *ref = strchr(from, '@') != NULL
                     ? g_strdup(from) : g_strdup_printf("%s@%s", from, peer->alias);
                 g_autofree gchar *fenced = clawt_fed_fence(ref, text);
@@ -6431,6 +6736,9 @@ receive_room(
                 clawt_message_set_only_for(message, wake->str);
                 clawt_message_set_delivered_body(message, delivered);
                 clawt_message_set_composed(message, TRUE);
+                clawt_message_set_depth(message, depth + 1);
+                g_hash_table_replace(self->fed_room_depth, g_strdup(mirror),
+                                     GINT_TO_POINTER(depth + 1));
                 if (clawt_mailbox_router_send(self->router, message, &error) < 0)
                     g_warning("federation: a post in %s was not delivered: %s", mirror,
                               error->message);
@@ -6476,7 +6784,20 @@ receive_room(
                 g_hash_table_remove_all(self->fed_post_authors);
             g_hash_table_replace(self->fed_post_authors, g_strdup(clawt_message_get_id(message)),
                                  json_object_ref(author));
-            clawt_mailbox_router_send(self->router, message, NULL);
+            {
+                const gchar *why = room_post_wake_refusal(self, peer, grant, depth);
+
+                if (why != NULL) {
+                    /* on the record, and fanned out as a record is; nobody woken */
+                    audit(self, "in", peer->alias, kind, "recorded", why);
+                    clawt_mailbox_router_record(self->router, message, NULL);
+                } else {
+                    clawt_message_set_depth(message, depth + 1);
+                    g_hash_table_replace(self->fed_room_depth, g_strdup(room),
+                                         GINT_TO_POINTER(depth + 1));
+                    clawt_mailbox_router_send(self->router, message, NULL);
+                }
+            }
         } else {
             if (answer != NULL)
                 answer_error(answer, 403, "that room is not shared with your fleet");

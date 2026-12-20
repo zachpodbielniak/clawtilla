@@ -584,6 +584,41 @@ test_import_only_from_own_workspace(void)
 
         g_assert_true(g_file_test(landed, G_FILE_TEST_IS_REGULAR));
     }
+
+    /*
+     * A link anywhere below the workspace is refused, even one that
+     * points back inside it: the path is opened a component at a time
+     * with O_NOFOLLOW, so a directory swapped for a link to secrets.dir
+     * between a check and the open cannot be followed (VENTURE #773).
+     * It was realpath() then lstat() of the final name, which took this.
+     */
+    {
+        g_autofree gchar *real_dir = g_build_filename(workspace, "art", NULL);
+        g_autofree gchar *linked = g_build_filename(workspace, "via", NULL);
+        g_autofree gchar *real_file = g_build_filename(real_dir, "tile.png", NULL);
+        g_autofree gchar *through = g_build_filename(linked, "tile.png", NULL);
+
+        g_assert_cmpint(g_mkdir_with_parents(real_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(real_file, "z", -1, NULL));
+        g_assert_cmpint(symlink(real_dir, linked), ==, 0);
+        g_free(json);
+        json = g_strdup_printf("{\"character\":\"kudu\",\"source\":\"%s\",\"path\":"
+                               "\"sprites/link.png\",\"provenance\":\"test\"}", through);
+        g_free(text);
+        text = call_tool(&fixture, "chief", "clawtilla_office_asset_import", json,
+                         &is_error);
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(text, "not a file of your workspace"));
+
+        /* the same file by its own path is taken */
+        g_free(json);
+        json = g_strdup_printf("{\"character\":\"kudu\",\"source\":\"%s\",\"path\":"
+                               "\"sprites/link.png\",\"provenance\":\"test\"}", real_file);
+        g_free(text);
+        text = call_tool(&fixture, "chief", "clawtilla_office_asset_import", json,
+                         &is_error);
+        g_assert_false(is_error);
+    }
     daemon_teardown(&fixture);
 }
 
@@ -1010,7 +1045,8 @@ test_direct_generation(void)
     while (g_get_monotonic_time() < deadline) {
         g_clear_pointer(&made, clawt_office_character_free);
         made = clawt_office_character_load(kudu, NULL);
-        if (made != NULL && made->sheet != NULL)
+        /* the import is on a worker (VENTURE #772): the sheet, then the background */
+        if (made != NULL && made->sheet != NULL && made->background != NULL)
             break;
         g_main_context_iteration(fixture.context, FALSE);
     }
@@ -1030,10 +1066,17 @@ test_direct_generation(void)
         guint i;
 
         g_assert_nonnull(room);
-        history = clawt_room_get_history(room, 0);
-        for (i = 0; history != NULL && i < history->len; i++)
-            told = told || strstr(clawt_message_get_body(g_ptr_array_index(history, i)),
-                                  "character is made") != NULL;
+        /* told once the worker's import is back on the loop */
+        deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+        while (!told && g_get_monotonic_time() < deadline) {
+            g_clear_pointer(&history, g_ptr_array_unref);
+            history = clawt_room_get_history(room, 0);
+            for (i = 0; history != NULL && i < history->len; i++)
+                told = told || strstr(clawt_message_get_body(g_ptr_array_index(history, i)),
+                                      "character is made") != NULL;
+            if (!told)
+                g_main_context_iteration(fixture.context, FALSE);
+        }
         g_assert_true(told);
     }
 

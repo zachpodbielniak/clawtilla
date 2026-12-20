@@ -3902,6 +3902,32 @@ take_held(ClawtMailboxRouter *self, const gchar *agent_id, ClawtLink *link)
 	if (held == NULL)
 		return NULL;
 
+	/*
+	 * And one the mailbox no longer has leased.  A lease shorter than
+	 * the hold (`mailbox.lease_seconds` below 60) runs out under it, the
+	 * sweep reclaims the item, and handing the copy over as well
+	 * delivered it twice (VENTURE #829).  The mailbox is the authority
+	 * on whether this copy is still the one out.
+	 */
+	{
+		ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+		ClawtMailbox *mailbox = (agent != NULL)
+			? clawt_agent_get_mailbox(agent) : NULL;
+		g_autoptr(ClawtMailboxItem) now = (mailbox != NULL)
+			? clawt_mailbox_get(mailbox,
+			                    clawt_mailbox_item_get_id(held->item))
+			: NULL;
+
+		if (now == NULL ||
+		    clawt_mailbox_item_get_state(now) != CLAWT_MAILBOX_LEASED) {
+			g_message("router: let %s's held item %s go; its lease ran "
+			          "out and the mailbox has it back", agent_id,
+			          clawt_mailbox_item_get_id(held->item));
+			g_hash_table_remove(self->held, agent_id);
+			return NULL;
+		}
+	}
+
 	if (held->link != link ||
 	    g_get_monotonic_time() - held->since >
 	        (gint64)CLAWT_MAILBOX_ROUTER_HOLD_SECONDS * G_USEC_PER_SEC) {
@@ -4598,6 +4624,34 @@ drop_settled_assignee_items(ClawtMailboxRouter *self,
 	}
 }
 
+/* An item in @mailbox fell due: its agent is drained (VENTURE #755). */
+static void
+on_items_due(ClawtMailbox *mailbox, gpointer user_data)
+{
+    ClawtMailboxRouter *self = user_data;
+
+    clawt_mailbox_router_drain(self, clawt_mailbox_get_agent_id(mailbox));
+}
+
+/*
+ * Listens for @mailbox's ::items-due, once.  Asked wherever the router
+ * meets an agent's mailbox -- every drain and every sweep -- because a
+ * mailbox can be replaced under an agent, and the item that falls due is
+ * one a drain has already seen.  g_signal_connect_object() so a router
+ * that goes first takes its handler with it.
+ */
+static void
+watch_due(ClawtMailboxRouter *self, ClawtMailbox *mailbox)
+{
+    if (mailbox == NULL ||
+        g_object_get_data(G_OBJECT(mailbox), "clawt-router-due") == self)
+        return;
+
+    g_signal_connect_object(mailbox, "items-due", G_CALLBACK(on_items_due),
+                            self, 0);
+    g_object_set_data(G_OBJECT(mailbox), "clawt-router-due", self);
+}
+
 guint
 clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 {
@@ -4617,6 +4671,7 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 
     link = clawt_agent_get_link(agent);
     mailbox = clawt_agent_get_mailbox(agent);
+    watch_due(self, mailbox);
 
     if (link == NULL || mailbox == NULL || !clawt_link_is_open(link))
         return 0;
@@ -4897,6 +4952,7 @@ clawt_mailbox_router_sweep(ClawtMailboxRouter *self)
         if (mailbox == NULL)
             continue;
 
+        watch_due(self, mailbox);
         affected += clawt_mailbox_purge_expired(mailbox);
         affected += clawt_mailbox_reclaim_expired_leases(mailbox);
 		/* Reconsider held deliveries after midnight or a config reload. */

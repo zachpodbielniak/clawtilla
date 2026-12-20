@@ -32,6 +32,7 @@
  * code so a client that already knows the protocol reports something
  * sensible rather than an unknown number.
  */
+#define JSONRPC_PARSE_ERROR      (-32700)
 #define JSONRPC_INVALID_REQUEST  (-32600)
 #define JSONRPC_METHOD_NOT_FOUND (-32601)
 
@@ -89,13 +90,17 @@ tool_is_permitted(GStrv permitted, const gchar *name)
  * Parses one line into its top-level object, and says separately whether
  * the line was a JSON-RPC batch.
  *
- * Anything unparseable is passed through rather than dropped.  This sits
- * in the middle of somebody else's protocol, and a message shape neither
- * end has told us about is far more likely to be a version of MCP newer
- * than this file than an attack -- and swallowing it would surface as the
- * client hanging on a reply that never comes.
+ * Anything unparseable used to be passed through, on the theory that a
+ * shape neither end had told us about was a newer MCP rather than an
+ * attack (VENTURE #739).  It was an attack: json-glib refuses
+ * `{...tools/call FORBIDDEN...}\rx`, nothing looked inside it, and a
+ * Python MCP server -- which reads its stdin with universal newlines --
+ * split it at the CR and ran the call.  Whatever this parser cannot read
+ * is something the filter cannot vouch for, so every caller that applies
+ * a policy refuses it; only a blank line, which carries no message, is
+ * dropped without an answer.
  *
- * A batch is not that shape, and the difference is the whole point.  An
+ * A batch was the first form of the same hole.  An
  * array is valid JSON holding ordinary requests, so "we could not find an
  * object" read it as an unknown dialect and let it through untouched --
  * and this filter is the only place allow_input is enforced for a guest
@@ -206,6 +211,40 @@ build_refusal(JsonObject *request, const gchar *tool, const gchar *hint)
  * with a null id, and a client waiting on the ids inside the batch is
  * better off seeing an error than seeing nothing.
  */
+static gchar *
+build_parse_refusal(void)
+{
+    g_autoptr(JsonObject) reply = json_object_new();
+    JsonObject *error = json_object_new();
+
+    json_object_set_string_member(reply, "jsonrpc", "2.0");
+    json_object_set_null_member(reply, "id");
+
+    json_object_set_int_member(error, "code", JSONRPC_PARSE_ERROR);
+    json_object_set_string_member(
+        error, "message",
+        "clawtilla could not read that message as one JSON object, so it "
+        "was not relayed: what cannot be read cannot be checked against "
+        "what this agent is permitted to call.");
+    json_object_set_object_member(reply, "error", error);
+
+    return render(reply);
+}
+
+/* Whether @line holds nothing but JSON whitespace (CR included). */
+static gboolean
+line_is_blank(const gchar *line)
+{
+    const gchar *p;
+
+    for (p = line; *p != '\0'; p++) {
+        if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 static gchar *
 build_batch_refusal(void)
 {
@@ -463,8 +502,17 @@ clawt_mcp_relay_filter_outbound(const gchar  *line,
         return FALSE;
     }
 
-    if (object == NULL)
-        return TRUE;
+    /*
+     * Fail closed (VENTURE #739): a line this parser cannot read may still
+     * be a tools/call to the server on the other side.  A blank line is
+     * dropped without an answer, since there is no message to refuse.
+     */
+    if (object == NULL) {
+        if (refusal != NULL && !line_is_blank(line))
+            *refusal = build_parse_refusal();
+
+        return FALSE;
+    }
 
     if (g_strcmp0(json_object_get_string_member_with_default(object, "method",
                                                              ""),
@@ -597,14 +645,18 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
     g_return_if_fail(policy != NULL);
 
     /*
-     * A batch is refused whenever anything here would look inside it,
-     * not only when the permitted list applies.  The gate and the
-     * directory read one call per line; a batch would carry its calls
-     * past both, which for the gate is an approval nobody was asked for.
+     * A batch, and a line that is not one readable object, are refused
+     * whenever anything here would look inside them, not only when the
+     * permitted list applies.  The gate, the directory and the account
+     * prefix read one call per line from what json-glib parsed; a line it
+     * cannot parse carries its call past all of them, to a server that
+     * may read it differently (VENTURE #739: a CR before trailing junk,
+     * split by a Python server's universal newlines).  A relay with no
+     * policy at all is a plain pipe and stays one.
      */
-    if (!policy->filter &&
-        (policy->gate != NULL || policy->directory != NULL ||
-         policy->accounts || policy->rehearsal_id != NULL)) {
+    if (policy->filter || policy->gate != NULL || policy->directory != NULL ||
+        policy->accounts || policy->rehearsal_id != NULL ||
+        policy->apps != NULL || policy->results != NULL) {
         g_autoptr(JsonObject) object = NULL;
         gboolean batch = FALSE;
 
@@ -612,6 +664,13 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
 
         if (batch) {
             *to_client = build_batch_refusal();
+            return;
+        }
+
+        if (object == NULL) {
+            if (!line_is_blank(line))
+                *to_client = build_parse_refusal();
+
             return;
         }
     }

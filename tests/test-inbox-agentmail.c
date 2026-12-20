@@ -682,6 +682,69 @@ test_delayed_wake(
 	teardown(&fixture);
 }
 
+/*
+ * An arrival the store refused keeps the cursor where it was (VENTURE
+ * #756).  The poll went on past the refusal and moved the cursor
+ * anyway, so the message was never polled again: mail lost to one busy
+ * moment.  The next poll brings it back and it is recorded then.
+ */
+/* Counts the refusal's own warning, which is expected. */
+static void
+count_refusals(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	guint *refusals = user_data;
+
+	(void)domain;
+	(void)level;
+
+	if (message != NULL && strstr(message, "refused by the test") != NULL)
+		(*refusals)++;
+}
+
+static void
+test_a_refused_arrival_is_polled_again(
+	void
+){
+	Fixture fixture = { 0 };
+	ClawtInboxState state;
+	GLogLevelFlags fatal;
+	guint handler;
+	guint refusals = 0;
+
+	setup(&fixture, "    wake: delayed\n    wake_delay_minutes: 60\n");
+	pass(&fixture);
+
+	g_usleep(2000);
+	fake_add("lost", "Ann <ann@x.test>", "Do not lose me", "...");
+	clawt_inbox_store_test_fail_records(fixture.daemon->inbox_store, 1);
+	/*
+	 * The store's refusal is a warning on purpose.  Swallowed with a
+	 * handler rather than g_test_expect_message(), which would make
+	 * every other line the daemon logs fatal.
+	 */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING,
+	                            count_refusals, &refusals);
+	pass(&fixture);
+	g_log_remove_handler("Clawtilla", handler);
+	g_log_set_always_fatal(fatal);
+	g_assert_cmpuint(refusals, ==, 1);
+	g_assert_false(clawt_inbox_store_get_state(fixture.daemon->inbox_store,
+	                                           "alpha", "mail", "lost",
+	                                           &state));
+
+	pass(&fixture);
+	g_assert_true(clawt_inbox_store_get_state(fixture.daemon->inbox_store,
+	                                          "alpha", "mail", "lost",
+	                                          &state));
+
+	teardown(&fixture);
+}
+
 static void
 test_priority_with_wake_off(
 	void
@@ -834,6 +897,8 @@ main(
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
 	g_test_add_func("/inbox-agentmail/tools", test_tools);
 	g_test_add_func("/inbox-agentmail/delayed-wake", test_delayed_wake);
+	g_test_add_func("/inbox-agentmail/refused-arrival-is-polled-again",
+	                test_a_refused_arrival_is_polled_again);
 	g_test_add_func("/inbox-agentmail/priority-with-wake-off",
 	                test_priority_with_wake_off);
 	g_test_add_func("/inbox-agentmail/hourly-cap-folds", test_hourly_cap_folds);

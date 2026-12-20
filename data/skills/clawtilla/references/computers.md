@@ -35,8 +35,8 @@ Desktop control is not a type: it is the `computer.desktop.*` add-on (below). A 
 ## Exec semantics (every backend)
 
 - **A command, not a shell line.** Each argument is quoted; `>`, `|`, `&&`, `;`, `$VAR` would be literal. The tool (and `computer.exec`'s string form) **refuses** such a line naming the construct; use `bash -c '...'`. Globs are passed through unrefused. The CLI sends an argv array, so `clawtilla computer exec A -- sh -c 'a; b'` works as typed.
-- Output capped at 256 KiB per stream (`CLAWT_COMPUTER_MAX_OUTPUT_BYTES`) with a marker.
-- `timeout` (tool default 120 s, capped at 3600, 0 = none) abandons the wait on container/ssh (the command may still run); host kills the process group; distrobox (0.95.0, VENTURE #725) passes it to podomation's module, which kills distrobox and its process group at the deadline ("was stopped"). A non-zero exit in a distrobox is an exit status with its output, not an error. On `vm` it is only an SSH ConnectTimeout (<= 30 s): bound long commands inside the guest.
+- Output capped at 256 KiB per stream (`CLAWT_COMPUTER_MAX_OUTPUT_BYTES`) with a marker, applied as it is read on host/ssh/vm (VENTURE #786), so an endless producer costs nothing extra -- but it still runs until its timeout.
+- `timeout` (tool default 120 s, capped at 3600, 0 = none) abandons the wait on container/ssh (the command may still run); a container command may be quiet for all of it (0.96.0: podomation 1.1.4 fails a podman read silent for 60 s, so the bridge raises that bound to the exec's own timeout while it runs, VENTURE #764); host kills the process group; distrobox (0.95.0, VENTURE #725) passes it to podomation's module, which kills distrobox and its process group at the deadline ("was stopped"). A non-zero exit in a distrobox is an exit status with its output, not an error. On `vm` (since VENTURE #752) it is enforced like ssh: SIGTERM to ssh, SIGKILL 5 s later, `CLAWT_ERROR_TIMEOUT`; the guest process keeps running.
 - Runs on a worker; the daemon never waits on its main loop.
 - `clawtilla computer exec AGENT -- CMD...` exits with the command's own status.
 
@@ -61,8 +61,8 @@ computer:
 ```
 
 - `none`: nothing; also requires fleet `daemon.allow_unconfined_host: true`, else shadow.
-- `workspace` / `allowlist`: argument inspection (realpath, deny first). A guard rail: `python3 -c "open(...)"` gets past it.
-- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid; `allow_network: false` = `--unshare-net`). Missing bwrap = shadow.
+- `workspace` / `allowlist`: argument inspection (realpath, deny first). A guard rail: `python3 -c "open(...)"` gets past it. A command runs in `root` unless given a working dir, and relative paths are judged against `root` (VENTURE #751); a path glued to an option (`-C~/x`, `-o/etc/x`, `-C..`) is checked as a path (#787).
+- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid; `allow_network: false` = `--unshare-net`). Binds are emitted general to specific whatever the declaration order, so a nested `ro` mount inside an `rw` one stays read-only and vice versa (#753, #788). Missing bwrap = shadow.
 - All of it constrains `clawtilla_computer_exec` only, never the agent's own tools. `computer.host.shell` is read by nothing.
 - Mounts on a host are path translation + allowlist grants, not kernel mounts; fleet `defaults.mounts` do not apply to host agents.
 - Audit: a person's host exec is in the event log; an agent's own exec is not.

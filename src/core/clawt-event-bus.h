@@ -102,7 +102,8 @@ guint64 clawt_event_bus_emit(ClawtEventBus *self,
  * @self: a #ClawtEventBus
  * @cursor: the last cursor the client saw, or 0 for "everything held"
  * @out_complete: (out) (optional): %FALSE if @cursor had already fallen out
- *   of the buffer, so the client is missing events nobody can supply
+ *   of the buffer, or is beyond the newest cursor (it came from another
+ *   bus), so the client is missing events nobody can supply
  *
  * Returns everything after @cursor.
  *
@@ -116,6 +117,21 @@ guint64 clawt_event_bus_emit(ClawtEventBus *self,
 GPtrArray *clawt_event_bus_replay(ClawtEventBus *self,
                                   guint64        cursor,
                                   gboolean      *out_complete);
+
+/**
+ * clawt_event_bus_get_epoch:
+ * @self: a #ClawtEventBus
+ *
+ * Which bus this is: different for every bus made, so for every daemon
+ * start.  A cursor means something only alongside the epoch it came
+ * from -- cursors count from 1 again after a restart -- so a client
+ * keeps both and is told it did not resume when the epoch has changed.
+ *
+ * Returns: (transfer none): the epoch
+ *
+ * Since: 0.96.0
+ */
+const gchar *clawt_event_bus_get_epoch(ClawtEventBus *self);
 
 /**
  * clawt_event_bus_get_cursor:

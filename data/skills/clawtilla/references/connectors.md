@@ -72,7 +72,7 @@ Pack fields: `id`, `name`, `summary`, `category`, `auth` (`none|device|pkce|api_
 
 ## Action rules and approval cards
 
-Every connector call goes through `policy.check` from the relay (stdio relay and HTTP bridge share `ClawtMcpRelayPolicy`). Rules name the `.mcp.json` entry, `clawtilla-<name>`:
+Every connector call goes through `policy.check` from the relay (stdio relay and HTTP bridge share `ClawtMcpRelayPolicy`). Under any policy the relay refuses a JSON-RPC batch and any line that is not one readable JSON object (parse error -32700, null id; a blank line is dropped) -- an MCP client sending one request per line never sees this (VENTURE #739). Rules name the `.mcp.json` entry, `clawtilla-<name>`:
 
 ```yaml
 agents:

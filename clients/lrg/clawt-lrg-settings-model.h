@@ -819,9 +819,10 @@ gchar *clawt_lrg_create_created_text(JsonObject  *reply,
  * clawt_lrg_create_found_subtitle:
  * @entry: one entry of `agent.discover`'s `found`
  *
- * Returns: (transfer none): what it holds, else its path
+ * Returns: (transfer full): the files it holds, comma separated, else
+ *   its path
  */
-const gchar *clawt_lrg_create_found_subtitle(JsonObject *entry);
+gchar *clawt_lrg_create_found_subtitle(JsonObject *entry);
 
 /**
  * clawt_lrg_create_import_payload:

@@ -118,7 +118,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 **End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record.
 
-**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h. A peer unreachable longer than that must be linked again. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
+**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h -- for anything but another rotation: only a peer's newest key may rotate it, so a leaked old key cannot rotate in its own. A peer unreachable longer than that must be linked again. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
 
 ## Sidebar and office (0.67.0)
 
@@ -175,6 +175,10 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 - Rules editor on every client's Federation page; IPC `federation.rules {rules?}` reads or replaces the list whole, each checked by `clawt_fed_rule_check()` (bad rule refused when written).
 - Admin tools for an agent with `tools.federation` + `tools.manage_fleet`: `clawtilla_federation_invite` (limited/untrusted only), `_set_tier` (lower now; raise -> `fed-tier-*` decision), `_tag`, `_revoke`. All `fleet_admin`.
 - Shared-room posts carry the author fleet's signature over room, id, author, text; the host relays it untouched; a receiver linked with the author checks it and refuses a forgery; an unknown author is the host's word.
+- A shared-room post wakes an agent only as a message would: your grant to the sender needs `message: allow`, the post's `depth` must be inside `max_hops_in`, and it counts to `messages_per_hour`. Otherwise it is recorded and wakes nobody (the audit says why). A speaker name other than `user`, an agent id, or one of those `@ALIAS` is refused.
+- Tasks held for your operator (`delegate: ask/review/hand_back`) count to `max_concurrent_tasks`; the same task id asked again is the same hold; at most 64 held per fleet.
+- `reachable` transcripts return only what crossed the link: your speaking agent's words and theirs, never clawtilla's notes.
+- Every door stores the nonces it admits (requests, `fed.hello`, the WebSocket upgrade, invite accepts, pushed envelopes), so nothing replays after a restart; a delivery report is believed only from the fleet the message went to. `federation.clock_skew_seconds` of 0 or less means 300.
 - `clawtilla federation log -f` follows the audit.
 
 ## Storage, ticks, presence (0.73.0)

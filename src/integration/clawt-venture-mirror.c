@@ -3931,7 +3931,14 @@ on_poll_team(PollJob *poll, guint status, const gchar *body)
             !ticket_is_unassigned(t))
             continue;
 
-        known = clawt_task_store_venture_task_for_ticket(self->store, ticket);
+        /*
+         * An open task, as the agent intake asks (VENTURE #487): a ref
+         * is kept after its task finishes, so asking for any task
+         * skipped a team ticket somebody had put back to todo for ever
+         * (VENTURE #829).
+         */
+        known = clawt_task_store_venture_open_task_for_ticket(self->store,
+                                                              ticket);
 
         if (known != NULL) {
             team_linked_add(self, poll->account->base, ticket);

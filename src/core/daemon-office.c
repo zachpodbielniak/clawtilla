@@ -31,6 +31,9 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 /* How often decay is looked at, in seconds: idle is not urgent. */
 #define OFFICE_TICK_SECONDS (5)
@@ -545,6 +548,48 @@ clawt_daemon_office_teardown(ClawtDaemon *self)
     g_clear_object(&self->office);
 }
 
+/*
+ * A pack's or a character's file, for office.file and office.character_file:
+ * its size checked on the descriptor before anything is read, against the
+ * same limit an import takes.  The whole file was read and then refused
+ * past 32 MiB, while an import accepted 64 -- an asset the office could
+ * hold and never serve, read into memory each time to say so (VENTURE
+ * #828).
+ */
+static gboolean
+read_served_file(const gchar *path, gchar **data, gsize *length, GError **error)
+{
+    struct stat st;
+    gssize got;
+    gsize done = 0;
+    gchar *bytes;
+    gint fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (fd >= 0)
+            close(fd);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND, "%s is not a file", path);
+        return FALSE;
+    }
+    if (st.st_size > CLAWT_OFFICE_PACK_MAX_ASSET) {
+        close(fd);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "that file is larger than %d MiB",
+                    CLAWT_OFFICE_PACK_MAX_ASSET / (1024 * 1024));
+        return FALSE;
+    }
+
+    bytes = g_malloc((gsize)st.st_size + 1);
+    while (done < (gsize)st.st_size &&
+           (got = read(fd, bytes + done, (gsize)st.st_size - done)) > 0)
+        done += (gsize)got;
+    close(fd);
+    bytes[done] = '\0';
+    *data = bytes;
+    *length = done;
+    return TRUE;
+}
+
 /* A reload may have turned the office on or off. */
 void
 clawt_daemon_office_reconfigure(ClawtDaemon *self)
@@ -555,8 +600,15 @@ clawt_daemon_office_reconfigure(ClawtDaemon *self)
         clawt_daemon_office_setup(self);
     else if (!wanted && self->office != NULL)
         clawt_daemon_office_teardown(self);
-    else if (self->office != NULL)
+    else if (self->office != NULL) {
         sync_roster(self);
+        /*
+         * office.peers is read when the peers are first wanted; a reload
+         * that changed it changed nothing until the daemon restarted
+         * (VENTURE #828).  Dropped here, so the next want reads it again.
+         */
+        clawt_daemon_office_peers_reconfigure(self);
+    }
 }
 
 /* ── IPC ────────────────────────────────────────────────────────── */
@@ -827,11 +879,8 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         if (root == NULL || !g_str_has_prefix(canonical, root))
             return clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
                                        "that path is outside the pack");
-        if (!g_file_get_contents(canonical, &data, &length, &error))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND, error->message);
-        if (length > 32 * 1024 * 1024)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "that file is larger than 32 MiB");
+        if (!read_served_file(canonical, &data, &length, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
         encoded = g_base64_encode((const guchar *)data, length);
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "path");
@@ -1049,11 +1098,8 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         if (!g_str_has_prefix(real, prefix))
             return clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
                                        "that path is outside the character");
-        if (!g_file_get_contents(real, &data, &length, &error))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND, error->message);
-        if (length > 32 * 1024 * 1024)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "that file is larger than 32 MiB");
+        if (!read_served_file(real, &data, &length, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
         encoded = g_base64_encode((const guchar *)data, length);
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "path");

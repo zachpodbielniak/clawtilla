@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-computer.h"
+#include "computer/clawt-exec-output.h"
 
 #include <string.h>
 
@@ -924,7 +925,7 @@ clawt_computer_truncate_output(const gchar *text,
                                gsize        limit,
                                gboolean    *out_truncated)
 {
-    gsize length;
+    ClawtExecOutput *output;
 
     if (out_truncated != NULL)
         *out_truncated = FALSE;
@@ -932,25 +933,15 @@ clawt_computer_truncate_output(const gchar *text,
     if (text == NULL)
         return g_strdup("");
 
-    length = strlen(text);
-
-    if (limit == 0 || length <= limit)
-        return g_strdup(text);
-
-    if (out_truncated != NULL)
-        *out_truncated = TRUE;
-
     /*
-     * The marker matters as much as the cut.  An agent handed a silently
-     * shortened directory listing treats it as the whole thing and reaches
-     * a confident wrong conclusion; one told it was cut short asks a
-     * narrower question instead.
+     * Through the same accumulator the backends read into as output
+     * arrives (VENTURE #786), so the cut and the marker an agent reads
+     * are one implementation whichever way the text got here.
      */
-    return g_strdup_printf(
-        "%.*s\n\n[... output truncated at %" G_GSIZE_FORMAT " bytes; "
-        "%" G_GSIZE_FORMAT " bytes were produced. Narrow the command to see "
-        "the rest.]",
-        (int)limit, text, limit, length);
+    output = clawt_exec_output_new(limit);
+    clawt_exec_output_append(output, text, strlen(text));
+
+    return clawt_exec_output_finish(output, NULL, out_truncated, NULL);
 }
 
 static void

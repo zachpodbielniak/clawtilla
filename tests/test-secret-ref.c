@@ -616,11 +616,71 @@ test_command_no_pidfd_left(void)
 	g_assert_cmpuint(count_open_pidfds(), ==, 0);
 }
 
+typedef struct {
+	gboolean  done;
+	gchar    *value;
+	guint     ticks;
+} AsyncResolve;
+
+static void
+on_resolved(GObject *source, GAsyncResult *result, gpointer data)
+{
+	AsyncResolve *wait = data;
+
+	(void)source;
+	wait->value = clawt_secret_ref_resolve_finish(result, NULL);
+	wait->done = TRUE;
+}
+
+static gboolean
+count_tick(gpointer data)
+{
+	((AsyncResolve *)data)->ticks++;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * A command secret resolved off the caller's loop (VENTURE #771): a
+ * half-second command, and a 20 ms timer keeps firing while it runs;
+ * the answer arrives on the context that was thread-default.
+ */
+static void
+test_command_resolves_off_the_loop(void)
+{
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	AsyncResolve wait = { FALSE, NULL, 0 };
+	GSource *tick;
+	gint64 deadline;
+
+	ref = clawt_secret_ref_new(CLAWT_SECRET_BACKEND_COMMAND,
+		"sh -c 'sleep 0.5; printf late'");
+
+	g_main_context_push_thread_default(context);
+	tick = g_timeout_source_new(20);
+	g_source_set_callback(tick, count_tick, &wait, NULL);
+	g_source_attach(tick, context);
+	clawt_secret_ref_resolve_async(ref, NULL, 5, NULL, on_resolved, &wait);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!wait.done && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(context, TRUE);
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	g_main_context_pop_thread_default(context);
+
+	g_assert_true(wait.done);
+	g_assert_cmpstr(wait.value, ==, "late");
+	g_assert_cmpuint(wait.ticks, >=, 5);
+	g_free(wait.value);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/secret-ref/command/success", test_command_success);
+	g_test_add_func("/secret-ref/command/resolves-off-the-loop",
+	                test_command_resolves_off_the_loop);
 	g_test_add_data_func("/secret-ref/command/nonzero",
 		"bash -c 'printf demo; exit 1'", test_command_failure);
 	g_test_add_data_func("/secret-ref/command/empty",

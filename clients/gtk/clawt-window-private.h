@@ -1254,6 +1254,34 @@ clawt_gtk_clear_box(GtkBox *box);
 void
 clawt_gtk_clear_list(GtkListBox *list);
 
+/*
+ * What a person has put into a list that is about to be rebuilt
+ * (VENTURE #797): the text of every keyed editable, which keyed
+ * expanders are open, and which keyed editable holds the keyboard.  A
+ * rebuild on every event took a half-typed steer or answer with the row,
+ * and collapsed the card it was in; the lrg client keeps its widgets and
+ * the web one pauses while focused.  Here the list is rebuilt and what
+ * was in it put back.
+ */
+typedef struct _ClawtGtkDrafts ClawtGtkDrafts;
+
+/* Marks an editable or an expander row as one whose state a rebuild keeps. */
+void
+clawt_gtk_draft_key(GtkWidget *widget, const gchar *key);
+
+/* Reads the drafts out of @root; free with clawt_gtk_drafts_free(). */
+ClawtGtkDrafts *
+clawt_gtk_drafts_capture(GtkWidget *root);
+
+/* Puts them back into the rebuilt @root, focus and cursor included. */
+void
+clawt_gtk_drafts_restore(ClawtGtkDrafts *drafts, GtkWidget *root);
+
+void
+clawt_gtk_drafts_free(ClawtGtkDrafts *drafts);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtGtkDrafts, clawt_gtk_drafts_free)
+
 void
 clawt_gtk_disk_chooser_build(ImageChooser *chooser, ClawtWindow *window,
                              GtkWidget *group, const gchar *want);

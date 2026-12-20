@@ -721,6 +721,92 @@ test_held_results_are_writable(void)
 }
 
 /*
+ * A bind is added when the grant that covers it has another mode, and
+ * every bind goes out general to specific (VENTURE #753).
+ *
+ * The exchange root is read-only with `shared/` and the agent's own
+ * directory writable inside it.  The builder asked only whether a path
+ * was already reachable, so both writable directories were skipped as
+ * covered by the read-only root, and the agent got them read-only while
+ * clawt_computer_describe_mounts() told it read-write.  And a read-only
+ * mount inside the workspace was skipped as covered by the writable
+ * workspace, and stayed writable.
+ */
+static void
+test_a_bind_of_another_mode_is_not_skipped(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) mounts =
+        g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+    g_auto(GStrv) wrapped = NULL;
+    g_autofree gchar *exchange = NULL;
+    g_autofree gchar *shared = NULL;
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *keys = NULL;
+    const gchar *argv[] = { "libreclaw", NULL };
+    ClawtMount *mount;
+    gint root_at;
+    gint shared_at;
+    gint workspace_at;
+    gint keys_at;
+
+    fixture_setup(&fixture);
+    with_bwrap(&fixture);
+
+    exchange = g_build_filename(fixture.base, "exchange", NULL);
+    shared = g_build_filename(exchange, "shared", NULL);
+    own = g_build_filename(exchange, "boxed", NULL);
+    keys = g_build_filename(fixture.workspace, "keys", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(shared, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(own, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(keys, 0700), ==, 0);
+
+    config = load(&fixture, NULL, "    runtime:\n      confine: bwrap\n");
+
+    /* The more specific ones first, as a careless config might. */
+    mount = clawt_mount_new(keys, "/mnt/keys");
+    clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RO);
+    g_ptr_array_add(mounts, mount);
+    mount = clawt_mount_new(exchange, "/exchange");
+    clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RO);
+    g_ptr_array_add(mounts, mount);
+    mount = clawt_mount_new(shared, "/exchange/shared");
+    clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RW);
+    g_ptr_array_add(mounts, mount);
+    mount = clawt_mount_new(own, "/exchange/boxed");
+    clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RW);
+    g_ptr_array_add(mounts, mount);
+
+    sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
+                                                               "boxed"),
+                                        fixture.state, mounts, NULL, NULL,
+                                        &error);
+    g_assert_no_error(error);
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+
+    root_at = find_pair(wrapped, "--ro-bind", exchange);
+    shared_at = find_pair(wrapped, "--bind", shared);
+    workspace_at = find_pair(wrapped, "--bind", fixture.workspace);
+    keys_at = find_pair(wrapped, "--ro-bind", keys);
+
+    /* Every one of them is there, in its own mode ... */
+    g_assert_cmpint(root_at, >=, 0);
+    g_assert_cmpint(shared_at, >=, 0);
+    g_assert_cmpint(find_pair(wrapped, "--bind", own), >=, 0);
+    g_assert_cmpint(workspace_at, >=, 0);
+    g_assert_cmpint(keys_at, >=, 0);
+
+    /* ... and each after what contains it, so it is the one that stands. */
+    g_assert_cmpint(shared_at, >, root_at);
+    g_assert_cmpint(keys_at, >, workspace_at);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Without an account the CLI's own login is bound -- the directory and
  * the file beside it, for Claude Code.
  */
@@ -1260,7 +1346,7 @@ test_notice(void)
  * signal to *it*, through bwrap, which forwards nothing.
  */
 static void
-test_integration_real_box(void)
+check_real_box(gboolean by_dispose)
 {
     Fixture fixture = { 0 };
     g_autoptr(ClawtConfig) config = NULL;
@@ -1363,12 +1449,42 @@ test_integration_real_box(void)
         g_assert_cmpstr(g_strstrip(comm), !=, "bwrap");
     }
 
-    clawt_agent_runtime_stop(CLAWT_AGENT_RUNTIME(runtime));
+    if (!by_dispose) {
+        clawt_agent_runtime_stop(CLAWT_AGENT_RUNTIME(runtime));
+    } else {
+        /*
+         * Dropped without a stop -- a daemon going away, an agent
+         * removed (VENTURE #829); disposed explicitly, since the wait in
+         * flight holds a reference.  Dispose sent SIGTERM to bwrap, which
+         * forwards nothing: libreclaw died by --die-with-parent's SIGKILL
+         * and never closed its channels.  Bounded, since nothing here
+         * waits for the exit.
+         */
+        g_object_run_dispose(G_OBJECT(runtime));
+        g_clear_object(&runtime);
+
+        for (waited = 0; waited < 100 &&
+                         !g_file_test(terminated, G_FILE_TEST_EXISTS);
+             waited++)
+            g_usleep(100 * 1000);
+    }
 
     /* SIGTERM reached the payload, which bwrap alone would not do. */
     g_assert_true(g_file_test(terminated, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);
+}
+
+static void
+test_integration_real_box(void)
+{
+    check_real_box(FALSE);
+}
+
+static void
+test_integration_real_box_dispose(void)
+{
+    check_real_box(TRUE);
 }
 
 int
@@ -1387,6 +1503,8 @@ main(int argc, char *argv[])
     g_test_add_func("/agent-confine/unknown-value",
                     test_unknown_value_is_a_shadow);
     g_test_add_func("/agent-confine/builder-grants", test_builder_grants);
+    g_test_add_func("/agent-confine/bind-of-another-mode",
+                    test_a_bind_of_another_mode_is_not_skipped);
     g_test_add_func("/agent-confine/connector-secrets",
                     test_connector_secrets);
     g_test_add_func("/agent-confine/default-logins",
@@ -1408,6 +1526,8 @@ main(int argc, char *argv[])
                     test_display_box_has_no_screen_directories);
     g_test_add_func("/agent-confine/prepare-binds-the-screen-socket-alone",
                     test_prepare_binds_the_screen_socket_alone);
+    g_test_add_func("/agent-confine/integration-real-box-dispose",
+                    test_integration_real_box_dispose);
     g_test_add_func("/agent-confine/integration-real-box",
                     test_integration_real_box);
 

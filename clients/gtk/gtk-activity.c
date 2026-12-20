@@ -191,7 +191,10 @@ turn_row(ClawtWindow *self, JsonObject *turn, gint64 now)
 
     if (clawt_json_boolean(turn, "steerable", FALSE)) {
         GtkWidget *steer = adw_entry_row_new();
+        g_autofree gchar *key = turn_key(turn);
+        g_autofree gchar *steer_key = g_strconcat("steer:", key, NULL);
 
+        clawt_gtk_draft_key(steer, steer_key);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steer), "Steer this turn");
         g_object_set_data_full(G_OBJECT(steer), "agent-id", g_strdup(agent_id), g_free);
         g_signal_connect(steer, "entry-activated", G_CALLBACK(on_steer_activate), self);
@@ -225,6 +228,14 @@ refresh_activity_once(ClawtWindow *self)
     gint64 now;
     guint i;
 
+    /*
+     * Rebuilt on every turn.step and every ten seconds, so a steer being
+     * typed went with its row (VENTURE #797).  What was typed, and where
+     * the keyboard was, are put back once the rows are new.
+     */
+    g_autoptr(ClawtGtkDrafts) drafts =
+        clawt_gtk_drafts_capture(GTK_WIDGET(self->activity_list));
+
     clawt_gtk_clear_list(self->activity_list);
 
     reply = clawt_window_request(self, "activity.list", NULL);
@@ -253,6 +264,8 @@ refresh_activity_once(ClawtWindow *self)
     for (i = 0; i < json_array_get_length(turns); i++)
         gtk_list_box_append(self->activity_list,
                             turn_row(self, json_array_get_object_element(turns, i), now));
+
+    clawt_gtk_drafts_restore(drafts, GTK_WIDGET(self->activity_list));
 }
 
 void

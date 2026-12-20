@@ -2596,15 +2596,17 @@ static const ClawtSchemaEntry schema[] = {
   "matrix-forget`, when the agent is deleted with its files.", "0.93.0" },
 
 { "integrations.encryption_share", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
-  "all", NULL,
+  "verified", NULL,
   "matrix: which devices receive the room keys of what the agent says\n"
-  "in an encrypted room -- all, cross_signed or verified.\n"
+  "in an encrypted room -- verified, cross_signed or all.\n"
   "\n"
-  "`all` (the default): every device that is not blocked, so the people\n"
-  "in the room can read the agent without verifying it first -- libreclaw\n"
-  "has no verification flow yet. `cross_signed`: devices the agent\n"
-  "verified and those their owner cross-signed. `verified`: only devices\n"
-  "the agent verified; set it for strict. Anything else is refused when\n"
+  "`verified` (the default since 0.96.0): only devices the agent\n"
+  "verified, so a person on a device it has not verified sees its\n"
+  "messages as undecryptable until the device is verified (a decision\n"
+  "card, or `libreclaw matrix-verify`). `cross_signed`: also devices\n"
+  "their owner cross-signed. `all`: every device that is not blocked --\n"
+  "the default before 0.96.0, from when libreclaw could not verify\n"
+  "devices; set it to keep that behaviour. Anything else is refused when\n"
   "the config is rendered, as libreclaw refuses it: a typo is never read\n"
   "as a wider setting. Rendered as `channels.matrix.encryption_share`\n"
   "whenever the channel is encrypted, so the default here is the one the\n"
@@ -2729,6 +2731,17 @@ static const ClawtSchemaEntry schema[] = {
   NULL, NULL,
   "webhook: the port to listen on. Must differ per agent -- two agents\n"
   "cannot bind the same one, and the second to start simply fails.", "0.2.0" },
+
+{ "integrations.max_body_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "1048576", NULL,
+  "webhook: the largest request body the listener takes, in bytes; 0 is\n"
+  "no cap.\n"
+  "\n"
+  "A body declared larger is answered 413 before it is read and before\n"
+  "its token is checked, so a sender who knows the URL cannot make the\n"
+  "agent hold an arbitrary amount in memory. The default is libreclaw's\n"
+  "own (1 MiB, since libreclaw 0.45.0). Rendered as\n"
+  "`channels.webhook.max_body_bytes`.", "0.96.0" },
 
 { "integrations.backend", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "desktop", clawt_notify_backend_get_type,
@@ -4177,7 +4190,7 @@ static const ClawtSchemaEntry schema[] = {
 { "federation.clock_skew_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "300", NULL,
   "How far another fleet's clock may be from this one's before its\n"
   "signed requests are refused as stale. Each nonce is remembered for\n"
-  "this long, across restarts.", "0.66.0" },
+  "this long, across restarts. Zero or less is taken as 300.", "0.66.0" },
 
 { "federation.max_body_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "1048576", NULL,
   "The largest request another fleet may send, in bytes. Refused before\n"
@@ -6852,8 +6865,8 @@ static const ClawtSchemaEntry schema[] = {
   "runtime.type: process; see integrations.encryption.", "0.93.0" },
 
 { "agents.integrations.matrix.encryption_share", CLAWT_SCHEMA_STRING,
-  CLAWT_SCHEMA_FLAG_NONE, "all", NULL,
-  "all, cross_signed or verified: who receives the room keys; see\n"
+  CLAWT_SCHEMA_FLAG_NONE, "verified", NULL,
+  "verified, cross_signed or all: who receives the room keys; see\n"
   "integrations.encryption_share.", "0.93.0" },
 
 { "agents.integrations.matrix.encryption_accept", CLAWT_SCHEMA_STRING,
@@ -6936,6 +6949,11 @@ static const ClawtSchemaEntry schema[] = {
   "Port to listen on. 0 asks the kernel for a free one, which is what you\n"
   "want with several agents: a fixed port means the second agent to start\n"
   "fails to bind.", "0.1.0" },
+
+{ "agents.integrations.webhook.max_body_bytes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_NONE, "1048576", NULL,
+  "The largest request body taken, in bytes; 0 is no cap. See\n"
+  "integrations.max_body_bytes.", "0.96.0" },
 
 { "agents.integrations.webhook.bind_address", CLAWT_SCHEMA_STRING,
   CLAWT_SCHEMA_FLAG_NONE, "127.0.0.1", NULL,

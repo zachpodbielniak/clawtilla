@@ -18,6 +18,16 @@ struct _ClawtEventBus {
     guint64    cursor;
     guint64    oldest_held;  /* cursor of history[0], 0 when empty */
 
+    /*
+     * Which bus this is (VENTURE #749).  Cursors count from 1 in every
+     * daemon, so a client that held cursor 5000 and reconnected to a
+     * restarted daemon was told it had resumed: its cursor was "at or
+     * beyond the newest event", which the replay read as having missed
+     * nothing.  A client that names the epoch it last saw is told it did
+     * not resume when the epochs differ.
+     */
+    gchar     *epoch;
+
     ClawtEventStampFunc stamp;
     gpointer            stamp_data;
 };
@@ -144,15 +154,19 @@ clawt_event_bus_replay(ClawtEventBus *self, guint64 cursor,
          * honoured in full.  Any other cursor is complete only if the next
          * event after it is still held.
          *
-         * A cursor at or beyond the newest event has missed nothing by
-         * definition -- including the absurd ones, since a client sending
-         * a negative cursor arrives here as a very large unsigned number
-         * and `cursor + 1` would otherwise wrap to zero.
+         * A cursor at the newest event has missed nothing.  One *beyond*
+         * it was handed out by another bus -- a daemon that has since
+         * restarted and counted from 1 again (VENTURE #749) -- and has
+         * missed an unknown amount: it used to be read as complete, so a
+         * client resumed "successfully" and never heard of the events
+         * it had missed.  A negative cursor arrives here as a very large
+         * unsigned number and is not complete either.
          */
         *out_complete = (cursor == 0) ||
-                        (self->oldest_held == 0) ||
-                        (cursor >= self->cursor) ||
-                        (cursor + 1 >= self->oldest_held);
+                        (cursor == self->cursor) ||
+                        (cursor < self->cursor &&
+                         (self->oldest_held == 0 ||
+                          cursor + 1 >= self->oldest_held));
     }
 
     for (i = 0; i < self->history->len; i++) {
@@ -163,6 +177,14 @@ clawt_event_bus_replay(ClawtEventBus *self, guint64 cursor,
     }
 
     return out;
+}
+
+const gchar *
+clawt_event_bus_get_epoch(ClawtEventBus *self)
+{
+    g_return_val_if_fail(CLAWT_IS_EVENT_BUS(self), NULL);
+
+    return self->epoch;
 }
 
 guint64
@@ -179,6 +201,7 @@ clawt_event_bus_finalize(GObject *object)
     ClawtEventBus *self = CLAWT_EVENT_BUS(object);
 
     g_clear_pointer(&self->history, g_ptr_array_unref);
+    g_clear_pointer(&self->epoch, g_free);
 
     G_OBJECT_CLASS(clawt_event_bus_parent_class)->finalize(object);
 }
@@ -206,4 +229,12 @@ clawt_event_bus_init(ClawtEventBus *self)
     self->history = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_event_free);
     self->capacity = 1;
+
+    /*
+     * Unique, not secret: the wall clock at creation in microseconds and
+     * a random word, so two daemons started in the same microsecond
+     * still differ.
+     */
+    self->epoch = g_strdup_printf("%" G_GINT64_FORMAT "-%08x",
+                                  g_get_real_time(), g_random_int());
 }

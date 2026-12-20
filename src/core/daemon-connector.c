@@ -1315,6 +1315,17 @@ clawt_daemon_handle_connector(
                                           json_builder_get_root(builder));
         }
 
+        /*
+         * One waiter, as clawt_daemon_matrix_await() has: a second one
+         * overwrote the first, whose deferred reply was then never sent
+         * and whose pending -- a reference on its client -- leaked
+         * (VENTURE #770).
+         */
+        if (flow->waiter != NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "a client is already waiting on "
+                                       "this sign-in");
+
         flow->waiter = clawt_ipc_server_defer(self->ipc_server, request);
 
         if (flow->waiter == NULL)
@@ -1487,8 +1498,14 @@ clawt_daemon_handle_connector(
             if (job->pending != NULL) {
                 job->name = g_strdup(name);
 
+                /*
+                 * With the client secret: a confidential client is told
+                 * apart from anybody else holding its id only by it, and a
+                 * provider that wants one refused the revocation -- after
+                 * our copy was already gone (VENTURE #828).
+                 */
                 clawt_oauth_revoke_async(
-                    revoke_url, client_id, NULL, token->access_token, NULL,
+                    revoke_url, client_id, secret, token->access_token, NULL,
                     clawt_daemon_on_connector_revoked, job);
 
                 return NULL;

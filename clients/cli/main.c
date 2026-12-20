@@ -52,6 +52,9 @@ static gchar   *opt_profile = NULL;
 static gchar   *opt_host = NULL;
 static gint     opt_port = 0;
 static gchar   *opt_token = NULL;
+static gchar   *opt_token_file = NULL;
+
+static gchar *read_secret(const gchar *prompt);
 
 static GOptionEntry entries[] = {
     {
@@ -76,7 +79,12 @@ static GOptionEntry entries[] = {
     },
     {
         "token", 0, 0, G_OPTION_ARG_STRING, &opt_token,
-        "Bearer token for --host", "TOKEN"
+        "Bearer token for --host (visible to every user in the process "
+        "list; prefer --token-file)", "TOKEN"
+    },
+    {
+        "token-file", 0, 0, G_OPTION_ARG_FILENAME, &opt_token_file,
+        "Read the bearer token for --host from FILE (- for stdin)", "FILE"
     },
     {
         "version", 'V', 0, G_OPTION_ARG_NONE, &opt_version,
@@ -195,7 +203,8 @@ static const gchar *usage_tail =
     "\n"
     "  # Reach a daemon on another machine\n"
     "  clawtilla daemon token                 # on that machine\n"
-    "  clawtilla remote add workstation 100.72.0.41 --token TOKEN\n"
+    "  clawtilla daemon token > ~/ws.token  # copy it across, then\n"
+    "  clawtilla remote add workstation 100.72.0.41 --token-file ~/ws.token\n"
     "  clawtilla --profile workstation agent list\n"
     "\n"
     "Configuration is read from the path given with -c, otherwise from\n"
@@ -361,10 +370,37 @@ connect_to_daemon(void)
      * they are trying to work around.
      */
     if (opt_host != NULL) {
+        g_autofree gchar *from_file = NULL;
+
+        /*
+         * The token from a file rather than argv, where every user on the
+         * machine can read it (VENTURE #798, the same shape as `remote
+         * add --token`).  --token still works, and says so in --help.
+         */
+        if (opt_token_file != NULL) {
+            gchar *contents = NULL;
+
+            if (g_strcmp0(opt_token_file, "-") == 0) {
+                contents = read_secret("");
+            } else if (!g_file_get_contents(opt_token_file, &contents, NULL,
+                                            &error)) {
+                g_printerr("clawtilla: %s\n", error->message);
+                return NULL;
+            }
+
+            from_file = g_strstrip(g_strdup(contents != NULL ? contents
+                                                             : ""));
+
+            if (contents != NULL) {
+                explicit_bzero(contents, strlen(contents));
+                g_free(contents);
+            }
+        }
+
         connection = clawt_connection_new_remote(
             opt_host, opt_host,
             opt_port > 0 ? (guint16)opt_port : CLAWT_DEFAULT_TCP_PORT,
-            opt_token);
+            from_file != NULL ? from_file : opt_token);
     } else if (opt_profile != NULL) {
         g_autoptr(GPtrArray) saved = clawt_connection_list_load(NULL, &error);
         ClawtConnection *found;
@@ -17338,7 +17374,7 @@ cmd_remote(int argc, char *argv[])
             g_print("  clawtilla remote pair <name> <host> <code>   "
                     "(code from `clawtilla device pair`)\n");
             g_print("  clawtilla remote add <name> <host> [--port N] "
-                    "[--token T]\n");
+                    "[--token-file F | --ask-token]\n");
             return EXIT_SUCCESS;
         }
 
@@ -17361,30 +17397,103 @@ cmd_remote(int argc, char *argv[])
         const gchar *name = (argc > 3) ? argv[3] : NULL;
         const gchar *host = (argc > 4) ? argv[4] : NULL;
         gint64 port = CLAWT_DEFAULT_TCP_PORT;
-        const gchar *token = NULL;
+        g_autofree gchar *token = NULL;
+        const gchar *token_file = NULL;
+        gboolean ask_token = FALSE;
         gboolean tls = FALSE;
         gboolean insecure = FALSE;
         ClawtConnection *connection;
         gint arg;
 
-        if (name == NULL || host == NULL) {
+        if (name == NULL || host == NULL || name[0] == '-' ||
+            host[0] == '-') {
             g_printerr("Usage: clawtilla remote add <name> <host> "
-                       "[--port N] [--token T] [--tls] [--insecure]\n");
-            g_printerr("  e.g. clawtilla remote add workstation "
-                       "100.72.0.41 --token \"$(ssh box clawtilla daemon "
-                       "token)\"\n");
+                       "[--port N] [--token-file F | --ask-token] [--tls] "
+                       "[--insecure]\n");
+            g_printerr("  e.g. ssh box clawtilla daemon token | clawtilla "
+                       "remote add workstation 100.72.0.41 --token-file -\n");
             return EXIT_FAILURE;
         }
 
+        /*
+         * Every flag known, and anything else refused (VENTURE #798): a
+         * typo used to be ignored, so `--tsl` saved a plain-text profile
+         * and said nothing.
+         *
+         * And no token in argv.  `--token T` put the daemon's owner token
+         * -- which opens everything and never expires -- in the process
+         * table for every user on the machine and in the shell's history,
+         * and the usage line suggested exactly that with `$(ssh box
+         * clawtilla daemon token)`.  It is read from a file (`-` is
+         * stdin) or asked for without echo; `remote pair` needs neither.
+         */
         for (arg = 5; arg < argc; arg++) {
-            if (g_strcmp0(argv[arg], "--port") == 0 && arg + 1 < argc)
+            if (g_strcmp0(argv[arg], "--port") == 0 && arg + 1 < argc) {
                 port = g_ascii_strtoll(argv[++arg], NULL, 10);
-            else if (g_strcmp0(argv[arg], "--token") == 0 && arg + 1 < argc)
-                token = argv[++arg];
-            else if (g_strcmp0(argv[arg], "--tls") == 0)
+            } else if (g_strcmp0(argv[arg], "--token-file") == 0 &&
+                       arg + 1 < argc) {
+                token_file = argv[++arg];
+            } else if (g_strcmp0(argv[arg], "--ask-token") == 0) {
+                ask_token = TRUE;
+            } else if (g_strcmp0(argv[arg], "--tls") == 0) {
                 tls = TRUE;
-            else if (g_strcmp0(argv[arg], "--insecure") == 0)
+            } else if (g_strcmp0(argv[arg], "--insecure") == 0) {
                 insecure = TRUE;
+            } else if (g_strcmp0(argv[arg], "--token") == 0 ||
+                       g_str_has_prefix(argv[arg], "--token=")) {
+                g_printerr("clawtilla: --token is not accepted: a token on "
+                           "the command line is readable by every user on "
+                           "this machine and stays in the shell's history. "
+                           "Use --token-file F (- for stdin) or --ask-token, "
+                           "or `clawtilla remote pair` with a code from "
+                           "`clawtilla device pair`.\n");
+                return EXIT_FAILURE;
+            } else {
+                g_printerr("clawtilla: remote add does not know '%s' "
+                           "(--port N, --token-file F, --ask-token, --tls, "
+                           "--insecure)\n", argv[arg]);
+                return EXIT_FAILURE;
+            }
+        }
+
+        if (token_file != NULL && ask_token) {
+            g_printerr("clawtilla: --token-file and --ask-token are two "
+                       "ways to say the same thing; give one\n");
+            return EXIT_FAILURE;
+        }
+
+        if (token_file != NULL) {
+            g_autoptr(GError) read_error = NULL;
+            gchar *contents = NULL;
+
+            if (g_strcmp0(token_file, "-") == 0) {
+                contents = read_secret("");
+            } else if (!g_file_get_contents(token_file, &contents, NULL,
+                                            &read_error)) {
+                g_printerr("clawtilla: %s\n", read_error->message);
+                return EXIT_FAILURE;
+            }
+
+            token = g_strstrip(g_strdup(contents != NULL ? contents : ""));
+
+            if (contents != NULL) {
+                explicit_bzero(contents, strlen(contents));
+                g_free(contents);
+            }
+        } else if (ask_token) {
+            gchar *typed = read_secret("Token: ");
+
+            token = g_strstrip(g_strdup(typed != NULL ? typed : ""));
+
+            if (typed != NULL) {
+                explicit_bzero(typed, strlen(typed));
+                free(typed);
+            }
+        }
+
+        if (token != NULL && *token == '\0') {
+            g_printerr("clawtilla: the token was empty\n");
+            return EXIT_FAILURE;
         }
 
         if (port <= 0 || port > G_MAXUINT16) {
@@ -17446,14 +17555,21 @@ cmd_remote(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        /* As in `remote add`: a flag nobody knows is refused, not ignored. */
         for (arg = 6; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--device-name") == 0 &&
-                arg + 1 < argc)
+                arg + 1 < argc) {
                 device_name = argv[++arg];
-            else if (g_strcmp0(argv[arg], "--tls") == 0)
+            } else if (g_strcmp0(argv[arg], "--tls") == 0) {
                 tls = TRUE;
-            else if (g_strcmp0(argv[arg], "--insecure") == 0)
+            } else if (g_strcmp0(argv[arg], "--insecure") == 0) {
                 insecure = TRUE;
+            } else {
+                g_printerr("clawtilla: remote pair does not know '%s' "
+                           "(--device-name N, --tls, --insecure)\n",
+                           argv[arg]);
+                return EXIT_FAILURE;
+            }
         }
 
         if (!clawt_ipc_parse_listen_address(address, CLAWT_DEFAULT_TCP_PORT,

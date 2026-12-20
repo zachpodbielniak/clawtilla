@@ -91,6 +91,45 @@ clawt_secret_ref_resolve(ClawtSecretRef  *self,
                          GError         **error);
 
 /**
+ * clawt_secret_ref_resolve_async:
+ * @self: a #ClawtSecretRef, copied
+ * @base_dir: (nullable): directory a relative file locator resolves against
+ * @command_timeout_seconds: how long a command backend may take
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called with the value, on the context that
+ *   was thread-default when this was called
+ * @user_data: for @callback
+ *
+ * clawt_secret_ref_resolve() on a worker thread.  A `command:` secret
+ * runs a program, and a password manager that is locked waits until its
+ * timeout: resolved on the caller's loop, that held a daemon for the
+ * whole of it (VENTURE #771).  The caller pushes the context it wants
+ * the answer on.
+ *
+ * Since: 0.96.0
+ */
+void
+clawt_secret_ref_resolve_async(ClawtSecretRef      *self,
+                               const gchar         *base_dir,
+                               guint                command_timeout_seconds,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data);
+
+/**
+ * clawt_secret_ref_resolve_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the secret, or %NULL on error
+ *
+ * Since: 0.96.0
+ */
+gchar *
+clawt_secret_ref_resolve_finish(GAsyncResult  *result,
+                                GError       **error);
+
+/**
  * clawt_secret_ref_describe:
  * @self: a #ClawtSecretRef
  *

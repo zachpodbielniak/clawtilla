@@ -2763,6 +2763,60 @@ test_team_ticket_goes_to_the_lead(Fixture *fixture, gconstpointer data)
 }
 
 /*
+ * A team ticket put back to todo after its task finished is taken in
+ * again, as an agent's own ticket is (VENTURE #487).  Team intake asked
+ * whether any task named the ticket, and a ref is kept after its task
+ * finishes, so the ticket was skipped for ever (VENTURE #829).  A task
+ * still open keeps it skipped.
+ */
+static guint
+team_intakes_after_its_task_reached(Fixture *fixture, ClawtTaskState state)
+{
+    g_autoptr(ClawtTask) task = NULL;
+    guint intakes = 0;
+    guint i;
+
+    team_setup(fixture);
+    fixture->leads = g_strdup("lead");
+
+    poll(fixture);
+    g_assert_true(inbound_has(fixture, "intake 50 lead Team work"));
+
+    task = clawt_task_store_get(fixture->store, fixture->intake_task);
+    g_assert_nonnull(task);
+    clawt_task_set_state(task, state);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    poll(fixture);
+
+    for (i = 0; i < fixture->inbound->len; i++)
+        if (g_str_has_prefix(g_ptr_array_index(fixture->inbound, i),
+                             "intake 50 "))
+            intakes++;
+
+    return intakes;
+}
+
+static void
+test_team_ticket_retaken_after_its_task_completed(Fixture *fixture,
+                                                  gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(team_intakes_after_its_task_reached(
+                         fixture, CLAWT_TASK_COMPLETED), ==, 2);
+}
+
+static void
+test_team_ticket_skipped_while_its_task_is_open(Fixture *fixture,
+                                                gconstpointer data)
+{
+    (void)data;
+    g_assert_cmpuint(team_intakes_after_its_task_reached(
+                         fixture, CLAWT_TASK_RUNNING), ==, 1);
+}
+
+/*
  * No member leads: the one with the fewest open tasks takes it.  A
  * member who is no fleet agent counts for nothing.
  */
@@ -3689,6 +3743,10 @@ main(int argc, char *argv[])
     ADD("comment-adoption-reads-the-tickets-organization",
         test_comment_adoption_reads_the_tickets_organization);
     ADD("team-ticket-goes-to-the-lead", test_team_ticket_goes_to_the_lead);
+    ADD("team-ticket-retaken-after-its-task-completed",
+        test_team_ticket_retaken_after_its_task_completed);
+    ADD("team-ticket-skipped-while-its-task-is-open",
+        test_team_ticket_skipped_while_its_task_is_open);
     ADD("team-inactive-member-is-not-chosen",
         test_team_inactive_member_is_not_chosen);
     ADD("team-ticket-goes-to-the-least-busy",

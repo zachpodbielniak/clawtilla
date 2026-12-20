@@ -35,7 +35,7 @@ There is no API for driving a Grok bot. There is a Grok *routine* with a *webhoo
    ```
    `token` must be a reference. One integration per routine (two pointing at one routine make jobs indistinguishable). Not `one_per_agent`, no identity keys. Health is on paper only (calling the webhook would start a run).
 4. `clawtilla grok routine-prompt chief` -- the human pastes it into the routine once (re-paste after upgrades and after step 5).
-5. Optional: `clawtilla grok mcp-key chief` mints a key, printed **once**, with the URL `http://<host>:8788/mcp/grok`; the human gives both to the bot as a remote MCP connection. Minting again replaces it. Do not echo it into chat or files.
+5. Optional: `clawtilla grok mcp-key chief` mints a key, printed **once**, with the URL `http://<host>:8788/mcp/grok`; the human gives both to the bot as a remote MCP connection. Minting again replaces it. Do not echo it into chat or files. Refused for a bot whose name folds to another bot's key-file name (`a.b` and `a_b`): rename one first.
 6. `clawtilla grok test chief --agent oryx` (asks for `pong`, 10-minute deadline), then `clawtilla grok jobs --bot chief`.
 
 ### CLI (`clawtilla grok help`)
@@ -112,7 +112,7 @@ Ticket fields: title (only on tickets clawtilla filed; an intake ticket keeps it
 
 - Ticket set to `cancelled` cancels the task; `done` while in review accepts it; `todo`/`in_progress` while in review asks for changes.
 - People's (and other agents') comments on live tickets reach the assignee as notes by `venture:<author>`, fenced as data.
-- Intake (`mirror_intake`, on with `mirror_tasks`): an `internal` `todo` ticket assigned to the agent's VENTURE user becomes a task for it (max ten an hour). Anyone who can edit tickets in that organization can then hand the agent work -- turn `mirror_intake` off if that is too much. To restart work whose task ended, put the ticket back to `todo` and clear its `external_ref`: intake takes it again as a new task (a ticket whose task is still open is never retaken). A ticket handed over by another fleet agent's account counts as that agent's delegation (pair budget and hop limit apply).
+- Intake (`mirror_intake`, on with `mirror_tasks`): an `internal` `todo` ticket assigned to the agent's VENTURE user becomes a task for it (max ten an hour). Anyone who can edit tickets in that organization can then hand the agent work -- turn `mirror_intake` off if that is too much. To restart work whose task ended, put the ticket back to `todo` and clear its `external_ref`: intake takes it again as a new task (a ticket whose task is still open is never retaken). The same holds for a ticket given to a VENTURE team (0.96.0). A ticket handed over by another fleet agent's account counts as that agent's delegation (pair budget and hop limit apply).
 - A signed VENTURE webhook on a `provider: venture` trigger only wakes the poll early; the body is never acted on.
 
 ### Outbox answers

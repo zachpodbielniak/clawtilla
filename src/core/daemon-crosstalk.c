@@ -798,6 +798,7 @@ typedef struct {
 	gchar       *body;
 	gchar       *rooms;
 	gchar       *messages;
+	gchar       *homeserver;
 } MatrixPost;
 
 static void
@@ -810,6 +811,7 @@ matrix_post_free(
 	g_free(post->body);
 	g_free(post->rooms);
 	g_free(post->messages);
+	g_free(post->homeserver);
 	g_free(post);
 }
 
@@ -833,6 +835,46 @@ on_matrix_posted(
 	matrix_post_free(post);
 }
 
+/* The token is in: the post goes out, or falls back to the chat. */
+static void
+on_matrix_token(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      data
+){
+	MatrixPost *post = data;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = clawt_secret_ref_resolve_finish(result, &error);
+	g_autofree gchar *seed = NULL;
+	ClawtDaemon *daemon = post->daemon;
+
+	(void)source;
+
+	if (daemon->crosstalk == NULL) {
+		matrix_post_free(post);
+		return;
+	}
+
+	if (token == NULL) {
+		matrix_fallback(daemon, post->agent_id, post->room_id, post->body,
+		                post->rooms, post->messages,
+		                error != NULL ? error->message : "no token");
+		matrix_post_free(post);
+		return;
+	}
+
+	seed = g_strdup_printf("crosstalk\n%s\n%s\n%s", post->agent_id,
+	                       post->room_id,
+	                       post->messages != NULL ? post->messages : post->body);
+
+	/* Under the daemon's context, so the answer comes back on its loop. */
+	g_main_context_push_thread_default(daemon->main_context);
+	clawt_matrix_send_text_async(post->homeserver, token, post->room_id,
+	                             post->body, seed, NULL, on_matrix_posted, post);
+	g_main_context_pop_thread_default(daemon->main_context);
+	memset(token, 0, strlen(token));
+}
+
 /*
  * Posts @body in @room_id from @agent_id's own Matrix account.  The
  * homeserver keeps one copy of a retried post: the transaction id is
@@ -852,8 +894,6 @@ post_matrix(
 	g_autoptr(ClawtSecretRef) ref = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *secrets_dir = NULL;
-	g_autofree gchar *token = NULL;
-	g_autofree gchar *seed = NULL;
 	ClawtIntegrationBinding *binding;
 	MatrixPost *post;
 
@@ -876,18 +916,6 @@ post_matrix(
 		return;
 	}
 
-	secrets_dir = clawt_config_get_path_value(daemon->config, "secrets.dir");
-	token = clawt_secret_ref_resolve(ref, secrets_dir,
-		(guint)clawt_config_get_int(daemon->config,
-		                            "secrets.command_timeout_seconds"),
-		&error);
-
-	if (token == NULL) {
-		matrix_fallback(daemon, agent_id, room_id, body, rooms, messages,
-		                error != NULL ? error->message : "no token");
-		return;
-	}
-
 	post = g_new0(MatrixPost, 1);
 	post->daemon = g_object_ref(daemon);
 	post->agent_id = g_strdup(agent_id);
@@ -895,16 +923,22 @@ post_matrix(
 	post->body = g_strdup(body);
 	post->rooms = g_strdup(rooms);
 	post->messages = g_strdup(messages);
-	seed = g_strdup_printf("crosstalk\n%s\n%s\n%s", agent_id, room_id,
-	                       messages != NULL ? messages : body);
+	post->homeserver = g_strdup(
+		clawt_integration_binding_get_string(binding, "homeserver"));
 
-	/* Under the daemon's context, so the answer comes back on its loop. */
+	/*
+	 * The token on a worker: a `command:` secret runs a program, and a
+	 * locked password manager held the daemon's loop until its timeout,
+	 * for every summary (VENTURE #771).  The answer comes back on the
+	 * daemon's context.
+	 */
+	secrets_dir = clawt_config_get_path_value(daemon->config, "secrets.dir");
 	g_main_context_push_thread_default(daemon->main_context);
-	clawt_matrix_send_text_async(
-		clawt_integration_binding_get_string(binding, "homeserver"),
-		token, room_id, body, seed, NULL, on_matrix_posted, post);
+	clawt_secret_ref_resolve_async(ref, secrets_dir,
+		(guint)clawt_config_get_int(daemon->config,
+		                            "secrets.command_timeout_seconds"),
+		NULL, on_matrix_token, post);
 	g_main_context_pop_thread_default(daemon->main_context);
-	memset(token, 0, strlen(token));
 }
 
 /* The note, delivered where it was decided it goes. */

@@ -983,6 +983,203 @@ test_malformed_frames_do_not_drop_the_link(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A frame with no newline is refused as it passes the cap, before it is
+ * buffered whole (VENTURE #741).
+ *
+ * The cap used to be compared with the length read_line_async() returned,
+ * and that call grows its buffer until it finds a newline -- so a peer
+ * writing bytes and never a newline made the daemon allocate all of them,
+ * and the 413 came only once a newline did.  The link socket is bound
+ * into every bwrap box and this is before any hello.  Asserted by the 413
+ * arriving while the newline has still not been sent; then the rest of
+ * the line is skipped and the link carries on.
+ */
+/* The refusal is a warning, by design: counted here rather than fatal. */
+static void
+count_frame_refusal(const gchar    *domain,
+                    GLogLevelFlags  level,
+                    const gchar    *message,
+                    gpointer        user_data)
+{
+    guint *refusals = user_data;
+
+    (void)domain;
+    (void)level;
+
+    if (strstr(message, "refusing a frame of more than") != NULL)
+        (*refusals)++;
+    else
+        g_test_fail_printf("unexpected warning: %s", message);
+}
+
+static void
+test_an_endless_frame_is_refused_before_its_newline(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *chunk = NULL;
+    ReadResult read = { NULL, 0, FALSE };
+    GSocket *socket;
+    JsonObject *envelope;
+    JsonObject *payload;
+    gsize sent = 0;
+    guint turn;
+    guint refusals = 0;
+    guint handler;
+    GLogLevelFlags fatal;
+
+    fatal = g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+    handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                                count_frame_refusal, &refusals);
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+    g_assert_true(client_connect(&client, fixture.socket_path));
+
+    g_data_input_stream_read_line_async(client.input, G_PRIORITY_DEFAULT,
+                                        NULL, on_client_line, &read);
+
+    /*
+     * Non-blocking, with the loop turned between writes: the link reads
+     * on this very context, so a blocking write would deadlock the test.
+     * Bounded at two megabytes past the cap.
+     */
+    socket = g_socket_connection_get_socket(client.connection);
+    g_socket_set_blocking(socket, FALSE);
+    chunk = g_malloc(64 * 1024);
+    memset(chunk, 'a', 64 * 1024);
+
+    for (turn = 0; turn < 200000 && !read.done; turn++) {
+        if (sent < (gsize)(10 * 1024 * 1024)) {
+            gssize wrote = g_socket_send(socket, chunk, 64 * 1024, NULL,
+                                         &error);
+
+            if (wrote > 0)
+                sent += (gsize)wrote;
+
+            g_clear_error(&error);
+        } else {
+            g_usleep(100);
+        }
+
+        g_main_context_iteration(NULL, FALSE);
+    }
+
+    g_assert_true(read.done);
+    g_assert_nonnull(read.line);
+    g_assert_true(json_parser_load_from_data(parser, read.line, -1, NULL));
+    envelope = json_node_get_object(json_parser_get_root(parser));
+    g_assert_cmpstr(json_object_get_string_member(envelope, "kind"), ==,
+                    "control.error");
+    payload = json_object_get_object_member(envelope, "payload");
+    g_assert_cmpint(json_object_get_int_member(payload, "code"), ==, 413);
+    g_free(read.line);
+
+    /* The rest of that line is skipped; the next frame is read. */
+    g_socket_set_blocking(socket, TRUE);
+    client_send(&client,
+        "tail\n{\"v\":1,\"kind\":\"control.hello\",\"payload\":"
+        "{\"agent_id\":\"chief\"}}");
+    g_assert_true(pump_until(have_added, &capture, 3000));
+    g_assert_cmpstr(capture.added, ==, "chief");
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+    g_log_remove_handler(G_LOG_DOMAIN, handler);
+    g_log_set_always_fatal(fatal);
+    g_assert_cmpuint(refusals, ==, 1);
+}
+
+/*
+ * A connection that never says hello is closed (VENTURE #828).
+ *
+ * Keepalives reach identified links only, so it used to be held in the
+ * server's pending list for as long as the peer kept the socket open.
+ */
+static void
+test_a_silent_connection_is_closed(void)
+{
+    Fixture fixture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    ReadResult read = { NULL, 0, FALSE };
+
+    fixture_setup(&fixture);
+    clawt_link_server_set_hello_timeout(fixture.server, 100);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+    g_assert_true(client_connect(&client, fixture.socket_path));
+
+    g_data_input_stream_read_line_async(client.input, G_PRIORITY_DEFAULT,
+                                        NULL, on_client_line, &read);
+
+    /* A bye, perhaps, and then end of stream: the daemon hung up on us. */
+    g_assert_true(pump_until(read_is_done, &read, 5000));
+
+    if (read.line != NULL) {
+        g_assert_nonnull(strstr(read.line, "no hello"));
+        g_clear_pointer(&read.line, g_free);
+        read.done = FALSE;
+        g_data_input_stream_read_line_async(client.input, G_PRIORITY_DEFAULT,
+                                            NULL, on_client_line, &read);
+        g_assert_true(pump_until(read_is_done, &read, 5000));
+    }
+
+    g_assert_null(read.line);
+
+    client_close(&client);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * And one that does say hello in time is not closed by the deadline it
+ * was given while pending.
+ */
+static void
+test_a_link_that_said_hello_outlives_the_deadline(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    gint64 until;
+
+    fixture_setup(&fixture);
+    clawt_link_server_set_hello_timeout(fixture.server, 100);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_signal_connect(fixture.server, "link-removed",
+                     G_CALLBACK(on_link_removed), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{\"agent_id\":\"chief\"}}");
+    g_assert_true(pump_until(have_added, &capture, 2000));
+    welcome = client_read(&client, NULL);
+
+    until = g_get_monotonic_time() + 400 * 1000;
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(1000);
+    }
+
+    g_assert_null(capture.removed);
+    g_assert_cmpuint(clawt_link_server_count_links(fixture.server), ==, 1);
+
+    client_close(&client);
+
+    /* Torn down first: the stop reports the link removed into @capture. */
+    fixture_teardown(&fixture);
+    capture_clear(&capture);
+}
+
 /* A disconnect must be noticed, or messages route into a dead socket. */
 static void
 test_disconnect_removes_the_link(void)
@@ -1541,6 +1738,12 @@ main(int argc, char *argv[])
                     test_a_task_turn_names_its_task_and_cgroup);
     g_test_add_func("/link/task-cgroup-needs-the-feature",
                     test_task_cgroup_needs_the_feature);
+    g_test_add_func("/link/endless-frame-refused",
+                    test_an_endless_frame_is_refused_before_its_newline);
+    g_test_add_func("/link/silent-connection-closed",
+                    test_a_silent_connection_is_closed);
+    g_test_add_func("/link/hello-outlives-deadline",
+                    test_a_link_that_said_hello_outlives_the_deadline);
     g_test_add_func("/link/real-channel", test_real_channel_talks_to_the_server);
 
     return g_test_run();

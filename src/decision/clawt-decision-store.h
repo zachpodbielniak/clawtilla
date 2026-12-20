@@ -156,7 +156,12 @@ ClawtDecision *clawt_decision_store_answer_via(ClawtDecisionStore *self,
  * @id: which one
  * @error: (out) (optional): return location for a #GError
  *
- * Returns: %TRUE if it was there
+ * Passes on an open decision.  One that is already settled -- answered,
+ * defaulted, dismissed -- is refused with %CLAWT_ERROR_FAILED and the
+ * sentence saying what did happen, the way a second answer is (since
+ * 0.96.0).
+ *
+ * Returns: %TRUE if it was there and open, and is now dismissed
  */
 gboolean clawt_decision_store_dismiss(ClawtDecisionStore *self,
                                       const gchar        *id,

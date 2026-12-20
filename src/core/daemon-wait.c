@@ -690,6 +690,31 @@ on_condition_probed(
 	 * stub leaf, is unanswered: the condition might hold on a later
 	 * look, and a stub must not end the wait as impossible.
 	 */
+	/*
+	 * What this look observed is what the next one compares with.
+	 * Passing NULL every time, as this did until 0.96.0, meant every
+	 * look was the first: `changed`, `for: N`, an agent's `minutes`,
+	 * an event or a git ref that moved never held, and the wait ran
+	 * until it expired (VENTURE #779).
+	 */
+	if (eval != NULL && JSON_NODE_HOLDS_OBJECT(eval) &&
+	    json_node_get_object(eval) != NULL &&
+	    probe->wait->state == CLAWT_WAIT_PENDING) {
+		JsonObject *object = json_node_get_object(eval);
+		JsonNode *prior = json_object_get_member(object, "prior");
+
+		if (prior != NULL && JSON_NODE_HOLDS_OBJECT(prior) &&
+		    json_node_get_object(prior) != NULL) {
+			g_autofree gchar *text = json_to_string(prior, FALSE);
+
+			if (g_strcmp0(text, probe->wait->prior) != 0) {
+				g_free(probe->wait->prior);
+				probe->wait->prior = g_steal_pointer(&text);
+				probe->wait->prior_changed = TRUE;
+			}
+		}
+	}
+
 	if (g_strcmp0(nick, "true") == 0)
 		verdict = CLAWT_WAIT_MET;
 	else if (g_strcmp0(nick, "false") == 0)
@@ -713,6 +738,7 @@ probe_condition(
 	g_autoptr(JsonParser) parser = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(JsonObject) prior = NULL;
 	ClawtConditionContext *ctx;
 	CondProbe *probe;
 
@@ -741,6 +767,22 @@ probe_condition(
 		return;
 	}
 
+	/*
+	 * The last look's observations.  Text that no longer parses is a
+	 * first look again, not a failed wait.
+	 */
+	if (wait->prior != NULL) {
+		g_autoptr(JsonParser) prior_parser = json_parser_new();
+
+		if (json_parser_load_from_data(prior_parser, wait->prior, -1,
+		                               NULL) &&
+		    JSON_NODE_HOLDS_OBJECT(json_parser_get_root(prior_parser)) &&
+		    json_node_get_object(json_parser_get_root(prior_parser)) !=
+		        NULL)
+			prior = json_object_ref(json_node_get_object(
+				json_parser_get_root(prior_parser)));
+	}
+
 	ctx = clawt_daemon_condition_context(self, wait->agent_id);
 	probe = g_new0(CondProbe, 1);
 	probe->daemon = g_object_ref(self);
@@ -756,7 +798,7 @@ probe_condition(
 	if (self->main_context != NULL)
 		g_main_context_push_thread_default(self->main_context);
 
-	clawt_condition_evaluate_async(probe->tree, probe->ctx, NULL, NULL,
+	clawt_condition_evaluate_async(probe->tree, probe->ctx, prior, NULL,
 	                               on_condition_probed, probe);
 
 	if (self->main_context != NULL)

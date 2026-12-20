@@ -69,6 +69,37 @@ void clawt_fed_link_set_peer(ClawtFedLink       *self,
                              const ClawtFedPeer *peer);
 
 /**
+ * ClawtFedLinkAdmit: (skip)
+ * @link: the link the push came down
+ * @stamp: the pushed envelope's stamp, already checked: the peer's, to
+ *   us, signed with a key it holds, inside the clock window
+ * @user_data: what clawt_fed_link_set_push_admit() was given
+ *
+ * The last word on a pushed envelope before it is handed on: the replay
+ * guard, and anything else the receiver judges by the stamp.
+ *
+ * Returns: %TRUE to hand the push on, %FALSE to drop it unheard
+ */
+typedef gboolean (*ClawtFedLinkAdmit)(ClawtFedLink        *link,
+                                      const ClawtFedStamp *stamp,
+                                      gpointer             user_data);
+
+/**
+ * clawt_fed_link_set_push_admit: (skip)
+ * @self: a #ClawtFedLink
+ * @admit: (nullable): judges each pushed envelope
+ * @user_data: passed to @admit; not owned, so it must outlive the link
+ *   or be cleared first
+ *
+ * A link checks every push's stamp itself, but cannot remember nonces
+ * across the fleet's doors or a restart; without @admit a push replayed
+ * inside the window was handed on again (VENTURE #790).
+ */
+void clawt_fed_link_set_push_admit(ClawtFedLink      *self,
+                                   ClawtFedLinkAdmit  admit,
+                                   gpointer           user_data);
+
+/**
  * clawt_fed_link_set_seal:
  * @self: a #ClawtFedLink
  * @seal: whether request bodies are sealed

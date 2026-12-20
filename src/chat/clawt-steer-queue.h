@@ -113,6 +113,26 @@ gchar *clawt_steer_queue_drain(ClawtSteerQueue  *self,
                                gchar           **thread_id_out);
 
 /**
+ * clawt_steer_queue_drain_thread:
+ * @self: a #ClawtSteerQueue
+ * @agent_id: the agent
+ * @thread_id: the conversation whose turn has settled
+ *
+ * clawt_steer_queue_drain() for one conversation: what was held for
+ * @agent_id in @thread_id, joined by newlines, taken out of the queue
+ * before this returns.  For a turn that ends in one room while the
+ * agent is still busy in another.
+ *
+ * Returns: (transfer full) (nullable): the joined text, or %NULL when
+ *   nothing is held there
+ *
+ * Since: 0.96.0
+ */
+gchar *clawt_steer_queue_drain_thread(ClawtSteerQueue *self,
+                                      const gchar     *agent_id,
+                                      const gchar     *thread_id);
+
+/**
  * clawt_steer_queue_pending:
  * @self: a #ClawtSteerQueue
  * @agent_id: (nullable): an agent, or %NULL for every agent

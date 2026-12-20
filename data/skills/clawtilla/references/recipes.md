@@ -137,10 +137,10 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 ## Reach a remote daemon
 
 1. On the daemon's machine: `clawtilla daemon token` (tailnet listener on by default, `daemon.tailscale`).
-2. Here: `clawtilla remote add workstation 100.72.0.41 --token "$(ssh box clawtilla daemon token)"`,
+2. Here: `ssh box clawtilla daemon token | clawtilla remote add workstation 100.72.0.41 --token-file -` (or `--ask-token`; `--token` is refused, VENTURE #798),
    or pair instead: `clawtilla device pair --name laptop` there, `clawtilla remote pair workstation 100.72.0.41 <code>` here.
 3. `clawtilla --profile workstation agent list` (global flags go before the command).
-   One-off: `clawtilla -H 100.72.0.41 --token T status`. See [clients.md](clients.md).
+   One-off: `clawtilla -H 100.72.0.41 --token-file F status` (`--token T` works but shows in `ps`). See [clients.md](clients.md).
 
 ## Link this fleet with another
 

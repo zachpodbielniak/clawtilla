@@ -275,8 +275,16 @@ hd_manifest(
 
 	if (made == NULL || !yaml_parser_load_from_data(parser, made, -1, error))
 		return NULL;
-	json = yaml_node_to_json_node(yaml_parser_get_root(parser));
-	object = json_node_get_object(json);
+	json = yaml_parser_get_root(parser) != NULL
+		? yaml_node_to_json_node_full(yaml_parser_get_root(parser), error)
+		: NULL;
+	if (json == NULL || !JSON_NODE_HOLDS_OBJECT(json) ||
+	    (object = json_node_get_object(json)) == NULL) {
+		if (error != NULL && *error == NULL)
+			g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+			                    "the assembled manifest is not a mapping");
+		return NULL;
+	}
 	json_object_set_string_member(object, "description", description);
 	json_object_set_string_member(object, "license", HD_LICENSE);
 

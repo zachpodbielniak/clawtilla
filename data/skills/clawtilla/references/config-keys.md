@@ -362,7 +362,7 @@ see security.md).
 | `integrations.rooms` | list of strings |  |  | matrix: room ids to listen in. |
 | `integrations.require_mention` | boolean | `true` |  | matrix: only answer messages that name the agent. |
 | `integrations.encryption` | boolean | `false` |  | matrix: read and write end-to-end encrypted rooms. |
-| `integrations.encryption_share` | string | `all` |  | matrix: which devices receive the room keys of what the agent says in an encrypted room -- all, cross_signed or verified. |
+| `integrations.encryption_share` | string | `verified` |  | matrix: which devices receive the room keys of what the agent says in an encrypted room -- verified, cross_signed or all. |
 | `integrations.encryption_accept` | string | `unverified` |  | matrix: which decrypted messages are read at all -- unverified or verified. |
 | `integrations.device_id` | string |  |  | matrix: the device the access token belongs to. |
 | `integrations.thread_sessions` | boolean | `false` |  | matrix: whether a Matrix thread is a conversation of its own. |
@@ -378,6 +378,7 @@ see security.md).
 | `integrations.require_dmarc` | boolean | `true` |  | email: trust an allowed sender only after a DMARC pass. |
 | `integrations.trusted_authserv_id` | string |  |  | email: the authserv-id your own mail server writes at the start of its `Authentication-Results` header, e.g. |
 | `integrations.port` | integer |  |  | webhook: the port to listen on. |
+| `integrations.max_body_bytes` | integer | `1048576` |  | webhook: the largest request body the listener takes, in bytes; 0 is no cap. |
 | `integrations.backend` | enum | `desktop` |  | notify: how the notification reaches you. |
 | `integrations.token` | secret reference |  |  | notify: the credential for ntfy, gotify or Matrix, as a secret reference. |
 | `integrations.apprise_url` | secret reference |  |  | notify: with `backend: apprise`, the Apprise URL -- or several, one per line -- as a secret reference: `{file: ~/.config/clawtilla/apprise.url}`. |
@@ -845,7 +846,7 @@ see security.md).
 | `agents.integrations.matrix.rooms` | list of strings |  |  | Room ids to join. |
 | `agents.integrations.matrix.require_mention` | boolean | `true` |  | Only respond when named, so the agent is not a participant in every conversation in the room. |
 | `agents.integrations.matrix.encryption` | boolean | `false` |  | Read and write end-to-end encrypted rooms: libreclaw's matrix-glib channel. |
-| `agents.integrations.matrix.encryption_share` | string | `all` |  | all, cross_signed or verified: who receives the room keys; see integrations.encryption_share. |
+| `agents.integrations.matrix.encryption_share` | string | `verified` |  | verified, cross_signed or all: who receives the room keys; see integrations.encryption_share. |
 | `agents.integrations.matrix.encryption_accept` | string | `unverified` |  | unverified or verified: which decrypted messages are read. Unverified devices are answered but never get commands; set verified for strict. |
 | `agents.integrations.matrix.backend` | string |  |  | libsoup or matrix-glib: which channel implementation. |
 | `agents.integrations.matrix.device_id` | string |  |  | The device the access token belongs to. |
@@ -866,6 +867,7 @@ see security.md).
 | `agents.integrations.webhook` | section |  |  | Inbound HTTP webhooks. |
 | `agents.integrations.webhook.enabled` | boolean | `false` |  | Whether the webhook channel is active. |
 | `agents.integrations.webhook.port` | integer | `0` |  | Port to listen on. |
+| `agents.integrations.webhook.max_body_bytes` | integer | `1048576` |  | The largest request body taken, in bytes; 0 is no cap. |
 | `agents.integrations.webhook.bind_address` | string | `127.0.0.1` |  | Which address to listen on. |
 | `agents.integrations.local` | boolean | `false` |  | libreclaw's stdin/stdout channel. |
 | `agents.integrations.cmacs` | boolean | `false` |  | libreclaw's in-process cmacs channel. |

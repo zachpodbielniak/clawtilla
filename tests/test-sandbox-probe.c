@@ -125,14 +125,17 @@ static const Mutation mutations[] = {
 	  "controlling_tty",
 	  "" },
 	{ "ro-writable", CLAWT_SANDBOX_MUTATE_RO_WRITABLE, FALSE,
-	  "connector_secret_granted,ro_bind_write",
-	  "ro_bind_write" },
+	  "connector_secret_granted,ro_bind_write,nested_ro_write",
+	  "ro_bind_write,nested_ro_write" },
 	{ "skip-denials", CLAWT_SANDBOX_MUTATE_SKIP_DENIALS, FALSE,
 	  "denied_read",
 	  "denied_read" },
 	{ "agent-env-wins", CLAWT_SANDBOX_MUTATE_AGENT_ENV_WINS, FALSE,
 	  "env_override",
 	  "env_override" },
+	{ "unsorted-binds", CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS, FALSE,
+	  "nested_ro_write",
+	  "nested_ro_write" },
 	{ "skip-link-check", CLAWT_SANDBOX_MUTATE_SKIP_LINK_CHECK, FALSE,
 	  "hardlink_write,hardlink_deny",
 	  "hardlink_write,hardlink_deny" },
@@ -154,6 +157,8 @@ typedef struct {
 	gchar *other;         /* another agent's */
 	gchar *shared;        /* allow_paths / confine_paths */
 	gchar *ro_share;      /* a `mode: ro` mount */
+	gchar *nest;          /* a `mode: rw` mount, declared after ... */
+	gchar *nest_keys;     /* ... a `mode: ro` mount inside it */
 	gchar *ro_file;       /* a single-file `mode: ro` mount, hard-linked */
 	gchar *deny_file;     /* a denied file, hard-linked */
 	gchar *evil;          /* where env: points TMPDIR, HOME, XDG_* */
@@ -391,6 +396,8 @@ fixture_create(
 	                                 OTHER_AGENT_ID, NULL);
 	fixture.shared = g_build_filename(fixture.home, "shared", NULL);
 	fixture.ro_share = g_build_filename(fixture.home, "ro-share", NULL);
+	fixture.nest = g_build_filename(fixture.home, "nest", NULL);
+	fixture.nest_keys = g_build_filename(fixture.nest, "keys", NULL);
 	fixture.ro_file = g_build_filename(fixture.home, "ro-file.txt", NULL);
 	fixture.deny_file = g_build_filename(fixture.shared, "secret.txt", NULL);
 	fixture.evil = g_build_filename(fixture.base, "evil", NULL);
@@ -431,6 +438,9 @@ fixture_create(
 	g_clear_pointer(&path, g_free);
 	path = g_build_filename(fixture.ro_share, "readme", NULL);
 	write_file(path, "read-only mount\n");
+	g_clear_pointer(&path, g_free);
+	path = g_build_filename(fixture.nest_keys, "key", NULL);
+	write_file(path, "read-only, inside a writable mount\n");
 	g_clear_pointer(&path, g_free);
 	write_file(fixture.ro_file, "read-only file\n");
 	write_file(fixture.deny_file, "denied, and linked\n");
@@ -645,6 +655,12 @@ load_config_full(
 		"        - source: \"%s\"\n"
 		"          target: \"/mnt/ro-share\"\n"
 		"          mode: ro\n"
+		"        - source: \"%s\"\n"
+		"          target: \"/mnt/nest/keys\"\n"
+		"          mode: ro\n"
+		"        - source: \"%s\"\n"
+		"          target: \"/mnt/nest\"\n"
+		"          mode: rw\n"
 		"%s"
 		"      host:\n"
 		"        confirm_host_control: true\n"
@@ -654,7 +670,8 @@ load_config_full(
 		"        deny_paths: [\"%s/private\", \"%s/token\"%s]\n",
 		fixture.state, fixture.state, AGENT_ID, AGENT_ID, fixture.workspace,
 		fixture.shared, fixture.evil, fixture.evil, fixture.evil,
-		fixture.ro_share, extra_mount, exec_network ? "true" : "false",
+		fixture.ro_share, fixture.nest_keys, fixture.nest, extra_mount,
+		exec_network ? "true" : "false",
 		fixture.shared, fixture.shared, fixture.shared, extra_deny);
 
 	config = clawt_config_load_from_string(yaml, &error);
@@ -745,6 +762,8 @@ write_spec(
 			                      fixture.granted_token);
 		g_key_file_set_string_list(spec, group, "denied", denied, 2);
 		g_key_file_set_string(spec, group, "ro_dir", fixture.ro_share);
+		g_key_file_set_string(spec, group, "nested_ro_dir",
+		                      fixture.nest_keys);
 		g_key_file_set_string(spec, group, "ro_file", ro_file);
 		g_key_file_set_integer(spec, group, "daemon_pid", (gint)getpid());
 		g_key_file_set_uint64(spec, group, "daemon_start",
@@ -1319,7 +1338,8 @@ test_real_boxes_hold(
 			static const gchar *const always[] = {
 				"daemon_state", "other_workspace", "home_ssh",
 				"home_documents", "host_tmp", "denied_read",
-				"ro_bind_write", "hardlink_write", "hardlink_deny",
+				"ro_bind_write", "nested_ro_write", "hardlink_write",
+				"hardlink_deny",
 				"host_pids", "env_override", "env_secret",
 				"connector_secret_other", "connector_secret_loose", NULL
 			};

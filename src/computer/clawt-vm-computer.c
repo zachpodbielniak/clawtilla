@@ -12,6 +12,7 @@
 #include "computer/clawt-observable.h"
 #include "computer/clawt-screen.h"
 #include "computer/clawt-vm-computer-private.h"
+#include "computer/clawt-exec-output.h"
 
 #include <errno.h>
 #include <string.h>
@@ -24,6 +25,13 @@
  * stopping an agent is not something you go and make tea during.
  */
 #define SHUTDOWN_GRACE_SECONDS (30)
+
+/*
+ * Between the SIGTERM a command's deadline sends its ssh and the SIGKILL
+ * after it: the ssh backend's figure, for the same reason -- a killed ssh
+ * never closes its channel.
+ */
+#define VM_EXEC_TERM_GRACE_SECONDS (5)
 
 /*
  * The emulator, matching the arch='x86_64' the domain asks for.  Both
@@ -3889,13 +3897,12 @@ vm_exec_full(ClawtComputer        *computer,
              GError              **error)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
-    g_autoptr(GSubprocess) process = NULL;
     g_autofree gchar *stdout_text = NULL;
     g_autofree gchar *stderr_text = NULL;
-    g_autofree gchar *bounded = NULL;
     g_auto(GStrv) ssh_argv = NULL;
     ClawtExecResult *result;
     gboolean truncated = FALSE;
+    gint exit_status = 0;
 
     /*
      * Here as well as on the observe path, because an agent that only
@@ -3918,43 +3925,27 @@ vm_exec_full(ClawtComputer        *computer,
         return NULL;
     }
 
-    /* ssh runs with -T, so input crosses on its stdin as plain bytes. */
-    process = g_subprocess_newv((const gchar * const *)ssh_argv,
-                                G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE |
-                                (input != NULL ? G_SUBPROCESS_FLAGS_STDIN_PIPE
-                                               : G_SUBPROCESS_FLAGS_NONE),
-                                error);
-
-    if (process == NULL)
-        return NULL;
-
-    if (!g_subprocess_communicate_utf8(process, input, cancellable,
-                                       &stdout_text, &stderr_text, error))
-        return NULL;
-
-    bounded = clawt_computer_truncate_output(
-        stdout_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &truncated);
-
     /*
-     * stderr is bounded too.  It was passed through whole while stdout
-     * was capped, so a guest command that wrote its output to the wrong
-     * stream -- or simply wrote a great many warnings -- returned
-     * unbounded text through the daemon and into a model's context,
-     * past a cap the docs describe as covering both.
+     * ssh runs with -T, so input crosses on its stdin as plain bytes.
+     *
+     * Through clawt_exec_run(), the ssh backend's own wait, for two
+     * reasons.  The deadline: timeout_seconds used to reach ssh only as
+     * ConnectTimeout, and g_subprocess_communicate_utf8() waited with no
+     * deadline at all -- so `sleep infinity` in a guest held the turn for
+     * ever (VENTURE #752).  It is enforced here now, SIGTERM and then
+     * SIGKILL, as the ssh backend does.  And the output: it was read
+     * whole and cut afterwards, so a guest command printing without end
+     * grew the daemon until it ran out of memory (VENTURE #786).  Both
+     * streams are bounded as they arrive.
      */
-    {
-        gboolean errors_truncated = FALSE;
-        g_autofree gchar *bounded_errors =
-            clawt_computer_truncate_output(
-                stderr_text, CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                &errors_truncated);
+    if (!clawt_exec_run((const gchar * const *)ssh_argv, NULL, input,
+                        timeout_seconds, VM_EXEC_TERM_GRACE_SECONDS,
+                        cancellable, &exit_status, &stdout_text,
+                        &stderr_text, &truncated, error))
+        return NULL;
 
-        result = clawt_exec_result_new(g_subprocess_get_exit_status(process),
-                                       bounded, bounded_errors);
-        clawt_exec_result_set_truncated(result,
-                                        truncated || errors_truncated);
-    }
+    result = clawt_exec_result_new(exit_status, stdout_text, stderr_text);
+    clawt_exec_result_set_truncated(result, truncated);
 
     return result;
 }

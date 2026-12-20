@@ -939,6 +939,7 @@ struct _ClawtDaemon {
      */
     ClawtTriggerStore   *trigger_store;
     ClawtWebhookIngress *ingress;
+    guint                trigger_resolving; /* deliveries whose secret a worker resolves */
 
     /*
      * VENTURE's staged writes, as decisions.
@@ -2012,9 +2013,14 @@ void clawt_daemon_render_after(ClawtDaemon            *self,
  */
 void clawt_daemon_render_flush(ClawtDaemon *self);
 
-/* RenderRefusal* for writes that failed on the worker since @stamp. */
-GPtrArray *clawt_daemon_render_failures_since(ClawtDaemon *self,
-                                              guint64      stamp);
+/*
+ * RenderRefusal* for writes that failed on the worker for the requests
+ * numbered after @stamp and up to @until: a reply's own, never those of
+ * a request that came after it (VENTURE #828).
+ */
+GPtrArray *clawt_daemon_render_failures_between(ClawtDaemon *self,
+                                                guint64      stamp,
+                                                guint64      until);
 
 /* The IPC server's reply gate (clawt_ipc_server_set_reply_gate()). */
 guint64 clawt_daemon_render_reply_stamp(gpointer user_data);
@@ -2101,8 +2107,9 @@ void clawt_daemon_render_teardown(ClawtDaemon *self);
  * @agent_id: whose files are about to be removed
  *
  * Main context only.  Plans for @agent_id are no longer applied: one
- * not started yet is skipped, and one queued from here on is dropped.
- * Does not wait.  Cleared from the store-writer purge, on the main
+ * not started yet is skipped, and one queued from here on is not
+ * written -- but its @done still runs, from the delivery idle, as for
+ * any skipped job (VENTURE #760).  Does not wait.  Cleared from the store-writer purge, on the main
  * context, after the trees are gone (VENTURE #465).
  */
 void clawt_daemon_render_skip_agent(ClawtDaemon *self,
@@ -2709,6 +2716,30 @@ gboolean clawt_daemon_grok_test_report_worker_waiting(void);
 void clawt_daemon_grok_test_hold_store_worker(gboolean hold);
 
 /*
+ * clawt_daemon_grok_test_fail_next_remove: (skip)
+ *
+ * Test only.  The next grok.remove's delete fails as a store error
+ * would, after any cancel it made.
+ */
+void clawt_daemon_grok_test_fail_next_remove(void);
+
+/*
+ * clawt_daemon_grok_test_hold_send: (skip)
+ * @daemon: a started daemon with Grok jobs
+ * @done: answered with the stop's refusal, consuming @done_data
+ * @done_data: what @done or @done_destroy releases
+ * @done_destroy: the release when @done is never called
+ *
+ * Test only.  Parks a send as if it were waiting for tailscaled's
+ * answer, so a test can stop the daemon with one held.  Stop must
+ * answer it exactly once (VENTURE #758).
+ */
+void clawt_daemon_grok_test_hold_send(ClawtDaemon         *daemon,
+                                      ClawtDaemonGrokSent  done,
+                                      gpointer             done_data,
+                                      GDestroyNotify       done_destroy);
+
+/*
  * clawt_daemon_grok_test_store_worker_waiting: (skip)
  *
  * Test only.  %TRUE while the store worker is parked by the hold above.
@@ -2845,6 +2876,8 @@ void      clawt_daemon_office_peers_merge(ClawtDaemon *self, JsonArray *particip
                                           gint64 now);
 JsonNode *clawt_daemon_office_peers_status(ClawtDaemon *self);
 void      clawt_daemon_office_peers_stop(ClawtDaemon *self);
+/* After a reload: the peers are read again if office.peers changed. */
+void      clawt_daemon_office_peers_reconfigure(ClawtDaemon *self);
 JsonNode *clawt_daemon_office_peer_pair(ClawtDaemon *self, JsonNode *request,
                                         const gchar *name, const gchar *code);
 /*
@@ -3206,6 +3239,16 @@ const gchar *clawt_daemon_rehearsal_begin(ClawtDaemon  *self,
                                           const gchar  *started_by,
                                           GError      **error);
 void clawt_daemon_rehearsal_settled(ClawtDaemon *self, ClawtTask *task);
+
+/*
+ * clawt_daemon_rehearsal_test_drain: (skip)
+ *
+ * Test only.  Runs the daemon's context until every finished
+ * rehearsal's diffs are collected and its report written: the diffs are
+ * taken on a worker (VENTURE #768), so the report lands a little after
+ * the rehearsal ends.
+ */
+void clawt_daemon_rehearsal_test_drain(ClawtDaemon *self);
 void clawt_daemon_rehearsal_turn_began(ClawtDaemon *self,
                                        const gchar *agent_id);
 gboolean clawt_daemon_rehearsal_charge(ClawtDaemon *self,
@@ -5495,6 +5538,27 @@ void clawt_daemon_federation_teardown(ClawtDaemon *self);
  * cannot deadlock on it), and nothing on the daemon's loop calls it.
  */
 void clawt_daemon_federation_flush_files(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_federation_test_push: (skip)
+ * @alias: our alias for a fleet that dials us
+ * @key: the key to sign with -- a retired one, to test a rotation
+ * @key_index: the index the fleet knows @key by
+ * @copies: how many times the one signed envelope is sent down each pipe
+ *
+ * Test only.  Pushes @body as push_envelope() does, but signed with
+ * @key and sent @copies times, so a test can replay a push (VENTURE
+ * #790) or push a rotation signed by a retired key (VENTURE #754).
+ *
+ * Returns: how many sends were made
+ */
+guint clawt_daemon_federation_test_push(ClawtDaemon   *self,
+                                        const gchar   *alias,
+                                        ClawtFleetKey *key,
+                                        guint          key_index,
+                                        const gchar   *kind,
+                                        const gchar   *body,
+                                        guint          copies);
 
 /*
  * clawt_daemon_federation_set_file_delay_for_testing:

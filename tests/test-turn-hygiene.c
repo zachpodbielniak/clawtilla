@@ -25,8 +25,10 @@
 #include <clawtilla.h>
 #include <libreclaw.h>
 
+#include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "clawt-test-util.h"
 
@@ -1280,6 +1282,150 @@ test_a_person_waits_only_for_their_own_session(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A socketpair standing in for @agent_id's process, so what the drain
+ * hands over can be read back.  Returns the agent's end.
+ */
+static GSocket *
+link_agent(Fixture *fixture, const gchar *agent_id)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture->daemon), agent_id);
+    g_autoptr(GSocket) near_end = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(ClawtLink) link = NULL;
+    g_autoptr(GError) error = NULL;
+    GSocket *far_end;
+    int fds[2];
+
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), ==, 0);
+    near_end = g_socket_new_from_fd(fds[0], &error);
+    g_assert_no_error(error);
+    far_end = g_socket_new_from_fd(fds[1], &error);
+    g_assert_no_error(error);
+    g_socket_set_blocking(far_end, FALSE);
+
+    connection = g_socket_connection_factory_create_connection(near_end);
+    link = clawt_link_new(connection);
+    clawt_agent_set_link(agent, link);
+
+    return far_end;
+}
+
+/* Everything the agent's end has been sent, appended to @into. */
+static void
+read_link(GSocket *far_end, GString *into)
+{
+    gchar buffer[16384];
+
+    for (;;) {
+        gssize got = g_socket_receive(far_end, buffer, sizeof(buffer),
+                                      NULL, NULL);
+
+        if (got <= 0)
+            break;
+        g_string_append_len(into, buffer, got);
+    }
+}
+
+/* The runtime's typing frame, through the daemon's own handler. */
+static void
+typing(Fixture *fixture, const gchar *agent_id, const gchar *room_id,
+       gboolean on)
+{
+    g_signal_emit_by_name(fixture->daemon->link_server, "typing", agent_id,
+                          room_id, on);
+}
+
+/*
+ * A person's held message goes when the turn in its own room ends, not
+ * when the agent's last turn anywhere does (VENTURE #769).  dev is in a
+ * turn with its operator and one with lead; the operator's message is
+ * held.  The operator's turn ends while lead's runs on: before, the
+ * first message stayed held, the operator's next was not (the room was
+ * idle), and the second was answered first.
+ */
+static void
+test_a_held_message_goes_when_its_room_settles(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *dev_peer = clawt_room_manager_direct_id("dev", "lead");
+    g_autofree gchar *dev_user = clawt_room_manager_direct_id("user", "dev");
+    g_autoptr(GSocket) far_end = NULL;
+    g_autoptr(GString) handed = g_string_new(NULL);
+    g_autoptr(JsonNode) first = NULL;
+    g_autoptr(JsonNode) second = NULL;
+    const gchar *at_first;
+    const gchar *at_second;
+    ClawtAgent *dev;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: dev\n    session:\n      routing_mode: room\n"
+                  "  - id: lead\n");
+    dev = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                  "dev");
+    far_end = link_agent(&fixture, "dev");
+
+    typing(&fixture, "dev", dev_user, TRUE);
+    typing(&fixture, "dev", dev_peer, TRUE);
+    clawt_agent_set_activity(dev, TRUE, NULL);
+
+    first = request(&fixture, "msg.send",
+                    "{\"target\":\"dev\",\"body\":\"first, held\"}");
+    g_assert_true(json_object_get_boolean_member(payload_of(first),
+                                                 "steered"));
+
+    /* The operator's turn ends; lead's goes on. */
+    typing(&fixture, "dev", dev_user, FALSE);
+    g_assert_cmpuint(clawt_steer_queue_pending(fixture.daemon->steers,
+                                               "dev"), ==, 0);
+
+    second = request(&fixture, "msg.send",
+                     "{\"target\":\"dev\",\"body\":\"second, after\"}");
+    g_assert_false(json_object_get_boolean_member(payload_of(second),
+                                                  "steered"));
+
+    read_link(far_end, handed);
+    at_first = strstr(handed->str, "first, held");
+    at_second = strstr(handed->str, "second, after");
+    g_assert_nonnull(at_first);
+    g_assert_nonnull(at_second);
+    g_assert_true(at_first < at_second);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * And while one message is held for a room, the next is held behind it
+ * whatever the room is doing, so it cannot overtake.
+ */
+static void
+test_a_message_waits_behind_one_held(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *dev_peer = clawt_room_manager_direct_id("dev", "lead");
+    g_autofree gchar *dev_user = clawt_room_manager_direct_id("user", "dev");
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: dev\n    session:\n      routing_mode: room\n"
+                  "  - id: lead\n");
+
+    start_turn_in(&fixture, "dev", dev_user);
+    g_assert_true(send_is_held(&fixture, "dev"));
+
+    /* Only the peer's turn is visible now, and one message is held. */
+    clawt_agent_note_typing(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "dev"), dev_user, FALSE);
+    start_turn_in(&fixture, "dev", dev_peer);
+    g_assert_true(send_is_held(&fixture, "dev"));
+    g_assert_cmpuint(clawt_steer_queue_pending(fixture.daemon->steers,
+                                               "dev"), ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_queued_follow_ups_are_visible_in_mailbox(void)
 {
@@ -1602,6 +1748,10 @@ main(int argc, char **argv)
 
     g_test_add_func("/turn-hygiene/a-person-waits-only-for-their-own-session",
                     test_a_person_waits_only_for_their_own_session);
+    g_test_add_func("/turn-hygiene/held-message-goes-when-its-room-settles",
+                    test_a_held_message_goes_when_its_room_settles);
+    g_test_add_func("/turn-hygiene/message-waits-behind-one-held",
+                    test_a_message_waits_behind_one_held);
     g_test_add_func("/turn-hygiene/queued-follow-ups-visible-in-mailbox",
                     test_queued_follow_ups_are_visible_in_mailbox);
     g_test_add_func("/turn-hygiene/a-steer-is-held-out-of-the-transcript",

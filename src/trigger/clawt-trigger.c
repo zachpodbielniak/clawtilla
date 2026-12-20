@@ -1222,6 +1222,27 @@ clawt_trigger_validate(
 	if (matches == NULL)
 		return FALSE;
 
+	/*
+	 * A run reserves a slot for every recipient at once, so a trigger
+	 * naming more recipients than max_pending allows can never start a
+	 * run: every delivery was answered 429 with nothing saying why
+	 * (VENTURE #829).  Refused here, where the configuration is judged.
+	 */
+	if (clawt_trigger_get_mode(self) == CLAWT_TRIGGER_MODE_RUN) {
+		g_auto(GStrv) recipients = clawt_trigger_get_recipients(self);
+		guint count = (recipients != NULL) ? g_strv_length(recipients) : 0;
+		guint limit = clawt_trigger_get_max_pending(self);
+
+		if (count > limit) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+			            "it names %u agents and max_pending is %u, so no "
+			            "run could ever start -- every agent gets a slot "
+			            "at once; raise max_pending to at least %u or "
+			            "name fewer agents", count, limit, count);
+			return FALSE;
+		}
+	}
+
 	return clawt_trigger_check_settings(self, clawt_trigger_get_mode(self),
 	                                    clawt_trigger_get_string(self,
 	                                                             "room"),

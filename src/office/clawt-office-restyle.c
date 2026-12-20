@@ -52,7 +52,13 @@ yaml_to_json(
 		                    "the document is empty");
 		return NULL;
 	}
-	return yaml_node_to_json_node(root);
+	/*
+	 * The _full form: since yaml-glib 1.0.2 a tree whose aliases would
+	 * expand past its budget converts to NULL, and the plain form says
+	 * why only in a log line -- a NULL with no error set is a failure no
+	 * caller here can report.
+	 */
+	return yaml_node_to_json_node_full(root, error);
 }
 
 static gchar *

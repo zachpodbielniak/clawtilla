@@ -183,6 +183,49 @@ clawt_steer_queue_drain(ClawtSteerQueue  *self,
     return g_strdup(joined->str);
 }
 
+gchar *
+clawt_steer_queue_drain_thread(ClawtSteerQueue *self,
+                               const gchar     *agent_id,
+                               const gchar     *thread_id)
+{
+    SteerEntry *entry = NULL;
+    g_autoptr(GString) joined = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_STEER_QUEUE(self), NULL);
+
+    if (agent_id == NULL || thread_id == NULL)
+        return NULL;
+
+    /* Stolen before it is read, as clawt_steer_queue_drain() does. */
+    for (i = 0; i < self->entries->len; i++) {
+        SteerEntry *candidate = g_ptr_array_index(self->entries, i);
+
+        if (g_strcmp0(candidate->agent_id, agent_id) == 0 &&
+            g_strcmp0(candidate->thread_id, thread_id) == 0) {
+            entry = candidate;
+            g_ptr_array_steal_index(self->entries, i);
+            break;
+        }
+    }
+
+    if (entry == NULL)
+        return NULL;
+
+    joined = g_string_new(NULL);
+
+    for (i = 0; i < entry->texts->len; i++) {
+        if (i > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, g_ptr_array_index(entry->texts, i));
+    }
+
+    steer_entry_free(entry);
+
+    return g_strdup(joined->str);
+}
+
 guint
 clawt_steer_queue_pending(ClawtSteerQueue *self, const gchar *agent_id)
 {

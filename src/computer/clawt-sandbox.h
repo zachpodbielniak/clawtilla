@@ -409,6 +409,43 @@ gboolean clawt_sandbox_path_is_allowed(ClawtSandbox *self,
                                        const gchar  *path);
 
 /**
+ * clawt_sandbox_get_root:
+ * @self: a #ClawtSandbox
+ *
+ * The directory the agent is confined to, resolved -- and the working
+ * directory a command runs in when it names none.
+ *
+ * Returns: (transfer none) (nullable): the root, or %NULL for none
+ *
+ * Since: 0.96.0
+ */
+const gchar *clawt_sandbox_get_root(ClawtSandbox *self);
+
+/**
+ * clawt_sandbox_path_grant:
+ * @self: a #ClawtSandbox
+ * @path: a path to test
+ * @out_writable: (out) (optional): whether the grant that decides it is
+ *   writable
+ *
+ * Whether @path is reachable, and through which mode: the most specific
+ * grant that contains it decides, the root and allowed paths being
+ * writable and a mount its own mode.  On a tie, read-only.
+ *
+ * clawt_sandbox_path_is_allowed() says only "reachable", which is not
+ * enough to decide whether a bind is already there: a writable exchange
+ * directory inside a read-only exchange root is reachable, through the
+ * wrong mode (VENTURE #753).
+ *
+ * Returns: %TRUE if @path is reachable at all
+ *
+ * Since: 0.96.0
+ */
+gboolean clawt_sandbox_path_grant(ClawtSandbox *self,
+                                  const gchar  *path,
+                                  gboolean     *out_writable);
+
+/**
  * clawt_sandbox_describe:
  * @self: a #ClawtSandbox
  *

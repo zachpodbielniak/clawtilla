@@ -337,6 +337,8 @@ mock_poll_async(AiMediaGenerator *self, const gchar *job_id,
 	g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
 	AiMediaJob *job = ai_media_job_new(job_id, AI_MEDIA_JOB_STATE_DONE);
 
+	/* a cent a job, so what a restyle spent can be read back */
+	ai_media_job_set_cost_micro_usd(job, 10000);
 	if (g_str_has_prefix(job_id, "text-to-3d:"))
 		ai_media_job_add_named_result(job, "glb",
 		                              "data:model/gltf-binary;base64,Z2xURgIAAAA=");
@@ -846,6 +848,55 @@ test_tile_color_object(void)
 }
 #endif
 
+/*
+ * A restyle an agent asked for counts against that agent's daily caps:
+ * restyles recorded no spend at all (VENTURE #775).
+ */
+static void
+test_restyle_records_its_spend(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *decision = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *spend = NULL;
+	gint64 deadline;
+	gint64 got = 0;
+
+	the_mock = g_object_new(mock_media_get_type(), NULL);
+	setup(&fixture);
+	if (!clawt_office_sheet_available()) {
+		teardown(&fixture);
+		g_clear_object(&the_mock);
+		g_test_skip("no cairo: the tiles are refused up front");
+		return;
+	}
+
+	decision = clawt_daemon_office_restyle_ask(fixture.daemon, "modern-office", "spent",
+	                                           "spent style", TRUE, FALSE, "kudu",
+	                                           &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(decision);
+	g_free(approve_and_wait(&fixture, decision, "spent"));
+
+	state = clawt_config_agent_state_dir(fixture.daemon->config, "kudu");
+	spend = clawt_media_spend_path(state);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (g_get_monotonic_time() < deadline) {
+		got = 0;
+		clawt_media_spend_since(spend, 0, 0, &got, NULL, NULL);
+		if (got > 0)
+			break;
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+	g_assert_cmpint(got, >, 0);
+	g_assert_cmpint(got % 10000, ==, 0);
+
+	teardown(&fixture);
+	g_clear_object(&the_mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -866,6 +917,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-restyle/prompt", test_prompt);
 	g_test_add_func("/office-restyle/cut", test_cut);
 	g_test_add_func("/office-restyle/end-to-end", test_restyle);
+	g_test_add_func("/office-restyle/records-its-spend",
+	                test_restyle_records_its_spend);
 	g_test_add_func("/office-restyle/refusals", test_refusals);
 
 	return g_test_run();

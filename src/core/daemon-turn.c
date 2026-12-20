@@ -1025,6 +1025,58 @@ clawt_daemon_turn_begin_room(ClawtDaemon *self, const gchar *agent_id,
                         g_strdup(agent_id));
 }
 
+static gboolean agent_has_one_session(ClawtAgent *agent);
+
+/*
+ * What a person typed into @room_id while @agent_id's turn there ran,
+ * handed over now that that turn has ended -- when the room is a session
+ * of its own.
+ *
+ * Held messages were released only on the agent-wide settle, so a direct
+ * room's turn that ended while a peer's turn ran elsewhere kept the
+ * person's message held; the next one they typed was not held (the room
+ * was no longer busy) and went straight in, answered before the first
+ * (VENTURE #769).  In agent mode every room is one session, and the
+ * agent-wide settle is the right edge.
+ */
+static void
+release_room_steers(ClawtDaemon *self, const gchar *agent_id,
+                    const gchar *room_id)
+{
+    ClawtAgent *agent;
+    g_autofree gchar *steered = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (self->steers == NULL || self->agents == NULL)
+        return;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    if (agent == NULL || agent_has_one_session(agent))
+        return;
+
+    steered = clawt_steer_queue_drain_thread(self->steers, agent_id,
+                                             room_id);
+
+    if (steered == NULL)
+        return;
+
+    if (self->bus != NULL) {
+        g_autoptr(ClawtEvent) changed =
+            clawt_event_new("mailbox.follow-ups-changed", agent_id);
+
+        clawt_event_bus_publish(self->bus, changed);
+    }
+
+    if (self->router == NULL)
+        return;
+
+    if (clawt_mailbox_router_send_to(self->router, "user", agent_id,
+                                     steered, NULL, 0, &error) < 0)
+        g_warning("steer: could not deliver to %s: %s", agent_id,
+                  error != NULL ? error->message : "unknown");
+}
+
 void
 clawt_daemon_turn_settle_room(ClawtDaemon *self, const gchar *agent_id,
                               const gchar *room_id)
@@ -1046,6 +1098,7 @@ clawt_daemon_turn_settle_room(ClawtDaemon *self, const gchar *agent_id,
 
     settle_hold(self, key);
     clawt_daemon_rescue_life(self, agent_id, room_id);
+    release_room_steers(self, agent_id, room_id);
 
     /*
      * The steps of the turn that just ended are *kept*.
@@ -1556,7 +1609,14 @@ clawt_daemon_turn_steer(ClawtDaemon *self,
      * room it is for is not known.  Agent mode is one session for every
      * room, and busy anywhere is busy here.
      */
+    /*
+     * Behind anything already held for this room, whatever the room is
+     * doing now: a message that overtook one still held would be
+     * answered first (VENTURE #769).
+     */
     if (!agent_has_one_session(agent) &&
+        clawt_steer_queue_pending_in_thread(self->steers,
+                                            clawt_room_get_id(room)) == 0 &&
         !clawt_agent_is_typing_in(agent, clawt_room_get_id(room)) &&
         clawt_agent_get_typing_rooms(agent) > 0)
         return FALSE;

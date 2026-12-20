@@ -22,6 +22,29 @@ Newline-delimited JSON.  One object per line, UTF-8.
 
 A frame is capped at 8 MiB.  The bound is not optional: without it a peer
 that never sends a newline makes the daemon buy memory until it is killed.
+It is applied to what accumulates, as the bytes arrive, by the reader the
+IPC server and the agent link share (=src/clawt-line-reader.c=): a frame
+with no newline is refused the moment it passes the cap, and the reader
+remembers how far it has looked for a newline, so a frame arriving in many
+reads is scanned once (VENTURE #741, #766).  The IPC server answers an
+over-long frame with an error and closes the connection; the link answers
+=413= and skips the rest of the line.
+
+A network connection that has not proved who it is -- ~control.hello~ with
+a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
+most 64 may be waiting at once; past that the one that has waited longest
+is closed to admit the next, so a flood cannot keep out a real client,
+which says hello in its first round trip (VENTURE #766,
+~clawt_ipc_server_set_admission()~).  A unix connection is authenticated
+by the socket's permissions and is never counted.  On the agent link a
+connection that has not said ~control.hello~ within thirty seconds is
+closed (~clawt_link_server_set_hello_timeout()~).
+
+Every connection's reads, writes and write timer run on the context the
+server was started on, whatever stack a frame is sent from (VENTURE
+#767): in an embedded daemon a write started from an event published by
+a timer that pushed no context used to complete on the global default,
+which nobody iterates.
 
 ** The envelope
 
@@ -77,7 +100,7 @@ anyway.
 |------+---------+-------|
 | ~control.hello~ | ~token~ (TCP only): the owner token or a paired device's | ~version~, ~daemon~ |
 | ~control.status~ | | ~version~, ~config~, ~agents~, ~connected~, ~clients~, ~cursor~ |
-| ~control.subscribe~ | ~cursor~ | ~cursor~, ~resumed~, then a replay |
+| ~control.subscribe~ | ~cursor~, ~epoch~ (optional) | ~cursor~, ~epoch~, ~resumed~, then a replay |
 | ~control.reload~ | | ~refused~ -- see below |
 | ~control.pause~ | ~agent~ (optional) | ~hold~ |
 | ~control.resume~ | ~agent~ (optional) | ~hold~ |
@@ -326,7 +349,11 @@ The id is checked by =clawt_attachment_path()= before any file is opened: ~../x.
 
 ~decision.list~ takes ~open~ (default true) and answers with
 ~decisions~ and an ~open~ count. ~decision.answer~ takes ~decision~ and
-a free-text ~answer~; ~decision.dismiss~ takes ~decision~.
+a free-text ~answer~; ~decision.dismiss~ takes ~decision~, and refuses
+one that is no longer open with =FAILED= and the sentence saying how it
+was settled, the way a second answer is (since 0.96.0, VENTURE #783:
+before, a stale view dismissed an answered decision, announced a second
+settle and released a turn hold another question held).
 ~decision.delete~ takes ~decision~ and answers with ~deleted~ (the id):
 the row leaves the store whatever its state, and an unknown id is
 ~NOT_FOUND~.  Dismissing keeps the record and says the operator passed;
@@ -995,7 +1022,7 @@ never created this" is a thing people say about directories they later
 want back.  It refuses an id the configuration still has, naming
 ~agent.remove~ instead.
 
-~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~ and ~tasks~, and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
+~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
 
 ~agent.import~ (~id~, ~from~, ~mode~, ~keep_git~) adopts an existing
 workspace and answers with ~id~, ~workspace~, ~files~, ~mode~ and
@@ -2660,15 +2687,15 @@ and =posted=.
 
 ~grok.remove~ takes ~job~ (its id) and answers ~job~, ~removed~ and ~cancelled~.  A settled job is deleted and nobody is told.  An open one is first settled as ~expired~ -- the same one-statement settle a report races, so the bot's late report is refused -- and its agent is sent a message from ~grok:<bot>~ saying the operator cancelled it and it should stop waiting; then it is deleted.  ~cancelled~ says which happened.  Publishes ~grok.job_updated~.  An unknown id is ~not_found~.
 
-~grok.send~ takes ~agent~ (whose job it is; its answer goes to that agent's conversation with its operator), ~bot~ (resolved by name, case or unique prefix among the bots shared with that agent), ~instructions~, and optional ~context~ and ~timeout_minutes~.  It is answered later: after Grok has said whether it started a run, with ~job~ -- or with an error whose message says why it was not started.
+~grok.send~ takes ~agent~ (whose job it is; its answer goes to that agent's conversation with its operator), ~bot~ (resolved by name, case or unique prefix among the bots shared with that agent), ~instructions~, and optional ~context~ and ~timeout_minutes~.  It is answered later: after Grok has said whether it started a run, with ~job~ -- or with an error whose message says why it was not started.  Made in-process (an embedder, a test), it is waited for on the daemon's context like the store-worker requests, rather than refused as not deferrable (VENTURE #828).
 
-~grok.routine_prompt~ takes ~bot~ and returns ~text~, the standing instructions for the bot's routine.  ~grok.mcp_key~ takes ~bot~, mints a key for the MCP endpoint and returns ~key~ with ~secret_shown_once~, and ~mcp_url~ when reachable.  Only the digest is kept; minting again replaces it.
+~grok.routine_prompt~ takes ~bot~ and returns ~text~, the standing instructions for the bot's routine.  ~grok.mcp_key~ takes ~bot~, mints a key for the MCP endpoint and returns ~key~ with ~secret_shown_once~, and ~mcp_url~ when reachable.  Only the digest is kept, with the bot's configured name beside it in the key file, so a bot whose name folds (~grok.chief~ has the file =grok_chief.mcp-key=) is still named by its own name on the MCP route (VENTURE #777); minting again replaces it.  Refused with ~invalid_argument~ for a bot whose name folds to the same key-file name as another configured bot's, as ~grok.setup~ is.
 
 ~grok.setup~ (VENTURE #349) takes ~bot~, ~routine_url~ (the routine's webhook address, http or https) and ~routine_key~ (the key itself, or a secret reference =file:=, =env:= or =command:=).  It sets the bot's grokbot integration's ~url~ and ~token~ -- a key that is not a reference is written 0600 to =<state_dir>/grok/<bot>.routine-key= and the token names that file (git-ignored by clawtilla's =.gitignore= block, with =grok/*.mcp-key=; VENTURE #417) -- mints an MCP key exactly as ~grok.mcp_key~ does, and returns ~text~ (one block: the routine prompt, naming the MCP route, then the MCP URL and key), ~key~ with ~secret_shown_once~, ~mcp_url~, ~routine_url~, ~routine_key_ref~ (the reference the token now holds, never the key), and ~rotated~ (the bot had an MCP key, which no longer works), with a ~notice~ saying so when it is true.  It is deferred, and ordered: the config is changed on the daemon's thread and saved by the config writer; only once that save has landed do the key file and the mint run on the Grok store worker, and the answer comes from that.  A refused save is answered as the refusal with nothing written or minted, so the old MCP key keeps working.  (A request made in-process, which cannot be deferred, queues the mint at once and its own save wait turns a refused save into the refusal.)  Refused with ~not_found~ for a bot no agent can reach, ~invalid_argument~ for an address that is not http(s), an empty or multi-line key, or a bot whose name folds to the same key-file name as another configured bot's (the message names both), and ~not_supported~ when the MCP endpoint cannot be reached (the listener is not on the tailnet; the message is the reason a send would give) -- in each case before anything is written or minted.  Publishes ~grok.bots_changed~ and ~integration.changed~.
 
 ~grok.job_updated~ is published whenever a job changes -- sent, accepted, a progress note, settled or expired -- with ~bot~, ~agent~ and ~state~, so a client's count goes down as well as up.  ~grok.bots_changed~ is published when an MCP key is minted, by ~grok.mcp_key~ or ~grok.setup~.  See [[file:grok.org][grok.org]].
 
-~grok.jobs~, ~grok.remove~, ~grok.mcp_key~ and ~grok.setup~ are deferred (since VENTURE #374): the store reads and writes, and the key file, are done by the Grok store worker, and the answer is sent from its completion.  Over a connection nothing changes for a client but that other requests are answered meanwhile.
+~grok.remove~ that cancelled an open job and then failed to delete it still tells the agent the job was cancelled -- the cancel is a settle, and its late report is refused either way -- and answers the failure (VENTURE #828).  ~grok.jobs~, ~grok.remove~, ~grok.mcp_key~ and ~grok.setup~ are deferred (since VENTURE #374): the store reads and writes, and the key file, are done by the Grok store worker, and the answer is sent from its completion.  Over a connection nothing changes for a client but that other requests are answered meanwhile.
 
 *** skill.*
 
@@ -2818,7 +2845,11 @@ immediately; waiting for the whole thing before showing anything would
 be no use to anybody.
 
 ~connector.await~ takes the ~flow~ and is deferred until the person has
-approved, refused, or run out of time.  Clients must ask for a longer
+approved, refused, or run out of time.  One client waits on a flow at a
+time: a second ~await~ while the first is waiting is refused with
+~failed~ ("a client is already waiting"), as ~integration.matrix_await~
+is -- it used to replace the first, whose reply was then never sent
+(VENTURE #770).  Clients must ask for a longer
 timeout than the default -- ~clawt_client_request_full()~ exists for
 this, and 900 seconds matches a device code's usual life.
 
@@ -3444,10 +3475,24 @@ Every event has a sequence number.  A client subscribes with the last one
 it saw:
 
 #+begin_src json
-{"v":1,"kind":"control.subscribe","id":"r1","payload":{"cursor":41}}
+{"v":1,"kind":"control.subscribe","id":"r1","payload":{"cursor":41,"epoch":"1797000000000000-1a2b3c4d"}}
 {"v":1,"kind":"control.subscribe","id":"r1","ok":true,
- "payload":{"cursor":57,"resumed":true}}
+ "payload":{"cursor":57,"epoch":"1797000000000000-1a2b3c4d","resumed":true}}
 #+end_src
+
+A cursor means something only on the event bus it came from: cursors
+count from 1 in every daemon run (VENTURE #749).  So the reply names the
+bus's ~epoch~, different for every daemon start, and a client sends back
+the one its cursor came from.  When they differ the daemon replays
+nothing and answers ~resumed: false~; and a cursor *past* the newest one
+is never a resume either, which covers a client that sends no epoch.
+~ClawtClient~ keeps the epoch, compares it with each reply whatever
+~resumed~ says (an older daemon ignores the epoch it is sent and compared
+cursors only), emits ~::resync~ when it changed, and takes the new
+daemon's cursor as its own.  The GTK, web and lrg clients all answer
+~::resync~ by re-reading.  Before this a client holding cursor 5000 that
+reconnected to a restarted daemon at 10 was told it had resumed, and
+never heard of the events it missed.
 
 ~resumed: false~ means the cursor had already fallen out of the daemon's
 buffer and events are missing.  *A client that gets that must re-fetch

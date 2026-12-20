@@ -86,4 +86,6 @@ the inbox and an **inbox-scoped** key (read, label, send) stored at
   (not provisioned, a secret that does not resolve, mode off with no url).
 - Changing any inbox key rebuilds just that account at the next reload;
   its schedule and cursor survive.
+- The cursor moves only when every arrival of a poll is stored; one the
+  store refused is polled again (0.96.0).
 - Remove a managed server's state with `podman unshare rm -rf`.

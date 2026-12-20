@@ -396,6 +396,26 @@ check_duration_key(JsonObject *payload, const gchar *key, GError **error)
 	return TRUE;
 }
 
+static const gchar *string_member(JsonObject *object, const gchar *key);
+
+/*
+ * FALSE, with a refusal naming @key, when @key is there and is not text
+ * -- a number or a list a file gave it.  Absent is not this function's
+ * business.
+ */
+static gboolean
+text_member_present(JsonObject *payload, const gchar *key, GError **error)
+{
+	if (!json_object_has_member(payload, key) ||
+	    string_member(payload, key) != NULL)
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+	            "the routine's %s must be text; quote it in the file "
+	            "(%s: \"...\")", key, key);
+	return FALSE;
+}
+
 static gboolean
 finish_change(JsonObject *payload, gboolean adding, GError **error)
 {
@@ -489,16 +509,29 @@ finish_change(JsonObject *payload, gboolean adding, GError **error)
 		}
 	}
 
-	if (!json_object_has_member(payload, "id") ||
-	    json_object_get_string_member(payload, "id")[0] == '\0') {
+	/*
+	 * Read as text, never as whatever the file made it (VENTURE #829):
+	 * `id: 2024` in a routine file is a YAML integer, and
+	 * json_object_get_string_member() answers NULL for one -- which
+	 * the check then indexed, and the CLI died.  Named, so it can be
+	 * quoted.
+	 */
+	if (!text_member_present(payload, "id", error))
+		return FALSE;
+
+	if (string_member(payload, "id") == NULL ||
+	    string_member(payload, "id")[0] == '\0') {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                    "a routine needs an id");
 		return FALSE;
 	}
 
+	if (!text_member_present(payload, "agent", error))
+		return FALSE;
+
 	if (adding &&
-	    (!json_object_has_member(payload, "agent") ||
-	     json_object_get_string_member(payload, "agent")[0] == '\0')) {
+	    (string_member(payload, "agent") == NULL ||
+	     string_member(payload, "agent")[0] == '\0')) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                    "routine add needs an agent");
 		return FALSE;

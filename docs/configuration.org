@@ -1086,6 +1086,13 @@ skips agent blocks -- so ~steer: always~ and ~computer.start: lazy~ ran
 as the defaults, and the agent's settings page showed the default as
 though somebody had chosen it.
 
+A misspelt agent value is read as what the agent would have had
+without it: for an inherited option, the fleet's own value under
+~defaults:~, then the agent row's default, then the fleet key's
+default.  It used to skip the fleet's configured value, so
+~computer.type: cotainer~ under ~defaults.computer: container~ still
+came up with no computer (VENTURE #795).
+
 *An integer that is not a number still reads as zero*, and that one is
 not reported.  The generated reference in
 [[file:configuration-options.org][configuration-options.org]] lists the accepted values for every enum, and

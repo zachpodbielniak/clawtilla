@@ -4992,8 +4992,14 @@ run_slash_command(ClawtWindow *self, const gchar *text, gchar **expanded)
                     "cleared%s. The next thing you say starts a new one.",
                     clawt_json_int(result, "sessions_cleared", 0),
                     clawt_json_int(result, "sessions_cleared", 0) == 1 ? "" : "s",
-                    clawt_json_int(result, "restarted", 0) ? " and the agent "
-                                                              "restarted" : "");
+                    /*
+                     * A JSON boolean (daemon-agent.c), read with the
+                     * boolean reader: the int reader answered its
+                     * fallback for it, so "and the agent restarted"
+                     * was never said (VENTURE #829).
+                     */
+                    clawt_json_boolean(result, "restarted", FALSE)
+                        ? " and the agent restarted" : "");
 
                 append_local(self, message);
             }
