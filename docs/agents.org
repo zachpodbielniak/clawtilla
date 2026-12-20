@@ -826,6 +826,8 @@ told only the agents made after it has two halves that know different
 things and no way to tell which is which.  Turning the setting off
 removes the region again.
 
+What a memory says cannot end the region.  Any agent with ~memories.scope: fleet~ can add an operator memory, and one holding a line ~# END clawtilla operator profile~ used to end the region early: each start left the rest of the old region outside the new one, so ~USER.org~ grew on every start and the text outlived the memory (VENTURE #868).  Every region splice now quotes any ~# BEGIN clawtilla~ or ~# END clawtilla~ inside a region's body (it is written ~# (quoted) END clawtilla ...~), so the only markers left are the two that frame it.  This holds for every managed region -- tools, skills, projects, integrations, the computer -- not only this one.
+
 Readable and editable as text, in both clients and in an editor.  A model
 of a person that the person cannot read is not something to build.
 

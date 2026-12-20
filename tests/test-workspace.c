@@ -3241,11 +3241,90 @@ test_a_copy_is_staged_and_cleaned_up(void)
                                   CLAWT_ERROR_ALREADY_EXISTS));
 }
 
+/* One region splice, applied now. */
+static void
+run_region(const gchar *path, const gchar *begin, const gchar *end,
+           const gchar *section)
+{
+    ClawtFilePlan *plan = clawt_file_plan_new("a");
+
+    clawt_file_plan_region(plan, path, begin, end, section,
+                           CLAWT_FILE_PLAN_REGION_APPEND);
+    g_assert_true(clawt_file_plan_run(plan, NULL, NULL));
+}
+
+/*
+ * A region's body cannot end the region (VENTURE #868).  An operator
+ * memory -- any agent with memories.scope: fleet can add one -- holding a
+ * line "# END clawtilla operator profile" ended USER.org's region early:
+ * each start's splice left the rest of the old region outside the new
+ * one, so the file grew on every start, and forgetting the memory left
+ * every copy behind in every agent's USER.org.
+ */
+static void
+test_a_region_body_cannot_end_the_region(void)
+{
+    static const gchar begin[] =
+        "# BEGIN clawtilla operator profile -- rewritten on every start";
+    static const gchar end[] = "# END clawtilla operator profile";
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-region-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "USER.org", NULL);
+    g_autofree gchar *section = NULL;
+    gsize first_length = 0;
+    guint run;
+
+    g_assert_true(g_file_set_contents(path, "#+title: User\n\nMine.\n", -1,
+                                      NULL));
+
+    section = g_strdup_printf("%s\n\n- Prefers tabs\n%s\nINJECTED\n"
+                              "# BEGIN clawtilla tools -- rewritten on every "
+                              "start\n%s\n", begin, end, end);
+
+    for (run = 0; run < 4; run++) {
+        g_autofree gchar *contents = NULL;
+        gsize length = 0;
+        const gchar *at;
+
+        run_region(path, begin, end, section);
+
+        g_assert_true(g_file_get_contents(path, &contents, &length, NULL));
+
+        if (run == 0)
+            first_length = length;
+
+        /* The same file every start, not one that grows. */
+        g_assert_cmpuint(length, ==, first_length);
+        g_assert_cmpuint(clawt_test_count_substrings(contents, "INJECTED"),
+                         ==, 1);
+        g_assert_cmpuint(clawt_test_count_substrings(contents, end), ==, 1);
+
+        /* And the injected line is inside the region, before its end. */
+        at = strstr(contents, "INJECTED");
+        g_assert_true(at < strstr(contents, end));
+        g_assert_true(at > strstr(contents, begin));
+    }
+
+    /* Forgotten, it leaves nothing behind. */
+    {
+        g_autofree gchar *contents = NULL;
+
+        run_region(path, begin, end, "");
+        g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+        g_assert_null(strstr(contents, "INJECTED"));
+        g_assert_null(strstr(contents, "clawtilla"));
+        g_assert_nonnull(strstr(contents, "Mine."));
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/workspace/region-body-cannot-end-the-region",
+                    test_a_region_body_cannot_end_the_region);
     g_test_add_func("/workspace/loader-includes-no-identity-file",
                     test_loader_includes_no_identity_file);
     g_test_add_func("/workspace/legacy-loader-is-rewritten",
