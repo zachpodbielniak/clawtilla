@@ -16758,6 +16758,42 @@ test_a_listing_never_carries_the_secret(void)
 }
 
 /*
+ * A trigger.add whose save fails adds nothing -- not even its secret.
+ * The trigger was taken out again but the minted secret file stayed, a
+ * credential for an endpoint that does not exist (VENTURE #828).  The
+ * save fails here because the config's directory is read-only.
+ */
+static void
+test_a_failed_trigger_add_leaves_no_secret(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *secret = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    secrets_dir = clawt_config_get_path_value(fixture.daemon->config,
+                                              "secrets.dir");
+    g_assert_cmpint(g_mkdir_with_parents(secrets_dir, 0700), ==, 0);
+    secret = clawt_trigger_secret_path(secrets_dir, "ci");
+
+    g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_cmpint(g_chmod(fixture.dir, 0700), ==, 0);
+
+    g_assert_true(clawt_ipc_frame_is_error(added));
+    g_assert_null(clawt_config_get_trigger(fixture.daemon->config, "ci"));
+    g_assert_false(g_file_test(secret, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A trigger cannot be switched on before it has ever been called.
  *
  * The two states together are a lie: the listing would say "on" and the
@@ -16786,7 +16822,8 @@ test_enabling_before_the_first_delivery_is_refused(void)
     g_assert_false(clawt_ipc_frame_is_error(added));
 
     enabled = request(&fixture, "trigger.update",
-                      "{\"id\": \"ci\", \"enabled\": true}");
+                      "{\"id\": \"ci\", \"enabled\": true,"
+                      " \"instructions\": \"changed meanwhile\"}");
 
     g_assert_true(clawt_ipc_frame_is_error(enabled));
 
@@ -16804,6 +16841,15 @@ test_enabling_before_the_first_delivery_is_refused(void)
     trigger = json_array_get_object_element(
         json_object_get_array_member(payload_of(listed), "triggers"), 0);
     g_assert_false(json_object_get_boolean_member(trigger, "enabled"));
+    /*
+     * And nothing else in the refused update was applied: the fields used
+     * to be set before the refusal, and the next save kept them (VENTURE
+     * #828).
+     */
+    g_assert_null(strstr(clawt_trigger_get_string(
+                             clawt_config_get_trigger(fixture.daemon->config,
+                                                      "ci"), "instructions"),
+                         "changed meanwhile"));
 
     fixture_teardown(&fixture);
 }
@@ -19850,6 +19896,8 @@ main(int argc, char *argv[])
                     test_a_listing_never_carries_the_secret);
     g_test_add_func("/daemon/trigger/enable-before-verified",
                     test_enabling_before_the_first_delivery_is_refused);
+    g_test_add_func("/daemon/trigger/failed-add-leaves-no-secret",
+                    test_a_failed_trigger_add_leaves_no_secret);
     g_test_add_func("/daemon/trigger/rotate",
                     test_rotating_changes_the_secret_and_the_address);
     g_test_add_func("/daemon/trigger/test-previews",

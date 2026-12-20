@@ -455,7 +455,11 @@ expensive way to find out you guessed wrong.
 An enabled trigger is never pending: the capture clears the flag,
 enabling is the step that says the captured body was what you expected,
 and switching one on before it has ever been called is refused with a
-message naming ~clawtilla trigger capture~.
+message naming ~clawtilla trigger capture~.  The refusal is decided
+before anything in the update is applied, so the rest of a refused
+update is not left in memory for the next save to keep; and a
+~trigger.add~ whose save is refused takes its freshly minted secret
+file back with it (VENTURE #828).
 
 *A pending trigger accepts deliveries even though it is disabled.*  It
 is the one exception to the 404 below, and it has to be: a new trigger

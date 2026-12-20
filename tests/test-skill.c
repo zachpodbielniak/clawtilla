@@ -19,6 +19,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -362,6 +363,45 @@ test_an_import_skips_scripts_and_says_which(void)
         clawt_skill_get_skipped(
             clawt_skill_library_lookup(fixture.library, "release"))->len,
         ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A markdown file beside SKILL.md that is a link is listed as left
+ * behind, and nothing it points at is copied: a downloaded skill's
+ * `notes.md -> ~/.ssh/id_ed25519` copied the key into the library,
+ * because the check followed the link (VENTURE #828).
+ */
+static void
+test_an_import_does_not_follow_links(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *source = NULL;
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *landed = NULL;
+    ClawtSkill *skill;
+    GPtrArray *skipped;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture, NULL);
+    clawt_skill_library_scan(fixture.library);
+
+    source = write_skill(fixture.dir, "linked", "Has a linked note", NULL);
+    secret = g_build_filename(fixture.dir, "private-key", NULL);
+    g_assert_true(g_file_set_contents(secret, "SECRET-KEY-828\n", -1, NULL));
+    link = g_build_filename(source, "notes.md", NULL);
+    g_assert_cmpint(symlink(secret, link), ==, 0);
+
+    skill = clawt_skill_library_import(fixture.library, source, NULL, &error);
+    g_assert_no_error(error);
+
+    landed = g_build_filename(clawt_skill_get_directory(skill), "notes.md", NULL);
+    g_assert_false(g_file_test(landed, G_FILE_TEST_EXISTS));
+    skipped = clawt_skill_get_skipped(skill);
+    g_assert_cmpuint(skipped->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(skipped, 0), ==, "notes.md");
 
     fixture_teardown(&fixture);
 }
@@ -802,6 +842,8 @@ main(int argc, char *argv[])
                     test_an_import_records_its_provenance);
     g_test_add_func("/skill/markdown-only",
                     test_an_import_skips_scripts_and_says_which);
+    g_test_add_func("/skill/import-does-not-follow-links",
+                    test_an_import_does_not_follow_links);
     g_test_add_func("/skill/edited-after-import",
                     test_an_edited_skill_is_noticed);
     g_test_add_func("/skill/enable-remove",

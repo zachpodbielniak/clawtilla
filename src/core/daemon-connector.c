@@ -1498,8 +1498,14 @@ clawt_daemon_handle_connector(
             if (job->pending != NULL) {
                 job->name = g_strdup(name);
 
+                /*
+                 * With the client secret: a confidential client is told
+                 * apart from anybody else holding its id only by it, and a
+                 * provider that wants one refused the revocation -- after
+                 * our copy was already gone (VENTURE #828).
+                 */
                 clawt_oauth_revoke_async(
-                    revoke_url, client_id, NULL, token->access_token, NULL,
+                    revoke_url, client_id, secret, token->access_token, NULL,
                     clawt_daemon_on_connector_revoked, job);
 
                 return NULL;

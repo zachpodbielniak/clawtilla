@@ -404,6 +404,19 @@ mint_secret(ClawtDaemon *self, ClawtTrigger *trigger, GError **error)
     return secret;
 }
 
+/*
+ * A trigger.add whose save was refused added nothing, so its freshly
+ * minted secret goes too: it was left behind, a credential for an
+ * endpoint that does not exist (VENTURE #828).
+ */
+static void
+on_add_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    (void)self;
+    if (refused != NULL)
+        g_unlink((const gchar *)data);
+}
+
 /* ── Delivery ────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1404,8 +1417,6 @@ clawt_daemon_handle_trigger(
                                            "that");
         }
 
-        apply_trigger_fields(trigger, payload);
-
         /*
          * An enabled trigger can never be pending.
          *
@@ -1421,12 +1432,19 @@ clawt_daemon_handle_trigger(
          * refusal that does not say what to do next is a refusal
          * somebody works around.
          */
-        if (!adding && clawt_trigger_get_boolean(trigger, "enabled") &&
+        /*
+         * Decided from the payload before anything is applied: the
+         * fields used to be applied first, so a refused update left its
+         * other changes in memory, saved by whatever saved next
+         * (VENTURE #828).
+         */
+        if (!adding &&
+            clawt_ipc_payload_boolean(payload, "enabled",
+                                      clawt_trigger_get_boolean(trigger,
+                                                                "enabled")) &&
             self->trigger_store != NULL &&
             clawt_trigger_store_is_pending_verification(self->trigger_store,
                                                         id)) {
-            clawt_trigger_set_boolean(trigger, "enabled", FALSE);
-
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_AGENT_STATE,
                 "that trigger has not had a delivery yet, so it cannot be "
@@ -1434,6 +1452,8 @@ clawt_daemon_handle_trigger(
                 "arrive, read it with `clawtilla trigger capture`, and "
                 "then switch it on");
         }
+
+        apply_trigger_fields(trigger, payload);
 
         if (adding) {
             /*
@@ -1454,11 +1474,35 @@ clawt_daemon_handle_trigger(
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
             }
+
+            /* and taken back if the save that adds the trigger is refused */
+            {
+                g_autoptr(ClawtSecretRef) minted =
+                    clawt_trigger_get_secret(trigger, "secret");
+
+                if (minted != NULL)
+                    clawt_daemon_after_save(
+                        self, on_add_saved,
+                        g_strdup(clawt_secret_ref_get_locator(minted)), g_free);
+            }
         }
 
         if (!clawt_config_save(self->config, &error)) {
-            if (adding)
+            /*
+             * The trigger is not added, so neither is its secret: the
+             * minted file was left behind, a credential for an endpoint
+             * that does not exist (VENTURE #828).
+             */
+            if (adding) {
+                g_autoptr(ClawtSecretRef) minted =
+                    clawt_trigger_get_secret(trigger, "secret");
+
+                if (minted != NULL &&
+                    clawt_secret_ref_get_backend(minted) ==
+                        CLAWT_SECRET_BACKEND_FILE)
+                    g_unlink(clawt_secret_ref_get_locator(minted));
                 clawt_config_remove_trigger(self->config, id);
+            }
 
             return clawt_ipc_error_new(request, error->code, error->message);
         }

@@ -225,7 +225,10 @@ before you record a demonstration.
 the skill and *shown*, because a skill whose steps say "run
 scripts/setup.sh" fails confusingly rather than obviously when the
 script is silently absent.  Sibling markdown does come across: it is
-text and runs nothing.
+text and runs nothing -- but only a regular file, opened with
+=O_NOFOLLOW=; a link is listed as left behind and nothing it points at is
+copied, so a downloaded skill's =notes.md -> ~/.ssh/id_ed25519= cannot
+carry a key into the library (VENTURE #828).
 
 *Provenance is pinned.*  The source and a SHA-256 of the rendered
 ~SKILL.md~ are recorded at import, and compared on every read -- so an
