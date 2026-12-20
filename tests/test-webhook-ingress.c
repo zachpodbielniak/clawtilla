@@ -1094,6 +1094,195 @@ test_a_command_secret_keeps_the_loop(void)
     end_to_end_teardown(&fixture);
 }
 
+/* ── A trigger's secret is kept, and resolved once per trigger ───── */
+
+typedef struct {
+    guint  pending;
+    guint  status;
+} Burst;
+
+static void
+on_burst_sent(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SoupMessage *message = soup_session_get_async_result_message(
+        SOUP_SESSION(source), result);
+    Burst *burst = g_object_get_data(G_OBJECT(message), "burst");
+    g_autoptr(GBytes) body = soup_session_send_and_read_finish(
+        SOUP_SESSION(source), result, NULL);
+
+    (void)user_data;
+    (void)body;
+    burst->status = soup_message_get_status(message);
+    burst->pending--;
+}
+
+/* Starts one POST of @body to @path and counts it into @burst. */
+static SoupMessage *
+burst_post(EndToEnd *fixture, Burst *burst, const gchar *path,
+           GHashTable *headers, const gchar *body)
+{
+    g_autofree gchar *url = g_strdup_printf("http://127.0.0.1:%u%s",
+                                            (guint)fixture->port, path);
+    SoupMessage *message = soup_message_new("POST", url);
+    g_autoptr(GBytes) sent = g_bytes_new(body, strlen(body));
+
+    if (headers != NULL) {
+        GHashTableIter iter;
+        gpointer name;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, headers);
+        while (g_hash_table_iter_next(&iter, &name, &value))
+            soup_message_headers_append(
+                soup_message_get_request_headers(message), name, value);
+    }
+    soup_message_set_request_body_from_bytes(message, "application/json",
+                                             sent);
+    g_object_set_data(G_OBJECT(message), "burst", burst);
+    burst->pending++;
+    soup_session_send_and_read_async(fixture->session, message,
+                                     G_PRIORITY_DEFAULT, NULL, on_burst_sent,
+                                     NULL);
+    return message;
+}
+
+/* Pumps the fixture's context until @burst is answered, or 20 s pass. */
+static gboolean
+burst_wait(EndToEnd *fixture, Burst *burst)
+{
+    gint64 deadline = g_get_monotonic_time() + (20 * G_USEC_PER_SEC);
+
+    while (burst->pending > 0) {
+        if (g_get_monotonic_time() > deadline)
+            return FALSE;
+        g_main_context_iteration(fixture->context, FALSE);
+        g_usleep(1000);
+    }
+    return TRUE;
+}
+
+/* Lines in @path: how many times a command secret ran. */
+static guint
+runs_in(const gchar *path)
+{
+    g_autofree gchar *contents = NULL;
+    guint n = 0;
+    const gchar *at;
+
+    if (!g_file_get_contents(path, &contents, NULL, NULL))
+        return 0;
+    for (at = contents; *at != '\0'; at++)
+        if (*at == '\n')
+            n++;
+    return n;
+}
+
+/*
+ * Every delivery resolved its trigger's secret before it was
+ * authenticated, uncached, under one cap of 8 for the whole daemon: ten
+ * junk POSTs at one known endpoint ran its password manager ten times
+ * and answered 503 to a forge's real delivery to another trigger, which
+ * GitHub does not retry (VENTURE #858).  Now the junk shares one
+ * resolve, the other trigger's delivery is answered 200, and a delivery
+ * inside the keep window runs nothing at all.
+ */
+static void
+test_a_trigger_secret_is_resolved_once(void)
+{
+    EndToEnd fixture = { 0 };
+    g_autofree gchar *slow_runs = NULL;
+    g_autofree gchar *other_runs = NULL;
+    g_autofree gchar *slow_command = NULL;
+    g_autofree gchar *other_command = NULL;
+    g_autofree gchar *slow_path = NULL;
+    g_autofree gchar *other_path = NULL;
+    g_autoptr(GPtrArray) sent = g_ptr_array_new_with_free_func(g_object_unref);
+    Burst junk = { 0, 0 };
+    Burst real = { 0, 0 };
+    Burst again = { 0, 0 };
+    guint i;
+    static const gchar body[] =
+        "{\"ref\": \"refs/heads/master\","
+        " \"repository\": {\"full_name\": \"zach/clawtilla\"}}";
+
+    if (!integration_enabled()) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION; opens a loopback socket");
+        return;
+    }
+
+    end_to_end_setup(&fixture, NULL);
+    g_clear_object(&fixture.session);
+    fixture.session = soup_session_new_with_options(
+        "max-conns", 64, "max-conns-per-host", 32, NULL);
+
+    g_free(add_trigger(&fixture,
+                       "{\"id\": \"slow\", \"agent\": \"builder\","
+                       " \"instructions\": \"go\", \"provider\": \"forgejo\"}"));
+    g_free(add_trigger(&fixture,
+                       "{\"id\": \"other\", \"agent\": \"reviewer\","
+                       " \"instructions\": \"go\", \"provider\": \"forgejo\"}"));
+    slow_runs = g_build_filename(fixture.dir, "slow-runs", NULL);
+    other_runs = g_build_filename(fixture.dir, "other-runs", NULL);
+    slow_command = g_strdup_printf(
+        "sh -c 'echo run >> %s; sleep 1; printf s3cret'", slow_runs);
+    other_command = g_strdup_printf(
+        "sh -c 'echo run >> %s; printf 0ther'", other_runs);
+    clawt_trigger_set_secret(
+        clawt_config_get_trigger(fixture.daemon->config, "slow"), "secret",
+        CLAWT_SECRET_BACKEND_COMMAND, slow_command);
+    clawt_trigger_set_secret(
+        clawt_config_get_trigger(fixture.daemon->config, "other"), "secret",
+        CLAWT_SECRET_BACKEND_COMMAND, other_command);
+    {
+        g_autofree gchar *slow = clawt_trigger_store_endpoint_for(
+            fixture.daemon->trigger_store, "slow", TRUE, NULL);
+        g_autofree gchar *other = clawt_trigger_store_endpoint_for(
+            fixture.daemon->trigger_store, "other", TRUE, NULL);
+
+        slow_path = g_strdup_printf("/hooks/%s", slow);
+        other_path = g_strdup_printf("/hooks/%s", other);
+    }
+
+    /* Ten unsigned junk deliveries at the slow trigger, all at once. */
+    for (i = 0; i < 10; i++)
+        g_ptr_array_add(sent, burst_post(&fixture, &junk, slow_path, NULL,
+                                         body));
+    {
+        gint64 settle = g_get_monotonic_time() + (200 * G_TIME_SPAN_MILLISECOND);
+
+        while (g_get_monotonic_time() < settle) {
+            g_main_context_iteration(fixture.context, FALSE);
+            g_usleep(1000);
+        }
+    }
+
+    /* A forge's real delivery to the other trigger, meanwhile. */
+    {
+        g_autoptr(GHashTable) headers = signed_headers("0ther", body, "d-858");
+
+        g_ptr_array_add(sent, burst_post(&fixture, &real, other_path, headers,
+                                         body));
+    }
+
+    g_assert_true(burst_wait(&fixture, &real));
+    g_assert_cmpuint(real.status, ==, SOUP_STATUS_OK);
+    g_assert_true(burst_wait(&fixture, &junk));
+    g_assert_cmpuint(runs_in(slow_runs), ==, 1);
+
+    /* Inside the keep window: a signed delivery runs nothing. */
+    {
+        g_autoptr(GHashTable) headers = signed_headers("s3cret", body, "d-858b");
+
+        g_ptr_array_add(sent, burst_post(&fixture, &again, slow_path, headers,
+                                         body));
+    }
+    g_assert_true(burst_wait(&fixture, &again));
+    g_assert_cmpuint(again.status, ==, SOUP_STATUS_OK);
+    g_assert_cmpuint(runs_in(slow_runs), ==, 1);
+
+    end_to_end_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1102,6 +1291,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/webhook/grok-routes-whole-body",
 		test_grok_routes_receive_the_whole_body);
 
+    g_test_add_func("/webhook/trigger-secret-resolved-once",
+                    test_a_trigger_secret_is_resolved_once);
     g_test_add_func("/webhook/only-two-paths",
                     test_only_health_and_hooks_are_served);
     g_test_add_func("/webhook/health-is-a-get", test_health_is_a_get);

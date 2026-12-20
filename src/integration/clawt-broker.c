@@ -2053,6 +2053,9 @@ struct _ClawtBroker {
 	/* the public URL the last-built containers were told, or NULL */
 	gchar            *public_url;
 
+	/* the flavour's secret, resolved for the build in progress; wiped */
+	gchar            *secret;
+
 	/*
 	 * Bumped by every start and stop, and carried by everything that
 	 * answers later: a container step or a probe that finishes after the
@@ -2187,6 +2190,16 @@ build_computers(
 
 	if (spec == NULL)
 		return FALSE;
+
+	if (self->flavour->secret_env != NULL && self->secret != NULL)
+		clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
+		                              self->secret);
+
+	/* Spent: the container environment holds it now, the broker never. */
+	if (self->secret != NULL) {
+		memset(self->secret, 0, strlen(self->secret));
+		g_clear_pointer(&self->secret, g_free);
+	}
 
 	g_clear_pointer(&self->computers, g_ptr_array_unref);
 	self->computers = g_ptr_array_new_with_free_func(g_object_unref);
@@ -2411,15 +2424,38 @@ begin_chain(
 	run_step(step);
 }
 
+guint
+clawt_broker_spec_fill_secret(
+	GPtrArray   *spec,
+	const gchar *env_name,
+	const gchar *value
+){
+	guint filled = 0;
+	guint i;
+
+	g_return_val_if_fail(spec != NULL, 0);
+	g_return_val_if_fail(env_name != NULL && value != NULL, 0);
+
+	for (i = 0; i < spec->len; i++) {
+		ClawtBrokerContainerSpec *one = g_ptr_array_index(spec, i);
+
+		if (one->env == NULL || !g_hash_table_contains(one->env, env_name))
+			continue;
+
+		g_hash_table_replace(one->env, g_strdup(env_name),
+		                     g_strstrip(g_strdup(value)));
+		filled++;
+	}
+
+	return filled;
+}
+
+/* The containers, once anything the flavour needs resolved is in. */
 static void
-broker_begin_start(
+broker_build_and_start(
 	ClawtBroker *self
 ){
 	g_autoptr(GError) error = NULL;
-
-	self->generation++;
-	stop_watch(self);
-	self->starting_since = g_get_monotonic_time() / G_USEC_PER_SEC;
 
 	if (!build_computers(self, &error)) {
 		set_state(self, CLAWT_BROKER_STATE_ERROR, error->message);
@@ -2428,6 +2464,92 @@ broker_begin_start(
 
 	set_state(self, CLAWT_BROKER_STATE_STARTING, "preparing");
 	begin_chain(self, CLAWT_COMPUTER_LIFECYCLE_START);
+}
+
+typedef struct {
+	ClawtBroker *self;
+	guint        generation;
+} SecretWait;
+
+static void
+on_secret_resolved(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	SecretWait *wait = user_data;
+	ClawtBroker *self = wait->self;
+	g_autoptr(GError) error = NULL;
+	gchar *value = clawt_secret_ref_resolve_finish(result, &error);
+
+	(void)source;
+
+	/* A stop or another start since: this answer is about nothing now. */
+	if (wait->generation != self->generation) {
+		if (value != NULL) {
+			memset(value, 0, strlen(value));
+			g_free(value);
+		}
+	} else if (value == NULL) {
+		g_autofree gchar *why = g_strdup_printf(
+			"%s: %s", self->flavour->secret_key,
+			error != NULL ? error->message : "could not be resolved");
+
+		set_state(self, CLAWT_BROKER_STATE_ERROR, why);
+	} else {
+		self->secret = value;
+		broker_build_and_start(self);
+	}
+
+	g_object_unref(wait->self);
+	g_free(wait);
+}
+
+static void
+broker_begin_start(
+	ClawtBroker *self
+){
+	g_autoptr(ClawtSecretRef) ref = NULL;
+
+	self->generation++;
+	stop_watch(self);
+	self->starting_since = g_get_monotonic_time() / G_USEC_PER_SEC;
+
+	if (self->secret != NULL) {
+		memset(self->secret, 0, strlen(self->secret));
+		g_clear_pointer(&self->secret, g_free);
+	}
+
+	/*
+	 * The flavour's secret first, on a worker: a `command:` reference
+	 * may wait on a locked password manager for its whole timeout, and
+	 * it was resolved inside build_spec on this loop -- every client and
+	 * every agent held while it waited (VENTURE #907 item 3).
+	 */
+	if (self->flavour->secret_key != NULL && self->config != NULL)
+		ref = clawt_config_get_secret(self->config, self->flavour->secret_key);
+
+	if (ref != NULL) {
+		g_autofree gchar *secrets_dir =
+			clawt_config_get_path_value(self->config, "secrets.dir");
+		SecretWait *wait = g_new0(SecretWait, 1);
+
+		wait->self = g_object_ref(self);
+		wait->generation = self->generation;
+		set_state(self, CLAWT_BROKER_STATE_STARTING,
+		          "resolving its credential");
+
+		g_main_context_push_thread_default(self->context);
+		clawt_secret_ref_resolve_async(
+			ref, secrets_dir,
+			(guint)clawt_config_get_int(self->config,
+			                            "secrets.command_timeout_seconds"),
+			NULL, on_secret_resolved, wait);
+		g_main_context_pop_thread_default(self->context);
+		return;
+	}
+
+	broker_build_and_start(self);
 }
 
 void
@@ -3546,7 +3668,9 @@ static const ClawtBrokerFlavour gateway_flavour = {
 	clawt_broker_build_spec,
 	clawt_broker_health_url,
 	"broker.connection",
-	"broker.restart"
+	"broker.restart",
+	NULL,
+	NULL
 };
 
 ClawtBroker *
@@ -3673,6 +3797,10 @@ clawt_broker_finalize(
 	g_free(self->health_url);
 	g_free(self->tailnet_address);
 	g_free(self->public_url);
+	if (self->secret != NULL) {
+		memset(self->secret, 0, strlen(self->secret));
+		g_free(self->secret);
+	}
 	g_array_unref(self->restart_times);
 	clawt_broker_exit_free(self->last_exit);
 

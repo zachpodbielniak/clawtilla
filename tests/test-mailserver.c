@@ -179,10 +179,54 @@ test_relay_password_is_an_environment(
 	                                                  fixture.state_dir, &error));
 	spec = clawt_mailserver_build_spec(fixture.config, fixture.state_dir, &error);
 	g_assert_no_error(error);
+
+	/* The build names the variable; the broker fills what it resolved. */
+	g_assert_cmpstr(clawt_mailserver_flavour()->secret_key, ==,
+	                "mailserver.relay_password");
+	g_assert_cmpuint(clawt_broker_spec_fill_secret(
+		spec, clawt_mailserver_flavour()->secret_env, "relay-secret\n"),
+		==, 1);
 	g_assert_cmpstr(g_hash_table_lookup(
 		((ClawtBrokerContainerSpec *)g_ptr_array_index(spec, 0))->env,
 		"CLAWT_RELAY_PASSWORD"), ==, "relay-secret");
 	fixture_teardown(&fixture);
+}
+
+/*
+ * A `command:` relay password was run inside build_spec, which the
+ * broker calls on the daemon's loop: a locked password manager held
+ * every client for the command's whole timeout (VENTURE #907 item 3).
+ * The build must run nothing; the command leaves a mark when it runs.
+ */
+static void
+test_relay_command_is_not_run_by_the_build(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) spec = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-relay-XXXXXX", NULL);
+
+	mark = g_build_filename(dir, "ran", NULL);
+	yaml = g_strdup_printf(
+		"  relay_host: smtp.relay.test\n"
+		"  relay_username: fleet\n"
+		"  relay_password: {command: \"sh -c 'touch %s; printf pw'\"}\n",
+		mark);
+	fixture_setup(&fixture, yaml);
+	g_assert_true(clawt_mailserver_flavour()->prepare(fixture.config,
+	                                                  fixture.state_dir, &error));
+	spec = clawt_mailserver_build_spec(fixture.config, fixture.state_dir, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(spec);
+	g_assert_false(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_true(g_hash_table_contains(
+		((ClawtBrokerContainerSpec *)g_ptr_array_index(spec, 0))->env,
+		"CLAWT_RELAY_PASSWORD"));
+	fixture_teardown(&fixture);
+	clawt_test_remove_tree(dir);
 }
 
 static void
@@ -230,6 +274,8 @@ main(
 	                test_unpinned_image_refused);
 	g_test_add_func("/mailserver/relay-password-is-an-environment",
 	                test_relay_password_is_an_environment);
+	g_test_add_func("/mailserver/relay-command-not-run-by-the-build",
+	                test_relay_command_is_not_run_by_the_build);
 	g_test_add_func("/mailserver/modes", test_modes);
 	g_test_add_func("/mailserver/generated-password", test_generated_password);
 

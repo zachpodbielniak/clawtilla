@@ -28,9 +28,15 @@
 
 /* ── The transport ───────────────────────────────────────────────── */
 
+/*
+ * The context is held here rather than read off the daemon at each send:
+ * a request still in flight outlives clawt_daemon_venture_mirror_stop()
+ * (it holds the mirror), and the daemon may be gone by then (VENTURE
+ * #906 item 10).
+ */
 typedef struct {
-    ClawtDaemon *daemon;     /* not owned */
-    SoupSession *session;    /* owned */
+    GMainContext *context;   /* reffed, may be NULL */
+    SoupSession  *session;   /* owned */
 } MirrorTransport;
 
 typedef struct {
@@ -49,6 +55,7 @@ mirror_transport_free(gpointer data)
         return;
 
     g_clear_object(&self->session);
+    g_clear_pointer(&self->context, g_main_context_unref);
     g_free(self);
 }
 
@@ -97,7 +104,7 @@ mirror_send(ClawtVentureMirror     *mirror,
     MirrorTransport *transport = user_data;
     SoupMessage *message;
     MirrorRequest *request;
-    GMainContext *context;
+    GMainContext *context = transport->context;
     g_autofree gchar *bearer = g_strconcat("Bearer ", token, NULL);
 
     message = clawt_http_message_new(method, url,
@@ -133,8 +140,6 @@ mirror_send(ClawtVentureMirror     *mirror,
     request->mirror = g_object_ref(mirror);
     request->reply = reply;
     request->reply_data = reply_data;
-
-    context = transport->daemon->main_context;
 
     if (context != NULL)
         g_main_context_push_thread_default(context);
@@ -895,7 +900,8 @@ clawt_daemon_venture_mirror_start(ClawtDaemon *self)
                                                     self->main_context);
 
     transport = g_new0(MirrorTransport, 1);
-    transport->daemon = self;
+    transport->context = (self->main_context != NULL)
+        ? g_main_context_ref(self->main_context) : NULL;
     transport->session = clawt_http_session_new_with_options(
         "user-agent", USER_AGENT, "timeout", MIRROR_TIMEOUT_SECONDS, NULL);
 

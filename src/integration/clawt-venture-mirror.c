@@ -127,6 +127,8 @@ struct _ClawtVentureMirror {
     GSource        *kick;
 
     GHashTable     *accounts;       /* agent id -> Account */
+    GPtrArray      *retired;        /* Accounts a sync dropped while a job
+                                     * held them; freed when it is idle */
     GHashTable     *last_progress;  /* task id -> gint64 time, in a pointer */
 
     ClawtVentureMirrorRequestFunc request;
@@ -371,6 +373,35 @@ answer_message(guint status, const gchar *body)
 
 /* ── Ending a job ────────────────────────────────────────────────── */
 
+/*
+ * Nothing in flight any more: what a sync retired while a job held it
+ * can go, since no job can be reading it now.
+ */
+static void
+mirror_idle(ClawtVentureMirror *self)
+{
+    self->busy = FALSE;
+    g_ptr_array_set_size(self->retired, 0);
+}
+
+/*
+ * The mirror was stopped while this job waited on VENTURE: drop it with
+ * the row untouched -- still due, sent again after the next start --
+ * and start nothing.  A reply arriving after a stop used to carry its
+ * job's chain on and kick a new drain, so an in-process stop and start
+ * had two mirrors draining one outbox (VENTURE #906 item 10).
+ */
+static void
+job_abandon(Job *job)
+{
+    ClawtVentureMirror *self = job->mirror;
+
+    g_object_ref(self);
+    job_free(job);
+    mirror_idle(self);
+    g_object_unref(self);
+}
+
 static void
 job_done(Job *job)
 {
@@ -378,7 +409,7 @@ job_done(Job *job)
 
     clawt_task_store_outbox_finish(self->store, job->row->id, job->row->gen);
     job_free(job);
-    self->busy = FALSE;
+    mirror_idle(self);
     clawt_venture_mirror_kick(self);
 }
 
@@ -399,7 +430,7 @@ job_later(Job *job, const gchar *why)
     clawt_task_store_outbox_retry(self->store, job->row->id, attempts,
                                   now_seconds() + wait, why);
     job_free(job);
-    self->busy = FALSE;
+    mirror_idle(self);
     clawt_venture_mirror_kick(self);
 }
 
@@ -415,7 +446,7 @@ job_dead(Job *job, const gchar *why)
     g_warning("venture mirror: task %s: %s", job->row->task_id, why);
     clawt_task_store_outbox_kill(self->store, job->row->id, why);
     job_free(job);
-    self->busy = FALSE;
+    mirror_idle(self);
     clawt_venture_mirror_kick(self);
 }
 
@@ -1415,6 +1446,12 @@ on_run_cost(gint64 micros, gpointer data)
 
     g_return_if_fail(job->step == STEP_RUN_COST);
 
+    /* The cost came back after a stop: nothing more is sent (#906). */
+    if (job->mirror->stopped) {
+        job_abandon(job);
+        return;
+    }
+
     {
         ClawtTaskState state = clawt_task_get_state(job->task);
         g_autofree gchar *cost = g_strdup_printf("%" G_GINT64_FORMAT ".%06"
@@ -2350,6 +2387,11 @@ on_answer(guint status, const gchar *body, gpointer data)
 {
     Job *job = data;
 
+    if (job->mirror->stopped) {
+        job_abandon(job);
+        return;
+    }
+
     /* Never sent: a refusal for the job, and no word on the server. */
     if (status == CLAWT_VENTURE_MIRROR_STATUS_NOT_SENT)
         status = 400;
@@ -2649,7 +2691,7 @@ on_due(GObject *source, GAsyncResult *result, gpointer data)
     for (i = 0; rows != NULL && i < rows->len; i++)
         g_queue_push_tail(self->rows, g_ptr_array_steal_index(rows, i--));
 
-    self->busy = FALSE;
+    mirror_idle(self);
 
     /* Not after a stop: what was read waits for the next start. */
     if (!self->stopped)
@@ -2661,7 +2703,7 @@ on_due(GObject *source, GAsyncResult *result, gpointer data)
 static void
 drain(ClawtVentureMirror *self)
 {
-    if (self->busy)
+    if (self->busy || self->stopped)
         return;
 
     if (!g_queue_is_empty(self->rows)) {
@@ -2809,7 +2851,7 @@ poll_end(PollJob *poll)
         g_signal_emit(self, mirror_signals[SIGNAL_CONTEXT_CHANGED], 0);
 
     poll_free(poll);
-    self->busy = FALSE;
+    mirror_idle(self);
     clawt_venture_mirror_kick(self);
 }
 
@@ -4307,6 +4349,16 @@ on_poll_answer(guint status, const gchar *body, gpointer data)
 {
     PollJob *poll = data;
 
+    /* Stopped meanwhile: no intake, no next page, no kick (#906 item 10). */
+    if (poll->mirror->stopped) {
+        ClawtVentureMirror *self = g_object_ref(poll->mirror);
+
+        poll_free(poll);
+        mirror_idle(self);
+        g_object_unref(self);
+        return;
+    }
+
     /* Never sent: a refusal for the poll, and no word on the server. */
     if (status == CLAWT_VENTURE_MIRROR_STATUS_NOT_SENT)
         status = 400;
@@ -4898,6 +4950,40 @@ clawt_venture_mirror_set_account(ClawtVentureMirror *self,
     account->base = g_strdup(base_url);
     account->token = g_strdup(token);
 
+    /*
+     * The same account a busy sync retired a moment ago keeps what whoami
+     * said of it, as it would have in place.
+     */
+    {
+        guint i;
+
+        for (i = 0; i < self->retired->len; i++) {
+            Account *was = g_ptr_array_index(self->retired, i);
+
+            if (g_strcmp0(was->agent_id, agent_id) != 0 ||
+                g_strcmp0(was->token, token) != 0 ||
+                g_strcmp0(was->base, base_url) != 0)
+                continue;
+
+            account->user = g_strdup(was->user);
+            account->user_id = was->user_id;
+            account->actor = g_strdup(was->actor);
+            account->known = was->known;
+            account->listed = was->listed;
+            account->reach_at = was->reach_at;
+            account->intake = was->intake;
+            /* A copy: whoami rewrites the array in place. */
+            if (was->organizations != NULL) {
+                account->organizations = g_array_new(FALSE, FALSE,
+                                                     sizeof(gint64));
+                g_array_append_vals(account->organizations,
+                                    was->organizations->data,
+                                    was->organizations->len);
+            }
+            break;
+        }
+    }
+
     g_hash_table_replace(self->accounts, g_strdup(agent_id), account);
 }
 
@@ -4906,9 +4992,33 @@ clawt_venture_mirror_clear_accounts(ClawtVentureMirror *self)
 {
     g_return_if_fail(CLAWT_IS_VENTURE_MIRROR(self));
 
-    /* Kept while a job holds them; the next sync replaces them. */
-    if (!self->busy)
+    if (!self->busy) {
         g_hash_table_remove_all(self->accounts);
+        return;
+    }
+
+    /*
+     * A job may hold any of them, so none is freed now -- but every one
+     * leaves the table, so the sync that follows sets each afresh.  Kept
+     * in the table, as they used to be, the sync's "first connector is
+     * the account" check skipped every agent the table already knew:
+     * while a job or a poll ran -- much of the time -- a rotated token,
+     * a removed connector and mirror_tasks: false were all ignored, and
+     * VENTURE kept being written as an agent the operator had turned off
+     * (VENTURE #873).  Freed when the mirror is next idle.
+     */
+    {
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, self->accounts);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            g_ptr_array_add(self->retired, value);
+            g_hash_table_iter_steal(&iter);
+            g_free(key);
+        }
+    }
 }
 
 gboolean
@@ -5054,7 +5164,8 @@ clawt_venture_mirror_kick(ClawtVentureMirror *self)
 {
     g_return_if_fail(CLAWT_IS_VENTURE_MIRROR(self));
 
-    if (self->kick != NULL)
+    /* A job ending after a stop must not start the next one. */
+    if (self->kick != NULL || self->stopped)
         return;
 
     self->kick = g_idle_source_new();
@@ -5178,6 +5289,7 @@ clawt_venture_mirror_finalize(GObject *object)
     g_queue_free_full(self->rows,
                       (GDestroyNotify)clawt_venture_outbox_row_free);
     g_hash_table_unref(self->accounts);
+    g_ptr_array_unref(self->retired);
     g_hash_table_unref(self->last_progress);
     g_hash_table_unref(self->intake_times);
     g_hash_table_unref(self->team_linked);
@@ -5246,6 +5358,7 @@ clawt_venture_mirror_init(ClawtVentureMirror *self)
 {
     self->accounts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                            account_free);
+    self->retired = g_ptr_array_new_with_free_func(account_free);
     self->last_progress = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, NULL);
     self->rows = g_queue_new();

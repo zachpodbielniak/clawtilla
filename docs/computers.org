@@ -2025,6 +2025,7 @@ Everything for one guest, under
 |------+------------|
 | ~overlay.qcow2~ | the writable disk, backed by ~image~ |
 | ~seed.iso~ | the cloud-init seed, labelled ~cidata~ |
+| ~seed.iso.built~ | what ~seed.iso~ was built from, written only once the ISO writer succeeded and the ISO was renamed into place; a start whose seed differs, or finds no stamp, rebuilds |
 | ~cloud-init/~ | the ~user-data~ and ~meta-data~ inside it |
 | ~id_ed25519~ | the generated key, when ~ssh_key~ is unset |
 | ~ssh-port~ | the forwarded port: kept across restarts, re-read before every dial |
@@ -3335,6 +3336,19 @@ Reachable three ways:
 clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/
 #+end_src
 
+  A path under =/mnt/clawtilla/exchange= is copied on the daemon's
+  machine, into the host side of the exchange through its write rule,
+  whatever the agent's computer is -- a container, VM or distrobox
+  agent included, started or not (VENTURE #876).  A destination ending
+  in =/= is a directory and the file keeps its name.  Any other agent
+  path needs a computer that can take a file: host, display and ssh can;
+  container, VM and distrobox cannot, and say to use the exchange.  The
+  other side is a path on the daemon's machine, made absolute by the CLI;
+  against a remote daemon (~-H~, a remote profile) ~cp~ refuses it rather
+  than name a file on another machine.  The copy runs on a worker and is
+  bounded at ~CLAWT_COMPUTER_COPY_TIMEOUT_SECONDS~ (570 s, under the
+  CLI's wait); one file per copy, never a directory.
+
 - an agent's own ~read~ and ~write~, which run on the *host*, against
   the host-side path -- ~clawtilla_computer_exec~ enters the container or
   VM and sees the path inside it, so the two are different and the
@@ -3715,6 +3729,14 @@ one update is started in the background.  The running session keeps the
 code it started with; the next boot runs what was fetched.  Getting an
 already-running stale guest onto current code is therefore one reboot
 after the daemon has touched it once.
+
+Both pushed scripts run as ~bash -c~ (~clawt_vm_root_script_argv()~):
+they are bash, and ~sh~ is dash on Debian and Ubuntu, whose older
+releases refuse ~set -o pipefail~ -- those guests never got the unit
+(VENTURE #881).  With a non-root ~computer.vm.ssh_user~ they run through
+~sudo -n~, since they write =/etc= and =/usr/local=; a guest whose sudo
+wants a password refuses at once, and the warning carries the guest's own
+words.
 
 **** Starting an application in the guest
 

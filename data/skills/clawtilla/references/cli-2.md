@@ -29,12 +29,12 @@ See [spending-and-usage.md](spending-and-usage.md).
 | `clawtilla computer screen <agent>` / `takeover <agent>` / `release <agent>` | its screen; take the controls; give them back |
 | `clawtilla computer shared` | machines agents share, and who is on each |
 | `clawtilla computer desktop-mcp <agent>` | the guest-desktop MCP relay `.mcp.json` runs; not for people |
-| `clawtilla cp <src> <dst>` | copy; either side may be `<agent>:<path>` |
+| `clawtilla cp <src> <dst>` | copy one file; exactly one side is `<agent>:<path>`; a path under `/mnt/clawtilla/exchange` works for every computer type, other agent paths only on host/display/ssh computers; the local side must be on the daemon's machine |
 | `clawtilla browser [list]` | every browser session (`agents.browser.mode`) |
 | `clawtilla browser open AGENT URL` / `click AGENT X Y` / `screenshot AGENT FILE` / `stop AGENT` / `secrets AGENT` | drive one; `secrets` lists vault entries it may fill |
 | `clawtilla folders [list]` | host folders shared with the fleet |
 | `clawtilla folders add <path> [inside] [--ro] [--team T] [--agent A] [--relabel WHICH]` | share one (no flag = every agent with a computer; flags repeat) |
-| `clawtilla folders rm <inside>` | stop sharing |
+| `clawtilla folders rm <inside>` | stop sharing. `folders add/rm` exit 1 and name the agent when the fleet re-render refused one |
 | `clawtilla image` | container images known (add to `defaults.container_images`) |
 | `clawtilla image vm list` / `catalog` / `get <url-or-id> [name]` / `rm <name> [--force]` / `cancel <name>` | VM disk images |
 
@@ -48,7 +48,7 @@ See [computers.md](computers.md).
 | `clawtilla config validate` | validate what the running daemon holds |
 | `clawtilla config validate --file PATH [--strict]` | validate a local YAML without a daemon; `--strict` makes warnings errors |
 | `clawtilla config render <agent>` | the libreclaw config.yaml clawtilla writes for that agent |
-| `clawtilla config edit` | open the local config in `$EDITOR`, then reload |
+| `clawtilla config edit` | open the local config in `$EDITOR`, then reload; not reloaded when the editor exits non-zero; refused with `-H` or a remote `-p` (the file is this machine's) and with `-s` unless `-c` names the file |
 | `clawtilla config reload` | make the daemon re-read its config (as SIGHUP) |
 | `clawtilla model` | providers, their models, and which run agents (takes no verb) |
 
@@ -118,7 +118,7 @@ See [routines-and-triggers.md](routines-and-triggers.md), [grok-and-venture.md](
 | `clawtilla skill reload` / `proposals` / `approve <proposal>` / `reject <proposal> [why]` | rescan; agent proposals |
 | `clawtilla skill tests <name>` / `test <name> [test] [--agent A]` | saved tests; run them |
 | `clawtilla teach list` / `start <agent> [agent\|host-demo\|guest-demo] [goal]` / `stop <id>` / `show <id>` / `rm <id>` / `draft <id>` / `commit <id>` | record a task, draft a SKILL.md, add it (disabled) |
-| `clawtilla attachment list <agent\|room>` / `get <id> [-o FILE\|-]` | files a conversation carried |
+| `clawtilla attachment list <agent\|room>` / `get <id> [-o FILE\|-]` | files a conversation carried. Without `-o`, `get` writes the sender's file name in the current directory, never over an existing file and never a hidden (dot) name |
 | `clawtilla plugin list` | loaded plugins |
 | `clawtilla office who` / `worlds` / `layout` / `choreography` | who is where, visitors from linked fleets too (`ALIAS:AGENT`); world packs; seats; built-in rules |
 | `clawtilla office on` / `off` / `use WORLD` / `renderer auto\|2d\|3d` / `open` | switch it, pick a world, renderer, start clawtilla-office |
@@ -143,7 +143,7 @@ See [skills-and-teach.md](skills-and-teach.md), [plugins.md](plugins.md), [offic
 
 | Command | What it does |
 |---|---|
-| `clawtilla backup create STATE_DIR ARCHIVE` | verified archive of the fleet: includes config.yaml; excludes generated configs, credentials, secrets, tokens, sessions, .git, .env, .ssh, .mcp.json |
+| `clawtilla backup create STATE_DIR ARCHIVE` | verified archive of the fleet: includes config.yaml; excludes by name at any depth secrets, credentials, token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json, and by path agents/<id>/config.yaml (generated), mailserver/ (admin password, mail data), broker/keys/, agents/<id>/login/ |
 | `clawtilla backup verify ARCHIVE` / `preview ARCHIVE` | check it; list what is in it |
 | `clawtilla backup restore ARCHIVE NEW_DIRECTORY` | restore into a new directory (never over the old) |
 

@@ -130,6 +130,46 @@ check_usage 1 "is not a colour" "agent face --svg cloud --color red"
 check_usage 1 "clawtilla agent face <agent>" "agent face"
 check_usage 0 "--color HEX|auto" "agent face --help"
 
+#
+# VENTURE #908.  Each of these is refused before any connection is made.
+#
+check_raw () {
+    if [[ $# -ne 3 ]]
+    then
+        echo "\`check_raw()\` requires 3 positional arguments"
+        echo 'check_raw <expected-rc> <expected-text> <args...as one string>'
+        exit 1
+    fi
+
+    local expected_rc="${1}"
+    local expected="${2}"
+    local args="${3}"
+    local output
+    local rc
+
+    # shellcheck disable=SC2086
+    output="$(XDG_CONFIG_HOME=/nonexistent EDITOR=false "${cli}" ${args} 2>&1)"
+    rc=$?
+
+    if [[ ${rc} -ne ${expected_rc} || "${output}" != *"${expected}"* ]]
+    then
+        echo "test-cli-args: '${args}' should exit ${expected_rc} saying '${expected}', exited ${rc}: ${output}"
+        failures=$((failures + 1))
+    fi
+}
+
+# Item 4: an option's value that spells a verb is the value, not the verb.
+check_raw 1 "no saved connection called 'office'" "-p office status"
+check_raw 1 "no saved connection called 'remote'" "--profile remote status"
+
+# Item 1: config edit cannot edit the file a remote daemon reads, nor
+# know a -s daemon's file without -c.
+check_raw 1 "opens this machine's file" "-H 192.0.2.1 config edit"
+check_raw 1 "give it with -c" "-s /nonexistent/d.sock config edit"
+
+# Item 2: cp's local side is the daemon's machine; refused when remote.
+check_raw 1 "is not on this machine" "-H 192.0.2.1 cp notes.org scout:/mnt/clawtilla/exchange/scout/"
+
 if [[ ${failures} -ne 0 ]]
 then
     exit 1

@@ -1911,10 +1911,8 @@ host_put_file(ClawtComputer  *computer,
               GError        **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
-    g_autofree gchar *contents = NULL;
     g_autofree gchar *destination = translate_mount_path(computer,
                                                          remote_path);
-    gsize length = 0;
 
     if (!clawt_sandbox_path_is_allowed(self->sandbox, destination)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
@@ -1938,10 +1936,8 @@ host_put_file(ClawtComputer  *computer,
         return FALSE;
     }
 
-    if (!g_file_get_contents(local_path, &contents, &length, error))
-        return FALSE;
-
-    return g_file_set_contents(destination, contents, (gssize)length, error);
+    /* Streamed, and into a directory under the source's name. */
+    return clawt_copy_file(local_path, destination, error);
 }
 
 static gboolean
@@ -1951,9 +1947,7 @@ host_get_file(ClawtComputer  *computer,
               GError        **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
-    g_autofree gchar *contents = NULL;
     g_autofree gchar *source = translate_mount_path(computer, remote_path);
-    gsize length = 0;
 
     if (!clawt_sandbox_path_is_allowed(self->sandbox, source)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
@@ -1961,10 +1955,7 @@ host_get_file(ClawtComputer  *computer,
         return FALSE;
     }
 
-    if (!g_file_get_contents(source, &contents, &length, error))
-        return FALSE;
-
-    return g_file_set_contents(local_path, contents, (gssize)length, error);
+    return clawt_copy_file(source, local_path, error);
 }
 
 static gchar *

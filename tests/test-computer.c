@@ -5708,6 +5708,46 @@ test_a_bad_resolution_is_refused_at_validation(void)
     g_assert_nonnull(strstr(error->message, "WIDTHxHEIGHT"));
 }
 
+/*
+ * GDM will not log root in, so a desktop account of root stopped the
+ * guest at a login prompt with nothing said on the host (VENTURE #908
+ * item 13).  Refused where it is set; another account is fine.
+ */
+static void
+test_a_root_desktop_account_is_refused(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtConfig) other = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *agent;
+
+    agent = agent_from_yaml(&config,
+                            "agents:\n"
+                            "  - id: chief\n"
+                            "    computer:\n"
+                            "      type: vm\n"
+                            "      vm:\n"
+                            "        image: /tmp/x.qcow2\n"
+                            "        desktop:\n"
+                            "          user: root\n");
+    g_assert_false(clawt_agent_config_validate_computer(agent, &error));
+    g_assert_nonnull(error);
+    g_assert_nonnull(strstr(error->message, "cannot be root"));
+    g_clear_error(&error);
+
+    agent = agent_from_yaml(&other,
+                            "agents:\n"
+                            "  - id: chief\n"
+                            "    computer:\n"
+                            "      type: vm\n"
+                            "      vm:\n"
+                            "        image: /tmp/x.qcow2\n"
+                            "        desktop:\n"
+                            "          user: alice\n");
+    g_assert_true(clawt_agent_config_validate_computer(agent, &error));
+    g_assert_no_error(error);
+}
+
 
 /*
  * A guest gets the host's CPU, because naming none is not neutral.
@@ -7049,6 +7089,8 @@ main(int argc, char *argv[])
                     test_an_unreadable_resolution_leaves_the_default);
     g_test_add_func("/computer/resolution/refused-at-validation",
                     test_a_bad_resolution_is_refused_at_validation);
+    g_test_add_func("/computer/vm/root-desktop-account-refused",
+                    test_a_root_desktop_account_is_refused);
     g_test_add_func("/computer/tag/fits-what-qemu-accepts",
                     test_a_tag_fits_in_what_qemu_accepts);
     g_test_add_func("/computer/tag/stable",

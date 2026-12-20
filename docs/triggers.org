@@ -1010,8 +1010,15 @@ listener's paused-message door).  It used to be resolved on the loop
 before those checks, so a =command:= secret waiting on a locked
 password manager held the daemon for its whole timeout on every
 request, and anybody who could reach the port could repeat it (VENTURE
-#771).  At most eight are resolved at once; past that a delivery is
-answered 503.
+#771).  A resolved secret is then kept for a minute, per trigger, and
+only one resolve per trigger is ever in flight: deliveries that arrive
+meanwhile wait on it, at most eight per trigger, and past that are
+answered 503.  It used to be resolved for every delivery under one cap
+of eight for the whole daemon, so ten junk requests at one endpoint ran
+its password manager ten times and answered 503 to a forge's real
+delivery to another trigger, which GitHub does not retry (VENTURE
+#858).  A changed reference is noticed at once; a rotated value behind
+the same reference within the minute.
 
 There is deliberately no way to supply your own:
 

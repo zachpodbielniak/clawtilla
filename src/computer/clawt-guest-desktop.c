@@ -305,28 +305,8 @@ clawt_guest_desktop_get_flavour(ClawtGuestDesktop *self)
 G_DEFINE_BOXED_TYPE(ClawtGuestDesktop, clawt_guest_desktop,
                     clawt_guest_desktop_ref, clawt_guest_desktop_unref)
 
-/*
- * Emits a YAML double-quoted scalar.
- *
- * A repository URL and an account name both reach here from a config file
- * somebody wrote, so neither is guaranteed to be a plain scalar.  Quoting
- * unconditionally is cheaper than deciding each time.
- */
-static void
-append_quoted(GString *out, const gchar *value)
-{
-    const gchar *p;
-
-    g_string_append_c(out, '"');
-
-    for (p = value; *p != '\0'; p++) {
-        if (*p == '\\' || *p == '"')
-            g_string_append_c(out, '\\');
-        g_string_append_c(out, *p);
-    }
-
-    g_string_append_c(out, '"');
-}
+/* Quoted as the seed quotes: clawt_cloud_init_append_quoted(). */
+#define append_quoted(out, value) clawt_cloud_init_append_quoted((out), (value))
 
 /*
  * A file, written through cloud-init's write_files.
@@ -638,6 +618,12 @@ clawt_guest_desktop_maintain_script(void)
         script, unit);
 }
 
+gboolean
+clawt_guest_flavour_upgrades_before_install(ClawtGuestFlavour flavour)
+{
+    return spec_for(flavour)->full_upgrade;
+}
+
 const gchar *
 clawt_guest_desktop_get_session_user(ClawtGuestDesktop *self)
 {
@@ -841,9 +827,16 @@ render_run_script(ClawtGuestDesktop *self, GString *out)
         "# own account can, so become it -- re-execing this script rather\n"
         "# than wrapping the application, so what runs is this\n"
         "# environment and not a login shell's.\n"
+        "#\n"
+        "# runuser is root's alone; any other account goes through sudo,\n"
+        "# which a non-root ssh_user has (VENTURE #908 item 12).\n"
         "if [ \"$(id -u)\" -ne \"$uid\" ]\n"
         "then\n"
-        "    exec runuser -u \"$user\" -- \"$0\" \"$@\"\n"
+        "    if [ \"$(id -u)\" -eq 0 ]\n"
+        "    then\n"
+        "        exec runuser -u \"$user\" -- \"$0\" \"$@\"\n"
+        "    fi\n"
+        "    exec sudo -n -u \"$user\" -- \"$0\" \"$@\"\n"
         "fi\n"
         "\n"
         "export XDG_RUNTIME_DIR=\"/run/user/${uid}\"\n"
@@ -853,8 +846,12 @@ render_run_script(ClawtGuestDesktop *self, GString *out)
         "# application about a display, which points at the application.\n"
         "# A guest still booting, or one whose session died, looks\n"
         "# exactly like a browser that will not start.\n"
-        "if ! systemctl --user show-environment 2>/dev/null \\\n"
-        "        | grep -q '^WAYLAND_DISPLAY='\n"
+        "#\n"
+        "# Read whole, then searched: piped into grep -q under pipefail,\n"
+        "# grep's early exit can SIGPIPE systemctl on a long environment\n"
+        "# and the pipe reads as no session (VENTURE #908 item 14).\n"
+        "session_env=\"$(systemctl --user show-environment 2>/dev/null)\"\n"
+        "if ! grep -q '^WAYLAND_DISPLAY=' <<< \"$session_env\"\n"
         "then\n"
         "    echo \"clawtilla: $user has no graphical session yet.\" >&2\n"
         "    echo \"clawtilla: the desktop may still be starting; there is\" \\\n"
@@ -1213,7 +1210,19 @@ clawt_guest_desktop_render_setup(ClawtGuestDesktop *self, GString *out,
          * line about it, and the guest sits at a text console with a
          * complete desktop installed on it.
          */
-        g_string_append_printf(out, "  - [systemctl, enable, --now, %s]\n",
-                               spec->display_manager);
+        /*
+         * And by the other spelling if that is refused.  Where gdm3.service
+         * is only an alias of gdm.service (a symlink in the unit
+         * directory), `systemctl enable` refuses the alias name, so
+         * which name works depends on how the package installed the unit
+         * -- not settled on a live Debian guest (VENTURE #908 item 10).
+         * Trying the other is cheaper than a desktop that never starts.
+         */
+        g_string_append_printf(
+            out, "  - [sh, -c, \"systemctl enable --now %s || "
+                 "systemctl enable --now %s\"]\n",
+            spec->display_manager,
+            g_strcmp0(spec->display_manager, "gdm3.service") == 0
+                ? "gdm.service" : "gdm3.service");
     }
 }

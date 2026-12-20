@@ -1875,6 +1875,27 @@ GHashTable *clawt_agent_config_get_env(ClawtAgentConfig *self);
 GHashTable *clawt_agent_config_get_credentials(ClawtAgentConfig *self);
 
 /**
+ * clawt_agent_config_broker_names:
+ * @self: a #ClawtAgentConfig
+ *
+ * The environment the agent's process will be given, by name, for
+ * planning what the egress broker takes: every `env:` entry and every
+ * credential under the variable it becomes (its key in upper case, as
+ * clawt_secret_refs_resolve_credentials() names it).  Values are a
+ * placeholder except a `*_BASE_URL`, which the plan reads and which is
+ * an address rather than a secret.  Nothing is resolved, so a listing
+ * never runs a password manager.
+ *
+ * The one list render, the status listing and the runtime plan from:
+ * render planned from the credentials alone, so an `env:` base URL in
+ * cleartext -- which the runtime refuses to broker -- had render delete
+ * the credential file as brokered (VENTURE #874).
+ *
+ * Returns: (transfer full) (element-type utf8 utf8): the names
+ */
+GHashTable *clawt_agent_config_broker_names(ClawtAgentConfig *self);
+
+/**
  * clawt_agent_config_resolve_credentials:
  * @self: a #ClawtAgentConfig
  * @secrets_dir: (nullable): directory a bare file reference resolves against

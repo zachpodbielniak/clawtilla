@@ -571,6 +571,26 @@ gchar *clawt_utf8_truncate(const gchar *text,
                            gboolean     from_end);
 
 /**
+ * clawt_copy_file:
+ * @source: a regular file
+ * @destination: a file to create or replace, or an existing directory
+ *   to copy into under @source's own name
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Copies one file, streamed rather than read whole into memory.  A
+ * destination that is a directory -- `cp notes.org agent:/mnt/.../me/`,
+ * the documented example -- takes the source's name, as cp(1) does: it
+ * used to be handed to g_file_set_contents(), which cannot write a
+ * directory, so the example always failed (VENTURE #876).  A source that
+ * is a directory is refused by name, since one file is what is copied.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_copy_file(const gchar  *source,
+                         const gchar  *destination,
+                         GError      **error);
+
+/**
  * clawt_is_valid_id:
  * @id: (nullable): a candidate identifier
  *

@@ -19,6 +19,8 @@
 #include "matrix-verify.h"
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <termios.h>
 #include <gio/gunixinputstream.h>
 #include <gio/gunixoutputstream.h>
@@ -71,7 +73,8 @@ static GOptionEntry entries[] = {
     },
     {
         "host", 'H', 0, G_OPTION_ARG_STRING, &opt_host,
-        "Reach a daemon at this address instead of the local socket", "HOST"
+        "Reach a daemon at this address instead of the local socket "
+        "(plain text: for TLS save it with `remote add --tls`)", "HOST"
     },
     {
         "port", 0, 0, G_OPTION_ARG_INT, &opt_port,
@@ -436,6 +439,29 @@ connect_to_daemon(void)
     }
 
     return client;
+}
+
+/*
+ * Whether the daemon this invocation talks to is on another machine:
+ * --host, or a saved profile that is not a local socket.
+ */
+static gboolean
+cli_daemon_is_remote(void)
+{
+    g_autoptr(GPtrArray) saved = NULL;
+    ClawtConnection *found;
+
+    if (opt_host != NULL)
+        return TRUE;
+
+    if (opt_profile == NULL)
+        return FALSE;
+
+    saved = clawt_connection_list_load(NULL, NULL);
+    found = (saved != NULL) ? clawt_connection_list_find(saved, opt_profile)
+                            : NULL;
+
+    return found != NULL && !clawt_connection_is_local(found);
 }
 
 static JsonNode *
@@ -1041,7 +1067,8 @@ face_set(ClawtClient *client, const gchar *agent_id, const gchar *key,
                                                    "key", key,
                                                    "value", value, NULL));
 
-    return reply != NULL;
+    /* Saved and not rendered is a refusal too (VENTURE #908). */
+    return reply != NULL && !report_refusals(reply);
 }
 
 static gint
@@ -2633,6 +2660,19 @@ cmd_agent(int argc, char *argv[])
         JsonArray *files;
         guint i;
 
+        /*
+         * The paths are the daemon's machine's; the editor runs here.
+         * Against a remote daemon a missing path was created locally and
+         * the edit "succeeded" where the agent never sees it (VENTURE
+         * #908 item 2).
+         */
+        if (g_strcmp0(verb, "edit") == 0 && cli_daemon_is_remote()) {
+            g_printerr("clawtilla: agent edit opens the workspace files "
+                       "in an editor on this machine, and this daemon is "
+                       "on another; run it there.\n");
+            return EXIT_FAILURE;
+        }
+
         if (target == NULL) {
             g_printerr("Usage: clawtilla agent %s <agent> [FILE...]\n", verb);
             g_printerr("  e.g. clawtilla agent edit researcher TOOLS.org\n");
@@ -2849,6 +2889,7 @@ cmd_send(int argc, char *argv[])
         gboolean steered =
             json_object_has_member(payload, "steered") &&
             json_object_get_boolean_member(payload, "steered");
+        gboolean steering = member_flag(payload, "steering", FALSE);
         const gchar *state =
             json_object_has_member(payload, "target_state")
             ? json_object_get_string_member(payload, "target_state") : NULL;
@@ -2866,6 +2907,15 @@ cmd_send(int argc, char *argv[])
         if (steered)
             g_print("Held: %s is mid-turn. It will be sent when this turn "
                     "ends, and is not in the transcript until then.\n",
+                    argv[2]);
+        /*
+         * Under agents.steer: all it went into the turn already running:
+         * "queued" would send the reader to wait for a turn of its own
+         * that is never coming (VENTURE #908 item 5).
+         */
+        else if (steering && queued > 0)
+            g_print("Sent into %s's running turn (agents.steer: all): it "
+                    "reads this before it answers, rather than after.\n",
                     argv[2]);
         /* Another fleet's agent: it went to the outbox of that link. */
         else if (json_object_has_member(payload, "room"))
@@ -2896,8 +2946,12 @@ cmd_send(int argc, char *argv[])
 }
 
 typedef struct {
+    ClawtClient *client;
     const gchar *agent;
-    const gchar *room;
+    const gchar *room;      /* where the chat is: a session, or the DM */
+    const gchar *target;    /* what msg.send is given */
+    GMainLoop   *loop;
+    gint         status;
 } ChatWatch;
 
 static void
@@ -2907,22 +2961,62 @@ on_chat_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
     (void)client;
 
-    if (g_strcmp0(clawt_event_get_kind(event), "message") != 0)
-        return;
-
-    if (g_strcmp0(clawt_event_get_detail(event, "from"), watch->agent) != 0)
-        return;
-
-    /*
-     * A named session only prints what landed in that room. The agent's
-     * main conversation can still be moving while this one is open.
-     */
-    if (watch->room != NULL &&
-        g_strcmp0(clawt_event_get_subject(event), watch->room) != 0)
+    /* A named session only prints what landed in that room; without one,
+     * the agent's direct room with the operator. */
+    if (!clawt_chat_watch_shows(clawt_event_get_kind(event),
+                                clawt_event_get_subject(event),
+                                clawt_event_get_detail(event, "from"),
+                                watch->agent, watch->room))
         return;
 
     g_print("\n%s: %s\n> ", watch->agent,
             clawt_event_get_detail(event, "body"));
+    fflush(stdout);
+}
+
+/*
+ * One line typed.  Read from a watch on stdin while the main loop runs,
+ * so a reply prints as it arrives: the chat used to block in fgets() and
+ * pump events only after the next non-empty line (VENTURE #878).
+ */
+static gboolean
+on_chat_line(GIOChannel *channel, GIOCondition condition, gpointer user_data)
+{
+    ChatWatch *watch = user_data;
+    g_autofree gchar *line = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    GIOStatus status;
+
+    (void)condition;
+
+    status = g_io_channel_read_line(channel, &line, NULL, NULL, NULL);
+
+    if (status == G_IO_STATUS_AGAIN)
+        return G_SOURCE_CONTINUE;
+
+    if (status != G_IO_STATUS_NORMAL || line == NULL) {
+        g_print("\n");
+        g_main_loop_quit(watch->loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    g_strstrip(line);
+
+    if (*line != '\0') {
+        reply = call(watch->client, "msg.send",
+                     build_payload("target", watch->target, "body", line,
+                                   NULL));
+
+        if (reply == NULL) {
+            watch->status = EXIT_FAILURE;
+            g_main_loop_quit(watch->loop);
+            return G_SOURCE_REMOVE;
+        }
+    }
+
+    g_print("> ");
+    fflush(stdout);
+    return G_SOURCE_CONTINUE;
 }
 
 /* Words from @from, joined by spaces. NULL when there are none. */
@@ -3247,8 +3341,9 @@ cmd_chat(int argc, char *argv[])
     const gchar *session_query = NULL;
     g_autofree gchar *session_room = NULL;
     g_autofree gchar *session_name = NULL;
+    g_autofree gchar *direct_room = NULL;
+    GIOChannel *channel;
     ChatWatch watch;
-    gchar line[4096];
     gint i;
 
     for (i = 2; i < argc; i++) {
@@ -3283,11 +3378,27 @@ cmd_chat(int argc, char *argv[])
                          NULL, &session_name))
         return EXIT_FAILURE;
 
-    watch.agent = agent_id;
-    watch.room = session_room;
+    {
+        g_autofree gchar *direct = clawt_room_manager_direct_id("user",
+                                                                agent_id);
+
+        watch.client = client;
+        watch.agent = agent_id;
+        watch.room = session_room != NULL ? session_room
+                                          : (direct_room = g_steal_pointer(&direct));
+        watch.target = session_room != NULL ? session_room : agent_id;
+        watch.status = EXIT_SUCCESS;
+    }
     g_signal_connect(client, "event", G_CALLBACK(on_chat_event), &watch);
 
-    if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
+    /*
+     * From now on, never a replay: at cursor 0 the daemon replays what
+     * it holds -- up to 1024 events -- and the chat printed the agent's
+     * old answers as replies (VENTURE #878).  A cursor no bus reaches
+     * replays nothing and leaves the live stream; by cursor rather than
+     * by comparing timestamps, which a remote daemon's clock would skew.
+     */
+    if (!clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL)) {
         g_printerr("clawtilla: could not subscribe to the event stream\n");
         return EXIT_FAILURE;
     }
@@ -3297,41 +3408,18 @@ cmd_chat(int argc, char *argv[])
                 session_name != NULL ? session_name : session_room);
     else
         g_print("Chatting with %s. Ctrl-D to leave.\n> ", agent_id);
+    fflush(stdout);
 
     context = g_main_context_ref(g_main_context_default());
+    watch.loop = g_main_loop_new(context, FALSE);
+    channel = g_io_channel_unix_new(STDIN_FILENO);
+    g_io_add_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR, on_chat_line,
+                   &watch);
+    g_main_loop_run(watch.loop);
+    g_main_loop_unref(watch.loop);
+    g_io_channel_unref(channel);
 
-    while (fgets(line, sizeof(line), stdin) != NULL) {
-        g_autoptr(JsonNode) reply = NULL;
-
-        g_strstrip(line);
-
-        if (*line == '\0') {
-            g_print("> ");
-            continue;
-        }
-
-        reply = call(client, "msg.send",
-                     build_payload("target",
-                                   session_room != NULL ? session_room
-                                                        : agent_id,
-                                   "body", line, NULL));
-
-        if (reply == NULL)
-            return EXIT_FAILURE;
-
-        /*
-         * Pumped between turns so replies print while the prompt is
-         * waiting.  fgets() blocks, so an event that arrives mid-line is
-         * shown as soon as the line is finished rather than lost.
-         */
-        while (g_main_context_pending(context))
-            g_main_context_iteration(context, FALSE);
-
-        g_print("> ");
-    }
-
-    g_print("\n");
-    return EXIT_SUCCESS;
+    return watch.status;
 }
 
 /* ── mailbox ─────────────────────────────────────────────────────── */
@@ -3919,6 +4007,13 @@ cmd_folders(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
+        /*
+         * The fleet is re-rendered for a shared folder; an agent left on
+         * its old config.yaml is not a clean success (VENTURE #908).
+         */
+        if (report_refusals(reply))
+            return EXIT_FAILURE;
+
         if (teams->len > 0 || agents->len > 0)
             g_print("Shared with the agents you named, and with any agent "
                     "that joins a\nteam you named.\n");
@@ -3943,6 +4038,9 @@ cmd_folders(int argc, char *argv[])
                      build_payload("target", target, NULL));
 
         if (reply == NULL)
+            return EXIT_FAILURE;
+
+        if (report_refusals(reply))
             return EXIT_FAILURE;
 
         g_print("No longer shared.\n");
@@ -4228,10 +4326,16 @@ cmd_policy_hook(int argc, char *argv[])
 
     /* The call, for the person asked: the tool and its input, bounded. */
     if (json_object_has_member(call, "tool_input")) {
-        g_autofree gchar *args = json_to_string(json_object_get_member(call, "tool_input"), FALSE);
+        g_autofree gchar *full = json_to_string(json_object_get_member(call, "tool_input"), FALSE);
+        /*
+         * Cut on a character: a byte cut lands mid-sequence in two of
+         * three CJK calls, the frame is then not UTF-8, the daemon cannot
+         * parse it and answers nothing the hook can match, so the call
+         * was blocked at the deadline as an unanswered question
+         * (VENTURE #875).
+         */
+        g_autofree gchar *args = clawt_utf8_truncate(full, 400, FALSE);
 
-        if (strlen(args) > 400)
-            args[400] = '\0';
         summary = g_strdup_printf("%s %s", tool, args);
     } else {
         summary = g_strdup(tool);
@@ -5042,6 +5146,8 @@ cmd_team(int argc, char *argv[])
 
             set_reply = call(client, "team.set", json_builder_get_root(builder));
             if (set_reply == NULL)
+                return EXIT_FAILURE;
+            if (report_refusals(set_reply))
                 return EXIT_FAILURE;
             g_print("%s %s the tag %s.\n", argv[4],
                     g_strcmp0(action, "add") == 0 ? "now has" : "no longer has",
@@ -10865,6 +10971,27 @@ cmd_config(int argc, char *argv[])
         const gchar *editor = g_getenv("EDITOR");
         gint status = 0;
 
+        /*
+         * The file is this machine's and the reload goes to whichever
+         * daemon -p/-H/-s names: `clawtilla -p workstation config edit`
+         * edited the laptop's file and told the workstation to reload
+         * its own, reported as success (VENTURE #908 item 1).  Refused
+         * where the two cannot be the same daemon, as `daemon token`
+         * refuses -s without -c.
+         */
+        if (cli_daemon_is_remote()) {
+            g_printerr("clawtilla: config edit opens this machine's "
+                       "file; that daemon reads its own. Edit it on that "
+                       "machine.\n");
+            return EXIT_FAILURE;
+        }
+
+        if (opt_socket_path != NULL && opt_config_path == NULL) {
+            g_printerr("clawtilla: -s names a daemon whose config file "
+                       "this cannot know; give it with -c as well.\n");
+            return EXIT_FAILURE;
+        }
+
         path = clawt_expand_path(opt_config_path != NULL
                                  ? opt_config_path
                                  : "~/.clawtilla/config.yaml");
@@ -10903,6 +11030,14 @@ cmd_config(int argc, char *argv[])
                            error->message);
                 return EXIT_FAILURE;
             }
+        }
+
+        /* `:cq` is not a save: nothing is reloaded. */
+        if (!g_spawn_check_wait_status(status, &error)) {
+            g_printerr("clawtilla: %s did not finish cleanly (%s); the "
+                       "daemon was not asked to reload.\n", editor,
+                       error->message);
+            return EXIT_FAILURE;
         }
 
         client = connect_to_daemon();
@@ -15926,9 +16061,41 @@ cmd_attachment(int argc, char *argv[])
         name = g_path_get_basename(
             member_or(json_node_get_object(reply), "name", what));
 
-        if (!g_file_set_contents(output != NULL ? output : name,
-                                 (const gchar *)bytes, (gssize)length,
-                                 &error)) {
+        /*
+         * The default name is the sender's choice, so it may not replace
+         * anything: a file posted as `.bashrc` was saved over the one in
+         * the current directory, and the next shell ran the sender's code
+         * (VENTURE #908 item 7).  A leading dot is refused, and an
+         * existing file is never overwritten without -o naming it.
+         */
+        if (output == NULL) {
+            gint fd;
+
+            if (name[0] == '.') {
+                g_printerr("clawtilla: the attachment is called %s, a "
+                           "hidden name that could replace a dotfile; "
+                           "choose where it goes with -o\n", name);
+                return EXIT_FAILURE;
+            }
+
+            fd = g_open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                        O_CLOEXEC, 0600);
+
+            if (fd < 0) {
+                g_printerr("clawtilla: %s: %s; choose where it goes with "
+                           "-o\n", name, g_strerror(errno));
+                return EXIT_FAILURE;
+            }
+
+            if (write(fd, bytes, length) != (gssize)length) {
+                g_printerr("clawtilla: %s: %s\n", name, g_strerror(errno));
+                close(fd);
+                return EXIT_FAILURE;
+            }
+
+            close(fd);
+        } else if (!g_file_set_contents(output, (const gchar *)bytes,
+                                        (gssize)length, &error)) {
             g_printerr("clawtilla: %s\n", error->message);
             return EXIT_FAILURE;
         }
@@ -18012,6 +18179,9 @@ cmd_cp(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *local_src = NULL;
+    g_autofree gchar *local_dst = NULL;
+    gint i;
 
     if (argc < 4) {
         g_printerr("Usage: clawtilla cp <src> <dst>\n");
@@ -18021,13 +18191,41 @@ cmd_cp(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /*
+     * The side that is not an agent's is a path on the daemon's machine,
+     * opened by the daemon -- so a relative one was resolved in the
+     * daemon's working directory, not here, and against a remote daemon
+     * it names a file on another machine (VENTURE #908 item 2).  Made
+     * absolute here, and refused when the daemon is not this machine's.
+     */
+    for (i = 2; i < 4; i++) {
+        if (strchr(argv[i], ':') != NULL)
+            continue;
+
+        if (cli_daemon_is_remote()) {
+            g_printerr("clawtilla: cp copies between an agent and the "
+                       "daemon's machine, and this daemon is not on this "
+                       "machine: %s would name a file there. Copy it "
+                       "there first, or run cp on that machine.\n",
+                       argv[i]);
+            return EXIT_FAILURE;
+        }
+
+        if (i == 2)
+            local_src = g_canonicalize_filename(argv[i], NULL);
+        else
+            local_dst = g_canonicalize_filename(argv[i], NULL);
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
 
     /* A whole file, both ways, over whatever link the machine has. */
     reply = call_for(client, "computer.copy",
-                     build_payload("src", argv[2], "dst", argv[3], NULL),
+                     build_payload("src", local_src != NULL ? local_src : argv[2],
+                                   "dst", local_dst != NULL ? local_dst : argv[3],
+                                   NULL),
                      CLI_SLOW_WAIT_SECONDS);
 
     return (reply != NULL) ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -18111,7 +18309,7 @@ static const ClawtVerb verbs[] = {
       cmd_policy_hook },
     { "task",    "<verb>",   "Tasks: list, board, show, create, assign, comment, link, unlink, review, diff, checkout-remove, venture-retry, cancel, unblock, retry, incidents",
       cmd_task },
-    { "why",     "<file>[:<line>[-<line>]] [--json] [--tree]",
+    { "why",     "<file>[:<line>[-<line>]] [--json] [--tree] [--cost]",
       "Who wrote a line, in which turn, asked by whom, saying what",
       cmd_why },
     { "rehearse", "--agent ID \"BRIEF\" | --routine ID | --trigger ID | --task ID",
@@ -18190,6 +18388,33 @@ static const ClawtVerb verbs[] = {
 /*
  * Returns: the index of the first verb in @argv, or 0 if there is none
  */
+/* Whether @word is a global option whose value is the next word. */
+static gboolean
+global_option_takes_value(const gchar *word)
+{
+    gsize k;
+
+    if (word == NULL || word[0] != '-' || strchr(word, '=') != NULL)
+        return FALSE;
+
+    for (k = 0; entries[k].long_name != NULL; k++) {
+        gboolean named;
+
+        if (entries[k].arg == G_OPTION_ARG_NONE)
+            continue;
+
+        named = (word[1] == '-')
+            ? g_strcmp0(word + 2, entries[k].long_name) == 0
+            : (entries[k].short_name != 0 && word[1] == entries[k].short_name
+               && word[2] == '\0');
+
+        if (named)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 static gint
 find_verb(gint argc, gchar **argv)
 {
@@ -18197,6 +18422,18 @@ find_verb(gint argc, gchar **argv)
 
     for (i = 1; i < argc; i++) {
         gsize j;
+
+        /*
+         * The word after an option that takes a value is that value, not
+         * a verb: `clawtilla -p office status` named the profile
+         * `office`, and `office` is a verb (VENTURE #908 item 4).  Read
+         * off the option table, so a new option is covered by being
+         * declared.  `--name=value` is one word and needs nothing.
+         */
+        if (global_option_takes_value(argv[i])) {
+            i++;
+            continue;
+        }
 
         for (j = 0; verbs[j].name != NULL; j++) {
             if (g_strcmp0(argv[i], verbs[j].name) == 0)

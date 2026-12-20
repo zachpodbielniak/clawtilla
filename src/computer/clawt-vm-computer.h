@@ -331,6 +331,27 @@ GStrv clawt_vm_computer_build_ssh_argv(ClawtVmComputer     *self,
                                        guint                timeout_seconds);
 
 /**
+ * clawt_vm_root_script_argv:
+ * @ssh_user: (nullable): the account the daemon logs into the guest as;
+ *   %NULL is root
+ * @script: a bash script that changes the guest's system files
+ *
+ * The guest command line for a script clawtilla pushes over SSH to
+ * repair a guest that cloud-init can no longer reach.  Run by bash, not
+ * `sh`: the scripts say `#!/bin/bash` and `set -o pipefail`, which
+ * dash -- `/bin/sh` on Debian and Ubuntu -- older than 0.5.13 refuses,
+ * so two of five families never received the update unit (VENTURE
+ * #881).  And through `sudo -n` when the login is not root, because the
+ * scripts write /etc and /usr/local (VENTURE #908); `-n` so a guest
+ * that wants a password says so instead of waiting on a prompt nobody
+ * sees.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the argv
+ */
+GStrv clawt_vm_root_script_argv(const gchar *ssh_user,
+                                const gchar *script);
+
+/**
  * clawt_vm_computer_build_domain_xml:
  * @self: a #ClawtVmComputer
  *

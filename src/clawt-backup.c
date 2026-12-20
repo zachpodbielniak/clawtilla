@@ -49,6 +49,48 @@ excluded(const gchar *name)
 		g_str_equal(name, "sessions");
 }
 
+/*
+ * Credential locations by path, relative to the state directory, each
+ * with the writer that puts a credential there.  The names above are
+ * matched at any depth; these are places whose names say nothing, and
+ * every one was archived in plain text while the help said credentials
+ * were excluded (VENTURE #877).  A `*` is one whole component.  A new
+ * writer of a credential under the state directory adds its row here.
+ */
+static const gchar *const credential_paths[] = {
+	/* clawt-mailserver.c: the Stalwart admin password and its data dir */
+	"mailserver",
+	/* clawt-broker.c: each agent's and team's integration-broker key */
+	"broker/keys",
+	/* clawt-agent-confine.c: a rehearsal copy's private CLI login */
+	"agents/*/login",
+	NULL
+};
+
+/* Whether @path is, or is inside, one of credential_paths. */
+static gboolean
+credential_path(const gchar *path)
+{
+	g_auto(GStrv) parts = g_strsplit(path, "/", -1);
+	guint i;
+
+	for (i = 0; credential_paths[i] != NULL; i++) {
+		g_auto(GStrv) pattern = g_strsplit(credential_paths[i], "/", -1);
+		guint j;
+
+		for (j = 0; pattern[j] != NULL; j++) {
+			if (parts[j] == NULL)
+				break;
+			if (!g_str_equal(pattern[j], "*") &&
+				!g_str_equal(pattern[j], parts[j]))
+				break;
+		}
+		if (pattern[j] == NULL)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* Read with a hard cap before allocating, and never follow a final symlink. */
 static GBytes *
 read_file(gint parent, const gchar *name, gsize limit, GError **error)
@@ -118,7 +160,7 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		if (++*entries > ENTRY_LIMIT)
 			return fail(error, "Backup exceeds entry limit");
 		path = *prefix ? g_strconcat(prefix, "/", name, NULL) : g_strdup(name);
-		if (generated_config(path))
+		if (generated_config(path) || credential_path(path))
 			continue;
 		if (!safe_path(path))
 			return fail(error, "Backup filenames must be safe UTF-8 relative paths without control characters");
@@ -224,7 +266,7 @@ safe_path(const gchar *path)
 	/* Bound attacker-controlled input before allocating one entry per
 	 * separator. The enclosing archive cap is far too large for a path. */
 	parts = g_strsplit(path, "/", -1);
-	if (generated_config(path))
+	if (generated_config(path) || credential_path(path))
 		return FALSE;
 	for (p = (const guchar *)path; *p; p++) {
 		if (*p < 32 || *p == 127)

@@ -3142,6 +3142,29 @@ test_room_posts_obey_the_grant(
     g_assert_false(mailbox_has(p.a, "a-chief", "injected 792"));
     g_assert_false(mailbox_has(p.a, "a-chief", "too deep 793"));
 
+    /*
+     * VENTURE #857: a chain that reached depth 3 in the mirror, then our
+     * own operator speaking there.  What a-chief says next answers the
+     * operator, so it must go out from 0 -- the table kept 3 and every
+     * agent post in the room stayed past B's max_hops_in until a person
+     * on B spoke.
+     */
+    {
+        g_autofree gchar *chain = hosted_post(&p, "design", "chain-857", "b-chief",
+                                              "chained 857", 2);
+
+        g_assert_cmpuint(clawt_daemon_federation_test_push(p.b, a_on_b, p.b->fed_key,
+                                                           p.b->fed_key_index, "room.post",
+                                                           chain, 1), >, 0);
+    }
+    if (!wait_for_line(&p, p.ca, mirror, "chained 857"))
+        goto out;
+    g_assert_cmpint(GPOINTER_TO_INT(g_hash_table_lookup(p.a->fed_room_depth, mirror)), ==, 3);
+    send_as_operator_plain(p.ca, mirror, "operator speaks 857");
+    if (!wait_for_line(&p, p.cb, "design", "operator speaks 857"))
+        goto out;
+    g_assert_cmpint(GPOINTER_TO_INT(g_hash_table_lookup(p.a->fed_room_depth, mirror)), ==, 0);
+
     /* message: deny -- the post is on the record and wakes nobody. */
     {
         g_autoptr(JsonObject) set_a = ask(p.ca, "federation.peer.set",

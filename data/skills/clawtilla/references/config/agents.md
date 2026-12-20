@@ -2412,7 +2412,7 @@ Left unset this is computer.vm.ssh_user, unless that is root: GDM
 refuses to log root in, so a VM whose ssh_user is root -- the default
 -- gets a separate `clawt` account for the session and keeps running
 commands as root. Both are created by cloud-init and both authorise
-the same key.
+the same key. Naming root here is refused, for the same reason.
 
 cloud-init acts on first boot only, so changing this later means
 deleting the overlay rather than restarting.
@@ -2770,6 +2770,10 @@ Secret references for this agent, written to credential files at 0600.
   credentials:
     anthropic_api_key: {env: ANTHROPIC_API_KEY}
     matrix_token: {file: ~/.clawtilla/secrets/matrix-chief}
+
+Each also reaches the agent's process as an environment variable named
+after its key in capitals: `anthropic_api_key` is `ANTHROPIC_API_KEY`,
+which is the name the egress broker plans from.
 
 Values are never echoed back over IPC; clients see only which keys are
 configured.

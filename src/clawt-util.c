@@ -568,6 +568,19 @@ clawt_canonicalize_missing(const gchar *path)
         return NULL;
 
     expanded = clawt_expand_path(path);
+
+    /*
+     * A trailing separator names the same directory.  Left on, a missing
+     * "a/dir/" was taken apart as dirname "a/dir" and basename "dir" and
+     * came back "a/dir/dir" (VENTURE #876: `cp x agent:.../exchange/me/`).
+     */
+    {
+        gsize length = strlen(expanded);
+
+        while (length > 1 && expanded[length - 1] == G_DIR_SEPARATOR)
+            expanded[--length] = '\0';
+    }
+
     g_autofree gchar *remainder = NULL;
     g_autofree gchar *current = g_strdup(expanded);
 
@@ -2485,4 +2498,39 @@ clawt_utf8_from_bytes(const void *data, gsize length)
 	g_autofree gchar *raw = g_strndup(data, length);
 
 	return g_utf8_make_valid(raw, -1);
+}
+
+gboolean
+clawt_copy_file(const gchar  *source,
+                const gchar  *destination,
+                GError      **error)
+{
+    g_autoptr(GFile) from = NULL;
+    g_autoptr(GFile) to = NULL;
+    g_autofree gchar *target = NULL;
+
+    g_return_val_if_fail(source != NULL, FALSE);
+    g_return_val_if_fail(destination != NULL, FALSE);
+
+    if (g_file_test(source, G_FILE_TEST_IS_DIR)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                    "%s is a directory; cp copies one file -- pack a "
+                    "directory into an archive first", source);
+        return FALSE;
+    }
+
+    if (g_file_test(destination, G_FILE_TEST_IS_DIR)) {
+        g_autofree gchar *name = g_path_get_basename(source);
+
+        target = g_build_filename(destination, name, NULL);
+    } else {
+        target = g_strdup(destination);
+    }
+
+    from = g_file_new_for_path(source);
+    to = g_file_new_for_path(target);
+
+    return g_file_copy(from, to,
+                       G_FILE_COPY_OVERWRITE | G_FILE_COPY_NOFOLLOW_SYMLINKS,
+                       NULL, NULL, NULL, error);
 }

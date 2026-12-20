@@ -280,22 +280,15 @@ clawt_mailserver_build_spec(
 		g_autoptr(ClawtSecretRef) ref = clawt_config_get_secret(
 			config, "mailserver.relay_password");
 
-		if (ref != NULL) {
-			g_autofree gchar *secrets_dir = clawt_config_get_path_value(
-				config, "secrets.dir");
-			gchar *value = clawt_secret_ref_resolve(ref, secrets_dir,
-				(guint)clawt_config_get_int(config,
-				                            "secrets.command_timeout_seconds"),
-				error);
-
-			if (value == NULL) {
-				g_prefix_error(error, "mailserver.relay_password: ");
-				clawt_broker_container_spec_free(spec);
-				return NULL;
-			}
+		/*
+		 * A placeholder, filled by the broker with the value it resolved
+		 * on a worker before the build (the flavour's secret_key): a
+		 * `command:` password resolved here held the daemon's loop for
+		 * the command's whole timeout (VENTURE #907 item 3).
+		 */
+		if (ref != NULL)
 			g_hash_table_replace(spec->env, g_strdup("CLAWT_RELAY_PASSWORD"),
-			                     g_strstrip(value));
-		}
+			                     g_strdup(""));
 	}
 
 	{
@@ -355,7 +348,9 @@ static const ClawtBrokerFlavour mailserver_flavour = {
 	clawt_mailserver_build_spec,
 	flavour_health_url,
 	"mailserver.connection",
-	"mailserver.restart"
+	"mailserver.restart",
+	"mailserver.relay_password",
+	"CLAWT_RELAY_PASSWORD"
 };
 
 const ClawtBrokerFlavour *

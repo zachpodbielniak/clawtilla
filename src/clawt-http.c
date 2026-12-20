@@ -631,6 +631,7 @@ typedef struct {
 	GIOStream *stream;
 	GCancellable *cancellable;
 	GSource *deadline;
+	gchar *response;
 	guchar buffer[8192];
 } RefusalClose;
 
@@ -650,6 +651,7 @@ on_refusal_closed(GObject *source, GAsyncResult *result, gpointer user_data)
 	g_io_stream_close_finish(G_IO_STREAM(source), result, NULL);
 	g_object_unref(state->stream);
 	g_object_unref(state->cancellable);
+	g_free(state->response);
 	g_free(state);
 }
 
@@ -735,37 +737,61 @@ on_refusal_deadline(gpointer user_data)
 	return G_SOURCE_REMOVE;
 }
 
-/**
- * refuse_oversized_body:
- * @message: request that exceeded the configured cap
- *
- * Setting a status while libsoup is reading a body does not interrupt
- * that read. Steal the HTTP/1 connection to stop accumulation immediately,
- * then reply and close with a bounded drain period. Stealing can release
- * the last reference to @message, so do not access it afterward.
- */
-static void
-refuse_oversized_body(SoupServerMessage *message)
-{
-	static const gchar response[] =
-		"HTTP/1.1 413 Content Too Large\r\n"
-		"Connection: close\r\n"
-		"Content-Length: 0\r\n\r\n";
+void
+clawt_http_server_refuse(
+	SoupServerMessage *message,
+	guint              status,
+	const gchar       *content_type,
+	const gchar       *body
+){
 	GIOStream *stream;
 	RefusalClose *state;
+	const gchar *phrase;
+	gsize length;
+
+	g_return_if_fail(SOUP_IS_SERVER_MESSAGE(message));
 
 	stream = soup_server_message_steal_connection(message);
 	if (stream == NULL)
 		return;
+
+	/* RFC 9110's name; libsoup still says "Request Entity Too Large". */
+	phrase = (status == 413) ? "Content Too Large"
+	                         : soup_status_get_phrase(status);
+	length = (body != NULL) ? strlen(body) : 0;
+
 	state = g_new0(RefusalClose, 1);
 	state->stream = stream;
 	state->cancellable = g_cancellable_new();
+	state->response = g_strdup_printf(
+		"HTTP/1.1 %u %s\r\n"
+		"Connection: close\r\n"
+		"%s%s%s"
+		"Content-Length: %" G_GSIZE_FORMAT "\r\n\r\n%s",
+		status, (phrase != NULL) ? phrase : "Refused",
+		(length > 0 && content_type != NULL) ? "Content-Type: " : "",
+		(length > 0 && content_type != NULL) ? content_type : "",
+		(length > 0 && content_type != NULL) ? "\r\n" : "",
+		length, (body != NULL) ? body : "");
 	state->deadline = g_timeout_source_new(1000);
 	g_source_set_callback(state->deadline, on_refusal_deadline, state, NULL);
 	g_source_attach(state->deadline, g_main_context_get_thread_default());
 	g_output_stream_write_all_async(g_io_stream_get_output_stream(stream),
-		response, sizeof(response) - 1, G_PRIORITY_DEFAULT, state->cancellable,
-		on_refusal_written, state);
+		state->response, strlen(state->response), G_PRIORITY_DEFAULT,
+		state->cancellable, on_refusal_written, state);
+}
+
+/*
+ * refuse_oversized_body:
+ * @message: request that exceeded the configured cap
+ *
+ * Setting a status while libsoup is reading a body does not interrupt
+ * that read, so the connection is stolen and answered 413 by hand.
+ */
+static void
+refuse_oversized_body(SoupServerMessage *message)
+{
+	clawt_http_server_refuse(message, 413, NULL, NULL);
 }
 
 /*

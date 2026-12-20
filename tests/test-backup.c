@@ -52,9 +52,41 @@ test_roundtrip(void)
 		g_assert_cmpint(g_mkdir(secret_dir, 0700), ==, 0);
 		g_assert_true(g_file_set_contents(secret, "credential", -1, &error));
 	}
+	/*
+	 * Credentials whose names say nothing, archived in plain text while
+	 * the help said credentials were excluded (VENTURE #877).
+	 */
+	{
+		const gchar *hidden[] = {
+			"mailserver/admin-password",
+			"mailserver/data/etc/config.toml",
+			"broker/keys/agent-bot.json",
+			"broker/keys/team-ops.json",
+			"agents/bot-copy/login/.claude/.credentials.json",
+			NULL
+		};
+
+		for (i = 0; hidden[i]; i++) {
+			g_autofree gchar *file = g_build_filename(state, hidden[i], NULL);
+			g_autofree gchar *parent = g_path_get_dirname(file);
+
+			g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+			g_assert_true(g_file_set_contents(file, "credential", -1, &error));
+		}
+	}
+	{
+		/* What sits beside them is still kept. */
+		g_autofree gchar *kept = g_build_filename(state, "broker", "state.yaml", NULL);
+
+		g_assert_true(g_file_set_contents(kept, "broker: kept\n", -1, &error));
+	}
 	g_assert_true(clawt_backup_create(state, archive, &error));
 	g_assert_no_error(error);
 	result = clawt_backup_restore(archive, NULL, &error);
+	g_assert_null(strstr(result, "mailserver"));
+	g_assert_null(strstr(result, "broker/keys"));
+	g_assert_null(strstr(result, "/login/"));
+	g_assert_nonnull(strstr(result, "broker/state.yaml\n"));
 	g_assert_nonnull(strstr(result, "events/today.ndjson\n"));
 	g_assert_nonnull(strstr(result, "config.yaml\n"));
 	g_assert_nonnull(strstr(result, ".identity\n"));

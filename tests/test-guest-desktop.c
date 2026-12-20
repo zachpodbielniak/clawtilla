@@ -215,7 +215,7 @@ test_autologin_can_be_turned_off(void)
      * whether or not anybody is logged in automatically -- so a bare
      * substring match here failed the moment it was added.
      */
-    g_assert_null(strstr(data, "systemctl, enable, --now"));
+    g_assert_null(strstr(data, "systemctl enable --now gdm"));
 }
 
 /*
@@ -372,9 +372,56 @@ test_a_downloaded_image_is_placed_by_its_name(void)
                         "/var/lib/img/CentOS-Stream-GenericCloud-10.qcow2"),
                     ==, CLAWT_GUEST_FLAVOUR_ENTERPRISE);
 
-    /* A directory is as good a clue as a filename. */
+    /*
+     * A directory is not a clue: it names an account or a project.  This
+     * line used to assert UBUNTU, which is the same rule that placed
+     * /home/ubuntu/.../Arch-Linux-...qcow2 as Ubuntu (VENTURE #879).
+     */
     g_assert_cmpint(clawt_vm_image_flavour("~/images/ubuntu/disk.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_AUTO);
+}
+
+/*
+ * The account the image store lives under named the distribution: the
+ * first marker anywhere in the path won, so an Arch image under
+ * /home/ubuntu was given apt's package names and a Debian image under
+ * /home/fedora dnf's -- the whole install failed in the guest and nothing
+ * on the host said why (VENTURE #879).  The file decides, and a fetched
+ * image's recorded URL decides before its name does.
+ */
+static void
+test_the_home_directory_is_not_the_distribution(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-flavour-XXXXXX", NULL);
+    g_autofree gchar *fedora = g_build_filename(dir, "fedora", NULL);
+    g_autofree gchar *image = g_build_filename(fedora, "disk.qcow2", NULL);
+    g_autofree gchar *source = g_strconcat(image, ".source", NULL);
+
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/ubuntu/.clawtilla/images/vm/"
+                        "Arch-Linux-x86_64-cloudimg.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_ARCH);
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/fedora/.clawtilla/images/vm/"
+                        "debian-13-generic-amd64.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_DEBIAN);
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/fedora/.clawtilla/images/vm/"
+                        "noble-server-cloudimg-amd64.img"),
                     ==, CLAWT_GUEST_FLAVOUR_UBUNTU);
+    g_assert_cmpint(clawt_vm_image_flavour("/home/debian/vms/disk.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_AUTO);
+
+    /* A renamed fetch is still placed by where the store fetched it. */
+    g_assert_cmpint(g_mkdir_with_parents(fedora, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(image, "", 0, NULL));
+    g_assert_true(g_file_set_contents(
+        source, "https://cloud.debian.org/images/cloud/trixie/latest/"
+                "debian-13-generic-amd64.qcow2\n", -1, NULL));
+    g_assert_cmpint(clawt_vm_image_flavour(image), ==,
+                    CLAWT_GUEST_FLAVOUR_DEBIAN);
+
+    clawt_test_remove_tree(dir);
 }
 
 /*
@@ -444,7 +491,7 @@ test_arch_upgrades_before_it_installs(void)
      */
     g_assert_nonnull(strstr(arch, "- \"glib2-devel\""));
 
-    g_assert_nonnull(strstr(arch, "[systemctl, enable, --now, gdm.service]"));
+    g_assert_nonnull(strstr(arch, "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     /*
      * And a point release does not pay for an upgrade it does not need:
@@ -569,7 +616,13 @@ test_a_debian_guest_gets_debian_names(void)
     /* And none of Fedora's spellings for the same things. */
     g_assert_null(strstr(data, "- \"gdm\""));
     g_assert_null(strstr(data, "- \"python3-gobject\""));
-    g_assert_null(strstr(data, "[systemctl, enable, --now, gdm.service]"));
+    /*
+     * gdm3's own name first; gdm.service only if that is refused, as an
+     * alias name is (VENTURE #908 item 10).
+     */
+    g_assert_nonnull(strstr(data, "[sh, -c, \"systemctl enable --now "
+                                  "gdm3.service || systemctl enable --now "
+                                  "gdm.service\"]"));
 }
 
 static void
@@ -580,7 +633,7 @@ test_a_fedora_guest_gets_fedora_names(void)
     g_assert_nonnull(strstr(data, "- \"gdm\""));
     g_assert_nonnull(strstr(data, "- \"python3-gobject\""));
     g_assert_nonnull(strstr(data,
-                            "[systemctl, enable, --now, gdm.service]"));
+                            "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     g_assert_null(strstr(data, "- \"gdm3\""));
     g_assert_null(strstr(data, "- \"python3-gi\""));
@@ -599,7 +652,7 @@ test_enterprise_asks_for_nothing_fedora_only(void)
     g_assert_nonnull(strstr(data, "- \"gdm\""));
     g_assert_nonnull(strstr(data, "- \"gnome-shell\""));
     g_assert_nonnull(strstr(data,
-                            "[systemctl, enable, --now, gdm.service]"));
+                            "[sh, -c, \"systemctl enable --now gdm.service ||"));
 
     g_assert_null(strstr(data, "gnome-console"));
     g_assert_null(strstr(data, "gnome-text-editor"));
@@ -833,6 +886,18 @@ test_the_launcher_says_when_there_is_no_session(void)
 
     g_assert_nonnull(strstr(data, "^WAYLAND_DISPLAY="));
     g_assert_nonnull(strstr(data, "has no graphical session yet"));
+
+    /*
+     * Not piped into grep -q under pipefail: grep's early exit could
+     * SIGPIPE systemctl and read as no session (VENTURE #908 item 14).
+     */
+    g_assert_null(strstr(data, "| grep -q"));
+
+    /*
+     * runuser is root's; a non-root caller who is not the session's
+     * account goes through sudo (VENTURE #908 item 12).
+     */
+    g_assert_nonnull(strstr(data, "exec sudo -n -u \"$user\""));
 }
 
 /*
@@ -1003,6 +1068,33 @@ test_an_old_guest_is_handed_the_updater(void)
         "systemctl enable clawtilla-desktop-update.service"));
     g_assert_nonnull(strstr(maintain,
         "systemctl start --no-block clawtilla-desktop-update.service"));
+}
+
+/*
+ * The pushed scripts are bash (`#!/bin/bash`, `set -o pipefail`), and
+ * were run as `sh -c` -- dash on Debian and Ubuntu, which before 0.5.13
+ * refuses pipefail, so two of five families never got the update unit
+ * (VENTURE #881).  And they write /etc and /usr/local, which a non-root
+ * computer.vm.ssh_user cannot without sudo (VENTURE #908 item 11).
+ */
+static void
+test_pushed_scripts_run_under_bash(void)
+{
+    g_autofree gchar *maintain = clawt_guest_desktop_maintain_script();
+    g_auto(GStrv) as_root = clawt_vm_root_script_argv("root", maintain);
+    g_auto(GStrv) as_default = clawt_vm_root_script_argv(NULL, maintain);
+    g_auto(GStrv) as_user = clawt_vm_root_script_argv("clawt", maintain);
+
+    g_assert_cmpuint(g_strv_length(as_root), ==, 3);
+    g_assert_cmpstr(as_root[0], ==, "bash");
+    g_assert_cmpstr(as_root[1], ==, "-c");
+    g_assert_cmpstr(as_root[2], ==, maintain);
+    g_assert_cmpstr(as_default[0], ==, "bash");
+
+    g_assert_cmpuint(g_strv_length(as_user), ==, 5);
+    g_assert_cmpstr(as_user[0], ==, "sudo");
+    g_assert_cmpstr(as_user[1], ==, "-n");
+    g_assert_cmpstr(as_user[2], ==, "bash");
 }
 
 /*
@@ -1489,10 +1581,14 @@ main(int argc, char *argv[])
     g_test_add_func("/guest-desktop/cloud-config/headless-unchanged",
                     test_no_desktop_renders_nothing_extra);
 
+    g_test_add_func("/guest-desktop/pushed-scripts-run-under-bash",
+                    test_pushed_scripts_run_under_bash);
     g_test_add_func("/guest-desktop/flavour/catalog-places-itself",
                     test_every_catalog_image_knows_its_family);
     g_test_add_func("/guest-desktop/flavour/from-a-filename",
                     test_a_downloaded_image_is_placed_by_its_name);
+    g_test_add_func("/guest-desktop/flavour/not-from-the-home-directory",
+                    test_the_home_directory_is_not_the_distribution);
     g_test_add_func("/guest-desktop/flavour/ubuntu-never-says-ubuntu",
                     test_an_ubuntu_image_does_not_say_ubuntu);
     g_test_add_func("/guest-desktop/flavour/configured-wins",

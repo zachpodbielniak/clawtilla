@@ -662,7 +662,10 @@ clawt_computer_put_file(ClawtComputer  *self,
 
     if (klass->put_file == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
-                            "this computer cannot receive files");
+                            "this computer cannot receive files directly; "
+                            "copy into the exchange instead -- "
+                            "<agent>:" CLAWT_EXCHANGE_MOUNT_POINT
+                            "/<agent>/ -- which every computer mounts");
         return FALSE;
     }
 
@@ -683,7 +686,10 @@ clawt_computer_get_file(ClawtComputer  *self,
 
     if (klass->get_file == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
-                            "this computer cannot provide files");
+                            "this computer cannot provide files directly; "
+                            "have the agent put the file in "
+                            CLAWT_EXCHANGE_MOUNT_POINT "/<agent>/ and copy "
+                            "it from there");
         return FALSE;
     }
 

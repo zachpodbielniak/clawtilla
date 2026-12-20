@@ -2234,19 +2234,14 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
          * confined agent's box binds read-write -- so a key written to a
          * file in it is a key the agent can read, and brokering it
          * would protect nothing.  Planned by name, from the same
-         * function the runtime uses, so the two cannot disagree.
+         * function the runtime uses, over the same names -- env: and
+         * credentials both, so a cleartext base URL in env: keeps the
+         * file here exactly when the runtime keeps the key unbrokered.
          */
-        g_autoptr(GHashTable) names = g_hash_table_new_full(
-            g_str_hash, g_str_equal, g_free, g_free);
+        g_autoptr(GHashTable) names = clawt_agent_config_broker_names(agent);
         g_autoptr(ClawtEgressBrokerPlan) broker = NULL;
         guint timeout = (guint)clawt_config_get_int(
             config, "secrets.command_timeout_seconds");
-
-        g_hash_table_iter_init(&iter, credentials);
-
-        while (g_hash_table_iter_next(&iter, &key, &value))
-            g_hash_table_insert(names, g_ascii_strup(key, -1),
-                                g_strdup("x"));
 
         broker = clawt_egress_broker_plan(
             names, clawt_agent_config_get_string(agent, "model.provider"),

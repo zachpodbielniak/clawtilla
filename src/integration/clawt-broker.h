@@ -619,6 +619,11 @@ G_DECLARE_FINAL_TYPE(ClawtBroker, clawt_broker, CLAWT, BROKER, GObject)
  * @health_url: where a running service answers a plain GET with 2xx
  * @connection_key: the config key naming which podman runs it
  * @restart_key: the config key holding its #ClawtRestartPolicy
+ * @secret_key: (nullable): a secret config key resolved before the
+ *   containers are built -- on a worker, since a `command:` reference
+ *   may wait on a password manager -- or %NULL for none
+ * @secret_env: (nullable): the environment variable that value fills,
+ *   in each container whose spec carries it (as a placeholder)
  *
  * What one kind of managed service is made of.  The lifecycle -- pulls,
  * the container chain, the health watch, restarts and stops -- is the
@@ -639,7 +644,27 @@ typedef struct {
     gchar       *(*health_url)(ClawtConfig *config);
     const gchar  *connection_key;
     const gchar  *restart_key;
+    const gchar  *secret_key;
+    const gchar  *secret_env;
 } ClawtBrokerFlavour;
+
+/**
+ * clawt_broker_spec_fill_secret: (skip)
+ * @spec: (element-type ClawtBrokerContainerSpec): containers from a
+ *   flavour's @build_spec
+ * @env_name: the variable a flavour's `secret_env` names
+ * @value: the resolved secret
+ *
+ * Puts @value into every container that carries @env_name, and no
+ * other: a spec says it wants the secret by holding the name.  How the
+ * mail server's relay password reaches Stalwart, resolved before the
+ * build rather than inside it, on the broker's loop (VENTURE #907).
+ *
+ * Returns: how many containers were given it
+ */
+guint clawt_broker_spec_fill_secret(GPtrArray   *spec,
+                                    const gchar *env_name,
+                                    const gchar *value);
 
 /**
  * clawt_broker_new_flavoured: (skip)

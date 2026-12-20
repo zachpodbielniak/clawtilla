@@ -274,6 +274,10 @@ It takes a few seconds after ~running~; until then the column reads ~-~.
 ./build/release/clawtilla chat researcher
 #+end_src
 
+The chat prints the agent's replies in your conversation with it (or in
+the ~--session~ room) as they arrive, whether or not you are typing; it
+does not replay earlier history -- ~clawtilla room history~ does that.
+
 Or without the interactive prompt:
 
 #+begin_src bash

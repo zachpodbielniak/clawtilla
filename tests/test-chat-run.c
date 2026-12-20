@@ -199,6 +199,30 @@ test_a_reply_ends_the_wait(void)
     g_assert_false(clawt_chat_reply_ends_wait("", "alpha"));
 }
 
+/*
+ * `clawtilla chat` filtered on the sender alone, so it printed the
+ * agent's answers to other agents, its group posts and its task results
+ * as replies to what was just typed (VENTURE #878).  A reply is a
+ * message from the agent, in the chat's room.
+ */
+static void
+test_chat_shows_only_replies(void)
+{
+    g_assert_true(clawt_chat_watch_shows("message", "dm:kudu:user", "kudu",
+                                         "kudu", "dm:kudu:user"));
+    /* the agent in another room: a group, a peer, a task */
+    g_assert_false(clawt_chat_watch_shows("message", "dm:kudu:oryx", "kudu",
+                                          "kudu", "dm:kudu:user"));
+    g_assert_false(clawt_chat_watch_shows("message", "team-room", "kudu",
+                                          "kudu", "dm:kudu:user"));
+    /* somebody else in the room, the operator included */
+    g_assert_false(clawt_chat_watch_shows("message", "dm:kudu:user", "user",
+                                          "kudu", "dm:kudu:user"));
+    /* not a message */
+    g_assert_false(clawt_chat_watch_shows("typing", "dm:kudu:user", "kudu",
+                                          "kudu", "dm:kudu:user"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -215,6 +239,8 @@ main(int argc, char *argv[])
                     test_a_transcript_stamp_is_a_fixed_width_clock);
     g_test_add_func("/chat-run/no-time-no-stamp", test_no_time_is_no_stamp);
     g_test_add_func("/chat-run/reply-ends-wait", test_a_reply_ends_the_wait);
+    g_test_add_func("/chat-run/chat-shows-only-replies",
+                    test_chat_shows_only_replies);
 
     return g_test_run();
 }

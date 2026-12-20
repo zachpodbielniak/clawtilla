@@ -220,6 +220,6 @@ Key absent = header sniffing (Forgejo, Gitea, GitHub, GitLab order). `provider: 
 
 `<state_dir>/triggers.db`, 7-day retention (also the dedup window). Outcomes: `ran`, `duplicate`, `ignored`, `captured`, `refused` (auth or 60/min rate; refusals do not count toward the rate, are kept to 60/min, and the 429 is unkeyed so a retry is judged again -- 0.96.0), `failed` (503 config problem), `dropped` (429, over `max_pending`; replayable), `posted`. Body cap 1 MiB (413, no receipt). Unknown endpoint and disabled-and-verified both 404 (no receipt). Agents see only `clawtilla_trigger_list` (their own; no endpoint, no secret).
 
-Troubleshooting: 404 = wrong URL (id instead of endpoint) or disabled; 401 = wrong secret or wrong provider; 200 and nothing ran = read the receipt (`captured`, `ignored`, `posted`, `duplicate`); stuck after N deliveries = unfinished tasks holding `max_pending` slots.
+Troubleshooting: 404 = wrong URL (id instead of endpoint) or disabled; 401 = wrong secret or wrong provider; 200 and nothing ran = read the receipt (`captured`, `ignored`, `posted`, `duplicate`); stuck after N deliveries = unfinished tasks holding `max_pending` slots. 503 `busy; try again` = more than eight deliveries waiting on that trigger's secret resolve (a `command:` secret is resolved once per trigger and kept a minute; a changed reference is re-resolved at once, a rotated value behind the same reference within the minute).
 
 Events: `trigger.fired`, `trigger.posted`, `trigger.changed`, `trigger.refused` (worth alerting on), `trigger.verified`.

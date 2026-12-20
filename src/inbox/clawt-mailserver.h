@@ -119,8 +119,10 @@ clawt_mailserver_flavour(
  *
  * The one container: the pinned image, the recovery administrator from
  * the generated password, the web/JMAP and SMTP ports on
- * `mailserver.bind`, the two volumes, and the relay's password as an
- * environment variable when one is set.
+ * `mailserver.bind`, the two volumes, and -- when a relay password is
+ * set -- an empty `CLAWT_RELAY_PASSWORD` the broker fills with the
+ * value it resolved off the loop (clawt_broker_spec_fill_secret()).
+ * Nothing here runs a `command:` reference.
  *
  * Returns: (transfer full) (element-type ClawtBrokerContainerSpec)
  *   (nullable): the spec

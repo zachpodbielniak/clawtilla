@@ -3885,6 +3885,112 @@ test_warnings_follow_the_accounts(Fixture *fixture, gconstpointer data)
     g_assert_cmpuint(warning_count(fixture), ==, 0);
 }
 
+/*
+ * Brings @task to the point where the mirror asks its cost and waits:
+ * one job held in flight, the mirror busy, as it is through much of a
+ * live fleet's wall time.
+ */
+static void
+hold_a_job(Fixture *fixture, ClawtTask *task, HeldCost *held)
+{
+    clawt_venture_mirror_set_cost_func(fixture->mirror, held_cost, held,
+                                       NULL);
+    drain(fixture);
+    clawt_task_set_result(task, "Fixed.");
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    clawt_venture_mirror_kick(fixture->mirror);
+    wait_for_cost_question(held);
+    g_assert_cmpuint(held->asked, ==, 1);
+    g_assert_true(clawt_venture_mirror_is_busy(fixture->mirror));
+}
+
+/*
+ * An account sync while a job is in flight changed nothing: the clear
+ * kept every account (a job may hold one), and the sync skipped every
+ * agent it already knew -- so a rotated token kept the revoked one and
+ * a connector turned off kept writing as its agent (VENTURE #873).  The
+ * table is emptied now, the held account kept alive aside for the job
+ * that holds it.
+ */
+static void
+test_an_account_sync_while_busy_applies(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autoptr(ClawtTask) later = NULL;
+    HeldCost held = { 0 };
+    Sent *sent;
+
+    (void)data;
+    hold_a_job(fixture, task, &held);
+
+    /* The sync, as the daemon runs it: scout's connector is gone, and
+     * lead's token was rotated. */
+    clawt_venture_mirror_clear_accounts(fixture->mirror);
+    g_assert_false(clawt_venture_mirror_has_account(fixture->mirror, "scout"));
+    g_assert_false(clawt_venture_mirror_has_account(fixture->mirror, "lead"));
+    clawt_venture_mirror_set_account(fixture->mirror, "lead", "books-lead",
+                                     "http://v.test", "t-lead-2");
+    g_assert_cmpuint(clawt_venture_mirror_account_count(fixture->mirror), ==,
+                     1);
+
+    /* The held job finishes on the account it held (ASan would see a
+     * freed one), and then the mirror is idle. */
+    held.reply(1, held.reply_data);
+    drain(fixture);
+
+    /* What lead writes next goes with the new token. */
+    g_ptr_array_set_size(fixture->sent, 0);
+    later = save_task(fixture, "scout", "lead", CLAWT_TASK_PENDING);
+    drain(fixture);
+    sent = find_sent(fixture, "POST", "/api/v1/ticket");
+    g_assert_nonnull(sent);
+    g_assert_cmpstr(sent->token, ==, "t-lead-2");
+}
+
+/*
+ * A stop cancelled nothing: a reply arriving after it carried its job's
+ * chain on -- more requests -- and kicked a fresh drain, so an
+ * in-process stop and start had two mirrors on one outbox (VENTURE #906
+ * item 10).  After a stop, an answer is dropped, nothing more is sent,
+ * and the row is still due for the next start.
+ */
+static void
+test_a_stopped_mirror_sends_nothing_more(Fixture *fixture,
+                                         gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    HeldCost held = { 0 };
+    guint before;
+    guint i;
+
+    (void)data;
+    hold_a_job(fixture, task, &held);
+    before = fixture->sent->len;
+
+    clawt_venture_mirror_stop(fixture->mirror);
+    held.reply(1, held.reply_data);
+    for (i = 0; i < 50; i++)
+        g_main_context_iteration(NULL, FALSE);
+
+    g_assert_cmpuint(fixture->sent->len, ==, before);
+    g_assert_false(clawt_venture_mirror_is_busy(fixture->mirror));
+
+    /* Started again, the row the stop interrupted is sent once. */
+    clawt_venture_mirror_start(fixture->mirror, 3600);
+    held.asked = 0;
+    clawt_venture_mirror_kick(fixture->mirror);
+    wait_for_cost_question(&held);
+    g_assert_cmpuint(held.asked, ==, 1);
+    held.reply(1, held.reply_data);
+    drain(fixture);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/runs/external/"),
+                     ==, 1);
+    clawt_venture_mirror_stop(fixture->mirror);
+}
+
 #define ADD(name, fn) \
     g_test_add("/venture-mirror/" name, Fixture, NULL, fixture_setup, fn, \
                fixture_teardown)
@@ -3894,6 +4000,10 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    ADD("an-account-sync-while-busy-applies",
+        test_an_account_sync_while_busy_applies);
+    ADD("a-stopped-mirror-sends-nothing-more",
+        test_a_stopped_mirror_sends_nothing_more);
     ADD("files-then-updates-as-each-agent",
         test_files_then_updates_as_each_agent);
     ADD("a-row-saved-before-the-read-is-due",

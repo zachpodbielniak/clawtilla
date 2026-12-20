@@ -6572,7 +6572,7 @@ static const ClawtSchemaEntry schema[] = {
   "refuses to log root in, so a VM whose ssh_user is root -- the default\n"
   "-- gets a separate `clawt` account for the session and keeps running\n"
   "commands as root. Both are created by cloud-init and both authorise\n"
-  "the same key.\n"
+  "the same key. Naming root here is refused, for the same reason.\n"
   "\n"
   "cloud-init acts on first boot only, so changing this later means\n"
   "deleting the overlay rather than restarting.", "0.1.0" },
@@ -6824,6 +6824,10 @@ static const ClawtSchemaEntry schema[] = {
   "  credentials:\n"
   "    anthropic_api_key: {env: ANTHROPIC_API_KEY}\n"
   "    matrix_token: {file: ~/.clawtilla/secrets/matrix-chief}\n"
+  "\n"
+  "Each also reaches the agent's process as an environment variable named\n"
+  "after its key in capitals: `anthropic_api_key` is `ANTHROPIC_API_KEY`,\n"
+  "which is the name the egress broker plans from.\n"
   "\n"
   "Values are never echoed back over IPC; clients see only which keys are\n"
   "configured.", "0.1.0" },

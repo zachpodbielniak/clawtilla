@@ -11,34 +11,61 @@
 #include "computer/clawt-cloud-init.h"
 #include "computer/clawt-guest-desktop.h"
 
+#include <errno.h>
+#include <string.h>
+#include <glib/gstdio.h>
+
 /*
  * The label NoCloud looks for.  cloud-init finds the seed by filesystem
  * label and nothing else, so this is not a name we are free to choose.
  */
 #define SEED_VOLUME_ID "cidata"
 
-/*
- * Emits a YAML double-quoted scalar.
- *
- * A public key's comment is whatever was on the machine that made it, and
- * a hostname comes from an agent id, so neither is guaranteed to be a
- * plain scalar.  Quoting everything is cheaper than deciding each time.
- */
-static void
-append_quoted(GString *out, const gchar *value)
+void
+clawt_cloud_init_append_quoted(GString *out, const gchar *value)
 {
-    const gchar *p;
+    const guchar *p;
+
+    g_return_if_fail(out != NULL);
 
     g_string_append_c(out, '"');
 
-    for (p = value; *p != '\0'; p++) {
-        if (*p == '\\' || *p == '"')
+    for (p = (const guchar *)(value != NULL ? value : ""); *p != '\0';
+         p++) {
+        switch (*p) {
+        case '\\':
+        case '"':
             g_string_append_c(out, '\\');
-        g_string_append_c(out, *p);
+            g_string_append_c(out, (gchar)*p);
+            break;
+        case '\n':
+            g_string_append(out, "\\n");
+            break;
+        case '\r':
+            g_string_append(out, "\\r");
+            break;
+        case '\t':
+            g_string_append(out, "\\t");
+            break;
+        default:
+            /*
+             * Every other control character as an escape: a raw one is
+             * not allowed in a YAML scalar, and a CR at the end of a
+             * .pub file copied from Windows broke the whole seed.
+             */
+            if (*p < 0x20 || *p == 0x7f)
+                g_string_append_printf(out, "\\x%02x", *p);
+            else
+                g_string_append_c(out, (gchar)*p);
+            break;
+        }
     }
 
     g_string_append_c(out, '"');
 }
+
+/* The one quoting, under its old local name. */
+#define append_quoted(out, value) clawt_cloud_init_append_quoted((out), (value))
 
 /* Shortest target first; see render_mounts(). */
 static gint
@@ -112,6 +139,20 @@ render_mounts(GString *out, GPtrArray *mounts)
         g_autofree gchar *tag =
             clawt_mount_tag(clawt_mount_get_target(mount));
 
+        /*
+         * fstab separates its fields with whitespace and cloud-init has
+         * not always escaped a target that holds some, so such a line
+         * splits wrongly in the guest -- left out, and said, rather than
+         * written (VENTURE #908 item 16).
+         */
+        if (strpbrk(clawt_mount_get_target(mount), " \t\n\r") != NULL) {
+            g_warning("cloud-init: the share at '%s' is not mounted in the "
+                      "guest: an fstab target cannot hold whitespace. "
+                      "Give it a target without spaces.",
+                      clawt_mount_get_target(mount));
+            continue;
+        }
+
         if (!opened) {
             g_string_append(out,
                 "\n"
@@ -170,7 +211,9 @@ clawt_cloud_init_build_user_data_full(const gchar       *user,
  * saying wherever this list is offered.
  */
 static void
-render_packages(GString *out, const gchar * const *packages)
+render_packages(GString             *out,
+                const gchar * const *packages,
+                ClawtGuestFlavour    flavour)
 {
     gsize i;
 
@@ -180,9 +223,14 @@ render_packages(GString *out, const gchar * const *packages)
     /*
      * A cloud image's package metadata is however old the image is, and
      * an install against a stale index fails on a package that has since
-     * been rebuilt.
+     * been rebuilt.  On Arch a refresh without an upgrade is a partial
+     * upgrade, which the desktop's list already knew and this one did
+     * not (VENTURE #908 item 8).
      */
     g_string_append(out, "package_update: true\n");
+
+    if (clawt_guest_flavour_upgrades_before_install(flavour))
+        g_string_append(out, "package_upgrade: true\n");
     g_string_append(out, "packages:\n");
 
     for (i = 0; packages[i] != NULL; i++) {
@@ -199,6 +247,20 @@ clawt_cloud_init_build_user_data_packages(const gchar         *user,
                                           ClawtGuestDesktop   *desktop,
                                           GPtrArray           *mounts,
                                           const gchar * const *packages)
+{
+    return clawt_cloud_init_build_user_data_flavour(
+        user, authorized_key, hostname, desktop, mounts, packages,
+        CLAWT_GUEST_FLAVOUR_AUTO);
+}
+
+gchar *
+clawt_cloud_init_build_user_data_flavour(const gchar         *user,
+                                         const gchar         *authorized_key,
+                                         const gchar         *hostname,
+                                         ClawtGuestDesktop   *desktop,
+                                         GPtrArray           *mounts,
+                                         const gchar * const *packages,
+                                         ClawtGuestFlavour    flavour)
 {
     g_autoptr(GString) out = NULL;
     gboolean is_root;
@@ -295,7 +357,7 @@ clawt_cloud_init_build_user_data_packages(const gchar         *user,
     if (desktop != NULL)
         clawt_guest_desktop_render_setup(desktop, out, packages);
     else
-        render_packages(out, packages);
+        render_packages(out, packages, flavour);
 
     render_mounts(out, mounts);
 
@@ -384,6 +446,25 @@ clawt_cloud_init_write_seed(const gchar        *dir,
                             const gchar *const *packages,
                             GError            **error)
 {
+    return clawt_cloud_init_write_seed_flavour(dir, instance_id, user,
+                                               authorized_key, hostname,
+                                               desktop, mounts, packages,
+                                               CLAWT_GUEST_FLAVOUR_AUTO,
+                                               error);
+}
+
+gchar *
+clawt_cloud_init_write_seed_flavour(const gchar        *dir,
+                                    const gchar        *instance_id,
+                                    const gchar        *user,
+                                    const gchar        *authorized_key,
+                                    const gchar        *hostname,
+                                    ClawtGuestDesktop  *desktop,
+                                    GPtrArray          *mounts,
+                                    const gchar *const *packages,
+                                    ClawtGuestFlavour   flavour,
+                                    GError            **error)
+{
     g_autofree gchar *seed_dir = NULL;
     g_autofree gchar *user_data = NULL;
     g_autofree gchar *meta_data = NULL;
@@ -391,6 +472,10 @@ clawt_cloud_init_write_seed(const gchar        *dir,
     g_autofree gchar *meta_data_path = NULL;
     g_autofree gchar *iso_path = NULL;
     g_autofree gchar *existing = NULL;
+    g_autofree gchar *partial_path = NULL;
+    g_autofree gchar *stamp_path = NULL;
+    g_autofree gchar *stamp = NULL;
+    g_autofree gchar *errors = NULL;
     g_auto(GStrv) argv = NULL;
     g_autoptr(GSubprocess) process = NULL;
     const gchar *tool;
@@ -404,22 +489,38 @@ clawt_cloud_init_write_seed(const gchar        *dir,
     if (!clawt_ensure_dir(seed_dir, 0700, error))
         return NULL;
 
-    user_data = clawt_cloud_init_build_user_data_packages(
-        user, authorized_key, hostname, desktop, mounts, packages);
+    user_data = clawt_cloud_init_build_user_data_flavour(
+        user, authorized_key, hostname, desktop, mounts, packages, flavour);
     meta_data = clawt_cloud_init_build_meta_data(instance_id, hostname);
 
     user_data_path = g_build_filename(seed_dir, "user-data", NULL);
     meta_data_path = g_build_filename(seed_dir, "meta-data", NULL);
     iso_path = g_build_filename(dir, "seed.iso", NULL);
+    partial_path = g_build_filename(dir, "seed.iso.part", NULL);
+    stamp_path = g_build_filename(dir, "seed.iso.built", NULL);
+    stamp = g_strconcat(meta_data, "\n", user_data, NULL);
 
     /*
      * Rebuilding an identical seed on every start would be wasted work,
-     * and would keep handing the guest a new image to notice.
+     * and would keep handing the guest a new image to notice.  The
+     * question is what the ISO was *built from*, so it is answered by a
+     * stamp written after the ISO is in place -- never by user-data,
+     * which is written before the ISO writer runs: a writer that failed
+     * left the new user-data beside the old seed.iso, and the next start
+     * took that as current and booted the old seed (VENTURE #880).
      */
-    if (g_file_get_contents(user_data_path, &existing, NULL, NULL) &&
-        g_strcmp0(existing, user_data) == 0 &&
+    if (g_file_get_contents(stamp_path, &existing, NULL, NULL) &&
+        g_strcmp0(existing, stamp) == 0 &&
         g_file_test(iso_path, G_FILE_TEST_EXISTS))
         return g_steal_pointer(&iso_path);
+
+    /* Gone first, so nothing that fails below can leave it claiming. */
+    if (g_unlink(stamp_path) != 0 && errno != ENOENT) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "could not remove %s: %s", stamp_path,
+                    g_strerror(errno));
+        return NULL;
+    }
 
     if (!clawt_write_file_atomic(user_data_path, user_data, -1, 0600, FALSE,
                                  error))
@@ -442,7 +543,12 @@ clawt_cloud_init_write_seed(const gchar        *dir,
         return NULL;
     }
 
-    argv = clawt_cloud_init_build_iso_argv(tool, iso_path, seed_dir);
+    /*
+     * Built under a temporary name and renamed: a writer that dies
+     * halfway must not leave a truncated seed.iso a VM then boots.
+     */
+    g_unlink(partial_path);
+    argv = clawt_cloud_init_build_iso_argv(tool, partial_path, seed_dir);
 
     process = g_subprocess_newv((const gchar * const *)argv,
                                 G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
@@ -454,10 +560,36 @@ clawt_cloud_init_write_seed(const gchar        *dir,
         return NULL;
     }
 
-    if (!g_subprocess_wait_check(process, NULL, error)) {
+    /* Read, so a chatty writer cannot fill the pipe and wait for ever. */
+    if (!g_subprocess_communicate_utf8(process, NULL, NULL, NULL,
+                                       &errors, error)) {
+        g_unlink(partial_path);
         g_prefix_error(error, "%s could not build %s: ", tool, iso_path);
         return NULL;
     }
+
+    if (!g_subprocess_get_successful(process)) {
+        g_unlink(partial_path);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "%s could not build %s (exit %d)%s%s", tool, iso_path,
+                    g_subprocess_get_if_exited(process)
+                        ? g_subprocess_get_exit_status(process) : -1,
+                    (errors != NULL && *g_strstrip(errors) != '\0')
+                        ? ": " : "",
+                    errors != NULL ? errors : "");
+        return NULL;
+    }
+
+    if (g_rename(partial_path, iso_path) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "could not move %s into place: %s", iso_path,
+                    g_strerror(errno));
+        g_unlink(partial_path);
+        return NULL;
+    }
+
+    if (!clawt_write_file_atomic(stamp_path, stamp, -1, 0600, FALSE, error))
+        return NULL;
 
     return g_steal_pointer(&iso_path);
 }

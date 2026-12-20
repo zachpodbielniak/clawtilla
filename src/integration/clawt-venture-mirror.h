@@ -441,6 +441,13 @@ void clawt_venture_mirror_set_account(ClawtVentureMirror *self,
 /**
  * clawt_venture_mirror_clear_accounts:
  * @self: a #ClawtVentureMirror
+ *
+ * Empties the account table, so the sync that follows sets every account
+ * afresh.  While a job or a poll is in flight the accounts it may hold
+ * are kept alive aside and freed when the mirror is next idle, but they
+ * leave the table at once either way: a rotated token, a removed
+ * connector or `mirror_tasks: false` takes effect at this sync, not at
+ * one that happens to find the mirror idle (VENTURE #873).
  */
 void clawt_venture_mirror_clear_accounts(ClawtVentureMirror *self);
 

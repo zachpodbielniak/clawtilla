@@ -305,6 +305,211 @@ on_desktop_first_use(GObject *source, GAsyncResult *result,
     desktop_job_free(job);
 }
 
+/* ── computer.copy ──────────────────────────────────────────────── */
+
+/*
+ * One copy, done on a worker and answered later.  It ran on the main
+ * context: an ssh computer's sftp held every client for its whole
+ * transfer, and a host copy read the whole file into memory first
+ * (VENTURE #876).
+ */
+typedef struct {
+    ClawtIpcPending *pending;
+    ClawtComputer   *computer;   /* NULL for an exchange copy */
+    gboolean         put;        /* to the agent, else from it */
+    gchar           *host_path;  /* this machine's side */
+    gchar           *agent_path; /* the agent's side, or the resolved
+                                  * exchange path on this machine */
+    ClawtExchange   *exchange;   /* set for an exchange copy */
+    gchar           *agent_id;
+    gboolean         into_dir;   /* the agent's side ended in '/' */
+} CopyJob;
+
+static void
+copy_job_free(gpointer data)
+{
+    CopyJob *job = data;
+
+    g_clear_object(&job->computer);
+    g_clear_object(&job->exchange);
+    g_free(job->host_path);
+    g_free(job->agent_path);
+    g_free(job->agent_id);
+    g_free(job);
+}
+
+static void
+copy_thread(GTask        *task,
+            gpointer      source,
+            gpointer      data,
+            GCancellable *cancellable)
+{
+    CopyJob *job = data;
+    GError *error = NULL;
+    gboolean ok;
+
+    (void)source;
+    (void)cancellable;
+
+    /*
+     * An agent that has never started has no drop-box yet; made here, on
+     * the worker, since preparing also applies the exchange's size cap.
+     */
+    if (job->exchange != NULL &&
+        !clawt_exchange_prepare(job->exchange, job->agent_id, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
+
+    /* "dir/" names a directory, never a file to create by that name. */
+    if (job->into_dir &&
+        !g_file_test(job->put ? job->agent_path : job->host_path,
+                     G_FILE_TEST_IS_DIR)) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                                "%s is not a directory",
+                                job->put ? job->agent_path : job->host_path);
+        return;
+    }
+
+    if (job->computer == NULL)
+        ok = job->put ? clawt_copy_file(job->host_path, job->agent_path,
+                                        &error)
+                      : clawt_copy_file(job->agent_path, job->host_path,
+                                        &error);
+    else if (job->put)
+        ok = clawt_computer_put_file(job->computer, job->host_path,
+                                     job->agent_path, &error);
+    else
+        ok = clawt_computer_get_file(job->computer, job->agent_path,
+                                     job->host_path, &error);
+
+    if (!ok)
+        g_task_return_error(task, error);
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_copied(GObject      *source,
+          GAsyncResult *result,
+          gpointer      user_data)
+{
+    ClawtIpcPending *pending = user_data;
+    JsonNode *request = clawt_ipc_pending_get_request(pending);
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply;
+
+    (void)source;
+
+    if (!g_task_propagate_boolean(G_TASK(result), &error))
+        reply = clawt_ipc_error_new(request, error->code, error->message);
+    else
+        reply = clawt_ipc_response_new(request, NULL);
+
+    clawt_ipc_pending_respond(pending, reply);
+}
+
+/*
+ * Exactly one side may name an agent.  Copying between two agents
+ * would need a temporary file on the host and a policy about who owns
+ * it; the exchange directory already solves that case, and saying so is
+ * better than half-implementing it.
+ *
+ * A path in the exchange is copied on this machine, through the
+ * exchange's own rule -- which says an agent may write to shared/ and
+ * its own directory and nowhere else -- whatever the agent's computer
+ * is.  That is the documented use (`cp notes.org
+ * researcher:/mnt/clawtilla/exchange/researcher/`), and it failed on
+ * every container, VM and distrobox agent, none of which can receive a
+ * file: the exchange is a mount of a host directory, so no computer is
+ * needed to reach it.
+ */
+static JsonNode *
+computer_copy_begin(ClawtDaemon *self,
+                    JsonNode    *request,
+                    JsonObject  *payload)
+{
+    const gchar *src = clawt_ipc_payload_string(payload, "src");
+    const gchar *dst = clawt_ipc_payload_string(payload, "dst");
+    g_auto(GStrv) src_parts = NULL;
+    g_auto(GStrv) dst_parts = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = NULL;
+    CopyJob *job;
+    GStrv agent_side;
+    gboolean put;
+
+    if (src == NULL || dst == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "src and dst are both required");
+
+    src_parts = g_strsplit(src, ":", 2);
+    dst_parts = g_strsplit(dst, ":", 2);
+
+    if (g_strv_length(src_parts) == 2 && g_strv_length(dst_parts) == 2)
+        return clawt_ipc_error_new(
+            request, CLAWT_ERROR_NOT_SUPPORTED,
+            "copying straight between two agents is not supported; "
+            "copy through the exchange directory instead");
+
+    if (g_strv_length(src_parts) != 2 && g_strv_length(dst_parts) != 2)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "one side must be <agent>:<path>");
+
+    put = (g_strv_length(dst_parts) == 2);
+    agent_side = put ? dst_parts : src_parts;
+
+    job = g_new0(CopyJob, 1);
+    job->put = put;
+    job->host_path = g_strdup(put ? src : dst);
+
+    if (self->exchange != NULL &&
+        g_str_has_prefix(agent_side[1], CLAWT_EXCHANGE_MOUNT_POINT)) {
+        job->agent_path = clawt_exchange_resolve(self->exchange, agent_side[0],
+                                                 agent_side[1], put, &error);
+
+        if (job->agent_path == NULL) {
+            copy_job_free(job);
+            return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        job->exchange = g_object_ref(self->exchange);
+        job->agent_id = g_strdup(agent_side[0]);
+        job->into_dir = put && g_str_has_suffix(agent_side[1], "/");
+    } else {
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents,
+                                                    agent_side[0]);
+        ClawtComputer *computer = (agent != NULL)
+            ? clawt_agent_get_computer(agent) : NULL;
+
+        if (computer == NULL) {
+            copy_job_free(job);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "that agent has no computer");
+        }
+
+        job->computer = g_object_ref(computer);
+        job->agent_path = g_strdup(agent_side[1]);
+    }
+
+    job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (job->pending == NULL) {
+        copy_job_free(job);
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                   "this request cannot be answered later");
+    }
+
+    /* Pushed, so the answer is dispatched on the daemon's own loop. */
+    g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_copied, job->pending);
+    g_main_context_pop_thread_default(self->main_context);
+    g_task_set_task_data(task, job, copy_job_free);
+    g_task_run_in_thread(task, copy_thread);
+
+    return NULL;
+}
+
 /*
  * Destroys an agent's machine and provisions a fresh one from the config.
  *
@@ -872,83 +1077,8 @@ clawt_daemon_handle_computer(
         return computer_desktop_reply(self, request, agent_id);
     }
 
-    if (g_strcmp0(kind, "computer.copy") == 0) {
-        const gchar *src = clawt_ipc_payload_string(payload, "src");
-        const gchar *dst = clawt_ipc_payload_string(payload, "dst");
-        g_auto(GStrv) src_parts = NULL;
-        g_auto(GStrv) dst_parts = NULL;
-        ClawtAgent *agent;
-        ClawtComputer *computer;
-        gboolean ok;
-
-        if (src == NULL || dst == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "src and dst are both required");
-
-        /*
-         * Exactly one side may name an agent.  Copying between two agents
-         * would need a temporary file on the host and a policy about who
-         * owns it; the exchange directory already solves that case, and
-         * saying so is better than half-implementing it.
-         */
-        src_parts = g_strsplit(src, ":", 2);
-        dst_parts = g_strsplit(dst, ":", 2);
-
-        if (g_strv_length(src_parts) == 2 && g_strv_length(dst_parts) == 2)
-            return clawt_ipc_error_new(
-                request, CLAWT_ERROR_NOT_SUPPORTED,
-                "copying straight between two agents is not supported; "
-                "copy through the exchange directory instead");
-
-        /*
-         * A copy into the exchange goes through the exchange's own rule,
-         * which is what says an agent may write to shared/ and its own
-         * directory and nowhere else.  Skipping it -- as this used to --
-         * let any agent overwrite another's drop-box, the exact thing the
-         * rule exists to prevent.
-         */
-        if (self->exchange != NULL && g_strv_length(dst_parts) == 2 &&
-            g_str_has_prefix(dst_parts[1], CLAWT_EXCHANGE_MOUNT_POINT)) {
-            g_autofree gchar *resolved =
-                clawt_exchange_resolve(self->exchange, dst_parts[0],
-                                       dst_parts[1], TRUE, &error);
-
-            if (resolved == NULL)
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-        }
-
-        if (g_strv_length(src_parts) == 2) {
-            agent = clawt_agent_manager_get(self->agents, src_parts[0]);
-            computer = (agent != NULL) ? clawt_agent_get_computer(agent)
-                                       : NULL;
-
-            if (computer == NULL)
-                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                           "that agent has no computer");
-
-            ok = clawt_computer_get_file(computer, src_parts[1], dst, &error);
-        } else if (g_strv_length(dst_parts) == 2) {
-            agent = clawt_agent_manager_get(self->agents, dst_parts[0]);
-            computer = (agent != NULL) ? clawt_agent_get_computer(agent)
-                                       : NULL;
-
-            if (computer == NULL)
-                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                           "that agent has no computer");
-
-            ok = clawt_computer_put_file(computer, src, dst_parts[1], &error);
-        } else {
-            return clawt_ipc_error_new(
-                request, CLAWT_ERROR_INVALID_ARGUMENT,
-                "one side must be <agent>:<path>");
-        }
-
-        if (!ok)
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        return clawt_ipc_response_new(request, NULL);
-    }
+    if (g_strcmp0(kind, "computer.copy") == 0)
+        return computer_copy_begin(self, request, payload);
 
     *handled = FALSE;
     return NULL;

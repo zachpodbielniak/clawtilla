@@ -116,9 +116,13 @@ clawt_vm_image_catalog(gsize *n_sources)
  * `debian-13-generic-amd64.qcow2`, `noble-server-cloudimg-amd64.img`,
  * `CentOS-Stream-GenericCloud-10-...`.
  *
- * Matched against the whole string rather than the basename: a path may
- * be `~/images/ubuntu/disk.qcow2`, where the only mention of the
- * distribution is a directory.
+ * Matched against the basename only.  It used to be the whole path, for
+ * `~/images/ubuntu/disk.qcow2` -- and then the account the images live
+ * under decided: `/home/ubuntu/.clawtilla/images/vm/Arch-Linux-...` was
+ * placed as Ubuntu and `/home/fedora/.../debian-13-generic-amd64.qcow2`
+ * as Fedora, both with no warning, because the first marker anywhere in
+ * the path won (VENTURE #879).  A file whose name says nothing is
+ * AUTO, which the caller says out loud.
  */
 static const struct {
     const gchar      *marker;
@@ -149,10 +153,67 @@ static const struct {
     { "archlinux",  CLAWT_GUEST_FLAVOUR_ARCH }
 };
 
+/*
+ * catalog_for_file:
+ * @name: an image's basename
+ *
+ * The catalog entry that fetches a file called @name: its pattern, or
+ * the last component of its URL.  What `image vm get <id>` stored is a
+ * catalog image even though the config names it by path.
+ */
+static const ClawtVmImageSource *
+catalog_for_file(const gchar *name)
+{
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(sources); i++) {
+        const gchar *slash;
+
+        if (sources[i].pattern != NULL) {
+            if (g_pattern_match_simple(sources[i].pattern, name))
+                return &sources[i];
+            continue;
+        }
+
+        slash = strrchr(sources[i].url, '/');
+        if (slash != NULL && g_strcmp0(slash + 1, name) == 0)
+            return &sources[i];
+    }
+
+    return NULL;
+}
+
+/*
+ * catalog_for_source:
+ * @image: an image path
+ *
+ * The catalog entry whose URL the image store recorded beside @image
+ * (`<image>.source`) when it fetched it.
+ */
+static const ClawtVmImageSource *
+catalog_for_source(const gchar *image)
+{
+    g_autofree gchar *source_path = g_strconcat(image, SOURCE_SUFFIX, NULL);
+    g_autofree gchar *url = NULL;
+    gsize i;
+
+    if (!g_file_get_contents(source_path, &url, NULL, NULL))
+        return NULL;
+    g_strstrip(url);
+
+    for (i = 0; i < G_N_ELEMENTS(sources); i++) {
+        if (g_str_has_prefix(url, sources[i].url))
+            return &sources[i];
+    }
+
+    return NULL;
+}
+
 ClawtGuestFlavour
 clawt_vm_image_flavour(const gchar *image)
 {
     const ClawtVmImageSource *entry;
+    g_autofree gchar *base = NULL;
     g_autofree gchar *folded = NULL;
     gsize i;
 
@@ -161,10 +222,18 @@ clawt_vm_image_flavour(const gchar *image)
 
     entry = clawt_vm_image_catalog_lookup(image);
 
+    if (entry == NULL && g_path_is_absolute(image))
+        entry = catalog_for_source(image);
+
+    base = g_path_get_basename(image);
+
+    if (entry == NULL)
+        entry = catalog_for_file(base);
+
     if (entry != NULL)
         return entry->flavour;
 
-    folded = g_ascii_strdown(image, -1);
+    folded = g_ascii_strdown(base, -1);
 
     for (i = 0; i < G_N_ELEMENTS(flavour_markers); i++) {
         if (strstr(folded, flavour_markers[i].marker) != NULL)

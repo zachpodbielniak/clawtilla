@@ -2268,15 +2268,14 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
     if (!ensure_ssh_key(self, error))
         return FALSE;
 
-    seed = clawt_cloud_init_write_seed(state_dir, self->domain,
-                                       self->ssh_user != NULL
-                                           ? self->ssh_user : "root",
-                                       self->ssh_pubkey, self->domain,
-                                       self->desktop,
-                                       clawt_computer_get_mounts(
-                                           CLAWT_COMPUTER(self)),
-                                       (const gchar *const *)self->packages,
-                                       error);
+    /* The family from the image, for a guest the desktop does not place. */
+    seed = clawt_cloud_init_write_seed_flavour(
+        state_dir, self->domain,
+        self->ssh_user != NULL ? self->ssh_user : "root",
+        self->ssh_pubkey, self->domain, self->desktop,
+        clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
+        (const gchar *const *)self->packages,
+        clawt_vm_image_flavour(self->image), error);
 
     if (seed == NULL)
         return FALSE;
@@ -3212,6 +3211,71 @@ clawt_vm_computer_session_run(ClawtVmComputer *self, GStrv tail,
     return vm_session_run(self, tail, error);
 }
 
+GStrv
+clawt_vm_root_script_argv(const gchar *ssh_user,
+                          const gchar *script)
+{
+    GPtrArray *argv = g_ptr_array_new();
+
+    g_return_val_if_fail(script != NULL, NULL);
+
+    if (ssh_user != NULL && *ssh_user != '\0' &&
+        g_strcmp0(ssh_user, "root") != 0) {
+        g_ptr_array_add(argv, g_strdup("sudo"));
+        g_ptr_array_add(argv, g_strdup("-n"));
+    }
+    g_ptr_array_add(argv, g_strdup("bash"));
+    g_ptr_array_add(argv, g_strdup("-c"));
+    g_ptr_array_add(argv, g_strdup(script));
+    g_ptr_array_add(argv, NULL);
+
+    return (GStrv)g_ptr_array_free(argv, FALSE);
+}
+
+/*
+ * Runs one of those scripts in the guest and says, with the guest's own
+ * words, when it failed -- both callers warned with "exited with code 1"
+ * and never read the stderr they piped.
+ */
+static void
+vm_run_root_script(ClawtVmComputer *self,
+                   const gchar     *script,
+                   guint            timeout_seconds,
+                   const gchar     *what)
+{
+    g_auto(GStrv) argv = clawt_vm_root_script_argv(self->ssh_user, script);
+    g_auto(GStrv) ssh_argv = NULL;
+    g_autoptr(GSubprocess) process = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *errors = NULL;
+
+    ssh_argv = clawt_vm_computer_build_ssh_argv(
+        self, (const gchar * const *)argv, NULL, timeout_seconds);
+
+    if (ssh_argv == NULL)
+        return;
+
+    process = g_subprocess_newv((const gchar * const *)ssh_argv,
+                                G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+
+    if (process == NULL ||
+        !g_subprocess_communicate_utf8(process, NULL, NULL, NULL, &errors,
+                                       &error)) {
+        g_warning("clawtilla: could not %s in %s: %s", what, self->domain,
+                  error->message);
+        return;
+    }
+
+    if (!g_subprocess_get_successful(process))
+        g_warning("clawtilla: could not %s in %s (exit %d): %s", what,
+                  self->domain,
+                  g_subprocess_get_if_exited(process)
+                      ? g_subprocess_get_exit_status(process) : -1,
+                  (errors != NULL && *g_strstrip(errors) != '\0')
+                      ? errors : "it said nothing");
+}
+
 /*
  * Makes the directory the compositor publishes frames into belong to the
  * account the compositor runs as.
@@ -3244,11 +3308,8 @@ clawt_vm_computer_session_run(ClawtVmComputer *self, GStrv tail,
 static void
 vm_prepare_frame_dir(ClawtVmComputer *self)
 {
-    const gchar *argv[] = { "sh", "-c", NULL, NULL };
-    g_auto(GStrv) ssh_argv = NULL;
-    g_autoptr(GSubprocess) process = NULL;
     g_autofree gchar *script = NULL;
-    g_autoptr(GError) error = NULL;
+    g_autofree gchar *what = NULL;
 
     if (self->frames_prepared || self->desktop == NULL)
         return;
@@ -3267,25 +3328,8 @@ vm_prepare_frame_dir(ClawtVmComputer *self)
     if (script == NULL)
         return;
 
-    argv[2] = script;
-    ssh_argv = clawt_vm_computer_build_ssh_argv(self, argv, NULL, 10);
-
-    if (ssh_argv == NULL)
-        return;
-
-    process = g_subprocess_newv((const gchar * const *)ssh_argv,
-                                G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-
-    if (process == NULL) {
-        g_warning("clawtilla: could not prepare %s in %s: %s",
-                  CLAWT_GUEST_SCREENSHOT_DIR, self->domain, error->message);
-        return;
-    }
-
-    if (!g_subprocess_wait_check(process, NULL, &error))
-        g_warning("clawtilla: could not prepare %s in %s: %s",
-                  CLAWT_GUEST_SCREENSHOT_DIR, self->domain, error->message);
+    what = g_strdup_printf("prepare %s", CLAWT_GUEST_SCREENSHOT_DIR);
+    vm_run_root_script(self, script, 10, what);
 }
 
 /*
@@ -3307,11 +3351,7 @@ vm_prepare_frame_dir(ClawtVmComputer *self)
 static void
 vm_maintain_desktop(ClawtVmComputer *self)
 {
-    const gchar *argv[] = { "sh", "-c", NULL, NULL };
-    g_auto(GStrv) ssh_argv = NULL;
-    g_autoptr(GSubprocess) process = NULL;
     g_autofree gchar *script = NULL;
-    g_autoptr(GError) error = NULL;
 
     if (self->desktop_maintained || self->desktop == NULL)
         return;
@@ -3319,27 +3359,9 @@ vm_maintain_desktop(ClawtVmComputer *self)
     self->desktop_maintained = TRUE;
 
     script = clawt_guest_desktop_maintain_script();
-
-    argv[2] = script;
-    ssh_argv = clawt_vm_computer_build_ssh_argv(self, argv, NULL, 30);
-
-    if (ssh_argv == NULL)
-        return;
-
-    process = g_subprocess_newv((const gchar * const *)ssh_argv,
-                                G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-
-    if (process == NULL) {
-        g_warning("clawtilla: could not deliver the desktop update unit "
-                  "to %s: %s", self->domain, error->message);
-        return;
-    }
-
-    if (!g_subprocess_wait_check(process, NULL, &error))
-        g_warning("clawtilla: could not deliver the desktop update unit "
-                  "to %s: %s -- it stays on the desktop code it was built "
-                  "with", self->domain, error->message);
+    vm_run_root_script(self, script, 30,
+                       "deliver the desktop update unit (the guest stays on "
+                       "the desktop code it was built with)");
 }
 
 static gboolean
@@ -3769,7 +3791,7 @@ vm_teardown(ClawtComputer *computer, GError **error)
     g_autoptr(GError) local = NULL;
     static const gchar *const leftovers[] = {
         "overlay.qcow2", "overlay-superseded.qcow2", "seed.iso",
-        "known_hosts", "ssh-port", "id_ed25519", "id_ed25519.pub", NULL
+        "seed.iso.built", "seed.iso.part", "known_hosts", "ssh-port", "id_ed25519", "id_ed25519.pub", NULL
     };
     gsize i;
 

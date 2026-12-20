@@ -22,7 +22,7 @@ can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 | `-c, --config FILE` | fleet config (default `~/.clawtilla/config.yaml`) |
 | `-s, --socket FILE` | the daemon's unix socket |
 | `-p, --profile NAME` | a saved connection (`clawtilla remote list`) |
-| `-H, --host HOST` | reach a daemon at this address, not the local socket |
+| `-H, --host HOST` | reach a daemon at this address, not the local socket. Plain text only -- there is no `--tls` here, so the bearer token crosses the network unencrypted; keep it to a tailnet, or save a TLS connection with `remote add --tls` and use `-p` |
 | `--port PORT` | port for `--host` (default 8792) |
 | `--token TOKEN` | bearer token for `--host` (visible in the process list) |
 | `--token-file FILE` | read the `--host` token from FILE (`-` = stdin); prefer it |
@@ -61,7 +61,7 @@ runs the same daemon in the foreground.
 | `clawtilla device revoke <id>` | kill that device's token and its live connections |
 | `clawtilla status` | what this daemon runs now, including any hold and its draining count |
 | `clawtilla pause [agent]` | hold the fleet (or one agent): stop delivery, let turns finish |
-| `clawtilla resume [agent]` | lift the hold; queued work goes out in order |
+| `clawtilla resume [agent\|--all]` | lift the hold; queued work goes out in order. `--all` lifts named holds too |
 | `clawtilla activity` | every turn running across the fleet, with its last step |
 | `clawtilla policy-hook --agent ID --token-file PATH` | Claude Code's PreToolUse hook; the daemon writes it into agent settings -- not for people |
 
@@ -98,10 +98,10 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 
 | Command | What it does |
 |---|---|
-| `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held (steered) until the turn ends. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
+| `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held until the turn ends (`Held:`); under `agents.steer: all` it goes into the running turn instead (`Sent into ...'s running turn`), which the agent reads before it answers. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
 | `clawtilla view status [--watch]` / `view off [--agent ID \| --room ROOM \| --all]` / `view relay --agent ID` | Remote view: which conversations have the operator's screen on, and with `--watch` every lease change and call; the kill switch (default: every lease); the agent's `clawtilla-view` MCP server, started from its `.mcp.json`, never by hand. See remote-view.md |
 | `clawtilla point [--agent ID] [--work]` | Point and Chat: asks the running clawtilla-gtk (its `app.point` over the session bus), else clawtilla-lrg (`org.clawtilla.Lrg.Point`), else starts `clawtilla-gtk --point`, to capture what the pointer is on and open the bubble. Talks to the client, never the daemon: no socket, no token. Bind it to a key on any desktop (point.md) |
-| `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; `--session` sends into that named session's room |
+| `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; prints the agent's replies in the operator's DM (or the `--session` room) as they arrive, no history replay; `--session` sends into that named session's room |
 | `clawtilla session list <agent>` | named sessions: name, room, last activity, unread, and `room@message` a fork came from (`-` for none) |
 | `clawtilla session new <agent> [name]` | open one; default name `New session` |
 | `clawtilla session rename <agent> <sid> <name>` | rename it |
@@ -163,7 +163,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task diff <task>` | what its checkout changed |
 | `clawtilla task candidates <group>` | the best-of group on `task.show`: attempts, state, model, spend, diffstat |
 | `clawtilla task pick <group> <candidate\|accept\|reject>` | operator verdict (`task.rank`) |
-| `clawtilla why <file>[:<line>[-<line>]] [--json] [--tree]` | who wrote these lines: commit, task, agent and turn, the edit step, who asked and the request ([provenance.md](provenance.md)) |
+| `clawtilla why <file>[:<line>[-<line>]] [--json] [--tree] [--cost]` | who wrote these lines: commit, task, agent and turn, the edit step, who asked and the request ([provenance.md](provenance.md)) |
 | `clawtilla rehearse --agent A "<brief>"` / `--routine R` / `--trigger T [--payload F]` / `--task T` | run it against throwaway copies; outward calls stubbed ([rehearsals.md](rehearsals.md)) |
 | `clawtilla rehearsal list` / `show <id> [--json]` / `cancel <id>` / `rm <id>` | rehearsals: the report, ending one, removing one |
 | `clawtilla task checkout-remove <task> [--force]` | remove its checkout (keeps the branch) |
