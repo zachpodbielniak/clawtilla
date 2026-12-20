@@ -20,7 +20,7 @@
  *   done rather than linked.
  * - Results are fetched with a cap enforced while they are read, https
  *   only and with no credential -- but for the one kind only the key
- *   opens, which the service's own client fetches -- into the agent's
+ *   opens, which carries it and refuses a redirect -- into the agent's
  *   exchange directory
  *   (`<agent>/media/<job>/`), else its workspace, beside a
  *   provenance.yaml.
@@ -83,6 +83,110 @@ media_available(
 	return TRUE;
 }
 
+/* Overwrites a key before freeing it, as ai-glib does with its own copy. */
+static void
+wipe_token(
+	gchar *token
+){
+	if (token == NULL)
+		return;
+	memset(token, 0, strlen(token));
+	g_free(token);
+}
+
+/*
+ * The key @binding names, resolved from the daemon's secrets -- never
+ * from anything an agent sent.  The one spelling both the client and
+ * the keyed fetch use (fetch_keyed()), so they cannot read two keys.
+ */
+static gchar *
+binding_token(
+	ClawtDaemon              *self,
+	ClawtIntegrationBinding  *binding,
+	const gchar              *service,
+	GError                  **error
+){
+	g_autoptr(ClawtSecretRef) ref = clawt_integration_binding_get_secret(binding,
+	                                                                     "token");
+	g_autofree gchar *secrets_dir = NULL;
+	gchar *token;
+
+	if (ref == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "the %s integration '%s' names no key (token)",
+		            clawt_media_service_label(service),
+		            clawt_integration_binding_get_name(binding));
+		return NULL;
+	}
+
+	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+	token = clawt_secret_ref_resolve(ref, secrets_dir,
+		(guint)clawt_config_get_int(self->config,
+		                            "secrets.command_timeout_seconds"),
+		error);
+	if (token == NULL)
+		g_prefix_error(error, "the %s key for integration '%s': ",
+		               clawt_media_service_label(service),
+		               clawt_integration_binding_get_name(binding));
+	return token;
+}
+
+/*
+ * @agent_id's key for @service, read as its client is built; for the
+ * office (@agent_id %NULL), as clawt_daemon_media_office_client() finds
+ * one: the stored office key, else the first agent's binding.
+ */
+static gchar *
+media_token(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	const gchar  *service,
+	GError      **error
+){
+	ClawtIntegrationBinding *binding;
+	gchar *token;
+
+	if (agent_id == NULL) {
+		g_autofree gchar *secrets_dir = clawt_config_get_path_value(self->config,
+		                                                            "secrets.dir");
+		g_autofree gchar *file = secrets_dir != NULL
+			? g_strdup_printf("%s/office/%s.key", secrets_dir, service) : NULL;
+		gchar *key = NULL;
+		GPtrArray *agents;
+		guint i;
+
+		if (file != NULL && g_file_get_contents(file, &key, NULL, NULL)) {
+			g_strstrip(key);
+			if (*key != '\0')
+				return key;
+			wipe_token(key);
+		}
+
+		agents = clawt_config_get_agents(self->config);
+		for (i = 0; agents != NULL && i < agents->len; i++) {
+			const gchar *id = clawt_agent_config_get_id(
+				g_ptr_array_index(agents, i));
+
+			if (media_available(id, service, self))
+				return media_token(self, id, service, error);
+		}
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "no %s key for the office", clawt_media_service_label(service));
+		return NULL;
+	}
+
+	binding = media_binding(self, agent_id, service);
+	if (binding == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "no %s integration is bound to %s",
+		            clawt_media_service_label(service), agent_id);
+		return NULL;
+	}
+	token = binding_token(self, binding, service, error);
+	clawt_integration_binding_unref(binding);
+	return token;
+}
+
 /*
  * The client for @agent_id's @service, cached per agent, server and key
  * locator so a changed key is a new client.  Built with the daemon's
@@ -100,7 +204,6 @@ media_client(
 	g_autoptr(ClawtSecretRef) ref = NULL;
 	g_autofree gchar *key = NULL;
 	g_autofree gchar *token = NULL;
-	g_autofree gchar *secrets_dir = NULL;
 	const gchar *url;
 	AiMediaGenerator *client;
 
@@ -130,24 +233,8 @@ media_client(
 		return g_object_ref(client);
 	}
 
-	if (ref == NULL) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-		            "the %s integration '%s' names no key (token)",
-		            clawt_media_service_label(service),
-		            clawt_integration_binding_get_name(binding));
-		clawt_integration_binding_unref(binding);
-		return NULL;
-	}
-
-	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-	token = clawt_secret_ref_resolve(ref, secrets_dir,
-		(guint)clawt_config_get_int(self->config,
-		                            "secrets.command_timeout_seconds"),
-		error);
+	token = binding_token(self, binding, service, error);
 	if (token == NULL) {
-		g_prefix_error(error, "the %s key for integration '%s': ",
-		               clawt_media_service_label(service),
-		               clawt_integration_binding_get_name(binding));
 		clawt_integration_binding_unref(binding);
 		return NULL;
 	}
@@ -167,6 +254,7 @@ media_client(
 		client = AI_MEDIA_GENERATOR(pixellab);
 	}
 	g_main_context_pop_thread_default(self->main_context);
+	wipe_token(g_steal_pointer(&token));
 
 	g_hash_table_insert(self->media_clients, g_steal_pointer(&key),
 	                    g_object_ref(client));
@@ -417,6 +505,7 @@ typedef struct {
 	GPtrArray           *files;      /* file names written */
 	GBytes              *preview;    /* a small PNG to show, or NULL */
 	gchar               *failures;   /* what could not be fetched */
+	SoupMessage         *message;    /* the fetch in flight, for its status */
 } MediaCall;
 
 static void
@@ -438,6 +527,7 @@ media_call_free(
 	g_clear_pointer(&call->files, g_ptr_array_unref);
 	g_clear_pointer(&call->preview, g_bytes_unref);
 	g_free(call->failures);
+	g_clear_object(&call->message);
 	g_free(call);
 }
 
@@ -972,12 +1062,24 @@ on_result_fetched(
 		ai_media_job_get_result_url(call->job, name));
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GBytes) bytes = clawt_mcp_http_send_bounded_finish(result, &error);
+	guint status = call->message != NULL
+		? soup_message_get_status(call->message) : 0;
 
 	(void)source;
+	g_clear_object(&call->message);
 
+	/*
+	 * The body comes back whatever the status, so a 401 or a 404 page
+	 * was saved as the result it stood in for.
+	 */
 	if (bytes == NULL)
 		note_failure(call, file_name, error->message);
-	else {
+	else if (!SOUP_STATUS_IS_SUCCESSFUL(status)) {
+		g_autofree gchar *why = g_strdup_printf("the server answered HTTP %u",
+		                                        status);
+
+		note_failure(call, file_name, why);
+	} else {
 		/* written on a worker, which goes on to the next */
 		keep_result(call, file_name, bytes);
 		return;
@@ -1000,21 +1102,92 @@ client_base_url(
 	return base_url;
 }
 
+/* http to this machine's own loopback: what a test server or a local proxy is. */
 static gboolean
-media_result_needs_key(
-	MediaCall   *call,
+url_is_loopback_http(
 	const gchar *url
 ){
-	g_autofree gchar *base_url = client_base_url(call->client);
+	g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	const gchar *host = uri != NULL ? g_uri_get_host(uri) : NULL;
+	g_autoptr(GInetAddress) address = NULL;
 
-	return clawt_media_result_needs_key(call->service, base_url, url);
+	if (host == NULL || g_strcmp0(g_uri_get_scheme(uri), "http") != 0)
+		return FALSE;
+	if (g_ascii_strcasecmp(host, "localhost") == 0)
+		return TRUE;
+	address = g_inet_address_new_from_string(host);
+	return address != NULL && g_inet_address_get_is_loopback(address);
+}
+
+/*
+ * The request for one result, or %NULL with why not.
+ *
+ * Almost every result is public storage: https only, no credential, and
+ * a redirect followed as anywhere else.  The one exception is a result
+ * only the account's key opens -- a PixelLab object's sprite sheet,
+ * `<base-url>/objects/<id>/spritesheet` (clawt_media_result_needs_key()):
+ * fetched anonymously it was a 401 every time.  It carries the key the
+ * daemon reads for that service (media_token(), the same reading the
+ * client is built from), as the `Authorization: Bearer` header ai-glib
+ * sends PixelLab, and nowhere else; it is built as carrying a
+ * credential, so a redirect is refused rather than followed with the
+ * header on it (clawt_http_message_new()).  It goes through the same
+ * bounded read as every other link: ai-glib's own download reads a
+ * reply whole, and a cap checked after that is a check on memory
+ * already spent.  Its base URL is the client's, which the integration
+ * allows to be https or this machine's loopback.
+ */
+static SoupMessage *
+result_message(
+	ClawtDaemon       *self,
+	AiMediaGenerator  *client,
+	const gchar       *service,
+	const gchar       *agent_id,
+	const gchar       *url,
+	GError           **error
+){
+	g_autofree gchar *base_url = client_base_url(client);
+	gboolean keyed = clawt_media_result_needs_key(service, base_url, url);
+	SoupMessage *message;
+	gchar *token;
+	gchar *header;
+
+	if (!g_str_has_prefix(url, "https://") &&
+	    !(keyed && url_is_loopback_http(url))) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                    "not an https link");
+		return NULL;
+	}
+
+	message = clawt_http_message_new("GET", url, keyed
+	                                 ? CLAWT_HTTP_CARRIES_CREDENTIALS
+	                                 : CLAWT_HTTP_NO_CREDENTIALS);
+	if (message == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the link cannot be parsed");
+		return NULL;
+	}
+	if (!keyed)
+		return message;
+
+	token = media_token(self, agent_id, service, error);
+	if (token == NULL) {
+		g_object_unref(message);
+		return NULL;
+	}
+	header = g_strconcat("Bearer ", token, NULL);
+	soup_message_headers_replace(soup_message_get_request_headers(message),
+	                             "Authorization", header);
+	wipe_token(header);
+	wipe_token(token);
+	return message;
 }
 
 /*
  * The next result: a `data:` URL is decoded by the client that made it
- * (no network), as is one only the account's key opens; anything else
- * must be https, is fetched with no credential, and is refused past its
- * cap while it is read.
+ * (no network); anything else is fetched as result_message() builds it
+ * -- https, no credential, unless it is the one kind only the key opens
+ * -- and refused past its cap while it is read.
  */
 static void
 fetch_next(
@@ -1025,6 +1198,7 @@ fetch_next(
 	const gchar *url;
 	g_autofree gchar *file_name = NULL;
 	g_autoptr(SoupMessage) message = NULL;
+	g_autoptr(GError) error = NULL;
 
 	if (call->names == NULL || call->names[call->at] == NULL) {
 		finish_saving(call);
@@ -1043,37 +1217,19 @@ fetch_next(
 
 	g_main_context_push_thread_default(self->main_context);
 
-	/*
-	 * A data: URL is decoded by the client that made it, and a result
-	 * behind the account's key (a PixelLab object's sprite sheet) is
-	 * fetched by it too: ai-glib sends the token for exactly that path
-	 * on the API's own origin and no other, so the key never leaves the
-	 * client.  Fetched anonymously it was a 401 every time.  ai-glib
-	 * reads the whole reply, as it reads every API reply from that same
-	 * origin, so the cap is checked on what arrives
-	 * (on_result_decoded()); every other link stays bounded while it is
-	 * read, below.
-	 */
-	if (g_str_has_prefix(url, "data:") ||
-	    media_result_needs_key(call, url)) {
+	/* a data: URL is decoded by the client that made it, no network */
+	if (g_str_has_prefix(url, "data:")) {
 		ai_media_generator_download_async(call->client, url, NULL,
 		                                  on_result_decoded, call);
 		g_main_context_pop_thread_default(self->main_context);
 		return;
 	}
 
-	if (!g_str_has_prefix(url, "https://")) {
-		g_main_context_pop_thread_default(self->main_context);
-		note_failure(call, file_name, "not an https link");
-		call->at++;
-		fetch_next(call);
-		return;
-	}
-
-	message = clawt_http_message_new("GET", url, CLAWT_HTTP_NO_CREDENTIALS);
+	message = result_message(self, call->client, call->service, call->agent_id,
+	                         url, &error);
 	if (message == NULL) {
 		g_main_context_pop_thread_default(self->main_context);
-		note_failure(call, file_name, "the link cannot be parsed");
+		note_failure(call, file_name, error->message);
 		call->at++;
 		fetch_next(call);
 		return;
@@ -1082,6 +1238,7 @@ fetch_next(
 	if (self->media_session == NULL)
 		self->media_session = clawt_http_session_new();
 
+	g_set_object(&call->message, message);
 	clawt_mcp_http_send_bounded_async(self->media_session, message,
 	                                  clawt_media_max_bytes_for(file_name),
 	                                  NULL, on_result_fetched, call);
@@ -1560,6 +1717,22 @@ clawt_daemon_media_office_client(
 	return NULL;
 }
 
+/* An office fetch: its cap, and its request for the status. */
+typedef struct {
+	gsize        cap;
+	SoupMessage *message;   /* nullable: a data: URL has none */
+} OfficeFetch;
+
+static void
+office_fetch_free(
+	gpointer data
+){
+	OfficeFetch *fetch = data;
+
+	g_clear_object(&fetch->message);
+	g_free(fetch);
+}
+
 static void
 on_office_fetched(
 	GObject      *source,
@@ -1567,16 +1740,24 @@ on_office_fetched(
 	gpointer      data
 ){
 	GTask *task = data;
+	OfficeFetch *fetch = g_task_get_task_data(task);
 	g_autoptr(GError) error = NULL;
 	GBytes *bytes = AI_IS_MEDIA_GENERATOR(source)
 		? ai_media_generator_download_finish(AI_MEDIA_GENERATOR(source), result,
 		                                     &error)
 		: clawt_mcp_http_send_bounded_finish(result, &error);
-	gsize cap = GPOINTER_TO_SIZE(g_task_get_task_data(task));
 
 	if (bytes == NULL)
 		g_task_return_error(task, g_steal_pointer(&error));
-	else if (g_bytes_get_size(bytes) > cap) {
+	else if (fetch->message != NULL &&
+	         !SOUP_STATUS_IS_SUCCESSFUL(soup_message_get_status(fetch->message))) {
+		/* the body comes back whatever the status; an error page is not art */
+		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                        "the server answered HTTP %u",
+		                        soup_message_get_status(fetch->message));
+		g_bytes_unref(bytes);
+	} else if (g_bytes_get_size(bytes) > fetch->cap) {
+		/* a data: URL, decoded from a reply already held */
 		g_bytes_unref(bytes);
 		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                        "the result is larger than one may be");
@@ -1595,33 +1776,35 @@ clawt_daemon_media_fetch_async(
 	gpointer             user_data
 ){
 	GTask *task;
-	g_autoptr(SoupMessage) message = NULL;
-	g_autofree gchar *base_url = client_base_url(client);
+	OfficeFetch *fetch = g_new0(OfficeFetch, 1);
+	g_autoptr(GError) error = NULL;
 
 	g_main_context_push_thread_default(self->main_context);
 	task = g_task_new(NULL, NULL, callback, user_data);
-	g_task_set_task_data(task, GSIZE_TO_POINTER(max_bytes), NULL);
+	fetch->cap = max_bytes;
+	g_task_set_task_data(task, fetch, office_fetch_free);
 
 	/*
-	 * The same rules as an agent's results: data: decoded and a keyed
-	 * result fetched by the client, else https only and no credential.
+	 * The same rules as an agent's results (result_message()): data:
+	 * decoded, else https with no credential -- or the key, for the one
+	 * kind only it opens, read as the office's client reads it -- and
+	 * bounded while it is read.
 	 */
-	if (url != NULL && (g_str_has_prefix(url, "data:") ||
-	                    clawt_media_result_needs_key(
-	                        AI_IS_PIXELLAB_CLIENT(client) ? "pixellab" : "meshy",
-	                        base_url, url))) {
+	if (url != NULL && g_str_has_prefix(url, "data:")) {
 		ai_media_generator_download_async(client, url, NULL, on_office_fetched,
 		                                  task);
-	} else if (url == NULL || !g_str_has_prefix(url, "https://") ||
-	           (message = clawt_http_message_new("GET", url,
-	                                             CLAWT_HTTP_NO_CREDENTIALS)) == NULL) {
+	} else if (url == NULL ||
+	           (fetch->message = result_message(self, client,
+	                AI_IS_PIXELLAB_CLIENT(client) ? "pixellab" : "meshy",
+	                NULL, url, &error)) == NULL) {
 		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-		                        "the result is not an https link");
+		                        "the result is not fetched: %s",
+		                        error != NULL ? error->message : "no link");
 		g_object_unref(task);
 	} else {
 		if (self->media_session == NULL)
 			self->media_session = clawt_http_session_new();
-		clawt_mcp_http_send_bounded_async(self->media_session, message,
+		clawt_mcp_http_send_bounded_async(self->media_session, fetch->message,
 		                                  max_bytes, NULL, on_office_fetched,
 		                                  task);
 	}

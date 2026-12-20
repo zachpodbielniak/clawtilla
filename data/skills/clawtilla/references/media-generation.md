@@ -50,7 +50,7 @@ One table decides, `clawt_media_operation_effect()` (src/integration/clawt-media
 
 - Saved to `<exchange>/<agent>/media/<job>/` (in a computer `/mnt/clawtilla/exchange/<agent>/media/<job>/`), else `<workspace>/media/<job>/`, with `provenance.yaml` (service, operation, prompt, job, cost, terms).
 - https only, no credential, capped while read: 48 MiB pictures/sheets/sounds, 200 MiB models/motions. A non-https link is listed "not saved".
-- Exception: a PixelLab **object's** sprite sheet (`<base-url>/objects/<id>/spritesheet`) needs the token, so the service's own client fetches it (ai-glib sends the token for that path only); its cap is checked after the read.
+- Exception: a PixelLab **object's** sprite sheet (`<base-url>/objects/<id>/spritesheet`) needs the token: the daemon sends its own key for the service as `Authorization: Bearer` on that path only, refuses a redirect, never logs it, and still caps the reply while reading. A non-2xx reply is "not saved", never saved as the file.
 - File extensions follow a `data:` result's media type: `text/plain` -> `.txt` (music-style, music-lyrics), `audio/mpeg` -> `.mp3`, unknown -> `.bin`.
 - **Meshy deletes results after about three days** -- collect them with the `_job` tool in time.
 

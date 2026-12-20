@@ -20,8 +20,10 @@
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-store-writer.h"
+#include "clawt-http.h"
 
 #include <dlfcn.h>
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -189,6 +191,18 @@ typedef struct {
 /* the API base the mock says it has, as a real client's `base-url` */
 #define MOCK_BASE "https://api.test.invalid/v2"
 
+/*
+ * What the keyed-fetch tests point the mock at: its base URL (a loopback
+ * one, served on a unix socket) and the sprite sheet an object-8 job
+ * answers with.  NULL for every other test, which then never fetches a
+ * sheet from anywhere.
+ */
+static gchar *mock_base;
+static gchar *mock_sheet;
+
+/* the key the fixture's pixellab integration names (token: {env: ...}) */
+#define TEST_PIXELLAB_TOKEN "pl-test-token-915-do-not-log"
+
 typedef struct {
 	GObjectClass parent_class;
 } MockMediaClass;
@@ -222,7 +236,7 @@ mock_get_property(GObject *object, guint id, GValue *value, GParamSpec *pspec)
 	(void)object;
 	(void)pspec;
 	if (id == 1)
-		g_value_set_string(value, MOCK_BASE);
+		g_value_set_string(value, mock_base != NULL ? mock_base : MOCK_BASE);
 }
 
 static void
@@ -338,8 +352,14 @@ mock_poll_async(AiMediaGenerator *self, const gchar *job_id,
 		ai_media_job_set_provider_status(job, "completed");
 		ai_media_job_add_named_result(job, "south",
 		                              "data:image/png;base64," PNG_B64);
-		ai_media_job_add_named_result(job, "spritesheet",
-		                              MOCK_BASE "/objects/ob-8/spritesheet");
+		if (mock_sheet != NULL) {
+			g_autofree gchar *public_sheet = g_strconcat(mock_base,
+				"/characters/c1/spritesheet", NULL);
+
+			ai_media_job_add_named_result(job, "spritesheet", mock_sheet);
+			/* not the keyed shape: never sent the key, never fetched over http */
+			ai_media_job_add_named_result(job, "other", public_sheet);
+		}
 	} else if (g_strcmp0(job_id, "sync:style") == 0) {
 		g_autoptr(JsonNode) output = json_from_string(
 			"{\"style\": \"slow marimba\"}", NULL);
@@ -1141,29 +1161,231 @@ test_text_result_saved(void)
 	teardown(&fixture);
 }
 
+/* ── The keyed sheet, against a server on a unix socket ─────────── */
+
+/* Every request the sheet server saw: `<path> <auth|anon> `. */
+static GString *sheet_requests;
+
+/* Everything logged by the run, to look for the key in. */
+static GString *logged;
+static GMutex logged_lock;
+
+static GLogWriterOutput
+record_writer(GLogLevelFlags log_level, const GLogField *fields,
+              gsize n_fields, gpointer user_data)
+{
+	gsize i;
+
+	g_mutex_lock(&logged_lock);
+	for (i = 0; i < n_fields; i++) {
+		if (g_strcmp0(fields[i].key, "MESSAGE") == 0 && fields[i].length < 0) {
+			g_string_append(logged, fields[i].value);
+			g_string_append_c(logged, '\n');
+		}
+	}
+	g_mutex_unlock(&logged_lock);
+
+	return g_log_writer_default(log_level, fields, n_fields, user_data);
+}
+
+/* 1 MiB of filler, sent again and again by the endless sheet. */
+static gchar filler[1024 * 1024];
+
+static void
+sheet_handler(SoupServer *server, SoupServerMessage *message, const char *path,
+              GHashTable *query, gpointer user_data)
+{
+	const gchar *auth = soup_message_headers_get_one(
+		soup_server_message_get_request_headers(message), "Authorization");
+
+	(void)server;
+	(void)query;
+	(void)user_data;
+
+	g_string_append_printf(sheet_requests, "%s %s ", path,
+	                       auth == NULL ? "anon"
+	                       : g_strcmp0(auth, "Bearer " TEST_PIXELLAB_TOKEN) == 0
+	                       ? "auth" : "other-auth");
+
+	if (g_strcmp0(path, "/v2/objects/ob-8/spritesheet") == 0) {
+		soup_server_message_set_status(message, 200, NULL);
+		soup_server_message_set_response(message, "application/zip",
+		                                 SOUP_MEMORY_STATIC, "PK\x03\x04", 4);
+	} else if (g_strcmp0(path, "/v2/objects/ob-moved/spritesheet") == 0) {
+		/* the same origin, so libsoup would follow it with every header */
+		soup_server_message_set_redirect(message, 302, "/elsewhere/sheet");
+	} else if (g_strcmp0(path, "/v2/objects/ob-huge/spritesheet") == 0) {
+		SoupMessageBody *body = soup_server_message_get_response_body(message);
+		guint i;
+
+		/*
+		 * More than the cap and never finished: a read that holds the
+		 * whole reply waits here for ever (the watchdog), and one that
+		 * counts as it reads stops a mebibyte past the cap.
+		 */
+		soup_server_message_set_status(message, 200, NULL);
+		soup_message_headers_set_encoding(
+			soup_server_message_get_response_headers(message),
+			SOUP_ENCODING_CHUNKED);
+		for (i = 0; i < CLAWT_MEDIA_MAX_IMAGE_BYTES / sizeof(filler) + 1; i++)
+			soup_message_body_append(body, SOUP_MEMORY_STATIC, filler,
+			                         sizeof(filler));
+	} else {
+		soup_server_message_set_status(message, 404, NULL);
+	}
+}
+
+typedef struct {
+	SoupServer *server;
+	gchar      *dir;
+} SheetServer;
+
+/*
+ * A server on a unix socket that the daemon's media session reaches for
+ * http://127.0.0.1/...: the keyed path's base URL is a loopback one, as
+ * an integration's `url` may be, and no network socket is opened.
+ */
+static void
+sheet_server_start(SheetServer *sheet, Fixture *fixture, const gchar *object_id)
+{
+	g_autofree gchar *path = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+
+	sheet->dir = g_dir_make_tmp("clawt-sheet-XXXXXX", NULL);
+	path = g_build_filename(sheet->dir, "s.sock", NULL);
+	address = g_unix_socket_address_new(path);
+	sheet_requests = g_string_new(NULL);
+
+	g_main_context_push_thread_default(fixture->context);
+	sheet->server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(sheet->server, NULL, sheet_handler, NULL, NULL);
+	g_assert_true(soup_server_listen(sheet->server, address, 0, NULL));
+	g_clear_object(&fixture->daemon->media_session);
+	fixture->daemon->media_session = clawt_http_session_new_with_options(
+		"remote-connectable", address, NULL);
+	g_main_context_pop_thread_default(fixture->context);
+
+	mock_base = g_strdup("http://127.0.0.1/v2");
+	mock_sheet = g_strdup_printf("%s/objects/%s/spritesheet", mock_base,
+	                             object_id);
+}
+
+static void
+sheet_server_stop(SheetServer *sheet, Fixture *fixture)
+{
+	soup_server_disconnect(sheet->server);
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+	g_clear_object(&sheet->server);
+	clawt_test_remove_tree(sheet->dir);
+	g_free(sheet->dir);
+	g_string_free(sheet_requests, TRUE);
+	sheet_requests = NULL;
+	g_clear_pointer(&mock_base, g_free);
+	g_clear_pointer(&mock_sheet, g_free);
+}
+
 /*
  * VENTURE #915: a PixelLab object's sprite sheet needs the account's
- * token, and every https result was fetched anonymously -- a 401.  It
- * is fetched by the service's own client, which sends the token for
- * that path and no other; nothing goes to the network here.
+ * token, and every result was fetched anonymously -- a 401.  The daemon
+ * fetches that one path with the key it reads for the service, as the
+ * `Authorization: Bearer` header; nothing else it fetches carries it,
+ * and the key appears in no reply and no log line.
  */
 static void
 test_keyed_sheet(void)
 {
 	Fixture fixture = { 0 };
+	SheetServer sheet = { 0 };
 	g_autoptr(JsonNode) response = NULL;
 	g_autofree gchar *text = NULL;
 
 	setup(&fixture, "    policy:\n      rules: [\"clawtilla_pixellab_*=allow\"]\n");
+	sheet_server_start(&sheet, &fixture, "ob-8");
+	g_mutex_lock(&logged_lock);
+	g_string_truncate(logged, 0);
+	g_mutex_unlock(&logged_lock);
+
 	response = call_async(&fixture, "alpha", "clawtilla_pixellab_generate",
 	                      "{\"operation\":\"object-8\",\"prompt\":\"a barrel\"}");
 	text = response_text(response);
 
-	g_assert_cmpstr(the_mock->downloads->str, ==,
-	                MOCK_BASE "/objects/ob-8/spritesheet ");
+	/* the sheet, once, with the key; the look-alike never sent at all */
+	g_assert_cmpstr(sheet_requests->str, ==, "/v2/objects/ob-8/spritesheet auth ");
 	g_assert_nonnull(strstr(text, "- spritesheet.bin"));
-	g_assert_null(strstr(text, "Not saved"));
+	g_assert_nonnull(strstr(text, "other.bin (not an https link)"));
+	/* the client was not asked to fetch it: the daemon's bounded read was */
+	g_assert_cmpstr(the_mock->downloads->str, ==, "");
+	g_assert_null(strstr(text, TEST_PIXELLAB_TOKEN));
+	g_mutex_lock(&logged_lock);
+	g_assert_null(strstr(logged->str, TEST_PIXELLAB_TOKEN));
+	g_mutex_unlock(&logged_lock);
 
+	sheet_server_stop(&sheet, &fixture);
+	teardown(&fixture);
+}
+
+/*
+ * The keyed request refuses a redirect rather than following it with
+ * the key on: libsoup keeps every request header across one.  The
+ * server's second path is never asked, and the sheet is reported as
+ * not saved.
+ */
+static void
+test_keyed_sheet_redirect(void)
+{
+	Fixture fixture = { 0 };
+	SheetServer sheet = { 0 };
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *text = NULL;
+
+	setup(&fixture, "    policy:\n      rules: [\"clawtilla_pixellab_*=allow\"]\n");
+	sheet_server_start(&sheet, &fixture, "ob-moved");
+
+	response = call_async(&fixture, "alpha", "clawtilla_pixellab_generate",
+	                      "{\"operation\":\"object-8\",\"prompt\":\"a barrel\"}");
+	text = response_text(response);
+
+	g_assert_cmpstr(sheet_requests->str, ==,
+	                "/v2/objects/ob-moved/spritesheet auth ");
+	g_assert_null(strstr(sheet_requests->str, "/elsewhere"));
+	g_assert_nonnull(strstr(text, "Not saved: "));
+	g_assert_nonnull(strstr(text, "never sends a credential across a redirect"));
+	g_assert_nonnull(strstr(text, "spritesheet.bin ("));
+	g_assert_null(strstr(text, "- spritesheet.bin"));
+
+	sheet_server_stop(&sheet, &fixture);
+	teardown(&fixture);
+}
+
+/*
+ * The keyed sheet is cut while it is read: the server sends more than
+ * the cap and never finishes, so only a read that counts as it goes can
+ * answer before the watchdog -- ai-glib's own download reads a reply
+ * whole.
+ */
+static void
+test_keyed_sheet_cap(void)
+{
+	Fixture fixture = { 0 };
+	SheetServer sheet = { 0 };
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *text = NULL;
+
+	setup(&fixture, "    policy:\n      rules: [\"clawtilla_pixellab_*=allow\"]\n");
+	sheet_server_start(&sheet, &fixture, "ob-huge");
+
+	response = call_async(&fixture, "alpha", "clawtilla_pixellab_generate",
+	                      "{\"operation\":\"object-8\",\"prompt\":\"a barrel\"}");
+	text = response_text(response);
+
+	g_assert_cmpstr(sheet_requests->str, ==, "/v2/objects/ob-huge/spritesheet auth ");
+	g_assert_nonnull(strstr(text, "Not saved: "));
+	g_assert_nonnull(strstr(text, "the reply is longer than"));
+	g_assert_nonnull(strstr(text, "spritesheet.bin ("));
+	g_assert_null(strstr(text, "- spritesheet.bin"));
+
+	sheet_server_stop(&sheet, &fixture);
 	teardown(&fixture);
 }
 
@@ -1540,6 +1762,10 @@ test_result_saved_off_the_loop(void)
 int
 main(int argc, char *argv[])
 {
+	logged = g_string_new(NULL);
+	g_log_set_writer_func(record_writer, NULL, NULL);
+	/* the daemon's own key for the fixture's pixellab integration */
+	g_setenv("CLAWT_TEST_PIXELLAB", TEST_PIXELLAB_TOKEN, TRUE);
 	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/media/service-for-tool", test_service_for_tool);
@@ -1568,6 +1794,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/media/daemon/review-told", test_review_told);
 	g_test_add_func("/media/daemon/text-result-saved", test_text_result_saved);
 	g_test_add_func("/media/daemon/keyed-sheet", test_keyed_sheet);
+	g_test_add_func("/media/daemon/keyed-sheet-redirect", test_keyed_sheet_redirect);
+	g_test_add_func("/media/daemon/keyed-sheet-cap", test_keyed_sheet_cap);
 	g_test_add_func("/media/daemon/image-lists", test_image_lists);
 	g_test_add_func("/media/daemon/free-runs-unasked", test_free_runs_unasked);
 	g_test_add_func("/media/daemon/destructive-confirms", test_destructive_confirms);
