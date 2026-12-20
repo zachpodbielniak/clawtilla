@@ -939,6 +939,7 @@ struct _ClawtDaemon {
      */
     ClawtTriggerStore   *trigger_store;
     ClawtWebhookIngress *ingress;
+    guint                trigger_resolving; /* deliveries whose secret a worker resolves */
 
     /*
      * VENTURE's staged writes, as decisions.

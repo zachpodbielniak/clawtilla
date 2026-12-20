@@ -27,6 +27,9 @@ struct _ClawtWebhookIngress {
     ClawtWebhookDeliverFunc deliver;
     gpointer                deliver_data;
 
+    ClawtWebhookDeliverAsyncFunc deliver_async;
+    gpointer                     deliver_async_data;
+
     ClawtWebhookGrokFunc    grok;
     gpointer                grok_data;
 
@@ -252,7 +255,7 @@ on_request(SoupServer        *server,
 		(void)flattened;
 	}
 
-    if (self->deliver == NULL) {
+    if (self->deliver == NULL && self->deliver_async == NULL) {
         answer(message, SOUP_STATUS_SERVICE_UNAVAILABLE,
                "nothing is wired up to receive deliveries\n");
         return;
@@ -275,6 +278,22 @@ on_request(SoupServer        *server,
      */
     if (query != NULL)
         presented = g_hash_table_lookup(query, "token");
+
+    /*
+     * Paused and handed over when the answer is decided later: a
+     * trigger's secret may be a command, resolved off the loop (VENTURE
+     * #771).
+     */
+    if (self->deliver_async != NULL) {
+        g_object_ref(message);
+        soup_server_message_pause(message);
+        self->deliver_async(endpoint, g_steal_pointer(&headers),
+                            presented,
+                            g_bytes_new(body != NULL ? body->data : NULL,
+                                        body != NULL ? (gsize)body->length : 0),
+                            message, self->deliver_async_data);
+        return;
+    }
 
     reply = self->deliver(endpoint, headers, presented,
                           (body != NULL) ? (const guchar *)body->data : NULL,
@@ -331,6 +350,31 @@ clawt_webhook_ingress_set_deliver_func(ClawtWebhookIngress     *self,
 
     self->deliver = func;
     self->deliver_data = user_data;
+}
+
+void
+clawt_webhook_ingress_set_deliver_async_func(ClawtWebhookIngress          *self,
+                                             ClawtWebhookDeliverAsyncFunc  func,
+                                             gpointer                      user_data)
+{
+    g_return_if_fail(CLAWT_IS_WEBHOOK_INGRESS(self));
+
+    self->deliver_async = func;
+    self->deliver_async_data = user_data;
+}
+
+void
+clawt_webhook_ingress_answer(gpointer     message,
+                             guint        status,
+                             const gchar *text)
+{
+    SoupServerMessage *msg = message;
+
+    g_return_if_fail(SOUP_IS_SERVER_MESSAGE(msg));
+
+    answer(msg, status, text);
+    soup_server_message_unpause(msg);
+    g_object_unref(msg);
 }
 
 static gboolean

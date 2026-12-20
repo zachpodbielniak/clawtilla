@@ -992,6 +992,16 @@ the IPC listing that every client reads -- not even as a *reference*,
 since ~{command: pass show fleet/trigger-x}~ names where the credential
 lives to every client on the tailnet.
 
+A delivery's secret is resolved on a worker, after the checks that need
+nothing -- the endpoint, its trigger, whether it is on -- and the
+request is answered when it is in (=on_delivery_async()=, through the
+listener's paused-message door).  It used to be resolved on the loop
+before those checks, so a =command:= secret waiting on a locked
+password manager held the daemon for its whole timeout on every
+request, and anybody who could reach the port could repeat it (VENTURE
+#771).  At most eight are resolved at once; past that a delivery is
+answered 503.
+
 There is deliberately no way to supply your own:
 
 #+begin_src bash

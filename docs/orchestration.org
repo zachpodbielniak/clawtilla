@@ -2193,7 +2193,7 @@ agents:
 | anywhere else: a routine's room, a task's, a room you are not in | your chat |
 | nowhere known: an exchange somebody else began, or one picked up after a restart | your chat |
 
-Only the agent whose turn began the exchange posts at the source.  Another agent in it that is told (=crosstalk_summary=) is told in your chat with it -- it was not asked in that Matrix room.  Notes for different destinations are separate notes: a burst that came from Matrix and one that came from your chat are not coalesced into one.
+Only the agent whose turn began the exchange posts at the source.  Its Matrix access token is resolved on a worker: a =command:= secret held the daemon's loop until it answered, for every summary (VENTURE #771).  Another agent in it that is told (=crosstalk_summary=) is told in your chat with it -- it was not asked in that Matrix room.  Notes for different destinations are separate notes: a burst that came from Matrix and one that came from your chat are not coalesced into one.
 
 *Matrix.*  The note is posted with ~clawt_matrix_send_text_async()~, using the homeserver and =access_token= of the agent's =matrix= integration, resolved when the note is posted.  It is an ~m.notice~ -- the message type bots use for reports, which clients draw apart and other bots do not answer -- and its transaction id is made from the agent, the room and the exchanges' first messages, so a retried post is one message.  A post that fails -- the token does not resolve, the account has left the room, the homeserver refuses -- is not lost: the note comes to your chat with a line naming the Matrix room and the reason, and the daemon log says the same.  The Flow links of a note are clawtilla's; in Matrix the note is text.
 
