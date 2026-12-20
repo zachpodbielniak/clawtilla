@@ -310,6 +310,20 @@ guint clawt_vm_computer_get_ssh_port(ClawtVmComputer *self);
 void clawt_vm_computer_set_snapshot_on_start(ClawtVmComputer *self,
                                              gboolean         snapshot);
 
+/**
+ * clawt_vm_computer_set_snapshot_keep:
+ * @self: a #ClawtVmComputer
+ * @keep: how many start snapshots to keep, or 0 to keep every one
+ *
+ * libvirt only.  After a start snapshot is taken, the session snapshots
+ * beyond the newest @keep are deleted, oldest first, so they do not pile
+ * up inside the qcow2.  Only snapshots clawtilla named (`session-` and a
+ * generated id) are counted or deleted; one made by hand is never
+ * touched.  A computer not built from the config keeps every one.
+ */
+void clawt_vm_computer_set_snapshot_keep(ClawtVmComputer *self,
+                                         guint            keep);
+
 ClawtVmBackend clawt_vm_computer_get_backend(ClawtVmComputer *self);
 
 /**

@@ -809,6 +809,7 @@ see security.md).
 | `agents.computer.vm.packages` | list of strings |  |  | Packages the guest installs at first boot. |
 | `agents.computer.vm.cloud_init` | boolean | `true` |  | Hand the guest a cloud-init seed on first boot. |
 | `agents.computer.vm.snapshot_on_start` | boolean | `false` |  | Take a snapshot each time the VM starts, so a session can be rolled back. libvirt backend only. |
+| `agents.computer.vm.snapshot_keep` | integer | `5` |  | How many start snapshots (computer.vm.snapshot_on_start) to keep. |
 | `agents.computer.vm.desktop` | section |  |  | How the guest's graphical session is built. |
 | `agents.computer.vm.desktop.user` | string |  |  | The account the graphical session runs as. |
 | `agents.computer.vm.desktop.autologin` | boolean | `true` |  | Log that account straight in at boot, with no password prompt. |

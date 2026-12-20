@@ -117,8 +117,11 @@ computer:
     disk_gb: 128              # grown at next provision; shrinking refused
     ssh_user: root            # default root: session libvirt maps guest root to you
     packages: [git]           # guest's own package names; one bad name fails the whole install
-    snapshot_on_start: false
+    snapshot_on_start: false  # libvirt: snapshot session-<id> taken while still off, before each boot
+    snapshot_keep: 5          # newest N session-<id> snapshots kept, older deleted; 0 keeps all
 ```
+
+Start snapshots (0.97.0): internal and disk-only, inside `overlay.qcow2`, taken just before `start` on a guest this start boots -- none for a guest found running or resumed; a refused snapshot is a warning, never a failed start. Only `session-<id>` names (generated id) are pruned; hand-made snapshots are never touched. Both keys apply at the next start, no rebuild. Before 0.97.0 the snapshot was external, taken after the boot: `overlay.session-<id>` files beside `overlay.qcow2`, the newest being the live disk (`virsh domblklist clawt-<agent>`). Never delete those for the operator -- `docs/computers.org`, "Overlays left by an older clawtilla", is the procedure; the operator runs it.
 
 ```bash
 clawtilla image vm catalog            # fedora-45 (default), fedora-44/43, centos-stream-10, debian-13/12, ubuntu-24.04, arch

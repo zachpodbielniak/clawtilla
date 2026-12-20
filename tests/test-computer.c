@@ -5116,6 +5116,17 @@ typedef struct {
     gchar     *defined;
     GPtrArray *actions;
     gboolean   fail_start;
+
+    /*
+     * Snapshots by name, in the order libvirt happened to list them --
+     * deliberately not oldest first, as virDomainListAllSnapshots()
+     * promises no order.  snapshot_state is the domain's state when the
+     * last one was taken and snapshot_memory its include_memory.
+     */
+    GPtrArray *snapshots;
+    gchar     *snapshot_state;
+    gchar     *snapshot_memory;
+    gboolean   fail_snapshot;
 } FakeLibvirt;
 
 static FakeLibvirt *
@@ -5128,6 +5139,7 @@ fake_libvirt_new(const gchar *domain,
     fake->state = g_strdup(state);
     fake->xml = g_strdup(LIBVIRT_DUMP);
     fake->actions = g_ptr_array_new_with_free_func(g_free);
+    fake->snapshots = g_ptr_array_new_with_free_func(g_free);
 
     return fake;
 }
@@ -5140,6 +5152,9 @@ fake_libvirt_free(FakeLibvirt *fake)
     g_free(fake->xml);
     g_free(fake->defined);
     g_ptr_array_unref(fake->actions);
+    g_ptr_array_unref(fake->snapshots);
+    g_free(fake->snapshot_state);
+    g_free(fake->snapshot_memory);
     g_free(fake);
 }
 
@@ -5200,6 +5215,20 @@ fake_libvirt_call(ClawtVmComputer  *self,
         return result;
     }
 
+    if (g_strcmp0(action, "list_snapshots") == 0) {
+        g_autoptr(GString) json = g_string_new("[");
+        guint i;
+
+        for (i = 0; i < fake->snapshots->len; i++)
+            g_string_append_printf(json, "%s\"%s\"", i > 0 ? "," : "",
+                (const gchar *)g_ptr_array_index(fake->snapshots, i));
+        g_string_append_c(json, ']');
+
+        g_hash_table_insert(result, g_strdup("snapshots"),
+                            g_strdup(json->str));
+        return result;
+    }
+
     g_ptr_array_add(fake->actions, g_strdup(action));
 
     if (g_strcmp0(action, "define_xml") == 0) {
@@ -5214,6 +5243,36 @@ fake_libvirt_call(ClawtVmComputer  *self,
                       "monitor";
         else
             fake_libvirt_set_state(fake, "running");
+    } else if (g_strcmp0(action, "create_snapshot") == 0) {
+        if (fake->fail_snapshot) {
+            refusal = "Operation not supported: internal snapshots of a "
+                      "VM with vhost-user-fs are not supported";
+        } else {
+            g_free(fake->snapshot_state);
+            fake->snapshot_state = g_strdup(fake->state);
+            g_free(fake->snapshot_memory);
+            fake->snapshot_memory =
+                g_strdup(g_hash_table_lookup(params, "include_memory"));
+            g_ptr_array_add(fake->snapshots,
+                            g_strdup(g_hash_table_lookup(params, "name")));
+        }
+    } else if (g_strcmp0(action, "delete_snapshot") == 0) {
+        const gchar *name = g_hash_table_lookup(params, "name");
+        guint i;
+        gboolean found = FALSE;
+
+        for (i = 0; i < fake->snapshots->len && !found; i++) {
+            if (g_strcmp0(g_ptr_array_index(fake->snapshots, i), name) == 0) {
+                g_ptr_array_remove_index(fake->snapshots, i);
+                found = TRUE;
+            }
+        }
+
+        if (!found)
+            refusal = "Domain snapshot not found";
+        else
+            g_ptr_array_add(fake->actions,
+                            g_strconcat("deleted:", name, NULL));
     } else if (g_strcmp0(action, "resume") == 0) {
         if (g_strcmp0(fake->state, "paused") == 0)
             fake_libvirt_set_state(fake, "running");
@@ -5529,6 +5588,195 @@ test_vm_stop_powers_off_a_pmsuspended_guest(void)
     g_assert_cmpstr(fake->state, ==, "shutoff");
     g_assert_cmpint(clawt_computer_get_state(computer), ==,
                     CLAWT_COMPUTER_STATE_STOPPED);
+}
+
+/* Where @action first appears in what was asked of libvirt, or -1. */
+static gint
+fake_libvirt_position(FakeLibvirt *fake,
+                      const gchar *action)
+{
+    guint i;
+
+    for (i = 0; i < fake->actions->len; i++)
+        if (g_strcmp0(g_ptr_array_index(fake->actions, i), action) == 0)
+            return (gint)i;
+
+    return -1;
+}
+
+/* Whether the fake still holds a snapshot named @name. */
+static gboolean
+fake_libvirt_has_snapshot(FakeLibvirt *fake,
+                          const gchar *name)
+{
+    guint i;
+
+    for (i = 0; i < fake->snapshots->len; i++)
+        if (g_strcmp0(g_ptr_array_index(fake->snapshots, i), name) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+/*
+ * VENTURE #893.  The start snapshot is taken while the guest is still
+ * shut off -- after the definition gets its password, before `start` --
+ * so it is an internal, disk-only one inside the qcow2.  Taken after the
+ * boot it was an external overlay per boot under podomation before 1.2.0,
+ * and a memory checkpoint QEMU refuses for a virtiofs guest after.
+ * include_memory is named true, never false and never left out, because
+ * an older podomation reads it absent as false and makes the overlay.
+ *
+ * Then only the newest snapshot_keep of clawtilla's session snapshots
+ * survive, oldest deleted first, whatever order libvirt lists them in;
+ * one made by hand -- under another name, or a session- name with no
+ * generated id after it -- is never counted or touched.
+ */
+static void
+test_vm_start_snapshot_is_taken_off_and_pruned(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-snapstart", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("snapstart", fake, NULL);
+    ClawtVmComputer *vm = CLAWT_VM_COMPUTER(computer);
+    g_autoptr(GError) error = NULL;
+    const gchar *newest = NULL;
+    gint deleted_first;
+    gint deleted_second;
+    guint i;
+
+    /* Three older sessions, listed out of order, and two by hand. */
+    g_ptr_array_add(fake->snapshots,
+                    g_strdup("session-0000000002aaaaaaaaaa"));
+    g_ptr_array_add(fake->snapshots, g_strdup("before-upgrade"));
+    g_ptr_array_add(fake->snapshots,
+                    g_strdup("session-0000000003aaaaaaaaaa"));
+    g_ptr_array_add(fake->snapshots, g_strdup("session-by-hand"));
+    g_ptr_array_add(fake->snapshots,
+                    g_strdup("session-0000000001aaaaaaaaaa"));
+
+    clawt_vm_computer_set_snapshot_on_start(vm, TRUE);
+    clawt_vm_computer_set_snapshot_keep(vm, 2);
+
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(fake->state, ==, "running");
+
+    /* Taken, on a shut-off guest, before the boot and after the define. */
+    g_assert_cmpint(fake_libvirt_position(fake, "create_snapshot"), >=, 0);
+    g_assert_cmpint(fake_libvirt_position(fake, "create_snapshot"), <,
+                    fake_libvirt_position(fake, "start"));
+    g_assert_cmpint(fake_libvirt_position(fake, "define_xml"), <,
+                    fake_libvirt_position(fake, "create_snapshot"));
+    g_assert_cmpstr(fake->snapshot_state, ==, "shutoff");
+    g_assert_cmpstr(fake->snapshot_memory, ==, "true");
+
+    /* The new one and the newest old one stay; the hand-made ones too. */
+    for (i = 0; i < fake->snapshots->len; i++) {
+        const gchar *name = g_ptr_array_index(fake->snapshots, i);
+
+        if (g_str_has_prefix(name, "session-") &&
+            !g_str_has_prefix(name, "session-000000000") &&
+            g_strcmp0(name, "session-by-hand") != 0)
+            newest = name;
+    }
+    g_assert_nonnull(newest);
+    g_assert_cmpuint(fake->snapshots->len, ==, 4);
+    g_assert_true(fake_libvirt_has_snapshot(fake,
+                                            "session-0000000003aaaaaaaaaa"));
+    g_assert_true(fake_libvirt_has_snapshot(fake, "before-upgrade"));
+    g_assert_true(fake_libvirt_has_snapshot(fake, "session-by-hand"));
+    g_assert_false(fake_libvirt_has_snapshot(fake,
+                                             "session-0000000001aaaaaaaaaa"));
+    g_assert_false(fake_libvirt_has_snapshot(fake,
+                                             "session-0000000002aaaaaaaaaa"));
+
+    /* Oldest first. */
+    deleted_first = fake_libvirt_position(fake,
+        "deleted:session-0000000001aaaaaaaaaa");
+    deleted_second = fake_libvirt_position(fake,
+        "deleted:session-0000000002aaaaaaaaaa");
+    g_assert_cmpint(deleted_first, >=, 0);
+    g_assert_cmpint(deleted_first, <, deleted_second);
+}
+
+/*
+ * A guest found running, or resumed from paused, is not a new session
+ * and gets no snapshot; with snapshot_keep at 0 nothing is ever pruned.
+ */
+static void
+test_vm_start_snapshot_only_for_a_boot(void)
+{
+    static const gchar *const states[] = { "running", "paused" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(states); i++) {
+        g_autoptr(FakeLibvirt) fake =
+            fake_libvirt_new("clawt-snapup", states[i]);
+        g_autoptr(ClawtComputer) computer =
+            vm_with_fake_libvirt("snapup", fake, NULL);
+        g_autoptr(GError) error = NULL;
+
+        clawt_vm_computer_set_snapshot_on_start(CLAWT_VM_COMPUTER(computer),
+                                                TRUE);
+
+        g_assert_true(clawt_computer_start(computer, &error));
+        g_assert_no_error(error);
+        g_assert_false(fake_libvirt_asked(fake, "create_snapshot"));
+        g_assert_false(fake_libvirt_asked(fake, "start"));
+    }
+
+    {
+        g_autoptr(FakeLibvirt) fake =
+            fake_libvirt_new("clawt-snapall", "shutoff");
+        g_autoptr(ClawtComputer) computer =
+            vm_with_fake_libvirt("snapall", fake, NULL);
+        g_autoptr(GError) error = NULL;
+
+        g_ptr_array_add(fake->snapshots,
+                        g_strdup("session-0000000001aaaaaaaaaa"));
+        clawt_vm_computer_set_snapshot_on_start(CLAWT_VM_COMPUTER(computer),
+                                                TRUE);
+        clawt_vm_computer_set_snapshot_keep(CLAWT_VM_COMPUTER(computer), 0);
+
+        g_assert_true(clawt_computer_start(computer, &error));
+        g_assert_no_error(error);
+        g_assert_cmpuint(fake->snapshots->len, ==, 2);
+    }
+}
+
+/* A snapshot libvirt refuses is a warning; the guest still boots. */
+static void
+test_vm_start_snapshot_failure_still_starts(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-snapfail", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("snapfail", fake, NULL);
+    g_autoptr(GError) error = NULL;
+    GLogLevelFlags fatal;
+    guint handler;
+    gboolean started;
+
+    fake->fail_snapshot = TRUE;
+    clawt_vm_computer_set_snapshot_on_start(CLAWT_VM_COMPUTER(computer),
+                                            TRUE);
+
+    handler = g_log_set_handler(NULL, G_LOG_LEVEL_MASK | G_LOG_FLAG_FATAL,
+                                swallow_warnings, NULL);
+    fatal = g_log_set_always_fatal(0);
+
+    started = clawt_computer_start(computer, &error);
+
+    g_log_set_always_fatal(fatal);
+    g_log_remove_handler(NULL, handler);
+
+    g_assert_no_error(error);
+    g_assert_true(started);
+    g_assert_cmpstr(fake->state, ==, "running");
+    g_assert_true(fake_libvirt_asked(fake, "create_snapshot"));
+    g_assert_cmpuint(fake->snapshots->len, ==, 0);
 }
 
 /*
@@ -7291,6 +7539,12 @@ main(int argc, char *argv[])
                     test_vm_stop_takes_a_paused_guest_down);
     g_test_add_func("/computer/vm/stop-powers-off-a-pmsuspended-guest",
                     test_vm_stop_powers_off_a_pmsuspended_guest);
+    g_test_add_func("/computer/vm/start-snapshot-is-taken-off-and-pruned",
+                    test_vm_start_snapshot_is_taken_off_and_pruned);
+    g_test_add_func("/computer/vm/start-snapshot-only-for-a-boot",
+                    test_vm_start_snapshot_only_for_a_boot);
+    g_test_add_func("/computer/vm/start-snapshot-failure-still-starts",
+                    test_vm_start_snapshot_failure_still_starts);
     g_test_add_func("/computer/vm/vnc-password-replaces-and-keeps-shape",
                     test_vm_vnc_password_replaces_and_keeps_shape);
     g_test_add_func("/computer/vm/vnc-uri-parses-beside-a-passwd",

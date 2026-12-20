@@ -115,6 +115,7 @@ struct _ClawtVmComputer {
     gboolean route_pinned;
 
     gboolean snapshot_on_start;
+    guint    snapshot_keep;
     gboolean cloud_init;
 
     GSubprocess *qemu;
@@ -493,6 +494,15 @@ clawt_vm_computer_set_snapshot_on_start(ClawtVmComputer *self,
     g_return_if_fail(CLAWT_IS_VM_COMPUTER(self));
 
     self->snapshot_on_start = snapshot;
+}
+
+void
+clawt_vm_computer_set_snapshot_keep(ClawtVmComputer *self,
+                                    guint            keep)
+{
+    g_return_if_fail(CLAWT_IS_VM_COMPUTER(self));
+
+    self->snapshot_keep = keep;
 }
 
 ClawtVmBackend
@@ -2631,6 +2641,171 @@ vnc_restore_definition(ClawtVmComputer *self,
 }
 
 /*
+ * The prefix of every snapshot clawtilla takes when a guest starts.  A
+ * name with it and a generated id after it is a session snapshot, ours to
+ * prune; anything else was made by somebody else and is left alone.
+ */
+#define VM_SESSION_SNAPSHOT_PREFIX "session"
+
+/* Whether @name is a start snapshot clawtilla named, not one by hand. */
+static gboolean
+session_snapshot_name(const gchar *name)
+{
+    return name != NULL &&
+           g_str_has_prefix(name, VM_SESSION_SNAPSHOT_PREFIX "-") &&
+           clawt_id_get_time_ms(name) >= 0;
+}
+
+/* Oldest first: by the time in the generated id, then by name. */
+static gint
+session_snapshot_compare(gconstpointer a,
+                         gconstpointer b)
+{
+    const gchar *left = *(const gchar *const *)a;
+    const gchar *right = *(const gchar *const *)b;
+    gint64 left_ms = clawt_id_get_time_ms(left);
+    gint64 right_ms = clawt_id_get_time_ms(right);
+
+    if (left_ms != right_ms)
+        return (left_ms < right_ms) ? -1 : 1;
+
+    return strcmp(left, right);
+}
+
+/*
+ * Deletes the session snapshots beyond the newest snapshot_keep (VENTURE
+ * #893).  An internal snapshot holds on to every cluster the guest has
+ * rewritten since, inside the qcow2, so one per boot grows the disk
+ * without bound and nothing else ever removes them.
+ *
+ * Best-effort, like the snapshot itself: a list that cannot be read or a
+ * delete that is refused is a warning, never a failed start.  One that
+ * libvirt cannot delete -- an external snapshot from before 0.97.0 on an
+ * older libvirt -- is reported each time; docs/computers.org says how to
+ * recognise and remove those by hand.
+ */
+static void
+vm_prune_session_snapshots(ClawtVmComputer *self)
+{
+    g_autoptr(GHashTable) params = NULL;
+    g_autoptr(GHashTable) result = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    g_autoptr(GPtrArray) sessions = NULL;
+    const gchar *listing;
+    JsonNode *root;
+    JsonArray *array;
+    guint i;
+
+    if (self->snapshot_keep == 0)
+        return;
+
+    params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(params, g_strdup("domain"), g_strdup(self->domain));
+
+    result = libvirt_invoke(self, "list_snapshots", params, &error);
+
+    if (result == NULL) {
+        g_warning("vm %s: could not list its snapshots to remove old "
+                  "session ones: %s", self->domain, error->message);
+        return;
+    }
+
+    listing = g_hash_table_lookup(result, "snapshots");
+    parser = json_parser_new();
+
+    if (listing == NULL ||
+        !json_parser_load_from_data(parser, listing, -1, NULL) ||
+        (root = json_parser_get_root(parser)) == NULL ||
+        json_node_get_node_type(root) != JSON_NODE_ARRAY) {
+        g_warning("vm %s: libvirt's snapshot list could not be read, so "
+                  "no old session snapshot was removed", self->domain);
+        return;
+    }
+
+    array = json_node_get_array(root);
+    sessions = g_ptr_array_new();
+
+    for (i = 0; i < json_array_get_length(array); i++) {
+        JsonNode *element = json_array_get_element(array, i);
+        const gchar *name;
+
+        if (!JSON_NODE_HOLDS_VALUE(element) ||
+            json_node_get_value_type(element) != G_TYPE_STRING)
+            continue;
+
+        name = json_node_get_string(element);
+
+        if (session_snapshot_name(name))
+            g_ptr_array_add(sessions, (gpointer)name);
+    }
+
+    if (sessions->len <= self->snapshot_keep)
+        return;
+
+    g_ptr_array_sort(sessions, session_snapshot_compare);
+
+    for (i = 0; i < sessions->len - self->snapshot_keep; i++) {
+        const gchar *name = g_ptr_array_index(sessions, i);
+        g_autoptr(GHashTable) extra = NULL;
+        g_autoptr(GError) delete_error = NULL;
+
+        extra = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                      g_free, g_free);
+        g_hash_table_insert(extra, g_strdup("name"), g_strdup(name));
+
+        if (!libvirt_call(self, "delete_snapshot", extra, &delete_error))
+            g_warning("vm %s: could not remove the old session snapshot "
+                      "%s: %s", self->domain, name, delete_error->message);
+    }
+}
+
+/*
+ * Takes the start snapshot of a guest that is shut off and about to be
+ * booted, then prunes the old ones.
+ *
+ * Taken before the boot and not after it (VENTURE #893).  On a running
+ * domain podomation's create_snapshot used to make an external,
+ * disk-only snapshot -- a new overlay file beside the disk per boot,
+ * with the domain switched onto it -- and from podomation 1.2.0 makes an
+ * internal checkpoint of disks *and memory*, which QEMU refuses for a
+ * guest with a virtiofs share, which is every guest with a mount.  On a
+ * shut-off domain it is an internal snapshot of the disks inside the
+ * qcow2: no new file, no memory, nothing a share can refuse, and
+ * reverting to it is exactly "the guest as it was when this session
+ * began".
+ *
+ * include_memory is named true, which on a shut-off domain only chooses
+ * the internal kind -- there is no memory to include.  Left out, the
+ * podomation before 1.2.0 that clawtilla may be built against reads it
+ * as false and makes the external, disk-only snapshot this replaces.
+ * Never false: that asks for an external overlay by name.
+ *
+ * A snapshot that fails is not a reason to refuse to start: the VM is
+ * still useful, the person loses the ability to roll back, and is told
+ * so.
+ */
+static void
+vm_take_start_snapshot(ClawtVmComputer *self)
+{
+    g_autoptr(GHashTable) extra = NULL;
+    g_autoptr(GError) error = NULL;
+
+    extra = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(extra, g_strdup("name"),
+                        clawt_generate_id(VM_SESSION_SNAPSHOT_PREFIX));
+    g_hash_table_insert(extra, g_strdup("include_memory"), g_strdup("true"));
+
+    if (!libvirt_call(self, "create_snapshot", extra, &error)) {
+        g_warning("vm %s: could not take a start snapshot: %s",
+                  self->domain, error->message);
+        return;
+    }
+
+    vm_prune_session_snapshots(self);
+}
+
+/*
  * Starts the libvirt guest, whatever state it is in -- and only a guest
  * that is really off is created, with a fresh VNC password.
  *
@@ -2657,19 +2832,18 @@ vnc_restore_definition(ClawtVmComputer *self,
  * waits in a staged file, and a define or a create that fails takes it
  * back out and restores the definition's previous one.
  *
- * @created comes back %TRUE only for a guest this call booted.
+ * Only a guest this call boots gets the start snapshot, taken while it is
+ * still off (vm_take_start_snapshot()).  One found running or resumed is
+ * not a new session and gets none.
  */
 static gboolean
 vm_libvirt_start(ClawtVmComputer  *self,
-                 gboolean         *created,
                  GError          **error)
 {
     g_autofree gchar *state = libvirt_domain_state(self);
     g_autofree gchar *inactive = NULL;
     g_autofree gchar *password = NULL;
     gchar *passworded;
-
-    *created = FALSE;
 
     if (libvirt_state_is_running(state)) {
         vnc_adopt(self);
@@ -2751,6 +2925,14 @@ vm_libvirt_start(ClawtVmComputer  *self,
         wipe_secret(&passworded);
     }
 
+    /*
+     * The one moment the guest is defined, off, and about to be booted by
+     * this call -- so the start snapshot is a disk-only one inside the
+     * qcow2 rather than an overlay or a memory checkpoint.
+     */
+    if (self->snapshot_on_start)
+        vm_take_start_snapshot(self);
+
     if (!libvirt_call(self, "start", NULL, error)) {
         if (password != NULL) {
             vnc_unstage(self);
@@ -2761,7 +2943,6 @@ vm_libvirt_start(ClawtVmComputer  *self,
     }
 
     vnc_commit(self, &password);
-    *created = TRUE;
 
     return TRUE;
 }
@@ -2794,38 +2975,11 @@ vm_start(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STARTING, NULL);
 
     if (self->backend == CLAWT_VM_BACKEND_LIBVIRT) {
-        gboolean created = FALSE;
-
-        if (!vm_libvirt_start(self, &created, error)) {
+        if (!vm_libvirt_start(self, error)) {
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                      (error != NULL && *error != NULL)
                                      ? (*error)->message : NULL);
             return FALSE;
-        }
-
-        /*
-         * A guest that was already up -- found running by a restarted
-         * daemon, or resumed from paused -- is not a new session and gets
-         * no start snapshot, as it never has.
-         */
-        if (created && self->snapshot_on_start) {
-            g_autoptr(GHashTable) extra = NULL;
-            g_autoptr(GError) snapshot_error = NULL;
-
-            extra = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                          g_free, g_free);
-            g_hash_table_insert(extra, g_strdup("name"),
-                                clawt_generate_id("session"));
-
-            /*
-             * A snapshot that fails is not a reason to refuse to start.
-             * The VM is up and useful; the user loses the ability to roll
-             * back, and is told so.
-             */
-            if (!libvirt_call(self, "create_snapshot", extra,
-                              &snapshot_error))
-                g_warning("vm %s: could not take a start snapshot: %s",
-                          self->domain, snapshot_error->message);
         }
     } else {
         g_auto(GStrv) argv = NULL;

@@ -113,7 +113,8 @@ ClawtContainerLimits *clawt_computer_factory_limits_checked(
  * @error: return location for a #GError
  *
  * Re-reads the settings a computer can take without being rebuilt: when
- * it starts (computer.start), its podman limits, and its wake command.
+ * it starts (computer.start), its podman limits, its wake command, and a
+ * VM's start snapshots (computer.vm.snapshot_on_start, _keep).
  *
  * A computer is kept across agent restarts and is not rebuilt while its
  * machine runs, so without this a changed limit would wait for a rebuild
