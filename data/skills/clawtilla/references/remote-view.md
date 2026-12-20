@@ -28,7 +28,9 @@ MCP server. Its six tools are always listed, on or off:
   Do not retry, and do not try another tool to get round it.
 - **It is one conversation.** The lease covers the room the operator
   turned it on in, for you. The same tool called from another
-  conversation answers off.
+  conversation answers off, and so does a call naming that room
+  (`CLAWTILLA_ROOM_ID`) while your turn is somewhere else: the daemon
+  believes the room only while you have a turn running in it.
 - **Drive tools are refused unless they switched Drive on.** A refusal
   saying driving is not allowed, or naming an action rule, is final for
   this call: do not retry it. Ask the operator if you need it.

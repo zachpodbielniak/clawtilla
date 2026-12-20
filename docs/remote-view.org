@@ -89,7 +89,7 @@ Every other call gets this answer, word for word:
 Remote view is off for this conversation. Ask the operator to turn it on (the eye beside their message box) if you need to see their screen.
 #+end_example
 
-The room comes from =CLAWTILLA_ROOM_ID=, which libreclaw sets on the CLI it starts for each conversation. The relay inherits it, the same way =clawtilla-mcp-server= does. With no room (an older runtime), a call is placed only if the agent has exactly one turn running. With two, picking one would hand one conversation's screen to a call made from the other, so the call is refused instead.
+The room comes from =CLAWTILLA_ROOM_ID=, which libreclaw sets on the CLI it starts for each conversation. The relay inherits it, the same way =clawtilla-mcp-server= does. It is a claim, not proof -- the agent's own shell runs on the host and can set the variable and run the relay itself -- so the daemon believes it only while the agent has a turn running in that room, and otherwise answers as if the eye were off (VENTURE #864). Without that check a turn in another conversation, an inbox or a peer-started room driven by whatever text reached it, could name the operator's DM and be served their screen. With no room (an older runtime), a call is placed only if the agent has exactly one turn running. With two, picking one would hand one conversation's screen to a call made from the other, so the call is refused instead.
 
 A group room's lease is for one agent, named when the eye is turned on. A room with more than one agent refuses an offer that names none. The other agents in the room get "off".
 

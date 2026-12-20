@@ -683,6 +683,23 @@ offerer_init(Fixture *fixture, Offerer *offerer, const gchar *says)
                      offerer);
 }
 
+/*
+ * Raises or drops @agent's turn in @room.  The daemon believes a relay's
+ * room only while the agent has a turn running there (VENTURE #864).
+ */
+static void
+turn_running(Fixture *fixture, const gchar *agent_id, const gchar *room,
+             gboolean running)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture->daemon), agent_id);
+
+    g_assert_nonnull(agent);
+    clawt_agent_note_typing(agent, room, running);
+}
+
+static gchar *direct(const gchar *agent);
+
 static void
 fixture_setup(Fixture *fixture, const gchar *extra)
 {
@@ -732,6 +749,18 @@ fixture_setup(Fixture *fixture, const gchar *extra)
     clawt_daemon_note_agent_token(fixture->daemon, "kudu", "kudu-token");
     clawt_daemon_note_agent_token(fixture->daemon, "otter", "otter-token");
     clawt_daemon_note_agent_token(fixture->daemon, "shy", "shy-token");
+
+    /* Each agent is in a turn in its own DM with the operator. */
+    {
+        static const gchar *const agents[] = { "kudu", "otter", "shy" };
+        gsize i;
+
+        for (i = 0; i < G_N_ELEMENTS(agents); i++) {
+            g_autofree gchar *room = direct(agents[i]);
+
+            turn_running(fixture, agents[i], room, TRUE);
+        }
+    }
 
     fixture->events = g_ptr_array_new_with_free_func(g_free);
     fixture->relay = connect_client(fixture);
@@ -946,9 +975,11 @@ test_daemon_off_and_scoping(void)
     relay_call_clear(&call);
 
     /* No room and no running turn: not knowing is not permission. */
+    turn_running(&fixture, "kudu", kudu_room, FALSE);
     g_assert_cmpstr(relay(&fixture, &call, "kudu", NULL, "view_screenshot",
                           NULL, NULL), ==, CLAWT_VIEW_OFF_MESSAGE);
     relay_call_clear(&call);
+    turn_running(&fixture, "kudu", kudu_room, TRUE);
     g_assert_cmpuint(fixture.a.calls->len, ==, 1);
     g_assert_cmpuint(fixture.b.calls->len, ==, 1);
 
@@ -1071,6 +1102,54 @@ test_daemon_drive_ceiling(void)
     lease = offer(&fixture.a, "kudu", SCREEN_AND_GOWL, FALSE, 600, &error);
     g_assert_no_error(error);
     g_assert_nonnull(lease);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A claimed room is believed only while the agent has a turn running in
+ * it (VENTURE #864).  The relay reads CLAWTILLA_ROOM_ID, and the agent's
+ * own bash runs on the host and can set it -- so a turn in another
+ * conversation, driven by whatever text reached it there, named the
+ * operator's DM and was served the operator's screen from a lease that
+ * was offered for the DM alone.
+ */
+static void
+test_daemon_a_claimed_room_needs_a_turn(void)
+{
+    Fixture fixture = { 0 };
+    RelayCall call = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *kudu_room = direct("kudu");
+    g_autofree gchar *lease = NULL;
+    gboolean is_error = FALSE;
+
+    fixture_setup(&fixture, NULL);
+
+    lease = offer(&fixture.a, "kudu", SCREEN_AND_GOWL, FALSE, 600, &error);
+    g_assert_no_error(error);
+
+    /* kudu's turn is in its inbox now, not in the DM the eye is on. */
+    turn_running(&fixture, "kudu", kudu_room, FALSE);
+    turn_running(&fixture, "kudu", "inbox:kudu", TRUE);
+
+    g_assert_cmpstr(relay(&fixture, &call, "kudu", kudu_room,
+                          "view_screenshot", NULL, &is_error), ==,
+                    CLAWT_VIEW_OFF_MESSAGE);
+    g_assert_true(is_error);
+    relay_call_clear(&call);
+
+    g_assert_cmpstr(relay(&fixture, &call, "kudu", kudu_room, "view_call",
+                          "{\"endpoint\":\"gowl\",\"tool\":\"list_clients\"}",
+                          &is_error), ==, CLAWT_VIEW_OFF_MESSAGE);
+    relay_call_clear(&call);
+    g_assert_cmpuint(fixture.a.calls->len, ==, 0);
+
+    /* Back in the DM, the same call is served. */
+    turn_running(&fixture, "kudu", kudu_room, TRUE);
+    g_assert_cmpstr(relay(&fixture, &call, "kudu", kudu_room,
+                          "view_screenshot", NULL, NULL), ==, "from A");
+    relay_call_clear(&call);
 
     fixture_teardown(&fixture);
 }
@@ -1787,6 +1866,8 @@ main(int argc, char *argv[])
     g_test_add_func("/view/daemon/drive-gate-and-policy",
                     test_daemon_drive_gate_and_policy);
     g_test_add_func("/view/daemon/drive-ceiling", test_daemon_drive_ceiling);
+    g_test_add_func("/view/daemon/claimed-room-needs-a-turn",
+                    test_daemon_a_claimed_room_needs_a_turn);
     g_test_add_func("/view/daemon/slow-client-does-not-block",
                     test_daemon_slow_client_does_not_block);
     g_test_add_func("/view/daemon/timeout", test_daemon_timeout);
