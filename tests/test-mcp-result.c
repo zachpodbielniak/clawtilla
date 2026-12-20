@@ -18,6 +18,8 @@
 
 #include <string.h>
 #include <utime.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
@@ -590,6 +592,86 @@ test_query_is_scoped_to_its_agent(void)
 	clawt_test_remove_tree(root);
 }
 
+/*
+ * The spill directory is bound read-write into a confined agent's box, so
+ * every name in it is the agent's to point somewhere (VENTURE #847).  A
+ * symlink to a file outside, a second hard link and a FIFO are all "no
+ * held result"; a planted meta file is not believed either -- and the
+ * FIFO must not hang the query, which runs on the daemon's loop.
+ */
+static void
+test_query_reads_no_planted_link(void)
+{
+	g_autofree gchar *root = make_dir();
+	g_autofree gchar *dir = g_build_filename(root, "mcp-results", NULL);
+	g_autofree gchar *secret = g_build_filename(root, "secrets", NULL);
+	g_autofree gchar *planted_link = g_build_filename(dir,
+	                                                  "r0123456789abcdef.json",
+	                                                  NULL);
+	g_autofree gchar *hard = g_build_filename(dir, "r0123456789abcde0.json",
+	                                          NULL);
+	g_autofree gchar *fifo = g_build_filename(dir, "r0123456789abcde1.json",
+	                                          NULL);
+	g_autofree gchar *planted = g_build_filename(root, "planted.meta", NULL);
+	g_autofree gchar *meta = NULL;
+	g_autofree gchar *answer = big_call_answer(1, 300);
+	const gchar *id = "r00000000deadbeef";
+	gboolean is_error = FALSE;
+
+	g_assert_true(clawt_ensure_dir(dir, 0700, NULL));
+	g_assert_true(g_file_set_contents(secret, "FAKE_SECRET=not-real\n", -1,
+	                                  NULL));
+
+	{
+		g_autofree gchar *got = NULL;
+
+		g_assert_cmpint(symlink(secret, planted_link), ==, 0);
+		got = clawt_mcp_result_query(dir, "r0123456789abcdef", NULL, NULL,
+		                             0, 0, &is_error);
+		g_assert_true(is_error);
+		g_assert_null(strstr(got, "FAKE_SECRET"));
+	}
+
+	{
+		g_autofree gchar *got = NULL;
+
+		g_assert_cmpint(link(secret, hard), ==, 0);
+		got = clawt_mcp_result_query(dir, "r0123456789abcde0", NULL, NULL,
+		                             0, 0, &is_error);
+		g_assert_true(is_error);
+		g_assert_null(strstr(got, "FAKE_SECRET"));
+	}
+
+	{
+		g_autofree gchar *got = NULL;
+
+		g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+		got = clawt_mcp_result_query(dir, "r0123456789abcde1", NULL, NULL,
+		                             0, 0, &is_error);
+		g_assert_true(is_error);
+	}
+
+	/* A real result whose meta file is a link: the link is not read. */
+	g_assert_true(clawt_mcp_result_spill(dir, id, answer, strlen(answer),
+	                                     "gh", "list_issues", 4096, NULL));
+	meta = g_strconcat(dir, "/", id, ".meta", NULL);
+	g_assert_cmpint(g_unlink(meta), ==, 0);
+	g_assert_true(g_file_set_contents(planted,
+	                                  "{\"tool\":\"PLANTED\",\"budget\":1}",
+	                                  -1, NULL));
+	g_assert_cmpint(symlink(planted, meta), ==, 0);
+
+	{
+		g_autofree gchar *got = clawt_mcp_result_query(dir, id, NULL, NULL,
+		                                               0, 0, &is_error);
+
+		g_assert_false(is_error);
+		g_assert_null(strstr(got, "PLANTED"));
+	}
+
+	clawt_test_remove_tree(root);
+}
+
 static void
 test_query_paths_search_and_offsets(void)
 {
@@ -896,6 +978,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/mcp-result/retention", test_retention);
 	g_test_add_func("/mcp-result/query-is-scoped-to-its-agent",
 	                test_query_is_scoped_to_its_agent);
+	g_test_add_func("/mcp-result/query-reads-no-planted-link",
+	                test_query_reads_no_planted_link);
 	g_test_add_func("/mcp-result/query-paths-search-and-offsets",
 	                test_query_paths_search_and_offsets);
 	g_test_add_func("/mcp-result/reader-lines-and-sse",

@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -1887,14 +1888,90 @@ answer_object(GString *out, JsonObject *object, const gchar *where,
 	}
 }
 
+/*
+ * Open a held file the way a file in an agent's own directory has to be
+ * opened (VENTURE #847).  The spill directory is bound read-write into a
+ * confined agent's box, so the name is the agent's to choose the target
+ * of: `ln -s ~/.bashrc-secrets <spill>/r0123456789abcdef.json` made the
+ * daemon read the operator's secrets outside the box and hand them back
+ * as a held result.  The id check guards the name, not the inode.  So:
+ * no symlink (O_NOFOLLOW), a regular file read through the descriptor
+ * that was checked, and one link -- a second hard link is a file
+ * somebody else also owns.  O_NONBLOCK so a FIFO planted under the name
+ * cannot hold the daemon's loop while the open waits for a writer.
+ */
+static gint
+open_held(const gchar *path, struct stat *st)
+{
+	gint fd;
+
+	if (path == NULL)
+		return -1;
+
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+
+	if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_nlink != 1) {
+		close(fd);
+		return -1;
+	}
+
+	return fd;
+}
+
+/* Up to @size bytes of @fd from its start, NUL-terminated. */
+static gchar *
+read_held(gint fd, gsize size, gsize *length)
+{
+	gchar *text = g_malloc(size + 1);
+	gsize got = 0;
+
+	while (got < size) {
+		gssize n = pread(fd, text + got, size - got, (off_t)got);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+
+		if (n <= 0)
+			break;
+
+		got += (gsize)n;
+	}
+
+	text[got] = '\0';
+	*length = got;
+
+	return text;
+}
+
 static JsonObject *
 load_meta(const gchar *dir, const gchar *id)
 {
 	g_autofree gchar *path = meta_path(dir, id);
 	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *text = NULL;
+	struct stat st;
+	gsize length = 0;
 	JsonNode *root;
+	gint fd;
 
-	if (path == NULL || !json_parser_load_from_file(parser, path, NULL))
+	fd = open_held(path, &st);
+
+	/* A meta file is a few hundred bytes; anything bigger is not ours. */
+	if (fd < 0)
+		return NULL;
+
+	if (st.st_size > 64 * 1024) {
+		close(fd);
+		return NULL;
+	}
+
+	text = read_held(fd, (gsize)st.st_size, &length);
+	close(fd);
+
+	if (!json_parser_load_from_data(parser, text, (gssize)length, NULL))
 		return NULL;
 
 	root = json_parser_get_root(parser);
@@ -1910,11 +1987,19 @@ load_meta(const gchar *dir, const gchar *id)
  * a time, so the query costs what it shows and not what was held.
  */
 static void
-answer_raw(GString *out, const gchar *path, gsize size, const gchar *search,
+answer_raw(GString *out, gint fd, gsize size, const gchar *search,
            gint64 offset, gint64 limit, gsize cap)
 {
-	FILE *stream = fopen(path, "rb");
+	gint copy = dup(fd);
+	FILE *stream = (copy >= 0) ? fdopen(copy, "rb") : NULL;
 	g_autofree gchar *size_text = format_count(size);
+
+	if (stream == NULL && copy >= 0)
+		close(copy);
+
+	/* The descriptor that was checked, from its start (VENTURE #847). */
+	if (stream != NULL)
+		rewind(stream);
 
 	/*
 	 * Plain stdio rather than GFile: a GFile goes through the session's
@@ -2066,8 +2151,11 @@ clawt_mcp_result_query(
 	g_autoptr(JsonNode) selected = NULL;
 	g_autofree gchar *error = NULL;
 	g_autofree gchar *where = NULL;
+	g_autofree gchar *text = NULL;
 	GString *out;
-	GStatBuf st;
+	struct stat st;
+	gsize length = 0;
+	gint fd;
 	JsonNode *root;
 	gsize cap = DEFAULT_QUERY_CAP;
 	gboolean has_path = (path != NULL && *path != '\0' &&
@@ -2082,7 +2170,9 @@ clawt_mcp_result_query(
 	 * Telling them apart would let one agent find out what another's
 	 * tools returned by asking for ids until the message changed.
 	 */
-	if (file == NULL || g_stat(file, &st) != 0 || !S_ISREG(st.st_mode))
+	fd = open_held(file, &st);
+
+	if (fd < 0)
 		return g_strdup_printf("There is no held result '%s' for you. A "
 		                       "held result is kept for a day, and only the "
 		                       "agent whose tool returned it can read it.",
@@ -2110,24 +2200,30 @@ clawt_mcp_result_query(
 	if ((gsize)st.st_size > CLAWT_MCP_RESULT_HOLD_MAX) {
 		if (has_path) {
 			g_string_free(out, TRUE);
+			close(fd);
 			return g_strdup_printf("Result %s is too big to follow a path "
 			                       "into; use \"search\" or \"offset\" and "
 			                       "\"limit\" on its raw JSON.", result_id);
 		}
 
-		answer_raw(out, file, (gsize)st.st_size, search, offset, limit, cap);
+		answer_raw(out, fd, (gsize)st.st_size, search, offset, limit, cap);
+		close(fd);
 		*is_error = FALSE;
 		return g_string_free(out, FALSE);
 	}
 
 	parser = json_parser_new();
+	text = read_held(fd, (gsize)st.st_size, &length);
 
-	if (!json_parser_load_from_file(parser, file, NULL) ||
+	if (!json_parser_load_from_data(parser, text, (gssize)length, NULL) ||
 	    json_parser_get_root(parser) == NULL) {
-		answer_raw(out, file, (gsize)st.st_size, search, offset, limit, cap);
+		answer_raw(out, fd, (gsize)st.st_size, search, offset, limit, cap);
+		close(fd);
 		*is_error = FALSE;
 		return g_string_free(out, FALSE);
 	}
+
+	close(fd);
 
 	/* The answer's `result` is what a trimmed result's paths start from. */
 	root = json_parser_get_root(parser);
