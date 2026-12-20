@@ -3016,6 +3016,15 @@ Port to listen on. 0 asks the kernel for a free one, which is what you
 want with several agents: a fixed port means the second agent to start
 fails to bind.
 
+### `agents.integrations.webhook.max_body_bytes`
+
+- Type: integer
+- Default: `1048576`
+- Since: 0.96.0
+
+The largest request body taken, in bytes; 0 is no cap. See
+integrations.max_body_bytes.
+
 ### `agents.integrations.webhook.bind_address`
 
 - Type: string

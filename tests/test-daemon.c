@@ -769,6 +769,69 @@ test_passthrough_channels_are_merged(void)
 }
 
 /*
+ * The webhook body cap reaches libreclaw (0.96.0, libreclaw 0.45.0): at
+ * the schema's default when nothing sets it, and as written on an inline
+ * block or a named instance -- 0, no cap, included, since a getter that
+ * took 0 for "unset" would render the default over it.
+ */
+static void
+test_webhook_body_cap_rendered(void)
+{
+    Fixture fixture = { 0 };
+    static const struct {
+        const gchar *agent;
+        const gchar *expected;
+    } cases[] = {
+        { "chief", "    max_body_bytes: 1048576\n" },
+        { "scout", "    max_body_bytes: 4096\n" },
+        { "relay", "    max_body_bytes: 0\n" }
+    };
+    guint i;
+
+    fixture_setup(&fixture,
+        "integrations:\n"
+        "  - name: hooks\n"
+        "    type: webhook\n"
+        "    scope: selected\n"
+        "    agents: [relay]\n"
+        "    port: 9103\n"
+        "    max_body_bytes: 0\n"
+        "agents:\n"
+        "  - id: chief\n"
+        "    integrations:\n"
+        "      webhook:\n"
+        "        enabled: true\n"
+        "        port: 9101\n"
+        "  - id: scout\n"
+        "    integrations:\n"
+        "      webhook:\n"
+        "        enabled: true\n"
+        "        port: 9102\n"
+        "        max_body_bytes: 4096\n"
+        "  - id: relay\n");
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *body = g_strdup_printf("{\"agent\":\"%s\"}",
+                                                 cases[i].agent);
+        const gchar *rendered;
+        const gchar *webhook;
+
+        reply = request(&fixture, "config.render", body);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        rendered = json_object_get_string_member(payload_of(reply), "yaml");
+
+        webhook = strstr(rendered, "  webhook:\n");
+        g_assert_nonnull(webhook);
+        g_assert_nonnull(strstr(webhook, cases[i].expected));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * ...and a key clawtilla writes itself is still refused, by name.
  *
  * That is the whole reason the section was refused wholesale: a
@@ -19644,6 +19707,8 @@ main(int argc, char *argv[])
     g_test_add_func("/daemon/passthrough", test_passthrough_reaches_the_agent);
     g_test_add_func("/daemon/passthrough-channels-merge",
                     test_passthrough_channels_are_merged);
+    g_test_add_func("/daemon/webhook-body-cap-rendered",
+                    test_webhook_body_cap_rendered);
     g_test_add_func("/daemon/passthrough-channel-key-collides",
                     test_a_colliding_channel_key_is_refused);
     g_test_add_func("/daemon/event-log-readable",

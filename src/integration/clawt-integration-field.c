@@ -520,6 +520,12 @@ static const ClawtIntegrationField fields[] = {
       "8790",
       CLAWT_FIELD_INT, NULL, NULL, NULL, NULL, TRUE },
 
+    { "webhook", "max_body_bytes", "Largest body (bytes)",
+      "A request with a larger body is answered 413 before it is read. "
+      "0 takes any size.",
+      "1048576",
+      CLAWT_FIELD_INT, NULL, NULL, NULL, NULL, FALSE },
+
     /*
      * No bind address here on purpose.  `bind_address` exists as
      * agents.integrations.webhook.bind_address -- an inline, per-agent

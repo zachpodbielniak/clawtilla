@@ -378,6 +378,7 @@ see security.md).
 | `integrations.require_dmarc` | boolean | `true` |  | email: trust an allowed sender only after a DMARC pass. |
 | `integrations.trusted_authserv_id` | string |  |  | email: the authserv-id your own mail server writes at the start of its `Authentication-Results` header, e.g. |
 | `integrations.port` | integer |  |  | webhook: the port to listen on. |
+| `integrations.max_body_bytes` | integer | `1048576` |  | webhook: the largest request body the listener takes, in bytes; 0 is no cap. |
 | `integrations.backend` | enum | `desktop` |  | notify: how the notification reaches you. |
 | `integrations.token` | secret reference |  |  | notify: the credential for ntfy, gotify or Matrix, as a secret reference. |
 | `integrations.apprise_url` | secret reference |  |  | notify: with `backend: apprise`, the Apprise URL -- or several, one per line -- as a secret reference: `{file: ~/.config/clawtilla/apprise.url}`. |
@@ -866,6 +867,7 @@ see security.md).
 | `agents.integrations.webhook` | section |  |  | Inbound HTTP webhooks. |
 | `agents.integrations.webhook.enabled` | boolean | `false` |  | Whether the webhook channel is active. |
 | `agents.integrations.webhook.port` | integer | `0` |  | Port to listen on. |
+| `agents.integrations.webhook.max_body_bytes` | integer | `1048576` |  | The largest request body taken, in bytes; 0 is no cap. |
 | `agents.integrations.webhook.bind_address` | string | `127.0.0.1` |  | Which address to listen on. |
 | `agents.integrations.local` | boolean | `false` |  | libreclaw's stdin/stdout channel. |
 | `agents.integrations.cmacs` | boolean | `false` |  | libreclaw's in-process cmacs channel. |

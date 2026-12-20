@@ -1124,6 +1124,15 @@ render_webhook_channel(GString *out, ClawtIntegrationBinding *binding)
                    clawt_integration_binding_get_int(binding, "port"));
 
     /*
+     * libreclaw 0.45.0 caps a body before it reads it or checks its token
+     * (its VENTURE #800); rendered always, so the cap the schema
+     * documents is the one the agent has.
+     */
+    append_key_int(out, 4, "max_body_bytes",
+                   clawt_integration_binding_get_int(binding,
+                                                     "max_body_bytes"));
+
+    /*
      * The loopback unless somebody widened it.  libreclaw's own default
      * is every interface, which is the behaviour it has always had --
      * clawtilla names an address so an agent's endpoint, which can run a

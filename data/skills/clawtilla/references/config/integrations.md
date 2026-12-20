@@ -416,6 +416,21 @@ no email sender is trusted. Rendered as
 webhook: the port to listen on. Must differ per agent -- two agents
 cannot bind the same one, and the second to start simply fails.
 
+### `integrations.max_body_bytes`
+
+- Type: integer
+- Default: `1048576`
+- Since: 0.96.0
+
+webhook: the largest request body the listener takes, in bytes; 0 is
+no cap.
+
+A body declared larger is answered 413 before it is read and before
+its token is checked, so a sender who knows the URL cannot make the
+agent hold an arbitrary amount in memory. The default is libreclaw's
+own (1 MiB, since libreclaw 0.45.0). Rendered as
+`channels.webhook.max_body_bytes`.
+
 ### `integrations.backend`
 
 - Type: enum

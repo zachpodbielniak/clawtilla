@@ -677,6 +677,22 @@ than falling back to every interface.  A listener that ignored where it
 was told to bind and started anyway is running somewhere nobody knows
 about.
 
+*** How large a body it takes
+
+=max_body_bytes= (default 1048576, 1 MiB; =0= is no cap; since 0.96.0,
+libreclaw 0.45.0) is rendered as ~channels.webhook.max_body_bytes~.  A
+body declared larger is answered =413= before it is read and before its
+token is checked, so knowing the URL is not enough to make the agent hold
+an arbitrary amount in memory.  It is a key of the integration, inline or
+on a named instance, so it is no longer one the =libreclaw:= passthrough
+may set.
+
+A =shell_command= endpoint gets the body on its standard input and in
+=$LC_WEBHOOK_BODY= since libreclaw 0.45.0, never pasted into the command
+text: a ={{body}}= in the command becomes ="$LC_WEBHOOK_BODY"=, one quoted
+word.  Before, it was pasted in unquoted, so a body holding =$(...)= ran
+as the agent.
+
 *** The routing
 
 clawtilla models the listener; libreclaw models what it *does* with a

@@ -2732,6 +2732,17 @@ static const ClawtSchemaEntry schema[] = {
   "webhook: the port to listen on. Must differ per agent -- two agents\n"
   "cannot bind the same one, and the second to start simply fails.", "0.2.0" },
 
+{ "integrations.max_body_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+  "1048576", NULL,
+  "webhook: the largest request body the listener takes, in bytes; 0 is\n"
+  "no cap.\n"
+  "\n"
+  "A body declared larger is answered 413 before it is read and before\n"
+  "its token is checked, so a sender who knows the URL cannot make the\n"
+  "agent hold an arbitrary amount in memory. The default is libreclaw's\n"
+  "own (1 MiB, since libreclaw 0.45.0). Rendered as\n"
+  "`channels.webhook.max_body_bytes`.", "0.96.0" },
+
 { "integrations.backend", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
   "desktop", clawt_notify_backend_get_type,
   "notify: how the notification reaches you.\n"
@@ -6938,6 +6949,11 @@ static const ClawtSchemaEntry schema[] = {
   "Port to listen on. 0 asks the kernel for a free one, which is what you\n"
   "want with several agents: a fixed port means the second agent to start\n"
   "fails to bind.", "0.1.0" },
+
+{ "agents.integrations.webhook.max_body_bytes", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_NONE, "1048576", NULL,
+  "The largest request body taken, in bytes; 0 is no cap. See\n"
+  "integrations.max_body_bytes.", "0.96.0" },
 
 { "agents.integrations.webhook.bind_address", CLAWT_SCHEMA_STRING,
   CLAWT_SCHEMA_FLAG_NONE, "127.0.0.1", NULL,

@@ -2506,6 +2506,16 @@ integrations:
     # cannot bind the same one, and the second to start simply fails.
     port: null
 
+    # webhook: the largest request body the listener takes, in bytes; 0 is
+    # no cap.
+    #
+    # A body declared larger is answered 413 before it is read and before
+    # its token is checked, so a sender who knows the URL cannot make the
+    # agent hold an arbitrary amount in memory. The default is libreclaw's
+    # own (1 MiB, since libreclaw 0.45.0). Rendered as
+    # `channels.webhook.max_body_bytes`.
+    max_body_bytes: 1048576
+
     # notify: how the notification reaches you.
     #
     # `desktop` raises one on the machine the daemon runs on, which is the
@@ -6354,6 +6364,10 @@ agents:
         # want with several agents: a fixed port means the second agent to start
         # fails to bind.
         port: 0
+
+        # The largest request body taken, in bytes; 0 is no cap. See
+        # integrations.max_body_bytes.
+        max_body_bytes: 1048576
 
         # Which address to listen on.
         #
