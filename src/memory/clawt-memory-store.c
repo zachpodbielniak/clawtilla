@@ -333,6 +333,15 @@ store_open(ClawtMemoryStore *self, GError **error)
         goto failed;
     }
 
+    /*
+     * A lock another connection holds -- a backup, a checkpoint,
+     * somebody running sqlite3 on the file -- waits up to two seconds
+     * rather than failing the write at once with SQLITE_BUSY.  Two, as
+     * the notice and federation stores on the same loop wait (VENTURE
+     * #829).
+     */
+    sqlite3_busy_timeout(self->db, 2000);
+
     if (sqlite3_exec(self->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not create the memory schema: %s",

@@ -224,6 +224,15 @@ clawt_handoff_store_new(const gchar *path, GError **error)
      * (tests/test-store-sync.c).  A power cut can lose the last commits;
      * it cannot corrupt the file.
      */
+    /*
+     * A lock another connection holds -- a backup, a checkpoint,
+     * somebody running sqlite3 on the file -- waits up to two seconds
+     * rather than failing the write at once with SQLITE_BUSY.  Two, as
+     * the notice and federation stores on the same loop wait (VENTURE
+     * #829).
+     */
+    sqlite3_busy_timeout(self->db, 2000);
+
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
@@ -355,8 +364,19 @@ clawt_handoff_store_update(ClawtHandoffStore *self,
     sqlite3_bind_int64(stmt, 5, clawt_handoff_get_settled_at(handoff));
     bind_text_or_null(stmt, 6, clawt_handoff_get_id(handoff));
 
-    ok = sqlite3_step(stmt) == SQLITE_DONE &&
-         sqlite3_changes(self->db) > 0;
+    /*
+     * "It said no" and "it did not say" apart: a write the file refused
+     * -- busy, full, read-only -- is not a missing handoff, and calling
+     * it one sent the reader looking for a row that was there (VENTURE
+     * #829).
+     */
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "updating a handoff");
+        sqlite3_finalize(stmt);
+        return FALSE;
+    }
+
+    ok = sqlite3_changes(self->db) > 0;
 
     if (!ok)
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,

@@ -178,6 +178,15 @@ clawt_decision_store_new(const gchar *path, GError **error)
      * (tests/test-store-sync.c).  A power cut can lose the last commits;
      * it cannot corrupt the file.
      */
+    /*
+     * A lock another connection holds -- a backup, a checkpoint,
+     * somebody running sqlite3 on the file -- waits up to two seconds
+     * rather than failing the write at once with SQLITE_BUSY.  Two, as
+     * the notice and federation stores on the same loop wait (VENTURE
+     * #829).
+     */
+    sqlite3_busy_timeout(self->db, 2000);
+
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
