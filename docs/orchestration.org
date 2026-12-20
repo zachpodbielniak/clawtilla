@@ -3366,6 +3366,17 @@ On settle every held message for that conversation is delivered as one
 follow-up turn, joined by newlines.  Two sentences typed three seconds
 apart are one turn, not two.
 
+The settle is the conversation's own when it is a session of its own
+(any ~session.routing_mode~ but =agent=): the turn ending in your
+conversation releases what you typed there, even while the agent is
+still working in a peer's.  It used to wait for the agent's last turn
+anywhere, and the next message you typed -- not held, since your
+conversation was idle -- went straight in and was answered first
+(since 0.95.3, VENTURE #769).  For the same reason a message is held
+behind one already held for its conversation, whatever the conversation
+is doing.  In agent mode every room is one session, and the agent's
+last turn is still the edge.
+
 **It survives an interrupt.**  Queue a correction, press stop, the
 correction runs --- that is the feature.  Pressing stop is how somebody
 says "not that, this", and dropping the "this" would leave them having

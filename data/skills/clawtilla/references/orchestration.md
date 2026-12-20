@@ -132,6 +132,8 @@ Typing frames are a level re-sent every 25 s; the daemon derives turn edges from
 Never steered, at any level: into another room's turn; anything in a group room; a held result or a daemon notice (exception: an answer handed back to an asker still mid-turn, at every level but `never`); a delivery naming another task or its own model; a consultation into an acting turn or vice versa (only the consulting agent may steer into a consultation). Engines: Claude Code, claude-tmux, codex on `ai.codex.transport: app-server`; libreclaw >= 0.30.0 advertising `steer`. Otherwise the message waits and becomes the next turn. A steered message is still a hop and passes the loop guard; it earns no separate answer. Without steering, operator messages typed mid-turn are held and delivered as one follow-up turn when the turn settles, and survive an interrupt (press stop after typing the correction).
 Set: `clawtilla agent set <id> steer peers`.
 
+A person's message held while their conversation's turn runs (not steered) is released when *that conversation's* turn ends, outside `routing_mode: agent` -- even while the agent works in another room -- and a later message is held behind one still held (0.95.3).
+
 ## Reactions (0.83.0)
 
 - **Emoji-only answer to a person = reaction.** When the final words of a turn the operator started (sender `user`, no task) are 1-3 emoji and nothing else, they go on the message that started the turn as reactions, not a message. Grapheme clusters: a ZWJ family, skin tone, flag or keycap counts once; `:shortcode:` counts. "👍 done" is a message. Never for agent-to-agent messages, notices, or anything a task carries -- a task result is never a bare reaction.
