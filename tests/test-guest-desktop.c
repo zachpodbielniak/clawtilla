@@ -372,9 +372,56 @@ test_a_downloaded_image_is_placed_by_its_name(void)
                         "/var/lib/img/CentOS-Stream-GenericCloud-10.qcow2"),
                     ==, CLAWT_GUEST_FLAVOUR_ENTERPRISE);
 
-    /* A directory is as good a clue as a filename. */
+    /*
+     * A directory is not a clue: it names an account or a project.  This
+     * line used to assert UBUNTU, which is the same rule that placed
+     * /home/ubuntu/.../Arch-Linux-...qcow2 as Ubuntu (VENTURE #879).
+     */
     g_assert_cmpint(clawt_vm_image_flavour("~/images/ubuntu/disk.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_AUTO);
+}
+
+/*
+ * The account the image store lives under named the distribution: the
+ * first marker anywhere in the path won, so an Arch image under
+ * /home/ubuntu was given apt's package names and a Debian image under
+ * /home/fedora dnf's -- the whole install failed in the guest and nothing
+ * on the host said why (VENTURE #879).  The file decides, and a fetched
+ * image's recorded URL decides before its name does.
+ */
+static void
+test_the_home_directory_is_not_the_distribution(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-flavour-XXXXXX", NULL);
+    g_autofree gchar *fedora = g_build_filename(dir, "fedora", NULL);
+    g_autofree gchar *image = g_build_filename(fedora, "disk.qcow2", NULL);
+    g_autofree gchar *source = g_strconcat(image, ".source", NULL);
+
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/ubuntu/.clawtilla/images/vm/"
+                        "Arch-Linux-x86_64-cloudimg.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_ARCH);
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/fedora/.clawtilla/images/vm/"
+                        "debian-13-generic-amd64.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_DEBIAN);
+    g_assert_cmpint(clawt_vm_image_flavour(
+                        "/home/fedora/.clawtilla/images/vm/"
+                        "noble-server-cloudimg-amd64.img"),
                     ==, CLAWT_GUEST_FLAVOUR_UBUNTU);
+    g_assert_cmpint(clawt_vm_image_flavour("/home/debian/vms/disk.qcow2"),
+                    ==, CLAWT_GUEST_FLAVOUR_AUTO);
+
+    /* A renamed fetch is still placed by where the store fetched it. */
+    g_assert_cmpint(g_mkdir_with_parents(fedora, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(image, "", 0, NULL));
+    g_assert_true(g_file_set_contents(
+        source, "https://cloud.debian.org/images/cloud/trixie/latest/"
+                "debian-13-generic-amd64.qcow2\n", -1, NULL));
+    g_assert_cmpint(clawt_vm_image_flavour(image), ==,
+                    CLAWT_GUEST_FLAVOUR_DEBIAN);
+
+    clawt_test_remove_tree(dir);
 }
 
 /*
@@ -1493,6 +1540,8 @@ main(int argc, char *argv[])
                     test_every_catalog_image_knows_its_family);
     g_test_add_func("/guest-desktop/flavour/from-a-filename",
                     test_a_downloaded_image_is_placed_by_its_name);
+    g_test_add_func("/guest-desktop/flavour/not-from-the-home-directory",
+                    test_the_home_directory_is_not_the_distribution);
     g_test_add_func("/guest-desktop/flavour/ubuntu-never-says-ubuntu",
                     test_an_ubuntu_image_does_not_say_ubuntu);
     g_test_add_func("/guest-desktop/flavour/configured-wins",

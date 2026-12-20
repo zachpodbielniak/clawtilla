@@ -77,9 +77,13 @@ const ClawtVmImageSource *clawt_vm_image_catalog_lookup(const gchar *id);
  *
  * Which family @image belongs to, for installing things into it.
  *
- * The catalog is checked first, then the name itself -- an image
- * somebody downloaded keeps the distribution in its filename, and that
- * is the only clue available without booting it.  Deliberately not a
+ * The catalog is checked first -- by id, by the URL the image store
+ * recorded beside a fetched file, and by the file name a catalog entry
+ * fetches -- then the file's own name: an image somebody downloaded
+ * keeps the distribution in its filename, and that is the only clue
+ * available without booting it.  Only the basename is read, never the
+ * directories above it, which name an account or a project rather than
+ * a distribution.  Deliberately not a
  * guess of last resort: an image this cannot place returns
  * %CLAWT_GUEST_FLAVOUR_AUTO, so the caller can say what it assumed
  * rather than quietly installing Fedora package names into a Debian.
