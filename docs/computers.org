@@ -3838,6 +3838,17 @@ enforced at all.  Neither user of this relay needs batching, and a filter
 that has to be right about nested shapes will be wrong about one of them,
 so a batch gets a JSON-RPC error with a null id and goes no further.
 
+*A line that is not JSON is refused too* (VENTURE #739).  It used to be
+passed on, on the reasoning above that it was a dialect nobody had
+described.  It was a way past the filter: json-glib refuses a refused
+~tools/call~ followed by a CR and one more character, nothing looked inside
+it, and a Python MCP server -- reading its stdin with universal newlines --
+split the line at the CR and ran the call.  A line the relay cannot read as
+one JSON object now gets a JSON-RPC parse error (code -32700, null id); a
+blank line is dropped with no answer.  This holds for every relay that
+applies any policy -- a permitted list, a gate, a directory, accounts, apps,
+a result budget or a rehearsal; only a relay with none is a plain pipe.
+
 ~clawtilla-desktop~ is one of the keys clawtilla owns in that file.  The
 ~clawtilla-~ prefix is reserved wholesale -- every connector and every
 MCP integration gets a ~clawtilla-<name>~ entry -- and the whole set is

@@ -1017,7 +1017,11 @@ release the HTTP bridge applied the permitted list and skipped the
 action-rule gate entirely; both transports now go through one function,
 ~clawt_mcp_relay_policy_outbound()~.  A JSON-RPC batch is refused
 whenever a gate or a directory is in the path, since either reads one
-call per line and a batch would carry its calls past both.
+call per line and a batch would carry its calls past both.  A line that is
+not one readable JSON object is refused with a JSON-RPC parse error under
+any policy at all (VENTURE #739): a server may read it differently from
+json-glib -- a Python server splits it at a CR -- and run a call nothing
+here checked.
 
 *** Big tool lists arrive in pages
 

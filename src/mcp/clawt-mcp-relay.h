@@ -236,6 +236,11 @@ gint clawt_mcp_relay_run_unfiltered(GStrv argv, GStrv envp);
  * VM, an SSH connection or a GNOME session -- which is otherwise the only
  * way to find out that a refused tool was being forwarded.
  *
+ * A line that is not one readable JSON object is refused too, with a
+ * JSON-RPC parse error (a blank line is dropped with no answer): the
+ * server on the other side may read it differently, and a call it finds
+ * there would have passed no check at all.
+ *
  * Returns: %TRUE if @line should be sent on
  */
 gboolean clawt_mcp_relay_filter_outbound(const gchar  *line,
@@ -331,7 +336,9 @@ typedef struct {
  * server's own tool names: `initialize` advertises the extension, and a
  * call of a tool that belongs to an app's view is refused.  What goes to
  * the server is noted by the result budget, so the answer to a tool call
- * can be told apart.  Both outs %NULL means the message is dropped -- a
+ * can be told apart.  Whenever any of that applies, a batch and a line
+ * that is not one readable JSON object are refused before anything else
+ * (VENTURE #739).  Both outs %NULL means the message is dropped -- a
  * refused notification, which has nothing to answer into.
  */
 void clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
