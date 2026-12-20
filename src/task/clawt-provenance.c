@@ -72,7 +72,17 @@ static const gchar *const SCHEMA =
     "  at       INTEGER NOT NULL,"
     "  recorded INTEGER NOT NULL"
     ");"
-    "CREATE INDEX IF NOT EXISTS commits_recorded ON commits(recorded);";
+    "CREATE INDEX IF NOT EXISTS commits_recorded ON commits(recorded);"
+    /*
+     * The highest step id ever written (0.95.3).  `steps` is not
+     * AUTOINCREMENT, so once a prune took every row the next id was 1
+     * again, and a client paging by id read new steps as old ones
+     * (VENTURE #829).
+     */
+    "CREATE TABLE IF NOT EXISTS counters ("
+    "  name  TEXT PRIMARY KEY,"
+    "  value INTEGER NOT NULL"
+    ");";
 
 /* ── One step ────────────────────────────────────────────────────── */
 
@@ -582,6 +592,17 @@ write_batch(sqlite3 *db, GPtrArray *batch, gint prune_days)
         gint64 cutoff = g_get_real_time() -
                         (gint64)prune_days * 86400 * G_USEC_PER_SEC;
 
+        /* Remembered before the rows that hold it can go. */
+        if (!exec_sql(db,
+                "INSERT INTO counters (name, value) "
+                "SELECT 'steps', MAX(id) FROM steps WHERE 1 "
+                "GROUP BY 1 HAVING MAX(id) IS NOT NULL "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "value = MAX(value, excluded.value)", &error)) {
+            g_warning("%s", error->message);
+            g_clear_error(&error);
+        }
+
         if (sqlite3_prepare_v2(db, "DELETE FROM steps WHERE at < ?", -1,
                                &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_int64(stmt, 1, cutoff);
@@ -726,6 +747,16 @@ clawt_provenance_new(const gchar *path, GError **error)
     if (sqlite3_prepare_v2(self->read_db, "SELECT MAX(id) FROM steps", -1,
                            &stmt, NULL) == SQLITE_OK) {
         if (sqlite3_step(stmt) == SQLITE_ROW)
+            self->next_id = sqlite3_column_int64(stmt, 0) + 1;
+        sqlite3_finalize(stmt);
+    }
+
+    stmt = NULL;
+    if (sqlite3_prepare_v2(self->read_db,
+                           "SELECT value FROM counters WHERE name = 'steps'",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW &&
+            sqlite3_column_int64(stmt, 0) + 1 > self->next_id)
             self->next_id = sqlite3_column_int64(stmt, 0) + 1;
         sqlite3_finalize(stmt);
     }
