@@ -6399,6 +6399,20 @@ fan_out_room(
     g_autofree gchar *from_alias = NULL;
     guint i;
 
+    /*
+     * A person here starts the room afresh for what answers them: the
+     * depth an agent's post carries on from is the post that woke it,
+     * and after our operator speaks that is the operator.  Kept as the
+     * last remote post's depth, a long exchange left every later agent
+     * post past the other fleet's max_hops_in -- recorded there, waking
+     * nobody -- until a person on *that* fleet spoke (VENTURE #857).
+     */
+    if (room != NULL && from != NULL
+        && clawt_sender_kind_of(from) == CLAWT_SENDER_OPERATOR
+        && g_hash_table_contains(self->fed_room_depth, room)
+        && (clawt_fed_shared_room_parse(room, NULL, NULL) || shares_of(self, room) != NULL))
+        g_hash_table_replace(self->fed_room_depth, g_strdup(room), GINT_TO_POINTER(0));
+
     /* A joined room's word goes to its host. */
     {
         g_autofree gchar *host = NULL;
