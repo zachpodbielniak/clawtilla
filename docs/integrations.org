@@ -392,6 +392,8 @@ Since 0.95.0 (libreclaw 0.44.0, VENTURE #735).  An agent whose Matrix integratio
 | ~clawtilla_matrix_media_upload~ | a file from the agent's workspace, as an image, audio, video or file by its type, encrypted where the room is | external |
 | ~clawtilla_matrix_react~ | a reaction on a message | external |
 
+*Before the first sync.*  A call made before the agent's Matrix client has finished its first sync, or while it is backing off after losing the homeserver, is refused ~not_connected~ (libreclaw 0.45.1, VENTURE #842), and the agent is told the channel is still connecting and to try again shortly.  Before, ~clawtilla_matrix_rooms~ answered with an empty list there, which reads as an account in no rooms at all.
+
 *Who does the work.*  The agent's own libreclaw: it holds the account, the store and the crypto keys, and a second client on the daemon would be another device holding none of them, unable to read an encrypted room.  So a call goes from the agent's CLI to the daemon (~tool.rpc~), the daemon decides whether it may, and sends it to the agent's libreclaw over its link as ~matrix.tool~; the agent answers once with ~matrix.tool_result~ (libreclaw's docs/bridge.org, "Matrix tools").  The call is answered from that reply -- or after five minutes with nothing, or when the agent's link closes -- and nothing on the daemon's loop waits for it.
 
 *Who is offered them.*  An agent is offered the tools, and a call is let through, only when all three hold:
