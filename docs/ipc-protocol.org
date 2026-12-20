@@ -22,6 +22,29 @@ Newline-delimited JSON.  One object per line, UTF-8.
 
 A frame is capped at 8 MiB.  The bound is not optional: without it a peer
 that never sends a newline makes the daemon buy memory until it is killed.
+It is applied to what accumulates, as the bytes arrive, by the reader the
+IPC server and the agent link share (=src/clawt-line-reader.c=): a frame
+with no newline is refused the moment it passes the cap, and the reader
+remembers how far it has looked for a newline, so a frame arriving in many
+reads is scanned once (VENTURE #741, #766).  The IPC server answers an
+over-long frame with an error and closes the connection; the link answers
+=413= and skips the rest of the line.
+
+A network connection that has not proved who it is -- ~control.hello~ with
+a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
+most 64 may be waiting at once; past that the one that has waited longest
+is closed to admit the next, so a flood cannot keep out a real client,
+which says hello in its first round trip (VENTURE #766,
+~clawt_ipc_server_set_admission()~).  A unix connection is authenticated
+by the socket's permissions and is never counted.  On the agent link a
+connection that has not said ~control.hello~ within thirty seconds is
+closed (~clawt_link_server_set_hello_timeout()~).
+
+Every connection's reads, writes and write timer run on the context the
+server was started on, whatever stack a frame is sent from (VENTURE
+#767): in an embedded daemon a write started from an event published by
+a timer that pushed no context used to complete on the global default,
+which nobody iterates.
 
 ** The envelope
 

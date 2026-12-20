@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "ipc/clawt-ipc-server.h"
 #include "ipc/clawt-ipc-proto.h"
+#include "clawt-line-reader.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -56,6 +57,21 @@
  * (clawt_client_set_write_timeout()).
  */
 #define WRITE_TIMEOUT_MS (30 * 1000)
+
+/*
+ * How long a network connection may stay without proving who it is --
+ * control.hello with a token, device.redeem or fed.hello -- before it is
+ * dropped, and how many may be in that state at once (VENTURE #766).
+ *
+ * The tailnet listener is on by default and a connection costs nothing
+ * to open, so without either a peer could hold any number of them open
+ * for ever, each allowed a frame's worth of buffer.  A real client says
+ * hello in its first round trip; ten seconds is generous for a slow link
+ * and short for a squatter.  A unix connection is authenticated by the
+ * socket's permissions and is never counted.
+ */
+#define HELLO_TIMEOUT_MS (10 * 1000)
+#define MAX_UNAUTHENTICATED_CLIENTS (64)
 
 /*
  * Reference counted, because a pending async read outlives the client it
@@ -158,6 +174,24 @@ typedef struct {
     GCancellable     *io_cancel;
 
     /*
+     * Dropped when it fires and the connection has still not said who it
+     * is (HELLO_TIMEOUT_MS).  Holds a reference to the client.
+     */
+    GSource          *hello_timer;
+
+    /*
+     * Where this connection's reads, writes and timers run: the server's
+     * own context, captured when it started (VENTURE #767).  An async
+     * call attaches to whatever is thread-default when it is made, and a
+     * write started from an event published by a clawt_timeout_add_seconds()
+     * source -- which pushes nothing -- went to the global default, a
+     * loop nobody runs in an embedded daemon: the write never finished,
+     * the queue grew to the cap and the stall timer, attached the same
+     * way, never fired.
+     */
+    GMainContext     *context;
+
+    /*
      * What has arrived and is not yet a whole frame, bounded by
      * CLAWT_IPC_MAX_FRAME_BYTES.
      *
@@ -171,8 +205,14 @@ typedef struct {
      * `daemon.tailscale` defaults to true the daemon binds a tailnet
      * address by default, and the token is checked on a *parsed frame*,
      * which is behind the allocation: no credential was needed.
+     *
+     * A ClawtLineReader now, which also remembers how far it has looked
+     * for a newline: drain_inbound() rescanned the whole buffer from its
+     * first byte after every 64 KiB read, so a frame just under the cap
+     * cost the square of its read count before anybody had authenticated
+     * (VENTURE #766).
      */
-    GString          *inbound;
+    ClawtLineReader  *inbound;
     guint8            chunk[CLAWT_IPC_READ_CHUNK_BYTES];
 } Client;
 
@@ -236,6 +276,19 @@ struct _ClawtIpcServer {
 
     /* WRITE_TIMEOUT_MS unless a test asked for less. */
     guint                write_timeout_ms;
+
+    /* HELLO_TIMEOUT_MS and MAX_UNAUTHENTICATED_CLIENTS, unless set. */
+    guint                hello_timeout_ms;
+    guint                max_unauthenticated;
+
+    /* Said once per crowd of refused connections, not once per refusal. */
+    gboolean             warned_crowd;
+
+    /*
+     * The context the server was started on, which every connection's
+     * I/O and timers use (VENTURE #767).  NULL until started.
+     */
+    GMainContext        *context;
 
     /*
      * What holds a reply back until the work it depends on has landed
@@ -588,6 +641,19 @@ clawt_ipc_server_set_write_timeout(ClawtIpcServer *self, guint timeout_ms)
     self->write_timeout_ms = (timeout_ms > 0) ? timeout_ms : WRITE_TIMEOUT_MS;
 }
 
+void
+clawt_ipc_server_set_admission(ClawtIpcServer *self,
+                               guint           hello_timeout_ms,
+                               guint           max_unauthenticated)
+{
+    g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
+
+    self->hello_timeout_ms = (hello_timeout_ms > 0) ? hello_timeout_ms
+                                                    : HELLO_TIMEOUT_MS;
+    self->max_unauthenticated = (max_unauthenticated > 0)
+        ? max_unauthenticated : MAX_UNAUTHENTICATED_CLIENTS;
+}
+
 guint
 clawt_ipc_server_count_clients(ClawtIpcServer *self)
 {
@@ -606,8 +672,8 @@ client_free(gpointer data)
     if (client->pending != NULL)
         g_string_free(client->pending, TRUE);
 
-    if (client->inbound != NULL)
-        g_string_free(client->inbound, TRUE);
+    g_clear_pointer(&client->inbound, clawt_line_reader_free);
+    g_clear_pointer(&client->context, g_main_context_unref);
 
     g_clear_pointer(&client->writing_bytes, g_bytes_unref);
     g_clear_object(&client->io_cancel);
@@ -651,6 +717,28 @@ client_disarm_write_timer(Client *client)
     g_clear_pointer(&client->write_timer, g_source_unref);
 }
 
+/* Stops the hello deadline, if one is armed. */
+static void
+client_disarm_hello_timer(Client *client)
+{
+    if (client->hello_timer == NULL)
+        return;
+
+    g_source_destroy(client->hello_timer);
+    g_clear_pointer(&client->hello_timer, g_source_unref);
+}
+
+/*
+ * Whether this connection has still to say who it is: not authenticated
+ * as the owner or a device, and not a fleet that said fed.hello.
+ */
+static gboolean
+client_is_unproven(const Client *client)
+{
+    return !client->authenticated && client->peer_fleet == NULL &&
+           !client->closing;
+}
+
 /*
  * Drops a client, never waiting on it.
  *
@@ -675,6 +763,7 @@ client_close(Client *client)
     client->closing = TRUE;
 
     client_disarm_write_timer(client);
+    client_disarm_hello_timer(client);
 
     if (client->io_cancel != NULL)
         g_cancellable_cancel(client->io_cancel);
@@ -754,7 +843,7 @@ write_rest(Client *client)
     client->write_timer = g_timeout_source_new(client->server->write_timeout_ms);
     g_source_set_callback(client->write_timer, on_write_timeout,
                           client_ref(client), client_unref);
-    g_source_attach(client->write_timer, g_main_context_get_thread_default());
+    g_source_attach(client->write_timer, client->context);
 
     /*
      * The pointer and the length are taken before the call, not inside
@@ -764,11 +853,14 @@ write_rest(Client *client)
      */
     data = g_bytes_get_data(client->writing_bytes, &length);
 
+    /* On the connection's own context, whoever is writing (#767). */
+    g_main_context_push_thread_default(client->context);
     g_output_stream_write_async(client->output,
                                 data + client->write_offset,
                                 length - client->write_offset,
                                 G_PRIORITY_DEFAULT, client->io_cancel,
                                 on_write_done, client_ref(client));
+    g_main_context_pop_thread_default(client->context);
 }
 
 static void
@@ -1421,40 +1513,16 @@ static gboolean
 drain_inbound(Client *client)
 {
     for (;;) {
-        gchar *newline;
-        gsize length;
         g_autofree gchar *line = NULL;
+        gsize length = 0;
+        ClawtLineReaderResult found;
 
-        newline = memchr(client->inbound->str, '\n', client->inbound->len);
+        found = clawt_line_reader_next(client->inbound, &line, &length);
 
-        if (newline == NULL) {
-            if (client->inbound->len > CLAWT_IPC_MAX_FRAME_BYTES) {
-                JsonNode *reply = clawt_ipc_error_new(
-                    NULL, CLAWT_ERROR_PROTOCOL, "that frame is too large");
-
-                client_send(client, reply);
-                json_node_unref(reply);
-                client_close(client);
-                return FALSE;
-            }
-
+        if (found == CLAWT_LINE_READER_MORE)
             return TRUE;
-        }
 
-        length = (gsize)(newline - client->inbound->str);
-
-        /*
-         * A \r\n peer, which the old reader accepted through
-         * G_DATA_STREAM_NEWLINE_TYPE_ANY.  Dropping it here keeps that.
-         */
-        if (length > 0 && client->inbound->str[length - 1] == '\r')
-            length--;
-
-        line = g_strndup(client->inbound->str, length);
-        g_string_erase(client->inbound, 0,
-                       (gssize)(newline - client->inbound->str) + 1);
-
-        if (length > CLAWT_IPC_MAX_FRAME_BYTES) {
+        if (found == CLAWT_LINE_READER_TOO_LONG) {
             JsonNode *reply = clawt_ipc_error_new(
                 NULL, CLAWT_ERROR_PROTOCOL, "that frame is too large");
 
@@ -1466,6 +1534,10 @@ drain_inbound(Client *client)
 
         if (!dispatch_line(client, line, length))
             return FALSE;
+
+        /* Proved itself with that frame: no deadline any more. */
+        if (!client_is_unproven(client))
+            client_disarm_hello_timer(client);
     }
 }
 
@@ -1483,8 +1555,10 @@ on_bytes_read(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
-    g_string_append_len(client->inbound, (const gchar *)client->chunk,
-                        got);
+    if (client->closing)
+        return;
+
+    clawt_line_reader_append(client->inbound, client->chunk, (gsize)got);
 
     if (!drain_inbound(client))
         return;
@@ -1498,10 +1572,61 @@ read_next(Client *client)
     if (client->closing)
         return;
 
+    g_main_context_push_thread_default(client->context);
     g_input_stream_read_async(client->input, client->chunk,
                               sizeof client->chunk, G_PRIORITY_DEFAULT,
                               client->io_cancel, on_bytes_read,
                               client_ref(client));
+    g_main_context_pop_thread_default(client->context);
+}
+
+/*
+ * A network connection that has not said who it is in time.  Holds a
+ * reference to the client, released when the source goes.
+ */
+static gboolean
+on_hello_timeout(gpointer user_data)
+{
+    Client *client = user_data;
+
+    g_clear_pointer(&client->hello_timer, g_source_unref);
+
+    if (client_is_unproven(client)) {
+        g_debug("ipc: a network connection said nothing that identified "
+                "it within %u ms; dropped",
+                client->server != NULL ? client->server->hello_timeout_ms
+                                       : 0);
+        client_close(client);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * How many connections are waiting to say who they are, and the one that
+ * has waited longest (the lowest id), or %NULL.
+ */
+static guint
+count_unproven(ClawtIpcServer *self, Client **oldest)
+{
+    guint count = 0;
+    guint i;
+
+    *oldest = NULL;
+
+    for (i = 0; i < self->clients->len; i++) {
+        Client *client = g_ptr_array_index(self->clients, i);
+
+        if (!client_is_unproven(client))
+            continue;
+
+        count++;
+
+        if (*oldest == NULL || client->id < (*oldest)->id)
+            *oldest = client;
+    }
+
+    return count;
 }
 
 /*
@@ -1522,7 +1647,10 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
     client->id = ++self->next_client_id;
     client->connection = g_object_ref(connection);
     client->pending = g_string_new(NULL);
-    client->inbound = g_string_new(NULL);
+    client->inbound = clawt_line_reader_new(CLAWT_IPC_MAX_FRAME_BYTES);
+    client->context = (self->context != NULL)
+        ? g_main_context_ref(self->context)
+        : g_main_context_ref_thread_default();
     client->io_cancel = g_cancellable_new();
     client->agent_id = g_strdup(agent_id);
 
@@ -1593,6 +1721,40 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
         if (socket != NULL && !clawt_ipc_socket_keepalive(socket, &local))
             g_warning("ipc: %s; a client that goes away may not be "
                       "noticed", local->message);
+    }
+
+    /*
+     * A network connection that has proved nothing is one of a bounded
+     * number, and has a deadline to prove something by (VENTURE #766).
+     *
+     * When the number is reached the connection that has waited longest
+     * is dropped to make room, rather than the new one refused: refusing
+     * would let anybody who can open sockets faster than they time out
+     * keep the operator's own client from ever getting in, while a real
+     * client says hello within one round trip and is out of the count
+     * long before a flood could reach it.
+     */
+    if (!client->authenticated) {
+        Client *oldest = NULL;
+        guint unproven = count_unproven(self, &oldest);
+
+        if (unproven >= self->max_unauthenticated && oldest != NULL) {
+            if (!self->warned_crowd) {
+                g_warning("ipc: %u network connections have not said who "
+                          "they are; dropping the oldest to admit the next",
+                          unproven);
+                self->warned_crowd = TRUE;
+            }
+
+            client_close(oldest);
+        } else if (unproven + 1 < self->max_unauthenticated / 2) {
+            self->warned_crowd = FALSE;
+        }
+
+        client->hello_timer = g_timeout_source_new(self->hello_timeout_ms);
+        g_source_set_callback(client->hello_timer, on_hello_timeout,
+                              client_ref(client), client_unref);
+        g_source_attach(client->hello_timer, client->context);
     }
 
     g_ptr_array_add(self->clients, client);
@@ -1979,6 +2141,14 @@ clawt_ipc_server_start(ClawtIpcServer *self, GError **error)
 
     if (!clear_stale_socket(self->socket_path, error))
         return FALSE;
+
+    /*
+     * Every connection's I/O runs here (VENTURE #767): the context the
+     * service accepts on, captured where it is started rather than at
+     * each call that happens to write.
+     */
+    if (self->context == NULL)
+        self->context = g_main_context_ref_thread_default();
 
     self->service = g_socket_service_new();
     address = g_unix_socket_address_new(self->socket_path);
@@ -2462,6 +2632,7 @@ clawt_ipc_server_finalize(GObject *object)
     g_free(self->tls_certificate);
     g_free(self->tls_key);
     g_clear_object(&self->devices);
+    g_clear_pointer(&self->context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_ipc_server_parent_class)->finalize(object);
 }
@@ -2497,6 +2668,8 @@ clawt_ipc_server_init(ClawtIpcServer *self)
 {
     self->clients = g_ptr_array_new_with_free_func(client_unref);
     self->write_timeout_ms = WRITE_TIMEOUT_MS;
+    self->hello_timeout_ms = HELLO_TIMEOUT_MS;
+    self->max_unauthenticated = MAX_UNAUTHENTICATED_CLIENTS;
     self->agent_sockets = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, agent_socket_free);
 }

@@ -28,6 +28,17 @@ void clawt_link_accept_identity(ClawtLink *self, const gchar *agent_id);
 #define KEEPALIVE_DEADLINE_SECONDS 120
 
 /*
+ * How long a connection may go without saying who it is (VENTURE #828).
+ *
+ * Keepalives reach identified links only, so a connection that never
+ * said hello used to be held in `pending` for as long as its peer kept
+ * the socket open -- and the link socket is bound into every bwrap box.
+ * A libreclaw child says hello in its first frame; thirty seconds is a
+ * loaded machine's worth of slack.
+ */
+#define PENDING_HELLO_MS (30 * 1000)
+
+/*
  * Where a reconnect stops being a reconnect.
  *
  * One connection displacing another is ordinary: an agent whose socket
@@ -93,6 +104,14 @@ struct _ClawtLinkServer {
      */
     const gchar    *replacing;
     GPtrArray      *pending;    /* ClawtLink*, not yet identified */
+
+    /*
+     * Each pending link's deadline (ClawtLink* -> GSource*, owned), on
+     * @context, removed with the link from @pending.
+     */
+    GHashTable     *pending_timers;
+    guint           hello_timeout_ms;
+    GMainContext   *context;
 
     ClawtLinkAuthFunc auth_func;
     gpointer          auth_data;
@@ -406,13 +425,27 @@ forget_evictions(ClawtLinkServer *self, const gchar *agent_id)
     g_hash_table_remove(self->evictions, agent_id);
 }
 
+/*
+ * Takes @link out of `pending`, with its deadline.  The deadline goes
+ * first: dropping the array's reference may finalize the link.
+ */
+static void
+pending_drop(ClawtLinkServer *self, ClawtLink *link)
+{
+    if (self->pending_timers != NULL)
+        g_hash_table_remove(self->pending_timers, link);
+
+    if (self->pending != NULL)
+        g_ptr_array_remove(self->pending, link);
+}
+
 static void
 on_link_closed(ClawtLink *link, gpointer user_data)
 {
     ClawtLinkServer *self = user_data;
     const gchar *agent_id = clawt_link_get_agent_id(link);
 
-    g_ptr_array_remove(self->pending, link);
+    pending_drop(self, link);
 
     if (agent_id == NULL)
         return;
@@ -497,8 +530,9 @@ on_link_hello(ClawtLink   *link,
 
     clawt_link_accept_identity(link, agent_id);
 
-    g_ptr_array_remove(self->pending, link);
+    /* Referenced by the table first, so dropping it from pending is safe. */
     g_hash_table_insert(self->links, g_strdup(agent_id), g_object_ref(link));
+    pending_drop(self, link);
 
     if (!clawt_link_send_welcome(link, &error)) {
         g_warning("link server: could not welcome '%s': %s",
@@ -509,6 +543,40 @@ on_link_hello(ClawtLink   *link,
 
     g_info("link server: agent '%s' connected", agent_id);
     g_signal_emit(self, signals[SIGNAL_LINK_ADDED], 0, agent_id);
+}
+
+static void
+pending_timer_free(gpointer data)
+{
+    GSource *timer = data;
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+}
+
+typedef struct {
+    ClawtLinkServer *server;   /* unowned: the timer goes before it does */
+    ClawtLink       *link;     /* unowned: held by `pending` meanwhile */
+} PendingDeadline;
+
+/* A connection that has not said who it is in time. */
+static gboolean
+on_pending_deadline(gpointer user_data)
+{
+    PendingDeadline *deadline = user_data;
+    ClawtLinkServer *self = deadline->server;
+    g_autoptr(ClawtLink) link = g_object_ref(deadline->link);
+
+    g_hash_table_remove(self->pending_timers, link);
+
+    g_info("link server: a connection said nothing that identified it "
+           "within %u ms; closed", self->hello_timeout_ms);
+    clawt_link_close(link, "no hello");
+
+    /* A close that did not reach on_link_closed() still frees the slot. */
+    pending_drop(self, link);
+
+    return G_SOURCE_REMOVE;
 }
 
 static gboolean
@@ -550,6 +618,17 @@ on_incoming(GSocketService    *service,
      * its first frame arrives.
      */
     g_ptr_array_add(self->pending, link);
+
+    {
+        PendingDeadline *deadline = g_new0(PendingDeadline, 1);
+        GSource *timer = g_timeout_source_new(self->hello_timeout_ms);
+
+        deadline->server = self;
+        deadline->link = link;
+        g_source_set_callback(timer, on_pending_deadline, deadline, g_free);
+        g_source_attach(timer, self->context);
+        g_hash_table_insert(self->pending_timers, link, timer);
+    }
 
     clawt_link_start(link);
 
@@ -707,6 +786,10 @@ clawt_link_server_start(ClawtLinkServer *self, GError **error)
         return FALSE;
     }
 
+    /* Where the pending deadlines run: the context the service accepts on. */
+    if (self->context == NULL)
+        self->context = g_main_context_ref_thread_default();
+
     g_signal_connect(self->service, "incoming", G_CALLBACK(on_incoming), self);
     g_socket_service_start(self->service);
 
@@ -762,10 +845,19 @@ clawt_link_server_stop(ClawtLinkServer *self)
         clawt_link_close(g_ptr_array_index(self->pending, i), NULL);
 
     g_hash_table_remove_all(self->links);
+    g_hash_table_remove_all(self->pending_timers);
     g_ptr_array_set_size(self->pending, 0);
 
     if (self->socket_path != NULL)
         g_unlink(self->socket_path);
+}
+
+void
+clawt_link_server_set_hello_timeout(ClawtLinkServer *self, guint timeout_ms)
+{
+    g_return_if_fail(CLAWT_IS_LINK_SERVER(self));
+
+    self->hello_timeout_ms = (timeout_ms > 0) ? timeout_ms : PENDING_HELLO_MS;
 }
 
 void
@@ -856,7 +948,9 @@ clawt_link_server_dispose(GObject *object)
 
     g_clear_pointer(&self->links, g_hash_table_unref);
     g_clear_pointer(&self->evictions, g_hash_table_unref);
+    g_clear_pointer(&self->pending_timers, g_hash_table_unref);
     g_clear_pointer(&self->pending, g_ptr_array_unref);
+    g_clear_pointer(&self->context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_link_server_parent_class)->dispose(object);
 }
@@ -1102,4 +1196,8 @@ clawt_link_server_init(ClawtLinkServer *self)
     self->evictions = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, g_free);
     self->pending = g_ptr_array_new_with_free_func(g_object_unref);
+    self->pending_timers = g_hash_table_new_full(g_direct_hash,
+                                                 g_direct_equal, NULL,
+                                                 pending_timer_free);
+    self->hello_timeout_ms = PENDING_HELLO_MS;
 }
