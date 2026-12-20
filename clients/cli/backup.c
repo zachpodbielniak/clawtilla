@@ -20,7 +20,10 @@ clawt_cli_backup(gint argc, gchar **argv)
 			"  clawtilla backup create ~/.clawtilla ~/fleet.clawt\n"
 			"  clawtilla backup preview ~/fleet.clawt\n"
 			"  clawtilla backup restore ~/fleet.clawt ~/restored-fleet\n"
-			"Includes fleet config.yaml; excludes generated configs, credentials, secrets, tokens, sessions, .git, .env, .ssh and .mcp.json.\n"
+			"Includes the fleet config.yaml. Excludes, at any depth: secrets, credentials,\n"
+			"  token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json;\n"
+			"  and by path: agents/<id>/config.yaml (generated), mailserver/,\n"
+			"  broker/keys/, agents/<id>/login/.\n"
 			"256 MiB archive / 64 MiB file limits; symlinks refused. See docs/maintenance.org.\n");
 		return 0;
 	}
