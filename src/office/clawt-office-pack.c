@@ -188,6 +188,84 @@ is_level_path(const gchar *relative)
            g_str_has_suffix(relative, ".rprefab");
 }
 
+/* One level or prefab file, read and checked; @path names it in errors. */
+static gboolean
+level_file_check(const gchar *path, GError **error)
+{
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) local = NULL;
+    gsize length = 0;
+    GStatBuf st;
+
+    if (g_stat(path, &st) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "%s cannot be read, so it cannot be checked for scripts: %s",
+                    path, g_strerror(errno));
+        return FALSE;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size > CLAWT_OFFICE_PACK_MAX_TEXT) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is not a regular file of at most %d bytes, so it cannot "
+                    "be checked for scripts", path, CLAWT_OFFICE_PACK_MAX_TEXT);
+        return FALSE;
+    }
+    if (!g_file_get_contents(path, &contents, &length, &local)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "%s cannot be read, so it cannot be checked for scripts: %s",
+                    path, local->message);
+        return FALSE;
+    }
+    if (!clawt_office_level_check(contents, (gssize)length, &local)) {
+        g_set_error(error, CLAWT_ERROR, local->code, "%s: %s", path, local->message);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Every level and prefab under @dir, links to directories not followed. */
+static gboolean
+levels_check_tree(const gchar *dir_path, guint depth, GError **error)
+{
+    g_autoptr(GDir) dir = NULL;
+    const gchar *name;
+
+    /* the same bound copy_tree() puts on a pack */
+    if (depth > 8) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is nested too deeply to be a world pack", dir_path);
+        return FALSE;
+    }
+    dir = g_dir_open(dir_path, 0, error);
+    if (dir == NULL)
+        return FALSE;
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = g_build_filename(dir_path, name, NULL);
+        GStatBuf st;
+
+        if (g_lstat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!levels_check_tree(path, depth + 1, error))
+                return FALSE;
+        } else if (is_level_path(name) && !level_file_check(path, error)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+gboolean
+clawt_office_pack_check_levels(const gchar  *pack,
+                               const gchar  *level,
+                               GError      **error)
+{
+    g_return_val_if_fail(pack != NULL, FALSE);
+
+    if (level != NULL && !level_file_check(level, error))
+        return FALSE;
+    return levels_check_tree(pack, 0, error);
+}
+
 /* ── Forking ─────────────────────────────────────────────────────── */
 
 static gboolean

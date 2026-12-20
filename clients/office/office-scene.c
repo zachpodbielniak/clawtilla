@@ -726,11 +726,25 @@ clawt_office_scene_load_world(ClawtOfficeScene  *self,
         g_autofree gchar *path = g_build_filename(pack_dir, level, NULL);
         g_autoptr(GError) why = NULL;
 
-        self->world3d = lrg_world3d_new();
-        self->level = lrg_level_load_world3d(path, self->world3d, &why);
+        /*
+         * A level, and every prefab it could instantiate, is pack content
+         * an office agent may write -- and libregnum's scripting opens
+         * whatever native object a `scripts:` entry names, as the
+         * operator.  The daemon refuses one written through the pack
+         * tools; this is the door every pack file passes, however it got
+         * there (VENTURE #907).  Refused like a broken level: the 3D view
+         * goes, the office stays.
+         */
+        if (!clawt_office_pack_check_levels(pack_dir, path, &why)) {
+            g_warning("office: the 3D level was refused: %s", why->message);
+        } else {
+            self->world3d = lrg_world3d_new();
+            self->level = lrg_level_load_world3d(path, self->world3d, &why);
+        }
         if (self->level == NULL) {
             /* a broken level costs the 3D view, never the office */
-            g_warning("office: the 3D level did not load: %s", why->message);
+            if (self->world3d != NULL)
+                g_warning("office: the 3D level did not load: %s", why->message);
             g_clear_object(&self->world3d);
         } else {
             g_autofree gchar *level_dir = g_path_get_dirname(path);
