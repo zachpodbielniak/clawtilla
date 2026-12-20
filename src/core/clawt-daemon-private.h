@@ -4282,6 +4282,21 @@ clawt_daemon_handle_design(
 );
 
 /**
+ * clawt_daemon_keep_draft: (skip)
+ * @drafts: (element-type utf8 GObject): a table of kept drafts, keyed by id
+ * @id: the draft's id
+ * @draft: (transfer none): the designer or synthesizer holding it
+ * @max: how many may be kept
+ *
+ * Keeps @draft under @id, dropping the oldest kept draft first when the
+ * table is full.  design.commit and teach.commit read what is kept.
+ */
+void clawt_daemon_keep_draft(GHashTable  *drafts,
+                             const gchar *id,
+                             GObject     *draft,
+                             guint        max);
+
+/**
  * clawt_daemon_ai_test_set_provider: (skip)
  * @provider: (nullable) (transfer none): the provider to use, or %NULL
  *   to go back to building one from the request or `ai_assist`

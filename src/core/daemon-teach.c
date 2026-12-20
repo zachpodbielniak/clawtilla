@@ -57,6 +57,32 @@ teach_directory(ClawtDaemon *self, const gchar *id)
 }
 
 /*
+ * How many recordings are kept on disk.
+ *
+ * The cap counted only the recorders in memory, which a restart empties,
+ * so keystroke traces accumulated without bound across restarts
+ * (VENTURE #907).  The directories are what is kept; they are counted.
+ */
+static guint
+recordings_on_disk(ClawtDaemon *self)
+{
+    g_autofree gchar *root = teach_root(self);
+    g_autoptr(GDir) dir = (root != NULL) ? g_dir_open(root, 0, NULL) : NULL;
+    const gchar *entry;
+    guint count = 0;
+
+    while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *path = g_build_filename(root, entry, NULL);
+
+        if (clawt_is_valid_id(entry) &&
+            g_file_test(path, G_FILE_TEST_IS_DIR))
+            count++;
+    }
+
+    return count;
+}
+
+/*
  * The recording an agent is being watched by, if any.
  *
  * Walked rather than kept in a second map keyed by agent: a recording
@@ -159,11 +185,21 @@ clawt_daemon_teach_teardown(ClawtDaemon *self)
 
 /* ── Rendering ───────────────────────────────────────────────────── */
 
-static void
-add_trace_object(JsonBuilder *builder, ClawtTeachTrace *trace,
-                 gboolean active, gboolean with_steps)
+/*
+ * A live recorder's trace is read through
+ * clawt_teach_recorder_dup_trace_json(), under its lock: a
+ * demonstration's drain appends steps on a worker, and walking the step
+ * array here while that reallocated it read freed memory (VENTURE #870).
+ */
+static JsonNode *
+recorder_trace_json(ClawtTeachRecorder *recorder, gboolean with_steps)
 {
-    g_autoptr(JsonNode) node = clawt_teach_trace_to_json(trace, with_steps);
+    return clawt_teach_recorder_dup_trace_json(recorder, with_steps);
+}
+
+static void
+add_trace_node(JsonBuilder *builder, JsonNode *node, gboolean active)
+{
     JsonObject *object = json_node_get_object(node);
     GList *members = json_object_get_members(object);
     GList *l;
@@ -204,12 +240,29 @@ recorder_job_free(RecorderJob *job)
 }
 
 static void
+add_trace_object(JsonBuilder *builder, ClawtTeachTrace *trace,
+                 gboolean active, gboolean with_steps)
+{
+    g_autoptr(JsonNode) node = clawt_teach_trace_to_json(trace, with_steps);
+
+    add_trace_node(builder, node, active);
+}
+
+static void
+add_recorder_object(JsonBuilder *builder, ClawtTeachRecorder *recorder,
+                    gboolean with_steps)
+{
+    g_autoptr(JsonNode) node = recorder_trace_json(recorder, with_steps);
+
+    add_trace_node(builder, node, clawt_teach_recorder_is_active(recorder));
+}
+
+static void
 answer_with_trace(RecorderJob *job)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
 
-    add_trace_object(builder, clawt_teach_recorder_get_trace(job->recorder),
-                     clawt_teach_recorder_is_active(job->recorder), FALSE);
+    add_recorder_object(builder, job->recorder, FALSE);
 
     clawt_ipc_pending_respond(
         job->pending,
@@ -331,21 +384,10 @@ on_synthesised(GObject *source, GAsyncResult *result, gpointer user_data)
      * reviewed, which is the one thing a preview exists to prevent --
      * the same reason design.commit keeps its designer.
      */
-    if (g_hash_table_size(job->daemon->teach_drafts) >=
-        MAX_TEACH_RECORDINGS) {
-        GHashTableIter iter;
-        gpointer oldest = NULL;
-
-        g_hash_table_iter_init(&iter, job->daemon->teach_drafts);
-
-        if (g_hash_table_iter_next(&iter, &oldest, NULL))
-            g_hash_table_remove(job->daemon->teach_drafts, oldest);
-    }
-
     draft = clawt_skill_synthesizer_get_draft(job->synthesizer);
 
-    g_hash_table_insert(job->daemon->teach_drafts, g_strdup(job->id),
-                        g_object_ref(job->synthesizer));
+    clawt_daemon_keep_draft(job->daemon->teach_drafts, job->id,
+                            G_OBJECT(job->synthesizer), MAX_TEACH_RECORDINGS);
 
     json_builder_begin_object(builder);
     clawt_daemon_add_string_member(builder, "id", job->id);
@@ -418,9 +460,7 @@ add_recordings(ClawtDaemon *self, JsonBuilder *builder)
          * was not being captured while it was.
          */
         if (recorder != NULL)
-            add_trace_object(builder,
-                             clawt_teach_recorder_get_trace(recorder),
-                             clawt_teach_recorder_is_active(recorder), FALSE);
+            add_recorder_object(builder, recorder, FALSE);
         else
             add_trace_object(builder, trace, FALSE, FALSE);
     }
@@ -485,8 +525,8 @@ clawt_daemon_handle_teach(
                                        "that agent is already being "
                                        "recorded");
 
-        if (g_hash_table_size(self->teach_recorders) >=
-            MAX_TEACH_RECORDINGS)
+        if (MAX(g_hash_table_size(self->teach_recorders),
+                recordings_on_disk(self)) >= MAX_TEACH_RECORDINGS)
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_LOOP_LIMIT,
                 "there are too many recordings kept; remove some with "
@@ -663,9 +703,7 @@ clawt_daemon_handle_teach(
                    ? g_hash_table_lookup(self->teach_recorders, id) : NULL;
 
         if (recorder != NULL) {
-            add_trace_object(builder,
-                             clawt_teach_recorder_get_trace(recorder),
-                             clawt_teach_recorder_is_active(recorder), TRUE);
+            add_recorder_object(builder, recorder, TRUE);
 
             return clawt_ipc_response_new(request,
                                           json_builder_get_root(builder));
@@ -700,6 +738,17 @@ clawt_daemon_handle_teach(
             return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                        "that recording is still running; "
                                        "stop it first");
+
+        /*
+         * Nor while it is stopping: the stop's worker writes trace.json
+         * as its last act, and a directory removed under it was made
+         * again a moment later, holding the trace somebody had just
+         * deleted (VENTURE #907).
+         */
+        if (recorder != NULL && clawt_teach_recorder_is_stopping(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still stopping; "
+                                       "try again in a moment");
 
         g_hash_table_remove(self->teach_recorders, id);
         g_hash_table_remove(self->teach_drafts, id);
@@ -743,10 +792,19 @@ clawt_daemon_handle_teach(
                                        "that recording is still running; "
                                        "stop it first");
 
-        if (recorder != NULL)
-            trace = clawt_teach_trace_ref(
-                clawt_teach_recorder_get_trace(recorder));
-        else if (directory != NULL)
+        /*
+         * A copy taken under the recorder's lock, so a drain still
+         * finishing on a worker cannot change the trace under the
+         * synthesis that renders it.
+         */
+        if (recorder != NULL) {
+            g_autoptr(JsonNode) node = recorder_trace_json(recorder, TRUE);
+
+            trace = clawt_teach_trace_from_json(node, &error);
+
+            if (trace != NULL)
+                clawt_teach_trace_set_directory(trace, directory);
+        } else if (directory != NULL)
             trace = clawt_teach_trace_load(directory, &error);
 
         if (trace == NULL)

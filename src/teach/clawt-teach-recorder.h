@@ -91,12 +91,52 @@ const gchar *clawt_teach_recorder_get_id(ClawtTeachRecorder *self);
 ClawtTeachTrace *clawt_teach_recorder_get_trace(ClawtTeachRecorder *self);
 
 /**
+ * clawt_teach_recorder_dup_trace_json:
+ * @self: a #ClawtTeachRecorder
+ * @with_steps: whether to include every step
+ *
+ * The trace as JSON, taken under the recorder's lock.
+ *
+ * A demonstration's steps are appended on a worker, and reallocating the
+ * step array while clawt_teach_trace_to_json() walked it on the daemon's
+ * thread read freed memory.  Anything that reads a live recording's
+ * trace reads it through here, never through
+ * clawt_teach_recorder_get_trace().
+ *
+ * Returns: (transfer full): the trace as clawt_teach_trace_to_json()
+ *   would write it
+ */
+JsonNode *clawt_teach_recorder_dup_trace_json(ClawtTeachRecorder *self,
+                                              gboolean            with_steps);
+
+/**
+ * clawt_teach_recorder_set_stop_reason:
+ * @self: a #ClawtTeachRecorder
+ * @reason: (nullable): why the recording ended
+ *
+ * Sets the trace's stop reason under the recorder's lock: a backend
+ * reporting why it ended and the stop that ends it can run at once, and
+ * two unlocked replacements of one string free it twice.
+ */
+void clawt_teach_recorder_set_stop_reason(ClawtTeachRecorder *self,
+                                          const gchar        *reason);
+
+/**
  * clawt_teach_recorder_is_active:
  * @self: a #ClawtTeachRecorder
  *
  * Returns: %TRUE while it is capturing
  */
 gboolean clawt_teach_recorder_is_active(ClawtTeachRecorder *self);
+
+/**
+ * clawt_teach_recorder_is_stopping:
+ * @self: a #ClawtTeachRecorder
+ *
+ * Returns: %TRUE from clawt_teach_recorder_stop_async() until its
+ *   clawt_teach_recorder_stop_finish(): the trace is still being written
+ */
+gboolean clawt_teach_recorder_is_stopping(ClawtTeachRecorder *self);
 
 /**
  * clawt_teach_recorder_set_limits:

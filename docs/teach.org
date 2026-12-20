@@ -138,6 +138,10 @@ slice out of the middle is not.  What was refused is counted and
 reported, in the listing and in the trace -- a silently truncated
 demonstration teaches half a task and reads as a whole one.
 
+At most 32 recordings are kept, counted from the directories under =<state_dir>/teach/= rather than from the recorders in memory: a restart empties memory, and the count that did not survive it let keystroke traces pile up without bound (VENTURE #907).  ~teach rm~ is refused while a recording is still stopping, because the stop's last act is writing =trace.json= and would make the directory again.
+
+A demonstration is drained on a timer, one drain at a time: a tick that finds the previous drain still waiting on the compositor or the guest is skipped, as is any tick once a stop is under way (VENTURE #869).  A drain appends its steps on a worker, so a live trace is read for ~teach.show~ and ~teach.list~ through ~clawt_teach_recorder_dup_trace_json()~, under the recorder's lock (VENTURE #870).  A stop's round trip to the backend runs on a worker; leaving the Screen tab's watch and announcing the stop happen back on the daemon's context, because the observer is not thread-safe (VENTURE #852).
+
 Pointer motion is never a step.  A single drag is hundreds of motion
 events even after the compositor has coalesced them, and a trace made
 mostly of them would spend its whole budget on the mouse travelling and

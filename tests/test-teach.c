@@ -130,6 +130,109 @@ test_lost_recorder_init(TestLostRecorder *self)
     (void)self;
 }
 
+/*
+ * The subclass whose drain the test holds: it counts the drains that
+ * began, appends steps from the worker it runs on, and waits until the
+ * test lets it go.  Its stop says which thread the backend's stop ran on.
+ */
+#define TEST_TYPE_HELD_RECORDER (test_held_recorder_get_type())
+
+G_DECLARE_FINAL_TYPE(TestHeldRecorder, test_held_recorder,
+                     TEST, HELD_RECORDER, ClawtTeachRecorder)
+
+struct _TestHeldRecorder {
+    ClawtTeachRecorder parent_instance;
+    GMutex   mutex;
+    GCond    cond;
+    gboolean held;          /* drains wait while this is set */
+    guint    drains;        /* drains that began */
+    guint    steps;         /* steps each drain appends */
+};
+
+G_DEFINE_FINAL_TYPE(TestHeldRecorder, test_held_recorder,
+                    CLAWT_TYPE_TEACH_RECORDER)
+
+static gboolean
+held_start(ClawtTeachRecorder *self, GError **error)
+{
+    (void)self;
+    (void)error;
+
+    return TRUE;
+}
+
+static gboolean
+held_stop(ClawtTeachRecorder *self, GError **error)
+{
+    (void)self;
+    (void)error;
+
+    return TRUE;
+}
+
+static gboolean
+held_drain(ClawtTeachRecorder *recorder, GError **error)
+{
+    TestHeldRecorder *self = TEST_HELD_RECORDER(recorder);
+    guint i;
+
+    (void)error;
+
+    g_mutex_lock(&self->mutex);
+    self->drains++;
+    g_cond_broadcast(&self->cond);
+
+    while (self->held)
+        g_cond_wait(&self->cond, &self->mutex);
+
+    g_mutex_unlock(&self->mutex);
+
+    for (i = 0; i < self->steps; i++)
+        clawt_teach_recorder_note_step(
+            recorder, clawt_teach_step_new(CLAWT_TEACH_STEP_KEY, "Key a"));
+
+    return TRUE;
+}
+
+static void
+test_held_recorder_finalize(GObject *object)
+{
+    TestHeldRecorder *self = TEST_HELD_RECORDER(object);
+
+    g_mutex_clear(&self->mutex);
+    g_cond_clear(&self->cond);
+
+    G_OBJECT_CLASS(test_held_recorder_parent_class)->finalize(object);
+}
+
+static void
+test_held_recorder_class_init(TestHeldRecorderClass *klass)
+{
+    ClawtTeachRecorderClass *recorder_class =
+        CLAWT_TEACH_RECORDER_CLASS(klass);
+
+    G_OBJECT_CLASS(klass)->finalize = test_held_recorder_finalize;
+    recorder_class->start = held_start;
+    recorder_class->stop = held_stop;
+    recorder_class->drain = held_drain;
+}
+
+static void
+test_held_recorder_init(TestHeldRecorder *self)
+{
+    g_mutex_init(&self->mutex);
+    g_cond_init(&self->cond);
+}
+
+static void
+held_release(TestHeldRecorder *self)
+{
+    g_mutex_lock(&self->mutex);
+    self->held = FALSE;
+    g_cond_broadcast(&self->cond);
+    g_mutex_unlock(&self->mutex);
+}
+
 static ClawtTeachRecorder *
 make_recorder(GType type, const gchar *id, ClawtTeachSource source)
 {
@@ -1301,6 +1404,186 @@ test_a_reply_has_room_for_a_skill(void)
     g_assert_cmpint(provider->last_max_tokens, >, 100);
 }
 
+/* ── Threads, drains and the lock ────────────────────────────────── */
+
+static gboolean
+on_flag_timeout(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* Iterates the thread-default until *@done or @seconds have passed. */
+static void
+spin(gboolean *done, guint seconds)
+{
+    gboolean expired = FALSE;
+    GSource *timer = g_timeout_source_new_seconds(seconds);
+
+    g_source_set_callback(timer, on_flag_timeout, &expired, NULL);
+    g_source_attach(timer, g_main_context_get_thread_default());
+
+    while ((done == NULL || !*done) && !expired)
+        g_main_context_iteration(g_main_context_get_thread_default(), TRUE);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+}
+
+typedef struct {
+    gboolean  done;
+    gboolean  ok;
+    GThread  *stopped_on;
+} StopWait;
+
+static void
+on_held_stopped(ClawtTeachRecorder *recorder, const gchar *reason,
+                gpointer data)
+{
+    StopWait *wait = data;
+
+    (void)recorder;
+    (void)reason;
+
+    wait->stopped_on = g_thread_self();
+}
+
+static void
+on_held_stop_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    StopWait *wait = data;
+
+    wait->ok = clawt_teach_recorder_stop_finish(CLAWT_TEACH_RECORDER(source),
+                                                result, NULL);
+    wait->done = TRUE;
+}
+
+/*
+ * An asynchronous stop finishes on the recorder's own thread
+ * (VENTURE #852).  The backend's stop is a round trip and runs on a
+ * worker; leaving the observer's watch and emitting ::stopped did too,
+ * and #ClawtObserver has no lock -- the unsubscribe freed the watch
+ * under the daemon's own timer and capture callbacks.
+ */
+static void
+test_an_async_stop_finishes_on_the_owner(void)
+{
+    g_autoptr(ClawtTeachRecorder) recorder =
+        make_recorder(TEST_TYPE_HELD_RECORDER, "owner-stop",
+                      CLAWT_TEACH_SOURCE_HOST_DEMO);
+    g_autoptr(GError) error = NULL;
+    StopWait wait = { FALSE, FALSE, NULL };
+
+    g_assert_true(clawt_teach_recorder_start(recorder, &error));
+    g_assert_no_error(error);
+
+    g_signal_connect(recorder, "stopped", G_CALLBACK(on_held_stopped),
+                     &wait);
+
+    clawt_teach_recorder_stop_async(recorder, "you stopped it",
+                                    on_held_stop_done, &wait);
+
+    /* Stopping until the caller has its answer (VENTURE #907 item 16). */
+    g_assert_true(clawt_teach_recorder_is_stopping(recorder));
+
+    spin(&wait.done, 20);
+
+    g_assert_true(wait.done);
+    g_assert_true(wait.ok);
+    g_assert_true(wait.stopped_on == g_thread_self());
+    g_assert_false(clawt_teach_recorder_is_stopping(recorder));
+    g_assert_false(clawt_teach_recorder_is_active(recorder));
+}
+
+/*
+ * One scheduled drain at a time (VENTURE #869).  The poll fires every
+ * second here; a drain held for three of them must not be joined by
+ * two more, each a blocked worker in the shared pool, appending its
+ * batch out of order with the first.
+ */
+/* clawt-test: serial /teach/one-drain-at-a-time */
+static void
+test_one_drain_at_a_time(void)
+{
+    g_autoptr(ClawtTeachRecorder) recorder =
+        make_recorder(TEST_TYPE_HELD_RECORDER, "one-drain",
+                      CLAWT_TEACH_SOURCE_HOST_DEMO);
+    TestHeldRecorder *held = TEST_HELD_RECORDER(recorder);
+    g_autoptr(GError) error = NULL;
+    StopWait wait = { FALSE, FALSE, NULL };
+    guint drains;
+
+    held->held = TRUE;
+    clawt_teach_recorder_set_poll_interval(recorder, 1);
+
+    g_assert_true(clawt_teach_recorder_start(recorder, &error));
+    g_assert_no_error(error);
+
+    spin(NULL, 4);
+
+    g_mutex_lock(&held->mutex);
+    drains = held->drains;
+    g_mutex_unlock(&held->mutex);
+
+    held_release(held);
+
+    g_assert_cmpuint(drains, ==, 1);
+
+    clawt_teach_recorder_stop_async(recorder, "done", on_held_stop_done,
+                                    &wait);
+    spin(&wait.done, 20);
+    g_assert_true(wait.done);
+}
+
+/*
+ * A live trace is read under the recorder's lock (VENTURE #870).  A
+ * drain appends on a worker while the daemon renders teach.show; with
+ * the step array reallocated under an unlocked walk, ASan reports a
+ * heap-use-after-free here and a release build reads garbage or dies.
+ */
+static void
+test_a_live_trace_is_read_under_the_lock(void)
+{
+    g_autoptr(ClawtTeachRecorder) recorder =
+        make_recorder(TEST_TYPE_HELD_RECORDER, "live-read",
+                      CLAWT_TEACH_SOURCE_HOST_DEMO);
+    TestHeldRecorder *held = TEST_HELD_RECORDER(recorder);
+    g_autoptr(GError) error = NULL;
+    StopWait wait = { FALSE, FALSE, NULL };
+    guint reads = 0;
+
+    held->steps = 20000;
+    clawt_teach_recorder_set_limits(recorder, 0, 1000000);
+    clawt_teach_recorder_set_poll_interval(recorder, 1);
+
+    g_assert_true(clawt_teach_recorder_start(recorder, &error));
+    g_assert_no_error(error);
+
+    /* Read while the first drain appends, until it has finished. */
+    for (;;) {
+        g_autoptr(JsonNode) node =
+            clawt_teach_recorder_dup_trace_json(recorder, TRUE);
+        JsonObject *object = json_node_get_object(node);
+        guint length = json_array_get_length(
+            json_object_get_array_member(object, "steps"));
+
+        reads++;
+
+        if (length >= held->steps)
+            break;
+
+        g_main_context_iteration(g_main_context_get_thread_default(),
+                                 FALSE);
+    }
+
+    g_assert_cmpuint(reads, >, 0);
+
+    clawt_teach_recorder_stop_async(recorder, "done", on_held_stop_done,
+                                    &wait);
+    spin(&wait.done, 20);
+    g_assert_true(wait.done);
+}
+
 /*
  * No provider is a message naming the setting, not a crash and not a
  * silent nothing.
@@ -1409,6 +1692,11 @@ main(int argc, char *argv[])
     g_test_add_func("/teach/no-shell", test_the_synthesizer_has_no_shell);
     g_test_add_func("/teach/no-provider", test_no_provider_says_what_to_set);
     g_test_add_func("/teach/reply-budget", test_a_reply_has_room_for_a_skill);
+    g_test_add_func("/teach/async-stop-on-owner",
+                    test_an_async_stop_finishes_on_the_owner);
+    g_test_add_func("/teach/one-drain-at-a-time", test_one_drain_at_a_time);
+    g_test_add_func("/teach/live-trace-under-lock",
+                    test_a_live_trace_is_read_under_the_lock);
     g_test_add_func("/teach/rendering-caveat",
                     test_the_trace_rendering_carries_the_caveat);
 

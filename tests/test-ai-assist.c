@@ -257,6 +257,72 @@ test_synthesize_stays_on_the_daemon_context(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * The recordings cap counts what is kept on disk (VENTURE #907 item 16).
+ * It counted the recorders in memory, which a restart empties, so
+ * keystroke traces piled up across restarts with no bound at all.
+ */
+static void
+test_the_recordings_cap_counts_the_disk(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *payload = json_object_new();
+    JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+    guint i;
+
+    fixture_setup(&fixture);
+
+    for (i = 0; i < 32; i++) {
+        g_autofree gchar *name = g_strdup_printf("old%02u", i);
+        g_autofree gchar *path = g_build_filename(fixture.dir, "state",
+                                                  "teach", name, NULL);
+
+        g_assert_cmpint(g_mkdir_with_parents(path, 0700), ==, 0);
+    }
+
+    json_object_set_string_member(payload, "agent", "kudu");
+    json_node_take_object(node, payload);
+    reply = clawt_client_request(fixture.client, "teach.start", node,
+                                 &error);
+
+    g_assert_null(reply);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A full table of kept drafts drops the oldest (VENTURE #907 item 17).
+ * Both design.agent and teach.synthesize dropped whichever entry a hash
+ * iteration reached first, which is no order at all.
+ */
+static void
+test_a_full_table_drops_the_oldest_draft(void)
+{
+    g_autoptr(GHashTable) drafts = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_object_unref);
+    guint i;
+
+    for (i = 0; i < 40; i++) {
+        g_autofree gchar *id = g_strdup_printf("draft-%02u", i);
+        g_autoptr(GObject) draft = g_object_new(G_TYPE_OBJECT, NULL);
+
+        clawt_daemon_keep_draft(drafts, id, draft, 8);
+        g_assert_cmpuint(g_hash_table_size(drafts), <=, 8);
+
+        /* The eight most recent are the eight kept. */
+        if (i >= 8) {
+            g_autofree gchar *gone = g_strdup_printf("draft-%02u", i - 8);
+            g_autofree gchar *kept = g_strdup_printf("draft-%02u", i - 7);
+
+            g_assert_false(g_hash_table_contains(drafts, gone));
+            g_assert_true(g_hash_table_contains(drafts, kept));
+        }
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -266,6 +332,11 @@ main(int argc, char *argv[])
                     test_design_agent_answers_later);
     g_test_add_func("/ai-assist/synthesize-stays-on-the-daemon-context",
                     test_synthesize_stays_on_the_daemon_context);
+
+    g_test_add_func("/teach-daemon/recordings-cap-counts-the-disk",
+                    test_the_recordings_cap_counts_the_disk);
+    g_test_add_func("/design-daemon/full-table-drops-the-oldest",
+                    test_a_full_table_drops_the_oldest_draft);
 
     return g_test_run();
 }

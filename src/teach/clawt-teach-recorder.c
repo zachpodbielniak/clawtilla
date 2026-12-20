@@ -23,6 +23,16 @@ typedef struct {
     gboolean         stopping;
 
     /*
+     * A scheduled drain is on a worker.  The poll ticks every couple of
+     * seconds and a drain is a round trip to a compositor or an ssh
+     * login with a fifteen-second timeout, so without this a stuck
+     * backend gathered a new blocked worker per tick in the shared GTask
+     * pool, and overlapping drains appended their batches out of order
+     * (VENTURE #869).  Read and written on the owner thread only.
+     */
+    gboolean         draining;
+
+    /*
      * The context every source here is attached to, and every async
      * answer arrives on.
      *
@@ -143,6 +153,47 @@ clawt_teach_recorder_is_active(ClawtTeachRecorder *self)
     g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
 
     return PRIV(self)->active;
+}
+
+gboolean
+clawt_teach_recorder_is_stopping(ClawtTeachRecorder *self)
+{
+    g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
+
+    return PRIV(self)->stopping;
+}
+
+JsonNode *
+clawt_teach_recorder_dup_trace_json(ClawtTeachRecorder *self,
+                                    gboolean            with_steps)
+{
+    ClawtTeachRecorderPrivate *priv;
+    JsonNode *node;
+
+    g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), NULL);
+
+    priv = PRIV(self);
+
+    g_mutex_lock(&priv->lock);
+    node = clawt_teach_trace_to_json(priv->trace, with_steps);
+    g_mutex_unlock(&priv->lock);
+
+    return node;
+}
+
+void
+clawt_teach_recorder_set_stop_reason(ClawtTeachRecorder *self,
+                                     const gchar        *reason)
+{
+    ClawtTeachRecorderPrivate *priv;
+
+    g_return_if_fail(CLAWT_IS_TEACH_RECORDER(self));
+
+    priv = PRIV(self);
+
+    g_mutex_lock(&priv->lock);
+    clawt_teach_trace_set_stop_reason(priv->trace, reason);
+    g_mutex_unlock(&priv->lock);
 }
 
 void
@@ -431,6 +482,8 @@ on_poll_done(GObject *source, GAsyncResult *result, gpointer user_data)
 
     (void)user_data;
 
+    PRIV(source)->draining = FALSE;
+
     if (!g_task_propagate_boolean(G_TASK(result), &error) && error != NULL)
         g_debug("teach: a scheduled drain failed: %s", error->message);
 }
@@ -446,6 +499,15 @@ on_poll(gpointer user_data)
     if (!PRIV(self)->active)
         return G_SOURCE_REMOVE;
 
+    /*
+     * One drain at a time, and none once a stop is under way: the stop
+     * takes the last batch itself, and a drain beside it would ask the
+     * backend for events at the moment it is being told to end.
+     */
+    if (PRIV(self)->draining || PRIV(self)->stopping)
+        return G_SOURCE_CONTINUE;
+
+    PRIV(self)->draining = TRUE;
     drain_async(self, on_poll_done, NULL);
 
     return G_SOURCE_CONTINUE;
@@ -539,24 +601,29 @@ clawt_teach_recorder_start(ClawtTeachRecorder *self, GError **error)
      * recording was running and what its caveats were, rather than an
      * empty directory somebody has to guess about.
      */
+    g_mutex_lock(&priv->lock);
     clawt_teach_trace_save(priv->trace, NULL);
+    g_mutex_unlock(&priv->lock);
 
     return TRUE;
 }
 
-gboolean
-clawt_teach_recorder_stop(ClawtTeachRecorder  *self,
-                          const gchar         *reason,
-                          GError             **error)
+/*
+ * The half of a stop that may run anywhere: the backend's stop, which is
+ * a round trip, and the trace's ending, under the lock because a drain's
+ * steps are appended on a worker too.
+ */
+static gboolean
+stop_backend(ClawtTeachRecorder  *self,
+             const gchar         *reason,
+             gboolean            *ended,
+             GError             **error)
 {
-    ClawtTeachRecorderPrivate *priv;
-    ClawtTeachRecorderClass *klass;
+    ClawtTeachRecorderPrivate *priv = PRIV(self);
+    ClawtTeachRecorderClass *klass = CLAWT_TEACH_RECORDER_GET_CLASS(self);
     gboolean ok;
 
-    g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
-
-    priv = PRIV(self);
-    klass = CLAWT_TEACH_RECORDER_GET_CLASS(self);
+    *ended = FALSE;
 
     if (!priv->active) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
@@ -577,7 +644,30 @@ clawt_teach_recorder_stop(ClawtTeachRecorder  *self,
      * captured is written.
      */
     priv->active = FALSE;
+    *ended = TRUE;
     clear_timers(self);
+
+    g_mutex_lock(&priv->lock);
+    clawt_teach_trace_set_ended_at(priv->trace, g_get_real_time());
+    clawt_teach_trace_set_stop_reason(priv->trace, reason);
+    clawt_teach_trace_save(priv->trace, NULL);
+    g_mutex_unlock(&priv->lock);
+
+    return ok;
+}
+
+/*
+ * The half that belongs to the owner thread: leaving the observer's
+ * watch, and saying the recording stopped.  #ClawtObserver has no lock
+ * and is driven from the daemon's context -- unsubscribing frees the
+ * watch under its timer and capture callbacks -- and a "stopped" handler
+ * touches the daemon's tables.  The stop worker used to do both
+ * (VENTURE #852).
+ */
+static void
+stop_owner(ClawtTeachRecorder *self, const gchar *reason)
+{
+    ClawtTeachRecorderPrivate *priv = PRIV(self);
 
     if (priv->subscribed && priv->observer != NULL) {
         clawt_observer_unsubscribe(priv->observer, priv->observer_agent,
@@ -585,11 +675,23 @@ clawt_teach_recorder_stop(ClawtTeachRecorder  *self,
         priv->subscribed = FALSE;
     }
 
-    clawt_teach_trace_set_ended_at(priv->trace, g_get_real_time());
-    clawt_teach_trace_set_stop_reason(priv->trace, reason);
-    clawt_teach_trace_save(priv->trace, NULL);
-
     g_signal_emit(self, signals[SIGNAL_STOPPED], 0, reason);
+}
+
+gboolean
+clawt_teach_recorder_stop(ClawtTeachRecorder  *self,
+                          const gchar         *reason,
+                          GError             **error)
+{
+    gboolean ended;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
+
+    ok = stop_backend(self, reason, &ended, error);
+
+    if (ended)
+        stop_owner(self, reason);
 
     return ok;
 }
@@ -615,7 +717,8 @@ clawt_teach_recorder_drain(ClawtTeachRecorder *self, GError **error)
 /* ── The async forms, which is how the IPC handlers reach these ──── */
 
 typedef struct {
-    gchar *reason;
+    gchar    *reason;
+    gboolean  ended;    /* the worker got past "not running" */
 } StopRequest;
 
 static void
@@ -651,11 +754,39 @@ stop_worker(GTask *task, gpointer source, gpointer data,
 
     (void)cancellable;
 
-    if (clawt_teach_recorder_stop(CLAWT_TEACH_RECORDER(source),
-                                  request->reason, &error))
+    if (stop_backend(CLAWT_TEACH_RECORDER(source), request->reason,
+                     &request->ended, &error))
         g_task_return_boolean(task, TRUE);
     else
         g_task_return_error(task, g_steal_pointer(&error));
+}
+
+/*
+ * The backend has answered; finish the stop on the owner's context and
+ * hand the outcome to whoever asked.
+ */
+static void
+on_stop_worker_done(GObject *source, GAsyncResult *result,
+                    gpointer user_data)
+{
+    g_autoptr(GTask) outer = user_data;
+    StopRequest *request = g_task_get_task_data(G_TASK(result));
+    GError *error = NULL;
+    gboolean ok;
+
+    ok = g_task_propagate_boolean(G_TASK(result), &error);
+
+    /*
+     * A failed backend still ended the recording -- see stop_backend()
+     * -- so the owner's half runs whenever the worker got that far.
+     */
+    if (request->ended)
+        stop_owner(CLAWT_TEACH_RECORDER(source), request->reason);
+
+    if (ok)
+        g_task_return_boolean(outer, TRUE);
+    else
+        g_task_return_error(outer, error);
 }
 
 static void
@@ -750,9 +881,20 @@ clawt_teach_recorder_stop_async(ClawtTeachRecorder  *self,
     request = g_new0(StopRequest, 1);
     request->reason = g_strdup(reason);
 
+    /*
+     * Two tasks: the backend's half on a worker, whose completion runs
+     * the owner's half on the recorder's context and then answers the
+     * caller's task.
+     */
     task = new_task(self, callback, user_data);
-    g_task_set_task_data(task, request, stop_request_free);
-    g_task_run_in_thread(task, stop_worker);
+
+    {
+        g_autoptr(GTask) worker = new_task(self, on_stop_worker_done,
+                                           g_object_ref(task));
+
+        g_task_set_task_data(worker, request, stop_request_free);
+        g_task_run_in_thread(worker, stop_worker);
+    }
 }
 
 gboolean

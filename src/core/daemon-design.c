@@ -15,6 +15,59 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 
+/*
+ * Keeps a reviewed draft, making room by dropping the *oldest*.
+ *
+ * Both tables evicted whichever entry a hash iteration reached first,
+ * which is no order at all, while the comment above each promised the
+ * oldest -- so a draft somebody was reading could be dropped in favour
+ * of one abandoned an hour earlier (VENTURE #907).  Each draft carries
+ * the sequence number it was kept at.
+ */
+void
+clawt_daemon_keep_draft(GHashTable  *drafts,
+                        const gchar *id,
+                        GObject     *draft,
+                        guint        max)
+{
+    static guint64 sequence;
+    guint64 *stamp;
+
+    g_return_if_fail(drafts != NULL && id != NULL && G_IS_OBJECT(draft));
+
+    while (max > 0 && g_hash_table_size(drafts) >= max &&
+           !g_hash_table_contains(drafts, id)) {
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+        gpointer oldest = NULL;
+        guint64 oldest_stamp = G_MAXUINT64;
+
+        g_hash_table_iter_init(&iter, drafts);
+
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            guint64 *at = g_object_get_data(value, "clawt-draft-kept-at");
+            guint64 when = (at != NULL) ? *at : 0;
+
+            if (oldest == NULL || when < oldest_stamp) {
+                oldest = key;
+                oldest_stamp = when;
+            }
+        }
+
+        if (oldest == NULL)
+            break;
+
+        g_hash_table_remove(drafts, oldest);
+    }
+
+    stamp = g_new(guint64, 1);
+    *stamp = ++sequence;
+    g_object_set_data_full(draft, "clawt-draft-kept-at", stamp, g_free);
+
+    g_hash_table_insert(drafts, g_strdup(id), g_object_ref(draft));
+}
+
 /* Test only; see clawt_daemon_ai_test_set_provider(). */
 static AiProvider *test_provider;
 
@@ -86,18 +139,8 @@ on_designed(GObject *source, GAsyncResult *result, gpointer user_data)
     if (draft_id == NULL)
         draft_id = g_strdup(g_hash_table_lookup(draft, "id"));
 
-    if (g_hash_table_size(job->daemon->drafts) >= MAX_PENDING_DRAFTS) {
-        GHashTableIter iter;
-        gpointer oldest = NULL;
-
-        g_hash_table_iter_init(&iter, job->daemon->drafts);
-
-        if (g_hash_table_iter_next(&iter, &oldest, NULL))
-            g_hash_table_remove(job->daemon->drafts, oldest);
-    }
-
-    g_hash_table_insert(job->daemon->drafts, g_strdup(draft_id),
-                        g_object_ref(designer));
+    clawt_daemon_keep_draft(job->daemon->drafts, draft_id,
+                            G_OBJECT(designer), MAX_PENDING_DRAFTS);
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "draft");

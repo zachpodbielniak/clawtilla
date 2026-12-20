@@ -248,8 +248,7 @@ clawt_gowl_demo_recorder_absorb(ClawtGowlDemoRecorder  *self,
     stop_reason = member_string(object, "stop_reason");
 
     if (stop_reason != NULL)
-        clawt_teach_trace_set_stop_reason(
-            clawt_teach_recorder_get_trace(base), stop_reason);
+        clawt_teach_recorder_set_stop_reason(base, stop_reason);
 
     events = (json_object_has_member(object, "events") &&
               JSON_NODE_HOLDS_ARRAY(json_object_get_member(object, "events")))
