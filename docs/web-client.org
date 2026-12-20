@@ -601,7 +601,7 @@ The composer form is ~multipart/form-data~ (both ~enctype~ and ~hx-encoding~), w
 3. builds the body with =clawt_web_body_with_files()=, which uses the library's shared block builder (=clawt_attachment_block_new()= and =clawt_attachment_block_add()=), so the block is spelled exactly as the other clients spell it;
 4. sends that one body with ~msg.send~.
 
-A file the daemon refuses, an empty file, or one over 32 MB (=CLAWT_WEB_ATTACHMENT_MAX=, the libregnum client's limit -- the bytes cross the socket base64-encoded in one frame) is listed in the block as ~- name (could not be saved)~ rather than dropped, so the agent and you both see it did not arrive.
+A file the daemon refuses, an empty file, or one over 32 MB (=CLAWT_WEB_ATTACHMENT_MAX=, the libregnum client's limit -- the bytes cross the socket base64-encoded in one frame) is listed in the block as ~- name (could not be saved)~ rather than dropped, so the agent and you both see it did not arrive.  One post carries at most 132 MiB (=CLAWT_WEB_COMPOSER_MAX_BODY=: four files at the limit and room for the text), the cap =clawtilla-web= gives htmx-glib; the composer refuses a choice over it before sending, keeping what was typed, and says so under the chips (VENTURE #906).  htmx-glib's own default, 64 MiB, was below three 25 MB files together and answered them with a bare 413 that lost the message.
 
 A message with files is always sent as a message, even if its text begins with ~/~: running the command and dropping the files would lose what you chose.
 

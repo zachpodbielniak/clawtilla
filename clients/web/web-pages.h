@@ -848,6 +848,22 @@ gboolean clawt_web_move_entry(ClawtWebApp  *app,
 #define CLAWT_WEB_ATTACHMENT_MAX (32u * 1024u * 1024u)
 
 /**
+ * CLAWT_WEB_COMPOSER_MAX_BODY:
+ *
+ * The largest composer post clawtilla-web takes: four files at
+ * #CLAWT_WEB_ATTACHMENT_MAX and a mebibyte for the text and the
+ * multipart framing (138412032 bytes; a plain literal, because the
+ * page's script spells it too).  htmx-glib's own default, 64 MiB, was
+ * below three files the composer allowed one at a time, and its refusal
+ * is a raw 413 on a closed connection, before any handler runs: the
+ * typed text was lost with the files, and the per-file "(could not be
+ * saved)" listing was never reached (VENTURE #906).  The server is
+ * given this cap, and the composer refuses a choice past it before
+ * sending anything.
+ */
+#define CLAWT_WEB_COMPOSER_MAX_BODY 138412032
+
+/**
  * ClawtWebPutFunc:
  * @agent_id: whose exchange the file goes in
  * @name: the file's name, as the browser gave it
