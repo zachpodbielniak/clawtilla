@@ -3898,7 +3898,13 @@ described.  It was a way past the filter: json-glib refuses a refused
 it, and a Python MCP server -- reading its stdin with universal newlines --
 split the line at the CR and ran the call.  A line the relay cannot read as
 one JSON object now gets a JSON-RPC parse error (code -32700, null id); a
-blank line is dropped with no answer.  This holds for every relay that
+blank line is dropped with no answer.  So is a line carrying a raw CR, or
+any control byte but tab, even one json-glib parses (VENTURE #845): JSON
+allows a CR between tokens, so a ping with a forbidden ~tools/call~ between
+two CRs in one of its values passed every check as a ping and ran as a call
+in the server.  A valid message never needs a raw control byte -- inside a
+string one must be escaped -- and one CR at the very end is CRLF framing,
+with nothing after it.  This holds for every relay that
 applies any policy -- a permitted list, a gate, a directory, accounts, apps,
 a result budget or a rehearsal; only a relay with none is a plain pipe.
 

@@ -1021,7 +1021,11 @@ call per line and a batch would carry its calls past both.  A line that is
 not one readable JSON object is refused with a JSON-RPC parse error under
 any policy at all (VENTURE #739): a server may read it differently from
 json-glib -- a Python server splits it at a CR -- and run a call nothing
-here checked.
+here checked.  A line with a raw CR (or any control byte but tab) is
+refused the same way even when it parses (VENTURE #845): JSON allows a CR
+between tokens, so ={"method":"ping","x":<CR>{...tools/call...}<CR>}=
+reads here as one ping and to a Python server as three lines, the middle
+one a call.  A single CR ending the line -- CRLF framing -- is left alone.
 
 *** Big tool lists arrive in pages
 
