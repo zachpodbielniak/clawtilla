@@ -657,6 +657,54 @@ test_a_pruned_note_id_is_not_reused(
 	g_assert_cmpint(new_note, >, old_note);
 }
 
+/*
+ * VENTURE #906 item 2.  A prune keeps a task whose mirror rows have not
+ * been sent: they were deleted with it, so a final state was dropped
+ * unsent whenever VENTURE had been away for longer than the retention.
+ * Once they drain it goes; with the mirror off nothing will drain them,
+ * so it goes at once.
+ */
+static void
+test_a_prune_keeps_what_the_mirror_owes(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	g_autofree gchar *owed = NULL;
+	g_autoptr(GPtrArray) due = NULL;
+	guint i;
+
+	(void)data;
+
+	clawt_task_store_set_mirror(fixture->store, TRUE);
+	owed = save_aged(fixture->store, "a", CLAWT_TASK_COMPLETED,
+	                 now - 400 * 86400, now - 399 * 86400);
+
+	g_assert_cmpuint(clawt_task_store_prune(fixture->store,
+	                                        now - 180 * 86400, NULL), ==, 0);
+	due = clawt_task_store_outbox_due(fixture->store, now + 86400, 16, NULL);
+	g_assert_nonnull(due);
+	g_assert_cmpuint(due->len, ==, 1);
+
+	/* Sent: now it may go. */
+	for (i = 0; i < due->len; i++) {
+		ClawtVentureOutboxRow *row = g_ptr_array_index(due, i);
+
+		g_assert_true(clawt_task_store_outbox_finish(fixture->store,
+		                                             row->id, row->gen));
+	}
+	g_assert_cmpuint(clawt_task_store_prune(fixture->store,
+	                                        now - 180 * 86400, NULL), ==, 1);
+
+	/* With the mirror off, owed rows do not hold a task back. */
+	g_clear_pointer(&owed, g_free);
+	owed = save_aged(fixture->store, "a", CLAWT_TASK_COMPLETED,
+	                 now - 400 * 86400, now - 399 * 86400);
+	clawt_task_store_set_mirror(fixture->store, FALSE);
+	g_assert_cmpuint(clawt_task_store_prune(fixture->store,
+	                                        now - 180 * 86400, NULL), ==, 1);
+}
+
 /* Newest first, filtered, a page at a time. */
 static void
 test_list_pages_and_filters(
@@ -7178,6 +7226,9 @@ main(
 	g_test_add("/task-store/notes/pruned-id-not-reused", StoreFixture, NULL,
 	           store_setup, test_a_pruned_note_id_is_not_reused,
 	           store_teardown);
+	g_test_add("/task-store/store/prune-keeps-what-the-mirror-owes",
+	           StoreFixture, NULL, store_setup,
+	           test_a_prune_keeps_what_the_mirror_owes, store_teardown);
 	g_test_add("/task-store/notes/progress-and-results", StoreFixture, NULL,
 	           store_setup, test_progress_and_results_are_noted,
 	           store_teardown);

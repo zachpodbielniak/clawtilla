@@ -880,10 +880,19 @@ db_prune(ClawtTaskStore  *self,
      * left the child naming a parent nobody could read, so the cancel
      * cascade, the tree's depth and the settle notice found nothing
      * above it (VENTURE #829).  A tree goes when all of it is old.
+     *
+     * Nor a task the mirror still has to send (VENTURE #906 item 2): its
+     * queued outbox rows went with it, so a final state or a note was
+     * dropped unsent whenever VENTURE had been unreachable for longer
+     * than the retention.  It stays until they drain.  With the mirror
+     * off nothing will drain them, so they go, and the log says how
+     * many.
      */
     if (sqlite3_prepare_v2(self->db,
             "INSERT INTO temp.pruned (id) "
             "SELECT id FROM tasks WHERE finished_at > 0 AND finished_at < ?1 "
+            "AND (?2 = 0 OR id NOT IN ("
+            "  SELECT task_id FROM venture_outbox WHERE state = 0)) "
             "AND id NOT IN ("
             "  WITH RECURSIVE kept(id) AS ("
             "    SELECT parent_id FROM tasks"
@@ -895,12 +904,26 @@ db_prune(ClawtTaskStore  *self,
             "  SELECT id FROM kept)",
             -1, &stmt, NULL) != SQLITE_OK ||
         (sqlite3_bind_int64(stmt, 1, finished_before),
+         sqlite3_bind_int(stmt, 2, self->mirror ? 1 : 0),
          sqlite3_step(stmt) != SQLITE_DONE)) {
         set_sqlite_error(error, self->db, "choosing the tasks to prune");
         goto fail;
     }
 
     g_clear_pointer(&stmt, sqlite3_finalize);
+
+    if (!self->mirror) {
+        if (sqlite3_prepare_v2(self->db,
+                "SELECT COUNT(*) FROM venture_outbox WHERE state = 0 AND "
+                "task_id IN (SELECT id FROM temp.pruned)", -1, &stmt,
+                NULL) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW &&
+            sqlite3_column_int64(stmt, 0) > 0)
+            g_message("task store: pruning drops %" G_GINT64_FORMAT
+                      " VENTURE mirror row(s) never sent; the mirror is "
+                      "off", (gint64)sqlite3_column_int64(stmt, 0));
+        g_clear_pointer(&stmt, sqlite3_finalize);
+    }
 
     for (i = 0; i < G_N_ELEMENTS(PRUNE_DEPENDENTS); i++) {
         if (!exec(self, PRUNE_DEPENDENTS[i], error))
