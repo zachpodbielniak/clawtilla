@@ -122,6 +122,8 @@ typedef struct {
 	gchar   *walk_mode;   /* the walk's animation mode */
 	gchar   *walk_template; /* and its template */
 	GString *walks;       /* each walk call: `direction@group ` */
+	guint    refuse_walk; /* the walk call refused, from 1; 0 for none */
+	guint    walk_calls;
 } MockMedia;
 
 typedef struct {
@@ -188,6 +190,12 @@ mock_submit_async(AiMediaGenerator *self, AiMediaRequest *request,
 	const gchar *id = "unknown:x";
 
 	g_string_append_printf(mock->submitted, "%s ", operation);
+	if (g_strcmp0(operation, "character-animate") == 0 &&
+	    ++mock->walk_calls == mock->refuse_walk && mock->refuse_walk > 0) {
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                        "the plan ran out");
+		return;
+	}
 	if (g_strcmp0(operation, "character-4") == 0)
 		id = "character-4:char9:-:j1";
 	else if (g_strcmp0(operation, "character-animate") == 0) {
@@ -642,6 +650,55 @@ test_no_key(void)
 	teardown(&fixture);
 }
 
+/* A road that fails is warned about; counted, not fatal, here. */
+static void
+count_road_warnings(const gchar *domain, GLogLevelFlags level,
+                    const gchar *message, gpointer data)
+{
+	(void)domain;
+	(void)level;
+	if (strstr(message, "office character was not made") != NULL)
+		(*(guint *)data)++;
+}
+
+/*
+ * A road that fails part-way was billed for the jobs it ran, and only a
+ * whole road recorded its spend: the daily caps never saw it, and a
+ * retry paid again (VENTURE #775).  The third walk is refused here,
+ * after two at $0.03 each.
+ */
+static void
+test_a_failed_road_records_its_spend(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtDecision) card = NULL;
+	GLogLevelFlags was_fatal;
+	guint handler;
+	guint warned = 0;
+
+	the_mock = g_object_new(mock_media_get_type(), NULL);
+	the_mock->refuse_walk = 3;
+	setup(&fixture, "  asset_api: pixellab\n  pixel_size: 32\n");
+	g_assert_true(clawt_daemon_office_generate_ask(fixture.daemon, "kudu", NULL,
+	                                               &error));
+	g_assert_no_error(error);
+	card = media_card(&fixture);
+	g_assert_nonnull(card);
+
+	was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL,
+	                            count_road_warnings, &warned);
+	approve(&fixture, card);
+	g_assert_cmpint(wait_for_spend(&fixture, 2 * 30000), ==, 2 * 30000);
+	g_log_remove_handler("Clawtilla", handler);
+	g_log_set_always_fatal(was_fatal);
+	g_assert_cmpuint(warned, ==, 1);
+
+	teardown(&fixture);
+	g_clear_object(&the_mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -652,6 +709,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-media/pixellab", test_pixellab_road);
 	g_test_add_func("/office-media/both", test_both_roads);
 	g_test_add_func("/office-media/no-key", test_no_key);
+	g_test_add_func("/office-media/failed-road-records-its-spend",
+	                test_a_failed_road_records_its_spend);
 	g_test_add_func("/office-media/import-off-the-loop",
 	                test_import_is_off_the_loop);
 

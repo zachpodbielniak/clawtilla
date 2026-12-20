@@ -368,17 +368,28 @@ road_free(
 	g_free(road);
 }
 
+static void record_spend(Road *road);
+
+/*
+ * A road that stopped part-way has still been billed for every job it
+ * ran: the character, the walks made so far, a rig.  Recorded here as
+ * road_done() records them; only a whole road was counted, so a chain
+ * that failed on its last step spent money the daily caps (VENTURE
+ * #311) never saw, and a retry paid again unseen (VENTURE #775).
+ */
 static void
 road_failed(
 	Road         *road,
 	const gchar  *what,
 	const GError *error
 ){
-	g_autofree gchar *body = g_strdup_printf(
+	g_autofree gchar *body = NULL;
+
+	record_spend(road);
+	body = g_strdup_printf(
 		"%s's %s office character was not made: %s%s%s.",
 		road->agent, clawt_media_service_label(road->road), what,
 		error != NULL ? ": " : "", error != NULL ? error->message : "");
-
 	g_warning("office: %s", body);
 	clawt_daemon_office_tell_operator(road->self, road->agent, body);
 	road_free(road);
@@ -527,8 +538,9 @@ record_spend(
 	if (road->second != NULL)
 		g_ptr_array_add(jobs, road->second);
 
-	clawt_daemon_office_media_record_spend(road->self, road->agent, road->road,
-	                                       jobs);
+	if (jobs->len > 0)
+		clawt_daemon_office_media_record_spend(road->self, road->agent,
+		                                       road->road, jobs);
 }
 
 /* Pool thread: writes @bytes to a temporary file and imports it. */

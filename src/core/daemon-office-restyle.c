@@ -654,6 +654,22 @@ on_step_done(
 	                           "meshy") == 0;
 	const gchar *url;
 
+	/*
+	 * Every job that ran is billed, finished or not, into the spend of
+	 * the agent that asked: restyles recorded nothing, so the daily caps
+	 * (VENTURE #311) never counted them (VENTURE #775).  A restyle the
+	 * operator asked for has no agent's cap to count against.
+	 */
+	if (job != NULL && run->asked_by != NULL &&
+	    clawt_config_get_agent(run->self->config, run->asked_by) != NULL) {
+		g_autoptr(GPtrArray) jobs = g_ptr_array_new();
+
+		g_ptr_array_add(jobs, job);
+		clawt_daemon_office_media_record_spend(
+			run->self, run->asked_by,
+			json_object_get_string_member(step, "service"), jobs);
+	}
+
 	if (job == NULL || ai_media_job_get_state(job) != AI_MEDIA_JOB_STATE_DONE) {
 		step_trouble(run, step, "did not finish", error);
 		return;
