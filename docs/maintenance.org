@@ -853,7 +853,7 @@ Every saved connection then has to be told, because a client presents the
 token and nothing else:
 
 #+begin_src bash
-clawtilla remote add workstation 100.72.0.41 --token "PASTE-IT-HERE"
+clawtilla remote add workstation 100.72.0.41 --ask-token   # paste it at the prompt
 #+end_src
 
 The unix socket is unaffected.  It has no token at all -- its 0600 mode is

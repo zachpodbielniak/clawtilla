@@ -274,10 +274,19 @@ one saved earlier:
 clawtilla daemon token
 
 # On the machine you are sitting at
-clawtilla remote add workstation 100.72.0.41 --token "$(ssh box clawtilla daemon token)"
+ssh box clawtilla daemon token | clawtilla remote add workstation 100.72.0.41 --token-file -
 clawtilla --profile workstation agent list
 clawtilla --profile workstation send researcher "how far did you get?"
 #+end_src
+
+~remote add~ takes the token from a file (~--token-file F~, ~-~ for
+stdin) or a prompt that does not echo (~--ask-token~), never from the
+command line, and refuses a flag it does not know (VENTURE #798): ~--token
+T~ put the owner token -- which opens everything and never expires -- in
+the process table for every user on the machine and in the shell's
+history, and a mistyped flag was ignored.  ~remote pair~ needs no token at
+all.  The CLI's global ~--host~ takes ~--token-file~ the same way;
+~--token~ still works there and says in ~--help~ that it is visible.
 
 ~--host~ beats ~--profile~, which beats the local socket.  The explicit
 address is both last-resort and first-priority for the same reason: it is
