@@ -19563,6 +19563,64 @@ test_stop_writes_the_queued_tags(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * /reset waits for the tags still queued for the old ledger (VENTURE
+ * #907 item 12).  The sessions directory -- database and ledger -- was
+ * renamed with a tag still on the writer's queue; the writer then
+ * reopened the ledger by path, in the *new* directory, whose row ids
+ * start again at 1, so the next turn inherited the old turn's label and
+ * the old row stayed untagged.
+ */
+static void
+test_reset_writes_the_queued_tags_where_they_belong(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(ClawtUsageOrigin) origin = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *sessions = NULL;
+	g_autofree gchar *ledger_path = NULL;
+	g_autofree gchar *moved = NULL;
+	g_autofree gchar *moved_ledger = NULL;
+	g_autofree gchar *base = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture_setup(&fixture, "agents:\n  - id: worker\n");
+	config = clawt_config_load(fixture.config_path, &error);
+	g_assert_no_error(error);
+	state_dir = clawt_config_agent_state_dir(config, "worker");
+	db_path = clawt_usage_database_path(state_dir);
+	ledger_path = clawt_usage_ledger_path_beside(db_path);
+	sessions = g_path_get_dirname(db_path);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	/* a slow disk: the turn's tag is still queued when the reset runs */
+	clawt_usage_ledger_set_write_delay(800);
+	origin = clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_TASK, "tsk-1");
+	clawt_usage_ledger_record_queued(ledger_path, 1,
+	                                 g_get_real_time() / G_USEC_PER_SEC,
+	                                 "dm:user:worker", origin);
+	moved = reset_agent(&fixture, "worker");
+	clawt_usage_ledger_flush();
+	clawt_usage_ledger_set_write_delay(0);
+
+	/* the tag is in the ledger it was queued for, now set aside */
+	base = g_path_get_basename(ledger_path);
+	moved_ledger = g_build_filename(moved, base, NULL);
+	g_assert_true(g_file_test(moved_ledger, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(count_ledger_tags(moved_ledger), ==, 1);
+	/* and not in the fresh one, where row 1 is somebody else's turn */
+	g_assert_false(g_file_test(ledger_path, G_FILE_TEST_EXISTS) &&
+	               count_ledger_tags(ledger_path) > 0);
+
+	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -19584,6 +19642,7 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/daemon/usage/new-link", GUINT_TO_POINTER(2), test_first_turn_usage_is_charged);
 	g_test_add_data_func("/daemon/usage/reconnect-keeps-pending", GUINT_TO_POINTER(3), test_first_turn_usage_is_charged);
 	g_test_add_func("/daemon/usage/stop-writes-queued-tags", test_stop_writes_the_queued_tags);
+	g_test_add_func("/daemon/usage/reset-writes-queued-tags", test_reset_writes_the_queued_tags_where_they_belong);
 
     g_test_add_func("/daemon/usage/fleet-page-summary",
                     test_usage_summary_for_the_fleet_page);

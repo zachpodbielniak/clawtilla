@@ -385,6 +385,18 @@ reset_files(ResetJob *job)
         g_usleep((gulong)job->delay_ms * 1000);
 
     /*
+     * The tags still queued for this agent's ledger are written first,
+     * into the ledger they describe.  The ledger lives in the directory
+     * renamed below, and its writer reopens a ledger by path: a tag
+     * queued before the rename and written after it landed in the new
+     * directory's ledger, whose row ids start again at 1, so the next
+     * turn inherited the old turn's label and the old row stayed
+     * untagged (VENTURE #907).  On this worker, so the wait holds no
+     * loop.
+     */
+    clawt_usage_ledger_flush();
+
+    /*
      * Moved aside rather than deleted. A reset is what you reach for
      * when something is wedged, which is exactly when you might want
      * to look at what it was doing.
