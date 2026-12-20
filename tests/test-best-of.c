@@ -527,6 +527,7 @@ test_r1_one_base_n_branches(void)
 	g_autofree gchar *arguments = NULL;
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *global = NULL;
 	g_autoptr(GPtrArray) kids = NULL;
 	g_autoptr(GHashTable) branches = NULL;
 	g_autoptr(JsonNode) shown = NULL;
@@ -539,38 +540,66 @@ test_r1_one_base_n_branches(void)
 	daemon_setup(&fixture);
 	repo = g_build_filename(fixture.dir, "repo", NULL);
 	seed_repo(repo);
-	/* A post-checkout hook advances master once.  A pin taken before
+	/*
+	 * Checking README out advances master once.  A pin taken before
 	 * the worktrees open stays on the seed commit; resolving each
-	 * worktree from HEAD again would move the second base. */
+	 * worktree from HEAD again would move the second base.
+	 *
+	 * This was the repository's post-checkout hook, until VENTURE #846
+	 * stopped the daemon's git running anything the repository defines
+	 * (an agent can name a repository it wrote).  The operator's global
+	 * filters still run, so it is a smudge filter in a global
+	 * configuration this test points git at, for the delegation alone.
+	 */
 	{
-		g_autofree gchar *hook_path = g_build_filename(
-			repo, ".git", "hooks", "post-checkout", NULL);
-		const gchar *hook =
+		g_autofree gchar *script_path = g_build_filename(
+			fixture.dir, "advance.sh", NULL);
+		g_autofree gchar *attributes = g_build_filename(
+			repo, ".gitattributes", NULL);
+		g_autofree gchar *config = NULL;
+		const gchar *script =
 			"#!/bin/sh\n"
 			"common=$(git rev-parse --path-format=absolute "
 			"--git-common-dir)\n"
 			"flag=\"$common/clawt-pin-advanced\"\n"
-			"if [ -e \"$flag\" ]; then\n"
-			"\texit 0\n"
-			"fi\n"
-			": > \"$flag\"\n"
-			"tree=$(git --git-dir=\"$common\" rev-parse 'HEAD^{tree}')\n"
-			"parent=$(git --git-dir=\"$common\" rev-parse HEAD)\n"
-			"new=$(printf 'advance\\n' | git -c user.name=leopard "
+			"if [ ! -e \"$flag\" ]; then\n"
+			"\t: > \"$flag\"\n"
+			"\ttree=$(git --git-dir=\"$common\" rev-parse 'HEAD^{tree}')\n"
+			"\tparent=$(git --git-dir=\"$common\" rev-parse HEAD)\n"
+			"\tnew=$(printf 'advance\\n' | git -c user.name=leopard "
 			"-c user.email=leopard@clawtilla.local "
 			"--git-dir=\"$common\" commit-tree \"$tree\" -p \"$parent\")\n"
-			"git --git-dir=\"$common\" update-ref refs/heads/master "
+			"\tgit --git-dir=\"$common\" update-ref refs/heads/master "
 			"\"$new\"\n"
-			"exit 0\n";
+			"fi\n"
+			"exec cat\n";
+		gchar *add[] = { "git", "add", ".gitattributes", NULL };
+		gchar *commit[] = {
+			"git", "-c", "user.name=leopard",
+			"-c", "user.email=leopard@clawtilla.local",
+			"commit", "-q", "-m", "attributes", NULL
+		};
 
-		g_assert_true(g_file_set_contents(hook_path, hook, -1, NULL));
-		g_assert_cmpint(g_chmod(hook_path, 0755), ==, 0);
+		g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+		g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+		g_assert_true(g_file_set_contents(attributes,
+		                                  "README filter=advance\n", -1,
+		                                  NULL));
+		git_ok(repo, add);
+		git_ok(repo, commit);
+
+		global = g_build_filename(fixture.dir, "global.gitconfig", NULL);
+		config = g_strdup_printf("[filter \"advance\"]\n"
+		                         "\tsmudge = %s\n", script_path);
+		g_assert_true(g_file_set_contents(global, config, -1, NULL));
 	}
 	arguments = g_strdup_printf(
 		"{\"task\":\"try the parser\",\"n\":2,\"agent_id\":\"beta\","
 		"\"repo\":\"%s\",\"base\":\"HEAD\"}",
 		repo);
+	g_setenv("GIT_CONFIG_GLOBAL", global, TRUE);
 	text = delegate_best(&fixture, NULL, arguments, &is_error);
+	g_unsetenv("GIT_CONFIG_GLOBAL");
 	g_assert_false(is_error);
 	g_assert_nonnull(strstr(text, "thread was forced to new"));
 	g_assert_nonnull(strstr(text, "not told they are one of N"));

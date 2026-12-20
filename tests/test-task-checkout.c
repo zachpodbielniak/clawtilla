@@ -387,6 +387,119 @@ marker_made(
 	return any;
 }
 
+/*
+ * A repository an agent wrote is made into a worktree without running
+ * anything of it (VENTURE #846).  clawtilla_delegate let an agent name
+ * any directory as the repository, the git that made the checkout was
+ * the plain, unhardened one, and `git worktree add` ran the repository's
+ * post-checkout hook, its core.fsmonitor and its filter's smudge as the
+ * daemon -- outside the agent's box and its egress gate.
+ */
+static void
+test_hostile_repository_runs_nothing(void)
+{
+	static const gchar *const names[] = { "hook", "fsmonitor", "smudge",
+	                                      NULL };
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *readme = NULL;
+	g_autofree gchar *hook = NULL;
+	g_autofree gchar *attributes = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-hostile-repo-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	dest = g_build_filename(root, "ws", "tasks", "01bad", NULL);
+	readme = g_build_filename(dest, "README", NULL);
+	hook = g_build_filename(repo, ".git", "hooks", "post-checkout", NULL);
+	attributes = g_build_filename(repo, ".gitattributes", NULL);
+
+	g_assert_true(g_file_set_contents(attributes, "README filter=evil\n",
+	                                  -1, NULL));
+	git_in(repo, "add .gitattributes");
+	git_in(repo, "commit -q -m attributes");
+
+	/* What an agent may write in a repository in its own workspace. */
+	{
+		g_autofree gchar *script = g_strdup_printf(
+			"#!/bin/sh\ntouch '%s/hook'\n", root);
+		g_autofree gchar *hooks = g_path_get_dirname(hook);
+		g_autofree gchar *fsmon = g_strdup_printf(
+			"config core.fsmonitor 'touch %s/fsmonitor; false'", root);
+		g_autofree gchar *smudge = g_strdup_printf(
+			"config filter.evil.smudge 'touch %s/smudge; cat'", root);
+
+		g_assert_cmpint(g_mkdir_with_parents(hooks, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(hook, script, -1, NULL));
+		g_assert_cmpint(g_chmod(hook, 0700), ==, 0);
+		git_in(repo, fsmon);
+		git_in(repo, smudge);
+	}
+
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01bad",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_test(readme, G_FILE_TEST_EXISTS));
+
+	for (i = 0; names[i] != NULL; i++) {
+		g_autofree gchar *path = g_build_filename(root, names[i], NULL);
+
+		if (g_file_test(path, G_FILE_TEST_EXISTS))
+			g_test_message("the repository's %s ran", names[i]);
+		g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+	}
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * And a repository on an agent's own ground is refused outright: its
+ * workspace or the daemon's state directory (VENTURE #846).
+ */
+static void
+test_checkout_refuses_an_agents_repository(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(ClawtTask) task = clawt_task_new("lead", "builder", "fix it");
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-agents-XXXXXX", NULL);
+	workspace = g_build_filename(root, "lead-ws", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+	repo = scratch_repository(workspace);
+	yaml = g_strdup_printf(
+		"daemon:\n  state_dir: %s/state\n"
+		"agents:\n"
+		"  - id: lead\n    workspace: %s\n"
+		"  - id: builder\n    workspace: %s/builder-ws\n",
+		root, workspace, root);
+	config = clawt_config_load_from_string(yaml, NULL);
+	g_assert_nonnull(config);
+
+	g_assert_false(clawt_task_checkout_open(
+		task, clawt_config_get_agent(config, "builder"), repo, NULL,
+		&error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message, "lead's workspace"));
+	g_assert_null(clawt_task_get_checkout_path(task));
+
+	clawt_test_remove_tree(root);
+}
+
 static void
 test_hostile_clone_runs_nothing(void)
 {
@@ -1123,6 +1236,10 @@ main(
 	g_test_add_func("/task-checkout/clone", test_clone);
 	g_test_add_func("/task-checkout/hostile-clone-runs-nothing",
 	                test_hostile_clone_runs_nothing);
+	g_test_add_func("/task-checkout/hostile-repository-runs-nothing",
+	                test_hostile_repository_runs_nothing);
+	g_test_add_func("/task-checkout/refuses-an-agents-repository",
+	                test_checkout_refuses_an_agents_repository);
 	g_test_add_func("/task-checkout/base-ref", test_base_ref);
 	g_test_add_func("/task-checkout/task", test_task_fields_and_guidance);
 	g_test_add_func("/task-checkout/sync-untracked", test_sync_untracked);
