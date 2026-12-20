@@ -458,6 +458,7 @@ on_polled(
 	ClawtInboxWakeRules rules;
 	guint recorded = 0;
 	guint now_due = 0;
+	gboolean stored_all = FALSE;
 	guint i;
 
 	arrivals = clawt_inbox_backend_poll_finish(CLAWT_INBOX_BACKEND(source),
@@ -481,6 +482,7 @@ on_polled(
 	g_clear_pointer(&account->last_error, g_free);
 
 	rules_of(account, &rules);
+	stored_all = TRUE;
 	for (i = 0; i < arrivals->len; i++) {
 		ClawtInboxMessage *message = g_ptr_array_index(arrivals, i);
 		gint64 wake_at = 0;
@@ -512,6 +514,7 @@ on_polled(
 		                              &inserted, &store_error)) {
 			g_warning("inbox: %s/%s: %s", account->agent_id, account->label,
 			          store_error->message);
+			stored_all = FALSE;
 			continue;
 		}
 		if (!inserted || verdict == CLAWT_INBOX_VERDICT_IGNORE)
@@ -525,9 +528,13 @@ on_polled(
 	/*
 	 * The cursor is kept only after every arrival is in the store: a
 	 * daemon stopped half-way polls the same messages again, and the
-	 * store's dedupe makes that harmless.
+	 * store's dedupe makes that harmless.  So is one whose arrival the
+	 * store refused -- a busy file, a full disk.  The loop went on past
+	 * the refusal and the cursor moved anyway, past a message that was
+	 * then never polled again (VENTURE #756).  The rest are kept; the
+	 * next poll brings them back too, and the dedupe skips them.
 	 */
-	if (cursor != NULL)
+	if (cursor != NULL && stored_all)
 		clawt_inbox_store_set_cursor(self->store, account->agent_id,
 		                             account->label, cursor);
 

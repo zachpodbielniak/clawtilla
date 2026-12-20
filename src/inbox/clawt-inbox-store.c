@@ -57,6 +57,7 @@ struct _ClawtInboxStore {
 	GObject  parent_instance;
 	sqlite3 *db;
 	gchar   *path;
+	guint    fail_records;  /* tests: refuse this many records */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtInboxStore, clawt_inbox_store, G_TYPE_OBJECT)
@@ -214,6 +215,13 @@ clawt_inbox_store_record(
 	g_return_val_if_fail(CLAWT_IS_INBOX_STORE(self), FALSE);
 	g_return_val_if_fail(agent_id != NULL && label != NULL, FALSE);
 	g_return_val_if_fail(message != NULL, FALSE);
+
+	if (self->fail_records > 0) {
+		self->fail_records--;
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "recording an arrival: refused by the test");
+		return FALSE;
+	}
 
 	/*
 	 * OR IGNORE: the first sighting decided what this message does.  A
@@ -659,6 +667,16 @@ clawt_inbox_store_get_cursor(
 }
 
 void
+clawt_inbox_store_test_fail_records(
+	ClawtInboxStore *self,
+	guint            count
+){
+	g_return_if_fail(CLAWT_IS_INBOX_STORE(self));
+
+	self->fail_records = count;
+}
+
+void
 clawt_inbox_store_set_cursor(
 	ClawtInboxStore *self,
 	const gchar     *agent_id,
@@ -680,7 +698,16 @@ clawt_inbox_store_set_cursor(
 		return;
 
 	sqlite3_bind_int64(stmt, 4, g_get_real_time());
-	sqlite3_step(stmt);
+
+	/*
+	 * Said, not dropped: a cursor that did not move only means the next
+	 * poll brings the same arrivals back, which the dedupe absorbs -- but
+	 * an inbox that never moves its cursor should not look healthy.
+	 */
+	if (sqlite3_step(stmt) != SQLITE_DONE)
+		g_warning("inbox: %s/%s: the cursor was not kept, so the next poll "
+		          "reads the same arrivals again: %s", agent_id, label,
+		          sqlite3_errmsg(self->db));
 	sqlite3_finalize(stmt);
 }
 

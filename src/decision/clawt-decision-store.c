@@ -178,6 +178,15 @@ clawt_decision_store_new(const gchar *path, GError **error)
      * (tests/test-store-sync.c).  A power cut can lose the last commits;
      * it cannot corrupt the file.
      */
+    /*
+     * A lock another connection holds -- a backup, a checkpoint,
+     * somebody running sqlite3 on the file -- waits up to two seconds
+     * rather than failing the write at once with SQLITE_BUSY.  Two, as
+     * the notice and federation stores on the same loop wait (VENTURE
+     * #829).
+     */
+    sqlite3_busy_timeout(self->db, 2000);
+
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
@@ -564,6 +573,20 @@ clawt_decision_store_dismiss(
     if (decision == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                     "there is no decision called '%s'", id);
+        return FALSE;
+    }
+
+    /*
+     * Only an open decision can be dismissed, for the reason a second
+     * answer is refused: a client looking at an out-of-date view
+     * dismissed one already answered, turned ANSWERED into DISMISSED,
+     * announced a second settle and released a turn hold that by then
+     * belonged to some other open question (VENTURE #783).
+     */
+    if (clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN) {
+        g_autofree gchar *refusal = clawt_decision_refusal_text(decision);
+
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, refusal);
         return FALSE;
     }
 

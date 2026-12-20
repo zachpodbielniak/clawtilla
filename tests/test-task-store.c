@@ -522,6 +522,141 @@ test_live_set_and_pruning(
 	                 0);
 }
 
+/* Writes a child of @parent_id in @state, finished @finished_at (0 open). */
+static gchar *
+save_child(
+	ClawtTaskStore *store,
+	const gchar    *parent_id,
+	ClawtTaskState  state,
+	gint64          created_at,
+	gint64          finished_at
+){
+	g_autoptr(ClawtTask) task = clawt_task_new("chief", "a", "the child");
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(ClawtTask) aged = NULL;
+	JsonObject *object;
+
+	clawt_task_set_state(task, state);
+	clawt_task_set_parent_id(task, parent_id);
+	node = clawt_task_to_json(task);
+	object = json_node_get_object(node);
+	json_object_set_int_member(object, "created_at", created_at);
+	json_object_set_int_member(object, "finished_at", finished_at);
+	aged = clawt_task_new_from_json(node, NULL);
+
+	g_assert_true(clawt_task_store_save(store, aged, NULL, NULL));
+	return g_strdup(clawt_task_get_id(aged));
+}
+
+/*
+ * VENTURE #829, items 1 and 2.  A prune keeps every ancestor of a task
+ * that stays, and takes what names a pruned task with it; a restart
+ * loads the ancestors of an open task however long ago they finished.
+ * Before, a finished parent older than the cutoff was pruned under a
+ * live child, and one finished more than a day ago was not loaded at
+ * all, so the child's cancel cascade and depth stopped short.
+ */
+static void
+test_a_live_child_keeps_its_ancestors(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	g_autofree gchar *grand = save_aged(fixture->store, "a",
+		CLAWT_TASK_COMPLETED, now - 400 * 86400, now - 399 * 86400);
+	g_autofree gchar *parent = save_child(fixture->store, grand,
+		CLAWT_TASK_COMPLETED, now - 400 * 86400, now - 300 * 86400);
+	g_autofree gchar *child = save_child(fixture->store, parent,
+		CLAWT_TASK_PENDING, now - 300 * 86400, 0);
+	g_autofree gchar *lone = save_aged(fixture->store, "a",
+		CLAWT_TASK_COMPLETED, now - 400 * 86400, now - 399 * 86400);
+	g_autoptr(GPtrArray) live = NULL;
+	gboolean saw_parent = FALSE;
+	gboolean saw_grand = FALSE;
+	guint i;
+
+	(void)data;
+
+	/* A restart: the open child and both its finished ancestors. */
+	live = clawt_task_store_load_live(fixture->store, now - 86400, NULL);
+	g_assert_nonnull(live);
+
+	for (i = 0; i < live->len; i++) {
+		const gchar *id = clawt_task_get_id(g_ptr_array_index(live, i));
+
+		saw_parent = saw_parent || g_strcmp0(id, parent) == 0;
+		saw_grand = saw_grand || g_strcmp0(id, grand) == 0;
+		g_assert_cmpstr(id, !=, lone);
+	}
+
+	g_assert_true(saw_parent);
+	g_assert_true(saw_grand);
+
+	/* A prune takes the lone old task and keeps the open child's line. */
+	g_assert_cmpuint(clawt_task_store_prune(fixture->store,
+	                                        now - 180 * 86400, NULL), ==, 1);
+	{
+		g_autoptr(ClawtTask) kept_parent = clawt_task_store_get(
+			fixture->store, parent);
+		g_autoptr(ClawtTask) kept_grand = clawt_task_store_get(
+			fixture->store, grand);
+		g_autoptr(ClawtTask) gone = clawt_task_store_get(fixture->store,
+		                                                 lone);
+
+		g_assert_nonnull(kept_parent);
+		g_assert_nonnull(kept_grand);
+		g_assert_null(gone);
+	}
+	(void)child;
+}
+
+/*
+ * VENTURE #829, item 1.  A note id is never handed out twice, and a
+ * prune takes the rows that name a pruned task: its held delivery and
+ * the mirror's comment receipt.  A pruned note's id came back for the
+ * next note after a restart, and the receipt left behind made the
+ * mirror take that new note for one it had already posted.
+ */
+static void
+test_a_pruned_note_id_is_not_reused(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	g_autofree gchar *old = save_aged(fixture->store, "a",
+		CLAWT_TASK_COMPLETED, now - 400 * 86400, now - 399 * 86400);
+	g_autofree gchar *fresh = save_aged(fixture->store, "a",
+		CLAWT_TASK_PENDING, now - 60, 0);
+	g_autoptr(JsonNode) delivery = json_from_string("{\"via\":\"user\"}",
+	                                                NULL);
+	gint64 old_note;
+	gint64 new_note;
+
+	(void)data;
+
+	old_note = clawt_task_store_add_note(fixture->store, old, "user",
+	                                     CLAWT_TASK_NOTE_COMMENT, "old",
+	                                     NULL);
+	g_assert_cmpint(old_note, >, 0);
+	g_assert_true(clawt_task_store_put_venture_comment(fixture->store,
+	                                                   old_note, old, 41));
+	g_assert_true(clawt_task_store_hold_delivery(fixture->store, old,
+	                                             delivery, NULL));
+
+	g_assert_cmpuint(clawt_task_store_prune(fixture->store,
+	                                        now - 180 * 86400, NULL), ==, 1);
+	reopen(fixture);
+
+	g_assert_false(clawt_task_store_has_delivery(fixture->store, old));
+	g_assert_cmpint(clawt_task_store_venture_comment(fixture->store,
+	                                                 old_note), ==, 0);
+
+	new_note = clawt_task_store_add_note(fixture->store, fresh, "user",
+	                                     CLAWT_TASK_NOTE_COMMENT, "new",
+	                                     NULL);
+	g_assert_cmpint(new_note, >, old_note);
+}
+
 /* Newest first, filtered, a page at a time. */
 static void
 test_list_pages_and_filters(
@@ -1569,6 +1704,56 @@ queued_for(
 			n++;
 
 	return n;
+}
+
+/*
+ * task.assign is new work for the task's project, so a hard-stop budget
+ * that is spent refuses it as task.create would (VENTURE #776).  The
+ * backlog task was made while the project still had money; assigning it
+ * afterwards skipped the admit check and delivered the work anyway.
+ */
+static void
+test_assign_asks_the_project(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) created = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autofree gchar *backlog_id = NULL;
+	ClawtTask *kept;
+
+	daemon_setup_with(&fixture,
+		"projects:\n"
+		"  - id: tight\n"
+		"    monthly_budget_usd: 1\n"
+		"    budget_hard_stop: true\n");
+	clawt_daemon_project_remember_spend(fixture.daemon, "tight", 0,
+	                                    g_get_real_time() / G_USEC_PER_SEC);
+
+	created = ask(&fixture, "task.create", clawt_ipc_payload_new(
+		"prompt", "Write the release notes", "project", "tight", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(created));
+	backlog_id = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(created),
+		                              "task"), "id"));
+
+	/* The month's money is spent while it sits in the backlog. */
+	clawt_daemon_project_remember_spend(fixture.daemon, "tight", 2000000,
+	                                    g_get_real_time() / G_USEC_PER_SEC);
+
+	refused = ask(&fixture, "task.assign", clawt_ipc_payload_new(
+		"task", backlog_id, "agent", "watcher", NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(refused), "error"), "budget_hard_stop"));
+
+	kept = clawt_task_manager_get(fixture.daemon->tasks, backlog_id);
+	g_assert_nonnull(kept);
+	g_assert_cmpint(clawt_task_get_state(kept), ==,
+	                CLAWT_TASK_UNASSIGNED);
+	g_assert_null(clawt_task_get_assignee(kept));
+	g_assert_cmpuint(queued_for(&fixture, "watcher", backlog_id), ==, 0);
+
+	daemon_teardown(&fixture);
 }
 
 /*
@@ -6905,10 +7090,18 @@ main(
 
 	g_test_add("/task-store/notes/kept-and-pruned", StoreFixture, NULL,
 	           store_setup, test_notes_are_kept_and_pruned, store_teardown);
+	g_test_add("/task-store/store/live-child-keeps-ancestors", StoreFixture,
+	           NULL, store_setup, test_a_live_child_keeps_its_ancestors,
+	           store_teardown);
+	g_test_add("/task-store/notes/pruned-id-not-reused", StoreFixture, NULL,
+	           store_setup, test_a_pruned_note_id_is_not_reused,
+	           store_teardown);
 	g_test_add("/task-store/notes/progress-and-results", StoreFixture, NULL,
 	           store_setup, test_progress_and_results_are_noted,
 	           store_teardown);
 	g_test_add_func("/task-store/daemon/operator-tasks", test_operator_tasks);
+	g_test_add_func("/task-store/daemon/assign-asks-the-project",
+	                test_assign_asks_the_project);
 	g_test_add("/task-store/blockers/links", StoreFixture, NULL, store_setup,
 	           test_links_and_what_holds, store_teardown);
 	g_test_add_func("/task-store/blockers/operator", test_operator_blockers);

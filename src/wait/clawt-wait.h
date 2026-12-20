@@ -178,6 +178,12 @@ typedef struct _ClawtWait ClawtWait;
  * @command: (nullable): for %CLAWT_WAIT_COMMAND, as the agent wrote it
  * @exit_status: for %CLAWT_WAIT_COMMAND, the exit status wanted
  * @condition: (nullable): for %CLAWT_WAIT_CONDITION, the tree as JSON text
+ * @prior: (nullable): for %CLAWT_WAIT_CONDITION, the leaf observations
+ *   the last look returned, as JSON text, handed to the next look --
+ *   what `changed`, `for` and an agent's `minutes` compare against
+ *   (since 0.95.3)
+ * @prior_changed: the last look changed @prior, so the record is
+ *   written even when what it saw did not change; not stored
  * @created_at: when it was set, in µs since the epoch
  * @expires_at: when it gives up, in µs
  * @last_check_at: the last look, in µs, or 0 for none yet
@@ -226,6 +232,12 @@ struct _ClawtWait {
 	 * omitted from the stored object then, so a record written before
 	 * this field existed still round-trips. */
 	gchar           *condition;
+
+	/* JSON text of the leaf observations the last look returned, so
+	 * the next one can compare.  NULL before the first look and for
+	 * every other kind. */
+	gchar           *prior;
+	gboolean         prior_changed;
 
 	gint64           created_at;
 	gint64           expires_at;
@@ -477,11 +489,16 @@ void clawt_wait_set_open_seam(void (*seam)(void));
  * time, with %O_NOFOLLOW.  A symbolic link is refused rather than
  * followed, including one swapped in after the workspace fd is open.
  * The workspace directory itself may be a symlink and is followed once,
- * when that fd is opened.  The caller owns the returned fd.
+ * when that fd is opened.  Every component is opened with %O_NONBLOCK,
+ * and a last component that is neither a regular file nor a directory
+ * (a FIFO, a socket, a device) is refused before anything reads it, so
+ * a FIFO in a workspace cannot stall the main loop.  The caller owns
+ * the returned fd.
  *
  * Returns: a file descriptor, or -1.  A missing path is -1 with
  *   @out_missing set and no error.  A link is -1 with
- *   %CLAWT_ERROR_PERMISSION_DENIED.
+ *   %CLAWT_ERROR_PERMISSION_DENIED; a FIFO, socket or device is -1
+ *   with %CLAWT_ERROR_FAILED.
  */
 int clawt_wait_open_in_workspace(const gchar *workspace,
                                  const gchar *path,

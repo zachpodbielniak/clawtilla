@@ -363,7 +363,7 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
      * describing how a task ends would drift into two lifecycles.
      */
     {
-        g_autofree gchar *guidance = clawt_task_assignment_guidance(task_id);
+        g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
 		g_autofree gchar *reason = NULL;
 		g_autofree gchar *prompt = NULL;
 

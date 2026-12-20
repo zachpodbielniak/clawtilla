@@ -336,7 +336,7 @@ and what it does not is in
 | =script_file= | =path= is a file in that agent's workspace (relative, no =..=), run as the command, with =args= a list of strings. Same expect fields as =command=. |
 | =url= | Fetched by the daemon. A redirect is not followed: a 3xx is the status. =url=, optional =status= (else 2xx), =contains= (case-folded), =json= (the same probe as =stdout_json=). |
 | =file= | =path= or =glob=, and only one of them. =exists=, =changed=, =mtime_within= (a duration), =count= with =count_op= (=eq=, =ne=, =gt=, =gte=, =lt=, =lte=, =contains=, or ==, !=, >, >=, <, <=). A glob counts names in one directory and does not walk into children. =changed= records the size and mtime on the first look and does not fire until a later look differs. Content is read by the daemon, only with =path= (not =glob=, and not with =exists: false=): =contains= (case-sensitive; =ignore_case: true= folds it), =matches= (a regex, at least one line), =lines_matching= (a regex; =count= and =count_op= count matching lines, default at least one), =table= (=org=, =markdown= or =csv=; =count= and =count_op= count data rows of the first table, default at least one). =lines_matching= and =table= cannot both be set. The value carried to the wake has =content_count= and the first matching lines, capped at 64 KiB like a command's stdout. A missing file is FALSE. A file over 1 MiB, not UTF-8, or unreadable is ERROR. =json_path= and =yaml_path= are the =stdout_json= probe (=path op value=, a dotted path and =[index]=, not jq). For example =json_path: "items.length >= 1"=, which is =path: items.length= with =op: ">="=. The op is =eq=, =ne=, =gt=, =gte=, =lt=, =lte=, =contains=, or ==, !=, >, >=, <, <=. A mapping with =path=, =op= and =value= is the same probe. =json_path= and =yaml_path= cannot both be set. A path that is not in the file is FALSE. A file that does not parse, or a path that steps through the wrong type, is ERROR. An invalid path is refused when the tree is saved, naming the field. |
-| =time_window= | =days= (=weekdays=, =weekends=, =all=, or a list of =mon=..=sun=), =start= and =end= as =HH:MM=, =timezone= (an identifier, for example =America/Detroit=). =end= earlier than =start= is an overnight window. The minute of =end= is excluded. |
+| =time_window= | =days= (=weekdays=, =weekends=, =all=, or a list of =mon=..=sun=), =start= and =end= as =HH:MM=, =timezone= (an identifier, for example =America/Detroit=). =end= earlier than =start= is an overnight window, and belongs to the day it opens on: =days: [fri]= from 22:00 to 06:00 holds at 02:00 on Saturday, not on Friday (since 0.95.3; it judged the clock's own day before). The minute of =end= is excluded. |
 | =agent= | =state= (=running=, =stopped=, =idle=, =busy=, =error=) and/or =queue= (depth at least N). =minutes= is only for =idle= or =busy=. =running= matches an agent that is up, idle or busy. Idle and busy have no timestamp on the agent: the engine remembers when it first saw that state, so the first check of "idle for 5 minutes" is false. |
 | =computer= | =reachable= true or false. A missing computer is not reachable, and that is FALSE against =reachable: true=, not ERROR. |
 | =task= | =count= of tasks matching optional =assignee=, =state=, =project= and =age= (a duration; the row must be at least that old). =op= defaults to =gte=. |
@@ -653,6 +653,13 @@ even when the file is already there, because the text may not hold yet.
 A condition wait that answers ERROR does
 not satisfy the wait. An unknown kind is refused, and the refusal names
 the five older kinds and every condition kind.
+
+Each look is handed what the last one observed, as a routine's check is,
+and that is kept in the wait's record (=prior=), so a restart compares
+with the last look rather than starting over.  Since 0.95.3 (VENTURE
+#779): before, every look was a first look, so =changed=, a =for: N=
+run, an agent's =minutes=, an =event= or a =git= ref that moved never
+held and the wait ran until it expired.
 
 *** Cookbook
 

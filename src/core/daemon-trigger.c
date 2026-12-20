@@ -621,10 +621,17 @@ clawt_daemon_trigger_deliver(ClawtDaemon        *self,
     if (clawt_trigger_store_recent_count(self->trigger_store, trigger_id,
                                          RATE_WINDOW_SECONDS)
         >= RATE_MAX_DELIVERIES) {
-        clawt_trigger_store_record(self->trigger_store, trigger_id, event,
-                                   CLAWT_DELIVERY_REFUSED,
-                                   "more deliveries than this trigger's "
-                                   "rate limit allows", NULL);
+        /*
+         * Unkeyed, as the 503 and max_pending refusals are: the sender
+         * is told to come back, and a receipt keyed on its delivery id
+         * answered the retry "already had that one" -- a catch-up page
+         * past the limit lost every event after the sixtieth (VENTURE
+         * #757).
+         */
+        clawt_trigger_store_record_unkeyed(self->trigger_store, trigger_id,
+                                           event, CLAWT_DELIVERY_REFUSED,
+                                           "more deliveries than this "
+                                           "trigger's rate limit allows");
 
         DELIVER_RETURN(429, "slow down\n");
     }

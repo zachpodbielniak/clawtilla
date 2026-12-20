@@ -326,6 +326,57 @@ test_ledger_round_trip(void)
 }
 
 /*
+ * A step id is never handed out twice (VENTURE #829).  `steps` is not
+ * AUTOINCREMENT, and a reopen took MAX(id) + 1, so once a prune had
+ * taken every row the next step was id 1 again -- and a client paging
+ * the ledger by id read it as an old one.
+ */
+static void
+test_a_pruned_step_id_is_not_reused(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtProvenanceStep) old = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-old", "task-x", "a.c", NULL);
+	g_autoptr(ClawtProvenanceStep) fresh = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-new", "task-x", "b.c", NULL);
+	gint64 old_id;
+
+	ledger_open(&fixture);
+
+	old->at = 1000;
+	clawt_provenance_record(fixture.ledger, old);
+	clawt_provenance_flush(fixture.ledger);
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-old", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 1);
+	old_id = ((ClawtProvenanceStep *)g_ptr_array_index(rows, 0))->id;
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	/* A year's keep takes the step from 1970, the only one there is. */
+	clawt_provenance_prune(fixture.ledger, 365);
+	g_clear_object(&fixture.ledger);
+	fixture.ledger = clawt_provenance_new(fixture.path, &error);
+	g_assert_no_error(error);
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-old", &error);
+	g_assert_cmpuint(rows->len, ==, 0);
+	g_clear_pointer(&rows, g_ptr_array_unref);
+
+	g_clear_object(&fixture.ledger);
+	fixture.ledger = clawt_provenance_new(fixture.path, &error);
+	g_assert_no_error(error);
+	clawt_provenance_record(fixture.ledger, fresh);
+	clawt_provenance_flush(fixture.ledger);
+	rows = clawt_provenance_steps_for_turn(fixture.ledger, "turn-new", &error);
+	g_assert_cmpuint(rows->len, ==, 1);
+	g_assert_cmpint(((ClawtProvenanceStep *)g_ptr_array_index(rows, 0))->id,
+	                >, old_id);
+
+	ledger_close(&fixture);
+}
+
+/*
  * R5: recording into the ledger never holds up the loop that records.
  * The disk is made to take 400 ms per batch and the batch timer is 1 ms,
  * so a ledger that wrote on the caller's thread would hold this loop for
@@ -2788,6 +2839,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/classify", test_classify);
 	g_test_add_func("/provenance/step-from-turn", test_step_from_turn);
 	g_test_add_func("/provenance/ledger/round-trip", test_ledger_round_trip);
+	g_test_add_func("/provenance/ledger/pruned-id-not-reused",
+	                test_a_pruned_step_id_is_not_reused);
 	g_test_add_func("/provenance/ledger/commit-record-first-turn-keeps-it",
 	                test_commit_record_first_turn_keeps_it);
 	g_test_add_func("/provenance/git/commits-between-leaves-other-branches-out",

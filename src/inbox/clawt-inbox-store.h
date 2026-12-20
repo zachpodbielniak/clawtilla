@@ -343,6 +343,20 @@ clawt_inbox_store_get_cursor(
 );
 
 /**
+ * clawt_inbox_store_test_fail_records: (skip)
+ * @self: a #ClawtInboxStore
+ * @count: how many of the next clawt_inbox_store_record() calls refuse
+ *
+ * Test seam: a record refused as a busy or full disk would refuse it.
+ * Production never sets one.
+ */
+void
+clawt_inbox_store_test_fail_records(
+	ClawtInboxStore *self,
+	guint            count
+);
+
+/**
  * clawt_inbox_store_set_cursor:
  * @self: a #ClawtInboxStore
  * @agent_id: the agent

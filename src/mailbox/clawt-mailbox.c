@@ -23,6 +23,7 @@ enum {
     SIGNAL_ITEM_DEAD_LETTERED,
     SIGNAL_DEPTH_CHANGED,
     SIGNAL_OPENED,
+    SIGNAL_ITEMS_DUE,
     N_SIGNALS
 };
 
@@ -181,6 +182,13 @@ struct _ClawtMailbox {
     guint               lease_seconds;
     guint               backoff_seconds;
     guint               default_ttl_seconds;
+
+    /*
+     * When an item made pending again falls due, on @context, and the
+     * time it was armed for (seconds; VENTURE #755).
+     */
+    GSource            *due_source;
+    gint64              due_at;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtMailbox, clawt_mailbox, G_TYPE_OBJECT)
@@ -619,6 +627,104 @@ emit_depth_changed(ClawtMailbox *self)
                   clawt_mailbox_depth(self));
 }
 
+/* ── Items that fall due later (VENTURE #755) ───────────────────── */
+
+static void schedule_due(ClawtMailbox *self, gint64 at);
+
+/*
+ * The earliest not_before among pending items that are not due yet, or
+ * 0 when there is none.
+ */
+static gint64
+next_not_before(ClawtMailbox *self)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint64 at = 0;
+
+    if (self->db == NULL ||
+        sqlite3_prepare_v2(self->db,
+            "SELECT MIN(not_before) FROM items"
+            " WHERE state = ? AND not_before > ?",
+            -1, &stmt, NULL) != SQLITE_OK)
+        return 0;
+
+    sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_PENDING);
+    sqlite3_bind_int64(stmt, 2, now_seconds());
+
+    if (sqlite3_step(stmt) == SQLITE_ROW &&
+        sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+        at = sqlite3_column_int64(stmt, 0);
+
+    sqlite3_finalize(stmt);
+
+    return at;
+}
+
+static gboolean
+on_due(gpointer data)
+{
+    ClawtMailbox *self = data;
+    gint64 later;
+
+    g_clear_pointer(&self->due_source, g_source_unref);
+    self->due_at = 0;
+
+    g_signal_emit(self, signals[SIGNAL_ITEMS_DUE], 0);
+
+    /* Another item may fall due after the one this fired for. */
+    later = next_not_before(self);
+    if (later > 0)
+        schedule_due(self, later);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Arms ::items-due for @at (seconds since the epoch; 0 is now), unless it
+ * is already armed for that or sooner.
+ *
+ * A nacked item waits out its backoff, an expired lease is reclaimed,
+ * a dead letter is requeued -- and each is pending again with nothing to
+ * say so.  The drain runs on a delivery, a connect or a turn's end, so an
+ * item that fell due between those was never sent, and later messages
+ * overtook it.  The mailbox knows when, and on which context, so the
+ * timer is its own.  A second at the earliest, so a delivery that keeps
+ * failing with no backoff cannot spin the loop.
+ */
+static void
+schedule_due(ClawtMailbox *self, gint64 at)
+{
+    gint64 now = now_seconds();
+    gint64 wait_ms;
+
+    if (at < now + 1)
+        at = now + 1;
+
+    if (self->due_source != NULL) {
+        if (self->due_at <= at)
+            return;
+
+        g_source_destroy(self->due_source);
+        g_clear_pointer(&self->due_source, g_source_unref);
+    }
+
+    wait_ms = (at - now) * 1000;
+    self->due_at = at;
+    self->due_source = g_timeout_source_new((guint)MIN(wait_ms, G_MAXUINT));
+    g_source_set_callback(self->due_source, on_due, self, NULL);
+    g_source_attach(self->due_source, self->context);
+}
+
+/* Arms the timer for whatever is already waiting out a backoff. */
+static void
+schedule_next_due(ClawtMailbox *self)
+{
+    gint64 at = next_not_before(self);
+
+    if (at > 0)
+        schedule_due(self, at);
+}
+
 /* ── Opening ─────────────────────────────────────────────────────── */
 
 /*
@@ -676,6 +782,27 @@ step_write(ClawtMailbox  *self,
     set_sqlite_error(error, self->db, what);
 
     return FALSE;
+}
+
+/*
+ * Whether the failure apply_schema() just reported says the file is
+ * damaged.  Only SQLite's own verdict counts: a file that is not a
+ * database, or one whose pages do not hold together.  A full disk, a
+ * lock another connection held past the busy timeout, a read-only file
+ * or an I/O error is "it could not say", and a healthy queue moved
+ * aside for one of those lost every message in it (VENTURE #778).
+ */
+static gboolean
+schema_failure_is_corruption(sqlite3 *db)
+{
+    gint code;
+
+    if (db == NULL)
+        return FALSE;
+
+    code = sqlite3_errcode(db) & 0xff;
+
+    return code == SQLITE_CORRUPT || code == SQLITE_NOTADB;
 }
 
 /*
@@ -1593,10 +1720,31 @@ clawt_mailbox_new_on_context(const gchar   *agent_id,
     if (sqlite3_open(self->db_path, &self->db) == SQLITE_OK)
         set_busy_timeout(self->db);
 
-    if (!apply_schema(self->db, NULL)) {
-        if (!quarantine_and_recreate(self, error)) {
-            g_object_unref(self);
-            return NULL;
+    {
+        g_autoptr(GError) schema_error = NULL;
+
+        if (!apply_schema(self->db, &schema_error)) {
+            /*
+             * Only a file SQLite calls damaged is moved aside.  Anything
+             * else is refused with the reason and the file left as it
+             * is, so the agent's queue is still there once the disk has
+             * room or the other connection lets go.
+             */
+            if (!schema_failure_is_corruption(self->db)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the mailbox %s could not be opened, and "
+                            "nothing says it is damaged, so it is left as "
+                            "it is: %s", self->db_path,
+                            schema_error != NULL ? schema_error->message
+                                                 : "no reason given");
+                g_object_unref(self);
+                return NULL;
+            }
+
+            if (!quarantine_and_recreate(self, error)) {
+                g_object_unref(self);
+                return NULL;
+            }
         }
     }
 
@@ -1613,6 +1761,9 @@ clawt_mailbox_new_on_context(const gchar   *agent_id,
         g_object_unref(self);
         return NULL;
     }
+
+    /* What a previous daemon left waiting out a backoff. */
+    schedule_next_due(self);
 
     return self;
 }
@@ -1698,12 +1849,32 @@ mailbox_open_run(
 		if (sqlite3_open(open->db_path, &db) == SQLITE_OK)
 			set_busy_timeout(db);
 
-		if (!apply_schema(db, NULL) &&
-		    !file_quarantine_and_recreate(open->file->agent_id,
-		                                  open->db_path, &db, &error)) {
-			if (db != NULL)
-				sqlite3_close_v2(db);
-			goto refused;
+		{
+			g_autoptr(GError) schema_error = NULL;
+
+			if (!apply_schema(db, &schema_error)) {
+				/* Damaged is moved aside; "could not say" is refused. */
+				if (!schema_failure_is_corruption(db)) {
+					g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+					            "the mailbox %s could not be opened, and "
+					            "nothing says it is damaged, so it is "
+					            "left as it is: %s", open->db_path,
+					            schema_error != NULL
+					            ? schema_error->message
+					            : "no reason given");
+					if (db != NULL)
+						sqlite3_close_v2(db);
+					goto refused;
+				}
+
+				if (!file_quarantine_and_recreate(open->file->agent_id,
+				                                  open->db_path, &db,
+				                                  &error)) {
+					if (db != NULL)
+						sqlite3_close_v2(db);
+					goto refused;
+				}
+			}
 		}
 
 		/* Mailboxes hold conversations, so nobody else gets to read them. */
@@ -1854,6 +2025,8 @@ open_landed(
 		swap_copy(self, g_steal_pointer(&open->snapshot));
 		self->loading = FALSE;
 		announce_pending(self);
+		/* What a previous daemon left waiting out a backoff. */
+		schedule_next_due(self);
 	} else {
 		self->loading = FALSE;
 	}
@@ -2255,6 +2428,35 @@ clawt_mailbox_is_held(ClawtMailbox *self,
 	return held;
 }
 
+/*
+ * A GTask whose callback lands on the mailbox's context.
+ *
+ * g_task_new() takes the thread-default context, and under an embedded
+ * daemon that is the global default nobody iterates: msg.send's and a
+ * delegation's deferred replies were never sent, and each task kept the
+ * reference it held for ever (VENTURE #782).  The mailbox knows where
+ * its answers belong, so the context is named here, where the task is
+ * made, rather than at each caller.
+ */
+static GTask *
+task_on_context(ClawtMailbox        *self,
+                gpointer             source,
+                GAsyncReadyCallback  callback,
+                gpointer             user_data)
+{
+	GTask *task;
+
+	if (self->context != NULL)
+		g_main_context_push_thread_default(self->context);
+
+	task = g_task_new(source, NULL, callback, user_data);
+
+	if (self->context != NULL)
+		g_main_context_pop_thread_default(self->context);
+
+	return task;
+}
+
 void
 clawt_mailbox_landed_async(ClawtMailbox        *self,
                            const gchar         *id,
@@ -2270,7 +2472,7 @@ clawt_mailbox_landed_async(ClawtMailbox        *self,
 	 * No source object: a sender waiting on a post must not keep the
 	 * mailbox alive, and finalize answers whoever is still waiting.
 	 */
-	task = g_task_new(NULL, NULL, callback, user_data);
+	task = task_on_context(self, NULL, callback, user_data);
 	g_task_set_source_tag(task, clawt_mailbox_landed_async);
 
 	g_mutex_lock(&self->held->lock);
@@ -2607,6 +2809,8 @@ clawt_mailbox_nack(ClawtMailbox  *self,
     if (!step_write(self, stmt, "returning a message to the queue", error))
         return FALSE;
 
+    schedule_due(self, retry_at);
+
     return TRUE;
 }
 
@@ -2728,6 +2932,7 @@ clawt_mailbox_requeue(ClawtMailbox *self, const gchar *id, GError **error)
     if (!step_write(self, stmt, "requeueing a message", error))
         return FALSE;
 
+    schedule_due(self, 0);
     emit_depth_changed(self);
 
     return TRUE;
@@ -2925,9 +3130,11 @@ clawt_mailbox_reclaim_expired_leases(ClawtMailbox *self)
 
     sqlite3_finalize(stmt);
 
-    if (reclaimed > 0)
+    if (reclaimed > 0) {
         g_info("mailbox %s: reclaimed %u message(s) whose lease expired",
                self->agent_id, reclaimed);
+        schedule_due(self, 0);
+    }
 
     return reclaimed;
 }
@@ -3666,7 +3873,7 @@ static void
 cli_session_written_run(
 	gpointer data
 ){
-	/* GTask returns to the context the call was made on */
+	/* GTask returns to the mailbox's context (task_on_context()) */
 	g_task_return_boolean(G_TASK(data), TRUE);
 }
 
@@ -3684,7 +3891,7 @@ clawt_mailbox_turn_set_cli_session_async(
 	g_return_if_fail(CLAWT_IS_MAILBOX(self));
 	g_return_if_fail(cli_session != NULL);
 
-	task = g_task_new(self, NULL, callback, user_data);
+	task = task_on_context(self, self, callback, user_data);
 	g_task_set_source_tag(task, clawt_mailbox_turn_set_cli_session_async);
 
 	if (self->file == NULL) {
@@ -3901,6 +4108,11 @@ clawt_mailbox_finalize(GObject *object)
 {
     ClawtMailbox *self = CLAWT_MAILBOX(object);
 
+    if (self->due_source != NULL) {
+        g_source_destroy(self->due_source);
+        g_clear_pointer(&self->due_source, g_source_unref);
+    }
+
     /*
      * The file's last job, behind every write the copy made (VENTURE
      * #361), and no wait for it (VENTURE #416).  The writer runs its
@@ -4024,6 +4236,22 @@ clawt_mailbox_class_init(ClawtMailboxClass *klass)
         g_signal_new("opened", CLAWT_TYPE_MAILBOX, G_SIGNAL_RUN_LAST,
                      0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_BOOLEAN,
                      G_TYPE_STRING);
+
+    /**
+     * ClawtMailbox::items-due:
+     * @self: the mailbox
+     *
+     * An item made pending again -- nacked into a backoff, a lease that
+     * ran out, a dead letter requeued -- is deliverable now.  Emitted
+     * from a timer on the mailbox's context, never from inside the call
+     * that made the item pending, so a handler may drain.  The router
+     * drains the agent on it.
+     *
+     * Since: 0.95.3
+     */
+    signals[SIGNAL_ITEMS_DUE] =
+        g_signal_new("items-due", CLAWT_TYPE_MAILBOX, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void

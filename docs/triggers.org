@@ -968,6 +968,17 @@ never happen at all.  The sender's id is in the detail instead
 was.  A dropped receipt keeps the event, so ~trigger replay <n> --run~
 can run it by hand once there is room.
 
+The rate limit's 429 does not take the delivery id either (since
+0.95.3, VENTURE #757): a catch-up page past the limit lost every event
+after the sixtieth, each retry answered "already had that one".  And
+the limit counts what was taken in, not what knocked: a =refused=
+receipt -- a request that did not authenticate, or one already told to
+slow down -- does not count against it (VENTURE #784), so sixty bad
+requests a minute from somebody who knows the URL no longer hold the
+trigger at 429 for its real sender.  Refusal receipts are kept to
+=CLAWT_TRIGGER_REFUSALS_KEPT= (60) a minute per trigger, since nothing
+else bounds them.
+
 The two 429s are recorded under different outcomes: the rate limit is
 =refused=, the cap is =dropped=.  One is a caller sending too fast, the
 other is this fleet not keeping up -- and a trigger quietly sitting at
@@ -1313,7 +1324,18 @@ And two that answer 429 rather than 200:
   trigger (four unless set), recorded as =dropped=.  A run that never
   finishes holds a slot, so a trigger that has quietly stopped firing
   after exactly that many deliveries is this: check ~clawtilla task
-  list~ for the tasks that never ended.
+  list~ for the tasks that never ended.  A fan-out reserves a slot for
+  every agent before it starts any, so a trigger naming more agents
+  than =max_pending= could never run; it is a configuration error,
+  refused at ~config check~ and answered 503 (since 0.95.3).  And the
+  reservations a daemon that stopped mid-fan-out left behind are
+  settled when the store opens, so they no longer hold their slots
+  until the seven-day prune (VENTURE #780).  A batch none of whose
+  agents got a task never ran anything, so, by the rule for interrupted
+  work -- rerun once if nothing outward is known of it -- it is settled
+  as not run and its delivery id let go: the sender's retry is taken
+  and runs once.  A batch where any agent got a task did run, so its id
+  is kept and the retry is still a duplicate.
 
 And one that answers 503: the trigger's own configuration cannot be
 acted on -- a =match= that does not read, a post with no room.  The
