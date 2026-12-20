@@ -223,6 +223,14 @@ backoff cannot spin the loop) and emits ~ClawtMailbox::items-due~ when
 it fires; the router drains the agent on it.  A daemon that starts with
 items still in a backoff arms the timer as the mailbox opens.
 
+*A held item is let go when its lease runs out.*  While its room's
+directory is being made the router holds a leased item, for up to
+=CLAWT_MAILBOX_ROUTER_HOLD_SECONDS= (60).  A ~lease_seconds~ shorter
+than that ran out under the hold, the sweep reclaimed the item, and the
+next drain handed over the held copy and the reclaimed item both.  The
+router now asks the mailbox before it hands a held copy over, and drops
+the copy when the item is no longer leased (since 0.95.3, VENTURE #829).
+
 ** TTL and the sweep
 
 The daemon sweeps every agent's mailbox once a minute, expiring old

@@ -3902,6 +3902,32 @@ take_held(ClawtMailboxRouter *self, const gchar *agent_id, ClawtLink *link)
 	if (held == NULL)
 		return NULL;
 
+	/*
+	 * And one the mailbox no longer has leased.  A lease shorter than
+	 * the hold (`mailbox.lease_seconds` below 60) runs out under it, the
+	 * sweep reclaims the item, and handing the copy over as well
+	 * delivered it twice (VENTURE #829).  The mailbox is the authority
+	 * on whether this copy is still the one out.
+	 */
+	{
+		ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+		ClawtMailbox *mailbox = (agent != NULL)
+			? clawt_agent_get_mailbox(agent) : NULL;
+		g_autoptr(ClawtMailboxItem) now = (mailbox != NULL)
+			? clawt_mailbox_get(mailbox,
+			                    clawt_mailbox_item_get_id(held->item))
+			: NULL;
+
+		if (now == NULL ||
+		    clawt_mailbox_item_get_state(now) != CLAWT_MAILBOX_LEASED) {
+			g_message("router: let %s's held item %s go; its lease ran "
+			          "out and the mailbox has it back", agent_id,
+			          clawt_mailbox_item_get_id(held->item));
+			g_hash_table_remove(self->held, agent_id);
+			return NULL;
+		}
+	}
+
 	if (held->link != link ||
 	    g_get_monotonic_time() - held->since >
 	        (gint64)CLAWT_MAILBOX_ROUTER_HOLD_SECONDS * G_USEC_PER_SEC) {

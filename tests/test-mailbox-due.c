@@ -306,6 +306,90 @@ test_a_reclaimed_item_is_sent(void)
 	daemon_teardown(&fixture);
 }
 
+/* How many times @needle occurs in @haystack. */
+static guint
+count_of(
+	const gchar *haystack,
+	const gchar *needle
+){
+	guint n = 0;
+	const gchar *at = haystack;
+
+	while ((at = strstr(at, needle)) != NULL) {
+		n++;
+		at += strlen(needle);
+	}
+
+	return n;
+}
+
+/* A room directory that is still being made the first time it is asked. */
+static gchar *
+slow_session_dir(
+	ClawtMailboxRouter *router,
+	const gchar        *agent_id,
+	const gchar        *room_id,
+	gboolean           *out_pending,
+	gpointer            user_data
+){
+	guint *asked = user_data;
+
+	(void)router;
+	(void)agent_id;
+	(void)room_id;
+
+	*out_pending = ((*asked)++ == 0);
+
+	return NULL;
+}
+
+/*
+ * VENTURE #829, item 7.  The router holds a leased item while its room's
+ * directory is made, for up to a minute.  A `lease_seconds` below that
+ * ran out under the hold, the sweep reclaimed the item, and the next
+ * drain handed over the held copy and then leased and handed over the
+ * reclaimed item as well: one message, two turns.  The held copy is let
+ * go once the mailbox has the item back.
+ */
+static void
+test_a_held_item_whose_lease_ran_out_goes_once(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *peer = clawt_room_manager_direct_id("alpha", "beta");
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *beta;
+	guint asked = 0;
+
+	daemon_setup_lease(&fixture, 1);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	give_link(&fixture, "beta");
+	clawt_agent_note_typing(beta, peer, TRUE);
+	clawt_mailbox_router_set_session_dir_func(fixture.daemon->router,
+	                                          slow_session_dir, &asked);
+
+	/* Leased for a second, and held for its directory. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"user", "beta", "only once, please", NULL, 0, &error), >=, 0);
+	g_assert_no_error(error);
+	g_assert_cmpuint(asked, ==, 1);
+	g_assert_null(strstr(read_more(&fixture), "only once, please"));
+
+	/* The lease runs out under the hold and the sweep takes it back. */
+	g_usleep(2100 * 1000);
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.daemon->router),
+	                 >=, 1);
+
+	clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+	g_assert_true(wait_for_delivery(&fixture, "only once, please", 5));
+	clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+	g_assert_cmpuint(count_of(read_more(&fixture), "only once, please"),
+	                 ==, 1);
+
+	clawt_mailbox_router_set_session_dir_func(fixture.daemon->router, NULL,
+	                                          NULL);
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -317,6 +401,8 @@ main(int argc, char *argv[])
 	                test_a_requeued_item_is_sent);
 	g_test_add_func("/mailbox-due/reclaimed-is-sent",
 	                test_a_reclaimed_item_is_sent);
+	g_test_add_func("/mailbox-due/held-item-lease-ran-out-goes-once",
+	                test_a_held_item_whose_lease_ran_out_goes_once);
 
 	return g_test_run();
 }
