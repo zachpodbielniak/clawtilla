@@ -391,6 +391,11 @@ JsonNode *clawt_client_request_finish(ClawtClient   *self,
  *
  * Subscribes to the event stream.
  *
+ * The client keeps the epoch of the event bus its cursor came from and
+ * sends it along; a reply from a daemon with another epoch -- one that
+ * restarted, and counts its cursors from 1 again -- is not resumed,
+ * whatever it says, and the client's cursor becomes that daemon's.
+ *
  * Returns: %TRUE if subscribed
  */
 gboolean clawt_client_subscribe(ClawtClient  *self,

@@ -1286,17 +1286,37 @@ handle_builtin(ClawtIpcServer *self, Client *client, JsonNode *request,
         guint64 cursor;
         guint i;
 
+        const gchar *epoch;
+
         client->subscribed = TRUE;
         cursor = (guint64)clawt_ipc_payload_int(payload, "cursor", 0);
+        epoch = clawt_ipc_payload_string(payload, "epoch");
 
-        if (self->bus != NULL)
+        /*
+         * A cursor from another daemon (VENTURE #749): the client names
+         * the epoch it last saw, and when that is not this bus's the
+         * cursor is meaningless here.  Nothing is replayed -- the client
+         * re-reads -- and it is told it did not resume.
+         */
+        if (self->bus != NULL && cursor != 0 && epoch != NULL &&
+            *epoch != '\0' &&
+            g_strcmp0(epoch, clawt_event_bus_get_epoch(self->bus)) != 0) {
+            complete = FALSE;
+        } else if (self->bus != NULL) {
             missed = clawt_event_bus_replay(self->bus, cursor, &complete);
+        }
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "cursor");
         json_builder_add_int_value(
             builder, self->bus != NULL
                      ? (gint64)clawt_event_bus_get_cursor(self->bus) : 0);
+
+        if (self->bus != NULL) {
+            json_builder_set_member_name(builder, "epoch");
+            json_builder_add_string_value(
+                builder, clawt_event_bus_get_epoch(self->bus));
+        }
 
         /*
          * Told plainly when the replay could not be completed.  A client
