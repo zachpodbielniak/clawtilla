@@ -10059,6 +10059,14 @@ connector_flow_free(ConnectorFlow *flow)
     if (flow == NULL)
         return;
 
+    /*
+     * A waiter still deferred on a flow that goes -- the sweep, a stop --
+     * is let go: its pending holds the client, and was leaked.  A NULL
+     * answer frees it without reading the server, which may be gone.
+     */
+    if (flow->waiter != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&flow->waiter), NULL);
+
     g_free(flow->id);
     g_free(flow->name);
     g_free(flow->token_url);
