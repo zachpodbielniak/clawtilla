@@ -133,7 +133,7 @@ So a pack's capacity is real: give a meeting room as many anchors as it has chai
 :CUSTOM_ID: lrgeditor
 :END:
 
-The 3D view loads a libregnum =.rlevel= (YAML).  Edit it in lrgeditor or by hand: each node has a =transform= and a =visual= (=primitive= with =cube=, =plane=, =sphere=, =cylinder=, =capsule=, =cone=, =torus=, or =mesh_asset= for a glTF/GLB/OBJ/VOX file inside the pack).  The shipped levels use one unit per map tile, with the map's x as x and its y as z, so =anchors_3d= are the 2D anchors divided by the tile size.  A camera node is optional; the renderer brings its own orbit camera.
+The 3D view loads a libregnum =.rlevel= (YAML).  Edit it in lrgeditor or by hand: each node has a =transform= and a =visual= (=primitive= with =cube=, =plane=, =sphere=, =cylinder=, =capsule=, =cone=, =torus=, or =mesh_asset= for a glTF/GLB/OBJ/VOX file inside the pack).  The shipped levels use one unit per map tile, with the map's x as x and its y as z, so =anchors_3d= are the 2D anchors divided by the tile size.  A camera node is optional; the renderer brings its own orbit camera.  A level may not name ~scripts:~: written or imported into a pack, it is refused (=clawt_office_level_check()=).
 
 ** Restyling a pack: PixelLab and Meshy
 :PROPERTIES:

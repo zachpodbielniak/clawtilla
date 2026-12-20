@@ -75,6 +75,119 @@ parent_is_inside(const gchar *pack, const gchar *file, GError **error)
     return TRUE;
 }
 
+/*
+ * Creates the directories above @relative inside @pack, one level at a
+ * time, refusing a level that is a link or not a directory.
+ *
+ * g_mkdir_with_parents() ran before the containment check and follows
+ * links: in a pack holding `link -> /elsewhere`, writing `link/a/b/x`
+ * made /elsewhere/a/b before parent_is_inside() refused the file
+ * (VENTURE #907 item 7).  Nothing is followed here, so nothing outside
+ * the pack is made; parent_is_inside() still checks the result.
+ */
+static gboolean
+make_parents_inside(const gchar *pack, const gchar *relative, GError **error)
+{
+    g_auto(GStrv) parts = g_strsplit(relative, "/", -1);
+    g_autoptr(GString) path = g_string_new(pack);
+    guint count = g_strv_length(parts);
+    guint i;
+
+    /* every part but the last, which is the file */
+    for (i = 0; i + 1 < count; i++) {
+        struct stat st;
+
+        if (*parts[i] == '\0')
+            continue;
+        g_string_append_c(path, G_DIR_SEPARATOR);
+        g_string_append(path, parts[i]);
+
+        if (g_lstat(path->str, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                            "%s is not a directory in the pack (a link is "
+                            "not followed)", path->str);
+                return FALSE;
+            }
+            continue;
+        }
+        if (g_mkdir(path->str, 0700) != 0 && errno != EEXIST) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not create %s: %s", path->str,
+                        g_strerror(errno));
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* Whether @node, or anything under it, has a `scripts` key. */
+static gboolean
+node_names_scripts(YamlNode *node, guint depth)
+{
+    guint i;
+
+    if (node == NULL)
+        return FALSE;
+    /* deeper than any level is nested; treated as naming them */
+    if (depth > 64)
+        return TRUE;
+
+    if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+        YamlMapping *mapping = yaml_node_get_mapping(node);
+
+        for (i = 0; i < yaml_mapping_get_size(mapping); i++) {
+            if (g_ascii_strcasecmp(yaml_mapping_get_key(mapping, i),
+                                   "scripts") == 0 ||
+                node_names_scripts(yaml_mapping_get_value(mapping, i),
+                                   depth + 1))
+                return TRUE;
+        }
+    } else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++) {
+            if (node_names_scripts(yaml_sequence_get_element(sequence, i),
+                                   depth + 1))
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+gboolean
+clawt_office_level_check(const gchar  *contents,
+                         gssize        length,
+                         GError      **error)
+{
+    g_autoptr(YamlParser) parser = yaml_parser_new();
+    g_autoptr(GError) local = NULL;
+
+    g_return_val_if_fail(contents != NULL || length == 0, FALSE);
+
+    if (!yaml_parser_load_from_data(parser, contents, length, &local)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "the level does not parse, so it cannot be checked for "
+                    "scripts: %s", local->message);
+        return FALSE;
+    }
+    if (node_names_scripts(yaml_parser_get_root(parser), 0)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                            "a level in an office pack may not name scripts: "
+                            "a script is code that would run as the operator");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* A level or prefab, by its name: the files libregnum loads as levels. */
+static gboolean
+is_level_path(const gchar *relative)
+{
+    return g_str_has_suffix(relative, ".rlevel") ||
+           g_str_has_suffix(relative, ".rprefab");
+}
+
 /* ── Forking ─────────────────────────────────────────────────────── */
 
 static gboolean
@@ -188,13 +301,14 @@ clawt_office_pack_write_file(const gchar  *pack,
         return FALSE;
     }
 
+    if (is_level_path(relative) &&
+        !clawt_office_level_check(contents, (gssize)length, error))
+        return FALSE;
+
     path = g_build_filename(pack, relative, NULL);
     parent = g_path_get_dirname(path);
-    if (g_mkdir_with_parents(parent, 0700) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "could not create %s: %s",
-                    parent, g_strerror(errno));
+    if (!make_parents_inside(pack, relative, error))
         return FALSE;
-    }
     if (!parent_is_inside(pack, path, error))
         return FALSE;
 
@@ -370,13 +484,14 @@ import_into(const gchar  *pack,
     if (!g_file_get_contents(source_path, &data, &length, error))
         return FALSE;
 
+    if (is_level_path(relative) &&
+        !clawt_office_level_check(data, (gssize)length, error))
+        return FALSE;
+
     destination = g_build_filename(pack, relative, NULL);
     parent = g_path_get_dirname(destination);
-    if (g_mkdir_with_parents(parent, 0700) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "could not create %s: %s",
-                    parent, g_strerror(errno));
+    if (!make_parents_inside(pack, relative, error))
         return FALSE;
-    }
     if (!parent_is_inside(pack, destination, error) ||
         !g_file_set_contents_full(destination, data, (gssize)length,
                                   G_FILE_SET_CONTENTS_CONSISTENT, 0600, error))

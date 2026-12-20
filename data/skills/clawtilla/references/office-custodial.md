@@ -50,7 +50,8 @@ Full tool catalogue: mcp-tools.md.
 
 - Only under `<state_dir>/office/worlds/<id>/`. A write to a shipped pack copies it there first; that copy then wins (state dir is searched before shipped).
 - A pack in the operator's `office.world_dirs` is never written (it is searched first, so a copy would never be drawn). Make a new world instead: `world_write world=<new> from=<theirs>`, then apply `<new>`.
-- Paths: relative, no `..`, no hidden names; the landing dir is resolved through symlinks and must stay inside the pack.
+- Paths: relative, no `..`, no hidden names; the landing dir is resolved through symlinks and must stay inside the pack, and a directory on the way that is a link is refused before anything is made.
+- A 3D level or prefab (`.rlevel`, `.rprefab`) that names `scripts:` anywhere is refused, by `world_write` and `asset_import` alike: a script is code that would run as the operator. One that does not parse is refused too.
 - A write to `office.yaml` or `choreography.yaml` is load-checked; a refusal restores the old file and returns the loader's reason. Read it, fix, rewrite.
 - Assets come only from the importing agent's workspace and always with provenance; the sha256 goes into the manifest's `assets` (`source` holds the provenance) so another fleet can verify the pack.
 - Characters live in `<state_dir>/office/characters/<agent>/` with a `character.yaml` (files, checksums, provenance, sheet layout, `mesh`, `background`). Renderers refuse a sheet whose sha256 does not match.
