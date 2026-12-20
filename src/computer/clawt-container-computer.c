@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <glib/gstdio.h>
 #include "computer/clawt-container-computer.h"
+#include "computer/clawt-exec-output.h"
 
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
@@ -2108,14 +2109,12 @@ container_exec_input(ClawtComputer        *computer,
     g_autofree gchar *line = NULL;
     g_autofree gchar *out = NULL;
     g_autofree gchar *errors = NULL;
-    g_autofree gchar *bounded = NULL;
-    g_autofree gchar *bounded_errors = NULL;
+    g_auto(GStrv) environment = NULL;
     g_auto(GStrv) prefix = NULL;
     g_autoptr(GPtrArray) command = NULL;
     g_autoptr(GString) joined = g_string_new(NULL);
     ClawtExecResult *exec_result;
     gboolean truncated = FALSE;
-    gboolean errors_truncated = FALSE;
     gint status = -1;
     gsize i;
 
@@ -2161,20 +2160,25 @@ container_exec_input(ClawtComputer        *computer,
     g_ptr_array_add(command, line);
     g_ptr_array_add(command, NULL);
 
-    if (!clawt_run_argv_bounded_input((const gchar * const *)command->pdata,
-                                      input != NULL ? input : "",
-                                      timeout_seconds, &status, &out,
-                                      &errors, error))
+    /*
+     * Through clawt_exec_run(), as the host, ssh and VM backends run
+     * (VENTURE #906 item 5, the sibling of #786): each stream bounded as
+     * it is read, rather than read whole and cut afterwards, and a
+     * cancellable that stops the command rather than one only looked at
+     * before it starts.  The allowlisted environment, as every child of
+     * the daemon gets.
+     */
+    environment = clawt_build_child_environment(NULL);
+    if (!clawt_exec_run((const gchar * const *)command->pdata,
+                        (const gchar * const *)environment,
+                        input != NULL ? input : "", timeout_seconds, 2,
+                        cancellable, &status, &out, &errors, &truncated,
+                        error))
         return NULL;
 
-    bounded = clawt_computer_truncate_output(out, CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
-                                             &truncated);
-    bounded_errors = clawt_computer_truncate_output(
-        errors, CLAWT_COMPUTER_MAX_OUTPUT_BYTES, &errors_truncated);
-    exec_result = clawt_exec_result_new(status, bounded != NULL ? bounded : "",
-                                        bounded_errors != NULL
-                                        ? bounded_errors : "");
-    clawt_exec_result_set_truncated(exec_result, truncated || errors_truncated);
+    exec_result = clawt_exec_result_new(status, out != NULL ? out : "",
+                                        errors != NULL ? errors : "");
+    clawt_exec_result_set_truncated(exec_result, truncated);
 
     return exec_result;
 }

@@ -65,7 +65,10 @@ that keeps the first 256 KiB of each stream and counts the rest.  All
 three used to read a command's whole output and cut it afterwards, so
 ~yes~ or ~cat /dev/zero~ grew the daemon until it ran out of memory.
 ~ssh~ and ~vm~ share its spawn-and-wait too, ~clawt_exec_run()~; a cut
-never splits a UTF-8 character.
+never splits a UTF-8 character.  So does a container's input path (the
+~podman exec -i~ behind ~clawtilla_computer_write~ and ~_edit~, VENTURE
+#906), which read its output whole before cutting it and, once started,
+ignored a cancel until its deadline.
 
 *** ~timeout~ means the same thing on every backend
 
