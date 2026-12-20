@@ -634,6 +634,13 @@ credentials:
   ~STRIPE_KEY=~ (anchored, so "bypass" and "keyboard" are not keys).
   =tests/test-redaction.c= asserts both the catches and the lines left
   untouched
+- the text is made valid UTF-8 before any pattern runs (VENTURE #742): a
+  stray byte made GRegex refuse the whole subject, the replacement came
+  back NULL, and the line was kept as it was -- so a libreclaw log line
+  with one bad byte carried its bearer key unredacted to the log ring and
+  every client.  The byte becomes U+FFFD.  A pattern that still cannot
+  run over a text replaces the whole text with a note saying it could not
+  be checked, rather than keeping what it could not check
 - a credential the integration's own type table declares --- a Matrix
   ~access_token~, an email ~password~ --- is *required* at the point the
   credential file would be written, whether the integration is an inline

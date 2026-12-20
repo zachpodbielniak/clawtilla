@@ -1156,6 +1156,14 @@ clawt_utf8_truncate(const gchar *text, gsize max_bytes, gboolean from_end)
     return g_strndup(text, (gsize)(end - text));
 }
 
+/*
+ * What a text becomes when a pattern could not be run over it.  A
+ * redactor that keeps the text it could not check has made the one
+ * mistake it exists to prevent, so it keeps nothing.
+ */
+#define REDACT_UNCHECKED \
+    "[REDACTED: this text could not be checked for secrets]"
+
 gchar *
 clawt_redact_secrets(const gchar *text)
 {
@@ -1260,7 +1268,15 @@ clawt_redact_secrets(const gchar *text)
     if (text == NULL)
         return NULL;
 
-    work = g_strdup(text);
+    /*
+     * Valid UTF-8 first (VENTURE #742).  GRegex refuses a subject that is
+     * not, g_regex_replace() returns NULL, and the loops below kept the
+     * text as it was -- so one stray byte in a libreclaw log line
+     * carried the bearer key beside it, unredacted, to the log ring and
+     * every client.  The byte becomes U+FFFD; the line was going to be
+     * read by a person, who loses nothing.
+     */
+    work = g_utf8_make_valid(text, -1);
 
     for (i = 0; assignment_keys[i] != NULL; i++) {
         g_autofree gchar *pattern = NULL;
@@ -1278,10 +1294,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
                                    0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     for (i = 0; prefixed[i] != NULL; i++) {
@@ -1293,10 +1312,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
                                    0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     for (i = 0; standalone[i] != NULL; i++) {
@@ -1318,10 +1340,13 @@ clawt_redact_secrets(const gchar *text)
 
         replaced = g_regex_replace_literal(regex, work, -1, 0, "[REDACTED]",
                                            0, NULL);
-        if (replaced != NULL) {
+        if (replaced == NULL) {
             g_free(work);
-            work = replaced;
+            return g_strdup(REDACT_UNCHECKED);
         }
+
+        g_free(work);
+        work = replaced;
     }
 
     return work;

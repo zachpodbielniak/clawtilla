@@ -263,6 +263,28 @@ test_command_line_flags_untouched(void)
     }
 }
 
+/*
+ * One byte that is not UTF-8 used to turn redaction off for the whole
+ * text (VENTURE #742): GRegex refuses such a subject, g_regex_replace()
+ * returned NULL, and the original was kept -- key and all -- for the log
+ * ring and every client.
+ */
+static void
+test_invalid_utf8_is_still_redacted(void)
+{
+    const gchar *secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv";
+    g_autofree gchar *line = g_strdup_printf(
+        "POST /v1/messages \xff\xfe Authorization: Bearer %s x-api-key=%s",
+        secret, secret);
+    g_autofree gchar *out = clawt_redact_secrets(line);
+
+    assert_redacted(line, secret);
+
+    /* What comes back is valid, so whatever reads it next can too. */
+    g_assert_true(g_utf8_validate(out, -1, NULL));
+    g_assert_nonnull(strstr(out, "POST /v1/messages"));
+}
+
 static void
 test_null_survives(void)
 {
@@ -295,6 +317,8 @@ main(int argc, char *argv[])
                     test_command_line_passwords);
     g_test_add_func("/redaction/command-line-flags-untouched",
                     test_command_line_flags_untouched);
+    g_test_add_func("/redaction/invalid-utf8",
+                    test_invalid_utf8_is_still_redacted);
     g_test_add_func("/redaction/null", test_null_survives);
 
     return g_test_run();
