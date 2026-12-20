@@ -238,6 +238,35 @@ held_send_free(gpointer data)
     g_free(held);
 }
 
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_grok_test_hold_send(ClawtDaemon         *daemon,
+                                 ClawtDaemonGrokSent  done,
+                                 gpointer             done_data,
+                                 GDestroyNotify       done_destroy)
+{
+    Grok *self;
+    HeldSend *held;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(daemon));
+
+    self = daemon->grok;
+    g_return_if_fail(self != NULL);
+
+    held = g_new0(HeldSend, 1);
+    held->daemon = daemon;
+    held->agent_id = g_strdup("held-agent");
+    held->instructions = g_strdup("held");
+    held->done = done;
+    held->done_data = done_data;
+    held->done_destroy = done_destroy;
+
+    if (self->held == NULL)
+        self->held = g_ptr_array_new_with_free_func(held_send_free);
+
+    g_ptr_array_add(self->held, held);
+}
+
 static Grok *
 grok_ref(Grok *self)
 {
@@ -5354,9 +5383,18 @@ clawt_daemon_grok_stop(ClawtDaemon *daemon)
         for (i = 0; i < held->len; i++) {
             HeldSend *one = g_ptr_array_index(held, i);
 
-            if (one->done != NULL)
+            /*
+             * done consumes done_data, so done_destroy must not run on
+             * it as well: held_send_free() would release it a second
+             * time when the array goes, which answered grok.send twice
+             * and double freed a MentionSent (VENTURE #758).  With no
+             * done, the release is all there is.
+             */
+            if (one->done != NULL) {
                 one->done(NULL, "the daemon stopped before the job was sent",
                           one->done_data);
+                one->done_destroy = NULL;
+            }
         }
     }
 

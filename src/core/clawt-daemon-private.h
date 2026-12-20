@@ -2709,6 +2709,22 @@ gboolean clawt_daemon_grok_test_report_worker_waiting(void);
 void clawt_daemon_grok_test_hold_store_worker(gboolean hold);
 
 /*
+ * clawt_daemon_grok_test_hold_send: (skip)
+ * @daemon: a started daemon with Grok jobs
+ * @done: answered with the stop's refusal, consuming @done_data
+ * @done_data: what @done or @done_destroy releases
+ * @done_destroy: the release when @done is never called
+ *
+ * Test only.  Parks a send as if it were waiting for tailscaled's
+ * answer, so a test can stop the daemon with one held.  Stop must
+ * answer it exactly once (VENTURE #758).
+ */
+void clawt_daemon_grok_test_hold_send(ClawtDaemon         *daemon,
+                                      ClawtDaemonGrokSent  done,
+                                      gpointer             done_data,
+                                      GDestroyNotify       done_destroy);
+
+/*
  * clawt_daemon_grok_test_store_worker_waiting: (skip)
  *
  * Test only.  %TRUE while the store worker is parked by the hold above.

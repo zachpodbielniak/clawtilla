@@ -5424,6 +5424,58 @@ test_setup_cli_reads_the_key_from_stdin(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A send held for tailscaled's answer is answered once when the daemon
+ * stops: done consumes its data, so the release must not run too.  It
+ * did, and grok.send was answered twice and its pending freed twice
+ * (VENTURE #758).
+ */
+typedef struct {
+    gint answered;
+    gint released;
+} HeldCount;
+
+static void
+held_answered(ClawtGrokJob *job, const gchar *refusal, gpointer user_data)
+{
+    HeldCount *count = user_data;
+
+    (void)job;
+    g_assert_nonnull(refusal);
+    count->answered++;
+}
+
+static void
+held_released(gpointer user_data)
+{
+    HeldCount *count = user_data;
+
+    count->released++;
+}
+
+static void
+test_stop_answers_a_held_send_once(void)
+{
+    Fixture fixture = { 0 };
+    HeldCount count = { 0, 0 };
+    HeldCount bare = { 0, 0 };
+
+    fixture_setup(&fixture);
+
+    clawt_daemon_grok_test_hold_send(fixture.daemon, held_answered, &count,
+                                     held_released);
+    /* no done at all: the release is the only answer */
+    clawt_daemon_grok_test_hold_send(fixture.daemon, NULL, &bare,
+                                     held_released);
+
+    fixture_teardown(&fixture);
+
+    g_assert_cmpint(count.answered, ==, 1);
+    g_assert_cmpint(count.released, ==, 0);
+    g_assert_cmpint(bare.answered, ==, 0);
+    g_assert_cmpint(bare.released, ==, 1);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5447,6 +5499,8 @@ main(int argc, char **argv)
 
     clawt_test_init(&argc, &argv);
 
+    g_test_add_func("/grok/stop/held-send-answered-once",
+                    test_stop_answers_a_held_send_once);
     g_test_add_func("/grok/bot/name-case-prefix",
                     test_a_bot_is_found_by_name_case_and_prefix);
     g_test_add_func("/grok/bot/ambiguous-prefix",
