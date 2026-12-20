@@ -18,6 +18,8 @@ Inside an `agents[]` entry a key is written without the `agents.` prefix (`compu
 | `memories.{enabled,max_results,readers,scope,recall,summarise,nudge_turns}` | same name at top level |
 | `max_waits`, `daily_agent_budget_micros`, `crosstalk_summary`, `crosstalk_summary_to` | `orchestration.max_waits_per_agent`, `orchestration.*` |
 
+`memories.summarise` runs through the fleet's `ai_assist` provider, which must be an API provider (claude, openai, gemini, grok, ollama): a CLI provider such as `claude-code` is refused with a warning in the daemon log, because a CLI client cannot be handed the `remember` tool and would write nothing.
+
 ## The important per-agent keys
 
 | Key | Notes |

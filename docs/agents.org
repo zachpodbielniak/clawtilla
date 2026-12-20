@@ -785,12 +785,9 @@ executor is built with ~ai_tool_executor_new_empty()~ rather than
 and ~edit~ and cannot take them back -- and this runs unattended after
 every task that finishes.
 
-The call leaves the daemon's thread.  A completion is an HTTP round trip
-and a task finishing is a signal handler on the main context, so the
-model runs on a worker and the memories are written back on the daemon's
-own context.  One summary at a time: a second while one is running is
-skipped, saying so, because the per-summary state would otherwise file
-each summary under the other's transcript.
+The call never blocks the daemon.  A completion is an HTTP round trip and a task finishing is a signal handler on the main context, so the conversation runs asynchronously on the daemon's own context -- not on a worker, whose synchronous model loop would iterate the global default context, which is the daemon's loop, from another thread (VENTURE #907) -- and the memories are written on that same context when it answers.  It is capped at two turns and given ai-glib's normal reply length; the cap was once passed where ai-glib takes a reply length, so a real model got two tokens and never recorded anything (VENTURE #849).  One summary at a time: a second while one is running is skipped, saying so, because the per-summary state would otherwise file each summary under the other's transcript.
+
+The provider has to take tool definitions.  A CLI provider (~claude-code~ and the other agent CLIs) is refused when the summariser is built, as the designer refuses it: ai-glib's CLI clients drop the tool list, so the model was never offered ~remember~ and every summary cost a call and wrote nothing.  An empty ~ai_assist.provider~ means the schema's default, ~claude~.
 
 A summary that produced nothing is the common answer and not a failure.
 Most finished work establishes nothing worth remembering, and a

@@ -705,6 +705,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/skill/clawt-skill-proposal.c \
 	$(SRCDIR)/ai/clawt-model-catalog.c \
 	$(SRCDIR)/ai/clawt-agent-designer.c \
+	$(SRCDIR)/ai/clawt-ai-run.c \
 	$(SRCDIR)/teach/clawt-teach-trace.c \
 	$(SRCDIR)/teach/clawt-teach-recorder.c \
 	$(SRCDIR)/teach/clawt-agent-trace-recorder.c \

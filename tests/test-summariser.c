@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "clawt-test-provider.h"
 
 typedef struct {
     gchar            *dir;
@@ -353,6 +354,163 @@ test_the_provenance_rule_has_one_spelling(void)
     g_assert_nonnull(strstr(rule, "imported file"));
 }
 
+/* ── What a real provider is held to, and where it runs ─────────── */
+
+typedef struct {
+    gboolean done;
+    guint    written;
+    GError  *error;
+} SummaryWait;
+
+static void
+on_summary_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    SummaryWait *wait = user_data;
+
+    wait->written = clawt_summariser_summarise_finish(
+        CLAWT_SUMMARISER(source), result, &wait->error);
+    wait->done = TRUE;
+}
+
+static gboolean
+on_watchdog(gpointer user_data)
+{
+    gboolean *fired = user_data;
+
+    *fired = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The daemon's form: started on the daemon's context, answered on it,
+ * and held to a reply length rather than to two tokens (VENTURE #849).
+ *
+ * The turn cap used to be passed as ai_tool_executor_run()'s fifth
+ * argument, which is max_tokens -- so a real model got two tokens and
+ * was cut off before it could call `remember`, and summarising wrote
+ * nothing while looking healthy.  And the run happened on a worker
+ * whose synchronous loop iterated the global default context, the one
+ * clawtillad runs: the spy on it counts every dispatch a thread other
+ * than this one made (VENTURE #907 item 11).
+ */
+static void
+test_the_daemon_form_runs_on_its_context_with_a_reply_budget(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtSummariser) summariser = NULL;
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(150);
+    g_autoptr(GMainContext) context = g_main_context_new();
+    ClawtTestLoopSpy spy = { 0 };
+    SummaryWait wait = { FALSE, 0, NULL };
+    gboolean fired = FALSE;
+    GSource *watchdog;
+
+    fixture_setup(&fixture);
+
+    summariser = clawt_summariser_new(fixture.config);
+    clawt_summariser_set_main_context(summariser, context);
+    clawt_summariser_set_provider(summariser, AI_PROVIDER(provider));
+
+    clawt_test_provider_push_tool_use(
+        provider, "remember",
+        "{\"content\":\"the gate needs the ASan build too\"}");
+    clawt_test_provider_push_text(provider, "Recorded one.");
+
+    clawt_test_loop_spy_start(&spy);
+
+    clawt_summariser_summarise_async(summariser, fixture.store, "task:tsk-a",
+                                     "we found the gate needs ASan", 1, 2,
+                                     NULL, on_summary_done, &wait);
+
+    watchdog = g_timeout_source_new_seconds(20);
+    g_source_set_callback(watchdog, on_watchdog, &fired, NULL);
+    g_source_attach(watchdog, context);
+
+    while (!wait.done && !fired)
+        g_main_context_iteration(context, TRUE);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    clawt_test_loop_spy_stop(&spy);
+
+    g_assert_false(fired);
+    g_assert_no_error(wait.error);
+    g_assert_cmpuint(wait.written, ==, 1);
+
+    g_assert_cmpuint(provider->calls, ==, 2);
+    g_assert_cmpuint(provider->calls_off_owner, ==, 0);
+    g_assert_cmpuint(spy.off_owner, ==, 0);
+
+    /* ai-glib's default reply length, not the turn cap. */
+    g_assert_cmpint(provider->last_max_tokens, >, 100);
+
+    fixture_teardown(&fixture);
+}
+
+/* The synchronous form takes the same budget. */
+static void
+test_the_synchronous_form_has_a_reply_budget(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtSummariser) summariser = NULL;
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(0);
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture);
+
+    summariser = clawt_summariser_new(fixture.config);
+    clawt_summariser_set_provider(summariser, AI_PROVIDER(provider));
+    clawt_test_provider_push_text(provider, "Nothing to keep.");
+
+    clawt_summariser_summarise(summariser, fixture.store, "task:tsk-s",
+                               "nothing happened", 1, 2, NULL, &error);
+
+    g_assert_no_error(error);
+    g_assert_cmpint(provider->last_max_tokens, >, 100);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A CLI provider is refused where it is chosen (VENTURE #907 item 10).
+ *
+ * ai-glib's CLI clients drop the tool list, so a summariser on one was
+ * never offered `remember` and wrote nothing, every time, at the price
+ * of a model call.  The designer and the synthesizer already refused.
+ */
+static void
+test_a_cli_provider_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtSummariser) summariser = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture);
+
+    clawt_config_set_boolean(fixture.config, "ai_assist.enabled", TRUE);
+    clawt_config_set_string(fixture.config, "ai_assist.provider",
+                            "claude-code");
+
+    summariser = clawt_summariser_new(fixture.config);
+
+    g_assert_false(clawt_summariser_use_configured_provider(summariser,
+                                                            &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED);
+    g_assert_nonnull(strstr(error->message, "command-line tool"));
+
+    /*
+     * A cleared key is the schema's default, an API provider -- not a
+     * CLI, which is what an empty value used to become.
+     */
+    g_clear_error(&error);
+    clawt_config_set_string(fixture.config, "ai_assist.provider", "");
+
+    if (!clawt_summariser_use_configured_provider(summariser, &error))
+        g_assert_null(strstr(error->message, "command-line tool"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -372,6 +530,13 @@ main(int argc, char *argv[])
                     test_a_nudge_of_zero_says_nothing);
     g_test_add_func("/summariser/provenance-rule",
                     test_the_provenance_rule_has_one_spelling);
+
+    g_test_add_func("/summariser/daemon-form-context-and-budget",
+                    test_the_daemon_form_runs_on_its_context_with_a_reply_budget);
+    g_test_add_func("/summariser/sync-form-budget",
+                    test_the_synchronous_form_has_a_reply_budget);
+    g_test_add_func("/summariser/cli-provider-refused",
+                    test_a_cli_provider_is_refused);
 
     return g_test_run();
 }

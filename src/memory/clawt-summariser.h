@@ -163,10 +163,11 @@ void clawt_summariser_set_main_context(ClawtSummariser *self,
  * daemon's main context.  Run synchronously there it would stop the
  * whole fleet answering for the length of a completion.
  *
- * Only the model call leaves the thread.  The memories are written in
- * clawt_summariser_summarise_finish(), on the context this was called
- * from, because that is the thread every other write to the store
- * happens on.
+ * Nothing leaves the thread: the conversation runs asynchronously on
+ * the context given to clawt_summariser_set_main_context() (the
+ * thread-default when none was), capped at two turns, and the
+ * memories are written in clawt_summariser_summarise_finish() on that
+ * same context, where every other write to the store happens.
  *
  * One summary at a time.  A second call while one is running fails,
  * saying so, rather than queueing: the per-summary state is on the
