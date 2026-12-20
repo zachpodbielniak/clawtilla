@@ -3714,6 +3714,14 @@ code it started with; the next boot runs what was fetched.  Getting an
 already-running stale guest onto current code is therefore one reboot
 after the daemon has touched it once.
 
+Both pushed scripts run as ~bash -c~ (~clawt_vm_root_script_argv()~):
+they are bash, and ~sh~ is dash on Debian and Ubuntu, whose older
+releases refuse ~set -o pipefail~ -- those guests never got the unit
+(VENTURE #881).  With a non-root ~computer.vm.ssh_user~ they run through
+~sudo -n~, since they write =/etc= and =/usr/local=; a guest whose sudo
+wants a password refuses at once, and the warning carries the guest's own
+words.
+
 **** Starting an application in the guest
 
 ~clawtilla_computer_exec~ is an SSH connection.  It has no session

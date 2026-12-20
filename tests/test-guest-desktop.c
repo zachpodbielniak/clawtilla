@@ -1053,6 +1053,33 @@ test_an_old_guest_is_handed_the_updater(void)
 }
 
 /*
+ * The pushed scripts are bash (`#!/bin/bash`, `set -o pipefail`), and
+ * were run as `sh -c` -- dash on Debian and Ubuntu, which before 0.5.13
+ * refuses pipefail, so two of five families never got the update unit
+ * (VENTURE #881).  And they write /etc and /usr/local, which a non-root
+ * computer.vm.ssh_user cannot without sudo (VENTURE #908 item 11).
+ */
+static void
+test_pushed_scripts_run_under_bash(void)
+{
+    g_autofree gchar *maintain = clawt_guest_desktop_maintain_script();
+    g_auto(GStrv) as_root = clawt_vm_root_script_argv("root", maintain);
+    g_auto(GStrv) as_default = clawt_vm_root_script_argv(NULL, maintain);
+    g_auto(GStrv) as_user = clawt_vm_root_script_argv("clawt", maintain);
+
+    g_assert_cmpuint(g_strv_length(as_root), ==, 3);
+    g_assert_cmpstr(as_root[0], ==, "bash");
+    g_assert_cmpstr(as_root[1], ==, "-c");
+    g_assert_cmpstr(as_root[2], ==, maintain);
+    g_assert_cmpstr(as_default[0], ==, "bash");
+
+    g_assert_cmpuint(g_strv_length(as_user), ==, 5);
+    g_assert_cmpstr(as_user[0], ==, "sudo");
+    g_assert_cmpstr(as_user[1], ==, "-n");
+    g_assert_cmpstr(as_user[2], ==, "bash");
+}
+
+/*
  * Both generated scripts actually parse.
  *
  * They are built as C string literals, where a lost backslash or an
@@ -1536,6 +1563,8 @@ main(int argc, char *argv[])
     g_test_add_func("/guest-desktop/cloud-config/headless-unchanged",
                     test_no_desktop_renders_nothing_extra);
 
+    g_test_add_func("/guest-desktop/pushed-scripts-run-under-bash",
+                    test_pushed_scripts_run_under_bash);
     g_test_add_func("/guest-desktop/flavour/catalog-places-itself",
                     test_every_catalog_image_knows_its_family);
     g_test_add_func("/guest-desktop/flavour/from-a-filename",
