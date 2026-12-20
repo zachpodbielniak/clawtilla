@@ -8152,6 +8152,22 @@ start_agent_rendered_note(ClawtDaemon                *self,
     StartRendered *rendered = data;
     guint i;
 
+    /*
+     * Skipped is not rendered (VENTURE #906): a render skipped because
+     * the agent is being renamed or removed runs its @done with nothing
+     * written and no failure, and a start chained on it launched the
+     * process against files that were never written -- the old
+     * workspace, or none.  Both start paths read the outcome here.
+     */
+    if (outcome->skipped) {
+        if (rendered->error == NULL)
+            rendered->error = g_error_new(
+                CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                "%s's files were not written: it is being renamed or "
+                "removed", agent_id);
+        return;
+    }
+
     report_identity(self, agent_id, outcome->identity);
     record_rendered_persona(self, agent_id);
 
