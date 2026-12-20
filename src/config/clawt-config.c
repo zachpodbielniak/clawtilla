@@ -9566,17 +9566,6 @@ yaml_text_is_ambiguous(const gchar *text)
            json_node_get_value_type(read) != G_TYPE_STRING;
 }
 
-/*
- * The parser turns these into null before it looks at the quotes
- * (yaml-parser.c), so no spelling of them comes back as a string.
- */
-static gboolean
-yaml_text_reads_as_null(const gchar *text)
-{
-    return text == NULL || *text == '\0' || g_strcmp0(text, "~") == 0 ||
-           g_ascii_strcasecmp(text, "null") == 0;
-}
-
 YamlNode *
 clawt_config_yaml_from_json(JsonNode *node)
 {
@@ -9701,59 +9690,6 @@ clawt_config_json_from_yaml(YamlNode *node)
     default:
         return yaml_node_to_json_node(node);
     }
-}
-
-gchar *
-clawt_config_yaml_json_refusal(JsonNode *node, const gchar *path)
-{
-    const gchar *where = (path != NULL) ? path : "value";
-
-    g_return_val_if_fail(node != NULL, NULL);
-
-    if (JSON_NODE_HOLDS_OBJECT(node)) {
-        JsonObject *object = json_node_get_object(node);
-        g_autoptr(GList) members = json_object_get_members(object);
-        GList *link;
-
-        for (link = members; link != NULL; link = link->next) {
-            const gchar *name = link->data;
-            g_autofree gchar *child_path = g_strdup_printf("%s.%s", where,
-                                                           name);
-            gchar *refusal = clawt_config_yaml_json_refusal(
-                json_object_get_member(object, name), child_path);
-
-            if (refusal != NULL)
-                return refusal;
-        }
-
-        return NULL;
-    }
-
-    if (JSON_NODE_HOLDS_ARRAY(node)) {
-        JsonArray *array = json_node_get_array(node);
-        guint i;
-
-        for (i = 0; i < json_array_get_length(array); i++) {
-            g_autofree gchar *child_path = g_strdup_printf("%s[%u]", where, i);
-            gchar *refusal = clawt_config_yaml_json_refusal(
-                json_array_get_element(array, i), child_path);
-
-            if (refusal != NULL)
-                return refusal;
-        }
-
-        return NULL;
-    }
-
-    if (JSON_NODE_HOLDS_VALUE(node) &&
-        json_node_get_value_type(node) == G_TYPE_STRING &&
-        yaml_text_reads_as_null(json_node_get_string(node)))
-        return g_strdup_printf(
-            "%s: '%s' cannot be kept in the YAML config, which reads an "
-            "empty string, ~ and null back as nothing however they are "
-            "quoted", where, json_node_get_string(node));
-
-    return NULL;
 }
 
 JsonNode *

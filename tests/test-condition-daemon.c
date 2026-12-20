@@ -946,29 +946,51 @@ test_every_string_field_survives_a_reload(void)
 }
 
 /*
- * The three strings yaml-glib reads back as null however they are
- * quoted -- empty, ~ and null -- cannot be kept, so saving one is
- * refused at once with the field's path rather than lost on the reload.
+ * The three strings YAML would otherwise read as null -- empty, ~ and
+ * null -- are kept, quoted, through the save and a reload (VENTURE #906
+ * item 13).  They used to be refused, on the claim that the parser read
+ * them as null however they were quoted; since yaml-glib made a quoted
+ * scalar the string it spells that was no longer true, and the refusal
+ * blocked a `contains: "null"` or an empty argument for nothing.
  */
+#define NULLISH_TREE \
+	"{\"any\": [{\"kind\": \"mailbox\", \"depth\": 1}, " \
+	"{\"kind\": \"url\", \"url\": \"https://example.com\", " \
+	" \"contains\": \"null\"}, " \
+	"{\"kind\": \"script_file\", \"path\": \"~\", " \
+	" \"args\": [\"\", \"NULL\", \"~\"]}]}"
+
 static void
-test_a_string_yaml_cannot_keep_is_refused(void)
+test_a_nullish_string_survives_a_reload(void)
 {
 	Fixture fixture;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) back = NULL;
 
 	fixture_setup(&fixture);
 
-	g_assert_false(save(&fixture, "lost",
-	                    "{\"agent\": \"worker\", \"instructions\": \"look\", "
-	                    "\"kind\": \"conditional\", \"every\": \"1h\", "
-	                    "\"when\": {\"any\": [{\"kind\": \"mailbox\", "
-	                    "\"depth\": 1}, {\"kind\": \"url\", "
-	                    "\"url\": \"https://example.com\", "
-	                    "\"contains\": \"null\"}]}}",
-	                    TRUE, &error));
-	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
-	g_assert_nonnull(strstr(error->message, "when.any[1].contains"));
-	g_assert_null(clawt_config_get_routine(fixture.daemon->config, "lost"));
+	g_assert_true(save(&fixture, "kept",
+	                   "{\"agent\": \"free\", \"instructions\": \"look\", "
+	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
+	                   "\"when\": " NULLISH_TREE "}", TRUE, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	sent = parse_json(NULLISH_TREE);
+	back = clawt_routine_get_json(
+		clawt_config_get_routine(fixture.daemon->config, "kept"), "when");
+	g_assert_nonnull(back);
+
+	if (!json_node_equal(sent, back)) {
+		g_autofree gchar *a = json_to_string(sent, FALSE);
+		g_autofree gchar *b = json_to_string(back, FALSE);
+
+		g_test_message("sent %s\nback %s", a, b);
+	}
+
+	g_assert_true(json_node_equal(sent, back));
 
 	fixture_teardown(&fixture);
 }
@@ -3846,8 +3868,8 @@ main(
 	                test_a_negated_command_needs_expect_exit);
 	g_test_add_func("/condition-daemon/yaml-round-trip",
 	                test_every_string_field_survives_a_reload);
-	g_test_add_func("/condition-daemon/yaml-null-refused",
-	                test_a_string_yaml_cannot_keep_is_refused);
+	g_test_add_func("/condition-daemon/yaml-null-kept",
+	                test_a_nullish_string_survives_a_reload);
 	g_test_add_func("/condition-daemon/yaml-hand-written",
 	                test_a_hand_written_when_is_read_as_yaml_says);
 

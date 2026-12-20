@@ -183,11 +183,11 @@ the same word in quotes is text. The tree follows YAML:
 - *A plain scalar is what YAML says it is.* =command: true= written by
   hand is the boolean true, and a command leaf whose command is a boolean
   is ERROR at the check, =when.command: must be a string=. Quote it.
-- *Three strings cannot be kept at all.* The YAML reader takes an empty
-  string, =~= and =null= (in any case) to be null however they are
-  quoted, so a tree holding one as text is refused when it is saved, with
-  the field's path: =when.any[1].contains: 'null' cannot be kept in the
-  YAML config=.
+- *An empty string, =~= and =null= are kept too* (VENTURE #906).  They
+  are written quoted, =contains: 'null'=, and a quoted scalar is the
+  string it spells.  They used to be refused at the save, on the claim
+  that the YAML reader took them as null however they were quoted, which
+  stopped being true when yaml-glib began reading a quoted scalar as text.
 
 Every leaf's fields are validated again at every check, before the leaf
 runs, because a config is not validated when it is loaded. A field of the
