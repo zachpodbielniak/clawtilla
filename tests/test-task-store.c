@@ -3922,6 +3922,19 @@ finished_task_with_checkout(
 	                                       "task");
 	id = g_strdup(json_object_get_string_member(object, "id"));
 	clawt_task_manager_complete(fixture->daemon->tasks, id, "fixed");
+	/*
+	 * The finish tidy holds the checkout while its worker runs, and a
+	 * removal then is refused as "being tidied" (VENTURE #828): the
+	 * tests that remove it start once the tidy is done.
+	 */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture->daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture->context, FALSE);
+		g_assert_cmpuint(fixture->daemon->checkout_tidies, ==, 0);
+	}
 
 	return id;
 }
@@ -4144,6 +4157,15 @@ test_diff_checkout_and_branch(void)
 	}
 
 	clawt_task_manager_complete(fixture.daemon->tasks, id, "fixed");
+	/* the finish tidy holds the checkout until its worker is done (#828) */
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+		while (fixture.daemon->checkout_tidies > 0 &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(fixture.context, FALSE);
+		g_assert_cmpuint(fixture.daemon->checkout_tidies, ==, 0);
+	}
 	{
 		g_autoptr(JsonNode) removed = ask(&fixture, "task.checkout_remove",
 			clawt_ipc_payload_new("task", id, "force", "true", NULL));
