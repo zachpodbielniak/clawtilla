@@ -647,7 +647,7 @@ What is refused, in order, before the body is read as JSON:
 - a stamp signed for another route or request;
 - a body whose digest is not the signed one;
 - a bad signature;
-- a nonce already seen from that fleet inside the window (the guard is kept in ~federation.db~, so a restart does not reopen the window).  Every door writes it there -- requests, the IPC port's =fed.hello=, the WebSocket upgrade, invite accepts -- through one function (=admit_nonce()=); the hello, the upgrade and the accept used to admit their nonce without storing it, so each could be replayed once after a restart (VENTURE #828).  A peer's nonces are kept up to 4096 at a time; when that is full, the one expiring first is let go and anything no newer than it is refused from then on, rather than that nonce becoming replayable.
+- a nonce already seen from that fleet inside the window (the guard is kept in ~federation.db~, so a restart does not reopen the window).  Every door writes it there -- requests, the IPC port's ~fed.hello~, the WebSocket upgrade, invite accepts -- through one function (=admit_nonce()=); the hello, the upgrade and the accept used to admit their nonce without storing it, so each could be replayed once after a restart (VENTURE #828).  A peer's nonces are kept up to 4096 at a time; when that is full, the one expiring first is let go and anything no newer than it is refused from then on, rather than that nonce becoming replayable.
 
 Pushed envelopes -- what a fleet that dials us hears down its own connection -- are checked the same way: the link checks the stamp, and the daemon's replay guard admits the nonce before the push is handed on (=clawt_fed_link_set_push_admit()=).  A push replayed inside the window used to be delivered again (VENTURE #790).
 
