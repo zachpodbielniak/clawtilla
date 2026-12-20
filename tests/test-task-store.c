@@ -1572,6 +1572,56 @@ queued_for(
 }
 
 /*
+ * task.assign is new work for the task's project, so a hard-stop budget
+ * that is spent refuses it as task.create would (VENTURE #776).  The
+ * backlog task was made while the project still had money; assigning it
+ * afterwards skipped the admit check and delivered the work anyway.
+ */
+static void
+test_assign_asks_the_project(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) created = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autofree gchar *backlog_id = NULL;
+	ClawtTask *kept;
+
+	daemon_setup_with(&fixture,
+		"projects:\n"
+		"  - id: tight\n"
+		"    monthly_budget_usd: 1\n"
+		"    budget_hard_stop: true\n");
+	clawt_daemon_project_remember_spend(fixture.daemon, "tight", 0,
+	                                    g_get_real_time() / G_USEC_PER_SEC);
+
+	created = ask(&fixture, "task.create", clawt_ipc_payload_new(
+		"prompt", "Write the release notes", "project", "tight", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(created));
+	backlog_id = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(created),
+		                              "task"), "id"));
+
+	/* The month's money is spent while it sits in the backlog. */
+	clawt_daemon_project_remember_spend(fixture.daemon, "tight", 2000000,
+	                                    g_get_real_time() / G_USEC_PER_SEC);
+
+	refused = ask(&fixture, "task.assign", clawt_ipc_payload_new(
+		"task", backlog_id, "agent", "watcher", NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	g_assert_nonnull(strstr(json_object_get_string_member(
+		json_node_get_object(refused), "error"), "budget_hard_stop"));
+
+	kept = clawt_task_manager_get(fixture.daemon->tasks, backlog_id);
+	g_assert_nonnull(kept);
+	g_assert_cmpint(clawt_task_get_state(kept), ==,
+	                CLAWT_TASK_UNASSIGNED);
+	g_assert_null(clawt_task_get_assignee(kept));
+	g_assert_cmpuint(queued_for(&fixture, "watcher", backlog_id), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * task.create, task.assign and task.comment end to end: the backlog,
  * the handover from "user" with the task's id on it, the comment kept
  * and heard, and the backlog surviving a restart untouched.
@@ -6909,6 +6959,8 @@ main(
 	           store_setup, test_progress_and_results_are_noted,
 	           store_teardown);
 	g_test_add_func("/task-store/daemon/operator-tasks", test_operator_tasks);
+	g_test_add_func("/task-store/daemon/assign-asks-the-project",
+	                test_assign_asks_the_project);
 	g_test_add("/task-store/blockers/links", StoreFixture, NULL, store_setup,
 	           test_links_and_what_holds, store_teardown);
 	g_test_add_func("/task-store/blockers/operator", test_operator_blockers);

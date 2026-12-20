@@ -108,7 +108,7 @@ projects:
     agents: [builder, tester]         # only whose PROJECTS.org lists it; empty = everyone
     monthly_budget_usd: 40            # 0 = no budget (spend still shown)
     budget_warn_percent: 80           # one `budget` notification a month
-    budget_hard_stop: true            # refuse NEW work once spent
+    budget_hard_stop: true            # refuse NEW work once spent (delegate, create, task.assign from the backlog)
 ```
 
 - Membership decided once at creation: explicit `project` (unknown id refuses), else parent's, else by directory/remote match (`clawt_git_remote_canonical()`), else none.

@@ -1671,6 +1671,18 @@ clawt_daemon_handle_task(
                                        "that agent reviews this task, so it "
                                        "cannot also do it");
 
+        /*
+         * Assigning a backlog task is new work for its project, as a
+         * create or the release of a blocked task is: a hard-stop budget
+         * that is spent refuses it here, and the task stays in the
+         * backlog.  This door skipped admit, so a spent project's backlog
+         * could still be handed out one task at a time (VENTURE #776).
+         */
+        if (task != NULL &&
+            !clawt_daemon_project_admit(self, clawt_task_get_project(task),
+                                        &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         if (!clawt_task_manager_assign(self->tasks, task_id, agent, "user",
                                        &error))
             return clawt_ipc_error_new(request, error->code, error->message);
