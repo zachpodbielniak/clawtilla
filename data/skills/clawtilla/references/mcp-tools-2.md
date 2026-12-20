@@ -186,12 +186,12 @@ Offered only to an agent with a `meshy` / `pixellab` integration. The `_generate
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_meshy_generate` | start a Meshy job; answers with its id | operation* (text-to-3d, image-to-3d, multi-image-to-3d, retexture, remesh, rig, animate), prompt, images ({field: path}), params (Meshy's fields) | meshy | external, asked by default |
-| `clawtilla_meshy_job` | status; once done saves every file to `exchange/<agent>/media/<job>/` | job_id* | meshy | read |
+| `clawtilla_meshy_generate` | start a Meshy job; answers with its id | operation* (text-to-3d, image-to-3d, multi-image-to-3d, retexture, remesh, convert, resize, uv-unwrap, model-edit, rig, rig-check, animate, text-to-motion, video-to-motion, text-to-image, image-to-image, relief, print-analyze, print-repair, print-split, print-multi-color), prompt (retexture: sent as texture_prompt), images ({field: path or [paths]}), params (Meshy's fields) | meshy | external; paid asks with price, print-analyze free (no card) |
+| `clawtilla_meshy_job` | status; once done saves every file to `exchange/<agent>/media/<job>/` and shows the answer that is not a file (`output.json`) | job_id* | meshy | read |
 | `clawtilla_meshy_cancel` | cancel a queued job (refunded) | job_id* | meshy | external |
 | `clawtilla_meshy_balance` | credits left | -- | meshy | read |
-| `clawtilla_pixellab_generate` | start a PixelLab job; a picture is saved at once | operation* (image, bitforge, rotate, inpaint, animate, character-4, character-8, character-animate, tileset-topdown, tileset-sidescroller, isometric-tile, map-object), prompt, model (pixen), images, params | pixellab | external, asked by default |
-| `clawtilla_pixellab_job` | status; once done saves every direction, frame and sheet | job_id* | pixellab | read |
+| `clawtilla_pixellab_generate` | start a PixelLab job; a picture or text is saved at once | operation* (image, bitforge, rotate, inpaint, remove-background, animate, animate-v3, character-v3, character-4, character-8, character-animate, object-1, object-8, object-animate, object-state, object-expand, object-select, object-dismiss, tileset-topdown, tileset-sidescroller, isometric-tile, map-object, music, music-loop, music-style, music-lyrics, sound-effect -- sound effects are not music), prompt, model (pixen), images ({field: path or [paths]}), params | pixellab | external; paid asks with price, object-dismiss asks a plain confirmation |
+| `clawtilla_pixellab_job` | status; once done saves every direction, frame, sheet, take and clip, shows PixelLab's answer (`output.json`), and says when an object waits for object-select/object-dismiss (review) | job_id* | pixellab | read |
 | `clawtilla_pixellab_balance` | dollars and subscription generations left | -- | pixellab | read |
 
 ## Connectors

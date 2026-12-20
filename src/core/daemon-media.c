@@ -19,7 +19,9 @@
  *   after about three days, which is why they are saved when first seen
  *   done rather than linked.
  * - Results are fetched with a cap enforced while they are read, https
- *   only and with no credential, into the agent's exchange directory
+ *   only and with no credential -- but for the one kind only the key
+ *   opens, which the service's own client fetches -- into the agent's
+ *   exchange directory
  *   (`<agent>/media/<job>/`), else its workspace, beside a
  *   provenance.yaml.
  * - What each call cost goes into the agent's media-spend file, which
@@ -640,8 +642,39 @@ finish_saving(
 	g_autofree gchar *prov_path = NULL;
 	g_autofree gchar *state_dir = NULL;
 	g_autoptr(GString) text = g_string_new(NULL);
+	g_autofree gchar *output_text = NULL;
+	JsonNode *output;
+	const gchar *status = ai_media_job_get_provider_status(call->job);
 	JsonObject *record;
+	gboolean nothing;
 	guint i;
+
+	/*
+	 * A failure only when results were named and none arrived.  A job
+	 * that names none and answers in its output (object-select), or
+	 * names none and says nothing (object-dismiss), is not one: it used
+	 * to be reported as an error for having no files.
+	 */
+	nothing = call->files->len == 0 && call->names != NULL &&
+	          call->names[0] != NULL;
+
+	/*
+	 * What is not a file: a printability verdict, a rigging check's
+	 * reasons, the ids object-select made, a song's id and loop points.
+	 * ai-glib keeps it as the service wrote it; it is saved beside the
+	 * files and shown below, since only saving named results left
+	 * print-analyze, rig-check and object-select with nothing to say.
+	 */
+	output = ai_media_job_get_output(call->job);
+	if (output != NULL && !JSON_NODE_HOLDS_NULL(output)) {
+		g_autofree gchar *output_path = g_build_filename(call->dir,
+		                                                 "output.json", NULL);
+
+		output_text = json_to_string(output, TRUE);
+		write_file_queued(output_path, g_strdup(output_text), "the output",
+		                  call->agent_id);
+		g_ptr_array_add(call->files, g_strdup("output.json"));
+	}
 
 	provenance = clawt_media_provenance(call->service, call->operation,
 	                                    call->prompt, call->job_id, cost,
@@ -705,6 +738,64 @@ finish_saving(
 			g_string_append_printf(text, "PixelLab character id, for "
 			                       "character_id in a next step: %s\n",
 			                       parts[1]);
+		else if (g_strcmp0(call->service, "pixellab") == 0 && n >= 2 &&
+		         g_strcmp0(parts[1], "-") != 0 &&
+		         g_str_has_prefix(call->operation != NULL ? call->operation
+		                                                  : "", "object-"))
+			g_string_append_printf(text, "PixelLab object id, for "
+			                       "object_id in a next step: %s\n",
+			                       parts[1]);
+	}
+
+	if (output_text != NULL) {
+		/* bounded: the whole of it is in output.json */
+		gsize limit = 4000;
+		gboolean cut = strlen(output_text) > limit;
+
+		if (cut)
+			output_text[limit] = '\0';
+		g_string_append_printf(text, "The service's answer (output.json)%s:\n"
+		                       "%s%s\n", cut ? ", cut short here" : "",
+		                       output_text, cut ? "..." : "");
+	}
+
+	/*
+	 * A finished job can still be waiting for somebody: PixelLab's
+	 * object-1 can end as a review of candidates, and object-expand
+	 * as a review of the proposed directions.  Nothing happens to
+	 * either until the agent chooses, so it is told how.
+	 */
+	if (g_strcmp0(status, "review") == 0 ||
+	    g_strcmp0(status, "review-expansion") == 0) {
+		g_auto(GStrv) parts = g_strsplit(call->poll_id != NULL ? call->poll_id
+		                                 : call->job_id, ":", -1);
+		const gchar *object_id = g_strv_length(parts) >= 2 &&
+		                         g_strcmp0(parts[1], "-") != 0
+		                         ? parts[1] : "<the object's id>";
+
+		if (g_strcmp0(status, "review") == 0)
+			g_string_append_printf(text, "PixelLab is waiting for a choice "
+			                       "(review): the candidate-N files are "
+			                       "candidates, not objects yet. Keep some "
+			                       "with clawtilla_pixellab_generate, "
+			                       "operation object-select, params "
+			                       "{\"object_id\": \"%s\", \"indices\": "
+			                       "[N, ...]} -- each kept one becomes an "
+			                       "object of its own -- or delete them all "
+			                       "with operation object-dismiss, params "
+			                       "{\"object_id\": \"%s\"}.\n",
+			                       object_id, object_id);
+		else
+			g_string_append_printf(text, "PixelLab is waiting for a choice "
+			                       "(review-expansion): these directions are "
+			                       "only proposed, and the object is "
+			                       "unchanged. Keep them with "
+			                       "clawtilla_pixellab_generate, operation "
+			                       "object-select, params {\"object_id\": "
+			                       "\"%s\"} (no indices), or discard them "
+			                       "with operation object-dismiss, params "
+			                       "{\"object_id\": \"%s\"}.\n",
+			                       object_id, object_id);
 	}
 
 	if (call->failures != NULL)
@@ -726,7 +817,11 @@ finish_saving(
 		                       call->dir + strlen(clawt_exchange_get_root(
 		                           self->exchange)));
 
-	answer(call, text->str, call->files->len == 0);
+	if (call->files->len == 0 && output_text == NULL && !nothing)
+		g_string_append(text, "It made no files and gave no answer: there "
+		                      "was nothing to save.\n");
+
+	answer(call, text->str, nothing);
 }
 
 /* One fetched result, written on a worker. */
@@ -892,10 +987,34 @@ on_result_fetched(
 	fetch_next(call);
 }
 
+/* The client's API base URL, when it says one (`base-url`). */
+static gchar *
+client_base_url(
+	AiMediaGenerator *client
+){
+	gchar *base_url = NULL;
+
+	if (g_object_class_find_property(G_OBJECT_GET_CLASS(client),
+	                                 "base-url") != NULL)
+		g_object_get(client, "base-url", &base_url, NULL);
+	return base_url;
+}
+
+static gboolean
+media_result_needs_key(
+	MediaCall   *call,
+	const gchar *url
+){
+	g_autofree gchar *base_url = client_base_url(call->client);
+
+	return clawt_media_result_needs_key(call->service, base_url, url);
+}
+
 /*
  * The next result: a `data:` URL is decoded by the client that made it
- * (no network); anything else must be https, is fetched with no
- * credential, and is refused past its cap while it is read.
+ * (no network), as is one only the account's key opens; anything else
+ * must be https, is fetched with no credential, and is refused past its
+ * cap while it is read.
  */
 static void
 fetch_next(
@@ -924,7 +1043,19 @@ fetch_next(
 
 	g_main_context_push_thread_default(self->main_context);
 
-	if (g_str_has_prefix(url, "data:")) {
+	/*
+	 * A data: URL is decoded by the client that made it, and a result
+	 * behind the account's key (a PixelLab object's sprite sheet) is
+	 * fetched by it too: ai-glib sends the token for exactly that path
+	 * on the API's own origin and no other, so the key never leaves the
+	 * client.  Fetched anonymously it was a 401 every time.  ai-glib
+	 * reads the whole reply, as it reads every API reply from that same
+	 * origin, so the cap is checked on what arrives
+	 * (on_result_decoded()); every other link stays bounded while it is
+	 * read, below.
+	 */
+	if (g_str_has_prefix(url, "data:") ||
+	    media_result_needs_key(call, url)) {
 		ai_media_generator_download_async(call->client, url, NULL,
 		                                  on_result_decoded, call);
 		g_main_context_pop_thread_default(self->main_context);
@@ -1226,10 +1357,47 @@ start_generate(
 			JsonNode *value = json_object_get_member(object, param);
 			g_autofree gchar *real = NULL;
 
+			/*
+			 * A list for a field that takes several (image_urls,
+			 * reference_image_urls, style_images): one string per
+			 * field could not fill those from paths at all.
+			 */
+			if (JSON_NODE_HOLDS_ARRAY(value)) {
+				JsonArray *list = json_node_get_array(value);
+				g_autoptr(GPtrArray) reals = g_ptr_array_new_with_free_func(g_free);
+				guint i;
+
+				for (i = 0; i < json_array_get_length(list); i++) {
+					JsonNode *one = json_array_get_element(list, i);
+					gchar *checked;
+
+					if (!JSON_NODE_HOLDS_VALUE(one) ||
+					    json_node_get_value_type(one) != G_TYPE_STRING) {
+						g_set_error(&error, CLAWT_ERROR,
+						            CLAWT_ERROR_INVALID_ARGUMENT,
+						            "images.%s[%u] must be a path", param, i);
+						break;
+					}
+					checked = readable_path(self, call->agent_id,
+					                        json_node_get_string(one), &error);
+					if (checked == NULL)
+						break;
+					g_ptr_array_add(reals, checked);
+				}
+				if (error != NULL)
+					break;
+				g_ptr_array_add(reals, NULL);
+				if (!clawt_media_request_add_images(call->service, request, param,
+				        (const gchar * const *)reals->pdata, &error))
+					break;
+				continue;
+			}
+
 			if (!JSON_NODE_HOLDS_VALUE(value) ||
 			    json_node_get_value_type(value) != G_TYPE_STRING) {
 				g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-				            "images.%s must be a path", param);
+				            "images.%s must be a path, or a list of paths",
+				            param);
 				break;
 			}
 
@@ -1428,13 +1596,20 @@ clawt_daemon_media_fetch_async(
 ){
 	GTask *task;
 	g_autoptr(SoupMessage) message = NULL;
+	g_autofree gchar *base_url = client_base_url(client);
 
 	g_main_context_push_thread_default(self->main_context);
 	task = g_task_new(NULL, NULL, callback, user_data);
 	g_task_set_task_data(task, GSIZE_TO_POINTER(max_bytes), NULL);
 
-	/* the same rules as an agent's results: data: decoded, else https only */
-	if (url != NULL && g_str_has_prefix(url, "data:")) {
+	/*
+	 * The same rules as an agent's results: data: decoded and a keyed
+	 * result fetched by the client, else https only and no credential.
+	 */
+	if (url != NULL && (g_str_has_prefix(url, "data:") ||
+	                    clawt_media_result_needs_key(
+	                        AI_IS_PIXELLAB_CLIENT(client) ? "pixellab" : "meshy",
+	                        base_url, url))) {
 		ai_media_generator_download_async(client, url, NULL, on_office_fetched,
 		                                  task);
 	} else if (url == NULL || !g_str_has_prefix(url, "https://") ||

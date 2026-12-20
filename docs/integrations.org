@@ -852,7 +852,7 @@ Not =one_per_agent= -- an agent may reach several bots -- and no identity keys, 
 
 ** meshy and pixellab -- paid 3D models and pixel art
 
-Meshy makes 3D models (from a prompt or pictures, retextured, remeshed, rigged and animated); PixelLab makes pixel art (pictures, characters in four or eight directions with walk cycles, tilesets, map objects).  The agents in scope get ~clawtilla_meshy_generate~, ~clawtilla_meshy_job~, ~clawtilla_meshy_cancel~ and ~clawtilla_meshy_balance~, or ~clawtilla_pixellab_generate~, ~clawtilla_pixellab_job~ and ~clawtilla_pixellab_balance~, and a paragraph of =TOOLS.org= on what the service makes.
+Meshy makes 3D models (from a prompt or pictures; retextured, remeshed, converted, resized, unwrapped, edited, rigged and animated), motions, pictures, and models checked and prepared for 3D printing; PixelLab makes pixel art (pictures, characters in four or eight directions with their animations, objects, tilesets, map objects), music (songs and loops) and, separately, sound effects.  The agents in scope get ~clawtilla_meshy_generate~, ~clawtilla_meshy_job~, ~clawtilla_meshy_cancel~ and ~clawtilla_meshy_balance~, or ~clawtilla_pixellab_generate~, ~clawtilla_pixellab_job~ and ~clawtilla_pixellab_balance~, and a paragraph of =TOOLS.org= on what the service makes.
 
 #+begin_src yaml
 integrations:
@@ -863,7 +863,7 @@ integrations:
     token: {file: ~/.clawtilla/secrets/meshy.key}
 #+end_src
 
-=token= (the service's API key, as a secret reference) is the only key needed; =url= is for a proxy or a test server.  =one_per_agent=: two keys would be two accounts paying for one request.  Health check: on paper only, never a request.  Every generation is asked of you with its price unless a policy rule allows it; results are saved into the agent's exchange directory; spend counts towards the daily caps.  All of it is in [[file:media-generation.org][media-generation.org]].
+=token= (the service's API key, as a secret reference) is the only key needed; =url= is for a proxy or a test server.  =one_per_agent=: two keys would be two accounts paying for one request.  Health check: on paper only, never a request.  A paid generation is asked of you with its price unless a policy rule allows it; a free one (Meshy's =print-analyze=) runs unasked, and a destructive one (PixelLab's =object-dismiss=) is asked as a plain confirmation with no price; results are saved into the agent's exchange directory; spend counts towards the daily caps.  All of it is in [[file:media-generation.org][media-generation.org]].
 
 ** agentmail and stalwart -- an email address of the agent's own
 

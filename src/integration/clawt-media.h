@@ -81,6 +81,10 @@ clawt_media_service_label(
  * clawt_media_request_add_image()).  The operation is required and
  * becomes the request's `operation` parameter, which both clients read.
  *
+ * A Meshy `retexture` takes its prompt as `texture_prompt` (unless
+ * `params` names one): Meshy's API v2 has no `prompt` there and refuses
+ * a field it does not define.
+ *
  * Returns: (transfer full) (nullable): the request
  */
 AiMediaRequest *
@@ -114,6 +118,114 @@ clawt_media_request_add_image(
 );
 
 /**
+ * clawt_media_request_add_images:
+ * @service: `meshy` or `pixellab`
+ * @request: the request
+ * @param: the service's parameter that takes a list of pictures
+ *   (`image_urls`, `reference_image_urls`, `style_images`...)
+ * @paths: (array zero-terminated=1): files the caller has already
+ *   checked the agent may read, in order
+ * @error: (out) (optional): where a refusal is written
+ *
+ * Sets @param to a list of pictures, each in the spelling
+ * clawt_media_request_add_image() would give it alone: data URI
+ * strings for Meshy, image objects for PixelLab.  An empty list is
+ * refused rather than sent.
+ *
+ * Returns: %TRUE when set
+ */
+gboolean
+clawt_media_request_add_images(
+	const gchar         *service,
+	AiMediaRequest      *request,
+	const gchar         *param,
+	const gchar * const *paths,
+	GError             **error
+);
+
+/**
+ * ClawtMediaEffect:
+ * @CLAWT_MEDIA_EFFECT_PAID: the call spends the account's credits; it
+ *   is asked of a person with its price, unless a policy rule allows it
+ * @CLAWT_MEDIA_EFFECT_FREE: the call costs nothing and changes nothing
+ *   the agent or anybody else has made; it runs without asking
+ * @CLAWT_MEDIA_EFFECT_DESTRUCTIVE: the call costs nothing but deletes
+ *   something that cannot be had back; it is asked of a person with a
+ *   plain confirmation that says what goes, and no price
+ *
+ * What a media operation does to the account, which decides how its
+ * call is approved.  clawt_media_operation_effect() is the one table.
+ */
+typedef enum {
+	CLAWT_MEDIA_EFFECT_PAID = 0,
+	CLAWT_MEDIA_EFFECT_FREE,
+	CLAWT_MEDIA_EFFECT_DESTRUCTIVE
+} ClawtMediaEffect;
+
+GType
+clawt_media_effect_get_type(
+	void
+) G_GNUC_CONST;
+#define CLAWT_TYPE_MEDIA_EFFECT (clawt_media_effect_get_type())
+
+/**
+ * clawt_media_operation_effect:
+ * @service: `meshy` or `pixellab`
+ * @operation: (nullable): the operation a generate call names
+ *
+ * The one place a media operation is classified as paid, free or
+ * destructive.  Anything it does not name -- an operation added to a
+ * service later, a misspelling, no operation at all -- is paid, the
+ * answer that asks.
+ *
+ * Returns: the operation's effect
+ */
+ClawtMediaEffect
+clawt_media_operation_effect(
+	const gchar *service,
+	const gchar *operation
+);
+
+/**
+ * clawt_media_approval_line:
+ * @service: `meshy` or `pixellab`
+ * @arguments: (nullable): a generate tool's arguments
+ *
+ * The first line of the card a generate call is put to a person with:
+ * the price for a paid operation (clawt_media_cost_line()), a plain
+ * statement of what is deleted for a destructive one, and %NULL for a
+ * free one, which is not asked at all.
+ *
+ * Returns: (transfer full) (nullable): the line
+ */
+gchar *
+clawt_media_approval_line(
+	const gchar *service,
+	JsonObject  *arguments
+);
+
+/**
+ * clawt_media_result_needs_key:
+ * @service: `meshy` or `pixellab`
+ * @base_url: (nullable): the service client's API base URL
+ * @url: a result's URL
+ *
+ * Whether a result is fetched by the service's own client, with the
+ * account's key, rather than anonymously: a PixelLab object's sprite
+ * sheet (`<base_url>/objects/<id>/spritesheet`) answers only with the
+ * token.  Everything else is public storage, fetched with no
+ * credential.
+ *
+ * Returns: %TRUE for exactly that shape, under @base_url
+ */
+gboolean
+clawt_media_result_needs_key(
+	const gchar *service,
+	const gchar *base_url,
+	const gchar *url
+);
+
+/**
  * clawt_media_cost_line:
  * @service: `meshy` or `pixellab`
  * @arguments: (nullable): a generate tool's arguments
@@ -136,9 +248,10 @@ clawt_media_cost_line(
  * @url: (nullable): where it is, for the extension
  *
  * A safe file name for a result: `:` and `/` become `-`, and the
- * extension comes from the URL's path, or from the name for a model
- * format, or `.png` for a `data:` image.  Never a path: the caller joins
- * it to the job's directory.
+ * extension comes from the name for a model format, else from a `data:`
+ * URL's media type (`.png`, `.txt` for `text/plain`, `.json`, `.mp3`,
+ * ... and `.bin` for a type it does not know), else from the URL's
+ * path.  Never a path: the caller joins it to the job's directory.
  *
  * Returns: (transfer full): the file name
  */

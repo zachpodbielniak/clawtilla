@@ -208,7 +208,7 @@ Open the operator's chat with the agent (`clawtilla room history AGENT`): since 
 1. Key in a 0600 file under `secrets.dir` (or an env var the daemon has).
 2. `clawtilla config edit`: add `integrations: [{name: pixellab, type: pixellab, scope: selected, agents: [artist], token: {file: ~/.clawtilla/secrets/pixellab.key}}]`, then `clawtilla config reload`.
 3. `clawtilla agent restart artist` (tools are read at session start).
-4. Every generation is asked of the operator with its price. To trust the agent, add `clawtilla_pixellab_*=allow` to its `policy.rules` with `clawtilla config edit` -- an agent's list **replaces** `defaults.policy.rules`, so copy the fleet's rules in too (see [security.md](security.md)).
+4. Every paid generation is asked of the operator with its price (a free `print-analyze` is not asked; `object-dismiss` is asked as a plain confirmation). To trust the agent, add `clawtilla_pixellab_*=allow` to its `policy.rules` with `clawtilla config edit` -- an agent's list **replaces** `defaults.policy.rules`, so copy the fleet's rules in too (see [security.md](security.md)).
 5. For Meshy spend in dollars and caps: set `orchestration.meshy_credit_micros`.
 
 ## Give an agent an email address
