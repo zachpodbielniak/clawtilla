@@ -2896,8 +2896,12 @@ cmd_send(int argc, char *argv[])
 }
 
 typedef struct {
+    ClawtClient *client;
     const gchar *agent;
-    const gchar *room;
+    const gchar *room;      /* where the chat is: a session, or the DM */
+    const gchar *target;    /* what msg.send is given */
+    GMainLoop   *loop;
+    gint         status;
 } ChatWatch;
 
 static void
@@ -2907,22 +2911,62 @@ on_chat_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
     (void)client;
 
-    if (g_strcmp0(clawt_event_get_kind(event), "message") != 0)
-        return;
-
-    if (g_strcmp0(clawt_event_get_detail(event, "from"), watch->agent) != 0)
-        return;
-
-    /*
-     * A named session only prints what landed in that room. The agent's
-     * main conversation can still be moving while this one is open.
-     */
-    if (watch->room != NULL &&
-        g_strcmp0(clawt_event_get_subject(event), watch->room) != 0)
+    /* A named session only prints what landed in that room; without one,
+     * the agent's direct room with the operator. */
+    if (!clawt_chat_watch_shows(clawt_event_get_kind(event),
+                                clawt_event_get_subject(event),
+                                clawt_event_get_detail(event, "from"),
+                                watch->agent, watch->room))
         return;
 
     g_print("\n%s: %s\n> ", watch->agent,
             clawt_event_get_detail(event, "body"));
+    fflush(stdout);
+}
+
+/*
+ * One line typed.  Read from a watch on stdin while the main loop runs,
+ * so a reply prints as it arrives: the chat used to block in fgets() and
+ * pump events only after the next non-empty line (VENTURE #878).
+ */
+static gboolean
+on_chat_line(GIOChannel *channel, GIOCondition condition, gpointer user_data)
+{
+    ChatWatch *watch = user_data;
+    g_autofree gchar *line = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    GIOStatus status;
+
+    (void)condition;
+
+    status = g_io_channel_read_line(channel, &line, NULL, NULL, NULL);
+
+    if (status == G_IO_STATUS_AGAIN)
+        return G_SOURCE_CONTINUE;
+
+    if (status != G_IO_STATUS_NORMAL || line == NULL) {
+        g_print("\n");
+        g_main_loop_quit(watch->loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    g_strstrip(line);
+
+    if (*line != '\0') {
+        reply = call(watch->client, "msg.send",
+                     build_payload("target", watch->target, "body", line,
+                                   NULL));
+
+        if (reply == NULL) {
+            watch->status = EXIT_FAILURE;
+            g_main_loop_quit(watch->loop);
+            return G_SOURCE_REMOVE;
+        }
+    }
+
+    g_print("> ");
+    fflush(stdout);
+    return G_SOURCE_CONTINUE;
 }
 
 /* Words from @from, joined by spaces. NULL when there are none. */
@@ -3247,8 +3291,9 @@ cmd_chat(int argc, char *argv[])
     const gchar *session_query = NULL;
     g_autofree gchar *session_room = NULL;
     g_autofree gchar *session_name = NULL;
+    g_autofree gchar *direct_room = NULL;
+    GIOChannel *channel;
     ChatWatch watch;
-    gchar line[4096];
     gint i;
 
     for (i = 2; i < argc; i++) {
@@ -3283,11 +3328,27 @@ cmd_chat(int argc, char *argv[])
                          NULL, &session_name))
         return EXIT_FAILURE;
 
-    watch.agent = agent_id;
-    watch.room = session_room;
+    {
+        g_autofree gchar *direct = clawt_room_manager_direct_id("user",
+                                                                agent_id);
+
+        watch.client = client;
+        watch.agent = agent_id;
+        watch.room = session_room != NULL ? session_room
+                                          : (direct_room = g_steal_pointer(&direct));
+        watch.target = session_room != NULL ? session_room : agent_id;
+        watch.status = EXIT_SUCCESS;
+    }
     g_signal_connect(client, "event", G_CALLBACK(on_chat_event), &watch);
 
-    if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
+    /*
+     * From now on, never a replay: at cursor 0 the daemon replays what
+     * it holds -- up to 1024 events -- and the chat printed the agent's
+     * old answers as replies (VENTURE #878).  A cursor no bus reaches
+     * replays nothing and leaves the live stream; by cursor rather than
+     * by comparing timestamps, which a remote daemon's clock would skew.
+     */
+    if (!clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL)) {
         g_printerr("clawtilla: could not subscribe to the event stream\n");
         return EXIT_FAILURE;
     }
@@ -3297,41 +3358,18 @@ cmd_chat(int argc, char *argv[])
                 session_name != NULL ? session_name : session_room);
     else
         g_print("Chatting with %s. Ctrl-D to leave.\n> ", agent_id);
+    fflush(stdout);
 
     context = g_main_context_ref(g_main_context_default());
+    watch.loop = g_main_loop_new(context, FALSE);
+    channel = g_io_channel_unix_new(STDIN_FILENO);
+    g_io_add_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR, on_chat_line,
+                   &watch);
+    g_main_loop_run(watch.loop);
+    g_main_loop_unref(watch.loop);
+    g_io_channel_unref(channel);
 
-    while (fgets(line, sizeof(line), stdin) != NULL) {
-        g_autoptr(JsonNode) reply = NULL;
-
-        g_strstrip(line);
-
-        if (*line == '\0') {
-            g_print("> ");
-            continue;
-        }
-
-        reply = call(client, "msg.send",
-                     build_payload("target",
-                                   session_room != NULL ? session_room
-                                                        : agent_id,
-                                   "body", line, NULL));
-
-        if (reply == NULL)
-            return EXIT_FAILURE;
-
-        /*
-         * Pumped between turns so replies print while the prompt is
-         * waiting.  fgets() blocks, so an event that arrives mid-line is
-         * shown as soon as the line is finished rather than lost.
-         */
-        while (g_main_context_pending(context))
-            g_main_context_iteration(context, FALSE);
-
-        g_print("> ");
-    }
-
-    g_print("\n");
-    return EXIT_SUCCESS;
+    return watch.status;
 }
 
 /* ── mailbox ─────────────────────────────────────────────────────── */

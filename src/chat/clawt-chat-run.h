@@ -141,6 +141,28 @@ const gchar *clawt_chat_conversation_peer(const gchar * const *members,
 gboolean clawt_chat_reply_ends_wait(const gchar *from,
                                     const gchar *agent);
 
+/**
+ * clawt_chat_watch_shows:
+ * @kind: (nullable): the event's kind
+ * @room: (nullable): the event's subject, the room it happened in
+ * @from: (nullable): who the message is from
+ * @agent: the agent being chatted with
+ * @watched_room: the room the chat is in
+ *
+ * Whether `clawtilla chat` prints an event as the agent's reply: a
+ * message, from @agent, in @watched_room.  With only the sender to go on
+ * the chat printed the agent's answers to other agents, its group posts
+ * and its task results as if they were replies to what was just typed
+ * (VENTURE #878).
+ *
+ * Returns: %TRUE to print it
+ */
+gboolean clawt_chat_watch_shows(const gchar *kind,
+                                const gchar *room,
+                                const gchar *from,
+                                const gchar *agent,
+                                const gchar *watched_room);
+
 G_END_DECLS
 
 #endif /* CLAWT_CHAT_RUN_H */

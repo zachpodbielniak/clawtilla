@@ -121,3 +121,15 @@ clawt_chat_reply_ends_wait(const gchar *from,
     /* a room: any member, but not you and not the daemon */
     return g_strcmp0(from, "user") != 0 && g_strcmp0(from, "clawtilla") != 0;
 }
+
+gboolean
+clawt_chat_watch_shows(const gchar *kind,
+                       const gchar *room,
+                       const gchar *from,
+                       const gchar *agent,
+                       const gchar *watched_room)
+{
+    return g_strcmp0(kind, "message") == 0 &&
+           agent != NULL && g_strcmp0(from, agent) == 0 &&
+           watched_room != NULL && g_strcmp0(room, watched_room) == 0;
+}

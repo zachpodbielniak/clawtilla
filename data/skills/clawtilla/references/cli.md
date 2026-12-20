@@ -101,7 +101,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held (steered) until the turn ends. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
 | `clawtilla view status [--watch]` / `view off [--agent ID \| --room ROOM \| --all]` / `view relay --agent ID` | Remote view: which conversations have the operator's screen on, and with `--watch` every lease change and call; the kill switch (default: every lease); the agent's `clawtilla-view` MCP server, started from its `.mcp.json`, never by hand. See remote-view.md |
 | `clawtilla point [--agent ID] [--work]` | Point and Chat: asks the running clawtilla-gtk (its `app.point` over the session bus), else clawtilla-lrg (`org.clawtilla.Lrg.Point`), else starts `clawtilla-gtk --point`, to capture what the pointer is on and open the bubble. Talks to the client, never the daemon: no socket, no token. Bind it to a key on any desktop (point.md) |
-| `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; `--session` sends into that named session's room |
+| `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; prints the agent's replies in the operator's DM (or the `--session` room) as they arrive, no history replay; `--session` sends into that named session's room |
 | `clawtilla session list <agent>` | named sessions: name, room, last activity, unread, and `room@message` a fork came from (`-` for none) |
 | `clawtilla session new <agent> [name]` | open one; default name `New session` |
 | `clawtilla session rename <agent> <sid> <name>` | rename it |
