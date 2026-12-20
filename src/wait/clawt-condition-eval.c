@@ -1868,10 +1868,12 @@ structured_document(const gchar *content, gboolean as_yaml, gchar **out_why)
 			return NULL;
 		}
 
-		json = yaml_node_to_json_node(root);
+		/* NULL with the reason for an alias bomb (yaml-glib 1.0.2). */
+		json = yaml_node_to_json_node_full(root, &local);
 
 		if (json == NULL)
-			*out_why = g_strdup("the file is not YAML");
+			*out_why = g_strdup(local != NULL ? local->message
+			                                  : "the file is not YAML");
 
 		return json;
 	}

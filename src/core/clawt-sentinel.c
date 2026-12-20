@@ -779,7 +779,14 @@ clawt_sentinel_report_from_yaml(
 		return NULL;
 	}
 
-	report = yaml_node_to_json_node(node);
+	/*
+	 * NULL with the reason since yaml-glib 1.0.2, for a tree whose
+	 * aliases would expand past its budget: a report is a file somebody
+	 * hands us, so it is checked before anything reads the node.
+	 */
+	report = yaml_node_to_json_node_full(node, error);
+	if (report == NULL)
+		return NULL;
 	root = JSON_NODE_HOLDS_OBJECT(report) ? json_node_get_object(report)
 		: NULL;
 
