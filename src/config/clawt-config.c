@@ -1580,25 +1580,38 @@ clawt_agent_config_get_enum(ClawtAgentConfig *self, const gchar *key)
         return value;
 
     /*
-     * The agents.* row's own default first, then the fleet key's.
+     * A misspelt value is read as what the agent would have had without
+     * it: the fleet's own value when the option is inherited, then the
+     * agents.* row's default, then the fleet key's default.
      *
      * An inherited option -- computer.type, runtime.restart -- has no
      * default on the agents.* row, because the answer lives in
      * `defaults:`.  So a misspelt value on an agent fell past a NULL
      * and returned 0, which is a real value of each of these types:
      * `computer.type: cotainer` read as `none`, and the agent came up
-     * with no computer rather than with the fleet's.
+     * with no computer rather than with the fleet's.  Then it fell to
+     * the fleet key's *schema* default rather than the fleet's
+     * configured one: with `defaults.computer: container`, still `none`
+     * (VENTURE #795).
      */
-    if (entry->default_value != NULL &&
-        clawt_enum_from_nick(entry->enum_type(), entry->default_value, &value))
-        return value;
-
     {
-        const gchar *fleet_key =
-            clawt_config_schema_fleet_key_for(key);
+        const gchar *fleet_key = clawt_config_schema_fleet_key_for(key);
         const ClawtSchemaEntry *fleet = (fleet_key != NULL)
                                         ? clawt_config_schema_lookup(fleet_key)
                                         : NULL;
+        ClawtConfig *owner = AGENT_OWNER(self);
+        const gchar *configured = (owner != NULL && fleet_key != NULL)
+                                  ? clawt_config_get_string(owner, fleet_key)
+                                  : NULL;
+
+        if (configured != NULL &&
+            clawt_enum_from_nick(entry->enum_type(), configured, &value))
+            return value;
+
+        if (entry->default_value != NULL &&
+            clawt_enum_from_nick(entry->enum_type(), entry->default_value,
+                                 &value))
+            return value;
 
         if (fleet != NULL && fleet->default_value != NULL &&
             clawt_enum_from_nick(entry->enum_type(), fleet->default_value,

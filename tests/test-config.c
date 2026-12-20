@@ -2932,6 +2932,36 @@ test_a_mount_without_a_mode_matches_the_schema(void)
 }
 
 /*
+ * A misspelt agent value is read as what the agent would have had
+ * without it -- the fleet's own `defaults:` value -- not the schema's
+ * default for that key.  `computer.type: cotainer` under
+ * `defaults.computer: container` came up with no computer (VENTURE #795).
+ */
+static void
+test_a_misspelt_agent_enum_takes_the_fleet_value(void)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *agent;
+
+    config = clawt_config_load_from_string(
+        "defaults:\n"
+        "  computer: container\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    computer:\n"
+        "      type: cotainer\n", &error);
+
+    g_assert_no_error(error);
+    g_assert_nonnull(config);
+    agent = clawt_config_get_agent(config, "worker");
+    g_assert_nonnull(agent);
+
+    g_assert_cmpint(clawt_agent_config_get_enum(agent, "computer.type"), ==,
+                    CLAWT_COMPUTER_CONTAINER);
+}
+
+/*
  * A misspelt enum value falls back to the documented default, and says
  * so, rather than becoming zero.
  *
@@ -4006,6 +4036,8 @@ main(int argc, char *argv[])
                     test_a_written_list_wins_over_the_schema_default);
     g_test_add_func("/config/defaults/autostart-reaches-a-silent-agent",
                     test_defaults_autostart_reaches_a_silent_agent);
+    g_test_add_func("/config/enums/a-misspelt-agent-value-takes-the-fleet-value",
+                    test_a_misspelt_agent_enum_takes_the_fleet_value);
     g_test_add_func("/config/enums/a-misspelt-value-falls-back-and-is-reported",
                     test_a_misspelt_enum_falls_back_and_is_reported);
 
