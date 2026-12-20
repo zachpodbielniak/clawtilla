@@ -1174,8 +1174,10 @@ test_a_link_that_said_hello_outlives_the_deadline(void)
     g_assert_cmpuint(clawt_link_server_count_links(fixture.server), ==, 1);
 
     client_close(&client);
-    capture_clear(&capture);
+
+    /* Torn down first: the stop reports the link removed into @capture. */
     fixture_teardown(&fixture);
+    capture_clear(&capture);
 }
 
 /* A disconnect must be noticed, or messages route into a dead socket. */
