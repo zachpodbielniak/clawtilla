@@ -573,6 +573,16 @@ void clawt_computer_bind_agent(ClawtComputer *self,
                                const gchar   *agent_id);
 
 /**
+ * CLAWT_COMPUTER_COPY_TIMEOUT_SECONDS:
+ *
+ * How long one `computer.copy` may take.  Under the CLI's own ten-minute
+ * wait, so the daemon's answer arrives before the CLI gives up; the ssh
+ * backend used its 20-second probe bound, which failed any file that
+ * took longer to send while the CLI waited on (VENTURE #876).
+ */
+#define CLAWT_COMPUTER_COPY_TIMEOUT_SECONDS (570)
+
+/**
  * CLAWT_COMPUTER_MAX_OUTPUT_BYTES:
  *
  * How much of a command's output any backend passes back, per stream.

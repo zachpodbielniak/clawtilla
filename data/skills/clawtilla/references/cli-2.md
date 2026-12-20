@@ -29,7 +29,7 @@ See [spending-and-usage.md](spending-and-usage.md).
 | `clawtilla computer screen <agent>` / `takeover <agent>` / `release <agent>` | its screen; take the controls; give them back |
 | `clawtilla computer shared` | machines agents share, and who is on each |
 | `clawtilla computer desktop-mcp <agent>` | the guest-desktop MCP relay `.mcp.json` runs; not for people |
-| `clawtilla cp <src> <dst>` | copy; either side may be `<agent>:<path>` |
+| `clawtilla cp <src> <dst>` | copy one file; exactly one side is `<agent>:<path>`; a path under `/mnt/clawtilla/exchange` works for every computer type, other agent paths only on host/display/ssh computers; the local side must be on the daemon's machine |
 | `clawtilla browser [list]` | every browser session (`agents.browser.mode`) |
 | `clawtilla browser open AGENT URL` / `click AGENT X Y` / `screenshot AGENT FILE` / `stop AGENT` / `secrets AGENT` | drive one; `secrets` lists vault entries it may fill |
 | `clawtilla folders [list]` | host folders shared with the fleet |

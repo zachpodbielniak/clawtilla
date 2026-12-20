@@ -177,7 +177,7 @@ clawtilla agent mount list|add|rm AGENT ...      # add AGENT SRC TARGET [ro|rw] 
 clawtilla folders list
 clawtilla folders add ~/source [/work/source] [--ro] [--team T] [--agent A] [--relabel WHICH]
 clawtilla folders rm /work/source
-clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/   # one side AGENT:PATH; never agent-to-agent
+clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/   # one side AGENT:PATH; never agent-to-agent; exchange paths work on every computer type (copied host-side); other agent paths only on host/display/ssh; one file, not a directory; local side is the daemon's machine (refused against a remote daemon)
 ```
 
 - Fleet folders are `defaults.mounts` (scope with `teams:` / `agents:`); reach container, distrobox and VM agents only. An agent's own mount at the same target wins; `computer.default_mounts: false` declines all.

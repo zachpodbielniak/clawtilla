@@ -438,6 +438,29 @@ connect_to_daemon(void)
     return client;
 }
 
+/*
+ * Whether the daemon this invocation talks to is on another machine:
+ * --host, or a saved profile that is not a local socket.
+ */
+static gboolean
+cli_daemon_is_remote(void)
+{
+    g_autoptr(GPtrArray) saved = NULL;
+    ClawtConnection *found;
+
+    if (opt_host != NULL)
+        return TRUE;
+
+    if (opt_profile == NULL)
+        return FALSE;
+
+    saved = clawt_connection_list_load(NULL, NULL);
+    found = (saved != NULL) ? clawt_connection_list_find(saved, opt_profile)
+                            : NULL;
+
+    return found != NULL && !clawt_connection_is_local(found);
+}
+
 static JsonNode *
 build_payload(const gchar *first_key, ...)
 {
@@ -18072,6 +18095,9 @@ cmd_cp(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *local_src = NULL;
+    g_autofree gchar *local_dst = NULL;
+    gint i;
 
     if (argc < 4) {
         g_printerr("Usage: clawtilla cp <src> <dst>\n");
@@ -18081,13 +18107,41 @@ cmd_cp(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /*
+     * The side that is not an agent's is a path on the daemon's machine,
+     * opened by the daemon -- so a relative one was resolved in the
+     * daemon's working directory, not here, and against a remote daemon
+     * it names a file on another machine (VENTURE #908 item 2).  Made
+     * absolute here, and refused when the daemon is not this machine's.
+     */
+    for (i = 2; i < 4; i++) {
+        if (strchr(argv[i], ':') != NULL)
+            continue;
+
+        if (cli_daemon_is_remote()) {
+            g_printerr("clawtilla: cp copies between an agent and the "
+                       "daemon's machine, and this daemon is not on this "
+                       "machine: %s would name a file there. Copy it "
+                       "there first, or run cp on that machine.\n",
+                       argv[i]);
+            return EXIT_FAILURE;
+        }
+
+        if (i == 2)
+            local_src = g_canonicalize_filename(argv[i], NULL);
+        else
+            local_dst = g_canonicalize_filename(argv[i], NULL);
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
 
     /* A whole file, both ways, over whatever link the machine has. */
     reply = call_for(client, "computer.copy",
-                     build_payload("src", argv[2], "dst", argv[3], NULL),
+                     build_payload("src", local_src != NULL ? local_src : argv[2],
+                                   "dst", local_dst != NULL ? local_dst : argv[3],
+                                   NULL),
                      CLI_SLOW_WAIT_SECONDS);
 
     return (reply != NULL) ? EXIT_SUCCESS : EXIT_FAILURE;

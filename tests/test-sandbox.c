@@ -100,6 +100,29 @@ test_dotdot_traversal_is_refused(void)
 }
 
 /*
+ * A trailing separator on a path that does not exist yet: dirname and
+ * basename of "a/new/" are "a/new" and "new", so it came back
+ * "a/new/new" -- which put `cp notes agent:/mnt/clawtilla/exchange/me/`
+ * into a directory called me/me (VENTURE #876).
+ */
+static void
+test_a_trailing_slash_is_the_same_path(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-canon-XXXXXX", NULL);
+    g_autofree gchar *real = clawt_canonicalize_missing(dir);
+    g_autofree gchar *missing = g_build_filename(dir, "new", NULL);
+    g_autofree gchar *slashed = g_strconcat(missing, "/", NULL);
+    g_autofree gchar *expected = g_build_filename(real, "new", NULL);
+    g_autofree gchar *got = clawt_canonicalize_missing(slashed);
+    g_autofree gchar *doubled = g_strconcat(dir, "//", NULL);
+    g_autofree gchar *existing = clawt_canonicalize_missing(doubled);
+
+    g_assert_cmpstr(got, ==, expected);
+    g_assert_cmpstr(existing, ==, real);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * ".." after a component that does not exist yet (VENTURE #740).
  *
  * clawt_canonicalize_missing() resolved the deepest existing parent and
@@ -1260,6 +1283,7 @@ main(int argc, char *argv[])
 
     g_test_add_func("/sandbox/workspace-confines", test_workspace_confines_to_root);
     g_test_add_func("/sandbox/dotdot", test_dotdot_traversal_is_refused);
+    g_test_add_func("/sandbox/trailing-slash", test_a_trailing_slash_is_the_same_path);
     g_test_add_func("/sandbox/glued-option-path",
                     test_a_path_glued_to_an_option_is_checked);
     g_test_add_func("/sandbox/relative-is-the-roots",

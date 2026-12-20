@@ -4872,6 +4872,108 @@ test_exec_argv_survives_the_wire(void)
     }
 }
 
+/*
+ * `clawtilla cp notes.org researcher:/mnt/clawtilla/exchange/researcher/`
+ * is the documented example, and it failed on every container, VM and
+ * distrobox agent (none of them can receive a file) and on a host agent
+ * too (the destination is a directory); and the copy ran on the daemon's
+ * loop (VENTURE #876).  A copy into or out of the exchange is made on
+ * this machine, through the exchange's rule, whatever the computer is --
+ * here a container that was never started -- and answered from a worker.
+ */
+static void
+test_a_copy_through_the_exchange_needs_no_computer(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *source = NULL;
+    g_autofree gchar *landed = NULL;
+    g_autofree gchar *back = NULL;
+    g_autofree gchar *contents = NULL;
+    g_autofree gchar *payload_text = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture,
+                  "agents:\n"
+                  "  - id: boxed\n"
+                  "    computer:\n"
+                  "      type: container\n"
+                  "  - id: chief\n");
+
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket_path);
+    g_assert_true(clawt_client_connect(client, &error));
+    g_assert_no_error(error);
+
+    source = g_build_filename(fixture.dir, "notes.org", NULL);
+    g_assert_true(g_file_set_contents(source, "* notes\n", -1, NULL));
+
+    /* Into the agent's own drop-box, named as a directory. */
+    {
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+
+        payload_text = g_strdup_printf(
+            "{\"src\": \"%s\", \"dst\": \"boxed:%s/boxed/\"}", source,
+            CLAWT_EXCHANGE_MOUNT_POINT);
+        payload = json_from_string(payload_text, NULL);
+        reply = clawt_client_request(client, "computer.copy",
+                                     g_steal_pointer(&payload), &error);
+        g_assert_no_error(error);
+    }
+
+    landed = g_build_filename(clawt_exchange_get_root(fixture.daemon->exchange),
+                              "boxed", "notes.org", NULL);
+    g_assert_true(g_file_get_contents(landed, &contents, NULL, NULL));
+    g_assert_cmpstr(contents, ==, "* notes\n");
+
+    /* And back out of it. */
+    back = g_build_filename(fixture.dir, "back.org", NULL);
+    {
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *text = g_strdup_printf(
+            "{\"src\": \"boxed:%s/boxed/notes.org\", \"dst\": \"%s\"}",
+            CLAWT_EXCHANGE_MOUNT_POINT, back);
+
+        payload = json_from_string(text, NULL);
+        reply = clawt_client_request(client, "computer.copy",
+                                     g_steal_pointer(&payload), &error);
+        g_assert_no_error(error);
+    }
+    g_assert_true(g_file_test(back, G_FILE_TEST_IS_REGULAR));
+
+    /* Another agent's drop-box is still not this agent's to write. */
+    {
+        g_autoptr(JsonNode) payload = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *text = g_strdup_printf(
+            "{\"src\": \"%s\", \"dst\": \"boxed:%s/chief/notes.org\"}",
+            source, CLAWT_EXCHANGE_MOUNT_POINT);
+
+        payload = json_from_string(text, NULL);
+        reply = clawt_client_request(client, "computer.copy",
+                                     g_steal_pointer(&payload), &error);
+        g_assert_nonnull(error);
+        g_clear_error(&error);
+    }
+
+    clawt_client_disconnect(client);
+    {
+        g_autofree gchar *mine = g_build_filename(
+            clawt_exchange_get_root(fixture.daemon->exchange), "boxed", NULL);
+
+        clawt_test_remove_tree(mine);
+    }
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 /* A missing or empty argv is not an argv; the command line still works. */
 static void
 test_exec_without_an_argv_falls_back(void)
@@ -19587,6 +19689,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/daemon/usage/fleet-page-summary",
                     test_usage_summary_for_the_fleet_page);
+    g_test_add_func("/daemon/computer/copy-through-the-exchange",
+                    test_a_copy_through_the_exchange_needs_no_computer);
     g_test_add_func("/daemon/spend-survives-a-reset",
                     test_spend_survives_a_reset);
     g_test_add_func("/daemon/trigger/tool-says-what-trigger-add-does",

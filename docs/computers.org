@@ -3333,6 +3333,19 @@ Reachable three ways:
 clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/
 #+end_src
 
+  A path under =/mnt/clawtilla/exchange= is copied on the daemon's
+  machine, into the host side of the exchange through its write rule,
+  whatever the agent's computer is -- a container, VM or distrobox
+  agent included, started or not (VENTURE #876).  A destination ending
+  in =/= is a directory and the file keeps its name.  Any other agent
+  path needs a computer that can take a file: host, display and ssh can;
+  container, VM and distrobox cannot, and say to use the exchange.  The
+  other side is a path on the daemon's machine, made absolute by the CLI;
+  against a remote daemon (~-H~, a remote profile) ~cp~ refuses it rather
+  than name a file on another machine.  The copy runs on a worker and is
+  bounded at ~CLAWT_COMPUTER_COPY_TIMEOUT_SECONDS~ (570 s, under the
+  CLI's wait); one file per copy, never a directory.
+
 - an agent's own ~read~ and ~write~, which run on the *host*, against
   the host-side path -- ~clawtilla_computer_exec~ enters the container or
   VM and sees the path inside it, so the two are different and the

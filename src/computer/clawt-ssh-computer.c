@@ -1339,9 +1339,10 @@ ssh_transfer(ClawtSshComputer *self, const gchar *command,
 
     full = (GStrv)g_ptr_array_free(argv, FALSE);
 
+    /* A file takes as long as it takes, up to the copy's own bound. */
     if (!run_prepared((const gchar * const *)full, batch,
-                      PROBE_TIMEOUT_SECONDS, NULL, &exit_status, NULL,
-                      &errors, NULL, error))
+                      CLAWT_COMPUTER_COPY_TIMEOUT_SECONDS, NULL, &exit_status,
+                      NULL, &errors, NULL, error))
         return FALSE;
 
     if (exit_status != 0) {
