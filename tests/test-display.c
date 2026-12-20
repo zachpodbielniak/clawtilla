@@ -2290,6 +2290,13 @@ test_real_xvnc(void)
  * through its MCP socket, an app through its spawn, and the operator's
  * own gowl.sock untouched.
  */
+/*
+ * clawt-test: serial /display/real/gowl
+ *
+ * Starts a real gowl and zenity and waits up to ten seconds for the window
+ * to map; under the parallel suite on a loaded machine the window has
+ * missed that bound (hunt 2 gate) while the test passes alone.
+ */
 static void
 test_real_gowl(void)
 {
