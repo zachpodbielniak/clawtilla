@@ -32,8 +32,12 @@
 #include "agent/clawt-team.h"
 
 #include <glib/gstdio.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define WORLD_READ_MAX (256 * 1024)
 
@@ -733,34 +737,172 @@ tool_preview(ClawtDaemon *self, JsonObject *args, gboolean *is_error)
 }
 
 /*
+ * @source's path below @root, lexically, or NULL when it is not below
+ * it or climbs with `..`.  Links are not resolved here: the open that
+ * follows refuses every one.
+ */
+static gchar *
+relative_below(const gchar *root, const gchar *source)
+{
+    gsize length = strlen(root);
+    g_auto(GStrv) parts = NULL;
+    guint i;
+
+    if (strncmp(source, root, length) != 0 || source[length] != '/')
+        return NULL;
+    parts = g_strsplit(source + length + 1, "/", -1);
+    for (i = 0; parts[i] != NULL; i++)
+        if (g_strcmp0(parts[i], "..") == 0)
+            return NULL;
+    return g_strdup(source + length + 1);
+}
+
+/*
  * A file an agent hands over must be one it could have made: inside its
  * own workspace.  The daemon reads with its own rights, so without this
  * a confined agent could import any file the daemon can read.
+ *
+ * Checked and read on one descriptor: each component below the workspace
+ * is opened with O_NOFOLLOW from the one before it, and the file's own
+ * descriptor is checked to be a regular file.  It used to be realpath()
+ * as the check and then lstat() and open() of the original string, so an
+ * agent that swapped a directory in the path for a link to secrets.dir
+ * between the two had the secret copied into a pack anybody with
+ * clawtilla_office_world_read could read (VENTURE #773).  A link anywhere
+ * below the workspace is refused now, wherever it points.
+ *
+ * Returns: (transfer full) (nullable): the file's bytes
  */
-static gboolean
-source_is_agents_own(ClawtDaemon *self, const gchar *agent_id, const gchar *source,
-                     GError **error)
+static GBytes *
+read_agents_own(ClawtDaemon *self, const gchar *agent_id, const gchar *source,
+                GError **error)
 {
     ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
     g_autofree gchar *workspace = agent != NULL ? clawt_agent_config_get_workspace(agent)
                                                 : NULL;
     g_autofree gchar *real_root = workspace != NULL ? realpath(workspace, NULL) : NULL;
-    g_autofree gchar *real_source = source != NULL ? realpath(source, NULL) : NULL;
-    gsize length;
+    g_autofree gchar *relative = NULL;
+    g_auto(GStrv) parts = NULL;
+    g_autoptr(GByteArray) data = NULL;
+    struct stat st;
+    gint dir;
+    gint fd;
+    guint i;
 
-    if (real_root == NULL || real_source == NULL) {
+    if (real_root == NULL || source == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND, "%s does not exist",
                     source != NULL ? source : "the source");
-        return FALSE;
+        return NULL;
     }
-    length = strlen(real_root);
-    if (strncmp(real_source, real_root, length) != 0 || real_source[length] != '/') {
+    relative = relative_below(workspace, source);
+    if (relative == NULL)
+        relative = relative_below(real_root, source);
+    if (relative == NULL || *relative == '\0') {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
                     "%s is not in your workspace (%s); copy it there first",
                     source, workspace);
-        return FALSE;
+        return NULL;
     }
-    return TRUE;
+
+    dir = open(real_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND, "%s: %s", workspace,
+                    g_strerror(errno));
+        return NULL;
+    }
+
+    parts = g_strsplit(relative, "/", -1);
+    for (i = 0; parts[i] != NULL && parts[i + 1] != NULL; i++) {
+        gint next;
+
+        if (*parts[i] == '\0' || g_strcmp0(parts[i], ".") == 0)
+            continue;
+        next = openat(dir, parts[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dir);
+        if (next < 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                        "%s is not a file of your workspace: %s is %s", source, parts[i],
+                        errno == ELOOP || errno == ENOTDIR ? "a link or not a directory"
+                                                           : g_strerror(errno));
+            return NULL;
+        }
+        dir = next;
+    }
+
+    /* Non-blocking, so a FIFO planted there cannot hold the call open. */
+    fd = (parts[i] != NULL && *parts[i] != '\0')
+        ? openat(dir, parts[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+    close(dir);
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (fd >= 0)
+            close(fd);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "%s is not a regular file of your workspace", source);
+        return NULL;
+    }
+    if (st.st_size > CLAWT_OFFICE_PACK_MAX_ASSET) {
+        close(fd);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is larger than %d bytes", source, CLAWT_OFFICE_PACK_MAX_ASSET);
+        return NULL;
+    }
+
+    data = g_byte_array_sized_new((guint)st.st_size);
+    for (;;) {
+        guint8 chunk[65536];
+        gssize got = read(fd, chunk, sizeof chunk);
+
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0) {
+            if (got < 0) {
+                close(fd);
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "%s: %s", source,
+                            g_strerror(errno));
+                return NULL;
+            }
+            break;
+        }
+        if (data->len + (gsize)got > CLAWT_OFFICE_PACK_MAX_ASSET) {
+            close(fd);
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "%s is larger than %d bytes", source, CLAWT_OFFICE_PACK_MAX_ASSET);
+            return NULL;
+        }
+        g_byte_array_append(data, chunk, (guint)got);
+    }
+    close(fd);
+    return g_byte_array_free_to_bytes(g_steal_pointer(&data));
+}
+
+/*
+ * The bytes read from the agent's workspace, put where only the daemon
+ * writes, for the pack's import to copy: the import reads by name, and
+ * the name it reads must not be one an agent can change under it.
+ */
+static gchar *
+stage_import(ClawtDaemon *self, GBytes *bytes, GError **error)
+{
+    g_autofree gchar *dir = g_build_filename(self->state_dir, "office", NULL);
+    g_autofree gchar *path = NULL;
+    gsize length;
+    gconstpointer data = g_bytes_get_data(bytes, &length);
+
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "could not create %s: %s",
+                    dir, g_strerror(errno));
+        return NULL;
+    }
+    {
+        g_autofree gchar *uuid = g_uuid_string_random();
+        g_autofree gchar *name = g_strdup_printf(".import-%s", uuid);
+
+        path = g_build_filename(dir, name, NULL);
+    }
+    if (!g_file_set_contents_full(path, data, (gssize)length,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, error))
+        return NULL;
+    return g_steal_pointer(&path);
 }
 
 static gchar *
@@ -774,14 +916,21 @@ tool_asset_import(ClawtDaemon *self, const gchar *agent_id, JsonObject *args,
     g_autoptr(GError) error = NULL;
     g_autofree gchar *pack = NULL;
     g_autofree gchar *sum = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree gchar *staged = NULL;
 
     if ((world == NULL) == (character == NULL) || source == NULL || path == NULL) {
         *is_error = TRUE;
         return g_strdup("Name a world or a character (one of them), the source file "
                         "and the path it takes inside.");
     }
-    if (!source_is_agents_own(self, agent_id, source, &error))
+    bytes = read_agents_own(self, agent_id, source, &error);
+    if (bytes == NULL)
         goto failed;
+    staged = stage_import(self, bytes, &error);
+    if (staged == NULL)
+        goto failed;
+    source = staged;
     if (world != NULL) {
         pack = writable_pack(self, world, NULL, NULL, &error);
         if (pack == NULL ||
@@ -804,11 +953,14 @@ tool_asset_import(ClawtDaemon *self, const gchar *agent_id, JsonObject *args,
             goto failed;
     }
     clawt_event_bus_emit(self->bus, "office.changed", world != NULL ? world : character);
+    g_unlink(staged);
     return g_strdup_printf("Imported %s into %s %s (sha256 %s).", path,
                            world != NULL ? "world" : "the character of",
                            world != NULL ? world : character, sum);
 
 failed:
+    if (staged != NULL)
+        g_unlink(staged);
     *is_error = TRUE;
     return g_strdup(error->message);
 }
