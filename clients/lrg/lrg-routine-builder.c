@@ -728,7 +728,15 @@ current_payload(CondEditor *editor, GError **error)
 		form.fire = clawt_ipc_payload_string(object, "fire");
 		form.cooldown = clawt_ipc_payload_string(object, "cooldown");
 		form.expires = clawt_ipc_payload_string(object, "expires");
-		form.jitter = opt_text(object, "jitter_seconds", "0");
+		/*
+		 * A number in the YAML, so a number here: the string reader
+		 * answered "0" for `jitter_seconds: 30` and the save wrote
+		 * the jitter away (VENTURE #796).
+		 */
+		form.jitter = json_object_has_member(object, "jitter_seconds")
+			? clawt_lrg_work_field_text(object, "jitter_seconds",
+						    CLAWT_LRG_FIELD_NUMBER)
+			: g_strdup("0");
 		form.worktree = clawt_ipc_payload_boolean(object, "worktree",
 							 FALSE);
 		form.enabled = clawt_ipc_payload_boolean(object, "enabled",

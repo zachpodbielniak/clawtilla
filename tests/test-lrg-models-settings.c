@@ -1255,18 +1255,27 @@ test_import_payload(void)
     }
 }
 
+/*
+ * `holds` is an array: agent.discover writes the files it found with
+ * json_builder_begin_array().  This test used to hand it a string, which
+ * the daemon never sends, and so asserted the reader that ignored the
+ * real thing (VENTURE #829).
+ */
 static void
 test_found_subtitle(void)
 {
     g_autoptr(JsonNode) holds = parse(
-        "{\"id\": \"a\", \"holds\": \"a mailbox\", \"path\": \"/p\"}");
+        "{\"id\": \"a\", \"holds\": [\"MEMORY.org\", \"SOUL.org\"], "
+        "\"path\": \"/p\"}");
     g_autoptr(JsonNode) path = parse(
-        "{\"id\": \"a\", \"holds\": \"\", \"path\": \"/p\"}");
+        "{\"id\": \"a\", \"holds\": [], \"path\": \"/p\"}");
+    g_autofree gchar *with_files = clawt_lrg_create_found_subtitle(
+        json_node_get_object(holds));
+    g_autofree gchar *without = clawt_lrg_create_found_subtitle(
+        json_node_get_object(path));
 
-    g_assert_cmpstr(clawt_lrg_create_found_subtitle(
-                        json_node_get_object(holds)), ==, "a mailbox");
-    g_assert_cmpstr(clawt_lrg_create_found_subtitle(
-                        json_node_get_object(path)), ==, "/p");
+    g_assert_cmpstr(with_files, ==, "MEMORY.org, SOUL.org");
+    g_assert_cmpstr(without, ==, "/p");
 }
 
 /* ── New room ─────────────────────────────────────────────────────── */

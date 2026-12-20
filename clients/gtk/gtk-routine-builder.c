@@ -1308,18 +1308,17 @@ clawt_gtk_open_conditional_routine(ClawtWindow *self, JsonObject *existing)
 						       FALSE));
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(policy),
 				  builder->once_row);
-	builder->jitter_row = clawt_gtk_add_entry(
-		policy, "Jitter seconds",
-		existing != NULL ? clawt_json_string(existing, "jitter_seconds",
-						     "0") : "0");
-
-	if (existing != NULL &&
-	    json_object_has_member(existing, "jitter_seconds")) {
+	/* An integer on the wire, so the int reader (VENTURE #796). */
+	{
 		g_autofree gchar *text = g_strdup_printf(
 			"%" G_GINT64_FORMAT,
-			clawt_json_int(existing, "jitter_seconds", 0));
+			existing != NULL
+				? clawt_json_int(existing, "jitter_seconds", 0)
+				: (gint64)0);
 
-		gtk_editable_set_text(GTK_EDITABLE(builder->jitter_row), text);
+		builder->jitter_row = clawt_gtk_add_entry(policy,
+							  "Jitter seconds",
+							  text);
 	}
 
 	builder->max_failures_row = clawt_gtk_add_entry(
