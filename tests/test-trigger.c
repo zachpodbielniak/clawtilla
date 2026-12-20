@@ -1669,8 +1669,11 @@ test_refusals_do_not_count_against_the_rate(void)
  * A fan-out's reservations that a stopped daemon never settled are
  * settled when the store opens again (VENTURE #780).  They held
  * max_pending slots for the seven days until the prune, and the
- * startup cleanup, which matches on a task, could not see them.  The
- * key stays, so a retry is still a duplicate.
+ * startup cleanup, which matches on a task, could not see them.
+ *
+ * A batch that got no task never ran, so its delivery is let go and the
+ * sender's retry is taken.  One where a recipient got a task did run,
+ * so its delivery is kept and the retry is still a duplicate.
  */
 static void
 test_interrupted_reservations_are_settled_on_open(void)
@@ -1679,28 +1682,53 @@ test_interrupted_reservations_are_settled_on_open(void)
     g_autoptr(ClawtTriggerEvent) event = filled_event();
     g_autoptr(GError) error = NULL;
     g_autofree gchar *path = NULL;
-    g_auto(GStrv) keys = NULL;
+    g_auto(GStrv) unrun = NULL;
+    g_auto(GStrv) started = NULL;
+    g_auto(GStrv) retried = NULL;
     const gchar *recipients[] = { "alpha", "beta", NULL };
 
     fixture_setup(&fixture);
-    keys = clawt_trigger_store_claim_batch(fixture.store, "t", event,
-                                           "delivery-780", recipients, 4,
-                                           &error);
+    unrun = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                            "delivery-780", recipients, 8,
+                                            &error);
     g_assert_no_error(error);
-    g_assert_nonnull(keys);
-    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
-                     ==, 2);
+    g_assert_nonnull(unrun);
+    started = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                              "delivery-781", recipients, 8,
+                                              &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(started);
 
-    /* The daemon dies here, before either outcome is recorded. */
+    /* The second batch's beta got a task before the daemon died. */
+    g_assert_true(clawt_trigger_store_finish_replay(fixture.store, "t",
+                                                    started[1], "task-9",
+                                                    "agent beta: queued",
+                                                    &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
+                     ==, 4);
+
     path = g_build_filename(fixture.dir, "triggers.db", NULL);
     g_clear_object(&fixture.store);
     fixture.store = clawt_trigger_store_new(path, &error);
     g_assert_no_error(error);
 
+    /* Only beta's real run still holds a slot. */
     g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
-                     ==, 0);
+                     ==, 1);
+
+    /* Nothing ran: the retry is taken. */
+    g_assert_false(clawt_trigger_store_seen_delivery(fixture.store, "t",
+                                                     "delivery-780"));
+    retried = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                              "delivery-780", recipients, 8,
+                                              &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(retried);
+
+    /* Something ran: still a duplicate. */
     g_assert_true(clawt_trigger_store_seen_delivery(fixture.store, "t",
-                                                    "delivery-780"));
+                                                    "delivery-781"));
 
     fixture_teardown(&fixture);
 }

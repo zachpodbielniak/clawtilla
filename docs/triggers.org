@@ -1330,9 +1330,12 @@ And two that answer 429 rather than 200:
   refused at ~config check~ and answered 503 (since 0.95.3).  And the
   reservations a daemon that stopped mid-fan-out left behind are
   settled when the store opens, so they no longer hold their slots
-  until the seven-day prune; their delivery ids stay, so the sender's
-  retry is still a duplicate -- whether the run started is not known,
-  and running it twice is the worse mistake (VENTURE #780).
+  until the seven-day prune (VENTURE #780).  A batch none of whose
+  agents got a task never ran anything, so, by the rule for interrupted
+  work -- rerun once if nothing outward is known of it -- it is settled
+  as not run and its delivery id let go: the sender's retry is taken
+  and runs once.  A batch where any agent got a task did run, so its id
+  is kept and the retry is still a duplicate.
 
 And one that answers 503: the trigger's own configuration cannot be
 acted on -- a =match= that does not read, a post with no room.  The

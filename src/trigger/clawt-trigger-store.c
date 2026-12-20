@@ -465,35 +465,53 @@ clawt_trigger_store_init(ClawtTriggerStore *self)
  * died in between left rows that held max_pending slots until the
  * seven-day prune, while the startup cleanup -- which matches on task --
  * could not see them (VENTURE #780).  Nothing can be running for them
- * now, since the store opens before any delivery is taken, so they are
- * settled.  The delivery id stays, so the sender's retry is still
- * answered "already had that one": whether the run started is not
- * known, and running it twice is the worse mistake.
+ * now, since the store opens before any delivery is taken.
+ *
+ * A batch none of whose rows got a task never started anything, so it
+ * is the rule for interrupted work -- rerun once if nothing outward is
+ * known of it: settled as not run, with its delivery ids released, so
+ * the sender's retry is taken and runs once.  A batch where any row got
+ * a task did start something, so its ids stay and the retry is still a
+ * duplicate; its task-less rows only give their slots back.
  */
+static const gchar *const SETTLE_SQL[] = {
+    /* Nothing in the batch started: not run, and the ids let go. */
+    "UPDATE deliveries SET finished = 1, delivery_id = NULL, detail ="
+    " 'reserved, and the daemon stopped before any run started; the"
+    " delivery was let go so the sender''s retry runs'"
+    " WHERE finished = 0 AND (task_id IS NULL OR task_id = '')"
+    " AND NOT EXISTS (SELECT 1 FROM deliveries AS other"
+    "   WHERE other.trigger_id = deliveries.trigger_id"
+    "     AND COALESCE(other.parent_key, other.delivery_id) ="
+    "         COALESCE(deliveries.parent_key, deliveries.delivery_id)"
+    "     AND other.task_id IS NOT NULL AND other.task_id <> '')",
+    /* Part of the batch started: the slots back, the ids kept. */
+    "UPDATE deliveries SET finished = 1, detail ="
+    " 'reserved, and the daemon stopped before it recorded this"
+    " recipient''s run; another in the batch started, so the delivery"
+    " is kept'"
+    " WHERE finished = 0 AND (task_id IS NULL OR task_id = '')",
+};
+
 static void
 settle_reservations(ClawtTriggerStore *self)
 {
-    sqlite3_stmt *stmt = NULL;
-    gint changed;
+    gint changed = 0;
+    guint i;
 
-    if (sqlite3_prepare_v2(self->db,
-                           "UPDATE deliveries SET finished = 1, detail ="
-                           " 'reserved, and the daemon stopped before it"
-                           " recorded whether the run started'"
-                           " WHERE finished = 0 AND (task_id IS NULL OR"
-                           " task_id = '')",
-                           -1, &stmt, NULL) != SQLITE_OK) {
-        g_warning("triggers: interrupted reservations could not be "
-                  "settled: %s", sqlite3_errmsg(self->db));
-        return;
+    for (i = 0; i < G_N_ELEMENTS(SETTLE_SQL); i++) {
+        gchar *message = NULL;
+
+        if (sqlite3_exec(self->db, SETTLE_SQL[i], NULL, NULL,
+                         &message) != SQLITE_OK) {
+            g_warning("triggers: interrupted reservations could not be "
+                      "settled: %s", message != NULL ? message : "unknown");
+            sqlite3_free(message);
+            return;
+        }
+
+        changed += sqlite3_changes(self->db);
     }
-
-    if (sqlite3_step(stmt) != SQLITE_DONE)
-        g_warning("triggers: interrupted reservations could not be "
-                  "settled: %s", sqlite3_errmsg(self->db));
-
-    changed = sqlite3_changes(self->db);
-    sqlite3_finalize(stmt);
 
     if (changed > 0)
         g_message("triggers: settled %d reservation%s a stopped daemon "
