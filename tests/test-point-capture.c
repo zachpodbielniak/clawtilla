@@ -1013,6 +1013,9 @@ static const gchar fake_xml[] =
 	"   <arg type='a{sv}' direction='in'/><arg type='h' direction='out'/>"
 	"  </method>"
 	" </interface>"
+	" <interface name='org.freedesktop.portal.Request'>"
+	"  <method name='Close'/>"
+	" </interface>"
 	"</node>";
 
 /* One node of the fake tree. */
@@ -1044,6 +1047,9 @@ typedef struct {
 	gchar            *pick_uri;
 	gboolean          ready;
 	GCond             cond;
+	gboolean          silent;     /* Screenshot hands out a request and
+	                                 never answers it, as a dialog nobody
+	                                 has clicked does */
 } FakeDesktop;
 
 static FakeNode *
@@ -1102,6 +1108,9 @@ fake_portal_reply(FakeDesktop *d, GDBusMethodInvocation *inv,
 		g_variant_new("(u@a{sv})", 0u, results), NULL);
 }
 
+/* the request objects a silent Screenshot registers use it too */
+static const GDBusInterfaceVTable fake_vtable_dbus;
+
 static void
 fake_method(GDBusConnection *conn, const gchar *sender, const gchar *path,
             const gchar *iface, const gchar *method, GVariant *params,
@@ -1111,7 +1120,7 @@ fake_method(GDBusConnection *conn, const gchar *sender, const gchar *path,
 	FakeNode *n = fake_node(d, path);
 	g_autofree gchar *what = g_strdup_printf("%s.%s", iface, method);
 
-	(void)conn; (void)sender;
+	(void)conn;
 	fake_record(d, what);
 
 	if (g_strcmp0(iface, "org.a11y.Bus") == 0) {
@@ -1163,6 +1172,25 @@ fake_method(GDBusConnection *conn, const gchar *sender, const gchar *path,
 	} else if (g_strcmp0(method, "GetAccessibleAtPoint") == 0) {
 		g_dbus_method_invocation_return_value(inv,
 			g_variant_new("((so))", d->unique, "/app/1/win/panel/button"));
+	} else if (g_strcmp0(method, "Screenshot") == 0 && d->silent) {
+		g_autoptr(GVariant) options = g_variant_get_child_value(params, 1);
+		const gchar *token = "none";
+		g_autofree gchar *who = g_strdup(sender + 1);
+		g_autofree gchar *request = NULL;
+		gchar *p;
+
+		g_variant_lookup(options, "handle_token", "&s", &token);
+		for (p = who; *p != '\0'; p++)
+			if (*p == '.')
+				*p = '_';
+		request = g_strdup_printf(
+			"/org/freedesktop/portal/desktop/request/%s/%s", who, token);
+		g_dbus_connection_register_object(d->conn, request,
+			d->info->interfaces[6], &fake_vtable_dbus, d, NULL, NULL);
+		g_dbus_method_invocation_return_value(inv,
+			g_variant_new("(o)", request));
+	} else if (g_strcmp0(method, "Close") == 0) {
+		g_dbus_method_invocation_return_value(inv, NULL);
 	} else if (g_strcmp0(method, "Screenshot") == 0) {
 		g_autoptr(GVariant) options = g_variant_get_child_value(params, 1);
 		GVariantBuilder r;
@@ -1359,6 +1387,84 @@ fake_desktop_down(FakeDesktop *d)
 	g_free(d->pick_uri);
 	g_test_dbus_down(d->bus);
 	g_object_unref(d->bus);
+}
+
+/* Cancels the request from another thread, as remote view's timeout does. */
+static gpointer
+cancel_later(
+	gpointer data
+){
+	g_usleep(300 * 1000);
+	g_cancellable_cancel(G_CANCELLABLE(data));
+	return NULL;
+}
+
+/*
+ * A portal request ends when it is cancelled, and takes its dialog with
+ * it (VENTURE #907 item 8).  The wait iterated a context nothing on it
+ * would wake, so a cancel from another thread held the worker -- and the
+ * Share dialog on the operator's screen -- until the two-minute timeout,
+ * which it then reported as no answer; Request.Close was never sent.
+ */
+static void
+test_portal_request_honours_a_cancel(
+	void
+){
+	FakeDesktop d;
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GDBusConnection) bus = NULL;
+	g_autoptr(GCancellable) cancel = g_cancellable_new();
+	g_autoptr(GVariant) results = NULL;
+	g_autoptr(GError) error = NULL;
+	GVariantBuilder options;
+	GThread *thread;
+	gint64 started;
+	gint64 deadline;
+
+	if (!fake_desktop_up(&d, "Fake Notes")) {
+		g_test_skip("no dbus-daemon for a private bus");
+		return;
+	}
+	d.silent = TRUE;
+
+	g_main_context_push_thread_default(context);
+	bus = g_dbus_connection_new_for_address_sync(
+		g_test_dbus_get_bus_address(d.bus),
+		G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+		G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+		NULL, NULL, &error);
+	g_assert_no_error(error);
+
+	g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
+	g_variant_builder_add(&options, "{sv}", "handle_token",
+	                      g_variant_new_string("held"));
+
+	thread = g_thread_new("cancel", cancel_later, cancel);
+	started = g_get_monotonic_time();
+	results = clawt_point_portal_request(bus,
+		"org.freedesktop.portal.Screenshot", "Screenshot",
+		g_variant_new("(sa{sv})", "", &options), "held", 20000, cancel,
+		&error);
+	g_thread_join(thread);
+
+	g_assert_null(results);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	g_assert_cmpint(g_get_monotonic_time() - started, <, 10 * G_USEC_PER_SEC);
+
+	/* and the portal was told to take its dialog down */
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!fake_was_called(&d, "org.freedesktop.portal.Request.Close") &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(context, FALSE), g_usleep(10 * 1000);
+	g_assert_true(fake_was_called(&d,
+	              "org.freedesktop.portal.Request.Close"));
+
+	g_dbus_connection_close_sync(bus, NULL, NULL);
+	g_clear_object(&bus);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+	fake_desktop_down(&d);
 }
 
 /* The portal backend: the focused window off the accessibility tree,
@@ -1687,6 +1793,8 @@ main(
 	                test_keep_on_top_no_gowl);
 	g_test_add_func("/point-capture/choose-backend", test_choose_backend);
 	g_test_add_func("/point-capture/portal/capture", test_portal_capture);
+	g_test_add_func("/point-capture/portal/request-honours-a-cancel",
+	                test_portal_request_honours_a_cancel);
 	g_test_add_func("/point-capture/portal/denied", test_portal_denied);
 	g_test_add_func("/point-capture/portal/image-off",
 	                test_portal_image_off);
