@@ -59,9 +59,17 @@ stream, and ~vm~ capped stdout and passed stderr through whole -- so
 ~find /~ in a box came back entire, through the daemon and into a
 model's context.
 
-*** ~timeout~ means the same thing on four backends of five
+The cap is applied *as the output is read* on ~host~, ~ssh~ and ~vm~
+(VENTURE #786), by one accumulator (=src/computer/clawt-exec-output.c=)
+that keeps the first 256 KiB of each stream and counts the rest.  All
+three used to read a command's whole output and cut it afterwards, so
+~yes~ or ~cat /dev/zero~ grew the daemon until it ran out of memory.
+~ssh~ and ~vm~ share its spawn-and-wait too, ~clawt_exec_run()~; a cut
+never splits a UTF-8 character.
 
-~host~, ~container~, ~distrobox~ and ~ssh~ all enforce it.  A
+*** ~timeout~ means the same thing on every backend
+
+~host~, ~container~, ~distrobox~, ~ssh~ and ~vm~ all enforce it.  A
 ~timeout~ of 0 means no deadline.  ~container~ abandons the wait with
 ~CLAWT_ERROR_TIMEOUT~ and a message saying the command may still be
 running, because that exec cannot be signalled once podman has it.
@@ -100,10 +108,14 @@ the call open.
 cannot reach the remote process -- see [[*Multiplexing, keepalives and
 two-stage kill][Multiplexing, keepalives and two-stage kill]].
 
-The odd one out is ~vm~, which turns it into an SSH ~ConnectTimeout~
-capped at 30 seconds -- so there it bounds *reaching* the guest rather
-than the command that runs in it.  A long command in a VM still needs its
-own bound inside the guest.
+~vm~ does the same as ~ssh~ since VENTURE #752, through the same
+~clawt_exec_run()~: ~SIGTERM~ to its ssh client at the deadline,
+~SIGKILL~ five seconds later, and ~CLAWT_ERROR_TIMEOUT~.  It used to turn
+the timeout into an SSH ~ConnectTimeout~ only, so it bounded *reaching*
+the guest and not the command -- ~sleep infinity~ in a guest held the
+turn for ever.  Like ~ssh~, it cannot reach the process in the guest,
+which goes on running there.  ~ConnectTimeout~ is still set, capped at 30
+seconds.
 
 A pod handler runs to completion and has no deadline to pass down, so for
 ~container~ and ~distrobox~ the bound is held on clawtilla's side by
@@ -363,6 +375,24 @@ The working directory is pinned to ~root~, and every argument that looks
 like a path is canonicalised with ~realpath()~ and rejected if it escapes.
 Canonicalising first is what closes the ~..~ case and the symlink case
 together, rather than with two tests that can disagree.
+
+Since VENTURE #751 the pin is real: a command that names no working
+directory runs in ~root~ (in ~allowlist~ too; unconfined, in ~root~ when
+it exists).  It used to run in the daemon's own directory -- ~$HOME~
+under ~systemd --user~ -- so ~cat .netrc~, which has no slash for the
+argument check to look at, read the operator's file.  A relative path,
+as an argument or as the working directory, is the root's: it is judged
+where the command will open it.  A root that does not exist is refused,
+not replaced.  ~..~ after a component that does not exist yet is
+resolved too (VENTURE #740): ~<ws>/new/../../x~ used to keep its ~..~ and
+pass a prefix comparison it should have failed.
+
+A path glued to a short option is a path (VENTURE #787): ~-C~/secret~,
+~-o/etc/x~, ~-C..~ and a short bundle such as ~-xvf/etc/passwd~ are each
+checked as the path they name.  The whole word used to be checked as a
+relative path beginning ~-C~, inside the workspace.  A longer run of
+letters before the slash (~-Iinclude/foo~) is the option's own value and
+is checked as that.
 
 *What it does not stop:* a program that constructs a path clawtilla
 cannot see in the argument list.  ~python3 -c "open(chr(47)+'etc/passwd')"~
@@ -2830,7 +2860,15 @@ it.  Nothing enforces that promise for us, so clawtilla does two things:
 Translation matches whole path components, so ~/mnt/sharedx~ is not
 rewritten by a mount at ~/mnt/shared~.  A ~mode: ro~ mount is honoured on
 the host as a write refusal, and the most specific mount wins where two
-nest.
+nest -- whatever order they are declared in (VENTURE #788; it used to be
+whichever matched last).  Under ~bwrap~, binds -- the root, allowed paths,
+the daemon's own binds and the mounts -- are written out from general to
+specific, a parent before what is inside it, because bwrap applies them
+in order and a later bind covers an earlier one beneath it:
+~[{~/proj/keys ro}, {~/proj rw}]~ used to leave the keys writable.  At the
+same path, read-only goes last.  The same mount added again (the host
+backend adds its mounts at every start) is one bind, not two (VENTURE
+#829).
 
 *** What validation catches
 

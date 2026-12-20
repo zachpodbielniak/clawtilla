@@ -566,6 +566,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/computer/clawt-takeover.c \
 	$(SRCDIR)/computer/clawt-observer.c \
 	$(SRCDIR)/computer/clawt-computer.c \
+	$(SRCDIR)/computer/clawt-exec-output.c \
 	$(SRCDIR)/computer/clawt-null-computer.c \
 	$(SRCDIR)/computer/clawt-host-computer.c \
 	$(SRCDIR)/computer/clawt-display-server.c \
