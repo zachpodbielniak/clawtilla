@@ -62,7 +62,7 @@ computer:
 
 - `none`: nothing; also requires fleet `daemon.allow_unconfined_host: true`, else shadow.
 - `workspace` / `allowlist`: argument inspection (realpath, deny first). A guard rail: `python3 -c "open(...)"` gets past it. A command runs in `root` unless given a working dir, and relative paths are judged against `root` (VENTURE #751); a path glued to an option (`-C~/x`, `-o/etc/x`, `-C..`) is checked as a path (#787).
-- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid; `allow_network: false` = `--unshare-net`). Binds are emitted general to specific whatever the declaration order, so a nested `ro` mount inside an `rw` one stays read-only and vice versa (#753, #788). Missing bwrap = shadow.
+- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid; `allow_network: false` = `--unshare-net`). Binds are emitted general to specific whatever the declaration order, so a nested `ro` mount inside an `rw` one stays read-only and vice versa (#753, #788). Only a declared mount narrows: a program, an `.mcp.json` target or a connector directory inside the rw workspace is already readable and gets no read-only bind of its own (#859). Missing bwrap = shadow.
 - All of it constrains `clawtilla_computer_exec` only, never the agent's own tools. `computer.host.shell` is read by nothing.
 - Mounts on a host are path translation + allowlist grants, not kernel mounts; fleet `defaults.mounts` do not apply to host agents.
 - Audit: a person's host exec is in the event log; an agent's own exec is not.

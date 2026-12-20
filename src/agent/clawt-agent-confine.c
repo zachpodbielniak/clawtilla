@@ -396,9 +396,19 @@ refuse_socket_exposure(ClawtAgentConfig *config,
  * mount under the workspace was skipped as covered, and stayed writable.
  * A bind whose mode differs from the grant that covers it is added, and
  * the sandbox writes binds out general to specific, so it stands.
+ *
+ * Only when the difference was asked for, though: @narrow.  A mount is
+ * declared in a mode, and a read-only mount under the writable workspace
+ * means the agent must not write there.  Every other read-only grant --
+ * a program, its package, an .mcp.json target, a connector's directory
+ * -- means "must be able to read", which a writable bind already
+ * answers.  Treated as narrowing, an .mcp.json argument naming the
+ * workspace put a read-only bind over the whole workspace and libreclaw
+ * could not write its session store (VENTURE #859).
  */
 static void
-bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
+bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable,
+          gboolean narrow)
 {
     g_autofree gchar *real = NULL;
     gboolean covered_writable = FALSE;
@@ -407,7 +417,7 @@ bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
         return;
 
     if (clawt_sandbox_path_grant(sandbox, path, &covered_writable) &&
-        covered_writable == writable)
+        (covered_writable == writable || (covered_writable && !narrow)))
         return;
 
     /*
@@ -442,11 +452,12 @@ bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
  * set, means the box must not be built; nothing is dropped quietly.
  */
 static gboolean
-grant(ClawtSandbox     *sandbox,
-      ClawtAgentConfig *config,
-      const gchar      *path,
-      gboolean          writable,
-      GError          **error)
+grant_mode(ClawtSandbox     *sandbox,
+           ClawtAgentConfig *config,
+           const gchar      *path,
+           gboolean          writable,
+           gboolean          narrow,
+           GError          **error)
 {
     if (path == NULL || *path == '\0')
         return TRUE;
@@ -454,8 +465,19 @@ grant(ClawtSandbox     *sandbox,
     if (refuse_socket_exposure(config, path, error))
         return FALSE;
 
-    bind_path(sandbox, path, writable);
+    bind_path(sandbox, path, writable, narrow);
     return TRUE;
+}
+
+/* A path the agent must reach: never narrows a writable bind above it. */
+static gboolean
+grant(ClawtSandbox     *sandbox,
+      ClawtAgentConfig *config,
+      const gchar      *path,
+      gboolean          writable,
+      GError          **error)
+{
+    return grant_mode(sandbox, config, path, writable, FALSE, error);
 }
 
 /*
@@ -479,7 +501,7 @@ grant(ClawtSandbox     *sandbox,
 static void
 grant_daemon_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable)
 {
-    bind_path(sandbox, path, writable);
+    bind_path(sandbox, path, writable, FALSE);
 }
 
 /*
@@ -1099,9 +1121,10 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
             continue;
         }
 
-        if (!grant(sandbox, config, clawt_mount_get_source(mount),
-                   clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW,
-                   error))
+        /* Declared in a mode, so a read-only one narrows (VENTURE #753). */
+        if (!grant_mode(sandbox, config, clawt_mount_get_source(mount),
+                        clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW,
+                        TRUE, error))
             return NULL;
     }
 

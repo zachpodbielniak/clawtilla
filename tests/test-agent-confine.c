@@ -807,6 +807,57 @@ test_a_bind_of_another_mode_is_not_skipped(void)
 }
 
 /*
+ * A read-only *reach* is not a narrowing (VENTURE #859).  The #753 fix
+ * added a bind whenever the covering grant's mode differed -- right for
+ * a declared read-only mount, wrong for a program or an .mcp.json
+ * target, which only needs to be readable.  An .mcp.json naming the
+ * workspace (a filesystem server, say) put --ro-bind W W after --bind W
+ * W, and the whole workspace went read-only; a server script inside the
+ * workspace became a read-only mount point.
+ */
+static void
+test_a_reach_does_not_narrow(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) wrapped = NULL;
+    g_autofree gchar *mcp = NULL;
+    g_autofree gchar *json = NULL;
+    g_autofree gchar *tools = NULL;
+    g_autofree gchar *server = NULL;
+    const gchar *argv[] = { "libreclaw", NULL };
+
+    fixture_setup(&fixture);
+    with_bwrap(&fixture);
+
+    tools = g_build_filename(fixture.workspace, "tools", NULL);
+    server = g_build_filename(tools, "server.js", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(tools, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(server, "", 0, NULL));
+    mcp = g_build_filename(fixture.workspace, ".mcp.json", NULL);
+    json = g_strdup_printf(
+        "{\"mcpServers\":{\"fs\":{\"command\":\"/bin/true\","
+        "\"args\":[\"%s\",\"%s\"]}}}", fixture.workspace, server);
+    g_assert_true(g_file_set_contents(mcp, json, -1, NULL));
+
+    config = load(&fixture, NULL, "    runtime:\n      confine: bwrap\n");
+    sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
+                                                               "boxed"),
+                                        fixture.state, NULL, NULL, NULL,
+                                        &error);
+    g_assert_no_error(error);
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+
+    g_assert_cmpint(find_pair(wrapped, "--bind", fixture.workspace), >=, 0);
+    g_assert_cmpint(find_pair(wrapped, "--ro-bind", fixture.workspace), <, 0);
+    g_assert_cmpint(find_pair(wrapped, "--ro-bind", server), <, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Without an account the CLI's own login is bound -- the directory and
  * the file beside it, for Claude Code.
  */
@@ -1505,6 +1556,8 @@ main(int argc, char *argv[])
     g_test_add_func("/agent-confine/builder-grants", test_builder_grants);
     g_test_add_func("/agent-confine/bind-of-another-mode",
                     test_a_bind_of_another_mode_is_not_skipped);
+    g_test_add_func("/agent-confine/a-reach-does-not-narrow",
+                    test_a_reach_does_not_narrow);
     g_test_add_func("/agent-confine/connector-secrets",
                     test_connector_secrets);
     g_test_add_func("/agent-confine/default-logins",
