@@ -21,8 +21,10 @@
  *     as the turn carrying on, and released the hold it had just set;
  *
  *   - the assignee's real report, sent with clawtilla_task_complete once
- *     the task had closed, was refused.  It now amends a result that was
- *     inferred, inside orchestration.task_amend_minutes.
+ *     the task had closed, was refused.  Since 0.95.1 (VENTURE #491) the
+ *     turn's words wait for the delegator's review instead, and the
+ *     report completes the task there; an inference that still closes a
+ *     task is amended inside orchestration.task_amend_minutes.
  */
 
 #include <clawtilla.h>
@@ -248,7 +250,13 @@ settle_notices(Fixture *fixture)
         if (g_test_verbose())
             g_test_message("chief's mailbox: %s", body);
 
-        if (body != NULL && strstr(body, " is finished") != NULL)
+        /*
+         * A turn's last words go to chief for review (VENTURE #491):
+         * that notice is the settle these tests count, as "is
+         * finished" was before.
+         */
+        if (body != NULL && (strstr(body, " is finished") != NULL ||
+                             strstr(body, "waiting for your review") != NULL))
             n++;
     }
 
@@ -296,7 +304,7 @@ test_the_last_part_is_the_result(void)
     part(&fixture, "Hand-back: b0068922, gate clean, 0 warnings.");
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Hand-back: b0068922, gate clean, 0 warnings.");
 
@@ -339,7 +347,7 @@ test_a_turn_ending_on_a_tool_call_settles_after_the_wait(void)
     spin_while(&fixture, CLAWT_TASK_RUNNING);
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Done: the docs are fixed.");
     g_assert_cmpuint(notices(&fixture), ==, 1);
@@ -371,7 +379,7 @@ test_the_next_turn_settles_a_held_part(void)
     typing(&fixture, TRUE);
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Fixed and committed.");
 
@@ -396,7 +404,7 @@ test_an_unsplit_reply_settles_at_once(void)
     part(&fixture, "All done.");
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==, "All done.");
 
     fixture_teardown(&fixture);
@@ -434,7 +442,7 @@ test_a_part_may_be_several_steps(void)
     part(&fixture, "Hand-back: both fixed.");
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Hand-back: both fixed.");
 
@@ -476,7 +484,7 @@ test_dropped_steps_make_every_part_wait(void)
     /* The last part waits out the window, then settles. */
     spin_while(&fixture, CLAWT_TASK_RUNNING);
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Hand-back: done.");
     g_assert_true(said(&fixture, "A stretch whose step was dropped."));
@@ -642,12 +650,12 @@ test_a_burst_on_the_socket_settles_on_the_answer(void)
      * the burst has been read yet, so it may not even be running.
      */
     deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-    while (!clawt_task_is_finished(fixture.task) &&
+    while (clawt_task_state_is_active(clawt_task_get_state(fixture.task)) &&
            g_get_monotonic_time() < deadline)
         g_main_context_iteration(fixture.context, FALSE);
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Hand-back: b0068922, gate clean.");
     g_assert_true(said(&fixture,
@@ -725,7 +733,7 @@ test_work_through_use_tool_after_progress_releases(void)
     part(&fixture, "Finished: the report.");
 
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(fixture.task), ==,
                     "Finished: the report.");
 
@@ -774,32 +782,15 @@ complete_as_worker(Fixture *fixture, ClawtTask *task, const gchar *result,
         json_array_get_object_element(content, 0), "text"));
 }
 
-/* The newest item in the chief's mailbox: the latest notice. */
-static gchar *
-last_notice(Fixture *fixture)
-{
-    g_autoptr(GPtrArray) items = clawt_mailbox_list(
-        clawt_agent_get_mailbox(fixture->chief), NULL);
-
-    g_assert_nonnull(items);
-    g_assert_cmpuint(items->len, >, 0);
-
-    return g_strdup(clawt_mailbox_item_get_body(
-        g_ptr_array_index(items, items->len - 1)));
-}
-
 /*
- * The turn ended and its last words closed the task; the assignee's
- * report follows with clawtilla_task_complete.  Inside the window it
- * replaces the result, clears the "inferred" mark, and the delegator is
- * told the result was amended.  Once: the amended result is an explicit
- * report, and a second call is refused.
- *
- * Fails on da93e114: the call is refused ("may have already finished")
- * and the result stays the turn's words.
+ * The turn ended and its last words went to chief for review (VENTURE
+ * #491); the assignee's report follows with clawtilla_task_complete.
+ * It completes the task as an ordinary report -- the result replaced,
+ * the "inferred" mark cleared -- and chief gets the settle notice.
+ * Once: the report is explicit, and a second call is refused.
  */
 static void
-test_a_report_amends_an_inferred_result(void)
+test_a_report_settles_an_inferred_review(void)
 {
     Fixture fixture = { 0 };
     g_autofree gchar *text = NULL;
@@ -813,7 +804,7 @@ test_a_report_amends_an_inferred_result(void)
     typing(&fixture, FALSE);
     part(&fixture, "Gate is running; report to follow.");
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_true(clawt_task_get_result_inferred(fixture.task));
     g_assert_cmpuint(notices(&fixture), ==, 1);
 
@@ -827,10 +818,22 @@ test_a_report_amends_an_inferred_result(void)
     g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
                     CLAWT_TASK_COMPLETED);
 
-    /* The delegator is told, once more, that the result changed. */
+    /* The delegator is told it is finished, with the report. */
     g_assert_cmpuint(notices(&fixture), ==, 2);
-    notice = last_notice(&fixture);
-    g_assert_nonnull(strstr(notice, "amended result"));
+    {
+        g_autoptr(GPtrArray) items = clawt_mailbox_list(
+            clawt_agent_get_mailbox(fixture.chief), NULL);
+        guint i;
+
+        for (i = 0; i < items->len && notice == NULL; i++) {
+            const gchar *body = clawt_mailbox_item_get_body(
+                g_ptr_array_index(items, i));
+
+            if (strstr(body, "is finished") != NULL)
+                notice = g_strdup(body);
+        }
+    }
+    g_assert_nonnull(notice);
     g_assert_nonnull(strstr(notice, "Hand-back: gate clean."));
 
     again = complete_as_worker(&fixture, fixture.task, "Another go.",
@@ -845,12 +848,11 @@ test_a_report_amends_an_inferred_result(void)
 }
 
 /*
- * Outside the window, the inferred result stands and the refusal names
- * the window; an explicitly completed task is never amended.  The first
- * half proves the window is what refused: the same task, moved back
- * inside it, is amended.
- *
- * Fails on da93e114 at the amendment inside the window.
+ * The amendment window survives for the inferences that still close a
+ * task: work nobody here waits to judge, here a routine's run.  Outside
+ * the window the inferred result stands and the refusal names it; the
+ * same task moved back inside it is amended.  An explicitly completed
+ * task is never amended.
  */
 static void
 test_amendment_is_refused_outside_the_window(void)
@@ -867,10 +869,20 @@ test_amendment_is_refused_outside_the_window(void)
     fixture_setup(&fixture, "  turn_reply_settle_ms: 50\n"
                             "  task_amend_minutes: 30\n");
 
+    /* A routine's run instead of chief's delegation: nobody reviews it. */
+    fixture.task = clawt_task_manager_create(fixture.daemon->tasks,
+        "routine", "worker", "Check the backups", NULL, NULL);
+    g_assert_nonnull(fixture.task);
+    clawt_agent_deliver_turn(fixture.worker, fixture.room, 1, TRUE,
+                             "routine", clawt_task_get_id(fixture.task));
+
     typing(&fixture, TRUE);
     typing(&fixture, FALSE);
     part(&fixture, "Looking into it.");
+    g_assert_cmpint(clawt_task_get_state(fixture.task), ==,
+                    CLAWT_TASK_COMPLETED);
     g_assert_true(clawt_task_get_result_inferred(fixture.task));
+    g_assert_null(clawt_task_get_reviewer(fixture.task));
 
     clawt_task_set_finished_at(fixture.task, now - 31 * 60);
     late = complete_as_worker(&fixture, fixture.task, "The report.",
@@ -925,8 +937,8 @@ main(int argc, char *argv[])
                     test_progress_through_use_tool_holds_the_task);
     g_test_add_func("/grok-turn/progress/use-tool-work-releases",
                     test_work_through_use_tool_after_progress_releases);
-    g_test_add_func("/grok-turn/amend/inside-window",
-                    test_a_report_amends_an_inferred_result);
+    g_test_add_func("/grok-turn/amend/report-settles-an-inferred-review",
+                    test_a_report_settles_an_inferred_review);
     g_test_add_func("/grok-turn/amend/outside-window-and-explicit",
                     test_amendment_is_refused_outside_the_window);
 

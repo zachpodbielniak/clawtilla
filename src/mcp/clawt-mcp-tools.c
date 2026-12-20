@@ -1459,8 +1459,9 @@ static const ClawtParamInfo inbox_reply_params[] = {
  */
 #define MATRIX_ROOM_PARAM(required_) \
     { "room", "string", "A room id (!...), alias (#...) or user id " \
-      "(@..., the direct chat with them). Only the integration's rooms " \
-      "and its tools_targets are reachable.", required_ }
+      "(@..., the direct chat with them). Only the integration's rooms, " \
+      "its tools_targets and, by user id, the people your Matrix " \
+      "channel accepts invites from are reachable.", required_ }
 
 static const ClawtParamInfo matrix_send_params[] = {
     MATRIX_ROOM_PARAM(TRUE),
@@ -2006,14 +2007,16 @@ static const ToolDefinition tools[] = {
 
     TOOL("clawtilla_task_progress",
          "Say that a task assigned to you is still going, and where it has "
-         "got to. Ending a turn is otherwise taken as finishing the work, "
-         "because an AI CLI cannot end one without writing something -- so "
+         "got to. Ending a turn otherwise hands your last words to your "
+         "delegator as an unconfirmed result for review, because an AI CLI "
+         "cannot end one without writing something -- so "
          "call this whenever you are stopping for now and coming back: you "
          "have handed part of it on, or scheduled a wakeup, or are waiting "
          "on somebody. It records the note and marks the task running so "
          "nobody re-delegates it. Called as you stop, it keeps the task "
          "open past the end of this turn; if you go on working after it, "
-         "the turn's last message is taken as the result as usual. If a "
+         "the turn's last message is taken as an unconfirmed result as "
+         "usual. If a "
          "person, another agent or a service blocks you, say so with "
          "waiting_on and question: the task shows as blocked on them "
          "rather than as silent, and go on with any other part you can.",
@@ -18590,6 +18593,48 @@ tools_call_run(ClawtMcpTools *self,
                 "Task %s marked complete. The delegator has been notified "
                 "with your result -- no need to message them about it.",
                 task_id);
+        } else if (self->tasks != NULL && task != NULL &&
+                   !clawt_task_is_finished(task) &&
+                   clawt_task_get_result_inferred(task)) {
+            g_autoptr(GError) report_error = NULL;
+
+            /*
+             * Its turn ended without this, so its last words went to the
+             * delegator for review (VENTURE #491).  This is the assignee
+             * saying it is done after all: an ordinary completion, the
+             * report replacing the last words -- or, with a reviewer of
+             * the task's own, that reviewer asked again about it.
+             */
+            if (clawt_task_manager_report_in_review(self->tasks, task_id,
+                                                    agent_id, result, phase,
+                                                    &report_error)) {
+                ClawtAgent *me = (self->agents != NULL)
+                    ? clawt_agent_manager_get(self->agents, agent_id)
+                    : NULL;
+
+                if (me != NULL)
+                    clawt_agent_close_turn_exchange(me, turn_room);
+
+                text = clawt_task_is_finished(task)
+                    ? g_strdup_printf(
+                        "Task %s marked complete. An earlier turn of yours "
+                        "had ended without reporting it, and its last words "
+                        "were waiting for review; your result replaces them "
+                        "and the review is withdrawn. The delegator has been "
+                        "notified -- no need to message them about it.",
+                        task_id)
+                    : g_strdup_printf(
+                        "Task %s: your result replaces the last words of an "
+                        "earlier turn, and it is with %s for review again.",
+                        task_id,
+                        g_strcmp0(clawt_task_get_reviewer(task), "user") == 0
+                            ? "the operator"
+                            : clawt_task_get_reviewer(task));
+            } else {
+                is_error = TRUE;
+                text = g_strdup_printf("Task %s could not be completed: "
+                                       "%s.", task_id, report_error->message);
+            }
         } else if (self->tasks != NULL && task != NULL &&
                    clawt_task_is_finished(task)) {
             g_autoptr(GError) amend_error = NULL;

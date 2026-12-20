@@ -984,10 +984,13 @@ last_patched_status(Fixture *fixture, const gchar *path)
 }
 
 /*
- * A task completed because its assignee's turn ended, with nobody saying
- * the work was done, never closes its ticket: `review`, not `done`
- * (VENTURE #491).  The assignee's own report then amends the result,
- * which clears the mark, and only that write says `done`.
+ * A result inferred from a turn's end never closes its ticket (VENTURE
+ * #491).  Since 0.95.1 the task itself waits in `review` with its
+ * delegator as reviewer, written as `review`; the delegator's accept
+ * completes it, and an accepted result is `done` even though it began
+ * as last words -- the mark stays on the task as a record.  An
+ * inference that still completes with nobody to review it (a routine's
+ * run) is `review` until the assignee's report clears the mark.
  */
 static void
 test_inferred_completion_leaves_ticket_in_review(Fixture *fixture,
@@ -995,20 +998,43 @@ test_inferred_completion_leaves_ticket_in_review(Fixture *fixture,
 {
     g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
                                           CLAWT_TASK_RUNNING);
-    g_autofree gchar *inferred = NULL;
+    g_autofree gchar *in_review = NULL;
+    g_autofree gchar *accepted = NULL;
+    g_autofree gchar *unreviewed = NULL;
     g_autofree gchar *reported = NULL;
 
     (void)data;
     drain(fixture);
 
+    /* The turn ended: in review, the delegator reviewing. */
     clawt_task_set_result_inferred(task, TRUE);
+    clawt_task_set_reviewer(task, "lead");
+    clawt_task_set_review_inferred(task, TRUE);
+    clawt_task_set_state(task, CLAWT_TASK_REVIEW);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    in_review = last_patched_status(fixture, "/api/v1/ticket/1");
+    g_assert_cmpstr(in_review, ==, "review");
+
+    /* The delegator accepted it: done. */
     clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
     g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
     drain(fixture);
 
-    inferred = last_patched_status(fixture, "/api/v1/ticket/1");
-    g_assert_cmpstr(inferred, ==, "review");
+    accepted = last_patched_status(fixture, "/api/v1/ticket/1");
+    g_assert_cmpstr(accepted, ==, "done");
 
+    /* Completed on an inference nobody reviewed: back to review. */
+    clawt_task_set_reviewer(task, NULL);
+    clawt_task_set_review_inferred(task, FALSE);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    unreviewed = last_patched_status(fixture, "/api/v1/ticket/1");
+    g_assert_cmpstr(unreviewed, ==, "review");
+
+    /* The assignee's report amends it, clearing the mark: done. */
     clawt_task_set_result_inferred(task, FALSE);
     g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
     drain(fixture);

@@ -14,7 +14,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 | `pending` | with its assignee, no turn yet | no | yes | no |
 | `running` | assignee started a turn on it (set at `clawt_agent_begin_turn()`, not at creation) | no | yes | no |
 | `blocked` | waiting for `after` tasks to complete | no | yes | no |
-| `review` | finished by assignee, awaiting reviewer | no | yes | no |
+| `review` | finished by assignee, or its turn ended without a report (inferred result, 0.95.1), awaiting reviewer | no | yes | no |
 | `completed` | done (accepted, if reviewed) | yes | no | no |
 | `failed` | broke, or the agent/daemon went away under it | yes | no | yes |
 | `stalled` | a limit stopped it (watchdog, room budget, loop guard, progress guard) | yes | no | yes |
@@ -31,7 +31,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 
 ## How a task finishes (agent side)
 
-- Assignee: `clawtilla_task_complete` (`task_id`, `result`), or just answer: the last thing it wrote is taken as the result (marked *inferred*; status/result say so). A `clawtilla_wait_until` it set from a turn on that task keeps the task open while the wait is pending; the turn's text becomes the progress note, and the wait's notice is the turn that reports (0.85.0).
+- Assignee: `clawtilla_task_complete` (`task_id`, `result`). Just answering is NOT completing (0.95.1, VENTURE #491): the last thing it wrote becomes an *inferred* result and the task goes to `review` with its delegator as reviewer (see "Review"). Calling `clawtilla_task_complete` while it waits there completes it. A `clawtilla_wait_until` it set from a turn on that task keeps the task open while the wait is pending; the turn's text becomes the progress note, and the wait's notice is the turn that reports (0.85.0).
 - Not done yet: `clawtilla_task_progress` (`task_id`, `note`) holds it open past THIS turn only (repeat each turn) and marks it `running`. Optional `phase` (since 0.78.0) says where on the agent board it is; see "The agent board".
 - Turn-end completion is vetoed when: the turn was not the assignee's; the assignee is still typing; it called `clawtilla_task_progress` this turn; it has children still running.
 - Settle notice: on any terminal state clawtilla (not the assignee) tells the delegator, in the room the delegation was made in, closed exchange. Act with tools: `clawtilla_message_user` for a root task, `clawtilla_task_progress`/`_complete` on the parent mid-chain. Never poll; results for a busy room are held and merged.
@@ -76,6 +76,8 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 
 - Reviewer resolved once at creation (`clawt_task_resolve_reviewer()`), in precedence: the delegation's/task's `review`, then the project's `review_by`, then the assignee's `agents.review_by`. Values: `lead` (team lead, or chief if none), `delegator`, `operator`, an agent id, empty/`none`. Never the assignee (self-landing means no review; naming the assignee outright refuses the task).
 - Finishing moves it to `review`; `review-requested` fires once per result. If the reviewer is the assignee at that moment, the reviewer becomes the operator before the signal and the inbox decision is posted. Agent reviewer is notified; the operator gets inbox decision `review-<task id>`.
+- Inferred results (0.95.1, VENTURE #491): a turn ending without `clawtilla_task_complete` (and not vetoed) sends the task to `review` with `result_inferred` set. Reviewer: the task's own if it has one, else the delegator -- the delegating agent, or the operator's inbox (`review-<task>`) when the operator / VENTURE intake / an integration created it -- marked `review_inferred`. Nobody, so it still completes on the inference (and `orchestration.task_amend_minutes` applies), for routine/trigger runs, another fleet's work (`fleet:` origin), rehearsal copies, skill tests and best-of candidates. The reviewer's notice says the result "was not written as a report"; the raw reply is only recorded in the room. Accept completes; send-back returns it to the assignee; the assignee's own `clawtilla_task_complete` meanwhile completes it as an ordinary report (inferred reviewer dropped, settle notice to the delegator, inbox decision withdrawn), or with a configured reviewer keeps it in review and asks that reviewer again. In review it is not finished: the parent's turn end is vetoed by it, no settle notice yet.
+- A finishing task (any terminal state) has its open `review-<task>` decision dismissed and `decision.settled` published.
 - Verdicts: agent `clawtilla_task_review` (`task_id`, `accept`, `notes` required when not accepting); operator `clawtilla task review <id> accept` or `clawtilla task review <id> changes "<what>"`. Changes send it back to `pending` and bump `review_round`. After `orchestration.review_rounds` (3; 0 = unlimited) the operator decides. Each verdict renews the tree budget.
 - Set per agent: `clawtilla agent set builder review_by lead`.
 

@@ -6795,7 +6795,7 @@ test_a_progress_note_does_not_finish_a_task(void)
     g_signal_emit_by_name(links, "message", "worker", "dm:user:worker",
                           "Brief written to notes/brief.org.", task_id);
 
-    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(task), ==,
                     "Brief written to notes/brief.org.");
 
@@ -6859,7 +6859,7 @@ test_parallel_room_completion(void)
 		clawt_room_get_id(first_room), "Routing reviewed.",
 		clawt_task_get_id(first));
 	g_assert_true(clawt_agent_get_busy(worker));
-	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(first), ==, "Routing reviewed.");
 	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(chief)), ==, 1);
 	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_RUNNING);
@@ -6872,7 +6872,7 @@ test_parallel_room_completion(void)
 		clawt_room_get_id(second_room), "Storage reviewed.",
 		clawt_task_get_id(second));
 	g_assert_false(clawt_agent_get_busy(worker));
-	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(second), ==, "Storage reviewed.");
 	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(chief)), ==, 1);
 	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(peer)), ==, 1);
@@ -6934,7 +6934,7 @@ test_report_after_mid_turn_progress_completes(void)
 		clawt_room_get_id(room), "The page is live. Report follows.",
 		clawt_task_get_id(task));
 
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(task), ==,
 		"The page is live. Report follows.");
 	g_assert_true(clawt_task_get_result_inferred(task));
@@ -6988,7 +6988,7 @@ test_report_after_progress_and_computer_exec_completes(void)
 		clawt_room_get_id(room), "Built and tested. Report follows.",
 		clawt_task_get_id(task));
 
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(task), ==,
 		"Built and tested. Report follows.");
 	fixture_teardown(&fixture);
@@ -7194,15 +7194,18 @@ test_a_late_turn_completes_the_task(void)
 	{
 		gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
 
-		while (!clawt_task_is_finished(lt.task) &&
+		while (clawt_task_state_is_active(clawt_task_get_state(lt.task)) &&
 		       g_get_monotonic_time() < deadline)
 			g_main_context_iteration(lt.fixture.context, FALSE);
 	}
 
-	g_assert_cmpint(clawt_task_get_state(lt.task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(lt.task), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(lt.task), ==,
 		"Interim.\n\nFull report: two high findings.");
-	/* The delegator was told: the settle notice is in its mailbox. */
+	/*
+	 * The delegator was told: the review notice for the inferred result
+	 * is in its mailbox (VENTURE #491).
+	 */
 	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(lt.chief)),
 		==, 1);
 
@@ -7596,8 +7599,9 @@ test_a_failed_turn_fails_its_task(void)
 
     /* No mark: the reply is the answer, as before. */
     settle_on_reply(NULL, &completed, &completed_notice);
+    /* Inferred, so it waits for alpha's review (VENTURE #491). */
     g_assert_cmpint(clawt_task_get_state(completed), ==,
-                    CLAWT_TASK_COMPLETED);
+                    CLAWT_TASK_REVIEW);
     g_assert_true(clawt_task_get_result_inferred(completed));
 }
 
@@ -7651,7 +7655,7 @@ test_an_assignees_report_crosses_a_closed_exchange(void)
 
     g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(alpha)),
                      ==, 1);
-    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
     g_assert_true(clawt_task_get_result_inferred(task));
     g_assert_cmpstr(clawt_task_get_result(task), ==,
                     "Verification complete: all mounts present.");
@@ -8797,7 +8801,7 @@ test_a_turn_ending_does_not_close_a_task_with_children(void)
     g_signal_emit_by_name(links, "message", "oryx", "dm:user:oryx",
                           "All three verified.", parent_id);
 
-    g_assert_cmpint(clawt_task_get_state(parent), ==, CLAWT_TASK_COMPLETED);
+    g_assert_cmpint(clawt_task_get_state(parent), ==, CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(parent), ==, "All three verified.");
 
     fixture_teardown(&fixture);
@@ -8881,7 +8885,7 @@ test_a_silent_agent_still_finishes_its_task(void)
                           "message", "worker", "dm:user:worker", "Forty-two.",
                           task_id);
 
-    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
     g_assert_cmpstr(clawt_task_get_result(task), ==, "Forty-two.");
 
     fixture_teardown(&fixture);

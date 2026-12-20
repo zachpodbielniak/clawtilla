@@ -3219,7 +3219,7 @@ test_a_matrix_wait_for_a_room_no_longer_listened_in_says_so(void)
 	"  - id: kudu\n"
 
 /* The footer a notice in a task's room ends with, and the old one. */
-#define TASK_RULE_LINE "your final message becomes the result"
+#define TASK_RULE_LINE "your final message becomes the result, unconfirmed"
 #define NOWHERE_LINE \
 	"nothing you write at the end of this turn is sent anywhere"
 
@@ -3409,7 +3409,8 @@ test_a_wait_in_a_task_room_hands_back(void)
 	kudu_ends_its_turn(&fixture, clawt_task_get_thread_room(task), hand_back,
 	                   clawt_mailbox_item_get_task_id(notice));
 
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	/* Taken as the result -- unconfirmed, so chief reviews it (#491). */
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(task), ==, hand_back);
 	g_assert_true(mailbox_mentions(&fixture, "chief", hand_back));
 
@@ -3656,6 +3657,7 @@ test_a_pending_wait_keeps_its_task_open(gconstpointer data)
 	g_assert_cmpstr(clawt_task_get_progress_note(task), ==,
 	                "The land is running; the wait reports when it ends.");
 	g_assert_false(mailbox_mentions(&fixture, "chief", "is finished"));
+	g_assert_false(mailbox_mentions(&fixture, "chief", "waiting for your review"));
 
 	land_finishes(&fixture, wait_id);
 	notice = kudu_takes_the_next(&fixture, FALSE);
@@ -3666,7 +3668,8 @@ test_a_pending_wait_keeps_its_task_open(gconstpointer data)
 	kudu_ends_its_turn(&fixture, room, hand_back,
 	                   clawt_mailbox_item_get_task_id(notice));
 
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	/* Taken as the result -- unconfirmed, so chief reviews it (#491). */
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
 	g_assert_cmpstr(clawt_task_get_result(task), ==, hand_back);
 	g_assert_true(mailbox_mentions(&fixture, "chief", hand_back));
 
@@ -3696,7 +3699,7 @@ test_a_cancelled_wait_lets_its_task_end(void)
 	kudu_ends_its_turn(&fixture, room, "Dropped the land; nothing to do.",
 	                   clawt_task_get_id(task));
 
-	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
 	g_assert_true(clawt_task_get_result_inferred(task));
 
 	daemon_teardown(&fixture);

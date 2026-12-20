@@ -600,6 +600,15 @@ wrote before the turn ended".  "They said it was done" and "they stopped
 talking" are different facts, and a delegator that cannot tell them apart
 either waits on finished work or does it again.
 
+Since 0.95.1 (VENTURE #491) such a task is not completed: it goes to
+~review~ with its delegator as reviewer -- the agent that delegated it,
+or the operator's inbox -- who accepts the last words as the result or
+sends it back, and the assignee's own ~clawtilla_task_complete~ while it
+waits completes it as an ordinary report.  Only work nobody here waits
+to judge (a routine's or trigger's run, another fleet's work, a
+rehearsal's copy, a best-of candidate) still completes on the inference.
+See [[file:tasks.org][tasks.org]], "An inferred result is reviewed".
+
 A turn that ended in a CLI error is not a turn's end at all (since
 0.83.2, VENTURE #229).  An expired login, an API or rate-limit error, a
 turn cut off or a crash ends Claude Code's run with ~"is_error": true~
@@ -683,7 +692,7 @@ Grok CLI gives its model MCP tools only through two meta-tools: ~search_tool~ lo
 
 ***** Amending an inferred result
 
-If the daemon still closes a task on the wrong words, the assignee's ~clawtilla_task_complete~ replaces them, for ~orchestration.task_amend_minutes~ (default 60, ~0~ off) after the close.  Only a result the daemon *inferred* from a turn's end can be amended, and not on a reviewed task or a best-of fan-out.  The task stays ~completed~; the delegator gets a notice saying its earlier result was replaced, and a ~task.amended~ event is published.  A second amendment is refused, because the report is now explicit.
+Since 0.95.1 an inferred result usually waits in ~review~ instead of closing the task, and the assignee's ~clawtilla_task_complete~ settles it there with no window ([[file:tasks.org][tasks.org]]).  Where the daemon still closes a task on the turn's words -- work nobody here waits to judge: a routine's or trigger's run, work done for another fleet (whose amendment crosses back to it), a rehearsal's copy -- the assignee's ~clawtilla_task_complete~ replaces them, for ~orchestration.task_amend_minutes~ (default 60, ~0~ off) after the close.  Only a result the daemon *inferred* from a turn's end can be amended, and not on a reviewed task or a best-of fan-out.  The task stays ~completed~; the delegator gets a notice saying its earlier result was replaced, and a ~task.amended~ event is published.  A second amendment is refused, because the report is now explicit.
 
 ***** Not done here
 

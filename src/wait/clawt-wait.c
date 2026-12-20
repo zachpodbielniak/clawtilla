@@ -944,10 +944,10 @@ compose_notice(
 		g_string_append_printf(body,
 			"\n[clawtilla] This was wait %s, set while you were working on "
 			"task %s, and this turn is a turn of that task. When the work "
-			"is done, just finish your turn -- your final message becomes "
-			"the result and the delegator is notified automatically -- or "
-			"call clawtilla_task_complete. If you are stopping with work "
-			"still open (another wait, a gate still running), call "
+			"is done, call clawtilla_task_complete with the result; if you "
+			"just finish your turn, your final message becomes the result, "
+			"unconfirmed, for the delegator to review. If you are stopping "
+			"with work still open (another wait, a gate still running), call "
 			"clawtilla_task_progress before you end the turn, or what you "
 			"write is taken as the result.", self->id, task_id);
 	else if (channel_label != NULL)

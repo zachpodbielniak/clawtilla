@@ -248,8 +248,9 @@ static const ClawtIntegrationField fields[] = {
       CLAWT_FIELD_BOOLEAN, NULL, NULL, "backend", "matrix-glib", FALSE },
 
     { "matrix", "tools_targets", "Also reachable by the tools",
-      "Rooms, aliases or user ids beyond the rooms above. Add your own "
-      "user id for a direct chat with you: clawtilla does not know it.",
+      "Rooms, aliases or user ids beyond the rooms above. The user ids "
+      "the agent accepts invites from (accept_invites_from) are "
+      "reachable already, by user id.",
       "@you:example.org, !other:example.org",
       CLAWT_FIELD_LIST, NULL, NULL, "backend", "matrix-glib", FALSE },
 

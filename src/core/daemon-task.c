@@ -4497,6 +4497,42 @@ notice_about_task(
 		          to, error != NULL ? error->message : "unknown");
 }
 
+/*
+ * The result is with its reviewer, so it has been handed on: the invite
+ * of the assignee's turn in the room the work was delegated in is spent,
+ * as a settle notice spends it, or the sign-off an AI CLI cannot help
+ * writing after it reaches the delegator as a second delivery about the
+ * same result.  The room is the one a settle notice would use: the room
+ * recorded on the task when the delegator is in it, else the pair's.
+ */
+static void
+spend_assignee_invite(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	ClawtAgent *assignee;
+	ClawtRoom *room = NULL;
+	const gchar *origin = clawt_task_get_origin(task);
+
+	if (clawt_task_get_assignee(task) == NULL || origin == NULL)
+		return;
+
+	assignee = clawt_agent_manager_get(self->agents,
+	                                   clawt_task_get_assignee(task));
+	if (assignee == NULL)
+		return;
+
+	if (clawt_task_get_room(task) != NULL)
+		room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
+	if (room != NULL && !clawt_room_has_member(room, origin))
+		room = NULL;
+	if (room == NULL)
+		room = clawt_room_manager_get_direct(self->rooms, origin,
+		                                     clawt_task_get_assignee(task));
+	if (room != NULL)
+		clawt_agent_close_turn_exchange(assignee, clawt_room_get_id(room));
+}
+
 static gchar *
 review_decision_id(const gchar *task_id)
 {
@@ -4518,6 +4554,7 @@ clawt_daemon_tasks_review_requested(
 	const gchar *reviewer;
 	g_autofree gchar *result = NULL;
 	g_autofree gchar *title = NULL;
+	gboolean inferred;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
@@ -4535,9 +4572,17 @@ clawt_daemon_tasks_review_requested(
 		return;
 
 	clawt_daemon_tree_settled(self, task);
+	spend_assignee_invite(self, task);
 
 	result = clawt_preamble_escape(clawt_task_get_result(task));
 	title = clawt_preamble_escape(clawt_task_get_title(task));
+
+	/*
+	 * An inferred result (VENTURE #491) is not the assignee saying the
+	 * work is done, and the reviewer is asked to judge exactly that:
+	 * whether the last words are the result or an interim note.
+	 */
+	inferred = clawt_task_get_result_inferred(task);
 
 	if (g_strcmp0(reviewer, "user") == 0) {
 		g_autofree gchar *id = review_decision_id(clawt_task_get_id(task));
@@ -4552,15 +4597,28 @@ clawt_daemon_tasks_review_requested(
 		/* One open decision per task; a second round replaces the first. */
 		clawt_decision_store_delete(self->decisions, id, NULL);
 
-		question = g_strdup_printf(
-			"Review task %s (%s), finished by %s%s. Answer accept, or write "
-			"what to change and it goes back to them.\n\nThe result:\n%s",
-			clawt_task_get_id(task), clawt_task_get_title(task),
-			clawt_task_get_assignee(task) != NULL
-				? clawt_task_get_assignee(task) : "its assignee",
-			clawt_task_get_review_round(task) > 0 ? " again" : "",
-			clawt_task_get_result(task) != NULL
-				? clawt_task_get_result(task) : "(nothing written)");
+		question = inferred
+			? g_strdup_printf(
+				"Review task %s (%s): %s's turn ended without reporting it "
+				"done, so its last words below were not written as a report "
+				"-- they may be an interim note. Answer accept if they are "
+				"the result, or write what is still to do and it goes back "
+				"to them.\n\nThe last words:\n%s",
+				clawt_task_get_id(task), clawt_task_get_title(task),
+				clawt_task_get_assignee(task) != NULL
+					? clawt_task_get_assignee(task) : "its assignee",
+				clawt_task_get_result(task) != NULL
+					? clawt_task_get_result(task) : "(nothing written)")
+			: g_strdup_printf(
+				"Review task %s (%s), finished by %s%s. Answer accept, or "
+				"write what to change and it goes back to them.\n\nThe "
+				"result:\n%s",
+				clawt_task_get_id(task), clawt_task_get_title(task),
+				clawt_task_get_assignee(task) != NULL
+					? clawt_task_get_assignee(task) : "its assignee",
+				clawt_task_get_review_round(task) > 0 ? " again" : "",
+				clawt_task_get_result(task) != NULL
+					? clawt_task_get_result(task) : "(nothing written)");
 		decision = clawt_decision_new(id, clawt_task_get_assignee(task),
 		                              question);
 		clawt_decision_set_options(decision, options);
@@ -4577,21 +4635,123 @@ clawt_daemon_tasks_review_requested(
 	}
 
 	{
-		g_autofree gchar *body = g_strdup_printf(
-			"[clawtilla] Task %s (%s) is finished by %s and waiting for your "
-			"review%s.\n\nThe result:\n%s\n\nGive your verdict with "
-			"clawtilla_task_review: accept: true if it is right, or accept: "
-			"false with notes saying exactly what to change -- it goes back "
-			"to them with your notes.",
-			clawt_task_get_id(task), title,
-			clawt_task_get_assignee(task) != NULL
-				? clawt_task_get_assignee(task) : "its assignee",
-			clawt_task_get_review_round(task) > 0 ? " again" : "",
-			result != NULL ? result : "(nothing written)");
+		g_autofree gchar *body = inferred
+			? g_strdup_printf(
+				"[clawtilla] Task %s (%s) is waiting for your review: %s's "
+				"turn ended without reporting it done, so the result below "
+				"was not written as a report -- it is the last thing they "
+				"wrote, and may be an interim note.\n\nThe last words:\n%s"
+				"\n\nGive your verdict with clawtilla_task_review: accept: "
+				"true if this is the result, or accept: false with notes "
+				"saying what is still to do -- it goes back to them with "
+				"your notes. If they report it done themselves first, it "
+				"completes and you are told.",
+				clawt_task_get_id(task), title,
+				clawt_task_get_assignee(task) != NULL
+					? clawt_task_get_assignee(task) : "its assignee",
+				result != NULL ? result : "(nothing written)")
+			: g_strdup_printf(
+				"[clawtilla] Task %s (%s) is finished by %s and waiting for "
+				"your review%s.\n\nThe result:\n%s\n\nGive your verdict "
+				"with clawtilla_task_review: accept: true if it is right, or "
+				"accept: false with notes saying exactly what to change -- it "
+				"goes back to them with your notes.",
+				clawt_task_get_id(task), title,
+				clawt_task_get_assignee(task) != NULL
+					? clawt_task_get_assignee(task) : "its assignee",
+				clawt_task_get_review_round(task) > 0 ? " again" : "",
+				result != NULL ? result : "(nothing written)");
 
 		notice_about_task(self, task, reviewer,
 		                  clawt_task_get_assignee(task), body);
 	}
+}
+
+void
+clawt_daemon_tasks_withdraw_review(
+	ClawtDaemon *self,
+	const gchar *task_id
+){
+	g_autofree gchar *id = NULL;
+	g_autoptr(ClawtDecision) decision = NULL;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->decisions == NULL || task_id == NULL)
+		return;
+
+	id = review_decision_id(task_id);
+	decision = clawt_decision_store_get(self->decisions, id);
+
+	/*
+	 * Only an open one, and announced: a dismissal nobody hears leaves
+	 * every client's inbox badge counting a question that is gone.
+	 */
+	if (decision == NULL ||
+	    clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN)
+		return;
+
+	if (clawt_decision_store_dismiss(self->decisions, id, NULL))
+		clawt_daemon_publish_decision_settled(self, decision, "dismissed");
+}
+
+/*
+ * Who judges a result inferred from the end of a turn (VENTURE #491):
+ * the delegator.  An agent that delegated it, if it is still in the
+ * fleet; the operator for anything a person started -- the operator's
+ * own delegation, a VENTURE ticket, an integration's request.  Nobody
+ * for automated runs (a routine or trigger with nobody waiting on its
+ * answer, whose every hourly run would otherwise wait in the inbox),
+ * for work done for another fleet (its delegator is there, and judges
+ * the proxy), and for a rehearsal's copy, which
+ * clawt_task_resolve_reviewer() keeps inside its rehearsal.
+ */
+gchar *
+clawt_daemon_tasks_inferred_reviewer(
+	ClawtTask *task,
+	gpointer   user_data
+){
+	ClawtDaemon *self = user_data;
+	const gchar *origin = clawt_task_get_origin(task);
+	const ClawtUsageOrigin *source = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+	if (self->task_sources != NULL)
+		source = clawt_task_sources_lookup(self->task_sources,
+		                                   clawt_task_get_id(task));
+	if (source != NULL && (source->kind == CLAWT_USAGE_ORIGIN_ROUTINE ||
+	                       source->kind == CLAWT_USAGE_ORIGIN_TRIGGER))
+		return NULL;
+
+	switch (clawt_sender_kind_of(origin)) {
+	case CLAWT_SENDER_OPERATOR:
+		if (g_strcmp0(origin, "routine") == 0 ||
+		    g_strcmp0(origin, "trigger") == 0)
+			return NULL;
+		return clawt_task_resolve_reviewer(self->config, "operator", NULL,
+		                                   clawt_task_get_assignee(task),
+		                                   NULL);
+
+	case CLAWT_SENDER_SYSTEM:
+	case CLAWT_SENDER_INTEGRATION:
+		return clawt_task_resolve_reviewer(self->config, "operator", NULL,
+		                                   clawt_task_get_assignee(task),
+		                                   NULL);
+
+	case CLAWT_SENDER_AGENT:
+		/* "skill-test", "rehearsal", an agent since removed: nobody. */
+		if (clawt_config_get_agent(self->config, origin) == NULL)
+			return NULL;
+		return clawt_task_resolve_reviewer(self->config, "delegator", origin,
+		                                   clawt_task_get_assignee(task),
+		                                   NULL);
+
+	case CLAWT_SENDER_REMOTE:
+		return NULL;
+	}
+
+	return NULL;
 }
 
 void
@@ -4638,11 +4798,8 @@ clawt_daemon_tasks_review(
 	task = clawt_task_manager_get(self->tasks, task_id);
 
 	/* The other door closes: a verdict given here settles the inbox's. */
-	if (self->decisions != NULL && outcome != CLAWT_TASK_REVIEW_ESCALATED) {
-		g_autofree gchar *id = review_decision_id(task_id);
-
-		clawt_decision_store_dismiss(self->decisions, id, NULL);
-	}
+	if (outcome != CLAWT_TASK_REVIEW_ESCALATED)
+		clawt_daemon_tasks_withdraw_review(self, task_id);
 
 	clawt_daemon_tree_settled(self, task);
 

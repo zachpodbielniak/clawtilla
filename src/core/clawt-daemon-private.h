@@ -4132,6 +4132,26 @@ void clawt_daemon_tasks_on_blockers_changed(ClawtTaskManager *manager,
                                             const gchar      *task_id,
                                             gpointer          user_data);
 
+/*
+ * clawt_daemon_tasks_inferred_reviewer:
+ * The task manager's ClawtTaskInferredReviewerFunc (VENTURE #491): who
+ * judges a result inferred from the end of @task's assignee's turn --
+ * the delegating agent, `user` for the operator, or NULL for nobody.
+ * @user_data is the daemon.
+ */
+gchar *clawt_daemon_tasks_inferred_reviewer(ClawtTask *task,
+                                            gpointer   user_data);
+
+/*
+ * clawt_daemon_tasks_withdraw_review:
+ * Dismisses @task_id's open review-<task> decision, if it has one, and
+ * says so to the clients (decision.settled), so no inbox keeps asking
+ * about a review that is over.  Called by every verdict and whenever a
+ * task finishes.
+ */
+void clawt_daemon_tasks_withdraw_review(ClawtDaemon *self,
+                                        const gchar *task_id);
+
 /* ── Defined in daemon-best-of.c ─────────────────────────────────── */
 
 void clawt_daemon_best_of_on_changed(ClawtDaemon *self, ClawtTask *task);

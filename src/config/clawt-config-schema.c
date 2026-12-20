@@ -1481,8 +1481,13 @@ static const ClawtSchemaEntry schema[] = {
   "How long after a task was closed by its assignee's turn ending the\n"
   "assignee may still replace the result, in minutes.\n"
   "\n"
-  "A turn that ends without clawtilla_task_complete or\n"
-  "clawtilla_task_progress closes its task with the turn's last words as\n"
+  "Since 0.95.1 a turn that ends without clawtilla_task_complete puts its\n"
+  "task in review with its delegator as reviewer, and the assignee's own\n"
+  "report settles it there with no window. This key covers the inferences\n"
+  "that still close a task -- work nobody here waits to judge: a routine's\n"
+  "or trigger's run, work done for another fleet, a rehearsal's copy.\n"
+  "\n"
+  "Such a turn closes its task with the turn's last words as\n"
   "the result: an inference, marked as one in the settle notice. When\n"
   "the inference was wrong -- the turn's text reached the daemon in\n"
   "pieces, or the assignee was not finished -- its clawtilla_task_complete\n"
@@ -2659,11 +2664,12 @@ static const ClawtSchemaEntry schema[] = {
   "integration's `rooms` -- room ids (!...), aliases (#...) or user ids\n"
   "(@...).\n"
   "\n"
-  "By default the tools reach only the rooms in `rooms`; anything else is\n"
-  "refused, naming this key. clawtilla does not know your own Matrix\n"
-  "account, so a direct chat with you is reached only by listing your\n"
-  "user id here. A target is compared as written: list a room the way the\n"
-  "agent will name it.", "0.95.0" },
+  "By default the tools reach the rooms in `rooms` and the user ids in\n"
+  "the Matrix channel's `accept_invites_from` (the agent's `libreclaw:`\n"
+  "passthrough, `channels.matrix`), each by user id -- so a direct chat\n"
+  "with you needs nothing here when you are listed there. Anything else\n"
+  "is refused, naming this key. A target is compared as written: list a\n"
+  "room the way the agent will name it.", "0.95.0" },
 
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },

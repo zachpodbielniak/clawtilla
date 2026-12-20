@@ -399,7 +399,15 @@ Since 0.95.0 (libreclaw 0.44.0, VENTURE #735).  An agent whose Matrix integratio
 
 Any other agent is not offered them and a direct call is refused, naming which of the three is missing.  Turning ~tools_enabled~ off refuses at once; the tools leave the agent's =TOOLS.org= at its next start.  The list in =TOOLS.org= is rewritten when the agent links, because the one its start wrote was written before its hello said what it has.  The toggle is ~tools_enabled~ rather than ~tools~ because ~tools~ is already a connector's tool list: an integration's keys are one flat namespace, and one key cannot be both a list and a switch.
 
-*What they may reach.*  The integration's ~rooms~, and ~tools_targets~: room ids, aliases or user ids, compared as written -- list a room the way the agent will name it.  Anything else is refused before anything is sent, with a message naming ~tools_targets~.  That holds for every tool that names a room, the reads included.  *clawtilla does not know your own Matrix account*: no setting records which Matrix user is the operator, so a direct chat with you is reachable only by listing your user id in ~tools_targets~:
+*What they may reach.*  The integration's ~rooms~; ~tools_targets~: room ids, aliases or user ids, compared as written -- list a room the way the agent will name it; and every *user id* in the Matrix channel's ~accept_invites_from~, named as that user id.  Anything else is refused before anything is sent, with a message naming ~tools_targets~ and ~accept_invites_from~.  That holds for every tool that names a room, the reads included.
+
+*A direct chat with you is a default target* (VENTURE #735).  ~accept_invites_from~ (the agent's =libreclaw:= passthrough under ~channels.matrix~, merged into the channel block the integration renders) lists the people the agent joins on an invite -- you, usually -- so their user ids are reachable without being listed a second time.  No setting records which Matrix user is the operator; this is the list that already says whom the agent trusts to invite it.  Three limits, on purpose:
+
+- only a *user id* entry counts, byte for byte as libreclaw compares it.  A bare server name lets the agent join anybody on that server who invites it; it does not let the tools write to them;
+- only the user id *as the target*: libreclaw resolves it to the direct chat that exists.  The same chat named by its room id (=!...=) is not allowed by this rule, because the daemon cannot tell which room is whose direct chat without asking the homeserver as the agent -- name the person, or put the room in ~tools_targets~;
+- anything else still needs ~rooms~ or ~tools_targets~.
+
+*Known gap (libreclaw 0.44.1).*  The daemon allows the user id; libreclaw then looks the person up in the agent's own ~m.direct~ account data, and it does not record there a direct chat the agent *joined on an invite* -- which is exactly how a chat you opened with the agent from Element comes about.  So today such a call answers =no_dm= ("there is no direct chat with them"), and ~create_dm: true~ would make a second, new chat rather than find yours.  Until libreclaw records the DM on joining an =is_direct= invite, put that chat's room id in ~tools_targets~ as well; the live test's step 7 checks both halves and passes either way the libreclaw half answers.
 
 #+begin_src yaml
 integrations:
@@ -407,10 +415,16 @@ integrations:
     type: matrix
     backend: matrix-glib
     rooms: ["!ops:example.org"]
-    tools_targets: ["@zach:example.org"]   # a DM with you
+    tools_targets: ["#announcements:example.org"]
+agents:
+  - id: scribe
+    libreclaw:
+      channels:
+        matrix:
+          accept_invites_from: ["@zach:example.org"]   # a DM with you, by user id
 #+end_src
 
-A user id is answered with the direct chat that exists; a new one is made only when the call says ~create_dm: true~ (encrypted, and only for a user id that is allowed).  An empty ~rooms~ means the channel listens everywhere, but the tools reach nothing but ~tools_targets~.
+A user id is answered with the direct chat that exists; a new one is made only when the call says ~create_dm: true~ (encrypted, and only for a user id that is allowed).  An empty ~rooms~ means the channel listens everywhere, but the tools reach nothing but ~tools_targets~ and the ~accept_invites_from~ user ids.
 
 *Files.*  The root every file is read from and written to is the agent's own workspace, set by the daemon from the config -- an agent's own ~root~ argument is ignored.  A ~path~ is relative to the workspace (or absolute inside it); one that leaves it lexically (~..~, another absolute path) is refused here, and libreclaw resolves every link against the same root, opens without following one, and never writes through one.  A download is capped at 50 MiB by default (~max_bytes~, at most 100 MiB) and refuses to replace a file unless ~overwrite: true~.
 
@@ -552,7 +566,7 @@ What one run does, in about six seconds on a warm machine (the image pull on fir
 4. *A second client*, =build/<type>/integration/clawt-matrix-peer= (=tests/integration/clawt-matrix-peer.c=, built by ~make matrix-peer~ and by every ~make~ with ~MATRIX_GLIB=1~, on the same matrix-glib archives the agent's libreclaw links).  It opens an encrypted direct chat with the agent, which joins on the invite.
 5. *Three verifications, each through* ~clawtilla matrix verify agent @peer:localhost --wait~ -- the CLI's prompt (VENTURE #716): in the room with no device named; in the room for one named device under the strict default; and, after a hand edit setting ~encryption_verify_allow_plaintext: true~, ~config reload~ and ~agent restart~, to the peer's device by to-device messages (#603).  Each time the peer accepts, and the test compares the CLI's seven emoji and three numbers with the peer's, as a person compares two screens, then answers both: Match on the peer, =y= on the CLI.  Both must end verified -- the peer reports both MACs checked and the CLI exits 0.
 6. *An encrypted message*: the peer sends ~ping-N~, and the agent's answer must arrive *encrypted* and carry ~pong-N~ -- the agent decrypted it, the model saw the plaintext, and the answer was encrypted back.
-7. *A Matrix tool* (VENTURE #735): the DM is added to the integration's ~tools_targets~ with ~integration set~, and ~clawtilla_matrix_send~ is called through the agent's own =clawtilla-mcp-server=, as its CLI would call it.  The peer must receive the message *encrypted*, the call's answer must carry an ~event_id~, and ~matrix.sent~ must reach the event log.
+7. *A Matrix tool* (VENTURE #735): ~clawtilla_matrix_send~ is called through the agent's own =clawtilla-mcp-server=, as its CLI would call it.  First addressed to the peer *by user id* with nothing in ~tools_targets~: the daemon must let it through, because the peer is in the agent's ~accept_invites_from~; libreclaw may then answer =no_dm= (the known gap above) or deliver it, and a delivered one must arrive encrypted.  Then to the DM's room id, added to ~tools_targets~ with ~integration set~.  The peer must receive the message *encrypted*, the call's answer must carry an ~event_id~, and ~matrix.sent~ must reach the event log.
 
 ~CLAWT_MATRIX_LIVE_SABOTAGE=wrong-sas~ makes the peer show emoji other than the ones it computed (and confirm them anyway); ~=mismatch~ makes it deny a correct set.  Each fails the run in about two seconds -- "the two screens disagree", "CANCELLED m.mismatched_sas" -- which is the proof that the comparison and the outcome are load-bearing rather than decoration.
 

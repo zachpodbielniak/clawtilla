@@ -632,10 +632,19 @@ echo "${NAME}: the agent answered '${LINE#RECV 1 }' encrypted ($(( SECONDS - STA
 # ── 7. A Matrix tool: the agent sends on its own (VENTURE #735) ──────
 
 # clawtilla_matrix_send through the agent's own MCP server, the way its
-# CLI calls it: the daemon checks the target -- the DM, added to
-# tools_targets the operator's way -- and hands the send to the agent's
-# libreclaw over its link, which encrypts it into the room.
-ctl 'tools_targets' integration set mx "tools_targets=${DM_ROOM}"
+# CLI calls it.  Two calls:
+#
+#   a. to the peer by user id, with nothing in tools_targets: the daemon
+#      must let it through, because the peer is in the agent's
+#      accept_invites_from.  Whether libreclaw then finds the DM is its
+#      own business: it looks the user up in the agent's m.direct, and
+#      libreclaw 0.44.1 does not record a DM it joined on an invite
+#      there, so today it answers no_dm.  Either answer is accepted;
+#      the daemon's refusal is not.  When libreclaw records the DM, the
+#      message must arrive encrypted.
+#   b. to the DM by room id, added to tools_targets the operator's way:
+#      the room id is not allowed by accept_invites_from, and the send
+#      must reach the peer encrypted, with an event id and matrix.sent.
 
 mkfifo "${RUN}/mcp.in"
 exec {MCP_IN_FD}<>"${RUN}/mcp.in"
@@ -644,28 +653,57 @@ exec {MCP_IN_FD}<>"${RUN}/mcp.in"
 	< "${RUN}/mcp.in" > "${RUN}/mcp.out" 2> "${RUN}/mcp.err" &
 MCP_PID=$!
 
-tool_nonce="$(secret 6)"
+# The answer to MCP request ${1}, into ANSWER.
+mcp_answer () {
+	local id="${1}"
+	local started="${SECONDS}"
+
+	until grep -q "\"id\":${id}," "${RUN}/mcp.out" 2>/dev/null
+	do
+		kill -0 "${MCP_PID}" 2>/dev/null || fail "the MCP server exited before answering ${id}"
+		(( SECONDS - started < ANSWER_DEADLINE )) ||
+			fail "MCP request ${id} was not answered within ${ANSWER_DEADLINE}s"
+		sleep 0.2
+	done
+	ANSWER="$(grep "\"id\":${id}," "${RUN}/mcp.out")"
+}
+
+# a. By user id, allowed by accept_invites_from alone.
+user_nonce="$(secret 6)"
 printf '%s\n' \
 	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mx735","version":"1"}}}' \
 	'{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-	"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"${DM_ROOM}\",\"body\":\"tool-${tool_nonce}\"}}}" \
+	"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"${PEER_MXID}\",\"body\":\"user-${user_nonce}\"}}}" \
+	>&"${MCP_IN_FD}"
+mcp_answer 2
+[[ "${ANSWER}" == *"is not one of the rooms or people"* ]] &&
+	fail "the daemon refused the peer's user id, which is in accept_invites_from: ${ANSWER}"
+if [[ "${ANSWER}" == *'"isError":true'* ]]
+then
+	[[ "${ANSWER}" == *"no_dm"* ]] ||
+		fail "sending to the peer by user id failed: ${ANSWER}"
+	echo "${NAME}: by user id: allowed by accept_invites_from; libreclaw has no m.direct entry for the invited DM (no_dm)"
+else
+	expect "${ANSWER_DEADLINE}" "^RECV [01] .*user-${user_nonce}"
+	[[ "${LINE}" == "RECV 1 "* ]] || fail "the user-id send was not encrypted: ${LINE}"
+	echo "${NAME}: by user id: allowed by accept_invites_from and delivered encrypted"
+fi
+
+# b. By the DM's room id, which only tools_targets allows.
+ctl 'tools_targets' integration set mx "tools_targets=${DM_ROOM}"
+tool_nonce="$(secret 6)"
+printf '%s\n' \
+	"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"clawtilla_matrix_send\",\"arguments\":{\"room\":\"${DM_ROOM}\",\"body\":\"tool-${tool_nonce}\"}}}" \
 	>&"${MCP_IN_FD}"
 
 expect "${ANSWER_DEADLINE}" "^RECV [01] .*tool-${tool_nonce}"
 [[ "${LINE}" == "RECV 1 "* ]] || fail "the tool's message was not encrypted: ${LINE}"
 
-answer_started="${SECONDS}"
-until grep -q '"id":2' "${RUN}/mcp.out" 2>/dev/null
-do
-	kill -0 "${MCP_PID}" 2>/dev/null || fail "the MCP server exited before answering"
-	(( SECONDS - answer_started < ANSWER_DEADLINE )) ||
-		fail "clawtilla_matrix_send was not answered within ${ANSWER_DEADLINE}s"
-	sleep 0.2
-done
-grep '"id":2' "${RUN}/mcp.out" | grep -q '"isError":true' &&
-	fail "clawtilla_matrix_send answered an error: $(grep '"id":2' "${RUN}/mcp.out")"
-grep -q 'event_id' "${RUN}/mcp.out" ||
-	fail "clawtilla_matrix_send's answer has no event_id: $(cat "${RUN}/mcp.out")"
+mcp_answer 3
+[[ "${ANSWER}" == *'"isError":true'* ]] &&
+	fail "clawtilla_matrix_send answered an error: ${ANSWER}"
+[[ "${ANSWER}" == *event_id* ]] ||
+	fail "clawtilla_matrix_send's answer has no event_id: ${ANSWER}"
 # The event log is written behind the loop: a few seconds for it to land.
 logged_started="${SECONDS}"
 until cat "${RUN}/state/events/"*.ndjson 2>/dev/null | grep -q '"matrix.sent"'
