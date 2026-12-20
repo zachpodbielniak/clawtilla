@@ -457,6 +457,50 @@ clawt_trigger_store_init(ClawtTriggerStore *self)
     (void)self;
 }
 
+/*
+ * Reservations a previous daemon made and never recorded an outcome for.
+ *
+ * A fan-out reserves every recipient's row (finished 0, no task) before
+ * it starts anything, and records each outcome after.  A daemon that
+ * died in between left rows that held max_pending slots until the
+ * seven-day prune, while the startup cleanup -- which matches on task --
+ * could not see them (VENTURE #780).  Nothing can be running for them
+ * now, since the store opens before any delivery is taken, so they are
+ * settled.  The delivery id stays, so the sender's retry is still
+ * answered "already had that one": whether the run started is not
+ * known, and running it twice is the worse mistake.
+ */
+static void
+settle_reservations(ClawtTriggerStore *self)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint changed;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "UPDATE deliveries SET finished = 1, detail ="
+                           " 'reserved, and the daemon stopped before it"
+                           " recorded whether the run started'"
+                           " WHERE finished = 0 AND (task_id IS NULL OR"
+                           " task_id = '')",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("triggers: interrupted reservations could not be "
+                  "settled: %s", sqlite3_errmsg(self->db));
+        return;
+    }
+
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        g_warning("triggers: interrupted reservations could not be "
+                  "settled: %s", sqlite3_errmsg(self->db));
+
+    changed = sqlite3_changes(self->db);
+    sqlite3_finalize(stmt);
+
+    if (changed > 0)
+        g_message("triggers: settled %d reservation%s a stopped daemon "
+                  "left without an outcome", changed,
+                  changed == 1 ? "" : "s");
+}
+
 ClawtTriggerStore *
 clawt_trigger_store_new(const gchar *path, GError **error)
 {
@@ -494,6 +538,8 @@ clawt_trigger_store_new(const gchar *path, GError **error)
 
     /* Deliveries name repositories and people; nobody else reads them. */
     g_chmod(self->path, 0600);
+
+    settle_reservations(self);
 
     return self;
 }

@@ -1671,6 +1671,46 @@ test_refusals_do_not_count_against_the_rate(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A fan-out's reservations that a stopped daemon never settled are
+ * settled when the store opens again (VENTURE #780).  They held
+ * max_pending slots for the seven days until the prune, and the
+ * startup cleanup, which matches on a task, could not see them.  The
+ * key stays, so a retry is still a duplicate.
+ */
+static void
+test_interrupted_reservations_are_settled_on_open(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTriggerEvent) event = filled_event();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_auto(GStrv) keys = NULL;
+    const gchar *recipients[] = { "alpha", "beta", NULL };
+
+    fixture_setup(&fixture);
+    keys = clawt_trigger_store_claim_batch(fixture.store, "t", event,
+                                           "delivery-780", recipients, 4,
+                                           &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(keys);
+    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
+                     ==, 2);
+
+    /* The daemon dies here, before either outcome is recorded. */
+    path = g_build_filename(fixture.dir, "triggers.db", NULL);
+    g_clear_object(&fixture.store);
+    fixture.store = clawt_trigger_store_new(path, &error);
+    g_assert_no_error(error);
+
+    g_assert_cmpuint(clawt_trigger_store_count_unfinished(fixture.store, "t"),
+                     ==, 0);
+    g_assert_true(clawt_trigger_store_seen_delivery(fixture.store, "t",
+                                                    "delivery-780"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1678,6 +1718,8 @@ main(int argc, char *argv[])
     g_test_add_func("/trigger/replay-store", test_replay_snapshot_and_reservation_survive_reopen);
     g_test_add_func("/trigger/refusals-do-not-count",
                     test_refusals_do_not_count_against_the_rate);
+    g_test_add_func("/trigger/interrupted-reservations-settled",
+                    test_interrupted_reservations_are_settled_on_open);
 
     g_test_add_func("/trigger/secure-equals",
                     test_secure_equals_answers_like_a_comparison);

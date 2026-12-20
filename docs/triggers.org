@@ -1324,7 +1324,12 @@ And two that answer 429 rather than 200:
   trigger (four unless set), recorded as =dropped=.  A run that never
   finishes holds a slot, so a trigger that has quietly stopped firing
   after exactly that many deliveries is this: check ~clawtilla task
-  list~ for the tasks that never ended.
+  list~ for the tasks that never ended.  And the
+  reservations a daemon that stopped mid-fan-out left behind are
+  settled when the store opens, so they no longer hold their slots
+  until the seven-day prune; their delivery ids stay, so the sender's
+  retry is still a duplicate -- whether the run started is not known,
+  and running it twice is the worse mistake (VENTURE #780).
 
 And one that answers 503: the trigger's own configuration cannot be
 acted on -- a =match= that does not read, a post with no room.  The
