@@ -679,6 +679,27 @@ step_write(ClawtMailbox  *self,
 }
 
 /*
+ * Whether the failure apply_schema() just reported says the file is
+ * damaged.  Only SQLite's own verdict counts: a file that is not a
+ * database, or one whose pages do not hold together.  A full disk, a
+ * lock another connection held past the busy timeout, a read-only file
+ * or an I/O error is "it could not say", and a healthy queue moved
+ * aside for one of those lost every message in it (VENTURE #778).
+ */
+static gboolean
+schema_failure_is_corruption(sqlite3 *db)
+{
+    gint code;
+
+    if (db == NULL)
+        return FALSE;
+
+    code = sqlite3_errcode(db) & 0xff;
+
+    return code == SQLITE_CORRUPT || code == SQLITE_NOTADB;
+}
+
+/*
  * A database that will not open is moved aside and recreated.
  *
  * A corrupt queue should cost the messages in it, not the agent: refusing
@@ -1593,10 +1614,31 @@ clawt_mailbox_new_on_context(const gchar   *agent_id,
     if (sqlite3_open(self->db_path, &self->db) == SQLITE_OK)
         set_busy_timeout(self->db);
 
-    if (!apply_schema(self->db, NULL)) {
-        if (!quarantine_and_recreate(self, error)) {
-            g_object_unref(self);
-            return NULL;
+    {
+        g_autoptr(GError) schema_error = NULL;
+
+        if (!apply_schema(self->db, &schema_error)) {
+            /*
+             * Only a file SQLite calls damaged is moved aside.  Anything
+             * else is refused with the reason and the file left as it
+             * is, so the agent's queue is still there once the disk has
+             * room or the other connection lets go.
+             */
+            if (!schema_failure_is_corruption(self->db)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the mailbox %s could not be opened, and "
+                            "nothing says it is damaged, so it is left as "
+                            "it is: %s", self->db_path,
+                            schema_error != NULL ? schema_error->message
+                                                 : "no reason given");
+                g_object_unref(self);
+                return NULL;
+            }
+
+            if (!quarantine_and_recreate(self, error)) {
+                g_object_unref(self);
+                return NULL;
+            }
         }
     }
 
@@ -1698,12 +1740,32 @@ mailbox_open_run(
 		if (sqlite3_open(open->db_path, &db) == SQLITE_OK)
 			set_busy_timeout(db);
 
-		if (!apply_schema(db, NULL) &&
-		    !file_quarantine_and_recreate(open->file->agent_id,
-		                                  open->db_path, &db, &error)) {
-			if (db != NULL)
-				sqlite3_close_v2(db);
-			goto refused;
+		{
+			g_autoptr(GError) schema_error = NULL;
+
+			if (!apply_schema(db, &schema_error)) {
+				/* Damaged is moved aside; "could not say" is refused. */
+				if (!schema_failure_is_corruption(db)) {
+					g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+					            "the mailbox %s could not be opened, and "
+					            "nothing says it is damaged, so it is "
+					            "left as it is: %s", open->db_path,
+					            schema_error != NULL
+					            ? schema_error->message
+					            : "no reason given");
+					if (db != NULL)
+						sqlite3_close_v2(db);
+					goto refused;
+				}
+
+				if (!file_quarantine_and_recreate(open->file->agent_id,
+				                                  open->db_path, &db,
+				                                  &error)) {
+					if (db != NULL)
+						sqlite3_close_v2(db);
+					goto refused;
+				}
+			}
 		}
 
 		/* Mailboxes hold conversations, so nobody else gets to read them. */

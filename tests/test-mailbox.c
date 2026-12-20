@@ -15,10 +15,12 @@
 #include <clawtilla.h>
 
 #include <sqlite3.h>
+#include <string.h>
 
 #include <glib/gstdio.h>
 
 #include "clawt-test-util.h"
+#include "clawt-store-writer.h"
 
 typedef struct {
     gchar        *dir;
@@ -644,6 +646,79 @@ test_corrupt_database_is_quarantined(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A failure that is not corruption leaves the file alone (VENTURE
+ * #778).  A mailbox from before a column was added needs an ALTER to
+ * open; on a file it cannot write, the ALTER fails READONLY, which says
+ * nothing about the queue -- and the old open moved it aside as corrupt
+ * and started an empty one, losing the message in it.
+ */
+static void
+test_an_unwritable_mailbox_is_not_quarantined(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-mbox-ro-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtMailbox) mailbox = NULL;
+    g_autoptr(ClawtMailbox) again = NULL;
+    g_autoptr(ClawtMailboxItem) item = NULL;
+    g_autoptr(ClawtMailboxItem) kept = NULL;
+    g_autoptr(GDir) listing = NULL;
+    g_autofree gchar *id = NULL;
+    const gchar *name;
+    sqlite3 *db = NULL;
+
+    mailbox = clawt_mailbox_new("chief", path, &error);
+    g_assert_no_error(error);
+    item = clawt_mailbox_item_new("user", "chief", "keep me");
+    id = clawt_mailbox_post(mailbox, item, &error);
+    g_assert_no_error(error);
+    g_clear_object(&mailbox);
+
+    /* Its close runs on the store writer: wait for the file to be let go. */
+    clawt_store_writer_flush();
+
+    /* An older file: a column the open will want to add back. */
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    sqlite3_busy_timeout(db, 5000);
+    g_assert_cmpint(sqlite3_exec(db, "ALTER TABLE items DROP COLUMN "
+                                 "stuck_since", NULL, NULL, NULL),
+                    ==, SQLITE_OK);
+    sqlite3_close_v2(db);
+    g_assert_cmpint(g_chmod(path, 0400), ==, 0);
+
+    again = clawt_mailbox_new("chief", path, &error);
+    g_assert_null(again);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+    g_assert_nonnull(strstr(error->message, "left as it is"));
+    g_clear_error(&error);
+
+    /* Nothing moved aside, and the message is still in the file. */
+    listing = g_dir_open(dir, 0, NULL);
+    while ((name = g_dir_read_name(listing)) != NULL)
+        g_assert_null(strstr(name, "corrupt"));
+
+    /*
+     * Writable again, and its -wal and -shm with it: SQLite gives those
+     * the database's own mode when it makes them.
+     */
+    g_clear_pointer(&listing, g_dir_close);
+    listing = g_dir_open(dir, 0, NULL);
+    while ((name = g_dir_read_name(listing)) != NULL) {
+        g_autofree gchar *file = g_build_filename(dir, name, NULL);
+
+        g_assert_cmpint(g_chmod(file, 0600), ==, 0);
+    }
+    again = clawt_mailbox_new("chief", path, &error);
+    g_assert_no_error(error);
+    kept = clawt_mailbox_get(again, id);
+    g_assert_nonnull(kept);
+    g_assert_cmpstr(clawt_mailbox_item_get_body(kept), ==, "keep me");
+
+    g_clear_object(&again);
+    clawt_test_remove_tree(dir);
+}
+
 static void
 test_listing_filters_by_state(void)
 {
@@ -838,6 +913,8 @@ main(int argc, char *argv[])
                     test_expired_items_are_not_leased);
     g_test_add_func("/mailbox/depth-matches-db", test_depth_matches_the_database);
     g_test_add_func("/mailbox/corrupt-db", test_corrupt_database_is_quarantined);
+    g_test_add_func("/mailbox/unwritable-db-is-kept",
+                    test_an_unwritable_mailbox_is_not_quarantined);
     g_test_add_func("/mailbox/filter-by-state", test_listing_filters_by_state);
     g_test_add_func("/mailbox/empty", test_empty_mailbox_leases_nothing);
     g_test_add_func("/mailbox/fields-round-trip", test_all_fields_round_trip);

@@ -25,7 +25,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Sweep | once a minute: expire, reclaim abandoned leases, reap `acked` rows older than 24 h. |
 | Backpressure | depth = pending + leased vs `max_depth` (1000). `overflow`: `reject` (`mailbox-full`, do not retry), `drop-oldest` (lowest band first, logged), `block-sender` (`mailbox-busy`, retry later; never blocks a thread). A full member does not fail a room post to the others. |
 | Idempotency | supported by the store, unused by the router: duplicate sends are duplicate items. |
-| Corruption | an unopenable `mailbox.db` is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"). |
+| Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.95.3). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"). |
 | Paused account | an agent out of session allowance is deliberately not drained (draining would consume the queue unanswered). |
 | Ended task | a pending/leased message to a finished task's assignee is dead-lettered (`the task has ended`) at the drain -- except `clawtilla`'s own notices, and (0.94.0) the operator's (`user`) messages that are not the task's brief, such as a decision answer: those are re-queued without the task, opening with "Task X has already ended". Every drop is logged with the item id. |
 
