@@ -352,6 +352,39 @@ test_dismissing_and_missing_ids(void)
         g_assert_null(clawt_decision_store_answer(store, "nope", "x", NULL));
     }
 
+    /*
+     * A settled decision is not dismissed again (VENTURE #783): the
+     * second dismissal of the one above, and a dismissal of one already
+     * answered, are refused and change nothing.
+     */
+    {
+        g_autoptr(GError) again = NULL;
+        g_autoptr(GError) late = NULL;
+        g_autoptr(ClawtDecision) answered = NULL;
+        g_autoptr(ClawtDecision) back = NULL;
+        g_autofree gchar *second = NULL;
+
+        g_assert_false(clawt_decision_store_dismiss(store, id, &again));
+        g_assert_error(again, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+
+        {
+            g_autoptr(ClawtDecision) decision =
+                clawt_decision_new(NULL, "chief", "Ship it?");
+
+            second = clawt_decision_store_post(store, decision, NULL);
+        }
+
+        answered = clawt_decision_store_answer(store, second, "yes", NULL);
+        g_assert_nonnull(answered);
+        g_assert_false(clawt_decision_store_dismiss(store, second, &late));
+        g_assert_error(late, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+
+        back = clawt_decision_store_get(store, second);
+        g_assert_cmpint(clawt_decision_get_state(back), ==,
+                        CLAWT_DECISION_ANSWERED);
+        g_assert_cmpstr(clawt_decision_get_answer(back), ==, "yes");
+    }
+
     clawt_test_remove_tree(dir);
 }
 

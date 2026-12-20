@@ -1230,7 +1230,10 @@ clawt_daemon_handle_misc(
 
         if (!clawt_decision_store_dismiss(self->decisions, id,
                                           &dismiss_error))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+            return clawt_ipc_error_new(request,
+                                       dismiss_error != NULL
+                                       ? dismiss_error->code
+                                       : CLAWT_ERROR_NOT_FOUND,
                                        dismiss_error != NULL
                                        ? dismiss_error->message
                                        : "that decision could not be "

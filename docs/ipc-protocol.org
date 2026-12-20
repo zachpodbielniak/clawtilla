@@ -326,7 +326,11 @@ The id is checked by =clawt_attachment_path()= before any file is opened: ~../x.
 
 ~decision.list~ takes ~open~ (default true) and answers with
 ~decisions~ and an ~open~ count. ~decision.answer~ takes ~decision~ and
-a free-text ~answer~; ~decision.dismiss~ takes ~decision~.
+a free-text ~answer~; ~decision.dismiss~ takes ~decision~, and refuses
+one that is no longer open with =FAILED= and the sentence saying how it
+was settled, the way a second answer is (since 0.95.3, VENTURE #783:
+before, a stale view dismissed an answered decision, announced a second
+settle and released a turn hold another question held).
 ~decision.delete~ takes ~decision~ and answers with ~deleted~ (the id):
 the row leaves the store whatever its state, and an unknown id is
 ~NOT_FOUND~.  Dismissing keeps the record and says the operator passed;

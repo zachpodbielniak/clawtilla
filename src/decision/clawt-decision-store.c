@@ -567,6 +567,20 @@ clawt_decision_store_dismiss(
         return FALSE;
     }
 
+    /*
+     * Only an open decision can be dismissed, for the reason a second
+     * answer is refused: a client looking at an out-of-date view
+     * dismissed one already answered, turned ANSWERED into DISMISSED,
+     * announced a second settle and released a turn hold that by then
+     * belonged to some other open question (VENTURE #783).
+     */
+    if (clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN) {
+        g_autofree gchar *refusal = clawt_decision_refusal_text(decision);
+
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, refusal);
+        return FALSE;
+    }
+
     clawt_decision_set_state(decision, CLAWT_DECISION_DISMISSED);
     stored = clawt_decision_store_post(self, decision, error);
 
