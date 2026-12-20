@@ -23,6 +23,11 @@
 #include <yaml-glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -646,27 +651,96 @@ test_forget_failure_explained(void)
 	clawt_test_remove_tree(dir);
 }
 
-/* A libreclaw that hangs is killed at the deadline, not waited for. */
+/*
+ * How long the next SIGKILL sent through kill() is held back, in
+ * microseconds; 0 sends at once.  See kill() below.
+ */
+static gint delay_sigkill_us = 0;
+
+/* The last pid a SIGKILL was sent to through kill(), or 0. */
+static gint last_sigkill_pid = 0;
+
+/*
+ * The test binary's own kill(), which GLib's calls resolve to: the
+ * executable is linked with --export-dynamic, and its definitions come
+ * before libc's.  GSubprocess sends g_subprocess_force_exit()'s SIGKILL
+ * from GLib's worker thread, so holding it back here is a worker thread
+ * that is slow to get round to it -- the loaded machine of VENTURE #841,
+ * on demand.  Every other signal, and every SIGKILL while the delay is
+ * 0, goes straight to the kernel.
+ */
+int
+kill(pid_t pid, int sig)
+{
+	gint delay = g_atomic_int_get(&delay_sigkill_us);
+
+	if (sig == SIGKILL) {
+		g_atomic_int_set(&last_sigkill_pid, (gint)pid);
+		if (delay > 0)
+			g_usleep((gulong)delay);
+	}
+
+	return (int)syscall(SYS_kill, pid, sig);
+}
+
+/*
+ * A libreclaw that hangs is killed at the deadline, not waited for --
+ * and is gone by the time the call returns.  g_subprocess_force_exit()
+ * only queues the signal on GLib's worker thread, so a forget that
+ * returned straight after it left the hung process alive (or an unreaped
+ * zombie) for however long the worker took; a test binary exiting in
+ * that window left a `sleep 60` behind (VENTURE #841).  kill(pid, 0)
+ * succeeds on both, so it fails without the wait.
+ */
 static void
 test_forget_timeout(void)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-mx-XXXXXX", NULL);
-	ForgetRun run = { 0 };
+	g_autofree gchar *libreclaw = NULL;
+	guint round;
 
-	run.libreclaw = write_script(dir, "libreclaw",
+	libreclaw = write_script(dir, "libreclaw",
 		"#!/bin/sh\n"
 		"exec sleep 60\n");
-	run.state = dir;
-	run.timeout = 1;
 
-	forget_on_worker(&run);
+	/*
+	 * Three rounds: now and then GLib's cancelled communicate completes
+	 * only after the child is dead, which hides the missing wait for that
+	 * one round (3 of 20 single rounds passed without the fix).
+	 */
+	for (round = 0; round < 3; round++) {
+		ForgetRun run = { 0 };
+		gint pid;
 
-	g_assert_false(run.ok);
-	g_assert_error(run.error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT);
-	g_assert_cmpint(run.took_us, <, 15 * G_USEC_PER_SEC);
+		run.libreclaw = libreclaw;
+		run.state = dir;
+		run.timeout = 1;
 
-	g_clear_error(&run.error);
-	g_free(run.libreclaw);
+		/* A worker thread half a second behind, every time. */
+		g_atomic_int_set(&last_sigkill_pid, 0);
+		g_atomic_int_set(&delay_sigkill_us, 500000);
+		forget_on_worker(&run);
+		g_atomic_int_set(&delay_sigkill_us, 0);
+
+		g_assert_false(run.ok);
+		g_assert_error(run.error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT);
+		g_assert_cmpint(run.took_us, <, 15 * G_USEC_PER_SEC);
+
+		/*
+		 * The SIGKILL was sent before the call returned, to the child,
+		 * and the child has been reaped: kill(pid, 0) succeeds on a
+		 * process still running and on a zombie nobody has waited for.
+		 * Whether the shell had exec'd sleep yet does not matter; `exec`
+		 * keeps the pid.
+		 */
+		pid = g_atomic_int_get(&last_sigkill_pid);
+		g_assert_cmpint(pid, >, 0);
+		g_assert_cmpint(kill((pid_t)pid, 0), ==, -1);
+		g_assert_cmpint(errno, ==, ESRCH);
+
+		g_clear_error(&run.error);
+	}
+
 	clawt_test_remove_tree(dir);
 }
 

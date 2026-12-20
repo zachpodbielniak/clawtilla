@@ -214,6 +214,19 @@ clawt_matrix_state_forget(const gchar  *libreclaw,
 
 	g_source_destroy(deadline);
 
+	/*
+	 * g_subprocess_force_exit() does not kill anything: it queues the
+	 * SIGKILL on GLib's worker thread and returns.  The cancelled read
+	 * ends the loop above at once, so under load this returned -- and a
+	 * test binary exited -- before the worker had sent the signal, and
+	 * the hung libreclaw was reparented to init still running (VENTURE
+	 * #841, a `sleep 60` left by the timeout test).  "Was killed" is
+	 * only true once the child has been reaped, so wait for that; it is
+	 * bounded, because SIGKILL cannot be refused.
+	 */
+	if (forget.timed_out)
+		g_subprocess_wait(process, NULL, NULL);
+
 	said = forget_output_summary(forget.output);
 
 	/* ── What happened ── */
