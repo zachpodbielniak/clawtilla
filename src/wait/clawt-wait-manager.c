@@ -696,6 +696,16 @@ clawt_wait_manager_report(
 	 */
 	keep = (seen != NULL && news);
 
+	/*
+	 * A condition's prior observations are what its next look compares
+	 * with -- a file's `changed`, a `for: N` run -- and a restart that
+	 * read back an older set would start the comparison over.
+	 */
+	if (wait->prior_changed) {
+		keep = TRUE;
+		wait->prior_changed = FALSE;
+	}
+
 	if (seen != NULL) {
 		g_free(wait->last_result);
 		wait->last_result = g_strdup(seen);

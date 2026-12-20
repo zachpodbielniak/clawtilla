@@ -654,6 +654,13 @@ A condition wait that answers ERROR does
 not satisfy the wait. An unknown kind is refused, and the refusal names
 the five older kinds and every condition kind.
 
+Each look is handed what the last one observed, as a routine's check is,
+and that is kept in the wait's record (=prior=), so a restart compares
+with the last look rather than starting over.  Since 0.95.3 (VENTURE
+#779): before, every look was a first look, so =changed=, a =for: N=
+run, an agent's =minutes=, an =event= or a =git= ref that moved never
+held and the wait ran until it expired.
+
 *** Cookbook
 
 Each recipe is a whole routine as it sits under =routines:= in the config, then the same routine through ~clawtilla routine add~. The agents are the ones from the fleet this was written for; the ids, scripts and paths are examples to change. Run ~clawtilla routine test <id>~ on any of them before leaving it on: it prints every leaf and wakes nobody.

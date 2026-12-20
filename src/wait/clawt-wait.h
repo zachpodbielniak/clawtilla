@@ -178,6 +178,12 @@ typedef struct _ClawtWait ClawtWait;
  * @command: (nullable): for %CLAWT_WAIT_COMMAND, as the agent wrote it
  * @exit_status: for %CLAWT_WAIT_COMMAND, the exit status wanted
  * @condition: (nullable): for %CLAWT_WAIT_CONDITION, the tree as JSON text
+ * @prior: (nullable): for %CLAWT_WAIT_CONDITION, the leaf observations
+ *   the last look returned, as JSON text, handed to the next look --
+ *   what `changed`, `for` and an agent's `minutes` compare against
+ *   (since 0.95.3)
+ * @prior_changed: the last look changed @prior, so the record is
+ *   written even when what it saw did not change; not stored
  * @created_at: when it was set, in µs since the epoch
  * @expires_at: when it gives up, in µs
  * @last_check_at: the last look, in µs, or 0 for none yet
@@ -226,6 +232,12 @@ struct _ClawtWait {
 	 * omitted from the stored object then, so a record written before
 	 * this field existed still round-trips. */
 	gchar           *condition;
+
+	/* JSON text of the leaf observations the last look returned, so
+	 * the next one can compare.  NULL before the first look and for
+	 * every other kind. */
+	gchar           *prior;
+	gboolean         prior_changed;
 
 	gint64           created_at;
 	gint64           expires_at;

@@ -2875,6 +2875,91 @@ test_a_file_content_wait_uses_the_condition_engine(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * Ticks the daemon's waits at @at and spins its context until the look
+ * that tick started has reported, with a watchdog: a condition is
+ * evaluated on a worker and answers on the daemon's loop.
+ */
+static void
+look_once(DaemonFixture *fixture, ClawtWait *wait, gint64 at)
+{
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	clawt_wait_manager_tick(fixture->daemon->waits, at);
+
+	while (wait->in_flight) {
+		if (g_get_monotonic_time() > deadline)
+			g_error("the condition look never reported");
+
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(1000);
+	}
+}
+
+/*
+ * A condition that compares with the previous look is given that look
+ * (VENTURE #779).  The daemon passed NULL as the prior every time and
+ * dropped what the evaluator returned, so `changed` saw a first look
+ * each time and the wait ran until it expired.  The prior is also in
+ * the stored record, so a restart compares with the last look rather
+ * than starting over.
+ */
+static void
+test_a_condition_wait_compares_with_its_last_look(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) stored = NULL;
+	g_autoptr(ClawtWait) copy = NULL;
+	gboolean is_error = TRUE;
+	ClawtWait *wait;
+	gint64 at;
+
+	daemon_setup(&fixture);
+	workspace = workspace_of(&fixture, "kudu");
+	path = g_build_filename(workspace, "notes.txt", NULL);
+	g_assert_true(g_file_set_contents(path, "first", -1, NULL));
+
+	reply = call_tool(&fixture, "kudu", "clawtilla_wait_until",
+		"{\"label\":\"the notes change\",\"kind\":\"condition\","
+		"\"when\":{\"kind\":\"file\",\"path\":\"notes.txt\","
+		"\"changed\":true}}", &is_error);
+	g_assert_false(is_error);
+	id = id_from_reply(reply);
+	wait = clawt_wait_manager_get(fixture.daemon->waits, id);
+	g_assert_nonnull(wait);
+	clawt_wait_ref(wait);
+	g_assert_null(wait->prior);
+
+	/* The first look is the baseline, and the record carries it. */
+	at = wait->next_check_at + SECOND;
+	look_once(&fixture, wait, at);
+	g_assert_cmpint(wait->state, ==, CLAWT_WAIT_PENDING);
+	g_assert_nonnull(wait->prior);
+	stored = clawt_wait_to_json(wait);
+	copy = clawt_wait_from_json(stored, NULL);
+	g_assert_nonnull(copy);
+	g_assert_cmpstr(copy->prior, ==, wait->prior);
+
+	/* Unchanged: not yet. */
+	at = wait->next_check_at + SECOND;
+	look_once(&fixture, wait, at);
+	g_assert_cmpint(wait->state, ==, CLAWT_WAIT_PENDING);
+
+	/* A different size is a change, whatever the clock's resolution. */
+	g_assert_true(g_file_set_contents(path, "second, longer", -1, NULL));
+	at = wait->next_check_at + SECOND;
+	look_once(&fixture, wait, at);
+	g_assert_cmpint(wait->state, ==, CLAWT_WAIT_SATISFIED);
+	g_assert_null(clawt_wait_manager_get(fixture.daemon->waits, id));
+
+	clawt_wait_unref(wait);
+	daemon_teardown(&fixture);
+}
+
 /* ── The labels both clients draw ────────────────────────────────── */
 
 static void
@@ -3769,6 +3854,8 @@ main(int argc, char *argv[])
 	                test_the_tool_refuses_with_sentences);
 	g_test_add_func("/waits/daemon/file-content",
 	                test_a_file_content_wait_uses_the_condition_engine);
+	g_test_add_func("/waits/daemon/condition-prior",
+	                test_a_condition_wait_compares_with_its_last_look);
 	g_test_add_func("/waits/daemon/task-room/hands-back",
 	                test_a_wait_in_a_task_room_hands_back);
 	g_test_add_func("/waits/daemon/task-room/progress-keeps-open",

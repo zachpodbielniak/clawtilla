@@ -54,6 +54,7 @@ wait_clear(
 	g_free(self->task_id);
 	g_free(self->command);
 	g_free(self->condition);
+	g_free(self->prior);
 	g_free(self->last_result);
 	g_free(self->quoted);
 }
@@ -1105,6 +1106,7 @@ clawt_wait_to_json(
 	add_string(builder, "command", self->command);
 	add_int(builder, "exit_status", self->exit_status);
 	add_string(builder, "condition", self->condition);
+	add_string(builder, "prior", self->prior);
 
 	add_int(builder, "created_at", self->created_at);
 	add_int(builder, "expires_at", self->expires_at);
@@ -1257,6 +1259,9 @@ clawt_wait_from_json(
 		json_generator_set_root(generator, held);
 		wait->condition = json_generator_to_data(generator, NULL);
 	}
+
+	/* absent before 0.95.3, which is a first look */
+	wait->prior = dup_member(object, "prior");
 
 	wait->created_at = int_member(object, "created_at");
 	wait->expires_at = int_member(object, "expires_at");
