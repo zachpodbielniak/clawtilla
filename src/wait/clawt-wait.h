@@ -477,11 +477,16 @@ void clawt_wait_set_open_seam(void (*seam)(void));
  * time, with %O_NOFOLLOW.  A symbolic link is refused rather than
  * followed, including one swapped in after the workspace fd is open.
  * The workspace directory itself may be a symlink and is followed once,
- * when that fd is opened.  The caller owns the returned fd.
+ * when that fd is opened.  Every component is opened with %O_NONBLOCK,
+ * and a last component that is neither a regular file nor a directory
+ * (a FIFO, a socket, a device) is refused before anything reads it, so
+ * a FIFO in a workspace cannot stall the main loop.  The caller owns
+ * the returned fd.
  *
  * Returns: a file descriptor, or -1.  A missing path is -1 with
  *   @out_missing set and no error.  A link is -1 with
- *   %CLAWT_ERROR_PERMISSION_DENIED.
+ *   %CLAWT_ERROR_PERMISSION_DENIED; a FIFO, socket or device is -1
+ *   with %CLAWT_ERROR_FAILED.
  */
 int clawt_wait_open_in_workspace(const gchar *workspace,
                                  const gchar *path,

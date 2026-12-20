@@ -17,7 +17,10 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include "clawt-test-util.h"
 
 #include "wait/clawt-condition-private.h"
 #include "wait/clawt-wait.h"
@@ -780,6 +783,67 @@ test_disk_reads(void)
 }
 
 /*
+ * A FIFO in a workspace is refused, not opened for a read that waits
+ * for a writer (VENTURE #743).  open() of a FIFO for reading blocks
+ * until somebody opens it for writing, and the probe runs on the
+ * daemon's main loop, so `mkfifo out.log` hung the whole daemon.  The
+ * looks run in a subprocess with a timeout, so a regression fails
+ * here rather than hanging the suite.
+ */
+static void
+test_a_fifo_is_refused(void)
+{
+	if (g_test_subprocess()) {
+		g_autofree gchar *workspace = make_workspace();
+		g_autofree gchar *fifo = g_build_filename(workspace, "out.log",
+		                                         NULL);
+		g_autofree gchar *sub = g_build_filename(workspace, "sub", NULL);
+		g_autofree gchar *text = NULL;
+		g_autoptr(GError) error = NULL;
+		gboolean exists = TRUE;
+		gint64 size = -1;
+		gint64 mtime = -1;
+		gboolean missing = FALSE;
+		int fd;
+
+		g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+
+		g_assert_false(clawt_wait_stat_in_workspace(
+			workspace, "out.log", &exists, &size, &mtime, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+		g_assert_nonnull(strstr(error->message, "not a regular file"));
+		g_clear_error(&error);
+
+		g_assert_false(clawt_wait_read_in_workspace(workspace, "out.log",
+		                                            &text, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+		g_assert_null(text);
+		g_clear_error(&error);
+
+		fd = clawt_wait_open_in_workspace(workspace, "out.log", FALSE,
+		                                  &missing, &error);
+		g_assert_cmpint(fd, ==, -1);
+		g_assert_false(missing);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+		g_clear_error(&error);
+
+		/* A directory is still something a stat can answer about. */
+		g_assert_cmpint(g_mkdir(sub, 0700), ==, 0);
+		g_assert_true(clawt_wait_stat_in_workspace(
+			workspace, "sub", &exists, &size, &mtime, &error));
+		g_assert_no_error(error);
+		g_assert_true(exists);
+
+		clawt_test_remove_tree(workspace);
+		return;
+	}
+
+	g_test_trap_subprocess(NULL, 10 * G_USEC_PER_SEC,
+	                       G_TEST_SUBPROCESS_DEFAULT);
+	g_test_trap_assert_passed();
+}
+
+/*
  * json_path and yaml_path are the stdout_json probe.  The file is a
  * temp file.  A hit is true, a missing name is false, a step through
  * a string is an error, and a file that does not parse is an error.
@@ -953,6 +1017,7 @@ main(int argc, char **argv)
 	g_test_add_func("/file-content/match-limit", test_a_match_limit_is_an_error);
 	g_test_add_func("/file-content/cancelled", test_a_cancelled_match_is_an_error);
 	g_test_add_func("/file-content/disk", test_disk_reads);
+	g_test_add_func("/file-content/fifo-refused", test_a_fifo_is_refused);
 	g_test_add_func("/file-content/json-path", test_json_path);
 	g_test_add_func("/file-content/yaml-path", test_yaml_path);
 
