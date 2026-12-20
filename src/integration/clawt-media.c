@@ -76,6 +76,7 @@ clawt_media_request_new(
 	const gchar *model = argument(arguments, "model");
 	g_autoptr(AiMediaRequest) request = NULL;
 	JsonNode *params;
+	gboolean retexture;
 
 	g_return_val_if_fail(service != NULL, NULL);
 
@@ -86,7 +87,15 @@ clawt_media_request_new(
 		return NULL;
 	}
 
-	request = ai_media_request_new(model, prompt);
+	/*
+	 * Meshy's retexture has no `prompt`: v2 calls it texture_prompt and
+	 * answers 400 for a field it does not define, so the tool's prompt
+	 * is moved there below rather than sent under a name that fails.
+	 */
+	retexture = g_strcmp0(service, "meshy") == 0 &&
+	            g_strcmp0(operation, AI_MESHY_OPERATION_RETEXTURE) == 0;
+
+	request = ai_media_request_new(model, retexture ? NULL : prompt);
 	ai_media_request_set_param_string(request, "operation", operation);
 
 	/*
@@ -126,7 +135,56 @@ clawt_media_request_new(
 		g_list_free(members);
 	}
 
+	/* a texture_prompt the agent wrote in params is the one it meant */
+	if (retexture && prompt != NULL &&
+	    !ai_media_request_has_param(request, "texture_prompt"))
+		ai_media_request_set_param_string(request, "texture_prompt", prompt);
+
 	return g_steal_pointer(&request);
+}
+
+/*
+ * One picture in the spelling @service takes: a data URI string for
+ * Meshy, an image object for PixelLab.  Shared by the single and the
+ * list forms, so a list element is exactly what a field alone would be.
+ */
+static JsonNode *
+image_node(
+	const gchar  *service,
+	const gchar  *path,
+	GError      **error
+){
+	if (g_strcmp0(service, "meshy") == 0) {
+		g_autofree gchar *uri = ai_meshy_image_data_uri(path, error);
+		JsonNode *node;
+
+		if (uri == NULL)
+			return NULL;
+		node = json_node_new(JSON_NODE_VALUE);
+		json_node_set_string(node, uri);
+		return node;
+	}
+
+	if (g_strcmp0(service, "pixellab") == 0) {
+		g_autoptr(GMappedFile) file = g_mapped_file_new(path, FALSE, error);
+		g_autoptr(GBytes) bytes = NULL;
+
+		if (file == NULL)
+			return NULL;
+		if (g_mapped_file_get_length(file) > CLAWT_MEDIA_MAX_IMAGE_BYTES) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is larger than a picture PixelLab would take",
+			            path);
+			return NULL;
+		}
+
+		bytes = g_mapped_file_get_bytes(file);
+		return ai_pixellab_image_node_new(bytes, error);
+	}
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+	            "no media service called '%s'", service);
+	return NULL;
 }
 
 gboolean
@@ -137,45 +195,170 @@ clawt_media_request_add_image(
 	const gchar     *path,
 	GError         **error
 ){
+	g_autoptr(JsonNode) node = NULL;
+
 	g_return_val_if_fail(service != NULL, FALSE);
 	g_return_val_if_fail(request != NULL, FALSE);
 	g_return_val_if_fail(param != NULL, FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
 
-	if (g_strcmp0(service, "meshy") == 0) {
-		g_autofree gchar *uri = ai_meshy_image_data_uri(path, error);
+	node = image_node(service, path, error);
+	if (node == NULL)
+		return FALSE;
+	ai_media_request_set_param_json(request, param, node);
+	return TRUE;
+}
 
-		if (uri == NULL)
-			return FALSE;
-		ai_media_request_set_param_string(request, param, uri);
-		return TRUE;
+gboolean
+clawt_media_request_add_images(
+	const gchar         *service,
+	AiMediaRequest      *request,
+	const gchar         *param,
+	const gchar * const *paths,
+	GError             **error
+){
+	g_autoptr(JsonArray) list = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	guint i;
+
+	g_return_val_if_fail(service != NULL, FALSE);
+	g_return_val_if_fail(request != NULL, FALSE);
+	g_return_val_if_fail(param != NULL, FALSE);
+
+	if (paths == NULL || paths[0] == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "images.%s is an empty list: name at least one picture",
+		            param);
+		return FALSE;
 	}
 
-	if (g_strcmp0(service, "pixellab") == 0) {
-		g_autoptr(GMappedFile) file = g_mapped_file_new(path, FALSE, error);
-		g_autoptr(GBytes) bytes = NULL;
-		g_autoptr(JsonNode) node = NULL;
+	list = json_array_new();
+	for (i = 0; paths[i] != NULL; i++) {
+		JsonNode *one = image_node(service, paths[i], error);
 
-		if (file == NULL)
+		if (one == NULL)
 			return FALSE;
-		if (g_mapped_file_get_length(file) > CLAWT_MEDIA_MAX_IMAGE_BYTES) {
-			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-			            "%s is larger than a picture PixelLab would take",
-			            path);
-			return FALSE;
-		}
-
-		bytes = g_mapped_file_get_bytes(file);
-		node = ai_pixellab_image_node_new(bytes, error);
-		if (node == NULL)
-			return FALSE;
-		ai_media_request_set_param_json(request, param, node);
-		return TRUE;
+		json_array_add_element(list, one);
 	}
 
-	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-	            "no media service called '%s'", service);
-	return FALSE;
+	node = json_node_new(JSON_NODE_ARRAY);
+	json_node_set_array(node, list);
+	ai_media_request_set_param_json(request, param, node);
+	return TRUE;
+}
+
+/* ── How a call is approved ──────────────────────────────────────── */
+
+G_DEFINE_ENUM_TYPE(ClawtMediaEffect, clawt_media_effect,
+	G_DEFINE_ENUM_VALUE(CLAWT_MEDIA_EFFECT_PAID, "paid"),
+	G_DEFINE_ENUM_VALUE(CLAWT_MEDIA_EFFECT_FREE, "free"),
+	G_DEFINE_ENUM_VALUE(CLAWT_MEDIA_EFFECT_DESTRUCTIVE, "destructive"))
+
+/*
+ * Every operation that is not paid, and why.  Anything absent is paid,
+ * which is the answer that asks: an operation a service adds later is
+ * priced until somebody puts it here.  Checked against the services'
+ * own price lists (ai-glib docs/providers/meshy.org and pixellab.org,
+ * 2026-12-20):
+ *
+ * - Meshy's print-analyze is the only Meshy operation that costs
+ *   nothing (0 credits); every other one, rig-check and convert
+ *   included, costs at least one.  It reads a model and writes nothing.
+ * - PixelLab's object-dismiss deletes every candidate of an object's
+ *   review (or the proposed directions of an expansion).  object-select
+ *   is not here: it makes new objects, and PixelLab does not say it is
+ *   free, so it stays paid.
+ *
+ * Meshy's DELETE of a task is clawtilla_meshy_cancel, a tool of its own
+ * that only ever refunds, not an operation of a generate call.
+ */
+static const struct {
+	const gchar      *service;
+	const gchar      *operation;
+	ClawtMediaEffect  effect;
+} media_effects[] = {
+	{ "meshy", AI_MESHY_OPERATION_PRINT_ANALYZE, CLAWT_MEDIA_EFFECT_FREE },
+	{ "pixellab", AI_PIXELLAB_OPERATION_OBJECT_DISMISS,
+	  CLAWT_MEDIA_EFFECT_DESTRUCTIVE },
+};
+
+ClawtMediaEffect
+clawt_media_operation_effect(
+	const gchar *service,
+	const gchar *operation
+){
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(media_effects); i++) {
+		if (g_strcmp0(media_effects[i].service, service) == 0 &&
+		    g_strcmp0(media_effects[i].operation, operation) == 0)
+			return media_effects[i].effect;
+	}
+
+	return CLAWT_MEDIA_EFFECT_PAID;
+}
+
+gchar *
+clawt_media_approval_line(
+	const gchar *service,
+	JsonObject  *arguments
+){
+	const gchar *operation = argument(arguments, "operation");
+	ClawtMediaEffect effect = clawt_media_operation_effect(service, operation);
+
+	switch (effect) {
+	case CLAWT_MEDIA_EFFECT_FREE:
+		return NULL;
+	case CLAWT_MEDIA_EFFECT_DESTRUCTIVE: {
+		JsonObject *params = (arguments != NULL &&
+		                      json_object_has_member(arguments, "params") &&
+		                      JSON_NODE_HOLDS_OBJECT(json_object_get_member(
+		                          arguments, "params")))
+			? json_object_get_object_member(arguments, "params") : NULL;
+		const gchar *object_id = argument(params, "object_id");
+
+		/* no price: nothing is bought, and a cost line would say so */
+		return g_strdup_printf("%s %s deletes every candidate of object %s "
+		                       "-- the pictures waiting for a choice, or the "
+		                       "proposed directions of an expansion. They "
+		                       "cannot be had back.",
+		                       clawt_media_service_label(service), operation,
+		                       object_id != NULL ? object_id : "(none named)");
+	}
+	case CLAWT_MEDIA_EFFECT_PAID:
+		return clawt_media_cost_line(service, arguments);
+	}
+
+	return clawt_media_cost_line(service, arguments);
+}
+
+gboolean
+clawt_media_result_needs_key(
+	const gchar *service,
+	const gchar *base_url,
+	const gchar *url
+){
+	g_autofree gchar *prefix = NULL;
+	const gchar *id;
+	gsize length;
+
+	if (g_strcmp0(service, "pixellab") != 0 || base_url == NULL || url == NULL)
+		return FALSE;
+
+	/* ai-glib's own shape (pl_object_sheet_path()): one id, no slash */
+	prefix = g_str_has_suffix(base_url, "/")
+		? g_strconcat(base_url, "objects/", NULL)
+		: g_strconcat(base_url, "/objects/", NULL);
+	if (!g_str_has_prefix(url, prefix) || !g_str_has_suffix(url, "/spritesheet"))
+		return FALSE;
+
+	id = url + strlen(prefix);
+	length = strlen(id) - strlen("/spritesheet");
+	if (strlen(id) <= strlen("/spritesheet") || length == 0)
+		return FALSE;
+
+	return memchr(id, '/', length) == NULL && memchr(id, '?', length) == NULL &&
+	       memchr(id, '#', length) == NULL;
 }
 
 gchar *
@@ -212,9 +395,30 @@ clawt_media_cost_line(
 	                       CLAWT_MEDIA_PIXELLAB_TYPICAL);
 }
 
-/* Formats that are 3D models, which get the larger cap. */
+/* Formats that are 3D models or motion, which get the larger cap. */
 static const gchar *const model_extensions[] = {
-	".glb", ".gltf", ".fbx", ".obj", ".usdz", ".stl", ".3mf", ".mtl", NULL
+	".glb", ".gltf", ".fbx", ".obj", ".usdz", ".stl", ".3mf", ".mtl",
+	".blend", ".vox", ".bvh", NULL
+};
+
+/* The media types a data: result may say it is, and their extensions. */
+static const struct {
+	const gchar *type;
+	const gchar *extension;
+} data_extensions[] = {
+	{ "image/png", ".png" },
+	{ "image/jpeg", ".jpg" },
+	{ "image/webp", ".webp" },
+	{ "image/gif", ".gif" },
+	{ "text/plain", ".txt" },
+	{ "application/json", ".json" },
+	{ "audio/mpeg", ".mp3" },
+	{ "audio/wav", ".wav" },
+	{ "audio/x-wav", ".wav" },
+	{ "audio/ogg", ".ogg" },
+	{ "application/zip", ".zip" },
+	{ "model/gltf-binary", ".glb" },
+	{ NULL, NULL }
 };
 
 gchar *
@@ -250,8 +454,23 @@ clawt_media_file_name(
 	}
 
 	if (url != NULL && g_str_has_prefix(url, "data:")) {
-		extension = g_strdup(g_str_has_prefix(url, "data:application/json")
-		                     ? ".json" : ".png");
+		/*
+		 * By the media type it says it is.  Every data: URL was named
+		 * .png, so a music-style or music-lyrics answer
+		 * (data:text/plain) was saved as a picture nothing could open.
+		 */
+		gsize span = strcspn(url + 5, ";,");
+		g_autofree gchar *type = g_ascii_strdown(url + 5, (gssize)span);
+		guint i;
+
+		for (i = 0; data_extensions[i].type != NULL; i++) {
+			if (g_strcmp0(type, data_extensions[i].type) == 0) {
+				extension = g_strdup(data_extensions[i].extension);
+				break;
+			}
+		}
+		if (extension == NULL)
+			extension = g_strdup(".bin");
 	} else if (url != NULL) {
 		g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
 		const gchar *path = uri != NULL ? g_uri_get_path(uri) : NULL;

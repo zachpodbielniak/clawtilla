@@ -1359,43 +1359,76 @@ static const ClawtParamInfo office_custodians_params[] = {
 };
 
 static const ClawtParamInfo meshy_generate_params[] = {
-    { "operation", "string", "text-to-3d (a prompt; a preview then a "
-      "textured refine), image-to-3d (a picture), multi-image-to-3d (one to "
-      "four pictures of one object), retexture, remesh, rig (a humanoid or "
-      "four-legged model, with walking and running clips) or animate (more "
-      "clips for a rigged model).", TRUE },
-    { "prompt", "string", "What to make, for text-to-3d; the texture to "
-      "paint, for retexture.", FALSE },
+    { "operation", "string", "Models: text-to-3d (a prompt; one task, "
+      "mesh and texture together -- should_texture false for the mesh "
+      "alone), image-to-3d (a picture), multi-image-to-3d (one to four "
+      "pictures of one object), retexture, remesh (topology and polycount "
+      "only), convert (other file formats), resize (height or longest side, "
+      "origin), uv-unwrap, model-edit (change part of a model by prompt). "
+      "Characters: rig (a humanoid or four-legged model, with walking and "
+      "running clips), rig-check (whether a model can be rigged; the "
+      "answer is text), animate (library clips or a motion for a rigged "
+      "model), text-to-motion, video-to-motion. Pictures: text-to-image, "
+      "image-to-image, relief (a picture as a raised 3D relief). 3D "
+      "printing: print-analyze (free; a printability verdict, no files), "
+      "print-repair, print-split, print-multi-color.", TRUE },
+    { "prompt", "string", "What to make, for text-to-3d, model-edit, "
+      "text-to-motion, text-to-image and image-to-image; for retexture, "
+      "the texture to paint (sent as Meshy's texture_prompt).", FALSE },
     { "images", "object", "Pictures to send, as {\"<Meshy field>\": "
-      "\"<path>\"}: image_url for image-to-3d, image_style_url for "
-      "retexture. Paths are in your workspace or your exchange directory; "
-      "nothing else is read.", FALSE },
-    { "params", "object", "Meshy's own fields, passed as they are: "
-      "ai_model, topology (triangle or quad), target_polycount, "
-      "should_remesh, enable_pbr, texture_resolution, pose_mode (a-pose, "
-      "t-pose), target_formats, input_task_id, rig_task_id, action_ids, "
-      "animation_type (biped, quadruped)...", FALSE }
+      "\"<path>\"}, or a list of paths for a field that takes several: "
+      "image_url (image-to-3d, relief), image_urls (multi-image-to-3d, one "
+      "to four), texture_image_url (retexture), reference_image_urls "
+      "(image-to-image, one to five). Paths are in your workspace or your "
+      "exchange directory; nothing else is read.", FALSE },
+    { "params", "object", "Meshy's own fields, passed as they are; Meshy "
+      "refuses a field it does not know. ai_model, topology (triangle or "
+      "quad), target_polycount, should_remesh, should_texture, enable_pbr, "
+      "texture_resolution, pose_mode (a-pose, t-pose), input_task_id, "
+      "model_url, rig_task_id, action_id or action_ids, motion_task_id, "
+      "animation_type (biped, quadruped), duration, video_url, "
+      "printer_type... target_formats: image-to-3d, multi-image-to-3d and "
+      "retexture return only a GLB unless it lists more (glb, fbx, obj, "
+      "usdz, stl, 3mf); convert needs it.", FALSE }
 };
 
 static const ClawtParamInfo pixellab_generate_params[] = {
-    { "operation", "string", "image (a picture), bitforge (a picture in a "
-      "style), rotate, inpaint, animate (four frames of an action), "
-      "character-4 or character-8 (a character in four or eight "
-      "directions), character-animate (a walk or another action for a "
-      "character, every direction), tileset-topdown, tileset-sidescroller, "
-      "isometric-tile or map-object.", TRUE },
-    { "prompt", "string", "What to draw; for character-animate, the "
-      "action.", FALSE },
+    { "operation", "string", "Pictures: image, bitforge (in a style), "
+      "rotate, inpaint, remove-background. Characters: character-v3 (eight "
+      "directions; prefer it to character-8, which PixelLab no longer "
+      "documents), character-4, character-8, character-animate (an action "
+      "for a character, every direction). Animation from a frame: "
+      "animate-v3 (4-16 frames from any picture up to 256x256; prefer it "
+      "to animate, 64x64 only). Objects (a barrel, a door): object-1 (one "
+      "direction; small sizes come back as candidates to choose from), "
+      "object-8, object-animate, object-state (a variant), object-expand "
+      "(the other seven directions), object-select (keep candidates) and "
+      "object-dismiss (delete every candidate; asked as a confirmation, "
+      "never priced). Maps: tileset-topdown, tileset-sidescroller, "
+      "isometric-tile, map-object. Music: music (a song, two takes), "
+      "music-loop (a take made to repeat), music-style and music-lyrics "
+      "(text to feed music). Sound effects are not music: sound-effect "
+      "makes one short clip (a hit, a click, an ambience).", TRUE },
+    { "prompt", "string", "What to draw; the action for character-animate "
+      "and animate-v3; the style for music; the sound for sound-effect; "
+      "the topic for music-lyrics. Refused where an operation takes no "
+      "text (rotate, object-select, object-dismiss, music-loop, the "
+      "tilesets).", FALSE },
     { "model", "string", "pixen for image to use PixelLab's newer image "
       "model; empty for pixflux.", FALSE },
     { "images", "object", "Pictures to send, as {\"<PixelLab field>\": "
-      "\"<path>\"}: init_image, from_image, reference_image, "
-      "inpainting_image, mask_image, color_image... Paths are in your "
-      "workspace or your exchange directory.", FALSE },
+      "\"<path>\"}, or a list of paths for a field that takes several "
+      "(style_images): init_image, from_image, reference_image, "
+      "inpainting_image, mask_image, color_image, first_frame, "
+      "last_frame... Paths are in your workspace or your exchange "
+      "directory.", FALSE },
     { "params", "object", "PixelLab's own fields, passed as they are: "
       "image_size ({width, height}), view, direction, outline, shading, "
-      "detail, no_background, seed, character_id, template_id, "
-      "lower_description, upper_description, tile_size...", FALSE }
+      "detail, no_background, seed, character_id, object_id, indices "
+      "(object-select), song_id (music-loop), template_id, "
+      "lower_description, upper_description, tile_size, length_s, "
+      "instrumental, bpm (music), seconds (sound-effect, 0.5-30)...",
+      FALSE }
 };
 
 static const ClawtParamInfo inbox_messages_params[] = {
@@ -2333,20 +2366,25 @@ static const ToolDefinition tools[] = {
          NEEDS_WEB_RESEARCH, no_params, CLAWT_ACTION_READ),
 
     PAID_TOOL("clawtilla_meshy_generate",
-         "Make a 3D model with Meshy: from a prompt, from pictures, or "
-         "by retexturing, remeshing, rigging or animating one it made "
-         "before. Paid: each call is put to the operator with its price "
-         "first, unless a policy rule allows it. Returns a job id at once; "
-         "a model takes minutes, so check it later with "
-         "clawtilla_meshy_job, which saves the files. Meshy keeps results "
-         "for three days.",
+         "Make or change a 3D model with Meshy: from a prompt or pictures; "
+         "retexture, remesh, convert, resize, unwrap or edit one it made "
+         "before; rig and animate a character, or make a motion from text "
+         "or video; make pictures; check and prepare a model for 3D "
+         "printing. Paid calls are put to the operator with their price "
+         "first, unless a policy rule allows them; print-analyze is free "
+         "and is not asked. Returns a job id at once; a model takes "
+         "minutes, so check it later with clawtilla_meshy_job, which saves "
+         "the files and shows any answer that is not a file. Meshy keeps "
+         "results for three days.",
          NEEDS_MESHY, meshy_generate_params, CLAWT_ACTION_EXTERNAL),
 
     TOOL("clawtilla_meshy_job",
          "How a Meshy job is doing. Once it has finished, every file it "
-         "made (GLB, FBX, textures, thumbnails, clips) is saved to your "
-         "exchange directory under media/<job>/ with a provenance.yaml, "
-         "and this says where.",
+         "made (GLB, FBX, textures, thumbnails, clips, motions, pictures) "
+         "is saved to your exchange directory under media/<job>/ with a "
+         "provenance.yaml, and this says where. An answer that is not a "
+         "file (print-analyze's verdict, rig-check's reasons, a low-poly "
+         "model's id) is shown here and saved as output.json.",
          NEEDS_MESHY, media_job_params, CLAWT_ACTION_READ),
 
     TOOL("clawtilla_meshy_cancel",
@@ -2359,19 +2397,27 @@ static const ToolDefinition tools[] = {
          NEEDS_MESHY, no_params, CLAWT_ACTION_READ),
 
     PAID_TOOL("clawtilla_pixellab_generate",
-         "Make pixel art with PixelLab: a picture, a character in four or "
-         "eight directions, a walk or another action for it, a tileset or "
-         "a map object. Paid: each call is put to the operator first, "
-         "unless a policy rule allows it. A picture comes back at once and "
-         "is saved; characters, animations and tilesets return a job id to "
-         "check with clawtilla_pixellab_job.",
+         "Make pixel art, music or sound effects with PixelLab: a picture, "
+         "a character in four or eight directions and its animations, an "
+         "object and its states, a tileset or a map object; a song (two "
+         "takes, MP3) or a seamless loop of one; or a sound effect (one "
+         "short WAV clip, not music). Paid calls are put to the operator "
+         "first, unless a policy rule allows them; object-dismiss, which "
+         "deletes an object's candidates, is asked as a plain "
+         "confirmation. Pictures and text come back at once and are "
+         "saved; everything else returns a job id to check with "
+         "clawtilla_pixellab_job.",
          NEEDS_PIXELLAB, pixellab_generate_params, CLAWT_ACTION_EXTERNAL),
 
     TOOL("clawtilla_pixellab_job",
          "How a PixelLab job is doing. Once it has finished, every file it "
-         "made (each direction, each frame, the sprite sheet) is saved to "
-         "your exchange directory under media/<job>/ with a "
-         "provenance.yaml, and this says where.",
+         "made (each direction, each frame, the sprite sheet, a song's two "
+         "takes, a sound effect) is saved to your exchange directory under "
+         "media/<job>/ with a provenance.yaml, and this says where, with "
+         "PixelLab's answer (song ids and loop points, the objects "
+         "object-select made) as output.json. An object job can finish "
+         "waiting for a choice (review): this says so, and how to choose "
+         "with object-select or object-dismiss.",
          NEEDS_PIXELLAB, media_job_params, CLAWT_ACTION_READ),
 
     TOOL("clawtilla_pixellab_balance",
@@ -4856,7 +4902,8 @@ static gboolean policy_waits(ClawtPolicyMode mode);
 
 static ClawtPolicyMode
 policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
-            const gchar *tool, ClawtActionClass *out_action, gchar **out_rule)
+            const gchar *tool, JsonObject *arguments,
+            ClawtActionClass *out_action, gchar **out_rule)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
     ClawtActionClass action = CLAWT_ACTION_EXTERNAL;
@@ -4894,13 +4941,43 @@ policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
         /*
          * A tool that spends money asks when no rule said anything: a
          * rule that allows it (`meshy=allow`, `clawtilla_pixellab_*=allow`)
-         * is how an operator who trusts an agent says so.
+         * is how an operator who trusts an agent says so.  A media
+         * generation asks by what its operation does, decided in one
+         * place (clawt_media_operation_effect()): paid asks with its
+         * price, destructive asks with a plain confirmation, and free
+         * -- costs nothing, changes nothing -- does not ask.  With no
+         * arguments to read, it is taken as paid.
          */
         if (matched == NULL && mode == CLAWT_POLICY_ALLOW &&
             definition != NULL && definition->asks_by_default) {
-            mode = CLAWT_POLICY_ASK;
-            matched = g_strdup("a paid service: each call is asked unless a "
-                               "policy rule allows it");
+            const gchar *service = clawt_media_service_for_tool(tool);
+            ClawtMediaEffect effect = CLAWT_MEDIA_EFFECT_PAID;
+
+            if (service != NULL && g_str_has_suffix(tool, "_generate") &&
+                arguments != NULL &&
+                json_object_has_member(arguments, "operation") &&
+                JSON_NODE_HOLDS_VALUE(json_object_get_member(arguments,
+                                                             "operation")) &&
+                json_node_get_value_type(json_object_get_member(
+                    arguments, "operation")) == G_TYPE_STRING)
+                effect = clawt_media_operation_effect(service,
+                    json_object_get_string_member(arguments, "operation"));
+
+            switch (effect) {
+            case CLAWT_MEDIA_EFFECT_FREE:
+                break;
+            case CLAWT_MEDIA_EFFECT_DESTRUCTIVE:
+                mode = CLAWT_POLICY_ASK;
+                matched = g_strdup("it deletes something that cannot be had "
+                                   "back: each call is asked unless a policy "
+                                   "rule allows it");
+                break;
+            case CLAWT_MEDIA_EFFECT_PAID:
+                mode = CLAWT_POLICY_ASK;
+                matched = g_strdup("a paid service: each call is asked unless a "
+                                   "policy rule allows it");
+                break;
+            }
         }
 
         if (out_rule != NULL)
@@ -4993,10 +5070,16 @@ policy_summary(const gchar *tool, JsonObject *arguments)
 
     /*
      * A paid generation says what it costs first: the question a person
-     * answers is "spend this?", and the arguments are the detail.
+     * answers is "spend this?", and the arguments are the detail.  A
+     * destructive one says what it deletes instead, with no price
+     * (clawt_media_approval_line()); a free one is never asked, but
+     * an operator's rule can still ask about it, and gets the plain
+     * summary below.
      */
-    if (service != NULL && g_str_has_suffix(tool, "_generate")) {
-        g_autofree gchar *cost = clawt_media_cost_line(service, arguments);
+    g_autofree gchar *cost = (service != NULL && g_str_has_suffix(tool, "_generate"))
+        ? clawt_media_approval_line(service, arguments) : NULL;
+
+    if (cost != NULL) {
         g_autofree gchar *rest = NULL;
 
         json_node_set_object(node, arguments != NULL ? arguments
@@ -11982,7 +12065,7 @@ waiting_on_agent_refusal(ClawtMcpTools *self, const gchar *agent_id,
     guint limit;
 
     mode = policy_mode(self, agent_id, turn_room, "clawtilla_ask_agent",
-                       NULL, &rule);
+                       NULL, NULL, &rule);
 
     if (mode == CLAWT_POLICY_DENY || policy_waits(mode)) {
         if (mode == CLAWT_POLICY_DENY)
@@ -15545,7 +15628,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
          * Any tool defers when a rule says somebody must look first: the
          * answer is minutes away, and only the deferred path can wait.
          */
-        if (policy_waits(policy_mode(self, agent_id, NULL, tool_name, NULL, NULL)))
+        if (policy_waits(policy_mode(self, agent_id, NULL, tool_name, NULL, NULL, NULL)))
             return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
         return FALSE;
     }
@@ -16539,7 +16622,7 @@ call_async_judge(ClawtMcpTools *self,
         const gchar *tool = argument_string(params, "name");
         g_autofree gchar *rule = NULL;
         ClawtActionClass action = CLAWT_ACTION_EXTERNAL;
-        ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool, &action, &rule);
+        ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool, arguments, &action, &rule);
 
         /*
          * A rehearsal's copy (VENTURE #148): a stub or a contained call
@@ -18793,7 +18876,7 @@ tools_call_run(ClawtMcpTools *self,
      */
     if (!policy_done) {
         g_autofree gchar *rule = NULL;
-        ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool_name, NULL, &rule);
+        ClawtPolicyMode mode = policy_mode(self, agent_id, room_id, tool_name, arguments, NULL, &rule);
         JsonObject *rewritten = NULL;
         JsonNode *answer;
 

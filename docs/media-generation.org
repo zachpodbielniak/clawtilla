@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: software documentation
 #+created: [2026-11-23 Mon]
-#+updated: [2026-11-23 Mon]
+#+updated: [2026-12-20 Sun]
 #+version: 0.75.0
 
 * Media generation
@@ -12,10 +12,10 @@ Two paid services make game art, and clawtilla talks to both directly:
 
 | Service | Makes | Priced in |
 |---+---+---|
-| [[https://www.meshy.ai][Meshy]] | 3D models from a prompt or pictures; retexturing, remeshing; rigging a humanoid or four-legged model with walking and running clips; more clips for a rigged model | credits (a price list; see [[*Spend][Spend]]) |
-| [[https://www.pixellab.ai][PixelLab]] | pixel art: pictures, characters in four or eight directions, walk and other cycles for them, top-down and side-on tilesets, isometric tiles, map objects | dollars, decided by PixelLab when the call is done |
+| [[https://www.meshy.ai][Meshy]] | 3D models from a prompt or pictures; retexturing, remeshing, converting, resizing, UV unwrapping and editing them; rigging a humanoid or four-legged model with walking and running clips, more clips for it, and motions from text or video; pictures; checking and preparing a model for 3D printing | credits (a price list; see [[*Spend][Spend]]) |
+| [[https://www.pixellab.ai][PixelLab]] | pixel art: pictures, characters in four or eight directions and their animations, objects and their states, top-down and side-on tilesets, isometric tiles, map objects; music (songs and seamless loops) and, separately, sound effects | dollars, decided by PixelLab when the call is done |
 
-Both are closed, prepaid services: clawtilla's code is free software and the HTTP clients are ai-glib's (=AiMeshyClient=, =AiPixellabClient=, ai-glib 0.16.0), but what comes back is governed by each service's terms, which every saved result says beside it.
+Both are closed, prepaid services: clawtilla's code is free software and the HTTP clients are ai-glib's (=AiMeshyClient=, =AiPixellabClient=, ai-glib 0.25.3, which speaks Meshy's API v2 -- v1 stops on 2027-03-15), but what comes back is governed by each service's terms, which every saved result says beside it.
 
 They reach agents as two integration types, =meshy= and =pixellab=, with seven tools of clawtilla's own.  The drawn office uses the same clients for its characters: =office.asset_api: pixellab= for a walking sprite sheet and =office.asset_api_3d: meshy= for a rigged 3D model that walks, with a key from =clawtilla office api-key pixellab|meshy= or any agent's integration (see [[file:office-custodial-team.org][office-custodial-team.org]], "PixelLab and Meshy"), and a whole world pack can be redrawn in another style with =clawtilla office world restyle= ([[file:office-world-packs.org::#restyle][office-world-packs.org]]).
 
@@ -55,22 +55,76 @@ They reach agents as two integration types, =meshy= and =pixellab=, with seven t
 
 | Tool | Does | Class |
 |---+---+---|
-| ~clawtilla_meshy_generate~ | starts a Meshy job: ~operation~ (=text-to-3d=, =image-to-3d=, =multi-image-to-3d=, =retexture=, =remesh=, =rig=, =animate=), ~prompt~, ~images~, ~params~ | external, asked by default |
-| ~clawtilla_meshy_job~ | how a job is doing; once done, saves every file | read |
+| ~clawtilla_meshy_generate~ | starts a Meshy job: ~operation~ (see [[#operations][Operations]]), ~prompt~, ~images~, ~params~ | external, asked by default by what the operation does ([[#approvals][Approvals]]) |
+| ~clawtilla_meshy_job~ | how a job is doing; once done, saves every file and shows any answer that is not a file | read |
 | ~clawtilla_meshy_cancel~ | cancels a job still queued (Meshy refunds it) | external |
 | ~clawtilla_meshy_balance~ | credits left | read |
-| ~clawtilla_pixellab_generate~ | starts a PixelLab job: ~operation~ (=image=, =bitforge=, =rotate=, =inpaint=, =animate=, =character-4=, =character-8=, =character-animate=, =tileset-topdown=, =tileset-sidescroller=, =isometric-tile=, =map-object=), ~prompt~, ~model~ (=pixen=), ~images~, ~params~ | external, asked by default |
-| ~clawtilla_pixellab_job~ | how a job is doing; once done, saves every file | read |
+| ~clawtilla_pixellab_generate~ | starts a PixelLab job: ~operation~, ~prompt~, ~model~ (=pixen=), ~images~, ~params~ | external, asked by default by what the operation does |
+| ~clawtilla_pixellab_job~ | how a job is doing; once done, saves every file and shows PixelLab's answer | read |
 | ~clawtilla_pixellab_balance~ | dollars and subscription generations left | read |
 
-- ~params~ is the service's own fields, passed untouched (Meshy's =ai_model=, =topology=, =target_polycount=, =enable_pbr=, =input_task_id=, =rig_task_id=, =action_ids=...; PixelLab's =image_size=, =view=, =direction=, =outline=, =shading=, =no_background=, =character_id=...).  Neither service's field list is copied into clawtilla, so a field either adds works on the day it appears; the client refuses what it cannot send, naming the limit (PixelLab's sizes per operation).
-- ~images~ maps the service's field to a path: ={"image_url": "ref/front.png"}= for Meshy, ={"from_image": "sprite.png"}= for PixelLab.  A path is read only from the agent's workspace (relative paths are the workspace's) or the exchange, after it is made canonical -- =..= and a symlink outward both fail the same test, and the refusal says so.
-- When a job is done the reply names the service's own id a next step needs: Meshy's task id (for ~input_task_id~ to retexture, remesh or rig, and ~rig_task_id~ to animate) and PixelLab's character id (for ~character_id~ in =character-animate=).  A Meshy =text-to-3d= job changes its id when its refine starts; clawtilla keeps the newest beside the one the agent was given, so the agent always asks by its first id.
-- A generation answers with a job id at once.  A PixelLab picture is done at submit and is saved then; a model, a character or a tileset takes seconds to minutes, so the agent checks it later with the =_job= tool, which saves the results the first time it sees them done.  Jobs are remembered in ~<state_dir>/media/jobs.json~ with the agent that started them: one agent cannot read or cancel another's, and a restart loses nothing.
+- ~params~ is the service's own fields, passed untouched (Meshy's =ai_model=, =topology=, =target_polycount=, =target_formats=, =input_task_id=, =rig_task_id=, =action_ids=...; PixelLab's =image_size=, =view=, =direction=, =character_id=, =object_id=, =indices=, =song_id=, =bpm=, =seconds=...).  Neither service's field list is copied into clawtilla, so a field either adds works on the day it appears; the client refuses what it cannot send, naming the limit (PixelLab's sizes per operation), and Meshy's API v2 refuses a field it does not know with a 400 naming it.
+- ~prompt~ goes where the operation wants its text: Meshy's =prompt=, except =retexture=, whose prompt is sent as Meshy's =texture_prompt= (v2 has no =prompt= there; a =texture_prompt= in ~params~ wins); PixelLab's description, action, style, sound or topic field, as ai-glib routes it.
+- ~images~ maps the service's field to a path, or to a list of paths for a field that takes several: ={"image_url": "ref/front.png"}=, ={"image_urls": ["front.png", "back.png"]}= (Meshy's =multi-image-to-3d=; =reference_image_urls= for =image-to-image=), ={"from_image": "sprite.png"}=, ={"style_images": ["a.png", "b.png"]}= for PixelLab.  Each element is what the field alone would be: a data URI for Meshy, an image object for PixelLab.  A path is read only from the agent's workspace (relative paths are the workspace's) or the exchange, after it is made canonical -- =..= and a symlink outward both fail the same test, the refusal says so, and one refused path refuses the whole call.
+- When a job is done the reply names the service's own id a next step needs: Meshy's task id (for ~input_task_id~ to retexture, remesh, convert, resize or rig, and ~rig_task_id~ to animate), PixelLab's character id (~character_id~ for =character-animate=) and object id (~object_id~ for =object-select=, =object-dismiss=, =object-animate=, =object-state=, =object-expand=).
+- A generation answers with a job id at once.  A PixelLab picture or text is done at submit and is saved then; a model, a character, an object, a song or a tileset takes seconds to minutes, so the agent checks it later with the =_job= tool, which saves the results the first time it sees them done.  Jobs are remembered in ~<state_dir>/media/jobs.json~ with the agent that started them: one agent cannot read or cancel another's, and a restart loses nothing.
+- Jobs saved before the move to API v2 still resume: a two-task Meshy =text-to-3d:<preview>:<refine>= id, kept as the record's newest id beside the one the agent was given, goes to ai-glib as it was stored, and ai-glib reads such ids on v2 (=/media/daemon/old-jobs-resume=).  A =text-to-3d= job is one task now, so its id no longer changes while it runs.
+
+** Operations
+:PROPERTIES:
+:CUSTOM_ID: operations
+:END:
+
+Meshy (~clawtilla_meshy_generate~):
+
+| Kind | Operations |
+|---+---|
+| Models | =text-to-3d= (one task, mesh and texture together; =should_texture: false= for the mesh alone), =image-to-3d=, =multi-image-to-3d= (one to four pictures), =retexture=, =remesh=, =convert=, =resize=, =uv-unwrap=, =model-edit= |
+| Characters | =rig= (with walking and running clips), =rig-check= (whether a model can be rigged; an answer, not a file), =animate= (library clips or a motion), =text-to-motion=, =video-to-motion= |
+| Pictures | =text-to-image=, =image-to-image=, =relief= (a picture as a raised relief) |
+| 3D printing | =print-analyze= (free; a printability verdict, not a file), =print-repair=, =print-split=, =print-multi-color= |
+
+What changed with API v2: =image-to-3d=, =multi-image-to-3d= and =retexture= return only a GLB unless =target_formats= lists more (v1 returned GLB, OBJ, FBX, STL and USDZ); =remesh= no longer resizes or converts -- ai-glib refuses =resize_height=, =origin_at=, =auto_size= and the like on it, so run =resize= or =convert= on the remeshed task; =rig= uses the =mixamo= skeleton unless =skeleton_template: meshyrig= asks for v1's; =retexture= keeps a model's usable UVs.  The office's rig asks for =meshyrig= at 1.7 m, the skeleton every office character so far was made on, and the office already names =target_formats=.
+
+PixelLab (~clawtilla_pixellab_generate~):
+
+| Kind | Operations |
+|---+---|
+| Pictures | =image=, =bitforge=, =rotate=, =inpaint=, =remove-background= |
+| Characters | =character-v3= (eight directions; prefer it to =character-8=, whose endpoint has left PixelLab's API document), =character-4=, =character-8=, =character-animate= |
+| Animation from a frame | =animate-v3= (4-16 frames from any picture up to 256x256; prefer it to =animate=, which takes only 64x64) |
+| Objects | =object-1=, =object-8=, =object-animate=, =object-state=, =object-expand=, =object-select=, =object-dismiss= |
+| Maps | =tileset-topdown=, =tileset-sidescroller=, =isometric-tile=, =map-object= |
+| Music | =music= (a song, two takes: =music= and =music:1=, MP3), =music-loop= (a take made to repeat, from its =song_id=; also =loop-files=), =music-style= and =music-lyrics= (text to feed =music=) |
+| Sound effects | =sound-effect= (one short clip, =sound=, WAV: a hit, a click, an ambience) |
+
+Sound effects are not music.  A song is a composition of up to six minutes made two takes at a time, with a tempo, vocals and loop points; a sound effect is one clip of up to 30 seconds.  They are different operations with differently named results, so an agent asked for one never picks up the other.
+
+*** Reviews
+:PROPERTIES:
+:CUSTOM_ID: reviews
+:END:
+
+An object job can finish waiting for somebody.  =object-1= at a small size draws several candidates and ends with PixelLab's status =review=: the files are ~candidate-0.png~, ~candidate-1.png~..., and none is an object yet.  =object-expand= ends with =review-expansion=: the proposed directions are files, and the object is unchanged.  The =_job= reply says which, with the object's id, and how to choose: =object-select= with =params: {"object_id": ..., "indices": [...]}= keeps candidates (each becomes an object of its own; the new ids are =created_object_ids= in the answer), =object-select= with no =indices= keeps an expansion, and =object-dismiss= deletes every candidate or the proposed directions.
+
+** Answers that are not files
+
+Some jobs answer with data rather than a file: =print-analyze='s printability verdict, =rig-check='s reasons, the objects =object-select= made, a song's ids and loop points (=songs[n].id= is =music-loop='s =song_id=; play to =loop_end_s=, jump back to =loop_start_s=), the id of a low-poly companion model.  ai-glib keeps it as the service wrote it (=ai_media_job_get_output()=); the =_job= reply shows it, cut at 4000 bytes, and saves the whole of it as ~output.json~ beside the files.  A job with no files and no answer (=object-dismiss=) is done, not an error; a job whose results were named and none could be saved is the error.
 
 ** Approvals and prices
+:PROPERTIES:
+:CUSTOM_ID: approvals
+:END:
 
-Every =_generate= call is put to the operator before it runs -- a decision card with the price first and the arguments under it -- unless a policy rule allows it.  That is the one difference from every other tool, whose default is to run: money is the wrong thing to spend until somebody writes a rule.
+A =_generate= call is approved by what its operation does, and one table says that: =clawt_media_operation_effect()= in =src/integration/clawt-media.c=.  The tool asks a person by default, unlike every other tool, whose default is to run -- money is the wrong thing to spend until somebody writes a rule -- but how it asks follows the operation:
+
+| Effect | Operations | Approval |
+|---+---+---|
+| paid | every operation not below, and any the table does not know | a decision card with the price first and the arguments under it |
+| free | Meshy =print-analyze= (0 credits; it reads a model and writes nothing) | none: it runs without a card |
+| destructive | PixelLab =object-dismiss= (deletes every candidate of an object, or an expansion's proposed directions) | a plain confirmation card that says what it deletes, with no price |
+
+A policy rule is read first, for every effect: =allow= runs a paid or destructive call unasked, =ask= puts even a free one to a person, and =deny= refuses it.  An operation is paid unless the table names it, so one a service adds later asks with its price until somebody classifies it.  Meshy's other cheap operations (=rig-check=, =convert=, =resize= at 1 credit) are paid; PixelLab's =object-select= makes new objects and PixelLab does not say it is free, so it is paid too.  Meshy's own deletion is ~clawtilla_meshy_cancel~, a separate tool that only refunds.
 
 The call is held until the operator answers, up to =defaults.policy.ask_timeout_seconds= (600).  An agent that ends its turn on a held call withdraws the ask -- a settled turn takes its questions with it -- so an approval pressed afterwards finds nothing to approve.  Every paid tool's description therefore tells the agent to keep waiting; the first live run needed it, when a Codex agent re-checked a held call for four minutes and then stopped with "still pending".
 
@@ -91,8 +145,10 @@ The call is held until the operator answers, up to =defaults.policy.ask_timeout_
 
 Each job's files go to the agent's exchange directory, =<exchange>/<agent>/media/<job>/= (inside a computer, =/mnt/clawtilla/exchange/<agent>/media/<job>/=), or to =<workspace>/media/<job>/= for an agent with no exchange.  Beside them, ~provenance.yaml~ says which service made them, the operation, the prompt, the job, the cost, when, and that the service's terms govern them.
 
-- Named results are saved by name: Meshy's =glb=, =fbx=, =thumbnail=, =texture-base_color=, =rig-glb=, =anim-walking=...; PixelLab's =image=, =south=, =south-0=, =spritesheet=...
-- A result is fetched from an https link only, with no credential, and refused past its cap *while it is read* -- 48 MiB for a picture, sheet or archive, 200 MiB for a model.  A link that is not https is listed as not saved rather than fetched.
+- Named results are saved by name: Meshy's =glb=, =fbx=, =thumbnail=, =texture-base_color=, =rig-glb=, =anim-walking=, =motion=, =image=, =depth_map=...; PixelLab's =image=, =south=, =south-0=, =spritesheet=, =candidate-0=, =music=, =music-1=, =sound=, =style=, =lyrics=...
+- The extension comes from a model format's name, else from a =data:= result's media type (=text/plain= is ~.txt~, so =music-style= and =music-lyrics= are text files; =application/json= ~.json~; =audio/mpeg= ~.mp3~; a type it does not know ~.bin~), else from the link's path.
+- A result is fetched from an https link only, with no credential, and refused past its cap *while it is read* -- 48 MiB for a picture, sheet, sound or archive, 200 MiB for a model or motion.  A link that is not https is listed as not saved rather than fetched.
+- One kind of result needs the account's key: a PixelLab object's sprite sheet (=<base-url>/objects/<id>/spritesheet=; a character's is public, =clawt_media_result_needs_key()=).  The daemon fetches it through the same bounded read as every other link, cut while it is read, with the key it reads for that service exactly as the client is built from it (the agent's integration, or the office's key) sent as the =Authorization: Bearer= header ai-glib uses for PixelLab -- on that path only, never logged, and with redirects refused, since libsoup would carry the header to wherever a redirect pointed.  An http base URL is accepted for it only on this machine's loopback, as an integration's =url= is.  A reply that is not a 2xx is reported as not saved rather than saved as the file (=/media/daemon/keyed-sheet=, =-redirect=, =-cap=).
 - Meshy deletes results about three days after a job finishes.  Saving them when first seen done is why the =_job= tool downloads rather than linking; a job left uncollected for longer is gone.
 - The first small PNG of a job is also shown to the agent inline.
 
@@ -109,7 +165,8 @@ Each result is written to disk on a worker, then the next one is fetched; a worl
 | Says | Means | Do |
 |---+---+---|
 | "no Meshy integration is bound to AGENT", or the tool is not offered | the agent is not in the integration's scope | =clawtilla integration list=; add the agent; restart it |
-| "a paid service: each call is asked unless a policy rule allows it", from a route that cannot wait | the call reached the agent's link rather than its MCP server | nothing: the =.mcp.json= route asks; this is the refusal on the other |
+| "a paid service: each call is asked unless a policy rule allows it" (or "it deletes something that cannot be had back"), from a route that cannot wait | the call reached the agent's link rather than its MCP server | nothing: the =.mcp.json= route asks; this is the refusal on the other |
+| "waiting for a choice (review)" | an object job ended with candidates | =object-select= with =indices=, or =object-dismiss= |
 | "refused it: ... 402" | out of credits, or (Meshy) a free plan | top up; =_balance= says what is left |
 | "... 429" with a delay | rate limited | wait the delay |
 | "... 429" naming concurrency (=NoMoreConcurrentTasks=) | the plan's limit on jobs at once | let some finish |

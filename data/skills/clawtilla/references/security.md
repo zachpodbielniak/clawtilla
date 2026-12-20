@@ -48,7 +48,7 @@ clawtilla device revoke <id>                # closes its live connections too
 
 ## Action policy and approvals
 
-`tools.allow` / `tools.deny` decide which tools exist; action rules decide what a call does. `defaults.policy.rules` for the fleet; an agent's `policy.rules` **replaces** it (not merged). First match wins; unmatched calls run -- except the paid media tools (`clawtilla_meshy_generate`, `clawtilla_pixellab_generate`), which ask when no rule matches.
+`tools.allow` / `tools.deny` decide which tools exist; action rules decide what a call does. `defaults.policy.rules` for the fleet; an agent's `policy.rules` **replaces** it (not merged). First match wins; unmatched calls run -- except the media generate tools (`clawtilla_meshy_generate`, `clawtilla_pixellab_generate`), which ask when no rule matches by what the operation does: a paid one with its price, a destructive one (`object-dismiss`) with a plain confirmation, and a free one (`print-analyze`) not at all (`clawt_media_operation_effect()`).
 
 ```yaml
 defaults:
