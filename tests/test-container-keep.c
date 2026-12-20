@@ -726,6 +726,38 @@ messages_matching(
 	return count;
 }
 
+/*
+ * Warnings the library logs, collected rather than expected.
+ * g_test_expect_message() makes every other message fatal, g_info()
+ * included, and podomation's container event thread logs one whenever
+ * its stream to the fake podman fails -- at a moment the test does not
+ * choose, so the expectation failed the test only when that line landed
+ * inside the window.  Collect the domain's warnings instead, with only
+ * errors fatal meanwhile.
+ */
+typedef struct {
+	guint          handler;
+	GLogLevelFlags fatal;
+} WarningCapture;
+
+static void
+start_capturing_warnings(
+	WarningCapture *capture,
+	GPtrArray      *seen
+){
+	capture->fatal = g_log_set_always_fatal(G_LOG_LEVEL_ERROR);
+	capture->handler = g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+	                                     capture_messages, seen);
+}
+
+static void
+stop_capturing_warnings(
+	WarningCapture *capture
+){
+	g_log_remove_handler(G_LOG_DOMAIN, capture->handler);
+	g_log_set_always_fatal(capture->fatal);
+}
+
 /* ── Adoption against the fake ─────────────────────────────────────── */
 
 /*
@@ -967,6 +999,8 @@ test_name_taken_is_not_destroyed(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
 	g_autofree gchar *inspected = NULL;
+	g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+	WarningCapture capture;
 	Podman *podman = podman_start();
 
 	podman->exists = TRUE;
@@ -979,12 +1013,13 @@ test_name_taken_is_not_destroyed(
 	if (computer == NULL)
 		goto out;
 
-	g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
-	                      "container clawt-keeper: a container named "
-	                      "clawt-keeper already exists and could not be "
-	                      "adopted, so nothing was removed*");
+	start_capturing_warnings(&capture, seen);
 	g_assert_false(clawt_computer_start(computer, &error));
-	g_test_assert_expected_messages();
+	stop_capturing_warnings(&capture);
+	g_assert_cmpuint(messages_matching(seen,
+	                     "container clawt-keeper: a container named "
+	                     "clawt-keeper already exists and could not be "
+	                     "adopted, so nothing was removed*"), ==, 1);
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION);
 	g_assert_nonnull(strstr(error->message, "nothing was removed"));
 	g_clear_error(&error);
@@ -1021,6 +1056,8 @@ test_unreadable_inspect_keeps(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
 	g_autofree gchar *fail = NULL;
+	g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+	WarningCapture capture;
 	Podman *podman = podman_start();
 
 	podman->exists = TRUE;
@@ -1031,11 +1068,12 @@ test_unreadable_inspect_keeps(
 	if (computer == NULL)
 		goto out;
 
-	g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
-	                      "container clawt-keeper: adopted without comparing "
-	                      "it with the config*inspect failed*");
+	start_capturing_warnings(&capture, seen);
 	g_assert_true(clawt_computer_start(computer, &error));
-	g_test_assert_expected_messages();
+	stop_capturing_warnings(&capture);
+	g_assert_cmpuint(messages_matching(seen,
+	                     "container clawt-keeper: adopted without comparing "
+	                     "it with the config*inspect failed*"), ==, 1);
 	g_assert_no_error(error);
 
 	g_assert_cmpuint(podman->removes, ==, 0);
