@@ -245,6 +245,38 @@ line_is_blank(const gchar *line)
     return TRUE;
 }
 
+/*
+ * Whether @line carries a raw control byte a server could read as the end
+ * of a line (VENTURE #845).
+ *
+ * VENTURE #739 refused a line json-glib cannot parse, but JSON allows CR
+ * as whitespace between tokens, so `{"method":"ping","x":<CR>{...a
+ * forbidden tools/call...}<CR>}` parses as one harmless ping -- and a
+ * Python server reading with universal newlines splits it at the CRs and
+ * runs the middle.  A valid message needs no raw control byte at all:
+ * inside a string one must be escaped, and between tokens a space does
+ * what a CR does.  Tab is left alone, since no reader splits on it, and
+ * a single CR at the very end is a CRLF line ending with its LF already
+ * taken by the reader: nothing follows it to smuggle.
+ */
+static gboolean
+line_has_raw_control(const gchar *line)
+{
+    const guchar *p;
+
+    for (p = (const guchar *)line; *p != '\0'; p++) {
+        if (*p >= 0x20 || *p == '\t')
+            continue;
+
+        if (*p == '\r' && p[1] == '\0')
+            continue;
+
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 static gchar *
 build_batch_refusal(void)
 {
@@ -493,6 +525,13 @@ clawt_mcp_relay_filter_outbound(const gchar  *line,
     if (refusal != NULL)
         *refusal = NULL;
 
+    if (line_has_raw_control(line)) {
+        if (refusal != NULL && !line_is_blank(line))
+            *refusal = build_parse_refusal();
+
+        return FALSE;
+    }
+
     parse_object(line, &object, &batch);
 
     if (batch) {
@@ -659,6 +698,18 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
         policy->apps != NULL || policy->results != NULL) {
         g_autoptr(JsonObject) object = NULL;
         gboolean batch = FALSE;
+
+        /*
+         * A raw CR inside an otherwise valid object is a second message
+         * to a server that splits lines the way Python does (VENTURE
+         * #845), and every step below would judge only the first.
+         */
+        if (line_has_raw_control(line)) {
+            if (!line_is_blank(line))
+                *to_client = build_parse_refusal();
+
+            return;
+        }
 
         parse_object(line, &object, &batch);
 

@@ -153,6 +153,39 @@ test_a_grandchild_does_not_hold_the_wait(void)
     g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 15000);
 }
 
+/*
+ * A deadline that falls after the command exited, while a grandchild
+ * still holds its pipes, is not a timeout (VENTURE #906 item 3): the
+ * command finished, and its output and status are the answer.  The
+ * command exits at once; its grandchild keeps stdout open past the one
+ * second deadline, inside the two seconds the pipes are drained after
+ * an exit.
+ *
+ * clawt-test: serial /exec-bounds/deadline-after-exit-is-not-a-timeout
+ * (it needs the command to exit well inside its one-second deadline)
+ */
+static void
+test_a_deadline_after_exit_is_not_a_timeout(void)
+{
+    const gchar *argv[] = { "/bin/sh", "-c",
+                            "sleep 30 & echo $!; echo done; exit 3", NULL };
+    g_autofree gchar *out = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *rest = NULL;
+    gint status = 0;
+    gint64 pid;
+
+    g_assert_true(clawt_exec_run(argv, NULL, NULL, 1, 1, NULL, &status,
+                                 &out, NULL, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(status, ==, 3);
+
+    pid = g_ascii_strtoll(out, &rest, 10);
+    g_assert_cmpint(pid, >, 0);
+    kill((pid_t)pid, SIGKILL);
+    g_assert_cmpstr(rest, ==, "\ndone\n");
+}
+
 /* A directory with a fake `ssh` in it, first on PATH. */
 typedef struct {
     gchar *dir;
@@ -160,13 +193,13 @@ typedef struct {
 } FakeSsh;
 
 static void
-fake_ssh_install(FakeSsh *fake, const gchar *body)
+fake_program_install(FakeSsh *fake, const gchar *name, const gchar *body)
 {
     g_autofree gchar *script = NULL;
     g_autofree gchar *path = NULL;
 
     fake->dir = g_dir_make_tmp("clawt-fake-ssh-XXXXXX", NULL);
-    script = g_build_filename(fake->dir, "ssh", NULL);
+    script = g_build_filename(fake->dir, name, NULL);
     path = g_strdup_printf("#!/bin/sh\n%s\n", body);
     g_assert_true(g_file_set_contents(script, path, -1, NULL));
     g_assert_cmpint(g_chmod(script, 0755), ==, 0);
@@ -178,6 +211,12 @@ fake_ssh_install(FakeSsh *fake, const gchar *body)
 }
 
 static void
+fake_ssh_install(FakeSsh *fake, const gchar *body)
+{
+    fake_program_install(fake, "ssh", body);
+}
+
+static void
 fake_ssh_remove(FakeSsh *fake)
 {
     if (fake->saved_path != NULL)
@@ -186,6 +225,74 @@ fake_ssh_remove(FakeSsh *fake)
     clawt_test_remove_tree(fake->dir);
     g_free(fake->dir);
     g_free(fake->saved_path);
+}
+
+/*
+ * A container's input path runs as the other backends do (VENTURE #906
+ * item 5): through clawt_exec_run(), which bounds each stream as it is
+ * read and stops the command when the caller cancels.  It went through
+ * a g_subprocess_communicate_utf8() of its own, which read the whole
+ * output before cutting it and, once started, waited out the deadline
+ * whatever the cancellable said.  podman is a script on PATH.
+ */
+static gpointer
+cancel_soon(gpointer data)
+{
+    g_usleep(300 * 1000);
+    g_cancellable_cancel(G_CANCELLABLE(data));
+    return NULL;
+}
+
+static void
+test_container_input_runs_bounded(void)
+{
+    FakeSsh fake = { 0 };
+    g_autoptr(ClawtPodBridge) bridge = clawt_pod_bridge_new(NULL);
+    g_autoptr(ClawtComputer) box = clawt_container_computer_new(
+        "bounded", bridge, "registry.fedoraproject.org/fedora:45");
+    const gchar *argv[] = { "cat", NULL };
+
+    /* Whatever podman is asked, it prints 3 MiB -- or, held, waits. */
+    fake_program_install(&fake, "podman",
+        "if [ -e \"$(dirname \"$0\")/hold\" ]; then exec sleep 30; fi\n"
+        "head -c 3145728 /dev/zero | tr '\\0' a");
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtExecResult) result = clawt_computer_exec_input(
+            box, argv, NULL, "in", 30, NULL, &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(result);
+        g_assert_true(clawt_exec_result_get_truncated(result));
+        g_assert_cmpuint(strlen(clawt_exec_result_get_stdout(result)), <=,
+                         CLAWT_COMPUTER_MAX_OUTPUT_BYTES + 1024);
+    }
+
+    /* Held, the way a command reads input it never gets to the end of.
+     * A file, not a variable: the child's environment is the allowlist. */
+    {
+        g_autofree gchar *hold = g_build_filename(fake.dir, "hold", NULL);
+
+        g_assert_true(g_file_set_contents(hold, "", 0, NULL));
+    }
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GCancellable) cancellable = g_cancellable_new();
+        g_autoptr(ClawtExecResult) result = NULL;
+        GThread *canceller = g_thread_new("cancel", cancel_soon,
+                                          cancellable);
+        gint64 started = g_get_monotonic_time();
+
+        result = clawt_computer_exec_input(box, argv, NULL, "in", 20,
+                                           cancellable, &error);
+        g_thread_join(canceller);
+        g_assert_null(result);
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 10000);
+    }
+
+    fake_ssh_remove(&fake);
 }
 
 static ClawtComputer *
@@ -338,6 +445,10 @@ main(int argc, char *argv[])
                     test_run_bounds_the_output);
     g_test_add_func("/exec-bounds/run-enforces-deadline",
                     test_run_enforces_the_deadline);
+    g_test_add_func("/exec-bounds/container-input-runs-bounded",
+                    test_container_input_runs_bounded);
+    g_test_add_func("/exec-bounds/deadline-after-exit-is-not-a-timeout",
+                    test_a_deadline_after_exit_is_not_a_timeout);
     g_test_add_func("/exec-bounds/grandchild-does-not-hold",
                     test_a_grandchild_does_not_hold_the_wait);
     g_test_add_func("/exec-bounds/vm-deadline",

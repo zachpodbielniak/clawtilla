@@ -460,7 +460,18 @@ main(int argc, char *argv[])
      */
     clawt_web_app_set_connection(app, connection);
 
-    server = htmx_server_new();
+    /*
+     * The body cap from the composer's own limits (VENTURE #906), not
+     * htmx-glib's 64 MiB default, which three files the composer allows
+     * one at a time were over together.
+     */
+    {
+        g_autoptr(HtmxConfig) config = htmx_config_new();
+
+        htmx_config_set_max_body_size(config,
+                                      (guint64)CLAWT_WEB_COMPOSER_MAX_BODY);
+        server = htmx_server_new_with_config(config);
+    }
     router = htmx_server_get_router(server);
 
     htmx_server_use(server, same_origin_middleware, NULL, NULL);

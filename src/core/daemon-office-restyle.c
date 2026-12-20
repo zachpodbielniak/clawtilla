@@ -1168,6 +1168,39 @@ assemble_thread(GTask *task, gpointer source, gpointer data,
 	g_task_return_pointer(task, assemble_work(data), g_free);
 }
 
+#define ASSEMBLING_KEY "clawt-office-restyle-assembling"
+
+gboolean
+clawt_daemon_office_restyle_claim(
+	ClawtDaemon *self,
+	const gchar *name
+){
+	GHashTable *assembling = g_object_get_data(G_OBJECT(self), ASSEMBLING_KEY);
+
+	if (assembling == NULL) {
+		assembling = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+		g_object_set_data_full(G_OBJECT(self), ASSEMBLING_KEY, assembling,
+		                       (GDestroyNotify)g_hash_table_unref);
+	}
+
+	if (g_hash_table_contains(assembling, name))
+		return FALSE;
+
+	g_hash_table_add(assembling, g_strdup(name));
+	return TRUE;
+}
+
+void
+clawt_daemon_office_restyle_release(
+	ClawtDaemon *self,
+	const gchar *name
+){
+	GHashTable *assembling = g_object_get_data(G_OBJECT(self), ASSEMBLING_KEY);
+
+	if (assembling != NULL)
+		g_hash_table_remove(assembling, name);
+}
+
 static void
 on_assembled(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -1175,6 +1208,7 @@ on_assembled(GObject *source, GAsyncResult *result, gpointer data)
 	g_autofree gchar *body = g_task_propagate_pointer(G_TASK(result), NULL);
 
 	(void)source;
+	clawt_daemon_office_restyle_release(run->self, run->name);
 	tell(run, body);
 	run_free(run);
 }
@@ -1184,6 +1218,25 @@ assemble(
 	Run *run
 ){
 	g_autoptr(GTask) task = NULL;
+
+	/*
+	 * One assembly per world name at a time (VENTURE #906 item 4).  Since
+	 * assembly moved to a worker (#772) two restyles of one name -- the
+	 * parts already on disk, asked twice -- reached it together and
+	 * interleaved on one .NAME.making directory: one deleted files from
+	 * the other's after its checksums were verified and before its
+	 * rename.  The second is told, and its parts stay for a later ask.
+	 */
+	if (!clawt_daemon_office_restyle_claim(run->self, run->name)) {
+		g_autofree gchar *body = g_strdup_printf(
+			"The office world '%s' was not made: another restyle of that "
+			"name is being put together right now. Its parts are kept; "
+			"ask again once it is done.", run->name);
+
+		tell(run, body);
+		run_free(run);
+		return;
+	}
 
 	g_main_context_push_thread_default(run->self->main_context);
 	task = g_task_new(NULL, NULL, on_assembled, run);

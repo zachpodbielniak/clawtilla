@@ -831,6 +831,44 @@ void clawt_mcp_tools_set_office_hooks(ClawtMcpTools             *self,
                                       GDestroyNotify             destroy);
 
 /**
+ * ClawtMcpOfficeAsyncFunc:
+ * @agent_id: the calling agent
+ * @tool: the office tool, today `clawtilla_office_asset_import`
+ * @arguments: (nullable): the call's arguments
+ * @reply: answers the call, exactly once, on the tools' main context
+ * @reply_data: passed to @reply
+ * @user_data: as handed to clawt_mcp_tools_set_office_hooks()
+ *
+ * An office tool whose work is file work, answered later rather than on
+ * the calling context (VENTURE #906).
+ */
+typedef void (*ClawtMcpOfficeAsyncFunc)(const gchar        *agent_id,
+                                        const gchar        *tool,
+                                        JsonObject         *arguments,
+                                        ClawtMcpMediaReply  reply,
+                                        gpointer            reply_data,
+                                        gpointer            user_data);
+
+/**
+ * clawt_mcp_tools_set_office_async:
+ * @self: a #ClawtMcpTools
+ * @call_async: (nullable) (scope forever): runs
+ *   `clawtilla_office_asset_import` off the calling context; %NULL leaves
+ *   it to the synchronous #ClawtMcpOfficeHooks.call
+ *
+ * The asset import reads up to a pack's largest asset from the agent's
+ * workspace, stages a durable copy and imports it: on the daemon's loop
+ * that held every other client and agent for the length of the copy
+ * (VENTURE #906).  With this set the call defers
+ * (clawt_mcp_tools_call_defers()) and is answered from @call_async,
+ * which receives the office hooks' user data.
+ *
+ * Since: 0.96.2
+ */
+void clawt_mcp_tools_set_office_async(ClawtMcpTools           *self,
+                                      ClawtMcpOfficeAsyncFunc  call_async);
+
+/**
  * clawt_mcp_tools_set_ephemeral_hooks:
  * @self: a #ClawtMcpTools
  * @hooks: (nullable): the hooks, copied

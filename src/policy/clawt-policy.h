@@ -14,6 +14,7 @@
 #endif
 
 #include <glib.h>
+#include <json-glib/json-glib.h>
 
 #include "clawt-enums.h"
 #include "config/clawt-config.h"
@@ -197,6 +198,33 @@ gboolean clawt_policy_tool_reads_locally(const gchar *tool);
  * Returns: %TRUE when an unreachable daemon may be answered locally
  */
 gboolean clawt_policy_agent_reads_without_daemon(ClawtAgentConfig *agent);
+
+/**
+ * clawt_policy_relay_verdict:
+ * @reply: (nullable): the payload of the daemon's `policy.check` reply, or
+ *   %NULL when the request failed
+ * @error: (nullable): why the request failed, when it did
+ * @tool: the tool the relay asked about, for the refusal's wording
+ * @refusal: (out) (transfer full) (nullable): why the call is refused
+ *
+ * What a connector or desktop relay does with the daemon's answer to
+ * `policy.check`, once it has reached the daemon (VENTURE #861).  Only an
+ * object whose `allowed` member is a boolean %TRUE lets the call run: an
+ * error frame, a dropped connection, a timeout, a reply that is not an
+ * object and one with no `allowed` member all refuse, as the CLI's own
+ * policy hook does.  A daemon that answered with an error is one that
+ * could not judge the call, not one that was away; only a relay that
+ * could not connect at all lets the call through, and that is its
+ * caller's decision, not this function's.
+ *
+ * Returns: %TRUE when the call may run
+ *
+ * Since: 0.96.2
+ */
+gboolean clawt_policy_relay_verdict(JsonNode      *reply,
+                                    const GError  *error,
+                                    const gchar   *tool,
+                                    gchar        **refusal);
 
 /* ── The policy hook's clocks ─────────────────────────────────────── */
 

@@ -2925,6 +2925,25 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "!e.dataTransfer.files.length){return;}"
         "if(add_files(e.dataTransfer.files)){e.preventDefault();}});"
         /*
+         * A choice past what one post may carry is refused here, before
+         * anything is sent (VENTURE #906): the server refuses a body over
+         * CLAWT_WEB_COMPOSER_MAX_BODY with a bare 413 before any handler
+         * runs, and the typed text went with it.  Cancelling htmx's
+         * request keeps the form as it is.
+         */
+        "document.addEventListener('htmx:beforeRequest',function(e){"
+        "var f=e.target&&e.target.querySelector?"
+        "e.target.querySelector('#composer-files'):null;"
+        "if(!f||!f.files||!f.files.length){return;}var t=0;"
+        "Array.prototype.forEach.call(f.files,function(x){t+=x.size;});"
+        "if(t+65536<=" G_STRINGIFY(CLAWT_WEB_COMPOSER_MAX_BODY) "){return;}"
+        "e.preventDefault();var c=document.getElementById('composer-chips');"
+        "if(c){var m=document.createElement('span');m.className='file-chip';"
+        "m.textContent='These files are '+Math.ceil(t/1048576)+' MB together, "
+        "over the '+Math.floor(" G_STRINGIFY(CLAWT_WEB_COMPOSER_MAX_BODY)
+        "/1048576)+' MB one message carries: send some of them in another "
+        "message.';c.appendChild(m);}});"
+        /*
          * After a send the form is reset, which empties the input but
          * fires before it does -- so the chips are redrawn a tick later.
          */

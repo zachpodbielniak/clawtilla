@@ -251,6 +251,7 @@ render_worker(gpointer data, gpointer user_data)
         (render->purging != NULL &&
          g_hash_table_contains(render->purging, job->agent_id))) {
         job->skip = TRUE;
+        job->outcome.skipped = TRUE;
         g_mutex_unlock(&render->lock);
     } else {
         g_mutex_unlock(&render->lock);
@@ -741,6 +742,7 @@ clawt_daemon_render_enqueue(ClawtDaemon           *self,
         job->min_seq = job->max_seq = seq;
         job->for_min = job->for_max = seq;
         job->skip = TRUE;
+        job->outcome.skipped = TRUE;
         job->started = TRUE;
         job->finished = TRUE;
         g_queue_push_tail(&render->outstanding, job);
@@ -860,6 +862,7 @@ clawt_daemon_render_run_now(ClawtDaemon           *self,
         clawt_file_plan_free(plan);
         g_ptr_array_add(callbacks, callback_new(done, data, destroy));
         memset(&outcome, 0, sizeof outcome);
+        outcome.skipped = TRUE;
         run_callbacks(render, agent_id, callbacks, &outcome);
         run_waiters(render);
         return FALSE;

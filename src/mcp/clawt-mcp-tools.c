@@ -20,6 +20,7 @@
 #include "clawt-net.h"
 
 #include <string.h>
+#include <glib/gstdio.h>
 
 /*
  * Which capability a tool needs.
@@ -756,7 +757,8 @@ static const ClawtParamInfo browser_fill_secret_params[] = {
 static const ClawtParamInfo message_user_params[] = {
     { "body", "string", "What to tell them.", TRUE },
     { "attachments", "array",
-      "Files to send with it, as paths you can read. The bytes are "
+      "Files to send with it, as paths in your workspace (absolute, or "
+      "relative to it), up to 32 MiB each. The bytes are "
       "copied when you send, so you may delete or rewrite your own copy "
       "afterwards. Images are shown inline in the operator's client; "
       "anything else arrives as a file they can save. Use it for what "
@@ -2657,6 +2659,7 @@ struct _ClawtMcpTools {
 
     ClawtMcpEphemeralHooks  ephemeral;
     ClawtMcpOfficeHooks     office;
+    ClawtMcpOfficeAsyncFunc office_async;
     gpointer                office_data;
     GDestroyNotify          office_destroy;
     gpointer                ephemeral_data;
@@ -2741,6 +2744,15 @@ struct _ClawtMcpTools {
     GMainContext *main_context;
 
     gchar *attachment_dir;
+
+    /*
+     * Attachments already copied on a worker for the message_user call
+     * being answered now (VENTURE #860), in the order they were named,
+     * and whether the call used them.  Set and cleared around that one
+     * synchronous call; NULL everywhere else.
+     */
+    GPtrArray *prestored_attachments;
+    gboolean   prestored_used;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtMcpTools, clawt_mcp_tools, G_TYPE_OBJECT)
@@ -3088,6 +3100,23 @@ clawt_mcp_tools_set_office_hooks(ClawtMcpTools             *self,
 
     self->office_data = user_data;
     self->office_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_office_async(ClawtMcpTools           *self,
+                                 ClawtMcpOfficeAsyncFunc  call_async)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    self->office_async = call_async;
+}
+
+/* Whether @tool is the office call that runs off the loop (#906). */
+static gboolean
+office_call_defers(ClawtMcpTools *self, const gchar *tool)
+{
+    return self->office_async != NULL && self->office.call != NULL &&
+           g_strcmp0(tool, "clawtilla_office_asset_import") == 0;
 }
 
 void
@@ -3669,6 +3698,29 @@ find_provider(ClawtMcpTools *self, const gchar *tool_name)
  * literal 1, which made the hop limit unreachable: a chain twenty agents
  * long still looked like twenty separate first messages.
  */
+/*
+ * The room whose turn state a call may be judged by: @turn_room while a
+ * turn is running there, else %NULL, which makes the per-room getters
+ * fold across the running turns (VENTURE #863).
+ *
+ * The getters answer from a room's *last* turn after it ends -- the
+ * daemon needs that to judge an answer posted after the indicator drops
+ * -- so an idle room is not "no turn": it is a finished one, at its own
+ * depth, with its own origin and task.  An agent four hops deep in one
+ * room that named its operator room (a runtime room is taken unchecked,
+ * and its bash can set CLAWTILLA_ROOM_ID) got depth 1, origin `user` and
+ * the operator turn's task.  The room is still the call's label; only
+ * the judging goes through here.
+ */
+static const gchar *
+state_room(ClawtAgent *agent, const gchar *turn_room)
+{
+    if (agent == NULL || turn_room == NULL)
+        return NULL;
+
+    return clawt_agent_is_typing_in(agent, turn_room) ? turn_room : NULL;
+}
+
 static gint
 outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
                const gchar *turn_room)
@@ -3678,7 +3730,9 @@ outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
                         : NULL;
 
     return (agent != NULL)
-           ? clawt_agent_get_hop_depth_in(agent, turn_room) + 1 : 1;
+           ? clawt_agent_get_hop_depth_in(agent,
+                                          state_room(agent, turn_room)) + 1
+           : 1;
 }
 
 static const gchar *argument_string(JsonObject *arguments,
@@ -3705,23 +3759,22 @@ static const gchar *argument_string(JsonObject *arguments,
  *      trying its luck, since a shallower room would buy it a lower hop
  *      depth.
  *
- * The first is not checked, and this is deliberate rather than an
+ * The first is not checked here, and this is deliberate rather than an
  * oversight -- it is worth saying which, because "nothing the model
  * touches" is not the reason.  CLAWTILLA_ROOM_ID is an environment
  * variable read by clawtilla-mcp-server, and an agent's own bash runs on
  * the *host*: it can set that variable and run the same binary, or speak
- * tool.rpc on the socket itself.  The reason the claim needs no check is
- * downstream of here: every per-room getter --
- * clawt_agent_get_hop_depth_in(), _get_turn_task_id_in(),
- * _get_turn_origin_in(), _get_turn_replies_in() -- falls back to the
- * agent-wide fold when the room it is given has no turn, and the fold
- * picks the safe direction (deepest depth, any peer origin, a task id
- * only when the running turns agree).  So naming an idle room answers
- * exactly what naming nothing answers, and there is no shallower reading
- * to buy.  Checking it anyway would cost the room *label* a delegation
+ * tool.rpc on the socket itself.  The check is made where the room is
+ * used to judge: state_room() hands the per-room getters the room only
+ * while a turn runs there, and %NULL otherwise, so they fold across the
+ * running turns in the safe direction (deepest depth, any peer origin, a
+ * task id only when the running turns agree).  The getters alone do not
+ * fold for an idle room -- they keep a finished turn's entry, which is
+ * how VENTURE #863 bought a shallower depth -- so naming an idle room
+ * answers what naming nothing answers only because of state_room().
+ * Checking here instead would cost the room *label* a delegation
  * records, which is the one thing an unrunning room can still be right
- * about.  tests/test-mcp-tools.c pins that property, because it is what
- * makes the missing check safe rather than lucky.
+ * about.  tests/test-mcp-tools.c pins both halves.
  *
  * Neither being available is not a failure.  Falling through to %NULL
  * makes the getters fold across every turn the agent has running, which
@@ -3782,7 +3835,8 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
                         : NULL;
     const gchar *task_id =
         (agent != NULL)
-        ? clawt_agent_get_turn_task_id_in(agent, turn_room) : NULL;
+        ? clawt_agent_get_turn_task_id_in(agent, state_room(agent, turn_room))
+        : NULL;
     ClawtTask *task;
 
     if (task_id == NULL || self->tasks == NULL)
@@ -6452,6 +6506,9 @@ response_text(const gchar *text)
 
 /* The computer's file tools (VENTURE #431); defined with them below. */
 static gboolean is_computer_file_tool(const gchar *tool);
+
+/* Another fleet's words, fenced (VENTURE #862); defined with recall. */
+static gchar *quoted_body(const gchar *sender, const gchar *body);
 
 static JsonNode *
 make_response(JsonNode *request_id, const gchar *text, gboolean is_error)
@@ -12091,11 +12148,24 @@ task_refusal_for(ClawtMcpTools *self, const gchar *task_id,
             "clawtilla_message_agent reaches them.", task_id,
             assignee != NULL ? assignee : "somebody");
 
+    /*
+     * Not a permission, and not worded as one (VENTURE #906 item 8).
+     * Every agent may read fleet state, task prompts, results and notes
+     * included (Zach's decision ba0011f1): `clawtilla task show` on the
+     * agent's own socket answers this same task.  These tools keep to
+     * an agent's own work so a status or a result read here is one it is
+     * part of -- and so a result still in review is not acted on by its
+     * delegator before it is accepted.  The refusal used to say "not
+     * yours to read", a rule the socket did not hold.
+     */
     return g_strdup_printf(
-        "Task %s is not yours to read -- %s is doing it for %s. Use "
-        "clawtilla_task_list to see the tasks you handed out or were "
-        "given.", task_id, assignee != NULL ? assignee : "somebody",
-        origin != NULL ? origin : "somebody");
+        "Task %s is not one of yours -- %s is doing it for %s -- and these "
+        "task tools answer only for tasks you gave, were given or review. "
+        "This is a scope, not a permission: tasks are fleet state every "
+        "agent may read, and `clawtilla task show %s` shows it. Use "
+        "clawtilla_task_list for the tasks you handed out or were given.",
+        task_id, assignee != NULL ? assignee : "somebody",
+        origin != NULL ? origin : "somebody", task_id);
 }
 
 /*
@@ -13152,13 +13222,18 @@ tool_mailbox_list(ClawtMcpTools *self, const gchar *agent_id,
 
     for (i = 0; i < items->len; i++) {
         ClawtMailboxItem *item = g_ptr_array_index(items, i);
+        g_autofree gchar *body =
+            clawt_mailbox_item_get_composed(item)
+                ? g_strdup(clawt_mailbox_item_get_body(item))
+                : quoted_body(clawt_mailbox_item_get_from(item),
+                              clawt_mailbox_item_get_body(item));
 
         g_string_append_printf(out, "%s from %s [%s]: %s\n",
                                clawt_mailbox_item_get_id(item),
                                clawt_mailbox_item_get_from(item),
                                clawt_enum_to_nick(CLAWT_TYPE_PRIORITY,
                                    clawt_mailbox_item_get_priority(item)),
-                               clawt_mailbox_item_get_body(item));
+                               body);
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
@@ -13174,6 +13249,57 @@ tool_mailbox_list(ClawtMcpTools *self, const gchar *agent_id,
  * every time. The room between an agent and the user is a room like any
  * other; this posts into it, and the client is already watching it.
  */
+/*
+ * The directory an agent's attachments must come from: its workspace,
+ * canonical.  %NULL when it has none.
+ */
+static gchar *
+attachment_root_for(ClawtMcpTools *self, const gchar *agent_id)
+{
+    ClawtAgent *agent = (self->agents != NULL)
+                        ? clawt_agent_manager_get(self->agents, agent_id)
+                        : NULL;
+    g_autofree gchar *workspace = (agent != NULL)
+        ? clawt_agent_config_get_workspace(clawt_agent_get_config(agent))
+        : NULL;
+
+    if (workspace == NULL || !g_path_is_absolute(workspace))
+        return NULL;
+
+    return g_steal_pointer(&workspace);
+}
+
+/*
+ * One attachment copied into the daemon's keeping (VENTURE #860): from the
+ * agent's workspace only, every link resolved and the opened file checked
+ * again, no bigger than #CLAWT_ATTACHMENT_MAX_BYTES.  The daemon used to
+ * copy any host path, following links, of any size: a confined agent
+ * attached ~/.ssh/id_ed25519 or another agent's credential and it was
+ * served to every client of the operator's chat, and its answer told the
+ * agent whether a path it could not see existed.
+ */
+static gchar *
+attachment_store_for(ClawtMcpTools *self, const gchar *agent_id,
+                     const gchar *path, GError **error)
+{
+    g_autofree gchar *root = attachment_root_for(self, agent_id);
+
+    if (path == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "each attachment is a path, as a string");
+        return NULL;
+    }
+
+    if (root == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                            "you have no workspace to attach files from");
+        return NULL;
+    }
+
+    return clawt_attachment_store_within(self->attachment_dir, root, path,
+                                         CLAWT_ATTACHMENT_MAX_BYTES, error);
+}
+
 static gchar *
 tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
                   const gchar *turn_room,
@@ -13218,7 +13344,9 @@ tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
                          ? clawt_agent_manager_get(self->agents, agent_id)
                          : NULL;
         const gchar *asked_by = (me != NULL)
-                                ? clawt_agent_get_turn_origin_in(me, turn_room) : NULL;
+                                ? clawt_agent_get_turn_origin_in(
+                                      me, state_room(me, turn_room))
+                                : NULL;
 
         if (asked_by != NULL && self->agents != NULL &&
             clawt_agent_manager_get(self->agents, asked_by) != NULL) {
@@ -13258,7 +13386,9 @@ tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
         }
 
         for (i = 0; files != NULL && i < json_array_get_length(files); i++) {
-            const gchar *path = json_array_get_string_element(files, i);
+            JsonNode *element = json_array_get_element(files, i);
+            const gchar *path = JSON_NODE_HOLDS_VALUE(element)
+                ? json_node_get_string(element) : NULL;
             g_autoptr(GError) store_error = NULL;
             g_autofree gchar *id = NULL;
             g_autofree gchar *name = NULL;
@@ -13270,8 +13400,20 @@ tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
                                 "attached.");
             }
 
-            id = clawt_attachment_store(self->attachment_dir, path,
-                                        &store_error);
+            /*
+             * Copied already, on a worker, when the call came the
+             * asynchronous way (VENTURE #860); otherwise here, by the
+             * same rule: a file in the agent's workspace, capped.
+             */
+            if (self->prestored_attachments != NULL &&
+                i < self->prestored_attachments->len) {
+                id = g_strdup(g_ptr_array_index(self->prestored_attachments,
+                                                i));
+                self->prestored_used = TRUE;
+            } else {
+                id = attachment_store_for(self, agent_id, path,
+                                          &store_error);
+            }
 
             if (id == NULL) {
                 *is_error = TRUE;
@@ -13961,6 +14103,28 @@ rooms_visible_to(ClawtMcpTools *self, const gchar *agent_id)
 }
 
 /*
+ * Somebody's words as a listing quotes them (VENTURE #862).  Every tool's
+ * answer has its `[clawtilla]` markers escaped by response_text(), but
+ * another fleet's words are owed more than that: the federation rule is
+ * that remote text reaches an agent only inside clawt_fed_fence(), and
+ * room history, recall and the mailbox handed a `fed:` room's and a
+ * shared room's raw text over unfenced.  Keyed on the sender, not the
+ * room, because a shared room records remote words under its own id.
+ */
+static gchar *
+quoted_body(const gchar *sender, const gchar *body)
+{
+    g_autofree gchar *label = NULL;
+
+    if (sender == NULL || !g_str_has_prefix(sender, "fleet:"))
+        return g_strdup(body != NULL ? body : "");
+
+    label = clawt_fed_sender_label(sender);
+
+    return clawt_fed_fence(label, body);
+}
+
+/*
  * What a recall found, as the agent reads it.  @rooms is what was
  * searched, so an empty answer can say why it is empty.
  */
@@ -13992,6 +14156,7 @@ recall_text(GPtrArray *hits, const gchar * const *rooms)
         ClawtTranscriptHit *hit = g_ptr_array_index(hits, i);
         g_autoptr(GDateTime) when = NULL;
         g_autofree gchar *stamp = NULL;
+        g_autofree gchar *body = quoted_body(hit->sender_id, hit->body);
 
         when = g_date_time_new_from_unix_local(hit->timestamp);
         stamp = (when != NULL) ? g_date_time_format(when, "%Y-%m-%d %H:%M")
@@ -14001,7 +14166,7 @@ recall_text(GPtrArray *hits, const gchar * const *rooms)
                                stamp != NULL ? stamp : "?",
                                hit->sender_name != NULL
                                ? hit->sender_name : hit->sender_id,
-                               hit->room_id, hit->body);
+                               hit->room_id, body);
     }
 
     return g_string_free(g_steal_pointer(&out), FALSE);
@@ -14564,11 +14729,14 @@ tool_room_history(ClawtMcpTools *self, const gchar *agent_id,
         ClawtMessage *message = g_ptr_array_index(history, i);
         g_autofree gchar *reactions =
             clawt_reaction_summary(clawt_message_get_reactions(message));
+        g_autofree gchar *body =
+            quoted_body(clawt_message_get_sender_id(message),
+                        clawt_message_get_body(message));
 
         g_string_append_printf(out, "[%s] %s: %s\n",
                                clawt_message_get_id(message),
                                clawt_message_get_sender_id(message),
-                               clawt_message_get_body(message));
+                               body);
         if (reactions != NULL)
             g_string_append_printf(out, "    reactions: %s\n", reactions);
     }
@@ -14614,13 +14782,27 @@ tool_mailbox_read(ClawtMcpTools *self, const gchar *agent_id,
                                message_id);
     }
 
-    return g_strdup_printf("From %s%s%s:\n\n%s",
-                           clawt_mailbox_item_get_from(item),
-                           clawt_mailbox_item_get_room(item) != NULL
-                               ? " in " : "",
-                           clawt_mailbox_item_get_room(item) != NULL
-                               ? clawt_mailbox_item_get_room(item) : "",
-                           clawt_mailbox_item_get_body(item));
+    /*
+     * The body as a delivery hands it over, not as it was stored: a
+     * composed notice keeps its own lines, and anybody else's words are
+     * escaped and, for another fleet, fenced (VENTURE #862).
+     */
+    {
+        g_autofree gchar *delivered =
+            clawt_mailbox_item_dup_delivered_body(item);
+        g_autofree gchar *body =
+            clawt_mailbox_item_get_composed(item)
+                ? g_strdup(delivered)
+                : quoted_body(clawt_mailbox_item_get_from(item), delivered);
+
+        return g_strdup_printf("From %s%s%s:\n\n%s",
+                               clawt_mailbox_item_get_from(item),
+                               clawt_mailbox_item_get_room(item) != NULL
+                                   ? " in " : "",
+                               clawt_mailbox_item_get_room(item) != NULL
+                                   ? clawt_mailbox_item_get_room(item) : "",
+                               body);
+    }
 }
 
 static gchar *
@@ -15284,6 +15466,7 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
     const gchar *tool_name;
     const gchar *repo = NULL;
     gboolean delegate_git = FALSE;
+    gboolean attaches = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
 
@@ -15315,6 +15498,16 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         delegate_git = repo != NULL && *repo != '\0';
     }
 
+    /* Files to copy are copied on a worker (VENTURE #860). */
+    if (g_strcmp0(tool_name, "clawtilla_message_user") == 0 &&
+        arguments != NULL && self->attachment_dir != NULL &&
+        json_object_has_member(arguments, "attachments")) {
+        JsonNode *files = json_object_get_member(arguments, "attachments");
+
+        attaches = JSON_NODE_HOLDS_ARRAY(files) &&
+                   json_array_get_length(json_node_get_array(files)) > 0;
+    }
+
     /*
      * A rehearsal's copy is a clone of a workspace (VENTURE #416): a
      * call that would make one, and clawtilla_rehearse, which always
@@ -15332,7 +15525,8 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
             return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
     }
 
-    if (!delegate_git &&
+    if (!delegate_git && !attaches &&
+        !office_call_defers(self, tool_name) &&
         g_strcmp0(tool_name, "clawtilla_computer_exec") != 0 &&
         !is_computer_file_tool(tool_name) &&
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
@@ -18006,6 +18200,222 @@ on_rehearse_done(const gchar *text, gboolean is_error, gpointer data)
     g_free(async);
 }
 
+/*
+ * A call answered synchronously, through @outer.  Posts made in it -- a
+ * message an action rule held until somebody said yes -- answer once
+ * they are on disk (VENTURE #361): the finish hook returns @outer when
+ * they land.
+ */
+static void
+call_now(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
+         JsonNode *request, GTask *outer)
+{
+    gpointer capture = (self->capture_begin != NULL)
+        ? self->capture_begin(self->capture_data) : NULL;
+    JsonNode *response = tools_call(self, agent_id, room_id, request, TRUE);
+
+    if (capture != NULL) {
+        gpointer held = self->capture_end(capture, NULL, self->capture_data);
+
+        self->capture_finish(held, request, response, outer,
+                             self->capture_data);
+        return;
+    }
+
+    g_task_return_pointer(outer, response, (GDestroyNotify)json_node_unref);
+    g_object_unref(outer);
+}
+
+/* clawtilla_message_user's attachments, copied on a worker (#860). */
+typedef struct {
+    ClawtMcpTools *tools;       /* owned */
+    gchar         *agent_id;
+    gchar         *room_id;
+    JsonNode      *request;     /* owned */
+    GTask         *outer;       /* owned until answered */
+    gchar         *dir;
+    gchar         *root;
+    GPtrArray     *paths;       /* gchar*, NULL for a non-string */
+    GPtrArray     *ids;         /* gchar*, what was stored */
+    gchar         *refusal;
+} AttachCall;
+
+static void
+attach_call_free(gpointer data)
+{
+    AttachCall *call = data;
+
+    g_clear_object(&call->tools);
+    g_free(call->agent_id);
+    g_free(call->room_id);
+    g_clear_pointer(&call->request, json_node_unref);
+    g_clear_object(&call->outer);
+    g_free(call->dir);
+    g_free(call->root);
+    g_clear_pointer(&call->paths, g_ptr_array_unref);
+    g_clear_pointer(&call->ids, g_ptr_array_unref);
+    g_free(call->refusal);
+    g_free(call);
+}
+
+/* Removes stored copies nothing will send. */
+static void
+attach_discard(const gchar *dir, GPtrArray *ids)
+{
+    guint i;
+
+    for (i = 0; ids != NULL && i < ids->len; i++) {
+        g_autofree gchar *path =
+            clawt_attachment_path(dir, g_ptr_array_index(ids, i));
+
+        if (path != NULL)
+            g_unlink(path);
+    }
+}
+
+static void
+attach_call_worker(GTask *task, gpointer source, gpointer data,
+                   GCancellable *cancellable)
+{
+    AttachCall *call = data;
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    for (i = 0; i < call->paths->len; i++) {
+        const gchar *path = g_ptr_array_index(call->paths, i);
+        g_autoptr(GError) error = NULL;
+        gchar *id = NULL;
+
+        if (path == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "each attachment is a path, as a string");
+        else if (call->root == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                                "you have no workspace to attach files "
+                                "from");
+        else
+            id = clawt_attachment_store_within(call->dir, call->root, path,
+                                               CLAWT_ATTACHMENT_MAX_BYTES,
+                                               &error);
+
+        if (id == NULL) {
+            call->refusal = g_strdup_printf("Nothing was sent: %s",
+                                            error->message);
+            attach_discard(call->dir, call->ids);
+            g_ptr_array_set_size(call->ids, 0);
+            break;
+        }
+
+        g_ptr_array_add(call->ids, id);
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Back on the main context: the call runs with its files already kept. */
+static void
+on_attach_call_done(GObject *source, GAsyncResult *result,
+                    gpointer user_data)
+{
+    AttachCall *call = g_task_get_task_data(G_TASK(result));
+    ClawtMcpTools *self = call->tools;
+    GTask *outer = g_steal_pointer(&call->outer);
+
+    (void)source;
+    (void)user_data;
+
+    if (call->refusal != NULL) {
+        JsonObject *root = json_node_get_object(call->request);
+        JsonNode *request_id = json_object_has_member(root, "id")
+            ? json_object_get_member(root, "id") : NULL;
+
+        g_task_return_pointer(outer,
+                              make_response(request_id, call->refusal, TRUE),
+                              (GDestroyNotify)json_node_unref);
+        g_object_unref(outer);
+        return;
+    }
+
+    /*
+     * Handed to the one synchronous call that follows and taken back
+     * straight after: a refusal inside it (a peer's turn, no way to
+     * reach the operator) leaves copies nothing sent, removed here.
+     */
+    self->prestored_attachments = call->ids;
+    self->prestored_used = FALSE;
+    call_now(self, call->agent_id, call->room_id, call->request, outer);
+    if (!self->prestored_used)
+        attach_discard(call->dir, call->ids);
+    self->prestored_attachments = NULL;
+    self->prestored_used = FALSE;
+}
+
+/*
+ * Starts the worker when the call names attachments and may be made;
+ * FALSE leaves the call to the ordinary path, which refuses whatever is
+ * refused there with its own words.
+ */
+static gboolean
+attach_call_start(ClawtMcpTools *self, const gchar *agent_id,
+                  const gchar *room_id, JsonNode *request,
+                  JsonObject *arguments, GTask *outer)
+{
+    JsonNode *node;
+    JsonArray *files;
+    AttachCall *call;
+    GTask *task;
+    guint i;
+
+    if (arguments == NULL || self->attachment_dir == NULL ||
+        !json_object_has_member(arguments, "attachments") ||
+        !clawt_mcp_tools_is_permitted(self, agent_id,
+                                      "clawtilla_message_user"))
+        return FALSE;
+
+    node = json_object_get_member(arguments, "attachments");
+    if (!JSON_NODE_HOLDS_ARRAY(node))
+        return FALSE;
+
+    files = json_node_get_array(node);
+    if (json_array_get_length(files) == 0)
+        return FALSE;
+
+    call = g_new0(AttachCall, 1);
+    call->tools = g_object_ref(self);
+    call->agent_id = g_strdup(agent_id);
+    call->room_id = g_strdup(room_id);
+    call->request = json_node_ref(request);
+    call->outer = outer;
+    call->dir = g_strdup(self->attachment_dir);
+    call->root = attachment_root_for(self, agent_id);
+    call->paths = g_ptr_array_new_with_free_func(g_free);
+    call->ids = g_ptr_array_new_with_free_func(g_free);
+
+    for (i = 0; i < json_array_get_length(files); i++) {
+        JsonNode *element = json_array_get_element(files, i);
+
+        g_ptr_array_add(call->paths, JSON_NODE_HOLDS_VALUE(element)
+            ? g_strdup(json_node_get_string(element)) : NULL);
+    }
+
+    /* Pushed around g_task_new(), which captures the answer's context. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_attach_call_done, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_source_tag(task, attach_call_start);
+    g_task_set_task_data(task, call, attach_call_free);
+    g_task_run_in_thread(task, attach_call_worker);
+    g_object_unref(task);
+
+    return TRUE;
+}
+
 static void
 call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
                     const gchar *room_id, JsonNode *request, GTask *outer)
@@ -18053,6 +18463,18 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
 
     if (g_str_has_prefix(tool != NULL ? tool : "", "clawtilla_inbox_")) {
         inbox_call_start(self, agent_id, tool, arguments, request_id, outer);
+        return;
+    }
+
+    /* An office import's file work, off the loop (VENTURE #906). */
+    if (office_call_defers(self, tool)) {
+        MediaAsync *office = g_new0(MediaAsync, 1);
+
+        office->outer = outer;
+        office->request_id = (request_id != NULL) ? json_node_ref(request_id)
+                                                  : NULL;
+        self->office_async(agent_id, tool, arguments, on_media_answered,
+                           office, self->office_data);
         return;
     }
 
@@ -18142,28 +18564,18 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    /*
+     * Attachments are copied on a worker first (VENTURE #860): a big
+     * file copied inside tools_call held the daemon's loop for the whole
+     * copy.  The call itself then runs as any other, below.
+     */
+    if (g_strcmp0(tool, "clawtilla_message_user") == 0 &&
+        attach_call_start(self, agent_id, room_id, request, arguments,
+                          outer))
+        return;
+
     if (g_strcmp0(tool, "clawtilla_computer_exec") != 0) {
-        gpointer capture = (self->capture_begin != NULL)
-            ? self->capture_begin(self->capture_data) : NULL;
-        JsonNode *response = tools_call(self, agent_id, room_id, request, TRUE);
-
-        /*
-         * Posts made just now -- a message an action rule held until
-         * somebody said yes -- answer once they are on disk (VENTURE
-         * #361): the finish hook returns @outer when they land.
-         */
-        if (capture != NULL) {
-            gpointer held = self->capture_end(capture, NULL,
-                                              self->capture_data);
-
-            self->capture_finish(held, request, response, outer,
-                                 self->capture_data);
-            return;
-        }
-
-        g_task_return_pointer(outer, response,
-                              (GDestroyNotify)json_node_unref);
-        g_object_unref(outer);
+        call_now(self, agent_id, room_id, request, outer);
         return;
     }
 

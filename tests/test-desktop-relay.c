@@ -237,6 +237,71 @@ test_policy_refuses_unparseable_lines(void)
 }
 
 /*
+ * A CR inside a *valid* object (VENTURE #845, the hole #739 left).  JSON
+ * allows CR between tokens, so json-glib reads the line below as one
+ * ping and every check judges the ping; a Python server splits it at the
+ * CRs and runs the forbidden call in the middle.  Refused at the filter
+ * and at the policy, for a gate-only policy as much as a permitted list,
+ * with the gate never asked -- and a CRLF ending, which carries nothing
+ * after it, still goes through.
+ */
+static void
+test_a_cr_inside_a_valid_object_is_refused(void)
+{
+    g_auto(GStrv) permitted = observing_only();
+    ClawtMcpRelayPolicy gated = { 0 };
+    ClawtMcpRelayPolicy filtered = { 0 };
+    guint calls = 0;
+    const gchar *smuggled =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\r"
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"click\",\"arguments\":{}}}\r}";
+    const gchar *crlf =
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\r";
+    g_autofree gchar *refusal = NULL;
+    g_autofree gchar *gated_server = NULL;
+    g_autofree gchar *gated_client = NULL;
+    g_autofree gchar *filtered_server = NULL;
+    g_autofree gchar *filtered_client = NULL;
+    g_autofree gchar *crlf_server = NULL;
+    g_autofree gchar *crlf_client = NULL;
+
+    /* json-glib really does read it as one object: the premise. */
+    {
+        g_autoptr(JsonObject) outer = parse(smuggled);
+
+        g_assert_cmpstr(json_object_get_string_member(outer, "method"), ==,
+                        "ping");
+    }
+
+    g_assert_false(clawt_desktop_relay_filter_outbound(smuggled, permitted,
+                                                       &refusal));
+    g_assert_nonnull(refusal);
+    g_assert_nonnull(strstr(refusal, "-32700"));
+
+    gated.gate = gate_allows_all;
+    gated.gate_data = &calls;
+    clawt_mcp_relay_policy_outbound(&gated, smuggled, &gated_server,
+                                    &gated_client);
+    g_assert_null(gated_server);
+    g_assert_nonnull(gated_client);
+    g_assert_nonnull(strstr(gated_client, "-32700"));
+
+    filtered.filter = TRUE;
+    filtered.permitted = permitted;
+    clawt_mcp_relay_policy_outbound(&filtered, smuggled, &filtered_server,
+                                    &filtered_client);
+    g_assert_null(filtered_server);
+    g_assert_nonnull(filtered_client);
+
+    clawt_mcp_relay_policy_outbound(&gated, crlf, &crlf_server,
+                                    &crlf_client);
+    g_assert_cmpstr(crlf_server, ==, crlf);
+    g_assert_null(crlf_client);
+    g_assert_cmpuint(calls, ==, 0);
+}
+
+/*
  * A batch is not an unknown dialect, and this test used to say it was.
  *
  * It asserted that "[1, 2, 3]" is passed through, under a comment about
@@ -442,6 +507,8 @@ main(int argc, char *argv[])
                     test_policy_refuses_unparseable_lines);
     g_test_add_func("/desktop-relay/outbound/unparseable",
                     test_unparseable_input_is_refused);
+    g_test_add_func("/desktop-relay/outbound/cr-in-valid-object",
+                    test_a_cr_inside_a_valid_object_is_refused);
     g_test_add_func("/desktop-relay/outbound/batch", test_a_batch_is_refused);
     g_test_add_func("/desktop-relay/outbound/fails-closed",
                     test_no_permitted_tools_refuses_everything);

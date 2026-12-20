@@ -17,6 +17,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #ifdef CLAWT_HAVE_POPPLER
 #include <poppler.h>
@@ -101,6 +105,171 @@ clawt_attachment_store(const gchar *dir, const gchar *path, GError **error)
         return NULL;
 
     return g_steal_pointer(&id);
+}
+
+/* What every refusal of a path says, so none says more than another. */
+static void
+set_not_in_root(GError **error, const gchar *path, const gchar *root)
+{
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                "%s is not a file in your workspace (%s); attach only files "
+                "under it", path, root);
+}
+
+gchar *
+clawt_attachment_store_within(const gchar  *dir,
+                              const gchar  *root,
+                              const gchar  *path,
+                              gsize         max_bytes,
+                              GError      **error)
+{
+    g_autofree gchar *real_root = NULL;
+    g_autofree gchar *lexical_root = NULL;
+    g_autofree gchar *joined = NULL;
+    g_autofree gchar *lexical = NULL;
+    g_autofree gchar *real = NULL;
+    g_autofree gchar *opened = NULL;
+    g_autofree gchar *proc = NULL;
+    g_autofree gchar *random = NULL;
+    g_autofree gchar *name = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *target = NULL;
+    g_autofree gchar *buffer = NULL;
+    struct stat st;
+    gsize copied = 0;
+    gint in = -1;
+    gint out = -1;
+
+    g_return_val_if_fail(dir != NULL, NULL);
+    g_return_val_if_fail(root != NULL, NULL);
+    g_return_val_if_fail(path != NULL, NULL);
+
+    real_root = realpath(root, NULL);
+    if (real_root == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "your workspace %s is not there", root);
+        return NULL;
+    }
+
+    /*
+     * Judged three times: the spelling, before anything is touched, so
+     * a path outside is refused without asking the filesystem whether
+     * it exists; the canonical path, with every link resolved, so a link
+     * in the workspace cannot lead out; and the descriptor actually
+     * opened, so a directory swapped for a link between the two cannot
+     * either.
+     */
+    joined = g_path_is_absolute(path) ? g_strdup(path)
+                                      : g_build_filename(real_root, path,
+                                                         NULL);
+    lexical = g_canonicalize_filename(joined, NULL);
+    lexical_root = g_canonicalize_filename(root, NULL);
+    if (!clawt_path_is_within(lexical, real_root) &&
+        !clawt_path_is_within(lexical, lexical_root)) {
+        set_not_in_root(error, path, root);
+        return NULL;
+    }
+
+    real = realpath(joined, NULL);
+    if (real == NULL || !clawt_path_is_within(real, real_root)) {
+        set_not_in_root(error, path, root);
+        return NULL;
+    }
+
+    in = open(real, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (in < 0) {
+        set_not_in_root(error, path, root);
+        return NULL;
+    }
+
+    proc = g_strdup_printf("/proc/self/fd/%d", in);
+    opened = g_file_read_link(proc, NULL);
+    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || opened == NULL ||
+        !clawt_path_is_within(opened, real_root)) {
+        close(in);
+        set_not_in_root(error, path, root);
+        return NULL;
+    }
+
+    if ((guint64)st.st_size > (guint64)max_bytes) {
+        close(in);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is %" G_GUINT64_FORMAT " bytes, over the %"
+                    G_GSIZE_FORMAT " an attachment may be", path,
+                    (guint64)st.st_size, max_bytes);
+        return NULL;
+    }
+
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        close(in);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s", dir);
+        return NULL;
+    }
+
+    random = clawt_generate_id(NULL);
+    name = safe_name(path);
+    id = g_strdup_printf("%s-%s", random, name);
+    target = g_build_filename(dir, id, NULL);
+
+    out = open(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+               0600);
+    if (out < 0) {
+        gint saved = errno;
+
+        close(in);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s: %s", target, g_strerror(saved));
+        return NULL;
+    }
+
+    /* Copied from the descriptor that was checked, and no further than the cap. */
+    buffer = g_malloc(64 * 1024);
+    for (;;) {
+        gssize got = read(in, buffer, 64 * 1024);
+        gssize off = 0;
+
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0) {
+            if (got == 0)
+                break;
+            goto failed;
+        }
+
+        copied += (gsize)got;
+        if (copied > max_bytes)
+            goto failed;
+
+        while (off < got) {
+            gssize put = write(out, buffer + off, (gsize)(got - off));
+
+            if (put < 0 && errno == EINTR)
+                continue;
+            if (put <= 0)
+                goto failed;
+            off += put;
+        }
+    }
+
+    close(in);
+    if (close(out) != 0) {
+        g_unlink(target);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not write %s", target);
+        return NULL;
+    }
+
+    return g_steal_pointer(&id);
+
+failed:
+    close(in);
+    close(out);
+    g_unlink(target);
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                "%s could not be copied whole (it changed, or grew past %"
+                G_GSIZE_FORMAT " bytes)", path, max_bytes);
+    return NULL;
 }
 
 /* The character set an id is made of, checked rather than trusted. */

@@ -72,7 +72,7 @@ Pack fields: `id`, `name`, `summary`, `category`, `auth` (`none|device|pkce|api_
 
 ## Action rules and approval cards
 
-Every connector call goes through `policy.check` from the relay (stdio relay and HTTP bridge share `ClawtMcpRelayPolicy`). Under any policy the relay refuses a JSON-RPC batch and any line that is not one readable JSON object (parse error -32700, null id; a blank line is dropped) -- an MCP client sending one request per line never sees this (VENTURE #739). Rules name the `.mcp.json` entry, `clawtilla-<name>`:
+Every connector call goes through `policy.check` from the relay (stdio relay and HTTP bridge share `ClawtMcpRelayPolicy`); only a daemon the relay cannot connect to lets the call through -- any error reply (an AUTH for a room the agent left included) or a reply without `allowed` refuses (VENTURE #861). Under any policy the relay refuses a JSON-RPC batch and any line that is not one readable JSON object (parse error -32700, null id; a blank line is dropped), and any line carrying a raw CR or other control byte except tab, even a parseable one -- a CR between JSON tokens is a line break to a Python server (VENTURE #739, #845; a trailing CR from CRLF is fine). An MCP client sending one request per line never sees this. Rules name the `.mcp.json` entry, `clawtilla-<name>`:
 
 ```yaml
 agents:
@@ -93,7 +93,7 @@ clawtilla integration set forge directory=always
 
 ## Result budgets
 
-`connectors.max_result_bytes` (65536) fleet default; `integrations.max_result_bytes` per connector (-1 = fleet's, 0 = none; values under 1024 read as 1024). An over-budget result is trimmed structurally (JSON stays valid, UTF-8 safe), framed by `[clawtilla] TRIMMED` / `END OF TRIMMED RESULT` notes, and held whole at `<state_dir>/agents/<id>/mcp-results/<result_id>.json` (a day, 64 per agent, only that agent can read). The agent reads the rest with `clawtilla_mcp_result_query` (`result_id`, `path`, `search`, `offset`, `limit`) rather than calling the tool again. Hard ceiling 64 MiB per message whatever the budget.
+`connectors.max_result_bytes` (65536) fleet default; `integrations.max_result_bytes` per connector (-1 = fleet's, 0 = none; values under 1024 read as 1024). An over-budget result is trimmed structurally (JSON stays valid, UTF-8 safe), framed by `[clawtilla] TRIMMED` / `END OF TRIMMED RESULT` notes, and held whole at `<state_dir>/agents/<id>/mcp-results/<result_id>.json` (a day, 64 per agent, only that agent can read; a symlink, hard link or FIFO planted under a result's name is "no held result" -- the file is opened O_NOFOLLOW, VENTURE #847). The agent reads the rest with `clawtilla_mcp_result_query` (`result_id`, `path`, `search`, `offset`, `limit`) rather than calling the tool again. Hard ceiling 64 MiB per message whatever the budget.
 
 ## MCP apps
 

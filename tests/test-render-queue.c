@@ -828,6 +828,92 @@ test_start_waits_for_its_render(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A start whose render was skipped -- the agent is being renamed -- is
+ * refused, not launched against files that were never written (VENTURE
+ * #906).  start_agent_on_rendered() refused for a purge and nothing
+ * else, and a skipped render runs @done with no failure in it.  Both
+ * start paths: the blocking one and the background one.
+ */
+typedef struct {
+    gboolean  done;
+    GError   *error;
+} StartThen;
+
+static void
+on_start_then(ClawtDaemon *daemon, const gchar *agent_id,
+              const GError *error, gpointer data)
+{
+    StartThen *then = data;
+
+    (void)daemon;
+    (void)agent_id;
+    then->done = TRUE;
+    then->error = (error != NULL) ? g_error_copy(error) : NULL;
+}
+
+static void
+test_a_start_on_a_renaming_agent_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
+                                                "fake-libreclaw", NULL);
+    g_autofree gchar *agents = NULL;
+    g_autoptr(GError) error = NULL;
+    StartThen then = { FALSE, NULL };
+    ClawtAgent *agent;
+    gint64 deadline;
+
+    agents = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: worker\n"
+        "    enabled: true\n"
+        "    runtime:\n"
+        "      autostart: false\n"
+        "      restart: never\n"
+        "    computer:\n"
+        "      type: none\n",
+        binary);
+
+    fixture_setup(&fixture, agents);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    settle(&fixture);
+
+    if (fixture.daemon->renaming == NULL)
+        fixture.daemon->renaming = g_hash_table_new_full(g_str_hash,
+                                                         g_str_equal,
+                                                         g_free, NULL);
+    g_hash_table_add(fixture.daemon->renaming, g_strdup("worker"));
+
+    g_assert_false(clawt_daemon_start_agent(fixture.daemon, "worker",
+                                            &error));
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+
+    clawt_daemon_start_agent_then(fixture.daemon, "worker", on_start_then,
+                                  &then, NULL);
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (!then.done) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(5000);
+    }
+    g_assert_nonnull(then.error);
+    g_clear_error(&then.error);
+
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "worker");
+    g_assert_cmpint(clawt_agent_get_state(agent), !=,
+                    CLAWT_AGENT_STATE_RUNNING);
+    g_assert_cmpint(clawt_agent_get_state(agent), !=,
+                    CLAWT_AGENT_STATE_STARTING);
+
+    g_hash_table_remove(fixture.daemon->renaming, "worker");
+    fixture_teardown(&fixture);
+}
+
 /* ── Two quick changes, one write ────────────────────────────────── */
 
 static void
@@ -1279,6 +1365,8 @@ on_inline_done(ClawtDaemon *daemon, const gchar *agent_id,
     (void)daemon;
     (void)agent_id;
     g_assert_true(outcome->failures == NULL || outcome->failures->len == 0);
+    /* And it says it was skipped, which "no failures" alone does not. */
+    g_assert_true(outcome->skipped);
     (*(guint *)data)++;
 }
 
@@ -1468,6 +1556,8 @@ main(int argc, char *argv[])
                     test_a_purging_agent_lets_the_pass_settle);
     g_test_add_func("/render-queue/renaming-agent-released-once",
                     test_a_renaming_agent_is_released_once);
+    g_test_add_func("/render-queue/start-on-a-renaming-agent-is-refused",
+                    test_a_start_on_a_renaming_agent_is_refused);
     g_test_add_func("/render-queue/skipped-inline-plan-answers",
                     test_a_skipped_inline_plan_still_answers);
     g_test_add_func("/render-queue/fleet-render-keeps-the-loop-turning",

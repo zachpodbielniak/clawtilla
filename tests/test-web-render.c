@@ -2334,6 +2334,30 @@ test_the_page_script_moves_faces(void)
     g_assert_nonnull(strstr(html, ".face-shuffle"));
 }
 
+/*
+ * A composer post past the server's body cap is refused in the page,
+ * before anything is sent, and the cap is above what the composer lets
+ * through one file at a time (VENTURE #906).  htmx-glib's own 64 MiB
+ * default was below three files of 25 MB each, and refused them with a
+ * bare 413 that lost the typed text too.
+ */
+static void
+test_the_composer_stays_under_the_body_cap(void)
+{
+    g_autoptr(HtmxDiv) body = htmx_div_new();
+    g_autofree gchar *html = clawt_web_page(NULL, "alpha", CLAWT_PAGE_CHAT,
+                                            HTMX_ELEMENT(body), NULL);
+    g_autofree gchar *cap = g_strdup_printf("t+65536<=%u",
+                                            (guint)CLAWT_WEB_COMPOSER_MAX_BODY);
+
+    g_assert_cmpuint((guint64)CLAWT_WEB_COMPOSER_MAX_BODY, >,
+                     HTMX_CONFIG_DEFAULT_MAX_BODY_SIZE);
+    g_assert_cmpuint((guint64)CLAWT_WEB_COMPOSER_MAX_BODY, >=,
+                     (guint64)CLAWT_WEB_ATTACHMENT_MAX * 4);
+    g_assert_nonnull(strstr(html, "addEventListener('htmx:beforeRequest'"));
+    g_assert_nonnull(strstr(html, cap));
+}
+
 /* ── Descriptions in the agent list ────────────────────────────── */
 
 /*
@@ -3569,6 +3593,8 @@ main(int argc, char *argv[])
     g_test_add_func("/web/face/picker-is-a-form",
                     test_the_face_picker_is_a_form);
     g_test_add_func("/web/face/page-script", test_the_page_script_moves_faces);
+    g_test_add_func("/web/composer/stays-under-the-body-cap",
+                    test_the_composer_stays_under_the_body_cap);
     g_test_add_func("/web/face/form-writes-only-changes",
                     test_the_face_form_writes_only_changes);
     g_test_add_func("/web/no-cookie-shows-descriptions",

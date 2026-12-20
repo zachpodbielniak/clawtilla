@@ -87,7 +87,7 @@ One `clawtilla_delegate` with `candidates: [{agent_id, model?}]` or `n` plus `ag
 
 ## Checkouts (`repo`, since 0.39.0)
 
-- `clawtilla task create --agent builder --repo ~/src/shop [--base REF] "..."`; delegate `repo` (absolute host path) and `base`; routines/triggers `worktree: true`.
+- `clawtilla task create --agent builder --repo ~/src/shop [--base REF] "..."`; delegate `repo` (absolute host path, never inside an agent's workspace or the state dir -- refused, VENTURE #846) and `base`; routines/triggers `worktree: true`.
 - Checkout at `<workspace>/tasks/<task-without-task->` on branch `clawtilla/<task>`, base pinned to a commit. `git worktree` for unconfined host agents; hard-linked clone for bwrap/container/VM/distrobox. Refused for ssh hosts and remote podman connections, a bad path/base, an existing destination, or a backlog task with no assignee.
 - `clawtilla task diff <id>` (committed + uncommitted + untracked names; 512 KiB cap); still works from the branch after removal.
 - `clawtilla task checkout-remove <id> [--force]` (refused while pending/running or dirty without `--force`; branch always kept). A git failure is refused as "could not tell whether ... is clean (<error>)", not as changes (0.89.0: the dirty check used to fail on every checkout because the confined git could not read `~/.config/git/ignore`). Auto-removed `orchestration.checkout_keep_days` (14) after finishing if clean, its submodules released first.

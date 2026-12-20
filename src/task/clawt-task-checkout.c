@@ -59,11 +59,14 @@ clawt_task_checkout_branch_for(
  * every command, and a reading one does not read the system
  * configuration either.
  *
- * The rest (CHECKOUT_PLAIN) run in the operator's repository -- finding
- * it, `worktree add`, the fetch back, removal -- or in a clone before the
- * agent has touched it, and keep the operator's configuration and hooks:
- * a post-checkout hook runs for a task's worktree as it would for the
- * operator's own (docs/security.org, "Task checkouts").
+ * The rest (CHECKOUT_PLAIN) run in the repository the checkout was asked
+ * of -- finding it, `worktree add`, the fetch back, removal -- or in a
+ * clone before the agent has touched it.  They keep the system and global
+ * configuration and are not confined, since `worktree add` writes to the
+ * repository, but they get the same overrides (VENTURE #846): that
+ * repository is named by whoever asked, an agent included, so no hook,
+ * fsmonitor or repository-defined filter of it runs as the daemon
+ * (docs/security.org, "Task checkouts").
  */
 static const gchar *const HARDENED_CONFIG[] = {
 	"core.fsmonitor",    "false",
@@ -490,16 +493,38 @@ prepare_git(
 
 	launcher = base_launcher(flags, how != CHECKOUT_PLAIN);
 
-	if (how != CHECKOUT_PLAIN) {
-		for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
-			g_ptr_array_add(config, g_strdup(HARDENED_CONFIG[i]));
-	}
+	/*
+	 * Every run, a plain one too (VENTURE #846): the repository a plain
+	 * run works in is named by whoever asked for the checkout, and
+	 * clawtilla_delegate lets an agent name any directory -- one in its
+	 * own workspace, whose .git/hooks/post-checkout, core.fsmonitor and
+	 * filter.*.smudge it wrote.  `git worktree add` ran them as the
+	 * daemon, outside the agent's box and its egress gate.  So no hook,
+	 * no fsmonitor and no filter the repository defines runs from here;
+	 * the operator's global filters (git-lfs) still do.
+	 */
+	for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
+		g_ptr_array_add(config, g_strdup(HARDENED_CONFIG[i]));
 
-	if (how != CHECKOUT_PLAIN) {
+	{
 		g_autoptr(GPtrArray) filters = checkout_filters(directory,
 			deadline);
 		static const gchar *const parts[] = { "clean", "smudge",
 		                                      "process", NULL };
+
+		for (i = 0; i < filters->len; i++) {
+			guint j;
+
+			for (j = 0; parts[j] != NULL; j++) {
+				g_ptr_array_add(config, g_strdup_printf("filter.%s.%s",
+					(const gchar *)g_ptr_array_index(filters, i),
+					parts[j]));
+				g_ptr_array_add(config, g_strdup(""));
+			}
+		}
+	}
+
+	if (how != CHECKOUT_PLAIN) {
 		/*
 		 * The operator's excludes and attributes (operator_git_file()).
 		 * A changing run -- `git clean -X` -- does not take the
@@ -525,17 +550,6 @@ prepare_git(
 			reads[n++] = excludes;
 		if (attributes != NULL)
 			reads[n++] = attributes;
-
-		for (i = 0; i < filters->len; i++) {
-			guint j;
-
-			for (j = 0; parts[j] != NULL; j++) {
-				g_ptr_array_add(config, g_strdup_printf("filter.%s.%s",
-					(const gchar *)g_ptr_array_index(filters, i),
-					parts[j]));
-				g_ptr_array_add(config, g_strdup(""));
-			}
-		}
 
 		*out_confine = checkout_confine(directory,
 		                                (const gchar * const *)reads,
@@ -2180,6 +2194,52 @@ clawt_task_checkout_root_for(
 	                           : NULL;
 }
 
+/*
+ * Whose writable ground @repository is on, or %NULL (VENTURE #846): the
+ * daemon's state directory or an agent's workspace, said in words for
+ * the refusal.  A repository there is one an agent can write -- its
+ * .git/config, its hooks, its objects -- so it is not one to make a
+ * checkout of for somebody else, however hardened the git that does it.
+ * Canonical paths, so a link out of a workspace is judged by where it
+ * leads.
+ */
+static gchar *
+repository_is_agents(
+	ClawtConfig *fleet,
+	const gchar *repository
+){
+	g_autofree gchar *real = realpath(repository, NULL);
+	g_autofree gchar *state = NULL;
+	GPtrArray *agents;
+	guint i;
+
+	if (real == NULL || fleet == NULL)
+		return NULL;
+
+	state = clawt_config_get_path_value(fleet, "daemon.state_dir");
+	if (state != NULL) {
+		g_autofree gchar *real_state = realpath(state, NULL);
+
+		if (real_state != NULL && clawt_path_is_within(real, real_state))
+			return g_strdup("the daemon's state directory");
+	}
+
+	agents = clawt_config_get_agents(fleet);
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+		g_autofree gchar *workspace = clawt_agent_config_get_workspace(agent);
+		g_autofree gchar *real_workspace = (workspace != NULL)
+			? realpath(workspace, NULL) : NULL;
+
+		if (real_workspace != NULL &&
+		    clawt_path_is_within(real, real_workspace))
+			return g_strdup_printf("%s's workspace",
+			                       clawt_agent_config_get_id(agent));
+	}
+
+	return NULL;
+}
+
 gboolean
 clawt_task_checkout_open(
 	ClawtTask         *task,
@@ -2217,6 +2277,20 @@ clawt_task_checkout_open(
 		            "%s is not a directory on this machine; name the "
 		            "repository by its absolute host path", repository);
 		return FALSE;
+	}
+
+	{
+		g_autofree gchar *whose = repository_is_agents(
+			clawt_agent_config_get_config(assignee), expanded);
+
+		if (whose != NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+			            "%s is in %s, which an agent can write; a task's "
+			            "checkout is made only from a repository outside "
+			            "every agent's workspace and the daemon's state",
+			            repository, whose);
+			return FALSE;
+		}
 	}
 
 	mode = clawt_task_checkout_mode_for(assignee, error);

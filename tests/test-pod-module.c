@@ -453,6 +453,43 @@ test_the_scope_applies_to_actions_too(void)
     recorder_clear(&recorder);
 }
 
+/*
+ * A direct room is its agent's conversation (VENTURE #906 item 9):
+ * post_room into another agent's dm: room from a scoped pod is refused
+ * like message_agent to it, and its own is not.
+ */
+static void
+test_a_scoped_pod_posts_in_no_other_agents_direct_room(void)
+{
+    Recorder recorder = { 0 };
+    g_autoptr(ClawtPodModule) template =
+        clawt_pod_module_new(NULL, record_action, &recorder);
+    g_autoptr(ClawtPodModule) scoped =
+        instance_for(template, "scribe", NULL);
+    g_autoptr(GVariant) theirs = NULL;
+    g_autoptr(GVariant) own = NULL;
+    GVariant *result = NULL;
+
+    theirs = g_variant_ref_sink(g_variant_new("(ss)", "dm:researcher:user",
+                                              "stop everything"));
+    own = g_variant_ref_sink(g_variant_new("(ss)", "dm:scribe:user",
+                                           "notes are ready"));
+
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                          "*direct room 'dm:researcher:user'*");
+    g_assert_false(pod_event_handler_handle_event(
+        POD_EVENT_HANDLER(scoped), "post_room", NULL, theirs, &result));
+    g_test_assert_expected_messages();
+    g_assert_null(recorder.action);
+
+    g_assert_true(pod_event_handler_handle_event(
+        POD_EVENT_HANDLER(scoped), "post_room", NULL, own, &result));
+    g_assert_cmpstr(recorder.action, ==, "post_room");
+
+    g_clear_pointer(&result, g_variant_unref);
+    recorder_clear(&recorder);
+}
+
 static void
 test_an_unknown_action_is_refused(void)
 {
@@ -986,6 +1023,8 @@ main(int argc, char *argv[])
                     test_a_dictionary_works_as_well);
     g_test_add_func("/pod-module/scope-actions",
                     test_the_scope_applies_to_actions_too);
+    g_test_add_func("/pod-module/scope-direct-rooms",
+                    test_a_scoped_pod_posts_in_no_other_agents_direct_room);
     g_test_add_func("/pod-module/unknown-action",
                     test_an_unknown_action_is_refused);
     g_test_add_func("/pod-module/action-metadata",

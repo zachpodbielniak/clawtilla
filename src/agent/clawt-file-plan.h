@@ -99,6 +99,8 @@ typedef struct {
  * @token: (nullable): the link token a token op found or created, owned;
  *   read on the worker so the daemon can check agents against memory
  *   (VENTURE #421).  Zeroed when cleared.
+ * @skipped: the plan was not applied at all -- its agent was being
+ *   renamed or removed -- so nothing it names was written (VENTURE #906)
  *
  * What applying a plan did.
  */
@@ -109,6 +111,7 @@ typedef struct {
     guint              writes;
     GHashTable        *present;
     gchar             *token;
+    gboolean           skipped;
 } ClawtFilePlanOutcome;
 
 /**

@@ -273,25 +273,13 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
     }
 
     /*
-     * A string the YAML config would read back as null is refused here,
-     * while somebody is looking at what they sent: saved, it would come
-     * back as nothing and the leaf would stop being the one they wrote.
-     * Every other string survives, quoted where it has to be
-     * (clawt_config_yaml_from_json()).
+     * Every string in `when` survives the save and a reload, an empty
+     * one, ~ and null included: clawt_config_yaml_from_json() quotes
+     * whatever YAML would otherwise read as something else, and a quoted
+     * scalar is the string it spells.  The three used to be refused here
+     * on the claim that no quoting kept them, which yaml-glib had stopped
+     * making true (VENTURE #906 item 13).
      */
-    if (json_object_has_member(payload, "when")) {
-        g_autofree gchar *refusal = clawt_config_yaml_json_refusal(
-            json_object_get_member(payload, "when"), "when");
-
-        if (refusal != NULL) {
-            if (adding)
-                clawt_config_remove_routine(self->config, id);
-
-            g_set_error_literal(error, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT, refusal);
-            return FALSE;
-        }
-    }
 
     entries = clawt_config_schema_get(&n_entries);
 

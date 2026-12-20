@@ -149,6 +149,6 @@ clawtilla fleet import ~/fleet-pack [--skip KIND:ID] [--replace KIND:ID] [--rena
 ## Other surfaces worth knowing
 
 - Inbound triggers are off unless `daemon.webhook_enabled`; the receiver (`daemon.webhook_port` 8788) binds loopback plus tailnet, authenticates over raw bytes in constant time before buffering, and fences payloads (routines-and-triggers.md).
-- Task checkouts (`repo`, `worktree: true`) clone as the daemon's user into the assignee's workspace: delegation can bring any readable repo inside a confined box. clawtilla never pushes.
+- Task checkouts (`repo`, `worktree: true`) clone as the daemon's user into the assignee's workspace: delegation can bring any readable repo inside a confined box. clawtilla never pushes. The daemon's git runs none of the repository's hooks, `core.fsmonitor` or repository-defined filters (global filters such as git-lfs still run), and a repo inside any agent's workspace or the state dir is refused `PERMISSION_DENIED` (VENTURE #846) -- so a repo's own `post-checkout` hook no longer runs for a task worktree.
 - Imported skills land disabled; expanding a `/command` never runs anything (skills-and-teach.md).
 - Plugins load in-process: only install ones you trust (plugins.md).

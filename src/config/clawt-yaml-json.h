@@ -47,21 +47,6 @@ YamlNode *clawt_config_yaml_from_json(JsonNode *node);
  */
 JsonNode *clawt_config_json_from_yaml(YamlNode *node);
 
-/**
- * clawt_config_yaml_json_refusal: (skip)
- * @node: a JSON value about to be written to the YAML config
- * @path: the name to report it under, such as `when`
- *
- * Says which string inside @node the YAML config cannot keep.  The
- * parser reads an empty string, `~` and `null` (in any case) as null
- * however they are quoted, so a string like that would not come back.
- *
- * Returns: (transfer full) (nullable): the refusal, naming the field's
- *   path, or %NULL when everything round-trips
- */
-gchar *clawt_config_yaml_json_refusal(JsonNode    *node,
-                                      const gchar *path);
-
 G_END_DECLS
 
 #endif /* CLAWT_YAML_JSON_H */

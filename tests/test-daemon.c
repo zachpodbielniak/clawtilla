@@ -3696,6 +3696,83 @@ test_a_pod_remembers_in_the_category_it_named(void)
 }
 
 /*
+ * post_room names a room, not an agent (VENTURE #906 item 9).  The
+ * router resolves an agent id as well, so a pod scoped to scribe
+ * messaged researcher as the operator through post_room(room:
+ * "researcher") while message_agent to it was refused.  The positive
+ * control is the in-scope message, which says the pod ran at all.
+ */
+static void
+count_agent_not_room_warnings(const gchar *domain, GLogLevelFlags level,
+                              const gchar *message, gpointer user_data)
+{
+    guint *seen = user_data;
+
+    (void)domain;
+    (void)level;
+
+    if (message != NULL && strstr(message, "is an agent, not a room") != NULL)
+        (*seen)++;
+}
+
+static void
+test_a_pod_posts_in_rooms_not_to_agents(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgentManager *agents;
+    g_autofree gchar *pods = NULL;
+    g_autofree gchar *pod_file = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) researcher_items = NULL;
+    ClawtMailbox *scribe_box;
+    GLogLevelFlags was_fatal;
+    guint handler;
+    guint warned = 0;
+    gint64 deadline;
+
+    fixture_setup(&fixture, "agents:\n  - id: scribe\n  - id: researcher\n");
+
+    pods = g_build_filename(fixture.dir, "pods", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(pods, 0700), ==, 0);
+    pod_file = g_build_filename(pods, "reach.pod", NULL);
+    g_file_set_contents(
+        pod_file,
+        "pod scribe = clawtilla->new(\"scribe\");\n"
+        "scribe->on_daemon_started => clawtilla->message_agent("
+        "agent: \"scribe\", body: \"in scope\");\n"
+        "scribe->on_daemon_started => clawtilla->post_room("
+        "room: \"researcher\", body: \"stop everything\");\n", -1, &error);
+    g_assert_no_error(error);
+
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla",
+                                G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+                                G_LOG_FLAG_RECURSION,
+                                count_agent_not_room_warnings, &warned);
+
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    agents = clawt_daemon_get_agents(fixture.daemon);
+    scribe_box = clawt_agent_get_mailbox(clawt_agent_manager_get(agents,
+                                                                 "scribe"));
+
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while ((clawt_mailbox_depth(scribe_box) == 0 || warned == 0) &&
+           g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture.context, FALSE);
+
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+
+    g_assert_cmpuint(clawt_mailbox_depth(scribe_box), ==, 1);
+    g_assert_cmpuint(warned, >=, 1);
+    researcher_items = clawt_mailbox_list(clawt_agent_get_mailbox(
+        clawt_agent_manager_get(agents, "researcher")), NULL);
+    g_assert_true(researcher_items == NULL || researcher_items->len == 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Counts warnings that name the level a pod got wrong.
  *
  * A counter of its own rather than a parameterised matcher: what each of
@@ -19844,6 +19921,8 @@ main(int argc, char *argv[])
                     test_a_pod_remembers_in_the_category_it_named);
     g_test_add_func("/daemon/memory/a-pod-remembers-every-field",
                     test_a_pod_remembers_every_field_it_named);
+    g_test_add_func("/daemon/pod-posts-in-rooms-not-to-agents",
+                    test_a_pod_posts_in_rooms_not_to_agents);
     g_test_add_func("/daemon/memory/a-pod-level-that-is-not-one",
                     test_a_pod_naming_a_level_that_is_not_one_writes_nothing);
     g_test_add_func("/daemon/memory/a-routed-message-can-be-recalled",

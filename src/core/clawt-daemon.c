@@ -1082,6 +1082,22 @@ pod_action(const gchar *action, GHashTable *params, GHashTable **out_result,
         }
 
         /*
+         * post_room names a room.  The router resolves an agent id as
+         * well, so `room: "researcher"` messaged that agent as the
+         * operator -- past a pod's scope, which is checked on `agent`
+         * and is all message_agent has (VENTURE #906 item 9).
+         */
+        if (agent == NULL && g_strcmp0(action, "post_room") == 0 &&
+            (self->rooms == NULL ||
+             clawt_room_manager_get(self->rooms, target) == NULL) &&
+            clawt_agent_manager_get(self->agents, target) != NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "'%s' is an agent, not a room: message_agent "
+                        "reaches an agent", target);
+            return FALSE;
+        }
+
+        /*
          * `priority` has been in message_agent's declared parameters for
          * as long as the pod module has existed, and nothing here read
          * it -- so a pod that set it was accepted, reported ok, and
@@ -8151,6 +8167,22 @@ start_agent_rendered_note(ClawtDaemon                *self,
 {
     StartRendered *rendered = data;
     guint i;
+
+    /*
+     * Skipped is not rendered (VENTURE #906): a render skipped because
+     * the agent is being renamed or removed runs its @done with nothing
+     * written and no failure, and a start chained on it launched the
+     * process against files that were never written -- the old
+     * workspace, or none.  Both start paths read the outcome here.
+     */
+    if (outcome->skipped) {
+        if (rendered->error == NULL)
+            rendered->error = g_error_new(
+                CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                "%s's files were not written: it is being renamed or "
+                "removed", agent_id);
+        return;
+    }
 
     report_identity(self, agent_id, outcome->identity);
     record_rendered_persona(self, agent_id);

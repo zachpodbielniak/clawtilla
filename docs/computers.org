@@ -65,7 +65,10 @@ that keeps the first 256 KiB of each stream and counts the rest.  All
 three used to read a command's whole output and cut it afterwards, so
 ~yes~ or ~cat /dev/zero~ grew the daemon until it ran out of memory.
 ~ssh~ and ~vm~ share its spawn-and-wait too, ~clawt_exec_run()~; a cut
-never splits a UTF-8 character.
+never splits a UTF-8 character.  So does a container's input path (the
+~podman exec -i~ behind ~clawtilla_computer_write~ and ~_edit~, VENTURE
+#906), which read its output whole before cutting it and, once started,
+ignored a cancel until its deadline.
 
 *** ~timeout~ means the same thing on every backend
 
@@ -3898,7 +3901,13 @@ described.  It was a way past the filter: json-glib refuses a refused
 it, and a Python MCP server -- reading its stdin with universal newlines --
 split the line at the CR and ran the call.  A line the relay cannot read as
 one JSON object now gets a JSON-RPC parse error (code -32700, null id); a
-blank line is dropped with no answer.  This holds for every relay that
+blank line is dropped with no answer.  So is a line carrying a raw CR, or
+any control byte but tab, even one json-glib parses (VENTURE #845): JSON
+allows a CR between tokens, so a ping with a forbidden ~tools/call~ between
+two CRs in one of its values passed every check as a ping and ran as a call
+in the server.  A valid message never needs a raw control byte -- inside a
+string one must be escaped -- and one CR at the very end is CRLF framing,
+with nothing after it.  This holds for every relay that
 applies any policy -- a permitted list, a gate, a directory, accounts, apps,
 a result budget or a rehearsal; only a relay with none is a plain pipe.
 

@@ -303,6 +303,54 @@ clawt_policy_tool_reads_locally(const gchar *tool)
 }
 
 gboolean
+clawt_policy_relay_verdict(JsonNode      *reply,
+                           const GError  *error,
+                           const gchar   *tool,
+                           gchar        **refusal)
+{
+    JsonObject *result;
+    JsonNode *allowed;
+
+    if (refusal != NULL)
+        *refusal = NULL;
+
+    /*
+     * The relay used to treat every failure but a timeout as "the daemon
+     * is away" and let the call through.  The agent socket refuses
+     * policy.check with AUTH when the turn's room is one the agent has
+     * since left, so an agent removed from a room mid-turn had every
+     * connector call allowed: deny and ask rules, a consultation, a
+     * read-only routine and the federation cap all skipped.
+     */
+    if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply) ||
+        json_node_get_object(reply) == NULL) {
+        if (refusal != NULL)
+            *refusal = g_strdup_printf(
+                "Refused: the clawtilla daemon did not say whether %s is "
+                "allowed (%s).", tool != NULL ? tool : "this call",
+                (error != NULL) ? error->message : "no answer");
+        return FALSE;
+    }
+
+    result = json_node_get_object(reply);
+    allowed = json_object_get_member(result, "allowed");
+
+    if (allowed != NULL && JSON_NODE_HOLDS_VALUE(allowed) &&
+        json_node_get_value_type(allowed) == G_TYPE_BOOLEAN &&
+        json_node_get_boolean(allowed))
+        return TRUE;
+
+    if (refusal != NULL)
+        *refusal = g_strdup((allowed == NULL)
+            ? "Refused: the clawtilla daemon's answer did not say whether "
+              "this call is allowed."
+            : json_object_get_string_member_with_default(
+                  result, "reason", "Refused by an action rule."));
+
+    return FALSE;
+}
+
+gboolean
 clawt_policy_agent_reads_without_daemon(ClawtAgentConfig *agent)
 {
     ClawtConfig *fleet;
