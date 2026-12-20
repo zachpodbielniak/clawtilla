@@ -72,6 +72,25 @@
 /* The longest password passed on, in bytes. */
 #define PASSWORD_MAX (1024)
 
+/*
+ * A worker's GTask, its completion bound to the daemon's context: the
+ * context pushed around g_task_new(), which reads the thread-default.
+ */
+static GTask *
+matrix_verify_task_new(ClawtDaemon *self, GAsyncReadyCallback callback)
+{
+	GMainContext *context = self->main_context;
+	GTask *task;
+
+	if (context != NULL)
+		g_main_context_push_thread_default(context);
+	task = g_task_new(NULL, NULL, callback, NULL);
+	if (context != NULL)
+		g_main_context_pop_thread_default(context);
+
+	return task;
+}
+
 /* ── State ───────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1345,7 +1364,13 @@ write_key(ClawtDaemon     *self,
 		payload, "cross_signing", TRUE);
 	write->pending = pending;
 
-	task = g_task_new(NULL, NULL, on_key_written, NULL);
+	/*
+	 * Made under the daemon's context: g_task_new() takes the ambient
+	 * one, and an embedded daemon's thread-default is a loop nobody
+	 * runs -- the bootstrap answer never arrived and the recovery key sat
+	 * in a task that never completed (VENTURE #774).
+	 */
+	task = matrix_verify_task_new(self, on_key_written);
 	g_task_set_source_tag(task, write_key);
 	g_task_set_task_data(task, write, key_write_free);
 	g_task_run_in_thread(task, key_write_thread);
@@ -2326,7 +2351,7 @@ handle_status(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
 	read->pending = clawt_ipc_server_defer(self->ipc_server, request);
 
-	task = g_task_new(NULL, NULL, on_status_read, NULL);
+	task = matrix_verify_task_new(self, on_status_read);
 	g_task_set_source_tag(task, handle_status);
 	g_task_set_task_data(task, read, status_read_free);
 	g_task_run_in_thread(task, status_read_thread);
