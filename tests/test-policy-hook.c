@@ -306,8 +306,8 @@ hook_result_clear(HookResult *result)
  * clawt_policy_hook_deadline_seconds()).
  */
 static void
-run_hook(FakeDaemon *fake, const gchar *tool, gint deadline_seconds,
-         gboolean offline_reads, HookResult *result)
+run_hook_input(FakeDaemon *fake, const gchar *input, gint deadline_seconds,
+               gboolean offline_reads, HookResult *result)
 {
     g_autoptr(GError) error = NULL;
     g_autoptr(GMainContext) context = g_main_context_new();
@@ -315,9 +315,6 @@ run_hook(FakeDaemon *fake, const gchar *tool, gint deadline_seconds,
     g_autoptr(GSource) kill_source = NULL;
     g_autofree gchar *token_file = g_build_filename(fake->dir, "token", NULL);
     g_autofree gchar *deadline_arg = g_strdup_printf("%d", deadline_seconds);
-    g_autofree gchar *input = g_strdup_printf(
-        "{\"tool_name\":\"%s\",\"tool_input\":{\"command\":\"true\","
-        "\"file_path\":\"/tmp/x\",\"content\":\"y\"}}", tool);
     gint kill_after = clawt_policy_hook_timeout_seconds(1) -
                       clawt_policy_hook_deadline_seconds(1) + deadline_seconds;
     const gchar *argv[] = {
@@ -359,6 +356,17 @@ run_hook(FakeDaemon *fake, const gchar *tool, gint deadline_seconds,
     result->status = g_subprocess_get_if_exited(process)
         ? g_subprocess_get_exit_status(process) : -1;
     result->err = g_steal_pointer(&run.err);
+}
+
+static void
+run_hook(FakeDaemon *fake, const gchar *tool, gint deadline_seconds,
+         gboolean offline_reads, HookResult *result)
+{
+    g_autofree gchar *input = g_strdup_printf(
+        "{\"tool_name\":\"%s\",\"tool_input\":{\"command\":\"true\","
+        "\"file_path\":\"/tmp/x\",\"content\":\"y\"}}", tool);
+
+    run_hook_input(fake, input, deadline_seconds, offline_reads, result);
 }
 
 /*
@@ -504,6 +512,41 @@ test_fake_answers(void)
     fake_daemon_stop(deny);
 }
 
+/*
+ * The summary of a call is cut to 400 bytes.  Cut mid-character, the
+ * question was not UTF-8, the daemon could not read it, and a Write of
+ * Japanese text was blocked at the deadline as if nobody had answered
+ * (VENTURE #875).  The tool_input here is {"content":"..."} so byte 400
+ * falls inside a three-byte character: the fair daemon must be able to
+ * read the question and say yes.
+ */
+static void
+test_cut_on_a_character(void)
+{
+    FakeDaemon *fake = fake_daemon_start(FAKE_ALLOW);
+    GString *input = g_string_new("{\"tool_name\":\"Write\","
+                                  "\"tool_input\":{\"content\":\"");
+    HookResult result = { 0 };
+    guint i;
+
+    for (i = 0; i < 200; i++)
+        g_string_append(input, "\xe3\x81\x82");
+    g_string_append(input, "\"}}");
+
+    run_hook_input(fake, input->str, HOOK_TEST_DEADLINE_SECONDS * 10, FALSE,
+                   &result);
+    g_test_message("exit %d after %" G_GINT64_FORMAT " ms; stderr: %s",
+                   result.status, result.elapsed_ms,
+                   result.err != NULL ? result.err : "(none)");
+    g_assert_false(result.killed);
+    g_assert_true(fake_flag(fake, &fake->saw_check));
+    g_assert_cmpint(result.status, ==, 0);
+
+    hook_result_clear(&result);
+    g_string_free(input, TRUE);
+    fake_daemon_stop(fake);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -517,6 +560,7 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy-hook/dropped/bash", test_dropped_bash);
     g_test_add_func("/policy-hook/dropped/write", test_dropped_write);
     g_test_add_func("/policy-hook/fake-answers", test_fake_answers);
+    g_test_add_func("/policy-hook/cut-on-a-character", test_cut_on_a_character);
 
     return g_test_run();
 }

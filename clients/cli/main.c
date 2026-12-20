@@ -4228,10 +4228,16 @@ cmd_policy_hook(int argc, char *argv[])
 
     /* The call, for the person asked: the tool and its input, bounded. */
     if (json_object_has_member(call, "tool_input")) {
-        g_autofree gchar *args = json_to_string(json_object_get_member(call, "tool_input"), FALSE);
+        g_autofree gchar *full = json_to_string(json_object_get_member(call, "tool_input"), FALSE);
+        /*
+         * Cut on a character: a byte cut lands mid-sequence in two of
+         * three CJK calls, the frame is then not UTF-8, the daemon cannot
+         * parse it and answers nothing the hook can match, so the call
+         * was blocked at the deadline as an unanswered question
+         * (VENTURE #875).
+         */
+        g_autofree gchar *args = clawt_utf8_truncate(full, 400, FALSE);
 
-        if (strlen(args) > 400)
-            args[400] = '\0';
         summary = g_strdup_printf("%s %s", tool, args);
     } else {
         summary = g_strdup(tool);
