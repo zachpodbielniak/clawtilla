@@ -1053,6 +1053,53 @@ test_time_window(void)
 	json_node_unref(node);
 }
 
+/*
+ * An overnight window belongs to the day it opened (VENTURE #829).
+ * Friday 22:00 to 06:00 is Friday's window at 02:00 on Saturday, and is
+ * not Saturday's at 02:00 on Sunday.  The leaf judged the clock's own
+ * day, so it held on the wrong night.
+ */
+static void
+test_an_overnight_window_is_its_opening_day(void)
+{
+	GError *error = NULL;
+	JsonNode *node;
+	gint64 monday = monday_at_us(0);
+	gint64 day = (gint64)24 * 3600 * G_USEC_PER_SEC;
+	gint64 hour = (gint64)3600 * G_USEC_PER_SEC;
+	const gchar *friday_night =
+		"kind: time_window\n"
+		"days: [fri]\n"
+		"start: \"22:00\"\n"
+		"end: \"06:00\"\n"
+		"timezone: UTC\n";
+
+	/* Saturday 02:00: still Friday's night. */
+	node = eval_tree(friday_night, NULL, NULL, NULL,
+	                 monday + 5 * day + 2 * hour, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	/* Friday 23:00: the night has begun. */
+	node = eval_tree(friday_night, NULL, NULL, NULL,
+	                 monday + 4 * day + 23 * hour, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	/* Friday 02:00 is Thursday's night, which is not selected. */
+	node = eval_tree(friday_night, NULL, NULL, NULL,
+	                 monday + 4 * day + 2 * hour, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+
+	/* Sunday 02:00 is Saturday's night. */
+	node = eval_tree(friday_night, NULL, NULL, NULL,
+	                 monday + 6 * day + 2 * hour, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
+	json_node_unref(node);
+}
+
 static JsonObject *
 object_with(
 	const gchar *kind,
@@ -2219,6 +2266,8 @@ main(
 	g_test_add_func("/condition/script", test_script_file_uses_the_path);
 	g_test_add_func("/condition/combinators", test_combinators_and_for_n);
 	g_test_add_func("/condition/time-window", test_time_window);
+	g_test_add_func("/condition/time-window-overnight",
+	                test_an_overnight_window_is_its_opening_day);
 	g_test_add_func("/condition/url-file-computer-mail",
 	                test_url_file_computer_mailbox);
 	g_test_add_func("/condition/agent-task", test_agent_and_task);

@@ -2623,10 +2623,23 @@ eval_time(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 	json_object_set_int_member(value, "weekday", weekday);
 	json_object_set_int_member(value, "minute", now_m);
 
-	if (end_m > start_m)
+	if (end_m > start_m) {
 		inside = now_m >= start_m && now_m < end_m;
-	else
+	} else {
 		inside = now_m >= start_m || now_m < end_m;
+
+		/*
+		 * An overnight window belongs to the day it opened on.  Friday
+		 * 22:00 to 06:00 is still Friday's window at 02:00 on Saturday,
+		 * and judging the clock's own day held it on Saturday night
+		 * instead of Friday's (VENTURE #829).
+		 */
+		if (end_m != start_m && now_m < end_m)
+			weekday = (weekday == G_DATE_MONDAY) ? G_DATE_SUNDAY
+			                                     : weekday - 1;
+	}
+
+	json_object_set_int_member(value, "window_day", weekday);
 
 	leaf_set(out_leaf,
 	         (day_selected(fields, weekday) && inside)
