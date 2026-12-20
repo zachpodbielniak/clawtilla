@@ -1341,6 +1341,8 @@ A gated agent can still send whatever it holds to any public host -- that is wha
 
 - the agent's environment gets a token (~clawt-broker-~ and 32 bytes from ~/dev/urandom~) in place of the key, minted for that one process, and the CLI's base URL pointed at ~http://127.0.0.1:3129/<provider>~;
 - the broker finds the token in ~X-Api-Key~ or ~Authorization: Bearer~, compares it by its SHA-256 (the daemon holds no token it could print), drops every header that can carry a credential (~Authorization~, ~X-Api-Key~, ~X-Goog-Api-Key~, ~Proxy-Authorization~, ~Cookie~), adds the real one, and forwards to an upstream the agent cannot choose -- streamed chunk by chunk, so a model's answer arrives as it is written;
+- the token and the grant are judged on the request's headers, before any of its body is read, so a request without a token costs the daemon nothing however large it says it is; an accepted body is held to ~CLAWT_EGRESS_BROKER_MAX_BODY_BYTES~ (32 MiB, the providers' own ceiling) and refused 413 past it (VENTURE #848);
+- a path whose rest climbs above the pin -- ~..~, or ~%2e%2e~ once decoded -- is refused, since a pinned upstream with a prefix (a LiteLLM at ~https://host/team-a~) would otherwise be climbed out of with the real key attached;
 - the request is built by ~clawt_http_message_new(..., CLAWT_HTTP_CARRIES_CREDENTIALS)~, so the real key never follows a redirect; a 3xx from the pinned upstream becomes a 502 naming where it pointed;
 - the token is revoked when the process exits, and a new start mints a new one, which retires the old;
 - a brokered key's credential file is not written to =<state_dir>/agents/<id>/credentials/= (the box binds that directory read-write), and an existing one is removed.

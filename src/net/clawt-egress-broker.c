@@ -621,6 +621,27 @@ token_from(
 	return NULL;
 }
 
+/*
+ * broker_path_climbs:
+ * @rest: the encoded path after the grant name
+ *
+ * Returns: TRUE when @rest holds a ".." segment once decoded, or cannot
+ *   be decoded without an encoded "/" or NUL
+ */
+static gboolean
+broker_path_climbs(
+	const gchar *rest
+){
+	g_autofree gchar *decoded = NULL;
+
+	decoded = g_uri_unescape_string(rest, "/");
+	if (decoded == NULL)
+		return TRUE;
+
+	return strstr(decoded, "/../") != NULL ||
+	       g_str_has_suffix(decoded, "/..");
+}
+
 gboolean
 clawt_egress_broker_authorize(
 	ClawtEgressBroker   *self,
@@ -662,9 +683,14 @@ clawt_egress_broker_authorize(
 	grant_name = (rest != NULL) ? g_strndup(path + 1, (gsize)(rest - path - 1))
 	                            : g_strdup(path + 1);
 
-	/* ".." in the rest would be resolved upstream against the pin. */
-	if (rest != NULL && (strstr(rest, "/../") != NULL ||
-	                     g_str_has_suffix(rest, "/.."))) {
+	/*
+	 * ".." in the rest would be resolved upstream against the pin.
+	 * libsoup keeps the path percent-encoded, so "%2e%2e" is judged by
+	 * what it decodes to -- a server that normalises it would otherwise
+	 * climb above an operator's prefixed pin with the key attached.  A
+	 * rest that does not decode (an encoded NUL or "/") is refused too.
+	 */
+	if (rest != NULL && broker_path_climbs(rest)) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		                    "a path with .. in it is not forwarded");
 		return FALSE;
@@ -768,16 +794,22 @@ forward_free(
  * errors take, so a CLI that parses one shows the sentence rather than
  * "unexpected response".
  */
-static void
-answer_error(
-	SoupServerMessage *message,
-	guint              status,
-	const gchar       *text
+/*
+ * error_json:
+ * @text: what went wrong
+ *
+ * The provider-shaped error document, so a CLI shows the broker's reason
+ * rather than a parse failure.
+ *
+ * Returns: (transfer full): the JSON text
+ */
+static gchar *
+error_json(
+	const gchar *text
 ){
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	g_autoptr(JsonGenerator) generator = json_generator_new();
 	g_autoptr(JsonNode) root = NULL;
-	g_autofree gchar *body = NULL;
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "type");
@@ -793,7 +825,16 @@ answer_error(
 
 	root = json_builder_get_root(builder);
 	json_generator_set_root(generator, root);
-	body = json_generator_to_data(generator, NULL);
+	return json_generator_to_data(generator, NULL);
+}
+
+static void
+answer_error(
+	SoupServerMessage *message,
+	guint              status,
+	const gchar       *text
+){
+	g_autofree gchar *body = error_json(text);
 
 	soup_server_message_set_status(message, status, NULL);
 	soup_server_message_set_response(message, "application/json",
@@ -931,6 +972,60 @@ on_disconnected(
 	g_cancellable_cancel(forward->cancellable);
 }
 
+/*
+ * on_got_headers:
+ * @message: a request whose headers have arrived
+ * @user_data: the broker
+ *
+ * Every box that can reach the broker can send it anything, and libsoup
+ * reads a whole body before the handler runs: a 600 MB POST with no
+ * token was answered 401 only after the daemon had grown by 600 MB
+ * (VENTURE #848).  So the token and the grant are judged here, on the
+ * headers, and a request that would be refused is refused before one
+ * byte of its body is read.  handle_request() asks again, which is
+ * cheap and keeps it the one place a request is forwarded from.
+ */
+static void
+on_got_headers(
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	ClawtEgressBroker *self = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GHashTable) credentials = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *body = NULL;
+	guint status = 500;
+	GUri *uri;
+
+	uri = soup_server_message_get_uri(message);
+
+	if (clawt_egress_broker_authorize(
+		    self, g_uri_get_path(uri), g_uri_get_query(uri),
+		    soup_server_message_get_request_headers(message), &url,
+		    &credentials, NULL, &status, &error))
+		return;
+
+	body = error_json(error->message);
+
+	/*
+	 * The body limit's own got-headers handler runs after this one; a
+	 * stolen connection has nothing left for it to bound.
+	 */
+	g_signal_stop_emission_by_name(message, "got-headers");
+	clawt_http_server_refuse(message, status, "application/json", body);
+}
+
+static void
+on_request_started(
+	SoupServer        *server,
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	g_signal_connect_object(message, "got-headers",
+	                        G_CALLBACK(on_got_headers), user_data, 0);
+}
+
 static void
 handle_request(
 	SoupServer        *server,
@@ -944,6 +1039,7 @@ handle_request(
 	g_autoptr(GHashTable) credentials = NULL;
 	g_autofree gchar *url = NULL;
 	g_autoptr(GBytes) body = NULL;
+	SoupMessageBody *bounded;
 	SoupMessageHeaders *incoming;
 	SoupMessage *upstream;
 	Forward *forward;
@@ -973,8 +1069,13 @@ handle_request(
 	clawt_egress_broker_copy_headers(
 		incoming, soup_message_get_request_headers(upstream), credentials);
 
-	body = soup_message_body_flatten(
-		soup_server_message_get_request_body(message));
+	/*
+	 * The bounded copy clawt_http_server_limit_bodies() kept: libsoup's
+	 * own accumulation is off, so its request body is empty.
+	 */
+	bounded = clawt_http_server_message_body(message);
+	if (bounded != NULL)
+		body = soup_message_body_flatten(bounded);
 	content_type = soup_message_headers_get_content_type(incoming, NULL);
 
 	if (body != NULL && g_bytes_get_size(body) > 0)
@@ -1062,6 +1163,16 @@ clawt_egress_broker_listen(
 	}
 
 	self->server = soup_server_new(NULL, NULL);
+
+	/*
+	 * Connected before the body limit, so a refused request is refused
+	 * at its headers and never read at all; an accepted one is held to
+	 * CLAWT_EGRESS_BROKER_MAX_BODY_BYTES as it arrives.
+	 */
+	g_signal_connect_object(self->server, "request-started",
+	                        G_CALLBACK(on_request_started), self, 0);
+	clawt_http_server_limit_bodies(self->server,
+	                               CLAWT_EGRESS_BROKER_MAX_BODY_BYTES);
 	soup_server_add_handler(self->server, NULL, handle_request, self, NULL);
 	address = g_unix_socket_address_new(socket_path);
 	ok = soup_server_listen(self->server, address, 0, error);

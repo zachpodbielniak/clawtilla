@@ -41,6 +41,16 @@
 G_BEGIN_DECLS
 
 /**
+ * CLAWT_EGRESS_BROKER_MAX_BODY_BYTES:
+ *
+ * The largest request body the broker forwards: the provider APIs' own
+ * request ceiling (32 MB at Anthropic), so nothing a provider would take
+ * is refused here.  A request without a valid token is refused at its
+ * headers and costs no body at all.
+ */
+#define CLAWT_EGRESS_BROKER_MAX_BODY_BYTES (32u * 1024u * 1024u)
+
+/**
  * ClawtEgressKey:
  * @name: the environment variable
  * @reason: (nullable): why it is not brokered, or %NULL when it is

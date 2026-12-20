@@ -342,4 +342,25 @@ void clawt_http_server_limit_bodies(SoupServer *server,
  */
 SoupMessageBody *clawt_http_server_message_body(SoupServerMessage *message);
 
+/**
+ * clawt_http_server_refuse:
+ * @message: a request whose headers have arrived and whose body has not
+ *   been read
+ * @status: the HTTP status to answer with
+ * @content_type: (nullable): the type of @body
+ * @body: (nullable): a short body
+ *
+ * Answers @message without reading its body: setting a status while
+ * libsoup reads a body does not stop the read, so the connection is
+ * stolen, the answer written by hand, and what the sender still has in
+ * flight drained for at most a second before the close.  Call it from a
+ * `got-headers` handler to refuse a request before it costs memory.
+ * Stealing can drop the last reference to @message: do not touch it
+ * afterwards outside the signal emission that is holding it.
+ */
+void clawt_http_server_refuse(SoupServerMessage *message,
+                              guint              status,
+                              const gchar       *content_type,
+                              const gchar       *body);
+
 G_END_DECLS

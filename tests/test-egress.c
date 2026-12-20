@@ -904,6 +904,7 @@ typedef struct {
 	guint  requests;
 	gchar *last_path;
 	gchar *last_key;
+	gsize  last_body_length;
 } Upstream;
 
 /*
@@ -928,6 +929,8 @@ upstream_handler(
 	g_free(upstream->last_key);
 	upstream->last_key = g_strdup(soup_message_headers_get_one(in,
 	                                                           "X-Api-Key"));
+	upstream->last_body_length =
+		(gsize)soup_server_message_get_request_body(message)->length;
 
 	if (g_strcmp0(path, "/v1/moved") == 0) {
 		soup_server_message_set_redirect(message, 302,
@@ -1064,6 +1067,222 @@ test_broker_refuses_a_redirect(void)
 	g_assert_cmpstr(passed, ==, "fine");
 	g_assert_cmpuint(upstream.requests, ==, 2);
 	g_assert_cmpstr(upstream.last_key, ==, "sk-ant-real");
+
+	clawt_egress_broker_stop(broker);
+	soup_server_disconnect(server);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_free(upstream.last_path);
+	g_free(upstream.last_key);
+	clawt_test_remove_tree(dir);
+}
+
+/* ── The broker reads no body it will not forward (VENTURE #848) ─── */
+
+typedef struct {
+	gboolean  done;
+	gboolean  timed_out;
+	gchar     buffer[256];
+	gssize    count;
+} RawReply;
+
+static void
+on_raw_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	RawReply *reply = user_data;
+
+	reply->count = g_input_stream_read_finish(G_INPUT_STREAM(source), result,
+	                                          NULL);
+	reply->done = TRUE;
+}
+
+static gboolean
+on_raw_deadline(
+	gpointer user_data
+){
+	RawReply *reply = user_data;
+
+	reply->timed_out = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Sends @head and then @body_bytes zero bytes of a body declared far
+ * larger, and returns the status line the broker answers with *without*
+ * being sent the rest -- or "" when it answered nothing within five
+ * seconds, which is what a broker that reads the whole body first does.
+ */
+static gchar *
+raw_status_before_body(
+	const gchar *socket_path,
+	const gchar *head,
+	gsize        body_bytes
+){
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(socket_path);
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *zeros = g_malloc0(body_bytes);
+	g_autoptr(GCancellable) cancellable = g_cancellable_new();
+	RawReply reply = { 0 };
+	GOutputStream *out;
+	GSource *deadline;
+	gchar *end;
+
+	connection = g_socket_client_connect(client,
+	                                     G_SOCKET_CONNECTABLE(address),
+	                                     NULL, &error);
+	g_assert_no_error(error);
+	out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
+	g_assert_true(g_output_stream_write_all(out, head, strlen(head), NULL,
+	                                        NULL, &error));
+	g_assert_true(g_output_stream_write_all(out, zeros, body_bytes, NULL,
+	                                        NULL, &error));
+	g_assert_no_error(error);
+
+	g_input_stream_read_async(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)), reply.buffer,
+		sizeof(reply.buffer) - 1, G_PRIORITY_DEFAULT, cancellable,
+		on_raw_read, &reply);
+	deadline = g_timeout_source_new_seconds(5);
+	g_source_set_callback(deadline, on_raw_deadline, &reply, NULL);
+	g_source_attach(deadline, NULL);
+
+	while (!reply.done && !reply.timed_out)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_source_destroy(deadline);
+	g_source_unref(deadline);
+
+	if (!reply.done) {
+		g_cancellable_cancel(cancellable);
+		while (!reply.done)
+			g_main_context_iteration(NULL, TRUE);
+		return g_strdup("");
+	}
+
+	if (reply.count <= 0)
+		return g_strdup("");
+
+	reply.buffer[reply.count] = '\0';
+	end = strstr(reply.buffer, "\r\n");
+	if (end != NULL)
+		*end = '\0';
+	return g_strdup(reply.buffer);
+}
+
+/*
+ * Anything in any gated box can reach the broker, so a request it would
+ * refuse must be refused before its body is read: a 600 MB POST with no
+ * token used to be answered 401 only after the daemon had read all of
+ * it.  Here the body is declared at a gigabyte and only 64 KiB is sent;
+ * the answer has to arrive anyway.  An accepted request is held to
+ * CLAWT_EGRESS_BROKER_MAX_BODY_BYTES at its headers, an accepted small
+ * body still reaches the upstream whole, and a percent-encoded ".."
+ * never leaves (VENTURE #906 item 12).
+ */
+static void
+test_broker_bounds_bodies(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autofree gchar *upstream_path = g_build_filename(dir, "up.sock", NULL);
+	g_autofree gchar *broker_path = g_build_filename(dir, "broker.sock",
+	                                                 NULL);
+	g_autoptr(ClawtEgressBroker) broker = clawt_egress_broker_new(NULL);
+	g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+	g_autoptr(GSocketAddress) up_address = NULL;
+	g_autoptr(GSocketAddress) broker_address = NULL;
+	g_autoptr(SoupSession) outbound = NULL;
+	g_autoptr(SoupSession) agent = NULL;
+	g_autoptr(GPtrArray) grants = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *no_token = NULL;
+	g_autofree gchar *too_big = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *climbed = NULL;
+	g_autoptr(SoupMessage) post = NULL;
+	g_autoptr(GBytes) payload = NULL;
+	g_autofree gchar *url = NULL;
+	ClawtEgressGrant *grant;
+	Upstream upstream = { 0 };
+	Sent sent = { 0 };
+	guint watchdog;
+
+	up_address = g_unix_socket_address_new(upstream_path);
+	soup_server_add_handler(server, NULL, upstream_handler, &upstream, NULL);
+	g_assert_true(soup_server_listen(server, up_address, 0, &error));
+	g_assert_no_error(error);
+
+	grant = g_new0(ClawtEgressGrant, 1);
+	grant->name = g_strdup("anthropic");
+	grant->upstream = g_strdup("http://upstream.test/team-a");
+	grant->headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                       g_free);
+	g_hash_table_insert(grant->headers, g_strdup("x-api-key"),
+	                    g_strdup("sk-ant-real"));
+	grants = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_egress_grant_free);
+	g_ptr_array_add(grants, grant);
+
+	token = clawt_egress_broker_mint_token(&error);
+	g_assert_no_error(error);
+	clawt_egress_broker_register(broker, "kudu", token, grants);
+
+	outbound = soup_session_new_with_options("remote-connectable",
+	                                         up_address, NULL);
+	clawt_egress_broker_set_session(broker, outbound);
+	g_assert_true(clawt_egress_broker_listen(broker, broker_path, &error));
+	g_assert_no_error(error);
+
+	/* No token, a gigabyte declared: 401 at the headers. */
+	no_token = raw_status_before_body(broker_path,
+		"POST /anthropic/v1/messages HTTP/1.1\r\n"
+		"Host: x\r\n"
+		"Content-Length: 1073741824\r\n\r\n", 65536);
+	g_assert_cmpstr(no_token, ==, "HTTP/1.1 401 Unauthorized");
+
+	/* A good token and a body over the ceiling: 413 at the headers. */
+	head = g_strdup_printf(
+		"POST /anthropic/v1/messages HTTP/1.1\r\n"
+		"Host: x\r\n"
+		"X-Api-Key: %s\r\n"
+		"Content-Length: %u\r\n\r\n", token,
+		CLAWT_EGRESS_BROKER_MAX_BODY_BYTES + 1u);
+	too_big = raw_status_before_body(broker_path, head, 65536);
+	g_assert_cmpstr(too_big, ==, "HTTP/1.1 413 Content Too Large");
+	g_assert_cmpuint(upstream.requests, ==, 0);
+
+	/* The control: an accepted body arrives upstream whole. */
+	broker_address = g_unix_socket_address_new(broker_path);
+	agent = soup_session_new_with_options("remote-connectable",
+	                                      broker_address, NULL);
+	url = g_strdup("http://127.0.0.1:3129/anthropic/v1/messages");
+	post = soup_message_new("POST", url);
+	soup_message_headers_append(soup_message_get_request_headers(post),
+	                            "X-Api-Key", token);
+	payload = g_bytes_new_take(g_malloc0(100000), 100000);
+	soup_message_set_request_body_from_bytes(post, "application/json",
+	                                         payload);
+	soup_session_send_and_read_async(agent, post, G_PRIORITY_DEFAULT, NULL,
+	                                 on_broker_answered, &sent);
+	watchdog = g_timeout_add_seconds(10, gate_watchdog, NULL);
+	while (!sent.done)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_remove(watchdog);
+	g_clear_pointer(&sent.body, g_bytes_unref);
+	g_assert_cmpuint(soup_message_get_status(post), ==, 200);
+	g_assert_cmpuint(upstream.requests, ==, 1);
+	g_assert_cmpstr(upstream.last_path, ==, "/team-a/v1/messages");
+	g_assert_cmpuint(upstream.last_body_length, ==, 100000);
+
+	/* "%2e%2e" climbs above the pin as surely as ".." does. */
+	g_assert_cmpuint(broker_get(agent, "/anthropic/v1/%2e%2e/%2E%2e/x",
+	                            token, &climbed), !=, 200);
+	g_assert_cmpuint(upstream.requests, ==, 1);
 
 	clawt_egress_broker_stop(broker);
 	soup_server_disconnect(server);
@@ -2003,6 +2222,8 @@ main(
 	g_test_add_func("/egress/broker/plan-unbrokered",
 	                test_broker_plan_unbrokered);
 	g_test_add_func("/egress/broker/token-swap", test_broker_token_swap);
+	g_test_add_func("/egress/broker/bounds-bodies",
+	                test_broker_bounds_bodies);
 	g_test_add_func("/egress/broker/refuses-a-redirect",
 	                test_broker_refuses_a_redirect);
 	g_test_add_func("/egress/config/gated-needs-bwrap",
