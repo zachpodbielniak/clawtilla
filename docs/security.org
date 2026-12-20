@@ -1632,6 +1632,8 @@ The file lives in the agent's state directory, not its workspace, and is 0600. A
 
 The relays fail open when the daemon cannot be reached, as the desktop gate always has: the daemon supervises the agent, so an absent daemon is a restart in progress. A daemon that was reached and asked but gave no answer within an hour (the relay's wait on ~policy.check~) is not absent, and the call is refused. Before the client enforced its request deadline that wait never ended, so the call never ran; letting it run once the deadline fired would have turned a stalled daemon into an open gate.
 
+Only a daemon the relay could not connect to at all lets a call through. Once connected, the call runs on a reply whose =allowed= is a boolean true and on nothing else (~clawt_policy_relay_verdict()~, VENTURE #861): an error frame, a dropped connection, a timeout and a reply with no =allowed= all refuse, as the CLI's own policy hook does. The relay used to let every error but a timeout through, and the agent socket answers ~policy.check~ with =AUTH= for a turn room the agent has since left -- so an agent removed from a group room mid-turn had every connector call allowed, deny and ask rules, consultations, read-only routines and the federation cap included.
+
 ** Rehearsals and the STUB outcome
 
 A rehearsal (VENTURE #148, docs/rehearsals.org) runs real model turns against throwaway copies of agents.  Its promise is that *nothing leaves*: no message reaches a person, no connector writes, no command runs on a real machine, no live agent or mailbox is touched.  It is kept by five things, each independent of the others.

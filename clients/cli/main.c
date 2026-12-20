@@ -11765,7 +11765,8 @@ connector_connect(ClawtClient *client, const gchar *name)
  *
  * A daemon that cannot be reached lets the call through, as the desktop
  * gate always has: the daemon supervises the agent, so an absent one is a
- * restart in progress, not a fleet without rules.
+ * restart in progress, not a fleet without rules.  One that was reached
+ * and answered anything but a yes refuses (VENTURE #861).
  */
 static gboolean
 relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
@@ -11792,7 +11793,6 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
     g_autoptr(ClawtClient) client = connect_to_daemon();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
-    JsonObject *result;
 
     if (client == NULL)
         return TRUE;
@@ -11820,28 +11820,12 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
     }
 
     /*
-     * A daemon that was reached and asked, and gave no answer in an
-     * hour, is not one that cannot be reached: refused.  This wait used
-     * to have no end -- nothing woke the loop to look at the clock -- so
-     * the call simply never ran; letting it run now that the deadline
-     * fires would turn a stalled daemon into an open gate.
+     * Reached and asked: from here only a yes runs the call
+     * (clawt_policy_relay_verdict(), VENTURE #861).  A timeout, an error
+     * frame -- AUTH for a room the agent has left -- a dropped connection
+     * and a reply with no `allowed` all refuse, as the policy hook does.
      */
-    if (reply == NULL && g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT)) {
-        *refusal = g_strdup_printf("Refused: the clawtilla daemon did not say whether "
-                                   "%s is allowed (%s).", tool, error->message);
-        return FALSE;
-    }
-
-    if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply))
-        return TRUE;
-
-    result = json_node_get_object(reply);
-    if (json_object_get_boolean_member_with_default(result, "allowed", TRUE))
-        return TRUE;
-
-    *refusal = g_strdup(json_object_get_string_member_with_default(
-        result, "reason", "Refused by an action rule."));
-    return FALSE;
+    return clawt_policy_relay_verdict(reply, error, tool, refusal);
 }
 
 static gboolean

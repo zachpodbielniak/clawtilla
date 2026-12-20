@@ -884,6 +884,75 @@ test_hook_deadline_below_timeout(void)
     }
 }
 
+/*
+ * A relay that reached the daemon runs a call on a yes and on nothing
+ * else (VENTURE #861).  It used to treat every failure but a timeout as
+ * an absent daemon and let the call through -- and the agent socket
+ * answers policy.check with AUTH for a room the agent has left, so an
+ * agent removed from a room mid-turn had every connector call allowed.
+ */
+static JsonNode *
+verdict_reply(const gchar *text)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
+
+    return json_node_copy(json_parser_get_root(parser));
+}
+
+static void
+test_relay_verdict_allows_only_a_yes(void)
+{
+    g_autoptr(GError) auth = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                                                 "not a room of yours");
+    g_autoptr(GError) dropped = g_error_new_literal(CLAWT_ERROR,
+                                                    CLAWT_ERROR_NOT_CONNECTED,
+                                                    "connection lost");
+    g_autoptr(JsonNode) yes = verdict_reply("{\"allowed\":true}");
+    g_autoptr(JsonNode) no = verdict_reply("{\"allowed\":false,"
+                                           "\"reason\":\"a deny rule\"}");
+    g_autoptr(JsonNode) silent = verdict_reply("{}");
+    g_autoptr(JsonNode) stringly = verdict_reply("{\"allowed\":\"true\"}");
+    g_autoptr(JsonNode) array = verdict_reply("[true]");
+    gchar *refusal = NULL;
+
+    g_assert_true(clawt_policy_relay_verdict(yes, NULL, "create_issue",
+                                             &refusal));
+    g_assert_null(refusal);
+
+    g_assert_false(clawt_policy_relay_verdict(no, NULL, "create_issue",
+                                              &refusal));
+    g_assert_cmpstr(refusal, ==, "a deny rule");
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(NULL, auth, "create_issue",
+                                              &refusal));
+    g_assert_nonnull(strstr(refusal, "not a room of yours"));
+    g_assert_nonnull(strstr(refusal, "create_issue"));
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(NULL, dropped, "create_issue",
+                                              &refusal));
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(NULL, NULL, "create_issue",
+                                              &refusal));
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(silent, NULL, "create_issue",
+                                              &refusal));
+    g_assert_nonnull(refusal);
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(stringly, NULL, "create_issue",
+                                              &refusal));
+    g_clear_pointer(&refusal, g_free);
+
+    g_assert_false(clawt_policy_relay_verdict(array, NULL, "create_issue",
+                                              NULL));
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -911,6 +980,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/claude-settings-turn-off-background-tasks",
                     test_claude_settings_turn_off_background_tasks);
     g_test_add_func("/policy/hook-deadline-below-timeout", test_hook_deadline_below_timeout);
+    g_test_add_func("/policy/relay-verdict-allows-only-a-yes",
+                    test_relay_verdict_allows_only_a_yes);
 
     return g_test_run();
 }
