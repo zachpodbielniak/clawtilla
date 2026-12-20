@@ -2818,7 +2818,11 @@ immediately; waiting for the whole thing before showing anything would
 be no use to anybody.
 
 ~connector.await~ takes the ~flow~ and is deferred until the person has
-approved, refused, or run out of time.  Clients must ask for a longer
+approved, refused, or run out of time.  One client waits on a flow at a
+time: a second ~await~ while the first is waiting is refused with
+~failed~ ("a client is already waiting"), as ~integration.matrix_await~
+is -- it used to replace the first, whose reply was then never sent
+(VENTURE #770).  Clients must ask for a longer
 timeout than the default -- ~clawt_client_request_full()~ exists for
 this, and 900 seconds matches a device code's usual life.
 

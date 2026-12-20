@@ -1315,6 +1315,17 @@ clawt_daemon_handle_connector(
                                           json_builder_get_root(builder));
         }
 
+        /*
+         * One waiter, as clawt_daemon_matrix_await() has: a second one
+         * overwrote the first, whose deferred reply was then never sent
+         * and whose pending -- a reference on its client -- leaked
+         * (VENTURE #770).
+         */
+        if (flow->waiter != NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "a client is already waiting on "
+                                       "this sign-in");
+
         flow->waiter = clawt_ipc_server_defer(self->ipc_server, request);
 
         if (flow->waiter == NULL)
