@@ -112,7 +112,7 @@ clawtilla chat AGENT                              # interactive; Ctrl-D leaves
 
 ## Attachments
 
-- Agent -> person: `clawtilla_message_user` takes `attachments` (paths the agent can read). The daemon copies the bytes at send time into its state dir (not the exchange); an unreadable file is reported, not dropped.
+- Agent -> person: `clawtilla_message_user` takes `attachments` (paths in the agent's own workspace, absolute or relative to it, 32 MiB each; anything outside, missing, or a link leading out is refused in one wording -- VENTURE #860). The daemon copies the bytes at send time into its state dir (not the exchange); an unreadable file is reported, not dropped.
 - Agent -> agent: **no attachments argument**. Put the file in the exchange (`/mnt/clawtilla/exchange/shared/` or the sender's own dir) and name the path. See [computers.md](computers.md).
 - Clients fetch with IPC `attachment.get`; the CLI:
 

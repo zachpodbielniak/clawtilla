@@ -15,6 +15,8 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -93,6 +95,94 @@ test_a_file_is_copied_not_referenced(void)
  * The original name is carried in the id, so a client can label the file
  * without a second field to keep in step with it.
  */
+/*
+ * An agent names the file; the daemon copies it (VENTURE #860).  Only a
+ * regular file inside the agent's workspace, judged with every link
+ * resolved, and no bigger than the cap -- and a path outside, one that
+ * is not there and one a link leads out of are refused in one set of
+ * words, so the refusal is no oracle for files the agent cannot see.
+ */
+static void
+test_a_named_file_stays_in_its_workspace(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *store = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *inside = NULL;
+    g_autofree gchar *link_out = NULL;
+    g_autofree gchar *fifo = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *relative_id = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *outside_said = NULL;
+    g_autofree gchar *missing_said = NULL;
+
+    fixture_setup(&fixture);
+    store = g_build_filename(fixture.dir, "attachments", NULL);
+    workspace = g_build_filename(fixture.dir, "ws", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    inside = g_build_filename(workspace, "chart.png", NULL);
+    g_assert_true(g_file_set_contents(inside, "\211PNG\0\r\n\032\n", 9,
+                                      NULL));
+
+    /* In the workspace, by absolute and by relative path: kept. */
+    id = clawt_attachment_store_within(store, workspace, inside, 1024,
+                                       &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(id);
+    relative_id = clawt_attachment_store_within(store, workspace,
+                                                "chart.png", 1024, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(relative_id);
+
+    /* Outside it -- the fixture's source stands in for ~/.ssh/id_ed25519. */
+    g_assert_null(clawt_attachment_store_within(store, workspace,
+                                                fixture.source, 1024,
+                                                &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    outside_said = g_strdup(error->message);
+    g_clear_error(&error);
+
+    g_assert_null(clawt_attachment_store_within(store, workspace,
+                                                "../screenshot.png", 1024,
+                                                &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+
+    /* A link inside that leads out. */
+    link_out = g_build_filename(workspace, "key.png", NULL);
+    g_assert_cmpint(symlink(fixture.source, link_out), ==, 0);
+    g_assert_null(clawt_attachment_store_within(store, workspace, link_out,
+                                                1024, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+
+    /* Not there: the same answer as outside, but for the path itself. */
+    g_assert_null(clawt_attachment_store_within(store, workspace,
+                                                "/nowhere/id_ed25519", 1024,
+                                                &error));
+    missing_said = g_strdup(error->message);
+    g_clear_error(&error);
+    g_assert_nonnull(strstr(outside_said, "is not a file in your workspace"));
+    g_assert_nonnull(strstr(missing_said, "is not a file in your workspace"));
+
+    /* Not a regular file, and it must not hang waiting for a writer. */
+    fifo = g_build_filename(workspace, "pipe", NULL);
+    g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+    g_assert_null(clawt_attachment_store_within(store, workspace, fifo,
+                                                1024, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+
+    /* Over the cap. */
+    g_assert_null(clawt_attachment_store_within(store, workspace, inside, 4,
+                                                &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_the_name_survives(void)
 {
@@ -701,6 +791,8 @@ main(int argc, char *argv[])
     g_test_add_func("/attachment/copied-not-referenced",
                     test_a_file_is_copied_not_referenced);
     g_test_add_func("/attachment/name-survives", test_the_name_survives);
+    g_test_add_func("/attachment/named-file-stays-in-its-workspace",
+                    test_a_named_file_stays_in_its_workspace);
     g_test_add_func("/attachment/hostile-name",
                     test_a_hostile_name_becomes_harmless);
     g_test_add_func("/attachment/id-from-the-wire",

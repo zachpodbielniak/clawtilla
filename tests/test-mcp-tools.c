@@ -1488,6 +1488,101 @@ on_async_exec_done(GObject *source, GAsyncResult *result, gpointer data)
     probe->arrived = TRUE;
 }
 
+/*
+ * clawtilla_message_user's attachments (VENTURE #860): copied from the
+ * agent's workspace only, and on a worker -- the call defers, and is
+ * answered on the named context.  A path outside the workspace was
+ * copied, following links, on the daemon's loop, and served to every
+ * client of the operator's chat.
+ */
+static JsonNode *
+message_user_async(Fixture *fixture, GMainContext *context,
+                   const gchar *path)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    g_autofree gchar *request = NULL;
+    AsyncProbe probe = { FALSE, NULL };
+    gint64 deadline;
+
+    request = g_strdup_printf(
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_message_user\","
+        "\"arguments\":{\"body\":\"here it is\","
+        "\"attachments\":[\"%s\"]}}}", path);
+    g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
+    g_assert_true(clawt_mcp_tools_call_defers(fixture->tools, "chief",
+                                              json_parser_get_root(parser)));
+
+    clawt_mcp_tools_call_async(fixture->tools, "chief", NULL,
+                               json_parser_get_root(parser),
+                               on_async_exec_done, &probe);
+
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (!probe.arrived && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, FALSE);
+
+    g_assert_true(probe.arrived);
+    return probe.response;
+}
+
+static void
+test_message_user_attaches_only_from_the_workspace(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(JsonNode) sent = NULL;
+    g_autoptr(JsonNode) refused = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *store = NULL;
+    g_autofree gchar *inside = NULL;
+    g_autofree gchar *secret = NULL;
+    gboolean is_error = FALSE;
+    const gchar *text;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    clawt_mcp_tools_set_main_context(fixture.tools, context);
+    store = g_build_filename(fixture.dir, "attachments", NULL);
+    clawt_mcp_tools_set_attachment_dir(fixture.tools, store);
+
+    workspace = clawt_agent_config_get_workspace(clawt_agent_get_config(
+        clawt_agent_manager_get(fixture.agents, "chief")));
+    g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
+    inside = g_build_filename(workspace, "chart.png", NULL);
+    g_assert_true(g_file_set_contents(inside, "png", -1, NULL));
+    secret = g_build_filename(fixture.dir, "id_ed25519", NULL);
+    g_assert_true(g_file_set_contents(secret, "PRIVATE KEY", -1, NULL));
+
+    sent = message_user_async(&fixture, context, inside);
+    text = response_text(sent, &is_error);
+    g_assert_false(is_error);
+    g_assert_nonnull(fixture.last_body);
+    g_assert_nonnull(strstr(fixture.last_body, CLAWT_ATTACHMENT_MARKER));
+    g_assert_nonnull(strstr(fixture.last_body, "chart.png"));
+    (void)text;
+
+    g_clear_pointer(&fixture.last_body, g_free);
+    g_clear_pointer(&fixture.last_target, g_free);
+
+    refused = message_user_async(&fixture, context, secret);
+    text = response_text(refused, &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, "is not a file in your workspace"));
+    g_assert_null(fixture.last_target);
+
+    /* Exactly the one file sent is kept. */
+    {
+        g_autoptr(GDir) dir = g_dir_open(store, 0, NULL);
+        guint kept = 0;
+
+        g_assert_nonnull(dir);
+        while (g_dir_read_name(dir) != NULL)
+            kept++;
+        g_assert_cmpuint(kept, ==, 1);
+    }
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_an_async_exec_answers_on_the_named_context(void)
 {
@@ -6278,6 +6373,8 @@ main(int argc, char *argv[])
     g_test_add_func("/mcp/mailbox-list", test_mailbox_list_reports_waiting_messages);
     g_test_add_func("/mcp/room-history-by-agent",
                     test_room_history_takes_an_agent_id);
+    g_test_add_func("/mcp-tools/message-user-attaches-only-from-the-workspace",
+                    test_message_user_attaches_only_from_the_workspace);
     g_test_add_func("/mcp-tools/listings-fence-another-fleets-words",
                     test_listings_fence_another_fleets_words);
 

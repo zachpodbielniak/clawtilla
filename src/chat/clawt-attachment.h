@@ -54,6 +54,45 @@ gchar *clawt_attachment_store(const gchar  *dir,
                               GError      **error);
 
 /**
+ * CLAWT_ATTACHMENT_MAX_BYTES:
+ *
+ * The most an agent may attach in one file: the web composer's own
+ * per-file limit, so whatever an agent sends a person could also have
+ * sent the agent.
+ */
+#define CLAWT_ATTACHMENT_MAX_BYTES (32u * 1024u * 1024u)
+
+/**
+ * clawt_attachment_store_within:
+ * @dir: the directory to keep attachments in
+ * @root: the directory @path must be inside, canonically
+ * @path: a file to copy in, absolute or relative to @root
+ * @max_bytes: the most it may hold
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_attachment_store() for a path somebody else named (VENTURE #860):
+ * an agent attaching a file to a message to its operator.  The file must
+ * be a regular file inside @root with every link resolved, @path itself
+ * is not followed if it is a link, the descriptor that is copied is
+ * checked to still be inside @root, and it holds no more than
+ * @max_bytes.  A path outside @root, one that is not there and one that
+ * leads out are one answer, so the refusal says nothing about a file the
+ * caller could not otherwise see.
+ *
+ * Blocking: call it from a worker for anything a loop is waiting on.
+ *
+ * Returns: (transfer full) (nullable): an id naming the stored copy, or
+ *   %NULL on failure
+ *
+ * Since: 0.96.2
+ */
+gchar *clawt_attachment_store_within(const gchar  *dir,
+                                     const gchar  *root,
+                                     const gchar  *path,
+                                     gsize         max_bytes,
+                                     GError      **error);
+
+/**
  * clawt_attachment_path:
  * @dir: the directory attachments are kept in
  * @id: an id from clawt_attachment_store()

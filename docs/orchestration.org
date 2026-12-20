@@ -2041,8 +2041,9 @@ for an answer and the other for none -- and so is an unknown ~mode~.
 
 *** Sending a file
 
-~clawtilla_message_user~ takes an optional ~attachments~ array: paths the
-agent can read.  Agents produce non-text artefacts routinely ---
+~clawtilla_message_user~ takes an optional ~attachments~ array: paths in
+the agent's workspace, absolute or relative to it, up to 32 MiB each
+(~CLAWT_ATTACHMENT_MAX_BYTES~).  Agents produce non-text artefacts routinely ---
 screenshots, rendered diagrams, exported logs --- and without this the
 only way to get one in front of a person was a separate channel with its
 own credentials, which arrives detached from the conversation that
@@ -2053,6 +2054,19 @@ would work for a client on the same host and show nothing for a remote
 one, and that failure looks like a broken image rather than an
 unsupported configuration.  It also means the agent may delete or rewrite
 its own copy afterwards without changing what was sent.
+
+**Only from the workspace, and not on the loop** (VENTURE #860).  The
+daemon reads the file as itself, outside any box the agent is in, so it
+copies only a regular file inside the agent's workspace, judged with
+every link resolved and checked again on the descriptor it opened, and
+refuses one over the cap.  It used to copy any host path, following
+links: a confined agent attached =~/.ssh/id_ed25519= or another agent's
+credential and it was served to every client of the operator's chat,
+and "there is no file at" told it which paths it could not see existed.
+A path outside, a missing one and a link out are one refusal now.  The
+copy runs on a worker (the call defers, ~clawt_mcp_tools_call_defers()~);
+a multi-gigabyte file used to hold the daemon's loop for the whole copy.
+If anything is refused, nothing is sent and nothing is kept.
 
 The copy is kept under the daemon's state directory, not in the exchange:
 the exchange is mounted into computers and readable by every agent that
