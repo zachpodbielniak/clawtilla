@@ -6834,6 +6834,41 @@ test_venture_intake_handed_to_itself(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A stall ends the exchange it caught, not every later hand-over between
+ * the same two agents.  The DM between a delegator and its worker was
+ * ended for going in circles; a ticket the delegator later hands the
+ * worker through VENTURE is new work, and must not be refused because
+ * of that unrelated conversation.
+ */
+static void
+test_venture_intake_is_not_refused_by_a_stalled_dm(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *dm = NULL;
+    g_autofree gchar *id = NULL;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: boss\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    dm = clawt_room_manager_direct_id("boss", "worker");
+    g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard, dm,
+                                              CLAWT_STALL_REPEATED_MESSAGE,
+                                              "the same question again"));
+
+    id = clawt_daemon_venture_mirror_intake(fixture.daemon, "worker", 70,
+        "New work", "d", "https://venture.test/ticket/70", "boss");
+    g_assert_nonnull(id);
+    task = clawt_task_manager_get(fixture.daemon->tasks, id);
+    g_assert_nonnull(task);
+    g_assert_cmpstr(clawt_task_get_origin(task), ==, "boss");
+    g_assert_cmpstr(clawt_task_get_reason(task), ==, NULL);
+    g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_venture_intake_waits_out_the_rate_limit(void)
 {
@@ -20097,6 +20132,8 @@ main(int argc, char *argv[])
                     test_venture_team_standing);
     g_test_add_func("/daemon/venture-intake-handed-to-itself",
                     test_venture_intake_handed_to_itself);
+    g_test_add_func("/daemon/venture-intake-not-refused-by-a-stalled-dm",
+                    test_venture_intake_is_not_refused_by_a_stalled_dm);
     g_test_add_func("/daemon/venture-intake-waits-out-the-rate-limit",
                     test_venture_intake_waits_out_the_rate_limit);
     g_test_add_func("/daemon/agent-messages-past-the-rate-limit-refused",
