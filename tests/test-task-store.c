@@ -752,6 +752,64 @@ test_list_pages_and_filters(
 	g_assert_cmpuint(scouts->len, ==, 3);
 }
 
+/*
+ * A row whose data cannot be read must not shrink a page silently: the
+ * list either fails, or still fills the page from the readable rows, so
+ * a short page keeps meaning "no older tasks".
+ */
+static void
+test_list_page_with_an_unreadable_row_is_not_short(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2 };
+	g_autofree gchar *oldest = NULL;
+	g_autofree gchar *middle = NULL;
+	g_autofree gchar *newest = NULL;
+	g_autoptr(GPtrArray) page = NULL;
+	g_autoptr(GError) error = NULL;
+	GLogLevelFlags fatal;
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+
+	(void)data;
+
+	oldest = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 300, now - 50);
+	middle = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 200, now - 50);
+	newest = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 100, now - 50);
+
+	g_clear_object(&fixture->store);
+	g_assert_cmpint(sqlite3_open(fixture->path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db,
+		"UPDATE tasks SET data = 'not json' WHERE id = ?", -1, &stmt,
+		NULL), ==, SQLITE_OK);
+	sqlite3_bind_text(stmt, 1, middle, -1, SQLITE_TRANSIENT);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_DONE);
+	g_assert_cmpint(sqlite3_changes(db), ==, 1);
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	reopen(fixture);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	page = clawt_task_store_list(fixture->store, &query, &error);
+	g_log_set_always_fatal(fatal);
+
+	if (page == NULL) {
+		g_assert_nonnull(error);
+		return;
+	}
+
+	g_assert_cmpuint(page->len, ==, 2);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(page, 0)), ==,
+	                newest);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(page, 1)), ==,
+	                oldest);
+}
+
 /* Incidents: written whole, read back in order, removable. */
 static void
 test_incidents_round_trip(
@@ -7170,6 +7228,10 @@ main(
 	           store_setup, test_live_set_and_pruning, store_teardown);
 	g_test_add("/task-store/store/list", StoreFixture, NULL, store_setup,
 	           test_list_pages_and_filters, store_teardown);
+	g_test_add("/task-store/store/list-page-with-an-unreadable-row-is-not-short",
+	           StoreFixture, NULL, store_setup,
+	           test_list_page_with_an_unreadable_row_is_not_short,
+	           store_teardown);
 	g_test_add("/task-store/store/incidents", StoreFixture, NULL, store_setup,
 	           test_incidents_round_trip, store_teardown);
 
