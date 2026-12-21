@@ -945,6 +945,68 @@ test_a_third_party_goes_on_beside_a_checkout_left_running(void)
 }
 
 /*
+ * A worker on a `thread: new` task with a checkout asked its delegator
+ * a question and ended its turn; the task is still running.  The
+ * delegator's answer in the room the two share would start a second
+ * session of the worker, about the same task, in the same checkout.
+ * It goes to the task's own room or waits; it is never handed to
+ * another room.
+ */
+static void
+assert_delegators_answer_stays_out_of_the_direct_room(const gchar *worker_id,
+                                                      const gchar *checkout)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    g_autofree gchar *room = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *task_room_frame = NULL;
+    ClawtAgent *worker;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    worker = clawt_agent_manager_get(fixture.agents, worker_id);
+    task = clawt_task_manager_create(tasks, "beta", worker_id, "fix the build",
+                                     NULL, &error);
+    g_assert_no_error(error);
+    room = g_strdup_printf("task:%s", clawt_task_get_id(task));
+    clawt_task_set_thread_room(task, room);
+    path = g_build_filename(fixture.dir, "agents", worker_id, "tasks",
+                            checkout, NULL);
+    clawt_task_set_checkout(task, "/src/proj", path, checkout, "main",
+                            CLAWT_CHECKOUT_WORKTREE);
+    g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+    clawt_mailbox_router_set_task_manager(fixture.router, tasks);
+    give_agent_a_link(&fixture, worker);
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+    g_assert_false(clawt_agent_get_busy(worker));
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        worker_id, "take the second option", NULL, 0,
+                        &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, worker_id);
+    delivered = read_delivered(&fixture);
+
+    task_room_frame = g_strdup_printf("\"room_id\":\"%s\"", room);
+    if (delivered != NULL)
+        g_assert_nonnull(strstr(delivered, task_room_frame));
+
+    fixture_teardown(&fixture);
+}
+
+static void
+test_the_delegators_direct_answer_opens_no_second_session_on_a_checkout(void)
+{
+    assert_delegators_answer_stays_out_of_the_direct_room("alpha", "fix");
+    assert_delegators_answer_stays_out_of_the_direct_room("gamma", "docs");
+}
+
+/*
  * Every message in a burst describes its own turn.
  *
  * A peer that sends several messages while the agent is busy has them
@@ -1387,6 +1449,8 @@ main(int argc, char **argv)
                     test_a_third_party_goes_on_beside_a_task_without_a_checkout);
     g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running",
                     test_a_third_party_goes_on_beside_a_checkout_left_running);
+    g_test_add_func("/peer-reply/the-delegators-direct-answer-opens-no-second-session-on-a-checkout",
+                    test_the_delegators_direct_answer_opens_no_second_session_on_a_checkout);
     g_test_add_func("/peer-reply/a-fold-does-not-inherit-a-task",
                     test_a_fold_does_not_inherit_a_task);
 
