@@ -15075,6 +15075,62 @@ test_a_stall_reason_is_not_attributed_to_the_delegator(void)
 }
 
 /*
+ * Ending the exchange between the delegator and one agent leaves the
+ * delegator's tasks with a third agent alone.  alpha delegated three
+ * tasks to gamma, each bound to their direct room.  The guard ends the
+ * alpha/beta exchange on beta's text.  gamma's three tasks keep running,
+ * and none of them is given beta's text as its reason.
+ */
+static void
+test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ended_room = NULL;
+	g_autofree gchar *other_room = NULL;
+	static const gchar *const briefs[] = {
+		"file the parser bug", "file the cache bug", "file the docs bug",
+	};
+	static const gchar *const betas_text =
+		"Here are the three answers, with the logs that prove them.";
+	ClawtTask *with_gamma[G_N_ELEMENTS(briefs)];
+	guint i;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n    chief_of_staff: true\n"
+		"  - id: alpha\n  - id: beta\n  - id: gamma\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	ended_room = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "alpha", "beta")));
+	other_room = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "alpha", "gamma")));
+
+	for (i = 0; i < G_N_ELEMENTS(briefs); i++) {
+		with_gamma[i] = clawt_task_manager_create(fixture.daemon->tasks,
+			"alpha", "gamma", briefs[i], NULL, NULL);
+		clawt_task_set_room(with_gamma[i], other_room);
+		clawt_task_manager_start(fixture.daemon->tasks,
+			clawt_task_get_id(with_gamma[i]));
+	}
+
+	g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard,
+		ended_room, CLAWT_STALL_REPEATED_MESSAGE, betas_text));
+	pump_for(&fixture, 100);
+
+	for (i = 0; i < G_N_ELEMENTS(briefs); i++) {
+		const gchar *reason = clawt_task_get_reason(with_gamma[i]);
+
+		g_assert_cmpint(clawt_task_get_state(with_gamma[i]), ==,
+			CLAWT_TASK_RUNNING);
+		g_assert_true(reason == NULL || strstr(reason, betas_text) == NULL);
+	}
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
  * That is the figure check_hops() reads.  Sent at 0, rewording the
@@ -19983,6 +20039,8 @@ main(int argc, char *argv[])
                     test_a_stalled_exchange_leaves_other_rooms_tasks_running);
     g_test_add_func("/daemon/loop-guard/stall-reason-not-the-delegators",
                     test_a_stall_reason_is_not_attributed_to_the_delegator);
+    g_test_add_func("/daemon/loop-guard/one-dm-leaves-third-agents-tasks",
+                    test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
     g_test_add_func("/daemon/failover/held-agent-is-degraded-and-not-fed",
