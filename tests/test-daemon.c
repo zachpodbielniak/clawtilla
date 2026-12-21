@@ -14942,6 +14942,49 @@ test_an_unsent_question_does_not_block(void)
 }
 
 /*
+ * A stalled task is the delegator's to end.  clawt_task_manager_cancel()
+ * skips every state clawt_task_state_is_finished() counts, and stalled
+ * is one of them, so the tool answered "Cancelled 0 task(s)." without
+ * an error and the task stayed stalled.  Either the cancel takes, or the
+ * refusal is an error that says the task is stalled.
+ */
+static void
+test_the_delegator_cancels_a_stalled_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *args = NULL;
+    g_autofree gchar *reply = NULL;
+    gboolean is_error = FALSE;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+                                     "worker", "merge the daemon PR",
+                                     NULL, NULL);
+    clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+    g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks,
+                                           clawt_task_get_id(task),
+                                           "the turn ran out"));
+
+    args = g_strdup_printf("{\"task_id\":\"%s\"}", clawt_task_get_id(task));
+    reply = request_context_tool(&fixture, NULL, "clawtilla_task_cancel",
+                                 args, &is_error);
+
+    if (clawt_task_get_state(task) != CLAWT_TASK_CANCELLED) {
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(reply, "stalled"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
  * That is the figure check_hops() reads.  Sent at 0, rewording the
@@ -19846,6 +19889,8 @@ main(int argc, char *argv[])
                     test_a_wait_ends_when_the_party_answers);
     g_test_add_func("/daemon/task/waiting-on-unsent-does-not-block",
                     test_an_unsent_question_does_not_block);
+    g_test_add_func("/daemon/task/delegator-cancels-a-stalled-task",
+                    test_the_delegator_cancels_a_stalled_task);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
     g_test_add_func("/daemon/failover/held-agent-is-degraded-and-not-fed",
