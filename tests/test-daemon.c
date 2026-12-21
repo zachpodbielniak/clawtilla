@@ -14941,6 +14941,139 @@ test_an_unsent_question_does_not_block(void)
     fixture_teardown(&fixture);
 }
 
+/* clawtilla_task_status for @task_id as @agent_id: the text it answers. */
+static gchar *
+task_status_text(Fixture *fixture, const gchar *agent_id,
+                 const gchar *task_id)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *wire = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"clawtilla_task_status\","
+		"\"arguments\":{\"task_id\":\"%s\"}}}", task_id);
+	JsonObject *result;
+	JsonArray *content;
+
+	g_assert_true(json_parser_load_from_data(parser, wire, -1, NULL));
+	response = clawt_mcp_tools_call(fixture->daemon->mcp_tools, agent_id,
+		NULL, json_parser_get_root(parser));
+	result = json_object_get_object_member(json_node_get_object(response),
+	                                       "result");
+	g_assert_false(json_object_get_boolean_member_with_default(result,
+		"isError", FALSE));
+	content = json_object_get_array_member(result, "content");
+	return g_strdup(json_object_get_string_member(
+		json_array_get_object_element(content, 0), "text"));
+}
+
+/*
+ * Ending one exchange ends that exchange.  alpha and beta go round in
+ * their direct room and the guard ends it.  The task bound to that room
+ * stalls.  A task alpha gave gamma in another room, and a subtask of it
+ * filed for alpha with delta, were never part of the loop: they keep
+ * running.
+ */
+static void
+test_a_stalled_exchange_leaves_other_rooms_tasks_running(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *looping_room = NULL;
+	g_autofree gchar *other_room = NULL;
+	ClawtTask *in_loop;
+	ClawtTask *elsewhere;
+	ClawtTask *handed_on;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n    chief_of_staff: true\n"
+		"  - id: alpha\n  - id: beta\n  - id: gamma\n  - id: delta\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	looping_room = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "alpha", "beta")));
+	other_room = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "alpha", "gamma")));
+
+	in_loop = clawt_task_manager_create(fixture.daemon->tasks, "beta",
+	                                    "alpha", "review the plan",
+	                                    NULL, NULL);
+	clawt_task_set_room(in_loop, looping_room);
+	clawt_task_manager_start(fixture.daemon->tasks,
+	                         clawt_task_get_id(in_loop));
+
+	elsewhere = clawt_task_manager_create(fixture.daemon->tasks, "alpha",
+	                                      "gamma", "file the bug report",
+	                                      NULL, NULL);
+	clawt_task_set_room(elsewhere, other_room);
+	clawt_task_manager_start(fixture.daemon->tasks,
+	                         clawt_task_get_id(elsewhere));
+
+	handed_on = clawt_task_manager_create(fixture.daemon->tasks, "alpha",
+	                                      "delta", "write the failing test",
+	                                      clawt_task_get_id(elsewhere),
+	                                      NULL);
+	clawt_task_manager_start(fixture.daemon->tasks,
+	                         clawt_task_get_id(handed_on));
+
+	g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard,
+	                                          looping_room,
+	                                          CLAWT_STALL_REPEATED_MESSAGE,
+	                                          "the same thing again"));
+	pump_for(&fixture, 100);
+
+	g_assert_cmpint(clawt_task_get_state(in_loop), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpint(clawt_task_get_state(handed_on), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_RUNNING);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A stop clawtilla made is clawtilla's.  The status line labels a task's
+ * reason as its delegator's; the guard's stall text is not something
+ * the delegator wrote, and must not read as if it were.
+ */
+static void
+test_a_stall_reason_is_not_attributed_to_the_delegator(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *looping_room = NULL;
+	g_autofree gchar *status = NULL;
+	ClawtTask *in_loop;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n    chief_of_staff: true\n"
+		"  - id: alpha\n  - id: beta\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	looping_room = g_strdup(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "alpha", "beta")));
+
+	in_loop = clawt_task_manager_create(fixture.daemon->tasks, "beta",
+	                                    "alpha", "review the plan",
+	                                    NULL, NULL);
+	clawt_task_set_room(in_loop, looping_room);
+	clawt_task_manager_start(fixture.daemon->tasks,
+	                         clawt_task_get_id(in_loop));
+
+	g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard,
+	                                          looping_room,
+	                                          CLAWT_STALL_REPEATED_MESSAGE,
+	                                          "the same thing again"));
+	pump_for(&fixture, 100);
+	g_assert_cmpint(clawt_task_get_state(in_loop), ==, CLAWT_TASK_STALLED);
+
+	status = task_status_text(&fixture, "beta", clawt_task_get_id(in_loop));
+	g_assert_nonnull(strstr(status, "has been ended"));
+	g_assert_null(strstr(status, "beta's reason"));
+
+	fixture_teardown(&fixture);
+}
+
 /*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
@@ -19846,6 +19979,10 @@ main(int argc, char *argv[])
                     test_a_wait_ends_when_the_party_answers);
     g_test_add_func("/daemon/task/waiting-on-unsent-does-not-block",
                     test_an_unsent_question_does_not_block);
+    g_test_add_func("/daemon/loop-guard/stall-leaves-other-rooms-tasks",
+                    test_a_stalled_exchange_leaves_other_rooms_tasks_running);
+    g_test_add_func("/daemon/loop-guard/stall-reason-not-the-delegators",
+                    test_a_stall_reason_is_not_attributed_to_the_delegator);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
     g_test_add_func("/daemon/failover/held-agent-is-degraded-and-not-fed",
