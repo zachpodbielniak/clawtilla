@@ -2114,6 +2114,51 @@ test_operator_tasks(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * `clawtilla task comment` run from an agent's shell reaches the
+ * operator's socket with the agent's acting_agent on the frame.  The
+ * note is the agent's, or the comment is refused: it is never stamped
+ * as the operator's, or the assignee is told "The operator commented".
+ */
+static void
+test_cli_comment_from_an_agent_is_not_the_operators(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new("task.comment", "t1");
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(JsonNode) shown = NULL;
+	g_autofree gchar *task_id = NULL;
+	JsonArray *notes;
+
+	daemon_setup_full(&fixture, NULL,
+		"  - id: chief\n"
+		"    model:\n      provider: claude-code\n"
+		"    runtime:\n      autostart: false\n");
+
+	task_id = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+		fixture.daemon->tasks, "chief", "watcher", "check the build",
+		NULL, NULL)));
+
+	clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new(
+		"task", task_id, "text", "ship it now", NULL));
+	json_object_set_string_member(json_node_get_object(frame),
+	                              "acting_agent", "chief");
+	reply = clawt_daemon_handle_request(fixture.daemon, frame);
+
+	if (!clawt_ipc_frame_is_error(reply)) {
+		shown = ask(&fixture, "task.show", clawt_ipc_payload_new(
+			"task", task_id, NULL));
+		notes = json_object_get_array_member(
+			clawt_ipc_frame_get_payload(shown), "notes");
+		g_assert_cmpuint(json_array_get_length(notes), >=, 1);
+		g_assert_cmpstr(json_object_get_string_member(
+			json_array_get_object_element(notes,
+				json_array_get_length(notes) - 1), "author"), !=, "user");
+	}
+
+	daemon_teardown(&fixture);
+}
+
 /* ── Blockers (B1) ───────────────────────────────────────────────── */
 
 /* Links: no self, no cycle, nothing to wait for once ended; what holds. */
@@ -7427,6 +7472,8 @@ main(
 	           store_setup, test_progress_and_results_are_noted,
 	           store_teardown);
 	g_test_add_func("/task-store/daemon/operator-tasks", test_operator_tasks);
+	g_test_add_func("/task-store/daemon/cli-comment-from-an-agent-is-not-the-operators",
+	                test_cli_comment_from_an_agent_is_not_the_operators);
 	g_test_add_func("/task-store/daemon/assign-asks-the-project",
 	                test_assign_asks_the_project);
 	g_test_add("/task-store/blockers/links", StoreFixture, NULL, store_setup,
