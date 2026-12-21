@@ -1630,6 +1630,40 @@ test_the_ipc_surface(void)
 	daemon_teardown(&fixture);
 }
 
+static void
+test_the_live_list_returns_only_tasks_in_the_asked_state(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) listed = NULL;
+	g_autofree gchar *failed_id = NULL;
+	JsonArray *tasks;
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "## Fails\nbody", NULL, NULL);
+	failed_id = g_strdup(clawt_task_get_id(task));
+	clawt_task_manager_fail(fixture.daemon->tasks, failed_id, "broke");
+	clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                          "## Waits\nbody", NULL, NULL);
+
+	listed = ask(&fixture, "task.list", clawt_ipc_payload_new(
+		"state", "failed", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(listed));
+	tasks = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(listed), "tasks");
+
+	for (i = 0; i < json_array_get_length(tasks); i++)
+		g_assert_cmpstr(json_object_get_string_member(
+			json_array_get_object_element(tasks, i), "state"), ==,
+			"failed");
+	g_assert_cmpuint(json_array_get_length(tasks), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
 /*
  * Without a store the region says nothing about tasks being kept: an
  * agent told they are would trust an id a restart already forgot.
@@ -7274,6 +7308,8 @@ main(
 	g_test_add_func("/task-store/daemon/restart-resumed-turn",
 	                test_a_restart_decides_a_resumed_task_by_its_turn);
 	g_test_add_func("/task-store/daemon/ipc", test_the_ipc_surface);
+	g_test_add_func("/task-store/daemon/live-list-state-filter",
+	                test_the_live_list_returns_only_tasks_in_the_asked_state);
 	g_test_add_func("/task-store/daemon/incidents",
 	                test_incidents_are_restored_without_a_second_report);
 	g_test_add_func("/task-store/daemon/no-store-no-promise",
