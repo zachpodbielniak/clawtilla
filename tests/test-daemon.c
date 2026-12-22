@@ -15243,6 +15243,114 @@ test_a_waiting_question_carries_the_turns_depth(void)
 }
 
 /*
+ * A question accepted at the last hop can still be answered.  The answer
+ * is one hop deeper than the question, so it is the first message past
+ * max_hops.  Either the question is refused and the task goes on, or the
+ * answer arrives and ends the wait; never a task blocked on an answer the
+ * router will not carry.
+ */
+static void
+test_a_question_at_the_last_hop_can_be_answered(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtMessage) answer = NULL;
+    g_autoptr(GPtrArray) queued = NULL;
+    g_autofree gchar *wait_args = NULL;
+    ClawtAgentManager *agents;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+        "orchestration:\n  max_hops: 6\n"
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    agents = clawt_daemon_get_agents(fixture.daemon);
+    clawt_agent_set_hop_depth(clawt_agent_manager_get(agents, "worker"), 4);
+
+    task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+                                     "worker", "merge the daemon PR",
+                                     NULL, NULL);
+    clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+
+    wait_args = g_strdup_printf(
+        "{\"task_id\":\"%s\",\"note\":\"CI is held\","
+        "\"waiting_on\":\"chief\","
+        "\"question\":\"May I turn the heavy runner back on?\"}",
+        clawt_task_get_id(task));
+
+    if (report_progress(&fixture, "worker", wait_args)) {
+        queued = clawt_mailbox_list(clawt_agent_get_mailbox(
+            clawt_agent_manager_get(agents, "chief")), NULL);
+        g_assert_cmpuint(queued->len, ==, 1);
+
+        answer = clawt_message_new("worker", "chief", "Yes, turn it on.");
+        clawt_message_set_depth(answer, clawt_mailbox_item_get_depth(
+            g_ptr_array_index(queued, 0)) + 1);
+        clawt_mailbox_router_send(fixture.daemon->router, answer, &error);
+        g_assert_no_error(error);
+        pump_for(&fixture, 100);
+    }
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The hop limit refuses an assignee's question to its delegator, and the
+ * assignee leaves the reason on the task instead.  The delegator hears of
+ * it: by the question, or by a notice about the task.
+ */
+static void
+test_a_delegator_hears_of_a_question_past_the_limit(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *wait_args = NULL;
+    g_autofree gchar *note_args = NULL;
+    g_autofree gchar *told = NULL;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+        "orchestration:\n  max_hops: 6\n"
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    clawt_agent_set_hop_depth(clawt_agent_manager_get(
+        clawt_daemon_get_agents(fixture.daemon), "worker"), 5);
+
+    task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+                                     "worker", "set up the mirror",
+                                     NULL, NULL);
+    clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+
+    wait_args = g_strdup_printf(
+        "{\"task_id\":\"%s\",\"note\":\"a token is in the logs\","
+        "\"waiting_on\":\"chief\",\"question\":\"Can you replace it?\"}",
+        clawt_task_get_id(task));
+
+    if (!report_progress(&fixture, "worker", wait_args)) {
+        note_args = g_strdup_printf(
+            "{\"task_id\":\"%s\",\"note\":\"a token is in the logs\","
+            "\"waiting_on\":\"external:new-token\"}",
+            clawt_task_get_id(task));
+        g_assert_true(report_progress(&fixture, "worker", note_args));
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+    }
+    pump_for(&fixture, 100);
+
+    told = queued_bodies(&fixture, "chief");
+    g_assert_nonnull(strstr(told, clawt_task_get_id(task)));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A VENTURE that stops answering the mirror is an event, integration.health
  * with state down and the failed answer, and its return is state up.  On
  * up, every part waiting on external:venture is released on the second
@@ -20078,6 +20186,10 @@ main(int argc, char *argv[])
                     test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
+    g_test_add_func("/daemon/task/a-question-at-the-last-hop-can-be-answered",
+                    test_a_question_at_the_last_hop_can_be_answered);
+    g_test_add_func("/daemon/task/a-delegator-hears-of-a-question-past-the-limit",
+                    test_a_delegator_hears_of_a_question_past_the_limit);
     g_test_add_func("/daemon/failover/held-agent-is-degraded-and-not-fed",
                     test_a_held_agent_is_degraded_and_not_fed);
     g_test_add_func("/daemon/failover/held-account-is-one-alert",
