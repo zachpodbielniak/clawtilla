@@ -230,6 +230,95 @@ test_a_long_but_legal_frame_still_arrives(void)
     clawt_test_remove_tree(dir);
 }
 
+/* Past the largest legal frame, and under what the server will queue. */
+#define OVERSIZED_REPLY_BYTES (CLAWT_IPC_MAX_FRAME_BYTES + (1024 * 1024))
+#define OVERSIZED_REPLY_TIMEOUT_SECONDS (5)
+
+static JsonNode *
+answer_task_list_with_an_oversized_reply(JsonNode *request, gpointer user_data)
+{
+    g_autofree gchar *rows = NULL;
+
+    (void)user_data;
+
+    if (g_strcmp0(clawt_ipc_frame_get_kind(request), "task.list") != 0)
+        return clawt_ipc_response_new(request, NULL);
+
+    rows = g_strnfill(OVERSIZED_REPLY_BYTES, 'x');
+
+    return clawt_ipc_response_new(request,
+                                  clawt_ipc_payload_new("rows", rows, NULL));
+}
+
+/*
+ * A reply over the frame limit ends its request when it arrives.
+ *
+ * Whether the rows are delivered or the request is refused for its size
+ * is not this test's business: either tells the caller what happened.
+ * Sitting out the timeout with the reply already read does not.
+ */
+static void
+test_an_oversized_reply_does_not_wait_for_the_timeout(void)
+{
+    g_autoptr(ClawtIpcServer) server = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    gboolean request_timed_out;
+
+    dir = g_dir_make_tmp("clawt-framing3-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    socket_path = g_build_filename(dir, "d.sock", NULL);
+
+    server = clawt_ipc_server_new(socket_path);
+    clawt_ipc_server_set_handler(server,
+                                 answer_task_list_with_an_oversized_reply,
+                                 NULL, NULL);
+
+    g_assert_true(clawt_ipc_server_start(server, &error));
+    g_assert_no_error(error);
+
+    client = clawt_client_new(socket_path);
+    g_assert_true(clawt_client_connect(client, &error));
+    g_assert_no_error(error);
+
+    reply = clawt_client_request_full(client, "task.list", NULL,
+                                      OVERSIZED_REPLY_TIMEOUT_SECONDS, &error);
+
+    if (error != NULL)
+        g_test_message("the request ended with: %s", error->message);
+
+    request_timed_out = g_error_matches(error, CLAWT_ERROR,
+                                        CLAWT_ERROR_TIMEOUT);
+    g_assert_false(request_timed_out);
+
+    if (reply != NULL) {
+        const gchar *rows = clawt_ipc_payload_string(
+            json_node_get_object(reply), "rows");
+
+        g_assert_no_error(error);
+        g_assert_nonnull(rows);
+        g_assert_cmpuint(strlen(rows), ==, OVERSIZED_REPLY_BYTES);
+    } else {
+        /* Any wording about the size, but not just a lost connection. */
+        g_assert_nonnull(error);
+        g_assert_true(g_regex_match_simple(
+            "size|limit|large|big|long|exceed|byte|MiB|MB",
+            error->message, G_REGEX_CASELESS, 0));
+    }
+
+    clawt_client_disconnect(client);
+    clawt_ipc_server_stop(server);
+
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -239,6 +328,8 @@ main(int argc, char *argv[])
                     test_an_endless_frame_is_dropped_before_it_is_buffered);
     g_test_add_func("/ipc-framing/long-legal-frame-arrives",
                     test_a_long_but_legal_frame_still_arrives);
+    g_test_add_func("/ipc-framing/oversized-reply-does-not-wait",
+                    test_an_oversized_reply_does_not_wait_for_the_timeout);
 
     return g_test_run();
 }
