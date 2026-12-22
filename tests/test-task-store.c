@@ -932,6 +932,47 @@ test_forgotten_tasks_stay_answerable(
 	g_assert_cmpuint(history->len, ==, 2);
 }
 
+/*
+ * A retried task is open again, so the live list has it, however long ago
+ * its last attempt ended.
+ */
+static void
+test_a_retried_forgotten_task_is_on_the_live_list(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(ClawtTaskManager) manager = clawt_task_manager_new();
+	g_autoptr(GPtrArray) live = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task_id = NULL;
+	const gchar *ids[] = { NULL, NULL };
+	ClawtTask *task;
+	gint64 future = g_get_real_time() / G_USEC_PER_SEC + 10;
+
+	(void)data;
+
+	clawt_task_manager_set_store(manager, fixture->store);
+	task = clawt_task_manager_create(manager, "chief", "scout", "look again",
+	                                 NULL, NULL);
+	task_id = g_strdup(clawt_task_get_id(task));
+	ids[0] = task_id;
+	g_assert_true(clawt_task_manager_fail(manager, task_id, "turn died"));
+	g_assert_cmpuint(clawt_task_manager_forget_finished(manager, future), ==,
+	                 1);
+
+	clawt_task_manager_fetch(manager, ids, FALSE);
+	g_assert_true(clawt_task_manager_retry(manager, task_id, "chief",
+	                                       &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		manager, task_id)), ==, CLAWT_TASK_PENDING);
+
+	live = clawt_task_manager_list(manager, NULL, TRUE);
+	g_assert_cmpuint(live->len, ==, 1);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(live, 0)), ==,
+	                task_id);
+}
+
 /* Without a store nothing is forgotten: there is nowhere to read it back. */
 static void
 test_without_a_store_nothing_is_forgotten(void)
@@ -1588,6 +1629,71 @@ test_no_store_no_promise(void)
 	region = clawt_mcp_tools_describe_for_agent(fixture.daemon->mcp_tools,
 	                                            "watcher");
 	g_assert_null(strstr(region, "* Tasks are kept"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A task that failed more than a day ago is retried, and the hourly tick
+ * comes round while its new turn runs.  The answer the turn ends with is
+ * still the task's result.
+ */
+static void
+test_a_retried_old_task_keeps_its_answer_past_the_hourly_tick(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) retried = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(ClawtTask) stored = NULL;
+	g_autofree gchar *task_id = NULL;
+	ClawtTaskManager *tasks;
+	ClawtLinkServer *links;
+	ClawtTask *task;
+	const gchar *room_id;
+	gint64 day_ago = g_get_real_time() / G_USEC_PER_SEC -
+		CLAWT_DAEMON_TASK_LIVE_SECONDS;
+
+	daemon_setup_full(&fixture, NULL,
+	                  "  - id: chief\n"
+	                  "    model:\n      provider: claude-code\n"
+	                  "    runtime:\n      autostart: false\n");
+	tasks = fixture.daemon->tasks;
+	links = clawt_daemon_get_link_server(fixture.daemon);
+	room_id = clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "chief", "watcher"));
+
+	task = clawt_task_manager_create(tasks, "chief", "watcher", "look again",
+	                                 NULL, NULL);
+	task_id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_fail(tasks, task_id, "turn died"));
+	clawt_task_set_finished_at(task, day_ago - 60);
+	clawt_task_manager_save(tasks, task, NULL);
+	g_assert_cmpuint(clawt_task_manager_forget_finished(tasks, day_ago), ==,
+	                 1);
+
+	retried = ask(&fixture, "task.retry",
+	              clawt_ipc_payload_new("task", task_id, NULL));
+	g_assert_false(clawt_ipc_frame_is_error(retried));
+	queued = queued_items_for(&fixture, "watcher", task_id);
+	g_assert_cmpuint(queued->len, ==, 1);
+
+	clawt_agent_deliver_turn(clawt_agent_manager_get(fixture.daemon->agents,
+	                                                 "watcher"),
+	                         room_id, 1, TRUE, "chief", task_id);
+	g_signal_emit_by_name(links, "typing", "watcher", room_id, TRUE);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		tasks, task_id)), ==, CLAWT_TASK_RUNNING);
+
+	clawt_task_manager_forget_finished(tasks, day_ago);
+
+	g_signal_emit_by_name(links, "typing", "watcher", room_id, FALSE);
+	g_signal_emit_by_name(links, "message", "watcher", room_id,
+	                      "the new answer", task_id);
+
+	stored = clawt_task_store_get(fixture.daemon->task_store, task_id);
+	g_assert_nonnull(stored);
+	g_assert_cmpstr(clawt_task_get_result(stored), ==, "the new answer");
+	g_assert_cmpint(clawt_task_get_state(stored), !=, CLAWT_TASK_RUNNING);
 
 	daemon_teardown(&fixture);
 }
@@ -7178,6 +7284,10 @@ main(
 	           store_teardown);
 	g_test_add("/task-store/manager/forget", StoreFixture, NULL, store_setup,
 	           test_forgotten_tasks_stay_answerable, store_teardown);
+	g_test_add("/task-store/manager/retried-forgotten-is-live", StoreFixture,
+	           NULL, store_setup,
+	           test_a_retried_forgotten_task_is_on_the_live_list,
+	           store_teardown);
 	g_test_add_func("/task-store/manager/no-store",
 	                test_without_a_store_nothing_is_forgotten);
 
@@ -7216,6 +7326,8 @@ main(
 	                test_incidents_are_restored_without_a_second_report);
 	g_test_add_func("/task-store/daemon/no-store-no-promise",
 	                test_no_store_no_promise);
+	g_test_add_func("/task-store/daemon/retried-old-task-keeps-its-answer",
+	                test_a_retried_old_task_keeps_its_answer_past_the_hourly_tick);
 	g_test_add_func("/task-store/caption", test_the_list_caption);
 
 	g_test_add("/task-store/notes/kept-and-pruned", StoreFixture, NULL,
