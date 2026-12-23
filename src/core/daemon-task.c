@@ -14,6 +14,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "mcp/clawt-mcp-tools-private.h"
 #include "task/clawt-task-manager-private.h"
 
 /*
@@ -180,11 +181,65 @@ request_actor(void)
 	return actor != NULL ? actor : "user";
 }
 
+/* The agent in whose shell the CLI making this request runs, or NULL. */
+static const gchar *
+cli_agent(void)
+{
+	return g_strcmp0(clawt_change_actor_get_via(), "cli") == 0
+		? clawt_change_actor_get() : NULL;
+}
+
 /*
- * The work as its assignee is told it.  A task made or handed out with
- * the CLI from an agent's shell stays the operator's -- its result goes
- * to them -- but the assignee is told who wrote it, and an agent's words
- * are escaped as they are in any other delivery from one.
+ * The conversation a CLI request was made in, as the frame's
+ * `acting_room` has it: the same word from the same environment that a
+ * tool.rpc's `room` is, and worth as much.  The tools ask the room's turn
+ * state only while a turn runs there, and a notice goes only to a room
+ * its reader is in, so a wrong one buys nothing.
+ */
+static const gchar *
+cli_room(
+	JsonNode *request
+){
+	JsonObject *frame = json_node_get_object(request);
+	JsonNode *node = json_object_has_member(frame, "acting_room")
+		? json_object_get_member(frame, "acting_room") : NULL;
+
+	return node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+	       json_node_get_value_type(node) == G_TYPE_STRING
+		? json_node_get_string(node) : NULL;
+}
+
+/*
+ * Whether the agent whose shell the CLI runs in may put work on
+ * @assignee's list: the team rule clawtilla_delegate applies, so the
+ * command line is no way round it (VENTURE #974).  TRUE for the operator,
+ * who needs no permission.
+ */
+static gboolean
+cli_agent_may_assign(
+	ClawtDaemon  *self,
+	const gchar  *assignee,
+	GError      **error
+){
+	const gchar *actor = cli_agent();
+	g_autofree gchar *refusal = NULL;
+
+	if (actor == NULL ||
+	    clawt_team_may_assign(clawt_config_get_agent(self->config, actor),
+	                          clawt_config_get_agent(self->config, assignee),
+	                          &refusal))
+		return TRUE;
+
+	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+	                    refusal);
+	return FALSE;
+}
+
+/*
+ * The work as its assignee is told it, when a request that is the
+ * operator's own came from an agent's shell: the assignee is told who
+ * asked, and an agent's words are escaped as they are in any other
+ * delivery from one.
  */
 static gchar *
 operator_task_work(ClawtTask *task)
@@ -227,6 +282,44 @@ clawt_daemon_deliver_operator_task(
 		note_operator_request(self, task);
 		return TRUE;
 	}
+
+	clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
+	                        "it could not be handed to its assignee");
+	return FALSE;
+}
+
+/*
+ * A backlog task an agent handed out with the CLI: from that agent, one
+ * hop deeper than the turn it is in, so the loop limits and the pair's
+ * budget count it as they count a delegation (VENTURE #974).  Its result
+ * still goes to whoever wrote the task down.
+ */
+static gboolean
+deliver_cli_assignment(
+	ClawtDaemon  *self,
+	ClawtTask    *task,
+	const gchar  *actor,
+	const gchar  *room,
+	GError      **error
+){
+	ClawtAgent *agent = clawt_agent_manager_get(self->agents, actor);
+	g_autofree gchar *work = clawt_preamble_escape(
+		clawt_task_get_prompt(task));
+	g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
+	g_autofree gchar *body = g_strconcat(work, guidance, NULL);
+	g_autoptr(ClawtMessage) message = clawt_message_new(
+		clawt_task_get_assignee(task), actor, body);
+
+	/* The contract's own line is genuine; the agent's part is escaped. */
+	clawt_message_set_composed(message, TRUE);
+	clawt_message_set_task_id(message, clawt_task_get_id(task));
+	clawt_message_set_depth(message, 1 +
+		(room != NULL && clawt_agent_is_typing_in(agent, room)
+			? clawt_agent_get_hop_depth_in(agent, room)
+			: clawt_agent_get_hop_depth(agent)));
+
+	if (clawt_mailbox_router_send(self->router, message, error) >= 0)
+		return TRUE;
 
 	clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
 	                        "it could not be handed to its assignee");
@@ -1761,7 +1854,7 @@ task_create_finish(ClawtDaemon *self, JsonNode *request, ClawtTask *task,
     if (!clawt_daemon_project_place(self, task, project, NULL, review_given,
                                     &error)) {
         clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                  error->message, "user");
+                                  error->message, request_actor());
         return clawt_ipc_error_new(request, error->code, error->message);
     }
 
@@ -1769,7 +1862,8 @@ task_create_finish(ClawtDaemon *self, JsonNode *request, ClawtTask *task,
 
     if (!link_after(self, task, after, &error)) {
         clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),
-                                  "it could not wait as asked", "user");
+                                  "it could not wait as asked",
+                                  request_actor());
         return clawt_ipc_error_new(request, error->code, error->message);
     }
 
@@ -1823,6 +1917,26 @@ typedef struct {
     gchar           *via;
     gboolean         review_given;
 } TaskCreateJob;
+
+/* Runs the daemon's context until @wait's job is over; its answer. */
+static JsonNode *
+task_create_wait(ClawtDaemon *self, JsonNode *request, TaskCreateWait *wait)
+{
+    GMainContext *context = (self->main_context != NULL)
+        ? self->main_context : g_main_context_default();
+
+    /* Pushed as well as run, as the daemon's own loop has it. */
+    g_main_context_push_thread_default(context);
+    while (!wait->done)
+        g_main_context_iteration(context, TRUE);
+    g_main_context_pop_thread_default(context);
+
+    if (wait->reply != NULL)
+        return wait->reply;
+
+    return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                               "the checkout ended without an answer");
+}
 
 static void
 task_create_job_free(gpointer data)
@@ -1886,6 +2000,168 @@ on_task_create_checkout(ClawtDaemon *self, ClawtTask *task,
     }
 
     clawt_ipc_pending_respond(job->pending, reply);
+}
+
+/* A task.create from an agent's shell, being made as its delegation. */
+typedef struct {
+    ClawtDaemon     *daemon;    /* reffed */
+    ClawtIpcPending *pending;   /* over a connection */
+    TaskCreateWait  *wait;      /* in-process: not owned */
+    JsonNode        *request;   /* reffed */
+    gchar           *token;     /* clawt_mcp_tools_cli_call_begin() */
+} CliCreateJob;
+
+/* Answers the create with the delegation's @response; frees @job. */
+static JsonNode *
+cli_create_reply(CliCreateJob *job, JsonNode *response)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autofree gchar *task_id = clawt_mcp_tools_cli_call_end(self->mcp_tools,
+                                                             job->token);
+    ClawtTask *task = (self->tasks != NULL)
+        ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+    JsonObject *result = NULL;
+    const gchar *said = NULL;
+    gboolean refused = TRUE;
+    JsonNode *reply;
+
+    if (response != NULL && JSON_NODE_HOLDS_OBJECT(response) &&
+        json_object_has_member(json_node_get_object(response), "result"))
+        result = json_object_get_object_member(
+            json_node_get_object(response), "result");
+
+    if (result != NULL) {
+        JsonArray *content = json_object_get_array_member(result, "content");
+
+        refused = json_object_get_boolean_member(result, "isError");
+        if (content != NULL && json_array_get_length(content) > 0)
+            said = json_object_get_string_member(
+                json_array_get_object_element(content, 0), "text");
+    }
+
+    if (refused || task == NULL) {
+        reply = clawt_ipc_error_new(
+            job->request, CLAWT_ERROR_FAILED,
+            said != NULL ? said : "the delegation gave no answer");
+    } else {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "task");
+        clawt_daemon_add_task_object(builder, task);
+        json_builder_end_object(builder);
+        reply = clawt_ipc_response_new(job->request,
+                                       json_builder_get_root(builder));
+    }
+
+    json_node_unref(job->request);
+    g_free(job->token);
+    g_free(job);
+    g_object_unref(self);
+
+    return reply;
+}
+
+static void
+on_cli_create_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    CliCreateJob *job = data;
+    ClawtIpcPending *pending = job->pending;
+    TaskCreateWait *wait = job->wait;
+    g_autoptr(JsonNode) response = clawt_mcp_tools_call_finish(
+        CLAWT_MCP_TOOLS(source), result);
+    JsonNode *reply = cli_create_reply(job, response);
+
+    if (wait != NULL) {
+        wait->reply = reply;
+        wait->done = TRUE;
+        return;
+    }
+
+    clawt_ipc_pending_respond(pending, reply);
+}
+
+/*
+ * `clawtilla task create --agent` in @actor's shell: that agent's own
+ * delegation (VENTURE #974), made by the tool it would have used.  So
+ * the task is a child of what the agent is working on, its result goes
+ * back to it, and the team rule, the action rules, a consultation, the
+ * hop limit and the budgets all answer as they do for the tool, from one
+ * implementation.  NULL when it is answered later.
+ */
+static JsonNode *
+task_create_as_agent(
+    ClawtDaemon *self,
+    JsonNode    *request,
+    JsonObject  *payload,
+    const gchar *actor,
+    const gchar *assignee,
+    GStrv        tags
+){
+    static const gchar *const same[] = {
+        "title", "after", "review", "repo", "base", "project"
+    };
+    g_autoptr(JsonNode) rpc = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *root = json_object_new();
+    JsonObject *params = json_object_new();
+    JsonObject *arguments = json_object_new();
+    const gchar *room = cli_room(request);
+    TaskCreateWait wait = { NULL, FALSE };
+    CliCreateJob *job;
+    gboolean deferred;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(same); i++) {
+        const gchar *value = clawt_ipc_payload_string(payload, same[i]);
+
+        if (value != NULL)
+            json_object_set_string_member(arguments, same[i], value);
+    }
+
+    if (tags != NULL) {
+        g_autofree gchar *joined = g_strjoinv(",", tags);
+
+        json_object_set_string_member(arguments, "tags", joined);
+    }
+
+    job = g_new0(CliCreateJob, 1);
+    job->daemon = g_object_ref(self);
+    job->request = json_node_ref(request);
+    job->token = clawt_mcp_tools_cli_call_begin(self->mcp_tools);
+
+    json_object_set_string_member(arguments, "agent_id", assignee);
+    json_object_set_string_member(arguments, "task",
+        clawt_ipc_payload_string(payload, "prompt"));
+    json_object_set_string_member(arguments, CLAWT_MCP_TOOLS_CLI_CALL,
+                                  job->token);
+    json_object_set_string_member(params, "name", "clawtilla_delegate");
+    json_object_set_object_member(params, "arguments", arguments);
+    json_object_set_string_member(root, "method", "tools/call");
+    json_object_set_object_member(root, "params", params);
+    json_node_take_object(rpc, root);
+
+    if (!clawt_mcp_tools_call_defers(self->mcp_tools, actor, rpc)) {
+        g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+            self->mcp_tools, actor, room, rpc);
+
+        return cli_create_reply(job, response);
+    }
+
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server))
+        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    deferred = job->pending != NULL;
+    if (!deferred)
+        job->wait = &wait;
+
+    clawt_mcp_tools_call_async(self->mcp_tools, actor, room, rpc,
+                               on_cli_create_done, job);
+
+    if (deferred)
+        return NULL;
+
+    return task_create_wait(self, request, &wait);
 }
 
 JsonNode *
@@ -2019,14 +2295,18 @@ clawt_daemon_handle_task(
     /*
      * The operator's own tasks.  "user" throughout, because the clients
      * are the operator's hands: the assignee is told the work came from
-     * them, and a result goes back to them rather than to an agent.  One
-     * made from an agent's shell is still theirs, and the assignee is
-     * told which agent wrote it (operator_task_work()).
+     * them, and a result goes back to them rather than to an agent.
+     *
+     * One made from an agent's shell is that agent's (VENTURE #974):
+     * with an assignee it is its delegation, made by the tool; without
+     * one it goes on the backlog with the agent as its origin, as
+     * clawtilla_task_backlog writes one down.
      */
     if (g_strcmp0(kind, "task.create") == 0) {
         const gchar *prompt = clawt_ipc_payload_string(payload, "prompt");
         const gchar *title = clawt_ipc_payload_string(payload, "title");
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+        const gchar *actor = cli_agent();
         g_auto(GStrv) given = clawt_ipc_payload_strv(payload, "tags");
         g_auto(GStrv) tags = clawt_usage_tag_set_new(
             (const gchar *const *)given);
@@ -2049,6 +2329,10 @@ clawt_daemon_handle_task(
          * Work for another fleet's agent (0.69.0): a proxy task here, the
          * real one there, and the two kept in step over the link.
          */
+        if (agent != NULL && strchr(agent, '@') != NULL && actor != NULL)
+            return task_create_as_agent(self, request, payload, actor, agent,
+                                        tags);
+
         if (agent != NULL && strchr(agent, '@') != NULL) {
             g_autofree gchar *task_id = clawt_daemon_federation_delegate(
                 self, "user", agent, prompt, title, NULL, NULL, &error);
@@ -2070,6 +2354,15 @@ clawt_daemon_handle_task(
             clawt_agent_manager_get(self->agents, agent) == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no agent by that name");
+
+        if (agent != NULL && actor != NULL) {
+            if (!cli_agent_may_assign(self, agent, &error))
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+
+            return task_create_as_agent(self, request, payload, actor, agent,
+                                        tags);
+        }
 
         /*
          * Everything that can refuse the request is asked before the task
@@ -2153,8 +2446,9 @@ clawt_daemon_handle_task(
             }
 
             if (agent != NULL || spec != NULL) {
-                reviewer = clawt_task_resolve_reviewer(self->config, spec,
-                                                       "user", agent, &error);
+                reviewer = clawt_task_resolve_reviewer(
+                    self->config, spec, actor != NULL ? actor : "user",
+                    agent, &error);
 
                 if (error != NULL)
                     return clawt_ipc_error_new(request, error->code,
@@ -2162,11 +2456,14 @@ clawt_daemon_handle_task(
             }
         }
 
-        task = clawt_task_manager_create(self->tasks, "user", agent, prompt,
-                                         NULL, &error);
+        task = clawt_task_manager_create(self->tasks,
+                                         actor != NULL ? actor : "user",
+                                         agent, prompt, NULL, &error);
 
         if (task == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
+
+        clawt_task_set_from_cli(task, actor != NULL);
 
         if (title != NULL && *title != '\0')
             clawt_task_set_title(task, title);
@@ -2190,7 +2487,6 @@ clawt_daemon_handle_task(
             if (repo != NULL && *repo != '\0') {
                 TaskCreateJob *job = g_new0(TaskCreateJob, 1);
                 TaskCreateWait wait = { NULL, FALSE };
-                GMainContext *context;
                 gboolean deferred;
 
                 job->agent = g_strdup(agent);
@@ -2233,21 +2529,7 @@ clawt_daemon_handle_task(
                 if (deferred)
                     return NULL;
 
-                context = (self->main_context != NULL)
-                    ? self->main_context : g_main_context_default();
-
-                /* Pushed as well as run, as the daemon's own loop has it. */
-                g_main_context_push_thread_default(context);
-                while (!wait.done)
-                    g_main_context_iteration(context, TRUE);
-                g_main_context_pop_thread_default(context);
-
-                if (wait.reply != NULL)
-                    return wait.reply;
-
-                return clawt_ipc_error_new(
-                    request, CLAWT_ERROR_FAILED,
-                    "the checkout ended without an answer");
+                return task_create_wait(self, request, &wait);
             }
         }
 
@@ -2350,6 +2632,7 @@ clawt_daemon_handle_task(
     if (g_strcmp0(kind, "task.assign") == 0) {
         const gchar *task_id = clawt_ipc_payload_string(payload, "task");
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+        const gchar *actor = cli_agent();
         g_autoptr(GError) error = NULL;
         ClawtTask *task;
 
@@ -2360,6 +2643,20 @@ clawt_daemon_handle_task(
         if (clawt_agent_manager_get(self->agents, agent) == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no agent by that name");
+
+        /* Writing it down and assigning it is no way round a delegation. */
+        if (!cli_agent_may_assign(self, agent, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        if (actor != NULL) {
+            g_autofree gchar *refusal = clawt_mcp_tools_cli_refusal(
+                self->mcp_tools, actor, cli_room(request),
+                "clawtilla_delegate");
+
+            if (refusal != NULL)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_PERMISSION_DENIED, refusal);
+        }
 
         /*
          * Nobody does what they review.  A backlog task can carry its
@@ -2399,8 +2696,8 @@ clawt_daemon_handle_task(
             const gchar *spec = (to != NULL)
                 ? clawt_agent_config_get_string(to, "review_by") : NULL;
             g_autoptr(GError) review_error = NULL;
-            g_autofree gchar *reviewer = clawt_task_resolve_reviewer(
-                self->config, spec, "user", agent, &review_error);
+            g_autofree gchar *reviewer = clawt_task_resolve_default_reviewer(
+                self->config, task, spec, "user", &review_error);
 
             if (reviewer != NULL) {
                 clawt_task_set_reviewer(task, reviewer);
@@ -2408,7 +2705,17 @@ clawt_daemon_handle_task(
             }
         }
 
-        if (!clawt_daemon_deliver_operator_task(self, task, &error))
+        /* An agent's own to-do reports back where it handed it out. */
+        if (actor != NULL && clawt_task_get_room(task) == NULL &&
+            g_strcmp0(clawt_task_get_origin(task), actor) == 0) {
+            clawt_task_set_room(task, cli_room(request));
+            clawt_task_manager_save(self->tasks, task, NULL);
+        }
+
+        if (actor != NULL
+                ? !deliver_cli_assignment(self, task, actor,
+                                          cli_room(request), &error)
+                : !clawt_daemon_deliver_operator_task(self, task, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         json_builder_begin_object(builder);
@@ -5455,7 +5762,7 @@ clawt_daemon_tasks_withdraw_review(
 /*
  * Who judges a result inferred from the end of a turn (VENTURE #491):
  * the delegator.  An agent that delegated it, if it is still in the
- * fleet; the operator for anything a person started -- the operator's
+ * fleet -- or its lead, when it did so with the CLI (VENTURE #974); the operator for anything a person started -- the operator's
  * own delegation, a VENTURE ticket, an integration's request.  Nobody
  * for automated runs (a routine or trigger with nobody waiting on its
  * answer, whose every hourly run would otherwise wait in the inbox),
@@ -5500,9 +5807,9 @@ clawt_daemon_tasks_inferred_reviewer(
 		/* "skill-test", "rehearsal", an agent since removed: nobody. */
 		if (clawt_config_get_agent(self->config, origin) == NULL)
 			return NULL;
-		return clawt_task_resolve_reviewer(self->config, "delegator", origin,
-		                                   clawt_task_get_assignee(task),
-		                                   NULL);
+		return clawt_task_resolve_default_reviewer(self->config, task,
+		                                           "delegator", origin,
+		                                           NULL);
 
 	case CLAWT_SENDER_REMOTE:
 		return NULL;

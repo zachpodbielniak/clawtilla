@@ -155,8 +155,8 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 |---|---|
 | `clawtilla task list [--history] [--state S] [--agent A] [--origin A] [--limit N] [--before CURSOR] [--json [--fields a,b]]` | tasks (default verb), newest first; `--agent` does it, `--origin` asked for it; every filter works with and without `--history`. stdout is only the tasks; with `--json` the last stderr line is `{"next":CURSOR or null,"skipped":N,"skipped_tasks":[...]}` |
 | `clawtilla task show <task> [--journal]` | one task, and what happened to it |
-| `clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead\|delegator\|operator\|AGENT\|none] [--repo DIR [--base REF]] [--project ID] "<what to do>"` | without `--agent` it goes on the backlog, keeping `--review AGENT|operator|delegator` through assignment (`lead` is refused there; no `--review` takes the assignee's `review_by` at `task assign`); `--agent AGENT@FLEET` hands it to a linked fleet (a proxy task here) |
-| `clawtilla task assign <task> <agent>` | hand a backlog task out |
+| `clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead\|delegator\|operator\|AGENT\|none] [--repo DIR [--base REF]] [--project ID] "<what to do>"` | without `--agent` it goes on the backlog, keeping `--review AGENT|operator|delegator` through assignment (`lead` is refused there; no `--review` takes the assignee's `review_by` at `task assign`); `--agent AGENT@FLEET` hands it to a linked fleet (a proxy task here). In an agent's shell the task is that agent's: a backlog item it wrote down, or with `--agent` its own `clawtilla_delegate` (same refusals; the result comes back to it) |
+| `clawtilla task assign <task> <agent>` | hand a backlog task out; from an agent's shell only to somebody it may delegate to |
 | `clawtilla task comment <task> <text>` | add a note, sent on to the assignee while it works; run in an agent's shell it is that agent's, never the operator's |
 | `clawtilla task link <task> <waits-for>` / `unlink <task> <waits-for>` | dependencies |
 | `clawtilla task review <task> accept` / `review <task> changes "<what>"` | verdict |

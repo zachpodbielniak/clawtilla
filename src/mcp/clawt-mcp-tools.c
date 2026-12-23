@@ -2668,6 +2668,14 @@ struct _ClawtMcpTools {
     gpointer                ask_decision_data;
     GDestroyNotify          ask_decision_destroy;
 
+    /*
+     * Delegations the daemon makes for the CLI in an agent's shell
+     * (VENTURE #974): the call's token -> the task it made, NULL until
+     * it has.  A token of a call's own making is in no table, so an
+     * agent cannot pass its tool call off as one.
+     */
+    GHashTable             *cli_calls;
+
     ClawtMcpAnswerDecisionFunc answer_decision;
     gpointer                   answer_decision_data;
     GDestroyNotify             answer_decision_destroy;
@@ -3600,6 +3608,31 @@ clawt_mcp_tools_set_observer(ClawtMcpTools            *self,
 }
 
 /*
+ * The arguments as text, without the token of a call the daemon makes for
+ * the CLI (clawt_mcp_tools_cli_call_begin()): it is new every time, so
+ * with it the same command over and over would never look repeated, and a
+ * person asked to approve the call would be shown it.
+ */
+static gchar *
+arguments_json(JsonObject *arguments)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+    JsonObject *shown = json_object_new();
+    g_autoptr(GList) names = (arguments != NULL)
+        ? json_object_get_members(arguments) : NULL;
+    GList *l;
+
+    for (l = names; l != NULL; l = l->next)
+        if (g_strcmp0(l->data, CLAWT_MCP_TOOLS_CLI_CALL) != 0)
+            json_object_set_member(shown, l->data, json_node_copy(
+                json_object_get_member(arguments, l->data)));
+
+    json_node_take_object(node, shown);
+
+    return json_to_string(node, FALSE);
+}
+
+/*
  * Tells the observer about one call.
  *
  * Both dispatch paths come through here rather than each calling the
@@ -3628,12 +3661,8 @@ observe_call(ClawtMcpTools *self, const gchar *agent_id,
     if (self->observer == NULL || agent_id == NULL || tool_name == NULL)
         return;
 
-    if (arguments != NULL) {
-        g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
-
-        json_node_set_object(node, arguments);
-        args = json_to_string(node, FALSE);
-    }
+    if (arguments != NULL)
+        args = arguments_json(arguments);
 
     self->observer(agent_id, tool_name, args, self->observer_data);
 }
@@ -5064,7 +5093,6 @@ policy_waits(ClawtPolicyMode mode)
 static gchar *
 policy_summary(const gchar *tool, JsonObject *arguments)
 {
-    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
     g_autofree gchar *json = NULL;
     const gchar *service = clawt_media_service_for_tool(tool);
 
@@ -5082,17 +5110,14 @@ policy_summary(const gchar *tool, JsonObject *arguments)
     if (cost != NULL) {
         g_autofree gchar *rest = NULL;
 
-        json_node_set_object(node, arguments != NULL ? arguments
-                                                     : json_object_new());
-        json = json_to_string(node, FALSE);
+        json = arguments_json(arguments);
         if (strlen(json) > 300)
             json[300] = '\0';
         rest = g_strdup_printf("%s\n%s %s", cost, tool, json);
         return g_steal_pointer(&rest);
     }
 
-    json_node_set_object(node, arguments != NULL ? arguments : json_object_new());
-    json = json_to_string(node, FALSE);
+    json = arguments_json(arguments);
     if (strlen(json) > 400) {
         json[400] = '\0';
         return g_strdup_printf("%s %s...", tool, json);
@@ -5137,6 +5162,36 @@ turn_tree_exhausted(ClawtMcpTools *self, ClawtAgent *agent)
 
         return clawt_loop_guard_tree_exhausted(self->guard, root);
     }
+}
+
+/* Why a call whose rule is @mode is not made by a route with no wait. */
+static gchar *
+policy_refusal_text(ClawtPolicyMode mode, const gchar *rule)
+{
+    return mode == CLAWT_POLICY_DENY
+        ? g_strdup_printf("Refused by the action rule '%s'. This is a standing "
+                          "rule, not a mistake in your call: do not retry it.",
+                          rule)
+        : g_strdup_printf("The action rule '%s' needs a person's answer, and "
+                          "this route cannot wait for one.", rule);
+}
+
+gchar *
+clawt_mcp_tools_cli_refusal(ClawtMcpTools *self, const gchar *agent_id,
+                            const gchar *room_id, const gchar *tool)
+{
+    g_autofree gchar *rule = NULL;
+    ClawtPolicyMode mode;
+
+    if (!clawt_mcp_tools_is_permitted(self, agent_id, tool))
+        return g_strdup_printf("You are not permitted to do that from your "
+                               "shell: it is what %s does, and you may not "
+                               "use that now.", tool);
+
+    mode = policy_mode(self, agent_id, room_id, tool, NULL, NULL, &rule);
+
+    return mode == CLAWT_POLICY_DENY || policy_waits(mode)
+        ? policy_refusal_text(mode, rule) : NULL;
 }
 
 gboolean
@@ -11201,6 +11256,63 @@ delegate_bind_ticket(ClawtMcpTools *self, ClawtTask *task, gint64 ticket)
     clawt_task_store_put_venture_ref(store, &ref, NULL);
 }
 
+gchar *
+clawt_mcp_tools_cli_call_begin(ClawtMcpTools *self)
+{
+    gchar *token = g_uuid_string_random();
+
+    g_hash_table_replace(self->cli_calls, g_strdup(token), NULL);
+
+    return token;
+}
+
+gchar *
+clawt_mcp_tools_cli_call_end(ClawtMcpTools *self, const gchar *token)
+{
+    gpointer key = NULL;
+    gpointer task_id = NULL;
+
+    g_hash_table_steal_extended(self->cli_calls, token, &key, &task_id);
+    g_free(key);
+
+    return task_id;
+}
+
+/* The daemon's own CLI call this delegation is, or NULL. */
+static const gchar *
+delegate_cli_call(ClawtMcpTools *self, JsonObject *arguments)
+{
+    const gchar *token = argument_string(arguments,
+                                         CLAWT_MCP_TOOLS_CLI_CALL);
+
+    return token != NULL && g_hash_table_contains(self->cli_calls, token)
+           ? token : NULL;
+}
+
+/* Another fleet's work: the proxy task its delegation makes. */
+typedef struct {
+    ClawtMcpTools *tools;
+    const gchar   *token;
+    const gchar   *origin;
+    const gchar   *assignee;
+} CliProxyWatch;
+
+static void
+on_cli_proxy_changed(ClawtTaskManager *tasks, const gchar *task_id,
+                     gint state, gpointer user_data)
+{
+    CliProxyWatch *watch = user_data;
+    ClawtTask *task = clawt_task_manager_get(tasks, task_id);
+
+    (void)state;
+
+    if (task != NULL &&
+        g_strcmp0(clawt_task_get_origin(task), watch->origin) == 0 &&
+        g_strcmp0(clawt_task_get_assignee(task), watch->assignee) == 0)
+        g_hash_table_replace(watch->tools->cli_calls,
+                             g_strdup(watch->token), g_strdup(task_id));
+}
+
 static gchar *
 tool_delegate(ClawtMcpTools *self,
               const gchar   *agent_id,
@@ -11306,8 +11418,34 @@ tool_delegate(ClawtMcpTools *self,
                                    "hand work to other fleets (agents.tools.federation "
                                    "is off).", assignee);
         }
-        return self->federation.delegate(agent_id, assignee, work, title, reason,
-                                         turn_room, is_error, self->federation_data);
+        {
+            CliProxyWatch watch = { self, delegate_cli_call(self, arguments),
+                                    agent_id, assignee };
+            gulong handler = 0;
+            gchar *said;
+
+            if (watch.token != NULL)
+                handler = g_signal_connect(self->tasks, "task-changed",
+                                           G_CALLBACK(on_cli_proxy_changed),
+                                           &watch);
+            said = self->federation.delegate(agent_id, assignee, work, title,
+                                             reason, turn_room, is_error,
+                                             self->federation_data);
+            if (handler != 0) {
+                ClawtTask *proxy;
+
+                g_signal_handler_disconnect(self->tasks, handler);
+                proxy = clawt_task_manager_get(self->tasks,
+                    g_hash_table_lookup(self->cli_calls, watch.token));
+
+                if (proxy != NULL && tags != NULL) {
+                    clawt_task_set_tags(proxy, (const gchar *const *)tags);
+                    clawt_task_manager_save(self->tasks, proxy, NULL);
+                }
+            }
+
+            return said;
+        }
     }
 
     if (clawt_agent_manager_get(self->agents, assignee) == NULL) {
@@ -11426,6 +11564,16 @@ tool_delegate(ClawtMcpTools *self,
     if (tags != NULL)
         clawt_task_set_tags(task, (const gchar *const *)tags);
 
+    {
+        const gchar *token = delegate_cli_call(self, arguments);
+
+        if (token != NULL) {
+            clawt_task_set_from_cli(task, TRUE);
+            g_hash_table_replace(self->cli_calls, g_strdup(token),
+                                 g_strdup(clawt_task_get_id(task)));
+        }
+    }
+
     delegate_bind_ticket(self, task, ticket);
 
     /*
@@ -11478,10 +11626,12 @@ tool_delegate(ClawtMcpTools *self,
                 ? clawt_agent_config_get_string(clawt_agent_get_config(to),
                                                 "review_by")
                 : NULL;
+            reviewer = clawt_task_resolve_default_reviewer(fleet, task, spec,
+                                                           agent_id, &error);
+        } else {
+            reviewer = clawt_task_resolve_reviewer(fleet, spec, agent_id,
+                                                   assignee, &error);
         }
-
-        reviewer = clawt_task_resolve_reviewer(fleet, spec, agent_id,
-                                               assignee, &error);
 
         if (error != NULL)
             return refuse_delegation(self, task, agent_id, error->message,
@@ -18970,12 +19120,7 @@ tools_call_run(ClawtMcpTools *self,
         }
 
         if (mode == CLAWT_POLICY_DENY || policy_waits(mode)) {
-            g_autofree gchar *message = mode == CLAWT_POLICY_DENY
-                ? g_strdup_printf("Refused by the action rule '%s'. This is a standing "
-                                  "rule, not a mistake in your call: do not retry it.",
-                                  rule)
-                : g_strdup_printf("The action rule '%s' needs a person's answer, and "
-                                  "this route cannot wait for one.", rule);
+            g_autofree gchar *message = policy_refusal_text(mode, rule);
 
             return make_response(request_id, message, TRUE);
         }
@@ -19673,8 +19818,17 @@ clawt_mcp_tools_dispose(GObject *object)
 }
 
 static void
+clawt_mcp_tools_finalize(GObject *object)
+{
+    g_hash_table_unref(CLAWT_MCP_TOOLS(object)->cli_calls);
+
+    G_OBJECT_CLASS(clawt_mcp_tools_parent_class)->finalize(object);
+}
+
+static void
 clawt_mcp_tools_class_init(ClawtMcpToolsClass *klass)
 {
+    G_OBJECT_CLASS(klass)->finalize = clawt_mcp_tools_finalize;
     G_OBJECT_CLASS(klass)->dispose = clawt_mcp_tools_dispose;
 }
 
@@ -19682,4 +19836,6 @@ static void
 clawt_mcp_tools_init(ClawtMcpTools *self)
 {
     self->vault = clawt_secret_vault_new();
+    self->cli_calls = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            g_free);
 }

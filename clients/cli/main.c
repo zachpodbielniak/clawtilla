@@ -10057,6 +10057,8 @@ cmd_task(int argc, char *argv[])
                        "[--tag TAG,TAG] <what to do>\n"
                        "Without --agent the task goes on the backlog; "
                        "assign it later with `clawtilla task assign`.\n"
+                       "In an agent's shell the task is that agent's own, "
+                       "as if it had delegated it.\n"
                        "--tag says what kind of work it is, from cost.tags, "
                        "for `clawtilla cost --by tag`.\n");
             return EXIT_FAILURE;

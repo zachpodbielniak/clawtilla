@@ -3468,7 +3468,12 @@ checkout_remove) take their caller from it too, instead of ~user~; see
 [[file:tasks.org][tasks.org]].  It is a name, never a
 credential: the request is judged on the connection's credential, and a
 name that is not one of the fleet's agents is ignored.  A caller that
-leaves it out is ~user~.
+leaves it out is ~user~.  ~acting_room~ (since 0.99.1) goes with it, from
+~CLAWTILLA_ROOM_ID~: the conversation the shell belongs to, so that work
+made with ~task.create~ or handed out with ~task.assign~ there is judged
+by that turn and reports back to it.  It is worth what a ~tool.rpc~'s
+~room~ is: believed for a turn's state only while the agent has a turn
+running there.
 
 ~turn.step~ is one step of a turn that is still running: a tool the
 agent reached for, or a paragraph it wrote between two of them.  It
