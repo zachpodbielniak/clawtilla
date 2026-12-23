@@ -458,6 +458,51 @@ clawt_room_id_rename_agent(const gchar *room_id, const gchar *from,
     return NULL;
 }
 
+gboolean
+clawt_room_id_is_of_agent(const gchar *room_id, const gchar *agent_id)
+{
+    g_autofree gchar *renamed = NULL;
+
+    g_return_val_if_fail(agent_id != NULL, FALSE);
+
+    if (room_id == NULL)
+        return FALSE;
+
+    /*
+     * fed:ALIAS:LOCAL:REMOTE -- ours is LOCAL.  A rename leaves these
+     * alone, since both fleets key them, so they are read here.
+     */
+    {
+        g_autofree gchar *local = NULL;
+
+        if (clawt_fed_room_parse(room_id, NULL, &local, NULL))
+            return g_strcmp0(local, agent_id) == 0;
+    }
+
+    /*
+     * A direct room with an external bot, dm:<agent>:grok:<bot>, has a
+     * colon in the other party's name.  The bot's own name is not an
+     * agent of ours, so only a whole side counts.
+     */
+    if (g_str_has_prefix(room_id, "dm:")) {
+        const gchar *pair = room_id + 3;
+        gsize length = strlen(agent_id);
+        const gchar *last = strrchr(pair, ':');
+
+        if (strncmp(pair, agent_id, length) == 0 && pair[length] == ':')
+            return TRUE;
+
+        return last != NULL && g_strcmp0(last + 1, agent_id) == 0 &&
+               (strchr(pair, ':') == last ||
+                g_str_has_prefix(pair, "grok:") ||
+                g_str_has_prefix(pair, "fleet:"));
+    }
+
+    /* Everything else, by the one rule that says which ids carry it. */
+    renamed = clawt_room_id_rename_agent(room_id, agent_id, "x");
+    return renamed != NULL;
+}
+
 gchar *
 clawt_room_manager_get_transcript_path(ClawtRoomManager *self,
                                        const gchar      *room_id)

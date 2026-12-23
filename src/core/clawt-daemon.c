@@ -5205,6 +5205,7 @@ struct _ClawtAgentPurge {
     gchar              *state_dir;
     gchar              *state_root;
     gchar              *transcripts_dir;
+    ClawtTranscriptIndex *index;          /* owned, nullable: what recall reads */
     gchar              *login_dir;        /* its own copy of its CLI's login */
     gchar              *login_root;
     gchar              *libreclaw;        /* configured, or NULL to find it */
@@ -5244,6 +5245,7 @@ clawt_agent_purge_free(gpointer data)
     g_free(purge->state_dir);
     g_free(purge->state_root);
     g_free(purge->transcripts_dir);
+    g_clear_object(&purge->index);
     g_free(purge->login_dir);
     g_free(purge->login_root);
     g_free(purge->libreclaw);
@@ -5311,14 +5313,16 @@ purge_one_tree(ClawtAgentPurge *purge,
 
 /*
  * Transcripts are named for the room, so the directory is walked and
- * the name matched.  The walk is file I/O and stays on the writer.
+ * the room's id matched (clawt_room_id_is_of_agent()).  It used to look
+ * for `:<id>:` in the file name, which a direct room's second name never
+ * has -- it is followed by the suffix -- so `dm:user:<id>` stayed behind
+ * for the next agent of that id.  The walk is file I/O and stays on the
+ * writer, and so do the messages' rows in the transcript index.
  */
 static gboolean
 purge_transcripts(ClawtAgentPurge *purge)
 {
     g_autoptr(GDir) dir = NULL;
-    g_autofree gchar *needle = NULL;
-    g_autofree gchar *prefix = NULL;
     const gchar *name;
     gboolean ok = TRUE;
 
@@ -5326,18 +5330,31 @@ purge_transcripts(ClawtAgentPurge *purge)
         purge->state_root == NULL)
         return TRUE;
 
+    if (purge->index != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_transcript_index_forget_agent(purge->index,
+                                                 purge->agent_id, &error)) {
+            purge_note_failure(purge, "the transcript index", error);
+            ok = FALSE;
+        }
+    }
+
     if (!g_file_test(purge->transcripts_dir, G_FILE_TEST_IS_DIR))
-        return TRUE;
+        return ok;
 
     dir = g_dir_open(purge->transcripts_dir, 0, NULL);
-    needle = g_strdup_printf(":%s:", purge->agent_id);
-    prefix = g_strdup_printf("%s:", purge->agent_id);
 
     while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
         g_autofree gchar *path = NULL;
+        g_autofree gchar *room_id = NULL;
 
-        if (strstr(name, needle) == NULL &&
-            !g_str_has_prefix(name, prefix))
+        if (!g_str_has_suffix(name, ".ndjson"))
+            continue;
+
+        room_id = g_strndup(name, strlen(name) - strlen(".ndjson"));
+
+        if (!clawt_room_id_is_of_agent(room_id, purge->agent_id))
             continue;
 
         path = g_build_filename(purge->transcripts_dir, name, NULL);
@@ -5481,6 +5498,32 @@ static void
 purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
 {
     clawt_daemon_forget_agent_token(self, purge->agent_id);
+
+    /*
+     * Its conversations go from memory with their files: the room kept
+     * its history, and a new agent of the same id was handed it
+     * (VENTURE #1001).  Here, on the daemon's context, where the rooms
+     * live; the index's rows go on the writer, with the files.
+     */
+    if (purge->transcripts && self->rooms != NULL) {
+        g_autoptr(GPtrArray) rooms = clawt_room_manager_list(self->rooms);
+        g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func(g_free);
+        guint i;
+
+        for (i = 0; i < rooms->len; i++) {
+            const gchar *id = clawt_room_get_id(g_ptr_array_index(rooms, i));
+
+            if (clawt_room_id_is_of_agent(id, purge->agent_id))
+                g_ptr_array_add(gone, g_strdup(id));
+        }
+        for (i = 0; i < gone->len; i++)
+            clawt_room_manager_remove(self->rooms,
+                                      g_ptr_array_index(gone, i));
+    }
+
+    if (purge->transcripts && purge->index == NULL &&
+        self->transcripts != NULL)
+        purge->index = g_object_ref(self->transcripts);
 
     if (purge->login_dir == NULL && self->config != NULL) {
         purge->login_dir = clawt_login_private_root(self->config,

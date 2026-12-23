@@ -1195,6 +1195,10 @@ session_delete(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
 	key = clawt_session_key_for_room(row->room);
 	clawt_room_manager_forget(self->rooms, row->room);
+	/* and out of what recall searches, or it is deleted in name only */
+	if (self->transcripts != NULL)
+		clawt_transcript_index_forget_room_queued(self->transcripts,
+							  row->room);
 	clawt_event_bus_emit(self->bus, "session.deleted", row->room);
 
 	/*

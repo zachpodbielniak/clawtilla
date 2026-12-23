@@ -132,6 +132,23 @@ gchar *clawt_room_id_rename_agent(const gchar *room_id,
                                   const gchar *to);
 
 /**
+ * clawt_room_id_is_of_agent:
+ * @room_id: (nullable): a room id
+ * @agent_id: an agent of this fleet
+ *
+ * Whether @room_id is one of @agent_id's own conversations: a direct
+ * room it is either side of, a named session or an inbox of its own, or
+ * a conversation it has with another fleet's agent.  Another fleet's
+ * alias or agent that happens to have the same name is not it.
+ *
+ * Returns: %TRUE if the conversation goes with the agent
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_room_id_is_of_agent(const gchar *room_id,
+                                   const gchar *agent_id);
+
+/**
  * clawt_room_manager_get_transcript_path:
  * @self: a #ClawtRoomManager
  * @room_id: a room id

@@ -404,6 +404,102 @@ clawt_transcript_index_add_queued(ClawtTranscriptIndex *self,
     clawt_store_writer_push(index_job_run, job, index_job_free);
 }
 
+/* One statement with @room_id as its only parameter. */
+static gboolean
+run_for_room(ClawtTranscriptIndex *self, const gchar *sql,
+             const gchar *room_id, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return fail(self, error, "could not prepare the transcript delete");
+
+    sqlite3_bind_text(stmt, 1, room_id, -1, SQLITE_STATIC);
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (!ok)
+        fail(self, error, "could not delete from the transcript index");
+    sqlite3_finalize(stmt);
+
+    return ok;
+}
+
+/* The full-text rows first: they are found through the messages. */
+static gboolean
+forget_room(ClawtTranscriptIndex *self, const gchar *room_id, GError **error)
+{
+    if (self->full_text &&
+        !run_for_room(self,
+                      "DELETE FROM messages_fts WHERE id IN "
+                      "(SELECT id FROM messages WHERE room_id = ?)",
+                      room_id, error))
+        return FALSE;
+
+    return run_for_room(self, "DELETE FROM messages WHERE room_id = ?",
+                        room_id, error);
+}
+
+gboolean
+clawt_transcript_index_forget_agent(ClawtTranscriptIndex  *self,
+                                    const gchar           *agent_id,
+                                    GError               **error)
+{
+    g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+    sqlite3_stmt *stmt = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL, FALSE);
+
+    /*
+     * Asked of the index rather than built from the files: a room whose
+     * transcript is already gone may still have its messages here.
+     */
+    if (sqlite3_prepare_v2(self->db, "SELECT DISTINCT room_id FROM messages",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return fail(self, error, "could not read the transcript index");
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const gchar *room_id = (const gchar *)sqlite3_column_text(stmt, 0);
+
+        if (clawt_room_id_is_of_agent(room_id, agent_id))
+            g_ptr_array_add(rooms, g_strdup(room_id));
+    }
+    sqlite3_finalize(stmt);
+
+    for (i = 0; i < rooms->len; i++)
+        if (!forget_room(self, g_ptr_array_index(rooms, i), error))
+            return FALSE;
+
+    return TRUE;
+}
+
+static void
+forget_room_run(gpointer data)
+{
+    IndexJob *job = data;
+    g_autoptr(GError) error = NULL;
+
+    if (!forget_room(job->self, job->room_id, &error))
+        g_warning("transcript index: %s", error->message);
+}
+
+void
+clawt_transcript_index_forget_room_queued(ClawtTranscriptIndex *self,
+                                          const gchar          *room_id)
+{
+    IndexJob *job;
+
+    g_return_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self));
+    g_return_if_fail(room_id != NULL);
+
+    job = g_new0(IndexJob, 1);
+    job->self = g_object_ref(self);
+    job->room_id = g_strdup(room_id);
+
+    clawt_store_writer_push(forget_room_run, job, index_job_free);
+}
+
 typedef struct {
     ClawtTranscriptIndex      *self;      /* owned */
     GMainContext              *context;   /* owned */

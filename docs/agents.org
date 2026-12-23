@@ -1759,9 +1759,11 @@ because they are configured apart and can be anywhere:
 - the *workspace* -- persona, skills, ~.mcp.json~, anything else in there
 - ~<state_dir>/agents/<id>~ -- the mailbox, ~memory.db~, the link token,
   the rendered ~config.yaml~, the sessions and the usage history
-- every *transcript* naming that agent, matched by name rather than
-  built, because a transcript is named for the room rather than for the
-  agent
+- its *conversations* -- every direct room it is either side of, its named
+  sessions and inboxes, and what it said with other fleets' agents -- from
+  the transcripts on disk, from the running daemon, and from what
+  ~clawtilla_recall~ searches.  A new agent of the same id starts with none
+  of them.  A group room it was a member of is everybody's and stays
 
 Removing an agent from the fleet is reversible; deleting what it wrote
 is not, so the two are different flags and both clients report which
