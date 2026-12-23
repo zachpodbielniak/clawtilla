@@ -226,6 +226,11 @@ ask_for_a_rare_subject(
 
 	clawt_client_disconnect(client);
 	g_clear_object(&client);
+
+	/* The read it had cancelled holds it until it is dispatched. */
+	while (g_main_context_iteration(context, FALSE))
+		;
+
 	g_main_context_pop_thread_default(context);
 	g_atomic_int_set(&systemd->answered, TRUE);
 
@@ -515,6 +520,7 @@ test_an_event_condition_leaves_days_before_its_window_alone(void)
 	g_autoptr(ClawtCondition) tree = NULL;
 	g_autoptr(JsonNode) first = NULL;
 	g_autoptr(JsonNode) second = NULL;
+	g_autoptr(ClawtEvent) happened = NULL;
 	g_autoptr(GError) error = NULL;
 	gint64 longest_turn;
 	gint64 started;
@@ -533,8 +539,8 @@ test_an_event_condition_leaves_days_before_its_window_alone(void)
 		json_node_get_object(first), "result"), ==, "false");
 	g_assert_false(g_atomic_int_get(&day.opened));
 
-	clawt_event_bus_publish(fixture.daemon->bus,
-	                        clawt_event_new("test.happened", "worker"));
+	happened = clawt_event_new("test.happened", "worker");
+	clawt_event_bus_publish(fixture.daemon->bus, happened);
 	started = g_get_monotonic_time();
 	second = look(&fixture, tree, json_object_get_object_member(
 		json_node_get_object(first), "prior"), &longest_turn);
@@ -580,10 +586,21 @@ proc_number(
 	const gchar *path,
 	const gchar *name
 ){
-	g_autofree gchar *contents = NULL;
+	/*
+	 * On the stack: the sampler reads this thousands of times, and under
+	 * ASan every buffer it freed stayed resident and was counted as the
+	 * reader's.
+	 */
+	gchar contents[8192];
 	const gchar *at;
+	gssize length;
+	gint fd = open(path, O_RDONLY | O_CLOEXEC);
 
-	g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+	g_assert_cmpint(fd, >=, 0);
+	length = read(fd, contents, sizeof(contents) - 1);
+	close(fd);
+	g_assert_cmpint(length, >, 0);
+	contents[length] = '\0';
 	at = strstr(contents, name);
 
 	return at != NULL ? g_ascii_strtoll(at + strlen(name), NULL, 10) : 0;
