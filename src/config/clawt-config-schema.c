@@ -5007,7 +5007,7 @@ static const ClawtSchemaEntry schema[] = {
   "Only claude-code can do it. claude-tmux answers with the first draft\n"
   "even when a Stop hook refused it, and the other CLIs ignore the key;\n"
   "drop on any of them is a warning. Takes effect at the agent's next\n"
-  "start.", "0.98.1" },
+  "start.", "0.99.0" },
 
 { "agents.model.account", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Which entry of accounts this agent's CLI logs in as. Unset is the CLI's\n"

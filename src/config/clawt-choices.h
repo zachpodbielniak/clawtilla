@@ -65,7 +65,7 @@ const gchar *clawt_effort_nth_label(guint n);
  *
  * Returns: how many values #ClawtRefusedDrafts has
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 guint clawt_refused_drafts_count(void);
 
@@ -75,7 +75,7 @@ guint clawt_refused_drafts_count(void);
  *
  * Returns: (transfer none): the value written to `model.refused_drafts`
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 const gchar *clawt_refused_drafts_nick(ClawtRefusedDrafts setting);
 
@@ -86,7 +86,7 @@ const gchar *clawt_refused_drafts_nick(ClawtRefusedDrafts setting);
  * Returns: the setting, %CLAWT_REFUSED_DRAFTS_KEEP for %NULL or a value
  *   that is not one
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 ClawtRefusedDrafts clawt_refused_drafts_from_nick(const gchar *nick);
 
@@ -95,7 +95,7 @@ ClawtRefusedDrafts clawt_refused_drafts_from_nick(const gchar *nick);
  *
  * Returns: (transfer none): what the clients call the setting
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 const gchar *clawt_refused_drafts_title(void);
 
@@ -105,7 +105,7 @@ const gchar *clawt_refused_drafts_title(void);
  *
  * Returns: (transfer none): how the choice reads
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 const gchar *clawt_refused_drafts_label(ClawtRefusedDrafts setting);
 
@@ -115,7 +115,7 @@ const gchar *clawt_refused_drafts_label(ClawtRefusedDrafts setting);
  *
  * Returns: (transfer none): what the choice does, for the line under it
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 const gchar *clawt_refused_drafts_explanation(ClawtRefusedDrafts setting);
 
@@ -131,7 +131,7 @@ const gchar *clawt_refused_drafts_explanation(ClawtRefusedDrafts setting);
  * Returns: (transfer none) (nullable): the sentence, or %NULL when the
  *   setting does what it says
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 const gchar *clawt_refused_drafts_notice(ClawtRefusedDrafts  setting,
                                          const gchar        *provider);

@@ -195,7 +195,7 @@ typedef enum {
  * What an agent does with a draft a blocking `Stop` hook refused
  * (`model.refused_drafts`).
  *
- * Since: 0.98.1
+ * Since: 0.99.0
  */
 typedef enum {
     CLAWT_REFUSED_DRAFTS_KEEP = 0,

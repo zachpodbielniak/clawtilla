@@ -6914,7 +6914,7 @@ one, so model.model is not sent and the program's own configuration
 - Type :: enum
 - Values :: keep, drop
 - Default :: =keep=
-- Since :: 0.98.1
+- Since :: 0.99.0
 
 What the reply does with a draft a blocking Stop hook refused.
 

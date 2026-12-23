@@ -787,7 +787,7 @@ between them stays readable; hovering it in the GTK client shows each
 command.  Prose is shown when a tool call or reasoning follows it, never
 while it is being written; the last of it is the reply, not a step.  A
 draft a =Stop= hook refused is not a step when ~model.refused_drafts~ is
-~drop~ (since 0.98.1).
+~drop~ (since 0.99.0).
 
 **** A step is not a message, and that is the whole design
 

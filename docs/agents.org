@@ -302,7 +302,7 @@ one to reach for when an agent writes prose rather than code.
 :CUSTOM_ID: refused-drafts
 :END:
 
-A Claude Code =Stop= hook that blocks does not end the turn: the agent is told why and writes again (since 0.98.1, VENTURE #930).  ~model.refused_drafts~ says what happens to the draft it refused.
+A Claude Code =Stop= hook that blocks does not end the turn: the agent is told why and writes again (since 0.99.0, VENTURE #930).  ~model.refused_drafts~ says what happens to the draft it refused.
 
 | Value | What is sent | For a hook that |
 |-------+--------------+-----------------|
