@@ -1504,7 +1504,7 @@ With the VENTURE mirror on (since 0.44.0), ~task.show~ also answers ~venture~ on
 
 ~task.link~ and ~task.unlink~ (since 0.37.0) take ~task~ and ~after~ (one task id).  Linking holds a task on the backlog or adds to what a held task waits for; any other state is =INVALID_ARGUMENT=, as are a self-link and a link that would close a cycle.  Unlinking the last blocker releases the task.  Both answer ~task~.  A task object carries ~after~ and ~waiting_on~ (arrays of task ids) when it waits for anything.
 
-~task.comment~ (since 0.36.0) takes ~task~ and ~text~ and adds an operator comment to the task's thread.  It answers ~note~ (the note's id) and ~delivered~ (a JSON boolean: whether the assignee was sent it -- true only for a ~pending~ or ~running~ task).  It publishes ~task.noted~ (subject the task id, details ~author~ and ~agent~), not ~task.changed~.
+~task.comment~ (since 0.36.0) takes ~task~ and ~text~ and adds a comment to the task's thread: the operator's, or the ~acting_agent~'s when the frame names one.  It answers ~note~ (the note's id), ~delivered~ (a JSON boolean: whether the assignee was sent it -- true only for a ~pending~ or ~running~ task, and never for the assignee's own comment) and ~author~ (~user~ or the agent).  It publishes ~task.noted~ (subject the task id, details ~author~ and ~agent~), not ~task.changed~.
 
 ~task.show~ also carries ~notes~ (since 0.36.0): the thread, oldest first, each ~id~, ~at~, ~kind~ (~comment~, ~progress~, ~result~), ~body~ and, unless clawtilla wrote it, ~author~.
 
@@ -3428,9 +3428,13 @@ reader serves either source:
 A request frame may carry a top-level ~acting_agent~ (since 0.74.0): the
 CLI sets it from ~CLAWTILLA_AGENT_ID~, which every agent's process has,
 so a change made from an agent's shell is attributed to that agent in
-the change notes and the revision history.  It is a name, never a
+the change notes and the revision history.  The ~task.*~ verbs that act
+(comment, review, rank, cancel, assign, unblock, retry, create and
+checkout_remove) take their caller from it too, instead of ~user~; see
+[[file:tasks.org][tasks.org]].  It is a name, never a
 credential: the request is judged on the connection's credential, and a
-name that is not one of the fleet's agents is ignored.
+name that is not one of the fleet's agents is ignored.  A caller that
+leaves it out is ~user~.
 
 ~turn.step~ is one step of a turn that is still running: a tool the
 agent reached for, or a paragraph it wrote between two of them.  It

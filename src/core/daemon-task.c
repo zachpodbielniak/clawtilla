@@ -163,6 +163,46 @@ note_operator_request(ClawtDaemon *self, ClawtTask *task)
 }
 
 /*
+ * Who made the request being answered: `user`, or the agent in whose
+ * shell the CLI was run.  The verbs here said "user" whoever asked, so
+ * an agent's comment reached the assignee as "The operator commented" and
+ * its verdict skipped the check that it is the reviewer (VENTURE #919).
+ *
+ * Attribution, not authentication: the name is the frame's
+ * `acting_agent`, which the CLI reads from the environment and a process
+ * can leave out (clawt_daemon_handle_request()).
+ */
+static const gchar *
+request_actor(void)
+{
+	const gchar *actor = clawt_change_actor_get();
+
+	return actor != NULL ? actor : "user";
+}
+
+/*
+ * The work as its assignee is told it.  A task made or handed out with
+ * the CLI from an agent's shell stays the operator's -- its result goes
+ * to them -- but the assignee is told who wrote it, and an agent's words
+ * are escaped as they are in any other delivery from one.
+ */
+static gchar *
+operator_task_work(ClawtTask *task)
+{
+	const gchar *actor = request_actor();
+	g_autofree gchar *prompt = NULL;
+
+	if (g_strcmp0(clawt_change_actor_get_via(), "cli") != 0)
+		return g_strdup(clawt_task_get_prompt(task));
+
+	prompt = clawt_preamble_escape(clawt_task_get_prompt(task));
+
+	return g_strdup_printf("[clawtilla] %s handed out this task with the "
+	                       "clawtilla command line; the operator did not "
+	                       "type it.\n\n%s", actor, prompt);
+}
+
+/*
  * Hands an operator's task to its assignee: the work and the task
  * contract, from `user`, into the conversation the two already share.
  * A send that is refused fails the task, so it is not left `pending`
@@ -175,10 +215,11 @@ clawt_daemon_deliver_operator_task(
 	GError      **error
 ){
 	g_autofree gchar *guidance = NULL;
+	g_autofree gchar *work = operator_task_work(task);
 	g_autofree gchar *body = NULL;
 
 	guidance = clawt_task_assignment_guidance_for(task);
-	body = g_strconcat(clawt_task_get_prompt(task), guidance, NULL);
+	body = g_strconcat(work, guidance, NULL);
 
 	if (clawt_mailbox_router_send_to(self->router, "user",
 	                                 clawt_task_get_assignee(task), body,
@@ -197,6 +238,56 @@ static void publish_note(ClawtDaemon *self, ClawtTask *task,
 static void arm_rate_held(ClawtDaemon *self, gint64 wait);
 
 /*
+ * An agent's comment, said to the assignee as that agent's (VENTURE
+ * #919): from the agent, one hop deeper than the turn it is in, so the
+ * loop limits count it.  An agent that is not in the task's own room
+ * cannot post there, and its direct room with the assignee would be a
+ * second session beside the work, so clawtilla says it there for it.
+ */
+static gboolean
+send_agent_comment(
+	ClawtDaemon  *self,
+	ClawtTask    *task,
+	ClawtAgent   *author,
+	const gchar  *text,
+	GError      **error
+){
+	const gchar *name = clawt_agent_get_id(author);
+	const gchar *task_id = clawt_task_get_id(task);
+	const gchar *thread = clawt_task_get_thread_room(task);
+	ClawtRoom *room = (thread != NULL)
+		? clawt_room_manager_get(self->rooms, thread) : NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autofree gchar *title = NULL;
+	g_autofree gchar *quoted = NULL;
+	g_autofree gchar *body = NULL;
+
+	if (room == NULL || clawt_room_has_member(room, name)) {
+		body = g_strdup_printf("%s commented on task %s (%s):\n\n%s", name,
+		                       task_id, clawt_task_get_title(task), text);
+
+		return clawt_mailbox_router_send_to(
+			self->router, name,
+			room != NULL ? thread : clawt_task_get_assignee(task), body,
+			task_id, clawt_agent_get_hop_depth(author) + 1, error) >= 0;
+	}
+
+	title = clawt_preamble_escape(clawt_task_get_title(task));
+	quoted = clawt_preamble_escape(text);
+	body = g_strdup_printf("[clawtilla] %s commented on task %s (%s):\n\n%s",
+	                       name, task_id, title, quoted);
+
+	message = clawt_message_new(thread, CLAWT_SYSTEM_SENDER, body);
+	clawt_message_set_task_id(message, task_id);
+	clawt_message_set_invites_reply(message, FALSE);
+	clawt_message_set_only_for(message, clawt_task_get_assignee(task));
+	/* Not a notice for the digest: it is about work under way. */
+	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+
+	return clawt_mailbox_router_send(self->router, message, error) >= 0;
+}
+
+/*
  * A comment on a task: kept as a note by @author and, while the task is
  * with its assignee, said to it in the conversation the work is in.  The
  * router does what it does with any message for a busy agent -- steers
@@ -204,8 +295,10 @@ static void arm_rate_held(ClawtDaemon *self, gint64 wait);
  * next -- so a comment never starts a turn of its own on a busy agent.
  * A backlog, blocked or finished task only keeps it.
  *
- * @said is how the assignee hears it, when that is not the operator's
- * plain words (a VENTURE comment is fenced); %NULL for the operator's.
+ * @said is how the assignee hears it, when that is not the author's
+ * plain words (a VENTURE comment is fenced).  With none, an agent's
+ * comment is said as that agent's and anybody else's is the operator's;
+ * the assignee's own is only kept.
  */
 gint64
 clawt_daemon_task_comment(
@@ -218,6 +311,8 @@ clawt_daemon_task_comment(
 	GError      **error
 ){
 	ClawtTask *task;
+	ClawtAgent *agent = (said == NULL && author != NULL)
+		? clawt_agent_manager_get(self->agents, author) : NULL;
 	gint64 note_id;
 
 	if (told != NULL)
@@ -233,7 +328,9 @@ clawt_daemon_task_comment(
 
 	if (task != NULL &&
 	    clawt_task_state_is_active(clawt_task_get_state(task)) &&
-	    clawt_task_get_assignee(task) != NULL) {
+	    clawt_task_get_assignee(task) != NULL &&
+	    (agent == NULL ||
+	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
 		g_autofree gchar *body = (said != NULL) ? g_strdup(said)
 			: g_strdup_printf("The operator commented on task %s (%s):\n\n%s",
 			                  task_id, clawt_task_get_title(task), text);
@@ -243,9 +340,11 @@ clawt_daemon_task_comment(
 		g_autoptr(GError) send_error = NULL;
 		gboolean sent;
 
-		sent = clawt_mailbox_router_send_to(self->router, "user", target,
-		                                    body, task_id, 0,
-		                                    &send_error) >= 0;
+		sent = (agent != NULL)
+			? send_agent_comment(self, task, agent, text, &send_error)
+			: clawt_mailbox_router_send_to(self->router, "user", target,
+			                               body, task_id, 0,
+			                               &send_error) >= 0;
 
 		if (!sent)
 			g_warning("task %s: the comment was kept but not delivered: "
@@ -1030,8 +1129,8 @@ task_create_finish(ClawtDaemon *self, JsonNode *request, ClawtTask *task,
         if (agent != NULL) {
             g_autofree gchar *guidance =
                 clawt_task_assignment_guidance_for(task);
-            g_autofree gchar *body = g_strconcat(
-                clawt_task_get_prompt(task), guidance, NULL);
+            g_autofree gchar *work = operator_task_work(task);
+            g_autofree gchar *body = g_strconcat(work, guidance, NULL);
             g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
                 "router", "user", agent, body, 0, CLAWT_PRIORITY_NORMAL,
                 NULL);
@@ -1072,6 +1171,8 @@ typedef struct {
     gchar           *agent;
     gchar           *project;
     gchar           *after;
+    gchar           *actor;     /* who asked, for the late half */
+    gchar           *via;
     gboolean         review_given;
 } TaskCreateJob;
 
@@ -1094,6 +1195,8 @@ task_create_job_free(gpointer data)
     g_free(job->agent);
     g_free(job->project);
     g_free(job->after);
+    g_free(job->actor);
+    g_free(job->via);
     g_free(job);
 }
 
@@ -1121,9 +1224,11 @@ on_task_create_checkout(ClawtDaemon *self, ClawtTask *task,
         reply = clawt_ipc_error_new(request, code, why);
     } else {
         clawt_task_manager_save(self->tasks, task, NULL);
+        clawt_change_actor_push(job->actor, job->via);
         reply = task_create_finish(self, request, task, job->agent,
                                    job->project, job->after,
                                    job->review_given);
+        clawt_change_actor_pop();
     }
 
     if (job->wait != NULL) {
@@ -1332,7 +1437,9 @@ clawt_daemon_handle_task(
     /*
      * The operator's own tasks.  "user" throughout, because the clients
      * are the operator's hands: the assignee is told the work came from
-     * them, and a result goes back to them rather than to an agent.
+     * them, and a result goes back to them rather than to an agent.  One
+     * made from an agent's shell is still theirs, and the assignee is
+     * told which agent wrote it (operator_task_work()).
      */
     if (g_strcmp0(kind, "task.create") == 0) {
         const gchar *prompt = clawt_ipc_payload_string(payload, "prompt");
@@ -1509,6 +1616,8 @@ clawt_daemon_handle_task(
                                                                  "project"));
                 job->after = g_strdup(clawt_ipc_payload_string(payload,
                                                                "after"));
+                job->actor = g_strdup(request_actor());
+                job->via = g_strdup(clawt_change_actor_get_via());
                 job->review_given =
                     clawt_ipc_payload_string(payload, "review") != NULL;
 
@@ -1638,7 +1747,8 @@ clawt_daemon_handle_task(
                                        "which task, and accept or changes?");
 
         said = clawt_daemon_tasks_review(
-            self, "user", task_id, g_strcmp0(verdict, "accept") == 0,
+            self, request_actor(), task_id,
+            g_strcmp0(verdict, "accept") == 0,
             clawt_ipc_payload_string(payload, "notes"), &error);
 
         if (said == NULL)
@@ -1692,8 +1802,8 @@ clawt_daemon_handle_task(
                                         &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (!clawt_task_manager_assign(self->tasks, task_id, agent, "user",
-                                       &error))
+        if (!clawt_task_manager_assign(self->tasks, task_id, agent,
+                                       request_actor(), &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         task = clawt_task_manager_get(self->tasks, task_id);
@@ -1738,8 +1848,8 @@ clawt_daemon_handle_task(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which task, and what to say?");
 
-        note_id = clawt_daemon_task_comment(self, task_id, "user", NULL, text,
-                                            &told, &error);
+        note_id = clawt_daemon_task_comment(self, task_id, request_actor(),
+                                            NULL, text, &told, &error);
 
         if (note_id == 0)
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -1749,6 +1859,7 @@ clawt_daemon_handle_task(
         json_builder_add_int_value(builder, note_id);
         json_builder_set_member_name(builder, "delivered");
         json_builder_add_boolean_value(builder, told);
+        clawt_daemon_add_string_member(builder, "author", request_actor());
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
@@ -1763,14 +1874,14 @@ clawt_daemon_handle_task(
                                        "which task?");
 
         /*
-         * "user", because the clients are the operator's hands.  The
-         * delegating agent is then told its task was cancelled over its
+         * `user` unless the CLI ran in an agent's shell.  Cancelled by
+         * the operator, the delegating agent is told its task was cancelled over its
          * head -- which is the notice it is waiting on, where its own
          * cancel would be a notice about what it just did.
          */
         cancelled = clawt_task_manager_cancel(self->tasks, task_id,
                                               "cancelled from a client",
-                                              "user");
+                                              request_actor());
 
         /* Nothing stopped is not a success (VENTURE #921). */
         if (cancelled == 0) {
@@ -1794,20 +1905,22 @@ clawt_daemon_handle_task(
     /*
      * The wait a task's assignee declared is over: one task, or every
      * task waiting on one party (`on`, e.g. external:venture, when the
-     * service is back).  "user" says, because the clients are the
-     * operator's hands.
+     * service is back).  The operator says, or the agent whose shell
+     * the CLI ran in.
      */
     if (g_strcmp0(kind, "task.unblock") == 0) {
         const gchar *task_id = clawt_ipc_payload_string(payload, "task");
         const gchar *on = clawt_ipc_payload_string(payload, "on");
+        const gchar *actor = request_actor();
         guint resumed;
 
         if (task_id == NULL && on == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which task, or waiting on what?");
 
-        resumed = clawt_task_manager_resume(self->tasks, task_id, on,
-                                            "the operator");
+        resumed = clawt_task_manager_resume(
+            self->tasks, task_id, on,
+            g_strcmp0(actor, "user") == 0 ? "the operator" : actor);
 
         if (resumed == 0 && task_id != NULL) {
             ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
@@ -1846,12 +1959,11 @@ clawt_daemon_handle_task(
                                        "retrying is not available");
 
         /*
-         * "user", because the clients are the operator's hands -- and
-         * the operator's retry is not counted against the agents'
+         * The operator's retry is not counted against the agents'
          * limit, since a person pressing the button has looked.
          */
         now = clawt_incident_desk_retry(
-            self->incidents, task_id, incident_id, "user",
+            self->incidents, task_id, incident_id, request_actor(),
             clawt_ipc_payload_string(payload, "reason"), &rerun, &error);
 
         if (now == NULL)
@@ -4024,7 +4136,7 @@ handle_checkout_request(
 		 */
 		if (!clawt_daemon_tasks_remove_checkout_start(
 		        self, task, clawt_ipc_payload_boolean(payload, "force", FALSE),
-		        "user", on_checkout_removed, answer, &error)) {
+		        request_actor(), on_checkout_removed, answer, &error)) {
 			remove_answer_free(answer);
 			return clawt_ipc_error_new(request, error->code,
 			                           error->message);

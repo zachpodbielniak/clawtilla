@@ -2317,7 +2317,7 @@ Fleet-wide settings (=defaults.*=, =orchestration.*=) are about no one agent and
 *Who acted.*  Each door that can lead to a save says who is acting, and the innermost wins:
 
 - a tool call is its agent;
-- an IPC request is the operator (=user=) -- unless the CLI was run in an agent's own shell, where =CLAWTILLA_AGENT_ID= is set, and the CLI sends it as =acting_agent=.  That hint is attribution only: the request is still judged on the credential that sent it, a name that is not one of this fleet's agents is ignored, and the note says "via the CLI";
+- an IPC request is the operator (=user=) -- unless the CLI was run in an agent's own shell, where =CLAWTILLA_AGENT_ID= is set, and the CLI sends it as =acting_agent=.  That hint is attribution only: the request is still judged on the credential that sent it, a name that is not one of this fleet's agents is ignored, and the note says "via the CLI".  The task verbs (~task.comment~, ~task.review~ and the rest) name their caller by it too: see [[file:tasks.org][tasks.org]];
 - another fleet is =fleet:ALIAS:AGENT=, shown as =AGENT@ALIAS=.
 
 The same actor is the author recorded in the revision history (=clawtilla history config=), so the two never name different people for one change.  A hand edit of the file, taken up by a reload, names nobody: the comparison is rebased without a note, so it is never pinned on whoever saves next.

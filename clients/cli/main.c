@@ -10089,6 +10089,7 @@ cmd_task(int argc, char *argv[])
 
     if (g_strcmp0(verb, "comment") == 0) {
         JsonObject *root;
+        const gchar *author;
 
         if (argc < 5) {
             g_printerr("Usage: clawtilla task comment <task-id> <text>\n");
@@ -10102,8 +10103,18 @@ cmd_task(int argc, char *argv[])
 
         root = json_node_get_object(reply);
 
-        if (json_object_get_boolean_member_with_default(root, "delivered",
-                                                        FALSE))
+        author = json_object_get_string_member_with_default(root, "author",
+                                                            "user");
+
+        /* Run in an agent's shell, it is that agent's comment. */
+        if (g_strcmp0(author, "user") != 0)
+            g_print("Noted on %s as %s's comment%s.\n", argv[3], author,
+                    json_object_get_boolean_member_with_default(
+                        root, "delivered", FALSE)
+                        ? ", and its assignee has it"
+                        : "; it was kept with the task and sent to nobody");
+        else if (json_object_get_boolean_member_with_default(root, "delivered",
+                                                             FALSE))
             g_print("Noted on %s, and its assignee has it.\n", argv[3]);
         else
             g_print("Noted on %s. Nobody is working on it right now, so "

@@ -179,6 +179,14 @@ A task given to an agent this way, at creation or by assigning it, is sent as th
 
 Every task has a *thread*, kept in ~tasks.db~ beside the journal: notes, each with an author, a kind and a time.  The journal is what /happened/ to a task; the thread is what was /said/ about it.  The manager adds the assignee's progress reports (~progress~) and each result (~result~) itself; the operator adds *comments* (~task.comment~, the *Comment* box on a task's page, ~clawtilla task comment~).  A comment on a task that is with its assignee is also sent to them, from =user=, into the task's own room when it has one and the conversation the work is in otherwise -- the router then steers it into a running turn or queues it, as any message for a busy agent, so a comment never starts a turn of its own.  A comment on a backlog, blocked or finished task is only kept.  ~task.show~ carries the thread as ~notes~, and ~clawtilla_task_status~ shows the last five comments to an agent asking, the operator's named as "the operator".  A note emits ~task.noted~, not ~task.changed~: the settle notice and the incident desk hang off the latter, and a comment on a finished task must not send its delegator the result again.
 
+*A comment made from an agent's shell is that agent's (VENTURE #919).*  ~clawtilla task comment~ run where ~CLAWTILLA_AGENT_ID~ is set is stamped with that agent, and the assignee hears "chief commented on task ...", from ~chief~: in the task's own room when it has one, else in the conversation the two share.  An agent that is not in the task's room has clawtilla say it there, naming the agent.  The assignee's own comment is kept and sent to nobody.  Before, every one of them was "The operator commented".  The other task verbs name the caller the same way:
+
+- ~task.review~ and ~task.rank~: the verdict is the agent's, so one that is not the reviewer is refused -- the assignee among them.  Only the operator steps in on a review that is not theirs.
+- ~task.cancel~, ~task.assign~, ~task.unblock~, ~task.retry~, ~task.checkout_remove~: allowed as before, and the journal names the agent.  A delegator's own cancel does not come back to it as a notice, and an agent's retry counts towards the agents' limit on its incident.
+- ~task.create~ and ~task.assign~: the task stays the operator's (~user~), and its result goes to them.  The assignee's copy opens by saying which agent handed it out, and the prompt is escaped as an agent's words are.
+
+This is attribution, not authentication.  The name comes from the caller's environment by way of the frame's ~acting_agent~; a process that can open the operator's socket and leaves the name out is taken for the operator.  What keeps an agent from that is its confinement: see [[file:security.org][security.org]].  Tested by =/task-store/daemon/cli-comment-from-an-agent-is-not-the-operators=, =/task-store/daemon/cli-comment-is-worded-as-its-agent= and =/task-store/daemon/cli-verbs-name-their-agent=.
+
 Every client's task row shows the task's title with who it is between underneath ("user · on the backlog" for one with nobody), an *Assign…* control on backlog rows, and *Details*: the prompt, the result, the thread, a box to comment in, and the history.
 
 * What kind of work a task is (since 0.84.0)
@@ -452,7 +460,7 @@ Each is described in full in [[file:ipc-protocol.org][ipc-protocol.org]], under 
 | ~task.retry~            |        | re-queues a ~failed~ or ~stalled~ task, or re-runs a routine          |
 | ~task.create~           | 0.36.0 | a new task: ~prompt~, ~title~, ~agent~, ~after~, ~review~, ~repo~, ~base~, ~project~ |
 | ~task.assign~           | 0.36.0 | gives a backlog task to an agent                                      |
-| ~task.comment~          | 0.36.0 | adds an operator comment; sent on to a ~pending~ or ~running~ task's assignee |
+| ~task.comment~          | 0.36.0 | adds a comment by the operator, or by the agent whose shell the CLI ran in; sent on to a ~pending~ or ~running~ task's assignee |
 | ~task.link~ / ~task.unlink~ | 0.37.0 | adds or takes away a blocker                                     |
 | ~task.review~           | 0.38.0 | the operator's verdict: ~accept~, or ~changes~ with ~notes~           |
 | ~task.diff~             | 0.39.0 | what the task's checkout changed (deferred answer)                    |
