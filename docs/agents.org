@@ -514,7 +514,9 @@ CLI itself, which is the only answer that stays true.
 
 *Effort is not always a flag.* ~antigravity~ takes ~--effort~ but accepts
 only ~low~, ~medium~ and ~high~ --- ~xhigh~ and ~max~ fold onto ~high~
-rather than being passed through and rejected. ~cursor~ has no effort
+rather than being passed through and rejected. A model id that names its
+effort (~gemini-4-neon-high~, as every id in the catalog does) decides it:
+~model.effort~ is not sent then, because ~agy~ refuses both. ~cursor~ has no effort
 flag at all: it is baked into the model id, so ~gpt-5.3-codex-high~ and
 ~gpt-5.3-codex-low~ are different names for the same model.
 

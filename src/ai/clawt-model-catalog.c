@@ -26,10 +26,17 @@ static const ClawtModelInfo claude_code_models[] = {
 };
 
 static const ClawtModelInfo claude_api_models[] = {
-    { "claude-opus-5",             "Opus 5",   NULL },
-    { "claude-sonnet-5",           "Sonnet 5", NULL },
-    { "claude-fable-5",            "Fable 5",  NULL },
-    { "claude-haiku-4-5-20251001", "Haiku 4.5", "fast and cheap" }
+    { "claude-opus-5-6",   "Opus 5.6",
+      "needs an organization with 30-day data retention" },
+    { "claude-opus-5-5",   "Opus 5.5",   NULL },
+    { "claude-opus-5",     "Opus 5",     "previous release" },
+    { "claude-sonnet-5-6", "Sonnet 5.6", NULL },
+    { "claude-sonnet-5-5", "Sonnet 5.5", NULL },
+    { "claude-fable-5-2",  "Fable 5.2",
+      "needs an organization with 30-day data retention" },
+    { "claude-fable-5-1",  "Fable 5.1",  NULL },
+    { "claude-haiku-5-5",  "Haiku 5.5",  "fast and cheap" },
+    { "claude-haiku-4-5-20251001", "Haiku 4.5", "previous release" }
 };
 
 static const ClawtModelInfo openai_models[] = {
@@ -78,12 +85,14 @@ static const ClawtModelInfo grok_build_models[] = {
  * models` is the truth, and clawt_model_catalog_fetch_models() asks it.
  */
 static const ClawtModelInfo antigravity_models[] = {
-    { "gemini-3.7-flash-high",   "Gemini 3.7 Flash (high)",
-      "the CLI's default" },
-    { "gemini-3.7-flash-medium", "Gemini 3.7 Flash (medium)", NULL },
-    { "gemini-3.1-pro-high",     "Gemini 3.1 Pro (high)",     NULL },
-    { "claude-sonnet-4-6",       "Claude Sonnet 4.6",         NULL },
-    { "claude-opus-4-6-thinking", "Claude Opus 4.6 (thinking)", NULL }
+    { "gemini-4-neon-high",     "Gemini 4 Neon (high)",
+      "what an agent gets when none is named" },
+    { "gemini-4-neon-xhigh",    "Gemini 4 Neon (extra high)", NULL },
+    { "gemini-4-neon-medium",   "Gemini 4 Neon (medium)",     NULL },
+    { "gemini-3.6-flash-high",  "Gemini 3.6 Flash (high)",    NULL },
+    { "gemini-3.1-pro-high",    "Gemini 3.1 Pro (high)",      NULL },
+    { "claude-opus-5-5-high",   "Claude Opus 5.5 (high)",     NULL },
+    { "claude-sonnet-5-5-high", "Claude Sonnet 5.5 (high)",   NULL }
 };
 
 /*

@@ -443,6 +443,47 @@ test_an_acp_agents_command_is_rendered(void)
     clawt_test_remove_tree(dir);
 }
 
+static gboolean
+offers_model(const ClawtProviderInfo *provider, const gchar *id)
+{
+    gsize i;
+
+    for (i = 0; i < provider->n_models; i++) {
+        if (g_strcmp0(provider->models[i].id, id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * The hand-written lists against ai-glib's own names, so a model refresh
+ * there fails here: the newest Claude of each tier is offered, and the
+ * first Antigravity model is the one ai-glib runs when none is named.
+ * That one was gemini-3.7-flash-high, which agy 1.6.2 no longer has.
+ */
+static void
+test_models_follow_ai_glib(void)
+{
+    const ClawtProviderInfo *claude =
+        clawt_model_catalog_find_provider("claude");
+    const ClawtProviderInfo *agy =
+        clawt_model_catalog_find_provider("antigravity");
+
+    g_assert_true(offers_model(claude, AI_CLAUDE_MODEL_FABLE));
+    g_assert_true(offers_model(claude, AI_CLAUDE_MODEL_OPUS));
+    g_assert_true(offers_model(claude, AI_CLAUDE_MODEL_SONNET));
+    g_assert_true(offers_model(claude, AI_CLAUDE_MODEL_HAIKU));
+    g_assert_true(offers_model(claude, AI_CLAUDE_DEFAULT_MODEL));
+    g_assert_true(offers_model(claude, clawt_config_schema_lookup(
+        "ai_assist.model")->default_value));
+
+    g_assert_cmpstr(agy->models[0].id, ==, AI_ANTIGRAVITY_DEFAULT_MODEL);
+    g_assert_false(offers_model(agy,
+        AI_ANTIGRAVITY_MODEL_GEMINI_3_7_FLASH_HIGH));
+    g_assert_false(offers_model(agy, AI_ANTIGRAVITY_MODEL_CLAUDE_SONNET_4_6));
+}
+
 /* Renders @id and has libreclaw read it back; @text gets the YAML. */
 static LcConfig *
 render_and_read(ClawtConfig *config, const gchar *id, gchar **text)
@@ -611,6 +652,8 @@ main(int argc, char *argv[])
                     test_acp_is_an_agent_with_its_own_default);
     g_test_add_func("/model-catalog/acp-command-is-rendered",
                     test_an_acp_agents_command_is_rendered);
+    g_test_add_func("/model-catalog/models-follow-ai-glib",
+                    test_models_follow_ai_glib);
     g_test_add_func("/model-catalog/refused-drafts-rendered",
                     test_refused_drafts_are_rendered);
     g_test_add_func("/model-catalog/refused-drafts-warn-on-another-cli",

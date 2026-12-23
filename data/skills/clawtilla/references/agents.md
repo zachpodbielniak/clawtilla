@@ -70,7 +70,7 @@ libreclaw drives CLIs only. `lc_provider_type_normalize()` accepts eight; anythi
 | `claude-tmux` | | same CLI driven through tmux, bills as subscription use; prompt not sent |
 | `grok-build` | `grok`, `grok_build` | xAI `grok` CLI headless; self-authenticating. Prompt is an argv word: 131072-byte ceiling. |
 | `opencode` | | routes to xAI/Google/OpenAI itself |
-| `antigravity` | `agy` | Google `agy`; effort only low/medium/high; `AGY_PATH` overrides binary; no account support |
+| `antigravity` | `agy` | Google `agy`; effort only low/medium/high, and `model.effort` is not sent when the model id names it (`gemini-4-neon-high`); `AGY_PATH` overrides binary; no account support |
 | `cursor` | `cursor-agent`, `cursor_agent` | effort baked into model id; `CURSOR_AGENT_PATH`; no account support |
 | `codex-cli` | `codex`, `codex_cli` | `codex exec`; never given an MCP server's `env` |
 | `acp` | `acp-agent`, `acp_agent` | any Agent Client Protocol program from `model.command` (or `$AI_ACP_COMMAND`); model is always `default`; cannot steer |
