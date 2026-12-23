@@ -261,7 +261,8 @@ It stops at the first step that exits non-zero *or prints a compiler
 warning* -- make exits 0 on a warning and the gate's promise is that
 there are none -- and ends with each step's wall time.  ~GATE_JOBS=N~
 sets ~N~ (default: one per core); ~tools/clawt-gate.sh --from asan-build~
-starts part-way, after fixing what stopped the last run.  The script
+starts part-way, after fixing what stopped the last run.  An option with
+its value missing is refused (~tests/test-gate-args.sh~).  The script
 runs its own makes with ~MAKEFLAGS~ dropped, so ~make gate DEBUG=1~
 cannot turn the release half into a debug build.
 

@@ -153,6 +153,17 @@ main () {
 
 	while [[ $# -gt 0 ]]
 	do
+		# `shift 2` with one word left shifts nothing and fails, so a
+		# trailing -j span this loop for ever and ran no step.
+		case "${1}" in
+			-j|--jobs|--from)
+				if [[ $# -lt 2 ]]
+				then
+					echo "clawt-gate.sh: ${1} takes a value" >&2
+					exit 1
+				fi
+				;;
+		esac
 		case "${1}" in
 			-j|--jobs)
 				gate_jobs="${2:-}"
