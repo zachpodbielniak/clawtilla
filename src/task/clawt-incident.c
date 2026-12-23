@@ -1919,10 +1919,15 @@ retry_target(
 	ClawtIncident *incident = NULL;
 	ClawtTask *task = NULL;
 
-	if (incident_id != NULL)
-		incident = clawt_incident_desk_get(self, incident_id);
-	else if (task_id != NULL)
+	/*
+	 * A task named is judged by its own incident, whatever else was
+	 * named: the limit read from another one, or from an id that is no
+	 * incident, was no limit on this task (VENTURE #1002).
+	 */
+	if (task_id != NULL)
 		incident = clawt_incident_desk_find_for_task(self, task_id);
+	else if (incident_id != NULL)
+		incident = clawt_incident_desk_get(self, incident_id);
 
 	if (task_id != NULL)
 		task = clawt_task_manager_get(self->tasks, task_id);

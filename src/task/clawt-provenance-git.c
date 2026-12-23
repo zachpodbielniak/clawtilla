@@ -941,6 +941,8 @@ blame_commit_free(gpointer data)
 	g_free(commit);
 }
 
+static gboolean is_object_name(const gchar *text);
+
 /*
  * `git blame --porcelain`: a header line `<sha> <orig> <final> [<n>]`,
  * then -- the first time a commit appears -- its `author`, `author-mail`,
@@ -969,7 +971,8 @@ parse_porcelain(const gchar *text)
 			g_auto(GStrv) parts = g_strsplit(line, " ", 4);
 			guint final_line;
 
-			if (g_strv_length(parts) < 3 || strlen(parts[0]) != 40)
+			/* SHA-1 or SHA-256 names, as everywhere else here. */
+			if (g_strv_length(parts) < 3 || !is_object_name(parts[0]))
 				continue;
 
 			final_line = (guint)g_ascii_strtoull(parts[2], NULL, 10);

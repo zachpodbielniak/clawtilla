@@ -1308,6 +1308,39 @@ test_blame(void)
 	clawt_test_remove_tree(root);
 }
 
+/* A SHA-256 repository's names are 64 digits, and blame reads them. */
+static void
+test_blame_sha256(void)
+{
+	g_autofree gchar *root = g_dir_make_tmp("clawt-prov-sha256-XXXXXX",
+	                                        NULL);
+	g_autofree gchar *repo = g_build_filename(root, "repo", NULL);
+	g_autofree gchar *file = g_build_filename(repo, "a.txt", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	JsonArray *commits;
+	JsonObject *commit;
+
+	g_assert_cmpint(g_mkdir_with_parents(repo, 0700), ==, 0);
+	GIT(repo, "init", "-q", "--object-format=sha256");
+	GIT(repo, "config", "user.name", "Operator");
+	GIT(repo, "config", "user.email", "op@example.org");
+	write_file(repo, "a.txt", "one\ntwo\n");
+	GIT(repo, "add", "a.txt");
+	GIT(repo, "commit", "-q", "-m", "feat: the start");
+
+	answer = clawt_provenance_blame(file, NULL, NULL, 1, 2, &error);
+	g_assert_no_error(error);
+	commits = json_object_get_array_member(json_node_get_object(answer),
+	                                       "commits");
+	g_assert_cmpuint(json_array_get_length(commits), ==, 1);
+	commit = json_array_get_object_element(commits, 0);
+	g_assert_cmpstr(json_object_get_string_member(commit, "summary"), ==,
+	                "feat: the start");
+
+	clawt_test_remove_tree(root);
+}
+
 /* ── A repository nobody vouches for (#149 review) ───────────────── */
 
 /*
@@ -2861,6 +2894,7 @@ main(int argc, char *argv[])
 	                test_operator_identity);
 	g_test_add_func("/provenance/git/trailers-off", test_trailers_off);
 	g_test_add_func("/provenance/git/blame", test_blame);
+	g_test_add_func("/provenance/blame-sha256", test_blame_sha256);
 	g_test_add_func("/provenance/ledger/redacts-urls-and-cut-keys",
 	                test_ledger_redacts_urls_and_cut_keys);
 	g_test_add_func("/provenance/ledger/redacts-command-line-passwords",
