@@ -726,6 +726,77 @@ test_inbox_wake_choices_are_the_real_ones(void)
     g_type_class_unref(klass);
 }
 
+/*
+ * What a number box holds, as a payload's member: nothing typed is no
+ * value -- the default, never 0 -- and what is not a number is refused.
+ */
+static void
+test_an_empty_number_is_no_value(void)
+{
+    static const struct {
+        const gchar *text;
+        gboolean     accepted;
+        gboolean     is_null;
+        gint64       value;
+    } cases[] = {
+        { NULL,     TRUE,  TRUE,  0 },
+        { "",       TRUE,  TRUE,  0 },
+        { "  ",     TRUE,  TRUE,  0 },
+        { "0",      TRUE,  FALSE, 0 },
+        { " 993 ",  TRUE,  FALSE, 993 },
+        { "-1",     TRUE,  FALSE, -1 },
+        { "993x",   FALSE, FALSE, 0 },
+        { "many",   FALSE, FALSE, 0 },
+    };
+    const ClawtIntegrationField *fields;
+    const ClawtIntegrationField *port = NULL;
+    gsize n = 0;
+    gsize i;
+
+    fields = clawt_integration_fields("email", &n);
+
+    for (i = 0; i < n; i++) {
+        if (g_strcmp0(fields[i].key, "imap_port") == 0)
+            port = &fields[i];
+    }
+
+    g_assert_nonnull(port);
+    g_assert_cmpint(port->kind, ==, CLAWT_FIELD_INT);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) root = NULL;
+        JsonObject *object;
+        gboolean accepted;
+
+        json_builder_begin_object(builder);
+        accepted = clawt_integration_field_add_int(port, builder,
+                                                   cases[i].text, &error);
+        json_builder_end_object(builder);
+        root = json_builder_get_root(builder);
+        object = json_node_get_object(root);
+
+        g_assert_true(accepted == cases[i].accepted);
+
+        if (!accepted) {
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+            g_assert_nonnull(strstr(error->message, port->label));
+            g_assert_false(json_object_has_member(object, "imap_port"));
+            continue;
+        }
+
+        g_assert_no_error(error);
+        g_assert_true(json_object_has_member(object, "imap_port"));
+        g_assert_true(json_object_get_null_member(object, "imap_port") ==
+                      cases[i].is_null);
+
+        if (!cases[i].is_null)
+            g_assert_cmpint(json_object_get_int_member(object, "imap_port"),
+                            ==, cases[i].value);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -761,6 +832,8 @@ main(int argc, char *argv[])
                     test_a_choice_has_a_default);
     g_test_add_func("/integration-field/initial-values-are-choices",
                     test_initial_values_are_choices);
+    g_test_add_func("/integration-field/an-empty-number-is-no-value",
+                    test_an_empty_number_is_no_value);
     g_test_add_func("/integration-field/matrix-starts-on-matrix-glib",
                     test_matrix_starts_on_matrix_glib);
 

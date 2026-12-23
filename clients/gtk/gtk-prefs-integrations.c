@@ -199,20 +199,6 @@ add_string_member(JsonBuilder *builder, const gchar *member, GtkWidget *row)
 }
 
 static void
-add_int_member(JsonBuilder *builder, const gchar *member, GtkWidget *row)
-{
-    const gchar *text;
-
-    if (row == NULL)
-        return;
-
-    text = gtk_editable_get_text(GTK_EDITABLE(row));
-
-    json_builder_set_member_name(builder, member);
-    json_builder_add_int_value(builder, g_ascii_strtoll(text, NULL, 10));
-}
-
-static void
 on_integration_saved(GtkButton *button, gpointer user_data)
 {
     IntegrationDialog *dialog = user_data;
@@ -339,9 +325,18 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                                 gtk_editable_get_text(GTK_EDITABLE(row)));
                 break;
 
-            case CLAWT_FIELD_INT:
-                add_int_member(builder, field->key, row);
+            case CLAWT_FIELD_INT: {
+                g_autoptr(GError) problem = NULL;
+
+                /* empty is the default, never 0: the library's rule */
+                if (!clawt_integration_field_add_int(
+                        field, builder,
+                        gtk_editable_get_text(GTK_EDITABLE(row)), &problem)) {
+                    clawt_window_toast(dialog->window, problem->message);
+                    return;
+                }
                 break;
+            }
 
             case CLAWT_FIELD_SECRET: {
                 /*

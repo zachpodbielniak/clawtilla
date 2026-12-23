@@ -754,21 +754,9 @@ add_field(JsonBuilder *builder, const ClawtIntegrationField *field,
         return TRUE;
     }
 
-    case CLAWT_FIELD_INT: {
-        gint64 number = 0;
-
-        if (*value != '\0' &&
-            !g_ascii_string_to_signed(value, 10, G_MININT64, G_MAXINT64,
-                                      &number, NULL)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "%s is a number.", field->label);
-            return FALSE;
-        }
-
-        json_builder_set_member_name(builder, field->key);
-        json_builder_add_int_value(builder, number);
-        return TRUE;
-    }
+    case CLAWT_FIELD_INT:
+        /* empty is the default, never 0: the library's rule, not ours */
+        return clawt_integration_field_add_int(field, builder, value, error);
 
     case CLAWT_FIELD_SECRET: {
         g_auto(GStrv) parts = NULL;

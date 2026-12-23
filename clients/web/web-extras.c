@@ -820,7 +820,10 @@ on_connector_key(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     reply = clawt_web_app_call(app, "connector.key",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
-    (void)reply;
+
+    if (reply == NULL)
+        return clawt_web_connectors_problem(app, request,
+                                            clawt_web_app_last_error(app));
 
     /*
      * Redirected rather than re-rendered, so the key is not left in a
@@ -1251,6 +1254,29 @@ set_secret_reference(ClawtWebPayload *payload, const gchar *key,
     return TRUE;
 }
 
+/*
+ * Back to an integration's editor, with @problem on it when there is one.
+ *
+ * Every way of changing an integration ends here, so a refusal is said on
+ * the page that comes back.  Three handlers dropped the daemon's answer
+ * and redirected as if it had been yes: the change was gone and the page
+ * looked saved (VENTURE #1001).
+ */
+static HtmxResponse *
+back_to_integration(HtmxRequest *request, const gchar *name,
+                    const gchar *problem)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
+    g_autofree gchar *said = (problem != NULL)
+        ? g_uri_escape_string(problem, NULL, FALSE) : NULL;
+    g_autofree gchar *url = (said != NULL)
+        ? g_strdup_printf("/settings/integrations/%s?problem=%s", escaped,
+                          said)
+        : g_strdup_printf("/settings/integrations/%s", escaped);
+
+    return clawt_web_redirect(request, url);
+}
+
 static HtmxResponse *
 on_integration_save(HtmxRequest *request, GHashTable *params,
                     gpointer user_data)
@@ -1265,7 +1291,6 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
     g_autoptr(JsonNode) reply = NULL;
     const gchar *type = "";
     gsize i;
-    g_autofree gchar *url = NULL;
 
     for (i = 0; entries != NULL && i < json_array_get_length(entries); i++) {
         JsonObject *entry = json_array_get_object_element(entries, i);
@@ -1359,15 +1384,10 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                      * and they would go looking for a broken
                      * integration rather than a rejected field.
                      */
-                    g_autofree gchar *escaped =
-                        g_uri_escape_string(name, NULL, FALSE);
-                    g_autofree gchar *back = g_strdup_printf(
-                        "/settings/integrations/%s?problem=%s", escaped,
-                        "A%20secret%20is%20a%20reference%20like%20"
-                        "env%3ANAME%2C%20file%3APATH%20or%20command%3A"
-                        "...%20--%20not%20the%20value%20itself.");
-
-                    return clawt_web_redirect(request, back);
+                    return back_to_integration(
+                        request, name,
+                        "A secret is a reference like env:NAME, file:PATH "
+                        "or command:... -- not the value itself.");
                 }
 
                 continue;
@@ -1386,8 +1406,13 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
             }
 
             if (field->kind == CLAWT_FIELD_INT) {
-                clawt_web_payload_set_int(payload, field->key,
-                                          g_ascii_strtoll(value, NULL, 10));
+                g_autoptr(GError) error = NULL;
+
+                /* empty is the default, never 0: the library's rule */
+                if (!clawt_web_payload_set_int_field(payload, field, value,
+                                                     &error))
+                    return back_to_integration(request, name, error->message);
+
                 continue;
             }
 
@@ -1397,15 +1422,10 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
 
     reply = clawt_web_app_call(app, "integration.update",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
-    (void)reply;
 
-    {
-        g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
-
-        url = g_strdup_printf("/settings/integrations/%s", escaped);
-    }
-
-    return clawt_web_redirect(request, url);
+    return back_to_integration(request, name,
+                               reply == NULL ? clawt_web_app_last_error(app)
+                                             : clawt_web_app_last_refusal(app));
 }
 
 static HtmxResponse *
@@ -1458,8 +1478,6 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *name = clawt_web_param(params, "integration");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
-    g_autofree gchar *url = NULL;
-    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
     const gchar *flow = clawt_web_form_value(request, "flow");
     gboolean browser = g_strcmp0(flow, "sso") == 0 ||
                        g_strcmp0(flow, "oidc") == 0;
@@ -1491,6 +1509,10 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "integration.matrix_login",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
+    if (reply == NULL)
+        return back_to_integration(request, name,
+                                   clawt_web_app_last_error(app));
+
     if (browser) {
         g_autofree gchar *authorize = NULL;
         g_autofree gchar *flow_id = NULL;
@@ -1510,9 +1532,7 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return matrix_browser_page(app, request, name, authorize, flow_id);
     }
 
-    url = g_strdup_printf("/settings/integrations/%s", escaped);
-
-    return clawt_web_redirect(request, url);
+    return back_to_integration(request, name, NULL);
 }
 
 static HtmxResponse *
@@ -1524,8 +1544,6 @@ on_matrix_login_await(HtmxRequest *request, GHashTable *params,
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
-    g_autofree gchar *url = NULL;
 
     clawt_web_payload_set(payload, "flow",
                           clawt_web_form_value(request, "flow"));
@@ -1541,17 +1559,8 @@ on_matrix_login_await(HtmxRequest *request, GHashTable *params,
         clawt_web_payload_take(g_steal_pointer(&payload)), 600, &error);
     (void)reply;
 
-    if (error != NULL) {
-        g_autofree gchar *problem = g_uri_escape_string(error->message, NULL,
-                                                        FALSE);
-
-        url = g_strdup_printf("/settings/integrations/%s?problem=%s",
-                              escaped, problem);
-    } else {
-        url = g_strdup_printf("/settings/integrations/%s", escaped);
-    }
-
-    return clawt_web_redirect(request, url);
+    return back_to_integration(request, name,
+                               error != NULL ? error->message : NULL);
 }
 
 static HtmxResponse *

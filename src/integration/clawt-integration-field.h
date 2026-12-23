@@ -14,6 +14,7 @@
 #endif
 
 #include <glib-object.h>
+#include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
 
@@ -191,6 +192,31 @@ gboolean clawt_integration_field_flag_default(const ClawtIntegrationField *field
  *   choices, or %NULL
  */
 const gchar *clawt_integration_field_initial(const ClawtIntegrationField *field);
+
+/**
+ * clawt_integration_field_add_int:
+ * @field: a #ClawtIntegrationField of kind %CLAWT_FIELD_INT
+ * @builder: a #JsonBuilder inside the `integration.*` payload's object
+ * @text: (nullable): what the form's box holds
+ * @error: (out) (optional): why it was refused
+ *
+ * Writes @field into an `integration.add` or `integration.update`
+ * payload from what somebody typed.
+ *
+ * An empty box is JSON null, which takes the key out of the integration
+ * and so puts it back on its default.  Never 0: every client read an
+ * empty box as one, so saving an email integration nobody had changed
+ * set both its ports to 0, and saving an agentmail one turned its hourly
+ * wake limit into "no limit".  Text that is not a whole number is
+ * refused, for the same reason.  Since: 0.102.0
+ *
+ * Returns: %FALSE with @error set, and nothing written, when @text is
+ *   not a whole number
+ */
+gboolean clawt_integration_field_add_int(const ClawtIntegrationField *field,
+                                         JsonBuilder                 *builder,
+                                         const gchar                 *text,
+                                         GError                     **error);
 
 /**
  * clawt_integration_needs_summary:

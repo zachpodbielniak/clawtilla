@@ -593,6 +593,23 @@ void             clawt_web_payload_set(ClawtWebPayload *self,
 void             clawt_web_payload_set_int(ClawtWebPayload *self,
                                            const gchar     *key,
                                            gint64           value);
+
+/**
+ * clawt_web_payload_set_int_field:
+ * @self: a #ClawtWebPayload
+ * @field: a number field of an integration's form
+ * @text: (nullable): what was posted for it
+ * @error: (out) (optional): why it was refused
+ *
+ * clawt_integration_field_add_int() on a payload: an empty box is the
+ * default, not 0.
+ *
+ * Returns: %FALSE with @error set when @text is not a whole number
+ */
+gboolean clawt_web_payload_set_int_field(ClawtWebPayload             *self,
+                                         const ClawtIntegrationField *field,
+                                         const gchar                 *text,
+                                         GError                     **error);
 void             clawt_web_payload_set_bool(ClawtWebPayload *self,
                                             const gchar     *key,
                                             gboolean         value);

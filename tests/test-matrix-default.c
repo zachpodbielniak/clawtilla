@@ -393,6 +393,45 @@ test_update_is_not_blamed_for_what_was_there(
 	g_assert_cmpuint(unexpected, ==, 0);
 }
 
+/*
+ * null for a number takes the key out, which is how a client says its box
+ * was left empty; 0 stays a number somebody can mean (VENTURE #1001).
+ */
+static void
+test_update_null_number_is_unset(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) zero = NULL;
+	g_autoptr(JsonNode) cleared = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: mail\n"
+	             "    type: email\n"
+	             "    scope: selected\n"
+	             "    agents: []\n"
+	             "    enabled: false\n");
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+
+	zero = ask(&fixture, "integration.update",
+	           "{\"name\":\"mail\",\"imap_port\":0}");
+	g_assert_true(reply_ok(zero));
+	g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
+	g_assert_nonnull(strstr(before, "imap_port: 0"));
+
+	cleared = ask(&fixture, "integration.update",
+	              "{\"name\":\"mail\",\"imap_port\":null}");
+	g_assert_true(reply_ok(cleared));
+	g_assert_true(g_file_get_contents(path, &after, NULL, NULL));
+	g_assert_null(strstr(after, "imap_port"));
+
+	daemon_teardown(&fixture);
+}
+
 /* ── An existing integration ─────────────────────────────────────── */
 
 /*
@@ -1153,6 +1192,8 @@ main(
 	                test_update_refuses_and_undoes);
 	g_test_add_func("/matrix-default/update/existing-not-blamed",
 	                test_update_is_not_blamed_for_what_was_there);
+	g_test_add_func("/matrix-default/update/null-number-is-unset",
+	                test_update_null_number_is_unset);
 	g_test_add_func("/matrix-default/set/embedded-refused",
 	                test_set_embedded_refused_on_matrix_glib);
 	g_test_add_func("/matrix-default/create/embedded-refused",

@@ -15662,6 +15662,13 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
             JsonNode *node = json_object_get_member(payload, leaf);
             gint64 value = 0;
 
+            /* null takes the key out: the setting is on its default again */
+            if (JSON_NODE_HOLDS_NULL(node)) {
+                clawt_integration_config_set_string(instance, agent_id, leaf,
+                                                    NULL);
+                break;
+            }
+
             /*
              * A number, or a string that is one -- clients build payloads
              * from string pairs.  Anything else is refused rather than

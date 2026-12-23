@@ -633,6 +633,29 @@ test_integration_payload_walks_table(void)
     }
 }
 
+/* An empty number box is no value: the default, never 0. */
+static void
+test_integration_payload_empty_number(void)
+{
+    g_autoptr(GHashTable) values =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_autoptr(JsonNode) payload = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtLrgIntegrationForm form = { 0 };
+
+    g_hash_table_insert(values, g_strdup("imap_port"), g_strdup(""));
+    form.name = "it";
+    form.type_id = "email";
+    form.enabled = TRUE;
+    form.scope = "all";
+    form.values = values;
+
+    payload = clawt_lrg_settings_integration_payload(&form, &error);
+    g_assert_no_error(error);
+    g_assert_true(json_object_get_null_member(json_node_get_object(payload),
+                                              "imap_port"));
+}
+
 static void
 test_integration_payload_refuses_secret_value(void)
 {
@@ -1339,6 +1362,8 @@ main(gint argc, gchar **argv)
                     test_flag_initial);
     g_test_add_func("/lrg-settings/integrations/payload-walks-table",
                     test_integration_payload_walks_table);
+    g_test_add_func("/lrg-models-settings/integration-empty-number",
+                    test_integration_payload_empty_number);
     g_test_add_func("/lrg-settings/integrations/refuses-secret-value",
                     test_integration_payload_refuses_secret_value);
     g_test_add_func("/lrg-settings/integrations/when-defaults",

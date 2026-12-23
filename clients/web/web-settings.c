@@ -4848,6 +4848,17 @@ on_connector_apps(HtmxRequest *request, GHashTable *params,
                              "session starts.", FALSE);
 }
 
+HtmxResponse *
+clawt_web_connectors_problem(ClawtWebApp *app, HtmxRequest *request,
+                             const gchar *problem)
+{
+    /* Copied first: drawing the page asks the daemon, which frees it. */
+    g_autofree gchar *said = g_strdup(problem);
+    g_autoptr(HtmxElement) content = connectors_content(app);
+
+    return settings_response(app, request, "connectors", content, said, TRUE);
+}
+
 static HtmxResponse *
 on_connector_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {

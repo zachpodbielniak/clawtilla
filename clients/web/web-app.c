@@ -1470,6 +1470,17 @@ clawt_web_payload_set_bool(ClawtWebPayload *self, const gchar *key,
 }
 
 void
+gboolean
+clawt_web_payload_set_int_field(ClawtWebPayload             *self,
+                                const ClawtIntegrationField *field,
+                                const gchar                 *text,
+                                GError                     **error)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return clawt_integration_field_add_int(field, self->builder, text, error);
+}
+
 clawt_web_payload_set_list(ClawtWebPayload *self, const gchar *key,
                            const gchar *const *values)
 {

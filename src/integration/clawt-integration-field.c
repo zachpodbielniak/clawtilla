@@ -21,6 +21,7 @@
  */
 
 #include "clawt-integration-field.h"
+#include "clawt-error.h"
 #include "config/clawt-config-schema.h"
 
 #include <string.h>
@@ -906,6 +907,38 @@ clawt_integration_field_initial(const ClawtIntegrationField *field)
     }
 
     return NULL;
+}
+
+gboolean
+clawt_integration_field_add_int(const ClawtIntegrationField *field,
+                                JsonBuilder                 *builder,
+                                const gchar                 *text,
+                                GError                     **error)
+{
+    g_autofree gchar *trimmed = NULL;
+    gint64 value = 0;
+
+    g_return_val_if_fail(field != NULL, FALSE);
+    g_return_val_if_fail(JSON_IS_BUILDER(builder), FALSE);
+
+    trimmed = g_strstrip(g_strdup(text != NULL ? text : ""));
+
+    if (*trimmed != '\0' &&
+        !g_ascii_string_to_signed(trimmed, 10, G_MININT64, G_MAXINT64,
+                                  &value, NULL)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is a whole number.", field->label);
+        return FALSE;
+    }
+
+    json_builder_set_member_name(builder, field->key);
+
+    if (*trimmed == '\0')
+        json_builder_add_null_value(builder);
+    else
+        json_builder_add_int_value(builder, value);
+
+    return TRUE;
 }
 
 gchar *

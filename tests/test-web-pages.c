@@ -185,6 +185,15 @@ says(FakeDaemon *daemon, const gchar *kind, const gchar *json)
 	g_mutex_unlock(&daemon->lock);
 }
 
+static void
+refuses(FakeDaemon *daemon, const gchar *kind, const gchar *message)
+{
+	g_mutex_lock(&daemon->lock);
+	g_hash_table_replace(daemon->refusals, g_strdup(kind),
+	                     g_strdup(message));
+	g_mutex_unlock(&daemon->lock);
+}
+
 /* What @kind was last asked with, or NULL when it never was. */
 static JsonNode *
 asked(FakeDaemon *daemon, const gchar *kind)
@@ -534,6 +543,96 @@ test_no_page_can_be_framed(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Integrations ────────────────────────────────────────────────── */
+
+static const gchar an_inbox[] =
+	"{\"integrations\":[{\"name\":\"mail\",\"type\":\"email\"}]}";
+
+/*
+ * A number left empty goes up as "no value", never as 0, and one that is
+ * not a number is not sent at all.
+ */
+static void
+test_an_empty_number_is_not_zero(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *where = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) after = NULL;
+	JsonObject *object;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list", an_inbox);
+
+	saved = post(&fixture, "/settings/integrations/mail/save",
+	             "imap_host=imap.example.org&imap_port=&smtp_port=2525");
+	g_assert_true(status_is(saved, 303));
+	sent = asked(fixture.daemon, "integration.update");
+	g_assert_nonnull(sent);
+	object = json_node_get_object(sent);
+	g_assert_true(json_object_get_null_member(object, "imap_port"));
+	g_assert_cmpint(json_object_get_int_member(object, "smtp_port"), ==,
+	                2525);
+
+	refused = post(&fixture, "/settings/integrations/mail/save",
+	               "imap_host=other.example.org&imap_port=99x");
+	where = header(refused, "Location");
+	g_assert_nonnull(where);
+	g_assert_nonnull(strstr(where, "problem="));
+	after = asked(fixture.daemon, "integration.update");
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(after), "imap_host"),
+	                ==, "imap.example.org");
+	fixture_teardown(&fixture);
+}
+
+/* What the daemon refused is on the page that comes back. */
+static void
+test_a_refused_save_says_so(void)
+{
+	static const struct {
+		const gchar *kind;
+		const gchar *path;
+		const gchar *form;
+	} cases[] = {
+		{ "integration.update", "/settings/integrations/mail/save",
+		  "imap_host=x" },
+		{ "integration.matrix_login",
+		  "/settings/integrations/mail/matrix-login",
+		  "homeserver=https%3A%2F%2Fm.example.org&user=a&password=b" },
+		{ "integration.matrix_login",
+		  "/settings/integrations/mail/matrix-login",
+		  "homeserver=https%3A%2F%2Fm.example.org&flow=sso" },
+		{ "connector.key", "/settings/connectors/mail/key",
+		  "key=not-a-real-key" },
+		{ "operator.set", "/memory/operator", "text=hello" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fixture fixture = { 0 };
+		g_autofree gchar *reply = NULL;
+		g_autofree gchar *where = NULL;
+		g_autofree gchar *page = NULL;
+
+		fixture_setup(&fixture);
+		says(fixture.daemon, "integration.list", an_inbox);
+		refuses(fixture.daemon, cases[i].kind, "the daemon said no here");
+
+		reply = post(&fixture, cases[i].path, cases[i].form);
+		where = header(reply, "Location");
+		page = (where != NULL) ? get(&fixture, where)
+		                       : g_strdup(reply);
+
+		if (strstr(page, "the daemon said no here") == NULL)
+			g_error("%s was refused and %s did not say so",
+			        cases[i].kind, cases[i].path);
+		fixture_teardown(&fixture);
+	}
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -546,6 +645,10 @@ main(int argc, char *argv[])
 	                test_a_cross_site_post_is_refused);
 	g_test_add_func("/web-pages/gate/not-framed",
 	                test_no_page_can_be_framed);
+	g_test_add_func("/web-pages/integration/empty-number",
+	                test_an_empty_number_is_not_zero);
+	g_test_add_func("/web-pages/integration/refusal-is-said",
+	                test_a_refused_save_says_so);
 
 	return g_test_run();
 }
