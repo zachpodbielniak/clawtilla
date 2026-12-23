@@ -110,8 +110,13 @@ gboolean clawt_task_checkout_create_full(const gchar        *repository,
  *
  * Takes the checkout away and keeps the work: a worktree's branch is in
  * the repository already, and a clone's is fetched back into it first
- * (as @branch) -- refused, with the clone left alone, if that fails.  The
- * branch itself is never deleted here.
+ * (as @branch) -- refused, with the clone left alone, if that fails, or
+ * if the repository's copy of @branch holds a commit made there, which
+ * the fetch would replace.  The branch itself is never deleted here.
+ *
+ * Only @branch is kept.  What else the checkout holds -- another branch, a
+ * detached HEAD, a stash -- goes with it; ask
+ * clawt_task_checkout_find_unkept() first unless that is wanted.
  *
  * Returns: %TRUE when the checkout is gone
  */
@@ -121,6 +126,32 @@ gboolean clawt_task_checkout_remove(const gchar        *repository,
                                     const gchar        *branch,
                                     ClawtCheckoutMode   mode,
                                     GError            **error);
+
+/**
+ * clawt_task_checkout_find_unkept:
+ * @repository: the repository it was made from
+ * @destination: the checkout, a directory that exists
+ * @branch: its branch, which clawt_task_checkout_remove() keeps
+ * @mode: how it was made
+ * @out_what: (out) (transfer full) (nullable): what would be lost, for a
+ *   sentence ("branch fix/parser, a stash"), or %NULL when nothing would
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether the checkout holds committed work that removing it would take:
+ * a clone's other branches, tags and stash, a detached HEAD in either
+ * shape, and a submodule's commit no remote has.  What @branch, a ref of
+ * @repository or a remote the clone knows already holds is not lost.
+ * Uncommitted work is clawt_task_checkout_status()'s question.  Runs git
+ * and blocks: call it on a worker.
+ *
+ * Returns: %TRUE when that could be told, %FALSE with @error when not
+ */
+gboolean clawt_task_checkout_find_unkept(const gchar        *repository,
+                                         const gchar        *destination,
+                                         const gchar        *branch,
+                                         ClawtCheckoutMode   mode,
+                                         gchar             **out_what,
+                                         GError            **error);
 
 /**
  * clawt_task_checkout_diff_async:

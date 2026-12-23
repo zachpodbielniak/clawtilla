@@ -3883,6 +3883,37 @@ remove_in_thread(
 				unread != NULL ? unread->message : "no reason given");
 			return;
 		}
+
+		/*
+		 * Clean is not kept: only the task's branch goes back into the
+		 * repository, and a commit on another one went with the clone
+		 * under a "branch kept" (VENTURE #998).
+		 */
+		{
+			g_autofree gchar *unkept = NULL;
+
+			if (!clawt_task_checkout_find_unkept(job->repo, job->path,
+			                                     job->branch, job->mode,
+			                                     &unkept, &unread)) {
+				g_task_return_new_error(task, CLAWT_ERROR,
+					CLAWT_ERROR_FAILED,
+					"could not tell whether the checkout of task %s holds "
+					"work that is nowhere else (%s); remove it with force "
+					"to do so anyway", job->task_id, unread->message);
+				return;
+			}
+
+			if (unkept != NULL) {
+				g_task_return_new_error(task, CLAWT_ERROR,
+					CLAWT_ERROR_INVALID_ARGUMENT,
+					"the checkout of task %s holds commits that are not on "
+					"its branch %s and are nowhere else (%s), which "
+					"removing it would lose; merge them into the branch, "
+					"or remove it with force to do so anyway",
+					job->task_id, job->branch, unkept);
+				return;
+			}
+		}
 	}
 
 	if (!clawt_task_checkout_remove(job->repo, job->root, job->path,
@@ -4133,6 +4164,41 @@ kept_reason(
 }
 
 /*
+ * Whether removing @item loses no commit, for the sweep and the cap
+ * alike.  FALSE with kept_because set: a tree nobody asked to remove is
+ * kept on any doubt.
+ */
+static gboolean
+nothing_unkept(
+	SweepItem *item
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *unkept = NULL;
+
+	if (!clawt_task_checkout_find_unkept(item->repo, item->path,
+	                                     item->branch, item->mode, &unkept,
+	                                     &error)) {
+		g_free(item->kept_because);
+		item->kept_because = g_strdup_printf(
+			"could not tell whether it holds work that is nowhere else (%s)",
+			error->message);
+		item->unknown = TRUE;
+		return FALSE;
+	}
+
+	if (unkept == NULL)
+		return TRUE;
+
+	g_free(item->kept_because);
+	item->kept_because = g_strdup_printf(
+		"it holds commits that are not on its branch %s and are nowhere "
+		"else (%s), which removing it would lose; remove it with force to "
+		"do so anyway", item->branch, unkept);
+
+	return FALSE;
+}
+
+/*
  * Releases @item's submodules, if it has any.  FALSE when one was kept
  * -- a commit on no remote -- which keeps the whole checkout too.
  */
@@ -4207,7 +4273,7 @@ tidy_item(
 			return;
 		}
 
-		if (!release_item(item))
+		if (!nothing_unkept(item) || !release_item(item))
 			return;
 
 		if (clawt_task_checkout_remove(item->repo, item->root, item->path,
@@ -4605,6 +4671,9 @@ sweep_in_thread(
 			item->kept_because = kept_reason(status, error);
 			continue;
 		}
+
+		if (!nothing_unkept(item))
+			continue;
 
 		size = clawt_disk_usage(item->path, NULL);
 

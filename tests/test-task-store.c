@@ -5825,6 +5825,70 @@ test_checkout_remove_refuses_dirty(void)
 }
 
 /*
+ * VENTURE #998: a clean checkout whose work is on a branch of the
+ * agent's own is not lost to a removal, asked for or swept.
+ */
+static void
+test_checkout_with_unkept_commits_is_kept(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+	ClawtTask *task;
+	const gchar *why;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	{
+		gchar *argv[] = { git, "-C", path, "-c", "user.name=t", "-c",
+		                  "user.email=t@example.org", "-c",
+		                  "commit.gpgsign=false", "commit", "-q",
+		                  "--allow-empty", "-m", "loose", NULL };
+		gchar *detach[] = { git, "-C", path, "checkout", "-q", "--detach",
+		                    NULL };
+		gint status = 0;
+
+		g_assert_true(g_spawn_sync(NULL, detach, NULL, G_SPAWN_DEFAULT,
+		                           NULL, NULL, NULL, NULL, &status, NULL));
+		g_assert_cmpint(status, ==, 0);
+		g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL,
+		                           NULL, NULL, NULL, &status, NULL));
+		g_assert_cmpint(status, ==, 0);
+	}
+
+	refused = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	why = json_object_get_string_member(json_node_get_object(refused),
+	                                    "error");
+	g_assert_nonnull(strstr(why, "a detached HEAD"));
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	/* The sweep keeps it past its days. */
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	clawt_task_set_finished_at(task, 1);
+	clawt_task_manager_save(fixture.daemon->tasks, task, NULL);
+	sweep_and_wait(&fixture, g_get_real_time() / G_USEC_PER_SEC, NULL);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	removed = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A checkout the finish tidy or the sweep holds is not removed under it:
  * task.checkout_remove ran git in a directory one of them could be
  * deleting at the same moment (VENTURE #828).
@@ -8899,3 +8963,5 @@ main(
 
 	return g_test_run();
 }
+	g_test_add_func("/task-store/checkout-with-unkept-commits-is-kept",
+	                test_checkout_with_unkept_commits_is_kept);
