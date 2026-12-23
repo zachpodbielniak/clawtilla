@@ -119,9 +119,9 @@ typedef struct {
 static void session_turn_began(ClawtMailboxRouter *self,
                                const gchar        *agent_id);
 
-/* A stuck notice whose stall is over; defined with the drain. */
-static const gchar *stuck_notice_is_over(ClawtMailboxRouter *self,
-                                         ClawtMailboxItem   *item);
+/* A notice that no longer says anything true; defined with the drain. */
+static const gchar *notice_is_over(ClawtMailboxRouter *self,
+                                   ClawtMailboxItem   *item);
 
 G_DEFINE_FINAL_TYPE(ClawtMailboxRouter, clawt_mailbox_router, G_TYPE_OBJECT)
 
@@ -2119,6 +2119,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 			clawt_message_get_operator_typed(message));
 		clawt_mailbox_item_set_stuck_since(item,
 			clawt_message_get_stuck_since(message));
+		clawt_mailbox_item_set_review_of(item,
+			clawt_message_get_review_of(message));
 		/*
 		 * Only the question.  An answer is marked for the clients and
 		 * nothing else: carried onto the asker's item it would make the
@@ -3621,13 +3623,13 @@ collect_digest(ClawtMailboxRouter *self, ClawtAgent *agent,
 			continue;
 
 		/*
-		 * Nor a stuck notice whose stall is over: left queued, it is
-		 * dropped when it reaches the head of the drain.
+		 * Nor a stuck notice whose stall is over, or a request for a
+		 * review that has been given: left queued, it is dropped when it reaches the head of the drain.
 		 */
 		if (!same_digest(spans, head, candidate) ||
 		    !item_is_notice(self, candidate) ||
 		    result_is_held(self, agent, candidate) ||
-		    stuck_notice_is_over(self, candidate) != NULL)
+		    notice_is_over(self, candidate) != NULL)
 			continue;
 
 		leased = clawt_mailbox_lease_id(mailbox,
@@ -3689,6 +3691,10 @@ collect_results(ClawtMailboxRouter *self, ClawtMailbox *mailbox,
 
 		if (!item_is_result(self, candidate))
 			break;
+
+		/* Dropped, not delivered, when it reaches the head. */
+		if (notice_is_over(self, candidate) != NULL)
+			continue;
 
 		/*
 		 * Leased by id, with the same conditions a plain lease applies:
@@ -4513,10 +4519,16 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 }
 
 /*
- * Why a stuck notice no longer says anything true (VENTURE #457), or
- * %NULL for an item to deliver as it is.
+ * Why a stuck notice (VENTURE #457) or a review request (VENTURE #943) no
+ * longer says anything true, or %NULL for an item to deliver as it is.
  *
- * A notice is told once per stall and queued like any message, so a
+ * A review request carries the review it asks for
+ * (clawt_mailbox_item_get_review_of()).  One queued behind the reviewer's
+ * own turn was read after the reviewer had already judged the task, and
+ * cost a turn to say so; the task must still be in review, in the same
+ * round.
+ *
+ * A stuck notice is told once per stall and queued like any message, so a
  * delegator busy in a long turn read "P is stuck" minutes after P had
  * completed, and chased finished work.  The notice carries the stall it
  * reports (clawt_mailbox_item_get_stuck_since()); at delivery the task
@@ -4527,13 +4539,14 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
  * Read from the task manager's memory, so the drain asks no store.
  */
 static const gchar *
-stuck_notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
+notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
 {
 	gint64 since = clawt_mailbox_item_get_stuck_since(item);
+	guint review = clawt_mailbox_item_get_review_of(item);
 	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
 	ClawtTask *task;
 
-	if (since == 0 || task_id == NULL || self->tasks == NULL)
+	if ((since == 0 && review == 0) || task_id == NULL || self->tasks == NULL)
 		return NULL;
 
 	task = clawt_task_manager_get(self->tasks, task_id);
@@ -4544,6 +4557,14 @@ stuck_notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
 	 */
 	if (task == NULL)
 		return NULL;
+
+	if (review != 0) {
+		if (clawt_task_get_state(task) != CLAWT_TASK_REVIEW)
+			return "the task it asked to have reviewed is not in review";
+		if (clawt_task_get_review_round(task) + 1 != review)
+			return "the review it asked for has been given";
+		return NULL;
+	}
 
 	if (clawt_task_is_finished(task))
 		return "the task it reported stuck has finished";
@@ -4898,12 +4919,12 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
 		 * either way, persisted behind it by the store writer.
 		 */
 		{
-			const gchar *over = stuck_notice_is_over(self, item);
+			const gchar *over = notice_is_over(self, item);
 
 			if (over != NULL) {
 				g_autoptr(GError) drop_error = NULL;
 
-				g_message("router: stuck notice %s for %s on %s not "
+				g_message("router: notice %s for %s on %s not "
 				          "delivered: %s", clawt_mailbox_item_get_id(item),
 				          agent_id, clawt_mailbox_item_get_task_id(item),
 				          over);

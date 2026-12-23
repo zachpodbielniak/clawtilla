@@ -4618,6 +4618,15 @@ clawt_daemon_tasks_on_blockers_changed(
  * in: the task's own room, the one it was delegated from, or the direct
  * room between @to and @other.  Daemon-composed, depth 0, invites no
  * reply, for @to alone.
+ *
+ * High, so no digest holds it (VENTURE #943).  Both callers tell somebody
+ * that the task is theirs to move -- judge it, or change it -- and until
+ * they do nobody is working on it; an idle reviewer with a 600 s digest
+ * was told ten minutes late.  Whether a person is waiting does not come
+ * into it, as it does for a settled task's notice.
+ *
+ * @review_of is clawt_message_set_review_of()'s mark for a request to
+ * review, and 0 for anything else.
  */
 static void
 notice_about_task(
@@ -4625,6 +4634,7 @@ notice_about_task(
 	ClawtTask   *task,
 	const gchar *to,
 	const gchar *other,
+	guint        review_of,
 	const gchar *body
 ){
 	g_autoptr(ClawtMessage) message = NULL;
@@ -4652,6 +4662,8 @@ notice_about_task(
 	clawt_message_set_depth(message, 0);
 	clawt_message_set_invites_reply(message, FALSE);
 	clawt_message_set_only_for(message, to);
+	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+	clawt_message_set_review_of(message, review_of);
 
 	if (clawt_mailbox_router_send(self->router, message, &error) < 0)
 		g_warning("task %s: could not tell %s: %s", clawt_task_get_id(task),
@@ -4824,7 +4836,8 @@ clawt_daemon_tasks_review_requested(
 				result != NULL ? result : "(nothing written)");
 
 		notice_about_task(self, task, reviewer,
-		                  clawt_task_get_assignee(task), body);
+		                  clawt_task_get_assignee(task),
+		                  clawt_task_get_review_round(task) + 1, body);
 	}
 }
 
@@ -4980,7 +4993,7 @@ clawt_daemon_tasks_review(
 
 		notice_about_task(self, task, clawt_task_get_assignee(task),
 		                  g_strcmp0(who, "user") == 0
-		                      ? clawt_task_get_origin(task) : who, body);
+		                      ? clawt_task_get_origin(task) : who, 0, body);
 		return g_strdup_printf("Sent back to %s with your notes; you will "
 		                       "be asked again when it is finished.",
 		                       clawt_task_get_assignee(task));

@@ -219,6 +219,30 @@ void clawt_mailbox_item_set_composed(ClawtMailboxItem *self,
                                      gboolean          composed);
 
 /**
+ * clawt_mailbox_item_get_review_of:
+ * @self: a #ClawtMailboxItem
+ *
+ * The review a review request asks for -- see
+ * clawt_message_set_review_of(), whose condition the drain applies.
+ *
+ * Returns: one more than the task's `review_round` when it was sent, or 0
+ *   for any other item
+ *
+ * Since: 0.98.1
+ */
+guint clawt_mailbox_item_get_review_of(ClawtMailboxItem *self);
+
+/**
+ * clawt_mailbox_item_set_review_of:
+ * @self: a #ClawtMailboxItem
+ * @review_of: the mark, or 0 for an unconditional item
+ *
+ * Since: 0.98.1
+ */
+void clawt_mailbox_item_set_review_of(ClawtMailboxItem *self,
+                                      guint             review_of);
+
+/**
  * clawt_mailbox_item_get_stuck_since:
  * @self: a #ClawtMailboxItem
  *

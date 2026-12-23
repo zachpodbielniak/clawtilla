@@ -427,6 +427,34 @@ gint64 clawt_message_get_stuck_since(ClawtMessage *self);
 void clawt_message_set_stuck_since(ClawtMessage *self, gint64 stuck_since);
 
 /**
+ * clawt_message_get_review_of:
+ * @self: a #ClawtMessage
+ *
+ * Which result this message asks a reviewer to judge, when it is a review
+ * request: one more than the task's `review_round` when it was sent.
+ *
+ * Returns: the mark, or 0 for any other message
+ *
+ * Since: 0.98.1
+ */
+guint clawt_message_get_review_of(ClawtMessage *self);
+
+/**
+ * clawt_message_set_review_of:
+ * @self: a #ClawtMessage
+ * @review_of: one more than the task's `review_round`, or 0
+ *
+ * Makes the message's delivery conditional on its task still waiting for
+ * that review (VENTURE #943).  The router carries it onto the mailbox
+ * item, and the drain drops an item whose task has left `review` or gone
+ * into a later round, rather than asking for a verdict already given.
+ * Not stored in the transcript.
+ *
+ * Since: 0.98.1
+ */
+void clawt_message_set_review_of(ClawtMessage *self, guint review_of);
+
+/**
  * clawt_message_get_one_way:
  * @self: a #ClawtMessage
  *
