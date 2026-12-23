@@ -812,6 +812,7 @@ void
 clawt_link_server_stop(ClawtLinkServer *self)
 {
     g_autoptr(GList) agents = NULL;
+    g_autoptr(GPtrArray) pending = NULL;
     GList *l;
     guint i;
 
@@ -841,12 +842,19 @@ clawt_link_server_stop(ClawtLinkServer *self)
             clawt_link_close(link, "the daemon is shutting down");
     }
 
-    for (i = 0; i < self->pending->len; i++)
-        clawt_link_close(g_ptr_array_index(self->pending, i), NULL);
+    /*
+     * Taken out of the server first.  Closing a link emits its "closed",
+     * and that handler drops it from `pending`: walking the array itself
+     * moved the next link into the slot just passed, so every other one
+     * was never closed (VENTURE #1002).
+     */
+    pending = self->pending;
+    self->pending = g_ptr_array_new_with_free_func(g_object_unref);
+    g_hash_table_remove_all(self->pending_timers);
+    for (i = 0; i < pending->len; i++)
+        clawt_link_close(g_ptr_array_index(pending, i), NULL);
 
     g_hash_table_remove_all(self->links);
-    g_hash_table_remove_all(self->pending_timers);
-    g_ptr_array_set_size(self->pending, 0);
 
     if (self->socket_path != NULL)
         g_unlink(self->socket_path);
