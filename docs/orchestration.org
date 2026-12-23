@@ -421,7 +421,8 @@ states: =clawt_task_state_is_finished()= (completed, failed, cancelled,
 stalled), =clawt_task_state_is_active()= (pending and running -- what a
 turn timeout, an agent crash, the idle guard and the restart reconcile
 are about), =clawt_task_state_is_cancellable()= (anything not finished,
-which is where every client's Cancel button comes from) and
+and stalled since VENTURE #921, because a limit stopped it and nobody has
+decided what becomes of it -- which is where every client's Cancel button comes from) and
 =clawt_task_state_is_retryable()= (failed and stalled).  A task in
 ~review~ is not its assignee's to finish again: =complete= and the
 turn-end inference refuse it.  There is no ~orphaned~ state: stopping an agent moves its
@@ -465,7 +466,12 @@ says so, which is what makes two other things work at all:
   from the parent and refuses past the ceiling, with a sentence that says
   to do the work rather than hand it on again.
 - ~clawtilla_task_cancel~ takes the whole subtree, which is what its own
-  description promises.
+  description promises: every task in it that has not ended, and every
+  stalled one.  A cancel that finds nothing to stop is an error naming
+  the state the task is in, from the tool, from ~task.cancel~ and from
+  =clawtilla task cancel= (which exits non-zero).  It said "Cancelled 0
+  task(s)." before, and a stalled task could not be ended at all
+  (VENTURE #921, =/daemon/task/a-cancel-that-stops-nothing-is-an-error=).
 
 Neither worked before, and neither said so.  ~clawtilla_delegate~ passed
 no parent, so every task an agent created was a root: the depth limit

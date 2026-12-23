@@ -1831,7 +1831,7 @@ refresh_tasks_once(ClawtWindow *self)
                             clawt_json_string(task, "id", ""),
                             G_CALLBACK(on_task_details)));
 
-            /* Anything not ended, from the library: blocked and in review too. */
+            /* What a cancel can end, from the library: blocked, in review, stalled. */
             if (clawt_task_state_nick_is_cancellable(state)) {
                 GtkWidget *cancel = gtk_button_new_with_label("Cancel");
 

@@ -27,10 +27,10 @@ This page is the reference for the work model. How tasks fit into delegation, cr
 | ~chosen~      | a best-of attempt the pick kept                               | yes      | no          | no        |
 | ~not-chosen~  | a best-of attempt the pick did not keep                       | yes      | no          | no        |
 | ~failed~      | it broke, or the agent or daemon went away under it           | yes      | no          | yes       |
-| ~stalled~     | a limit stopped it                                            | yes      | no          | yes       |
+| ~stalled~     | a limit stopped it                                            | yes      | yes         | yes       |
 | ~cancelled~   | somebody cancelled it                                         | yes      | no          | no        |
 
-Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did. ~ranking~, ~awaiting-pick~, ~chosen~ and ~not-chosen~ (0.82.0) are best-of only: the first two wait, so a restart does not fail them, and the last two are finished. ~not-chosen~ is info, not the neutral tone of ~pending~, so a finished attempt never paints as still waiting. Every predicate switch names each state and has no =default:=.
+Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. A stalled task is finished and can still be cancelled (VENTURE #921): clawtilla stopped it, nobody finished it, and its delegator may retry it or call it off. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did. ~ranking~, ~awaiting-pick~, ~chosen~ and ~not-chosen~ (0.82.0) are best-of only: the first two wait, so a restart does not fail them, and the last two are finished. ~not-chosen~ is info, not the neutral tone of ~pending~, so a finished attempt never paints as still waiting. Every predicate switch names each state and has no =default:=.
 
 #+begin_example
             task.create (no agent)          task.assign
@@ -438,7 +438,7 @@ Each is described in full in [[file:ipc-protocol.org][ipc-protocol.org]], under 
 |-------------------------+--------+----------------------------------------------------------------------|
 | ~task.list~             |        | the live set; ~history: true~ pages through the store                 |
 | ~task.show~             |        | one task; ~journal: true~ adds its history; carries its ~notes~       |
-| ~task.cancel~           |        | cancels a task and everything delegated under it                      |
+| ~task.cancel~           |        | cancels a task and everything delegated under it, stalled ones included; an error naming the state when nothing was left to cancel |
 | ~task.retry~            |        | re-queues a ~failed~ or ~stalled~ task, or re-runs a routine          |
 | ~task.create~           | 0.36.0 | a new task: ~prompt~, ~title~, ~agent~, ~after~, ~review~, ~repo~, ~base~, ~project~ |
 | ~task.assign~           | 0.36.0 | gives a backlog task to an agent                                      |
@@ -486,7 +486,7 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 | ~clawtilla_task_list~      | what the agent delegated and was delegated, and what those turned into   |
 | ~clawtilla_task_status~    | one task, with the last five comments; a finished one opens with the first lines of its result, and its last progress note is labelled as from before it finished |
 | ~clawtilla_task_result~    | a finished task's result                                                 |
-| ~clawtilla_task_cancel~    | cancels a task it delegated, with everything under it                    |
+| ~clawtilla_task_cancel~    | cancels a task it delegated, stalled or not, with everything under it; an error when there was nothing to cancel |
 | ~clawtilla_task_complete~  | reports its own task done (to ~review~ when it has a reviewer); optional ~phase~ for the board's timeline |
 | ~clawtilla_task_progress~  | says the work is not finished, so ending the turn does not close it; with ~waiting_on~ and ~question~, that it is blocked on somebody; with ~phase~, where the board draws it |
 | ~clawtilla_task_retry~     | sends a failed or stalled run round again                                |

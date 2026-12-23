@@ -5561,6 +5561,19 @@ receive_task_state(
                    peer->alias, proxy_id, amend_error->message);
         return;
     }
+    /*
+     * A stalled proxy has ended here, but the fleet doing the work can
+     * still call it off, as the operator can (VENTURE #921).  Nothing
+     * else moves it, and what it cost was recorded when it stalled.
+     */
+    if (clawt_task_get_state(proxy) == CLAWT_TASK_STALLED &&
+        g_strcmp0(state, "cancelled") == 0) {
+        who = g_strdup_printf("fleet:%s", peer->alias);
+        audit(self, "in", peer->alias, "task.state", state, NULL);
+        clawt_task_manager_cancel(self->tasks, proxy_id,
+                                  detail != NULL ? detail : "cancelled by the fleet doing it", who);
+        return;
+    }
     if (clawt_task_state_is_finished(clawt_task_get_state(proxy)))
         return;
     audit(self, "in", peer->alias, "task.state", state, NULL);
@@ -5639,7 +5652,7 @@ receive_task_cancel(
     ClawtTask *task = doer_task(self, peer->alias, o != NULL ? obj_str(o, "task") : NULL);
     g_autofree gchar *who = g_strdup_printf("fleet:%s", peer->alias);
 
-    if (task == NULL || clawt_task_state_is_finished(clawt_task_get_state(task)))
+    if (task == NULL || !clawt_task_state_is_cancellable(clawt_task_get_state(task)))
         return;
     audit(self, "in", peer->alias, "task.cancel", "ok", NULL);
     clawt_task_manager_cancel(self->tasks, clawt_task_get_id(task),

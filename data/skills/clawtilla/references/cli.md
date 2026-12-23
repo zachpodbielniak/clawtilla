@@ -168,7 +168,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla rehearsal list` / `show <id> [--json]` / `cancel <id>` / `rm <id>` | rehearsals: the report, ending one, removing one |
 | `clawtilla task checkout-remove <task> [--force]` | remove its checkout (keeps the branch) |
 | `clawtilla task venture-retry <task>` | resend to VENTURE |
-| `clawtilla task cancel <task>` | cancel it and what it spawned |
+| `clawtilla task cancel <task>` | cancel it and what it spawned, stalled or not; non-zero exit naming the state when nothing was cancelled |
 | `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again |
 | `clawtilla task incidents` | broken runs, and who was told |
 | `clawtilla decision [list [--all]]` | what agents asked you, with each one's `options:` when it has a fixed set |

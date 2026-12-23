@@ -19010,7 +19010,18 @@ tools_call_run(ClawtMcpTools *self,
                                     agent_id)
                               : 0;
 
-            text = g_strdup_printf("Cancelled %u task(s).", cancelled);
+            /* A cancel that stopped nothing says so, as an error. */
+            if (cancelled == 0) {
+                is_error = TRUE;
+                text = task_id == NULL
+                       ? g_strdup("Say which task to cancel, with task_id.")
+                       : self->tasks == NULL
+                         ? g_strdup("This daemon has no tasks to cancel.")
+                         : clawt_task_manager_cancel_refusal(self->tasks,
+                                                             task_id);
+            } else {
+                text = g_strdup_printf("Cancelled %u task(s).", cancelled);
+            }
         }
     } else if (g_strcmp0(tool_name, "clawtilla_task_complete") == 0) {
         const gchar *task_id = argument_string(arguments, "task_id");

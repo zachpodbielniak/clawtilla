@@ -1271,6 +1271,8 @@ test_outcomes_cross(
     g_autofree gchar *alias = NULL;
     g_autofree gchar *inferred_proxy = NULL;
     g_autofree gchar *failed_proxy = NULL;
+    g_autofree gchar *stalled_proxy = NULL;
+    g_autofree gchar *called_off_proxy = NULL;
     g_autofree gchar *explicit_proxy = NULL;
     g_autoptr(GError) error = NULL;
     ClawtTaskManager *b_tasks;
@@ -1331,6 +1333,36 @@ test_outcomes_cross(
         goto out;
     g_assert_nonnull(strstr(clawt_task_get_reason(clawt_task_manager_get(
         clawt_daemon_get_tasks(p.a), failed_proxy)), "Invalid API key"));
+
+    /* Stalled there, then called off there: the proxy ends cancelled (#921). */
+    real = cross_one(&p, "sort the backlog", &stalled_proxy);
+    if (real == NULL)
+        goto out;
+    g_assert_true(clawt_task_manager_stall(b_tasks, clawt_task_get_id(real),
+                                           "the turn ran out"));
+    if (!wait_for_state(&p, p.a, stalled_proxy, CLAWT_TASK_STALLED))
+        goto out;
+    g_assert_cmpuint(clawt_task_manager_cancel(b_tasks, clawt_task_get_id(real),
+                                               "not needed", "user"), ==, 1);
+    if (!wait_for_state(&p, p.a, stalled_proxy, CLAWT_TASK_CANCELLED))
+        goto out;
+
+    /* Stalled there, called off here: the work ends there too. */
+    real = cross_one(&p, "sort the wiki", &called_off_proxy);
+    if (real == NULL)
+        goto out;
+    {
+        g_autofree gchar *real_id = g_strdup(clawt_task_get_id(real));
+
+        g_assert_true(clawt_task_manager_stall(b_tasks, real_id, "the turn ran out"));
+        if (!wait_for_state(&p, p.a, called_off_proxy, CLAWT_TASK_STALLED))
+            goto out;
+        g_assert_cmpuint(clawt_task_manager_cancel(clawt_daemon_get_tasks(p.a),
+                                                   called_off_proxy, "not needed",
+                                                   "user"), ==, 1);
+        if (!wait_for_state(&p, p.b, real_id, CLAWT_TASK_CANCELLED))
+            goto out;
+    }
 
     /* Reported explicitly: a report, not inferred. */
     real = cross_one(&p, "check the nightly", &explicit_proxy);

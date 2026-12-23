@@ -1763,6 +1763,17 @@ clawt_daemon_handle_task(
                                               "cancelled from a client",
                                               "user");
 
+        /* Nothing stopped is not a success (VENTURE #921). */
+        if (cancelled == 0) {
+            g_autofree gchar *why = clawt_task_manager_cancel_refusal(
+                self->tasks, task_id);
+
+            return clawt_ipc_error_new(request,
+                clawt_task_manager_get(self->tasks, task_id) == NULL
+                    ? CLAWT_ERROR_NOT_FOUND : CLAWT_ERROR_INVALID_ARGUMENT,
+                why);
+        }
+
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "cancelled");
         json_builder_add_int_value(builder, cancelled);

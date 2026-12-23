@@ -2465,23 +2465,40 @@ rehearsal_finish_full(ClawtDaemon *self, Rehearsal *r, const gchar *state,
 	 * (the manager cascades to everything below it, and leaves a
 	 * finished root as it is), and then every open task a copy of this
 	 * rehearsal gave or was given, whether or not it hangs from the
-	 * root.  Ids first: a cancel emits, and a handler may change the
-	 * set being walked.  Done while the copies still exist, so every
-	 * cancellation is stamped as the rehearsal's.
+	 * root.  A stalled root is the exception: the manager would cancel
+	 * it, and the record would lose that the work stalled (VENTURE
+	 * #921), so what it handed on is cancelled instead.  Ids first: a
+	 * cancel emits, and a handler may change the set being walked.  Done
+	 * while the copies still exist, so every cancellation is stamped as
+	 * the rehearsal's.
 	 */
 	if (self->tasks != NULL) {
 		const gchar *why = reason != NULL ? reason : "the rehearsal ended";
 		g_autoptr(GPtrArray) open = g_ptr_array_new_with_free_func(g_free);
 		g_autoptr(GPtrArray) all = NULL;
+		ClawtTask *root = r->root_task != NULL
+			? clawt_task_manager_get(self->tasks, r->root_task) : NULL;
 
-		if (r->root_task != NULL)
+		if (root != NULL && clawt_task_get_state(root) == CLAWT_TASK_STALLED) {
+			g_autoptr(GPtrArray) kids = clawt_task_manager_list_children(
+				self->tasks, r->root_task);
+
+			for (i = 0; i < kids->len; i++)
+				g_ptr_array_add(open, g_strdup(clawt_task_get_id(
+					g_ptr_array_index(kids, i))));
+		} else if (r->root_task != NULL) {
 			clawt_task_manager_cancel(self->tasks, r->root_task, why,
 			                          REHEARSAL_SENDER);
+		}
 
 		all = clawt_task_manager_list(self->tasks, NULL, FALSE);
 		for (i = 0; all != NULL && i < all->len; i++) {
 			ClawtTask *task = g_ptr_array_index(all, i);
 			guint j;
+
+			if (task == root &&
+			    clawt_task_get_state(task) == CLAWT_TASK_STALLED)
+				continue;
 
 			for (j = 0; j < r->copies->len; j++) {
 				Copy *copy = g_ptr_array_index(r->copies, j);

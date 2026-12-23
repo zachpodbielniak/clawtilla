@@ -2295,7 +2295,7 @@ clawt_task_manager_cancel(ClawtTaskManager *self,
     if (task == NULL)
         return 0;
 
-    if (!clawt_task_is_finished(task)) {
+    if (clawt_task_state_is_cancellable(clawt_task_get_state(task))) {
         clawt_task_set_reason(task, reason);
 
         /*
@@ -2347,6 +2347,35 @@ clawt_task_manager_cancel(ClawtTaskManager *self,
     }
 
     return cancelled;
+}
+
+gchar *
+clawt_task_manager_cancel_refusal(ClawtTaskManager *self,
+                                  const gchar      *task_id)
+{
+    ClawtTask *task;
+    const gchar *by;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL)
+        return g_strdup_printf("There is no task %s, so nothing was "
+                               "cancelled.",
+                               task_id != NULL ? task_id : "without an id");
+
+    by = clawt_task_get_cancelled_by(task);
+
+    if (clawt_task_get_state(task) == CLAWT_TASK_CANCELLED && by != NULL)
+        return g_strdup_printf("Task %s is already cancelled, by %s. "
+                               "Nothing was cancelled.", task_id, by);
+
+    return g_strdup_printf(
+        "Task %s is already %s, and nothing it handed on is open. Nothing "
+        "was cancelled.", task_id,
+        clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                           clawt_task_get_state(task)));
 }
 
 gboolean

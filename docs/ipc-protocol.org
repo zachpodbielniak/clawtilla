@@ -1449,6 +1449,8 @@ A client offers the choices by walking ~clawt_ack_check_model_count()~
 
 ~task.list~, ~task.show~, ~task.cancel~, ~task.unblock~, ~task.retry~, ~task.board~ (since 0.78.0; [[#task-board][below]]).
 
+~task.cancel~ (~task~) answers ~cancelled~, how many tasks it ended: the one named and what it handed on, stalled ones included.  When there was nothing to end it is an error -- ~NOT_FOUND~ for a task that does not exist, ~INVALID_ARGUMENT~ naming the state otherwise -- and never ~cancelled: 0~ (VENTURE #921).
+
 ~task.unblock~ takes ~task~ (a task id) or ~on~ (an agent id, =operator= or =external:NAME=) and ends the wait an assignee declared with ~clawtilla_task_progress~'s ~waiting_on~: the task goes back to =running= and its assignee is told.  With ~on~, every task waiting on that party.  It answers ~resumed~, how many.  A task that is not waiting on anybody is =INVALID_ARGUMENT=, saying whether it waits on tasks instead (~task link~ changes those).  A waiting task carries ~waiting_on~ and ~question~ in ~task.list~ and ~task.show~, and so does its ~task.changed~ event.
 
 Tasks and incidents are kept in ~tasks.db~ across restarts (since 0.35.0; docs/tasks.org, "Tasks are kept, and survive a restart").

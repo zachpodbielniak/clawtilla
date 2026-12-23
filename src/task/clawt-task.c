@@ -1422,8 +1422,32 @@ clawt_task_state_is_active(ClawtTaskState state)
 gboolean
 clawt_task_state_is_cancellable(ClawtTaskState state)
 {
-    /* Anything that has not ended: there is still something to stop. */
-    return !clawt_task_state_is_finished(state);
+    /*
+     * Anything that has not ended, and a stalled task: clawtilla stopped
+     * that one, nobody finished it, and it waits for its delegator to
+     * retry it or call it off (VENTURE #921).  Every state named, no
+     * default: -Wswitch catches the next one.
+     */
+    switch (state) {
+    case CLAWT_TASK_PENDING:
+    case CLAWT_TASK_RUNNING:
+    case CLAWT_TASK_STALLED:
+    case CLAWT_TASK_UNASSIGNED:
+    case CLAWT_TASK_BLOCKED:
+    case CLAWT_TASK_REVIEW:
+    case CLAWT_TASK_RANKING:
+    case CLAWT_TASK_AWAITING_PICK:
+        return TRUE;
+
+    case CLAWT_TASK_COMPLETED:
+    case CLAWT_TASK_FAILED:
+    case CLAWT_TASK_CANCELLED:
+    case CLAWT_TASK_CHOSEN:
+    case CLAWT_TASK_NOT_CHOSEN:
+        return FALSE;
+    }
+
+    return FALSE;
 }
 
 gboolean

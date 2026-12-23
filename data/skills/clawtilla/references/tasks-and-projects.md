@@ -24,7 +24,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 | `chosen` | best-of attempt the pick kept | yes | no | no |
 | `not-chosen` | best-of attempt the pick passed over (tone info, not pending's neutral) | yes | no | no |
 
-- Code asks predicates, never compares states: `clawt_task_state_is_finished()`, `_is_active()` (pending, running), `_is_cancellable()`, `_is_retryable()`. Waiting states (`unassigned`, `blocked`, `review`) are not active: turn timeouts, crash handling and restart reconcile ignore them.
+- Code asks predicates, never compares states: `clawt_task_state_is_finished()`, `_is_active()` (pending, running), `_is_cancellable()` (not finished, or stalled), `_is_retryable()`. Waiting states (`unassigned`, `blocked`, `review`) are not active: turn timeouts, crash handling and restart reconcile ignore them.
 - Badge colour: `clawt_task_state_tone()` (completed green, failed/cancelled red, stalled amber, running blue, pending grey).
 - There is no `orphaned`: stopping an agent fails its tasks ("the agent handling this stopped before finishing").
 - `pending` does NOT mean nobody picked it up yet in the sense of "delegate again": check `clawtilla_task_list` before re-delegating.
@@ -35,7 +35,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 - Not done yet: `clawtilla_task_progress` (`task_id`, `note`) holds it open past THIS turn only (repeat each turn) and marks it `running`. Optional `phase` (since 0.78.0) says where on the agent board it is; see "The agent board".
 - Turn-end completion is vetoed when: the turn was not the assignee's; the assignee is still typing; it called `clawtilla_task_progress` this turn; it has children still running.
 - Settle notice: on any terminal state clawtilla (not the assignee) tells the delegator, in the room the delegation was made in, closed exchange. Act with tools: `clawtilla_message_user` for a root task, `clawtilla_task_progress`/`_complete` on the parent mid-chain. Never poll; results for a busy room are held and merged.
-- Cancel: `clawtilla_task_cancel` (delegator or assignee only) takes the whole subtree. Depth limit is `orchestration.max_hops` measured from the parent.
+- Cancel: `clawtilla_task_cancel` (delegator or assignee only) takes the whole subtree, stalled tasks included. Nothing left to cancel is an error naming the state, not a success. Depth limit is `orchestration.max_hops` measured from the parent.
 - Follow: `clawtilla_task_list`, `clawtilla_task_status` (last five comments), `clawtilla_task_result`. All task verbs check the caller is origin or assignee.
 - `thread: "new"` on delegate gives the task its own room `task:<id>` and a fresh session; default `standing` uses the pair's `dm:` room (tasks between a pair share context and queue). Unknown values refused.
 - `model` on delegate applies to the assignment's turn only (libreclaw >= 0.28.0). It must be a name that assignee's provider runs, from the catalogue `clawtilla_agent_options` prints. A provider with no list accepts the name. A bad name, including one `candidates[].model` or one entry of `models`, refuses the call before any task exists and names the assignee, the provider, the name, and the names that provider runs.
