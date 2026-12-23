@@ -24,7 +24,28 @@ struct _ClawtLineReader {
 
     /* Dropping everything up to the next newline: an over-long line. */
     gboolean  skipping;
+
+    /* How the last refused line began, or NULL. */
+    gchar    *refused;
 };
+
+static void
+reader_forget_refused(ClawtLineReader *self)
+{
+    if (self->refused != NULL)
+        explicit_bzero(self->refused, strlen(self->refused));
+
+    g_clear_pointer(&self->refused, g_free);
+}
+
+/* Keeps the start of a line being refused: enough to say whose it was. */
+static void
+reader_note_refused(ClawtLineReader *self, const gchar *base, gsize length)
+{
+    reader_forget_refused(self);
+    self->refused = g_strndup(base,
+                              MIN(length, CLAWT_LINE_READER_HEAD_BYTES));
+}
 
 ClawtLineReader *
 clawt_line_reader_new(gsize max_line)
@@ -56,6 +77,7 @@ clawt_line_reader_free(ClawtLineReader *self)
         return;
 
     reader_clear(self);
+    reader_forget_refused(self);
     g_string_free(self->buffer, TRUE);
     g_free(self);
 }
@@ -152,6 +174,7 @@ clawt_line_reader_next(ClawtLineReader  *self,
             if (length != NULL)
                 *length = held;
 
+            reader_note_refused(self, base, held);
             reader_clear(self);
             self->skipping = TRUE;
             return CLAWT_LINE_READER_TOO_LONG;
@@ -171,6 +194,7 @@ clawt_line_reader_next(ClawtLineReader  *self,
         if (length != NULL)
             *length = line_length;
 
+        reader_note_refused(self, base, line_length);
         self->start += consumed;
         self->scanned = self->start;
         return CLAWT_LINE_READER_TOO_LONG;
@@ -194,4 +218,12 @@ clawt_line_reader_held(ClawtLineReader *self)
     g_return_val_if_fail(self != NULL, 0);
 
     return self->buffer->len - self->start;
+}
+
+const gchar *
+clawt_line_reader_get_refused(ClawtLineReader *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->refused;
 }

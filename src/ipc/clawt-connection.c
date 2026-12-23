@@ -796,8 +796,8 @@ clawt_connection_probe(ClawtConnection *self)
 
     /*
      * Drained before it is dropped.  Disconnecting only *closes* the
-     * stream: the reader parked in read_line_async() still holds its
-     * references -- the input stream, its buffer, the client -- and
+     * stream: the read parked on it still holds its references -- the
+     * input stream, its buffer, the client -- and
      * releases them when its callback is dispatched, which takes one
      * more turn of this context.  Skipping that stranded the whole
      * reader on a context nobody would ever iterate again: one leaked

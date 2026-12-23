@@ -965,25 +965,70 @@ client_close_when_written(Client *client)
         client_close(client);
 }
 
-static void
+/*
+ * What is sent in place of a frame over the limit: an error to the same
+ * request, or nothing when the frame answers none.
+ */
+static JsonNode *
+refuse_oversized(JsonNode *frame, gsize length)
+{
+    const gchar *kind = clawt_ipc_frame_get_kind(frame);
+    g_autofree gchar *message = NULL;
+
+    if (clawt_ipc_frame_get_id(frame) == NULL) {
+        g_warning("ipc: a %s frame of %" G_GSIZE_FORMAT " bytes was not "
+                  "sent; the limit is %d", kind != NULL ? kind : "nameless",
+                  length, CLAWT_IPC_MAX_FRAME_BYTES);
+        return NULL;
+    }
+
+    message = g_strdup_printf(
+        "the reply to %s is %" G_GSIZE_FORMAT " bytes, over the %d byte "
+        "(8 MiB) limit on one frame; ask for less at once%s",
+        kind != NULL ? kind : "this request", length,
+        CLAWT_IPC_MAX_FRAME_BYTES,
+        g_strcmp0(kind, "task.list") == 0
+            ? ", with a smaller --limit or only the --fields you need"
+            : ", with a smaller limit or a narrower question");
+
+    return clawt_ipc_error_new(frame, CLAWT_ERROR_PROTOCOL, message);
+}
+
+/* Returns: whether @frame itself was queued for the client */
+static gboolean
 client_send_wiping(Client *client, JsonNode *frame, gboolean wipe)
 {
     g_autofree gchar *line = NULL;
+    gsize length;
+    gboolean sent = FALSE;
 
     if (client->closing || client->draining || frame == NULL)
-        return;
+        return FALSE;
 
     line = clawt_ipc_frame_to_line(frame);
+    length = strlen(line);
 
-    if (client->pending->len +
-        (client->writing_bytes != NULL
-             ? g_bytes_get_size(client->writing_bytes) : 0) +
-        strlen(line) > MAX_PENDING_BYTES) {
+    /*
+     * Never a frame the other end will refuse (VENTURE #926).  It was
+     * sent, read in full and dropped by a client that then waited out
+     * its timeout; now the request is answered, with what to do.  The
+     * newline is not part of the frame.
+     */
+    if (length - 1 > CLAWT_IPC_MAX_FRAME_BYTES) {
+        g_autoptr(JsonNode) refusal = refuse_oversized(frame, length - 1);
+
+        if (refusal != NULL)
+            client_send_wiping(client, refusal, FALSE);
+    } else if (client->pending->len +
+               (client->writing_bytes != NULL
+                    ? g_bytes_get_size(client->writing_bytes) : 0) +
+               length > MAX_PENDING_BYTES) {
         g_info("ipc: a client stopped reading; closing its connection");
         client_close(client);
     } else {
         g_string_append(client->pending, line);
         flush_pending(client);
+        sent = TRUE;
     }
 
     /*
@@ -992,13 +1037,15 @@ client_send_wiping(Client *client, JsonNode *frame, gboolean wipe)
      * (docs/ipc-protocol.org, "What the daemon cannot wipe").
      */
     if (wipe)
-        explicit_bzero(line, strlen(line));
+        explicit_bzero(line, length);
+
+    return sent;
 }
 
-static void
+static gboolean
 client_send(Client *client, JsonNode *frame)
 {
-    client_send_wiping(client, frame, FALSE);
+    return client_send_wiping(client, frame, FALSE);
 }
 
 /* ── Deferred replies ────────────────────────────────────────────── */
@@ -1885,8 +1932,8 @@ clawt_ipc_server_push_to_fleet(ClawtIpcServer *self, const gchar *fleet,
         Client *client = g_ptr_array_index(self->clients, i - 1);
 
         if (client->peer_fleet != NULL && g_strcmp0(client->peer_fleet, fleet) == 0) {
-            client_send(client, frame);
-            sent++;
+            if (client_send(client, frame))
+                sent++;
         }
     }
     return sent;
@@ -1958,11 +2005,15 @@ clawt_ipc_server_push_to(ClawtIpcServer *self, guint64 id, JsonNode *frame)
 
     /*
      * client_send() can close the connection (a full queue); that emits
-     * client-closed, which is how the caller learns the push was lost --
-     * the return value only says it was handed over.
+     * client-closed, which is how the caller learns that push was lost,
+     * and it has then already dealt with it -- so that is still TRUE
+     * here.  FALSE is a frame over the limit: nothing went and nothing
+     * else will say so.
      */
-    client_send(client, frame);
-    return TRUE;
+    if (client_send(client, frame))
+        return TRUE;
+
+    return find_client(self, id) == NULL;
 }
 
 const gchar *

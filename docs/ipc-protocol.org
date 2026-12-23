@@ -30,6 +30,20 @@ reads is scanned once (VENTURE #741, #766).  The IPC server answers an
 over-long frame with an error and closes the connection; the link answers
 =413= and skips the rest of the line.
 
+The cap holds in both directions (VENTURE #926).  The daemon never sends a
+frame over it: a reply that would be is replaced by an error to the same
+request, code ~CLAWT_ERROR_PROTOCOL~, naming its size, the limit and what to ask for
+instead (for ~task.list~, a smaller =--limit= or only the =--fields= needed),
+and an event or push that would be is dropped with a warning.  The library's
+client (=ClawtClient=) reads through the same bounded reader, and never waits
+for an answer it has already thrown away: a reply it cannot read, over the cap
+or not JSON, ends the request whose ~id~ is at the front of it at once, with
+~CLAWT_ERROR_PROTOCOL~; when the ~id~ cannot be read every outstanding request ends that
+way, since any of them may be the one it answered; an unreadable event ends no
+request and is reported as =ClawtClient::resync=.  The connection stays open in
+each case.  A request over the cap is refused before it is sent, naming its
+size.
+
 A network connection that has not proved who it is -- ~control.hello~ with
 a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
 most 64 may be waiting at once; past that the one that has waited longest
@@ -3658,8 +3672,9 @@ A malformed frame is answered with an error and the connection *stays
 open*.  A client that sent something malformed usually recovers, and
 dropping it would turn a message-level mistake into a session-level one.
 
-An oversized frame does close the connection: at that point the stream is
-no longer trustworthy.
+An oversized frame from a client does close the connection: at that point the
+stream is no longer trustworthy.  The other direction, a reply too large for
+the client, is under [[*Framing][Framing]] and closes nothing.
 
 ** Versioning
 

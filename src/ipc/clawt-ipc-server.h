@@ -299,7 +299,8 @@ void clawt_ipc_server_set_federation_handler(ClawtIpcServer            *self,
  * daemon reaches a fleet with no endpoint of its own, over the
  * connection that fleet keeps open to it.
  *
- * Returns: how many connections it went to
+ * Returns: how many connections it went to; a frame over
+ *   %CLAWT_IPC_MAX_FRAME_BYTES goes to none
  */
 guint clawt_ipc_server_push_to_fleet(ClawtIpcServer *self,
                                      const gchar    *fleet,
@@ -611,7 +612,8 @@ gboolean clawt_ipc_server_client_is_open(ClawtIpcServer *self,
  * broadcast and nothing is answered: a reply, if one is wanted, comes
  * back as a request of the client's own.
  *
- * Returns: %TRUE when the connection was open and took the frame
+ * Returns: %TRUE when the connection was open and took the frame; %FALSE
+ *   too for a frame over %CLAWT_IPC_MAX_FRAME_BYTES, which is not sent
  */
 gboolean clawt_ipc_server_push_to(ClawtIpcServer *self,
                                   guint64         id,

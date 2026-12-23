@@ -131,6 +131,42 @@ test_a_whole_long_line_is_dropped_alone(void)
 }
 
 /*
+ * How a refused line began can still be asked, whole or endless, so a
+ * caller can say whose frame it was -- and only its beginning is kept.
+ */
+static void
+test_a_refused_line_says_how_it_began(void)
+{
+    g_autoptr(ClawtLineReader) reader = clawt_line_reader_new(1024);
+    g_autofree gchar *filler = g_strnfill(2048, 'x');
+    gchar *line = NULL;
+
+    g_assert_null(clawt_line_reader_get_refused(reader));
+
+    append_text(reader, "{\"id\":\"r1\",");
+    append_text(reader, filler);
+    g_assert_cmpint(clawt_line_reader_next(reader, &line, NULL), ==,
+                    CLAWT_LINE_READER_TOO_LONG);
+    g_assert_true(g_str_has_prefix(clawt_line_reader_get_refused(reader),
+                                   "{\"id\":\"r1\",xx"));
+    g_assert_cmpuint(strlen(clawt_line_reader_get_refused(reader)), ==,
+                     CLAWT_LINE_READER_HEAD_BYTES);
+
+    /* The rest of that line is skipped; the next is refused whole. */
+    append_text(reader, "\nsecond");
+    append_text(reader, filler);
+    append_text(reader, "\nshort\n");
+    g_assert_cmpint(clawt_line_reader_next(reader, &line, NULL), ==,
+                    CLAWT_LINE_READER_TOO_LONG);
+    g_assert_true(g_str_has_prefix(clawt_line_reader_get_refused(reader),
+                                   "secondxx"));
+    g_assert_cmpint(clawt_line_reader_next(reader, &line, NULL), ==,
+                    CLAWT_LINE_READER_LINE);
+    g_assert_cmpstr(line, ==, "short");
+    g_free(line);
+}
+
+/*
  * Many frames in one read, then a partial one: every whole frame comes
  * out, in order, and the partial one is kept for the next read.
  */
@@ -179,6 +215,8 @@ main(int argc, char *argv[])
                     test_an_endless_line_is_refused_before_its_newline);
     g_test_add_func("/line-reader/whole-long-line-dropped",
                     test_a_whole_long_line_is_dropped_alone);
+    g_test_add_func("/line-reader/refused-line-says-how-it-began",
+                    test_a_refused_line_says_how_it_began);
     g_test_add_func("/line-reader/many-frames-in-one-read",
                     test_many_frames_in_one_read);
 
