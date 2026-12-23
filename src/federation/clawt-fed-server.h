@@ -94,6 +94,16 @@ typedef struct {
     gchar         *body;
 } ClawtFedAnswer;
 
+/**
+ * ClawtFedReply: (skip)
+ *
+ * The right to answer one request later.  Holds the request, so a
+ * connection that closes meanwhile is still there to be answered into.
+ *
+ * Since: 0.99.0
+ */
+typedef struct _ClawtFedReply ClawtFedReply;
+
 #define CLAWT_TYPE_FED_SERVER (clawt_fed_server_get_type())
 G_DECLARE_FINAL_TYPE(ClawtFedServer, clawt_fed_server, CLAWT, FED_SERVER, GObject)
 
@@ -110,7 +120,8 @@ G_DECLARE_FINAL_TYPE(ClawtFedServer, clawt_fed_server, CLAWT, FED_SERVER, GObjec
  * @user_data: closure
  *
  * Answers one request.  Runs on the daemon's main context and must not
- * wait on the network.
+ * wait on the network or the disk: one that has to takes the right to
+ * answer later with clawt_fed_server_defer(), and @answer is then unused.
  */
 typedef void (*ClawtFedServerFunc)(ClawtFedServer *server,
                                    ClawtFedRoute   route,
@@ -127,8 +138,9 @@ typedef void (*ClawtFedServerFunc)(ClawtFedServer *server,
  * @stamp: the stamp its upgrade request carried
  * @user_data: closure
  *
- * Takes an events stream.  Returns %FALSE to refuse it (the upgrade then
- * fails before any frame flows).
+ * Takes an events stream.  Returns %FALSE to refuse it (it is then closed
+ * before any frame flows).  One that takes it and refuses it later closes
+ * it itself, the same way.
  *
  * Returns: %TRUE if taken
  */
@@ -136,6 +148,42 @@ typedef gboolean (*ClawtFedSocketFunc)(ClawtFedServer           *server,
                                        SoupWebsocketConnection  *connection,
                                        ClawtFedStamp            *stamp,
                                        gpointer                  user_data);
+
+/**
+ * clawt_fed_server_defer: (skip)
+ * @self: a #ClawtFedServer
+ *
+ * Takes the right to answer the request being handled.  Only valid inside
+ * a #ClawtFedServerFunc, once.
+ *
+ * Returns: (transfer full) (nullable): what to answer with
+ *
+ * Since: 0.99.0
+ */
+ClawtFedReply *clawt_fed_server_defer(ClawtFedServer *self);
+
+/**
+ * clawt_fed_reply_is_connected: (skip)
+ * @self: a #ClawtFedReply
+ *
+ * Returns: whether whoever asked is still there to hear it
+ *
+ * Since: 0.99.0
+ */
+gboolean clawt_fed_reply_is_connected(ClawtFedReply *self);
+
+/**
+ * clawt_fed_reply_send: (skip)
+ * @self: (transfer full): a #ClawtFedReply
+ * @answer: what to answer; its members are taken
+ *
+ * Every #ClawtFedReply is sent, once, and before its server is stopped: a
+ * request nobody answers holds its connection.
+ *
+ * Since: 0.99.0
+ */
+void clawt_fed_reply_send(ClawtFedReply  *self,
+                          ClawtFedAnswer *answer);
 
 /**
  * clawt_fed_server_new:

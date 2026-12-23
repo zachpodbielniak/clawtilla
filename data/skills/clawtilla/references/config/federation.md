@@ -191,7 +191,7 @@ fleet answers again; nothing is dropped silently.
 - Since: 0.66.0
 
 How long the record of every request between fleets
-(<state_dir>/federation/federation.db) is kept.
+(<state_dir>/federation/log.db) is kept.
 
 ### `federation.rules`
 

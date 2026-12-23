@@ -560,6 +560,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/federation/clawt-fed-link.c \
 	$(SRCDIR)/federation/clawt-fed-view.c \
 	$(SRCDIR)/federation/clawt-fed-store.c \
+	$(SRCDIR)/federation/clawt-fed-log.c \
 	$(SRCDIR)/computer/clawt-observable.c \
 	$(SRCDIR)/computer/clawt-screen.c \
 	$(SRCDIR)/computer/clawt-saved-steps.c \

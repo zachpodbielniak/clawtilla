@@ -1,5 +1,5 @@
 /*
- * clawt-fed-store.c - federation.db
+ * clawt-fed-store.c - federation.db and log.db
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -109,7 +109,7 @@ prepare(
     sqlite3_stmt *stmt = NULL;
 
     if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        g_warning("federation.db: %s", sqlite3_errmsg(self->db));
+        g_warning("%s: %s", self->path, sqlite3_errmsg(self->db));
         return NULL;
     }
     return stmt;
@@ -123,7 +123,7 @@ finish(
     if (stmt == NULL)
         return;
     if (sqlite3_step(stmt) != SQLITE_DONE)
-        g_warning("federation.db: %s", sqlite3_errmsg(self->db));
+        g_warning("%s: %s", self->path, sqlite3_errmsg(self->db));
     sqlite3_finalize(stmt);
 }
 
@@ -237,22 +237,103 @@ clawt_fed_store_audit_prune(
     finish(self, stmt);
 }
 
-void
+gboolean
+clawt_fed_store_audit_adopt(
+    ClawtFedStore *self,
+    const gchar   *path,
+    GError       **error
+){
+    /*
+     * Two files are not committed together in WAL mode, so the copy and
+     * the removal are two transactions, and user_version says which side
+     * of them a crash fell on: 1, set with the copy, is "copied, not yet
+     * removed".
+     */
+    static const gchar COPY_SQL[] =
+        "BEGIN IMMEDIATE;"
+        "INSERT INTO main.audit(time, direction, peer, kind, outcome, detail)"
+        "  SELECT time, direction, peer, kind, outcome, detail FROM other.audit ORDER BY rowid;"
+        "PRAGMA main.user_version=1;"
+        "COMMIT;";
+    static const gchar REMOVE_SQL[] =
+        "DELETE FROM other.audit;"
+        "PRAGMA main.user_version=0;";
+    sqlite3_stmt *stmt = NULL;
+    gint copied = 0;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    ok = sqlite3_prepare_v2(self->db, "ATTACH DATABASE ? AS other", -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+    }
+    if (!ok) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "opening %s: %s", path,
+                    sqlite3_errmsg(self->db));
+        return FALSE;
+    }
+    if (sqlite3_prepare_v2(self->db, "PRAGMA main.user_version", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW)
+            copied = sqlite3_column_int(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    ok = (copied == 1 || sqlite3_exec(self->db, COPY_SQL, NULL, NULL, NULL) == SQLITE_OK)
+         && sqlite3_exec(self->db, REMOVE_SQL, NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "taking %s's audit: %s", path,
+                    sqlite3_errmsg(self->db));
+        if (!sqlite3_get_autocommit(self->db))
+            sqlite3_exec(self->db, "ROLLBACK;", NULL, NULL, NULL);
+    }
+    sqlite3_exec(self->db, "DETACH DATABASE other;", NULL, NULL, NULL);
+    return ok;
+}
+
+gboolean
 clawt_fed_store_nonce_add(
     ClawtFedStore *self,
     const gchar   *fleet,
     const gchar   *nonce,
-    gint64         time
+    gint64         time,
+    GError       **error
+){
+    sqlite3_stmt *stmt = NULL;
+    gboolean stored;
+
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), FALSE);
+
+    stored = sqlite3_prepare_v2(self->db,
+                                "INSERT OR REPLACE INTO nonces(fleet, nonce, time) VALUES (?, ?, ?)",
+                                -1, &stmt, NULL) == SQLITE_OK;
+    if (stored) {
+        sqlite3_bind_text(stmt, 1, fleet, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, nonce, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 3, time);
+        stored = sqlite3_step(stmt) == SQLITE_DONE;
+    }
+    if (!stored)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "%s: %s", self->path,
+                    sqlite3_errmsg(self->db));
+    sqlite3_finalize(stmt);
+    return stored;
+}
+
+void
+clawt_fed_store_nonces_prune(
+    ClawtFedStore *self,
+    gint64         before
 ){
     sqlite3_stmt *stmt;
 
     g_return_if_fail(CLAWT_IS_FED_STORE(self));
-    stmt = prepare(self, "INSERT OR REPLACE INTO nonces(fleet, nonce, time) VALUES (?, ?, ?)");
+    stmt = prepare(self, "DELETE FROM nonces WHERE time < ?");
     if (stmt == NULL)
         return;
-    sqlite3_bind_text(stmt, 1, fleet, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, nonce, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 3, time);
+    sqlite3_bind_int64(stmt, 1, before);
     finish(self, stmt);
 }
 
@@ -265,11 +346,7 @@ clawt_fed_store_nonces(
     sqlite3_stmt *stmt;
 
     g_return_val_if_fail(CLAWT_IS_FED_STORE(self), out);
-    stmt = prepare(self, "DELETE FROM nonces WHERE time < ?");
-    if (stmt != NULL) {
-        sqlite3_bind_int64(stmt, 1, since);
-        finish(self, stmt);
-    }
+    clawt_fed_store_nonces_prune(self, since);
     stmt = prepare(self, "SELECT fleet, nonce, time FROM nonces ORDER BY time");
     if (stmt == NULL)
         return out;

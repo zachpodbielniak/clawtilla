@@ -52,7 +52,11 @@ typedef JsonNode *(*ClawtIpcHandler)(JsonNode *request, gpointer user_data);
  * Answers a frame from another fleet.  Called before the owner-token
  * check, since every such frame carries its own signature.
  *
- * Returns: (transfer full) (nullable): the reply
+ * It may answer later: it takes the right to with
+ * clawt_ipc_server_defer() and returns %NULL, and a hello answered that
+ * way makes the connection its fleet's with clawt_ipc_pending_set_fleet().
+ *
+ * Returns: (transfer full) (nullable): the reply, or %NULL for later
  */
 typedef JsonNode *(*ClawtIpcFederationHandler)(ClawtIpcServer *server,
                                                JsonNode       *request,
@@ -189,6 +193,29 @@ gboolean clawt_ipc_server_can_defer(ClawtIpcServer *self);
  * to leak on the paths that answer early.
  */
 void clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response);
+
+/**
+ * clawt_ipc_pending_is_connected: (skip)
+ * @self: a #ClawtIpcPending
+ *
+ * Returns: whether the connection that asked can still be answered
+ *
+ * Since: 0.99.0
+ */
+gboolean clawt_ipc_pending_is_connected(ClawtIpcPending *self);
+
+/**
+ * clawt_ipc_pending_set_fleet: (skip)
+ * @self: a deferred `fed.hello`
+ * @fleet: the fleet it proved to be from
+ *
+ * Makes the connection that asked @fleet's, as a #ClawtIpcFederationHandler
+ * does by setting @out_peer_fleet when it answers at once.
+ *
+ * Since: 0.99.0
+ */
+void clawt_ipc_pending_set_fleet(ClawtIpcPending *self,
+                                 const gchar     *fleet);
 
 /**
  * clawt_ipc_pending_set_secret_member: (skip)

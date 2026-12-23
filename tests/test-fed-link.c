@@ -3375,9 +3375,9 @@ hello_known(
 
 /*
  * VENTURE #828 item 1.  The IPC port's fed.hello admitted its nonce to
- * the replay guard and never wrote it to federation.db, so after a
+ * the replay guard and never recorded it, so after a
  * restart the same hello was known again.  The WebSocket upgrade had the
- * same shape and goes through the same admit_nonce() now; only the IPC
+ * same shape and goes through the same receive() now; only the IPC
  * door has a hello to send.
  */
 static void

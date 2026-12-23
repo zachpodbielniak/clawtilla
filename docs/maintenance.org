@@ -18,6 +18,8 @@
   tcp-token                       GENERATED on the first network listener; 0600
   devices.yaml                    paired devices: a digest of each token, never the token
   fleet-id                        this fleet's id, for federation; written once
+  federation/                     links to other fleets: peers.yaml, federation.db and
+                                  log.db (0.99.0; see federation.org, Storage)
   events/YYYY-MM-DD.ndjson        what happened -- the record
   transcripts/<room>.ndjson       what was said
   transcripts.db                  its search index

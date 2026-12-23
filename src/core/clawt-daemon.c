@@ -12945,6 +12945,9 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     clawt_daemon_view_stop(self);
 
+    /* Likewise what another fleet sent and is still being recorded. */
+    clawt_daemon_federation_quiesce(self);
+
     if (self->ipc_server != NULL)
         clawt_ipc_server_stop(self->ipc_server);
 

@@ -568,6 +568,15 @@ struct _ClawtDaemon {
      * loses a message nor leaves a held one unanswerable.
      */
     ClawtFedStore           *fed_store;       /* federation.db (0.73.0) */
+    /*
+     * log.db: the nonces and the audit, written on a thread of its own
+     * (VENTURE #938).  What arrived and waits for its nonce is in
+     * fed_arrivals, FedArrival in the order it came.
+     */
+    struct _ClawtFedLog     *fed_log;
+    GQueue                  *fed_arrivals;
+    GQueue                  *fed_audit_reads; /* ClawtIpcPending, in order */
+    gboolean                 fed_closing;     /* takes nothing more */
     GPtrArray               *fed_outbox;      /* FedOut*, oldest first */
     GHashTable              *fed_holds;       /* decision id -> JsonObject */
     GHashTable              *fed_invites;     /* message id -> invites a reply */
@@ -5585,6 +5594,15 @@ JsonNode *clawt_daemon_handle_federation(ClawtDaemon *self, const gchar *kind,
                                          gboolean *handled);
 void clawt_daemon_federation_setup(ClawtDaemon *self);
 void clawt_daemon_federation_teardown(ClawtDaemon *self);
+
+/*
+ * Takes nothing more from another fleet and answers everything that still
+ * waits for its nonce, so nobody is left waiting for a daemon that is
+ * going.  Called before the IPC server stops; safe to repeat.  The audit
+ * goes on until clawt_daemon_federation_teardown(), which waits a few
+ * seconds at the most for the disk to take the rest of it.
+ */
+void clawt_daemon_federation_quiesce(ClawtDaemon *self);
 
 /*
  * clawt_daemon_federation_flush_files:

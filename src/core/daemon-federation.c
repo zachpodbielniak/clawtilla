@@ -32,6 +32,7 @@
 
 #include "clawtilla.h"
 #include "clawt-daemon-private.h"
+#include "federation/clawt-fed-log.h"
 
 #include <errno.h>
 #include <string.h>
@@ -80,11 +81,11 @@ typedef struct {
     gchar           *roster_out_key;
     gboolean         roster_building; /* a worker is building it (VENTURE #233) */
     /*
-     * The key index the push being handled was signed with, set by
-     * admit_push() just before the link hands the push on, so a pushed
-     * rotation is judged by the key that signed it (VENTURE #754).
+     * The stamp of the push being handled, kept by admit_push() just
+     * before the link hands the push on: its nonce, and the key that
+     * signed it, which a pushed rotation is judged by (VENTURE #754).
      */
-    guint            push_key_index;
+    ClawtFedStamp   *push_stamp;
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -177,6 +178,7 @@ peer_state_free(
     if (ps->roster_out != NULL)
         json_object_unref(ps->roster_out);
     g_free(ps->roster_out_key);
+    clawt_fed_stamp_free(ps->push_stamp);
     g_free(ps->alias);
     g_free(ps->error);
     g_free(ps);
@@ -211,28 +213,6 @@ fed_skew(
         return 300;
     }
     return (guint)MIN(skew, (gint64)G_MAXINT);
-}
-
-/*
- * The replay guard, and the record of it that outlives a restart, in
- * one step: every door that admits a stamp goes through here.  The
- * hello on the IPC port, the WebSocket upgrade and the invite accept
- * admitted the nonce and never stored it, so each could be replayed once
- * after a restart, and pushed envelopes were not admitted at all
- * (VENTURE #790, #828).
- */
-static gboolean
-admit_nonce(
-    ClawtDaemon         *self,
-    const ClawtFedStamp *stamp,
-    gint64               now
-){
-    if (!clawt_fed_replay_guard_admit(self->fed_guard, stamp->from, stamp->nonce, stamp->time, now))
-        return FALSE;
-    /* remembered across a restart, in federation.db (0.73.0) */
-    if (self->fed_store != NULL)
-        clawt_fed_store_nonce_add(self->fed_store, stamp->from, stamp->nonce, stamp->time);
-    return TRUE;
 }
 
 /*
@@ -459,9 +439,9 @@ audit(
     while (g_queue_get_length(self->fed_audit) > AUDIT_RING)
         json_object_unref(g_queue_pop_head(self->fed_audit));
 
-    /* federation.db's audit table (0.73.0). */
-    if (self->fed_store != NULL)
-        clawt_fed_store_audit_add(self->fed_store, json_node_get_object(root));
+    /* log.db's audit table, written off the loop (VENTURE #938). */
+    if (self->fed_log != NULL)
+        clawt_fed_log_audit(self->fed_log, json_node_get_object(root));
 
     if (self->bus != NULL) {
         event = clawt_event_new("federation.audit", peer);
@@ -474,14 +454,21 @@ audit(
     }
 }
 
-/* Keeps the last federation.audit_retention_days of the file. */
+/*
+ * Keeps the last federation.audit_retention_days of the audit, and the
+ * nonces a stamp could still be replayed with: they were dropped only at
+ * a start, so a daemon that ran for months kept every one.
+ */
 static void
-audit_prune(
+log_prune(
     ClawtDaemon *self
 ){
-    if (self->fed_store != NULL)
-        clawt_fed_store_audit_prune(self->fed_store, now_s() -
-            clawt_config_get_int(self->config, "federation.audit_retention_days") * 86400);
+    gint64 now = now_s();
+
+    if (self->fed_log != NULL)
+        clawt_fed_log_prune(self->fed_log,
+            now - clawt_config_get_int(self->config, "federation.audit_retention_days") * 86400,
+            now - (gint64)fed_skew(self) * 2);
 }
 
 static void
@@ -2406,18 +2393,139 @@ answer_error(
     answer_set(a, status, error_body(message));
 }
 
+/* The doors another fleet's envelope comes through. */
+typedef enum {
+    FED_DOOR_HTTP,       /* the listener: an envelope, or an invite's accept */
+    FED_DOOR_IPC,        /* the same, as frames on the IPC port */
+    FED_DOOR_IPC_HELLO,  /* fed.hello: whose connection it is */
+    FED_DOOR_EVENTS,     /* the listener's WebSocket */
+    FED_DOOR_PUSH        /* down the link we dial */
+} FedDoor;
+
+/*
+ * One envelope, from the moment it arrives until it is answered.  It is
+ * acted on once its nonce is on disk, and the disk is waited for off the
+ * main context (VENTURE #938), so between the two it is here, in
+ * daemon->fed_arrivals: whatever changes meanwhile -- a link revoked, a
+ * key rotated, a connection closed, the daemon stopping -- finds it, or
+ * is found by it.
+ */
+typedef struct {
+    ClawtDaemon             *daemon;   /* not owned: quiesce settles these */
+    FedDoor                  door;
+    gboolean                 invite;
+    const gchar             *binding;  /* static: what it is signed for here */
+    ClawtFedStamp           *stamp;    /* nullable: unsigned */
+    gchar                   *body;     /* a push's is opened already */
+    gchar                   *remote;   /* FED_DOOR_HTTP: who, for the audit */
+    guint8                   key[CLAWT_FLEET_KEY_SIZE];  /* what signed it */
+    guint8                   brings[CLAWT_FLEET_KEY_SIZE];
+    gboolean                 has_brings; /* a rotation: the key it brings */
+    gint64                   arrived;  /* unix seconds */
+
+    /* who is waiting to hear: one of these, or none for a push */
+    ClawtFedReply           *http;
+    ClawtIpcPending         *ipc;
+    SoupWebsocketConnection *socket;   /* owned */
+} FedArrival;
+
+/*
+ * What may wait for the disk at once: from one fleet, and accepts from
+ * all of them together, since anybody can sign one.  Past it a fleet is
+ * told to come back, and its outbox does.
+ */
+#define FED_ARRIVALS_MAX (1024)
+#define FED_ARRIVAL_BYTES_MAX (16 * 1024 * 1024)
+#define FED_ACCEPTS_MAX (16)
+/* federation.audit requests waiting for the same thread. */
+#define FED_AUDIT_READS_MAX (32)
+/* How long a stop waits for the disk to take what the audit has queued. */
+#define FED_LOG_CLOSE_MS (5000)
+
+static void
+fed_arrival_free(
+    FedArrival *a
+){
+    clawt_fed_stamp_free(a->stamp);
+    g_free(a->body);
+    g_free(a->remote);
+    g_clear_object(&a->socket);
+    g_free(a);
+}
+
+static FedArrival *
+fed_arrival_new(
+    ClawtDaemon         *self,
+    FedDoor              door,
+    const ClawtFedStamp *stamp,
+    const gchar         *body,
+    const gchar         *binding
+){
+    FedArrival *a = g_new0(FedArrival, 1);
+
+    a->daemon = self;
+    a->door = door;
+    a->stamp = stamp != NULL ? clawt_fed_stamp_copy(stamp) : NULL;
+    a->body = g_strdup(body);
+    a->binding = binding;
+    a->arrived = now_s();
+    return a;
+}
+
+/* Whether whoever sent @a is still there to be answered; a push never was. */
+static gboolean
+fed_arrival_is_heard(
+    FedArrival *a
+){
+    if (a->http != NULL)
+        return clawt_fed_reply_is_connected(a->http);
+    if (a->ipc != NULL)
+        return clawt_ipc_pending_is_connected(a->ipc);
+    if (a->socket != NULL)
+        return soup_websocket_connection_get_state(a->socket) == SOUP_WEBSOCKET_STATE_OPEN;
+    return TRUE;
+}
+
+/*
+ * An accept's stamp, checked with the key it carries: nobody here knows
+ * its fleet yet, and the key must be the one the sender's fleet id is the
+ * fingerprint of.
+ */
+static gboolean
+check_invite(
+    ClawtDaemon *self,
+    FedArrival  *a,
+    Answer      *answer
+){
+    g_autoptr(JsonObject) o = parse_object(a->body);
+    g_autofree gchar *fingerprint = NULL;
+    const gchar *key = obj_str(o, "key");
+
+    if (o == NULL || key == NULL || obj_str(o, "invite_id") == NULL
+        || !clawt_fed_decode_key(key, a->key)) {
+        answer_error(answer, 400, "an accept carries invite_id and key");
+        return FALSE;
+    }
+    fingerprint = clawt_fleet_key_fingerprint(a->key);
+    if (g_strcmp0(fingerprint, a->stamp->from) != 0
+        || !clawt_fed_stamp_check(a->stamp, a->key, self->fed_fleet_id, a->body, a->binding,
+                                  a->arrived, fed_skew(self), NULL)) {
+        answer_error(answer, 401, "not signed by the fleet it claims to be");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* An invite redeemed: the accepting fleet becomes a peer here. */
 static void
 receive_invite(
     ClawtDaemon   *self,
     ClawtFedStamp *stamp,
     const gchar   *body,
-    const gchar   *binding,
     Answer        *answer
 ){
     g_autoptr(JsonObject) o = parse_object(body);
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *fingerprint = NULL;
     g_autofree gchar *proof = NULL;
     g_autofree gchar *alias = NULL;
     g_autofree gchar *name = NULL;
@@ -2432,21 +2540,9 @@ receive_invite(
     gboolean confirm;
     guint n;
 
+    /* Both there, and the key well-formed: check_invite() saw to it. */
     key = obj_str(o, "key");
     invite_id = obj_str(o, "invite_id");
-    if (o == NULL || key == NULL || invite_id == NULL || !clawt_fed_decode_key(key, raw)) {
-        answer_error(answer, 400, "an accept carries invite_id and key");
-        return;
-    }
-    /* The key must be the one the sender's fleet id is the fingerprint of. */
-    fingerprint = clawt_fleet_key_fingerprint(raw);
-    if (g_strcmp0(fingerprint, stamp->from) != 0
-        || !clawt_fed_stamp_check(stamp, raw, self->fed_fleet_id, body, binding, now,
-                                  fed_skew(self), &error)
-        || !admit_nonce(self, stamp, now)) {
-        answer_error(answer, 401, "not signed by the fleet it claims to be");
-        return;
-    }
 
     invite = clawt_fed_registry_find_invite(self->fed_registry, invite_id);
     if (invite == NULL || invite->expires < now) {
@@ -2728,10 +2824,6 @@ receive_hello(
 }
 
 /*
- * Everything that arrives, through any door.  @binding is what the
- * stamp must have been signed for on this door.
- */
-/*
  * The other fleet revoked its link to us: one place for both doors.  A
  * revoke pushed down the link we dial was audited and dropped until
  * 0.73.2, so a fleet without an endpoint never learned it was revoked and
@@ -2812,60 +2904,172 @@ hello_hears_revoked(
         && json_node_get_boolean(member);
 }
 
-static void
-receive(
-    ClawtDaemon   *self,
-    ClawtFedStamp *stamp,
-    const gchar   *body,
-    const gchar   *binding,
-    gboolean       invite_route,
-    Answer        *answer
+/*
+ * Whether the stamp on @a was made with a key its fleet holds, or with
+ * the one a rotation still waiting for the disk brings: a fleet uses its
+ * new key as soon as it has said so, and was heard in that order when
+ * nothing waited.  Whether that rotation was then accepted is asked again
+ * when @a's turn comes (still_holds_key()).
+ */
+static gboolean
+check_key(
+    ClawtDaemon  *self,
+    FedArrival   *a,
+    ClawtFedPeer *peer,
+    gboolean     *out_known
 ){
-    g_autoptr(GError) error = NULL;
-    g_autoptr(JsonObject) o = NULL;
-    g_autofree gchar *opened = NULL;
-    ClawtFedPeer *peer;
-    PeerState *ps;
-    guint8 key[CLAWT_FLEET_KEY_SIZE];
-    gint64 now = now_s();
     guint skew = fed_skew(self);
+    GList *l;
 
-    if (stamp == NULL) {
+    *out_known = clawt_fed_peer_public_key(peer, a->stamp->key_index, a->arrived, a->key);
+    if (*out_known)
+        return clawt_fed_stamp_check(a->stamp, a->key, self->fed_fleet_id, a->body, a->binding,
+                                     a->arrived, skew, NULL);
+    for (l = self->fed_arrivals->head; l != NULL; l = l->next) {
+        FedArrival *before = l->data;
+
+        if (!before->has_brings || g_strcmp0(before->stamp->from, a->stamp->from) != 0
+            || !clawt_fed_stamp_check(a->stamp, before->brings, self->fed_fleet_id, a->body,
+                                      a->binding, a->arrived, skew, NULL))
+            continue;
+        memcpy(a->key, before->brings, sizeof(a->key));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * What can be judged at once: who signed @a, for this door, inside the
+ * window.  FALSE leaves the refusal -- or, for "whois", the answer -- in
+ * @answer.  Nothing of the body is acted on.
+ */
+static gboolean
+check_arrival(
+    ClawtDaemon *self,
+    FedArrival  *a,
+    Answer      *answer
+){
+    ClawtFedPeer *peer;
+    gboolean known;
+
+    if (a->stamp == NULL) {
         answer_error(answer, 401, "unsigned");
-        return;
+        return FALSE;
     }
-    if (invite_route) {
-        receive_invite(self, stamp, body, binding, answer);
-        return;
-    }
+    if (a->invite)
+        return check_invite(self, a, answer);
 
     /*
      * Who this fleet is, for anybody who asks: the same public facts the
      * HTTP listener's GET /fed/v1/hello gives, on the doors that have no
      * such route -- what `federation discover` reads on the IPC port.
      */
-    if (g_strcmp0(stamp->kind, "whois") == 0) {
+    if ((a->door == FED_DOOR_HTTP || a->door == FED_DOOR_IPC)
+        && g_strcmp0(a->stamp->kind, "whois") == 0) {
         g_autoptr(JsonObject) me = self_description(self);
         answer_set(answer, 200, object_text(me));
-        return;
+        return FALSE;
     }
 
     /* Who: a fleet we know, with a key it still holds. */
-    peer = clawt_fed_registry_by_fleet(self->fed_registry, stamp->from);
-    if (peer == NULL || !clawt_fed_peer_public_key(peer, stamp->key_index, now, key)) {
+    peer = clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
+    if (peer == NULL) {
         answer_error(answer, 401, "unknown fleet or key");
-        return;
+        return FALSE;
+    }
+    if (a->door == FED_DOOR_PUSH) {
+        /* The link has checked its stamp; which key it was is kept. */
+        answer->peer_alias = g_strdup(peer->alias);
+        if (clawt_fed_peer_public_key(peer, a->stamp->key_index, a->arrived, a->key))
+            return TRUE;
+        answer_error(answer, 401, "unknown fleet or key");
+        return FALSE;
+    }
+    if (!check_key(self, a, peer, &known)) {
+        if (known) {
+            answer->peer_alias = g_strdup(peer->alias);
+            g_debug("federation: refused a request from %s: the signature did not check out",
+                    peer->alias);
+        }
+        answer_error(answer, 401, known ? "the signature did not check out"
+                                        : "unknown fleet or key");
+        return FALSE;
     }
     answer->peer_alias = g_strdup(peer->alias);
-    if (!clawt_fed_stamp_check(stamp, key, self->fed_fleet_id, body, binding, now, skew, &error)) {
-        g_debug("federation: refused a request from %s: %s", peer->alias, error->message);
-        answer_error(answer, 401, "the signature did not check out");
-        return;
+    /* Only a live link has a connection of its own here. */
+    if ((a->door == FED_DOOR_EVENTS && g_strcmp0(peer->status, "active") != 0)
+        || (a->door == FED_DOOR_IPC_HELLO && g_strcmp0(peer->status, "revoked") == 0)) {
+        answer_error(answer, 403, "this link is not active");
+        return FALSE;
     }
-    if (!admit_nonce(self, stamp, now)) {
-        answer_error(answer, 401, "replayed");
-        return;
+    return TRUE;
+}
+
+/* Whether one more from the same fleet may wait for the disk. */
+static gboolean
+arrivals_have_room(
+    ClawtDaemon *self,
+    FedArrival  *a
+){
+    gsize bytes = strlen(a->body);
+    guint count = 0;
+    GList *l;
+
+    for (l = self->fed_arrivals->head; l != NULL; l = l->next) {
+        FedArrival *other = l->data;
+
+        if (other->invite != a->invite
+            || (!a->invite && g_strcmp0(other->stamp->from, a->stamp->from) != 0))
+            continue;
+        count++;
+        bytes += strlen(other->body);
     }
+    if (a->invite)
+        return count < FED_ACCEPTS_MAX;
+    /* One alone may be as large as federation.max_body_bytes lets it. */
+    return count == 0 || (count < FED_ARRIVALS_MAX && bytes <= FED_ARRIVAL_BYTES_MAX);
+}
+
+/*
+ * The peer @a is from, as it is now: the link may have been revoked, or
+ * made again with other keys, while the nonce was being written.  NULL,
+ * and the refusal in @answer, when the key that signed @a is not one it
+ * holds.
+ */
+static ClawtFedPeer *
+still_holds_key(
+    ClawtDaemon *self,
+    FedArrival  *a,
+    Answer      *answer
+){
+    ClawtFedPeer *peer = clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
+    guint8 key[CLAWT_FLEET_KEY_SIZE];
+
+    if (peer == NULL
+        || !clawt_fed_peer_public_key(peer, a->stamp->key_index, a->arrived, key)
+        || memcmp(key, a->key, sizeof(key)) != 0) {
+        answer_error(answer, 401, "unknown fleet or key");
+        return NULL;
+    }
+    g_free(answer->peer_alias);
+    answer->peer_alias = g_strdup(peer->alias);
+    return peer;
+}
+
+/* An envelope, by HTTP or by a fed.envelope frame. */
+static void
+act_on_envelope(
+    ClawtDaemon  *self,
+    FedArrival   *a,
+    ClawtFedPeer *peer,
+    Answer       *answer
+){
+    g_autoptr(JsonObject) o = NULL;
+    g_autofree gchar *opened = NULL;
+    const gchar *kind = a->stamp->kind;
+    PeerState *ps;
+    gint64 now = now_s();
+
     if (g_strcmp0(peer->status, "revoked") == 0) {
         /*
          * VENTURE #363: the revoke itself is best effort -- pushed once,
@@ -2879,7 +3083,7 @@ receive(
          * have passed: the answer tells nothing to anybody who cannot
          * sign as that fleet.
          */
-        if (g_strcmp0(stamp->kind, "hello") == 0 && hello_hears_revoked(self, peer, body)) {
+        if (g_strcmp0(kind, "hello") == 0 && hello_hears_revoked(self, peer, a->body)) {
             answer_set(answer, 200, g_strdup("{\"status\":\"revoked\"}"));
             audit(self, "out", peer->alias, "revoke", "ok", "answering its hello");
             return;
@@ -2892,65 +3096,284 @@ receive(
     if (ps != NULL)
         ps->last_seen = now;
 
-    if (clawt_fed_body_is_sealed(body)) {
+    /*
+     * Nobody is left to hear the answer, so the fleet that sent this
+     * counts it as not taken and sends it again, stamped anew: acted on
+     * here, it would be said or done twice.
+     */
+    if ((g_strcmp0(kind, "message") == 0 || g_strcmp0(kind, "task") == 0
+         || g_strcmp0(kind, "room.post") == 0) && !fed_arrival_is_heard(a)) {
+        answer_error(answer, 503, "the connection closed before this was recorded");
+        return;
+    }
+
+    if (clawt_fed_body_is_sealed(a->body)) {
         guint8 seal[CLAWT_FLEET_KEY_SIZE];
         if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal)
-            || (opened = clawt_fed_unseal(self->fed_key, seal, body, NULL)) == NULL) {
+            || (opened = clawt_fed_unseal(self->fed_key, seal, a->body, NULL)) == NULL) {
             answer_error(answer, 400, "the sealed body did not open");
             return;
         }
     } else {
-        opened = g_strdup(body);
+        opened = g_strdup(a->body);
     }
     o = parse_object(opened);
 
     /* A fleet waiting for approval may only say hello and ping. */
     if (g_strcmp0(peer->status, "pending") == 0
-        && g_strcmp0(stamp->kind, "hello") != 0 && g_strcmp0(stamp->kind, "ping") != 0) {
+        && g_strcmp0(kind, "hello") != 0 && g_strcmp0(kind, "ping") != 0) {
         answer_error(answer, 403, "this link is waiting for the other fleet's approval");
         return;
     }
 
-    if (g_strcmp0(stamp->kind, "hello") == 0) {
+    if (g_strcmp0(kind, "hello") == 0) {
         receive_hello(self, peer, o, answer);
-    } else if (g_strcmp0(stamp->kind, "roster") == 0) {
+    } else if (g_strcmp0(kind, "roster") == 0) {
         if (o != NULL)
             store_roster(self, ps, o);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
-    } else if (g_strcmp0(stamp->kind, "ping") == 0) {
+    } else if (g_strcmp0(kind, "ping") == 0) {
         g_autoptr(JsonObject) pong = json_object_new();
         json_object_set_boolean_member(pong, "pong", TRUE);
         json_object_set_int_member(pong, "time", now);
         json_object_set_string_member(pong, "status", peer->status);
         answer_set(answer, 200, object_text(pong));
-    } else if (g_strcmp0(stamp->kind, "revoke") == 0) {
+    } else if (g_strcmp0(kind, "revoke") == 0) {
         apply_revoke(self, peer);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
-    } else if (g_strcmp0(stamp->kind, "rotate") == 0) {
-        receive_rotate(self, peer, stamp->key_index, o, answer);
-    } else if (g_strcmp0(stamp->kind, "message") == 0) {
+    } else if (g_strcmp0(kind, "rotate") == 0) {
+        receive_rotate(self, peer, a->stamp->key_index, o, answer);
+    } else if (g_strcmp0(kind, "message") == 0) {
         receive_message(self, peer, ps, o, answer);
-    } else if (g_strcmp0(stamp->kind, "delivery") == 0) {
+    } else if (g_strcmp0(kind, "delivery") == 0) {
         receive_delivery(self, peer, o);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
-    } else if (g_strcmp0(stamp->kind, "task") == 0) {
+    } else if (g_strcmp0(kind, "task") == 0) {
         receive_task(self, peer, ps, o, answer);
-    } else if (g_strcmp0(stamp->kind, "task.state") == 0) {
+    } else if (g_strcmp0(kind, "task.state") == 0) {
         receive_task_state(self, peer, o);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
-    } else if (g_strcmp0(stamp->kind, "task.cancel") == 0) {
+    } else if (g_strcmp0(kind, "task.cancel") == 0) {
         receive_task_cancel(self, peer, o);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
-    } else if (g_strcmp0(stamp->kind, "transcript") == 0) {
+    } else if (g_strcmp0(kind, "transcript") == 0) {
         receive_transcript(self, peer, o, answer);
-    } else if (g_str_has_prefix(stamp->kind, "room.")) {
-        receive_room(self, peer, stamp->kind, o, answer);
+    } else if (g_str_has_prefix(kind, "room.")) {
+        receive_room(self, peer, kind, o, answer);
     } else {
         g_autofree gchar *message = g_strdup_printf(
             "this fleet (clawtilla %s) does not understand \"%s\" yet",
-            CLAWT_VERSION_STRING, stamp->kind);
+            CLAWT_VERSION_STRING, kind);
         answer_error(answer, 501, message);
     }
+}
+
+/* The live event stream, opened: @a's socket is the peer's from here on. */
+static void
+act_on_events(
+    ClawtDaemon  *self,
+    FedArrival   *a,
+    ClawtFedPeer *peer,
+    Answer       *answer
+){
+    PeerState *ps = state_of(self, peer->alias);
+
+    if (g_strcmp0(peer->status, "active") != 0 || ps == NULL) {
+        answer_error(answer, 403, "this link is not active");
+        return;
+    }
+    answer_set(answer, 200, NULL);
+    if (!fed_arrival_is_heard(a))
+        return;
+    if (ps->sockets == NULL)
+        ps->sockets = g_ptr_array_new_with_free_func(g_object_unref);
+    g_ptr_array_add(ps->sockets, g_object_ref(a->socket));
+    g_signal_connect(a->socket, "closed", G_CALLBACK(on_peer_socket_closed), ps);
+    soup_websocket_connection_set_keepalive_interval(a->socket, 30);
+    ps->last_seen = now_s();
+    /* What it may see, at once, rather than at the next change; and what waited for it. */
+    push_roster(self, peer, ps);
+    flush_soon(self, peer->alias);
+}
+
+static void settle_inbound(ClawtDaemon *self, ClawtFedPeer *peer, gpointer answer,
+                           const gchar *id, const gchar *state, const gchar *detail);
+static void settle_task(ClawtDaemon *self, ClawtFedPeer *peer, gpointer answer,
+                        const gchar *proxy_id, const gchar *state, const gchar *detail);
+static gboolean plain_token(const gchar *text, gsize max);
+static void act_on_push(ClawtDaemon *self, FedArrival *a, ClawtFedPeer *peer, Answer *answer);
+static void finish_arrival(ClawtDaemon *self, FedArrival *a, Answer *answer);
+
+/* Its nonce is recorded: @a is acted on, as the link stands now, and answered. */
+static void
+act_on_arrival(
+    ClawtDaemon *self,
+    FedArrival  *a
+){
+    Answer answer = { 500, NULL, NULL };
+    ClawtFedPeer *peer = NULL;
+
+    if (a->invite) {
+        receive_invite(self, a->stamp, a->body, &answer);
+    } else if ((peer = still_holds_key(self, a, &answer)) != NULL) {
+        switch (a->door) {
+        case FED_DOOR_HTTP:
+        case FED_DOOR_IPC:
+            act_on_envelope(self, a, peer, &answer);
+            break;
+        case FED_DOOR_IPC_HELLO:
+            if (g_strcmp0(peer->status, "revoked") == 0) {
+                answer_error(&answer, 403, "this link was revoked");
+            } else {
+                PeerState *ps = state_of(self, peer->alias);
+
+                if (ps != NULL)
+                    ps->last_seen = now_s();
+                answer_set(&answer, 200, NULL);
+            }
+            break;
+        case FED_DOOR_EVENTS:
+            act_on_events(self, a, peer, &answer);
+            break;
+        case FED_DOOR_PUSH:
+            act_on_push(self, a, peer, &answer);
+            break;
+        }
+    }
+    finish_arrival(self, a, &answer);
+}
+
+/*
+ * @a could not be recorded, and is not acted on: 503, which a fleet's
+ * outbox takes as "not reached" and sends again.  A push has no answer,
+ * so a message or a task that came as one is told it was refused.
+ */
+static void
+refuse_arrival(
+    ClawtDaemon *self,
+    FedArrival  *a,
+    const gchar *why
+){
+    Answer answer = { 500, NULL, NULL };
+    ClawtFedPeer *peer = a->invite ? NULL
+        : clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
+
+    if (peer != NULL)
+        answer.peer_alias = g_strdup(peer->alias);
+    answer_error(&answer, 503, why);
+    if (a->door == FED_DOOR_PUSH && peer != NULL && g_strcmp0(peer->status, "active") == 0) {
+        g_autoptr(JsonObject) o = parse_object(a->body);
+        const gchar *id = o != NULL ? obj_str(o, "id") : NULL;
+
+        /* A stop is nobody's fault; a disk that takes nothing wants looking at. */
+        g_log(G_LOG_DOMAIN, self->fed_closing ? G_LOG_LEVEL_MESSAGE : G_LOG_LEVEL_WARNING,
+              "federation: a pushed %s from %s was refused: %s", a->stamp->kind,
+              peer->alias, why);
+        if (g_strcmp0(a->stamp->kind, "message") == 0 && plain_token(id, 80))
+            settle_inbound(self, peer, NULL, id, "refused", why);
+        else if (g_strcmp0(a->stamp->kind, "task") == 0 && plain_token(id, 80))
+            settle_task(self, peer, NULL, id, "refused", why);
+    }
+    finish_arrival(self, a, &answer);
+}
+
+/*
+ * The disk has answered for the oldest arrival: log.db has one thread and
+ * answers in the order it was asked, so arrivals are acted on in the
+ * order they came, whichever door each came through.
+ */
+static void
+on_nonce_stored(
+    gboolean stored,
+    gpointer user_data
+){
+    ClawtDaemon *self = user_data;
+    FedArrival *a;
+
+    /* clawt_daemon_federation_quiesce() has answered them all. */
+    if (self->fed_closing)
+        return;
+    a = g_queue_pop_head(self->fed_arrivals);
+    if (stored)
+        act_on_arrival(self, a);
+    else
+        refuse_arrival(self, a, "this fleet could not record it");
+}
+
+/* The key a rotation brings, for what its fleet signs right behind it. */
+static void
+note_rotation(
+    ClawtDaemon *self,
+    FedArrival  *a
+){
+    ClawtFedPeer *peer = clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
+    g_autofree gchar *opened = NULL;
+    g_autoptr(JsonObject) o = NULL;
+    guint8 seal[CLAWT_FLEET_KEY_SIZE];
+
+    if (peer == NULL || !key_may_rotate(peer, a->stamp->key_index))
+        return;
+    if (clawt_fed_body_is_sealed(a->body)) {
+        if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal))
+            return;
+        opened = clawt_fed_unseal(self->fed_key, seal, a->body, NULL);
+    }
+    o = parse_object(opened != NULL ? opened : a->body);
+    a->has_brings = o != NULL && obj_str(o, "key") != NULL
+                    && clawt_fed_decode_key(obj_str(o, "key"), a->brings);
+}
+
+/*
+ * Everything that arrives, through any door, and the only way in: who
+ * signed it is checked, then that it was never seen, then its nonce is
+ * put on disk, and only then is it acted on and answered.  A second copy
+ * is refused by the guard in memory while the first is still being
+ * written; one sent after a restart is refused by the record.
+ *
+ * Takes @a, which is answered now or when the disk has answered.
+ */
+static void
+receive(
+    ClawtDaemon *self,
+    FedArrival  *a
+){
+    Answer answer = { 500, NULL, NULL };
+
+    if (!check_arrival(self, a, &answer)) {
+        finish_arrival(self, a, &answer);
+        return;
+    }
+    g_clear_pointer(&answer.peer_alias, g_free);
+    if (self->fed_closing) {
+        refuse_arrival(self, a, "this fleet's daemon is stopping");
+        return;
+    }
+    /* Before the guard takes the nonce: what is refused here may come again. */
+    if (!arrivals_have_room(self, a)) {
+        refuse_arrival(self, a, "too much is waiting to be recorded here; try again");
+        return;
+    }
+    if (!clawt_fed_replay_guard_admit(self->fed_guard, a->stamp->from, a->stamp->nonce,
+                                      a->stamp->time, a->arrived)) {
+        ClawtFedPeer *peer = clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
+
+        if (peer != NULL && !a->invite)
+            answer.peer_alias = g_strdup(peer->alias);
+        answer_error(&answer, 401, a->invite ? "not signed by the fleet it claims to be"
+                                             : "replayed");
+        finish_arrival(self, a, &answer);
+        return;
+    }
+    if (self->fed_log == NULL) {
+        /* log.db would not open, and the start said so: memory is all there is. */
+        act_on_arrival(self, a);
+        return;
+    }
+    if (g_strcmp0(a->stamp->kind, "rotate") == 0 && !a->invite)
+        note_rotation(self, a);
+    g_queue_push_tail(self->fed_arrivals, a);
+    clawt_fed_log_nonce(self->fed_log, a->stamp->from, a->stamp->nonce, a->stamp->time,
+                        on_nonce_stored, self);
 }
 
 /*
@@ -2985,6 +3408,135 @@ sign_answer(
                                 request->from, answer->body, binding, NULL);
 }
 
+static gint
+status_to_code(
+    guint status
+){
+    switch (status) {
+    case 401: case 403: return CLAWT_ERROR_AUTH;
+    case 404: return CLAWT_ERROR_NOT_FOUND;
+    case 409: return CLAWT_ERROR_ALREADY_EXISTS;
+    case 429: return CLAWT_ERROR_LOOP_LIMIT;
+    case 501: return CLAWT_ERROR_NOT_SUPPORTED;
+    /* Not now: the sender's link reads it as not having reached us. */
+    case 503: return CLAWT_ERROR_NOT_CONNECTED;
+    default:  return CLAWT_ERROR_INVALID_ARGUMENT;
+    }
+}
+
+/* A refusal, as an IPC error frame. */
+static JsonNode *
+ipc_refusal(
+    JsonNode *request,
+    Answer   *answer
+){
+    g_autoptr(JsonObject) err = parse_object(answer->body);
+
+    return clawt_ipc_error_new(request, status_to_code(answer->status),
+                               obj_str(err, "error") != NULL ? obj_str(err, "error") : "refused");
+}
+
+static JsonNode *
+hello_answer(
+    ClawtDaemon *self,
+    JsonNode    *request,
+    Answer      *answer
+){
+    g_autoptr(JsonBuilder) b = json_builder_new();
+
+    /*
+     * An unknown fleet may still say hello -- it is about to redeem an
+     * invite -- but stays a nobody: only signed fed.invite and
+     * fed.envelope frames do anything, and each is checked alone.  One
+     * that could not be recorded is an error instead, so the fleet dials
+     * again rather than staying connected as a nobody.
+     */
+    if (answer->status == 503)
+        return ipc_refusal(request, answer);
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "fleet");
+    json_builder_add_string_value(b, self->fed_fleet_id);
+    json_builder_set_member_name(b, "known");
+    json_builder_add_boolean_value(b, answer->status == 200);
+    json_builder_end_object(b);
+    return clawt_ipc_response_new(request, json_builder_get_root(b));
+}
+
+/* Says @answer to whoever sent @a, records it, and lets both go. */
+static void
+finish_arrival(
+    ClawtDaemon *self,
+    FedArrival  *a,
+    Answer      *answer
+){
+    gboolean ok = answer->status == 200;
+    const gchar *kind = a->stamp != NULL ? a->stamp->kind : "?";
+    const gchar *who = answer->peer_alias != NULL ? answer->peer_alias
+                     : a->remote != NULL ? a->remote
+                     : a->stamp != NULL ? a->stamp->from : "?";
+
+    switch (a->door) {
+    case FED_DOOR_HTTP: {
+        ClawtFedAnswer out = { 0 };
+
+        audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "http" : answer->body);
+        out.stamp = sign_answer(self, a->stamp, answer);
+        out.status = answer->status;
+        out.body = g_steal_pointer(&answer->body);
+        clawt_fed_reply_send(g_steal_pointer(&a->http), &out);
+        break;
+    }
+    case FED_DOOR_IPC: {
+        JsonNode *request = clawt_ipc_pending_get_request(a->ipc);
+        JsonNode *reply;
+
+        audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "ipc" : answer->body);
+        if (ok) {
+            g_autoptr(ClawtFedStamp) signed_answer = sign_answer(self, a->stamp, answer);
+            JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+
+            json_node_take_object(node, clawt_fed_envelope_build(signed_answer, answer->body));
+            reply = clawt_ipc_response_new(request, node);
+        } else {
+            reply = ipc_refusal(request, answer);
+        }
+        clawt_ipc_pending_respond(g_steal_pointer(&a->ipc), reply);
+        break;
+    }
+    case FED_DOOR_IPC_HELLO: {
+        JsonNode *reply = hello_answer(self, clawt_ipc_pending_get_request(a->ipc), answer);
+
+        if (ok) {
+            clawt_ipc_pending_set_fleet(a->ipc, a->stamp->from);
+            audit(self, "in", who, "hello", "ok", "ipc");
+        }
+        clawt_ipc_pending_respond(g_steal_pointer(&a->ipc), reply);
+        break;
+    }
+    case FED_DOOR_EVENTS:
+        /* Refused as the server refuses one: closed before a frame moves. */
+        if (!ok) {
+            audit(self, "in", who, "events", "refused", "websocket");
+            if (soup_websocket_connection_get_state(a->socket) == SOUP_WEBSOCKET_STATE_OPEN)
+                soup_websocket_connection_close(a->socket,
+                    answer->status == 503 ? SOUP_WEBSOCKET_CLOSE_GOING_AWAY
+                                          : SOUP_WEBSOCKET_CLOSE_POLICY_VIOLATION,
+                    answer->status == 503 ? "try again" : "not authenticated");
+        }
+        break;
+    case FED_DOOR_PUSH:
+        /* act_on_push() records what it did, before it does it. */
+        if (!ok)
+            audit(self, "in", who, kind, "refused", answer->body);
+        break;
+    }
+    g_free(answer->body);
+    g_free(answer->peer_alias);
+    answer->body = NULL;
+    answer->peer_alias = NULL;
+    fed_arrival_free(a);
+}
+
 static void
 on_http(
     ClawtFedServer *server,
@@ -2996,9 +3548,8 @@ on_http(
     gpointer        user_data
 ){
     ClawtDaemon *self = user_data;
-    Answer answer = { 500, NULL, NULL };
+    FedArrival *a;
 
-    (void)server;
     if (route == CLAWT_FED_ROUTE_HELLO && stamp == NULL) {
         /* Public: who this fleet is, for a probe or `discover`. */
         g_autoptr(JsonObject) me = self_description(self);
@@ -3008,15 +3559,11 @@ on_http(
                                           self->fed_fleet_id, "", out->body, "re:hello", NULL);
         return;
     }
-    receive(self, stamp, body, clawt_fed_route_binding(route),
-            route == CLAWT_FED_ROUTE_INVITE, &answer);
-    audit(self, "in", answer.peer_alias != NULL ? answer.peer_alias : remote,
-          stamp != NULL ? stamp->kind : "?", answer.status == 200 ? "ok" : "refused",
-          answer.status == 200 ? "http" : answer.body);
-    out->stamp = sign_answer(self, stamp, &answer);
-    out->status = answer.status;
-    out->body = answer.body;
-    g_free(answer.peer_alias);
+    a = fed_arrival_new(self, FED_DOOR_HTTP, stamp, body, clawt_fed_route_binding(route));
+    a->invite = route == CLAWT_FED_ROUTE_INVITE;
+    a->remote = g_strdup(remote);
+    a->http = clawt_fed_server_defer(server);
+    receive(self, a);
 }
 
 static gboolean
@@ -3027,50 +3574,14 @@ on_socket(
     gpointer                 user_data
 ){
     ClawtDaemon *self = user_data;
-    ClawtFedPeer *peer;
-    PeerState *ps;
-    guint8 key[CLAWT_FLEET_KEY_SIZE];
-    gint64 now = now_s();
+    FedArrival *a;
 
     (void)server;
     /* Checked exactly like any request, before a frame moves. */
-    peer = stamp != NULL ? clawt_fed_registry_by_fleet(self->fed_registry, stamp->from) : NULL;
-    if (peer == NULL || g_strcmp0(peer->status, "active") != 0
-        || !clawt_fed_peer_public_key(peer, stamp->key_index, now, key)
-        || !clawt_fed_stamp_check(stamp, key, self->fed_fleet_id, "", "GET /fed/v1/events", now,
-                                  fed_skew(self), NULL)
-        || !admit_nonce(self, stamp, now)) {
-        audit(self, "in", peer != NULL ? peer->alias : stamp != NULL ? stamp->from : "?",
-              "events", "refused", "websocket");
-        return FALSE;
-    }
-    ps = state_of(self, peer->alias);
-    if (ps == NULL)
-        return FALSE;
-    if (ps->sockets == NULL)
-        ps->sockets = g_ptr_array_new_with_free_func(g_object_unref);
-    g_ptr_array_add(ps->sockets, g_object_ref(connection));
-    g_signal_connect(connection, "closed", G_CALLBACK(on_peer_socket_closed), ps);
-    soup_websocket_connection_set_keepalive_interval(connection, 30);
-    ps->last_seen = now;
-    /* What it may see, at once, rather than at the next change; and what waited for it. */
-    push_roster(self, peer, ps);
-    flush_soon(self, peer->alias);
+    a = fed_arrival_new(self, FED_DOOR_EVENTS, stamp, "", "GET /fed/v1/events");
+    a->socket = g_object_ref(connection);
+    receive(self, a);
     return TRUE;
-}
-
-static gint
-status_to_code(
-    guint status
-){
-    switch (status) {
-    case 401: case 403: return CLAWT_ERROR_AUTH;
-    case 404: return CLAWT_ERROR_NOT_FOUND;
-    case 409: return CLAWT_ERROR_ALREADY_EXISTS;
-    case 429: return CLAWT_ERROR_LOOP_LIMIT;
-    case 501: return CLAWT_ERROR_NOT_SUPPORTED;
-    default:  return CLAWT_ERROR_INVALID_ARGUMENT;
-    }
 }
 
 /* The simple daemon connection: fed.* frames on the IPC port. */
@@ -3084,85 +3595,114 @@ on_ipc_federation(
 ){
     ClawtDaemon *self = user_data;
     const gchar *kind = clawt_ipc_frame_get_kind(request);
-    JsonObject *payload = clawt_ipc_frame_get_payload(request);
     g_autoptr(ClawtFedStamp) stamp = NULL;
     g_autofree gchar *body = NULL;
-    Answer answer = { 500, NULL, NULL };
-    JsonNode *reply;
+    FedDoor door = FED_DOOR_IPC;
+    const gchar *binding;
+    FedArrival *a;
 
-    (void)server;
     (void)peer_fleet;
+    (void)out_peer_fleet;
     if (!fed_on(self) || !clawt_config_get_boolean(self->config, "federation.ipc"))
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                    "this daemon does not federate over its IPC port");
 
-    stamp = clawt_fed_envelope_split(payload, &body, NULL);
+    stamp = clawt_fed_envelope_split(clawt_ipc_frame_get_payload(request), &body, NULL);
     if (stamp == NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AUTH, "unsigned");
 
     if (g_strcmp0(kind, "fed.hello") == 0) {
-        ClawtFedPeer *peer = clawt_fed_registry_by_fleet(self->fed_registry, stamp->from);
-        guint8 key[CLAWT_FLEET_KEY_SIZE];
-        g_autoptr(JsonBuilder) b = json_builder_new();
-        gint64 now = now_s();
-
-        /*
-         * An unknown fleet may still say hello -- it is about to redeem an
-         * invite -- but stays a nobody: only signed fed.invite and
-         * fed.envelope frames do anything, and each is checked alone.
-         */
-        json_builder_begin_object(b);
-        json_builder_set_member_name(b, "fleet");
-        json_builder_add_string_value(b, self->fed_fleet_id);
-        json_builder_set_member_name(b, "known");
-        if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0
-            && clawt_fed_peer_public_key(peer, stamp->key_index, now, key)
-            && clawt_fed_stamp_check(stamp, key, self->fed_fleet_id, body, "IPC fed.hello", now,
-                                     fed_skew(self), NULL)
-            && admit_nonce(self, stamp, now)) {
-            PeerState *ps = state_of(self, peer->alias);
-            json_builder_add_boolean_value(b, TRUE);
-            *out_peer_fleet = g_strdup(stamp->from);
-            if (ps != NULL)
-                ps->last_seen = now;
-            audit(self, "in", peer->alias, "hello", "ok", "ipc");
-        } else {
-            json_builder_add_boolean_value(b, FALSE);
-        }
-        json_builder_end_object(b);
-        return clawt_ipc_response_new(request, json_builder_get_root(b));
-    }
-
-    if (g_strcmp0(kind, "fed.envelope") == 0)
-        receive(self, stamp, body, "IPC fed.envelope", FALSE, &answer);
-    else if (g_strcmp0(kind, "fed.invite") == 0)
-        receive(self, stamp, body, "IPC fed.invite", TRUE, &answer);
-    else
-        answer_error(&answer, 501, "unknown federation frame");
-
-    audit(self, "in", answer.peer_alias != NULL ? answer.peer_alias : stamp->from, stamp->kind,
-          answer.status == 200 ? "ok" : "refused", answer.status == 200 ? "ipc" : answer.body);
-
-    if (answer.status == 200) {
-        g_autoptr(ClawtFedStamp) signed_answer = sign_answer(self, stamp, &answer);
-        JsonNode *node = json_node_new(JSON_NODE_OBJECT);
-        json_node_take_object(node, clawt_fed_envelope_build(signed_answer, answer.body));
-        reply = clawt_ipc_response_new(request, node);
+        door = FED_DOOR_IPC_HELLO;
+        binding = "IPC fed.hello";
+    } else if (g_strcmp0(kind, "fed.envelope") == 0) {
+        binding = "IPC fed.envelope";
+    } else if (g_strcmp0(kind, "fed.invite") == 0) {
+        binding = "IPC fed.invite";
     } else {
-        g_autoptr(JsonObject) err = parse_object(answer.body);
-        reply = clawt_ipc_error_new(request, status_to_code(answer.status),
-                                    obj_str(err, "error") != NULL ? obj_str(err, "error")
-                                                                  : "refused");
+        audit(self, "in", stamp->from, stamp->kind, "refused", "unknown federation frame");
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                   "unknown federation frame");
     }
-    g_free(answer.body);
-    g_free(answer.peer_alias);
-    return reply;
+    a = fed_arrival_new(self, door, stamp, body, binding);
+    a->invite = g_strcmp0(kind, "fed.invite") == 0;
+    a->ipc = clawt_ipc_server_defer(server, request);
+    receive(self, a);
+    return NULL;
 }
 
 /* ---- links: dialling the peers that have an endpoint ------------------ */
 
 static void ping_peer(ClawtDaemon *self, PeerState *ps, ClawtIpcPending *pending);
 
+/*
+ * What a fleet that cannot dial us sends down the link we keep to it,
+ * once it is recorded.  It hears what became of a message or a task by a
+ * request on that link.  The link it came down may be another by now --
+ * every change to a peer builds them all again -- so nothing here asks.
+ */
+static void
+act_on_push(
+    ClawtDaemon  *self,
+    FedArrival   *a,
+    ClawtFedPeer *peer,
+    Answer       *answer
+){
+    const gchar *kind = a->stamp->kind;
+    g_autoptr(JsonObject) o = parse_object(a->body);
+    g_autofree gchar *alias = g_strdup(peer->alias);
+    PeerState *ps = state_of(self, alias);
+
+    answer_set(answer, 200, NULL);
+    if (ps != NULL)
+        ps->last_seen = now_s();
+    if (g_strcmp0(kind, "roster") == 0) {
+        if (g_strcmp0(peer->status, "revoked") != 0)
+            store_roster(self, ps, o);
+        return;
+    }
+    audit(self, "in", alias, kind, "ok", "push");
+    if (g_strcmp0(kind, "message") == 0 || g_strcmp0(kind, "delivery") == 0
+        || g_strcmp0(kind, "task") == 0 || g_strcmp0(kind, "task.state") == 0
+        || g_strcmp0(kind, "task.cancel") == 0 || g_str_has_prefix(kind, "room.")) {
+        if (o == NULL || g_strcmp0(peer->status, "active") != 0)
+            return;
+        if (g_strcmp0(kind, "delivery") == 0)
+            receive_delivery(self, peer, o);
+        else if (g_strcmp0(kind, "task") == 0)
+            receive_task(self, peer, ps, o, NULL);
+        else if (g_strcmp0(kind, "task.state") == 0)
+            receive_task_state(self, peer, o);
+        else if (g_strcmp0(kind, "task.cancel") == 0)
+            receive_task_cancel(self, peer, o);
+        else if (g_str_has_prefix(kind, "room."))
+            receive_room(self, peer, kind, o, NULL);
+        else
+            receive_message(self, peer, ps, o, NULL);
+        return;
+    }
+    /*
+     * The link's own life: a fleet that cannot dial us says it revoked
+     * us, or rotated its key, the same way.  These used to fall through
+     * to the audit line alone and change nothing.
+     */
+    if (g_strcmp0(peer->status, "revoked") == 0)
+        return;
+    if (g_strcmp0(kind, "revoke") == 0) {
+        apply_revoke(self, peer);
+    } else if (g_strcmp0(kind, "rotate") == 0) {
+        Answer ignored = { 0 };
+
+        if (o != NULL)
+            receive_rotate(self, peer, a->stamp->key_index, o, &ignored);
+        if (ignored.status != 200)
+            g_warning("federation: %s pushed a key rotation that was refused: %s",
+                      alias, ignored.body != NULL ? ignored.body : "(no reason)");
+        g_free(ignored.body);
+        g_free(ignored.peer_alias);
+    }
+}
+
+/* A push the link has checked and opened: the same way in as a request. */
 static void
 on_link_push(
     ClawtFedLink *link,
@@ -3171,79 +3711,21 @@ on_link_push(
     gpointer      user_data
 ){
     PeerState *ps = user_data;
+    FedArrival *a;
 
     (void)link;
-    ps->last_seen = now_s();
-    if (g_strcmp0(kind, "roster") == 0) {
-        g_autoptr(JsonObject) o = parse_object(body);
-        store_roster(ps->daemon, ps, o);
-        return;
-    }
-    /*
-     * A fleet that cannot dial us pushes its messages down the link we
-     * keep to it; the link checked the stamp as it checks every push.  It
-     * hears what became of one by a "delivery" request on that link.
-     */
-    if (g_strcmp0(kind, "message") == 0 || g_strcmp0(kind, "delivery") == 0
-        || g_strcmp0(kind, "task") == 0 || g_strcmp0(kind, "task.state") == 0
-        || g_strcmp0(kind, "task.cancel") == 0 || g_str_has_prefix(kind, "room.")) {
-        g_autoptr(JsonObject) o = parse_object(body);
-        ClawtFedPeer *peer = clawt_fed_registry_get(ps->daemon->fed_registry, ps->alias);
-
-        audit(ps->daemon, "in", ps->alias, kind, "ok", "push");
-        if (o == NULL || peer == NULL || g_strcmp0(peer->status, "active") != 0)
-            return;
-        if (g_strcmp0(kind, "delivery") == 0)
-            receive_delivery(ps->daemon, peer, o);
-        else if (g_strcmp0(kind, "task") == 0)
-            receive_task(ps->daemon, peer, ps, o, NULL);
-        else if (g_strcmp0(kind, "task.state") == 0)
-            receive_task_state(ps->daemon, peer, o);
-        else if (g_strcmp0(kind, "task.cancel") == 0)
-            receive_task_cancel(ps->daemon, peer, o);
-        else if (g_str_has_prefix(kind, "room."))
-            receive_room(ps->daemon, peer, kind, o, NULL);
-        else
-            receive_message(ps->daemon, peer, ps, o, NULL);
-        return;
-    }
-    /*
-     * The link's own life: a fleet that cannot dial us says it revoked
-     * us, or rotated its key, the same way.  These used to fall through
-     * to the audit line below and change nothing.
-     */
-    if (g_strcmp0(kind, "revoke") == 0 || g_strcmp0(kind, "rotate") == 0) {
-        ClawtDaemon *daemon = ps->daemon;
-        ClawtFedPeer *peer = clawt_fed_registry_get(daemon->fed_registry, ps->alias);
-        g_autofree gchar *alias = g_strdup(ps->alias);
-
-        audit(daemon, "in", alias, kind, "ok", "push");
-        if (peer == NULL || g_strcmp0(peer->status, "revoked") == 0)
-            return;
-        if (g_strcmp0(kind, "revoke") == 0) {
-            /* refresh_links() drops this link, and ps with it: nothing after */
-            apply_revoke(daemon, peer);
-        } else {
-            g_autoptr(JsonObject) o = parse_object(body);
-            Answer ignored = { 0 };
-
-            if (o != NULL)
-                receive_rotate(daemon, peer, ps->push_key_index, o, &ignored);
-            if (ignored.status != 200)
-                g_warning("federation: %s pushed a key rotation that was refused: %s",
-                          alias, ignored.body != NULL ? ignored.body : "(no reason)");
-            g_free(ignored.body);
-            g_free(ignored.peer_alias);
-        }
-        return;
-    }
-    audit(ps->daemon, "in", ps->alias, kind, "ok", "push");
+    (void)kind;
+    g_return_if_fail(ps->push_stamp != NULL);
+    a = fed_arrival_new(ps->daemon, FED_DOOR_PUSH, ps->push_stamp, body, "");
+    /* refresh_links() may drop this link, and ps with it: nothing after */
+    receive(ps->daemon, a);
 }
 
 /*
- * A push the link has checked, judged as receive() judges a request: the
- * replay guard and its record (VENTURE #790), and the key that signed it
- * kept for a pushed rotation (VENTURE #754).
+ * Keeps the stamp of the push the link is about to hand on, which its
+ * "push" signal does not carry.  The push itself is judged by receive(),
+ * as every other envelope is: the replay guard and its record (VENTURE
+ * #790).
  */
 static gboolean
 admit_push(
@@ -3254,11 +3736,8 @@ admit_push(
     PeerState *ps = user_data;
 
     (void)link;
-    if (!admit_nonce(ps->daemon, stamp, now_s())) {
-        audit(ps->daemon, "in", ps->alias, stamp->kind, "refused", "replayed push");
-        return FALSE;
-    }
-    ps->push_key_index = stamp->key_index;
+    clawt_fed_stamp_free(ps->push_stamp);
+    ps->push_stamp = clawt_fed_stamp_copy(stamp);
     return TRUE;
 }
 
@@ -3565,7 +4044,7 @@ on_tick(
     if (++ticks % 3600 == 1) {
         if (clawt_fed_registry_prune_invites(self->fed_registry, now) > 0)
             save_registry(self);
-        audit_prune(self);
+        log_prune(self);
     }
     return G_SOURCE_CONTINUE;
 }
@@ -3660,6 +4139,49 @@ import_legacy(
     g_free(legacy_read(self, "nonces"));
 }
 
+/* The nonces @store recorded, back in the guard. */
+static void
+remember_nonces(
+    ClawtDaemon   *self,
+    ClawtFedStore *store
+){
+    gint64 now = now_s();
+    g_autoptr(JsonArray) seen = clawt_fed_store_nonces(store, now - (gint64)fed_skew(self) * 2);
+    guint k;
+
+    for (k = 0; k < json_array_get_length(seen); k++) {
+        JsonObject *n = json_array_get_object_element(seen, k);
+        clawt_fed_replay_guard_admit(self->fed_guard, obj_str(n, "fleet"), obj_str(n, "nonce"),
+                                     json_object_get_int_member_with_default(n, "time", 0), now);
+    }
+}
+
+/*
+ * log.db (VENTURE #938): the nonces and the audit, which federation.db
+ * held until then.  Read here, before anything is served; from
+ * clawt_fed_log_new() on it is its own thread's.
+ */
+static void
+open_log(
+    ClawtDaemon *self
+){
+    g_autofree gchar *path = state_path(self, "log.db");
+    g_autofree gchar *old = state_path(self, "federation.db");
+    g_autoptr(ClawtFedStore) store = NULL;
+    g_autoptr(GError) error = NULL;
+
+    store = clawt_fed_store_open(path, &error);
+    if (store == NULL) {
+        g_warning("federation: %s: %s; nonces and the audit are kept in memory only", path,
+                  error->message);
+        return;
+    }
+    remember_nonces(self, store);
+    if (self->fed_store != NULL && !clawt_fed_store_audit_adopt(store, old, &error))
+        g_warning("federation: %s; the next start tries again", error->message);
+    self->fed_log = clawt_fed_log_new(store, self->main_context);
+}
+
 void
 clawt_daemon_federation_setup(
     ClawtDaemon *self
@@ -3740,7 +4262,7 @@ clawt_daemon_federation_setup(
 
         self->fed_store = clawt_fed_store_open(db, &error);
         if (self->fed_store == NULL) {
-            g_warning("federation: %s: %s; the outbox, holds and audit are kept in memory only",
+            g_warning("federation: %s: %s; the outbox and holds are kept in memory only",
                       db, error->message);
             g_clear_error(&error);
         }
@@ -3748,19 +4270,14 @@ clawt_daemon_federation_setup(
     nonces = state_path(self, "nonces");
     clawt_fed_replay_guard_load(self->fed_guard, nonces, now_s());
     if (self->fed_store != NULL) {
-        g_autoptr(JsonArray) seen = NULL;
-        gint64 now = now_s();
-        guint skew = fed_skew(self);
-        guint k;
-
         import_legacy(self);
-        seen = clawt_fed_store_nonces(self->fed_store, now - (gint64)skew * 2);
-        for (k = 0; k < json_array_get_length(seen); k++) {
-            JsonObject *n = json_array_get_object_element(seen, k);
-            clawt_fed_replay_guard_admit(self->fed_guard, obj_str(n, "fleet"), obj_str(n, "nonce"),
-                                         json_object_get_int_member_with_default(n, "time", 0), now);
-        }
+        /* What a release before log.db recorded, until it is too old to replay. */
+        remember_nonces(self, self->fed_store);
     }
+    open_log(self);
+    self->fed_arrivals = g_queue_new();
+    self->fed_audit_reads = g_queue_new();
+    self->fed_closing = FALSE;
     self->fed_links = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                             (GDestroyNotify)peer_state_free);
     self->fed_audit = g_queue_new();
@@ -3849,9 +4366,35 @@ clawt_daemon_federation_setup(
 }
 
 void
+clawt_daemon_federation_quiesce(
+    ClawtDaemon *self
+){
+    FedArrival *a;
+    ClawtIpcPending *read;
+
+    if (self->fed_arrivals == NULL || self->fed_closing)
+        return;
+    /*
+     * From here on the log's answers find nothing waiting.  A nonce
+     * written after all is of an envelope that was refused, which costs
+     * its sender one more try, with another nonce.
+     */
+    self->fed_closing = TRUE;
+    while ((a = g_queue_pop_head(self->fed_arrivals)) != NULL)
+        refuse_arrival(self, a, "this fleet's daemon is stopping");
+    while ((read = g_queue_pop_head(self->fed_audit_reads)) != NULL)
+        clawt_ipc_pending_respond(read, clawt_ipc_error_new(
+            clawt_ipc_pending_get_request(read), CLAWT_ERROR_NOT_CONNECTED,
+            "the daemon is stopping"));
+}
+
+void
 clawt_daemon_federation_teardown(
     ClawtDaemon *self
 ){
+    clawt_daemon_federation_quiesce(self);
+    if (self->fed_log != NULL)
+        clawt_fed_log_close(g_steal_pointer(&self->fed_log), FED_LOG_CLOSE_MS);
     if (self->fed_tick != NULL) {
         g_source_destroy(self->fed_tick);
         g_clear_pointer(&self->fed_tick, g_source_unref);
@@ -3873,6 +4416,8 @@ clawt_daemon_federation_teardown(
     }
     g_clear_pointer(&self->fed_roster_snapshot, g_ptr_array_unref);
 
+    g_clear_pointer(&self->fed_arrivals, g_queue_free);
+    g_clear_pointer(&self->fed_audit_reads, g_queue_free);
     g_clear_pointer(&self->fed_links, g_hash_table_unref);
     g_clear_pointer(&self->fed_outbox, g_ptr_array_unref);
     g_clear_pointer(&self->fed_holds, g_hash_table_unref);
@@ -8714,6 +9259,34 @@ handle_peer_ping(
 }
 
 static JsonNode *
+audit_reply(
+    JsonNode  *request,
+    JsonArray *entries
+){
+    JsonObject *o = json_object_new();
+
+    json_object_set_array_member(o, "entries", entries);
+    return reply_object(request, o);
+}
+
+static void
+on_audit_listed(
+    JsonArray *entries,
+    gpointer   user_data
+){
+    ClawtDaemon *self = user_data;
+    ClawtIpcPending *pending;
+
+    if (self->fed_closing) {
+        json_array_unref(entries);
+        return;
+    }
+    pending = g_queue_pop_head(self->fed_audit_reads);
+    clawt_ipc_pending_respond(pending,
+                              audit_reply(clawt_ipc_pending_get_request(pending), entries));
+}
+
+static JsonNode *
 handle_audit(
     ClawtDaemon *self,
     JsonNode    *request,
@@ -8721,26 +9294,36 @@ handle_audit(
 ){
     const gchar *alias = clawt_ipc_payload_string(payload, "alias");
     gint64 limit = clawt_ipc_payload_int(payload, "limit", 100);
-    JsonObject *o = json_object_new();
-    JsonArray *a = json_array_new();
+    guint rows = (guint)CLAMP(limit, 1, 10000);
+    JsonArray *a;
     GList *l;
     gint64 n = 0;
 
-    /* Newest first, from federation.db; the ring when there is no store. */
-    if (self->fed_store != NULL) {
-        json_array_unref(a);
-        a = clawt_fed_store_audit_list(self->fed_store, alias, (guint)CLAMP(limit, 1, 10000));
-    } else {
-        for (l = self->fed_audit->tail; l != NULL && n < limit; l = l->prev) {
-            JsonObject *row = l->data;
-            if (alias != NULL && g_strcmp0(obj_str(row, "peer"), alias) != 0)
-                continue;
-            json_array_add_object_element(a, json_object_ref(row));
-            n++;
-        }
+    /*
+     * Newest first, from log.db, read on its thread behind what it has
+     * still to write; the ring when there is no log.
+     */
+    if (self->fed_log != NULL && !self->fed_closing) {
+        if (!clawt_ipc_server_can_defer(self->ipc_server))
+            return audit_reply(request, clawt_fed_log_audit_list_wait(self->fed_log, alias, rows));
+        if (g_queue_get_length(self->fed_audit_reads) >= FED_AUDIT_READS_MAX)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_LOOP_LIMIT,
+                                       "the audit is already being read for many requests; "
+                                       "try again when they are answered");
+        g_queue_push_tail(self->fed_audit_reads,
+                          clawt_ipc_server_defer(self->ipc_server, request));
+        clawt_fed_log_audit_list(self->fed_log, alias, rows, on_audit_listed, self);
+        return NULL;
     }
-    json_object_set_array_member(o, "entries", a);
-    return reply_object(request, o);
+    a = json_array_new();
+    for (l = self->fed_audit->tail; l != NULL && n < limit; l = l->prev) {
+        JsonObject *row = l->data;
+        if (alias != NULL && g_strcmp0(obj_str(row, "peer"), alias) != 0)
+            continue;
+        json_array_add_object_element(a, json_object_ref(row));
+        n++;
+    }
+    return audit_reply(request, a);
 }
 
 /*
