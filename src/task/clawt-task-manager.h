@@ -169,6 +169,26 @@ GPtrArray *clawt_task_manager_list_children(ClawtTaskManager *self,
                                             const gchar      *task_id);
 
 /**
+ * clawt_task_manager_get_checkout_task:
+ * @self: a #ClawtTaskManager
+ * @origin: (nullable): the agent that handed the work out
+ * @assignee: (nullable): the agent doing it
+ *
+ * The task whose own room takes what @origin says to @assignee without
+ * naming one (VENTURE #920): work @origin gave @assignee, with a checkout
+ * and a room of its own, that has been started and not ended -- running,
+ * or waiting on somebody its assignee named.  Said in the direct room the
+ * two share it would start a second session on the same checkout.  With
+ * several, the one started last.
+ *
+ * Returns: (transfer none) (nullable): the task, or %NULL when what
+ *   @origin says goes where it was sent
+ */
+ClawtTask *clawt_task_manager_get_checkout_task(ClawtTaskManager *self,
+                                                const gchar      *origin,
+                                                const gchar      *assignee);
+
+/**
  * clawt_task_manager_best_of_set:
  * @self: a #ClawtTaskManager
  * @task_id: a task id

@@ -1084,6 +1084,42 @@ clawt_task_manager_list_involving(ClawtTaskManager *self,
     return list_filtered(self, NULL, agent_id, include_finished);
 }
 
+ClawtTask *
+clawt_task_manager_get_checkout_task(ClawtTaskManager *self,
+                                     const gchar      *origin,
+                                     const gchar      *assignee)
+{
+    ClawtTask *found = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
+
+    if (origin == NULL || assignee == NULL ||
+        g_strcmp0(origin, assignee) == 0)
+        return NULL;
+
+    /* Newest first, so a tie on the start time goes to the newer task. */
+    for (i = self->order->len; i > 0; i--) {
+        ClawtTask *task = g_hash_table_lookup(
+            self->tasks, g_ptr_array_index(self->order, i - 1));
+
+        if (task == NULL ||
+            (clawt_task_get_state(task) != CLAWT_TASK_RUNNING &&
+             !is_waiting(task)) ||
+            clawt_task_get_checkout_path(task) == NULL ||
+            clawt_task_get_thread_room(task) == NULL ||
+            g_strcmp0(clawt_task_get_assignee(task), assignee) != 0 ||
+            g_strcmp0(clawt_task_get_origin(task), origin) != 0)
+            continue;
+
+        if (found == NULL || clawt_task_get_started_at(task) >
+                                 clawt_task_get_started_at(found))
+            found = task;
+    }
+
+    return found;
+}
+
 gboolean
 clawt_task_manager_start(ClawtTaskManager *self, const gchar *task_id)
 {

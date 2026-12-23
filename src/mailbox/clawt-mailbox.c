@@ -2855,6 +2855,44 @@ clawt_mailbox_unlease(ClawtMailbox *self, const gchar *id, GError **error)
 }
 
 gboolean
+clawt_mailbox_move_item(ClawtMailbox  *self,
+                        const gchar   *id,
+                        const gchar   *room,
+                        const gchar   *task_id,
+                        GError       **error)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+    g_return_val_if_fail(room != NULL, FALSE);
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE items SET room = ?, task_id = ?"
+            " WHERE id = ? AND state = ?",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "moving a message");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, task_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, CLAWT_MAILBOX_PENDING);
+
+    if (!step_write(self, stmt, "moving a message", error))
+        return FALSE;
+
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not waiting, so it cannot be moved", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
 clawt_mailbox_drop(ClawtMailbox  *self,
                    const gchar   *id,
                    const gchar   *reason,

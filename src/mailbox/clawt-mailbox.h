@@ -219,6 +219,27 @@ gboolean clawt_mailbox_nack(ClawtMailbox  *self,
                             GError       **error);
 
 /**
+ * clawt_mailbox_move_item:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @room: the room it is to be delivered in
+ * @task_id: (nullable): the task it is about
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Changes which conversation a waiting item is delivered in.  Written to
+ * the queue rather than to a copy, so the turn it starts, a restart that
+ * reruns that turn and a merge all see the same room.  Its place in the
+ * queue does not change.
+ *
+ * Returns: %TRUE if the item was waiting and has been moved
+ */
+gboolean clawt_mailbox_move_item(ClawtMailbox  *self,
+                                 const gchar   *id,
+                                 const gchar   *room,
+                                 const gchar   *task_id,
+                                 GError       **error);
+
+/**
  * clawt_mailbox_unlease:
  * @self: a #ClawtMailbox
  * @id: the item's id

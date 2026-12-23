@@ -8971,6 +8971,43 @@ open_tasks_between(ClawtMcpTools *self, const gchar *origin,
 }
 
 /*
+ * Where @from reaches the session working on @task, which its assignee
+ * @target has: a target for dispatch_delivery(), or NULL when nobody is
+ * on it and it has no room of its own.
+ *
+ * The room of the turn that is running on it, the task's own room first;
+ * the task's room when no turn is, since the next turn there is the
+ * task's.  A turn in a room @from is not in cannot be reached.  This said
+ * "to the session working on" the task whatever was true, and queued the
+ * note into the direct room beside a session that was not there (VENTURE
+ * #920).
+ */
+static const gchar *
+task_session_target(ClawtMcpTools *self, ClawtTask *task, const gchar *from,
+                    const gchar *target)
+{
+    const gchar *task_id = clawt_task_get_id(task);
+    const gchar *thread = clawt_task_get_thread_room(task);
+    ClawtAgent *assignee = clawt_agent_manager_get(self->agents, target);
+    g_autofree gchar *direct = clawt_room_manager_direct_id(from, target);
+
+    if (thread != NULL && (self->room_manager == NULL ||
+                           clawt_room_manager_get(self->room_manager,
+                                                  thread) == NULL))
+        thread = NULL;
+
+    if (assignee != NULL &&
+        (thread == NULL ||
+         g_strcmp0(clawt_agent_get_running_task_id_in(assignee, thread),
+                   task_id) != 0) &&
+        g_strcmp0(clawt_agent_get_running_task_id_in(assignee, direct),
+                  task_id) == 0)
+        return target;
+
+    return thread;
+}
+
+/*
  * A message to a Grok bot.  The dispatch answers once: a refusal before
  * the worker runs arrives before this returns, and a job that was sent
  * answers later.  The reply struct is on the heap because that later
@@ -9163,6 +9200,7 @@ tool_message_agent(ClawtMcpTools *self,
                    gboolean      *is_error)
 {
     ClawtTask *about = NULL;
+    const gchar *where = NULL;   /* where @about's session is reached */
     g_autofree gchar *unrouted = NULL;
     const gchar *target = argument_string(arguments, "agent_id");
     const gchar *body = argument_string(arguments, "body");
@@ -9268,7 +9306,9 @@ tool_message_agent(ClawtMcpTools *self,
      * delegator to its assignee goes where a task comment goes (the
      * task's room when it has one, carrying the task id), when the task
      * is named or is the only open one between them.  With several and
-     * none named it goes as before, and the reply says so.
+     * none named it goes as before, and the reply says so.  A named task
+     * with no session to reach is refused; one only guessed at is not,
+     * and the message is an ordinary one.
      */
     {
         const gchar *named = argument_string(arguments, "task_id");
@@ -9287,16 +9327,36 @@ tool_message_agent(ClawtMcpTools *self,
                                        named, target);
             }
             about = task;
+            where = task_session_target(self, task, agent_id, target);
+            if (where == NULL) {
+                *is_error = TRUE;
+                return g_strdup_printf(
+                    "Nothing was sent: %s has no turn running on task %s "
+                    "that you can reach, and the task has no room of its "
+                    "own. Send it without task_id to put it in your direct "
+                    "conversation with %s.", target, named, target);
+            }
         } else if (open != NULL && open->len == 1) {
             about = g_ptr_array_index(open, 0);
+            where = task_session_target(self, about, agent_id, target);
+            if (where == NULL)
+                about = NULL;
         } else if (open != NULL && open->len > 1) {
             g_autoptr(GString) ids = g_string_new(NULL);
+            ClawtTask *takes = clawt_task_manager_get_checkout_task(
+                self->tasks, agent_id, target);
             guint k;
 
             for (k = 0; k < open->len; k++)
                 g_string_append_printf(ids, "%s%s", k > 0 ? ", " : "",
                     clawt_task_get_id(g_ptr_array_index(open, k)));
-            unrouted = g_strdup_printf(
+            /* The router moves it there: move_to_task_rooms(). */
+            unrouted = (takes != NULL && !consult) ? g_strdup_printf(
+                " You have %u open tasks with %s (%s) and named none, so it "
+                "goes to the session doing %s, the last one started in a "
+                "checkout. To reach another, send again with task_id.",
+                open->len, target, ids->str, clawt_task_get_id(takes))
+                : g_strdup_printf(
                 " It went to your direct conversation with %s, not to a "
                 "task's session: you have %u open tasks with them (%s). To "
                 "reach the session doing one, send again with task_id, or "
@@ -9305,12 +9365,6 @@ tool_message_agent(ClawtMcpTools *self,
     }
 
     if (about != NULL) {
-        const gchar *thread = clawt_task_get_thread_room(about);
-        const gchar *where = (thread != NULL && self->room_manager != NULL &&
-                              clawt_room_manager_get(self->room_manager,
-                                                     thread) != NULL)
-                             ? thread : target;
-
         if (!dispatch_delivery(self, agent_id, where, body,
                            clawt_task_get_id(about),
                            outbound_depth(self, agent_id, turn_room),

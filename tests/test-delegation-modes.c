@@ -1775,6 +1775,63 @@ test_daemon_a_note_reaches_the_live_turn(void)
 }
 
 /*
+ * Two open tasks and none named: the message goes to the session of the
+ * one with a checkout, and the reply says which, rather than claiming
+ * the direct conversation.  And one open task with no session to reach,
+ * not named, is an ordinary message, not a refusal.
+ */
+static void
+test_daemon_an_unnamed_note_says_where_it_goes(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *first;
+	ClawtTask *second;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtMailboxItem) plain = NULL;
+	g_autoptr(GPtrArray) open = NULL;
+	g_autofree gchar *ordinary = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *expected = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+
+	second = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"check the backups\"}");
+	ordinary = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"hello\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(strstr(ordinary, clawt_task_get_id(second)));
+	plain = newest_for(&fixture, "beta");
+	g_assert_cmpstr(clawt_mailbox_item_get_body(plain), ==, "hello");
+	g_assert_null(clawt_mailbox_item_get_task_id(plain));
+
+	delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	open = clawt_task_manager_list(clawt_daemon_get_tasks(fixture.daemon),
+	                               "beta", FALSE);
+	g_assert_cmpuint(open->len, ==, 2);
+	first = g_ptr_array_index(open, 0);   /* newest first */
+	g_assert_nonnull(clawt_task_get_thread_room(first));
+	clawt_task_set_checkout(first, "/src/proj", fixture.dir, "guests", "main",
+	                        CLAWT_CHECKOUT_WORKTREE);
+	clawt_task_manager_start(clawt_daemon_get_tasks(fixture.daemon),
+	                         clawt_task_get_id(first));
+
+	reply = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"the second option\"}",
+		&is_error);
+	g_assert_false(is_error);
+	expected = g_strdup_printf("goes to the session doing %s",
+	                           clawt_task_get_id(first));
+	g_assert_nonnull(strstr(reply, expected));
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(second)));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * No turn is working on a task without a room of its own: a note naming
  * it has no session to reach, so it is refused rather than queued into
  * the direct conversation under a reply that says otherwise.
@@ -2470,6 +2527,8 @@ main(int argc, char **argv)
 	                test_daemon_a_note_reaches_the_live_turn);
 	g_test_add_func("/delegation-modes/daemon/a-note-with-no-session-is-refused",
 	                test_daemon_a_note_with_no_task_session_is_refused);
+	g_test_add_func("/delegation-modes/daemon/an-unnamed-note-says-where-it-goes",
+	                test_daemon_an_unnamed_note_says_where_it_goes);
 	g_test_add_func("/delegation-modes/daemon/another-turn-keeps-the-task",
 	                test_daemon_another_turn_ending_keeps_the_task);
 	g_test_add_func("/delegation-modes/daemon/only-the-tasks-room-settles-it",

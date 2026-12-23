@@ -139,14 +139,18 @@ Tested by =/task-scope/task-id-only-in-a-task-turn=, =/task-scope/background-job
 
 ~clawtilla_message_agent~ from a task's delegator to its assignee goes to the session doing the task (VENTURE #217): into the task's own room when it has one (=thread: new=), carrying the task id, as a task comment does.  Before, it went to the pair's direct conversation -- a different session from the one running the task -- so a correction, a change of scope or a stop never reached the work, and the idle session could only answer "wrong session".
 
-- Named: the call's ~task_id~ is an open task the caller gave the target.  Anything else is refused.
-- Inferred: no ~task_id~, and the caller has exactly one open (pending or running) task with the target.
-- Several open and none named: the message goes to the direct conversation as before, and the reply lists the open task ids and says to send again with ~task_id~ or to comment on the task.
+- Which session: the room of the turn that is running on the task -- its own room first, else the pair's direct room when the assignee's turn on it runs there -- and the task's own room when no turn is running.
+- Named: the call's ~task_id~ is an open task the caller gave the target.  Anything else is refused.  So is a task that has no room of its own and no turn running on it (VENTURE #920): there is no session to reach, nothing is sent, and the refusal says to send without ~task_id~.  Until then the note was queued into the direct conversation under a reply that said it had gone to the session working on the task.
+- Inferred: no ~task_id~, and the caller has exactly one open (pending or running) task with the target.  With no session to reach, it is an ordinary message to the direct conversation.
+- Several open and none named: the message goes to the direct conversation, and the reply lists the open task ids and says to send again with ~task_id~ or to comment on the task -- unless one of them is being worked on in a checkout, which then takes it ([[#checkout-one-session][next section]]), and the reply says which.
 - A message from anybody but the delegator is routed as before -- to the direct conversation -- but not while the assignee is working in a checkout: see below.
 
-Tested by =/delegation-modes/daemon/a-note-reaches-the-task=.
+Tested by =/delegation-modes/daemon/a-note-reaches-the-task=, =/delegation-modes/daemon/a-note-reaches-the-live-turn=, =/delegation-modes/daemon/a-note-with-no-session-is-refused= and =/delegation-modes/daemon/an-unnamed-note-says-where-it-goes=.
 
 ** A turn in a checkout is not run twice
+:PROPERTIES:
+:CUSTOM_ID: checkout-one-session
+:END:
 
 A worker's direct conversations are sessions of their own (~sender-room~, [[file:orchestration.org][orchestration.org]]), so a third agent's message used to start a second turn of the assignee beside the one doing its task -- two turns editing one checkout.  While the agent is typing in a running task's own room and that task has a checkout, the router holds back every mailbox item that carries no task id and is for a room the turn is not in.  It stays in the durable mailbox, and the drain at the end of that turn hands it over, most urgent first, as for an agent in ~agent~ mode.  A checkout left running after its turn -- the task kept open, or simply not finished -- does not hold a later turn in another room: busy alone does not say which room the turn is in.
 
@@ -155,7 +159,13 @@ A worker's direct conversations are sessions of their own (~sender-room~, [[file
 - A task without a checkout holds nothing back: the worker's conversations run side by side as before.
 - The other direction is not held: a task's own item reaches its room while a turn in another room runs.
 
-Tested by =/peer-reply/a-third-party-waits-for-a-checkout-turn=, =/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout= and =/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running=.
+*The delegator's words go to the task's room (VENTURE #920).*  Holding covers only the time the task's turn is running.  An assignee that asked its delegator something and ended its turn left the task ~running~ with nobody in its room, and the answer, sent to the direct room the two share, started a second session on the same checkout; one session then committed the other's unstaged edits.  So before it hands anything over, the router moves what a task's delegator said in that direct room into the task's own room, with the task's id: for work with a checkout and a room of its own that is ~running~, or ~blocked~ on somebody its assignee named.  With several such tasks and none named, the one started last takes it.
+
+- It is moved, not held, so nothing has to release it: with no turn running it starts the task's next turn, and with one running it is an ordinary message for that room.  A result, which waits for a running turn in its room as always, goes out when that turn ends.
+- The move is written to the mailbox row (=clawt_mailbox_move_item()=), so a restart that reruns the turn uses the same room.  The transcript keeps the message in the conversation it was said in.
+- Not moved: a third party's or the operator's message, a consultation (it cannot touch the checkout), a message about another task, a message that names the task while the assignee's turn on it runs in the direct room, anything once the task is in ~review~ or ended, and anything for an agent in ~agent~ mode, which has one session anyway.
+
+Tested by =/peer-reply/a-third-party-waits-for-a-checkout-turn=, =/peer-reply/a-third-party-goes-on-beside-a-task-without-a-checkout=, =/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running=, =/peer-reply/the-delegators-direct-answer-opens-no-second-session-on-a-checkout=, =/peer-reply/a-delegators-message-is-moved-not-held=, =/peer-reply/who-keeps-the-direct-room-beside-a-checkout= and =/peer-reply/which-checkout-task-takes-a-message=.
 
 ** Incidents are kept with them
 
