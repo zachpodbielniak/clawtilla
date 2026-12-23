@@ -1783,6 +1783,9 @@ supervisor down with the command.
 
 Otherwise it calls ~prctl~ 36 (~PR_SET_CHILD_SUBREAPER~) and walks
 ~/proc~ by parent (PPid in ~/proc/PID/status~, not ~/proc/PID/stat~).
+The scan sees every process on the machine, so one it is looking at can
+exit at any moment: a process gone before or while its file is read is
+skipped, and the command's own status still comes back.
 TERM, then SIGKILL, repeated until two scans in a row see an empty
 subtree, bounded by 1.2 seconds and 30 passes.  A fork after that
 second empty scan escapes: the supervisor exits and does not look

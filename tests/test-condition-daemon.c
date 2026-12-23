@@ -2449,6 +2449,170 @@ test_fallback_keeps_a_background_helper_status(void)
 }
 
 /*
+ * Python put into the supervisor's own program after its imports, so a
+ * test meets on purpose what a busy machine meets by chance.  No quote
+ * character of the shell's may appear in either.
+ *
+ * No child cgroup: with one, cgroup.kill has taken every helper before
+ * the scan of /proc looks, and which of the two runs depends on where
+ * the suite was started.
+ */
+static const gchar *const NO_CGROUP_PRELUDE =
+	"def refuse_mkdir(path, *args):\n"
+	"    raise PermissionError(1, \"refused by the test\", path)\n"
+	"os.mkdir = refuse_mkdir\n";
+
+/*
+ * The first open() of a /proc/PID/status is answered with the file of a
+ * process that was open when it was killed and reaped, so the read that
+ * follows is the kernel's own ESRCH (VENTURE #928).  Every later open()
+ * is the real one.
+ */
+static const gchar *const VANISH_PRELUDE =
+	"import builtins, re\n"
+	"real_open = builtins.open\n"
+	"vanished = []\n"
+	"def open(path, *args, **named):\n"
+	"    if vanished or not re.match(\"/proc/[0-9]+/status$\", str(path)):\n"
+	"        return real_open(path, *args, **named)\n"
+	"    victim = os.fork()\n"
+	"    if victim == 0:\n"
+	"        signal.pause()\n"
+	"        os._exit(0)\n"
+	"    vanished.append(victim)\n"
+	"    handle = real_open(\"/proc/%d/status\" % victim, *args, **named)\n"
+	"    os.kill(victim, signal.SIGKILL)\n"
+	"    os.waitpid(victim, 0)\n"
+	"    return handle\n";
+
+/*
+ * Runs @command (a bash command line) under the supervisor's /proc scan
+ * with @prelude in its program.  FALSE when the test was skipped.
+ */
+static gboolean
+run_patched_scan(
+	const gchar  *prelude,
+	const gchar  *command,
+	gint         *exit_status,
+	gchar       **stderr_text
+){
+	static const gchar *const IMPORTS =
+		"import ctypes, os, signal, sys, time\n";
+	const gchar *script = clawt_condition_reap_script();
+	const gchar *after = strstr(script, IMPORTS);
+	g_autofree gchar *patched = NULL;
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) env = NULL;
+	const gchar *argv[8];
+	gint status = 0;
+
+	if (!have_program("python3")) {
+		g_test_skip("python3 is not installed here");
+		return FALSE;
+	}
+
+	g_assert_nonnull(after);
+	after += strlen(IMPORTS);
+	patched = g_strdup_printf("%.*s%s%s%s", (gint)(after - script), script,
+	                          NO_CGROUP_PRELUDE, prelude, after);
+
+	argv[0] = "/usr/bin/bash";
+	argv[1] = "-c";
+	argv[2] = patched;
+	argv[3] = "bash";
+	argv[4] = "bash";
+	argv[5] = "-c";
+	argv[6] = command;
+	argv[7] = NULL;
+
+	/* A strict locale, as a computer's own usually is. */
+	env = g_environ_setenv(g_get_environ(), "LC_ALL", "C.UTF-8", TRUE);
+
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, env, 0,
+	                           supervisor_block_unshare, NULL, NULL,
+	                           stderr_text, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(WIFEXITED(status));
+
+	if (WEXITSTATUS(status) == 96) {
+		g_test_skip("seccomp filter could not be installed");
+		return FALSE;
+	}
+
+	*exit_status = WEXITSTATUS(status);
+	return TRUE;
+}
+
+/*
+ * A process that exits between the scan's open and its read is skipped:
+ * the command's own status comes back, and the helper it left running is
+ * still found and killed.  The traceback this used to end in exited 1
+ * and left the helper.
+ */
+static void
+test_fallback_skips_a_process_that_vanishes(void)
+{
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *command = NULL;
+	g_autofree gchar *stderr_text = NULL;
+	gint status = -1;
+	gboolean alive;
+
+	marker = g_strdup_printf("clawt28z%06u",
+	                         (guint)g_random_int_range(0, 999999));
+	command = g_strdup_printf(
+		"bash -c \"sleep 60; : %s\" >/dev/null 2>&1 & exit 3", marker);
+
+	if (!run_patched_scan(VANISH_PRELUDE, command, &status, &stderr_text))
+		return;
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	g_assert_cmpstr(stderr_text, ==, "");
+	g_assert_cmpint(status, ==, 3);
+	g_assert_false(alive);
+}
+
+/*
+ * A process may put any bytes in its own name, and the name is the first
+ * line of the file the scan reads.  One that is not UTF-8 is not a
+ * reason to lose the command's status either.
+ */
+static void
+test_fallback_reads_a_name_that_is_not_utf8(void)
+{
+	g_autofree gchar *marker = NULL;
+	g_autofree gchar *command = NULL;
+	g_autofree gchar *stderr_text = NULL;
+	gint status = -1;
+	gboolean alive;
+
+	marker = g_strdup_printf("clawt29z%06u",
+	                         (guint)g_random_int_range(0, 999999));
+
+	/* The helper has renamed itself before the command exits. */
+	command = g_strdup_printf(
+		"exec 3< <(printf \"\\377\\376\" > /proc/$BASHPID/comm; echo ok; "
+		"bash -c \"sleep 60; : %s\" & wait); read -r -u 3 line; exit 3",
+		marker);
+
+	if (!run_patched_scan("", command, &status, &stderr_text))
+		return;
+
+	alive = process_with(marker);
+
+	if (alive)
+		kill_marked(marker);
+
+	g_assert_cmpstr(stderr_text, ==, "");
+	g_assert_cmpint(status, ==, 3);
+	g_assert_false(alive);
+}
+
+/*
  * unshare refused, and prctl(PR_SET_CHILD_SUBREAPER) refused.  The
  * option is the first argument, at seccomp_data.args[0].
  */
@@ -3829,6 +3993,10 @@ main(
 	                test_the_leaf_keeps_the_daemon_uid_and_gid);
 	g_test_add_func("/condition-daemon/fallback-background-status",
 	                test_fallback_keeps_a_background_helper_status);
+	g_test_add_func("/condition-daemon/fallback-vanished-process",
+	                test_fallback_skips_a_process_that_vanishes);
+	g_test_add_func("/condition-daemon/fallback-name-not-utf8",
+	                test_fallback_reads_a_name_that_is_not_utf8);
 	g_test_add_func("/condition-daemon/fallback-prctl-refused",
 	                test_fallback_prctl_failure_is_refused);
 	g_test_add_func("/condition-daemon/fallback-subreaper-lie-refused",
