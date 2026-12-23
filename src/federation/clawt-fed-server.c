@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <glib/gstdio.h>
 #include <gio/gunixsocketaddress.h>
 #include <libsoup/soup.h>
@@ -30,6 +31,17 @@ struct _ClawtFedServer {
     GPtrArray          *bound;        /* gchar*, as given */
     GPtrArray          *socket_files; /* gchar*, unix paths we made */
     GHashTable         *buckets;      /* remote -> Bucket */
+    SoupServerMessage  *current;      /* the request being handled, or NULL */
+    gboolean            taken;        /* ... which its handler answers itself */
+    ClawtFedReply      *deferred;     /* not owned: who still has to */
+};
+
+struct _ClawtFedReply {
+    ClawtFedServer    *server;        /* owned */
+    SoupServerMessage *message;       /* owned */
+    gulong             disconnected_id;
+    gboolean           gone;          /* the connection closed */
+    gboolean           paused;        /* its handler has returned */
 };
 
 typedef struct {
@@ -188,6 +200,92 @@ answer_plain(
 }
 
 static void
+answer_with(
+    SoupServerMessage *message,
+    ClawtFedAnswer    *answer
+){
+    if (answer->stamp != NULL)
+        clawt_fed_stamp_to_headers(answer->stamp,
+                                   header_set,
+                                   soup_server_message_get_response_headers(message));
+    answer_plain(message, answer->status, answer->body != NULL ? answer->body : "{}");
+    g_clear_pointer(&answer->stamp, clawt_fed_stamp_free);
+    g_clear_pointer(&answer->body, g_free);
+}
+
+static void
+on_disconnected(
+    SoupServerMessage *message,
+    gpointer           user_data
+){
+    ClawtFedReply *reply = user_data;
+
+    (void)message;
+    reply->gone = TRUE;
+}
+
+ClawtFedReply *
+clawt_fed_server_defer(
+    ClawtFedServer *self
+){
+    ClawtFedReply *reply;
+
+    g_return_val_if_fail(CLAWT_IS_FED_SERVER(self), NULL);
+    g_return_val_if_fail(self->current != NULL && !self->taken, NULL);
+
+    reply = g_new0(ClawtFedReply, 1);
+    reply->server = g_object_ref(self);
+    reply->message = g_object_ref(self->current);
+    reply->disconnected_id = g_signal_connect(reply->message, "disconnected",
+                                              G_CALLBACK(on_disconnected), reply);
+    self->taken = TRUE;
+    self->deferred = reply;
+    return reply;
+}
+
+gboolean
+clawt_fed_reply_is_connected(
+    ClawtFedReply *self
+){
+    GSocket *socket;
+    gchar byte;
+    gssize got;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (self->gone)
+        return FALSE;
+    /*
+     * libsoup reads nothing from a connection whose request is paused, so
+     * it does not see the far end hang up; the socket does.
+     */
+    socket = soup_server_message_get_socket(self->message);
+    if (socket == NULL)
+        return TRUE;
+    got = recv(g_socket_get_fd(socket), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return got > 0 || (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+}
+
+void
+clawt_fed_reply_send(
+    ClawtFedReply  *self,
+    ClawtFedAnswer *answer
+){
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(answer != NULL);
+
+    g_signal_handler_disconnect(self->message, self->disconnected_id);
+    if (self->server->deferred == self)
+        self->server->deferred = NULL;
+    answer_with(self->message, answer);
+    if (self->paused && !self->gone)
+        soup_server_message_unpause(self->message);
+    g_object_unref(self->message);
+    g_object_unref(self->server);
+    g_free(self);
+}
+
+static void
 on_request(
     SoupServer        *server,
     SoupServerMessage *message,
@@ -260,15 +358,20 @@ on_request(
 
     memset(&answer, 0, sizeof(answer));
     answer.status = SOUP_STATUS_INTERNAL_SERVER_ERROR;
+    self->current = message;
+    self->taken = FALSE;
     self->handler(self, route, stamp, body, remote, &answer, self->user_data);
+    self->current = NULL;
 
-    if (answer.stamp != NULL)
-        clawt_fed_stamp_to_headers(answer.stamp,
-                                   header_set,
-                                   soup_server_message_get_response_headers(message));
-    answer_plain(message, answer.status, answer.body != NULL ? answer.body : "{}");
-    clawt_fed_stamp_free(answer.stamp);
-    g_free(answer.body);
+    if (self->deferred != NULL) {
+        /* Answered later, with clawt_fed_reply_send(). */
+        soup_server_message_pause(message);
+        self->deferred->paused = TRUE;
+        self->deferred = NULL;
+        return;
+    }
+    if (!self->taken)
+        answer_with(message, &answer);
 }
 
 static void

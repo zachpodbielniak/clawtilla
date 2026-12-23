@@ -614,17 +614,30 @@ A roster is built off the main loop (VENTURE #233).  The daemon copies its agent
 :CUSTOM_ID: storage
 :END:
 
-Since 0.73.0 everything federation keeps between restarts is one SQLite file, =<state_dir>/federation/federation.db= (0600, WAL), through ~ClawtFedStore~:
+Everything federation keeps between restarts is in two SQLite files under =<state_dir>/federation/= (0600, WAL), both read and written through ~ClawtFedStore~.  Until 0.99.0 it was all in the first:
 
-| Table | What |
-|-------+------|
-| =audit= | every request between fleets ([[#audit][The audit]]), pruned to =federation.audit_retention_days= |
-| =nonces= | the nonces the replay guard has seen, so a restart does not reopen the window to a replay |
-| =msg_outbox= | envelopes waiting for a fleet that is not answering |
-| =deliveries= | what became of each message sent: the ticks a conversation draws |
-| =kv= | held messages and tasks (=holds=), what work at each fleet has cost (=costs=), the rooms shared (=shares=) |
+| File | Table | What |
+|------+-------+------|
+| ~federation.db~ | =msg_outbox= | envelopes waiting for a fleet that is not answering |
+| ~federation.db~ | =deliveries= | what became of each message sent: the ticks a conversation draws |
+| ~federation.db~ | =kv= | held messages and tasks (=holds=), what work at each fleet has cost (=costs=), the rooms shared (=shares=) |
+| ~log.db~ | =audit= | every request between fleets ([[#audit][The audit]]), pruned to =federation.audit_retention_days= |
+| ~log.db~ | =nonces= | the nonces the replay guard has seen, so a restart does not reopen the window to a replay; pruned hourly to twice =federation.clock_skew_seconds= |
 
-The links themselves stay in ~peers.yaml~, which a person may read, and the key and invites in the secrets directory.  A daemon upgraded from 0.72.0 or older reads its ~outbox.json~, ~holds.json~, ~costs.json~, ~shared-rooms.json~, ~audit.ndjson~ and =nonces= into the database once and renames each to =*.imported=.
+*** Which writes leave the daemon's main loop, and which stay
+:PROPERTIES:
+:CUSTOM_ID: storage-threads
+:END:
+
+~log.db~ is written by a thread of its own (VENTURE #938).  Every envelope another fleet sends commits its nonce before it is acted on, and that commit ran on the daemon's main loop: on a slow disk each message, and each ping of each link, stopped every client, agent and timer for as long as the write took.  Now the envelope waits and the loop does not ([[#recorded-first][Recorded first, then acted on]]).  The audit goes the same way: rows are written behind the nonces in the order they were made, a reader (~federation.audit~) is answered behind every row made before it asked, and while the disk holds more than 4096 of them new ones are dropped and counted in a warning.
+
+~federation.db~ is still written where the daemon stands, on purpose.  The outbox, the holds, the delivery ticks, the costs and the shared rooms are each something the daemon has just said yes to -- to an agent, to the operator, to the other fleet -- and a crash between the yes and the write would lose it.  They are written when a message is sent, held or settled, not for every ping.
+
+Two files and not one, because SQLite lets one connection write a file at a time.  A nonce held by the disk in ~federation.db~ would have held the outbox's write on the main loop too, or, past the two seconds it waits for another writer, failed it.
+
+The first start after an upgrade moves the audit from ~federation.db~ to ~log.db~; a move cut short is finished by the next start, and no row is copied twice.  A daemon put back to an older release reads only ~federation.db~: it does not show the audit made since the upgrade, and for the first =federation.clock_skew_seconds= after that start it does not know the nonces of the minutes before it.  When ~log.db~ cannot be opened the daemon says so and keeps both in memory, as it did for ~federation.db~.
+
+The links themselves stay in ~peers.yaml~, which a person may read, and the key and invites in the secrets directory.  A daemon upgraded from 0.72.0 or older reads its ~outbox.json~, ~holds.json~, ~costs.json~, ~shared-rooms.json~, ~audit.ndjson~ and =nonces= into the databases once and renames each to =*.imported=.
 
 ** Security
 :PROPERTIES:
@@ -647,9 +660,9 @@ What is refused, in order, before the body is read as JSON:
 - a stamp signed for another route or request;
 - a body whose digest is not the signed one;
 - a bad signature;
-- a nonce already seen from that fleet inside the window (the guard is kept in ~federation.db~, so a restart does not reopen the window).  Every door writes it there -- requests, the IPC port's ~fed.hello~, the WebSocket upgrade, invite accepts -- through one function (=admit_nonce()=); the hello, the upgrade and the accept used to admit their nonce without storing it, so each could be replayed once after a restart (VENTURE #828).  A peer's nonces are kept up to 4096 at a time; when that is full, the one expiring first is let go and anything no newer than it is refused from then on, rather than that nonce becoming replayable.
+- a nonce already seen from that fleet inside the window (the guard is kept in ~log.db~, so a restart does not reopen the window).  Every door writes it there -- requests, the IPC port's ~fed.hello~, the WebSocket upgrade, invite accepts, pushes -- through one function (=receive()=); the hello, the upgrade and the accept used to admit their nonce without storing it, so each could be replayed once after a restart (VENTURE #828).  A peer's nonces are kept up to 4096 at a time; when that is full, the one expiring first is let go and anything no newer than it is refused from then on, rather than that nonce becoming replayable.
 
-Pushed envelopes -- what a fleet that dials us hears down its own connection -- are checked the same way: the link checks the stamp, and the daemon's replay guard admits the nonce before the push is handed on (=clawt_fed_link_set_push_admit()=).  A push replayed inside the window used to be delivered again (VENTURE #790).
+Pushed envelopes -- what a fleet that dials us hears down its own connection -- are checked the same way: the link checks the stamp and hands the daemon the push with it (=clawt_fed_link_set_push_admit()=), and the push then goes through =receive()= like a request.  A push replayed inside the window used to be delivered again (VENTURE #790).
 
 =federation.clock_skew_seconds= of zero or less is taken as 300, with a warning: the value was read as unsigned, so a negative one was a window of 136 years (VENTURE #828).
 
@@ -658,6 +671,23 @@ A delivery report (=delivered=, =held=, =declined=, =refused=) is applied only f
 Answers are checked the same way by the asker: signed by the peer it asked, to it, bound to its request's nonce.  Cloudflare ends TLS at its edge; this is how a fleet knows the answer came from the fleet and not from whoever sits in between.
 
 Bodies are bounded (=federation.max_body_bytes=) before they are read, unsigned requests are rate limited per address, and =CF-Connecting-IP= is believed only from a local socket.
+
+*** Recorded first, then acted on
+:PROPERTIES:
+:CUSTOM_ID: recorded-first
+:END:
+
+An envelope that passes those checks is acted on, and answered, only once its nonce is on disk.  The write happens off the main loop (VENTURE #938), so the envelope waits meanwhile, and this is what holds while it does:
+
+- *One copy.*  The guard in memory takes the nonce before the write starts, so a second copy, through any door, is refused as a replay at once.  A copy sent after a restart is refused by the record.
+- *In order.*  One thread writes, first come first written, and its answers come back in that order.  Envelopes are acted on in the order they arrived, whichever connection each came by.
+- *As the link stands then.*  The link and the key are looked up again when the write is done.  A link revoked meanwhile, or made again with other keys, refuses what was waiting.  A fleet may use a new key right behind the rotation that brings it: its stamp is checked against the key the waiting rotation carries, and it is acted on only if that rotation was accepted.
+- *A write that fails refuses.*  The answer is a 503 -- on IPC =not-connected= -- which the sender's outbox takes as "not reached": it keeps the message and sends it again, stamped anew.  A fleet older than 0.99.0 reads a 503 as a failure and tells its sender so.  A message or a task that came as a push, which has no answer, is reported to its sender as =refused=.
+- *A connection that closed.*  A message, a task or a room post whose sender is gone before the write is done is not acted on: that fleet never heard an answer, sends it again, and would be heard twice.  A revoke, a rotation or a report is applied all the same, since applying one twice changes nothing.
+- *A daemon that stops.*  Everything waiting is answered with that same 503 before the doors close.  The stop waits up to five seconds for the disk to take the rest of ~log.db~, and not longer.
+- *Bounded.*  One fleet may have 1024 envelopes or 16 MiB waiting, and all invite accepts together sixteen, since anybody can sign one.  Past that the answer is the 503, and the nonce is not used up.
+
+On the IPC port a connection whose ~fed.hello~ is still waiting is served ~fed.*~ frames only, as one that has proved itself is.
 
 *** Invites
 :PROPERTIES:
@@ -700,7 +730,7 @@ Inside this fleet a remote agent is a sender of its own kind (=fleet:ALIAS:AGENT
 :CUSTOM_ID: audit
 :END:
 
-Every request in either direction, refusals included -- except a link's successful keep-alive hellos and pings, which would bury everything else -- is one row of ~federation.db~'s audit (kept =federation.audit_retention_days=) and a ~federation.audit~ event; ~clawtilla federation log~ and every client's Activity tab read it.
+Every request in either direction, refusals included -- except a link's successful keep-alive hellos and pings, which would bury everything else -- is one row of ~log.db~'s audit (kept =federation.audit_retention_days=) and a ~federation.audit~ event; ~clawtilla federation log~ and every client's Activity tab read it.
 
 ** Clients
 :PROPERTIES:

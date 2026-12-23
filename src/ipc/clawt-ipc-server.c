@@ -145,6 +145,14 @@ typedef struct {
      * never sent the event stream: it is another fleet, not a client.
      */
     gchar            *peer_fleet;
+
+    /*
+     * Its `fed.hello` is still being judged: the daemon records the
+     * stamp's nonce before it believes it (VENTURE #938).  Until that is
+     * answered it is served fed.* frames only, as if it had proved
+     * itself, so nothing sent behind a hello is served as a client's.
+     */
+    gboolean          proving_fleet;
     GString          *pending;     /* queued outbound bytes, not yet sent */
     GBytes           *writing_bytes; /* the immutable buffer being written */
     gsize             write_offset;  /* how much of it has gone */
@@ -310,6 +318,9 @@ struct _ClawtIpcServer {
      * every other request has no use for.
      */
     Client *current;
+
+    /* ... and whether it is a fed.* frame, whose reply no gate holds. */
+    gboolean current_is_fed;
 
     /* The next connection's id; 0 is never one, so it can mean none. */
     guint64 next_client_id;
@@ -1124,7 +1135,37 @@ clawt_ipc_server_defer(ClawtIpcServer *self, JsonNode *request)
     pending->request = json_node_ref(request);
     pending->stamp = self->current_stamp;
 
+    /* Another fleet's answer depends on no file of an agent's. */
+    pending->gated = self->current_is_fed;
+
     return pending;
+}
+
+gboolean
+clawt_ipc_pending_is_connected(ClawtIpcPending *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return !self->client->closing && !self->client->draining;
+}
+
+void
+clawt_ipc_pending_set_fleet(ClawtIpcPending *self, const gchar *fleet)
+{
+    Client *client;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(fleet != NULL);
+
+    client = self->client;
+    if (client->closing || client->draining)
+        return;
+
+    g_free(client->peer_fleet);
+    client->peer_fleet = g_strdup(fleet);
+    /* A fleet, not a client: no event stream, ever. */
+    client->subscribed = FALSE;
+    client_disarm_hello_timer(client);
 }
 
 void
@@ -1203,6 +1244,9 @@ clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response)
 
         json_node_unref(response);
     }
+
+    if (g_strcmp0(clawt_ipc_frame_get_kind(self->request), "fed.hello") == 0)
+        self->client->proving_fleet = FALSE;
 
     client_unref(self->client);
     json_node_unref(self->request);
@@ -1483,10 +1527,17 @@ dispatch_line(Client *client, const gchar *line, gsize length)
                                         "this daemon does not federate "
                                         "(federation.enabled is off)");
         } else {
+            if (g_strcmp0(clawt_ipc_frame_get_kind(request), "fed.hello") == 0)
+                client->proving_fleet = TRUE;
             self->current = client;
+            self->current_is_fed = TRUE;
             reply = self->fed_handler(self, request, client->peer_fleet,
                                       &became, self->fed_handler_data);
+            self->current_is_fed = FALSE;
             self->current = NULL;
+            /* Judged there and then; a deferred answer ends it instead. */
+            if (reply != NULL)
+                client->proving_fleet = FALSE;
             if (became != NULL) {
                 g_free(client->peer_fleet);
                 client->peer_fleet = g_steal_pointer(&became);
@@ -1501,7 +1552,7 @@ dispatch_line(Client *client, const gchar *line, gsize length)
         return !client->closing;
     }
 
-    if (client->peer_fleet != NULL) {
+    if (client->peer_fleet != NULL || client->proving_fleet) {
         reply = clawt_ipc_error_new(request, CLAWT_ERROR_AUTH,
                                     "a fleet connection may send fed.* frames only");
         client_send(client, reply);

@@ -587,6 +587,10 @@ nobody.  It is fleet-wide unless a subject is named, because the case
 that sends somebody to ~sqlite3~ and ~grep~ on the host is watching
 several agents at once.
 
+~limit~ is 200 unless given and 5000 at the most; 0 or less asks for the 5000.  The answer is the most recent of them, oldest first.
+
+A subject that is rare or absent is looked for in every day kept, so since VENTURE #933 the read runs on a worker and the reply is deferred: other requests, and systemd's watchdog, are answered while a slow disk holds one.  Two are read at a time and 32 are held; one more is refused at once with ~loop-limit~ and can be asked again.  A daemon that stops answers those still held with ~not-connected~, without waiting for the disk.  A line longer than 4 MiB is skipped, and so is one still being written.
+
 *** agent.*
 
 ~agent.list~, ~agent.show~, ~agent.start~, ~agent.stop~, ~agent.restart~,

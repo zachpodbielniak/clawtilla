@@ -3375,9 +3375,9 @@ hello_known(
 
 /*
  * VENTURE #828 item 1.  The IPC port's fed.hello admitted its nonce to
- * the replay guard and never wrote it to federation.db, so after a
+ * the replay guard and never recorded it, so after a
  * restart the same hello was known again.  The WebSocket upgrade had the
- * same shape and goes through the same admit_nonce() now; only the IPC
+ * same shape and goes through the same receive() now; only the IPC
  * door has a hello to send.
  */
 static void
@@ -3412,6 +3412,46 @@ test_hello_nonce_survives_restart(void)
     g_assert_no_error(error);
 
     g_assert_false(hello_known(&p, frame));
+    pair_down(&p);
+}
+
+/*
+ * A redial keeps the last failure's text while it tries, and set_health()
+ * was given that very string and freed it before it copied it.  Found by
+ * ASan, which is what fails here without the fix.
+ */
+static void
+test_redial_keeps_the_error(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *b_path = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[0]);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+
+    clawt_client_disconnect(p.cb);
+    clawt_daemon_stop(p.b);
+    clawt_test_daemon_stopped();
+    g_object_unref(p.b);
+    /* Offline, and dialled again from there more than once. */
+    if (wait_for(&p, p.ca, "health", "offline")) {
+        run_for(&p, 5000);
+        g_assert_cmpstr(peer_field(p.ca, "error"), !=, "");
+    }
+
+    b_path = g_build_filename(p.dir, "b.yaml", NULL);
+    p.b = clawt_daemon_new(b_path, p.context);
+    g_assert_true(clawt_daemon_start(p.b, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_client_connect(p.cb, &error));
+    g_assert_no_error(error);
+    wait_for(&p, p.ca, "health", "live");
+out:
     pair_down(&p);
 }
 
@@ -3573,6 +3613,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/fleet-connection-is-fenced", test_fleet_connection_is_fenced);
     g_test_add_func("/fed-link/revoked-hello-answer", test_revoked_hello_answer);
     g_test_add_func("/fed-link/hello-nonce-survives-restart", test_hello_nonce_survives_restart);
+    g_test_add_func("/fed-link/redial-keeps-the-error", test_redial_keeps_the_error);
     g_test_add_func("/fed-link/negative-skew-keeps-a-window", test_negative_skew_keeps_a_window);
     g_test_add_func("/fed-link/revoke-save-off-loop", test_revoke_save_off_loop);
     g_test_add_func("/fed-link/rotate-off-loop", test_rotate_off_loop);

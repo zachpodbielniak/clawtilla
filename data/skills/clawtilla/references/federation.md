@@ -178,12 +178,12 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 - A shared-room post wakes an agent only as a message would: your grant to the sender needs `message: allow`, the post's `depth` must be inside `max_hops_in`, and it counts to `messages_per_hour`. Otherwise it is recorded and wakes nobody (the audit says why). A speaker name other than `user`, an agent id, or one of those `@ALIAS` is refused.
 - Tasks held for your operator (`delegate: ask/review/hand_back`) count to `max_concurrent_tasks`; the same task id asked again is the same hold; at most 64 held per fleet.
 - `reachable` transcripts return only what crossed the link: your speaking agent's words and theirs, never clawtilla's notes.
-- Every door stores the nonces it admits (requests, `fed.hello`, the WebSocket upgrade, invite accepts, pushed envelopes), so nothing replays after a restart; a delivery report is believed only from the fleet the message went to. `federation.clock_skew_seconds` of 0 or less means 300.
+- Every door stores the nonces it admits (requests, `fed.hello`, the WebSocket upgrade, invite accepts, pushed envelopes), so nothing replays after a restart. An envelope is acted on and answered only once its nonce is on disk; the daemon goes on meanwhile, so on a slow disk a fleet's answers are late, not the whole daemon. A nonce that cannot be written refuses its envelope with "not connected" (HTTP 503) and the sender's outbox sends it again: look at the disk under `<state_dir>/federation/`. A delivery report is believed only from the fleet the message went to. `federation.clock_skew_seconds` of 0 or less means 300.
 - `clawtilla federation log -f` follows the audit.
 
 ## Storage, ticks, presence (0.73.0)
 
-- Everything federation keeps is `<state_dir>/federation/federation.db` (SQLite, 0600): tables `audit`, `nonces`, `msg_outbox`, `deliveries`, `kv` (holds, costs, shares). Peers stay in `peers.yaml`; key and invites in the secrets dir. Older files (`outbox.json`, `holds.json`, `costs.json`, `shared-rooms.json`, `audit.ndjson`, `nonces`) are imported once and renamed `*.imported`.
+- What federation keeps is two SQLite files (0600) in `<state_dir>/federation/`: `federation.db` (`msg_outbox`, `deliveries`, `kv`: holds, costs, shares) and, since 0.99.0, `log.db` (`audit`, `nonces`). Copy both, with their `-wal`, or neither. Peers stay in `peers.yaml`; key and invites in the secrets dir. Older files (`outbox.json`, `holds.json`, `costs.json`, `shared-rooms.json`, `audit.ndjson`, `nonces`) are imported once and renamed `*.imported`.
 - Each message sent to another fleet shows a tick in every client: waiting to go, sent, delivered, held for their operator, declined, not delivered, gave up. `room.history` carries `delivery`/`delivery_detail`; `federation.delivery` redraws it.
 - Events `federation.presence` (`ref`, `state`) and `federation.typing` (`ref`, `typing`) name the one remote agent that changed.
 
@@ -212,7 +212,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 | a tool refused "its grant caps what may be done for it" | the turn works for a linked fleet whose `cap.CLASS` is stricter; widen with `federation set ALIAS cap.exec=ask` |
 | "unknown fleet or key" | the peer revoked/forgot you, or a rotation was missed; link again |
 
-`clawtilla federation log [ALIAS]` is the audit (`federation.db`). It records every request between fleets, refusals included, except successful keep-alive hellos and pings.
+`clawtilla federation log [ALIAS]` is the audit (`log.db`). It records every request between fleets, refusals included, except successful keep-alive hellos and pings.
 
 ## Security facts to keep straight
 

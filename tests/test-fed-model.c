@@ -23,6 +23,7 @@
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
+#include <sqlite3.h>
 #include <string.h>
 
 static ClawtFedInvite *
@@ -696,6 +697,100 @@ test_mentions_rules_and_refs(void)
     g_assert_true(clawt_fed_ref_parse(ref, NULL, NULL));
 }
 
+static void
+add_audit(
+    ClawtFedStore *store,
+    gint64         time,
+    const gchar   *peer
+){
+    g_autoptr(JsonObject) row = json_object_new();
+
+    json_object_set_int_member(row, "time", time);
+    json_object_set_string_member(row, "direction", "in");
+    json_object_set_string_member(row, "peer", peer);
+    json_object_set_string_member(row, "kind", "message");
+    json_object_set_string_member(row, "outcome", "ok");
+    clawt_fed_store_audit_add(store, row);
+}
+
+static guint
+audit_length(
+    ClawtFedStore *store
+){
+    g_autoptr(JsonArray) rows = clawt_fed_store_audit_list(store, NULL, 100);
+
+    return json_array_get_length(rows);
+}
+
+static void
+run_sql(
+    const gchar *path,
+    const gchar *sql
+){
+    sqlite3 *db = NULL;
+
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(db, sql, NULL, NULL, NULL), ==, SQLITE_OK);
+    sqlite3_close_v2(db);
+}
+
+/*
+ * VENTURE #938: log.db takes the audit federation.db held, once.  A move
+ * cut short between the copy and the removal leaves the rows in both
+ * files and log.db marked, and the next start only removes.
+ */
+static void
+test_store_adopts_the_audit(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-fedadopt-XXXXXX", NULL);
+    g_autofree gchar *old_path = g_build_filename(dir, "federation.db", NULL);
+    g_autofree gchar *new_path = g_build_filename(dir, "log.db", NULL);
+    g_autofree gchar *absent = g_build_filename(dir, "no", "such.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtFedStore) old_store = clawt_fed_store_open(old_path, &error);
+    g_autoptr(ClawtFedStore) store = NULL;
+    g_autoptr(JsonArray) rows = NULL;
+
+    g_assert_no_error(error);
+    add_audit(old_store, 100, "lab");
+    add_audit(old_store, 200, "acme");
+    store = clawt_fed_store_open(new_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_fed_store_audit_adopt(store, old_path, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(audit_length(old_store), ==, 0);
+    rows = clawt_fed_store_audit_list(store, NULL, 10);
+    g_assert_cmpuint(json_array_get_length(rows), ==, 2);
+    g_assert_cmpstr(json_object_get_string_member(
+        json_array_get_object_element(rows, 0), "peer"), ==, "acme");
+
+    /* Nothing left there: nothing more here. */
+    g_assert_true(clawt_fed_store_audit_adopt(store, old_path, &error));
+    g_assert_cmpuint(audit_length(store), ==, 2);
+
+    /* Cut short after the copy: the rows are here already. */
+    add_audit(old_store, 100, "lab");
+    add_audit(old_store, 200, "acme");
+    run_sql(new_path, "PRAGMA user_version=1;");
+    g_assert_true(clawt_fed_store_audit_adopt(store, old_path, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(audit_length(old_store), ==, 0);
+    g_assert_cmpuint(audit_length(store), ==, 2);
+
+    /* And the mark is gone: what an older release adds later is taken. */
+    add_audit(old_store, 300, "lab");
+    g_assert_true(clawt_fed_store_audit_adopt(store, old_path, &error));
+    g_assert_cmpuint(audit_length(store), ==, 3);
+
+    g_assert_false(clawt_fed_store_audit_adopt(store, absent, &error));
+    g_assert_nonnull(error);
+    g_assert_cmpuint(audit_length(store), ==, 3);
+
+    g_clear_object(&store);
+    g_clear_object(&old_store);
+    clawt_test_remove_tree(dir);
+}
+
 /* federation.db keeps the audit, nonces, outbox, ticks and keyed rows across a reopen. */
 static void
 test_store(void)
@@ -720,8 +815,10 @@ test_store(void)
         json_object_set_int_member(row, "time", 200);
         json_object_set_string_member(row, "peer", "acme");
         clawt_fed_store_audit_add(store, row);
-        clawt_fed_store_nonce_add(store, "FLEET", "n1", 1000);
-        clawt_fed_store_nonce_add(store, "FLEET", "old", 10);
+        g_assert_true(clawt_fed_store_nonce_add(store, "FLEET", "n1", 1000, &error));
+        g_assert_no_error(error);
+        g_assert_true(clawt_fed_store_nonce_add(store, "FLEET", "old", 10, &error));
+        g_assert_no_error(error);
         json_object_set_string_member(out, "id", "m1");
         json_object_set_string_member(out, "alias", "lab");
         json_object_set_string_member(out, "kind", "message");
@@ -796,6 +893,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-model/weather-and-tailnet", test_weather_and_tailnet);
     g_test_add_func("/fed-model/mentions-rules-and-refs", test_mentions_rules_and_refs);
     g_test_add_func("/fed-model/store", test_store);
+    g_test_add_func("/fed-model/store-adopts-the-audit", test_store_adopts_the_audit);
 
     return g_test_run();
 }

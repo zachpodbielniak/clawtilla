@@ -144,6 +144,8 @@ clawt_fed_answer_error(
     case 413: case 400: code = CLAWT_ERROR_INVALID_ARGUMENT; break;
     case 429: code = CLAWT_ERROR_LOOP_LIMIT; break;
     case 501: code = CLAWT_ERROR_NOT_SUPPORTED; break;
+    /* It cannot take anything now: like not reaching it, so what waits stays queued. */
+    case 503: code = CLAWT_ERROR_NOT_CONNECTED; break;
     default:  code = CLAWT_ERROR_FAILED; break;
     }
     return g_error_new(CLAWT_ERROR, code, "the other fleet answered %u: %s",

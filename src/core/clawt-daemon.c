@@ -9745,6 +9745,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
+    clawt_daemon_event_reads_teardown(self);
     clawt_daemon_media_teardown(self);
     clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
@@ -12922,6 +12923,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
+    clawt_daemon_event_reads_teardown(self);
     clawt_daemon_media_teardown(self);
     clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
@@ -12963,6 +12965,9 @@ clawt_daemon_stop(ClawtDaemon *self)
      * remote-view call in flight, and those answers go out through it.
      */
     clawt_daemon_view_stop(self);
+
+    /* Likewise what another fleet sent and is still being recorded. */
+    clawt_daemon_federation_quiesce(self);
 
     if (self->ipc_server != NULL)
         clawt_ipc_server_stop(self->ipc_server);

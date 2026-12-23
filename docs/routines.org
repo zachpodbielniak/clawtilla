@@ -563,7 +563,7 @@ and for a team lead. Anybody else needs an explicit policy rule whose match is
 condition.fleet and whose mode is allow. No matching rule is a refusal.
 Silence is not a grant: the policy default of allow does not apply here.
 
-A task query is capped at 1000 rows and an event read at 500. A condition
+A task query is capped at 1000 rows and an event read at 500, and the event read opens only the days since the previous check began (UTC, as =events/*.ndjson= is named). A condition
 check's reads of tasks.db from the worker thread are racy against a
 writer on the main thread; the edge and the counters are snapshotted on
 the main thread before the look, and written back on the main thread

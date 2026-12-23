@@ -6,13 +6,18 @@
  *
  * This file is part of clawtilla.
  *
- * One SQLite file, <state_dir>/federation/federation.db (0.73.0), for
- * everything federation must not lose: the audit, the nonces the replay
- * guard has seen, the outbox of envelopes waiting for a fleet, what became
- * of each message sent (a conversation's delivery ticks), and a small keyed
- * table for the rest (held messages, task costs, shared rooms).  Peers stay
- * in peers.yaml, which a person may read; secrets stay in the secrets
- * directory.
+ * Two SQLite files under <state_dir>/federation for everything federation
+ * must not lose, one schema for both.  federation.db (0.73.0) has the
+ * outbox of envelopes waiting for a fleet, what became of each message
+ * sent (a conversation's delivery ticks), and a small keyed table for the
+ * rest (held messages, task costs, shared rooms); the daemon writes it
+ * where it stands.  log.db (0.99.0) has the audit and the nonces the
+ * replay guard has seen; a thread of its own writes it, and SQLite allows
+ * a file one writer at a time, which is why it is another file.  Peers
+ * stay in peers.yaml, which a person may read; secrets stay in the
+ * secrets directory.
+ *
+ * A store is not locked: one thread uses it at a time.
  */
 
 #pragma once
@@ -68,16 +73,51 @@ void clawt_fed_store_audit_prune(ClawtFedStore *self,
                                  gint64         before);
 
 /**
+ * clawt_fed_store_audit_adopt:
+ * @self: a #ClawtFedStore
+ * @path: another store's file
+ * @error: (nullable): why they stayed there
+ *
+ * Moves every audit entry of the store at @path into this one, ahead of
+ * nothing: each keeps its time.  A move cut short is finished by the next
+ * call and copies no entry twice.
+ *
+ * Returns: %TRUE when none is left there
+ *
+ * Since: 0.99.0
+ */
+gboolean clawt_fed_store_audit_adopt(ClawtFedStore *self,
+                                     const gchar   *path,
+                                     GError       **error);
+
+/**
  * clawt_fed_store_nonce_add:
  * @self: a #ClawtFedStore
  * @fleet: whose
  * @nonce: the nonce it used
  * @time: its stamp's time
+ * @error: (nullable): why it is not recorded
+ *
+ * Since 0.99.0 it says whether the nonce is recorded: what it came with
+ * must not be acted on otherwise.
+ *
+ * Returns: %TRUE once it is committed
  */
-void clawt_fed_store_nonce_add(ClawtFedStore *self,
-                               const gchar   *fleet,
-                               const gchar   *nonce,
-                               gint64         time);
+gboolean clawt_fed_store_nonce_add(ClawtFedStore *self,
+                                   const gchar   *fleet,
+                                   const gchar   *nonce,
+                                   gint64         time,
+                                   GError       **error);
+
+/**
+ * clawt_fed_store_nonces_prune:
+ * @self: a #ClawtFedStore
+ * @before: unix seconds; older ones go
+ *
+ * Since: 0.99.0
+ */
+void clawt_fed_store_nonces_prune(ClawtFedStore *self,
+                                  gint64         before);
 
 /**
  * clawt_fed_store_nonces:

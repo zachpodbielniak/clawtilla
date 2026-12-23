@@ -131,7 +131,7 @@ Same protocol on the unix socket (`daemon.socket`, default `$XDG_RUNTIME_DIR/cla
 | `provenance.why` (`path`, `line`, `line_end`, `repo` or `task`, `blame`), `provenance.steps` (`turn`, `task` or `rehearsal_id`) | from a line to the request: `answers` of `hops` (`task`, `agent`, `step`, `asked_by`, `request`, `cost`) with `checks`; the ledger's rows (0.82.0; CLI `clawtilla why`; the *Why?* view on a task's Changes in GTK, web and lrg; refused on the agent socket -- agents use `clawtilla_why`) |
 | `rehearsal.start` (`agent_id`+`brief`, `routine_id`, `trigger_id`+`payload`, or `task_id`; `agents`, `budget_usd`, `max_turns`), `rehearsal.list`, `rehearsal.get` (`id`), `rehearsal.cancel`, `rehearsal.delete` | rehearsals: a summary per rehearsal; the report (`calls` with `disposition` run/route/stub/contained/denied and `would_have`, `conclusions`, `workspace_diffs`, `steps`, `notes`) (0.82.0; CLI `clawtilla rehearse`, `clawtilla rehearsal`; the Rehearsals page and Rehearse actions in GTK, web and lrg; [rehearsals.md](rehearsals.md)) |
 | `config.show`, `config.render` (`agent`), `config.validate` | YAML text, validation |
-| `event.list`, `sentinel.scan`, `sentinel.report` | history and issues |
+| `event.list` (`subject`, `limit`: default 200, at most 5000), `sentinel.scan`, `sentinel.report` | history, oldest first, and issues; `event.list` is read off the loop, and refused with `loop-limit` while 32 are already held: ask again |
 
 Over a raw socket (bash, `socat`):
 
