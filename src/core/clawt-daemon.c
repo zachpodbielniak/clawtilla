@@ -2295,6 +2295,56 @@ summarise_finished_work(ClawtDaemon *self, ClawtTask *task)
 }
 
 /*
+ * Whether @agent's turn in @room_id, which carried @task, was another
+ * turn than the one working on it (VENTURE #932).
+ *
+ * An assignee can be in several rooms at once, and more than one of its
+ * turns can carry a task's id: a notice about it answered in the pair's
+ * direct room while the work goes on in the task's own.  Only the end of
+ * the working turn says anything about the work.  That is the turn in
+ * the task's own room when it has one -- a retry goes there too, unless
+ * the delegator has left the fleet, since it is the room's other member
+ * -- and while any other turn of the task still runs, no ending is the
+ * work's.  A reply that names no room cannot be told apart.
+ */
+static gboolean
+turn_is_beside_the_work(
+	ClawtDaemon *self,
+	ClawtAgent  *agent,
+	ClawtTask   *task,
+	const gchar *room_id
+){
+	g_autoptr(GPtrArray) running = NULL;
+	const gchar *thread;
+	const gchar *origin;
+	guint i;
+
+	if (agent == NULL || task == NULL || room_id == NULL)
+		return FALSE;
+
+	thread = clawt_task_get_thread_room(task);
+	origin = clawt_task_get_origin(task);
+
+	if (thread != NULL && g_strcmp0(thread, room_id) != 0 &&
+	    clawt_room_manager_get(self->rooms, thread) != NULL &&
+	    origin != NULL && clawt_agent_manager_get(self->agents, origin) != NULL)
+		return TRUE;
+
+	running = clawt_agent_dup_running_rooms(agent);
+
+	for (i = 0; i < running->len; i++) {
+		const gchar *other = g_ptr_array_index(running, i);
+
+		if (g_strcmp0(other, room_id) != 0 &&
+		    g_strcmp0(clawt_agent_get_running_task_id_in(agent, other),
+		              clawt_task_get_id(task)) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
  * Whether an assignee's reply about a task in @state can still be its
  * result, and so crosses a closed exchange.  Not once the task has
  * ended -- the settle notice carries the result -- and not while a
@@ -4077,6 +4127,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
     g_autofree gchar *failure = NULL;
     g_autofree gchar *fitted = NULL;   /* body, cut to the message limit */
     const gchar *destination = room_id;
+    gboolean beside_the_work = FALSE;  /* another turn has the task */
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
@@ -4355,6 +4406,11 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
     if (thread_id != NULL) {
         ClawtAgent *replier = clawt_agent_manager_get(self->agents, agent_id);
 
+        /* Asked before anything settles: a settled task has no turn. */
+        beside_the_work = turn_is_beside_the_work(
+            self, replier, clawt_task_manager_get(self->tasks, thread_id),
+            room_id);
+
 		/*
 		 * A named room owns its own turn. Another room can still be
 		 * running after this one posts its final answer; the agent-wide
@@ -4403,6 +4459,10 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
 
                 return;
             }
+        } else if (beside_the_work) {
+            g_info("daemon: %s ended a turn in %s, but its work on %s is in "
+                   "another room, so the task stays open", agent_id, room_id,
+                   thread_id);
         } else {
             g_autofree gchar *held = NULL;
 
@@ -4563,7 +4623,8 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
 
             carries_the_result =
                 (task == NULL) ||
-                (g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0 &&
+                (!beside_the_work &&
+                 g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0 &&
                  reply_may_carry_result(clawt_task_get_state(task)));
         }
 

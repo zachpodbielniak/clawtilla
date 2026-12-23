@@ -148,7 +148,7 @@ clawtilla agent restart ID
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_message_agent` *hop* | queue a message to an agent (works if stopped); `agent_id` may be `AGENT@ALIAS` in a linked fleet, with `tools.federation`. `grok:<name>`, or a configured Grok bot's name, creates a job instead and the report comes back from `grok:<name>` in that room; `clawtilla_grok_dispatch` is the old name for one release | agent_id*, body*, reply (answer/none), priority (low..urgent), turn_room | peer | message |
+| `clawtilla_message_agent` *hop* | queue a message to an agent (works if stopped); `agent_id` may be `AGENT@ALIAS` in a linked fleet, with `tools.federation`. `grok:<name>`, or a configured Grok bot's name, creates a job instead and the report comes back from `grok:<name>` in that room; `clawtilla_grok_dispatch` is the old name for one release | agent_id*, body*, task_id (a task you gave them: reaches the session doing it, refused when there is none), reply (answer/none), priority (low..urgent), turn_room | peer | message |
 | `clawtilla_ask_agent` *hop* | ask a question; answer arrives as a later message | agent_id*, message*, consult, turn_room | peer | message |
 | `clawtilla_message_user` | say something to the human operator | body*, attachments, turn_room | none | message |
 | `clawtilla_post_room` | post to a room; delivered only to @named members | room_id*, body*, reply, turn_room | peer | message |
@@ -185,7 +185,7 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla_task_result` | result of a finished task; same scope; a result in review is withheld from its delegator until accepted | task_id* | none | read |
 | `clawtilla_why` | who wrote a line and why: commit, task, turn, agent, edit step, delegation chain, request (only your own tasks' checkouts or `provenance.agent_repos`; tasks, steps and request text from rooms you are not in are withheld) | path*, line*, line_end, repo, task | none | read |
 | `clawtilla_rehearse` | run work against throwaway copies: reads real, outward calls stubbed, delegation reaches copies; returns the id, the report arrives as a message ([rehearsals.md](rehearsals.md)) | agent_id, brief, routine_id, trigger_id, payload, task_id, agents, budget_usd, max_turns | fleet admin | fleet_admin, **asks by default** |
-| `clawtilla_task_cancel` | cancel a task you delegated and all it spawned | task_id* | none | delete |
+| `clawtilla_task_cancel` | cancel a task you delegated and all it spawned, stalled ones too; an error naming the state when there is nothing to cancel | task_id* | none | delete |
 | `clawtilla_task_complete` | report your assigned task done, with its result. Refused on a best-of group: ranking finishes it. While an inferred result of yours waits in `review` (0.95.1) it completes the task -- or, with a reviewer of the task's own, puts your report in front of them | task_id*, result* | none | message |
 | `clawtilla_task_progress` | keep your task open one more turn, with a note. Refused on a best-of group; report it on an attempt | task_id*, note* | none | message |
 | `clawtilla_fleet_cost` | spend per agent and in total, and the per-task cap | -- | none | read |

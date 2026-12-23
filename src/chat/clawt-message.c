@@ -42,6 +42,7 @@ struct _ClawtMessage {
 	gboolean      one_way;
 	gboolean      operator_typed;
 	gint64        stuck_since;
+	guint         review_of;
 	gboolean      acknowledged;
 	guint         merged;
 	ClawtConsultRole consult;
@@ -162,6 +163,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
 	copy->stuck_since = self->stuck_since;
+	copy->review_of = self->review_of;
 	copy->acknowledged = self->acknowledged;
 	copy->merged = self->merged;
 	copy->consult = self->consult;
@@ -755,6 +757,29 @@ clawt_message_set_operator_typed(
 	g_return_if_fail(self != NULL);
 
 	self->operator_typed = operator_typed;
+}
+
+/*
+ * The review a review request asks for (VENTURE #943): a condition on its
+ * delivery too, as the stall below is.
+ */
+guint
+clawt_message_get_review_of(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+
+	return self->review_of;
+}
+
+void
+clawt_message_set_review_of(
+	ClawtMessage *self,
+	guint         review_of
+){
+	g_return_if_fail(self != NULL);
+
+	self->review_of = review_of;
 }
 
 /*

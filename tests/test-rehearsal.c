@@ -2973,6 +2973,46 @@ test_sec3_teardown_children(void)
 }
 
 /*
+ * A rehearsal whose root task stalled still says so after teardown
+ * (VENTURE #921): a stalled task can be cancelled, but the rehearsal's
+ * end is not somebody calling it off.  What the root handed on is ended.
+ */
+static void
+test_a_stalled_root_stays_stalled(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *copy = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *root;
+	ClawtTask *child;
+	const gchar *rid = NULL;
+
+	fixture_setup(&fixture);
+	copy = begin(&fixture, "worker", NULL, &rid);
+	connect_agent(&fixture, copy);
+	root = root_of(&fixture, rid);
+	drain(&fixture);
+
+	child = clawt_task_manager_create(fixture.daemon->tasks, copy, copy,
+	                                  "a piece of the plan",
+	                                  clawt_task_get_id(root), &error);
+	g_assert_no_error(error);
+	clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(child));
+
+	g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks,
+	                                       clawt_task_get_id(root),
+	                                       "round in circles"));
+	drain(&fixture);
+	g_assert_null(clawt_daemon_rehearsal_of(fixture.daemon, copy));
+
+	g_assert_cmpint(clawt_task_get_state(root), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpstr(clawt_task_get_reason(root), ==, "round in circles");
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_CANCELLED);
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * Round 3, item 3: the login check expanded only a leading "~", so a live
  * mount spelled `$HOME/.claude` (or `$XDG_...`) read as a relative path,
  * passed, and was copied.  It is expanded as a mount's source is.  And a
@@ -3403,6 +3443,8 @@ main(int argc, char *argv[])
 	                test_sec3_mount_expansion);
 	g_test_add_func("/rehearsal/sec3/4-teardown-children",
 	                test_sec3_teardown_children);
+	g_test_add_func("/rehearsal/a-stalled-root-stays-stalled",
+	                test_a_stalled_root_stays_stalled);
 	g_test_add_func("/rehearsal/sec3/6-mixed-room", test_sec3_mixed_room);
 	g_test_add_func("/rehearsal/sec3/7-read-verbs", test_sec3_read_verbs);
 	g_test_add_data_func("/rehearsal/sec2/5-crosstalk-agent",

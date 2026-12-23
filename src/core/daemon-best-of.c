@@ -2267,8 +2267,10 @@ clawt_daemon_best_of_rank_frame(
 		return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 		                           "which group, and which pick?");
 
+	/* An agent's shell ranks as that agent (VENTURE #919). */
 	said = clawt_daemon_tasks_rank(
-		self, "user", task_id, pick,
+		self, clawt_change_actor_get() != NULL ? clawt_change_actor_get()
+		                                       : "user", task_id, pick,
 		clawt_ipc_payload_string(payload, "ranking"),
 		clawt_ipc_payload_string(payload, "reasons"),
 		clawt_ipc_payload_string(payload, "merge_suggestion"),

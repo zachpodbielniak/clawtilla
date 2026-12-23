@@ -422,7 +422,8 @@ states: =clawt_task_state_is_finished()= (completed, failed, cancelled,
 stalled), =clawt_task_state_is_active()= (pending and running -- what a
 turn timeout, an agent crash, the idle guard and the restart reconcile
 are about), =clawt_task_state_is_cancellable()= (anything not finished,
-which is where every client's Cancel button comes from) and
+and stalled since VENTURE #921, because a limit stopped it and nobody has
+decided what becomes of it -- which is where every client's Cancel button comes from) and
 =clawt_task_state_is_retryable()= (failed and stalled).  A task in
 ~review~ is not its assignee's to finish again: =complete= and the
 turn-end inference refuse it.  There is no ~orphaned~ state: stopping an agent moves its
@@ -466,7 +467,12 @@ says so, which is what makes two other things work at all:
   from the parent and refuses past the ceiling, with a sentence that says
   to do the work rather than hand it on again.
 - ~clawtilla_task_cancel~ takes the whole subtree, which is what its own
-  description promises.
+  description promises: every task in it that has not ended, and every
+  stalled one.  A cancel that finds nothing to stop is an error naming
+  the state the task is in, from the tool, from ~task.cancel~ and from
+  =clawtilla task cancel= (which exits non-zero).  It said "Cancelled 0
+  task(s)." before, and a stalled task could not be ended at all
+  (VENTURE #921, =/daemon/task/a-cancel-that-stops-nothing-is-an-error=).
 
 Neither worked before, and neither said so.  ~clawtilla_delegate~ passed
 no parent, so every task an agent created was a root: the depth limit
@@ -541,18 +547,29 @@ terminal state, stopped polling, and the real answer arrived against a
 task nothing was waiting on.  The lifecycle rewarded chatter, which is
 the opposite of what the rest of this page asks for.
 
-Four things now veto that completion, and they are checked in
+Five things now veto that completion.  All but the first are checked in
 ~clawt_task_manager_complete_on_turn_end()~ rather than at the call site,
-so there is one rule instead of one per caller who noticed:
+so there is one rule instead of one per caller who noticed; the first is
+about rooms and running turns, which only the daemon knows
+(=turn_is_beside_the_work()= in =src/core/clawt-daemon.c=):
 
 | Veto | Why |
 |------+-----|
+| another of the assignee's turns has the work | an agent can be in several rooms at once, and more than one turn can carry a task's id.  A task with its own room (~thread: new~) is settled by a turn in that room only, and any other task not while another turn of it still runs (VENTURE #932) |
 | the turn was not the assignee's | everyone in a task's thread ends turns there, and the delegator's "thanks, carry on" was being recorded as the result of work that was still running |
 | the assignee is still marked busy | libreclaw drops its typing indicator before posting the answer, so anything arriving while it is up is by construction not the answer |
 | the assignee called ~clawtilla_task_progress~ this turn | it said the work is not finished, which is the only thing that actually knows |
 | the task has children of its own still running | it cannot be finished while the work it handed on is not |
 
-The first is checked before the progress hold, because the hold is
+A turn beside the work leaves the task exactly as it was: it does not
+settle it, does not fail it when the turn ended in a CLI error, does not
+count towards the progress guard, and its closing text is an ordinary
+reply rather than the task's result
+(=/delegation-modes/daemon/another-turn-keeps-the-task=,
+=/delegation-modes/daemon/only-the-tasks-room-settles-it=,
+=/delegation-modes/daemon/the-last-turn-settles-it=).
+
+Whose turn it was is checked before the progress hold, because the hold is
 consumed by being checked: a delegator's turn ending in the thread must
 not spend the hold the assignee armed against its own next one.  The
 last could not fire at all until delegation started recording a
@@ -2307,7 +2324,7 @@ Fleet-wide settings (=defaults.*=, =orchestration.*=) are about no one agent and
 *Who acted.*  Each door that can lead to a save says who is acting, and the innermost wins:
 
 - a tool call is its agent;
-- an IPC request is the operator (=user=) -- unless the CLI was run in an agent's own shell, where =CLAWTILLA_AGENT_ID= is set, and the CLI sends it as =acting_agent=.  That hint is attribution only: the request is still judged on the credential that sent it, a name that is not one of this fleet's agents is ignored, and the note says "via the CLI";
+- an IPC request is the operator (=user=) -- unless the CLI was run in an agent's own shell, where =CLAWTILLA_AGENT_ID= is set, and the CLI sends it as =acting_agent=.  That hint is attribution only: the request is still judged on the credential that sent it, a name that is not one of this fleet's agents is ignored, and the note says "via the CLI".  The task verbs (~task.comment~, ~task.review~ and the rest) name their caller by it too: see [[file:tasks.org][tasks.org]];
 - another fleet is =fleet:ALIAS:AGENT=, shown as =AGENT@ALIAS=.
 
 The same actor is the author recorded in the revision history (=clawtilla history config=), so the two never name different people for one change.  A hand edit of the file, taken up by a reload, names nobody: the comparison is rebased without a note, so it is never pinned on whoever saves next.

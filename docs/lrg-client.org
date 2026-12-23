@@ -824,7 +824,7 @@ A task delegated with ~thread: new~ carries an *Open room* button and =clawt_tas
 | Waits for: Stop waiting, Wait for it | ~task.unlink~, ~task.link~ | in Details; a held card shows =clawt_task_waiting_caption()= |
 | Rehearse (in Details) | ~rehearsal.start~ with ~task_id~ | the task replayed against a copy of its assignee (VENTURE #148); toasts the new rehearsal's id |
 | New task / Assign… / Details and Comment | ~task.create~, ~task.assign~, ~task.show~ with ~journal~, ~task.comment~ | the operator's own tasks |
-| Cancel (anything not ended, =clawt_task_state_nick_is_cancellable()=) | ~task.cancel~ | asks first, because cancelling cascades to everything the task handed on; toasts how many were cancelled |
+| Cancel (anything not ended, and a stalled task, =clawt_task_state_nick_is_cancellable()=) | ~task.cancel~ | asks first, because cancelling cascades to everything the task handed on; toasts how many were cancelled |
 | Retry (failed or stalled only, =clawt_task_state_is_retryable()=) | ~task.retry~ with ~task~ | re-queues it for its assignee; toasts which |
 | What it covers | ~task.list~'s ~kept~, ~retention_days~, ~since~ | first on the page: =clawt_task_list_caption()=, the live set and how long tasks are kept |
 | Problems to look at | ~incident.list~ | above the tree, on show and on =task.*= or =incident.*=: the two settings and a card per open incident -- whose run, its kind, what it said, who was told |

@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 
 #include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
 
 /* ── Helpers shared by every section ─────────────────────────────── */
 
@@ -611,10 +612,10 @@ test_thread_new_makes_and_reports_a_room(void)
 
 /* ── Holding results for a busy room ─────────────────────────────── */
 
-static void
-give_agent_a_link(Fixture *fixture, const gchar *agent_id)
+/* Connects @agent: what it is sent is read from the socket returned. */
+static GSocket *
+link_agent(ClawtAgent *agent)
 {
-	ClawtAgent *agent = clawt_agent_manager_get(fixture->agents, agent_id);
 	g_autoptr(GSocket) near_end = NULL;
 	g_autoptr(GSocketConnection) connection = NULL;
 	g_autoptr(ClawtLink) link = NULL;
@@ -627,17 +628,24 @@ give_agent_a_link(Fixture *fixture, const gchar *agent_id)
 	g_assert_no_error(error);
 	far_end = g_socket_new_from_fd(fds[1], &error);
 	g_assert_no_error(error);
-	g_hash_table_replace(fixture->far_ends, g_strdup(agent_id), far_end);
 
 	connection = g_socket_connection_factory_create_connection(near_end);
 	link = clawt_link_new(connection);
 	clawt_agent_set_link(agent, link);
+
+	return far_end;
+}
+
+static void
+give_agent_a_link(Fixture *fixture, const gchar *agent_id)
+{
+	g_hash_table_replace(fixture->far_ends, g_strdup(agent_id),
+		link_agent(clawt_agent_manager_get(fixture->agents, agent_id)));
 }
 
 static gchar *
-read_all(Fixture *fixture, const gchar *agent_id)
+read_socket(GSocket *far_end)
 {
-	GSocket *far_end = g_hash_table_lookup(fixture->far_ends, agent_id);
 	g_autoptr(GString) out = g_string_new(NULL);
 	gchar buffer[16384];
 
@@ -653,6 +661,12 @@ read_all(Fixture *fixture, const gchar *agent_id)
 	}
 
 	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static gchar *
+read_all(Fixture *fixture, const gchar *agent_id)
+{
+	return read_socket(g_hash_table_lookup(fixture->far_ends, agent_id));
 }
 
 static void
@@ -1528,6 +1542,487 @@ test_daemon_a_note_reaches_the_task(void)
 }
 
 /*
+ * A second turn of beta that carries @task but runs in the pair's direct
+ * room, beside the one in the task's own room.
+ */
+static void
+beta_turn_in_direct_room(Daemon *fixture, ClawtTask *task)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+	const gchar *room = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture->daemon), "beta", "chief"));
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("chief", "beta",
+		"carry on with it");
+
+	clawt_mailbox_item_set_room(item, room);
+	clawt_mailbox_item_set_task_id(item, clawt_task_get_id(task));
+	clawt_agent_deliver_item(daemon_agent(fixture, "beta"), item, TRUE);
+	g_signal_emit_by_name(server, "typing", "beta", room, TRUE);
+}
+
+/*
+ * A turn that carries a task but is not the one working on it -- beta's
+ * turn in the direct room, while its turn in the task's room is still
+ * running -- ending does not settle the task.
+ */
+static void
+test_daemon_another_turn_ending_keeps_the_task(void)
+{
+	Daemon fixture = { 0 };
+	ClawtLinkServer *server;
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+
+	daemon_setup(&fixture);
+	server = clawt_daemon_get_link_server(fixture.daemon);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(taken), ==,
+		clawt_task_get_thread_room(task));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	beta_turn_in_direct_room(&fixture, task);
+	g_signal_emit_by_name(server, "typing", "beta", direct, FALSE);
+	g_signal_emit_by_name(server, "message", "beta", direct,
+		"Noted, the task session has it.", clawt_task_get_id(task));
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	daemon_teardown(&fixture);
+}
+
+/* beta's turn in @room ends with @said, about @task. */
+static void
+beta_ends_a_turn(Daemon *fixture, const gchar *room, ClawtTask *task,
+                 const gchar *said)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+
+	g_signal_emit_by_name(server, "typing", "beta", room, FALSE);
+	g_signal_emit_by_name(server, "message", "beta", room, said,
+		clawt_task_get_id(task));
+}
+
+/*
+ * The task's own room is where its work is even while no turn runs
+ * there: a remark elsewhere, however often, neither settles the task nor
+ * counts as a turn that got nowhere.  The end of the turn in the task's
+ * room then settles it, with that turn's words.
+ */
+static void
+test_daemon_only_the_tasks_room_settles_it(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+	/* Different words: the loop guard ends an exchange that repeats. */
+	static const gchar *const remarks[] = {
+		"Noted.", "The task session has that.", "Nothing to add here."
+	};
+	guint i;
+
+	daemon_setup(&fixture);
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+
+	/* A turn elsewhere that ends in a CLI error fails nothing either. */
+	beta_turn_in_direct_room(&fixture, task);
+	clawt_daemon_note_reply_failure(fixture.daemon, "beta", direct,
+		"API Error: 529");
+	beta_ends_a_turn(&fixture, direct, task, "API Error: 529");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	/* The working turn says there is more to come, and ends. */
+	g_assert_true(clawt_task_manager_note_progress(
+		clawt_daemon_get_tasks(fixture.daemon), clawt_task_get_id(task),
+		"half of them done"));
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"back shortly");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	for (i = 0; i < G_N_ELEMENTS(remarks); i++) {
+		beta_turn_in_direct_room(&fixture, task);
+		beta_ends_a_turn(&fixture, direct, task, remarks[i]);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+		"typing", "beta", clawt_task_get_thread_room(task), TRUE);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"all guests migrated");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "all guests migrated");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A task with no room of its own: while one of its turns still runs, the
+ * end of another leaves it open, and the last one settles it.
+ */
+static void
+test_daemon_the_last_turn_of_a_task_settles_it(void)
+{
+	Daemon fixture = { 0 };
+	ClawtLinkServer *server;
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtMailboxItem) beside = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+	const gchar *operators;
+
+	daemon_setup(&fixture);
+	server = clawt_daemon_get_link_server(fixture.daemon);
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\"}");
+	g_assert_null(clawt_task_get_thread_room(task));
+	taken = beta_takes_its_work(&fixture);
+
+	operators = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "beta", "user"));
+	beside = clawt_mailbox_item_new("user", "beta", "how is it going?");
+	clawt_mailbox_item_set_room(beside, operators);
+	clawt_mailbox_item_set_task_id(beside, clawt_task_get_id(task));
+	clawt_agent_deliver_item(daemon_agent(&fixture, "beta"), beside, TRUE);
+	g_signal_emit_by_name(server, "typing", "beta", operators, TRUE);
+
+	beta_ends_a_turn(&fixture, operators, task, "Going well.");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	beta_ends_a_turn(&fixture, direct, task, "all guests migrated");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "all guests migrated");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The end of a wait is told in the task's own room, where the work is,
+ * and not in the room the task was delegated from.
+ */
+static void
+test_daemon_a_resumed_task_is_told_in_its_room(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	ClawtTaskManager *tasks;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtMailboxItem) told = NULL;
+	g_autoptr(GError) error = NULL;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	taken = beta_takes_its_work(&fixture);
+	g_assert_true(clawt_mailbox_ack(clawt_agent_get_mailbox(
+		daemon_agent(&fixture, "beta")), clawt_mailbox_item_get_id(taken),
+		&error));
+	g_assert_no_error(error);
+
+	g_assert_true(clawt_task_manager_wait_on(tasks, clawt_task_get_id(task),
+		"external:venture", NULL, "waiting on VENTURE", 0, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_task_manager_resume(tasks,
+		clawt_task_get_id(task), NULL, "operator"), ==, 1);
+
+	told = clawt_mailbox_lease(clawt_agent_get_mailbox(
+		daemon_agent(&fixture, "beta")), 0);
+	g_assert_nonnull(told);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(told),
+		"no longer waits on"));
+	g_assert_cmpstr(clawt_mailbox_item_get_room(told), ==,
+		clawt_task_get_thread_room(task));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A note naming a task reaches the turn working on it, or
+ * is refused.  beta's turn on the task can run outside the task's own
+ * room -- a notice about the task, delivered to the pair's direct room,
+ * starts one there -- and the note has to land in that turn's room.
+ */
+static void
+test_daemon_a_note_reaches_the_live_turn(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) note = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	g_assert_nonnull(clawt_task_get_thread_room(task));
+	beta_turn_in_direct_room(&fixture, task);
+
+	arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"body\":\"stop: the window moved\","
+		"\"task_id\":\"%s\"}", clawt_task_get_id(task));
+	reply = message_as(&fixture, "chief", arguments, &is_error);
+	g_assert_false(is_error);
+
+	note = newest_for(&fixture, "beta");
+	g_assert_nonnull(note);
+	g_assert_cmpstr(clawt_mailbox_item_get_body(note), ==,
+		"stop: the window moved");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(note), ==, direct);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(note), ==,
+		clawt_task_get_id(task));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Two open tasks and none named: the message goes to the session of the
+ * one with a checkout, and the reply says which, rather than claiming
+ * the direct conversation.  And one open task with no session to reach,
+ * not named, is an ordinary message, not a refusal.
+ */
+static void
+test_daemon_an_unnamed_note_says_where_it_goes(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *first;
+	ClawtTask *second;
+	g_autoptr(ClawtMailboxItem) taken = NULL;
+	g_autoptr(ClawtMailboxItem) plain = NULL;
+	g_autoptr(GPtrArray) open = NULL;
+	g_autofree gchar *ordinary = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *expected = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+
+	second = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"check the backups\"}");
+	ordinary = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"hello\"}", &is_error);
+	g_assert_false(is_error);
+	g_assert_null(strstr(ordinary, clawt_task_get_id(second)));
+	plain = newest_for(&fixture, "beta");
+	g_assert_cmpstr(clawt_mailbox_item_get_body(plain), ==, "hello");
+	g_assert_null(clawt_mailbox_item_get_task_id(plain));
+
+	delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	open = clawt_task_manager_list(clawt_daemon_get_tasks(fixture.daemon),
+	                               "beta", FALSE);
+	g_assert_cmpuint(open->len, ==, 2);
+	first = g_ptr_array_index(open, 0);   /* newest first */
+	g_assert_nonnull(clawt_task_get_thread_room(first));
+	clawt_task_set_checkout(first, "/src/proj", fixture.dir, "guests", "main",
+	                        CLAWT_CHECKOUT_WORKTREE);
+	clawt_task_manager_start(clawt_daemon_get_tasks(fixture.daemon),
+	                         clawt_task_get_id(first));
+
+	reply = message_as(&fixture, "chief",
+		"{\"agent_id\":\"beta\",\"body\":\"the second option\"}",
+		&is_error);
+	g_assert_false(is_error);
+	expected = g_strdup_printf("goes to the session doing %s",
+	                           clawt_task_get_id(first));
+	g_assert_nonnull(strstr(reply, expected));
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(second)));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * No turn is working on a task without a room of its own: a note naming
+ * it has no session to reach, so it is refused rather than queued into
+ * the direct conversation under a reply that says otherwise.
+ */
+static void
+test_daemon_a_note_with_no_task_session_is_refused(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *arguments = NULL;
+	gboolean is_error = FALSE;
+
+	daemon_setup(&fixture);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"check the backups\"}");
+	g_assert_null(clawt_task_get_thread_room(task));
+	before = waiting_for(&fixture, "beta");
+
+	arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"body\":\"use the new bucket\","
+		"\"task_id\":\"%s\"}", clawt_task_get_id(task));
+	reply = message_as(&fixture, "chief", arguments, &is_error);
+	g_assert_true(is_error);
+	g_assert_null(strstr(reply, "session working on task"));
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(task)));
+
+	after = waiting_for(&fixture, "beta");
+	g_assert_cmpuint(after->len, ==, before->len);
+
+	daemon_teardown(&fixture);
+}
+
+/* A task @from gave @to, with @from its reviewer, started. */
+static ClawtTask *
+reviewed_task(Daemon *fixture, const gchar *from, const gchar *to,
+              const gchar *prompt)
+{
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task = clawt_task_manager_create(tasks, from, to, prompt, NULL,
+	                                            &error);
+
+	g_assert_no_error(error);
+	clawt_task_set_reviewer(task, from);
+	clawt_task_manager_start(tasks, clawt_task_get_id(task));
+
+	return task;
+}
+
+static void
+verdict_on(Daemon *fixture, ClawtTask *task, const gchar *verdict)
+{
+	g_autoptr(JsonNode) reply = frame(fixture, "task.review",
+		clawt_ipc_payload_new("task", clawt_task_get_id(task), "verdict",
+		                      verdict, "notes", "say it plainly", NULL));
+
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+}
+
+/*
+ * VENTURE #943: nobody works on a task in review, or on one just sent
+ * back, until the person told of it acts.  Both notices reach an idle
+ * coordinator (600 s of digest by default) at once; an ordinary notice
+ * beside them is still held for the window.
+ */
+static void
+test_daemon_a_review_is_asked_at_once(void)
+{
+	Daemon fixture = { 0 };
+	g_autoptr(GSocket) chief = NULL;
+	g_autoptr(GSocket) gamma = NULL;
+	g_autoptr(ClawtMessage) plain = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *asked = NULL;
+	g_autofree gchar *changes = NULL;
+	g_autofree gchar *nothing = NULL;
+	ClawtRoom *room;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	g_assert_cmpint(clawt_agent_config_get_int(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "chief"),
+		"mailbox.digest_seconds"), ==, 600);
+	/* gamma has not had this task's brief, which is not what is tested. */
+	g_assert_true(clawt_agent_config_set_from_string(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "gamma"),
+		"session.fresh_on_task", "false"));
+	task = reviewed_task(&fixture, "chief", "gamma", "write the notes");
+	chief = link_agent(daemon_agent(&fixture, "chief"));
+	gamma = link_agent(daemon_agent(&fixture, "gamma"));
+
+	clawt_task_manager_complete(clawt_daemon_get_tasks(fixture.daemon),
+	                            clawt_task_get_id(task), "written");
+	asked = read_socket(chief);
+	g_assert_nonnull(strstr(asked, "waiting for your review"));
+
+	verdict_on(&fixture, task, "changes");
+	changes = read_socket(gamma);
+	g_assert_nonnull(strstr(changes, "asked for changes to task"));
+
+	room = clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "chief", "beta");
+	plain = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
+	                          "[clawtilla] For your information.");
+	clawt_message_set_invites_reply(plain, FALSE);
+	clawt_message_set_only_for(plain, "chief");
+	g_assert_cmpint(clawt_mailbox_router_send(
+		clawt_daemon_get_router(fixture.daemon), plain, &error), ==, 1);
+	g_assert_no_error(error);
+	nothing = read_socket(chief);
+	g_assert_cmpstr(nothing, ==, "");
+	held = waiting_for(&fixture, "chief");
+	g_assert_cmpuint(held->len, ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #943: a review request still queued when the review has been
+ * given is not delivered.  Accepted, there is nothing to judge; sent back
+ * and finished again, only the request for the new result is.
+ */
+static void
+test_daemon_a_given_review_is_not_asked_for(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTaskManager *tasks;
+	ClawtMailbox *mailbox;
+	g_autoptr(GSocket) chief = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	g_autofree gchar *delivered = NULL;
+	ClawtTask *accepted;
+	ClawtTask *again;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	mailbox = clawt_agent_get_mailbox(daemon_agent(&fixture, "chief"));
+
+	accepted = reviewed_task(&fixture, "chief", "beta", "count the boxes");
+	clawt_task_manager_complete(tasks, clawt_task_get_id(accepted),
+	                            "forty boxes");
+	verdict_on(&fixture, accepted, "accept");
+
+	again = reviewed_task(&fixture, "chief", "beta", "name the boxes");
+	clawt_task_manager_complete(tasks, clawt_task_get_id(again),
+	                            "first draft");
+	verdict_on(&fixture, again, "changes");
+	clawt_task_manager_start(tasks, clawt_task_get_id(again));
+	clawt_task_manager_complete(tasks, clawt_task_get_id(again),
+	                            "second draft");
+	g_assert_cmpint(clawt_task_get_state(again), ==, CLAWT_TASK_REVIEW);
+
+	/* The condition is in the row, so a restart keeps it. */
+	queued = waiting_for(&fixture, "chief");
+	g_assert_cmpuint(queued->len, >=, 3);
+
+	chief = link_agent(daemon_agent(&fixture, "chief"));
+	clawt_mailbox_router_drain(clawt_daemon_get_router(fixture.daemon),
+	                           "chief");
+	delivered = read_socket(chief);
+	g_assert_null(strstr(delivered, "count the boxes) is finished by beta "
+	                                "and waiting"));
+	g_assert_null(strstr(delivered, "first draft"));
+	g_assert_nonnull(strstr(delivered, "second draft"));
+
+	dead = clawt_mailbox_dead_letters(mailbox);
+	g_assert_cmpuint(dead->len, ==, 2);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * VENTURE #224: a delegation is filed under the calling turn's task only
  * when the turn has one, or when asked.  The chief runs a task turn in
  * room-a and a plain conversation in room-b at once:
@@ -2182,6 +2677,24 @@ main(int argc, char **argv)
 		test_daemon_thread_and_consult_delegation);
 	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-task",
 	                test_daemon_a_note_reaches_the_task);
+	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-live-turn",
+	                test_daemon_a_note_reaches_the_live_turn);
+	g_test_add_func("/delegation-modes/daemon/a-note-with-no-session-is-refused",
+	                test_daemon_a_note_with_no_task_session_is_refused);
+	g_test_add_func("/delegation-modes/daemon/an-unnamed-note-says-where-it-goes",
+	                test_daemon_an_unnamed_note_says_where_it_goes);
+	g_test_add_func("/delegation-modes/daemon/a-review-is-asked-at-once",
+	                test_daemon_a_review_is_asked_at_once);
+	g_test_add_func("/delegation-modes/daemon/a-given-review-is-not-asked-for",
+	                test_daemon_a_given_review_is_not_asked_for);
+	g_test_add_func("/delegation-modes/daemon/another-turn-keeps-the-task",
+	                test_daemon_another_turn_ending_keeps_the_task);
+	g_test_add_func("/delegation-modes/daemon/only-the-tasks-room-settles-it",
+	                test_daemon_only_the_tasks_room_settles_it);
+	g_test_add_func("/delegation-modes/daemon/the-last-turn-settles-it",
+	                test_daemon_the_last_turn_of_a_task_settles_it);
+	g_test_add_func("/delegation-modes/daemon/resumed-in-the-tasks-room",
+	                test_daemon_a_resumed_task_is_told_in_its_room);
 	g_test_add_func("/delegation-modes/daemon/parent-follows-the-turn",
 	                test_daemon_delegation_parent_follows_the_turn);
 	g_test_add_func("/delegation-modes/daemon/parent-is-never-borrowed",

@@ -15560,6 +15560,130 @@ test_an_agents_retry_gets_a_room_of_its_own(void)
 }
 
 /*
+ * A stalled task is the delegator's to end.  clawt_task_manager_cancel()
+ * skips every state clawt_task_state_is_finished() counts, and stalled
+ * is one of them, so the tool answered "Cancelled 0 task(s)." without
+ * an error and the task stayed stalled.  Either the cancel takes, or the
+ * refusal is an error that says the task is stalled.
+ */
+static void
+test_the_delegator_cancels_a_stalled_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *args = NULL;
+    g_autofree gchar *reply = NULL;
+    gboolean is_error = FALSE;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    task = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+                                     "worker", "merge the daemon PR",
+                                     NULL, NULL);
+    clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(task));
+    g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks,
+                                           clawt_task_get_id(task),
+                                           "the turn ran out"));
+
+    args = g_strdup_printf("{\"task_id\":\"%s\"}", clawt_task_get_id(task));
+    reply = request_context_tool(&fixture, NULL, "clawtilla_task_cancel",
+                                 args, &is_error);
+
+    if (clawt_task_get_state(task) != CLAWT_TASK_CANCELLED) {
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(reply, "stalled"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Cancelling a stalled task ends it and everything it handed on, and
+ * from the operator's socket as from the tool.  A cancel with nothing
+ * left to stop is an error naming the state, at both doors: "Cancelled 0
+ * task(s)." read as done.
+ */
+static void
+test_a_cancel_that_stops_nothing_is_an_error(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *args = NULL;
+    g_autofree gchar *payload = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autoptr(JsonNode) taken = NULL;
+    g_autoptr(JsonNode) again = NULL;
+    g_autoptr(JsonNode) unknown = NULL;
+    g_autoptr(GError) refused = NULL;
+    g_autoptr(GError) missing = NULL;
+    gboolean is_error = FALSE;
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    ClawtTask *stalled_child;
+    ClawtTask *running_child;
+    ClawtTask *done;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    tasks = fixture.daemon->tasks;
+
+    task = clawt_task_manager_create(tasks, "chief", "worker", "the plan",
+                                     NULL, NULL);
+    stalled_child = clawt_task_manager_create(tasks, "worker", "chief",
+        "one half", clawt_task_get_id(task), NULL);
+    running_child = clawt_task_manager_create(tasks, "worker", "chief",
+        "the other", clawt_task_get_id(task), NULL);
+    clawt_task_manager_start(tasks, clawt_task_get_id(running_child));
+    g_assert_true(clawt_task_manager_stall(tasks,
+        clawt_task_get_id(stalled_child), "round in circles"));
+    g_assert_true(clawt_task_manager_stall(tasks, clawt_task_get_id(task),
+                                           "the turn ran out"));
+
+    payload = g_strdup_printf("{\"task\":\"%s\"}", clawt_task_get_id(task));
+    taken = request(&fixture, "task.cancel", payload);
+    g_assert_false(clawt_ipc_frame_is_error(taken));
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_CANCELLED);
+    g_assert_cmpint(clawt_task_get_state(stalled_child), ==,
+                    CLAWT_TASK_CANCELLED);
+    g_assert_cmpint(clawt_task_get_state(running_child), ==,
+                    CLAWT_TASK_CANCELLED);
+
+    /* Nothing left to stop, and no such task: the operator's door. */
+    again = request(&fixture, "task.cancel", payload);
+    g_assert_true(clawt_ipc_frame_is_error(again));
+    refused = clawt_ipc_frame_to_error(again);
+    g_assert_nonnull(strstr(refused->message, "already cancelled, by user"));
+    unknown = request(&fixture, "task.cancel", "{\"task\":\"task-none\"}");
+    g_assert_true(clawt_ipc_frame_is_error(unknown));
+    missing = clawt_ipc_frame_to_error(unknown);
+    g_assert_error(missing, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+    g_assert_nonnull(strstr(missing->message, "no task task-none"));
+
+    /* And the agent's. */
+    done = clawt_task_manager_create(tasks, "chief", "worker", "count",
+                                     NULL, NULL);
+    clawt_task_manager_start(tasks, clawt_task_get_id(done));
+    g_assert_true(clawt_task_manager_complete(tasks, clawt_task_get_id(done),
+                                              "12"));
+    args = g_strdup_printf("{\"task_id\":\"%s\"}", clawt_task_get_id(done));
+    reply = request_context_tool(&fixture, NULL, "clawtilla_task_cancel",
+                                 args, &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(reply, "completed"));
+    g_assert_cmpint(clawt_task_get_state(done), ==, CLAWT_TASK_COMPLETED);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
  * That is the figure every later message in the chain builds on.  Sent
@@ -20779,6 +20903,10 @@ main(int argc, char *argv[])
                     test_a_persons_retry_reopens_the_room);
     g_test_add_func("/daemon/loop-guard/an-agents-retry-gets-its-own-room",
                     test_an_agents_retry_gets_a_room_of_its_own);
+    g_test_add_func("/daemon/task/delegator-cancels-a-stalled-task",
+                    test_the_delegator_cancels_a_stalled_task);
+    g_test_add_func("/daemon/task/a-cancel-that-stops-nothing-is-an-error",
+                    test_a_cancel_that_stops_nothing_is_an_error);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
     g_test_add_func("/daemon/task/a-question-at-the-last-hop-can-be-answered",

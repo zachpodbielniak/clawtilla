@@ -506,7 +506,11 @@ also need the named ~name~ to be a connector the agent holds.  Before
 this, ~computer.desktop~, ~computer.control~, ~connector.app~,
 ~connector.result_trimmed~ and a relay's token-less ~policy.check~
 trusted the payload's ~agent~ outright; on the operator socket they
-still do, since the operator may act for any agent.  The read verbs
+still do, since the operator may act for any agent.  There,
+~acting_agent~ is attribution and not authentication: it stops an
+agent's CLI from being recorded as the operator by accident (its task
+comments and verdicts were, until VENTURE #919), and a process that
+leaves it out still is.  The read verbs
 pass their payload through: an ~agent~ there (~task.list~, ~wait.list~)
 is a filter over fleet state rather than an identity, and none of them
 reveals an agent's private data.

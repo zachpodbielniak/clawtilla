@@ -232,6 +232,7 @@ static const gchar *SCHEMA_SQL =
 	"  message_id TEXT,"
 	"  operator_typed INTEGER NOT NULL DEFAULT 0,"
 	"  stuck_since INTEGER NOT NULL DEFAULT 0,"
+	"  review_of INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
     "  not_before INTEGER NOT NULL DEFAULT 0,"
     "  expires_at INTEGER NOT NULL DEFAULT 0,"
@@ -492,6 +493,19 @@ apply_schema(sqlite3 *db, GError **error)
 	}
 
 	/*
+	 * Since 0.99.0 (VENTURE #943): the review a review request asks for,
+	 * the same kind of condition.  Absent means none, as above.
+	 */
+	if (!has_column(db, "items", "review_of") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN review_of"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding review_of to the mailbox");
+		return FALSE;
+	}
+
+	/*
 	 * Since VENTURE #230: the CLI session a turn ran in, as its agent
 	 * reported it, so a restart can resume that session rather than
 	 * hand the message over again.  Absent means unknown, which is a
@@ -571,6 +585,8 @@ item_from_row(sqlite3_stmt *stmt)
 	clawt_mailbox_item_set_operator_typed(item,
 		sqlite3_column_int(stmt, 29) != 0);
 	clawt_mailbox_item_set_stuck_since(item, sqlite3_column_int64(stmt, 30));
+	clawt_mailbox_item_set_review_of(item,
+		(guint)MAX(sqlite3_column_int(stmt, 31), 0));
 
     return item;
 }
@@ -581,7 +597,7 @@ item_from_row(sqlite3_stmt *stmt)
     "created_at, not_before, expires_at, invites_reply, " \
 	"request_room, request_origin, request_task, model, composed, one_way, " \
 	"consult, room_round, chain, replays, message_id, operator_typed, " \
-	"stuck_since"
+	"stuck_since, review_of"
 
 /* ── Depth ───────────────────────────────────────────────────────── */
 
@@ -2248,9 +2264,9 @@ post_item(ClawtMailbox      *self,
             " attempts, created_at, not_before, expires_at, invites_reply,"
 			" request_room, request_origin, request_task, model, composed,"
 			" one_way, consult, room_round, chain, message_id,"
-			" operator_typed, replays, stuck_since)"
+			" operator_typed, replays, stuck_since, review_of)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-            "?)",
+            "?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queueing a message");
         return NULL;
@@ -2307,6 +2323,7 @@ post_item(ClawtMailbox      *self,
 	 */
 	sqlite3_bind_int(stmt, 29, (gint)clawt_mailbox_item_get_replays(item));
 	sqlite3_bind_int64(stmt, 30, clawt_mailbox_item_get_stuck_since(item));
+	sqlite3_bind_int(stmt, 31, (gint)clawt_mailbox_item_get_review_of(item));
 
 	/*
 	 * Held: in temp.held and in the table first.  An id already held is
@@ -2848,6 +2865,44 @@ clawt_mailbox_unlease(ClawtMailbox *self, const gchar *id, GError **error)
     if (sqlite3_changes(self->db) == 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
                     "message %s is not leased; it cannot be put back", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_mailbox_move_item(ClawtMailbox  *self,
+                        const gchar   *id,
+                        const gchar   *room,
+                        const gchar   *task_id,
+                        GError       **error)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+    g_return_val_if_fail(room != NULL, FALSE);
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE items SET room = ?, task_id = ?"
+            " WHERE id = ? AND state = ?",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "moving a message");
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, task_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 4, CLAWT_MAILBOX_PENDING);
+
+    if (!step_write(self, stmt, "moving a message", error))
+        return FALSE;
+
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not waiting, so it cannot be moved", id);
         return FALSE;
     }
 

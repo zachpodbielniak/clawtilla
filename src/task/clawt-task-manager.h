@@ -169,6 +169,28 @@ GPtrArray *clawt_task_manager_list_children(ClawtTaskManager *self,
                                             const gchar      *task_id);
 
 /**
+ * clawt_task_manager_get_checkout_task:
+ * @self: a #ClawtTaskManager
+ * @origin: (nullable): the agent that handed the work out
+ * @assignee: (nullable): the agent doing it
+ *
+ * The task whose own room takes what @origin says to @assignee without
+ * naming one (VENTURE #920): work @origin gave @assignee, with a checkout
+ * and a room of its own, that has been started and not ended -- running,
+ * or waiting on somebody its assignee named.  Said in the direct room the
+ * two share it would start a second session on the same checkout.  With
+ * several, the one started last.
+ *
+ * Returns: (transfer none) (nullable): the task, or %NULL when what
+ *   @origin says goes where it was sent
+ *
+ * Since: 0.99.0
+ */
+ClawtTask *clawt_task_manager_get_checkout_task(ClawtTaskManager *self,
+                                                const gchar      *origin,
+                                                const gchar      *assignee);
+
+/**
  * clawt_task_manager_best_of_set:
  * @self: a #ClawtTaskManager
  * @task_id: a task id
@@ -658,7 +680,8 @@ gboolean clawt_task_manager_fail(ClawtTaskManager *self,
  * @reason: (nullable): why
  * @who: (nullable): who is cancelling -- an agent id, or "user"
  *
- * Cancels a task and everything it spawned.
+ * Cancels a task and everything it spawned: each of them that
+ * clawt_task_state_is_cancellable() allows, a stalled one included.
  *
  * Cancelling only the parent would leave its children running and reporting
  * into a task nobody is waiting for -- which is exactly the runaway
@@ -666,12 +689,30 @@ gboolean clawt_task_manager_fail(ClawtTaskManager *self,
  * cascade, so the settle notice can tell a delegator being informed
  * from a delegator being told what it just did itself.
  *
- * Returns: how many tasks were cancelled
+ * Returns: how many tasks were cancelled; 0 is a cancel that did
+ *   nothing, and clawt_task_manager_cancel_refusal() says why
  */
 guint clawt_task_manager_cancel(ClawtTaskManager *self,
                                 const gchar      *task_id,
                                 const gchar      *reason,
                                 const gchar      *who);
+
+/**
+ * clawt_task_manager_cancel_refusal:
+ * @self: a #ClawtTaskManager
+ * @task_id: (nullable): the task a cancel was asked for
+ *
+ * What to say when clawt_task_manager_cancel() answered 0: that there is
+ * no such task, or the state it is already in.  One sentence for every
+ * door, so none of them reports "cancelled 0" as a success (VENTURE
+ * #921).
+ *
+ * Returns: (transfer full): the refusal
+ *
+ * Since: 0.99.0
+ */
+gchar *clawt_task_manager_cancel_refusal(ClawtTaskManager *self,
+                                         const gchar      *task_id);
 
 /**
  * clawt_task_manager_start_in_turn:

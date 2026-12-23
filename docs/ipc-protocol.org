@@ -1467,6 +1467,8 @@ A client offers the choices by walking ~clawt_ack_check_model_count()~
 
 ~task.list~, ~task.show~, ~task.cancel~, ~task.unblock~, ~task.retry~, ~task.board~ (since 0.78.0; [[#task-board][below]]).
 
+~task.cancel~ (~task~) answers ~cancelled~, how many tasks it ended: the one named and what it handed on, stalled ones included.  When there was nothing to end it is an error -- ~NOT_FOUND~ for a task that does not exist, ~INVALID_ARGUMENT~ naming the state otherwise -- and never ~cancelled: 0~ (VENTURE #921).
+
 ~task.unblock~ takes ~task~ (a task id) or ~on~ (an agent id, =operator= or =external:NAME=) and ends the wait an assignee declared with ~clawtilla_task_progress~'s ~waiting_on~: the task goes back to =running= and its assignee is told.  With ~on~, every task waiting on that party.  It answers ~resumed~, how many.  A task that is not waiting on anybody is =INVALID_ARGUMENT=, saying whether it waits on tasks instead (~task link~ changes those).  A waiting task carries ~waiting_on~ and ~question~ in ~task.list~ and ~task.show~, and so does its ~task.changed~ event.
 
 Tasks and incidents are kept in ~tasks.db~ across restarts (since 0.35.0; docs/tasks.org, "Tasks are kept, and survive a restart").
@@ -1531,7 +1533,7 @@ With the VENTURE mirror on (since 0.44.0), ~task.show~ also answers ~venture~ on
 
 ~task.link~ and ~task.unlink~ (since 0.37.0) take ~task~ and ~after~ (one task id).  Linking holds a task on the backlog or adds to what a held task waits for; any other state is =INVALID_ARGUMENT=, as are a self-link and a link that would close a cycle.  Unlinking the last blocker releases the task.  Both answer ~task~.  A task object carries ~after~ and ~waiting_on~ (arrays of task ids) when it waits for anything.
 
-~task.comment~ (since 0.36.0) takes ~task~ and ~text~ and adds an operator comment to the task's thread.  It answers ~note~ (the note's id) and ~delivered~ (a JSON boolean: whether the assignee was sent it -- true only for a ~pending~ or ~running~ task).  It publishes ~task.noted~ (subject the task id, details ~author~ and ~agent~), not ~task.changed~.
+~task.comment~ (since 0.36.0) takes ~task~ and ~text~ and adds a comment to the task's thread: the operator's, or the ~acting_agent~'s when the frame names one.  It answers ~note~ (the note's id), ~delivered~ (a JSON boolean: whether the assignee was sent it -- true only for a ~pending~ or ~running~ task, and never for the assignee's own comment) and ~author~ (~user~ or the agent).  It publishes ~task.noted~ (subject the task id, details ~author~ and ~agent~), not ~task.changed~.
 
 ~task.show~ also carries ~notes~ (since 0.36.0): the thread, oldest first, each ~id~, ~at~, ~kind~ (~comment~, ~progress~, ~result~), ~body~ and, unless clawtilla wrote it, ~author~.
 
@@ -3460,9 +3462,13 @@ reader serves either source:
 A request frame may carry a top-level ~acting_agent~ (since 0.74.0): the
 CLI sets it from ~CLAWTILLA_AGENT_ID~, which every agent's process has,
 so a change made from an agent's shell is attributed to that agent in
-the change notes and the revision history.  It is a name, never a
+the change notes and the revision history.  The ~task.*~ verbs that act
+(comment, review, rank, cancel, assign, unblock, retry, create and
+checkout_remove) take their caller from it too, instead of ~user~; see
+[[file:tasks.org][tasks.org]].  It is a name, never a
 credential: the request is judged on the connection's credential, and a
-name that is not one of the fleet's agents is ignored.
+name that is not one of the fleet's agents is ignored.  A caller that
+leaves it out is ~user~.
 
 ~turn.step~ is one step of a turn that is still running: a tool the
 agent reached for, or a paragraph it wrote between two of them.  It

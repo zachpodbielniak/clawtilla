@@ -826,7 +826,7 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
                 }
             }
 
-            /* Anything not ended, from the library: blocked and in review too. */
+            /* What a cancel can end, from the library: blocked, in review, stalled. */
             if (clawt_task_state_nick_is_cancellable(state)) {
                 g_autoptr(HtmxDiv) actions = htmx_div_new();
                 g_autofree gchar *escaped = g_uri_escape_string(id, NULL,

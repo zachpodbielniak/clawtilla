@@ -945,6 +945,253 @@ test_a_third_party_goes_on_beside_a_checkout_left_running(void)
 }
 
 /*
+ * A worker on a `thread: new` task with a checkout asked its delegator
+ * a question and ended its turn; the task is still running.  The
+ * delegator's answer in the room the two share would start a second
+ * session of the worker, about the same task, in the same checkout.
+ * It goes to the task's own room or waits; it is never handed to
+ * another room.
+ */
+static void
+assert_delegators_answer_stays_out_of_the_direct_room(const gchar *worker_id,
+                                                      const gchar *checkout)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *delivered = NULL;
+    g_autofree gchar *room = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *task_room_frame = NULL;
+    ClawtAgent *worker;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                            "  - id: gamma\n");
+    worker = clawt_agent_manager_get(fixture.agents, worker_id);
+    task = clawt_task_manager_create(tasks, "beta", worker_id, "fix the build",
+                                     NULL, &error);
+    g_assert_no_error(error);
+    room = g_strdup_printf("task:%s", clawt_task_get_id(task));
+    clawt_task_set_thread_room(task, room);
+    path = g_build_filename(fixture.dir, "agents", worker_id, "tasks",
+                            checkout, NULL);
+    clawt_task_set_checkout(task, "/src/proj", path, checkout, "main",
+                            CLAWT_CHECKOUT_WORKTREE);
+    g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(task)));
+    clawt_mailbox_router_set_task_manager(fixture.router, tasks);
+    give_agent_a_link(&fixture, worker);
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+    g_assert_false(clawt_agent_get_busy(worker));
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        worker_id, "take the second option", NULL, 0,
+                        &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, worker_id);
+    delivered = read_delivered(&fixture);
+
+    task_room_frame = g_strdup_printf("\"room_id\":\"%s\"", room);
+    if (delivered != NULL)
+        g_assert_nonnull(strstr(delivered, task_room_frame));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * What beta says to alpha in their direct room about a running task with
+ * a checkout is handed over at once, in the task's room and as the
+ * task's, whether or not a turn is running there: nothing waits for a
+ * turn that may never come.  The one item that does wait -- a result,
+ * for a room whose turn is running -- goes out when that turn ends.
+ */
+static void
+test_a_delegators_message_is_moved_not_held(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) waiting = NULL;
+    g_autoptr(ClawtMessage) answer = NULL;
+    g_autofree gchar *during = NULL;
+    g_autofree gchar *after = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *released = NULL;
+    g_autofree gchar *direct = clawt_room_manager_direct_id("alpha", "beta");
+    g_autofree gchar *task_room_frame = NULL;
+    g_autofree gchar *task_id_frame = NULL;
+    const gchar *room;
+    ClawtAgent *alpha;
+    ClawtTask *task;
+
+    fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
+    alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+    task = start_task_turn(&fixture, tasks, alpha, TRUE);
+    room = clawt_task_get_thread_room(task);
+    g_assert_nonnull(clawt_room_manager_get_task(fixture.rooms,
+        clawt_task_get_id(task), "beta", "alpha"));
+    task_room_frame = g_strdup_printf("\"room_id\":\"%s\"", room);
+    task_id_frame = g_strdup_printf("\"task_id\":\"%s\"",
+                                    clawt_task_get_id(task));
+
+    /* While the task's turn runs. */
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        "alpha", "and mind the tests", NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    during = read_delivered(&fixture);
+    g_assert_nonnull(during);
+    g_assert_nonnull(strstr(during, "and mind the tests"));
+    g_assert_nonnull(strstr(during, task_room_frame));
+    g_assert_nonnull(strstr(during, task_id_frame));
+
+    /* A result waits for the running turn, and its end releases it. */
+    answer = clawt_message_new(direct, "beta", "the second one");
+    clawt_message_set_invites_reply(answer, FALSE);
+    g_assert_cmpint(clawt_mailbox_router_send(fixture.router, answer, &error),
+                    >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    held = read_delivered(&fixture);
+    g_assert_null(held);
+    waiting = clawt_mailbox_list(clawt_agent_get_mailbox(alpha), NULL);
+    g_assert_cmpuint(waiting->len, ==, 1);
+    g_assert_cmpstr(clawt_mailbox_item_get_room(
+                        g_ptr_array_index(waiting, 0)), ==, room);
+
+    clawt_agent_note_typing(alpha, room, FALSE);
+    clawt_agent_set_activity(alpha, FALSE, NULL);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    released = read_delivered(&fixture);
+    g_assert_nonnull(released);
+    g_assert_nonnull(strstr(released, "the second one"));
+    g_assert_nonnull(strstr(released, task_room_frame));
+
+    /* And with no turn anywhere. */
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
+                        "alpha", "ship it", NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture.router, "alpha");
+    after = read_delivered(&fixture);
+    g_assert_nonnull(after);
+    g_assert_nonnull(strstr(after, task_room_frame));
+    g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(alpha)), ==,
+                     0);
+
+    fixture_teardown(&fixture);
+}
+
+/* Hands @from's words to alpha directly and answers what alpha was sent. */
+static gchar *
+said_directly(Fixture *fixture, const gchar *from, const gchar *body)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_cmpint(clawt_mailbox_router_send_to(fixture->router, from,
+                        "alpha", body, NULL, 0, &error), >, 0);
+    g_assert_no_error(error);
+    clawt_mailbox_router_drain(fixture->router, "alpha");
+
+    return read_delivered(fixture);
+}
+
+/*
+ * Only the delegator, and only about work that is under way in a
+ * checkout: the operator and a third agent keep their conversations with
+ * alpha, and so does the delegator once the task is with its reviewer or
+ * when it never had a checkout.
+ */
+static void
+test_who_keeps_the_direct_room_beside_a_checkout(void)
+{
+    static const gchar *const others[] = { "gamma", "user" };
+    guint i;
+
+    for (i = 0; i < 4; i++) {
+        Fixture fixture = { 0 };
+        g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+        g_autofree gchar *delivered = NULL;
+        const gchar *from = i < G_N_ELEMENTS(others) ? others[i] : "beta";
+        ClawtAgent *alpha;
+        ClawtTask *task;
+
+        fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n"
+                                "  - id: gamma\n");
+        alpha = clawt_agent_manager_get(fixture.agents, "alpha");
+        task = start_task_turn(&fixture, tasks, alpha, i != 2);
+        clawt_agent_note_typing(alpha, clawt_task_get_thread_room(task),
+                                FALSE);
+        clawt_agent_set_activity(alpha, FALSE, NULL);
+
+        if (i == 3) {
+            clawt_task_set_reviewer(task, "beta");
+            g_assert_true(clawt_task_manager_complete(
+                tasks, clawt_task_get_id(task), "built"));
+            g_assert_cmpint(clawt_task_get_state(task), ==,
+                            CLAWT_TASK_REVIEW);
+        }
+
+        delivered = said_directly(&fixture, from, "a word about lunch");
+        g_assert_nonnull(delivered);
+        g_assert_null(strstr(delivered, "\"room_id\":\"task:"));
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
+ * With several, the one started last takes what names no task; the task
+ * an item names takes that item.
+ */
+static void
+test_which_checkout_task_takes_a_message(void)
+{
+    g_autoptr(ClawtTaskManager) tasks = clawt_task_manager_new();
+    ClawtTask *made[3];
+    guint i;
+
+    g_assert_null(clawt_task_manager_get_checkout_task(tasks, "beta",
+                                                       "alpha"));
+
+    for (i = 0; i < G_N_ELEMENTS(made); i++) {
+        g_autofree gchar *room = g_strdup_printf("task:%u", i);
+
+        made[i] = clawt_task_manager_create(tasks, "beta", "alpha", "build",
+                                            NULL, NULL);
+        clawt_task_set_thread_room(made[i], room);
+        clawt_task_set_checkout(made[i], "/src/proj", "/tmp/none", "b",
+                                "main", CLAWT_CHECKOUT_WORKTREE);
+    }
+
+    /* None started, then the first two, the third still waiting. */
+    g_assert_null(clawt_task_manager_get_checkout_task(tasks, "beta",
+                                                       "alpha"));
+    clawt_task_manager_start(tasks, clawt_task_get_id(made[0]));
+    clawt_task_manager_start(tasks, clawt_task_get_id(made[1]));
+    g_assert_true(clawt_task_manager_get_checkout_task(tasks, "beta", "alpha")
+                  == made[1]);
+
+    /* Waiting on somebody its assignee named is still under way. */
+    g_assert_true(clawt_task_manager_wait_on(tasks,
+        clawt_task_get_id(made[1]), "beta", "which one?", NULL, 0, NULL));
+    g_assert_true(clawt_task_manager_get_checkout_task(tasks, "beta", "alpha")
+                  == made[1]);
+    clawt_task_manager_cancel(tasks, clawt_task_get_id(made[1]), NULL, "beta");
+    g_assert_true(clawt_task_manager_get_checkout_task(tasks, "beta", "alpha")
+                  == made[0]);
+    g_assert_null(clawt_task_manager_get_checkout_task(tasks, "gamma",
+                                                       "alpha"));
+}
+
+static void
+test_the_delegators_direct_answer_opens_no_second_session_on_a_checkout(void)
+{
+    assert_delegators_answer_stays_out_of_the_direct_room("alpha", "fix");
+    assert_delegators_answer_stays_out_of_the_direct_room("gamma", "docs");
+}
+
+/*
  * Every message in a burst describes its own turn.
  *
  * A peer that sends several messages while the agent is busy has them
@@ -1387,6 +1634,14 @@ main(int argc, char **argv)
                     test_a_third_party_goes_on_beside_a_task_without_a_checkout);
     g_test_add_func("/peer-reply/a-third-party-goes-on-beside-a-checkout-left-running",
                     test_a_third_party_goes_on_beside_a_checkout_left_running);
+    g_test_add_func("/peer-reply/the-delegators-direct-answer-opens-no-second-session-on-a-checkout",
+                    test_the_delegators_direct_answer_opens_no_second_session_on_a_checkout);
+    g_test_add_func("/peer-reply/a-delegators-message-is-moved-not-held",
+                    test_a_delegators_message_is_moved_not_held);
+    g_test_add_func("/peer-reply/who-keeps-the-direct-room-beside-a-checkout",
+                    test_who_keeps_the_direct_room_beside_a_checkout);
+    g_test_add_func("/peer-reply/which-checkout-task-takes-a-message",
+                    test_which_checkout_task_takes_a_message);
     g_test_add_func("/peer-reply/a-fold-does-not-inherit-a-task",
                     test_a_fold_does_not_inherit_a_task);
 

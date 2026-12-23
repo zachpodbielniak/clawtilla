@@ -725,7 +725,8 @@ test_task_tone_and_cancel(void)
     g_assert_true(clawt_lrg_task_cancellable("running"));
     g_assert_true(clawt_lrg_task_cancellable("pending"));
     g_assert_false(clawt_lrg_task_cancellable("completed"));
-    g_assert_false(clawt_lrg_task_cancellable("stalled"));
+    /* its workers can still be told to stop (VENTURE #921) */
+    g_assert_true(clawt_lrg_task_cancellable("stalled"));
     g_assert_false(clawt_lrg_task_cancellable("from-the-future"));
 
     /* every state the enum has gets a tone the theme paints */

@@ -1564,6 +1564,27 @@ test_cancel_in_venture_cancels_once(Fixture *fixture, gconstpointer data)
     g_assert_cmpuint(fixture->inbound->len, ==, 1);
 }
 
+/* A stalled task has ended, and its ticket can still call it off (#921). */
+static void
+test_cancel_in_venture_reaches_a_stalled_task(Fixture       *fixture,
+                                              gconstpointer  data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_STALLED);
+    g_autofree gchar *line = g_strdup_printf("cancel %s",
+                                             clawt_task_get_id(task));
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    drain(fixture);
+
+    fixture->changed = changed_ticket(clawt_task_get_id(task), 2,
+                                      "cancelled");
+    poll(fixture);
+    g_assert_true(inbound_has(fixture, line));
+}
+
 /* Review has two doors: done on the ticket accepts the task in review. */
 static void
 test_done_in_venture_accepts_review(Fixture *fixture, gconstpointer data)
@@ -4024,6 +4045,8 @@ main(int argc, char *argv[])
     ADD("no-outbox-without-mirror", test_no_outbox_without_mirror);
     g_test_add_func("/venture-mirror/status-map", test_status_map);
     ADD("cancel-in-venture-cancels-once", test_cancel_in_venture_cancels_once);
+    ADD("cancel-in-venture-reaches-a-stalled-task",
+        test_cancel_in_venture_reaches_a_stalled_task);
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
     ADD("comments-come-back", test_comments_come_back);
     ADD("named-ticket-is-taken-over", test_named_ticket_is_taken_over);

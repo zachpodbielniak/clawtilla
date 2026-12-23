@@ -3061,7 +3061,7 @@ poll_apply_ticket(PollJob *poll, JsonObject *ticket)
         return;
 
     if (g_strcmp0(status, "cancelled") == 0 &&
-        !clawt_task_is_finished(task)) {
+        clawt_task_state_is_cancellable(clawt_task_get_state(task))) {
         if (self->inbound.cancel != NULL)
             self->inbound.cancel(self->inbound_data, task_id, "VENTURE");
     } else if (clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&

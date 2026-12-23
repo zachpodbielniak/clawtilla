@@ -823,7 +823,9 @@ gboolean clawt_task_state_is_active(ClawtTaskState state);
  * clawt_task_state_is_cancellable:
  * @state: a #ClawtTaskState
  *
- * Whether a Cancel can do anything: every state that has not finished.
+ * Whether a Cancel can do anything: every state that has not finished,
+ * and `stalled`.  A stalled task counts as finished -- nothing works on
+ * it -- but clawtilla stopped it, so its delegator can still call it off.
  * The one answer for the daemon and every client's button, so a blocked
  * or in-review task is not left without one.
  *
