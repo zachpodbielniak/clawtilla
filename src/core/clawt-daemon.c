@@ -14589,7 +14589,7 @@ clawt_daemon_task_object_fields(void)
         "id", "origin", "assignee", "state", "prompt", "tags", "title",
         "remote_peer", "created_at", "started_at", "finished_at", "room",
         "request_message", "after", "waiting_on", "checkout", "project",
-        "reviewer", "review_round", "cancelled_by", "result", "reason",
+        "reviewer", "review_round", "cancelled_by", "stopped_by", "result", "reason",
         "model", "progress_note", "question", "result_inferred", "parent",
         "thread_room", "consult", "stuck_since", "stuck_nudges", "depth",
         "retries", "retried_by", "retried_after_restart", NULL
