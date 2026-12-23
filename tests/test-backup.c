@@ -63,6 +63,7 @@ test_roundtrip(void)
 			"broker/keys/agent-bot.json",
 			"broker/keys/team-ops.json",
 			"agents/bot-copy/login/.claude/.credentials.json",
+			"logins/bot/0-.claude/.credentials.json",
 			NULL
 		};
 
@@ -86,6 +87,7 @@ test_roundtrip(void)
 	g_assert_null(strstr(result, "mailserver"));
 	g_assert_null(strstr(result, "broker/keys"));
 	g_assert_null(strstr(result, "/login/"));
+	g_assert_null(strstr(result, "logins"));
 	g_assert_nonnull(strstr(result, "broker/state.yaml\n"));
 	g_assert_nonnull(strstr(result, "events/today.ndjson\n"));
 	g_assert_nonnull(strstr(result, "config.yaml\n"));

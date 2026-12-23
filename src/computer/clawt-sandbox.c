@@ -1277,6 +1277,40 @@ bwrap_path_is_visible(ClawtSandbox *self, const gchar *path)
     return FALSE;
 }
 
+/*
+ * Whether something of @path's name is in the box through a path bound
+ * somewhere else: ~/.grok/bin/grok, a link in the login's own `bin`.
+ * bwrap refuses to make a link where there is a different one.
+ */
+static gboolean
+sandbox_bind_holds(ClawtSandbox *self, const gchar *path)
+{
+    const gchar *source = NULL;
+    const gchar *dest = NULL;
+    g_autofree gchar *held = NULL;
+    struct stat st;
+    guint i;
+
+    /* The deepest one is the one that shows. */
+    for (i = 0; i < self->bind_dests->len; i++) {
+        const gchar *here = g_ptr_array_index(self->bind_dests, i);
+
+        if (!clawt_path_is_within(path, here) ||
+            (dest != NULL && strlen(here) < strlen(dest)))
+            continue;
+
+        dest = here;
+        source = g_ptr_array_index(self->bind_sources, i);
+    }
+
+    if (dest == NULL || strlen(path) <= strlen(dest))
+        return FALSE;
+
+    held = g_strconcat(source, path + strlen(dest), NULL);
+
+    return lstat(held, &st) == 0;
+}
+
 /* One bind of a box, for sorting before it is written out. */
 typedef struct {
     gchar    *source;
@@ -1591,7 +1625,8 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
         const gchar *target = g_ptr_array_index(self->symlinks, i + 1);
         g_autofree gchar *parent = g_path_get_dirname(link);
 
-        if (bwrap_path_is_visible(self, parent))
+        if (bwrap_path_is_visible(self, parent) ||
+            sandbox_bind_holds(self, link))
             continue;
 
         g_ptr_array_add(out, g_strdup("--symlink"));

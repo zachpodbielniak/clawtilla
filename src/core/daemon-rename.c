@@ -460,6 +460,13 @@ rename_run(gpointer data)
         }
     }
 
+    /*
+     * The thread that carries tokens lets go of the agent's own login
+     * before the directory moves, or it would write the old one back.
+     */
+    if (job->daemon->login_sync != NULL)
+        clawt_login_sync_unwatch(job->daemon->login_sync, job->from);
+
     /* Before any file moves: a podman that refuses changes nothing. */
     if (!container_stage(job))
         return;
@@ -793,6 +800,17 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
 
         if (g_file_test(old_state, G_FILE_TEST_IS_DIR))
             add_move(job, old_state, new_state, NULL, NULL);
+    }
+
+    /* Its own copy of its CLI's login, transcripts and all. */
+    {
+        g_autofree gchar *old_login = clawt_login_private_root(self->config,
+                                                               from);
+        g_autofree gchar *new_login = clawt_login_private_root(self->config,
+                                                               to);
+
+        if (g_file_test(old_login, G_FILE_TEST_IS_DIR))
+            add_move(job, old_login, new_login, NULL, NULL);
     }
 
     /*

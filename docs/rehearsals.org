@@ -63,10 +63,10 @@ What it does not keep:
 
 ** Its login
 
-A live agent's box binds the CLI login (=~/.claude= and =~/.claude.json=, or =accounts.<id>.config_dir=) writable, so the CLI can refresh its token. A copy's box never binds it: writable, a copy could plant a hook, an MCP server, a =CLAUDE.md= or a skill that every live agent and the operator's own sessions load.
+A copy's box never binds the live CLI login (=~/.claude= and =~/.claude.json=, or =accounts.<id>.config_dir=): writable, a copy could plant a hook, an MCP server, a =CLAUDE.md= or a skill that every live agent and the operator's own sessions load.
 
-- When the copy is made, the daemon copies the live login into =<state_dir>/agents/<copy>/login/= (=clawt_agent_confine_private_login_path()=). The credential comes with it. The CLI's history does not: =projects=, =todos=, =shell-snapshots=, caches and the like are left out, and so is =local= (an installed CLI, which is bound as a program). Every MCP server is taken out of =.claude.json=, the user's own and each project's. At most 64 MiB is copied.
-- The copy's box binds that private copy *at the live login's path* (=clawt_sandbox_add_bind()=), writable. What the copy writes there stays there and is deleted with its state directory.
+- When the copy is made, the daemon copies the live login into =<state_dir>/logins/<copy>/= (=clawt_login_private_path()=), which the copy's box shows it only as its login: up to 0.99.0 it was in the copy's state directory, where the copy could swap it for a link to the live login. The credential comes with it. The CLI's history does not: =projects=, =todos=, =shell-snapshots=, caches and the like are left out, and so is =local= (an installed CLI, which is bound as a program). Every MCP server is taken out of =.claude.json=, the user's own and each project's. At most 64 MiB is copied.
+- The copy's box binds that private copy *at the live login's path* (=clawt_sandbox_add_bind()=), writable. What the copy writes there stays there, a refreshed token included, and is deleted when the rehearsal ends.
 - A copy whose private login could not be made starts signed out. It is never given the live login instead.
 
 ** Its computer

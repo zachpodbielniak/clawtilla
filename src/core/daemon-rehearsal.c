@@ -78,6 +78,7 @@ typedef struct {
 	gchar      *computer;    /* host or container */
 	GHashTable *manifest;    /* relative path -> "size:mtime" at clone */
 	GStrv       logins;      /* the live CLI login it was given a copy of */
+	gchar      *login_root;  /* where its own copies of them are */
 } Copy;
 
 static void
@@ -90,6 +91,7 @@ copy_free(Copy *copy)
 	g_free(copy->computer);
 	g_clear_pointer(&copy->manifest, g_hash_table_unref);
 	g_strfreev(copy->logins);
+	g_free(copy->login_root);
 	g_free(copy);
 }
 
@@ -977,49 +979,6 @@ static const gchar *const LOGIN_LEFT_OUT[] = {
 };
 
 /*
- * A Claude Code account file with every MCP server taken out: the live
- * user's own (`mcpServers`) and each project's.  A copy reaches only
- * what its rehearsal gives it, and a server named here would run in its
- * box on the live user's say-so.  Unreadable: an empty object.
- */
-static gchar *
-login_json_without_servers(const gchar *text, gsize length)
-{
-	g_autoptr(JsonParser) parser = json_parser_new();
-	g_autoptr(JsonGenerator) generator = json_generator_new();
-	JsonObject *root;
-
-	if (!json_parser_load_from_data(parser, text, (gssize)length, NULL) ||
-	    !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
-		return g_strdup("{}\n");
-
-	root = json_node_get_object(json_parser_get_root(parser));
-	if (json_object_has_member(root, "mcpServers"))
-		json_object_remove_member(root, "mcpServers");
-
-	if (json_object_has_member(root, "projects") &&
-	    JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "projects"))) {
-		JsonObject *projects = json_object_get_object_member(root,
-		                                                     "projects");
-		g_autoptr(GList) names = json_object_get_members(projects);
-		GList *l;
-
-		for (l = names; l != NULL; l = l->next) {
-			JsonNode *one = json_object_get_member(projects, l->data);
-
-			if (JSON_NODE_HOLDS_OBJECT(one) &&
-			    json_object_has_member(json_node_get_object(one),
-			                           "mcpServers"))
-				json_object_remove_member(json_node_get_object(one),
-				                          "mcpServers");
-		}
-	}
-
-	json_generator_set_root(generator, json_parser_get_root(parser));
-	return json_generator_to_data(generator, NULL);
-}
-
-/*
  * @from copied to @to, 0600 files in 0700 directories, symlinks
  * followed.  Returns FALSE only when nothing could be made at all.
  */
@@ -1067,8 +1026,9 @@ login_copy(const gchar *from, const gchar *to, guint depth, gsize *budget,
 		*budget -= length;
 
 		if (g_strcmp0(base, ".claude.json") == 0) {
-			g_autofree gchar *clean = login_json_without_servers(text,
-			                                                     length);
+			g_autofree gchar *clean =
+				clawt_login_claude_state_without_servers(text, length,
+				                                         NULL);
 
 			return g_file_set_contents_full(to, clean, -1,
 			                                G_FILE_SET_CONTENTS_CONSISTENT,
@@ -1085,22 +1045,25 @@ login_copy(const gchar *from, const gchar *to, guint depth, gsize *budget,
 }
 
 /*
- * The copy's own CLI login, seeded from the live one into its state
- * directory, for its box to bind where the CLI looks
- * (clawt_agent_confine_private_login_path()).  The credential comes
- * with it, so the copy can sign in; what the copy writes there -- a
+ * The copy's own CLI login, seeded from the live one, for its box to bind
+ * where the CLI looks (clawt_login_private_path()).  Not in its state
+ * directory: from there the copy could swap the directory for a link to
+ * the live login before its next start (VENTURE #973).  The credential
+ * comes with it, so the copy can sign in; what the copy writes there -- a
  * refreshed token, a hook, a server -- stays there and goes with it.
  */
 static void
-copy_login(GPtrArray *notes, Copy *copy, const gchar *copy_state)
+copy_login(GPtrArray *notes, Copy *copy)
 {
 	gsize budget = REHEARSAL_LOGIN_MAX;
 	gboolean clipped = FALSE;
 	guint i;
 
 	for (i = 0; copy->logins != NULL && copy->logins[i] != NULL; i++) {
-		g_autofree gchar *mine = clawt_agent_confine_private_login_path(
-			copy_state, copy->logins[i]);
+		g_autofree gchar *base = g_path_get_basename(copy->logins[i]);
+		g_autofree gchar *name = g_strdup_printf("%u-%s", i, base);
+		g_autofree gchar *mine = g_build_filename(copy->login_root, name,
+		                                          NULL);
 		g_autofree gchar *parent = g_path_get_dirname(mine);
 
 		if (!g_file_test(copy->logins[i], G_FILE_TEST_EXISTS))
@@ -1246,6 +1209,7 @@ copy_begin(ClawtDaemon  *self,
 	                                       g_free);
 	/* its own login, never the live one (security review of #148) */
 	copy->logins = clawt_agent_confine_login_paths(live_config);
+	copy->login_root = clawt_login_private_root(self->config, copy->copy);
 
 	making = g_new0(CopyMaking, 1);
 	making->rid = g_strdup(r->id);
@@ -1280,7 +1244,7 @@ copy_clone_run(CopyMaking *making)
 		if (making->live_state != NULL)
 			copy_memories(making->notes, making->live_state,
 			              making->copy_state);
-		copy_login(making->notes, copy, making->copy_state);
+		copy_login(making->notes, copy);
 	}
 }
 
@@ -4131,6 +4095,8 @@ sweep(ClawtDaemon *self)
 	g_autofree gchar *root = rehearsal_root(self);
 	g_autofree gchar *agents_root = g_build_filename(self->state_dir, "agents",
 	                                                 NULL);
+	g_autofree gchar *logins_root = (self->config != NULL)
+		? clawt_login_private_root(self->config, NULL) : NULL;
 	g_autoptr(GDir) dir = g_dir_open(root, 0, NULL);
 	const gchar *entry;
 
@@ -4167,6 +4133,12 @@ sweep(ClawtDaemon *self)
 				                                           NULL);
 
 				clawt_remove_tree(state, agents_root, NULL);
+				if (logins_root != NULL) {
+					g_autofree gchar *login = g_build_filename(logins_root,
+					                                           copy_id, NULL);
+
+					clawt_remove_tree(login, logins_root, NULL);
+				}
 			}
 			if (live != NULL && clawt_is_valid_id(live)) {
 				g_autofree gchar *workspace = g_build_filename(rdir, live, NULL);

@@ -316,6 +316,26 @@ clawt_agent_confine_login_paths(ClawtAgentConfig *config)
     if (fleet != NULL && account_id != NULL && *account_id != '\0')
         account = clawt_config_get_account(fleet, account_id);
 
+    if (account != NULL && account->config_dir != NULL &&
+        g_strcmp0(lc_provider_type_normalize(
+                      clawt_agent_config_get_string(config, "model.provider"),
+                      "agent"), "opencode") == 0) {
+        /*
+         * opencode has no directory of its own to move: its account is
+         * the three XDG base directories, and it keeps an `opencode` in
+         * each.  Named one by one, so the agent's own copies are bound at
+         * the same places as without an account.
+         */
+        static const gchar *const bases[] = { "config", "data", "state" };
+        gchar **three = g_new0(gchar *, G_N_ELEMENTS(bases) + 1);
+        guint b;
+
+        for (b = 0; b < G_N_ELEMENTS(bases); b++)
+            three[b] = g_build_filename(account->config_dir, bases[b],
+                                        "opencode", NULL);
+        return three;
+    }
+
     if (account != NULL && account->config_dir != NULL) {
         gchar **one = g_new0(gchar *, 2);
 
@@ -325,24 +345,6 @@ clawt_agent_confine_login_paths(ClawtAgentConfig *config)
 
     return clawt_agent_confine_default_login_paths(
         clawt_agent_config_get_string(config, "model.provider"));
-}
-
-gchar *
-clawt_agent_confine_private_login_path(const gchar *state_dir,
-                                       const gchar *login)
-{
-    g_autofree gchar *base = NULL;
-
-    g_return_val_if_fail(state_dir != NULL, NULL);
-    g_return_val_if_fail(login != NULL, NULL);
-
-    /*
-     * By the login's own name: `.claude`, `.claude.json`, an account's
-     * directory.  Two logins of one agent never share a name.
-     */
-    base = g_path_get_basename(login);
-
-    return g_build_filename(state_dir, "login", base, NULL);
 }
 
 /* ── Programs and what they need ─────────────────────────────────── */
@@ -435,6 +437,146 @@ bind_path(ClawtSandbox *sandbox, const gchar *path, gboolean writable,
 }
 
 /*
+ * Whether the agent can write in directory @dir: by a grant made so far,
+ * or by a writable one of @mounts that is still to be made.
+ */
+static gboolean
+agent_writes_in(ClawtSandbox *sandbox, GPtrArray *mounts, const gchar *dir)
+{
+    gboolean writable = FALSE;
+    guint i;
+
+    if (clawt_sandbox_path_grant(sandbox, dir, &writable) && writable)
+        return TRUE;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        ClawtMount *mount = g_ptr_array_index(mounts, i);
+        const gchar *source = clawt_mount_get_source(mount);
+        g_autofree gchar *real = NULL;
+
+        if (clawt_mount_get_mode(mount) != CLAWT_MOUNT_MODE_RW ||
+            source == NULL || !g_path_is_absolute(source))
+            continue;
+
+        real = clawt_canonicalize_missing(source);
+        if (real != NULL && clawt_path_is_within(dir, real))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether @path goes through a link that is somewhere the agent can
+ * write, so that where it leads is the agent's choice and not that of
+ * whoever named the path.  Followed one component at a time, since the
+ * link can be in the middle, or behind another link.
+ */
+static gboolean
+agent_placed_link(ClawtSandbox *sandbox, GPtrArray *mounts,
+                  const gchar *path)
+{
+    g_autoptr(GPtrArray) rest = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *here = g_strdup("/");
+    g_auto(GStrv) parts = NULL;
+    guint links = 0;
+    gint i;
+
+    if (path == NULL || !g_path_is_absolute(path))
+        return FALSE;
+
+    /* The next component is the last of @rest. */
+    parts = g_strsplit(path, "/", -1);
+    for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
+        g_ptr_array_add(rest, g_strdup(parts[i]));
+
+    while (rest->len > 0) {
+        g_autofree gchar *name = g_ptr_array_steal_index(rest,
+                                                         rest->len - 1);
+        g_autofree gchar *next = NULL;
+        g_autofree gchar *target = NULL;
+
+        if (*name == '\0' || g_strcmp0(name, ".") == 0)
+            continue;
+
+        next = (g_strcmp0(name, "..") == 0)
+            ? g_path_get_dirname(here)
+            : g_build_filename(here, name, NULL);
+        target = (g_strcmp0(name, "..") == 0)
+            ? NULL : g_file_read_link(next, NULL);
+
+        if (target == NULL) {
+            g_free(here);
+            here = g_steal_pointer(&next);
+            continue;
+        }
+
+        if (agent_writes_in(sandbox, mounts, here))
+            return TRUE;
+
+        /* The kernel's own limit; past it nothing opens the path. */
+        if (++links > 40)
+            return FALSE;
+
+        g_strfreev(parts);
+        parts = g_strsplit(target, "/", -1);
+        for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
+            g_ptr_array_add(rest, g_strdup(parts[i]));
+
+        if (g_path_is_absolute(target)) {
+            g_free(here);
+            here = g_strdup("/");
+        }
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether the agent may choose @path: only what is in its box already, by
+ * some grant of the operator's or the daemon's.  Judged canonically, so a
+ * link in the workspace is where it points.
+ *
+ * It used to be bound because it was named (VENTURE #972): a server in
+ * the agent's .mcp.json whose argument, command or #! line was the
+ * operator's SSH key put the key in the box at the next start.
+ */
+static gboolean
+agent_may_name(ClawtSandbox *sandbox, const gchar *path)
+{
+    g_autofree gchar *real = clawt_canonicalize_missing(path);
+
+    if (real == NULL)
+        return FALSE;
+
+    return clawt_path_is_within(real, "/usr") ||
+           clawt_path_is_within(real, "/etc") ||
+           clawt_sandbox_path_grant(sandbox, real, NULL);
+}
+
+/*
+ * A path somebody else named that the agent has pointed out of its box.
+ * Says so and answers TRUE: the caller leaves it out.
+ */
+static gboolean
+agent_redirected(ClawtSandbox *sandbox, ClawtAgentConfig *config,
+                 GPtrArray *mounts, const gchar *path)
+{
+    g_autofree gchar *real = NULL;
+
+    if (!agent_placed_link(sandbox, mounts, path) ||
+        agent_may_name(sandbox, path))
+        return FALSE;
+
+    real = clawt_canonicalize_missing(path);
+    g_warning("agent %s: %s leads to %s through a link in a place the agent "
+              "can write, and was left out of its box",
+              clawt_agent_config_get_id(config), path, real);
+
+    return TRUE;
+}
+
+/*
  * The one choke point every bind of the box goes through (VENTURE #90).
  *
  * Asks clawt_mount_exposes_sockets() of @path first, before whether it
@@ -464,6 +606,9 @@ grant_mode(ClawtSandbox     *sandbox,
 
     if (refuse_socket_exposure(config, path, error))
         return FALSE;
+
+    if (agent_redirected(sandbox, config, NULL, path))
+        return TRUE;
 
     bind_path(sandbox, path, writable, narrow);
     return TRUE;
@@ -545,7 +690,8 @@ package_root(const gchar *real)
 }
 
 /*
- * The interpreter a script names on its #! line, resolved, or NULL.
+ * The interpreter a script names on its #! line, as written -- a path, or
+ * a name for PATH -- or NULL.
  *
  * `#!/usr/bin/env node` is how every npm CLI starts, and env finds node on
  * PATH -- which, for a node from nvm or Homebrew, is a directory under
@@ -595,13 +741,93 @@ script_interpreter(const gchar *path)
             if (*words[i] == '\0' || words[i][0] == '-')
                 continue;
 
-            return g_find_program_in_path(words[i]);
+            return g_strdup(words[i]);
         }
 
         return NULL;
     }
 
     return g_strdup(program);
+}
+
+static void
+say_left_out(ClawtAgentConfig *config, const gchar *who, const gchar *path)
+{
+    g_warning("agent %s: %s names %s, which is not in its box and was left "
+              "out: the agent can write that. If it is needed, name the "
+              "path in runtime.confine_paths",
+              clawt_agent_config_get_id(config), who, path);
+}
+
+static gboolean grant_program(ClawtSandbox     *sandbox,
+                              ClawtAgentConfig *config,
+                              const gchar      *program,
+                              guint             depth,
+                              GError          **error);
+
+/*
+ * A command the agent wrote: in its .mcp.json, or on the #! line of a
+ * script it can write.  @who says which, for the log.
+ *
+ * A name with no slash is looked up on the daemon's PATH, and what that
+ * finds is the operator's own install: npx from an nvm under the home
+ * directory is how most MCP servers start.  Unless it is found where the
+ * agent can write.  Then, like any path the agent spells out, it is only
+ * used if the box holds it already, and so is each interpreter after it --
+ * also of a script the agent can only read, which another agent may be
+ * able to write.
+ */
+static gboolean
+grant_agent_program(ClawtSandbox     *sandbox,
+                    ClawtAgentConfig *config,
+                    const gchar      *who,
+                    const gchar      *program,
+                    guint             depth,
+                    GError          **error)
+{
+    g_autofree gchar *found = NULL;
+    g_autofree gchar *real = NULL;
+    g_autofree gchar *interpreter = NULL;
+    gboolean writable = FALSE;
+
+    if (program == NULL || *program == '\0' || depth > 2)
+        return TRUE;
+
+    if (strchr(program, '/') == NULL) {
+        found = g_find_program_in_path(program);
+
+        if (found == NULL)
+            return TRUE;
+
+        real = clawt_canonicalize_missing(found);
+
+        if ((!clawt_sandbox_path_grant(sandbox, real, &writable) ||
+             !writable) && !agent_placed_link(sandbox, NULL, found))
+            return grant_program(sandbox, config, program, depth, error);
+    } else {
+        /* A socket still refuses the box, before anything else is asked. */
+        if (refuse_socket_exposure(config, program, error))
+            return FALSE;
+
+        /* Relative: found from the workspace, which the box holds. */
+        found = g_path_is_absolute(program)
+            ? g_strdup(program)
+            : g_build_filename(clawt_sandbox_get_root(sandbox), program,
+                               NULL);
+
+        if (!g_file_test(found, G_FILE_TEST_EXISTS))
+            return TRUE;
+    }
+
+    if (!agent_may_name(sandbox, found)) {
+        say_left_out(config, who, found);
+        return TRUE;
+    }
+
+    interpreter = script_interpreter(found);
+
+    return grant_agent_program(sandbox, config, who, interpreter, depth + 1,
+                               error);
 }
 
 /*
@@ -626,6 +852,7 @@ grant_program(ClawtSandbox     *sandbox,
     g_autofree gchar *real = NULL;
     g_autofree gchar *package = NULL;
     g_autofree gchar *interpreter = NULL;
+    gboolean writable = FALSE;
 
     if (program == NULL || *program == '\0' || depth > 2)
         return TRUE;
@@ -641,7 +868,8 @@ grant_program(ClawtSandbox     *sandbox,
     found = g_path_is_absolute(program) ? g_strdup(program)
                                         : g_find_program_in_path(program);
 
-    if (found == NULL)
+    /* Its own warning, once, rather than one for each path below. */
+    if (found == NULL || agent_redirected(sandbox, config, NULL, found))
         return TRUE;
 
     real = clawt_canonicalize_missing(found);
@@ -674,6 +902,13 @@ grant_program(ClawtSandbox     *sandbox,
     }
 
     interpreter = script_interpreter(real != NULL ? real : found);
+
+    /* A script the agent can write has the agent's #! line. */
+    if (real != NULL && clawt_sandbox_path_grant(sandbox, real, &writable) &&
+        writable)
+        return grant_agent_program(sandbox, config, real, interpreter,
+                                   depth + 1, error);
+
     if (interpreter != NULL &&
         !grant_program(sandbox, config, interpreter, depth + 1, error))
         return FALSE;
@@ -714,66 +949,67 @@ is_own_socket(const gchar *path, const gchar * const *sockets)
     return FALSE;
 }
 
-/*
- * Every program and file the workspace's .mcp.json hands the CLI.
- *
- * The CLI starts these itself, inside the box, so a server whose command
- * lives in a build tree -- clawtilla-mcp-server, beside the daemon -- is
- * missing there unless it is bound.  Arguments that are existing absolute
- * paths are bound too, read-only: a token file, a config file.  Anything
- * the sandbox already reaches is left alone.
- *
- * The workspace is the agent's own and writable, and the workspace writer
- * keeps every server not named clawtilla* as the agent left it, so what
- * is read here is the agent's word.  A command or argument that names the
- * socket directory, a socket, or a link to either refuses the whole box
- * (VENTURE #90): the server is not dropped, and the agent is not started
- * without its confinement.  The one exception is an argument that is
- * exactly a socket in @sockets, the daemon's own grant to this agent,
- * which every server the daemon writes names (is_own_socket()).
- */
-static gboolean
-grant_mcp_targets(ClawtSandbox        *sandbox,
-                  ClawtAgentConfig    *config,
-                  const gchar         *workspace,
-                  const gchar * const *sockets,
-                  GError             **error)
+/* The `mcpServers` of a .mcp.json in the workspace, or NULL. */
+static JsonObject *
+read_mcp_servers(const gchar *workspace)
 {
     g_autofree gchar *path = g_build_filename(workspace, ".mcp.json", NULL);
     g_autoptr(JsonParser) parser = json_parser_new();
     JsonNode *root;
-    JsonObject *servers;
-    g_autoptr(GList) members = NULL;
-    GList *l;
+    JsonNode *servers;
 
     if (!json_parser_load_from_file(parser, path, NULL))
-        return TRUE;
+        return NULL;
 
     root = json_parser_get_root(parser);
 
     if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root) ||
         json_node_get_object(root) == NULL)
-        return TRUE;
+        return NULL;
 
-    if (!json_object_has_member(json_node_get_object(root), "mcpServers"))
-        return TRUE;
+    servers = json_object_get_member(json_node_get_object(root),
+                                     "mcpServers");
 
-    if (!JSON_NODE_HOLDS_OBJECT(json_object_get_member(
-            json_node_get_object(root), "mcpServers")))
-        return TRUE;
+    if (servers == NULL || !JSON_NODE_HOLDS_OBJECT(servers) ||
+        json_node_get_object(servers) == NULL)
+        return NULL;
 
-    servers = json_object_get_object_member(json_node_get_object(root),
-                                            "mcpServers");
+    return json_object_ref(json_node_get_object(servers));
+}
 
-    if (servers == NULL)
-        return TRUE;
-
-    members = json_object_get_members(servers);
+/*
+ * The programs and files of @servers.
+ *
+ * With @ours they are the daemon's own, computed from the configuration:
+ * each command is made runnable and each absolute argument that exists is
+ * bound read-only -- a config file, a token file.  Otherwise they are the
+ * workspace file's, which the agent writes, and nothing is added to the
+ * box but a program found on the operator's PATH.
+ *
+ * Either way a command or argument that names the socket directory, a
+ * socket, or a link to either refuses the whole box (VENTURE #90): the
+ * server is not dropped, and the agent is not started without its
+ * confinement.  The one exception is an argument that is exactly a socket
+ * in @sockets, the daemon's own grant to this agent (is_own_socket()).
+ */
+static gboolean
+grant_mcp_servers(ClawtSandbox        *sandbox,
+                  ClawtAgentConfig    *config,
+                  JsonObject          *servers,
+                  gboolean             ours,
+                  const gchar * const *sockets,
+                  GError             **error)
+{
+    g_autoptr(GList) members = json_object_get_members(servers);
+    GList *l;
 
     for (l = members; l != NULL; l = l->next) {
         const gchar *name = l->data;
+        g_autofree gchar *who = g_strdup_printf(
+            "its .mcp.json server '%s'", name);
         JsonNode *node = json_object_get_member(servers, name);
         JsonObject *server;
+        JsonNode *member;
 
         if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
             continue;
@@ -783,18 +1019,25 @@ grant_mcp_targets(ClawtSandbox        *sandbox,
         if (server == NULL)
             continue;
 
-        if (json_object_has_member(server, "command") &&
-            JSON_NODE_HOLDS_VALUE(json_object_get_member(server, "command")) &&
-            !grant_program(sandbox, config,
-                           json_object_get_string_member(server, "command"),
-                           0, error)) {
-            g_prefix_error(error, ".mcp.json server '%s', command: ", name);
-            return FALSE;
+        member = json_object_get_member(server, "command");
+
+        if (member != NULL && JSON_NODE_HOLDS_VALUE(member) &&
+            json_node_get_value_type(member) == G_TYPE_STRING) {
+            const gchar *command = json_node_get_string(member);
+
+            if (!(ours ? grant_program(sandbox, config, command, 0, error)
+                       : grant_agent_program(sandbox, config, who, command,
+                                             0, error))) {
+                g_prefix_error(error, ".mcp.json server '%s', command: ",
+                               name);
+                return FALSE;
+            }
         }
 
-        if (json_object_has_member(server, "args") &&
-            JSON_NODE_HOLDS_ARRAY(json_object_get_member(server, "args"))) {
-            JsonArray *args = json_object_get_array_member(server, "args");
+        member = json_object_get_member(server, "args");
+
+        if (member != NULL && JSON_NODE_HOLDS_ARRAY(member)) {
+            JsonArray *args = json_node_get_array(member);
             guint i;
 
             for (i = 0; args != NULL && i < json_array_get_length(args);
@@ -819,16 +1062,59 @@ grant_mcp_targets(ClawtSandbox        *sandbox,
                  * grant() canonicalises before it asks, so a link in the
                  * workspace is judged by the directory it names.
                  */
-                if (!grant(sandbox, config, text, FALSE, error)) {
+                if (ours ? !grant(sandbox, config, text, FALSE, error)
+                         : refuse_socket_exposure(config, text, error)) {
                     g_prefix_error(error, ".mcp.json server '%s', "
                                    "argument %u: ", name, i);
                     return FALSE;
                 }
+
+                if (!ours && g_file_test(text, G_FILE_TEST_EXISTS) &&
+                    !agent_may_name(sandbox, text))
+                    say_left_out(config, who, text);
             }
         }
     }
 
     return TRUE;
+}
+
+/*
+ * What the CLI starts from .mcp.json, inside the box.
+ *
+ * The daemon's own servers first, from the configuration and never read
+ * back from the file: their programs live in a build tree or an install
+ * the box would not otherwise hold, and an `mcp` integration names what
+ * the operator chose.  Then the file, for the servers the agent added.
+ */
+static gboolean
+grant_mcp_targets(ClawtSandbox        *sandbox,
+                  ClawtAgentConfig    *config,
+                  const gchar         *workspace,
+                  const gchar         *state_dir,
+                  const gchar * const *sockets,
+                  GError             **error)
+{
+    g_autoptr(ClawtFilePlan) plan =
+        clawt_file_plan_new(clawt_agent_config_get_id(config));
+    g_autoptr(JsonObject) ours = NULL;
+    g_autoptr(JsonObject) theirs = NULL;
+
+    if (!clawt_workspace_plan_mcp_config(
+            clawt_agent_config_get_config(config), config, NULL,
+            state_dir != NULL ? state_dir : workspace, plan, error))
+        return FALSE;
+
+    ours = clawt_file_plan_dup_mcp_servers(plan);
+
+    if (ours != NULL &&
+        !grant_mcp_servers(sandbox, config, ours, TRUE, sockets, error))
+        return FALSE;
+
+    theirs = read_mcp_servers(workspace);
+
+    return theirs == NULL ||
+           grant_mcp_servers(sandbox, config, theirs, FALSE, sockets, error);
 }
 
 /* ── A connector's credential ────────────────────────────────────── */
@@ -1121,6 +1407,11 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
             continue;
         }
 
+        /* Asked with the mounts still to come: any may hold the link. */
+        if (agent_redirected(sandbox, config, mounts,
+                             clawt_mount_get_source(mount)))
+            continue;
+
         /* Declared in a mode, so a read-only one narrows (VENTURE #753). */
         if (!grant_mode(sandbox, config, clawt_mount_get_source(mount),
                         clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW,
@@ -1129,38 +1420,27 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
     }
 
     /*
-     * The CLI's login, writable: an OAuth token is refreshed in place, and
-     * a CLI that cannot write it back signs out an hour into its first
-     * session.  An `accounts:` entry names its directory; otherwise the
-     * CLI's own default.
+     * The CLI's login: the agent's own copy of it, writable, where the CLI
+     * looks for the real one (VENTURE #973).  The real one bound writable
+     * let an agent leave a hook or an MCP server that the operator's own
+     * CLI and every other agent on that login then ran outside the box.
+     * The daemon carries a refreshed token between the two
+     * (clawt-agent-login.c).
      *
-     * A rehearsal's copy never gets the live login (security review of
-     * VENTURE #148): writable, it could plant a hook, an MCP server or a
-     * skill that every live agent and the operator's own sessions load.
-     * It gets its own copy, seeded by the daemon under its state
-     * directory, bound where the CLI looks.  One that is not there is
-     * not replaced by the live login: the copy starts signed out.
+     * A directory that would show a socket still refuses the box, as an
+     * account's config_dir always has: its skills are bound from there.
      */
     {
         g_auto(GStrv) logins = clawt_agent_confine_login_paths(config);
-        gboolean copy = clawt_agent_config_get_rehearsal_id(config) != NULL;
+        g_autoptr(ClawtLoginPlan) plan = clawt_login_plan_new(config);
 
         for (i = 0; logins != NULL && logins[i] != NULL; i++) {
-            g_autofree gchar *mine = NULL;
-
-            if (!copy) {
-                if (!grant(sandbox, config, logins[i], TRUE, error))
-                    return NULL;
-                continue;
-            }
-
-            mine = (state_dir != NULL)
-                ? clawt_agent_confine_private_login_path(state_dir, logins[i])
-                : NULL;
-
-            if (mine != NULL && g_file_test(mine, G_FILE_TEST_EXISTS))
-                clawt_sandbox_add_bind(sandbox, mine, logins[i], TRUE);
+            if (refuse_socket_exposure(config, logins[i], error))
+                return NULL;
         }
+
+        if (plan != NULL)
+            clawt_login_plan_add_binds(plan, sandbox);
     }
 
     /*
@@ -1197,8 +1477,38 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
             return NULL;
     }
 
+    /*
+     * What the operator named, read-only.  Before .mcp.json is read: this
+     * is how a server the agent added is allowed a path outside its box.
+     */
+    extra = clawt_agent_config_get_string_list(config,
+                                               "runtime.confine_paths");
+
+    for (i = 0; extra != NULL && extra[i] != NULL; i++) {
+        g_autofree gchar *expanded = clawt_expand_path(extra[i]);
+
+        /*
+         * The same hole as a mount: these are bound read-only into the
+         * box.  Refused even when the path does not exist yet, because
+         * grant() would skip it today and bind it the day it appears.
+         */
+        if (refuse_socket_exposure(config, extra[i], error))
+            return NULL;
+
+        if (!g_file_test(expanded, G_FILE_TEST_EXISTS)) {
+            g_warning("agent %s: runtime.confine_paths names %s, which "
+                      "does not exist; it is left out of the sandbox",
+                      clawt_agent_config_get_id(config), expanded);
+            continue;
+        }
+
+        if (!grant(sandbox, config, expanded, FALSE, error))
+            return NULL;
+    }
+
     if (!grant_program(sandbox, config, libreclaw, 0, error) ||
-        !grant_mcp_targets(sandbox, config, workspace, sockets, error))
+        !grant_mcp_targets(sandbox, config, workspace, state_dir, sockets,
+                           error))
         return NULL;
 
     /*
@@ -1248,32 +1558,6 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
      * directory its control sockets.  The process runtime binds the one
      * socket at each start (clawt_process_runtime_set_display_binds()).
      */
-
-    /* What the operator named, read-only. */
-    extra = clawt_agent_config_get_string_list(config,
-                                               "runtime.confine_paths");
-
-    for (i = 0; extra != NULL && extra[i] != NULL; i++) {
-        g_autofree gchar *expanded = clawt_expand_path(extra[i]);
-
-        /*
-         * The same hole as a mount: these are bound read-only into the
-         * box.  Refused even when the path does not exist yet, because
-         * grant() would skip it today and bind it the day it appears.
-         */
-        if (refuse_socket_exposure(config, extra[i], error))
-            return NULL;
-
-        if (!g_file_test(expanded, G_FILE_TEST_EXISTS)) {
-            g_warning("agent %s: runtime.confine_paths names %s, which "
-                      "does not exist; it is left out of the sandbox",
-                      clawt_agent_config_get_id(config), expanded);
-            continue;
-        }
-
-        if (!grant(sandbox, config, expanded, FALSE, error))
-            return NULL;
-    }
 
     /*
      * On a host computer the operator has already said what is

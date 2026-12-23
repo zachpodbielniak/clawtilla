@@ -1079,7 +1079,7 @@ test_mcp_interpreter_is_a_socket(void)
 	tree_setup(&tree);
 	other = stand_in(tree.agent_sockets, "someone-else.sock");
 	g_assert_cmpint(g_chmod(other, 0700), ==, 0);
-	script = g_build_filename(tree.base, "server.sh", NULL);
+	script = g_build_filename(tree.workspace, "server.sh", NULL);
 	text = g_strdup_printf("#!%s\n", other);
 	g_assert_true(g_file_set_contents(script, text, -1, NULL));
 	g_assert_cmpint(g_chmod(script, 0700), ==, 0);
@@ -1123,6 +1123,7 @@ test_mcp_benign_server_confines(void)
 	g_autofree gchar *program = NULL;
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *text = NULL;
+	g_autofree gchar *yaml = NULL;
 	const gchar *argv[] = { "true", NULL };
 
 	tree_setup(&tree);
@@ -1136,7 +1137,20 @@ test_mcp_benign_server_confines(void)
 		program, tree.sibling);
 	g_assert_true(g_file_set_contents(path, text, -1, NULL));
 
-	config = load_plain(&tree);
+	/* Outside the workspace, so the operator names them (VENTURE #972). */
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  state_dir: \"%s\"\n"
+		"  socket: \"%s\"\n"
+		"agents:\n"
+		"  - id: boxed\n"
+		"    workspace: \"%s\"\n"
+		"    runtime:\n"
+		"      confine_paths: [\"%s\", \"%s\"]\n",
+		tree.state, tree.daemon_socket, tree.workspace, program,
+		tree.sibling);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
 	sandbox = clawt_agent_confine_build(clawt_config_get_agent(config,
 	                                                           "boxed"),
 	                                    tree.state, NULL, NULL, NULL,
@@ -1390,7 +1404,10 @@ test_connector_token_file_is_socket(void)
 	tree_teardown(&tree);
 }
 
-/* A login directory that is not the runtime tree is granted writable. */
+/*
+ * A login directory that is not the runtime tree: the box is built, with
+ * the agent's own copy at its path and never the live one (VENTURE #973).
+ */
 static void
 test_account_config_dir_normal(void)
 {
@@ -1400,6 +1417,7 @@ test_account_config_dir_normal(void)
 	g_autoptr(ClawtSandbox) sandbox = NULL;
 	g_auto(GStrv) wrapped = NULL;
 	g_autofree gchar *login = NULL;
+	g_autofree gchar *mine = NULL;
 	const gchar *argv[] = { "true", NULL };
 	ClawtAgentConfig *agent;
 
@@ -1414,12 +1432,23 @@ test_account_config_dir_normal(void)
 	g_assert_false(clawt_agent_config_is_shadow(agent));
 	g_assert_false(warnings_mention(config, "accounts.work.config_dir"));
 
+	{
+		g_autoptr(ClawtLoginPlan) plan = clawt_login_plan_new(agent);
+
+		g_assert_true(clawt_login_plan_prepare(plan, &error));
+		g_assert_no_error(error);
+		mine = clawt_login_private_path(config, "boxed", 0, login);
+	}
+
 	sandbox = clawt_agent_confine_build(agent, tree.state, NULL, NULL,
 	                                    NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(sandbox);
 	wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
-	g_assert_cmpint(find_pair(wrapped, "--bind", login), >=, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", login), <, 0);
+	g_assert_cmpint(find_pair(wrapped, "--bind", mine), >=, 0);
+	g_assert_cmpstr(wrapped[find_pair(wrapped, "--bind", mine) + 2], ==,
+	                login);
 	g_assert_cmpint(find_pair(wrapped, "--bind", tree.socket_dir), <, 0);
 	g_assert_cmpint(find_pair(wrapped, "--ro-bind", tree.socket_dir), <, 0);
 

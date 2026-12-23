@@ -1059,6 +1059,12 @@ struct _ClawtDaemon {
      * (daemon-egress.c), never at daemon start.
      */
     ClawtEgressGate   *egress_gate;
+
+    /*
+     * Carries refreshed tokens between the live CLI logins and confined
+     * agents' own copies.  Made at the first confined start.
+     */
+    ClawtLoginSync    *login_sync;
     ClawtEgressBroker *egress_broker;
 
     /*

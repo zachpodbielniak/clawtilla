@@ -2839,7 +2839,10 @@ clawt_daemon_handle_agent(
          */
         {
             g_autoptr(GString) moved = g_string_new(NULL);
-            const gchar *paths[] = { state_path, workspace_path };
+            g_autofree gchar *login_path = clawt_login_private_root(
+                self->config, agent_id);
+            const gchar *paths[] = { state_path, workspace_path,
+                                     login_path };
             gsize i;
 
             for (i = 0; i < G_N_ELEMENTS(paths); i++) {

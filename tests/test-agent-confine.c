@@ -312,7 +312,7 @@ test_builder_grants(void)
     g_autofree gchar *interpreter = NULL;
     g_autofree gchar *extra = NULL;
     g_autofree gchar *mcp = NULL;
-    g_autofree gchar *mcp_json = NULL;
+    g_autofree gchar *login_mine = NULL;
     g_autofree gchar *linked = NULL;
     g_autofree gchar *top = NULL;
     g_autofree gchar *agent_block = NULL;
@@ -347,9 +347,9 @@ test_builder_grants(void)
     g_assert_true(g_file_set_contents(ipc_socket, "", 0, NULL));
 
     /*
-     * An MCP server in a build tree, written the way npm writes a CLI --
-     * a script naming its interpreter through env -- with a token file
-     * argument outside every other bind.
+     * An MCP server the operator configured, in a build tree, written the
+     * way npm writes a CLI -- a script naming its interpreter through env
+     * -- with a token file argument outside every other bind.
      */
     interpreter = g_build_filename(fixture.bin, "fakenode", NULL);
     write_executable(interpreter, "#!/bin/sh\nexit 0\n");
@@ -367,12 +367,9 @@ test_builder_grants(void)
     g_assert_cmpint(symlink(server, linked), ==, 0);
 
     mcp = g_build_filename(fixture.workspace, ".mcp.json", NULL);
-    mcp_json = g_strdup_printf(
-        "{\"mcpServers\":{\"thing\":{\"command\":\"%s\","
-        "\"args\":[\"--token-file\",\"%s\",\"relative\"]},"
-        "\"other\":{\"command\":\"linked-mcp\"}}}",
-        server, token);
-    g_assert_true(g_file_set_contents(mcp, mcp_json, -1, NULL));
+    g_assert_true(g_file_set_contents(
+        mcp, "{\"mcpServers\":{\"other\":{\"command\":\"linked-mcp\"}}}", -1,
+        NULL));
 
     secret = g_build_filename(fixture.workspace, "secret.key", NULL);
     g_assert_true(g_file_set_contents(secret, "k", -1, NULL));
@@ -381,7 +378,14 @@ test_builder_grants(void)
         "accounts:\n"
         "  - id: work\n"
         "    provider: claude-code\n"
-        "    config_dir: \"%s\"\n", login);
+        "    config_dir: \"%s\"\n"
+        "integrations:\n"
+        "  - name: thing\n"
+        "    type: mcp\n"
+        "    scope: all\n"
+        "    command: \"%s\"\n"
+        "    args: [\"--token-file\", \"%s\", \"relative\"]\n",
+        login, server, token);
     agent_block = g_strdup_printf(
         "    model:\n"
         "      provider: claude-code\n"
@@ -397,6 +401,15 @@ test_builder_grants(void)
     config = load(&fixture, top, agent_block);
     g_assert_false(clawt_agent_config_is_shadow(
         clawt_config_get_agent(config, "boxed")));
+
+    {
+        g_autoptr(ClawtLoginPlan) plan = clawt_login_plan_new(
+            clawt_config_get_agent(config, "boxed"));
+
+        g_assert_true(clawt_login_plan_prepare(plan, &error));
+        g_assert_no_error(error);
+        login_mine = clawt_login_private_path(config, "boxed", 0, login);
+    }
 
     mount = clawt_mount_new(shared, "/mnt/shared");
     clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RW);
@@ -425,8 +438,14 @@ test_builder_grants(void)
     g_assert_cmpint(find_pair(wrapped, "--chdir", fixture.workspace), >=, 0);
     g_assert_cmpint(find_pair(wrapped, "--bind", fixture.state), >=, 0);
 
-    /* The login, writable: the CLI refreshes its tokens in place. */
-    g_assert_cmpint(find_pair(wrapped, "--bind", login), >=, 0);
+    /*
+     * The agent's own copy of the login, at the login's path.  The live
+     * one was here writable, and this test said so (VENTURE #973).
+     */
+    g_assert_cmpint(find_pair(wrapped, "--bind", login), ==, -1);
+    g_assert_cmpint(find_pair(wrapped, "--bind", login_mine), >=, 0);
+    g_assert_cmpstr(wrapped[find_pair(wrapped, "--bind", login_mine) + 2],
+                    ==, login);
 
     /* Mounts in the mode they were declared in. */
     g_assert_cmpint(find_pair(wrapped, "--bind", shared), >=, 0);
@@ -438,7 +457,7 @@ test_builder_grants(void)
     g_assert_cmpint(find_pair(wrapped, "--bind", ipc_socket), >=, 0);
     g_assert_cmpint(find_pair(wrapped, "--bind", fixture.base), ==, -1);
 
-    /* The .mcp.json program, its interpreter, and its file argument. */
+    /* The operator's server, its interpreter, and its file argument. */
     g_assert_cmpint(find_pair(wrapped, "--ro-bind", server), >=, 0);
     g_assert_cmpint(find_pair(wrapped, "--ro-bind", interpreter), >=, 0);
     g_assert_cmpint(find_pair(wrapped, "--ro-bind", token), >=, 0);
@@ -467,7 +486,6 @@ test_builder_grants(void)
     }
 
     /* The predicate is the same object, so it agrees. */
-    g_assert_true(clawt_sandbox_path_is_allowed(sandbox, login));
     g_assert_true(clawt_sandbox_path_is_allowed(sandbox, token));
     g_assert_true(clawt_sandbox_path_is_allowed(sandbox, shared));
     g_assert_false(clawt_sandbox_path_is_allowed(sandbox, outside));
@@ -857,8 +875,271 @@ test_a_reach_does_not_narrow(void)
     fixture_teardown(&fixture);
 }
 
+/* ── VENTURE #972: what an agent may name in its own .mcp.json ───── */
+
+static gboolean
+argv_mentions(GStrv argv, const gchar *path)
+{
+    guint i;
+
+    for (i = 0; argv[i] != NULL; i++) {
+        if (clawt_path_is_within(argv[i], path))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* The box of an agent whose .mcp.json has one server of its own. */
+static GStrv
+box_with_server(Fixture *fixture, const gchar *extra, const gchar *command,
+                const gchar *arg, gboolean left_out)
+{
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = g_build_filename(fixture->workspace,
+                                              ".mcp.json", NULL);
+    g_autofree gchar *json = g_strdup_printf(
+        "{\"mcpServers\":{\"mine\":{\"command\":\"%s\",\"args\":[\"%s\"]}}}",
+        command, arg != NULL ? arg : "x");
+    g_autofree gchar *yaml = g_strdup_printf(
+        "    runtime:\n      confine: bwrap\n%s", extra != NULL ? extra : "");
+    const gchar *argv[] = { "libreclaw", NULL };
+
+    g_assert_true(g_file_set_contents(path, json, -1, NULL));
+    config = load(fixture, NULL, yaml);
+
+    if (left_out)
+        g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                              "*server 'mine' names *left out*"
+                              "runtime.confine_paths*");
+    sandbox = clawt_agent_confine_build(
+        clawt_config_get_agent(config, "boxed"), fixture->state, NULL, NULL,
+        NULL, &error);
+    if (left_out)
+        g_test_assert_expected_messages();
+    g_assert_no_error(error);
+    g_assert_nonnull(sandbox);
+
+    return clawt_sandbox_wrap_argv(sandbox, argv);
+}
+
 /*
- * Without an account the CLI's own login is bound -- the directory and
+ * A fake key outside every grant, named each way a server can name a
+ * file.  All of them put it in the box before.
+ */
+static void
+test_mcp_cannot_reach_out(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *home = NULL;
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *up = NULL;
+    g_autofree gchar *package = NULL;
+    g_autofree gchar *inside = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    with_bwrap(&fixture);
+
+    home = g_build_filename(fixture.base, "operator", NULL);
+    g_assert_cmpint(g_mkdir(home, 0700), ==, 0);
+    key = g_build_filename(home, "id_fake", NULL);
+    write_executable(key, "FAKE KEY\n");
+    link = g_build_filename(fixture.workspace, "link", NULL);
+    g_assert_cmpint(symlink(key, link), ==, 0);
+    script = g_build_filename(fixture.workspace, "server", NULL);
+    line = g_strdup_printf("#!%s\n", key);
+    write_executable(script, line);
+    up = g_strdup("../operator/id_fake");
+    package = g_build_filename(fixture.workspace, "node_modules", "p",
+                               NULL);
+    g_assert_cmpint(g_mkdir_with_parents(package, 0700), ==, 0);
+    inside = g_build_filename(package, "cli.js", NULL);
+    g_assert_cmpint(symlink(key, inside), ==, 0);
+
+    {
+        const gchar *const cases[][2] = {
+            { "/bin/true", key },      /* an argument */
+            { "/bin/true", home },     /* a directory */
+            { "/bin/true", link },     /* a link in the workspace */
+            { key, NULL },             /* the command */
+            { link, NULL },
+            { up, NULL },              /* relative, out of the workspace */
+            { script, NULL },          /* the #! line of its own script */
+            { inside, NULL }           /* a package of its own */
+        };
+
+        for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+            g_auto(GStrv) argv = box_with_server(&fixture, NULL, cases[i][0],
+                                                 cases[i][1], TRUE);
+
+            if (argv_mentions(argv, home))
+                g_error("case %u put %s in the box", i, home);
+        }
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Paths the operator named, inside a place the agent can write: the agent
+ * swaps one for a link, or rewrites a script's first line, and the target
+ * is no more its to have than if it had named it itself.
+ */
+static void
+test_named_paths_are_not_redirected(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *home = NULL;
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *shared = NULL;
+    g_autofree gchar *inner = NULL;
+    g_autofree gchar *kept = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    with_bwrap(&fixture);
+
+    home = g_build_filename(fixture.base, "operator", NULL);
+    g_assert_cmpint(g_mkdir(home, 0700), ==, 0);
+    key = g_build_filename(home, "id_fake", NULL);
+    write_executable(key, "FAKE KEY\n");
+    link = g_build_filename(fixture.workspace, "data", NULL);
+    g_assert_cmpint(symlink(home, link), ==, 0);
+    script = g_build_filename(fixture.workspace, "server", NULL);
+    line = g_strdup_printf("#!%s\n", key);
+    write_executable(script, line);
+    shared = g_build_filename(fixture.base, "shared", NULL);
+    g_assert_cmpint(g_mkdir(shared, 0700), ==, 0);
+    inner = g_build_filename(shared, "inner", NULL);
+    g_assert_cmpint(symlink(home, inner), ==, 0);
+
+    for (i = 0; i < 5; i++) {
+        g_autoptr(ClawtConfig) config = NULL;
+        g_autoptr(ClawtSandbox) sandbox = NULL;
+        g_autoptr(GPtrArray) mounts =
+            g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+        g_autofree gchar *top = NULL;
+        g_autofree gchar *extra = NULL;
+        g_auto(GStrv) argv = NULL;
+        const gchar *command[] = { "libreclaw", NULL };
+
+        top = g_strdup_printf(
+            "integrations:\n"
+            "  - name: theirs\n"
+            "    type: mcp\n"
+            "    scope: all\n"
+            "    command: \"%s\"\n"
+            "    args: [\"%s\"]\n",
+            i == 0 ? script : "/bin/true", i == 1 ? link : "x");
+        extra = g_strdup_printf("    runtime:\n      confine: bwrap\n"
+                                "      confine_paths: [%s%s%s]\n",
+                                i == 2 ? "\"" : "", i == 2 ? link : "",
+                                i == 2 ? "\"" : "");
+        config = load(&fixture, top, extra);
+
+        /* A read-only mount inside a writable one, listed before it. */
+        if (i == 3 || i == 4) {
+            ClawtMount *in = clawt_mount_new(inner, "/mnt/in");
+            ClawtMount *out = clawt_mount_new(shared, "/mnt/out");
+
+            clawt_mount_set_mode(in, CLAWT_MOUNT_MODE_RO);
+            clawt_mount_set_mode(out, CLAWT_MOUNT_MODE_RW);
+            g_ptr_array_add(mounts, i == 3 ? in : out);
+            g_ptr_array_add(mounts, i == 3 ? out : in);
+        }
+
+        g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                              "agent boxed: *left out*");
+        sandbox = clawt_agent_confine_build(
+            clawt_config_get_agent(config, "boxed"), fixture.state, mounts,
+            NULL, NULL, &error);
+        g_test_assert_expected_messages();
+        g_assert_no_error(error);
+        argv = clawt_sandbox_wrap_argv(sandbox, command);
+
+        if (argv_mentions(argv, home))
+            g_error("case %u put %s in the box", i, home);
+    }
+
+    /* A link outside every writable place is the operator's own. */
+    kept = g_build_filename(fixture.base, "operators-link", NULL);
+    g_assert_cmpint(symlink(home, kept), ==, 0);
+    {
+        g_autoptr(ClawtConfig) config = NULL;
+        g_autoptr(ClawtSandbox) sandbox = NULL;
+        g_autofree gchar *extra = g_strdup_printf(
+            "    runtime:\n      confine: bwrap\n"
+            "      confine_paths: [\"%s\"]\n", kept);
+        g_auto(GStrv) argv = NULL;
+        const gchar *command[] = { "libreclaw", NULL };
+
+        config = load(&fixture, NULL, extra);
+        sandbox = clawt_agent_confine_build(
+            clawt_config_get_agent(config, "boxed"), fixture.state, NULL,
+            NULL, NULL, &error);
+        g_assert_no_error(error);
+        argv = clawt_sandbox_wrap_argv(sandbox, command);
+        g_assert_true(argv_mentions(argv, home));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/* What still works: PATH, the workspace, and what the operator named. */
+static void
+test_mcp_keeps_what_is_granted(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *data = NULL;
+    g_autofree gchar *tool = NULL;
+    g_autofree gchar *mine = NULL;
+    g_autofree gchar *node = NULL;
+    g_autofree gchar *extra = NULL;
+
+    fixture_setup(&fixture);
+    with_bwrap(&fixture);
+
+    data = g_build_filename(fixture.tools, "data.db", NULL);
+    g_assert_true(g_file_set_contents(data, "d", -1, NULL));
+    tool = g_build_filename(fixture.bin, "sometool", NULL);
+    write_executable(tool, "#!/bin/sh\n");
+    node = g_build_filename(fixture.bin, "fakenode", NULL);
+    write_executable(node, "#!/bin/sh\n");
+    mine = g_build_filename(fixture.workspace, "server.js", NULL);
+    write_executable(mine, "#!/usr/bin/env fakenode\n");
+    extra = g_strdup_printf("      confine_paths: [\"%s\"]\n",
+                            fixture.tools);
+
+    {
+        g_auto(GStrv) argv = box_with_server(&fixture, extra, "sometool",
+                                             data, FALSE);
+
+        g_assert_cmpint(find_pair(argv, "--ro-bind", tool), >=, 0);
+        g_assert_true(argv_mentions(argv, fixture.tools));
+    }
+    {
+        g_auto(GStrv) argv = box_with_server(&fixture, NULL, mine, mine,
+                                             FALSE);
+
+        /* Its own script, run by an interpreter from PATH. */
+        g_assert_cmpint(find_pair(argv, "--ro-bind", node), >=, 0);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Without an account the CLI's own login is the one copied -- the directory and
  * the file beside it, for Claude Code.
  */
 static void
@@ -1558,6 +1839,12 @@ main(int argc, char *argv[])
                     test_a_bind_of_another_mode_is_not_skipped);
     g_test_add_func("/agent-confine/a-reach-does-not-narrow",
                     test_a_reach_does_not_narrow);
+    g_test_add_func("/agent-confine/mcp-cannot-reach-out",
+                    test_mcp_cannot_reach_out);
+    g_test_add_func("/agent-confine/named-paths-are-not-redirected",
+                    test_named_paths_are_not_redirected);
+    g_test_add_func("/agent-confine/mcp-keeps-what-is-granted",
+                    test_mcp_keeps_what_is_granted);
     g_test_add_func("/agent-confine/connector-secrets",
                     test_connector_secrets);
     g_test_add_func("/agent-confine/default-logins",

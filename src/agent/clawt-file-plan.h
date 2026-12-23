@@ -18,6 +18,7 @@
 
 #include "config/clawt-secret-ref.h"
 #include "agent/clawt-workspace.h"
+#include "agent/clawt-agent-login.h"
 
 G_BEGIN_DECLS
 
@@ -399,6 +400,34 @@ void clawt_file_plan_measure(ClawtFilePlan       *self,
  * with the writes it follows.
  */
 void clawt_file_plan_probe(ClawtFilePlan *self, const gchar *path);
+
+/**
+ * clawt_file_plan_login:
+ * @self: the plan
+ * @login: the agent's private login
+ *
+ * Brings the confined agent's own copy of its CLI's login up to date
+ * (clawt_login_plan_prepare()).  For a start's plan only.
+ *
+ * Since: 0.100.0
+ */
+void clawt_file_plan_login(ClawtFilePlan  *self,
+                           ClawtLoginPlan *login);
+
+/**
+ * clawt_file_plan_dup_mcp_servers:
+ * @self: the plan
+ *
+ * The servers clawtilla itself puts in the agent's `.mcp.json`, by name,
+ * as planned: what the box builder trusts, where the file is the agent's.
+ * An `env` that is resolved when the file is written is not in it.
+ *
+ * Returns: (transfer full) (nullable): the servers, or %NULL when the plan
+ *   writes no `.mcp.json`
+ *
+ * Since: 0.100.0
+ */
+JsonObject *clawt_file_plan_dup_mcp_servers(ClawtFilePlan *self);
 
 /**
  * clawt_file_plan_absorb: (skip)

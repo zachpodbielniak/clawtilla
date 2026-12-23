@@ -28,7 +28,8 @@ typedef enum {
     OP_SECRET,
     OP_MCP,
     OP_MEASURE,
-    OP_PROBE
+    OP_PROBE,
+    OP_LOGIN
 } OpKind;
 
 /* One integration's `env`, resolved by the worker. */
@@ -77,6 +78,8 @@ typedef struct {
     GPtrArray           *envs;      /* McpEnv*, owned */
     /* measure */
     GStrv                names;
+    /* login */
+    ClawtLoginPlan      *login;
 } Op;
 
 typedef struct {
@@ -191,6 +194,7 @@ op_free(gpointer data)
     g_clear_pointer(&op->wanted, g_hash_table_unref);
     g_clear_pointer(&op->envs, g_ptr_array_unref);
     g_strfreev(op->names);
+    g_clear_pointer(&op->login, clawt_login_plan_unref);
     g_free(op);
 }
 
@@ -567,6 +571,62 @@ clawt_file_plan_probe(ClawtFilePlan *self, const gchar *path)
     g_return_if_fail(path != NULL);
 
     add_op(self, OP_PROBE, "probe", path);
+}
+
+void
+clawt_file_plan_login(ClawtFilePlan *self, ClawtLoginPlan *login)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(login != NULL);
+
+    op = add_op(self, OP_LOGIN, "login", self->agent_id);
+    g_clear_pointer(&op->login, clawt_login_plan_unref);
+    op->login = clawt_login_plan_ref(login);
+}
+
+JsonObject *
+clawt_file_plan_dup_mcp_servers(ClawtFilePlan *self)
+{
+    JsonObject *out = NULL;
+    guint g;
+    guint o;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    for (g = 0; g < self->groups->len; g++) {
+        Group *group = g_ptr_array_index(self->groups, g);
+
+        for (o = 0; o < group->ops->len; o++) {
+            Op *op = g_ptr_array_index(group->ops, o);
+            GHashTableIter iter;
+            gpointer key;
+            gpointer value;
+
+            if (op->kind != OP_MCP)
+                continue;
+
+            g_clear_pointer(&out, json_object_unref);
+            out = json_object_new();
+
+            if (op->clawtilla != NULL)
+                json_object_set_object_member(
+                    out, "clawtilla", json_object_ref(op->clawtilla));
+            if (op->desktop != NULL)
+                json_object_set_object_member(
+                    out, "clawtilla-desktop", json_object_ref(op->desktop));
+            if (op->wanted == NULL)
+                continue;
+
+            g_hash_table_iter_init(&iter, op->wanted);
+            while (g_hash_table_iter_next(&iter, &key, &value))
+                json_object_set_object_member(out, key,
+                                              json_object_ref(value));
+        }
+    }
+
+    return out;
 }
 
 /* ── Coalescing ──────────────────────────────────────────────────── */
@@ -1382,6 +1442,8 @@ apply_op(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     case OP_MEASURE:
         apply_measure(op, outcome);
         return TRUE;
+    case OP_LOGIN:
+        return clawt_login_plan_prepare(op->login, error);
     case OP_PROBE:
         if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
             if (outcome->present == NULL)

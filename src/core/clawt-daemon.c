@@ -4963,6 +4963,8 @@ struct _ClawtAgentPurge {
     gchar              *state_dir;
     gchar              *state_root;
     gchar              *transcripts_dir;
+    gchar              *login_dir;        /* its own copy of its CLI's login */
+    gchar              *login_root;
     gchar              *libreclaw;        /* configured, or NULL to find it */
     gchar              *what_workspace;   /* logged when set; else kept */
     gchar              *what_state;
@@ -5000,6 +5002,8 @@ clawt_agent_purge_free(gpointer data)
     g_free(purge->state_dir);
     g_free(purge->state_root);
     g_free(purge->transcripts_dir);
+    g_free(purge->login_dir);
+    g_free(purge->login_root);
     g_free(purge->libreclaw);
     g_free(purge->what_workspace);
     g_free(purge->what_state);
@@ -5183,6 +5187,17 @@ purge_job(gpointer data)
     purge_matrix_forget(purge);
 
     /*
+     * Its own login first, whatever becomes of the rest: a credential is
+     * the one thing not to leave behind.  Let go of by the thread that
+     * carries tokens, or the next refresh would write it back.
+     */
+    if (purge->daemon->login_sync != NULL)
+        clawt_login_sync_unwatch(purge->daemon->login_sync,
+                                 purge->agent_id);
+    if (!purge_one_tree(purge, purge->login_dir, purge->login_root, NULL))
+        purge->ok = FALSE;
+
+    /*
      * A linked workspace loses the link only.  Asked here, on the
      * writer, before the link is removed: the caller reports it.
      */
@@ -5224,6 +5239,12 @@ static void
 purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
 {
     clawt_daemon_forget_agent_token(self, purge->agent_id);
+
+    if (purge->login_dir == NULL && self->config != NULL) {
+        purge->login_dir = clawt_login_private_root(self->config,
+                                                    purge->agent_id);
+        purge->login_root = clawt_login_private_root(self->config, NULL);
+    }
 
     /*
      * Which libreclaw runs matrix-forget: the one agents are started
@@ -7683,6 +7704,23 @@ start_probes_apply(ClawtDaemon    *self,
     }
 
     /*
+     * A confined agent's own copy of its CLI's login, brought up to date
+     * before the box that binds it is built (VENTURE #973).  On the render
+     * worker with the rest: it copies files and may wait on a disk.  One
+     * that cannot be made fails the start; the box is never given the
+     * live login instead.
+     */
+    if (clawt_agent_confine_wanted(config)) {
+        g_autoptr(ClawtLoginPlan) login = clawt_login_plan_new(config);
+
+        if (login != NULL) {
+            clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_RETURN,
+                                        NULL);
+            clawt_file_plan_login(plan, login);
+        }
+    }
+
+    /*
      * Last, so it measures what this start will load: the persona as the
      * writes above leave it (report_identity()).
      */
@@ -8089,6 +8127,17 @@ start_agent_launch_prepare(ClawtDaemon *self, const gchar *agent_id,
         }
 
         clawt_process_runtime_set_sandbox(process, sandbox);
+
+        /* From here on a token its CLI refreshes reaches the live login. */
+        if (sandbox != NULL) {
+            g_autoptr(ClawtLoginPlan) login = clawt_login_plan_new(config);
+
+            if (login != NULL) {
+                if (self->login_sync == NULL)
+                    self->login_sync = clawt_login_sync_new();
+                clawt_login_sync_watch(self->login_sync, login);
+            }
+        }
 
         /*
          * And its network, retaken with the sandbox for the same reason.
@@ -17740,6 +17789,7 @@ clawt_daemon_finalize(GObject *object)
 {
     ClawtDaemon *self = CLAWT_DAEMON(object);
 
+    g_clear_pointer(&self->login_sync, clawt_login_sync_free);
     g_clear_pointer(&self->drafts, g_hash_table_unref);
     g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);

@@ -1630,6 +1630,7 @@ test_sec_login(gconstpointer data)
 	                                                NULL);
 	g_autofree gchar *copy = NULL;
 	g_autofree gchar *state = NULL;
+	g_autofree gchar *logins = NULL;
 	g_autofree gchar *workspace = NULL;
 	g_autofree gchar *settings = NULL;
 	g_autofree gchar *private_settings = NULL;
@@ -1675,13 +1676,18 @@ test_sec_login(gconstpointer data)
 	g_assert_false(binds(argv, "--bind", login, login));
 	g_assert_false(binds(argv, "--bind", login_json, login_json));
 
-	/* A private one at the same path: the copy's, under its state. */
+	/*
+	 * A private one at the same path: the copy's, and not in its state
+	 * directory, where it could be swapped for a link (VENTURE #973).
+	 */
 	private_login = bound_at(argv, login);
 	private_json = bound_at(argv, login_json);
 	g_assert_nonnull(private_login);
 	g_assert_nonnull(private_json);
-	g_assert_true(g_str_has_prefix(private_login, state));
-	g_assert_true(g_str_has_prefix(private_json, state));
+	logins = clawt_login_private_root(fixture.daemon->config, copy);
+	g_assert_true(clawt_path_is_within(private_login, logins));
+	g_assert_true(clawt_path_is_within(private_json, logins));
+	g_assert_false(clawt_path_is_within(private_login, state));
 
 	/* Seeded, credential and all, without the live MCP servers. */
 	private_settings = g_build_filename(private_login, "settings.json", NULL);
@@ -2594,6 +2600,7 @@ test_sec2_login_mount(void)
 	                                             NULL);
 	g_autofree gchar *copy = NULL;
 	g_autofree gchar *state = NULL;
+	g_autofree gchar *logins = NULL;
 	g_autofree gchar *chief_extra = NULL;
 	g_autoptr(ClawtSandbox) sandbox = NULL;
 	g_autoptr(GPtrArray) mounts = NULL;
@@ -2659,7 +2666,8 @@ test_sec2_login_mount(void)
 	/* The login's path holds the copy's own login, and nothing after. */
 	private_login = bound_at(argv, login);
 	g_assert_nonnull(private_login);
-	g_assert_true(g_str_has_prefix(private_login, state));
+	logins = clawt_login_private_root(fixture.daemon->config, copy);
+	g_assert_true(clawt_path_is_within(private_login, logins));
 
 	/*
 	 * And a mount handed to the box another way -- the computer's own

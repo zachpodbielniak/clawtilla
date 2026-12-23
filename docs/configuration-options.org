@@ -7429,10 +7429,12 @@ the agent's next start.
 
 More paths to bind read-only into a confined agent's sandbox.
 
-The sandbox finds libreclaw, the AI CLI and the programs in .mcp.json
-for itself. A CLI installed somewhere it cannot follow -- a node
-under ~/.nvm, a tool a skill shells out to -- is named here. Read-only
-on purpose: something the agent should write is a mount, which says
+The sandbox finds libreclaw, the AI CLI and the programs of the MCP
+servers clawtilla configures for itself. A file or program outside the
+workspace that a server the agent added to its own .mcp.json needs is
+named here; the agent naming it there is not enough. So is a CLI
+installed somewhere the sandbox cannot follow: a node under ~/.nvm, a
+tool a skill shells out to. Read-only on purpose: something the agent should write is a mount, which says
 so in its mode. Ignored unless runtime.confine is bwrap.
 
 A path that is the daemon socket directory, the agent-sockets
