@@ -1451,13 +1451,17 @@ query_event(
 	 * The log's subject filter is the agent, when the leaf named one.
 	 * A team filter has to see every subject, so it reads unfiltered
 	 * and stops at CONDITION_EVENT_CAP of the most recent.
+	 *
+	 * The log is told the window.  It was applied only to what came
+	 * back, so a look at the last minute read every day kept, once a
+	 * minute for each condition that waits on an event (VENTURE #933).
 	 */
 	agent = field_string(fields, "agent");
-	events = clawt_event_log_read(self->log,
-	                              (agent != NULL &&
-	                               !json_object_has_member(fields, "team"))
-	                                  ? agent : NULL,
-	                              CONDITION_EVENT_CAP);
+	events = clawt_event_log_read_since(
+		self->log,
+		(agent != NULL && !json_object_has_member(fields, "team"))
+			? agent : NULL,
+		since_us, CONDITION_EVENT_CAP, NULL);
 
 	for (i = 0; events != NULL && i < events->len; i++) {
 		if (event_matches(self, g_ptr_array_index(events, i), fields,

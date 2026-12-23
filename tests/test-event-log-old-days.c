@@ -340,6 +340,115 @@ test_event_list_over_a_slow_old_day_keeps_the_watchdog_fed(void)
 	g_assert_cmpint(longest_ping_gap, <, WATCHDOG_USEC);
 }
 
+/* ── Many requests, and a stop, while the disk holds one ──────────── */
+
+#define ASKED (40)   /* more than the 32 the daemon holds */
+
+typedef struct {
+	guint refused;    /* told at once that too many are held */
+	guint stopped;    /* told that the daemon is stopping */
+	guint answered;
+	guint other;
+} Answers;
+
+static void
+on_event_list_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Answers *answers = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) reply =
+		clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+
+	if (reply != NULL)
+		answers->answered++;
+	else if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT))
+		answers->refused++;
+	else if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED))
+		answers->stopped++;
+	else {
+		g_test_message("event.list: %s", error->message);
+		answers->other++;
+	}
+}
+
+/*
+ * Asking again and again while an old day is on a slow disk: what is over
+ * the bound is refused at once, a request that needs a worker of the
+ * process's own is still answered, and a stop answers the rest without
+ * waiting for the disk.
+ */
+static void
+test_repeated_requests_are_bounded_and_a_stop_answers_them(void)
+{
+	Fixture fixture = { 0 };
+	Answers answers = { 0 };
+	SlowDay day;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonNode) usage = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 give_up;
+	gint64 started;
+	gint64 stop_took;
+	guint i;
+
+	fixture_setup(&fixture);
+	slow_day_start(&day, fixture.events_dir, SLOW_READ_USEC);
+	fixture.daemon = clawt_daemon_new(fixture.config_path, fixture.context);
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+
+	g_main_context_push_thread_default(fixture.context);
+	client = clawt_client_new(fixture.socket_path);
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+
+	started = g_get_monotonic_time();
+	for (i = 0; i < ASKED; i++)
+		clawt_client_request_async(
+			client, "event.list",
+			json_from_string("{\"subject\":\"nobody\"}", NULL), NULL,
+			on_event_list_answer, &answers);
+
+	give_up = g_get_monotonic_time() + GIVE_UP_USEC;
+	while (answers.refused < ASKED - 32 &&
+	       g_get_monotonic_time() < give_up)
+		if (!g_main_context_iteration(fixture.context, FALSE))
+			g_usleep(1000);
+
+	usage = clawt_client_request(client, "usage.summary", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(usage);
+
+	/* All of it while the disk still held the first. */
+	g_assert_cmpint(g_get_monotonic_time() - started, <, SLOW_READ_USEC);
+	g_assert_cmpuint(answers.refused, ==, ASKED - 32);
+	g_assert_cmpuint(answers.answered, ==, 0);
+
+	started = g_get_monotonic_time();
+	clawt_daemon_stop(fixture.daemon);
+	stop_took = g_get_monotonic_time() - started;
+	clawt_test_daemon_stopped();
+
+	while (answers.stopped + answers.other < 32 &&
+	       g_get_monotonic_time() < give_up)
+		if (!g_main_context_iteration(fixture.context, FALSE))
+			g_usleep(1000);
+
+	g_assert_cmpuint(answers.stopped, ==, 32);
+	g_assert_cmpuint(answers.other, ==, 0);
+	g_test_message("the stop took %" G_GINT64_FORMAT " ms", stop_took / 1000);
+
+	clawt_client_disconnect(client);
+	g_clear_object(&client);
+	g_main_context_pop_thread_default(fixture.context);
+	/* Lets the reader go; what it read has nobody left to hear it. */
+	slow_day_stop(&day);
+	fixture_teardown(&fixture);
+}
+
 /* ── The event condition ─────────────────────────────────────────── */
 
 static void
@@ -584,6 +693,8 @@ main(int argc, char **argv)
 	                test_finding_nothing_in_small_old_days_takes_little_memory);
 	g_test_add_func("/event-log-old-days/slow-day-feeds-watchdog",
 	                test_event_list_over_a_slow_old_day_keeps_the_watchdog_fed);
+	g_test_add_func("/event-log-old-days/requests-bounded-and-stopped",
+	                test_repeated_requests_are_bounded_and_a_stop_answers_them);
 	g_test_add_func("/event-log-old-days/big-days-memory",
 	                test_finding_nothing_in_big_old_days_does_not_hold_one_in_memory);
 	g_test_add_func("/event-log-old-days/condition-window",

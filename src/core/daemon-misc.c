@@ -758,6 +758,221 @@ usage_ledger_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     return NULL;
 }
 
+/* ── event.list, off the loop ────────────────────────────────────── */
+
+/*
+ * How many logs are read at once, and how many requests may be held.
+ * A pool of its own: a subject that is nowhere in the log is looked for
+ * in every day kept, and on a slow disk a client asking again and again
+ * would have filled the threads every other request's work runs on.
+ */
+#define EVENT_READ_THREADS (2)
+#define EVENT_READS_MAX    (32)
+
+/* The most events one reply carries; it is built in memory. */
+#define EVENT_LIST_MAX     (5000)
+
+/* One daemon's event.list reads.  Main context only, but for the pool. */
+struct _ClawtEventReads {
+    GThreadPool  *pool;
+    GCancellable *cancellable;   /* the daemon stopped */
+    GQueue        jobs;          /* EventListJob, a reference each */
+};
+
+/*
+ * One event.list.  @reads and @pending belong to the main context: the
+ * teardown answers and clears them there, and a read that ends after it
+ * -- a disk may hold one for as long as it likes -- finds nobody to
+ * answer.  The worker reads the rest and writes @body.
+ */
+typedef struct {
+    gatomicrefcount          ref_count;
+    struct _ClawtEventReads *reads;       /* not owned; NULL once torn down */
+    ClawtIpcPending         *pending;     /* owned until answered */
+    JsonNode                *request;     /* owned */
+    GMainContext            *context;     /* owned until delivered */
+    ClawtEventLog           *log;         /* its own, not the daemon's */
+    GCancellable            *cancellable;
+    gchar                   *subject;
+    guint                    limit;
+    JsonNode                *body;
+} EventListJob;
+
+static void
+event_list_job_unref(gpointer data)
+{
+    EventListJob *job = data;
+
+    if (!g_atomic_ref_count_dec(&job->ref_count))
+        return;
+
+    g_clear_pointer(&job->request, json_node_unref);
+    g_clear_pointer(&job->context, g_main_context_unref);
+    g_clear_object(&job->log);
+    g_clear_object(&job->cancellable);
+    g_clear_pointer(&job->body, json_node_unref);
+    g_free(job->subject);
+    g_free(job);
+}
+
+static void
+event_list_job_read(EventListJob *job)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GPtrArray) events = clawt_event_log_read_since(
+        job->log, job->subject, 0, job->limit, job->cancellable);
+    guint i;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "events");
+    json_builder_begin_array(builder);
+
+    for (i = 0; events != NULL && i < events->len; i++) {
+        g_autoptr(JsonNode) node = clawt_ipc_event_new(
+            g_ptr_array_index(events, i));
+        JsonObject *frame = json_node_get_object(node);
+
+        /*
+         * The event frame's own payload, rather than a second
+         * spelling of what an event is.  clawt_ipc_event_new() is
+         * what a subscriber receives, so a client reading history
+         * and a client receiving live events parse one shape.
+         */
+        json_builder_add_value(
+            builder,
+            json_node_ref(json_object_get_member(frame, "payload")));
+    }
+
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+
+    job->body = json_builder_get_root(builder);
+}
+
+/* On the main context: the answer, unless the daemon stopped meanwhile. */
+static gboolean
+on_event_list_read(gpointer data)
+{
+    EventListJob *job = data;
+
+    if (job->reads == NULL)
+        return G_SOURCE_REMOVE;
+
+    g_queue_remove(&job->reads->jobs, job);
+    job->reads = NULL;
+    clawt_ipc_pending_respond(
+        g_steal_pointer(&job->pending),
+        clawt_ipc_response_new(job->request, g_steal_pointer(&job->body)));
+    event_list_job_unref(job);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* On a worker.  The pool's reference to @data goes with the source. */
+static void
+event_list_worker(gpointer data, gpointer user_data)
+{
+    EventListJob *job = data;
+    g_autoptr(GMainContext) context = g_steal_pointer(&job->context);
+    g_autoptr(GSource) source = g_idle_source_new();
+
+    (void)user_data;
+
+    event_list_job_read(job);
+
+    g_source_set_priority(source, G_PRIORITY_DEFAULT);
+    g_source_set_static_name(source, "clawtilla event.list");
+    g_source_set_callback(source, on_event_list_read, job,
+                          event_list_job_unref);
+    g_source_attach(source, context);
+}
+
+static JsonNode *
+event_list_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    struct _ClawtEventReads *reads = self->event_reads;
+    gint64 limit = clawt_ipc_payload_int(payload, "limit", 200);
+    g_autofree gchar *dir = g_build_filename(self->state_dir, "events", NULL);
+    EventListJob *job;
+
+    if (reads != NULL && reads->jobs.length >= EVENT_READS_MAX)
+        return clawt_ipc_error_new(
+            request, CLAWT_ERROR_LOOP_LIMIT,
+            "the event log is already being read for many requests; "
+            "try again when they are answered");
+
+    job = g_new0(EventListJob, 1);
+    g_atomic_ref_count_init(&job->ref_count);
+    job->request = json_node_ref(request);
+    job->log = clawt_event_log_new(dir, 0);
+    job->subject = g_strdup(clawt_ipc_payload_string(payload, "subject"));
+    job->limit = (guint)(limit > 0 ? MIN(limit, EVENT_LIST_MAX)
+                                   : EVENT_LIST_MAX);
+
+    /* in-process, with no connection to answer later: read here */
+    if (!clawt_ipc_server_can_defer(self->ipc_server) ||
+        (job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                               request)) == NULL) {
+        JsonNode *reply;
+
+        event_list_job_read(job);
+        reply = clawt_ipc_response_new(request, g_steal_pointer(&job->body));
+        event_list_job_unref(job);
+        return reply;
+    }
+
+    if (reads == NULL) {
+        reads = self->event_reads = g_new0(struct _ClawtEventReads, 1);
+        reads->pool = g_thread_pool_new(event_list_worker, NULL,
+                                        EVENT_READ_THREADS, FALSE, NULL);
+        reads->cancellable = g_cancellable_new();
+        g_queue_init(&reads->jobs);
+    }
+
+    job->reads = reads;
+    job->cancellable = g_object_ref(reads->cancellable);
+    job->context = g_main_context_ref(self->main_context != NULL
+                                      ? self->main_context
+                                      : g_main_context_default());
+    g_queue_push_tail(&reads->jobs, job);
+    g_atomic_ref_count_inc(&job->ref_count);
+    g_thread_pool_push(reads->pool, job, NULL);
+
+    return NULL;
+}
+
+void
+clawt_daemon_event_reads_teardown(ClawtDaemon *self)
+{
+    struct _ClawtEventReads *reads;
+    EventListJob *job;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    reads = g_steal_pointer(&self->event_reads);
+    if (reads == NULL)
+        return;
+
+    g_cancellable_cancel(reads->cancellable);
+
+    while ((job = g_queue_pop_head(&reads->jobs)) != NULL) {
+        job->reads = NULL;
+        clawt_ipc_pending_respond(
+            g_steal_pointer(&job->pending),
+            clawt_ipc_error_new(job->request, CLAWT_ERROR_NOT_CONNECTED,
+                                "the daemon is stopping"));
+        event_list_job_unref(job);
+    }
+
+    /*
+     * Not waited for.  A read ends at its next chunk; one held by the
+     * disk would hold the stop with it, and it touches only its own job.
+     */
+    g_thread_pool_free(reads->pool, FALSE, FALSE);
+    g_object_unref(reads->cancellable);
+    g_free(reads);
+}
+
 JsonNode *
 clawt_daemon_handle_misc(
     ClawtDaemon  *self,
@@ -1332,11 +1547,6 @@ clawt_daemon_handle_misc(
     }
 
     if (g_strcmp0(kind, "event.list") == 0) {
-        const gchar *subject = clawt_ipc_payload_string(payload, "subject");
-        guint limit = (guint)clawt_ipc_payload_int(payload, "limit", 200);
-        g_autoptr(GPtrArray) events = NULL;
-        guint i;
-
         /*
          * What the fleet has been doing, from the log that has been
          * recording it all along.
@@ -1356,32 +1566,7 @@ clawt_daemon_handle_misc(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "this daemon keeps no event log");
 
-        events = clawt_event_log_read(self->log, subject, limit);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "events");
-        json_builder_begin_array(builder);
-
-        for (i = 0; events != NULL && i < events->len; i++) {
-            ClawtEvent *event = g_ptr_array_index(events, i);
-            g_autoptr(JsonNode) node = clawt_ipc_event_new(event);
-            JsonObject *frame = json_node_get_object(node);
-
-            /*
-             * The event frame's own payload, rather than a second
-             * spelling of what an event is.  clawt_ipc_event_new() is
-             * what a subscriber receives, so a client reading history
-             * and a client receiving live events parse one shape.
-             */
-            json_builder_add_value(
-                builder,
-                json_node_ref(json_object_get_member(frame, "payload")));
-        }
-
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return event_list_start(self, request, payload);
     }
 
     if (g_strcmp0(kind, "attachment.remove") == 0) {

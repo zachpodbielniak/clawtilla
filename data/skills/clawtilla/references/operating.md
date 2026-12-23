@@ -83,7 +83,7 @@ Ad hoc: `clawtilla -H 100.72.0.41 --token T agent list`. Devices idle past `daem
 | `clawtilla agent list` / `agent show <id>` | state (running, stopped, error, shadow...), queue, link, detail, identity size |
 | `clawtilla agent logs <id>` | the libreclaw child's output (errors in the rendered config show here, not in the daemon log) |
 | `clawtilla activity` | every running turn: room, elapsed, origin, task, last step |
-| `clawtilla event list [subject]` | event history from `events/*.ndjson`; subject = agent, room or task |
+| `clawtilla event list [subject]` | the last 200 events from `events/*.ndjson`; subject = agent, room or task. A rare subject reads every day kept and may take a while on a slow disk; the daemon keeps serving |
 | `clawtilla sentinel [--days N] [--output FILE or -]` | read-only scan for repeated tool failures, long queue waits, spend, stalls; writes `<state_dir>/sentinel.yaml` (clients' Activity > Issues) |
 | `clawtilla cost --days 7`, `clawtilla limits` | spend; provider plan allowance. See [spending-and-usage.md](spending-and-usage.md) |
 | `clawtilla integration health <agent>`, `clawtilla connector list` | pre-flight checks |

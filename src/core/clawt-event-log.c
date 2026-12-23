@@ -7,11 +7,16 @@
  * This file is part of clawtilla.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* memmem(), memrchr() */
+#endif
+
 #include "clawtilla.h"
 #include "core/clawt-event-log.h"
 
 #include <glib/gstdio.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
@@ -232,28 +237,378 @@ event_from_json(JsonNode *node)
     return event;
 }
 
+/* How much of a day file is read at a time. */
+#define READ_CHUNK_BYTES (64 * 1024)
+
+/*
+ * The longest line a read holds.  An event carries a message body at
+ * most, and an IPC frame could not deliver a longer one anyway; a line
+ * past this is skipped, so a file that is one enormous "line" costs its
+ * bytes and never its size in memory.
+ */
+#define READ_LINE_MAX_BYTES (4 * 1024 * 1024)
+
+/*
+ * How far back past @since_us a read goes on inside one day before it
+ * believes the rest is older too.  Lines are in the order they were
+ * published, which is the order of their times but for a clock that was
+ * stepped; an hour is far more than a clock correction moves it.
+ */
+#define READ_SINCE_SLACK_USEC (3600 * (gint64)G_USEC_PER_SEC)
+
+/* What one read is looking for, and what it has found, newest first. */
+typedef struct {
+    const gchar  *subject;       /* nullable */
+    const gchar  *needle;        /* what a matching line must contain */
+    gint64        since_us;      /* 0 for no window */
+    guint         limit;         /* 0 for all */
+    GCancellable *cancellable;   /* nullable */
+    GPtrArray    *out;           /* ClawtEvent, owned */
+} EventQuery;
+
+static gboolean
+query_is_over(EventQuery *query)
+{
+    return (query->limit > 0 && query->out->len >= query->limit) ||
+           g_cancellable_is_cancelled(query->cancellable);
+}
+
+static ClawtEvent *
+event_from_line(const gchar *line, gsize length)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    /*
+     * A malformed line is skipped, not fatal.  The log is append-only
+     * and flushed per line, so a crash mid-write leaves exactly one
+     * truncated line -- refusing to read the file over it would throw
+     * away the history somebody is trying to read.  A read on a worker
+     * can also meet the line that is being appended right now; half of
+     * one never parses either.
+     */
+    if (!json_parser_load_from_data(parser, line, (gssize)length, NULL))
+        return NULL;
+
+    return event_from_json(json_parser_get_root(parser));
+}
+
+/*
+ * The time on @line without parsing it, or 0 when it is not where the
+ * log writes it: ahead of the detail, as a number.  A quote inside a
+ * JSON string is escaped, so no kind or subject can spell the member.
+ */
+static gint64
+line_timestamp(const gchar *line, gsize length)
+{
+    static const gchar member[] = "\"ts\":";
+    const gchar *at = memmem(line, length, member, sizeof(member) - 1);
+    const gchar *end = line + length;
+    gint64 value = 0;
+    guint digits = 0;
+
+    if (at == NULL)
+        return 0;
+
+    for (at += sizeof(member) - 1;
+         at < end && g_ascii_isdigit(*at) && digits < 18; at++, digits++)
+        value = value * 10 + (*at - '0');
+
+    /* Digits up to the end are a line cut short; more is no time at all. */
+    return (at < end && !g_ascii_isdigit(*at)) ? value : 0;
+}
+
+/* Adds the event on @line to @query if it is one that was asked for. */
+static void
+query_take_line(EventQuery *query, const gchar *line, gsize length)
+{
+    ClawtEvent *event;
+    gint64 when;
+
+    if (length == 0)
+        return;
+
+    /*
+     * A time outside the window is seen without parsing: a condition's
+     * look goes back over what the last one saw, and parsing that cost
+     * more than finding what is new.
+     */
+    when = query->since_us > 0 ? line_timestamp(line, length) : 0;
+    if (when > 0 && when <= query->since_us)
+        return;
+
+    /*
+     * A cheap look before an expensive one.  The subject is a JSON
+     * string member, so a line that does not contain it as a substring
+     * cannot match -- and the reverse is not true, which is why the
+     * parsed check below stays.  This is the difference between parsing
+     * every line of a month and parsing the ones that could possibly
+     * answer.
+     */
+    if (query->needle != NULL &&
+        memmem(line, length, query->needle, strlen(query->needle)) == NULL)
+        return;
+
+    event = event_from_line(line, length);
+    if (event == NULL)
+        return;
+
+    if ((query->subject != NULL &&
+         g_strcmp0(clawt_event_get_subject(event), query->subject) != 0) ||
+        (query->since_us > 0 &&
+         clawt_event_get_timestamp(event) <= query->since_us)) {
+        clawt_event_free(event);
+        return;
+    }
+
+    g_ptr_array_add(query->out, event);
+}
+
+/* Whether @line, and so everything before it, is older than the window. */
+static gboolean
+query_is_past_window(EventQuery *query, const gchar *line, gsize length)
+{
+    gint64 when = query->since_us > 0 ? line_timestamp(line, length) : 0;
+
+    return when > 0 && when < query->since_us - READ_SINCE_SLACK_USEC;
+}
+
+/*
+ * Reads up to @count bytes, all of them unless the file ends or fails.
+ * @at is where from, or -1 for wherever the descriptor is.
+ */
+static gssize
+read_fully(gint fd, gchar *into, gsize count, goffset at)
+{
+    gsize got = 0;
+
+    while (got < count) {
+        gssize n = at >= 0
+            ? pread(fd, into + got, count - got, at + (goffset)got)
+            : read(fd, into + got, count - got);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            break;
+        got += (gsize)n;
+    }
+
+    return (gssize)got;
+}
+
+/*
+ * One day, newest line first, from its end.
+ *
+ * It was loaded whole and split into lines, so it was in memory more
+ * than twice over, and a subject that is nowhere in the log cost that
+ * for every day kept (VENTURE #933).  Here @buffer holds the bytes from
+ * the earliest one read up to the end of the line being looked for, at
+ * the *end* of its room, so an earlier chunk goes in front without
+ * moving anything: what is held is one chunk and one line.
+ *
+ * Where the file ends is asked once.  A line appended after that is the
+ * next read's.
+ */
+static void
+read_day_backwards(EventQuery *query, gint fd, goffset at)
+{
+    gsize room = READ_CHUNK_BYTES * 2;
+    g_autofree gchar *buffer = g_malloc(room);
+    gsize start = room;      /* the held bytes: [start, end) */
+    gsize end = room;
+    gboolean skipping = FALSE;   /* inside a line past the cap */
+
+    while (at > 0 && !query_is_over(query)) {
+        gsize count = (gsize)MIN(at, (goffset)READ_CHUNK_BYTES);
+        gsize unscanned;
+        gboolean first_line = TRUE;
+
+        if (start < count) {
+            gsize held = end - start;
+
+            if (held + count > room) {
+                gsize bigger = MAX(room * 2, held + count);
+                gchar *moved = g_malloc(bigger);
+
+                memcpy(moved + bigger - held, buffer + start, held);
+                g_free(buffer);
+                buffer = moved;
+                room = bigger;
+            } else {
+                memmove(buffer + room - held, buffer + start, held);
+            }
+
+            end = room;
+            start = end - held;
+        }
+
+        /* Short means the file shrank or failed: this day ends here. */
+        if (read_fully(fd, buffer + start - count, count,
+                       at - (goffset)count) != (gssize)count)
+            return;
+
+        unscanned = start;       /* no newline from here to @end */
+        start -= count;
+        at -= (goffset)count;
+
+        while (!query_is_over(query)) {
+            const gchar *newline = memrchr(buffer + start, '\n',
+                                           unscanned - start);
+            gsize line;
+
+            if (newline == NULL)
+                break;
+
+            line = (gsize)(newline - buffer) + 1;
+
+            if (skipping) {
+                skipping = FALSE;
+            } else {
+                query_take_line(query, buffer + line, end - line);
+
+                /* One line of each chunk says how far back this is. */
+                if (first_line && end > line) {
+                    first_line = FALSE;
+                    if (query_is_past_window(query, buffer + line,
+                                             end - line))
+                        return;
+                }
+            }
+
+            end = unscanned = line - 1;
+        }
+
+        if (skipping || end - start > READ_LINE_MAX_BYTES) {
+            if (!skipping)
+                g_info("event log: skipping a line longer than %d bytes",
+                       READ_LINE_MAX_BYTES);
+            skipping = TRUE;
+            start = end;
+        }
+    }
+
+    /* The first line of the file has no newline in front of it. */
+    if (at == 0 && !skipping && !query_is_over(query))
+        query_take_line(query, buffer + start, end - start);
+}
+
+/*
+ * The same day from something that cannot be read from its end: forwards,
+ * with the same bounds.  Only the last @limit matches are kept as it
+ * goes, so what is held still does not grow with what is read.
+ */
+static void
+read_day_forwards(EventQuery *query, gint fd)
+{
+    g_autoptr(GPtrArray) found = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_event_free);
+    g_autofree gchar *chunk = g_malloc(READ_CHUNK_BYTES);
+    g_autoptr(GString) line = g_string_new(NULL);
+    guint wanted = query->limit > 0 ? query->limit - query->out->len : 0;
+    EventQuery day = *query;
+    gboolean skipping = FALSE;
+    gssize got;
+
+    day.out = found;
+    day.limit = 0;
+
+    while (!query_is_over(&day) &&
+           (got = read_fully(fd, chunk, READ_CHUNK_BYTES, -1)) > 0) {
+        const gchar *from = chunk;
+        const gchar *stop = chunk + got;
+
+        while (from < stop) {
+            const gchar *newline = memchr(from, '\n', (gsize)(stop - from));
+            const gchar *until = newline != NULL ? newline : stop;
+
+            if (!skipping)
+                g_string_append_len(line, from, until - from);
+            if (line->len > READ_LINE_MAX_BYTES) {
+                skipping = TRUE;
+                g_string_truncate(line, 0);
+            }
+            if (newline == NULL)
+                break;
+
+            query_take_line(&day, line->str, line->len);
+            g_string_truncate(line, 0);
+            skipping = FALSE;
+            from = newline + 1;
+        }
+
+        if (wanted > 0 && found->len > wanted)
+            g_ptr_array_remove_range(found, 0, found->len - wanted);
+    }
+
+    query_take_line(&day, line->str, line->len);
+
+    while (found->len > 0 && !query_is_over(query))
+        g_ptr_array_add(query->out,
+                        g_ptr_array_steal_index(found, found->len - 1));
+}
+
 GPtrArray *
 clawt_event_log_read(ClawtEventLog *self, const gchar *subject, guint limit)
 {
+    return clawt_event_log_read_since(self, subject, 0, limit, NULL);
+}
+
+GPtrArray *
+clawt_event_log_read_since(ClawtEventLog *self, const gchar *subject,
+                           gint64 since_us, guint limit,
+                           GCancellable *cancellable)
+{
     g_autoptr(GPtrArray) files = NULL;
     g_autoptr(GDir) dir = NULL;
-    GPtrArray *out;
+    g_autofree gchar *first_day = NULL;
+    g_autofree gchar *escaped = NULL;
+    EventQuery query = { 0 };
     const gchar *name;
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_EVENT_LOG(self), NULL);
 
-    out = g_ptr_array_new_with_free_func((GDestroyNotify)clawt_event_free);
+    query.subject = subject;
+    query.since_us = MAX(since_us, 0);
+    query.limit = limit;
+    query.cancellable = cancellable;
+    query.out = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_event_free);
+
+    /*
+     * The bytes a line about @subject must hold.  A subject JSON escapes
+     * is spelled differently in the file, so it has no such bytes and
+     * every line is parsed.
+     */
+    if (subject != NULL) {
+        escaped = g_strescape(subject, NULL);
+        if (g_strcmp0(escaped, subject) == 0)
+            query.needle = subject;
+    }
 
     dir = g_dir_open(self->dir, 0, NULL);
     if (dir == NULL)
-        return out;
+        return query.out;
+
+    /*
+     * An event is filed under the UTC day of its own time (open_for()),
+     * so a file named for a day before the one @since_us falls in holds
+     * nothing after it, and is not opened.  Names are ISO dates: the
+     * comparison is a string's.
+     */
+    if (query.since_us > 0)
+        first_day = day_string(query.since_us);
 
     files = g_ptr_array_new_with_free_func(g_free);
 
     while ((name = g_dir_read_name(dir)) != NULL) {
-        if (g_str_has_suffix(name, ".ndjson"))
-            g_ptr_array_add(files, g_strdup(name));
+        if (!g_str_has_suffix(name, ".ndjson"))
+            continue;
+        if (first_day != NULL && strcmp(name, first_day) < 0)
+            continue;
+        g_ptr_array_add(files, g_strdup(name));
     }
 
     /*
@@ -262,97 +617,44 @@ clawt_event_log_read(ClawtEventLog *self, const gchar *subject, guint limit)
      * Filenames are ISO dates, so sorting them sorts by time; this walks
      * that order backwards.  It used to read every retained day, parse
      * every line into a ClawtEvent, and only then throw all but the last
-     * @limit away -- on the daemon's main context, with the requesting
-     * client blocked and every agent waiting behind it.
-     *
-     * `daemon.event_log_days` defaults to 30, so a fleet publishing
-     * fifty thousand events a day meant one and a half million
-     * JsonParsers built and discarded to answer a request for two
-     * hundred.  A `subject` filter did not help: it was applied to each
-     * event *after* it had been parsed.
+     * @limit away.  `daemon.event_log_days` defaults to 30, so a fleet
+     * publishing fifty thousand events a day meant one and a half
+     * million JsonParsers built and discarded to answer a request for
+     * two hundred.
      */
     g_ptr_array_sort_values(files, (GCompareFunc)g_strcmp0);
 
-    for (i = files->len; i > 0; i--) {
+    for (i = files->len; i > 0 && !query_is_over(&query); i--) {
         g_autofree gchar *path = g_build_filename(
             self->dir, g_ptr_array_index(files, i - 1), NULL);
-        g_autofree gchar *contents = NULL;
-        g_auto(GStrv) lines = NULL;
-        gsize count;
-        gsize j;
+        gint fd = g_open(path, O_RDONLY | O_CLOEXEC, 0);
+        goffset size;
 
-        if (limit > 0 && out->len >= limit)
-            break;
-
-        if (!g_file_get_contents(path, &contents, NULL, NULL))
+        /* Swept since the directory was listed, or unreadable. */
+        if (fd < 0)
             continue;
 
-        lines = g_strsplit(contents, "\n", -1);
-
-        for (count = 0; lines[count] != NULL; count++)
-            ;
-
-        /* Within a day, newest last -- so backwards again. */
-        for (j = count; j > 0; j--) {
-            const gchar *line = lines[j - 1];
-            g_autoptr(JsonParser) parser = NULL;
-            ClawtEvent *event;
-
-            if (limit > 0 && out->len >= limit)
-                break;
-
-            if (line[0] == '\0')
-                continue;
-
-            /*
-             * A cheap look before an expensive one.  The subject is a
-             * JSON string member, so a line that does not contain it as
-             * a substring cannot match -- and the reverse is not true,
-             * which is why the parsed check below stays.  This is the
-             * difference between parsing every line of a month and
-             * parsing the ones that could possibly answer.
-             */
-            if (subject != NULL && strstr(line, subject) == NULL)
-                continue;
-
-            parser = json_parser_new();
-
-            /*
-             * A malformed line is skipped, not fatal.  The log is
-             * append-only and flushed per line, so a crash mid-write
-             * leaves exactly one truncated line -- refusing to read the
-             * file over it would throw away the history somebody is
-             * trying to read.
-             */
-            if (!json_parser_load_from_data(parser, line, -1, NULL))
-                continue;
-
-            event = event_from_json(json_parser_get_root(parser));
-            if (event == NULL)
-                continue;
-
-            if (subject != NULL &&
-                g_strcmp0(clawt_event_get_subject(event), subject) != 0) {
-                clawt_event_free(event);
-                continue;
-            }
-
-            g_ptr_array_add(out, event);
-        }
+        size = lseek(fd, 0, SEEK_END);
+        if (size >= 0)
+            read_day_backwards(&query, fd, size);
+        else
+            read_day_forwards(&query, fd);
+        close(fd);
     }
 
     /*
      * Collected newest-first and handed back oldest-first, which is the
      * order every caller renders.
      */
-    for (i = 0; i < out->len / 2; i++) {
-        gpointer swap = g_ptr_array_index(out, i);
+    for (i = 0; i < query.out->len / 2; i++) {
+        guint j = query.out->len - 1 - i;
+        gpointer swap = g_ptr_array_index(query.out, i);
 
-        g_ptr_array_index(out, i) = g_ptr_array_index(out, out->len - 1 - i);
-        g_ptr_array_index(out, out->len - 1 - i) = swap;
+        g_ptr_array_index(query.out, i) = g_ptr_array_index(query.out, j);
+        g_ptr_array_index(query.out, j) = swap;
     }
 
-    return out;
+    return query.out;
 }
 
 guint

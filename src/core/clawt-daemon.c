@@ -9726,6 +9726,7 @@ release_components(ClawtDaemon *self)
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
+    clawt_daemon_event_reads_teardown(self);
     clawt_daemon_media_teardown(self);
     clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);
@@ -12901,6 +12902,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_stuck_teardown(self);
     clawt_daemon_wait_teardown(self);
     clawt_daemon_search_teardown(self);
+    clawt_daemon_event_reads_teardown(self);
     clawt_daemon_media_teardown(self);
     clawt_daemon_inbox_teardown(self);
     clawt_daemon_policy_teardown(self);

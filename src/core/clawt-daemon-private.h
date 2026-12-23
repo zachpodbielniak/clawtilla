@@ -194,6 +194,8 @@ struct _ClawtDaemon {
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
+    /* event.list's workers, made at the first one (VENTURE #933) */
+    struct _ClawtEventReads *event_reads;
     /*
      * agent id -> itself: an agent start whose socket bind is on a
      * worker (start_probes_run()), so a second start racing it does not
@@ -3028,6 +3030,15 @@ clawt_daemon_handle_control(
     JsonNode     *request,
     JsonObject   *payload,
     gboolean     *handled
+);
+
+/*
+ * Answers every event.list still being read and lets its worker go.  Safe
+ * to repeat; called before the IPC server stops.
+ */
+void
+clawt_daemon_event_reads_teardown(
+    ClawtDaemon  *self
 );
 
 JsonNode *
