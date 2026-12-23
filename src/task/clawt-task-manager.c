@@ -77,7 +77,7 @@ struct _ClawtTaskManager {
      * id, and history pages by clawt_task_query_key().
      */
     GHashTable *ahead_journals;   /* task_id -> JsonNode, borrowed */
-    GHashTable *ahead_pages;      /* query key -> GPtrArray, borrowed */
+    GHashTable *ahead_pages;      /* query key -> ClawtTaskPage, borrowed */
 
     /*
      * Each task's children, by parent id.  The cancel cascade and the
@@ -537,11 +537,13 @@ gchar *
 clawt_task_query_key(const ClawtTaskQuery *query)
 {
     if (query == NULL)
-        return g_strdup("|-1|0|0");
+        return g_strdup("|-1|0|0||");
 
-    return g_strdup_printf("%s|%d|%" G_GINT64_FORMAT "|%u",
+    return g_strdup_printf("%s|%d|%" G_GINT64_FORMAT "|%u|%s|%s",
                            query->assignee != NULL ? query->assignee : "",
-                           query->state, query->before, query->limit);
+                           query->state, query->before, query->limit,
+                           query->before_id != NULL ? query->before_id : "",
+                           query->origin != NULL ? query->origin : "");
 }
 
 void
@@ -555,66 +557,141 @@ clawt_task_manager_set_read_ahead(ClawtTaskManager *self,
     self->ahead_pages = pages;
 }
 
-GPtrArray *
-clawt_task_manager_list_history(ClawtTaskManager  *self,
-                                const ClawtTaskQuery *query,
-                                GError           **error)
+/* Whether @task is one @query asks for: db_list()'s WHERE, in memory. */
+static gboolean
+query_matches(const ClawtTaskQuery *query, ClawtTask *task)
 {
-    GPtrArray *out;
-    guint limit;
+    gint64 created = clawt_task_get_created_at(task);
+
+    if (query->assignee != NULL &&
+        g_strcmp0(clawt_task_get_assignee(task), query->assignee) != 0)
+        return FALSE;
+    if (query->origin != NULL &&
+        g_strcmp0(clawt_task_get_origin(task), query->origin) != 0)
+        return FALSE;
+    if (query->state >= 0 &&
+        (gint)clawt_task_get_state(task) != query->state)
+        return FALSE;
+    if (query->before <= 0)
+        return TRUE;
+    if (created != query->before)
+        return created < query->before;
+
+    return query->before_id != NULL &&
+           strcmp(clawt_task_get_id(task), query->before_id) < 0;
+}
+
+/* And its ORDER BY. */
+static gint
+compare_newest_first(gconstpointer a, gconstpointer b)
+{
+    ClawtTask *left = *(ClawtTask * const *)a;
+    ClawtTask *right = *(ClawtTask * const *)b;
+    gint64 l = clawt_task_get_created_at(left);
+    gint64 r = clawt_task_get_created_at(right);
+
+    if (l != r)
+        return l < r ? 1 : -1;
+
+    return strcmp(clawt_task_get_id(right), clawt_task_get_id(left));
+}
+
+/*
+ * A page of what is in memory.  The order they were made in is kept while
+ * the page is all of them; one that can have a next needs the order the
+ * cursor is defined over.
+ */
+static ClawtTaskPage *
+page_from_memory(ClawtTaskManager *self, const ClawtTaskQuery *query,
+                 gboolean include_finished)
+{
+    ClawtTaskPage *page = clawt_task_page_new();
     guint i;
+
+    for (i = self->order->len; i > 0; i--) {
+        ClawtTask *task = g_hash_table_lookup(self->tasks,
+                                              g_ptr_array_index(self->order,
+                                                                i - 1));
+
+        if (task == NULL || !query_matches(query, task) ||
+            (!include_finished && clawt_task_is_finished(task)))
+            continue;
+
+        g_ptr_array_add(page->tasks, g_boxed_copy(CLAWT_TYPE_TASK, task));
+    }
+
+    if (query->limit > 0 || query->before > 0)
+        g_ptr_array_sort(page->tasks, compare_newest_first);
+
+    if (query->limit > 0 && page->tasks->len > query->limit) {
+        ClawtTask *last = g_ptr_array_index(page->tasks, query->limit - 1);
+
+        page->next = clawt_task_cursor_new(clawt_task_get_created_at(last),
+                                           clawt_task_get_id(last));
+        g_ptr_array_set_size(page->tasks, (gint)query->limit);
+    }
+
+    return page;
+}
+
+static const ClawtTaskQuery any_task = { NULL, -1, 0, 0, NULL, NULL };
+
+ClawtTaskPage *
+clawt_task_manager_list_live_page(ClawtTaskManager     *self,
+                                  const ClawtTaskQuery *query,
+                                  gboolean              include_finished)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
+
+    return page_from_memory(self, query != NULL ? query : &any_task,
+                            include_finished);
+}
+
+ClawtTaskPage *
+clawt_task_manager_list_history_page(ClawtTaskManager      *self,
+                                     const ClawtTaskQuery  *query,
+                                     GError               **error)
+{
+    g_autoptr(ClawtTaskPage) page = NULL;
+    ClawtTaskQuery bounded;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), NULL);
 
     /* A page the daemon read ahead for this request (VENTURE #242). */
     if (self->ahead_pages != NULL) {
         g_autofree gchar *key = clawt_task_query_key(query);
-        GPtrArray *page = g_hash_table_lookup(self->ahead_pages, key);
+        const ClawtTaskPage *ahead = g_hash_table_lookup(self->ahead_pages,
+                                                         key);
 
-        if (page != NULL) {
-            out = g_ptr_array_new_with_free_func(
-                (GDestroyNotify)clawt_task_free);
-
-            for (i = 0; i < page->len; i++)
-                g_ptr_array_add(out,
-                                clawt_task_copy(g_ptr_array_index(page, i)));
-
-            return out;
-        }
+        if (ahead != NULL)
+            return clawt_task_page_copy(ahead);
     }
 
     if (self->store != NULL)
-        return clawt_task_store_list(self->store, query, error);
+        return clawt_task_store_list_page(self->store, query, error);
 
     /*
      * No store: the same answer from memory, which is everything there
      * is, so the caller does not need two code paths.
      */
-    out = g_ptr_array_new_with_free_func((GDestroyNotify)clawt_task_free);
-    limit = (query != NULL && query->limit > 0) ? query->limit
-                                                : CLAWT_TASK_STORE_PAGE;
+    bounded = query != NULL ? *query : any_task;
+    if (bounded.limit == 0)
+        bounded.limit = CLAWT_TASK_STORE_PAGE;
 
-    for (i = self->order->len; i > 0 && out->len < limit; i--) {
-        ClawtTask *task = g_hash_table_lookup(self->tasks,
-                                              g_ptr_array_index(self->order,
-                                                                i - 1));
+    page = page_from_memory(self, &bounded, TRUE);
 
-        if (task == NULL)
-            continue;
-        if (query != NULL && query->assignee != NULL &&
-            g_strcmp0(clawt_task_get_assignee(task), query->assignee) != 0)
-            continue;
-        if (query != NULL && query->state >= 0 &&
-            (gint)clawt_task_get_state(task) != query->state)
-            continue;
-        if (query != NULL && query->before > 0 &&
-            clawt_task_get_created_at(task) >= query->before)
-            continue;
+    return clawt_task_page_copy(page);
+}
 
-        g_ptr_array_add(out, clawt_task_copy(task));
-    }
+GPtrArray *
+clawt_task_manager_list_history(ClawtTaskManager     *self,
+                                const ClawtTaskQuery *query,
+                                GError              **error)
+{
+    g_autoptr(ClawtTaskPage) page = clawt_task_manager_list_history_page(
+        self, query, error);
 
-    return out;
+    return page != NULL ? g_ptr_array_ref(page->tasks) : NULL;
 }
 
 JsonNode *

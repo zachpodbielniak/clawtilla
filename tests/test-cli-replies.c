@@ -31,6 +31,7 @@ typedef struct {
     gchar    *path;
     gchar    *payload;     /* JSON object the request is answered with */
     gchar    *asked;       /* the request's kind, once it arrived */
+    gchar    *sent;        /* and its payload, as JSON */
     GSocket  *listener;
     GThread  *thread;
     GMutex    lock;
@@ -111,8 +112,11 @@ fake_thread(gpointer data)
                                            clawt_ipc_payload_new(NULL, NULL));
         } else {
             g_mutex_lock(&fake->lock);
-            if (fake->asked == NULL)
+            if (fake->asked == NULL) {
                 fake->asked = g_strdup(kind);
+                fake->sent = json_to_string(json_object_get_member(
+                    json_node_get_object(frame), "payload"), FALSE);
+            }
             g_mutex_unlock(&fake->lock);
             reply = clawt_ipc_response_new(frame,
                                            json_from_string(fake->payload,
@@ -163,6 +167,7 @@ fake_stop(FakeDaemon *fake)
     g_mutex_clear(&fake->lock);
     clawt_test_remove_tree(fake->dir);
     g_free(fake->asked);
+    g_free(fake->sent);
     g_free(fake->payload);
     g_free(fake->path);
     g_free(fake->dir);
@@ -171,11 +176,12 @@ fake_stop(FakeDaemon *fake)
 
 /*
  * Runs `clawtilla -s <fake> ARGS...` in @cwd, under timeout(1) at 20 s.
- * Returns the exit status; *@out holds stdout and stderr together.
+ * Returns the exit status; *@out holds stdout and stderr together, or
+ * stdout alone when @err is given for the other.
  */
 static gint
-run_cli(FakeDaemon *fake, const gchar *cwd, gchar **out,
-        const gchar *first, ...)
+run_cli_v(FakeDaemon *fake, const gchar *cwd, gchar **out, gchar **err,
+          const gchar *first, va_list args)
 {
     g_autoptr(GPtrArray) argv = g_ptr_array_new();
     g_autoptr(GSubprocessLauncher) launcher = NULL;
@@ -185,7 +191,6 @@ run_cli(FakeDaemon *fake, const gchar *cwd, gchar **out,
                                                     NULL);
     gchar *stdout_text = NULL;
     const gchar *arg;
-    va_list args;
 
     /* A CLI that hangs is a failure, never a hung suite. */
     g_ptr_array_add(argv, (gpointer)"timeout");
@@ -194,26 +199,56 @@ run_cli(FakeDaemon *fake, const gchar *cwd, gchar **out,
     g_ptr_array_add(argv, cli);
     g_ptr_array_add(argv, (gpointer)"-s");
     g_ptr_array_add(argv, fake->path);
-    va_start(args, first);
     for (arg = first; arg != NULL; arg = va_arg(args, const gchar *))
         g_ptr_array_add(argv, (gpointer)arg);
-    va_end(args);
     g_ptr_array_add(argv, NULL);
 
-    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                         G_SUBPROCESS_FLAGS_STDERR_MERGE);
+    launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+        (err != NULL ? G_SUBPROCESS_FLAGS_STDERR_PIPE
+                     : G_SUBPROCESS_FLAGS_STDERR_MERGE));
     g_subprocess_launcher_set_cwd(launcher, cwd);
     process = g_subprocess_launcher_spawnv(
         launcher, (const gchar * const *)argv->pdata, &error);
     g_assert_no_error(error);
 
     g_assert_true(g_subprocess_communicate_utf8(process, NULL, NULL,
-                                                &stdout_text, NULL, &error));
+                                                &stdout_text, err, &error));
 
     *out = stdout_text != NULL ? stdout_text : g_strdup("");
     g_test_message("clawtilla said: %s", *out);
     return g_subprocess_get_if_exited(process)
         ? g_subprocess_get_exit_status(process) : -1;
+}
+
+static gint
+run_cli(FakeDaemon *fake, const gchar *cwd, gchar **out,
+        const gchar *first, ...)
+{
+    va_list args;
+    gint status;
+
+    va_start(args, first);
+    status = run_cli_v(fake, cwd, out, NULL, first, args);
+    va_end(args);
+
+    return status;
+}
+
+/* The same, with stderr apart from stdout. */
+static gint
+run_cli_split(FakeDaemon *fake, gchar **out, gchar **err,
+              const gchar *first, ...)
+{
+    va_list args;
+    gint status;
+
+    va_start(args, first);
+    status = run_cli_v(fake, fake->dir, out, err, first, args);
+    va_end(args);
+    g_test_message("and on stderr: %s", *err);
+
+    return status;
 }
 
 /* ── The tests ────────────────────────────────────────────────────── */
@@ -298,6 +333,134 @@ test_attachment_get_replaces_nothing(void)
     fake_stop(fake);
 }
 
+#define TASK_PAGE \
+    "{\"since\": 1, \"kept\": true, \"retention_days\": 180, " \
+    "\"tasks\": [{\"id\": \"task-b\", \"state\": \"failed\", " \
+    "\"title\": \"Fix it\", \"origin\": \"chief\", \"created_at\": 20}], " \
+    "\"next\": \"20:task-b\", \"skipped\": 1, " \
+    "\"skipped_tasks\": [\"task-c\"]}"
+
+/*
+ * `task list --json`: stdout parses as the array of tasks and holds
+ * nothing else; the cursor and what was skipped are one JSON object on
+ * the last line of stderr; and every filter goes out in the request.
+ */
+static void
+test_task_list_json_keeps_stdout_clean(void)
+{
+    FakeDaemon *fake = fake_start(TASK_PAGE);
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *err = NULL;
+    g_autoptr(JsonNode) tasks = NULL;
+    g_autoptr(JsonNode) page = NULL;
+    g_autoptr(JsonNode) sent = NULL;
+    g_autoptr(JsonNode) wanted = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonObject *object;
+
+    g_assert_cmpint(run_cli_split(
+        fake, &out, &err, "task", "list", "--history", "--json", "--origin",
+        "chief", "--agent", "scout", "--state", "failed", "--limit", "1",
+        "--before", "30:task-a", "--fields", "id, state", NULL), ==, 0);
+
+    tasks = json_from_string(out, &error);
+    g_assert_no_error(error);
+    g_assert_true(JSON_NODE_HOLDS_ARRAY(tasks));
+    g_assert_cmpuint(json_array_get_length(json_node_get_array(tasks)), ==,
+                     1);
+
+    /* One line, so `tail -n 1` finds it after any warning. */
+    g_strchomp(err);
+    g_assert_null(strchr(err, '\n'));
+    page = json_from_string(err, &error);
+    g_assert_no_error(error);
+    object = json_node_get_object(page);
+    g_assert_cmpstr(json_object_get_string_member(object, "next"), ==,
+                    "20:task-b");
+    g_assert_cmpint(json_object_get_int_member(object, "skipped"), ==, 1);
+    g_assert_cmpstr(json_array_get_string_element(
+        json_object_get_array_member(object, "skipped_tasks"), 0), ==,
+        "task-c");
+
+    g_assert_cmpstr(fake->asked, ==, "task.list");
+    sent = json_from_string(fake->sent, NULL);
+    wanted = json_from_string(
+        "{\"history\": true, \"origin\": \"chief\", \"agent\": \"scout\", "
+        "\"state\": \"failed\", \"limit\": 1, \"before\": \"30:task-a\", "
+        "\"fields\": [\"id\", \"state\"]}", NULL);
+    g_assert_true(json_node_equal(sent, wanted));
+    fake_stop(fake);
+}
+
+/* The end: no tasks is an empty array, and the next page is null. */
+static void
+test_task_list_json_at_the_end(void)
+{
+    FakeDaemon *fake = fake_start("{\"tasks\": [], \"skipped\": 0}");
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *err = NULL;
+    g_autoptr(JsonNode) page = NULL;
+
+    g_assert_cmpint(run_cli_split(fake, &out, &err, "task", "list",
+                                  "--history", "--json", NULL), ==, 0);
+    g_assert_cmpstr(g_strchomp(out), ==, "[]");
+    page = json_from_string(err, NULL);
+    g_assert_nonnull(page);
+    g_assert_true(json_object_get_null_member(json_node_get_object(page),
+                                              "next"));
+    fake_stop(fake);
+}
+
+/*
+ * The table: what was skipped and the command for the next page are on
+ * stderr, and that command asks the same question again.  A bare time
+ * goes out as the number older daemons take.
+ */
+static void
+test_task_list_says_how_to_go_on(void)
+{
+    FakeDaemon *fake = fake_start(TASK_PAGE);
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *err = NULL;
+    g_autoptr(JsonNode) sent = NULL;
+
+    g_assert_cmpint(run_cli_split(
+        fake, &out, &err, "task", "list", "--history", "--state", "failed",
+        "--origin", "a b", "--before", "30", NULL), ==, 0);
+    g_assert_nonnull(strstr(out, "Fix it"));
+    g_assert_null(strstr(out, "Older"));
+    g_assert_nonnull(strstr(err, "Skipped 1 that could not be read: task-c"));
+    g_assert_nonnull(strstr(err, "Older: clawtilla task list --history "
+                            "--state failed --origin 'a b' "
+                            "--before 20:task-b\n"));
+
+    sent = json_from_string(fake->sent, NULL);
+    g_assert_cmpint(json_object_get_int_member(json_node_get_object(sent),
+                                               "before"), ==, 30);
+    fake_stop(fake);
+}
+
+/* Refused here, before anything is asked. */
+static void
+test_task_list_refuses_what_it_cannot_send(void)
+{
+    static const gchar *const wrong[][2] = {
+        { "--limit", "many" }, { "--limit", "0" }, { "--fields", "id" },
+        { "--colour", "red" }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(wrong); i++) {
+        FakeDaemon *fake = fake_start(TASK_PAGE);
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, "task", "list",
+                                wrong[i][0], wrong[i][1], NULL), ==, 1);
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -309,6 +472,14 @@ main(gint argc, gchar *argv[])
                     test_send_says_it_steered);
     g_test_add_func("/cli-replies/attachment-get-replaces-nothing",
                     test_attachment_get_replaces_nothing);
+    g_test_add_func("/cli-replies/task-list-json",
+                    test_task_list_json_keeps_stdout_clean);
+    g_test_add_func("/cli-replies/task-list-json-end",
+                    test_task_list_json_at_the_end);
+    g_test_add_func("/cli-replies/task-list-next-page",
+                    test_task_list_says_how_to_go_on);
+    g_test_add_func("/cli-replies/task-list-refusals",
+                    test_task_list_refuses_what_it_cannot_send);
 
     return g_test_run();
 }

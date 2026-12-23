@@ -176,6 +176,7 @@ static const gchar *usage_tail =
     "  clawtilla send chief-of-staff \"summarize this week's commits\"\n"
     "  clawtilla task list\n"
     "  clawtilla task list --history --state failed   # kept across restarts\n"
+    "  clawtilla task list --origin chief --json --fields id,state,title\n"
     "  clawtilla task board --agent oxpecker          # where it is, what is left\n"
     "  clawtilla task board --team forge --window 7d --json\n"
     "  clawtilla task show task-01m0k5 --journal       # what happened to it\n"
@@ -9454,6 +9455,241 @@ print_best_of(JsonObject *root)
 }
 
 static gint
+task_list_usage(void)
+{
+    g_printerr("Usage: clawtilla task list [--history] [--state STATE] "
+               "[--agent AGENT] [--origin AGENT]\n"
+               "                           [--limit N] [--before CURSOR] "
+               "[--json [--fields A,B,C]]\n");
+    return EXIT_FAILURE;
+}
+
+/* What `task list --json' says about a page, on stderr, on one line. */
+static void
+print_page_json(JsonObject *root)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+    g_autofree gchar *text = NULL;
+    JsonObject *page = json_object_new();
+
+    json_node_take_object(node, page);
+
+    if (json_object_has_member(root, "next"))
+        json_object_set_member(page, "next",
+                               json_object_dup_member(root, "next"));
+    else
+        json_object_set_null_member(page, "next");
+
+    json_object_set_int_member(
+        page, "skipped",
+        json_object_get_int_member_with_default(root, "skipped", 0));
+
+    if (json_object_has_member(root, "skipped_tasks"))
+        json_object_set_member(page, "skipped_tasks",
+                               json_object_dup_member(root, "skipped_tasks"));
+    else
+        json_object_set_array_member(page, "skipped_tasks", json_array_new());
+
+    text = json_to_string(node, FALSE);
+    g_printerr("%s\n", text);
+}
+
+/*
+ * task list.
+ *
+ * --history reads every task the daemon still keeps, a page at a time;
+ * without it the list is the live one, as every client shows.  The rest
+ * narrow either.  stdout is the tasks and nothing else, so a script can
+ * read it, in both forms: what the list covers, what could not be read
+ * and where the next page starts go to stderr.
+ */
+static gint
+task_list(ClawtClient *client, int argc, char *argv[])
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GString) again = g_string_new("clawtilla task list");
+    g_autoptr(JsonNode) reply = NULL;
+    JsonObject *root;
+    JsonArray *tasks;
+    gboolean history = FALSE;
+    gboolean as_json = FALSE;
+    const gchar *fields = NULL;
+    const gchar *next;
+    gint64 skipped;
+    gint arg;
+    guint i;
+
+    json_builder_begin_object(builder);
+
+    for (arg = 3; arg < argc; arg++) {
+        const gchar *opt = argv[arg];
+        const gchar *value = (arg + 1 < argc) ? argv[arg + 1] : NULL;
+        gboolean cursor = FALSE;
+
+        if (g_strcmp0(opt, "--history") == 0) {
+            history = TRUE;
+            json_builder_set_member_name(builder, "history");
+            json_builder_add_boolean_value(builder, TRUE);
+            g_string_append(again, " --history");
+            continue;
+        }
+
+        if (g_strcmp0(opt, "--json") == 0) {
+            as_json = TRUE;
+            continue;
+        }
+
+        if (value == NULL)
+            return task_list_usage();
+
+        if (g_strcmp0(opt, "--state") == 0 ||
+            g_strcmp0(opt, "--agent") == 0 ||
+            g_strcmp0(opt, "--origin") == 0) {
+            json_builder_set_member_name(builder, opt + 2);
+            json_builder_add_string_value(builder, value);
+        } else if (g_strcmp0(opt, "--limit") == 0) {
+            gint64 limit;
+
+            if (!g_ascii_string_to_signed(value, 10, 1, G_MAXINT, &limit,
+                                          NULL)) {
+                g_printerr("clawtilla: --limit needs a number, not %s\n",
+                           value);
+                return EXIT_FAILURE;
+            }
+
+            json_builder_set_member_name(builder, "limit");
+            json_builder_add_int_value(builder, limit);
+        } else if (g_strcmp0(opt, "--before") == 0) {
+            gint64 when;
+
+            /*
+             * A bare time goes as a number, which a daemon older than the
+             * cursor understands; anything else is the daemon's to judge.
+             */
+            cursor = TRUE;
+            json_builder_set_member_name(builder, "before");
+            if (g_ascii_string_to_signed(value, 10, 0, G_MAXINT64, &when,
+                                         NULL))
+                json_builder_add_int_value(builder, when);
+            else
+                json_builder_add_string_value(builder, value);
+        } else if (g_strcmp0(opt, "--fields") == 0) {
+            g_auto(GStrv) names = g_strsplit(value, ",", -1);
+            guint n;
+
+            fields = value;
+            json_builder_set_member_name(builder, "fields");
+            json_builder_begin_array(builder);
+            for (n = 0; names[n] != NULL; n++)
+                json_builder_add_string_value(builder, g_strstrip(names[n]));
+            json_builder_end_array(builder);
+        } else {
+            return task_list_usage();
+        }
+
+        /* The next page is the same question from a later start. */
+        if (!cursor) {
+            g_autofree gchar *quoted = g_shell_quote(value);
+            gboolean plain = value[0] != '\0' &&
+                value[strspn(value, G_CSET_a_2_z G_CSET_A_2_Z G_CSET_DIGITS
+                                    "-_.:@,")] == '\0';
+
+            g_string_append_printf(again, " %s %s", opt,
+                                   plain ? value : quoted);
+        }
+
+        arg++;
+    }
+
+    json_builder_end_object(builder);
+
+    if (fields != NULL && !as_json) {
+        g_printerr("clawtilla: --fields chooses what --json prints; add "
+                   "--json\n");
+        return EXIT_FAILURE;
+    }
+
+    reply = call(client, "task.list", json_builder_get_root(builder));
+    if (reply == NULL)
+        return EXIT_FAILURE;
+
+    root = json_node_get_object(reply);
+    tasks = json_object_get_array_member(root, "tasks");
+
+    if (as_json) {
+        fed_print_json(json_object_get_member(root, "tasks"));
+        print_page_json(root);
+        return EXIT_SUCCESS;
+    }
+
+    /* What the list covers: the open tasks and the last day's. */
+    if (!history) {
+        g_autofree gchar *since = clawt_task_list_caption(
+            json_object_get_int_member_with_default(root, "since", 0),
+            json_object_get_boolean_member_with_default(root, "kept", FALSE),
+            json_object_get_int_member_with_default(root, "retention_days",
+                                                    0),
+            g_get_real_time() / G_USEC_PER_SEC);
+
+        g_printerr("%s\n", since);
+    }
+
+    if (json_array_get_length(tasks) == 0)
+        g_print("No tasks.\n");
+    else
+        g_print("%-26s %-16s %-12s %-12s %-10s %s\n", "ID", "CREATED",
+                "FROM", "TO", "STATE", "WORK");
+
+    for (i = 0; i < json_array_get_length(tasks); i++) {
+        JsonObject *task = json_array_get_object_element(tasks, i);
+        gint64 created = json_object_get_int_member_with_default(
+            task, "created_at", 0);
+        g_autoptr(GDateTime) when = created > 0
+            ? g_date_time_new_from_unix_local(created) : NULL;
+        g_autofree gchar *stamp = when != NULL
+            ? g_date_time_format(when, "%Y-%m-%d %H:%M") : g_strdup("-");
+        g_autofree gchar *stuck = clawt_task_stuck_label(
+            json_object_get_int_member_with_default(task, "stuck_since", 0),
+            g_get_real_time() / G_USEC_PER_SEC);
+
+        /* The title rather than the whole prompt: one line a row. */
+        g_print("%-26s %-16s %-12s %-12s %-10s %s%s%s%s\n",
+                member_or(task, "id", "?"), stamp,
+                member_or(task, "origin", "?"),
+                member_or(task, "assignee", "(backlog)"),
+                member_or(task, "state", "?"),
+                stuck != NULL ? "[" : "", stuck != NULL ? stuck : "",
+                stuck != NULL ? "] " : "",
+                member_or(task, "title", member_or(task, "prompt", "")));
+    }
+
+    skipped = json_object_get_int_member_with_default(root, "skipped", 0);
+
+    if (skipped > 0) {
+        JsonArray *ids = json_object_has_member(root, "skipped_tasks")
+            ? json_object_get_array_member(root, "skipped_tasks") : NULL;
+
+        g_printerr("Skipped %" G_GINT64_FORMAT " that could not be read:",
+                   skipped);
+        for (i = 0; ids != NULL && i < json_array_get_length(ids); i++)
+            g_printerr(" %s", json_array_get_string_element(ids, i));
+        g_printerr("\n");
+    }
+
+    next = member_or(root, "next", NULL);
+
+    if (next != NULL) {
+        g_autofree gchar *quoted = g_shell_quote(next);
+
+        g_printerr("Older: %s --before %s\n", again->str,
+                   next[strspn(next, G_CSET_a_2_z G_CSET_A_2_Z G_CSET_DIGITS
+                                     ":-_")] == '\0' ? next : quoted);
+    }
+
+    return EXIT_SUCCESS;
+}
+
+static gint
 cmd_task(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
@@ -9464,123 +9700,8 @@ cmd_task(int argc, char *argv[])
     if (client == NULL)
         return EXIT_FAILURE;
 
-    if (g_strcmp0(verb, "list") == 0) {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-        JsonArray *tasks;
-        gboolean history = FALSE;
-        gint arg;
-        guint i;
-
-        /*
-         * --history reads every task the daemon still keeps, newest
-         * first, a page at a time; the rest narrow it.  Without it the
-         * list is the live one, as every client shows.
-         */
-        json_builder_begin_object(builder);
-
-        for (arg = 3; arg < argc; arg++) {
-            const gchar *opt = argv[arg];
-            const gchar *value = (arg + 1 < argc) ? argv[arg + 1] : NULL;
-
-            if (g_strcmp0(opt, "--history") == 0) {
-                history = TRUE;
-                json_builder_set_member_name(builder, "history");
-                json_builder_add_boolean_value(builder, TRUE);
-            } else if ((g_strcmp0(opt, "--state") == 0 ||
-                        g_strcmp0(opt, "--agent") == 0) && value != NULL) {
-                json_builder_set_member_name(builder, opt + 2);
-                json_builder_add_string_value(builder, value);
-                arg++;
-            } else if ((g_strcmp0(opt, "--before") == 0 ||
-                        g_strcmp0(opt, "--limit") == 0) && value != NULL) {
-                json_builder_set_member_name(builder, opt + 2);
-                json_builder_add_int_value(builder,
-                                           g_ascii_strtoll(value, NULL, 10));
-                arg++;
-            } else {
-                g_printerr("Usage: clawtilla task list [--history] "
-                           "[--state STATE] [--agent AGENT] [--before UNIX] "
-                           "[--limit N]\n");
-                return EXIT_FAILURE;
-            }
-        }
-
-        json_builder_end_object(builder);
-
-        reply = call(client, "task.list", json_builder_get_root(builder));
-        if (reply == NULL)
-            return EXIT_FAILURE;
-
-        tasks = json_object_get_array_member(json_node_get_object(reply),
-                                             "tasks");
-
-        /*
-         * What the list covers, on stderr so a script reading the table
-         * is unaffected: the open tasks and the last day's, or every
-         * task when --history asked for them.
-         */
-        if (!history) {
-            JsonObject *root = json_node_get_object(reply);
-            g_autofree gchar *since = clawt_task_list_caption(
-                json_object_get_int_member_with_default(root, "since", 0),
-                json_object_get_boolean_member_with_default(root, "kept",
-                                                            FALSE),
-                json_object_get_int_member_with_default(root,
-                                                        "retention_days", 0),
-                g_get_real_time() / G_USEC_PER_SEC);
-
-            g_printerr("%s\n", since);
-        }
-
-        if (json_array_get_length(tasks) == 0) {
-            g_print("No tasks.\n");
-            return EXIT_SUCCESS;
-        }
-
-        g_print("%-26s %-16s %-12s %-12s %-10s %s\n", "ID", "CREATED",
-                "FROM", "TO", "STATE", "WORK");
-
-        for (i = 0; i < json_array_get_length(tasks); i++) {
-            JsonObject *task = json_array_get_object_element(tasks, i);
-            gint64 created = json_object_get_int_member_with_default(
-                task, "created_at", 0);
-            g_autoptr(GDateTime) when = created > 0
-                ? g_date_time_new_from_unix_local(created) : NULL;
-            g_autofree gchar *stamp = when != NULL
-                ? g_date_time_format(when, "%Y-%m-%d %H:%M") : g_strdup("-");
-
-            g_autofree gchar *stuck = clawt_task_stuck_label(
-                json_object_get_int_member_with_default(task, "stuck_since",
-                                                        0),
-                g_get_real_time() / G_USEC_PER_SEC);
-
-            /* The title rather than the whole prompt: one line a row. */
-            g_print("%-26s %-16s %-12s %-12s %-10s %s%s%s%s\n",
-                    member_or(task, "id", "?"), stamp,
-                    member_or(task, "origin", "?"),
-                    member_or(task, "assignee", "(backlog)"),
-                    member_or(task, "state", "?"),
-                    stuck != NULL ? "[" : "", stuck != NULL ? stuck : "",
-                    stuck != NULL ? "] " : "",
-                    member_or(task, "title", member_or(task, "prompt", "")));
-        }
-
-        /*
-         * The next page's cursor, when this one was full: the oldest
-         * task's created_at, which --before takes.
-         */
-        if (history && json_array_get_length(tasks) > 0) {
-            JsonObject *last = json_array_get_object_element(
-                tasks, json_array_get_length(tasks) - 1);
-
-            g_printerr("Older: clawtilla task list --history --before %"
-                       G_GINT64_FORMAT "\n",
-                       json_object_get_int_member_with_default(
-                           last, "created_at", 0));
-        }
-
-        return EXIT_SUCCESS;
-    }
+    if (g_strcmp0(verb, "list") == 0)
+        return task_list(client, argc, argv);
 
     /*
      * The agent board (0.78.0): one agent's work, column by column.  The

@@ -71,9 +71,32 @@ Every task is written to ~tasks.db~ in the state directory as it changes, by =Cl
 - *The journal.* Every change also leaves a row in the task's history: when, the state it was left in, and what happened ("created by chief for scout", "retried by user", "cancelled by user: ...", "handed over to builder", or the failure reason). A save that changes nothing the state machine cares about, such as a model set right after creation, adds no row. ~task.show~ with ~journal: true~ returns it; ~clawtilla task show <id> --journal~ prints it.
 - *Write-through.* =ClawtTaskManager= saves every transition before it emits ~task-changed~. A field set straight after creation by =tool_delegate= (room, model, consult, thread room), and an owner change from a handoff, are saved explicitly with =clawt_task_manager_save()=. A save that fails is logged and survived: the transition stands, because refusing work over a full disk would be worse than losing its history.
 - *Off the main loop (since 0.83.5, VENTURE #242).* The store runs every statement on a thread of its own; see [[*The store's own thread (since 0.83.5)][the store's own thread]] below.
-- *The live set and the history.* Memory holds what is live: every task that has not finished, and those that finished in the last day. That is what ~task.list~ returns and what every client's Tasks list shows. Older finished tasks leave memory on an hourly tick but stay in the store. They are still answerable by id -- read back on the store's thread ahead of the request that names them, into a cold set that is never listed (=clawt_task_manager_fetch_async()=; =clawt_task_manager_get()= itself reads only memory) -- and ~task.list~ with ~history: true~ lists everything newest first, a page at a time (~before~ is the cursor, with ~state~, ~agent~ and ~limit~ to narrow it). On the command line that is ~clawtilla task list --history [--state failed] [--agent scout] [--before UNIX]~.
+- *The live set and the history.* Memory holds what is live: every task that has not finished, and those that finished in the last day. That is what ~task.list~ returns and what every client's Tasks list shows. Older finished tasks leave memory on an hourly tick but stay in the store. They are still answerable by id -- read back on the store's thread ahead of the request that names them, into a cold set that is never listed (=clawt_task_manager_fetch_async()=; =clawt_task_manager_get()= itself reads only memory) -- and ~task.list~ with ~history: true~ lists everything newest first, a page at a time. ~state~, ~agent~ (who does it) and ~origin~ (who asked) narrow either list. On the command line that is ~clawtilla task list --history [--state failed] [--agent scout] [--origin chief]~; see [[*Paging and scripts (since 0.99.0)][paging and scripts]].
 - *Retention.* A finished task is removed once it is older than ~orchestration.task_retention_days~ (180 by default, 0 keeps everything), with its journal, its notes, its links, a held delivery and the VENTURE mirror's outbox rows and comment receipts for it. A task that has not finished is never removed, however old, and nor is any ancestor of a task that stays: a tree goes when all of it is old. Note ids are never handed out twice, a pruned note's included, since the mirror is keyed on them. A restart loads every ancestor of an open task, however long ago it finished, as well as the last day's finished tasks, so a live child's cancel cascade and depth reach its whole tree (all since 0.96.0, VENTURE #829). A task the VENTURE mirror still has rows queued for is kept until they are sent, so its final state is not dropped unsent after a long outage; with the mirror off they go with the task and the log counts them (VENTURE #906).
 - *Spend.* What a task has already cost is read back on start from the agents' usage ledgers (the ~task_id~ tags on their turns), so ~orchestration.task_budget_usd~ keeps counting where it left off instead of resetting on every restart -- charged up each task's parent chain, finished subtasks included, as a live turn is.
+
+** Paging and scripts (since 0.99.0)
+
+A page that is not the last ends with a cursor, and passing it to ~--before~ gives the page after: ~clawtilla task list --history~ prints the whole command on stderr, filters included. The cursor is ~CREATED_AT:TASK_ID~. The id is what makes it exact: a fan-out makes several tasks in one second, and a page that ended among them used to lose the rest (VENTURE #922). ~--before~ still takes a bare Unix time, meaning tasks made before that second.
+
+A task whose stored row cannot be read is left out, its place in the page taken by the next one, and named on stderr (=Skipped 1 that could not be read: task-...=). So a page shorter than ~--limit~ is always the end (VENTURE #923).
+
+~--json~ prints the tasks as a JSON array on stdout, and nothing else there; ~--fields~ picks the members, named as in ~task.show~'s task object, and an unknown name is refused with the list of them. What the page says about itself is one JSON object on the *last line of stderr*: ~next~ (the cursor, or null at the end), ~skipped~ and ~skipped_tasks~. A failure is a message on stderr and a non-zero exit, with nothing on stdout.
+
+#+begin_src bash
+# everything chief ever asked for that failed, as id and reason
+before=()
+while :
+do
+    clawtilla task list --history --origin chief --state failed --limit 500 \
+            --json --fields id,reason "${before[@]}" 2> page || { cat page >&2; exit 1; }
+    next="$(tail -n 1 page | yq -p json '.next // ""')"
+    [[ -n "${next}" ]] || break
+    before=(--before "${next}")
+done
+#+end_src
+
+One reply is at most 8 MiB. A page of tasks with very long prompts or results can be over that; the daemon then refuses it and says so, and a smaller ~--limit~ or ~--fields~ without ~prompt~ and ~result~ is the answer (VENTURE #926).
 
 ** The store's own thread (since 0.83.5)
 
@@ -436,7 +459,7 @@ Each is described in full in [[file:ipc-protocol.org][ipc-protocol.org]], under 
 
 | Frame                   | Since  | Does                                                                 |
 |-------------------------+--------+----------------------------------------------------------------------|
-| ~task.list~             |        | the live set; ~history: true~ pages through the store                 |
+| ~task.list~             |        | the live set; ~history: true~ pages through the store; ~agent~, ~origin~, ~state~, ~limit~, ~before~, ~fields~ |
 | ~task.show~             |        | one task; ~journal: true~ adds its history; carries its ~notes~       |
 | ~task.cancel~           |        | cancels a task and everything delegated under it                      |
 | ~task.retry~            |        | re-queues a ~failed~ or ~stalled~ task, or re-runs a routine          |
@@ -455,7 +478,8 @@ Events: ~task.changed~ on every transition and every progress or phase report, ~
 ** Command line
 
 #+begin_src bash
-clawtilla task list [--history] [--state STATE] [--agent AGENT] [--before UNIX] [--limit N]
+clawtilla task list [--history] [--state STATE] [--agent AGENT] [--origin AGENT] \
+        [--limit N] [--before CURSOR] [--json [--fields A,B,C]]
 clawtilla task board --agent AGENT [--team TEAM] [--window today|<N>h|<N>d] [--no-timeline] [--json]
 clawtilla task show <task-id> [--journal]
 clawtilla task create [--agent AGENT] [--title TITLE] [--after TASK,TASK] [--tag TAG,TAG] \

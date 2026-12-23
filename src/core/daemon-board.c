@@ -321,7 +321,7 @@ read_board_ahead(ClawtDaemon *self, JsonNode *request,
 
     if (board->done_since < board->now - 86400) {
         ClawtTaskQuery query = { NULL, CLAWT_TASK_COMPLETED, 0,
-                                 CLAWT_BOARD_HISTORY_LIMIT };
+                                 CLAWT_BOARD_HISTORY_LIMIT, NULL, NULL };
 
         query.assignee = board->agent;
         clawt_daemon_read_ahead_page(ra, &query);

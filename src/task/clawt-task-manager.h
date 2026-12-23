@@ -984,6 +984,46 @@ GPtrArray *clawt_task_manager_list_history(ClawtTaskManager     *self,
                                            GError              **error);
 
 /**
+ * clawt_task_manager_list_history_page:
+ * @self: a #ClawtTaskManager
+ * @query: (nullable): what to narrow to
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The same page with the cursor of the next and the ids of the tasks that
+ * could not be read (clawt_task_store_list_page()).  From memory when
+ * there is no store.
+ *
+ * Returns: (transfer full) (nullable): the page, its tasks copies, or
+ *   %NULL on error
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_manager_list_history_page(
+    ClawtTaskManager     *self,
+    const ClawtTaskQuery *query,
+    GError              **error);
+
+/**
+ * clawt_task_manager_list_live_page:
+ * @self: a #ClawtTaskManager
+ * @query: (nullable): what to narrow to
+ * @include_finished: whether to include tasks that have ended
+ *
+ * The live list -- what clawt_task_manager_list() reads -- narrowed by
+ * the same query as the history, newest first.  A @limit of 0 is all of
+ * them here, not one page.
+ *
+ * Returns: (transfer full): the tasks themselves, not copies, and the
+ *   cursor of what a @limit left out
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_manager_list_live_page(
+    ClawtTaskManager     *self,
+    const ClawtTaskQuery *query,
+    gboolean              include_finished);
+
+/**
  * clawt_task_manager_record:
  * @self: a #ClawtTaskManager
  * @task_id: which task
@@ -1466,8 +1506,8 @@ gchar *clawt_task_query_key(const ClawtTaskQuery *query);
  * clawt_task_manager_set_read_ahead: (skip)
  * @self: a #ClawtTaskManager
  * @journals: (nullable) (transfer none): task id -> journal (#JsonNode)
- * @pages: (nullable) (transfer none): clawt_task_query_key() -> page
- *   (#GPtrArray of #ClawtTask)
+ * @pages: (nullable) (transfer none): clawt_task_query_key() ->
+ *   #ClawtTaskPage
  *
  * What the daemon read on the store's thread for the request it is about
  * to answer (VENTURE #242): clawt_task_manager_journal() and

@@ -1663,7 +1663,7 @@ clawt_board_build(ClawtTaskManager        *tasks,
      */
     if (b.store != NULL && request->done_since < request->now - 86400) {
         ClawtTaskQuery query = { NULL, CLAWT_TASK_COMPLETED, 0,
-                                 BOARD_HISTORY_LIMIT };
+                                 BOARD_HISTORY_LIMIT, NULL, NULL };
 
         query.assignee = request->agent;
         history = clawt_task_manager_list_history(tasks, &query, NULL);

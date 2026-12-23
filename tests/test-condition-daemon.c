@@ -1064,6 +1064,43 @@ test_a_hand_written_when_is_read_as_yaml_says(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A task condition counts every task, past one page and past a page that
+ * ends partway through a second: it paged by the last task's created_at,
+ * and the rest of that second was never counted (VENTURE #922).
+ */
+static void
+test_a_task_condition_counts_every_task(void)
+{
+	Fixture fixture;
+	g_autoptr(JsonNode) all = NULL;
+	g_autoptr(JsonNode) more = NULL;
+	guint i;
+
+	fixture_setup(&fixture);
+
+	for (i = 0; i < 150; i++) {
+		g_autoptr(ClawtTask) task = clawt_task_new("chief", "free", "work");
+		g_autoptr(ClawtTask) dated = NULL;
+		g_autoptr(JsonNode) node = clawt_task_to_json(task);
+
+		json_object_set_int_member(json_node_get_object(node), "created_at",
+		                           1700000000);
+		dated = clawt_task_new_from_json(node, NULL);
+		g_assert_true(clawt_task_store_save(fixture.daemon->task_store,
+		                                    dated, NULL, NULL));
+	}
+
+	all = test_tree(&fixture, "free", "{\"kind\": \"task\", "
+	                "\"assignee\": \"free\", \"count\": 150}");
+	g_assert_cmpstr(result_of(all), ==, "true");
+	more = test_tree(&fixture, "free", "{\"kind\": \"task\", "
+	                 "\"assignee\": \"free\", \"count\": 151}");
+	g_assert_cmpstr(result_of(more), ==, "false");
+
+	fixture_teardown(&fixture);
+}
+
 /* ── routine.test off the main loop (VENTURE #46 G1) ─────────────── */
 
 /* The agent's token, as the daemon checks it for tool.rpc. */
@@ -3963,6 +4000,8 @@ main(
 ){
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/condition-daemon/task-counts-every-task",
+	                test_a_task_condition_counts_every_task);
 	g_test_add_func("/condition-daemon/test-leaves-the-loop-running",
 	                test_routine_test_leaves_the_loop_running);
 	g_test_add_func("/condition-daemon/test-caps",

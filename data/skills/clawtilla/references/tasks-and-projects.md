@@ -45,7 +45,8 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 
 - Every transition written by `ClawtTaskManager` before `task-changed` is emitted. Fields set outside it need `clawt_task_manager_save()` (AGENTS.md).
 - Journal per task: `clawtilla task show <id> --journal`. Thread (notes: progress, result, comments, review verdicts) emits `task.noted`, never `task.changed`.
-- Live set = unfinished + finished in the last day (`task.list`, clients). Older: `clawtilla task list --history [--state S] [--agent A] [--before UNIX] [--limit N]`. Still answerable by id.
+- Live set = unfinished + finished in the last day (`task.list`, clients). Older: `clawtilla task list --history [--state S] [--agent A] [--origin A] [--limit N] [--before CURSOR]`. Still answerable by id.
+- Paging (0.99.0): pass the page's `next` to `--before` until there is none; never build it from `created_at` (tasks made in the same second would be lost). A page shorter than `--limit` is the end; tasks the store cannot read are skipped, counted and named on stderr. In a script use `--json --fields id,state,...`: stdout is the array, the last line of stderr is `{"next","skipped","skipped_tasks"}`. An unknown field or state is refused, naming the valid ones for fields. A page over 8 MiB is refused: smaller `--limit`, or leave out `prompt` and `result`.
 - Retention `orchestration.task_retention_days` (180; 0 keeps all). Unfinished tasks are never pruned, nor any ancestor of a task that stays; a prune takes the task's notes, links, held delivery and VENTURE outbox/comment rows with it, and note ids are never reused. A restart loads every ancestor of an open task (0.96.0).
 - Restart: tasks restored silently (no notices, no incidents). An unfinished task with nothing carrying it (no progress hold, no turn ended on one with no turn working since, no unfinished child, no mailbox item, no wait, no queued handoff) is `failed` with "the daemon restarted while this ran ... Retry it". Retry with `clawtilla task retry <id>`.
 - Task spend is reseeded from usage ledgers so `task_budget_usd` keeps counting.
@@ -152,7 +153,7 @@ An open task nobody is moving, nothing failed. Said once per stall as the bus ev
 ## Task CLI summary
 
 ```
-clawtilla task list [--history] [--state S] [--agent A] [--before UNIX] [--limit N]
+clawtilla task list [--history] [--state S] [--agent A] [--origin A] [--limit N] [--before CURSOR] [--json [--fields a,b]]
 clawtilla task board --agent A [--team T] [--window today|<N>h|<N>d] [--no-timeline] [--json]
 clawtilla task show <id> [--journal]
 clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead|delegator|operator|AGENT|none] \

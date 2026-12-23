@@ -33,6 +33,7 @@ static const gchar *SCHEMA_SQL =
     "CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at);"
     "CREATE INDEX IF NOT EXISTS tasks_finished ON tasks(finished_at);"
     "CREATE INDEX IF NOT EXISTS tasks_assignee ON tasks(assignee, created_at);"
+    "CREATE INDEX IF NOT EXISTS tasks_origin ON tasks(origin, created_at);"
     "CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_id);"
     "CREATE TABLE IF NOT EXISTS task_journal ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -595,23 +596,31 @@ db_add_journal(ClawtTaskStore  *self,
     return ok;
 }
 
+/* A stored task, or NULL with @error always set. */
 static ClawtTask *
-task_from_text(const gchar *task_id, const gchar *data)
+task_from_text(const gchar *data, GError **error)
 {
     g_autoptr(JsonNode) node = NULL;
-    g_autoptr(GError) error = NULL;
-    ClawtTask *task;
+    g_autoptr(GError) local = NULL;
 
-    node = json_from_string(data != NULL ? data : "", &error);
+    node = json_from_string(data != NULL ? data : "", &local);
 
     if (node == NULL) {
-        g_warning("task store: task %s is not readable JSON (%s); "
-                  "skipping it", task_id != NULL ? task_id : "(unnamed)",
-                  error != NULL ? error->message : "empty");
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "not readable JSON: %s",
+                    local != NULL ? local->message : "empty");
         return NULL;
     }
 
-    task = clawt_task_new_from_json(node, &error);
+    return clawt_task_new_from_json(node, error);
+}
+
+/* The same, for a caller with nobody to tell: a warning and NULL. */
+static ClawtTask *
+task_from_text_or_warn(const gchar *task_id, const gchar *data)
+{
+    g_autoptr(GError) error = NULL;
+    ClawtTask *task = task_from_text(data, &error);
 
     if (task == NULL)
         g_warning("task store: task %s cannot be restored (%s); skipping it",
@@ -628,7 +637,7 @@ collect_tasks(sqlite3_stmt *stmt)
         (GDestroyNotify)clawt_task_free);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        ClawtTask *task = task_from_text(
+        ClawtTask *task = task_from_text_or_warn(
             (const gchar *)sqlite3_column_text(stmt, 0),
             (const gchar *)sqlite3_column_text(stmt, 1));
 
@@ -657,8 +666,9 @@ db_get(ClawtTaskStore *self, const gchar *task_id)
     sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
 
     if (sqlite3_step(stmt) == SQLITE_ROW)
-        task = task_from_text((const gchar *)sqlite3_column_text(stmt, 0),
-                              (const gchar *)sqlite3_column_text(stmt, 1));
+        task = task_from_text_or_warn(
+            (const gchar *)sqlite3_column_text(stmt, 0),
+            (const gchar *)sqlite3_column_text(stmt, 1));
 
     sqlite3_finalize(stmt);
     return task;
@@ -710,50 +720,226 @@ db_load_live(ClawtTaskStore  *self,
     return tasks;
 }
 
-static GPtrArray *
-db_list(ClawtTaskStore        *self,
-                      const ClawtTaskQuery  *query,
-                      GError               **error)
+/* ── Pages and cursors ─────────────────────────────────────────────── */
+
+G_DEFINE_BOXED_TYPE(ClawtTaskPage, clawt_task_page, clawt_task_page_copy,
+                    clawt_task_page_free)
+
+ClawtTaskPage *
+clawt_task_page_new(void)
 {
+    ClawtTaskPage *self = g_new0(ClawtTaskPage, 1);
+
+    self->tasks = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_task_free);
+    self->skipped = g_ptr_array_new_with_free_func(g_free);
+
+    return self;
+}
+
+ClawtTaskPage *
+clawt_task_page_copy(const ClawtTaskPage *self)
+{
+    ClawtTaskPage *copy;
+    guint i;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    copy = clawt_task_page_new();
+    copy->next = g_strdup(self->next);
+
+    for (i = 0; i < self->tasks->len; i++)
+        g_ptr_array_add(copy->tasks,
+                        clawt_task_copy(g_ptr_array_index(self->tasks, i)));
+
+    for (i = 0; i < self->skipped->len; i++)
+        g_ptr_array_add(copy->skipped,
+                        g_strdup(g_ptr_array_index(self->skipped, i)));
+
+    return copy;
+}
+
+void
+clawt_task_page_free(ClawtTaskPage *self)
+{
+    if (self == NULL)
+        return;
+
+    g_ptr_array_unref(self->tasks);
+    g_ptr_array_unref(self->skipped);
+    g_free(self->next);
+    g_free(self);
+}
+
+gchar *
+clawt_task_cursor_new(gint64 created_at, const gchar *task_id)
+{
+    return g_strdup_printf("%" G_GINT64_FORMAT ":%s", created_at,
+                           task_id != NULL ? task_id : "");
+}
+
+gboolean
+clawt_task_cursor_parse(const gchar  *text,
+                        gint64       *before,
+                        const gchar **before_id)
+{
+    g_autofree gchar *number = NULL;
+    const gchar *colon;
+    gint64 value;
+
+    g_return_val_if_fail(before != NULL && before_id != NULL, FALSE);
+
+    if (text == NULL)
+        return FALSE;
+
+    colon = strchr(text, ':');
+    number = colon != NULL ? g_strndup(text, (gsize)(colon - text))
+                           : g_strdup(text);
+
+    if (!g_ascii_string_to_signed(number, 10, 0, G_MAXINT64, &value, NULL))
+        return FALSE;
+
+    /* A cursor with half of it missing would quietly be a bare time. */
+    if (colon != NULL && (colon[1] == '\0' || value == 0))
+        return FALSE;
+
+    *before = value;
+    *before_id = colon != NULL ? colon + 1 : NULL;
+    return TRUE;
+}
+
+/*
+ * One page.
+ *
+ * Ordered by (created_at, id), which no two tasks share, and continued
+ * from both: created_at is whole seconds, and a page that ended partway
+ * through one left the rest of that second on no page at all (VENTURE
+ * #922).  The id rather than the rowid, which VACUUM may renumber and
+ * the in-memory list does not have; ids sort by the time they were made,
+ * so within a second the order is still newest first.
+ *
+ * There is no LIMIT in the SQL.  It counted rows that then could not be
+ * read, so a page came back short, which is how a caller knows it has
+ * reached the end (VENTURE #923).  The rows are stepped until the page is
+ * full of readable ones, and one more says whether there is a next.
+ */
+static ClawtTaskPage *
+db_list(ClawtTaskStore        *self,
+        const ClawtTaskQuery  *query,
+        GError               **error)
+{
+    static const ClawtTaskQuery everything = { NULL, -1, 0, 0, NULL, NULL };
+    g_autoptr(ClawtTaskPage) page = clawt_task_page_new();
     g_autoptr(GString) sql = NULL;
+    g_autoptr(GError) first_damage = NULL;
+    g_autofree gchar *last_id = NULL;
+    gint64 last_created = 0;
     sqlite3_stmt *stmt = NULL;
-    GPtrArray *tasks;
     gint bind = 1;
+    gint rc;
     guint limit;
 
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
 
-    sql = g_string_new("SELECT id, data FROM tasks WHERE 1");
+    if (query == NULL)
+        query = &everything;
 
-    if (query != NULL && query->assignee != NULL)
+    sql = g_string_new("SELECT id, data, created_at FROM tasks WHERE 1");
+
+    if (query->assignee != NULL)
         g_string_append(sql, " AND assignee = ?");
-    if (query != NULL && query->state >= 0)
+    if (query->origin != NULL)
+        g_string_append(sql, " AND origin = ?");
+    if (query->state >= 0)
         g_string_append(sql, " AND state = ?");
-    if (query != NULL && query->before > 0)
+    if (query->before > 0 && query->before_id != NULL)
+        g_string_append(sql, " AND created_at <= ?"
+                             " AND (created_at < ? OR id < ?)");
+    else if (query->before > 0)
         g_string_append(sql, " AND created_at < ?");
 
-    g_string_append(sql, " ORDER BY created_at DESC, rowid DESC LIMIT ?");
+    g_string_append(sql, " ORDER BY created_at DESC, id DESC");
 
     if (sqlite3_prepare_v2(self->db, sql->str, -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "listing tasks");
         return NULL;
     }
 
-    if (query != NULL && query->assignee != NULL)
+    if (query->assignee != NULL)
         sqlite3_bind_text(stmt, bind++, query->assignee, -1, SQLITE_TRANSIENT);
-    if (query != NULL && query->state >= 0)
+    if (query->origin != NULL)
+        sqlite3_bind_text(stmt, bind++, query->origin, -1, SQLITE_TRANSIENT);
+    if (query->state >= 0)
         sqlite3_bind_int(stmt, bind++, query->state);
-    if (query != NULL && query->before > 0)
+    if (query->before > 0)
         sqlite3_bind_int64(stmt, bind++, query->before);
+    if (query->before > 0 && query->before_id != NULL) {
+        sqlite3_bind_int64(stmt, bind++, query->before);
+        sqlite3_bind_text(stmt, bind++, query->before_id, -1,
+                          SQLITE_TRANSIENT);
+    }
 
-    limit = (query != NULL && query->limit > 0) ? query->limit
-                                                : CLAWT_TASK_STORE_PAGE;
-    sqlite3_bind_int(stmt, bind, (gint)limit);
+    limit = query->limit > 0 ? query->limit : CLAWT_TASK_STORE_PAGE;
 
-    tasks = collect_tasks(stmt);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const gchar *id;
+        ClawtTask *task;
+        g_autoptr(GError) damage = NULL;
+
+        /* This row is the next page's. */
+        if (page->tasks->len == limit) {
+            page->next = clawt_task_cursor_new(last_created, last_id);
+            break;
+        }
+
+        if (page->skipped->len == CLAWT_TASK_STORE_SKIP_MAX) {
+            g_autofree gchar *cursor = clawt_task_cursor_new(last_created,
+                                                             last_id);
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "%u tasks in the store could not be read, the first "
+                        "%s (%s), with %u read among them; go on past them "
+                        "with before %s", page->skipped->len,
+                        (const gchar *)g_ptr_array_index(page->skipped, 0),
+                        first_damage->message, page->tasks->len, cursor);
+            sqlite3_finalize(stmt);
+            return NULL;
+        }
+
+        id = (const gchar *)sqlite3_column_text(stmt, 0);
+        task = task_from_text((const gchar *)sqlite3_column_text(stmt, 1),
+                              &damage);
+        last_created = sqlite3_column_int64(stmt, 2);
+        g_free(last_id);
+        last_id = g_strdup(id);
+
+        if (task != NULL) {
+            g_ptr_array_add(page->tasks, task);
+        } else {
+            g_ptr_array_add(page->skipped,
+                            g_strdup(id != NULL ? id : "(unnamed)"));
+            if (first_damage == NULL)
+                first_damage = g_steal_pointer(&damage);
+        }
+    }
+
+    /* A read that failed is not the end of the history. */
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "listing tasks");
+        sqlite3_finalize(stmt);
+        return NULL;
+    }
+
     sqlite3_finalize(stmt);
 
-    return tasks;
+    /* Once a page rather than once a row, and named in the page itself. */
+    if (page->skipped->len > 0)
+        g_warning("task store: %u of a page's tasks could not be read, the "
+                  "first %s (%s)", page->skipped->len,
+                  (const gchar *)g_ptr_array_index(page->skipped, 0),
+                  first_damage->message);
+
+    return g_steal_pointer(&page);
 }
 
 static GPtrArray *
@@ -2619,12 +2805,16 @@ clawt_task_store_load_live(ClawtTaskStore  *self,
 typedef struct {
     ClawtTaskQuery query;
     gchar         *assignee;
+    gchar         *origin;
+    gchar         *before_id;
 } ListArgs;
 
 static void
 list_args_free(ListArgs *a)
 {
     g_free(a->assignee);
+    g_free(a->origin);
+    g_free(a->before_id);
     g_free(a);
 }
 
@@ -2639,15 +2829,63 @@ list_args_new(const ClawtTaskQuery *query)
         a->query = *query;
         a->assignee = g_strdup(query->assignee);
         a->query.assignee = a->assignee;
+        a->origin = g_strdup(query->origin);
+        a->query.origin = a->origin;
+        a->before_id = g_strdup(query->before_id);
+        a->query.before_id = a->before_id;
     }
 
     return a;
 }
 
 static gpointer
-run_list(ClawtTaskStore *self, gpointer args, GError **error)
+run_list_page(ClawtTaskStore *self, gpointer args, GError **error)
 {
     return db_list(self, &((ListArgs *)args)->query, error);
+}
+
+static gpointer
+run_list(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    g_autoptr(ClawtTaskPage) page = db_list(self, &((ListArgs *)args)->query,
+                                            error);
+
+    return page != NULL ? g_ptr_array_ref(page->tasks) : NULL;
+}
+
+ClawtTaskPage *
+clawt_task_store_list_page(ClawtTaskStore        *self,
+                           const ClawtTaskQuery  *query,
+                           GError               **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    return store_wait(self, run_list_page, list_args_new(query),
+                      (GDestroyNotify)list_args_free, error);
+}
+
+void
+clawt_task_store_list_page_async(ClawtTaskStore       *self,
+                                 const ClawtTaskQuery *query,
+                                 GCancellable         *cancellable,
+                                 GAsyncReadyCallback   callback,
+                                 gpointer              user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    store_async(self, clawt_task_store_list_page_async, run_list_page,
+                list_args_new(query), (GDestroyNotify)list_args_free,
+                (GDestroyNotify)clawt_task_page_free, cancellable, callback,
+                user_data);
+}
+
+ClawtTaskPage *
+clawt_task_store_list_page_finish(ClawtTaskStore  *self,
+                                  GAsyncResult    *result,
+                                  GError         **error)
+{
+    return store_finish(self, result, clawt_task_store_list_page_async,
+                        error);
 }
 
 GPtrArray *
