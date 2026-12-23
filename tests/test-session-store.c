@@ -625,6 +625,11 @@ preamble_time(guint lines)
  * busy beside it, while saying nothing about the shape it exists for.
  * Four times the lines is about four times the time in one pass and
  * sixteen in one rebuild per line; eight splits them in any build.
+ *
+ * Alone, because the two are timed one after the other: a suite that
+ * got busier between them made one pass look like more than eight times.
+ *
+ * clawt-test: serial /session-store/fork-preamble-one-pass
  */
 static void
 test_preamble_is_one_pass(void)
