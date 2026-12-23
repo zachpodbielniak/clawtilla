@@ -42,13 +42,14 @@ Integrations and channels are left out on purpose: a copied Matrix account or ma
 
 On top of the copy, two settings are forced off: ~tools.ephemeral~ (a helper cannot spawn helpers) and ~tools.manage_fleet~ (it cannot create agents).  Both are checked when the tool is offered *and* when it is called.
 
-Three more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
+Four more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
 
 - *~runtime.autostart~ is written as ~false~.*  A helper is never in the autostart set.  Since 0.94.0 the daemon's start starts one that has open work or that the hold says was running, through the helper's own start, which tries again when it fails ([[#start-failures][A helper that will not start]]).  Written rather than removed, because an absent key falls back to ~defaults.autostart~.  Before 0.82.0 the copy tried to drop a top-level ~autostart~ the schema has never had, so a helper of an autostarting parent autostarted.
 - *~computer.use~ is never copied.*  With it set, every other ~computer.*~ key reads from the shared machine's entry, so before 0.82.0 a helper of a parent on a shared container ran /in that container/ -- the parent's machine and setup -- whatever the table below says.  A helper of such a parent gets ~computer.type: none~, or a container of its own when it asks for one.
+- *~computer.container.name~ is never copied* (since 0.102.0, VENTURE #1001).  A helper's container is named for the helper; with the parent's name it was the parent's container, replaced when the helper's mounts differed and stopped when the helper was reaped.
 - *The parent's startup steps, schedule and channels from its ~libreclaw:~ passthrough are not copied* -- ~hooks.session_start~, ~cron~, ~heartbeat~ and ~channels~, the passthrough's spelling of routines and channels.  Every other hook point (~guardian~, ~pre_prompt~, ...) is copied: it may be a restriction, and a helper never has fewer of those than its parent.  ~prompt_suffix~ is copied for the same reason.
 
-The same three are applied to every entry read back from the store, so a helper saved by an older release is put right on the next start.
+The same four are applied to every entry read back from the store, so a helper saved by an older release is put right on the next start.
 
 *The computer is never stronger than the parent's:*
 
