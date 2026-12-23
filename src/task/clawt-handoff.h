@@ -108,6 +108,19 @@ const gchar *clawt_handoff_get_room(ClawtHandoff *self);
  */
 const gchar *clawt_handoff_get_verdict(ClawtHandoff *self);
 
+/**
+ * clawt_handoff_get_owner:
+ * @self: a #ClawtHandoff
+ *
+ * Who had the task when the handoff was asked for.  It runs later, and
+ * only if they still do: a task somebody else has moved since is not the
+ * giver's to give.
+ *
+ * Returns: (transfer none) (nullable): an agent id, or %NULL when it was
+ *   not recorded (a handoff queued before this was)
+ */
+const gchar *clawt_handoff_get_owner(ClawtHandoff *self);
+
 ClawtHandoffState clawt_handoff_get_state(ClawtHandoff *self);
 guint             clawt_handoff_get_attempts(ClawtHandoff *self);
 
@@ -142,6 +155,7 @@ void clawt_handoff_set_id(ClawtHandoff *self, const gchar *id);
 void clawt_handoff_set_reason(ClawtHandoff *self, const gchar *reason);
 void clawt_handoff_set_room(ClawtHandoff *self, const gchar *room);
 void clawt_handoff_set_verdict(ClawtHandoff *self, const gchar *verdict);
+void clawt_handoff_set_owner(ClawtHandoff *self, const gchar *owner);
 void clawt_handoff_set_attempts(ClawtHandoff *self, guint attempts);
 void clawt_handoff_set_depth(ClawtHandoff *self, gint depth);
 void clawt_handoff_set_created_at(ClawtHandoff *self, gint64 created_at);

@@ -1376,7 +1376,7 @@ Per incident, the report carries the agent, the run's room, the task and its del
 
 *** Retrying
 
-~clawtilla_task_retry~ takes an ~incident_id~ (from the report) or a ~task_id~, and an optional ~reason~ the assignee sees with the work. It is gated like assignment, in the same two steps: offered only to an agent that can assign to somebody, and at call time the run's assignee must be somebody the caller could assign to (~clawt_team_may_assign()~) -- so a lead retries its own team's runs and the chief retries anybody's. Agents may retry one incident twice (~CLAWT_INCIDENT_MAX_AGENT_RETRIES~); the third report tells the lead to stop and explain instead, and the tool refuses. The operator's Retry is not counted: a person pressing the button has looked.
+~clawtilla_task_retry~ takes an ~incident_id~ (from the report) or a ~task_id~ (which wins when both are given), and an optional ~reason~ the assignee sees with the work. It is gated like assignment, in the same two steps: offered only to an agent that can assign to somebody, and at call time the run's assignee must be somebody the caller could assign to (~clawt_team_may_assign()~) -- so a lead retries its own team's runs and the chief retries anybody's. Agents may retry one incident twice (~CLAWT_INCIDENT_MAX_AGENT_RETRIES~); the third report tells the lead to stop and explain instead, and the tool refuses. The operator's Retry is not counted: a person pressing the button has looked.
 
 What a retry does:
 
@@ -3687,12 +3687,20 @@ you get two of everything.
 So ~<state_dir>/handoffs.db~ keeps a terminal receipt per handoff, and
 ~clawtilla_task_status~ answers from it when the task itself has gone.
 
+*A task moves once per decision* (VENTURE #1001).  An agent that hands one
+task to beta and then, in the same turn, to gamma has changed its mind:
+the first is ~dropped~ with a receipt naming gamma, and only gamma is
+told.  And a handoff remembers whose task it was when it was asked for;
+if that has changed by the time it runs -- the delegator and the assignee
+both gave it away -- it is ~dropped~ and says whose it is now.  Before,
+each agent named was told "it is yours now" and both worked on it.
+
 | Receipt | What it means | What to do |
 |---+---+---|
 | ~done~ | the new owner has it and has been told | nothing; it is theirs |
 | ~busy_gave_up~ | they stayed mid-turn for every retry | it is *still yours* --- do it, or find somebody else |
 | ~denied~ | the team rule refused it when it came to run | it was never yours to assign there |
-| ~dropped~ | the turn was interrupted, or the task or agent went away | re-read the task before doing anything |
+| ~dropped~ | the turn was interrupted, the task or agent went away, a later handoff replaced it, or the task had already moved | re-read the task before doing anything |
 | ~failed~ | the delivery itself was refused, usually by a hop limit | answer directly rather than passing it on |
 | ~error~ | something else, with a message | read the message |
 
