@@ -28,6 +28,7 @@
 #include "clawt-test-util.h"
 #include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
+#include "task/clawt-task-manager-private.h"
 #include "usage/clawt-usage-private.h"
 
 #include <glib/gstdio.h>
@@ -971,6 +972,84 @@ test_a_retried_forgotten_task_is_on_the_live_list(
 	g_assert_cmpuint(live->len, ==, 1);
 	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(live, 0)), ==,
 	                task_id);
+}
+
+/*
+ * A retried child brings its finished parent back with it, in its place
+ * by age, and is filed under it once: a finished task with an open child
+ * stays through the tick, and cancelling the parent reaches the child.
+ */
+static void
+test_a_retried_child_brings_its_parent_back(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(ClawtTaskManager) manager = clawt_task_manager_new();
+	g_autoptr(GPtrArray) live = NULL;
+	g_autoptr(GPtrArray) kids = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *parent_id = NULL;
+	g_autofree gchar *child_id = NULL;
+	g_autofree gchar *later_id = NULL;
+	const gchar *ids[] = { NULL, NULL };
+	ClawtTask *parent;
+	ClawtTask *child;
+	gint64 future = g_get_real_time() / G_USEC_PER_SEC + 10;
+
+	(void)data;
+
+	clawt_task_manager_set_store(manager, fixture->store);
+	parent = clawt_task_manager_create(manager, "chief", "lead", "the plan",
+	                                   NULL, NULL);
+	parent_id = g_strdup(clawt_task_get_id(parent));
+	child = clawt_task_manager_create(manager, "lead", "scout", "one half",
+	                                  parent_id, NULL);
+	child_id = g_strdup(clawt_task_get_id(child));
+	g_assert_true(clawt_task_manager_fail(manager, child_id, "turn died"));
+	clawt_task_manager_start(manager, parent_id);
+	g_assert_true(clawt_task_manager_complete(manager, parent_id, "done"));
+	g_assert_cmpuint(clawt_task_manager_forget_finished(manager, future), ==,
+	                 2);
+	{
+		g_autoptr(ClawtTask) made = clawt_task_new("chief", "scout",
+		                                           "something else");
+		g_autoptr(JsonNode) node = clawt_task_to_json(made);
+		g_autoptr(GPtrArray) newer = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)clawt_task_free);
+		ClawtTask *read;
+
+		/* Made after the other two, so listed after them. */
+		json_object_set_int_member(json_node_get_object(node),
+		                           "created_at", future);
+		read = clawt_task_new_from_json(node, &error);
+		g_assert_no_error(error);
+		g_ptr_array_add(newer, read);
+		later_id = g_strdup(clawt_task_get_id(read));
+		g_assert_cmpuint(clawt_task_manager_restore(manager, newer), ==, 1);
+	}
+
+	/* The child is what is asked for; its parent is read with it. */
+	ids[0] = child_id;
+	clawt_task_manager_fetch(manager, ids, FALSE);
+	g_assert_true(clawt_task_manager_retry(manager, child_id, "lead",
+	                                       &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_task_manager_forget_finished(manager, future), ==,
+	                 0);
+
+	live = clawt_task_manager_list(manager, NULL, TRUE);
+	g_assert_cmpuint(live->len, ==, 3);
+	/* Newest first. */
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(live, 0)), ==,
+	                later_id);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		manager, parent_id)), ==, CLAWT_TASK_COMPLETED);
+	kids = clawt_task_manager_list_children(manager, parent_id);
+	g_assert_cmpuint(kids->len, ==, 1);
+	g_assert_cmpuint(clawt_task_manager_cancel(manager, parent_id, "enough",
+	                                           "user"), ==, 1);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		manager, child_id)), ==, CLAWT_TASK_CANCELLED);
 }
 
 /* Without a store nothing is forgotten: there is nowhere to read it back. */
@@ -7288,6 +7367,9 @@ main(
 	           NULL, store_setup,
 	           test_a_retried_forgotten_task_is_on_the_live_list,
 	           store_teardown);
+	g_test_add("/task-store/manager/retried-child-brings-its-parent",
+	           StoreFixture, NULL, store_setup,
+	           test_a_retried_child_brings_its_parent_back, store_teardown);
 	g_test_add_func("/task-store/manager/no-store",
 	                test_without_a_store_nothing_is_forgotten);
 

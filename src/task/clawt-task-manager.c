@@ -199,6 +199,67 @@ clawt_task_manager_get_amend_minutes(ClawtTaskManager *self)
     return self->amend_minutes;
 }
 
+static gboolean indexed_under(ClawtTaskManager *self, ClawtTask *task,
+                              const gchar *parent_id);
+static void index_child(ClawtTaskManager *self, ClawtTask *task);
+
+/* How far up a task's parents are followed, so a damaged chain ends. */
+#define CLAWT_TASK_ANCESTORS_MAX (64)
+
+/*
+ * An open task belongs in the live set, whatever set it was read into.
+ *
+ * A task that ended long ago is answered from the cold set, which is
+ * never listed and is emptied by every clawt_task_manager_forget_finished().
+ * A retry reopened it there: the live list never showed it, and the next
+ * tick dropped it with its turn running, so the turn's answer had no
+ * task to land on (VENTURE #929).  Asked where every change is written
+ * rather than in the retry, so no other way to reopen a task can leave
+ * one behind.  Its parents come with it, for the reason a finished task
+ * with an open child is never forgotten.
+ */
+static void
+keep_live(ClawtTaskManager *self, ClawtTask *task)
+{
+    guint steps;
+
+    if (clawt_task_is_finished(task))
+        return;
+
+    for (steps = 0; task != NULL && steps < CLAWT_TASK_ANCESTORS_MAX;
+         steps++) {
+        const gchar *task_id = clawt_task_get_id(task);
+        const gchar *parent_id = clawt_task_get_parent_id(task);
+        gpointer key = NULL;
+        gpointer owned = NULL;
+
+        if (g_hash_table_steal_extended(self->cold, task_id, &key, &owned)) {
+            guint at = self->order->len;
+
+            /* Oldest first, as the live set is listed. */
+            while (at > 0) {
+                ClawtTask *before = g_hash_table_lookup(
+                    self->tasks, g_ptr_array_index(self->order, at - 1));
+
+                if (before == NULL || clawt_task_get_created_at(before) <=
+                                          clawt_task_get_created_at(owned))
+                    break;
+                at--;
+            }
+
+            g_hash_table_insert(self->tasks, key, owned);
+            g_ptr_array_insert(self->order, (gint)at,
+                               (gpointer)clawt_task_get_id(owned));
+
+            if (!indexed_under(self, owned, parent_id))
+                index_child(self, owned);
+        }
+
+        task = parent_id != NULL
+            ? g_hash_table_lookup(self->cold, parent_id) : NULL;
+    }
+}
+
 /*
  * Writes @task through to the store.  A failure is said and survived:
  * the task is still right in memory, and refusing the transition because
@@ -211,6 +272,8 @@ persist(ClawtTaskManager *self, ClawtTask *task, const gchar *what)
 
     if (self->store == NULL)
         return;
+
+    keep_live(self, task);
 
     if (!clawt_task_store_save(self->store, task, what, &error))
         g_warning("task %s: could not save it: %s", clawt_task_get_id(task),
