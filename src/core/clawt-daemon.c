@@ -12113,8 +12113,8 @@ on_task_is_scheduled(ClawtMailboxRouter *router, const gchar *task_id,
     return task_source(CLAWT_DAEMON(user_data), task_id) != NULL;
 }
 
-gboolean
-clawt_daemon_start(ClawtDaemon *self, GError **error)
+static gboolean
+daemon_start(ClawtDaemon *self, GError **error)
 {
     g_autofree gchar *transcript_dir = NULL;
     g_autofree gchar *tailnet_address = NULL;
@@ -13224,6 +13224,45 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     return TRUE;
 }
 
+/*
+ * Lets go of the state directory.  Whoever embeds the daemon may start
+ * one again in this process, and flock() is held by the open file: a
+ * second descriptor of the same process is refused like anybody else's.
+ */
+static void
+release_state_lock(ClawtDaemon *self)
+{
+    if (self->state_lock_fd < 0)
+        return;
+
+    close(self->state_lock_fd);
+    self->state_lock_fd = -1;
+}
+
+gboolean
+clawt_daemon_start(ClawtDaemon *self, GError **error)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (daemon_start(self, error))
+        return TRUE;
+
+    /*
+     * Every way a start can fail after taking the lock comes through
+     * here.  clawt_daemon_stop() is what lets go of it otherwise, and
+     * that does nothing for a daemon that never ran, so a start that
+     * failed on its socket kept the directory until the process ended
+     * (VENTURE #1002).  What the start had already queued is written
+     * first: until it lets go, this daemon is the one writing there.
+     */
+    if (!self->running && self->state_lock_fd >= 0) {
+        clawt_store_writer_flush();
+        release_state_lock(self);
+    }
+
+    return FALSE;
+}
+
 void
 clawt_daemon_stop(ClawtDaemon *self)
 {
@@ -13422,10 +13461,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      * embedded host may stop and start the daemon in one process and the
      * second start has to be able to take the lock back.
      */
-    if (self->state_lock_fd >= 0) {
-        close(self->state_lock_fd);
-        self->state_lock_fd = -1;
-    }
+    release_state_lock(self);
 
     g_signal_emit(self, signals[SIGNAL_STOPPED], 0);
 }

@@ -115,6 +115,10 @@ daemon killed with ~SIGKILL~, so there is never a lock to clear by hand.
 The pid written into the file is a courtesy for the refusal message; the
 file's contents are never consulted as a check.
 
+A start that fails after taking it -- a socket it cannot bind, say -- lets
+it go again, so a program embedding the daemon can correct the mistake and
+start another in the same process.
+
 It is the *state directory* that carries it, not the socket.  The socket
 is one of several things two daemons would fight over, and it is the one
 they can most easily be configured not to share.
