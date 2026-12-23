@@ -1435,6 +1435,13 @@ clawtilla agent interrupt researcher
 clawtilla agent logs researcher
 #+end_src
 
+A ~stop~ also ends a start that is still on its way.  Starting takes a
+while -- files are written, a container comes up, a credential command runs
+-- and the agent reads ~stopped~ until its process is launched.  Since
+0.102.0 (VENTURE #1001) a stop in that time is not lost: the start comes to
+nothing, whoever asked for it is told "stopped before it had started", and a
+machine it had already brought up is taken down again.
+
 *** What it is doing, and which process is doing it
 :PROPERTIES:
 :CUSTOM_ID: agent-introspection

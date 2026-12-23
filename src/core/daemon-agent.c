@@ -2113,13 +2113,8 @@ clawt_daemon_handle_agent(
         clawt_daemon_turns_abandon(self, agent_id,
                                    "its operator stopped it");
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "stopped");
-        json_builder_add_boolean_value(
-            builder, clawt_daemon_stop_agent(self, agent_id, TRUE));
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return clawt_daemon_stop_agent_answering(self, request, agent_id,
+                                                 FALSE);
     }
 
     if (g_strcmp0(kind, "agent.interrupt") == 0) {
@@ -2171,10 +2166,8 @@ clawt_daemon_handle_agent(
          * the agent's files are written or its computer comes up
          * (VENTURE #358).
          */
-        clawt_daemon_stop_agent(self, agent_id, TRUE);
-
-        return clawt_daemon_start_agent_answering(self, request, agent_id,
-                                                  NULL);
+        return clawt_daemon_stop_agent_answering(self, request, agent_id,
+                                                 TRUE);
     }
 
     /*

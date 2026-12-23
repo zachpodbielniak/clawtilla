@@ -385,10 +385,12 @@ gboolean clawt_daemon_start_agent(ClawtDaemon  *self,
  * @stop_machine is **synchronous**, and blocking deliberately, in the
  * same way clawt_daemon_start_agent() is: every caller that passes %TRUE
  * has somebody waiting on the answer, and the wait is bounded by
- * podomation's socket timeout. The two IPC handlers a person drives pass
- * %FALSE and take the machine down through
- * clawt_computer_lifecycle_async() instead, because a handler may not
- * wait on the network.
+ * podomation's socket timeout. The IPC handlers a person drives take the
+ * machine down on a worker instead, because a handler may not wait on
+ * the network.
+ *
+ * A start of the agent that is still on its way comes to nothing, and
+ * counts as it having been running.
  *
  * Whether the machine survives being stopped is the backend's business:
  * a VM always does, and a container does unless

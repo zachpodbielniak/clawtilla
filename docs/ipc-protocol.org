@@ -883,10 +883,12 @@ those two verbs mean "this agent is finished for now", and a container
 left running under a stopped agent is a resource nobody can see.
 ~agent.reset~ and ~agent.remove~ stop only the process: both stop it as a
 step in something larger, and reset in particular needs the sqlite
-connection closed rather than the machine powered off.  Blocking, in the
-same way ~agent.start~ is and for the reason written there --- every
-caller has somebody waiting on the answer, and the wait is bounded by
-podomation's socket timeout.
+connection closed rather than the machine powered off.  Both are answered
+once the machine is down (and, for a restart, the agent up again); over a
+connection that wait is on a worker, so a container's ten seconds or a
+VM's thirty hold up nobody else.  ~agent.stop~ answers ~stopped~: %TRUE
+when the agent was running or a start of it was still on its way, which
+the stop ends.
 
 **** activity.list
 
