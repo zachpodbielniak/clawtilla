@@ -432,7 +432,7 @@ static JsonNode *handle_checkout_request(ClawtDaemon *self,
 
 static void notice_about_task(ClawtDaemon *self, ClawtTask *task,
                               const gchar *to, const gchar *other,
-                              const gchar *body);
+                              guint review_of, const gchar *body);
 
 /*
  * A task's assignee now waits on another agent: that agent is asked,
@@ -1013,7 +1013,7 @@ on_blocked_unheard(ClawtTaskManager *tasks, const gchar *task_id, gint state,
         task_id, assignee, party, assignee, unasked,
         note != NULL ? note : "(none)", assignee, task_id);
 
-    notice_about_task(self, task, origin, assignee, body);
+    notice_about_task(self, task, origin, assignee, 0, body);
 }
 
 /* ── An exchange clawtilla ended, and its tasks ───────────────────── */
@@ -5201,9 +5201,10 @@ clawt_daemon_tasks_on_blockers_changed(
  * room between @to and @other.  Daemon-composed, depth 0, invites no
  * reply, for @to alone.
  *
- * High, so no digest holds it (VENTURE #943).  Both callers tell somebody
- * that the task is theirs to move -- judge it, or change it -- and until
- * they do nobody is working on it; an idle reviewer with a 600 s digest
+ * High, so no digest holds it (VENTURE #943).  Every caller tells
+ * somebody that the task is theirs to move -- judge it, change it, or
+ * answer for a question nobody heard -- and until they do nobody is
+ * working on it; an idle reviewer with a 600 s digest
  * was told ten minutes late.  Whether a person is waiting does not come
  * into it, as it does for a settled task's notice.
  *
