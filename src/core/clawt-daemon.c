@@ -14556,6 +14556,27 @@ clawt_daemon_set_wire_tasks(ClawtTaskManager *tasks)
                                   (gpointer *)&task_manager_for_wire);
 }
 
+/*
+ * The members the function below writes, in its order.  A member added
+ * there is added here: /task-store/daemon/fields-are-the-task-object
+ * reads both and fails when they differ.
+ */
+const gchar * const *
+clawt_daemon_task_object_fields(void)
+{
+    static const gchar * const fields[] = {
+        "id", "origin", "assignee", "state", "prompt", "tags", "title",
+        "remote_peer", "created_at", "started_at", "finished_at", "room",
+        "request_message", "after", "waiting_on", "checkout", "project",
+        "reviewer", "review_round", "cancelled_by", "result", "reason",
+        "model", "progress_note", "question", "result_inferred", "parent",
+        "thread_room", "consult", "stuck_since", "stuck_nudges", "depth",
+        "retries", "retried_by", "retried_after_restart", NULL
+    };
+
+    return fields;
+}
+
 void
 clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
 {

@@ -40,11 +40,11 @@ struct _ClawtDaemonReadAhead {
     gboolean         notes;       /* and their notes */
     GPtrArray       *journals;    /* ids whose journal is wanted */
     gboolean         page_journals; /* and those of every page's tasks */
-    GPtrArray       *queries;     /* ClawtTaskQuery *, assignee owned */
+    GPtrArray       *queries;     /* ClawtTaskQuery *, strings owned */
     GPtrArray       *outboxes;    /* ids whose outbox state is wanted */
 
     GHashTable      *journal_out; /* id -> JsonNode */
-    GHashTable      *page_out;    /* query key -> GPtrArray */
+    GHashTable      *page_out;    /* query key -> ClawtTaskPage */
     GHashTable      *outbox_out;  /* id -> ClawtVentureOutboxState */
 
     ClawtDaemonReadAheadFunc finish;
@@ -59,6 +59,8 @@ static void
 query_free(ClawtTaskQuery *query)
 {
     g_free((gchar *)query->assignee);
+    g_free((gchar *)query->origin);
+    g_free((gchar *)query->before_id);
     g_free(query);
 }
 
@@ -74,8 +76,9 @@ clawt_daemon_read_ahead_new(ClawtDaemon *self)
     ra->outboxes = g_ptr_array_new_with_free_func(g_free);
     ra->journal_out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                             (GDestroyNotify)json_node_unref);
-    ra->page_out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                         (GDestroyNotify)g_ptr_array_unref);
+    ra->page_out = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free,
+        (GDestroyNotify)clawt_task_page_free);
     ra->outbox_out = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free,
         (GDestroyNotify)clawt_venture_outbox_state_free);
@@ -158,6 +161,8 @@ clawt_daemon_read_ahead_page(ClawtDaemonReadAhead *ra,
     if (query != NULL) {
         *copy = *query;
         copy->assignee = g_strdup(query->assignee);
+        copy->origin = g_strdup(query->origin);
+        copy->before_id = g_strdup(query->before_id);
     }
 
     g_ptr_array_add(ra->queries, copy);
@@ -311,8 +316,8 @@ static void
 on_page(GObject *source, GAsyncResult *result, gpointer data)
 {
     Keyed *k = data;
-    GPtrArray *page = clawt_task_store_list_finish(CLAWT_TASK_STORE(source),
-                                                   result, NULL);
+    ClawtTaskPage *page = clawt_task_store_list_page_finish(
+        CLAWT_TASK_STORE(source), result, NULL);
 
     if (page != NULL)
         g_hash_table_replace(k->ra->page_out, g_steal_pointer(&k->key), page);
@@ -363,10 +368,10 @@ start_second_pass(ClawtDaemonReadAhead *ra)
     g_hash_table_iter_init(&iter, ra->page_out);
 
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
-        GPtrArray *page = value;
+        GPtrArray *tasks = ((ClawtTaskPage *)value)->tasks;
 
-        for (i = 0; i < page->len; i++)
-            read_journal(ra, clawt_task_get_id(g_ptr_array_index(page, i)));
+        for (i = 0; i < tasks->len; i++)
+            read_journal(ra, clawt_task_get_id(g_ptr_array_index(tasks, i)));
     }
 
     step(ra);
@@ -396,8 +401,8 @@ start_reads(ClawtDaemonReadAhead *ra)
         g_autofree gchar *key = clawt_task_query_key(query);
 
         ra->waiting++;
-        clawt_task_store_list_async(self->task_store, query, NULL, on_page,
-                                    keyed_new(ra, key));
+        clawt_task_store_list_page_async(self->task_store, query, NULL,
+                                         on_page, keyed_new(ra, key));
     }
 
     for (i = 0; i < ra->outboxes->len; i++) {
@@ -429,8 +434,8 @@ read_now(ClawtDaemonReadAhead *ra)
 
     for (i = 0; i < ra->queries->len; i++) {
         ClawtTaskQuery *query = g_ptr_array_index(ra->queries, i);
-        GPtrArray *page = clawt_task_store_list(self->task_store, query,
-                                                NULL);
+        ClawtTaskPage *page = clawt_task_store_list_page(self->task_store,
+                                                         query, NULL);
 
         if (page != NULL)
             g_hash_table_replace(ra->page_out, clawt_task_query_key(query),
@@ -441,11 +446,11 @@ read_now(ClawtDaemonReadAhead *ra)
         g_hash_table_iter_init(&iter, ra->page_out);
 
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
-            GPtrArray *page = value;
+            GPtrArray *tasks = ((ClawtTaskPage *)value)->tasks;
 
-            for (i = 0; i < page->len; i++)
+            for (i = 0; i < tasks->len; i++)
                 clawt_daemon_read_ahead_journal(ra, clawt_task_get_id(
-                    g_ptr_array_index(page, i)));
+                    g_ptr_array_index(tasks, i)));
         }
     }
 
@@ -626,9 +631,9 @@ clawt_daemon_read_ahead_plan(ClawtDaemon *self, const gchar *kind,
     if (g_strcmp0(kind, "task.list") == 0 &&
         clawt_ipc_payload_boolean(payload, "history", FALSE)) {
         ClawtTaskQuery query;
-        gint value = -1;
 
-        if (clawt_daemon_task_history_query(payload, &query, &value))
+        /* One it cannot parse is the handler's to refuse. */
+        if (clawt_daemon_task_list_query(payload, TRUE, &query, NULL))
             clawt_daemon_read_ahead_page(ra, &query);
     }
 

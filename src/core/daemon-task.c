@@ -809,32 +809,288 @@ clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self)
     g_clear_pointer(&self->answers_by_pair, g_hash_table_unref);
 }
 
+/* A string filter: absent or null is none, and anything else is refused. */
+static gboolean
+filter_string(JsonObject *payload, const gchar *name, const gchar **value,
+              GError **error)
+{
+    *value = NULL;
+
+    if (payload == NULL || !json_object_has_member(payload, name) ||
+        json_object_get_null_member(payload, name))
+        return TRUE;
+
+    *value = clawt_ipc_payload_string(payload, name);
+
+    if (*value == NULL)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s must be text", name);
+
+    return *value != NULL;
+}
+
+/*
+ * A number, as JSON or as digits in a string: a client that builds its
+ * payload from string pairs sends the second.
+ */
+static gboolean
+filter_number(JsonObject *payload, const gchar *name, gint64 fallback,
+              gint64 *value, GError **error)
+{
+    JsonNode *node;
+
+    *value = fallback;
+
+    if (payload == NULL || !json_object_has_member(payload, name) ||
+        json_object_get_null_member(payload, name))
+        return TRUE;
+
+    node = json_object_get_member(payload, name);
+
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_INT64) {
+        *value = json_node_get_int(node);
+        return TRUE;
+    }
+
+    if (JSON_NODE_HOLDS_VALUE(node) &&
+        json_node_get_value_type(node) == G_TYPE_STRING &&
+        g_ascii_string_to_signed(json_node_get_string(node), 10, G_MININT64,
+                                 G_MAXINT64, value, NULL))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "%s must be a whole number", name);
+    return FALSE;
+}
+
 gboolean
-clawt_daemon_task_history_query(
-    JsonObject     *payload,
-    ClawtTaskQuery *query,
-    gint           *state
+clawt_daemon_task_list_query(
+    JsonObject      *payload,
+    gboolean         history,
+    ClawtTaskQuery  *query,
+    GError         **error
 )
 {
-    const gchar *name = clawt_ipc_payload_string(payload, "state");
+    const gchar *state;
+    const gchar *cursor;
+    gint64 number;
 
     memset(query, 0, sizeof(*query));
     query->state = -1;
-    query->assignee = clawt_ipc_payload_string(payload, "agent");
-    query->before = clawt_ipc_payload_int(payload, "before", 0);
-    query->limit = (guint)CLAMP(
-        clawt_ipc_payload_int(payload, "limit", CLAWT_TASK_STORE_PAGE),
-        1, 1000);
-    *state = -1;
 
-    if (name != NULL) {
-        if (!clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, name, state))
-            return FALSE;
+    if (!filter_string(payload, "agent", &query->assignee, error) ||
+        !filter_string(payload, "origin", &query->origin, error) ||
+        !filter_string(payload, "state", &state, error))
+        return FALSE;
 
-        query->state = *state;
+    if (state != NULL &&
+        !clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state, &query->state)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "state must be a task state, such as failed; there is "
+                    "no \"%s\"", state);
+        return FALSE;
     }
 
+    /* The history is always a page; the live list only when asked. */
+    if (!filter_number(payload, "limit",
+                       history ? CLAWT_TASK_STORE_PAGE : 0, &number, error))
+        return FALSE;
+
+    if (history ||
+        (payload != NULL && json_object_has_member(payload, "limit")))
+        query->limit = (guint)CLAMP(number, 1, 1000);
+
+    /* A page's `next`, or a bare time, which is what it was before 0.99. */
+    cursor = clawt_ipc_payload_string(payload, "before");
+
+    if (cursor != NULL && strchr(cursor, ':') != NULL) {
+        if (clawt_task_cursor_parse(cursor, &query->before,
+                                    &query->before_id))
+            return TRUE;
+    } else if (filter_number(payload, "before", 0, &number, NULL)) {
+        query->before = MAX(number, 0);
+        return TRUE;
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "before must be the next of an earlier page, or a Unix time");
+    return FALSE;
+}
+
+/*
+ * task.list's `fields`: the members asked for, or NULL in @fields for all
+ * of them.  A name no task has is refused, naming those there are.
+ */
+static gboolean
+list_fields(JsonObject *payload, GPtrArray **fields, GError **error)
+{
+    const gchar * const *known = clawt_daemon_task_object_fields();
+    g_autoptr(GPtrArray) out = NULL;
+    g_autofree gchar *names = NULL;
+    JsonNode *node;
+    JsonArray *asked;
+    guint i;
+
+    *fields = NULL;
+
+    if (payload == NULL || !json_object_has_member(payload, "fields") ||
+        json_object_get_null_member(payload, "fields"))
+        return TRUE;
+
+    names = g_strjoinv(", ", (gchar **)known);
+    node = json_object_get_member(payload, "fields");
+    asked = JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+
+    if (asked == NULL || json_array_get_length(asked) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "fields must be a list of one or more of: %s", names);
+        return FALSE;
+    }
+
+    out = g_ptr_array_new();
+
+    for (i = 0; i < json_array_get_length(asked); i++) {
+        JsonNode *item = json_array_get_element(asked, i);
+        const gchar *name = JSON_NODE_HOLDS_VALUE(item) &&
+                json_node_get_value_type(item) == G_TYPE_STRING
+            ? json_node_get_string(item) : NULL;
+
+        if (name == NULL || !g_strv_contains(known, name)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "a task has no field \"%s\"; the fields are: %s",
+                        name != NULL ? name : "(not text)", names);
+            return FALSE;
+        }
+
+        /* Once each: a member written twice keeps only its last. */
+        if (!g_ptr_array_find_with_equal_func(out, name, g_str_equal, NULL))
+            g_ptr_array_add(out, (gpointer)name);
+    }
+
+    *fields = g_steal_pointer(&out);
     return TRUE;
+}
+
+/* The members of @task named in @fields, those it has, in that order. */
+static void
+add_task_fields(JsonBuilder *builder, ClawtTask *task, GPtrArray *fields)
+{
+    g_autoptr(JsonBuilder) whole = json_builder_new();
+    g_autoptr(JsonNode) node = NULL;
+    JsonObject *object;
+    guint i;
+
+    clawt_daemon_add_task_object(whole, task);
+    node = json_builder_get_root(whole);
+    object = json_node_get_object(node);
+
+    json_builder_begin_object(builder);
+
+    for (i = 0; i < fields->len; i++) {
+        const gchar *name = g_ptr_array_index(fields, i);
+
+        if (!json_object_has_member(object, name))
+            continue;
+
+        json_builder_set_member_name(builder, name);
+        json_builder_add_value(builder, json_object_dup_member(object, name));
+    }
+
+    json_builder_end_object(builder);
+}
+
+/*
+ * task.list.  Two lists.  Without `history`, the live set from memory:
+ * every task that has not finished and, unless `all` is false, those that
+ * finished in the last day, which is what a Tasks page shows.  With it,
+ * every task the store still holds, a page at a time.  Both newest first,
+ * and both take the same filters: the live one used to ignore every one
+ * but `agent`, and answer --state failed with everything (VENTURE #925).
+ */
+static JsonNode *
+handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(ClawtTaskPage) page = NULL;
+    g_autoptr(GPtrArray) fields = NULL;
+    g_autoptr(GError) error = NULL;
+    gboolean history = clawt_ipc_payload_boolean(payload, "history", FALSE);
+    ClawtTaskQuery query;
+    guint i;
+
+    if (!clawt_daemon_task_list_query(payload, history, &query, &error) ||
+        !list_fields(payload, &fields, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    if (history)
+        page = clawt_task_manager_list_history_page(self->tasks, &query,
+                                                    &error);
+    else
+        page = clawt_task_manager_list_live_page(
+            self->tasks, &query,
+            clawt_ipc_payload_boolean(payload, "all", TRUE));
+
+    if (page == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                   error->message);
+
+    json_builder_begin_object(builder);
+
+    /*
+     * When this daemon started, kept for clients that still print it;
+     * and how far back the list reaches now that tasks are kept, which is
+     * what clawt_task_list_caption() says.
+     */
+    json_builder_set_member_name(builder, "since");
+    json_builder_add_int_value(builder, self->started_at);
+    json_builder_set_member_name(builder, "kept");
+    json_builder_add_boolean_value(builder, self->task_store != NULL);
+    json_builder_set_member_name(builder, "retention_days");
+    json_builder_add_int_value(builder, clawt_config_get_int(
+        self->config, "orchestration.task_retention_days"));
+
+    json_builder_set_member_name(builder, "tasks");
+    json_builder_begin_array(builder);
+
+    for (i = 0; i < page->tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(page->tasks, i);
+
+        if (fields != NULL)
+            add_task_fields(builder, task, fields);
+        else
+            clawt_daemon_add_task_object(builder, task);
+    }
+
+    json_builder_end_array(builder);
+
+    /* Only when there is more, so its absence is the end. */
+    if (page->next != NULL) {
+        json_builder_set_member_name(builder, "next");
+        json_builder_add_string_value(builder, page->next);
+    }
+
+    /*
+     * What the store could not read, history only: the live list is from
+     * memory, and cannot say what never got there.
+     */
+    if (history) {
+        json_builder_set_member_name(builder, "skipped");
+        json_builder_add_int_value(builder, page->skipped->len);
+    }
+
+    if (page->skipped->len > 0) {
+        json_builder_set_member_name(builder, "skipped_tasks");
+        json_builder_begin_array(builder);
+        for (i = 0; i < page->skipped->len; i++)
+            json_builder_add_string_value(
+                builder, g_ptr_array_index(page->skipped, i));
+        json_builder_end_array(builder);
+    }
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
 /* A checkout_then call.  Holds the daemon until the callback has run. */
@@ -1141,74 +1397,8 @@ clawt_daemon_handle_task(
     *handled = TRUE;
 
     /* ── tasks ── */
-    if (g_strcmp0(kind, "task.list") == 0) {
-        g_autoptr(GPtrArray) tasks = NULL;
-        gboolean history = clawt_ipc_payload_boolean(payload, "history",
-                                                     FALSE);
-        guint i;
-
-        /*
-         * Two lists.  Without `history`, the live set from memory: every
-         * task that has not finished and those that finished in the last
-         * day, which is what a Tasks page shows.  With it, every task the
-         * store still holds, newest first and a page at a time -- `before`
-         * is the paging cursor, the created_at of the last task of the
-         * previous page.
-         */
-        if (history) {
-            g_autoptr(GError) error = NULL;
-            ClawtTaskQuery query;
-            gint value;
-
-            if (!clawt_daemon_task_history_query(payload, &query, &value))
-                return clawt_ipc_error_new(
-                    request, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "state must be a task state, such as failed");
-
-            tasks = clawt_task_manager_list_history(self->tasks, &query,
-                                                    &error);
-
-            if (tasks == NULL)
-                return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                           error->message);
-        } else {
-            tasks = clawt_task_manager_list(
-                self->tasks, clawt_ipc_payload_string(payload, "agent"),
-                clawt_ipc_payload_boolean(payload, "all", TRUE));
-
-            /*
-             * Borrowed from the manager (the array frees nothing), where
-             * the history branch's are copies the array owns: either way
-             * the array is all there is to free.
-             */
-        }
-
-        json_builder_begin_object(builder);
-
-        /*
-         * When this daemon started, kept for clients that still print
-         * it; and how far back the list reaches now that tasks are kept,
-         * which is what clawt_task_list_caption() says.
-         */
-        json_builder_set_member_name(builder, "since");
-        json_builder_add_int_value(builder, self->started_at);
-        json_builder_set_member_name(builder, "kept");
-        json_builder_add_boolean_value(builder, self->task_store != NULL);
-        json_builder_set_member_name(builder, "retention_days");
-        json_builder_add_int_value(builder, clawt_config_get_int(
-            self->config, "orchestration.task_retention_days"));
-
-        json_builder_set_member_name(builder, "tasks");
-        json_builder_begin_array(builder);
-
-        for (i = 0; i < tasks->len; i++)
-            clawt_daemon_add_task_object(builder, g_ptr_array_index(tasks, i));
-
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
-    }
+    if (g_strcmp0(kind, "task.list") == 0)
+        return handle_list(self, request, payload);
 
     if (g_strcmp0(kind, "task.diff") == 0 ||
         g_strcmp0(kind, "task.checkout_remove") == 0)

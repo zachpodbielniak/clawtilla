@@ -153,7 +153,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 
 | Command | What it does |
 |---|---|
-| `clawtilla task list [--history] [--state S] [--agent A] [--before UNIX] [--limit N]` | tasks (default verb) |
+| `clawtilla task list [--history] [--state S] [--agent A] [--origin A] [--limit N] [--before CURSOR] [--json [--fields a,b]]` | tasks (default verb), newest first; `--agent` does it, `--origin` asked for it; every filter works with and without `--history`. stdout is only the tasks; with `--json` the last stderr line is `{"next":CURSOR or null,"skipped":N,"skipped_tasks":[...]}` |
 | `clawtilla task show <task> [--journal]` | one task, and what happened to it |
 | `clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead\|delegator\|operator\|AGENT\|none] [--repo DIR [--base REF]] [--project ID] "<what to do>"` | without `--agent` it goes on the backlog, keeping `--review AGENT|operator|delegator` through assignment (`lead` is refused there; no `--review` takes the assignee's `review_by` at `task assign`); `--agent AGENT@FLEET` hands it to a linked fleet (a proxy task here) |
 | `clawtilla task assign <task> <agent>` | hand a backlog task out |

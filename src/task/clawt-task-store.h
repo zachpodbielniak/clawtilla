@@ -61,18 +61,28 @@ G_DECLARE_FINAL_TYPE(ClawtTaskStore, clawt_task_store, CLAWT, TASK_STORE,
  * ClawtTaskQuery:
  * @assignee: (nullable): only tasks assigned to this agent
  * @state: only tasks in this #ClawtTaskState, or -1 for any
- * @before: only tasks created before this Unix time, or 0 for no bound;
- *   the paging cursor, given the oldest @created_at of the last page
+ * @before: only tasks created before this Unix time, or 0 for no bound
  * @limit: at most this many, or 0 for the default of 100
+ * @before_id: (nullable): with @before, the id of the task a page goes on
+ *   after: tasks created at @before with a smaller id are in it as well.
+ *   Both come from a page's @next (clawt_task_cursor_parse()).
+ *   Since: 0.99.0
+ * @origin: (nullable): only tasks made by this one: an agent, or `user`.
+ *   Since: 0.99.0
  *
- * Narrows clawt_task_store_list().  Zeroed is "everything, newest first,
- * one page".
+ * Narrows clawt_task_store_list_page().  Zeroed but for a @state of -1 is
+ * "everything, newest first, one page".
+ *
+ * @before on its own is a bound, not a cursor: timestamps are whole
+ * seconds, so every other task made in that second is left out by it.
  */
 typedef struct {
     const gchar *assignee;
     gint         state;
     gint64       before;
     guint        limit;
+    const gchar *before_id;
+    const gchar *origin;
 } ClawtTaskQuery;
 
 /**
@@ -81,6 +91,98 @@ typedef struct {
  * How many tasks one page holds when a query does not say.
  */
 #define CLAWT_TASK_STORE_PAGE (100)
+
+/**
+ * CLAWT_TASK_STORE_SKIP_MAX:
+ *
+ * How many unreadable rows one page reads past before it is an error: a
+ * bound on the time a damaged store can hold the store's thread.
+ *
+ * Since: 0.99.0
+ */
+#define CLAWT_TASK_STORE_SKIP_MAX (1000)
+
+#define CLAWT_TYPE_TASK_PAGE (clawt_task_page_get_type())
+
+/**
+ * ClawtTaskPage:
+ * @tasks: (element-type ClawtTask): the tasks, newest first
+ * @next: (nullable): the cursor of the page after this one, or %NULL when
+ *   there is nothing older
+ * @skipped: (element-type utf8): the ids of tasks that belong in this page
+ *   and could not be read from the store
+ *
+ * One page of tasks.  It holds as many as were asked for whenever there
+ * are that many, so a short page always means the end.
+ *
+ * Since: 0.99.0
+ */
+typedef struct {
+    GPtrArray *tasks;
+    gchar     *next;
+    GPtrArray *skipped;
+} ClawtTaskPage;
+
+GType clawt_task_page_get_type(void) G_GNUC_CONST;
+
+/**
+ * clawt_task_page_new:
+ *
+ * Returns: (transfer full): an empty page, with nothing older
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_page_new(void);
+
+/**
+ * clawt_task_page_copy:
+ * @self: a #ClawtTaskPage
+ *
+ * Returns: (transfer full): a copy, its tasks copied as well
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_page_copy(const ClawtTaskPage *self);
+
+/**
+ * clawt_task_page_free:
+ * @self: (nullable): a #ClawtTaskPage
+ *
+ * Since: 0.99.0
+ */
+void clawt_task_page_free(ClawtTaskPage *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtTaskPage, clawt_task_page_free)
+
+/**
+ * clawt_task_cursor_new:
+ * @created_at: when the last task of a page was created
+ * @task_id: its id
+ *
+ * The cursor of the page after that task: `CREATED_AT:ID`.  The id is
+ * what tells apart tasks made in the same second, so following cursors
+ * visits every task exactly once.
+ *
+ * Returns: (transfer full): the cursor
+ *
+ * Since: 0.99.0
+ */
+gchar *clawt_task_cursor_new(gint64 created_at, const gchar *task_id);
+
+/**
+ * clawt_task_cursor_parse:
+ * @text: a cursor, or a bare Unix time
+ * @before: (out): for #ClawtTaskQuery.before
+ * @before_id: (out) (nullable) (transfer none): for
+ *   #ClawtTaskQuery.before_id, pointing into @text; %NULL for a bare time
+ *
+ * Returns: %FALSE, with nothing set, when @text is neither
+ *
+ * Since: 0.99.0
+ */
+gboolean clawt_task_cursor_parse(const gchar  *text,
+                                 gint64       *before,
+                                 const gchar **before_id);
 
 /**
  * clawt_task_store_new:
@@ -233,10 +335,9 @@ GPtrArray *clawt_task_store_load_live(ClawtTaskStore  *self,
  * @query: (nullable): what to narrow to, or %NULL for one page of all
  * @error: (out) (optional): return location for a #GError
  *
- * Tasks newest first, one page.  The next page is the same query with
- * @before set to the last task's created_at; tasks created in the same
- * second as that boundary are ordered by insertion and are on one side
- * of it or the other, never both.
+ * The tasks of clawt_task_store_list_page(), for a caller that wants one
+ * page and no more: it says nothing about rows it could not read, and a
+ * created_at is no cursor for the next page.
  *
  * Returns: (transfer full) (element-type ClawtTask) (nullable): the
  *   tasks, or %NULL on error
@@ -244,6 +345,28 @@ GPtrArray *clawt_task_store_load_live(ClawtTaskStore  *self,
 GPtrArray *clawt_task_store_list(ClawtTaskStore        *self,
                                  const ClawtTaskQuery  *query,
                                  GError               **error);
+
+/**
+ * clawt_task_store_list_page:
+ * @self: a #ClawtTaskStore
+ * @query: (nullable): what to narrow to, or %NULL for one page of all
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Tasks newest first, one page, and the cursor of the next: the same
+ * query with @before and @before_id from clawt_task_cursor_parse() of
+ * the page's @next.
+ *
+ * A row that cannot be read is named in the page and does not take a
+ * place in it.  More than %CLAWT_TASK_STORE_SKIP_MAX of them in one page
+ * is an error, which names the cursor to go on from.
+ *
+ * Returns: (transfer full) (nullable): the page, or %NULL on error
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_store_list_page(ClawtTaskStore        *self,
+                                          const ClawtTaskQuery  *query,
+                                          GError               **error);
 
 /**
  * clawt_task_store_journal:
@@ -1029,6 +1152,31 @@ void clawt_task_store_list_async(ClawtTaskStore       *self,
 GPtrArray *clawt_task_store_list_finish(ClawtTaskStore  *self,
                                         GAsyncResult    *result,
                                         GError         **error);
+
+/**
+ * clawt_task_store_list_page_async: (skip)
+ * @self: a #ClawtTaskStore
+ *
+ * The async form of the blocking call of the same name.
+ *
+ * Since: 0.99.0
+ */
+void clawt_task_store_list_page_async(ClawtTaskStore       *self,
+                                      const ClawtTaskQuery *query,
+                                      GCancellable         *cancellable,
+                                      GAsyncReadyCallback   callback,
+                                      gpointer              user_data);
+
+/**
+ * clawt_task_store_list_page_finish: (skip)
+ *
+ * Returns: (transfer full): the page
+ *
+ * Since: 0.99.0
+ */
+ClawtTaskPage *clawt_task_store_list_page_finish(ClawtTaskStore  *self,
+                                                 GAsyncResult    *result,
+                                                 GError         **error);
 
 /**
  * clawt_task_store_project_tasks_async: (skip)

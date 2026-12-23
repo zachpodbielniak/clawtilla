@@ -712,7 +712,7 @@ test_list_pages_and_filters(
 	gconstpointer  data
 ){
 	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-	ClawtTaskQuery query = { NULL, -1, 0, 0 };
+	ClawtTaskQuery query = { NULL, -1, 0, 0, NULL, NULL };
 	g_autoptr(GPtrArray) first = NULL;
 	g_autoptr(GPtrArray) second = NULL;
 	g_autoptr(GPtrArray) failed = NULL;
@@ -750,6 +750,345 @@ test_list_pages_and_filters(
 	query.assignee = "scout";
 	scouts = clawt_task_store_list(fixture->store, &query, NULL);
 	g_assert_cmpuint(scouts->len, ==, 3);
+}
+
+/*
+ * A row whose data cannot be read must not shrink a page silently: the
+ * list either fails, or still fills the page from the readable rows, so
+ * a short page keeps meaning "no older tasks".
+ */
+static void
+test_list_page_with_an_unreadable_row_is_not_short(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2, NULL, NULL };
+	g_autofree gchar *oldest = NULL;
+	g_autofree gchar *middle = NULL;
+	g_autofree gchar *newest = NULL;
+	g_autoptr(GPtrArray) page = NULL;
+	g_autoptr(GError) error = NULL;
+	GLogLevelFlags fatal;
+	sqlite3 *db = NULL;
+	sqlite3_stmt *stmt = NULL;
+
+	(void)data;
+
+	oldest = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 300, now - 50);
+	middle = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 200, now - 50);
+	newest = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 100, now - 50);
+
+	g_clear_object(&fixture->store);
+	g_assert_cmpint(sqlite3_open(fixture->path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_prepare_v2(db,
+		"UPDATE tasks SET data = 'not json' WHERE id = ?", -1, &stmt,
+		NULL), ==, SQLITE_OK);
+	sqlite3_bind_text(stmt, 1, middle, -1, SQLITE_TRANSIENT);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_DONE);
+	g_assert_cmpint(sqlite3_changes(db), ==, 1);
+	sqlite3_finalize(stmt);
+	sqlite3_close(db);
+	reopen(fixture);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	page = clawt_task_store_list(fixture->store, &query, &error);
+	g_log_set_always_fatal(fatal);
+
+	if (page == NULL) {
+		g_assert_nonnull(error);
+		return;
+	}
+
+	g_assert_cmpuint(page->len, ==, 2);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(page, 0)), ==,
+	                newest);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(page, 1)), ==,
+	                oldest);
+}
+
+/*
+ * Paging with the documented cursor -- the next page's @before and
+ * @before_id come from this one's @next -- visits every task exactly
+ * once, even when a page ends partway through a second that holds
+ * several tasks.
+ */
+static void
+test_list_pages_through_a_shared_second(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2, NULL, NULL };
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+	                                                   g_str_equal,
+	                                                   g_free, NULL);
+	g_autofree gchar *cursor = NULL;
+	guint pages = 0;
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < 3; i++)
+		g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+		                 now - 100, now - 50));
+	g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                 now - 200, now - 50));
+
+	for (;;) {
+		g_autoptr(ClawtTaskPage) page = clawt_task_store_list_page(
+			fixture->store, &query, NULL);
+
+		g_assert_nonnull(page);
+		g_assert_cmpuint(++pages, <=, 4);
+
+		for (i = 0; i < page->tasks->len; i++) {
+			ClawtTask *task = g_ptr_array_index(page->tasks, i);
+
+			g_assert_true(g_hash_table_add(
+				seen, g_strdup(clawt_task_get_id(task))));
+		}
+
+		if (page->next == NULL)
+			break;
+		g_free(cursor);
+		cursor = g_steal_pointer(&page->next);
+		g_assert_true(clawt_task_cursor_parse(cursor, &query.before,
+		                                      &query.before_id));
+	}
+
+	g_assert_cmpuint(g_hash_table_size(seen), ==, 4);
+}
+
+/* Makes the rows @where picks unreadable, with the store closed. */
+static void
+damage_rows(
+	StoreFixture *fixture,
+	const gchar  *where
+){
+	g_autofree gchar *sql = g_strdup_printf(
+		"UPDATE tasks SET data = 'not json' WHERE %s", where);
+	sqlite3 *db = NULL;
+
+	g_clear_object(&fixture->store);
+	g_assert_cmpint(sqlite3_open(fixture->path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db, sql, NULL, NULL, NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_changes(db), >, 0);
+	sqlite3_close(db);
+	reopen(fixture);
+}
+
+/*
+ * Every page from @query on, by its own cursor: the ids seen, each once,
+ * and how many were skipped in *@skipped.  A page that has a next is a
+ * full one, and the walk ends in @most pages or the test fails.
+ */
+static GHashTable *
+walk_pages(
+	ClawtTaskStore *store,
+	ClawtTaskQuery  query,
+	guint           most,
+	guint          *skipped
+){
+	GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                         NULL);
+	g_autofree gchar *cursor = NULL;
+	guint pages = 0;
+	guint i;
+
+	*skipped = 0;
+
+	do {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(ClawtTaskPage) page = NULL;
+
+		if (cursor != NULL)
+			g_assert_true(clawt_task_cursor_parse(cursor, &query.before,
+			                                      &query.before_id));
+		page = clawt_task_store_list_page(store, &query, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(++pages, <=, most);
+
+		if (page->next != NULL)
+			g_assert_cmpuint(page->tasks->len, ==, query.limit);
+		for (i = 0; i < page->tasks->len; i++)
+			g_assert_true(g_hash_table_add(seen, g_strdup(
+				clawt_task_get_id(g_ptr_array_index(page->tasks, i)))));
+		*skipped += page->skipped->len;
+
+		g_free(cursor);
+		cursor = g_steal_pointer(&page->next);
+	} while (cursor != NULL);
+
+	return seen;
+}
+
+/*
+ * Damaged rows among good ones: every page but the last is full, the
+ * walk reaches every readable task, and each damaged one is named once.
+ */
+static void
+test_pages_are_filled_past_damaged_rows(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 3, NULL, NULL };
+	g_autoptr(GHashTable) seen = NULL;
+	g_autoptr(ClawtTaskPage) first = NULL;
+	g_autofree gchar *damaged = NULL;
+	GLogLevelFlags fatal;
+	guint skipped = 0;
+	guint i;
+
+	(void)data;
+
+	/* Four seconds, three tasks in each; one second of them unreadable. */
+	for (i = 0; i < 12; i++)
+		g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+		                 now - 100 - (gint64)(i / 3), now - 50));
+	damaged = g_strdup_printf("created_at = %" G_GINT64_FORMAT, now - 101);
+	damage_rows(fixture, damaged);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	seen = walk_pages(fixture->store, query, 3, &skipped);
+
+	query.limit = 4;
+	first = clawt_task_store_list_page(fixture->store, &query, NULL);
+	g_log_set_always_fatal(fatal);
+
+	g_assert_cmpuint(g_hash_table_size(seen), ==, 9);
+	g_assert_cmpuint(skipped, ==, 3);
+
+	/* Named, not only counted, and none of them is among the tasks. */
+	g_assert_cmpuint(first->tasks->len, ==, 4);
+	g_assert_nonnull(first->next);
+	g_assert_cmpuint(first->skipped->len, ==, 3);
+	for (i = 0; i < first->skipped->len; i++)
+		g_assert_false(g_hash_table_contains(
+			seen, g_ptr_array_index(first->skipped, i)));
+}
+
+/*
+ * A store with more damage than one page reads past is an error naming
+ * where to go on, never a short page, and going on from there works.
+ */
+static void
+test_a_badly_damaged_store_is_an_error(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2, NULL, NULL };
+	g_autoptr(ClawtTaskPage) page = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *oldest = NULL;
+	GLogLevelFlags fatal;
+	const gchar *cursor;
+	guint i;
+
+	(void)data;
+
+	oldest = save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                   now - 900, now - 50);
+	for (i = 0; i <= CLAWT_TASK_STORE_SKIP_MAX; i++)
+		g_free(save_aged(fixture->store, "builder", CLAWT_TASK_COMPLETED,
+		                 now - 100, now - 50));
+	damage_rows(fixture, "assignee = 'builder'");
+
+	page = clawt_task_store_list_page(fixture->store, &query, &error);
+	g_assert_null(page);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+
+	cursor = strstr(error->message, "before ");
+	g_assert_nonnull(cursor);
+	g_assert_true(clawt_task_cursor_parse(cursor + strlen("before "),
+	                                      &query.before, &query.before_id));
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	page = clawt_task_store_list_page(fixture->store, &query, NULL);
+	g_log_set_always_fatal(fatal);
+	g_assert_nonnull(page);
+	g_assert_cmpuint(page->skipped->len, ==, 1);
+	g_assert_cmpuint(page->tasks->len, ==, 1);
+	g_assert_cmpstr(clawt_task_get_id(g_ptr_array_index(page->tasks, 0)), ==,
+	                oldest);
+	g_assert_null(page->next);
+}
+
+/*
+ * The cursor holds a position, not a row: tasks made since, and the
+ * task it names being pruned, change nothing about what is older.
+ */
+static void
+test_a_cursor_outlives_its_task(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2, NULL, NULL };
+	g_autoptr(ClawtTaskPage) first = NULL;
+	g_autoptr(ClawtTaskPage) rest = NULL;
+	g_autofree gchar *doomed = NULL;
+	sqlite3 *db = NULL;
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < 5; i++)
+		g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+		                 now - 100, now - 50));
+
+	first = clawt_task_store_list_page(fixture->store, &query, NULL);
+	g_assert_nonnull(first->next);
+	doomed = g_strdup_printf("DELETE FROM tasks WHERE id = '%s'",
+	                         clawt_task_get_id(g_ptr_array_index(
+	                                 first->tasks, 1)));
+
+	g_clear_object(&fixture->store);
+	g_assert_cmpint(sqlite3_open(fixture->path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db, doomed, NULL, NULL, NULL), ==,
+	                SQLITE_OK);
+	sqlite3_close(db);
+	reopen(fixture);
+	g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED, now,
+	                 now));
+
+	g_assert_true(clawt_task_cursor_parse(first->next, &query.before,
+	                                      &query.before_id));
+	query.limit = 10;
+	rest = clawt_task_store_list_page(fixture->store, &query, NULL);
+	g_assert_cmpuint(rest->tasks->len, ==, 3);
+	g_assert_null(rest->next);
+}
+
+/* A cursor, a bare time, and what is neither. */
+static void
+test_cursor_text(void)
+{
+	static const gchar *const bad[] = {
+		"", ":", "x", "12:", ":task-1", "0:task-1", "-5", "12x:task-1",
+		"99999999999999999999"
+	};
+	g_autofree gchar *made = clawt_task_cursor_new(1700000000, "task-ab");
+	const gchar *before_id = NULL;
+	gint64 before = 0;
+	guint i;
+
+	g_assert_true(clawt_task_cursor_parse(made, &before, &before_id));
+	g_assert_cmpint(before, ==, 1700000000);
+	g_assert_cmpstr(before_id, ==, "task-ab");
+
+	g_assert_true(clawt_task_cursor_parse("1700000001", &before, &before_id));
+	g_assert_cmpint(before, ==, 1700000001);
+	g_assert_null(before_id);
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+		g_assert_false(clawt_task_cursor_parse(bad[i], &before, &before_id));
+	g_assert_false(clawt_task_cursor_parse(NULL, &before, &before_id));
 }
 
 /* Incidents: written whole, read back in order, removable. */
@@ -1570,6 +1909,365 @@ test_the_ipc_surface(void)
 	}
 
 	daemon_teardown(&fixture);
+}
+
+static void
+test_the_live_list_returns_only_tasks_in_the_asked_state(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) listed = NULL;
+	g_autofree gchar *failed_id = NULL;
+	JsonArray *tasks;
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "## Fails\nbody", NULL, NULL);
+	failed_id = g_strdup(clawt_task_get_id(task));
+	clawt_task_manager_fail(fixture.daemon->tasks, failed_id, "broke");
+	clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                          "## Waits\nbody", NULL, NULL);
+
+	listed = ask(&fixture, "task.list", clawt_ipc_payload_new(
+		"state", "failed", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(listed));
+	tasks = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(listed), "tasks");
+
+	for (i = 0; i < json_array_get_length(tasks); i++)
+		g_assert_cmpstr(json_object_get_string_member(
+			json_array_get_object_element(tasks, i), "state"), ==,
+			"failed");
+	g_assert_cmpuint(json_array_get_length(tasks), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/* What an error reply says. */
+static const gchar *
+error_text(
+	JsonNode *reply
+){
+	return json_object_get_string_member(json_node_get_object(reply),
+	                                     "error");
+}
+
+/* The task.list reply to @json, which must not be an error. */
+static JsonObject *
+list_tasks(
+	DaemonFixture  *fixture,
+	const gchar    *json,
+	JsonNode      **reply
+){
+	*reply = ask(fixture, "task.list", json_from_string(json, NULL));
+
+	if (clawt_ipc_frame_is_error(*reply))
+		g_test_message("%s", error_text(*reply));
+	g_assert_false(clawt_ipc_frame_is_error(*reply));
+
+	return clawt_ipc_frame_get_payload(*reply);
+}
+
+static guint
+count_listed(
+	DaemonFixture *fixture,
+	const gchar   *json
+){
+	g_autoptr(JsonNode) reply = NULL;
+
+	return json_array_get_length(json_object_get_array_member(
+		list_tasks(fixture, json, &reply), "tasks"));
+}
+
+/* Refused as the caller's mistake, by a message that says @what. */
+static void
+assert_list_refused(
+	DaemonFixture *fixture,
+	const gchar   *json,
+	const gchar   *what
+){
+	g_autoptr(JsonNode) reply = ask(fixture, "task.list",
+	                                json_from_string(json, NULL));
+
+	g_assert_true(clawt_ipc_frame_is_error(reply));
+	g_test_message("%s: %s", json, error_text(reply));
+	g_assert_cmpint(json_object_get_int_member(
+		json_node_get_object(reply), "code"), ==,
+		CLAWT_ERROR_INVALID_ARGUMENT);
+	g_assert_nonnull(strstr(error_text(reply), what));
+}
+
+/*
+ * Every filter narrows the live list and the history alike, and one that
+ * cannot be used is refused by both: a filter that is read and dropped
+ * answers a different question and looks like an answer to this one.
+ */
+static void
+test_both_lists_take_every_filter(void)
+{
+	static const gchar *const lists[] = { "", "\"history\": true, " };
+	DaemonFixture fixture = { 0 };
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                                 "one", NULL, NULL);
+	clawt_task_manager_fail(fixture.daemon->tasks, clawt_task_get_id(task),
+	                        "broke");
+	clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                          "two", NULL, NULL);
+	clawt_task_manager_create(fixture.daemon->tasks, "watcher", "watcher",
+	                          "three", NULL, NULL);
+
+	for (i = 0; i < G_N_ELEMENTS(lists); i++) {
+		g_autofree gchar *all = g_strdup_printf("{%s\"agent\": null}",
+		                                        lists[i]);
+		g_autofree gchar *state = g_strdup_printf(
+			"{%s\"state\": \"failed\"}", lists[i]);
+		g_autofree gchar *origin = g_strdup_printf(
+			"{%s\"origin\": \"user\"}", lists[i]);
+		g_autofree gchar *both = g_strdup_printf(
+			"{%s\"origin\": \"user\", \"agent\": \"watcher\", "
+			"\"state\": \"failed\"}", lists[i]);
+		g_autofree gchar *nobody = g_strdup_printf(
+			"{%s\"origin\": \"ghost\"}", lists[i]);
+		g_autofree gchar *limit = g_strdup_printf("{%s\"limit\": 2}",
+		                                          lists[i]);
+		g_autofree gchar *digits = g_strdup_printf(
+			"{%s\"limit\": \"2\"}", lists[i]);
+		g_autofree gchar *before = g_strdup_printf("{%s\"before\": 5}",
+		                                           lists[i]);
+		g_autofree gchar *bad_state = g_strdup_printf(
+			"{%s\"state\": \"broken\"}", lists[i]);
+		g_autofree gchar *odd_state = g_strdup_printf("{%s\"state\": 3}",
+		                                              lists[i]);
+		g_autofree gchar *odd_origin = g_strdup_printf(
+			"{%s\"origin\": [\"user\"]}", lists[i]);
+		g_autofree gchar *odd_limit = g_strdup_printf(
+			"{%s\"limit\": \"few\"}", lists[i]);
+		g_autofree gchar *odd_before = g_strdup_printf(
+			"{%s\"before\": \"yesterday\"}", lists[i]);
+		g_autofree gchar *half_cursor = g_strdup_printf(
+			"{%s\"before\": \"1700000000:\"}", lists[i]);
+
+		g_assert_cmpuint(count_listed(&fixture, all), ==, 3);
+		g_assert_cmpuint(count_listed(&fixture, state), ==, 1);
+		g_assert_cmpuint(count_listed(&fixture, origin), ==, 2);
+		g_assert_cmpuint(count_listed(&fixture, both), ==, 1);
+		g_assert_cmpuint(count_listed(&fixture, nobody), ==, 0);
+		g_assert_cmpuint(count_listed(&fixture, limit), ==, 2);
+		g_assert_cmpuint(count_listed(&fixture, digits), ==, 2);
+		g_assert_cmpuint(count_listed(&fixture, before), ==, 0);
+
+		assert_list_refused(&fixture, bad_state, "broken");
+		assert_list_refused(&fixture, odd_state, "state must be");
+		assert_list_refused(&fixture, odd_origin, "origin must be");
+		assert_list_refused(&fixture, odd_limit, "limit must be");
+		assert_list_refused(&fixture, odd_before, "before must be");
+		assert_list_refused(&fixture, half_cursor, "before must be");
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Following `next` over the wire visits every task once, in either list
+ * and with no store behind the history, though all of them were made in
+ * the same second or two.  Its absence is the end.
+ */
+static void
+test_next_visits_every_task_over_the_wire(void)
+{
+	static const gchar *const lists[] = { "", "\"history\": true, " };
+	DaemonFixture fixture = { 0 };
+	guint round;
+	guint i;
+
+	daemon_setup(&fixture);
+
+	for (i = 0; i < 7; i++)
+		clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+		                          "work", NULL, NULL);
+
+	/* live, history from the store, history from memory */
+	for (round = 0; round < 3; round++) {
+		g_autoptr(GHashTable) seen = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+		g_autofree gchar *cursor = NULL;
+		guint pages = 0;
+
+		if (round == 2)
+			clawt_task_manager_set_store(fixture.daemon->tasks, NULL);
+
+		do {
+			g_autofree gchar *json = g_strdup_printf(
+				"{%s\"limit\": 2%s%s%s}", lists[MIN(round, 1)],
+				cursor != NULL ? ", \"before\": \"" : "",
+				cursor != NULL ? cursor : "", cursor != NULL ? "\"" : "");
+			g_autoptr(JsonNode) reply = NULL;
+			JsonObject *payload = list_tasks(&fixture, json, &reply);
+			JsonArray *tasks = json_object_get_array_member(payload,
+			                                                "tasks");
+
+			g_assert_cmpuint(++pages, <=, 4);
+			for (i = 0; i < json_array_get_length(tasks); i++)
+				g_assert_true(g_hash_table_add(seen, g_strdup(
+					json_object_get_string_member(
+						json_array_get_object_element(tasks, i),
+						"id"))));
+
+			g_free(cursor);
+			cursor = g_strdup(json_object_get_string_member_with_default(
+				payload, "next", NULL));
+			g_assert_cmpint(json_object_has_member(payload, "skipped"), ==,
+			                round > 0);
+		} while (cursor != NULL);
+
+		g_assert_cmpuint(g_hash_table_size(seen), ==, 7);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* What the store could not read is counted and named in the reply. */
+static void
+test_the_reply_names_what_was_skipped(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *bad = NULL;
+	g_autofree gchar *sql = NULL;
+	GLogLevelFlags fatal;
+	JsonObject *payload;
+	sqlite3 *db = NULL;
+
+	daemon_setup(&fixture);
+
+	bad = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+		fixture.daemon->tasks, "user", "watcher", "one", NULL, NULL)));
+	clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                          "two", NULL, NULL);
+	clawt_task_store_flush(fixture.daemon->task_store);
+
+	path = g_strdup(clawt_task_store_get_path(fixture.daemon->task_store));
+	sql = g_strdup_printf("UPDATE tasks SET data = '{' WHERE id = '%s'", bad);
+	g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+	sqlite3_busy_timeout(db, 5000);
+	g_assert_cmpint(sqlite3_exec(db, sql, NULL, NULL, NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_changes(db), ==, 1);
+	sqlite3_close(db);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	payload = list_tasks(&fixture, "{\"history\": true}", &reply);
+	g_log_set_always_fatal(fatal);
+
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		payload, "tasks")), ==, 1);
+	g_assert_cmpint(json_object_get_int_member(payload, "skipped"), ==, 1);
+	g_assert_cmpstr(json_array_get_string_element(
+		json_object_get_array_member(payload, "skipped_tasks"), 0), ==, bad);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * `fields` keeps the members named and no others, once each, leaves out
+ * the ones a task does not have, and refuses a name no task has.
+ */
+static void
+test_fields_choose_the_members(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	JsonObject *task;
+
+	daemon_setup(&fixture);
+	clawt_task_manager_create(fixture.daemon->tasks, "user", "watcher",
+	                          "work", NULL, NULL);
+
+	task = json_array_get_object_element(json_object_get_array_member(
+		list_tasks(&fixture, "{\"fields\": [\"id\", \"state\", \"id\", "
+		           "\"result\"]}", &reply), "tasks"), 0);
+	g_assert_cmpuint(json_object_get_size(task), ==, 2);
+	g_assert_true(json_object_has_member(task, "id"));
+	g_assert_true(json_object_has_member(task, "state"));
+
+	assert_list_refused(&fixture, "{\"fields\": [\"id\", \"colour\"]}",
+	                    "\"colour\"; the fields are: id, origin,");
+	assert_list_refused(&fixture, "{\"fields\": []}", "fields must be");
+	assert_list_refused(&fixture, "{\"fields\": \"id\"}", "fields must be");
+	assert_list_refused(&fixture, "{\"history\": true, \"fields\": [3]}",
+	                    "(not text)");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The names `fields` takes are the members the task object is built
+ * with.  Read out of the source, because most members are written only
+ * for a task that has one, and a task with every one of them would be a
+ * third list to forget.
+ */
+static void
+test_fields_are_the_task_object(void)
+{
+	g_autofree gchar *path = g_build_filename(
+		CLAWT_TEST_FIXTURES, "..", "..", "src", "core", "clawt-daemon.c",
+		NULL);
+	g_autoptr(GPtrArray) written = g_ptr_array_new_with_free_func(g_free);
+	const gchar * const *known = clawt_daemon_task_object_fields();
+	g_autofree gchar *source = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *p;
+	const gchar *end;
+	gint depth = 0;
+	guint i;
+
+	g_assert_true(g_file_get_contents(path, &source, NULL, &error));
+	g_assert_no_error(error);
+
+	p = strstr(source, "\nclawt_daemon_add_task_object(JsonBuilder");
+	g_assert_nonnull(p);
+	end = strstr(p, "\n}\n");
+	g_assert_nonnull(end);
+
+	for (; p < end; p++) {
+		static const gchar NAME[] = "json_builder_set_member_name(builder, \"";
+		const gchar *name;
+
+		if (g_str_has_prefix(p, "json_builder_begin_object("))
+			depth++;
+		else if (g_str_has_prefix(p, "json_builder_end_object("))
+			depth--;
+		else if (depth == 1 && g_str_has_prefix(p, "clawt_daemon_add_"))
+			g_error("a member is written by a helper this test does not "
+			        "read: %.60s", p);
+
+		if (depth != 1 || !g_str_has_prefix(p, NAME))
+			continue;
+
+		name = p + strlen(NAME);
+		{
+			g_autofree gchar *member = g_strndup(name, strcspn(name, "\""));
+
+			if (!g_ptr_array_find_with_equal_func(written, member,
+			                                      g_str_equal, NULL))
+				g_ptr_array_add(written, g_steal_pointer(&member));
+		}
+	}
+
+	for (i = 0; i < written->len; i++) {
+		g_test_message("written: %s",
+		               (const gchar *)g_ptr_array_index(written, i));
+		g_assert_true(g_strv_contains(known, g_ptr_array_index(written, i)));
+	}
+
+	g_assert_cmpuint(written->len, ==, g_strv_length((gchar **)known));
 }
 
 /*
@@ -7170,6 +7868,23 @@ main(
 	           store_setup, test_live_set_and_pruning, store_teardown);
 	g_test_add("/task-store/store/list", StoreFixture, NULL, store_setup,
 	           test_list_pages_and_filters, store_teardown);
+	g_test_add("/task-store/store/list-page-with-an-unreadable-row-is-not-short",
+	           StoreFixture, NULL, store_setup,
+	           test_list_page_with_an_unreadable_row_is_not_short,
+	           store_teardown);
+	g_test_add("/task-store/store/list-pages-through-a-shared-second",
+	           StoreFixture, NULL, store_setup,
+	           test_list_pages_through_a_shared_second, store_teardown);
+	g_test_add("/task-store/store/pages-filled-past-damage", StoreFixture,
+	           NULL, store_setup, test_pages_are_filled_past_damaged_rows,
+	           store_teardown);
+	g_test_add("/task-store/store/too-much-damage", StoreFixture, NULL,
+	           store_setup, test_a_badly_damaged_store_is_an_error,
+	           store_teardown);
+	g_test_add("/task-store/store/cursor-outlives-its-task", StoreFixture,
+	           NULL, store_setup, test_a_cursor_outlives_its_task,
+	           store_teardown);
+	g_test_add_func("/task-store/store/cursor-text", test_cursor_text);
 	g_test_add("/task-store/store/incidents", StoreFixture, NULL, store_setup,
 	           test_incidents_round_trip, store_teardown);
 
@@ -7212,6 +7927,18 @@ main(
 	g_test_add_func("/task-store/daemon/restart-resumed-turn",
 	                test_a_restart_decides_a_resumed_task_by_its_turn);
 	g_test_add_func("/task-store/daemon/ipc", test_the_ipc_surface);
+	g_test_add_func("/task-store/daemon/live-list-state-filter",
+	                test_the_live_list_returns_only_tasks_in_the_asked_state);
+	g_test_add_func("/task-store/daemon/list-filters",
+	                test_both_lists_take_every_filter);
+	g_test_add_func("/task-store/daemon/list-next",
+	                test_next_visits_every_task_over_the_wire);
+	g_test_add_func("/task-store/daemon/list-skipped",
+	                test_the_reply_names_what_was_skipped);
+	g_test_add_func("/task-store/daemon/list-fields",
+	                test_fields_choose_the_members);
+	g_test_add_func("/task-store/daemon/fields-are-the-task-object",
+	                test_fields_are_the_task_object);
 	g_test_add_func("/task-store/daemon/incidents",
 	                test_incidents_are_restored_without_a_second_report);
 	g_test_add_func("/task-store/daemon/no-store-no-promise",

@@ -1966,7 +1966,7 @@ everything below a task the caller started.  If a fan-out still does not
 appear there, the child was created without a parent:
 
 #+begin_src bash
-clawtilla task list --include-finished
+clawtilla task list          # those that finished in the last day included
 clawtilla agent restart <the agent that delegated>
 #+end_src
 

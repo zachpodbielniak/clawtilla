@@ -8,7 +8,7 @@
  *
  * Private: not in <clawtilla.h>, not scanned into the GIR.  Used by the
  * IPC server and the agent link, the two sockets a peer reaches before
- * it has proved anything.
+ * it has proved anything, and by the IPC client (VENTURE #926).
  *
  * g_data_input_stream_read_line_async() grows its buffer until it finds
  * a newline, doubling past any buffer size it was given, so a limit
@@ -32,6 +32,16 @@
 G_BEGIN_DECLS
 
 typedef struct _ClawtLineReader ClawtLineReader;
+
+/*
+ * CLAWT_LINE_READER_HEAD_BYTES:
+ *
+ * How much of a refused line's start is kept.  A frame says its version,
+ * kind and id before its payload, well inside this.
+ *
+ * Since: 0.99.0
+ */
+#define CLAWT_LINE_READER_HEAD_BYTES (512)
 
 /*
  * ClawtLineReaderResult:
@@ -112,6 +122,21 @@ ClawtLineReaderResult clawt_line_reader_next(ClawtLineReader  *self,
  * Since: 0.96.0
  */
 gsize clawt_line_reader_held(ClawtLineReader *self);
+
+/*
+ * clawt_line_reader_get_refused:
+ * @self: the reader
+ *
+ * How the last line answered with %CLAWT_LINE_READER_TOO_LONG began, at
+ * most %CLAWT_LINE_READER_HEAD_BYTES of it, so a caller can tell whose it
+ * was without the reader ever holding more than its limit.
+ *
+ * Returns: (transfer none) (nullable): the start of the line, until the
+ *   next refusal
+ *
+ * Since: 0.99.0
+ */
+const gchar *clawt_line_reader_get_refused(ClawtLineReader *self);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtLineReader, clawt_line_reader_free)
 

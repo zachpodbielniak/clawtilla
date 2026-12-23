@@ -1256,8 +1256,8 @@ query_task(
 ){
 	JsonObject *fact;
 	JsonArray *rows;
+	g_autofree gchar *cursor = NULL;
 	gint64 now_sec;
-	gint64 previous = 0;
 
 	if (self->task_store == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
@@ -1269,36 +1269,32 @@ query_task(
 	now_sec = clawt_condition_context_get_now(ctx) / G_USEC_PER_SEC;
 
 	/*
-	 * Pages of 100 until a short page, a cursor that does not move,
-	 * or CONDITION_TASK_CAP.  Each page waits for the store's own
-	 * thread (VENTURE #242), after every write queued before it; this
-	 * runs on a condition worker, never the main loop.
+	 * Pages of 100 until there is no next one, or CONDITION_TASK_CAP.
+	 * Each page waits for the store's own thread (VENTURE #242), after
+	 * every write queued before it; this runs on a condition worker,
+	 * never the main loop.
 	 */
 	while (json_array_get_length(rows) < CONDITION_TASK_CAP) {
 		ClawtTaskQuery query;
-		g_autoptr(GPtrArray) page = NULL;
+		g_autoptr(ClawtTaskPage) page = NULL;
 		guint i;
-		gint64 cursor;
 
 		memset(&query, 0, sizeof(query));
 		query.state = -1;
-		query.before = previous;
 		query.limit = CLAWT_TASK_STORE_PAGE;
-		page = clawt_task_store_list(self->task_store, &query, error);
+		if (cursor != NULL)
+			clawt_task_cursor_parse(cursor, &query.before,
+			                        &query.before_id);
+		page = clawt_task_store_list_page(self->task_store, &query, error);
 
 		if (page == NULL) {
 			json_array_unref(rows);
 			return NULL;
 		}
 
-		if (page->len == 0)
-			break;
-
-		cursor = previous;
-
-		for (i = 0; i < page->len &&
+		for (i = 0; i < page->tasks->len &&
 		     json_array_get_length(rows) < CONDITION_TASK_CAP; i++) {
-			ClawtTask *task = g_ptr_array_index(page, i);
+			ClawtTask *task = g_ptr_array_index(page->tasks, i);
 			g_autoptr(JsonObject) row = json_object_new();
 			JsonNode *node;
 			const gchar *assignee;
@@ -1326,16 +1322,13 @@ query_task(
 			node = json_node_new(JSON_NODE_OBJECT);
 			json_node_set_object(node, row);
 			json_array_add_element(rows, node);
-			cursor = created;
 		}
 
-		if (page->len < CLAWT_TASK_STORE_PAGE)
-			break;
+		g_free(cursor);
+		cursor = g_steal_pointer(&page->next);
 
-		if (cursor == previous)
+		if (cursor == NULL)
 			break;
-
-		previous = cursor;
 	}
 
 	fact = json_object_new();

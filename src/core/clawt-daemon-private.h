@@ -1307,6 +1307,13 @@ clawt_daemon_add_string_member(JsonBuilder *builder, const gchar *name,
 void
 clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task);
 
+/*
+ * Every member clawt_daemon_add_task_object() can write, NULL-terminated:
+ * what task.list's `fields` chooses from.
+ */
+const gchar * const *
+clawt_daemon_task_object_fields(void);
+
 const ClawtSchemaEntry *
 clawt_daemon_agent_setting_entry(const gchar *key);
 
@@ -5875,11 +5882,15 @@ const ClawtVentureOutboxState *
 clawt_daemon_read_ahead_get_outbox(ClawtDaemon *self, const gchar *task_id);
 
 /*
- * task.list's history query, from its payload, as the handler and the
- * read-ahead both build it.  FALSE when `state` is not a task state.
+ * task.list's filters, from its payload, for either list and as the
+ * handler and the read-ahead both build them.  The strings are the
+ * payload's.  FALSE, with @error saying what is wrong, when one is not
+ * something it can filter by: never ignored, because an ignored filter
+ * answers a different question and looks like an answer to this one.
  */
-gboolean clawt_daemon_task_history_query(JsonObject     *payload,
-                                         ClawtTaskQuery *query,
-                                         gint           *state);
+gboolean clawt_daemon_task_list_query(JsonObject      *payload,
+                                      gboolean         history,
+                                      ClawtTaskQuery  *query,
+                                      GError         **error);
 
 G_END_DECLS

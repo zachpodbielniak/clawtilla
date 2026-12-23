@@ -30,6 +30,20 @@ reads is scanned once (VENTURE #741, #766).  The IPC server answers an
 over-long frame with an error and closes the connection; the link answers
 =413= and skips the rest of the line.
 
+The cap holds in both directions (VENTURE #926).  The daemon never sends a
+frame over it: a reply that would be is replaced by an error to the same
+request, code ~CLAWT_ERROR_PROTOCOL~, naming its size, the limit and what to ask for
+instead (for ~task.list~, a smaller =--limit= or only the =--fields= needed),
+and an event or push that would be is dropped with a warning.  The library's
+client (=ClawtClient=) reads through the same bounded reader, and never waits
+for an answer it has already thrown away: a reply it cannot read, over the cap
+or not JSON, ends the request whose ~id~ is at the front of it at once, with
+~CLAWT_ERROR_PROTOCOL~; when the ~id~ cannot be read every outstanding request ends that
+way, since any of them may be the one it answered; an unreadable event ends no
+request and is reported as =ClawtClient::resync=.  The connection stays open in
+each case.  A request over the cap is refused before it is sent, naming its
+size.
+
 A network connection that has not proved who it is -- ~control.hello~ with
 a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
 most 64 may be waiting at once; past that the one that has waited longest
@@ -1453,7 +1467,18 @@ A client offers the choices by walking ~clawt_ack_check_model_count()~
 
 Tasks and incidents are kept in ~tasks.db~ across restarts (since 0.35.0; docs/tasks.org, "Tasks are kept, and survive a restart").
 
-~task.list~ with no options is the live set: every task that has not finished and those that finished in the last day, oldest first.  With ~history: true~ it is every task the store still holds, *newest* first, one page: ~limit~ (default 100, at most 1000), ~before~ (a Unix time; only tasks created before it -- pass the last task's ~created_at~ for the next page), ~state~ (a task state nickname; anything else is =INVALID_ARGUMENT=) and ~agent~ (the assignee).
+~task.list~ with no options is the live set: every task that has not finished and those that finished in the last day (not those, with ~all: false~).  With ~history: true~ it is every task the store still holds, one page of them.  Both are newest first and take the same options:
+- ~agent~: only tasks assigned to this agent.
+- ~origin~ (since 0.99.0): only tasks made by this one, an agent or ~user~.
+- ~state~: only tasks in this state, by nickname.
+- ~limit~: at most this many, 1 to 1000.  The history's default is 100; without it the live list is all of them.
+- ~before~: go on from here -- the ~next~ of the page before, a string (since 0.99.0).  A bare Unix time is taken too, as a number or as digits: only tasks created before it.  That is a bound and not a cursor.  Times are whole seconds, so paging by the last task's ~created_at~, as this page used to advise, loses the rest of a second that a page ended in (VENTURE #922).
+- ~fields~ (since 0.99.0): a list of members of the task object; each task then carries those, where it has them, and no others.  A name no task has is refused with the names there are.
+A value that is not of its kind is =INVALID_ARGUMENT= on either list.  Before 0.99.0 the live list ignored every option but ~agent~ and ~all~, so ~state: failed~ without ~history~ answered with every task (VENTURE #925).
+
+A page says where it stands (since 0.99.0):
+- ~next~: the ~before~ of the page after it.  Only when there is one, so its absence is the end; following it visits every task once, whatever is made or pruned meanwhile.
+- ~skipped~ (~history~ only): how many tasks that belong in this page the store could not read, and ~skipped_tasks~, their ids, when there are any.  They do not take a place: the page is filled from the tasks after them, so one shorter than ~limit~ is always the last (VENTURE #923).  The daemon's log has the reason for the first.  Past 1000 of them in one page the request fails instead, naming the ~before~ that goes on after them.  The live list is read from memory and cannot say what never got there; the log of the daemon's start does.
 
 Both forms answer:
 - ~since~ (since 0.29.0): when this daemon started, as a Unix time.  ~incident.list~ carries it too.
@@ -3658,8 +3683,9 @@ A malformed frame is answered with an error and the connection *stays
 open*.  A client that sent something malformed usually recovers, and
 dropping it would turn a message-level mistake into a session-level one.
 
-An oversized frame does close the connection: at that point the stream is
-no longer trustworthy.
+An oversized frame from a client does close the connection: at that point the
+stream is no longer trustworthy.  The other direction, a reply too large for
+the client, is under [[*Framing][Framing]] and closes nothing.
 
 ** Versioning
 

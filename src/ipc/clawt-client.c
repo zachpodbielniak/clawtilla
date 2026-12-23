@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-line-reader.h"
 #include "ipc/clawt-client.h"
 #include "ipc/clawt-ipc-proto.h"
 
@@ -22,6 +23,12 @@
  * against a daemon that is wedged, with no output and no clue why.
  */
 #define REQUEST_TIMEOUT_SECONDS 120
+
+/*
+ * How much is read from the socket at a time.  A syscall size, not a
+ * limit: the limit is CLAWT_IPC_MAX_FRAME_BYTES, on what accumulates.
+ */
+#define READ_CHUNK_BYTES (64 * 1024)
 
 /*
  * How long a frame may make no progress before the peer is given up on.
@@ -70,8 +77,21 @@ struct _ClawtClient {
 
     GIOStream        *stream;
     GSocketConnection *connection;
-    GDataInputStream *input;
+    GInputStream     *input;
     GOutputStream    *output;
+
+    /*
+     * What has arrived and is not yet a whole frame.
+     *
+     * A bounded reader, as the server's end has: with a GDataInputStream
+     * the whole of an over-long reply was accumulated, refused by
+     * clawt_ipc_frame_from_line() and dropped without a word, and its
+     * request sat out its timeout with the answer already read (VENTURE
+     * #926).  `line_source' is the turn on which the next line already
+     * held is looked for.
+     */
+    ClawtLineReader  *inbound;
+    GSource          *line_source;
 
     /*
      * Outgoing frames, written without blocking.
@@ -432,6 +452,22 @@ send_frame(ClawtClient *self, JsonNode *frame, GError **error)
 
     line = clawt_ipc_frame_to_line(frame);
     length = strlen(line);
+
+    /*
+     * Not sent when the daemon would refuse it: that refusal names no
+     * request, because the frame was never parsed, and it closes the
+     * connection -- which failed everything else waiting on it, with a
+     * reason that said nothing about size (VENTURE #926).
+     */
+    if (length - 1 > CLAWT_IPC_MAX_FRAME_BYTES) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "this %s request is %" G_GSIZE_FORMAT " bytes, over the "
+                    "%d byte (8 MiB) limit on one frame; send less at once",
+                    clawt_ipc_frame_get_kind(frame), length - 1,
+                    CLAWT_IPC_MAX_FRAME_BYTES);
+        wipe_line(line, length);
+        return FALSE;
+    }
 
     /*
      * Straight out when the socket will take it, which is nearly always:
@@ -860,6 +896,27 @@ complete_pending(ClawtClient *self, JsonNode *frame)
     }
 }
 
+/* Ends one request with an error, if it is still waiting. */
+static void
+fail_pending(ClawtClient *self, const gchar *id, gint code,
+             const gchar *reason)
+{
+    Pending *pending = g_hash_table_lookup(self->pending, id);
+
+    if (pending == NULL || pending->done)
+        return;
+
+    pending->done = TRUE;
+    pending->error = g_error_new_literal(CLAWT_ERROR, code, reason);
+
+    if (pending->task != NULL) {
+        g_autoptr(GTask) task = g_steal_pointer(&pending->task);
+
+        g_task_return_error(task, g_error_copy(pending->error));
+        g_hash_table_remove(self->pending, id);
+    }
+}
+
 /*
  * Fails everything still waiting when the connection goes.
  *
@@ -868,29 +925,32 @@ complete_pending(ClawtClient *self, JsonNode *frame)
  * something that is already known.
  */
 static void
-fail_all_pending(ClawtClient *self, const gchar *reason)
+fail_all_pending(ClawtClient *self, gint code, const gchar *reason)
 {
-    g_autoptr(GList) ids = g_hash_table_get_keys(self->pending);
-    GList *l;
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
 
-    for (l = ids; l != NULL; l = l->next) {
-        Pending *pending = g_hash_table_lookup(self->pending, l->data);
+    /* Copied: failing one can free its key, or let a caller ask again. */
+    g_hash_table_iter_init(&iter, self->pending);
+    while (g_hash_table_iter_next(&iter, &key, NULL))
+        g_ptr_array_add(ids, g_strdup(key));
 
-        if (pending == NULL || pending->done)
-            continue;
+    for (i = 0; i < ids->len; i++)
+        fail_pending(self, g_ptr_array_index(ids, i), code, reason);
+}
 
-        pending->done = TRUE;
-        pending->error = g_error_new_literal(CLAWT_ERROR,
-                                             CLAWT_ERROR_NOT_CONNECTED,
-                                             reason);
-
-        if (pending->task != NULL) {
-            g_autoptr(GTask) task = g_steal_pointer(&pending->task);
-
-            g_task_return_error(task, g_error_copy(pending->error));
-            g_hash_table_remove(self->pending, l->data);
-        }
+/* Stops looking for lines, and forgets what had arrived of one. */
+static void
+drop_inbound(ClawtClient *self)
+{
+    if (self->line_source != NULL) {
+        g_source_destroy(self->line_source);
+        g_clear_pointer(&self->line_source, g_source_unref);
     }
+
+    g_clear_pointer(&self->inbound, clawt_line_reader_free);
 }
 
 /*
@@ -907,12 +967,13 @@ handle_disconnect(ClawtClient *self, const gchar *reason)
         return;
 
     drop_writes(self);
+    drop_inbound(self);
     g_clear_object(&self->input);
     g_clear_object(&self->connection);
     g_clear_object(&self->stream);
     self->output = NULL;
 
-    fail_all_pending(self, reason);
+    fail_all_pending(self, CLAWT_ERROR_NOT_CONNECTED, reason);
 
     /*
      * Scheduled *before* the signal, not after.
@@ -1138,62 +1199,260 @@ try_reconnect(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+/*
+ * A string member of the frame that @head is the start of, found without
+ * parsing it: @head is the first few hundred bytes of a frame that was
+ * refused, so there is no whole object to parse.
+ *
+ * Only what comes before the payload is looked at.  A frame says its
+ * kind and id first (frame_new()), and a name found inside a payload
+ * would be somebody's text.
+ *
+ * Returns: (transfer full) (nullable): the value, or %NULL when it could
+ *   not be read for certain
+ */
+static gchar *
+head_member(const gchar *head, const gchar *name)
+{
+    const gchar *p = head;
+
+#define SKIP_SPACE(p) while (g_ascii_isspace(*(p))) (p)++
+
+    if (p == NULL)
+        return NULL;
+
+    SKIP_SPACE(p);
+    if (*p != '{')
+        return NULL;
+
+    do {
+        const gchar *key;
+        const gchar *value;
+        gsize key_length;
+
+        /* Past the '{', or the ',' of the member before. */
+        p++;
+        SKIP_SPACE(p);
+        if (*p != '"')
+            return NULL;
+
+        key = ++p;
+        p += strcspn(p, "\"\\");
+        if (*p != '"')
+            return NULL;
+        key_length = (gsize)(p - key);
+
+        p++;
+        SKIP_SPACE(p);
+        if (*p != ':')
+            return NULL;
+        p++;
+        SKIP_SPACE(p);
+
+        if (*p == '"') {
+            value = ++p;
+            p += strcspn(p, "\"\\");
+
+            /* Cut off, or escaped: neither is a kind or an id we send. */
+            if (*p != '"')
+                return NULL;
+
+            if (strlen(name) == key_length &&
+                strncmp(key, name, key_length) == 0)
+                return g_strndup(value, (gsize)(p - value));
+
+            p++;
+        } else if (*p == '{' || *p == '[') {
+            return NULL;
+        } else {
+            p += strcspn(p, ",}");
+        }
+
+        SKIP_SPACE(p);
+    } while (*p == ',');
+
+#undef SKIP_SPACE
+
+    return NULL;
+}
+
+/*
+ * A frame that arrived and cannot be read: over the limit, or not JSON.
+ *
+ * Whoever was waiting for it is told now.  When its id can be read that
+ * is one request.  When it cannot, any request outstanding may be the
+ * one it answered, and each would otherwise sit out its timeout for a
+ * reply that has already come and gone, so all of them are failed: an
+ * error for a request the daemon did carry out is recoverable, and a
+ * wait for nothing is what this exists to end.
+ *
+ * @head: how the frame began
+ * @why: what is wrong with it
+ */
 static void
-on_line_read(GObject *source, GAsyncResult *result, gpointer user_data)
+refuse_frame(ClawtClient *self, const gchar *head, const gchar *why)
+{
+    g_autofree gchar *kind = head_member(head, "kind");
+    g_autofree gchar *id = head_member(head, "id");
+    g_autofree gchar *reason = NULL;
+
+    if (id == NULL && (g_strcmp0(kind, "event") == 0 ||
+                       g_strcmp0(kind, "fed.push") == 0 ||
+                       g_strcmp0(kind, "view.call") == 0)) {
+        /* Nobody asked for it, so no request is waiting for it. */
+        g_warning("client: the daemon sent a %s frame that could not be "
+                  "read (%s)", kind, why);
+
+        /* But an event missed is a hole in the view, as after a gap. */
+        if (g_strcmp0(kind, "event") == 0)
+            g_signal_emit(self, signals[SIGNAL_RESYNC], 0);
+
+        return;
+    }
+
+    reason = g_strdup_printf("the daemon's reply%s%s could not be read: %s",
+                             kind != NULL ? " to " : "",
+                             kind != NULL ? kind : "", why);
+
+    if (id != NULL)
+        fail_pending(self, id, CLAWT_ERROR_PROTOCOL, reason);
+    else
+        fail_all_pending(self, CLAWT_ERROR_PROTOCOL, reason);
+}
+
+/* One whole line from the daemon. */
+static void
+dispatch_line(ClawtClient *self, const gchar *line)
+{
+    g_autoptr(JsonNode) frame = NULL;
+    g_autoptr(GError) error = NULL;
+
+    frame = clawt_ipc_frame_from_line(line, &error);
+
+    if (frame == NULL) {
+        refuse_frame(self, line, error->message);
+        return;
+    }
+
+    if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "event") == 0)
+        dispatch_event(self, frame);
+    else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "fed.push") == 0)
+        g_signal_emit(self, signals[SIGNAL_PUSH], 0,
+                      clawt_ipc_frame_get_payload(frame));
+    /*
+     * The daemon asking this client to run a remote-view call on the
+     * operator's machine.  It is not a reply, so it must not reach
+     * complete_pending(), which drops a frame whose id it does not
+     * know -- the call would vanish and the agent wait for its
+     * timeout.  The answer goes back as a request (`view.result`).
+     */
+    else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "view.call") == 0)
+        g_signal_emit(self, signals[SIGNAL_VIEW_CALL], 0,
+                      clawt_ipc_frame_get_payload(frame));
+    else
+        complete_pending(self, frame);
+}
+
+static void next_line(ClawtClient *self);
+
+static gboolean
+on_line_turn(gpointer user_data)
+{
+    ClawtClient *self = user_data;
+
+    g_clear_pointer(&self->line_source, g_source_unref);
+    next_line(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Takes the next line out of what has arrived, or reads more when there
+ * is no whole one.
+ *
+ * One line a turn, and the next turn arranged before this line is
+ * dispatched, not after.  Whatever runs below may issue a request of its
+ * own and wait for the answer -- a client refreshing its view when an
+ * event arrives does exactly that -- and with nothing arranged there was
+ * nothing to read the reply: the nested request sat there until it timed
+ * out, taking the outer one with it.  The same holds for a line already
+ * held behind this one, which is why that is not a loop here.
+ */
+static void
+next_line(ClawtClient *self)
+{
+    g_autofree gchar *line = NULL;
+    gsize length = 0;
+    ClawtLineReaderResult found;
+
+    if (self->inbound == NULL)
+        return;
+
+    found = clawt_line_reader_next(self->inbound, &line, &length);
+
+    if (found == CLAWT_LINE_READER_MORE) {
+        read_next(self);
+        return;
+    }
+
+    /*
+     * Nothing behind this line: straight back to reading.  Otherwise a
+     * turn of this client's own context, as every source here, at the
+     * priority of the read it stands in for.  It holds a reference, for
+     * the reason a read does.
+     */
+    if (clawt_line_reader_held(self->inbound) == 0) {
+        read_next(self);
+    } else {
+        self->line_source = g_idle_source_new();
+        g_source_set_priority(self->line_source, G_PRIORITY_DEFAULT);
+        g_source_set_callback(self->line_source, on_line_turn,
+                              g_object_ref(self), g_object_unref);
+        g_source_attach(self->line_source, self->context);
+    }
+
+    if (found == CLAWT_LINE_READER_TOO_LONG) {
+        g_autofree gchar *head = g_strdup(
+            clawt_line_reader_get_refused(self->inbound));
+        g_autofree gchar *why = g_strdup_printf(
+            "it is over the %d byte (8 MiB) limit on one frame; ask for "
+            "less at once, with a smaller limit or fewer fields",
+            CLAWT_IPC_MAX_FRAME_BYTES);
+
+        refuse_frame(self, head, why);
+        return;
+    }
+
+    /* A blank line is a keepalive, not a malformed frame. */
+    if (length > 0)
+        dispatch_line(self, line);
+}
+
+static void
+on_bytes_read(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(ClawtClient) self = user_data;
-    g_autofree gchar *line = NULL;
-    g_autoptr(JsonNode) frame = NULL;
+    g_autoptr(GBytes) bytes = NULL;
 
-    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
-                                                result, NULL, NULL);
+    bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result,
+                                             NULL);
 
     /*
      * A read from a connection already let go of: dropped for a stalled
      * write, or closed by the caller.  It is not this connection's
      * hang-up, and acting on it could tear down a newer one.
      */
-    if (G_DATA_INPUT_STREAM(source) != self->input)
+    if (G_INPUT_STREAM(source) != self->input)
         return;
 
-    if (line == NULL) {
+    if (bytes == NULL || g_bytes_get_size(bytes) == 0) {
         handle_disconnect(self, "the daemon closed the connection");
         return;
     }
 
-    /*
-     * Re-armed before anything is dispatched, not after.
-     *
-     * Whatever runs below may issue a request of its own and wait for the
-     * answer -- a client refreshing its view when an event arrives does
-     * exactly that.  With the re-arm at the end of this function there
-     * was no outstanding read while that happened, so nothing could read
-     * the reply and the nested request sat there until it timed out,
-     * taking the outer one with it.
-     */
-    read_next(self);
-
-    frame = clawt_ipc_frame_from_line(line, NULL);
-
-    if (frame != NULL) {
-        if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "event") == 0)
-            dispatch_event(self, frame);
-        else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "fed.push") == 0)
-            g_signal_emit(self, signals[SIGNAL_PUSH], 0,
-                          clawt_ipc_frame_get_payload(frame));
-        /*
-         * The daemon asking this client to run a remote-view call on the
-         * operator's machine.  It is not a reply, so it must not reach
-         * complete_pending(), which drops a frame whose id it does not
-         * know -- the call would vanish and the agent wait for its
-         * timeout.  The answer goes back as a request (`view.result`).
-         */
-        else if (g_strcmp0(clawt_ipc_frame_get_kind(frame), "view.call") == 0)
-            g_signal_emit(self, signals[SIGNAL_VIEW_CALL], 0,
-                          clawt_ipc_frame_get_payload(frame));
-        else
-            complete_pending(self, frame);
-    }
+    clawt_line_reader_append(self->inbound, g_bytes_get_data(bytes, NULL),
+                             g_bytes_get_size(bytes));
+    next_line(self);
 }
 
 static void
@@ -1205,29 +1464,32 @@ read_next(ClawtClient *self)
     /*
      * Armed on the client's *own* context, always.
      *
-     * g_data_input_stream_read_line_async() attaches to whatever is
-     * thread-default at the moment it is called, and dispatching a source
-     * pushes nothing -- so a reconnect, which happens from a timeout
-     * callback, armed the reader on the *global* default instead.  The
-     * socket then belonged to a loop nobody was running: the client
-     * reconnected, said hello, and never received another line.  That is
-     * the same failure the reconnect timer had, one function along, and
-     * it is invisible in a client whose context happens to be the
-     * default -- which is both graphical clients and neither embedded
-     * one.
+     * An async read attaches to whatever is thread-default at the moment
+     * it is called, and dispatching a source pushes nothing -- so a
+     * reconnect, which happens from a timeout callback, armed the reader
+     * on the *global* default instead.  The socket then belonged to a
+     * loop nobody was running: the client reconnected, said hello, and
+     * never received another line.  That is the same failure the
+     * reconnect timer had, one function along, and it is invisible in a
+     * client whose context happens to be the default -- which is both
+     * graphical clients and neither embedded one.
      *
-     * A reference for the life of the read.  There is always exactly one
-     * outstanding -- every completion re-arms -- so dropping the last
-     * reference to a connected client left GIO holding a pointer to a
-     * freed object, and the next line to arrive read it.  The server's
-     * Client is reference counted for the same reason.
+     * A reference for the life of the read.  A connected client always
+     * has a read or a line turn outstanding, so dropping the last
+     * reference to one left GIO holding a pointer to a freed object, and
+     * the next line to arrive read it.  The server's Client is reference
+     * counted for the same reason.
+     *
+     * Into bytes of the read's own rather than a buffer in this object:
+     * a cancelled read may still be writing when the next connection's
+     * begins.
      */
     if (self->context != NULL)
         g_main_context_push_thread_default(self->context);
 
-    g_data_input_stream_read_line_async(self->input, G_PRIORITY_DEFAULT,
-                                        self->io_cancel, on_line_read,
-                                        g_object_ref(self));
+    g_input_stream_read_bytes_async(self->input, READ_CHUNK_BYTES,
+                                    G_PRIORITY_DEFAULT, self->io_cancel,
+                                    on_bytes_read, g_object_ref(self));
 
     if (self->context != NULL)
         g_main_context_pop_thread_default(self->context);
@@ -1482,10 +1744,8 @@ adopt_connection(ClawtClient *self, GSocketConnection *connection)
 {
     self->stream = G_IO_STREAM(g_object_ref(connection));
     self->connection = g_object_ref(connection);
-    self->input = g_data_input_stream_new(
-        g_io_stream_get_input_stream(self->stream));
-    g_data_input_stream_set_newline_type(self->input,
-                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    self->input = g_object_ref(g_io_stream_get_input_stream(self->stream));
+    self->inbound = clawt_line_reader_new(CLAWT_IPC_MAX_FRAME_BYTES);
     self->output = g_io_stream_get_output_stream(self->stream);
     self->io_cancel = g_cancellable_new();
 
@@ -1862,6 +2122,7 @@ clawt_client_disconnect(ClawtClient *self)
     drop_writes(self);
     g_io_stream_close(self->stream, NULL, NULL);
 
+    drop_inbound(self);
     g_clear_object(&self->input);
     g_clear_object(&self->connection);
     g_clear_object(&self->stream);
@@ -1873,7 +2134,8 @@ clawt_client_disconnect(ClawtClient *self)
      * never stops -- and a synchronous one sat out its full two-minute
      * timeout before reporting the wrong reason.
      */
-    fail_all_pending(self, "the connection was closed");
+    fail_all_pending(self, CLAWT_ERROR_NOT_CONNECTED,
+                     "the connection was closed");
 }
 
 /* ── Requests ────────────────────────────────────────────────────── */
@@ -2510,6 +2772,9 @@ clawt_client_class_init(ClawtClientClass *klass)
      * most, and until now the only thing that happened was a warning in
      * the journal: the window went on showing state from before the
      * outage indefinitely, with nothing to say so.
+     *
+     * It is emitted too for an event that arrived and could not be read
+     * (since 0.99.0): the same hole, one event wide.
      *
      * A client answering this re-reads whatever it holds rather than
      * waiting for events that are not coming.
