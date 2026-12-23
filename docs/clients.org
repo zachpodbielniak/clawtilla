@@ -2349,7 +2349,7 @@ What it has:
 
 The routine page of a conditional routine, ~/routines/<id>/history~, is the ~routine.history~ table, newest check first: when, result, whether it woke the agent, why not (~expired~, ~locked~, ~once~, ~cap~, ~cooldown~, ~edge~) and each check's leaves.
 
-Commands, regexes, URLs, paths and a check's output are untrusted text.  Text goes into the page as text content and into attributes through the node setters, quoted, with ~"~ and ~&~ escaped; ~<~ and ~>~ inside a quoted value are inert.  Nothing of the kind is placed in a script, and there is no script.  The POST is behind the same-origin middleware in ~clients/web/main.c~ like every other write (~clawt_web_write_is_cross_site()~), which is the web client's CSRF protection; the forms carry no token.  ~tests/test-web-routines-conditional.c~ posts a hostile command, regex, code, description and output through the form, Test now and the history and asserts none of it becomes markup.
+Commands, regexes, URLs, paths and a check's output are untrusted text.  Text goes into the page as text content and into attributes through the node setters, quoted, with ~"~ and ~&~ escaped; ~<~ and ~>~ inside a quoted value are inert.  Nothing of the kind is placed in a script, and there is no script.  The POST is behind the gate in ~clients/web/web-guard.c~ like every other write (~clawt_web_write_is_cross_site()~), which is the web client's CSRF protection; the forms carry no token.  ~tests/test-web-routines-conditional.c~ posts a hostile command, regex, code, description and output through the form, Test now and the history and asserts none of it becomes markup.
 
 ~routine.test~ and ~routine.history~ are the same IPC verbs the CLI and the MCP tools use (see [[file:ipc-protocol.org][ipc-protocol.org]]); the web client adds no verb.
 
@@ -4048,6 +4048,7 @@ missing is the opposite of what anybody would want.
 |-------------------+----------------------------------------------------|
 | ~-b/--bind ADDR~  | replaces the defaults; repeatable                  |
 | ~--no-tailscale~  | this machine only                                  |
+| ~--allow-host NAME~ | another name it is reached by, such as a reverse proxy's; repeatable |
 | ~-p/--port PORT~  | default 8790                                       |
 | ~-s/--socket PATH~ | which daemon to talk to                           |
 | ~-V/--version~, ~--license~ | print and exit                           |
@@ -4061,7 +4062,11 @@ address, which clawtilla chose rather than the person, is a warning.
 
 Anything that can reach a listed address drives the whole fleet.  On a
 tailnet that is bounded by WireGuard; anywhere else, put it behind
-something that can require one.  It says so on startup, and names every
+something that can require one.  It answers only to its own names -- an IP
+address, =localhost=, this machine's host name and its tailnet name, and
+each ~--allow-host~ -- and refuses the rest with a 403, and no other site
+may frame its pages ([[file:web-client.org::#names][The names it answers to]]).
+It says so on startup, and names every
 address it actually bound rather than the ones it was asked for -- a
 convenience address whose bind failed is exactly the interesting case.
 

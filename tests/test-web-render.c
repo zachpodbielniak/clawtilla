@@ -25,6 +25,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "../clients/web/web-guard.c"
 #include "../clients/web/web-ui.c"
 #include "../clients/web/web-style.c"
 /* A matching hostile name is escaped, its URL remains an attribute, and

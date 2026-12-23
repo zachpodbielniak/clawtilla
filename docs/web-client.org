@@ -76,6 +76,31 @@ started anyway is running somewhere nobody knows about.  The tailnet
 address -- which clawtilla chose, not the person -- is a warning, and the
 loopback still comes up.
 
+*** The names it answers to
+:PROPERTIES:
+:CUSTOM_ID: names
+:END:
+
+A request says which name it was sent to, and this client answers only when that name is its own. Anything else gets a 403, a read as much as a write. A name belongs to whoever registered it, who may point it at any address, this machine's included, so a page is not ours because its address and its form agree; it is ours because the name is.
+
+| Name | Why |
+|---+---|
+| any IP address | nobody else can point one anywhere |
+| =localhost= and names under it | always this machine |
+| this machine's host name, bare or in full | its own |
+| =NAME.local= and =NAME.TAILNET.ts.net= | the same name over mDNS and on the tailnet |
+| each ~--allow-host NAME~ | because somebody said so |
+
+A name from =/etc/hosts=, a DNS record of your own or a reverse proxy that passes the browser's ~Host~ on is added on the command line:
+
+#+begin_src bash
+clawtilla-web --allow-host fleet.example.org
+#+end_src
+
+The port is not compared, since a proxy or a tunnel changes it. The flag repeats. A proxy that rewrites ~Host~ to the address it forwards to needs nothing here, though browsers' posts are then judged by ~Sec-Fetch-Site~ alone.
+
+No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. The gate is ~clients/web/web-guard.c~, installed before every route.
+
 *** What it reports is what it bound
 
 The startup banner is built from the addresses the server is actually
@@ -92,7 +117,9 @@ something that can require a login.
 There is deliberately no password flag: a password on the command line is
 in the shell history and in the process table, and a real login for this
 would need session handling, storage and a reset path -- which is a
-reverse proxy's job, done properly, rather than ours done badly.
+reverse proxy's job, done properly, rather than ours done badly.  Such a
+proxy usually passes on the name the browser asked for, which has to be
+named here with ~--allow-host~ ([[#names][The names it answers to]]).
 
 ** The views
 
