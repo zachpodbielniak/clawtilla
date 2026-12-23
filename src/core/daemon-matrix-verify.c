@@ -1866,6 +1866,16 @@ clawt_daemon_matrix_verify_owns(const gchar *decision_id)
 	       g_str_has_prefix(decision_id, CLAWT_MATRIX_VERIFY_DECISION_PREFIX);
 }
 
+const gchar *
+clawt_daemon_matrix_verify_agent(ClawtDaemon *self, const gchar *decision_id)
+{
+	struct _ClawtMatrixVerify *state = self->matrix_verify;
+	VerifyCard *card = (state != NULL && decision_id != NULL)
+		? g_hash_table_lookup(state->cards, decision_id) : NULL;
+
+	return card != NULL ? card->agent_id : NULL;
+}
+
 static gint
 compare_cards(gconstpointer a, gconstpointer b)
 {

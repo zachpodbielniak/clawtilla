@@ -5154,7 +5154,10 @@ clawt_daemon_federation_hold_settle(
             answer = json_object_new();
             json_object_set_string_member(answer, "task", obj_str(held, "id"));
             json_object_set_string_member(answer, "state", "declined");
-            json_object_set_string_member(answer, "detail", "this fleet's operator declined it");
+            json_object_set_string_member(answer, "detail",
+                clawt_daemon_cli_agent() != NULL
+                    ? "this fleet declined it"
+                    : "this fleet's operator declined it");
         }
         body = object_text(answer);
         {

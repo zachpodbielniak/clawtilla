@@ -1652,6 +1652,7 @@ clawt_daemon_handle_wait(
 	if (g_strcmp0(kind, "wait.cancel") == 0) {
 		const gchar *id = clawt_ipc_payload_string(payload, "wait");
 		g_autoptr(GError) error = NULL;
+		ClawtWait *theirs;
 
 		if (self->waits == NULL)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
@@ -1663,10 +1664,16 @@ clawt_daemon_handle_wait(
 			                           "cancelling needs a wait");
 
 		/*
-		 * As the operator: any agent's wait, and the agent is told,
-		 * because it would otherwise go on believing it was waiting.
+		 * Any agent's wait, and the agent is told by whom, because it
+		 * would otherwise go on believing it was waiting.  One that
+		 * cancels its own from its shell knows already.
 		 */
-		if (!clawt_wait_manager_cancel(self->waits, id, NULL,
+		theirs = clawt_wait_manager_get(self->waits, id);
+		if (!clawt_wait_manager_cancel(self->waits, id,
+		                               theirs != NULL &&
+		                               g_strcmp0(theirs->agent_id,
+		                                         clawt_daemon_cli_agent()) == 0
+		                                   ? clawt_daemon_cli_agent() : NULL,
 		                               g_get_real_time(), &error))
 			return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
 			                           error->message);

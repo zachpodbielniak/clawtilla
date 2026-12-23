@@ -13744,8 +13744,9 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
 	fallback = clawt_preamble_escape(clawt_decision_get_default(decision));
 
     /*
-     * Answered by the delegator it was routed to: the answer is the
-     * delegator's words, so it is escaped as theirs, attributed to
+     * Answered by an agent -- the delegator it was routed to, or one
+     * with the CLI in its shell (VENTURE #977): the answer is that
+     * agent's words, so it is escaped as theirs, attributed to
      * them, and sent by the system into the conversation the work is
      * in -- the task's own room when it has one, else the room the two
      * share -- rather than as the operator, who did not say it.
@@ -13779,14 +13780,15 @@ clawt_daemon_deliver_decision_answer(ClawtDaemon *self,
          * task had settled.
          */
         body = g_strdup_printf(
-            "[clawtilla] Your decision was answered by '%s', who delegated "
-            "this work to you.\n\n"
+            "[clawtilla] Your decision was answered by '%s'%s.\n\n"
             "You asked: %s\n"
             "The answer is: %s\n\n"
             "This replaces the default you said you would take (%s). If you "
             "have already acted on that default, say so rather than silently "
             "redoing the work. %s",
-            by, question != NULL ? question : "",
+            by, g_strcmp0(clawt_decision_get_routed_to(decision), by) == 0
+                ? ", who delegated this work to you" : "",
+            question != NULL ? question : "",
             answer != NULL ? answer : "",
             fallback != NULL ? fallback : "none stated",
             (task != NULL &&
@@ -15883,6 +15885,7 @@ clawt_daemon_exec_job_free(ExecJob *job)
     g_clear_object(&job->daemon);
     g_free(job->agent_id);
     g_free(job->command);
+    g_free(job->by);
     g_free(job);
 }
 
@@ -15921,7 +15924,7 @@ clawt_daemon_on_ipc_exec_finished(GObject *source, GAsyncResult *result,
          * Who ran it: a client, not the agent's own turn -- so the
          * provenance ledger puts it in no turn (VENTURE #149).
          */
-        clawt_event_set_detail(event, "by", "user");
+        clawt_event_set_detail(event, "by", job->by);
         clawt_event_bus_publish(job->daemon->bus, event);
         clawt_event_free(event);
     }

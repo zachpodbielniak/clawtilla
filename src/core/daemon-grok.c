@@ -5857,6 +5857,7 @@ typedef struct {
     gchar    *job;
     gboolean  open_only;
     guint     limit;
+    gchar    *reason;        /* grok.remove: who cancelled it, in words */
     gchar    *key_path;      /* grok.mcp_key: where the digest goes */
 
     /* grok.setup (VENTURE #349) */
@@ -5890,6 +5891,7 @@ grok_ask_free(gpointer data)
 
     grok_unref(ask->grok);
     g_free(ask->kind);
+    g_free(ask->reason);
     g_free(ask->bot);
     g_free(ask->agent);
     g_free(ask->job);
@@ -6051,7 +6053,7 @@ ask_remove(Grok *self, GrokAsk *ask, GrokAsked *asked)
             clawt_grok_job_get_state(asked->removed)))
         asked->cancelled = clawt_grok_store_settle(
             self->store, ask->job, CLAWT_GROK_JOB_EXPIRED,
-            "cancelled by the operator", g_get_real_time(), NULL);
+            ask->reason, g_get_real_time(), NULL);
 
     if (g_atomic_int_compare_and_exchange(&fail_next_remove, 1, 0) ||
         !clawt_grok_store_remove(self->store, ask->job))
@@ -6675,6 +6677,7 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
         const gchar *agent = clawt_ipc_payload_string(payload, "agent");
         GrokIpc *ipc;
         gboolean waited;
+        gint depth = 1;
 
         if (agent == NULL || clawt_config_get_agent(self->config, agent) == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -6688,9 +6691,15 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
         /*
          * The answer comes back to the agent's conversation with its
          * operator, at the first hop: this is the operator handing work
-         * out on the agent's behalf.
+         * out on the agent's behalf.  Sent from an agent's shell it is
+         * that agent's, a hop deeper than the turn it is in, as
+         * clawtilla_grok_dispatch would send it.
          */
-        clawt_daemon_grok_send(self, agent, NULL, NULL, 1,
+        if (clawt_daemon_cli_agent() != NULL)
+            depth = 1 + clawt_agent_get_hop_depth(clawt_agent_manager_get(
+                self->agents, clawt_daemon_cli_agent()));
+
+        clawt_daemon_grok_send(self, agent, NULL, NULL, depth,
                                clawt_ipc_payload_string(payload, "bot"),
                                clawt_ipc_payload_string(payload,
                                                         "instructions"),
@@ -6721,6 +6730,9 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
         ask = g_new0(GrokAsk, 1);
         ask->kind = g_strdup(kind);
         ask->job = g_strdup(id);
+        ask->reason = g_strdup_printf("cancelled by %s",
+            clawt_daemon_cli_agent() != NULL ? clawt_daemon_cli_agent()
+                                             : "the operator");
 
         return grok_ask(self, request, ask);
     }

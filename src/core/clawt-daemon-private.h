@@ -1262,6 +1262,7 @@ typedef struct {
     ClawtComputer   *computer;   /* reffed: the agent may stop meanwhile */
     gchar           *agent_id;
     gchar           *command;
+    gchar           *by;         /* clawt_daemon_request_actor() */
 } ExecJob;
 
 typedef struct {
@@ -2438,6 +2439,65 @@ guint clawt_daemon_trigger_deliver(ClawtDaemon        *self,
 void clawt_daemon_venture_start(ClawtDaemon *self);
 void clawt_daemon_venture_stop(ClawtDaemon *self);
 void clawt_daemon_venture_sync(ClawtDaemon *self);
+
+/*
+ * Who is making the request being answered (daemon-task.c): the one rule
+ * for every verb that says who acted (VENTURE #919, #977).
+ *
+ * An agent's process has CLAWTILLA_AGENT_ID and a client run there puts
+ * it on the frame, so what an agent does with the CLI is the agent's.
+ * It is a name and never a credential: honouring it may only narrow what
+ * the request can do, because leaving it out is all it takes to be taken
+ * for the operator.
+ *
+ * _request_actor() is the agent or "user"; _cli_agent() the agent, only
+ * when it is a CLI in its shell, else %NULL; _request_actor_name() is for
+ * a sentence; _cli_room() is the conversation that shell belongs to.
+ */
+const gchar *clawt_daemon_request_actor(void);
+const gchar *clawt_daemon_cli_agent(void);
+const gchar *clawt_daemon_request_actor_name(void);
+const gchar *clawt_daemon_cli_room(JsonNode *request);
+
+/* Why the CLI in an agent's shell may not settle this decision, or %NULL. */
+gchar *clawt_daemon_decision_refusal(ClawtDaemon *self, const gchar *id,
+                                     gboolean answering);
+
+/*
+ * The answer to a verb done with a tool: @said is the tool's own text.
+ * It may run long after the request, so who asked is @agent_id --
+ * clawt_daemon_cli_agent() is only true while a request is handled.
+ */
+typedef JsonNode *(*ClawtDaemonToolFunc)(ClawtDaemon *self,
+                                         JsonNode    *request,
+                                         const gchar *agent_id,
+                                         gboolean     refused,
+                                         const gchar *said,
+                                         gpointer     data);
+
+/*
+ * clawt_daemon_run_cli_tool:
+ * @self: the daemon
+ * @request: the CLI's request
+ * @agent_id: the agent whose shell it came from
+ * @tool: the tool that does what the verb does
+ * @arguments: (transfer full): its arguments
+ * @func: makes the verb's answer; called exactly once
+ * @data: for @func
+ *
+ * Does a verb the way the agent's own tool does it, so that its shell is
+ * no way round a permission, an action rule or a limit its tools have.
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL when it
+ *   comes later -- a rule that asks a person, a checkout
+ */
+JsonNode *clawt_daemon_run_cli_tool(ClawtDaemon         *self,
+                                    JsonNode            *request,
+                                    const gchar         *agent_id,
+                                    const gchar         *tool,
+                                    JsonObject          *arguments,
+                                    ClawtDaemonToolFunc  func,
+                                    gpointer             data);
 
 /* A comment kept on a task and said to its assignee (daemon-task.c). */
 gint64   clawt_daemon_task_comment(ClawtDaemon *self, const gchar *task_id,
@@ -4238,6 +4298,9 @@ gchar *clawt_daemon_tasks_review(ClawtDaemon  *self,
                                  gboolean      accept,
                                  const gchar  *notes,
                                  GError      **error);
+/* Whether @decision_id is a review put to the operator. */
+gboolean clawt_daemon_review_owns(const gchar *decision_id);
+
 gboolean clawt_daemon_review_settle(ClawtDaemon   *self,
                                     ClawtDecision *decision,
                                     const gchar   *how);
@@ -4280,6 +4343,9 @@ gboolean clawt_daemon_best_of_describe_settle(ClawtDaemon *self,
                                               ClawtTask   *task,
                                               gint         state,
                                               GString     *body);
+/* Whether @decision_id is a best-of pick put to the operator. */
+gboolean clawt_daemon_best_of_owns(const gchar *decision_id);
+
 gboolean clawt_daemon_best_of_settle(ClawtDaemon   *self,
                                      ClawtDecision *decision,
                                      const gchar   *how);

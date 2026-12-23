@@ -129,6 +129,29 @@ ClawtDecision *clawt_decision_store_answer_as(ClawtDecisionStore *self,
                                               GError            **error);
 
 /**
+ * clawt_decision_store_answer_from:
+ * @self: a #ClawtDecisionStore
+ * @id: which decision
+ * @answer: what was answered
+ * @via: (nullable): the surface, as for clawt_decision_store_answer_via()
+ * @who: (nullable): the agent that answered, as for
+ *   clawt_decision_store_answer_as(); %NULL is the operator
+ * @error: (out) (optional): return location for a #GError
+ *
+ * An answer with both: one an agent gave with the command line in its
+ * own shell.
+ *
+ * Returns: (transfer full) (nullable): the settled decision
+ * Since: 0.99.1
+ */
+ClawtDecision *clawt_decision_store_answer_from(ClawtDecisionStore *self,
+                                                const gchar        *id,
+                                                const gchar        *answer,
+                                                const gchar        *via,
+                                                const gchar        *who,
+                                                GError            **error);
+
+/**
  * clawt_decision_store_answer_via:
  * @self: a #ClawtDecisionStore
  * @id: which one

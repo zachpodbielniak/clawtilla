@@ -110,6 +110,7 @@ tell_the_agent(
 	const gchar        *note
 ){
 	g_autofree gchar *body = NULL;
+	g_autofree gchar *said = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *agent = clawt_skill_proposal_get_agent(proposal);
 	const gchar *name = clawt_skill_proposal_get_name(proposal);
@@ -125,8 +126,8 @@ tell_the_agent(
 			: "was approved and is enabled; an agent has it once it is assigned";
 		break;
 	case CLAWT_SKILL_PROPOSAL_EDITED:
-		outcome = "was edited by the operator and then approved -- read it "
-		          "with clawtilla_skill_read if you have it, since it is not "
+		outcome = "was edited and then approved -- read it with "
+		          "clawtilla_skill_read if you have it, since it is not "
 		          "exactly what you wrote";
 		break;
 	case CLAWT_SKILL_PROPOSAL_REJECTED:
@@ -138,10 +139,25 @@ tell_the_agent(
 		return;
 	}
 
-	body = g_strdup_printf("[clawtilla] Your skill proposal for '%s' %s.%s%s%s",
+	/*
+	 * The operator's words go as they wrote them.  Another agent's, given
+	 * with the CLI in its shell, are named and escaped: this is sent as
+	 * the operator, whose messages the router does not escape.
+	 */
+	if (note != NULL && *note != '\0') {
+		g_autofree gchar *words = clawt_daemon_cli_agent() != NULL
+			? clawt_preamble_escape(note) : g_strdup(note);
+
+		said = g_strdup_printf("\n\n%s said: %s",
+		                       clawt_daemon_request_actor_name(), words);
+	}
+
+	body = g_strdup_printf("[clawtilla] Your skill proposal for '%s' %s%s%s.%s%s",
 	                       name, outcome,
-	                       (note != NULL && *note != '\0') ? "\n\nThe operator said: " : "",
-	                       (note != NULL && *note != '\0') ? note : "",
+	                       clawt_daemon_cli_agent() != NULL ? ", by " : "",
+	                       clawt_daemon_cli_agent() != NULL
+	                           ? clawt_daemon_cli_agent() : "",
+	                       said != NULL ? said : "",
 	                       clawt_skill_proposal_get_state(proposal) ==
 	                           CLAWT_SKILL_PROPOSAL_REJECTED
 	                           ? "\n\nDo not propose it again unchanged." : "");
@@ -173,10 +189,10 @@ settle_decision(
 		g_autoptr(ClawtDecision) settled = NULL;
 		g_autoptr(GError) error = NULL;
 
-		settled = clawt_decision_store_answer(
+		settled = clawt_decision_store_answer_from(
 			self->decisions, id,
 			clawt_skill_proposal_state_to_string(clawt_skill_proposal_get_state(proposal)),
-			&error);
+			NULL, clawt_daemon_cli_agent(), &error);
 
 		if (settled == NULL) {
 			g_warning("skill proposals: %s was settled and its decision could not be "
@@ -567,6 +583,16 @@ clawt_daemon_handle_skill_proposal(
 		                       g_strcmp0(action, "edit") != 0))
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 			                           "action is approve, reject or edit");
+
+		/* An agent may take its own proposal back, never approve it. */
+		if (id != NULL) {
+			g_autofree gchar *refusal = clawt_daemon_decision_refusal(
+				self, id, g_strcmp0(action, "reject") != 0);
+
+			if (refusal != NULL)
+				return clawt_ipc_error_new(
+					request, CLAWT_ERROR_PERMISSION_DENIED, refusal);
+		}
 
 		settled = clawt_daemon_skill_proposal_settle(
 			self, id, action,

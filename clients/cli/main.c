@@ -2905,7 +2905,10 @@ cmd_send(int argc, char *argv[])
          * "nobody was queued", which is both wrong and the opposite of
          * reassuring.
          */
-        if (steered)
+        if (json_object_has_member(payload, "said"))
+            /* Sent as the agent whose shell this is, in its tool's words. */
+            g_print("%s\n", member_or(payload, "said", "Sent."));
+        else if (steered)
             g_print("Held: %s is mid-turn. It will be sent when this turn "
                     "ends, and is not in the transcript until then.\n",
                     argv[2]);

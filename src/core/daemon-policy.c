@@ -352,12 +352,15 @@ clawt_daemon_policy_settle(ClawtDaemon *self, ClawtDecision *decision, const gch
             message = g_strdup("Nobody answered in time, so it was not done. Do not "
                                "retry it; say what you needed in your reply instead.");
         else if (g_strcmp0(how, "dismissed") == 0)
-            message = g_strdup("The operator dismissed the request, so it was not done.");
+            message = g_strdup_printf("%s dismissed the request, so it was not done.",
+                                      clawt_daemon_request_actor_name());
         else if (g_strcmp0(how, "deleted") == 0)
             /* not the fallback below: it would quote an answer nobody gave */
-            message = g_strdup("The operator deleted the request, so it was not done.");
+            message = g_strdup_printf("%s deleted the request, so it was not done.",
+                                      clawt_daemon_request_actor_name());
         else
-            message = g_strdup_printf("The operator answered '%s', so it was not done.%s",
+            message = g_strdup_printf("%s answered '%s', so it was not done.%s",
+                                      clawt_daemon_request_actor_name(),
                                       answer != NULL ? answer : "deny",
                                       g_strcmp0(answer, "deny") != 0
                                           ? " Their words are their instructions." : "");

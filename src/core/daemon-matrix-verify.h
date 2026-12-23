@@ -71,6 +71,10 @@ void clawt_daemon_matrix_verify_link_lost(ClawtDaemon *self,
 /* Whether @decision_id names a verification card (open or not). */
 gboolean clawt_daemon_matrix_verify_owns(const gchar *decision_id);
 
+/* Whose device the open card @decision_id is about, or %NULL. */
+const gchar *clawt_daemon_matrix_verify_agent(ClawtDaemon *self,
+                                              const gchar *decision_id);
+
 /*
  * The open cards, oldest first, each as a decision object
  * (clawt_daemon_add_decision_object()) with `kind` and `verification`
