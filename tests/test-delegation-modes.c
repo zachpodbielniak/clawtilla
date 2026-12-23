@@ -1733,6 +1733,85 @@ test_daemon_a_resumed_task_is_told_in_its_room(void)
 }
 
 /*
+ * A note naming a task reaches the turn working on it, or
+ * is refused.  beta's turn on the task can run outside the task's own
+ * room -- a notice about the task, delivered to the pair's direct room,
+ * starts one there -- and the note has to land in that turn's room.
+ */
+static void
+test_daemon_a_note_reaches_the_live_turn(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(ClawtMailboxItem) note = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autofree gchar *direct = clawt_room_manager_direct_id("beta", "chief");
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	g_assert_nonnull(clawt_task_get_thread_room(task));
+	beta_turn_in_direct_room(&fixture, task);
+
+	arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"body\":\"stop: the window moved\","
+		"\"task_id\":\"%s\"}", clawt_task_get_id(task));
+	reply = message_as(&fixture, "chief", arguments, &is_error);
+	g_assert_false(is_error);
+
+	note = newest_for(&fixture, "beta");
+	g_assert_nonnull(note);
+	g_assert_cmpstr(clawt_mailbox_item_get_body(note), ==,
+		"stop: the window moved");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(note), ==, direct);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(note), ==,
+		clawt_task_get_id(task));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * No turn is working on a task without a room of its own: a note naming
+ * it has no session to reach, so it is refused rather than queued into
+ * the direct conversation under a reply that says otherwise.
+ */
+static void
+test_daemon_a_note_with_no_task_session_is_refused(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *arguments = NULL;
+	gboolean is_error = FALSE;
+
+	daemon_setup(&fixture);
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"check the backups\"}");
+	g_assert_null(clawt_task_get_thread_room(task));
+	before = waiting_for(&fixture, "beta");
+
+	arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"body\":\"use the new bucket\","
+		"\"task_id\":\"%s\"}", clawt_task_get_id(task));
+	reply = message_as(&fixture, "chief", arguments, &is_error);
+	g_assert_true(is_error);
+	g_assert_null(strstr(reply, "session working on task"));
+	g_assert_nonnull(strstr(reply, clawt_task_get_id(task)));
+
+	after = waiting_for(&fixture, "beta");
+	g_assert_cmpuint(after->len, ==, before->len);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * VENTURE #224: a delegation is filed under the calling turn's task only
  * when the turn has one, or when asked.  The chief runs a task turn in
  * room-a and a plain conversation in room-b at once:
@@ -2387,6 +2466,10 @@ main(int argc, char **argv)
 		test_daemon_thread_and_consult_delegation);
 	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-task",
 	                test_daemon_a_note_reaches_the_task);
+	g_test_add_func("/delegation-modes/daemon/a-note-reaches-the-live-turn",
+	                test_daemon_a_note_reaches_the_live_turn);
+	g_test_add_func("/delegation-modes/daemon/a-note-with-no-session-is-refused",
+	                test_daemon_a_note_with_no_task_session_is_refused);
 	g_test_add_func("/delegation-modes/daemon/another-turn-keeps-the-task",
 	                test_daemon_another_turn_ending_keeps_the_task);
 	g_test_add_func("/delegation-modes/daemon/only-the-tasks-room-settles-it",
