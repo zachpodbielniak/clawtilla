@@ -1198,8 +1198,11 @@ set_health(
     gboolean changed = ps->health != health || g_strcmp0(ps->error, error) != 0;
 
     ps->health = health;
-    g_free(ps->error);
-    ps->error = g_strdup(error);
+    /* @error may be ps->error itself: a redial keeps what the last one said. */
+    if (error != ps->error) {
+        g_free(ps->error);
+        ps->error = g_strdup(error);
+    }
     if (changed)
         publish_peer(ps->daemon, ps->alias, "health");
 }
