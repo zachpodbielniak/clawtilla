@@ -546,18 +546,29 @@ terminal state, stopped polling, and the real answer arrived against a
 task nothing was waiting on.  The lifecycle rewarded chatter, which is
 the opposite of what the rest of this page asks for.
 
-Four things now veto that completion, and they are checked in
+Five things now veto that completion.  All but the first are checked in
 ~clawt_task_manager_complete_on_turn_end()~ rather than at the call site,
-so there is one rule instead of one per caller who noticed:
+so there is one rule instead of one per caller who noticed; the first is
+about rooms and running turns, which only the daemon knows
+(=turn_is_beside_the_work()= in =src/core/clawt-daemon.c=):
 
 | Veto | Why |
 |------+-----|
+| another of the assignee's turns has the work | an agent can be in several rooms at once, and more than one turn can carry a task's id.  A task with its own room (~thread: new~) is settled by a turn in that room only, and any other task not while another turn of it still runs (VENTURE #932) |
 | the turn was not the assignee's | everyone in a task's thread ends turns there, and the delegator's "thanks, carry on" was being recorded as the result of work that was still running |
 | the assignee is still marked busy | libreclaw drops its typing indicator before posting the answer, so anything arriving while it is up is by construction not the answer |
 | the assignee called ~clawtilla_task_progress~ this turn | it said the work is not finished, which is the only thing that actually knows |
 | the task has children of its own still running | it cannot be finished while the work it handed on is not |
 
-The first is checked before the progress hold, because the hold is
+A turn beside the work leaves the task exactly as it was: it does not
+settle it, does not fail it when the turn ended in a CLI error, does not
+count towards the progress guard, and its closing text is an ordinary
+reply rather than the task's result
+(=/delegation-modes/daemon/another-turn-keeps-the-task=,
+=/delegation-modes/daemon/only-the-tasks-room-settles-it=,
+=/delegation-modes/daemon/the-last-turn-settles-it=).
+
+Whose turn it was is checked before the progress hold, because the hold is
 consumed by being checked: a delegator's turn ending in the thread must
 not spend the hold the assignee armed against its own next one.  The
 last could not fire at all until delegation started recording a

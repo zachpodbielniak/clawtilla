@@ -746,7 +746,16 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
     if (assignee == NULL)
         return;
 
-    if (clawt_task_get_room(task) != NULL)
+    /*
+     * The task's own room first, when it has one: that is the session
+     * doing the work.  Told in the room it was delegated from, the
+     * assignee took the work up again in a second session, and that
+     * turn's end was taken for the task's (VENTURE #932).
+     */
+    if (clawt_task_get_thread_room(task) != NULL)
+        room = clawt_room_manager_get(self->rooms,
+                                      clawt_task_get_thread_room(task));
+    if (room == NULL && clawt_task_get_room(task) != NULL)
         room = clawt_room_manager_get(self->rooms, clawt_task_get_room(task));
     /*
      * Only a room the assignee is in, as notice_about_task() has it.  A
