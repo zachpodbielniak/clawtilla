@@ -881,6 +881,8 @@ struct _ClawtDaemon {
     gulong             waits_bus_handler;
     /* daemon-task.c: the operator writing in a room reopens it. */
     gulong             reopen_bus_handler;
+    /* pair_key() set: an answer queued, its wait not yet ended */
+    GHashTable        *answers_due;
     GHashTable        *answers_by_pair;
 
     /* daemon-browser.c: every browser session, made on an agent's first call */

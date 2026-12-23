@@ -256,6 +256,39 @@ void clawt_loop_guard_set_peer_func(ClawtLoopGuard         *self,
                                     GDestroyNotify          notify);
 
 /**
+ * ClawtLoopGuardWaitFunc:
+ * @message: a message past the hop limit, with its room resolved
+ * @user_data: what was passed to clawt_loop_guard_set_wait_func()
+ *
+ * Whether @message is clawtilla's question for a wait recorded on a
+ * task, or the one answer that settles such a wait.
+ *
+ * Returns: %TRUE to let it past the hop limit
+ */
+typedef gboolean (*ClawtLoopGuardWaitFunc)(ClawtMessage *message,
+                                           gpointer      user_data);
+
+/**
+ * clawt_loop_guard_set_wait_func:
+ * @self: a #ClawtLoopGuard
+ * @func: (nullable) (scope notified) (closure user_data): the predicate, or
+ *   %NULL to hold every message to the hop limit
+ * @user_data: passed to @func
+ * @notify: (nullable): frees @user_data
+ *
+ * The one exemption from the hop limit.  A task blocked on an answer
+ * nobody may give is work that never ends, so the question and its answer
+ * always reach the other side.  Only the hop check asks, only for a
+ * message it would refuse, and the depth on the message is left as it
+ * was.  The stall, budget, rate, tree and pair limits still apply, and
+ * the pair budget is what ends an endless exchange of questions.
+ */
+void clawt_loop_guard_set_wait_func(ClawtLoopGuard         *self,
+                                    ClawtLoopGuardWaitFunc  func,
+                                    gpointer                user_data,
+                                    GDestroyNotify          notify);
+
+/**
  * clawt_loop_guard_stall_room:
  * @self: a #ClawtLoopGuard
  * @room_id: the room whose exchange is over

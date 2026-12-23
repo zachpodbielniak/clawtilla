@@ -323,6 +323,26 @@ void           clawt_task_set_stalled_room(ClawtTask *self,
                                            const gchar *value);
 
 /**
+ * clawt_task_get_unasked:
+ * @self: a #ClawtTask
+ *
+ * The last question its assignee tried to ask with `waiting_on` that was
+ * refused, as "PARTY: question".  Kept until a question does go out or
+ * the delegator has been told about it: an assignee that then blocks on
+ * something outside the fleet is waiting on a question nobody heard.
+ *
+ * Returns: (transfer none) (nullable): the question, or %NULL
+ */
+const gchar   *clawt_task_get_unasked(ClawtTask *self);
+
+/**
+ * clawt_task_set_unasked:
+ * @self: a #ClawtTask
+ * @value: (nullable): "PARTY: question"
+ */
+void           clawt_task_set_unasked(ClawtTask *self, const gchar *value);
+
+/**
  * clawt_task_get_retries:
  * @self: a #ClawtTask
  *

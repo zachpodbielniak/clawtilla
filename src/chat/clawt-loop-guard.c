@@ -215,6 +215,10 @@ struct _ClawtLoopGuard {
     gpointer               peer_data;
     GDestroyNotify         peer_notify;
 
+    ClawtLoopGuardWaitFunc wait_func;
+    gpointer               wait_data;
+    GDestroyNotify         wait_notify;
+
     ClawtLoopGuardTreeFunc tree_func;
     gpointer               tree_data;
     GDestroyNotify         tree_notify;
@@ -246,6 +250,23 @@ clawt_loop_guard_set_peer_func(ClawtLoopGuard         *self,
     self->peer_func = func;
     self->peer_data = user_data;
     self->peer_notify = notify;
+}
+
+void
+clawt_loop_guard_set_wait_func(
+	ClawtLoopGuard         *self,
+	ClawtLoopGuardWaitFunc  func,
+	gpointer                user_data,
+	GDestroyNotify          notify
+){
+	g_return_if_fail(CLAWT_IS_LOOP_GUARD(self));
+
+	if (self->wait_notify != NULL && self->wait_data != NULL)
+		self->wait_notify(self->wait_data);
+
+	self->wait_func = func;
+	self->wait_data = user_data;
+	self->wait_notify = notify;
 }
 
 static void
@@ -322,6 +343,16 @@ check_hops(ClawtLoopGuard *self, ClawtMessage *message, guint limit,
         limit = self->max_hops;
 
     if (limit == 0 || depth < (gint)limit)
+        return TRUE;
+
+    /*
+     * A task's waiting question and the one answer that settles it go
+     * through at any depth.  Refused, the assignee was left blocked on
+     * something nobody had been told about (VENTURE #931).  The depth
+     * stays on the message, so nothing sent because of it starts a fresh
+     * chain, and the pair budget still counts every question.
+     */
+    if (self->wait_func != NULL && self->wait_func(message, self->wait_data))
         return TRUE;
 
     /*
@@ -1562,6 +1593,9 @@ clawt_loop_guard_finalize(GObject *object)
 
     if (self->tree_notify != NULL && self->tree_data != NULL)
         self->tree_notify(self->tree_data);
+
+    if (self->wait_notify != NULL && self->wait_data != NULL)
+        self->wait_notify(self->wait_data);
 
     g_clear_pointer(&self->trees, g_hash_table_unref);
     g_clear_pointer(&self->pairs, g_hash_table_unref);

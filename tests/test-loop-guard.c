@@ -196,6 +196,49 @@ test_the_daemons_question_is_not_the_agents_words(void)
                     CLAWT_STALL_NONE);
 }
 
+static gboolean
+only_the_question(ClawtMessage *message, gpointer user_data)
+{
+    guint *asked = user_data;
+
+    (*asked)++;
+    return clawt_message_get_wait_question(message);
+}
+
+/*
+ * The wait function lets what it names past the hop limit and nothing
+ * else, is not asked about a message under the limit, and buys no way
+ * round a room that was ended.
+ */
+static void
+test_only_a_wait_passes_the_hop_limit(void)
+{
+    g_autoptr(ClawtLoopGuard) guard = guard_with_peers();
+    g_autoptr(ClawtMessage) question = note("alice", "room", "may I?");
+    g_autoptr(ClawtMessage) plain = note("alice", "room", "and also");
+    guint asked = 0;
+
+    clawt_loop_guard_set_limits(guard, 4, 0, 20);
+    clawt_loop_guard_set_wait_func(guard, only_the_question, &asked, NULL);
+    clawt_message_set_wait_question(question, TRUE);
+
+    clawt_message_set_depth(question, 3);
+    g_assert_true(clawt_loop_guard_check(guard, question, NULL));
+    g_assert_cmpuint(asked, ==, 0);
+
+    clawt_message_set_depth(question, 9);
+    clawt_message_set_depth(plain, 9);
+    g_assert_true(clawt_loop_guard_check(guard, question, NULL));
+    g_assert_cmpint(clawt_message_get_depth(question), ==, 9);
+    g_assert_false(clawt_loop_guard_check(guard, plain, NULL));
+
+    g_assert_true(clawt_loop_guard_stall_room(guard, "room",
+        CLAWT_STALL_REPEATED_MESSAGE, "round"));
+    g_assert_false(clawt_loop_guard_check(guard, question, NULL));
+
+    clawt_loop_guard_set_wait_func(guard, NULL, NULL, NULL);
+}
+
 /*
  * And the refusal after the stall names the ending rather than the loop.
  *
@@ -590,6 +633,8 @@ main(int argc, char **argv)
                     test_the_same_words_about_another_task_are_not_a_repeat);
     g_test_add_func("/loop-guard/the-daemons-question-is-not-a-repeat",
                     test_the_daemons_question_is_not_the_agents_words);
+    g_test_add_func("/loop-guard/only-a-wait-passes-the-hop-limit",
+                    test_only_a_wait_passes_the_hop_limit);
     g_test_add_func("/loop-guard/a-stalled-room-does-not-advise-a-retry",
                     test_a_stalled_room_refuses_without_advice_to_retry);
     g_test_add_func("/loop-guard/a-system-notice-passes-a-stalled-room",

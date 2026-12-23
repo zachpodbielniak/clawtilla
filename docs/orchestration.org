@@ -2625,6 +2625,19 @@ accumulates depth rather than every message looking like the first.  Past
 
 This is what stops A → B → A → B running until somebody notices.
 
+*A question a task waits on, and its one answer, are the exception*
+(VENTURE #931).  When an assignee blocks its task with ~waiting_on~ and an
+agent's name, the daemon sends the question whatever the turn's depth,
+and the first message back from that agent in their direct room is let
+through whatever its depth.  Refused, they protected nothing: the task sat
+~blocked~ on a question nobody had heard, or on an answer that had been
+given and dropped.  The exemption is that narrow --- the next message from
+the same agent is measured as usual, and neither message has its depth
+reset, so whatever the assignee sends because of the answer is still as
+deep as it is.  Asking and answering for ever is ended by
+~pair_message_budget~, which counts every such question, and by
+~tree_message_budget~ and the rate limit; none of them has an exception.
+
 It applies to an agent's *ordinary reply* as well as to the
 orchestration tools, which was not always true and is the whole point.
 The router records how far each delivery had come and the tools read it

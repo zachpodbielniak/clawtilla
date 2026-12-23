@@ -115,6 +115,7 @@ Restarting an ended exchange:
 - Only tasks that run in that room stop: a task's own room (`task:<id>`) if it has one, else the direct room of its delegator and assignee. Not other work either agent holds.
 - Operator: `clawtilla send dm:a:b "..."` (that room, not your own chat with one of them) or `clawtilla task retry <task-id>` of any one of them. Either reopens the room and resumes every task stopped with it, once. Tasks stopped more than about a day ago need a retry each.
 - Agent (delegator, lead): `clawtilla_task_retry`. The conversation stays ended; the task goes on in a room of its own. Do not delegate the same work again.
+- `max_hops` never refuses a `waiting_on` question or its one answer; the pair and tree budgets end a chain of them.
 
 Watchdog details (`agents.runtime.*`, all off or permissive by default):
 - `turn_timeout_seconds` (0 = off) counts ACTIVITY, not duration: a message, a `clawtilla_*` call, or a streamed step. A turn parked on an open decision is exempt. It is also rendered into libreclaw as `session.watchdog_timeout_seconds`, which caps total duration (budget + `busy_max_seconds` while the busy check is on).

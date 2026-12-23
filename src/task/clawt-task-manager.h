@@ -620,6 +620,21 @@ gboolean clawt_task_manager_stall_by(ClawtTaskManager *self,
                                      const gchar      *reason);
 
 /**
+ * clawt_task_manager_note_unasked:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task id
+ * @party: who could not be asked
+ * @question: (nullable): what the assignee wanted to ask
+ *
+ * Records a `waiting_on` question that was refused, so the delegator can
+ * be told if the task then blocks on something outside the fleet.
+ */
+void clawt_task_manager_note_unasked(ClawtTaskManager *self,
+                                     const gchar      *task_id,
+                                     const gchar      *party,
+                                     const gchar      *question);
+
+/**
  * clawt_task_manager_fail:
  * @self: a #ClawtTaskManager
  * @task_id: a task id

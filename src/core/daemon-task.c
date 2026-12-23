@@ -331,6 +331,10 @@ static JsonNode *handle_checkout_request(ClawtDaemon *self,
 
 /* ── Waiting on somebody (clawtilla_task_progress waiting_on) ─────── */
 
+static void notice_about_task(ClawtDaemon *self, ClawtTask *task,
+                              const gchar *to, const gchar *other,
+                              const gchar *body);
+
 /*
  * A task's assignee now waits on another agent: that agent is asked,
  * once, in its direct room with the assignee, so its answer goes back
@@ -411,13 +415,13 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
 
     message = clawt_message_new(clawt_room_get_id(room), assignee, body);
     clawt_message_set_only_for(message, party);
-    /* clawtilla's wording, not the assignee's. */
+    /* clawtilla's wording, and let past the hop limit: carries_wait(). */
     clawt_message_set_wait_question(message, TRUE);
 
     /*
      * The caller's turn plus one, the same figure message_agent stamps.
-     * Left at 0, check_hops() read a fresh chain, and rewording the
-     * question kept the exchange going past max_hops.
+     * Left at 0, everything sent because of it would read as a fresh
+     * chain.
      */
     clawt_message_set_depth(message, depth);
 
@@ -495,6 +499,12 @@ tasks_waiting_for(ClawtDaemon *self, const gchar *assignee,
     return out;
 }
 
+static gchar *
+pair_key(const gchar *assignee, const gchar *party)
+{
+    return g_strconcat(assignee, "\n", party, NULL);
+}
+
 static gboolean
 on_answer_idle(gpointer user_data)
 {
@@ -504,6 +514,12 @@ on_answer_idle(gpointer user_data)
     g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
     g_autofree gchar *by = NULL;
     guint i;
+
+    if (self->answers_due != NULL) {
+        g_autofree gchar *key = pair_key(answered->assignee, answered->party);
+
+        g_hash_table_remove(self->answers_due, key);
+    }
 
     waiting = tasks_waiting_for(self, answered->assignee, answered->party);
 
@@ -530,12 +546,6 @@ pair_answer_free(gpointer data)
     g_free(answer->text);
     g_hash_table_unref(answer->told_turns);
     g_free(answer);
-}
-
-static gchar *
-pair_key(const gchar *assignee, const gchar *party)
-{
-    return g_strconcat(assignee, "\n", party, NULL);
 }
 
 static gchar *
@@ -712,6 +722,12 @@ on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 
     remember_answer(self, assignee, party, room, waiting);
 
+    /* This is the answer; a second message is not, wherever the wait is. */
+    if (self->answers_due == NULL)
+        self->answers_due = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free, NULL);
+    g_hash_table_add(self->answers_due, pair_key(assignee, party));
+
     answered = g_new0(Answered, 1);
     answered->daemon = g_object_ref(self);
     answered->assignee = g_strdup(assignee);
@@ -780,6 +796,116 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
     if (clawt_mailbox_router_send(self->router, message, &error) < 0)
         g_warning("daemon: task %s resumed and %s could not be told: %s",
                   task_id, assignee, error->message);
+}
+
+/*
+ * Whether @message is a waiting question or the answer to one, which the
+ * hop limit lets through (clawt_loop_guard_set_wait_func()).
+ *
+ * Read from the tasks, not from the message alone.  The question is the
+ * daemon's own and names a wait its sender's task records.  The answer is
+ * whatever the waited-on agent says in the direct room it was asked in
+ * while that wait stands -- a reply carries nothing that says so -- and
+ * only the first: once it is queued the wait is over, though it is lifted
+ * from an idle a moment later.
+ */
+static gboolean
+carries_wait(ClawtMessage *message, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    const gchar *sender = clawt_message_get_sender_id(message);
+    const gchar *room = clawt_message_get_room_id(message);
+    gboolean asks = clawt_message_get_wait_question(message);
+    g_autoptr(GPtrArray) open = NULL;
+    guint i;
+
+    if (self->tasks == NULL || sender == NULL || room == NULL)
+        return FALSE;
+
+    open = clawt_task_manager_list(self->tasks, asks ? sender : NULL, FALSE);
+
+    for (i = 0; open != NULL && i < open->len; i++) {
+        ClawtTask *task = g_ptr_array_index(open, i);
+        const gchar *assignee = clawt_task_get_assignee(task);
+        const gchar *party = clawt_task_get_waiting_on(task);
+        g_autofree gchar *direct = NULL;
+        g_autofree gchar *key = NULL;
+
+        if (assignee == NULL || party == NULL ||
+            g_strcmp0(asks ? clawt_message_get_only_for(message) : sender,
+                      party) != 0)
+            continue;
+
+        direct = clawt_room_manager_direct_id(assignee, party);
+        if (g_strcmp0(direct, room) != 0)
+            continue;
+
+        if (asks)
+            return TRUE;
+
+        key = pair_key(assignee, party);
+        if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED &&
+            (self->answers_due == NULL ||
+             !g_hash_table_contains(self->answers_due, key)))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * A task that has just blocked on a service, after a question its
+ * assignee tried to ask a colleague was refused.  Whoever delegated it
+ * sees a blocked task and no question, and is usually the one who could
+ * have answered, so it is told once (VENTURE #931).
+ */
+static void
+on_blocked_unheard(ClawtTaskManager *tasks, const gchar *task_id, gint state,
+                   gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtTask *task;
+    const gchar *origin;
+    const gchar *assignee;
+    const gchar *party;
+    g_autofree gchar *unasked = NULL;
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *body = NULL;
+
+    if (state != CLAWT_TASK_BLOCKED)
+        return;
+
+    task = clawt_task_manager_get(tasks, task_id);
+    if (task == NULL || clawt_task_get_unasked(task) == NULL)
+        return;
+
+    origin = clawt_task_get_origin(task);
+    assignee = clawt_task_get_assignee(task);
+    party = clawt_task_get_waiting_on(task);
+
+    if (party == NULL || !g_str_has_prefix(party, "external:") ||
+        origin == NULL || assignee == NULL ||
+        g_strcmp0(origin, assignee) == 0 ||
+        clawt_agent_manager_get(self->agents, origin) == NULL)
+        return;
+
+    unasked = clawt_preamble_escape(clawt_task_get_unasked(task));
+    note = clawt_preamble_escape(clawt_task_get_progress_note(task));
+
+    /* Once: cleared before the send, which changes nothing on the task. */
+    clawt_task_set_unasked(task, NULL);
+    clawt_task_manager_save(tasks, task, NULL);
+
+    body = g_strdup_printf(
+        "[clawtilla] Task %s, which you delegated to '%s', is blocked on "
+        "%s. Before that %s tried to ask a question that was refused, so "
+        "nobody has answered it.\n\nThe question, to %s\n\nIts note: "
+        "%s\n\nIf you can answer or unblock it, tell %s with "
+        "clawtilla_message_agent and task_id %s.",
+        task_id, assignee, party, assignee, unasked,
+        note != NULL ? note : "(none)", assignee, task_id);
+
+    notice_about_task(self, task, origin, assignee, body);
 }
 
 /* ── An exchange clawtilla ended, and its tasks ───────────────────── */
@@ -1044,6 +1170,12 @@ clawt_daemon_tasks_watch_waits(ClawtDaemon *self)
     g_signal_connect(self->tasks, "task-resumed",
                      G_CALLBACK(on_task_resumed), self);
 
+    g_signal_connect(self->tasks, "task-changed",
+                     G_CALLBACK(on_blocked_unheard), self);
+
+    if (self->guard != NULL)
+        clawt_loop_guard_set_wait_func(self->guard, carries_wait, self, NULL);
+
     if (self->bus != NULL && self->waits_bus_handler == 0) {
         self->waits_bus_handler = g_signal_connect(
             self->bus, "event", G_CALLBACK(on_answer_queued), self);
@@ -1063,6 +1195,9 @@ clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self)
         g_signal_handler_disconnect(self->bus, self->reopen_bus_handler);
     self->waits_bus_handler = 0;
     self->reopen_bus_handler = 0;
+    if (self->guard != NULL)
+        clawt_loop_guard_set_wait_func(self->guard, NULL, NULL, NULL);
+    g_clear_pointer(&self->answers_due, g_hash_table_unref);
     g_clear_pointer(&self->answers_by_pair, g_hash_table_unref);
 }
 

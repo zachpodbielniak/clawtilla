@@ -15562,10 +15562,12 @@ test_an_agents_retry_gets_a_room_of_its_own(void)
 /*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
- * That is the figure check_hops() reads.  Sent at 0, rewording the
- * question started a fresh chain and max_hops never arrived.  A turn
- * already at the ceiling is refused, and the task is not blocked on an
- * ask that the router would have dropped.
+ * That is the figure every later message in the chain builds on.  Sent
+ * at 0, the question started a fresh chain and max_hops never arrived.
+ * A turn at the ceiling still asks: refused there, the task was left
+ * blocked on something nobody had heard (VENTURE #931).  Its question
+ * says 8, not less, so what is sent because of it is still held to the
+ * limit.
  */
 static void
 test_a_waiting_question_carries_the_turns_depth(void)
@@ -15615,23 +15617,32 @@ test_a_waiting_question_carries_the_turns_depth(void)
                             "May I turn the heavy runner back on?"));
     g_assert_cmpint(clawt_mailbox_item_get_depth(item), ==, 5);
 
-    /* Outbound would be 8, which is the ceiling, so it does not go. */
+    /* Outbound is 8, which is the ceiling, and it goes, as 8. */
     clawt_agent_set_hop_depth(worker, 7);
     deep = clawt_task_manager_create(fixture.daemon->tasks, "chief",
-                                     "worker", "one hop too far", NULL, NULL);
+                                     "worker", "past the ceiling", NULL, NULL);
     clawt_task_manager_start(fixture.daemon->tasks, clawt_task_get_id(deep));
     deep_args = g_strdup_printf(
         "{\"task_id\":\"%s\",\"note\":\"still held\","
         "\"waiting_on\":\"chief\",\"question\":\"And this one?\"}",
         clawt_task_get_id(deep));
-    g_assert_false(report_progress(&fixture, "worker", deep_args));
-    g_assert_cmpint(clawt_task_get_state(deep), !=, CLAWT_TASK_BLOCKED);
+    g_assert_true(report_progress(&fixture, "worker", deep_args));
+    g_assert_cmpint(clawt_task_get_state(deep), ==, CLAWT_TASK_BLOCKED);
 
     g_ptr_array_unref(queued);
     queued = clawt_mailbox_list(clawt_agent_get_mailbox(
         clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
                                 "chief")), NULL);
-    g_assert_cmpuint(queued->len, ==, 1);
+    g_assert_cmpuint(queued->len, ==, 2);
+
+    {
+        gint first = clawt_mailbox_item_get_depth(
+            g_ptr_array_index(queued, 0));
+        gint second = clawt_mailbox_item_get_depth(
+            g_ptr_array_index(queued, 1));
+
+        g_assert_cmpint(MAX(first, second), ==, 8);
+    }
 
     fixture_teardown(&fixture);
 }
@@ -15742,6 +15753,182 @@ test_a_delegator_hears_of_a_question_past_the_limit(void)
     g_assert_nonnull(strstr(told, clawt_task_get_id(task)));
 
     fixture_teardown(&fixture);
+}
+
+/*
+ * The way past the hop limit is for one question and its one answer.
+ * With no wait there is none; the answer goes through at its own depth;
+ * a second message behind it does not, before or after the wait lifts;
+ * and nobody else's message to the assignee does either.
+ */
+static void
+test_only_the_one_answer_passes_the_hop_limit(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *args = NULL;
+	ClawtMailboxRouter *router;
+	ClawtTask *task;
+	guint i;
+	gint deepest = 0;
+
+	fixture_setup(&fixture,
+		"orchestration:\n  max_hops: 6\n"
+		"agents:\n  - id: chief\n  - id: worker\n  - id: other\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+	router = fixture.daemon->router;
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
+		"no wait yet", NULL, 9, NULL), <, 0);
+
+	clawt_agent_set_hop_depth(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "worker"), 7);
+	task = running_task(&fixture, "chief", "worker", "merge the PR");
+	args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"held\",\"waiting_on\":\"chief\","
+		"\"question\":\"May I?\"}", clawt_task_get_id(task));
+	g_assert_true(report_progress(&fixture, "worker", args));
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "other", "worker",
+		"while you wait", NULL, 9, NULL), <, 0);
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "worker", "chief",
+		"and another thing", NULL, 9, NULL), <, 0);
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
+		"Yes.", NULL, 9, NULL), ==, 1);
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
+		"One more thing.", NULL, 9, NULL), <, 0);
+	pump_for(&fixture, 50);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
+		"And another.", NULL, 9, NULL), <, 0);
+
+	/* The answer arrived as deep as it was: no fresh chain from it. */
+	items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+		                        "worker")), NULL);
+	for (i = 0; i < items->len; i++)
+		deepest = MAX(deepest, clawt_mailbox_item_get_depth(
+			g_ptr_array_index(items, i)));
+	g_assert_cmpint(deepest, ==, 9);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Asking and answering for ever still ends.  Every question is reworded
+ * and past the hop limit, every one is answered, and nothing else stands
+ * in the way: the pair budget refuses the question after its last round,
+ * and the task is not left blocked on it.
+ */
+static void
+test_an_endless_ask_and_answer_ends(void)
+{
+	Fixture fixture = { 0 };
+	ClawtTask *task;
+	guint asked = 0;
+	guint i;
+
+	fixture_setup(&fixture,
+		"orchestration:\n  max_hops: 4\n  pair_message_budget: 5\n"
+		"  tree_message_budget: 0\n  rate_limit_per_minute: 0\n"
+		"agents:\n  - id: chief\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+	task = running_task(&fixture, "chief", "worker", "merge the PR");
+
+	for (i = 0; i < 40; i++) {
+		g_autofree gchar *args = g_strdup_printf(
+			"{\"task_id\":\"%s\",\"note\":\"held\","
+			"\"waiting_on\":\"chief\",\"question\":\"Now, try %c%c?\"}",
+			clawt_task_get_id(task), 'a' + (gint)(i / 26),
+			'a' + (gint)(i % 26));
+		g_autofree gchar *no = g_strdup_printf("No, %c%c.",
+			'a' + (gint)(i / 26), 'a' + (gint)(i % 26));
+		g_autoptr(ClawtMessage) answer = clawt_message_new("worker",
+			"chief", no);
+
+		clawt_agent_set_hop_depth(clawt_agent_manager_get(
+			clawt_daemon_get_agents(fixture.daemon), "worker"),
+			(gint)(10 + i));
+
+		if (!report_progress(&fixture, "worker", args))
+			break;
+
+		asked++;
+		/* An answer closes the question; only questions are counted. */
+		clawt_message_set_invites_reply(answer, FALSE);
+		clawt_message_set_depth(answer, (gint)(11 + i));
+		g_assert_cmpint(clawt_mailbox_router_send(fixture.daemon->router,
+			answer, NULL), ==, 1);
+		pump_for(&fixture, 20);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	g_assert_cmpuint(asked, ==, 5);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_waiting_on(task));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A question can still be refused, here by an ended room.  When the
+ * assignee then blocks on a service, its delegator is told once: which
+ * task, the question nobody heard, and the note.  A task that blocks on
+ * a service with no question refused tells nobody.
+ */
+static void
+test_a_delegator_is_told_of_an_unheard_question(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *ask = NULL;
+	g_autofree gchar *block = NULL;
+	g_autofree gchar *again = NULL;
+	g_autofree gchar *plain = NULL;
+	g_autofree gchar *told = NULL;
+	ClawtTask *task;
+	ClawtTask *quiet;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n  - id: worker\n  - id: other\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	task = running_task(&fixture, "chief", "worker", "set up the mirror");
+	quiet = running_task(&fixture, "chief", "worker", "build the image");
+	g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard,
+		"dm:other:worker", CLAWT_STALL_REPEATED_MESSAGE, "round"));
+
+	ask = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"a token leaked\","
+		"\"waiting_on\":\"other\",\"question\":\"Can you replace it?\"}",
+		clawt_task_get_id(task));
+	block = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"a token is in the logs\","
+		"\"waiting_on\":\"external:new-token\"}", clawt_task_get_id(task));
+	again = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"still in the logs\","
+		"\"waiting_on\":\"external:new-token\"}", clawt_task_get_id(task));
+	plain = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"registry is down\","
+		"\"waiting_on\":\"external:registry\"}", clawt_task_get_id(quiet));
+
+	g_assert_false(report_progress(&fixture, "worker", ask));
+	g_assert_nonnull(clawt_task_get_unasked(task));
+	g_assert_true(report_progress(&fixture, "worker", plain));
+	g_assert_true(report_progress(&fixture, "worker", block));
+	g_assert_true(report_progress(&fixture, "worker", again));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+	g_assert_null(clawt_task_get_unasked(task));
+
+	told = queued_bodies(&fixture, "chief");
+	g_assert_cmpuint(clawt_test_count_substrings(told, "is blocked on"), ==,
+	                 1);
+	g_assert_nonnull(strstr(told, clawt_task_get_id(task)));
+	g_assert_nonnull(strstr(told, "other: Can you replace it?"));
+	g_assert_nonnull(strstr(told, "a token is in the logs"));
+	g_assert_null(strstr(told, "registry"));
+
+	fixture_teardown(&fixture);
 }
 
 /*
@@ -20598,6 +20785,12 @@ main(int argc, char *argv[])
                     test_a_question_at_the_last_hop_can_be_answered);
     g_test_add_func("/daemon/task/a-delegator-hears-of-a-question-past-the-limit",
                     test_a_delegator_hears_of_a_question_past_the_limit);
+    g_test_add_func("/daemon/task/only-the-one-answer-passes-the-limit",
+                    test_only_the_one_answer_passes_the_hop_limit);
+    g_test_add_func("/daemon/task/an-endless-ask-and-answer-ends",
+                    test_an_endless_ask_and_answer_ends);
+    g_test_add_func("/daemon/task/a-delegator-is-told-of-an-unheard-question",
+                    test_a_delegator_is_told_of_an_unheard_question);
     g_test_add_func("/daemon/failover/held-agent-is-degraded-and-not-fed",
                     test_a_held_agent_is_degraded_and_not_fed);
     g_test_add_func("/daemon/failover/held-account-is-one-alert",
