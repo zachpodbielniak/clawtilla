@@ -27,7 +27,7 @@ This page is the reference for the work model. How tasks fit into delegation, cr
 | ~chosen~      | a best-of attempt the pick kept                               | yes      | no          | no        |
 | ~not-chosen~  | a best-of attempt the pick did not keep                       | yes      | no          | no        |
 | ~failed~      | it broke, or the agent or daemon went away under it           | yes      | no          | yes       |
-| ~stalled~     | a limit stopped it                                            | yes      | no          | yes       |
+| ~stalled~     | a limit stopped it; ~stopped_by~ says whose                   | yes      | no          | yes       |
 | ~cancelled~   | somebody cancelled it                                         | yes      | no          | no        |
 
 Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did. ~ranking~, ~awaiting-pick~, ~chosen~ and ~not-chosen~ (0.82.0) are best-of only: the first two wait, so a restart does not fail them, and the last two are finished. ~not-chosen~ is info, not the neutral tone of ~pending~, so a finished attempt never paints as still waiting. Every predicate switch names each state and has no =default:=.

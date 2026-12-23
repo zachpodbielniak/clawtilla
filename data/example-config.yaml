@@ -837,7 +837,9 @@ orchestration:
   #
   # A message repeating one already in the window is refused. This catches
   # the case the hop limit does not: two agents alternating the same two
-  # replies, each one a fresh chain.
+  # replies, each one a fresh chain. An agent that sends it once more after
+  # that refusal ends the exchange: the room refuses both agents until a
+  # person speaks in it. The same words about another task are not a repeat.
   #
   # This bounds the memory. How far back the check looks in time is
   # orchestration.cycle_seconds.

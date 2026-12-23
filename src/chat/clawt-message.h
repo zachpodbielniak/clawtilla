@@ -373,6 +373,33 @@ gboolean clawt_message_get_redelivery(ClawtMessage *self);
 void clawt_message_set_redelivery(ClawtMessage *self, gboolean redelivery);
 
 /**
+ * clawt_message_get_wait_question:
+ * @self: a #ClawtMessage
+ *
+ * Whether this is the daemon asking somebody a blocked task waits on --
+ * see clawt_message_set_wait_question().
+ *
+ * Returns: %TRUE for the daemon's own waiting question
+ */
+gboolean clawt_message_get_wait_question(ClawtMessage *self);
+
+/**
+ * clawt_message_set_wait_question:
+ * @self: a #ClawtMessage
+ * @wait_question: %TRUE when the daemon composed this to ask the party a
+ *   task's assignee named with `waiting_on`
+ *
+ * Marks the one message clawtilla writes itself in an agent's name to
+ * put a waiting question.  Its fixed wording is clawtilla's, so it is
+ * never compared with what the agent said or remembered as its words
+ * (VENTURE #916).  The rate, tree and pair budgets count
+ * it like any request.  Held in memory only: never serialised, never
+ * set on anything an agent or a client sent.
+ */
+void clawt_message_set_wait_question(ClawtMessage *self,
+                                     gboolean      wait_question);
+
+/**
  * clawt_message_get_operator_typed:
  * @self: a #ClawtMessage
  *
@@ -1073,7 +1100,8 @@ gboolean clawt_message_priority_from_nick(const gchar    *nick,
  * clawt_message_body_fingerprint:
  * @self: a #ClawtMessage
  *
- * A hash of sender, room and body, used to notice a message repeating.
+ * A hash of sender, room, task and body, used to notice a message
+ * repeating.  The same words about another task are another message.
  *
  * This is what catches the loop the hop limit does not: two agents
  * alternating the same two replies, each one a fresh chain with a depth of

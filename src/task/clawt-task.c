@@ -102,6 +102,8 @@ struct _ClawtTask {
     gchar *question;      /* what it asked them */
     gchar *cancelled_by;
     gchar *retried_by;
+    gchar *stopped_by;    /* whose limit stalled it, never its delegator */
+    gchar *stalled_room;  /* the exchange whose ending stalled it */
     guint  retries;
 
     /*
@@ -327,6 +329,8 @@ clawt_task_copy(ClawtTask *self)
     copy->question = g_strdup(self->question);
     copy->cancelled_by = g_strdup(self->cancelled_by);
     copy->retried_by = g_strdup(self->retried_by);
+    copy->stopped_by = g_strdup(self->stopped_by);
+    copy->stalled_room = g_strdup(self->stalled_room);
     copy->retries = self->retries;
     copy->retried_after_restart = self->retried_after_restart;
     copy->phase = self->phase;
@@ -420,6 +424,8 @@ clawt_task_free(ClawtTask *self)
     g_free(self->question);
     g_free(self->cancelled_by);
     g_free(self->retried_by);
+    g_free(self->stopped_by);
+    g_free(self->stalled_room);
     g_free(self->group_id);
     g_free(self->rank_order);
     g_free(self->rank_pick);
@@ -459,6 +465,8 @@ GETTER(waiting_on, waiting_on)
 GETTER(question, question)
 GETTER(cancelled_by, cancelled_by)
 GETTER(retried_by, retried_by)
+GETTER(stopped_by, stopped_by)
+GETTER(stalled_room, stalled_room)
 GETTER(group_id, group_id)
 GETTER(rank_order, rank_order)
 GETTER(rank_pick, rank_pick)
@@ -507,6 +515,8 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     g_clear_pointer(&self->progress_note, g_free);
     self->reported_at = 0;
     g_clear_pointer(&self->cancelled_by, g_free);
+    g_clear_pointer(&self->stopped_by, g_free);
+    g_clear_pointer(&self->stalled_room, g_free);
     self->holds_completion = FALSE;
     self->hold_armed_at = 0;
     self->kept_open_at = 0;
@@ -549,6 +559,8 @@ SETTER(progress_note, progress_note)
 SETTER(waiting_on, waiting_on)
 SETTER(question, question)
 SETTER(cancelled_by, cancelled_by)
+SETTER(stopped_by, stopped_by)
+SETTER(stalled_room, stalled_room)
 
 #undef SETTER
 
@@ -1180,8 +1192,10 @@ clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
     changed |= rename_field(&self->waiting_on, from, to);
     changed |= rename_field(&self->cancelled_by, from, to);
     changed |= rename_field(&self->retried_by, from, to);
+    changed |= rename_field(&self->stopped_by, from, to);
     changed |= rename_room(&self->room, from, to);
     changed |= rename_room(&self->thread_room, from, to);
+    changed |= rename_room(&self->stalled_room, from, to);
 
     for (i = 0; self->owners != NULL && i < self->owners->len; i++)
         changed |= rename_field((gchar **)&g_ptr_array_index(self->owners, i),
@@ -1530,6 +1544,8 @@ clawt_task_to_json(ClawtTask *self)
     add_string(builder, "question", self->question);
     add_string(builder, "cancelled_by", self->cancelled_by);
     add_string(builder, "retried_by", self->retried_by);
+    add_string(builder, "stopped_by", self->stopped_by);
+    add_string(builder, "stalled_room", self->stalled_room);
 
     add_bool(builder, "consult", self->consult);
     add_bool(builder, "holds_completion", self->holds_completion);
@@ -1751,6 +1767,8 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->question = dup_member(object, "question");
     self->cancelled_by = dup_member(object, "cancelled_by");
     self->retried_by = dup_member(object, "retried_by");
+    self->stopped_by = dup_member(object, "stopped_by");
+    self->stalled_room = dup_member(object, "stalled_room");
 
     self->consult = bool_member(object, "consult");
     self->holds_completion = bool_member(object, "holds_completion");

@@ -29,12 +29,14 @@
  * and each of those turns had already cost a model call before the
  * refusal arrived -- so the guard was billed for the runaway it was
  * built to prevent.  The cycle detector therefore does more than refuse:
- * it **stalls the room**, and everything an agent sends into a stalled
- * room is refused without a turn until a person says something there.
+ * a repeat sent again after it was refused **stalls the room**, and
+ * everything an agent sends into a stalled room is refused without a turn
+ * until a person says something there.
  *
  * Which limit stalls is a decision, not an oversight:
  *
- *   cycle   stalls.  The agent has demonstrated that it will produce the
+ *   cycle   refuses the first exact repeat and stalls on the next.  The
+ *           agent was told and has demonstrated that it will produce the
  *           same text again, so there is nothing to wait for.
  *   hops    does not.  A conversation reaches the ceiling on its own and
  *           the refusal tells the agent to answer directly, which is an

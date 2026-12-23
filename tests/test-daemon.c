@@ -15184,6 +15184,381 @@ test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent(void)
 	fixture_teardown(&fixture);
 }
 
+/* A running task from @origin to @assignee. */
+static ClawtTask *
+running_task(Fixture *fixture, const gchar *origin, const gchar *assignee,
+             const gchar *brief)
+{
+	ClawtTask *task = clawt_task_manager_create(fixture->daemon->tasks,
+		origin, assignee, brief, NULL, NULL);
+
+	g_assert_nonnull(task);
+	clawt_task_manager_start(fixture->daemon->tasks, clawt_task_get_id(task));
+	return task;
+}
+
+/* Two agents in a loop of their own making: @from repeats itself until
+ * the guard ends their direct room, whose id is returned. */
+static gchar *
+end_exchange(Fixture *fixture, const gchar *from, const gchar *to)
+{
+	gchar *room = clawt_room_manager_direct_id(from, to);
+	guint i;
+
+	for (i = 0; i < 3; i++)
+		clawt_mailbox_router_send_to(fixture->daemon->router, from, to,
+		                             "are you done yet?", NULL, 1, NULL);
+
+	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture->daemon->guard,
+		room), ==, CLAWT_STALL_REPEATED_MESSAGE);
+	return room;
+}
+
+/* The operator says something in @room, as a client sends it. */
+static void
+person_says(Fixture *fixture, const gchar *room, const gchar *body)
+{
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"target\":\"%s\",\"body\":\"%s\"}", room, body);
+	g_autoptr(JsonNode) reply = request(fixture, "msg.send", payload);
+
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	pump_for(fixture, 50);
+}
+
+/*
+ * The room a task was delegated *from* is not the room it runs in.
+ * alpha hands gamma work in a turn that is talking to beta, so the task
+ * names the alpha/beta room as the one to report back to.  Ending that
+ * exchange does not stop gamma, nor the turn-less rest of alpha's work.
+ */
+static void
+test_a_task_delegated_from_a_room_is_not_stopped_with_it(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	ClawtTask *between;
+	ClawtTask *threaded;
+	ClawtTask *elsewhere;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	between = running_task(&fixture, "alpha", "beta", "review the plan");
+	threaded = running_task(&fixture, "alpha", "beta", "build the thing");
+	clawt_task_set_thread_room(threaded, clawt_room_get_id(
+		clawt_room_manager_get_task(fixture.daemon->rooms,
+			clawt_task_get_id(threaded), "alpha", "beta")));
+	elsewhere = running_task(&fixture, "alpha", "gamma", "file the bug");
+	clawt_task_set_room(elsewhere, "dm:alpha:beta");
+
+	room = end_exchange(&fixture, "alpha", "beta");
+	g_assert_cmpstr(room, ==, "dm:alpha:beta");
+
+	g_assert_cmpint(clawt_task_get_state(between), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpstr(clawt_task_get_stopped_by(between), ==, "clawtilla");
+	g_assert_cmpstr(clawt_task_get_stalled_room(between), ==, room);
+	g_assert_cmpint(clawt_task_get_state(threaded), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_RUNNING);
+
+	/* What is said about it names the task and commands that work. */
+	g_assert_nonnull(strstr(clawt_task_get_reason(between),
+	                        "clawtilla send dm:alpha:beta"));
+	said = g_strdup_printf("clawtilla task retry %s",
+	                       clawt_task_get_id(between));
+	g_assert_nonnull(strstr(clawt_task_get_reason(between), said));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A turn that timed out takes the agent's own work with it, and not what
+ * the agent had given somebody else: that is in another agent's turn.
+ */
+static void
+test_a_timed_out_turn_stops_only_the_agents_own_work(void)
+{
+	Fixture fixture = { 0 };
+	ClawtTask *own;
+	ClawtTask *given;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: alpha\n"
+		"  - id: beta\n    runtime:\n      turn_timeout_seconds: 600\n"
+		"  - id: gamma\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	own = running_task(&fixture, "alpha", "beta", "review the plan");
+	given = running_task(&fixture, "beta", "gamma", "file the bug");
+
+	daemon_fake_now = 1000 * G_USEC_PER_SEC;
+	clawt_turn_watch_set_clock(fixture.daemon->turn_watch, daemon_fake_clock,
+	                           NULL, NULL);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+	                      "typing", "beta", "alpha", TRUE);
+	daemon_fake_now += 601 * G_USEC_PER_SEC;
+	clawt_daemon_turn_sweep_now(fixture.daemon);
+
+	g_assert_cmpint(clawt_task_get_state(own), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpstr(clawt_task_get_stopped_by(own), ==, "clawtilla");
+	g_assert_null(clawt_task_get_stalled_room(own));
+	g_assert_cmpint(clawt_task_get_state(given), ==, CLAWT_TASK_RUNNING);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * clawtilla asks a waiting question in the assignee's name, in the same
+ * words.  Asked again for the same task after an answer, that is not the
+ * assignee repeating itself: nothing is refused and no exchange ends.
+ */
+static void
+test_a_second_waiting_question_ends_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *mail = NULL;
+	ClawtTask *task;
+	guint i;
+
+	fixture_setup(&fixture, "agents:\n  - id: chief\n  - id: worker\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	task = running_task(&fixture, "chief", "worker", "merge the PR");
+	args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"held\",\"waiting_on\":\"chief\","
+		"\"question\":\"May I merge now?\"}", clawt_task_get_id(task));
+
+	for (i = 0; i < 3; i++) {
+		g_autofree gchar *answer = g_strdup_printf("Not yet, %c.", 'a' + i);
+
+		g_assert_true(report_progress(&fixture, "worker", args));
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+		g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+			"chief", "worker", answer, NULL, 1, NULL), ==, 1);
+		pump_for(&fixture, 50);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	mail = queued_bodies(&fixture, "chief");
+	g_assert_cmpuint(clawt_test_count_substrings(mail, "cannot go on"), ==, 3);
+	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.daemon->guard,
+		"dm:chief:worker"), ==, CLAWT_STALL_NONE);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A person writing in an ended room gets every task it stopped going
+ * again, without a retry of each -- those tasks and no others, and once:
+ * the next thing the person says hands nothing back a second time.
+ */
+static void
+test_a_person_reopening_a_room_resumes_its_tasks_once(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *mail = NULL;
+	ClawtTask *first;
+	ClawtTask *second;
+	ClawtTask *own_limit;
+	ClawtTask *elsewhere;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	first = running_task(&fixture, "alpha", "beta", "review the plan");
+	second = running_task(&fixture, "beta", "alpha", "write the notes");
+	own_limit = running_task(&fixture, "alpha", "beta", "a stuck one");
+	clawt_task_manager_stall(fixture.daemon->tasks,
+		clawt_task_get_id(own_limit), "no progress twice in a row");
+	elsewhere = running_task(&fixture, "alpha", "gamma", "file the bug");
+
+	room = end_exchange(&fixture, "alpha", "beta");
+	other = end_exchange(&fixture, "alpha", "gamma");
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_STALLED);
+
+	person_says(&fixture, room, "Carry on, use plan B.");
+
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_PENDING);
+	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_PENDING);
+	g_assert_null(clawt_task_get_stopped_by(first));
+	g_assert_null(clawt_task_get_stalled_room(first));
+	g_assert_cmpint(clawt_task_get_state(own_limit), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.daemon->guard,
+		other), ==, CLAWT_STALL_REPEATED_MESSAGE);
+
+	/* Stopped again by something else, and not handed back again. */
+	clawt_task_manager_stall(fixture.daemon->tasks,
+		clawt_task_get_id(first), "no progress twice in a row");
+	person_says(&fixture, room, "And tell me when it is done.");
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpuint(clawt_task_get_retries(first), ==, 1);
+	g_assert_cmpuint(clawt_task_get_retries(second), ==, 1);
+
+	mail = queued_bodies(&fixture, "beta");
+	g_assert_cmpuint(clawt_test_count_substrings(mail,
+		"This is attempt 2 at task"), ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Who stopped a task and with which room are in the store.  The guard's
+ * own stall is not, so after a restart the room is open and the person
+ * writing in it still gets the task back.
+ */
+static void
+test_a_stop_and_its_room_survive_a_restart(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *status = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	id = g_strdup(clawt_task_get_id(
+		running_task(&fixture, "alpha", "beta", "review the plan")));
+	room = end_exchange(&fixture, "alpha", "beta");
+
+	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&fixture.daemon);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	fixture.daemon = clawt_daemon_new(fixture.config_path, fixture.context);
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpstr(clawt_task_get_stopped_by(task), ==, "clawtilla");
+	g_assert_cmpstr(clawt_task_get_stalled_room(task), ==, room);
+
+	/* A client is told whose words the reason is. */
+	{
+		g_autofree gchar *payload = g_strdup_printf("{\"task\":\"%s\"}", id);
+		g_autoptr(JsonNode) shown = request(&fixture, "task.show", payload);
+		g_autofree gchar *wire = json_to_string(shown, FALSE);
+
+		g_assert_false(clawt_ipc_frame_is_error(shown));
+		g_assert_nonnull(strstr(wire, "\"stopped_by\":\"clawtilla\""));
+	}
+
+	status = task_status_text(&fixture, "alpha", id);
+	g_assert_nonnull(strstr(status, "stopped by clawtilla: "));
+	g_assert_null(strstr(status, "alpha's reason"));
+
+	person_says(&fixture, room, "Carry on.");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * `clawtilla task retry` of one stopped task works, which it did not: it
+ * went into the ended room, was refused there and failed the task.  It
+ * reopens the room, so the task stopped beside it comes back too.
+ */
+static void
+test_a_persons_retry_reopens_the_room(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *payload = NULL;
+	ClawtTask *first;
+	ClawtTask *second;
+
+	fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	first = running_task(&fixture, "alpha", "beta", "review the plan");
+	second = running_task(&fixture, "alpha", "beta", "write the notes");
+	room = end_exchange(&fixture, "alpha", "beta");
+
+	payload = g_strdup_printf("{\"task\":\"%s\"}", clawt_task_get_id(first));
+	reply = request(&fixture, "task.retry", payload);
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	pump_for(&fixture, 50);
+
+	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.daemon->guard,
+		room), ==, CLAWT_STALL_NONE);
+	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_PENDING);
+	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_PENDING);
+	g_assert_cmpuint(clawt_task_get_retries(first), ==, 1);
+	g_assert_cmpuint(clawt_task_get_retries(second), ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The delegator can pick a stopped task up itself.  It may not reopen
+ * the conversation clawtilla ended, so the task comes back in a room of
+ * its own, and only as often as the incident limit lets an agent retry.
+ */
+static void
+test_an_agents_retry_gets_a_room_of_its_own(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *told = NULL;
+	const gchar *id;
+	ClawtTask *task;
+	guint i;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: alpha\n    chief_of_staff: true\n  - id: beta\n");
+	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+	task = running_task(&fixture, "alpha", "beta", "review the plan");
+	id = clawt_task_get_id(task);
+	own = clawt_room_manager_task_room_id(id);
+	room = end_exchange(&fixture, "alpha", "beta");
+
+	/* Its delegator is told the way that works. */
+	told = queued_bodies(&fixture, "alpha");
+	g_assert_nonnull(strstr(told, "was stopped by clawtilla"));
+	g_assert_nonnull(strstr(told, "clawtilla_task_retry"));
+
+	for (i = 0; i < CLAWT_INCIDENT_MAX_AGENT_RETRIES; i++) {
+		g_autofree gchar *now = NULL;
+
+		g_assert_true(clawt_incident_desk_may_retry(
+			fixture.daemon->incidents, "alpha", id, NULL, NULL));
+		now = clawt_incident_desk_retry(fixture.daemon->incidents, id, NULL,
+			"alpha", "still wanted", NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpstr(now, ==, id);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+		g_assert_cmpstr(clawt_task_get_thread_room(task), ==, own);
+		g_assert_cmpint(clawt_loop_guard_get_stall_reason(
+			fixture.daemon->guard, room), ==, CLAWT_STALL_REPEATED_MESSAGE);
+
+		/* It loops in there too: that room ends, and the task with it. */
+		g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard, own,
+			CLAWT_STALL_REPEATED_MESSAGE, "round again"));
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+	}
+
+	g_assert_false(clawt_incident_desk_may_retry(fixture.daemon->incidents,
+		"alpha", id, NULL, NULL));
+
+	fixture_teardown(&fixture);
+}
+
 /*
  * A question asked from a turn at depth N arrives at depth N+1.
  *
@@ -20203,6 +20578,20 @@ main(int argc, char *argv[])
                     test_a_stall_reason_is_not_attributed_to_the_delegator);
     g_test_add_func("/daemon/loop-guard/one-dm-leaves-third-agents-tasks",
                     test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent);
+    g_test_add_func("/daemon/loop-guard/delegated-from-a-room-is-not-in-it",
+                    test_a_task_delegated_from_a_room_is_not_stopped_with_it);
+    g_test_add_func("/daemon/loop-guard/a-timeout-stops-only-its-own-work",
+                    test_a_timed_out_turn_stops_only_the_agents_own_work);
+    g_test_add_func("/daemon/loop-guard/a-second-question-ends-nothing",
+                    test_a_second_waiting_question_ends_nothing);
+    g_test_add_func("/daemon/loop-guard/a-person-reopening-resumes-its-tasks",
+                    test_a_person_reopening_a_room_resumes_its_tasks_once);
+    g_test_add_func("/daemon/loop-guard/reopening-survives-a-restart",
+                    test_a_stop_and_its_room_survive_a_restart);
+    g_test_add_func("/daemon/loop-guard/a-persons-retry-reopens-the-room",
+                    test_a_persons_retry_reopens_the_room);
+    g_test_add_func("/daemon/loop-guard/an-agents-retry-gets-its-own-room",
+                    test_an_agents_retry_gets_a_room_of_its_own);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
                     test_a_waiting_question_carries_the_turns_depth);
     g_test_add_func("/daemon/task/a-question-at-the-last-hop-can-be-answered",

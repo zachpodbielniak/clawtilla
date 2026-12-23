@@ -2564,11 +2564,30 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
 
     case CLAWT_TASK_STALLED:
         g_string_append_printf(body,
-            "Task %s was stopped by clawtilla. You delegated it to '%s': "
-            "\"%s\"\n\nWhy: %s\n\nStalled work can be picked up again -- "
-            "re-delegate it with what you now know, or do it yourself.\n\n",
-            task_id, assignee_id, clipped != NULL ? clipped : "",
+            "Task %s was stopped by %s. You delegated it to '%s': "
+            "\"%s\"\n\nWhy: %s\n\n",
+            task_id,
+            clawt_task_get_stopped_by(task) != NULL
+                ? clawt_task_get_stopped_by(task) : CLAWT_SYSTEM_SENDER,
+            assignee_id, clipped != NULL ? clipped : "",
             reason != NULL ? reason : "it stopped making progress");
+
+        /*
+         * The remedy has to be one that works.  Delegating again goes
+         * into the conversation that was just ended, and is refused.
+         */
+        if (clawt_task_get_stalled_room(task) != NULL)
+            g_string_append_printf(body,
+                "%s is closed between agents until a person writes in it, "
+                "so delegating this again there would be refused. If the "
+                "work is still wanted, clawtilla_task_retry with task_id "
+                "%s hands it back in a room of its own.\n\n",
+                clawt_task_get_stalled_room(task), task_id);
+        else
+            g_string_append(body,
+                "Stalled work can be picked up again -- "
+                "re-delegate it with what you now know, or do it "
+                "yourself.\n\n");
         break;
 
     case CLAWT_TASK_CANCELLED:
@@ -12220,6 +12239,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     clawt_incident_desk_set_routine_hooks(self->incidents,
                                           incident_routine_of,
                                           incident_rerun, self);
+    clawt_incident_desk_set_reopen_hook(self->incidents,
+                                        clawt_daemon_tasks_reopen_room, self);
     clawt_mcp_tools_set_incident_desk(self->mcp_tools, self->incidents);
     clawt_daemon_tasks_restore_incidents(self);
 
@@ -14714,6 +14735,13 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
     if (clawt_task_get_reason(task) != NULL) {
         json_builder_set_member_name(builder, "reason");
         json_builder_add_string_value(builder, clawt_task_get_reason(task));
+    }
+
+    /* whose stop it was, so no client shows it as the delegator's words */
+    if (clawt_task_get_stopped_by(task) != NULL) {
+        json_builder_set_member_name(builder, "stopped_by");
+        json_builder_add_string_value(builder,
+                                      clawt_task_get_stopped_by(task));
     }
 
     /* the model the assignment's turn ran on, when the delegator chose one */

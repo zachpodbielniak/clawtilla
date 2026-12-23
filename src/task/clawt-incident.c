@@ -565,6 +565,8 @@ struct _ClawtIncidentDesk {
 	ClawtIncidentRoutineOfFunc  routine_of;
 	ClawtIncidentRerunFunc      rerun;
 	gpointer                    hook_data;
+	ClawtIncidentReopenFunc     reopen;
+	gpointer                    reopen_data;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtIncidentDesk, clawt_incident_desk, G_TYPE_OBJECT)
@@ -947,6 +949,18 @@ clawt_incident_desk_set_routine_hooks(
 	self->routine_of = routine_of;
 	self->rerun = rerun;
 	self->hook_data = user_data;
+}
+
+void
+clawt_incident_desk_set_reopen_hook(
+	ClawtIncidentDesk       *self,
+	ClawtIncidentReopenFunc  reopen,
+	gpointer                 user_data
+){
+	g_return_if_fail(CLAWT_IS_INCIDENT_DESK(self));
+
+	self->reopen = reopen;
+	self->reopen_data = user_data;
 }
 
 gboolean
@@ -2055,6 +2069,7 @@ queue_attempt(
 	ClawtTask          *task,
 	const gchar        *assignee,
 	const gchar        *attempt_line,
+	gboolean            by_person,
 	GError            **error
 ){
 	g_autoptr(GString) body = NULL;
@@ -2109,6 +2124,13 @@ queue_attempt(
 	clawt_message_set_model(message, clawt_task_get_model(task));
 	clawt_message_set_depth(message, 0);
 
+	/*
+	 * A person asked for this one, so it is not charged to the
+	 * delegator it is sent from: a room of tasks reopened together
+	 * would fail every one past its rate limit.
+	 */
+	clawt_message_set_redelivery(message, by_person);
+
 	if (clawt_task_get_consult(task))
 		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
 
@@ -2144,6 +2166,7 @@ clawt_incident_desk_retry(
 	g_autoptr(GError) local = NULL;
 	g_autofree gchar *escaped_why = NULL;
 	g_autofree gchar *what = NULL;
+	g_autofree gchar *stalled_room = NULL;
 	ClawtTaskState was;
 
 	if (out_rerun != NULL)
@@ -2271,9 +2294,15 @@ clawt_incident_desk_retry(
 
 	was = clawt_task_get_state(task);
 
+	/* Reopening clears it, and the hook below needs it. */
+	stalled_room = g_strdup(clawt_task_get_stalled_room(task));
+
 	if (!clawt_task_manager_retry(self->tasks, clawt_task_get_id(task), who,
 	                              error))
 		return NULL;
+
+	if (self->reopen != NULL)
+		self->reopen(task, stalled_room, who, self->reopen_data);
 
 	/*
 	 * The attempt line: which attempt, why the last one ended and who
@@ -2295,7 +2324,8 @@ clawt_incident_desk_retry(
 
 	g_string_append(attempt, ". Start from the work itself.");
 
-	if (!queue_attempt(self, task, assignee, attempt->str, error))
+	if (!queue_attempt(self, task, assignee, attempt->str,
+	                   g_strcmp0(who, "user") == 0, error))
 		return NULL;
 
 	what = g_strdup_printf("task %s is queued for %s again",
@@ -2358,7 +2388,7 @@ clawt_incident_desk_requeue_cut(
 		"tasks, messages to other agents) before doing any of it again.",
 		clawt_task_get_retries(task) + 1, task_id, cause);
 
-	if (!queue_attempt(self, task, assignee, attempt->str, error))
+	if (!queue_attempt(self, task, assignee, attempt->str, FALSE, error))
 		return FALSE;
 
 	what = g_strdup_printf("task %s is queued for %s again after %s",

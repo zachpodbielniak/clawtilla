@@ -12315,6 +12315,66 @@ append_result_excerpt(GString *out, const gchar *result)
                              "of it.");
 }
 
+/*
+ * The task's reason, under the name of whoever gave it.
+ *
+ * It starts as the delegator's reason for handing the work out, and
+ * whatever ends the task writes over it.  Always naming the delegator
+ * put clawtilla's own "the exchange has been ended" in the mouth of an
+ * agent that had said nothing (VENTURE #918).  Read from what was
+ * recorded, never from the text; an ending with nobody recorded -- a
+ * failure, or a row from before `stopped_by` -- names nobody.
+ */
+static void
+append_reason(
+	GString   *out,
+	ClawtTask *task
+){
+	const gchar *reason = clawt_task_get_reason(task);
+	const gchar *who = NULL;
+
+	if (reason == NULL)
+		return;
+
+	switch (clawt_task_get_state(task)) {
+	case CLAWT_TASK_STALLED:
+		if (clawt_task_get_stopped_by(task) != NULL) {
+			g_string_append_printf(out, " - stopped by %s: %s",
+			                       clawt_task_get_stopped_by(task), reason);
+			return;
+		}
+		break;
+
+	case CLAWT_TASK_FAILED:
+		break;
+
+	case CLAWT_TASK_CANCELLED:
+		who = clawt_task_get_cancelled_by(task);
+		break;
+
+	case CLAWT_TASK_PENDING:
+	case CLAWT_TASK_RUNNING:
+	case CLAWT_TASK_UNASSIGNED:
+	case CLAWT_TASK_BLOCKED:
+	case CLAWT_TASK_REVIEW:
+	case CLAWT_TASK_RANKING:
+	case CLAWT_TASK_AWAITING_PICK:
+	case CLAWT_TASK_COMPLETED:
+	case CLAWT_TASK_CHOSEN:
+	case CLAWT_TASK_NOT_CHOSEN:
+		who = clawt_task_get_origin(task) != NULL
+			? clawt_task_get_origin(task) : "the delegator";
+		break;
+	}
+
+	if (who == NULL)
+		g_string_append_printf(out, " - reason: %s", reason);
+	else
+		g_string_append_printf(out, " - %s's reason: %s",
+		                       g_strcmp0(who, "user") == 0
+		                           ? "the operator" : who, reason);
+}
+
 static gchar *
 tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                  JsonObject *arguments, gboolean *is_error)
@@ -12402,11 +12462,7 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                                clawt_task_get_room(task));
 
     if (clawt_task_get_reason(task) != NULL)
-        g_string_append_printf(out, " - %s's reason: %s",
-                               clawt_task_get_origin(task) != NULL
-                                   ? clawt_task_get_origin(task)
-                                   : "the delegator",
-                               clawt_task_get_reason(task));
+        append_reason(out, task);
 
     /*
      * What it is waiting on, when it is waiting on something it started.

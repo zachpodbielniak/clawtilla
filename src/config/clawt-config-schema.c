@@ -947,7 +947,9 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "A message repeating one already in the window is refused. This catches\n"
   "the case the hop limit does not: two agents alternating the same two\n"
-  "replies, each one a fresh chain.\n"
+  "replies, each one a fresh chain. An agent that sends it once more after\n"
+  "that refusal ends the exchange: the room refuses both agents until a\n"
+  "person speaks in it. The same words about another task are not a repeat.\n"
   "\n"
   "This bounds the memory. How far back the check looks in time is\n"
   "orchestration.cycle_seconds.", "0.1.0" },

@@ -2267,12 +2267,26 @@ clawt_task_manager_stall(ClawtTaskManager *self,
                          const gchar      *task_id,
                          const gchar      *reason)
 {
+    return clawt_task_manager_stall_by(self, task_id, CLAWT_SYSTEM_SENDER,
+                                       NULL, reason);
+}
+
+gboolean
+clawt_task_manager_stall_by(ClawtTaskManager *self,
+                            const gchar      *task_id,
+                            const gchar      *stopped_by,
+                            const gchar      *room,
+                            const gchar      *reason)
+{
     ClawtTask *task = clawt_task_manager_get(self, task_id);
 
     if (task == NULL || clawt_task_is_finished(task))
         return FALSE;
 
+    /* Before the state, as cancel() has it: the one emission reads them. */
     clawt_task_set_reason(task, reason);
+    clawt_task_set_stopped_by(task, stopped_by);
+    clawt_task_set_stalled_room(task, room);
     clawt_task_set_state(task, CLAWT_TASK_STALLED);
     emit_changed(self, task, reason);
 

@@ -411,6 +411,8 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
 
     message = clawt_message_new(clawt_room_get_id(room), assignee, body);
     clawt_message_set_only_for(message, party);
+    /* clawtilla's wording, not the assignee's. */
+    clawt_message_set_wait_question(message, TRUE);
 
     /*
      * The caller's turn plus one, the same figure message_agent stamps.
@@ -780,6 +782,255 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
                   task_id, assignee, error->message);
 }
 
+/* ── An exchange clawtilla ended, and its tasks ───────────────────── */
+
+/* The room @task is worked on in, or NULL.  See the private header. */
+static gchar *
+task_exchange(ClawtTask *task)
+{
+    const gchar *origin = clawt_task_get_origin(task);
+    const gchar *assignee = clawt_task_get_assignee(task);
+
+    if (clawt_task_get_thread_room(task) != NULL)
+        return g_strdup(clawt_task_get_thread_room(task));
+
+    if (origin == NULL || assignee == NULL ||
+        g_strcmp0(origin, assignee) == 0)
+        return NULL;
+
+    /* Work for a linked fleet runs in the conversation with it. */
+    if (g_str_has_prefix(origin, "fleet:"))
+        return g_strdup(clawt_task_get_room(task));
+
+    /* And work a linked fleet does for us runs over there. */
+    if (clawt_task_get_remote_peer(task) != NULL)
+        return NULL;
+
+    return clawt_room_manager_direct_id(origin, assignee);
+}
+
+GPtrArray *
+clawt_daemon_tasks_in_exchange(ClawtDaemon *self, const gchar *room_id)
+{
+    GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) open = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), ids);
+
+    if (self->tasks == NULL || room_id == NULL)
+        return ids;
+
+    open = clawt_task_manager_list(self->tasks, NULL, FALSE);
+
+    for (i = 0; i < open->len; i++) {
+        ClawtTask *task = g_ptr_array_index(open, i);
+        g_autofree gchar *exchange = NULL;
+
+        /*
+         * Only what was with its assignee: a task waiting on its
+         * blockers, its reviewer or an owner is not what went round.
+         */
+        if (!clawt_task_state_is_active(clawt_task_get_state(task)))
+            continue;
+
+        exchange = task_exchange(task);
+        if (g_strcmp0(exchange, room_id) == 0)
+            g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+    }
+
+    return ids;
+}
+
+/* A room a person reopened. */
+typedef struct {
+    ClawtDaemon *daemon;    /* a reference */
+    gchar       *room;
+} Reopened;
+
+static void
+reopened_free(gpointer data)
+{
+    Reopened *reopened = data;
+
+    g_object_unref(reopened->daemon);
+    g_free(reopened->room);
+    g_free(reopened);
+}
+
+/* The tasks @room_id's ending stalled that are still stalled; their ids. */
+static GPtrArray *
+tasks_stalled_with(ClawtDaemon *self, const gchar *room_id)
+{
+    GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) all = clawt_task_manager_list(self->tasks, NULL, TRUE);
+    guint i;
+
+    for (i = 0; i < all->len; i++) {
+        ClawtTask *task = g_ptr_array_index(all, i);
+
+        if (clawt_task_get_state(task) == CLAWT_TASK_STALLED &&
+            g_strcmp0(clawt_task_get_stalled_room(task), room_id) == 0)
+            g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+    }
+
+    return ids;
+}
+
+/*
+ * Hands back every task the room's ending stopped, as the operator's
+ * retry of each would.  Reopening a task clears the room it was stalled
+ * with, so a second message in the room finds nothing to resume; one that
+ * cannot be retried has it cleared here for the same reason.
+ */
+static gboolean
+on_reopened_idle(gpointer user_data)
+{
+    Reopened *reopened = user_data;
+    ClawtDaemon *self = reopened->daemon;
+    g_autoptr(GPtrArray) ids = NULL;
+    guint i;
+
+    if (self->tasks == NULL || self->incidents == NULL || self->router == NULL)
+        return G_SOURCE_REMOVE;
+
+    ids = tasks_stalled_with(self, reopened->room);
+
+    /* Oldest first, the order the work was given in. */
+    for (i = ids->len; i > 0; i--) {
+        const gchar *id = g_ptr_array_index(ids, i - 1);
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *now = NULL;
+        ClawtTask *task;
+
+        now = clawt_incident_desk_retry(self->incidents, id, NULL, "user",
+            "the exchange it was stopped with has been reopened", NULL,
+            &error);
+        if (now != NULL)
+            continue;
+
+        g_message("daemon: task %s was not handed back when %s was "
+                  "reopened: %s", id, reopened->room, error->message);
+
+        task = clawt_task_manager_get(self->tasks, id);
+        if (task != NULL && clawt_task_get_stalled_room(task) != NULL) {
+            clawt_task_set_stalled_room(task, NULL);
+            clawt_task_manager_save(self->tasks, task, NULL);
+        }
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * From an idle, so nothing is routed from inside the send or the retry
+ * that reopened the room.
+ */
+static void
+exchange_reopened(ClawtDaemon *self, const gchar *room_id)
+{
+    g_autoptr(GPtrArray) ids = tasks_stalled_with(self, room_id);
+    Reopened *reopened;
+    GSource *source;
+
+    /* Checked now so that ordinary mail does not schedule anything. */
+    if (ids->len == 0)
+        return;
+
+    reopened = g_new0(Reopened, 1);
+    reopened->daemon = g_object_ref(self);
+    reopened->room = g_strdup(room_id);
+
+    source = g_idle_source_new();
+    g_source_set_callback(source, on_reopened_idle, reopened, reopened_free);
+    g_source_attach(source, self->main_context);
+    g_source_unref(source);
+}
+
+/*
+ * A person wrote in a room.  Read off the router's mailbox.queued
+ * rather than the guard's stall, which a restart forgets while the tasks
+ * it stopped are still stalled in the store.
+ */
+static void
+on_room_spoken_in(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    const gchar *room;
+
+    (void)bus;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "mailbox.queued") != 0 ||
+        clawt_event_get_detail(event, "typed") == NULL)
+        return;
+
+    room = clawt_event_get_detail(event, "room");
+    if (room != NULL && self->tasks != NULL)
+        exchange_reopened(self, room);
+}
+
+void
+clawt_daemon_tasks_reopen_room(ClawtTask *task, const gchar *stalled_room,
+                               const gchar *who, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autofree gchar *exchange = task_exchange(task);
+    const gchar *thread = clawt_task_get_thread_room(task);
+    ClawtRoom *room;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->guard == NULL)
+        return;
+
+    if (g_strcmp0(who, "user") == 0) {
+        /*
+         * Asked of the tasks and not of what clear_stall() answers: after
+         * a restart no room is stalled and its tasks still are.
+         */
+        if (exchange != NULL) {
+            clawt_loop_guard_clear_stall(self->guard, exchange);
+            exchange_reopened(self, exchange);
+        }
+        if (stalled_room != NULL &&
+            g_strcmp0(stalled_room, exchange) != 0) {
+            clawt_loop_guard_clear_stall(self->guard, stalled_room);
+            exchange_reopened(self, stalled_room);
+        }
+        return;
+    }
+
+    if (exchange == NULL ||
+        clawt_loop_guard_get_stall_reason(self->guard, exchange) ==
+            CLAWT_STALL_NONE)
+        return;
+
+    /*
+     * An agent's retry, which the desk allows twice an incident.  The
+     * task's own thread holds nothing but the task, so it is reopened;
+     * the two agents' direct room stays ended and the task moves out of
+     * it.  A linked fleet's conversation is neither, and stays refused.
+     */
+    if (g_strcmp0(thread, exchange) == 0) {
+        clawt_loop_guard_clear_stall(self->guard, exchange);
+        return;
+    }
+
+    if (self->rooms == NULL ||
+        clawt_agent_manager_get(self->agents,
+                                clawt_task_get_origin(task)) == NULL)
+        return;
+
+    room = clawt_room_manager_get_task(self->rooms, clawt_task_get_id(task),
+                                       clawt_task_get_origin(task),
+                                       clawt_task_get_assignee(task));
+    if (room == NULL)
+        return;
+
+    clawt_task_set_thread_room(task, clawt_room_get_id(room));
+    clawt_task_manager_save(self->tasks, task, NULL);
+}
+
 void
 clawt_daemon_tasks_watch_waits(ClawtDaemon *self)
 {
@@ -793,9 +1044,12 @@ clawt_daemon_tasks_watch_waits(ClawtDaemon *self)
     g_signal_connect(self->tasks, "task-resumed",
                      G_CALLBACK(on_task_resumed), self);
 
-    if (self->bus != NULL && self->waits_bus_handler == 0)
+    if (self->bus != NULL && self->waits_bus_handler == 0) {
         self->waits_bus_handler = g_signal_connect(
             self->bus, "event", G_CALLBACK(on_answer_queued), self);
+        self->reopen_bus_handler = g_signal_connect(
+            self->bus, "event", G_CALLBACK(on_room_spoken_in), self);
+    }
 }
 
 void
@@ -805,7 +1059,10 @@ clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self)
 
     if (self->bus != NULL && self->waits_bus_handler != 0)
         g_signal_handler_disconnect(self->bus, self->waits_bus_handler);
+    if (self->bus != NULL && self->reopen_bus_handler != 0)
+        g_signal_handler_disconnect(self->bus, self->reopen_bus_handler);
     self->waits_bus_handler = 0;
+    self->reopen_bus_handler = 0;
     g_clear_pointer(&self->answers_by_pair, g_hash_table_unref);
 }
 

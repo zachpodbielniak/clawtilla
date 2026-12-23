@@ -1464,7 +1464,7 @@ Every client words the three through =clawt_task_list_caption()=: with ~kept~, "
 
 ~task.show~ takes ~task~ and, optionally, ~journal: true~, which adds ~journal~: the task's history, oldest first, each entry ~at~ (Unix time), ~state~ (nickname) and, when one was recorded, ~what~.  It answers for a task that has left the live set too, read back from the store.
 
-A task object carries (since 0.35.0) ~title~ (the given title or the first line of the prompt), ~created_at~, ~started_at~ and ~finished_at~ (Unix times; the last two only once they happened), ~room~ (the conversation it was delegated from) and ~cancelled_by~.
+A task object carries (since 0.35.0) ~title~ (the given title or the first line of the prompt), ~created_at~, ~started_at~ and ~finished_at~ (Unix times; the last two only once they happened), ~room~ (the conversation it was delegated from), ~cancelled_by~, and on a ~stalled~ task ~stopped_by~: =clawtilla= when one of its limits stopped it, =fleet:ALIAS= when the other fleet did.  ~reason~ is then that party's text, not the delegator's.
 
 A task object carries ~retries~ and ~retried_by~ once it has been retried, and not before.
 
@@ -1508,7 +1508,7 @@ With the VENTURE mirror on (since 0.44.0), ~task.show~ also answers ~venture~ on
 
 A task's ~state~ may also be ~unassigned~, ~blocked~ or ~review~ (since 0.36.0); a client classifies a state with =clawt_task_state_nick_is_cancellable()= and the other predicates rather than by name.  A backlog task has no ~assignee~ member.
 
-~task.retry~ takes ~task~ (a task id) *or* ~incident~ (an incident id), and an optional ~reason~ the assignee sees with the work.  It is the operator's Retry: a ~failed~ or ~stalled~ task is re-queued for its assignee with its original work and ~retried_by: "user"~; a routine's run is run again.  It answers ~task~ (the task now carrying the work -- the same id for a re-queue, the new run's for a routine) and ~rerun~ (a JSON boolean, true for a routine).  Any other task state is =INVALID_ARGUMENT= with the reason, as is an incident whose agent could not start (its work is still queued); an unknown id is =NOT_FOUND=.  See docs/orchestration.org, "Incidents: broken runs reach the lead".
+~task.retry~ takes ~task~ (a task id) *or* ~incident~ (an incident id), and an optional ~reason~ the assignee sees with the work.  It is the operator's Retry: a ~failed~ or ~stalled~ task is re-queued for its assignee with its original work and ~retried_by: "user"~; a routine's run is run again.  A task stopped with a conversation clawtilla ended has that room reopened first, and the other tasks stopped with it are re-queued too, each with its own ~task.changed~.  It answers ~task~ (the task now carrying the work -- the same id for a re-queue, the new run's for a routine) and ~rerun~ (a JSON boolean, true for a routine).  Any other task state is =INVALID_ARGUMENT= with the reason, as is an incident whose agent could not start (its work is still queued); an unknown id is =NOT_FOUND=.  See docs/orchestration.org, "Incidents: broken runs reach the lead".
 
 **** task.board: the agent board (since 0.78.0)
 :PROPERTIES:
@@ -3257,7 +3257,12 @@ just stopped talking and nothing said why.
 than refusing one more message, subject the room, with ~reason~ (a
 #ClawtStallReason nickname) and ~detail~ (what was going round).  A
 stalled room refuses everything an agent sends into it, without a turn,
-until a person says something there.
+until a person says something there or retries a task stopped with it.
+Either also resumes the tasks it stopped, with a ~task.changed~ for each.
+Only those tasks are stalled: the ones that run in that room.
+
+~mailbox.queued~, subject the agent, carries ~from~ and ~room~, and
+~typed~ (=true=) when a person typed the message in a client or the CLI.
 
 The difference from ~message.refused~ is the whole point: a refusal
 arrives after the sender has already written the message, so a pair that

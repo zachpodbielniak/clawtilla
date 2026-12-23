@@ -599,6 +599,27 @@ gboolean clawt_task_manager_stall(ClawtTaskManager *self,
                                   const gchar      *reason);
 
 /**
+ * clawt_task_manager_stall_by:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task id
+ * @stopped_by: who stopped it: "clawtilla", or "fleet:ALIAS"
+ * @room: (nullable): the exchange whose ending stopped it, or %NULL when
+ *   it was not an exchange that ended
+ * @reason: which limit ended it, in words somebody can act on
+ *
+ * clawt_task_manager_stall() with its author and, for a task the loop
+ * guard stopped, the room to reopen.  Both are on the task before
+ * ::task-changed is emitted and are kept by the store.
+ *
+ * Returns: %TRUE if the task existed and had not already ended
+ */
+gboolean clawt_task_manager_stall_by(ClawtTaskManager *self,
+                                     const gchar      *task_id,
+                                     const gchar      *stopped_by,
+                                     const gchar      *room,
+                                     const gchar      *reason);
+
+/**
  * clawt_task_manager_fail:
  * @self: a #ClawtTaskManager
  * @task_id: a task id

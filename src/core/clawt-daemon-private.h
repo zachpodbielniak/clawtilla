@@ -879,6 +879,8 @@ struct _ClawtDaemon {
                                            const gchar *agent_id);
     /* daemon-task.c: an answer from a waited-on agent ends the wait. */
     gulong             waits_bus_handler;
+    /* daemon-task.c: the operator writing in a room reopens it. */
+    gulong             reopen_bus_handler;
     GHashTable        *answers_by_pair;
 
     /* daemon-browser.c: every browser session, made on an agent's first call */
@@ -2282,6 +2284,39 @@ void clawt_daemon_triggers_stop(ClawtDaemon *self);
  * when the wait is lifted (::task-resumed).  daemon-task.c.
  */
 void clawt_daemon_tasks_watch_waits(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_tasks_in_exchange:
+ * @self: the daemon
+ * @room_id: a room
+ *
+ * The tasks being worked on in @room_id: those with a thread of their
+ * own when it is that thread, and otherwise those handed over in the
+ * delegator's and assignee's direct room.  Where a task was delegated
+ * *from* does not count: a task alice gave carol while talking to bob is
+ * no part of alice and bob's exchange.  daemon-task.c.
+ *
+ * Returns: (transfer full) (element-type utf8): ids of active tasks
+ */
+GPtrArray *clawt_daemon_tasks_in_exchange(ClawtDaemon *self,
+                                          const gchar *room_id);
+
+/*
+ * clawt_daemon_tasks_reopen_room:
+ * @task: a task being retried
+ * @stalled_room: the exchange whose ending stalled it, or NULL
+ * @who: who retries it
+ * @user_data: the daemon
+ *
+ * The incident desk's reopen hook.  A person's retry clears the stall of
+ * the task's exchange, which also hands back the other tasks stopped
+ * with it.  An agent's may not reopen a conversation clawtilla ended, so
+ * its task gets a room of its own instead.  daemon-task.c.
+ */
+void clawt_daemon_tasks_reopen_room(ClawtTask   *task,
+                                    const gchar *stalled_room,
+                                    const gchar *who,
+                                    gpointer     user_data);
 
 /* The bus handler clawt_daemon_tasks_watch_waits() connected, gone. */
 void clawt_daemon_tasks_unwatch_waits(ClawtDaemon *self);
