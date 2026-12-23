@@ -204,8 +204,8 @@ limit_login_element(JsonObject *login, gint64 now)
     clawt_web_add(card, clawt_web_text(status, "list-item-sub"));
 
     for (i = 0; windows != NULL && i < json_array_get_length(windows); i++)
-        htmx_node_add_child(HTMX_NODE(card), HTMX_NODE(
-            limit_window_element(json_array_get_object_element(windows, i), now)));
+        clawt_web_add(card,
+                      limit_window_element(json_array_get_object_element(windows, i), now));
 
     return HTMX_ELEMENT(g_steal_pointer(&card));
 }
@@ -282,8 +282,8 @@ limits_panel(ClawtWebApp *app, gboolean ask)
     }
 
     for (i = 0; i < json_array_get_length(logins); i++)
-        htmx_node_add_child(HTMX_NODE(panel), HTMX_NODE(
-            limit_login_element(json_array_get_object_element(logins, i), now)));
+        clawt_web_add(panel,
+                      limit_login_element(json_array_get_object_element(logins, i), now));
 
     return HTMX_ELEMENT(g_steal_pointer(&panel));
 }
@@ -385,11 +385,10 @@ fleet_panel(ClawtWebApp *app, guint period)
             for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
                 JsonObject *one = json_array_get_object_element(agents, i);
 
-                htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(
-                    agent_element(one,
-                                  listed_agent(machines,
-                                               clawt_web_member(one, "id", NULL)),
-                                  total_cost, now)));
+                clawt_web_add(list, agent_element(
+                    one,
+                    listed_agent(machines, clawt_web_member(one, "id", NULL)),
+                    total_cost, now));
             }
         }
         htmx_node_add_child(HTMX_NODE(panel), HTMX_NODE(list));
@@ -412,9 +411,8 @@ clawt_web_fleet_usage_body(ClawtWebApp *app, const gchar *agent_id)
     clawt_web_add(pad, clawt_web_text(
         "What each agent costs, and which sit idle. An idle agent that is "
         "running still holds its process and its computer.", "lede"));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(limits_panel(app, TRUE)));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(
-        fleet_panel(app, CLAWT_USAGE_PERIOD_DEFAULT)));
+    clawt_web_add(pad, limits_panel(app, TRUE));
+    clawt_web_add(pad, fleet_panel(app, CLAWT_USAGE_PERIOD_DEFAULT));
     htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
 
     return g_steal_pointer(&view);

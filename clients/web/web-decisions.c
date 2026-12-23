@@ -136,10 +136,10 @@ web_proposal_review(HtmxDiv *row, JsonObject *decision, JsonObject *proposal)
             "The file changed since this was proposed, so Approve is "
             "refused. Edit shows what is there now; or reject it.", "bad"));
 
-    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(proposal_pre(
+    clawt_web_add(row, proposal_pre(
         g_strcmp0(kind, "update") == 0
             ? clawt_web_member(proposal, "diff", "")
-            : clawt_web_member(proposal, "text", ""))));
+            : clawt_web_member(proposal, "text", "")));
 
     {
         g_autoptr(HtmxForm) form = clawt_web_form("/decisions/proposal");

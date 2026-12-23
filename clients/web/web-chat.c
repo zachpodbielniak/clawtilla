@@ -244,13 +244,9 @@ fork_form(const gchar *agent_id, const gchar *room, const gchar *message_id)
     g_autoptr(HtmxButton) button = clawt_web_button("Fork from here", NULL);
 
     htmx_element_add_class(HTMX_ELEMENT(form), "msg-fork");
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("op", "fork")));
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("room", room)));
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("message_id",
-                                                        message_id)));
+    clawt_web_add(form, htmx_input_new_hidden("op", "fork"));
+    clawt_web_add(form, htmx_input_new_hidden("room", room));
+    clawt_web_add(form, htmx_input_new_hidden("message_id", message_id));
     htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
     htmx_element_set_attribute(HTMX_ELEMENT(button), "title",
                                "A new session with this conversation up to "
@@ -2155,15 +2151,13 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         g_autoptr(HtmxDiv) note = htmx_div_new();
 
         htmx_element_add_class(HTMX_ELEMENT(form), "session-new");
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_hidden("op", "new")));
+        clawt_web_add(form, htmx_input_new_hidden("op", "new"));
         htmx_node_set_text_content(
             HTMX_NODE(note),
             "Persona, memories, skills and tasks are shared. This "
             "session has its own history and CLI context.");
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(note));
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_text("name")));
+        clawt_web_add(form, htmx_input_new_text("name"));
 
         {
             g_autoptr(HtmxButton) open = clawt_web_button("New session",
@@ -2195,16 +2189,11 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         }
 
         if (sid != NULL) {
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("op",
-                                                                "rename")));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("session",
-                                                                session_room)));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_text("name")));
+            clawt_web_add(rename, htmx_input_new_hidden("op", "rename"));
+            clawt_web_add(rename, htmx_input_new_hidden("sid", sid));
+            clawt_web_add(rename,
+                          htmx_input_new_hidden("session", session_room));
+            clawt_web_add(rename, htmx_input_new_text("name"));
 
             {
                 g_autoptr(HtmxButton) button = clawt_web_button("Rename",
@@ -2215,11 +2204,8 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
                 htmx_node_add_child(HTMX_NODE(rename), HTMX_NODE(button));
             }
 
-            htmx_node_add_child(HTMX_NODE(archive),
-                                HTMX_NODE(htmx_input_new_hidden("op",
-                                                                "archive")));
-            htmx_node_add_child(HTMX_NODE(archive),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
+            clawt_web_add(archive, htmx_input_new_hidden("op", "archive"));
+            clawt_web_add(archive, htmx_input_new_hidden("sid", sid));
 
             {
                 g_autoptr(HtmxButton) button = clawt_web_button("Archive",
@@ -2230,14 +2216,10 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
                 htmx_node_add_child(HTMX_NODE(archive), HTMX_NODE(button));
             }
 
-            htmx_node_add_child(
-                HTMX_NODE(delete_form),
-                HTMX_NODE(htmx_input_new_hidden("op", "delete")));
-            htmx_node_add_child(HTMX_NODE(delete_form),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
-            htmx_node_add_child(
-                HTMX_NODE(delete_form),
-                HTMX_NODE(htmx_input_new_hidden("confirm", "true")));
+            clawt_web_add(delete_form, htmx_input_new_hidden("op", "delete"));
+            clawt_web_add(delete_form, htmx_input_new_hidden("sid", sid));
+            clawt_web_add(delete_form,
+                          htmx_input_new_hidden("confirm", "true"));
 
             {
                 g_autofree gchar *loss = g_strdup_printf(

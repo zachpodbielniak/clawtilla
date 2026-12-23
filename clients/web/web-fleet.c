@@ -521,7 +521,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
     htmx_element_add_class(HTMX_ELEMENT(line), "agent-line");
     htmx_element_add_class(HTMX_ELEMENT(name), "agent-name");
     htmx_node_set_text_content(HTMX_NODE(name), label);
-    htmx_node_add_child(HTMX_NODE(line), HTMX_NODE(g_steal_pointer(&name)));
+    clawt_web_add(line, g_steal_pointer(&name));
 
     if (unread > 0) {
         g_autofree gchar *badge = g_strdup_printf("%u", unread);
@@ -529,7 +529,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
         clawt_web_add(line, clawt_web_badge(badge, "accent"));
     }
 
-    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(g_steal_pointer(&line)));
+    clawt_web_add(row, g_steal_pointer(&line));
 
     /*
      * How many are in it, and whether being in it means answering
@@ -542,7 +542,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
 
     htmx_element_add_class(HTMX_ELEMENT(meta), "agent-meta");
     htmx_node_set_text_content(HTMX_NODE(meta), meta_text);
-    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(g_steal_pointer(&meta)));
+    clawt_web_add(row, g_steal_pointer(&meta));
 
     return HTMX_ELEMENT(g_steal_pointer(&row));
 }

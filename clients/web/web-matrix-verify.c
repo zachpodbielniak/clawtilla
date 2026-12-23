@@ -108,8 +108,7 @@ clawt_web_matrix_verify_card(ClawtWebApp *app, const gchar *integration)
 	clawt_web_add(start, clawt_web_field(
 		"Their device (optional)", "device", NULL,
 		"Without one, the request goes to an encrypted room you share"));
-	htmx_node_add_child(HTMX_NODE(start), HTMX_NODE(submit_row(
-		"Start verification")));
+	clawt_web_add(start, submit_row("Start verification"));
 	htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(start));
 
 	clawt_web_add(body, clawt_web_text(
@@ -118,8 +117,7 @@ clawt_web_matrix_verify_card(ClawtWebApp *app, const gchar *integration)
 		"daemon's machine.", "small muted"));
 	clawt_web_add(bootstrap, clawt_web_select_field(
 		"Agent", "agent", (const gchar *const *)ids->pdata, NULL, NULL));
-	htmx_node_add_child(HTMX_NODE(bootstrap), HTMX_NODE(password_field(
-		"Account password", "password")));
+	clawt_web_add(bootstrap, password_field("Account password", "password"));
 	clawt_web_add(bootstrap, clawt_web_switch_field(
 		"Replace existing cross-signing keys", "reset",
 		"Everyone who verified the agent sees its identity reset", FALSE));
@@ -127,14 +125,12 @@ clawt_web_matrix_verify_card(ClawtWebApp *app, const gchar *integration)
 		"Give up on a bootstrap that timed out", "abandon_late",
 		"Only when the last one timed out: a key it sends later is not "
 		"written", FALSE));
-	htmx_node_add_child(HTMX_NODE(bootstrap), HTMX_NODE(submit_row(
-		"Bootstrap cross-signing")));
+	clawt_web_add(bootstrap, submit_row("Bootstrap cross-signing"));
 	htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(bootstrap));
 
 	clawt_web_add(status, clawt_web_select_field(
 		"Agent", "agent", (const gchar *const *)ids->pdata, NULL, NULL));
-	htmx_node_add_child(HTMX_NODE(status), HTMX_NODE(submit_row(
-		"Where is its recovery key?")));
+	clawt_web_add(status, submit_row("Where is its recovery key?"));
 	htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(status));
 
 	return HTMX_ELEMENT(g_steal_pointer(&card));

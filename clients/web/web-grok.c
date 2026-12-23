@@ -147,8 +147,8 @@ jobs_panel(ClawtWebApp *app)
         htmx_element_add_class(HTMX_ELEMENT(list), "list");
 
         for (i = 0; i < json_array_get_length(jobs); i++)
-            htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(
-                job_element(json_array_get_object_element(jobs, i), now)));
+            clawt_web_add(list,
+                          job_element(json_array_get_object_element(jobs, i), now));
 
         htmx_node_add_child(HTMX_NODE(panel), HTMX_NODE(list));
     }
@@ -357,9 +357,8 @@ clawt_web_grok_body(ClawtWebApp *app, const gchar *agent_id)
         htmx_element_add_class(HTMX_ELEMENT(list), "list");
 
         for (i = 0; i < json_array_get_length(bots); i++)
-            htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(
-                bot_element(json_array_get_object_element(bots, i),
-                            agent_id)));
+            clawt_web_add(list,
+                          bot_element(json_array_get_object_element(bots, i), agent_id));
 
         htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(list));
 
@@ -371,12 +370,11 @@ clawt_web_grok_body(ClawtWebApp *app, const gchar *agent_id)
         }
 
         clawt_web_add(pad, clawt_web_section_title("Hand a bot some work"));
-        htmx_node_add_child(HTMX_NODE(pad),
-                            HTMX_NODE(composer(bots, agent_id)));
+        clawt_web_add(pad, composer(bots, agent_id));
     }
 
     clawt_web_add(pad, clawt_web_section_title("Jobs"));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(jobs_panel(app)));
+    clawt_web_add(pad, jobs_panel(app));
     htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
 
     return g_steal_pointer(&view);

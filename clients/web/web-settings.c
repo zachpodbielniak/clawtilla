@@ -386,7 +386,7 @@ pack_content(const gchar *preview)
 
         htmx_element_add_class(pre, "console");
         htmx_node_set_text_content(HTMX_NODE(pre), preview);
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(g_steal_pointer(&pre)));
+        clawt_web_add(body, g_steal_pointer(&pre));
     }
 
     htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
@@ -507,7 +507,7 @@ history_content(ClawtWebApp *app, const gchar *open)
                                 ? clawt_web_member(clawt_web_root(diff),
                                                    "diff", "")
                                 : "This version is how it reads now."));
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(g_steal_pointer(&pre)));
+        clawt_web_add(body, g_steal_pointer(&pre));
         clawt_web_add(body, clawt_web_post_button("Restore this version",
             action, "primary",
             "Put this version back? It becomes the newest version; nothing "
@@ -545,7 +545,7 @@ history_content(ClawtWebApp *app, const gchar *open)
         HtmxA *link = htmx_a_new_with_href(href);
 
         htmx_node_set_text_content(HTMX_NODE(link), label);
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+        clawt_web_add(row, link);
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(row));
     }
 

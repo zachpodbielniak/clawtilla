@@ -56,4 +56,51 @@ then
 	exit 1
 fi
 
+# The other half: htmx_node_add_child() takes a reference of its own, so
+# an element made inside the call, handed over with g_steal_pointer(), or
+# made into a plain pointer still belongs to somebody who never lets it
+# go.  Every render of a transcript lost three inputs a message that way,
+# and clawtilla-web grew for as long as a chat was open (VENTURE #1001).
+#
+# Read by the statement, since most of these calls span lines.  A plain
+# pointer from a helper that is not an htmx constructor is not seen.
+leaks="$(awk '
+	FNR == 1 { delete raw; statement = "" }
+	/^}/ { delete raw; statement = "" }
+	{
+		if (statement == "")
+			start = FNR
+		statement = statement " " $0
+		if ($0 !~ /;[[:space:]]*$/) {
+			if ($0 ~ /[{}][[:space:]]*$/ || $0 ~ /\*\/[[:space:]]*$/)
+				statement = ""
+			next
+		}
+		gsub(/[[:space:]]+/, " ", statement)
+		if (statement !~ /g_autoptr/ &&
+		    match(statement, /Htmx[A-Za-z]* \*[a-z_0-9]+ = (HTMX_[A-Z]*\()?htmx_[a-z_]*new/)) {
+			name = substr(statement, RSTART, RLENGTH)
+			sub(/^[^*]*\*/, "", name)
+			sub(/ = .*/, "", name)
+			raw[name] = 1
+		}
+		if (match(statement, /htmx_node_add_child\(.*, ?HTMX_NODE\( ?/)) {
+			child = substr(statement, RSTART + RLENGTH)
+			bare = child
+			sub(/[^A-Za-z_0-9].*/, "", bare)
+			if (child ~ /^[A-Za-z_0-9]+ ?\(/ || (bare in raw))
+				printf "%s:%d:%s\n", FILENAME, start, statement
+		}
+		statement = ""
+	}
+' clients/web/*.c)"
+
+if [ -n "${leaks}" ]
+then
+	echo 'client-ownership: a child nobody releases:' >&2
+	echo "${leaks}" >&2
+	echo 'htmx_node_add_child() takes its own reference; use clawt_web_add().' >&2
+	exit 1
+fi
+
 echo 'client-ownership: OK'
