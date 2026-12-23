@@ -696,6 +696,10 @@ db_load_live(ClawtTaskStore  *self,
      * parent the manager did not have: the cancel cascade and the tree's
      * depth stopped at it, and its settle notice went nowhere (VENTURE
      * #829).
+     *
+     * And every task an open one waits for: a blocker that failed still
+     * holds what is after it, and one the manager does not have reads as
+     * one that holds nothing (VENTURE #998).
      */
     if (sqlite3_prepare_v2(self->db,
             "WITH RECURSIVE up(id) AS ("
@@ -707,6 +711,9 @@ db_load_live(ClawtTaskStore  *self,
             "SELECT id, data FROM tasks "
             "WHERE finished_at = 0 OR finished_at >= ?1 "
             "   OR id IN (SELECT id FROM up) "
+            "   OR id IN (SELECT l.blocker FROM task_links l"
+            "              JOIN tasks b ON b.id = l.blocked"
+            "             WHERE b.finished_at = 0) "
             "ORDER BY created_at ASC, rowid ASC", -1, &stmt,
             NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "reading the live tasks");

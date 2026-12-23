@@ -1065,7 +1065,8 @@ void clawt_task_manager_save(ClawtTaskManager *self,
  * Takes finished tasks out of memory.  They stay in the store, so
  * clawt_task_manager_get() still answers for them and
  * clawt_task_manager_list_history() still lists them; they only leave
- * the live listings.  A finished task with a child still running stays.
+ * the live listings.  A finished task with a child still running stays,
+ * and so does one an unfinished task waits for.
  * Does nothing without a store, where forgetting would lose the task.
  *
  * Returns: how many were dropped from memory

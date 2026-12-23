@@ -5252,6 +5252,12 @@ clawt_daemon_tasks_stop(
 		g_source_destroy(self->rate_held);
 		g_clear_pointer(&self->rate_held, g_source_unref);
 	}
+
+	if (self->release_retry != NULL) {
+		g_source_destroy(self->release_retry);
+		g_clear_pointer(&self->release_retry, g_source_unref);
+	}
+	g_clear_pointer(&self->release_deferred, g_hash_table_unref);
 }
 
 /* ── Blockers ────────────────────────────────────────────────────── */
@@ -5442,10 +5448,34 @@ clawt_daemon_tasks_release_ready(
 	if (task == NULL || clawt_task_get_state(task) != CLAWT_TASK_BLOCKED)
 		return FALSE;
 
+	/*
+	 * Waiting on the operator, a colleague or something outside: no task
+	 * completing ends that wait, so nothing here is a release and its
+	 * project's budget has no say (VENTURE #1001).  It was failed for it.
+	 */
+	if (clawt_task_get_waiting_on(task) != NULL)
+		return FALSE;
+
 	open = clawt_task_manager_waiting_on(self->tasks, task_id);
 
 	if (open->len > 0)
 		return FALSE;
+
+	/*
+	 * The project's spend has not been read -- at every start, since the
+	 * read is on a worker and the reconcile asks before it can land.  Not
+	 * known is not refused: the task stays held, its delivery with it,
+	 * and is asked again when the figure is in.  It was failed instead,
+	 * and lost its work on every restart (VENTURE #998).
+	 */
+	if (clawt_daemon_project_budget_unread(self,
+	                                       clawt_task_get_project(task))) {
+		if (self->release_deferred == NULL)
+			self->release_deferred = g_hash_table_new_full(
+				g_str_hash, g_str_equal, g_free, NULL);
+		g_hash_table_add(self->release_deferred, g_strdup(task_id));
+		return FALSE;
+	}
 
 	/*
 	 * A project that stopped taking work while this waited: the release
@@ -5479,6 +5509,66 @@ clawt_daemon_tasks_release_ready(
 	}
 
 	return TRUE;
+}
+
+/* How long before a spend read that failed is asked for again. */
+#define RELEASE_RETRY_SECONDS (60)
+
+static gboolean
+on_release_retry(
+	gpointer user_data
+){
+	ClawtDaemon *self = user_data;
+
+	g_clear_pointer(&self->release_retry, g_source_unref);
+	clawt_daemon_tasks_release_deferred(self, FALSE);
+
+	return G_SOURCE_REMOVE;
+}
+
+void
+clawt_daemon_tasks_release_deferred(
+	ClawtDaemon *self,
+	gboolean     read_failed
+){
+	g_autoptr(GHashTable) waiting = NULL;
+	g_autoptr(GPtrArray) ids = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (!self->running || self->release_deferred == NULL ||
+	    g_hash_table_size(self->release_deferred) == 0)
+		return;
+
+	/*
+	 * Asking starts the read, so asking at once after one that failed
+	 * would read a broken ledger for ever.
+	 */
+	if (read_failed) {
+		if (self->release_retry == NULL) {
+			GMainContext *context = (self->main_context != NULL)
+				? self->main_context : g_main_context_default();
+
+			g_main_context_push_thread_default(context);
+			self->release_retry = clawt_timeout_add_seconds(
+				RELEASE_RETRY_SECONDS, on_release_retry, self);
+			g_main_context_pop_thread_default(context);
+		}
+		return;
+	}
+
+	/* Taken whole: one whose figure is still out puts itself back. */
+	waiting = g_steal_pointer(&self->release_deferred);
+	ids = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, waiting);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		g_ptr_array_add(ids, key);
+
+	for (i = 0; i < ids->len; i++)
+		clawt_daemon_tasks_release_ready(self, g_ptr_array_index(ids, i));
 }
 
 /*

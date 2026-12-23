@@ -228,6 +228,19 @@ struct _ClawtDaemon {
     GHashTable         *project_spend;
     /* project ids whose month is being read on a worker (VENTURE #242) */
     GHashTable         *project_spend_reading;
+    /*
+     * Projects whose last spend read failed: id -> what went wrong.  A
+     * failed read is not a month that cost nothing, so it leaves the
+     * figure as it was, and a hard stop with no figure says why.
+     */
+    GHashTable         *project_spend_failed;
+    /*
+     * Held tasks nothing holds any more but their project's unread
+     * budget (clawt_daemon_tasks_release_ready()): a set of ids, asked
+     * again when a spend read lands, or by release_retry when one failed.
+     */
+    GHashTable         *release_deferred;
+    GSource            *release_retry;
     /* "<project>:<YYYY-MM>" for each budget warning already given */
     GHashTable         *project_warned;
     /*
@@ -3607,6 +3620,14 @@ void clawt_daemon_project_prime_spend(ClawtDaemon *self,
 void clawt_daemon_project_prime_cancel(ClawtDaemon *self);
 /* Drops spend reads still waiting to start.  One already on a worker finishes. */
 void clawt_daemon_project_drop_pending_spend(ClawtDaemon *self);
+/*
+ * Whether @project_id has a hard stop whose figure is not known: nothing
+ * can be said about its budget yet, which is not a refusal.  Asking
+ * starts the read; clawt_daemon_tasks_release_deferred() is called when
+ * it lands.
+ */
+gboolean clawt_daemon_project_budget_unread(ClawtDaemon *self,
+                                            const gchar *project_id);
 gboolean clawt_daemon_project_admit(ClawtDaemon  *self,
                                     const gchar  *project_id,
                                     GError      **error);
@@ -4218,6 +4239,13 @@ void clawt_daemon_tasks_start_pruning(ClawtDaemon *self);
 void clawt_daemon_tasks_stop(ClawtDaemon *self);
 gboolean clawt_daemon_tasks_release_ready(ClawtDaemon *self,
                                           const gchar *task_id);
+/*
+ * Asks again for the held tasks that waited only for their project's
+ * spend to be read.  @read_failed: the read that ended did not answer,
+ * so they are asked again in a minute rather than at once.
+ */
+void clawt_daemon_tasks_release_deferred(ClawtDaemon *self,
+                                         gboolean     read_failed);
 gboolean clawt_daemon_tasks_hold_for_rate(ClawtDaemon  *self,
                                           ClawtTask    *task,
                                           JsonNode     *delivery,

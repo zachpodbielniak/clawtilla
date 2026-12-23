@@ -120,6 +120,7 @@ projects:
 - Assignee is told name + goal (stored as `project_brief`). `PROJECTS.org` gets a managed region (no live spend).
 - Month = tasks MADE this calendar month (local time), summed from usage ledgers, read at most once a minute.
 - Hard stop refuses delegation, new tasks, worktree routine/trigger runs and held releases with `LOOP_LIMIT`; running work continues.
+- Hard stop while the month is unread (every start) or unreadable: new work refused with the reason; a held task stays held and is released when the figure is in. A failed read never counts as $0: the last figure stands.
 - Manage: `clawtilla project list` (month spend, `(stopped)`), `clawtilla project create <id> key=value ...` (name, directory, goal, review_by, agents, monthly_budget_usd, budget_warn_percent, budget_hard_stop), `clawtilla project set <id> <key> <value>` (`""` removes), `clawtilla project rm <id>`. IPC `project.list/create/set/remove`. VENTURE keys: `venture_repo_id`, `venture_milestone_id`, `venture_goal_id`.
 
 ## The agent board (`task.board`, since 0.78.0)

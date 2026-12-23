@@ -525,6 +525,30 @@ clawt_task_manager_rename_agent(ClawtTaskManager *self, const gchar *from,
     return changed;
 }
 
+/*
+ * Whether an unfinished task waits for @task_id.  Asked of the store's
+ * links, which are in memory, and of the tasks here: an unfinished task
+ * always is.
+ */
+static gboolean
+is_awaited(ClawtTaskManager *self, const gchar *task_id)
+{
+    g_autoptr(GPtrArray) dependents =
+        clawt_task_store_blocked_by(self->store, task_id);
+    guint i;
+
+    for (i = 0; i < dependents->len; i++) {
+        ClawtTask *task = g_hash_table_lookup(self->tasks,
+                                              g_ptr_array_index(dependents,
+                                                                i));
+
+        if (task != NULL && !clawt_task_is_finished(task))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 guint
 clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                    gint64            finished_before)
@@ -559,6 +583,16 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
          */
         if (clawt_task_manager_count_unfinished_children(
                 self, clawt_task_get_id(task)) > 0)
+            continue;
+
+        /*
+         * Nor one an open task waits for.  A blocker that failed holds
+         * its dependent until it is retried or unlinked, and
+         * clawt_task_manager_waiting_on() can only ask one that is here:
+         * forgotten, it held nothing, and the dependent ran on work that
+         * never succeeded (VENTURE #998).
+         */
+        if (is_awaited(self, clawt_task_get_id(task)))
             continue;
 
         g_ptr_array_add(gone, g_strdup(clawt_task_get_id(task)));
@@ -3227,7 +3261,9 @@ clawt_task_manager_waiting_on(ClawtTaskManager *self, const gchar *task_id)
      * that failed, was cancelled, or was not chosen still holds the
      * task: its work was meant to come first, and it did not happen.
      * One that is gone altogether -- pruned long after it finished --
-     * holds nothing.
+     * holds nothing.  Missing here means pruned and never merely old: a
+     * blocker of an open task is loaded at start and not forgotten,
+     * however long ago it finished.
      */
     for (i = 0; i < blockers->len; i++) {
         const gchar *id = g_ptr_array_index(blockers, i);
