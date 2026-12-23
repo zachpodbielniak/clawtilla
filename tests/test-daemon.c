@@ -6834,6 +6834,8 @@ test_venture_intake_handed_to_itself(void)
     fixture_teardown(&fixture);
 }
 
+static gchar *queued_bodies(Fixture *fixture, const gchar *agent_id);
+
 /*
  * A stall ends the exchange it caught, not every later hand-over between
  * the same two agents.  The DM between a delegator and its worker was
@@ -6865,6 +6867,17 @@ test_venture_intake_is_not_refused_by_a_stalled_dm(void)
     g_assert_cmpstr(clawt_task_get_origin(task), ==, "boss");
     g_assert_cmpstr(clawt_task_get_reason(task), ==, NULL);
     g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+
+    /* In a room of its own, and the ended conversation stays ended. */
+    {
+        g_autofree gchar *own = clawt_room_manager_task_room_id(id);
+        g_autofree gchar *mail = queued_bodies(&fixture, "worker");
+
+        g_assert_cmpstr(clawt_task_get_thread_room(task), ==, own);
+        g_assert_nonnull(strstr(mail, "New work"));
+        g_assert_cmpint(clawt_loop_guard_get_stall_reason(
+            fixture.daemon->guard, dm), ==, CLAWT_STALL_REPEATED_MESSAGE);
+    }
 
     fixture_teardown(&fixture);
 }
@@ -6902,8 +6915,14 @@ test_venture_intake_waits_out_the_rate_limit(void)
         g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_CANCELLED);
 
         if (clawt_task_store_has_delivery(fixture.daemon->task_store,
-                                          g_ptr_array_index(ids, i)))
+                                          g_ptr_array_index(ids, i))) {
+            g_autofree gchar *own = clawt_room_manager_task_room_id(
+                g_ptr_array_index(ids, i));
+
+            /* Held for the task's own room, as one sent at once is. */
+            g_assert_cmpstr(clawt_task_get_thread_room(task), ==, own);
             held++;
+        }
     }
 
     g_assert_cmpuint(held, ==, 4);

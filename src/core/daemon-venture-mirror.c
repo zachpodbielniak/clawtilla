@@ -374,10 +374,27 @@ clawt_daemon_venture_mirror_intake(ClawtDaemon *self, const gchar *agent_id,
         g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
         g_autofree gchar *sent = g_strconcat(clawt_task_get_prompt(task),
                                              guidance, NULL);
+        const gchar *target = agent_id;
+        ClawtRoom *room;
+
+        /*
+         * In a room of its own, as clawtilla_delegate's `thread: new`
+         * has it.  A ticket is separate work from whatever the two
+         * agents last talked about, and in their direct room a stall
+         * left over from that refused every new ticket (VENTURE #924).
+         */
+        room = clawt_room_manager_get_task(self->rooms,
+                                           clawt_task_get_id(task),
+                                           from_agent, agent_id);
+        if (room != NULL) {
+            target = clawt_room_get_id(room);
+            clawt_task_set_thread_room(task, target);
+            clawt_task_manager_save(self->tasks, task, NULL);
+        }
 
         if (clawt_loop_guard_rate_wait(self->guard, from_agent) > 0) {
             g_autoptr(JsonNode) held = clawt_task_build_held_delivery(
-                "router", from_agent, agent_id, sent, 0,
+                "router", from_agent, target, sent, 0,
                 CLAWT_PRIORITY_NORMAL, NULL);
 
             if (clawt_daemon_tasks_hold_for_rate(self, task, held, &error))
@@ -392,7 +409,7 @@ clawt_daemon_venture_mirror_intake(ClawtDaemon *self, const gchar *agent_id,
             return g_strdup(clawt_task_get_id(task));
         }
 
-        if (clawt_mailbox_router_send_to(self->router, from_agent, agent_id,
+        if (clawt_mailbox_router_send_to(self->router, from_agent, target,
                                          sent, clawt_task_get_id(task), 0,
                                          &error) < 0) {
             g_autofree gchar *reason = g_strdup_printf(
