@@ -248,7 +248,16 @@ on_deadline(
 		                               NULL, NULL);
 	}
 
-	disarm(self, group_id);
+	/*
+	 * This timer, and not whatever has the group's place now: cancelling
+	 * the last straggler moves the group to ranking and arms the rank
+	 * timer under the same key, and taking that one out left a group
+	 * whose reviewer never answered in `ranking` for good (VENTURE
+	 * #1001).
+	 */
+	if (source != NULL && self->best_of_deadlines != NULL &&
+	    g_hash_table_lookup(self->best_of_deadlines, group_id) == source)
+		disarm(self, group_id);
 	self->best_of_firing = NULL;
 
 	return G_SOURCE_REMOVE;
