@@ -251,7 +251,7 @@ on_begun(GObject *source, GAsyncResult *result, gpointer user_data)
     reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
 
     /*
-     * A daemon from before 0.99.1 answers any kind it lacks this way.
+     * A daemon from before 0.101.0 answers any kind it lacks this way.
      * Its own sentence names a frame kind; the person sending a file
      * needs to know which size would have gone.
      */
@@ -259,7 +259,7 @@ on_begun(GObject *source, GAsyncResult *result, gpointer user_data)
         strstr(error->message, "does not understand") != NULL) {
         g_clear_error(&error);
         g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
-                    "%s is %.1f MiB, and this daemon is older than 0.99.1: "
+                    "%s is %.1f MiB, and this daemon is older than 0.101.0: "
                     "it takes files up to %.1f MiB. Update it, or put the "
                     "file in a shared folder", t->name,
                     g_bytes_get_size(t->bytes) / 1048576.0,
@@ -332,7 +332,7 @@ on_piece_read(GObject *source, GAsyncResult *result, gpointer user_data)
         g_clear_error(&error);
         g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
                     "this file is over %.1f MiB, which a daemon older than "
-                    "0.99.1 cannot send; update the daemon",
+                    "0.101.0 cannot send; update the daemon",
                     CLAWT_ATTACHMENT_FRAME_BYTES / 1048576.0);
     }
 

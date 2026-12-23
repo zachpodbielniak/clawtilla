@@ -317,7 +317,7 @@ that does not exist.
 
 **** A file larger than one frame
 
-A file sent with a message may be 32 MiB (=CLAWT_ATTACHMENT_MAX_MIB=, the one definition every client and the daemon read) and a frame is 8 MiB, which in base64 is a file of about 5.95 MiB (=CLAWT_ATTACHMENT_FRAME_BYTES=). Until 0.99.1 every client accepted a 32 MB file, and anything over that was then refused at the socket; an agent's larger file was listed and could not be opened. Since 0.99.1 a larger file goes in pieces (VENTURE #976). The frame cap itself is not raised: it bounds what a connection makes the daemon hold before it has proved who it is.
+A file sent with a message may be 32 MiB (=CLAWT_ATTACHMENT_MAX_MIB=, the one definition every client and the daemon read) and a frame is 8 MiB, which in base64 is a file of about 5.95 MiB (=CLAWT_ATTACHMENT_FRAME_BYTES=). Until 0.101.0 every client accepted a 32 MB file, and anything over that was then refused at the socket; an agent's larger file was listed and could not be opened. Since 0.101.0 a larger file goes in pieces (VENTURE #976). The frame cap itself is not raised: it bounds what a connection makes the daemon hold before it has proved who it is.
 
 | Frame | Request | Answer |
 |---|---|---|
@@ -332,7 +332,7 @@ A file sent with a message may be 32 MiB (=CLAWT_ATTACHMENT_MAX_MIB=, the one de
 - Pieces are held in memory. Nothing reaches a disk until the file is whole, so an upload given up on leaves nothing behind. The file is written on a worker thread and the last piece is answered when that is done; ~attachment.put~ is answered the same way.
 - ~attachment.get~ without ~offset~ still answers the whole file, and refuses one over a frame by saying how large it is and to ask with ~offset~.
 
-A client does not write this out. =clawt_client_put_attachment()= and =clawt_client_get_attachment()= (and their ~_async~ forms) choose the form by the file's size and send one file at a time per connection. A file that fits a frame still goes as one ~attachment.put~, so a daemon from before 0.99.1 takes it as it always did. That daemon refuses ~attachment.begin~ at once, and the client says the daemon is older than 0.99.1, how large the file is and how much that daemon can take.
+A client does not write this out. =clawt_client_put_attachment()= and =clawt_client_get_attachment()= (and their ~_async~ forms) choose the form by the file's size and send one file at a time per connection. A file that fits a frame still goes as one ~attachment.put~, so a daemon from before 0.101.0 takes it as it always did. That daemon refuses ~attachment.begin~ at once, and the client says the daemon is older than 0.101.0, how large the file is and how much that daemon can take.
 
 **** attachment.list and attachment.thumbnail: a conversation's files
 
@@ -1241,7 +1241,7 @@ Events: ~view.offered~ (also on renew) and ~view.withdrawn~. Their subject is th
 it went into, and ~target_state~ when ~target~ names an agent.
 
 With an ~acting_agent~ (a CLI in an agent's shell) it is that agent's
-message, made with its own tool, and never marked as typed (since 0.99.1,
+message, made with its own tool, and never marked as typed (since 0.101.0,
 VENTURE #977): ~from~ in the payload is ignored, the reply carries ~from~
 (the agent) and ~said~ (what the tool answered, which the CLI prints),
 ~queued~ is 0 when a room that needs a name was given none, and a refusal
@@ -3493,7 +3493,7 @@ so a change made from an agent's shell is attributed to that agent in
 the change notes and the revision history.  The ~task.*~ verbs that act
 (comment, review, rank, cancel, assign, unblock, retry, create and
 checkout_remove) take their caller from it too, instead of ~user~; see
-[[file:tasks.org][tasks.org]].  Since 0.99.1 (VENTURE #977) so do
+[[file:tasks.org][tasks.org]].  Since 0.101.0 (VENTURE #977) so do
 ~msg.send~, ~message.react~ and ~message.unreact~, ~decision.answer~,
 ~decision.dismiss~ and ~decision.delete~, ~skill.proposal_resolve~,
 ~memory.proposal_accept~, ~rehearsal.start~ and ~rehearsal.cancel~,
@@ -3502,7 +3502,7 @@ agent's approval of what it asked for itself is refused with
 ~PERMISSION_DENIED~ ([[file:security.org][security.org]]).  It is a name, never a
 credential: the request is judged on the connection's credential, and a
 name that is not one of the fleet's agents is ignored.  A caller that
-leaves it out is ~user~.  ~acting_room~ (since 0.99.1) goes with it, from
+leaves it out is ~user~.  ~acting_room~ (since 0.101.0) goes with it, from
 ~CLAWTILLA_ROOM_ID~: the conversation the shell belongs to, so that work
 made with ~task.create~ or handed out with ~task.assign~ there is judged
 by that turn and reports back to it.  It is worth what a ~tool.rpc~'s

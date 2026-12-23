@@ -2993,7 +2993,7 @@ not open.
 
 Several files in one message are sent one after another, so what they add up to does not matter to the socket. Only the web client has a limit on the total, 132 MiB for one post ([[file:web-client.org::*Sending files with a message][web-client.org]]).
 
-Before 0.99.1 a file over about 5.95 MiB was accepted and then not sent, because it did not fit one frame of the socket; it now goes in pieces ([[file:ipc-protocol.org::*A file larger than one frame][ipc-protocol.org]]). Opening a large file an agent sent works the same way, in the clients and in ~clawtilla attachment get~. Both ends have to be 0.99.1 or newer for a file over 5.95 MiB; with an older daemon the client says so and sends the message with the file marked ~(could not be saved)~.
+Before 0.101.0 a file over about 5.95 MiB was accepted and then not sent, because it did not fit one frame of the socket; it now goes in pieces ([[file:ipc-protocol.org::*A file larger than one frame][ipc-protocol.org]]). Opening a large file an agent sent works the same way, in the clients and in ~clawtilla attachment get~. Both ends have to be 0.101.0 or newer for a file over 5.95 MiB; with an older daemon the client says so and sends the message with the file marked ~(could not be saved)~.
 
 The GTK composer waits while files go, with the window live. The message goes to the conversation it was written in even if you select another meanwhile, a second Return does not send it twice, and the text is cleared only if you have not changed it.
 

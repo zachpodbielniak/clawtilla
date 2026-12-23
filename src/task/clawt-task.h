@@ -1217,7 +1217,7 @@ void clawt_task_set_rank_sent(ClawtTask *self, gboolean sent);
  * clawt_task_resolve_default_reviewer().
  *
  * Returns: %TRUE for one made that way
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 gboolean clawt_task_get_from_cli(ClawtTask *self);
 
@@ -1226,7 +1226,7 @@ gboolean clawt_task_get_from_cli(ClawtTask *self);
  * @self: a #ClawtTask
  * @from_cli: whether its origin made it with the command line
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 void clawt_task_set_from_cli(ClawtTask *self, gboolean from_cli);
 
@@ -1309,7 +1309,7 @@ gchar *clawt_task_resolve_reviewer(ClawtConfig  *config,
  *
  * Returns: (transfer full) (nullable): the reviewer, or %NULL (with
  *   @error set only when @spec was refused)
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 gchar *clawt_task_resolve_default_reviewer(ClawtConfig  *config,
                                            ClawtTask    *task,

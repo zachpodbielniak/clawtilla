@@ -110,7 +110,7 @@ const gchar *clawt_link_get_reply_failure(ClawtLink *self);
  * The turn ended because a Stop hook refused every draft of its answer
  * and the CLI gave up, so no reply follows (`model.refused_drafts: drop`).
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_LINK_ENDED_STOP_HOOK_CAPPED "stop_hook_capped"
 
@@ -128,7 +128,7 @@ const gchar *clawt_link_get_reply_failure(ClawtLink *self);
  * Returns: (transfer none) (nullable): the reason, such as
  *   %CLAWT_LINK_ENDED_STOP_HOOK_CAPPED, or %NULL
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 const gchar *clawt_link_get_turn_ended(ClawtLink *self);
 

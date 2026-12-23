@@ -319,7 +319,7 @@ test_several_files_at_once(Fixture *f, gconstpointer data)
 
 /*
  * The other direction: a file an agent sent, stored the way
- * clawtilla_message_user stores it.  A client from before 0.99.1 asks
+ * clawtilla_message_user stores it.  A client from before 0.101.0 asks
  * with no offset and is told at once what is wrong, by size.
  */
 static void
@@ -603,7 +603,7 @@ test_a_cancelled_send_is_forgotten(Fixture *f, gconstpointer data)
     assert_arrived(f, reply, small);
 }
 
-/* ── A daemon from before 0.99.1 ─────────────────────────────────── */
+/* ── A daemon from before 0.101.0 ─────────────────────────────────── */
 
 static JsonNode *
 answer_as_an_older_daemon(JsonNode *request, gpointer user_data)
@@ -677,7 +677,7 @@ test_an_older_daemon_is_told_apart(void)
                                         &error);
     g_assert_null(reply);
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED);
-    g_assert_nonnull(strstr(error->message, "older than 0.99.1"));
+    g_assert_nonnull(strstr(error->message, "older than 0.101.0"));
     g_clear_error(&error);
 
     back = clawt_client_get_attachment(client, "small", NULL, &error);
@@ -688,7 +688,7 @@ test_an_older_daemon_is_told_apart(void)
     back = clawt_client_get_attachment(client, "large", NULL, &error);
     g_assert_null(back);
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED);
-    g_assert_nonnull(strstr(error->message, "older than 0.99.1"));
+    g_assert_nonnull(strstr(error->message, "older than 0.101.0"));
 
     clawt_client_disconnect(client);
     clawt_ipc_server_stop(server);

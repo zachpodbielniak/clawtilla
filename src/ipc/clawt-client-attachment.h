@@ -30,9 +30,9 @@ G_BEGIN_DECLS
  * 64 KiB kept for the file's name and the frame around it.
  *
  * A file up to this size goes in one `attachment.put`, as it always did,
- * so a daemon older than 0.99.1 still takes it.
+ * so a daemon older than 0.101.0 still takes it.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_ATTACHMENT_FRAME_BYTES \
     ((CLAWT_IPC_MAX_FRAME_BYTES - 64 * 1024) / 4 * 3)
@@ -45,7 +45,7 @@ G_BEGIN_DECLS
  * their turn between two pieces and each piece has a deadline of its own
  * on a slow link.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_ATTACHMENT_PIECE_BYTES (2 * 1024 * 1024)
 
@@ -54,7 +54,7 @@ G_BEGIN_DECLS
  *
  * How many files one connection may have half sent.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_ATTACHMENT_MAX_UPLOADS (4)
 
@@ -66,7 +66,7 @@ G_BEGIN_DECLS
  * %CLAWT_ATTACHMENT_MAX_BYTES.  The daemon holds them in memory until
  * the last piece, so this is what one client can make it hold.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_ATTACHMENT_MAX_UPLOAD_BYTES (64 * 1024 * 1024)
 
@@ -89,7 +89,7 @@ G_BEGIN_DECLS
  * once; the rest wait their turn.  So a message with ten files never
  * meets the daemon's limits on unfinished uploads.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 void clawt_client_put_attachment_async(ClawtClient         *self,
                                        const gchar         *agent,
@@ -109,7 +109,7 @@ void clawt_client_put_attachment_async(ClawtClient         *self,
  *   answers -- `name`, `host_path`, `path`, `bytes` and `id` -- however
  *   the file travelled
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 JsonNode *clawt_client_put_attachment_finish(ClawtClient   *self,
                                              GAsyncResult  *result,
@@ -129,7 +129,7 @@ JsonNode *clawt_client_put_attachment_finish(ClawtClient   *self,
  * Returns: (transfer full) (nullable): as
  *   clawt_client_put_attachment_finish()
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 JsonNode *clawt_client_put_attachment(ClawtClient  *self,
                                       const gchar  *agent,
@@ -148,7 +148,7 @@ JsonNode *clawt_client_put_attachment(ClawtClient  *self,
  * Reads the daemon's copy of a file, a piece at a time.  It takes its
  * turn with every other file this client is sending or reading.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 void clawt_client_get_attachment_async(ClawtClient         *self,
                                        const gchar         *id,
@@ -165,7 +165,7 @@ void clawt_client_get_attachment_async(ClawtClient         *self,
  *
  * Returns: (transfer full) (nullable): the file, whole, or %NULL
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 GBytes *clawt_client_get_attachment_finish(ClawtClient   *self,
                                            GAsyncResult  *result,
@@ -184,7 +184,7 @@ GBytes *clawt_client_get_attachment_finish(ClawtClient   *self,
  *
  * Returns: (transfer full) (nullable): the file, whole, or %NULL
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 GBytes *clawt_client_get_attachment(ClawtClient  *self,
                                     const gchar  *id,

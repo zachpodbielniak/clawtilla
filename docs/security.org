@@ -516,7 +516,7 @@ pass their payload through: an ~agent~ there (~task.list~, ~wait.list~)
 is a filter over fleet state rather than an identity, and none of them
 reveals an agent's private data.
 
-*The CLI in an agent's shell acts as that agent.*  Since 0.99.1 (VENTURE #977) every verb that says who did a thing has one rule (=clawt_daemon_request_actor()= in =src/core/daemon-task.c=): the frame's ~acting_agent~ when it names an agent of this fleet, else the operator.
+*The CLI in an agent's shell acts as that agent.*  Since 0.101.0 (VENTURE #977) every verb that says who did a thing has one rule (=clawt_daemon_request_actor()= in =src/core/daemon-task.c=): the frame's ~acting_agent~ when it names an agent of this fleet, else the operator.
 
 - *A message* (~msg.send~, ~clawtilla send~) is sent with the agent's own ~clawtilla_message_agent~ or ~clawtilla_post_room~.  It is from the agent, whatever ~from~ says; the hop limit, the pair and tree budgets, room membership, ~tools.*~, a consultation and the action rules apply; and it is never ~operator_typed~, so a =$OVERRIDE(= in it is text.  Before, it went out as typed by the operator, renewed every budget on its way, and could choose the recipient's model.
 - *A reaction* (~message.react~, ~message.unreact~) is the agent's, made with ~clawtilla_react~ and so only in a room it is in.

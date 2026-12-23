@@ -403,7 +403,7 @@ gboolean clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
  *
  * Returns: %TRUE if the task failed
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 gboolean clawt_task_manager_fail_on_turn_end(ClawtTaskManager  *self,
                                              const gchar       *task_id,

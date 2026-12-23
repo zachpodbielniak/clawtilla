@@ -142,7 +142,7 @@ ClawtDecision *clawt_decision_store_answer_as(ClawtDecisionStore *self,
  * own shell.
  *
  * Returns: (transfer full) (nullable): the settled decision
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 ClawtDecision *clawt_decision_store_answer_from(ClawtDecisionStore *self,
                                                 const gchar        *id,

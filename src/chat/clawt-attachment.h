@@ -59,7 +59,7 @@ gchar *clawt_attachment_store(const gchar  *dir,
  * #CLAWT_ATTACHMENT_MAX_BYTES in mebibytes, a plain literal because the
  * web client's page script spells it too.
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 #define CLAWT_ATTACHMENT_MAX_MIB 32
 
@@ -84,7 +84,7 @@ gchar *clawt_attachment_store(const gchar  *dir,
  *
  * Returns: %TRUE when @size is within #CLAWT_ATTACHMENT_MAX_BYTES
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 gboolean clawt_attachment_check_size(const gchar  *name,
                                      guint64       size,
@@ -104,7 +104,7 @@ gboolean clawt_attachment_check_size(const gchar  *name,
  *
  * Returns: (transfer full) (nullable): its contents, or %NULL
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 GBytes *clawt_attachment_load(GFile *file, GError **error);
 
@@ -123,7 +123,7 @@ GBytes *clawt_attachment_load(GFile *file, GError **error);
  * Returns: (transfer full) (nullable): an id naming the stored copy, or
  *   %NULL on failure
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 gchar *clawt_attachment_store_bytes(const gchar  *dir,
                                     const gchar  *name,

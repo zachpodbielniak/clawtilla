@@ -389,7 +389,7 @@ JsonNode *clawt_client_request_finish(ClawtClient   *self,
  *
  * Returns: (transfer none): the context
  *
- * Since: 0.99.1
+ * Since: 0.101.0
  */
 GMainContext *clawt_client_get_context(ClawtClient *self);
 

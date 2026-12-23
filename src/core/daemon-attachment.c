@@ -679,12 +679,12 @@ handle_get(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
     /*
      * Refused by its size, not read and then found too long to send: a
-     * client from before 0.99.1 asks for the whole of it.
+     * client from before 0.101.0 asks for the whole of it.
      */
     if (!in_pieces && st.st_size > CLAWT_ATTACHMENT_FRAME_BYTES) {
         g_autofree gchar *message = g_strdup_printf(
             "%s is %.1f MiB, and one reply holds %.1f MiB: ask for it in "
-            "pieces, with `offset` (clients since 0.99.1 do; update this "
+            "pieces, with `offset` (clients since 0.101.0 do; update this "
             "one)", name, (gdouble)st.st_size / 1048576.0,
             CLAWT_ATTACHMENT_FRAME_BYTES / 1048576.0);
 
