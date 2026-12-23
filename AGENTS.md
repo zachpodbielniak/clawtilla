@@ -1487,6 +1487,16 @@ Other VM facts:
   its box started with, which is a file bind too -- hence
   `clawt_connector_find_token_file()`. Under `gated` the relay goes out
   through the gate (`CLAWT_EGRESS_PROXY_ENV`), never around it.
+- **A box never binds the live CLI login, and a file the agent writes adds
+  nothing to its box.** Each confined agent has its own login under
+  `<state_dir>/logins/<id>/` -- never under its state directory, which it
+  could replace with a link -- and `ClawtLoginSync` carries tokens back,
+  members by name, same account only (`clawt-agent-login.c`). A new file a
+  CLI needs is a row in its layout table. `.mcp.json` servers clawtilla
+  writes are recomputed from the configuration; the agent's own may name
+  only what is granted already. And a path *anybody* named is judged by
+  who can move it: `grant_mode()` leaves out one that goes through a link
+  the agent can write.
 - **A protection with no failing check is not tested.** Adding one to
   `clawt_sandbox_wrap_argv()` means a `ClawtSandboxMutation` flag, a
   probe check, and a row in `tests/test-sandbox-probe.c`'s table.

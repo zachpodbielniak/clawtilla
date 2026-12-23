@@ -101,7 +101,7 @@ Events: `rehearsal.started`, `rehearsal.step`, `rehearsal.finished`,
 - Its connectors are shims: a relay the daemon runs outside the box stubs
   their writes, and no credential enters the box. At most four relays
   run per copy and connector; a new session stops the oldest idle one.
-- Its **CLI login is a private copy** (`<state>/agents/<copy>/login/`),
+- Its **CLI login is a private copy** (`<state>/logins/<copy>/`),
   bound where the CLI looks; the live `~/.claude` and `~/.claude.json`
   are never bound. MCP servers and history are left out of it. The copy
   can still read its credential; the report redacts it.

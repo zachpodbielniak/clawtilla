@@ -62,7 +62,9 @@ static const gchar *const credential_paths[] = {
 	"mailserver",
 	/* clawt-broker.c: each agent's and team's integration-broker key */
 	"broker/keys",
-	/* clawt-agent-confine.c: a rehearsal copy's private CLI login */
+	/* clawt-agent-login.c: every confined agent's copy of its CLI login */
+	"logins",
+	/* where a rehearsal copy's was before 0.100.0 */
 	"agents/*/login",
 	NULL
 };

@@ -1355,6 +1355,99 @@ test_unknown_federation_room_is_refused(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * VENTURE #973, through the daemon's own start, rename and removal: the
+ * box has the agent's copy of its login, a token refreshed in it reaches
+ * the live one, and the copy follows the agent and goes with it.
+ */
+static void
+test_confined_login_through_the_daemon(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) stopped = NULL;
+    g_autoptr(JsonNode) renamed = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autofree gchar *base = g_dir_make_tmp("clawt-agentlogin-XXXXXX", NULL);
+    g_autofree gchar *live = clawt_canonicalize_missing(base);
+    g_autofree gchar *credential = g_build_filename(live,
+                                                    ".credentials.json",
+                                                    NULL);
+    g_autofree gchar *extra = NULL;
+    g_autofree gchar *mine = NULL;
+    g_autofree gchar *copy = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *operator_path = NULL;
+    g_autofree gchar *old_root = NULL;
+    g_autofree gchar *new_root = NULL;
+    g_auto(GStrv) argv = NULL;
+
+    g_assert_true(g_file_set_contents(
+        credential, "{\"claudeAiOauth\":{\"accessToken\":\"fake-1\"}}", -1,
+        NULL));
+    extra = g_strdup_printf(
+        "  - id: gamma\n"
+        "    enabled: true\n"
+        "    model:\n"
+        "      provider: claude-code\n"
+        "      account: work\n"
+        "    computer:\n"
+        "      type: none\n"
+        "    runtime:\n"
+        "      confine: bwrap\n"
+        "accounts:\n"
+        "  - id: work\n"
+        "    provider: claude-code\n"
+        "    config_dir: \"%s\"\n", live);
+    fixture.extra = extra;
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "gamma",
+                                           &error));
+    g_assert_no_error(error);
+
+    mine = clawt_login_private_path(fixture.daemon->config, "gamma", 0,
+                                    live);
+    argv = box_argv(&fixture, "gamma");
+    g_assert_true(argv_binds(argv, mine));
+    g_assert_false(argv_binds(argv, live));
+
+    copy = g_build_filename(mine, ".credentials.json", NULL);
+    g_assert_true(g_file_test(copy, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_set_contents(
+        copy, "{\"claudeAiOauth\":{\"accessToken\":\"fake-2\"}}", -1,
+        NULL));
+    g_assert_nonnull(fixture.daemon->login_sync);
+    clawt_login_sync_unwatch(fixture.daemon->login_sync, "nobody");
+    g_assert_true(g_file_get_contents(credential, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "fake-2"));
+
+    operator_path = operator_socket(&fixture);
+    client = connect_to(operator_path);
+    stopped = ask(client, "agent.stop", "{\"agent\":\"gamma\"}", &error);
+    g_assert_no_error(error);
+    renamed = ask(client, "agent.rename",
+                  "{\"from\":\"gamma\",\"to\":\"delta\"}", &error);
+    g_assert_no_error(error);
+    old_root = clawt_login_private_root(fixture.daemon->config, "gamma");
+    new_root = clawt_login_private_root(fixture.daemon->config, "delta");
+    g_assert_false(g_file_test(old_root, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(new_root, G_FILE_TEST_IS_DIR));
+
+    removed = ask(client, "agent.remove",
+                  "{\"agent\":\"delta\",\"remove_files\":true}", &error);
+    g_assert_no_error(error);
+    clawt_store_writer_flush();
+    g_assert_false(g_file_test(new_root, G_FILE_TEST_EXISTS));
+    /* The live login is nobody's to remove. */
+    g_assert_true(g_file_test(credential, G_FILE_TEST_EXISTS));
+
+    g_clear_object(&client);
+    fixture_teardown(&fixture);
+    clawt_test_remove_tree(base);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1385,6 +1478,8 @@ main(int argc, char *argv[])
                     test_unknown_federation_room_is_refused);
     g_test_add_func("/agent-socket/unknown-channel-room-is-served",
                     test_unknown_channel_room_is_served);
+    g_test_add_func("/agent-socket/confined-login",
+                    test_confined_login_through_the_daemon);
     g_test_add_func("/agent-socket/routine-list-when",
                     test_routine_list_hides_another_agents_when);
 

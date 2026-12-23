@@ -299,5 +299,6 @@
 #include "office/clawt-office-camera.h"
 #include "office/clawt-office-board.h"
 #include "agent/clawt-agent-confine.h"
+#include "agent/clawt-agent-login.h"
 
 #undef CLAWT_INSIDE

@@ -75,8 +75,30 @@ clawt_client_request_async_hook(ClawtClient         *self,
                                     user_data);
 }
 
+/*
+ * The feed's own block, kept when the feed frees it, so that a use after
+ * the free can be seen.  The test used to free it and ask malloc for it
+ * again, which nothing promises: on a loaded machine another block came
+ * back most times, and the test failed before it had tested anything.
+ * Atomic, because the feed's decode worker frees too.
+ */
+static gpointer kept_block = NULL;
+
+static void
+feed_free_hook(gpointer mem)
+{
+    if (mem != NULL && mem == g_atomic_pointer_get(&kept_block)) {
+        g_atomic_pointer_set(&kept_block, NULL);
+        return;
+    }
+    (g_free)(mem);
+}
+
 #define clawt_client_request_async clawt_client_request_async_hook
+#undef g_free
+#define g_free feed_free_hook
 #include "../clients/office/office-feed.c"
+#undef g_free
 #undef clawt_client_request_async
 
 /* 4x4 PNGs.  Red is RGB 255,0,17; green is RGB 0,255,17. */
@@ -454,48 +476,6 @@ test_stale_list_keeps_picture(void)
     fixture_teardown(&fixture);
 }
 
-/*
- * free() cancels, then releases the feed.  A reply still queued runs
- * after that.  The block the feed occupied is taken back and filled
- * with 0xA5.  A callback that still writes portraits_inflight (the
- * avatar reply does, before it looks at the cancellable) changes the
- * fill; one that still reads the feed faults on the fill.  After the
- * fix the fill is untouched and the context drains to idle.
- */
-static gpointer
-reclaim_feed(ClawtOfficeFeed *dangling)
-{
-#if defined(__SANITIZE_ADDRESS__)
-    /*
-     * ASan quarantines what is freed, so no allocation here can land on
-     * the feed's old block, and asserting one did failed every ASan run.
-     * It needs no poison: a callback that reads or writes the freed
-     * feed is a heap-use-after-free that ASan aborts on by itself.
-     */
-    (void)dangling;
-    return NULL;
-#else
-    gpointer slots[32];
-    guint n = 0;
-    guint i;
-    gpointer found = NULL;
-
-    for (i = 0; i < 32 && found == NULL; i++) {
-        slots[n] = g_malloc(sizeof(struct _ClawtOfficeFeed));
-        if (slots[n] == (gpointer)dangling)
-            found = slots[n];
-        n++;
-    }
-    g_assert_nonnull(found);
-    memset(found, 0xA5, sizeof(struct _ClawtOfficeFeed));
-    for (i = 0; i < n; i++) {
-        if (slots[i] != found)
-            g_free(slots[i]);
-    }
-    return found;
-#endif
-}
-
 static void
 drain_idle(FeedFixture *fixture)
 {
@@ -508,15 +488,34 @@ drain_idle(FeedFixture *fixture)
     }
 }
 
+/*
+ * free() cancels, then releases the feed.  A reply still queued runs
+ * after that.  The feed's block is kept and filled with 0xA5.  A callback
+ * that still writes portraits_inflight (the avatar reply did, before it
+ * looked at the cancellable) changes the fill; one that still reads the
+ * feed faults on the fill.  With neither, the fill is untouched.
+ *
+ * Under ASan the block really is freed and @block is %NULL: a callback
+ * that touches it is a heap-use-after-free that ASan aborts on itself.
+ */
 static void
 free_feed_poisoned(FeedFixture *fixture, gpointer *block)
 {
     ClawtOfficeFeed *dangling = fixture->feed;
 
     g_signal_handlers_disconnect_by_data(fixture->client, dangling);
-    clawt_office_feed_free(dangling);
     fixture->feed = NULL;
-    *block = reclaim_feed(dangling);
+    *block = NULL;
+#if defined(__SANITIZE_ADDRESS__)
+    clawt_office_feed_free(dangling);
+#else
+    g_atomic_pointer_set(&kept_block, dangling);
+    clawt_office_feed_free(dangling);
+    /* The hook took it: the feed did free its own block. */
+    g_assert_null(g_atomic_pointer_get(&kept_block));
+    memset(dangling, 0xA5, sizeof(struct _ClawtOfficeFeed));
+    *block = dangling;
+#endif
 }
 
 static gboolean
