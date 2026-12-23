@@ -662,6 +662,18 @@ before.  The stream shape is recorded in ai-glib's
 hook that checks the answer itself, ~model.refused_drafts: drop~ sends only
 what the hook accepted: see [[file:agents.org::#refused-drafts][Drafts a Stop hook refused]].
 
+A turn whose hook refused /every/ draft has no last words to infer a
+result from (since 0.99.1, VENTURE #975).  libreclaw 0.46.2 sends no
+~chat.message_out~ for it and says why on the frame that ends the turn:
+~chat.typing~ with ~typing: false~ and ~ended: "stop_hook_capped"~, read
+with =clawt_link_get_turn_ended()=.  On that frame because it names the
+room and cannot arrive after the room's next turn has begun.  The daemon
+(=turn_was_capped()=) fails the task through
+=clawt_task_manager_fail_on_turn_end()=, which asks the same vetoes as a
+turn that ended with words, and otherwise tells whoever was waiting.  An
+absent member, or a word the daemon does not know, is an ordinary end.
+Tested by =/capped-turn/*=.
+
 ~clawtilla_task_complete~ is the assignee's verb and nobody else's --
 the same whose-turn rule, applied to the explicit tool.  A delegator
 that no longer wants the work has ~clawtilla_task_cancel~, which is also
@@ -679,7 +691,7 @@ At the pinned libreclaw (a22eaa1) the order on the agent's socket is:
 | Order | Frame | Where it comes from |
 |-------+-------+---------------------|
 | 1 | ~chat.step~ for each step of the turn | drained before the answer is collected (~lc_session_process_message_finish()~ -> ~step_drain_now()~) |
-| 2 | ~chat.typing~ false | ~turn_typing_stop()~ |
+| 2 | ~chat.typing~ false; with ~ended~ when no part follows because a =Stop= hook refused every draft (0.99.1) | ~turn_typing_stop()~ |
 | 3 | one ~chat.message_out~ per part | the segments loop in lc-app.c |
 | 4 | nothing | usage is written to libreclaw's own database |
 
@@ -1708,7 +1720,7 @@ Four things keep one answer from being told several times (since 0.34.2):
 
 So the agent that asked decides what the answer is for, with the conversation behind it, and anything more it wants from the teammate is a tool call --- a deliberate act, never the text a CLI writes on its way out.  With =answer_in_request_room: false= the answer wakes the asker in the two agents' room, as it did before.
 
-*A request earns exactly one answer.*  The answer used to be only the turn's closing text, so an agent that answered /properly/ --- by calling ~clawtilla_message_agent~ with what it found --- had answered twice: once with the call, which was a fresh request the asker was then invited to answer, and once more with whatever its CLI wrote afterwards ("Sent.").  Two turns for the asker where one was owed, and each able to do the same in return: measured against the real router, one question between two agents that both work this way cost 53 turns before ~max_hops~ ended every branch.  Now the first message an agent sends the asker from the turn their request started /is/ the answer (=deliver_for_tools()=): it invites nothing, carries the request's context, goes back where the question came from, and spends the turn's invite --- so the closing text goes nowhere.  Anything it sends the asker after that is a request of its own, and counts as one.
+*A request earns exactly one answer.*  The answer used to be only the turn's closing text, so an agent that answered /properly/ --- by calling ~clawtilla_message_agent~ with what it found --- had answered twice: once with the call, which was a fresh request the asker was then invited to answer, and once more with whatever its CLI wrote afterwards ("Sent.").  Two turns for the asker where one was owed, and each able to do the same in return: measured against the real router, one question between two agents that both work this way cost 53 turns before ~max_hops~ ended every branch.  Now the first message an agent sends the asker from the turn their request started /is/ the answer (=deliver_for_tools()=): it invites nothing, carries the request's context, goes back where the question came from, and spends the turn's invite --- so the closing text goes nowhere.  Anything it sends the asker after that is a request of its own, and counts as one.  A turn that ends with no answer, because its =Stop= hook refused every draft, takes the same road once with clawtilla's word for it (since 0.99.1): the asker is told no answer is coming, and is invited to nothing.
 
 *And only so many rounds*, with no person in between: ~orchestration.pair_message_budget~, under [[*pair_message_budget][Loop safety]].
 

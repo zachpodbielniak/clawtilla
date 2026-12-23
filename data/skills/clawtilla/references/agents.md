@@ -87,7 +87,7 @@ clawtilla agent restart researcher
 ```
 
 - `keep`: the refused draft and what follows go out as one message. `drop`: only the text after the last refusal is sent, in the room, in Matrix and to an agent that asked; the draft is not shown as a step either.
-- `drop` and a hook that never accepts: Claude Code stops the turn after nine refusals in a row and **nothing is sent**. Look for `stop-hook-block-cap` in the agent's log.
+- `drop` and a hook that never accepts: Claude Code stops the turn after nine refusals in a row and no answer is sent. clawtilla then says so once (0.99.1, libreclaw >= 0.46.2): "'ID' finished without an answer because its Stop hook refused every draft", without the refused text. The person sees it in the room; an agent that asked gets it in the conversation it asked from, inviting no reply; a task the turn was working on **fails** with it as the reason (or stays open if progress was reported or handed-on work still runs). Not said in the agent's own Matrix conversations or across a fleet link: look for `stop-hook-block-cap` in the agent's log. Remedy: fix the hook or the instructions, then ask again; `clawtilla_task_retry` for a task.
 - Only `claude-code`. `claude-tmux` always answers with the first draft, refused or not, so do not gate replies there. Other CLIs ignore the key; `drop` on them is a load warning (`clawtilla config validate`).
 
 ## Accounts (separate logins)

@@ -105,6 +105,34 @@ const gchar *clawt_link_get_agent_id(ClawtLink *self);
 const gchar *clawt_link_get_reply_failure(ClawtLink *self);
 
 /**
+ * CLAWT_LINK_ENDED_STOP_HOOK_CAPPED:
+ *
+ * The turn ended because a Stop hook refused every draft of its answer
+ * and the CLI gave up, so no reply follows (`model.refused_drafts: drop`).
+ *
+ * Since: 0.99.1
+ */
+#define CLAWT_LINK_ENDED_STOP_HOOK_CAPPED "stop_hook_capped"
+
+/**
+ * clawt_link_get_turn_ended:
+ * @self: a #ClawtLink
+ *
+ * While #ClawtLink::typing is emitted for the end of a turn, why the
+ * turn ended without a reply, when the agent said so: the `ended` of a
+ * chat.typing frame carrying `typing: false` (libreclaw 0.46.2).  %NULL
+ * for an ordinary end, for an agent that does not send it, while a turn
+ * is running and outside the emission.  A word this daemon does not know
+ * is returned as it came, for the caller to ignore.
+ *
+ * Returns: (transfer none) (nullable): the reason, such as
+ *   %CLAWT_LINK_ENDED_STOP_HOOK_CAPPED, or %NULL
+ *
+ * Since: 0.99.1
+ */
+const gchar *clawt_link_get_turn_ended(ClawtLink *self);
+
+/**
  * clawt_link_get_agent_name:
  * @self: a #ClawtLink
  *

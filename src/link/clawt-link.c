@@ -91,6 +91,9 @@ struct _ClawtLink {
     /* The `failure` of the chat.message_out being emitted, if it failed. */
     gchar    *reply_failure;
 
+    /* The `ended` of the chat.typing being emitted, if it has one. */
+    gchar    *turn_ended;
+
     gboolean  open;
     gboolean  reading;
     gint64    last_seen;
@@ -757,7 +760,24 @@ handle_typing(ClawtLink *self, JsonObject *payload)
     if (json_object_has_member(payload, "typing"))
         typing = json_object_get_boolean_member(payload, "typing");
 
+    /*
+     * Why the turn ended with nothing to send (VENTURE #975): readable
+     * through clawt_link_get_turn_ended() while ::typing is emitted, and
+     * only then.  On the frame that ends the turn, so it cannot be taken
+     * for another room's turn or arrive after the next one began.  Never
+     * from a rising frame, and never from anything but a string.
+     */
+    g_clear_pointer(&self->turn_ended, g_free);
+    if (!typing && json_object_has_member(payload, "ended")) {
+        JsonNode *node = json_object_get_member(payload, "ended");
+
+        if (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING)
+            self->turn_ended = g_strdup(json_node_get_string(node));
+    }
+
     g_signal_emit(self, signals[SIGNAL_TYPING], 0, room_id, typing);
+    g_clear_pointer(&self->turn_ended, g_free);
 
     /*
      * The CLI session the turn runs in, when the agent says (VENTURE
@@ -1430,6 +1450,13 @@ clawt_link_get_reply_failure(ClawtLink *self)
 {
     g_return_val_if_fail(CLAWT_IS_LINK(self), NULL);
     return self->reply_failure;
+}
+
+const gchar *
+clawt_link_get_turn_ended(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), NULL);
+    return self->turn_ended;
 }
 
 const gchar *
@@ -2126,6 +2153,7 @@ clawt_link_finalize(GObject *object)
 
     g_clear_pointer(&self->agent_id, g_free);
     g_clear_pointer(&self->agent_name, g_free);
+    g_clear_pointer(&self->turn_ended, g_free);
     g_clear_pointer(&self->reply_failure, g_free);
     g_clear_pointer(&self->context, g_main_context_unref);
 

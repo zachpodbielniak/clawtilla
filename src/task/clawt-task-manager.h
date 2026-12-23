@@ -383,6 +383,35 @@ gboolean clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
                                                  gchar            **held_reason);
 
 /**
+ * clawt_task_manager_fail_on_turn_end:
+ * @self: a #ClawtTaskManager
+ * @task_id: a task
+ * @who: whose turn ended
+ * @reason: why there is no answer
+ * @held_reason: (out) (optional) (nullable) (transfer full): why the task
+ *   was left open instead
+ *
+ * The turn that was working on a task ended with nothing said: its
+ * assignee was stopped before any answer was accepted.  There is no
+ * result to infer, so the task fails with @reason rather than completing
+ * on an empty one.
+ *
+ * What keeps a task open past a turn that ended with words keeps it open
+ * past this one: everything clawt_task_manager_complete_on_turn_end()
+ * checks before it takes a result, with @reason as the progress note
+ * where that records one.
+ *
+ * Returns: %TRUE if the task failed
+ *
+ * Since: 0.99.1
+ */
+gboolean clawt_task_manager_fail_on_turn_end(ClawtTaskManager  *self,
+                                             const gchar       *task_id,
+                                             const gchar       *who,
+                                             const gchar       *reason,
+                                             gchar            **held_reason);
+
+/**
  * clawt_task_manager_report_in_review:
  * @self: a #ClawtTaskManager
  * @task_id: a task in review on an inferred result

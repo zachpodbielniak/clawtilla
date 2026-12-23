@@ -1779,6 +1779,117 @@ clawt_task_manager_note_turn_work(ClawtTaskManager *self,
 }
 
 /*
+ * Whether the end of a turn of @who's leaves @task as it is: it was not
+ * the assignee's turn, a group is finished by ranking, or the assignee is
+ * not done -- it said so, or work or waits of its own are still open.
+ * The one list of vetoes, asked by both ways a turn's end can settle a
+ * task (clawt_task_manager_complete_on_turn_end(), _fail_on_turn_end()).
+ * @note is what the turn left behind, kept as the progress note where
+ * nothing better was recorded.
+ *
+ * Returns: %TRUE when the task stays open; @held_reason says why
+ */
+static gboolean
+turn_end_is_held(ClawtTaskManager  *self,
+                 ClawtTask         *task,
+                 const gchar       *who,
+                 const gchar       *note,
+                 gchar            **held_reason)
+{
+    const gchar *task_id = clawt_task_get_id(task);
+    guint unfinished;
+    guint waits;
+
+    /*
+     * Only the assignee's turn says anything about the work.  Everyone
+     * in a task's thread ends turns there -- a delegator acknowledging a
+     * progress note ends one -- and completing on whichever turn ended
+     * next recorded "Thanks, carry on" as the result of work that was
+     * still running.  Before the hold check, because the hold check
+     * *consumes* the hold: a delegator's turn ending in the thread must
+     * not spend what the assignee armed against its own next one.
+     */
+    if (g_strcmp0(clawt_task_get_assignee(task), who) != 0) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup_printf(
+                "the turn was %s's, and only its assignee %s can end it",
+                who, clawt_task_get_assignee(task));
+
+        return TRUE;
+    }
+
+    /*
+     * Before the child veto, which would otherwise store the turn's
+     * text as the group's progress note and return.  Ranking is what
+     * finishes a group; the delegator's turn ending is not.
+     */
+    if (clawt_task_is_best_of_group(task)) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup(
+                "a best-of group is finished by ranking, not by its "
+                "assignee's turn ending");
+
+        return TRUE;
+    }
+
+    if (clawt_task_take_completion_hold(task)) {
+        clawt_task_keep_open(task);
+
+        if (held_reason != NULL)
+            *held_reason = g_strdup("its assignee reported progress rather "
+                                    "than a result");
+
+        /*
+         * The note is deliberately *not* overwritten here.  The assignee
+         * has just chosen words for this exact purpose through
+         * clawtilla_task_progress; @note is whatever an AI CLI wrote
+         * to end its turn, which is often "I will check back shortly".
+         * Replacing the first with the second is a strictly worse answer
+         * for the delegator reading it.
+         */
+        emit_changed(self, task, NULL);
+
+        return TRUE;
+    }
+
+    unfinished = clawt_task_manager_count_unfinished_children(self, task_id);
+
+    if (unfinished > 0) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup_printf(
+                "%u task%s it handed on %s still running", unfinished,
+                unfinished == 1 ? "" : "s", unfinished == 1 ? "is" : "are");
+
+        /*
+         * And here it is recorded, because nothing else did: a task held
+         * open by its own fan-out has no deliberate note, so the end of
+         * the turn is the freshest thing anybody knows about it.
+         */
+        clawt_task_set_progress_note(task, note);
+        emit_changed(self, task, NULL);
+
+        return TRUE;
+    }
+
+    waits = (self->pending_waits != NULL)
+            ? self->pending_waits(task_id, self->pending_waits_data) : 0;
+
+    if (waits > 0) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup_printf(
+                "%u wait%s its assignee set for it %s still pending", waits,
+                waits == 1 ? "" : "s", waits == 1 ? "is" : "are");
+
+        clawt_task_set_progress_note(task, note);
+        emit_changed(self, task, NULL);
+
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
  * Completing a task because its assignee's turn ended.
  *
  * An inference, not a report: an AI CLI cannot end a turn without
@@ -1808,8 +1919,6 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
                                         gchar            **held_reason)
 {
     ClawtTask *task;
-    guint unfinished;
-    guint waits;
     gboolean brought_in = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
@@ -1823,91 +1932,8 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     if (task == NULL || !clawt_task_state_is_active(clawt_task_get_state(task)))
         return FALSE;
 
-    /*
-     * Only the assignee's turn says anything about the work.  Everyone
-     * in a task's thread ends turns there -- a delegator acknowledging a
-     * progress note ends one -- and completing on whichever turn ended
-     * next recorded "Thanks, carry on" as the result of work that was
-     * still running.  Before the hold check, because the hold check
-     * *consumes* the hold: a delegator's turn ending in the thread must
-     * not spend what the assignee armed against its own next one.
-     */
-    if (g_strcmp0(clawt_task_get_assignee(task), who) != 0) {
-        if (held_reason != NULL)
-            *held_reason = g_strdup_printf(
-                "the turn was %s's, and only its assignee %s can end it",
-                who, clawt_task_get_assignee(task));
-
+    if (turn_end_is_held(self, task, who, result, held_reason))
         return FALSE;
-    }
-
-    /*
-     * Before the child veto, which would otherwise store the turn's
-     * text as the group's progress note and return.  Ranking is what
-     * finishes a group; the delegator's turn ending is not.
-     */
-    if (clawt_task_is_best_of_group(task)) {
-        if (held_reason != NULL)
-            *held_reason = g_strdup(
-                "a best-of group is finished by ranking, not by its "
-                "assignee's turn ending");
-
-        return FALSE;
-    }
-
-    if (clawt_task_take_completion_hold(task)) {
-        clawt_task_keep_open(task);
-
-        if (held_reason != NULL)
-            *held_reason = g_strdup("its assignee reported progress rather "
-                                    "than a result");
-
-        /*
-         * The note is deliberately *not* overwritten here.  The assignee
-         * has just chosen words for this exact purpose through
-         * clawtilla_task_progress; @result is whatever an AI CLI wrote
-         * to end its turn, which is often "I will check back shortly".
-         * Replacing the first with the second is a strictly worse answer
-         * for the delegator reading it.
-         */
-        emit_changed(self, task, NULL);
-
-        return FALSE;
-    }
-
-    unfinished = clawt_task_manager_count_unfinished_children(self, task_id);
-
-    if (unfinished > 0) {
-        if (held_reason != NULL)
-            *held_reason = g_strdup_printf(
-                "%u task%s it handed on %s still running", unfinished,
-                unfinished == 1 ? "" : "s", unfinished == 1 ? "is" : "are");
-
-        /*
-         * And here it is recorded, because nothing else did: a task held
-         * open by its own fan-out has no deliberate note, so the end of
-         * the turn is the freshest thing anybody knows about it.
-         */
-        clawt_task_set_progress_note(task, result);
-        emit_changed(self, task, NULL);
-
-        return FALSE;
-    }
-
-    waits = (self->pending_waits != NULL)
-            ? self->pending_waits(task_id, self->pending_waits_data) : 0;
-
-    if (waits > 0) {
-        if (held_reason != NULL)
-            *held_reason = g_strdup_printf(
-                "%u wait%s its assignee set for it %s still pending", waits,
-                waits == 1 ? "" : "s", waits == 1 ? "is" : "are");
-
-        clawt_task_set_progress_note(task, result);
-        emit_changed(self, task, NULL);
-
-        return FALSE;
-    }
 
     /*
      * An inference is not a settle (VENTURE #491).  Completing on it told
@@ -1954,6 +1980,32 @@ clawt_task_manager_complete_on_turn_end(ClawtTaskManager  *self,
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_task_manager_fail_on_turn_end(ClawtTaskManager  *self,
+                                    const gchar       *task_id,
+                                    const gchar       *who,
+                                    const gchar       *reason,
+                                    gchar            **held_reason)
+{
+    ClawtTask *task;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+    g_return_val_if_fail(who != NULL, FALSE);
+
+    if (held_reason != NULL)
+        *held_reason = NULL;
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL || !clawt_task_state_is_active(clawt_task_get_state(task)))
+        return FALSE;
+
+    if (turn_end_is_held(self, task, who, reason, held_reason))
+        return FALSE;
+
+    return clawt_task_manager_fail(self, task_id, reason);
 }
 
 /*

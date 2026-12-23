@@ -4582,7 +4582,8 @@ agents:
       # answer to an agent that asked.
       #
       # With drop a refused draft is not shown as a step either, and a turn
-      # whose hook accepted nothing sends nothing.
+      # whose hook accepted nothing sends no answer; clawtilla says so in the
+      # room, and to an agent that asked, without the refused text.
       #
       # Only claude-code can do it. claude-tmux answers with the first draft
       # even when a Stop hook refused it, and the other CLIs ignore the key;

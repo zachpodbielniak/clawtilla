@@ -53,7 +53,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 
 - `invites_reply` rides the stored mailbox item, so it survives a restart. Anything past one answer must be a new deliberate tool call (counted by `max_hops` and the budgets).
 - The first message an agent sends the asker from the turn their request started IS the answer; its closing text is then dropped. Sending more afterwards is a new request.
-- `orchestration.answer_in_request_room` (default true): the answer wakes the asker in the conversation it asked FROM (your chat, a group, its Matrix room with libreclaw >= 0.30.4), as a clawtilla notice; the answer itself is recorded in the pair's `dm:` room. Off: the answer wakes the asker in the pair room (separate session, none of your context).
+- `orchestration.answer_in_request_room` (default true): the answer wakes the asker in the conversation it asked FROM (your chat, a group, its Matrix room with libreclaw >= 0.30.4), as a clawtilla notice; the answer itself is recorded in the pair's `dm:` room. Off: the answer wakes the asker in the pair room (separate session, none of your context). "finished without an answer because its Stop hook refused every draft" arrives the same way (0.99.1): no answer is coming; ask again or do without.
 - When woken in your chat by an answer: the closing text reaches the operator; do not also call `clawtilla_message_user` (one of the two is dropped).
 - Operator's room is exempt: a reply there is always delivered.
 

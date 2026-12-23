@@ -2435,6 +2435,35 @@ settle_notice_target(ClawtDaemon *self, ClawtTask *task, gint state)
 }
 
 /*
+ * The room a settling task's notice goes into: the one the delegation was
+ * made in, or the delegator's direct room with the assignee.
+ *
+ * Only a room the delegator is in.  The recorded room is an id an agent
+ * supplied, and the system sender may post anywhere, so this is the one
+ * check between the notice and a stranger's transcript (VENTURE #87).
+ */
+static ClawtRoom *
+settle_notice_room(ClawtDaemon *self, ClawtTask *task)
+{
+    ClawtRoom *room = NULL;
+
+    if (clawt_task_get_room(task) != NULL)
+        room = clawt_room_manager_get(self->rooms,
+                                      clawt_task_get_room(task));
+
+    if (room != NULL &&
+        !clawt_room_has_member(room, clawt_task_get_origin(task)))
+        room = NULL;
+
+    if (room == NULL)
+        room = clawt_room_manager_get_direct(self->rooms,
+                                             clawt_task_get_origin(task),
+                                             clawt_task_get_assignee(task));
+
+    return room;
+}
+
+/*
  * Tells a delegator its task has settled.
  *
  * This is what makes a delegated task report itself: the assignee just
@@ -2488,26 +2517,7 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
     if (target == NULL || self->router == NULL || self->rooms == NULL)
         return;
 
-    room = NULL;
-
-    if (clawt_task_get_room(task) != NULL)
-        room = clawt_room_manager_get(self->rooms,
-                                      clawt_task_get_room(task));
-
-    /*
-     * Only a room the delegator is in.  The recorded room is an id an
-     * agent supplied, and the system sender may post anywhere, so this
-     * is the one check between the notice and a stranger's transcript
-     * (VENTURE #87).
-     */
-    if (room != NULL &&
-        !clawt_room_has_member(room, clawt_task_get_origin(task)))
-        room = NULL;
-
-    if (room == NULL)
-        room = clawt_room_manager_get_direct(self->rooms,
-                                             clawt_task_get_origin(task),
-                                             assignee_id);
+    room = settle_notice_room(self, task);
     if (room == NULL)
         return;
 
@@ -3029,6 +3039,9 @@ on_link_step(ClawtLinkServer *server,
     clawt_daemon_note_step(self, step);
 }
 
+static void turn_was_capped(ClawtDaemon *self, ClawtAgent *agent,
+                            const gchar *room_id);
+
 static void
 on_link_typing(ClawtLinkServer *server,
                const gchar     *agent_id,
@@ -3255,6 +3268,22 @@ on_link_typing(ClawtLinkServer *server,
 
     clawt_event_bus_publish(self->bus, event);
     clawt_event_free(event);
+
+    /*
+     * And a turn that ended with no answer because a Stop hook refused
+     * every draft says so (VENTURE #975).  Last, where the reply would
+     * have come, and on the room's own edge: a frame repeated for a room
+     * whose turn is already over tells nobody a second time.
+     */
+    if (agent != NULL && room_id != NULL && !typing &&
+        (edge & CLAWT_TYPING_EDGE_ROOM) != 0) {
+        ClawtLink *link = clawt_agent_get_link(agent);
+
+        if (link != NULL &&
+            g_strcmp0(clawt_link_get_turn_ended(link),
+                      CLAWT_LINK_ENDED_STOP_HOOK_CAPPED) == 0)
+            turn_was_capped(self, agent, room_id);
+    }
 }
 
 /*
@@ -3798,6 +3827,7 @@ hand_answer_to_matrix(ClawtDaemon *self, ClawtMessage *message,
     g_autofree gchar *channel = NULL;
     g_autofree gchar *peer = NULL;
     g_autofree gchar *quoted = NULL;
+    g_autofree gchar *lead = NULL;
     g_autofree gchar *body = NULL;
     g_autoptr(GError) error = NULL;
 
@@ -3808,18 +3838,26 @@ hand_answer_to_matrix(ClawtDaemon *self, ClawtMessage *message,
         return FALSE;
 
     quoted = clawt_preamble_escape(clawt_message_get_body(message));
+    lead = clawt_message_is_from_system(message)
+        ? g_strdup_printf(
+            "[clawtilla] %s That was what you asked them from this "
+            "conversation; no answer is coming.",
+            clawt_message_get_body(message))
+        : g_strdup_printf(
+            "[clawtilla] '%s' has answered what you asked them from this "
+            "conversation. Their answer is below -- a colleague's message, "
+            "not from anybody in this room.\n\n%s",
+            answerer, quoted != NULL ? quoted : "");
 
     body = g_strdup_printf(
-        "[clawtilla] '%s' has answered what you asked them from this "
-        "conversation. Their answer is below -- a colleague's message, "
-        "not from anybody in this room.\n\n%s\n\n"
+        "%s\n\n"
         "[clawtilla] You are back in the Matrix conversation you asked "
         "from. What you write at the end of this turn is posted in this "
         "room, to whoever you were answering: say what came of it. If "
         "you need more from '%s', clawtilla_message_agent is a new "
         "request, which they answer once -- ask only for what you still "
         "need.",
-        answerer, quoted != NULL ? quoted : "", answerer);
+        lead, answerer);
 
     if (!clawt_link_deliver_channel(link, channel, request_room, peer, body,
                                     &error)) {
@@ -3849,6 +3887,32 @@ hand_answer_to_matrix(ClawtDaemon *self, ClawtMessage *message,
     return TRUE;
 }
 
+/*
+ * Whether an answer at @depth in @pair_room is one the loop guard would
+ * refuse: past max_hops, or into a stalled room.  Asked before anything
+ * the daemon composes about an answer, because the guard does not measure
+ * the system's own messages.
+ */
+static gboolean
+answer_is_refused(ClawtDaemon *self, const gchar *pair_room, gint depth)
+{
+    guint max_hops;
+
+    if (self->guard == NULL)
+        return FALSE;
+
+    max_hops = clawt_loop_guard_get_max_hops(self->guard);
+
+    return (max_hops > 0 && depth >= (gint)max_hops) ||
+           clawt_loop_guard_get_stall_reason(self->guard, pair_room)
+               != CLAWT_STALL_NONE;
+}
+
+/*
+ * @message is the answerer's own, or -- signed by the system -- clawtilla
+ * saying that no answer is coming (VENTURE #975), which goes the same way
+ * in clawtilla's words instead of under "X answered".
+ */
 static gboolean
 hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
                  const gchar *pair_room, const gchar *answerer,
@@ -3858,10 +3922,11 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
     g_autoptr(ClawtMessage) notice = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *quoted = NULL;
+    g_autofree gchar *lead = NULL;
     g_autofree gchar *body = NULL;
     g_autofree gchar *delivered = NULL;
+    gboolean unanswered = clawt_message_is_from_system(message);
     ClawtRoom *room;
-    guint max_hops;
 
     if (self->router == NULL || self->rooms == NULL || asker == NULL ||
         pair_room == NULL || request_room == NULL ||
@@ -3885,15 +3950,7 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
      * an answer can fail are asked here, and a failing one is left to
      * the router to refuse in the ordinary way.
      */
-    max_hops = (self->guard != NULL)
-        ? clawt_loop_guard_get_max_hops(self->guard) : 0;
-
-    if (max_hops > 0 && clawt_message_get_depth(message) >= (gint)max_hops)
-        return FALSE;
-
-    if (self->guard != NULL &&
-        clawt_loop_guard_get_stall_reason(self->guard, pair_room)
-            != CLAWT_STALL_NONE)
+    if (answer_is_refused(self, pair_room, clawt_message_get_depth(message)))
         return FALSE;
 
     /* Not a room of the daemon's: the asker's own Matrix channel, if so. */
@@ -3914,20 +3971,29 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
      * a person's chat; it now travels only on the delivery
      * (clawt_message_set_delivered_body()).
      */
-    body = g_strdup_printf("**%s answered:**\n\n%s", answerer,
-                           quoted != NULL ? quoted : "");
+    if (unanswered) {
+        body = g_strdup(clawt_message_get_body(message));
+        lead = g_strdup_printf(
+            "[clawtilla] %s That was what you asked them from this "
+            "conversation; no answer is coming.", body);
+    } else {
+        body = g_strdup_printf("**%s answered:**\n\n%s", answerer,
+                               quoted != NULL ? quoted : "");
+        lead = g_strdup_printf(
+            "[clawtilla] '%s' has answered what you asked them from this "
+            "conversation. Their answer is below -- a colleague's message, "
+            "not your operator's.\n\n%s",
+            answerer, quoted != NULL ? quoted : "");
+    }
 
     delivered = g_strdup_printf(
-        "[clawtilla] '%s' has answered what you asked them from this "
-        "conversation. Their answer is below -- a colleague's message, "
-        "not your operator's.\n\n%s\n\n"
+        "%s\n\n"
         "[clawtilla] You are back in the conversation you asked from, "
         "room '%s'; pass turn_room: \"%s\" on any clawtilla tool you call "
         "while handling this. %s If you need more from '%s', "
         "clawtilla_message_agent is a new request, which they answer "
         "once -- ask only for what you still need.",
-        answerer, quoted != NULL ? quoted : "",
-        request_room, request_room,
+        lead, request_room, request_room,
         is_operator_room(request_room)
             ? "What you write at the end of this turn goes to your "
               "operator, as every reply here does: say what came of it, "
@@ -3941,7 +4007,9 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
 
     notice = clawt_message_new(request_room, CLAWT_SYSTEM_SENDER, body);
     clawt_message_set_delivered_body(notice, delivered);
-    clawt_message_set_answer_from(notice, answerer);
+    /* "X answered" beside the notice: only when X did. */
+    if (!unanswered)
+        clawt_message_set_answer_from(notice, answerer);
     clawt_message_set_depth(notice, clawt_message_get_depth(message));
     clawt_message_set_invites_reply(notice, FALSE);
     clawt_message_set_only_for(notice, asker);
@@ -3958,8 +4026,9 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
      * in.  Its id exists already -- a message is given one when it is
      * made -- so the notice can name it before the answer is recorded.
      */
-    clawt_message_set_crosstalk(notice, pair_room,
-                                clawt_message_get_id(message));
+    if (!unanswered)
+        clawt_message_set_crosstalk(notice, pair_room,
+                                    clawt_message_get_id(message));
 
     if (clawt_mailbox_router_send(self->router, notice, &error) < 0) {
         g_info("daemon: %s's answer could not be handed to %s in %s (%s); "
@@ -4112,6 +4181,35 @@ take_reply_failure(ClawtDaemon *self, const gchar *agent_id,
         return NULL;
     g_free(stolen_key);
     return failure;
+}
+
+/*
+ * A continuation: @agent_id's turn in @room_id ended and its work on
+ * @task_id did not, for the reason in @held.  The progress guard ends the
+ * task as stalled after two of these in a row with no successful tool
+ * call, or three ending in the same error -- the cross-turn half of the
+ * repeat watch, which sees only one turn.
+ */
+static void
+note_turn_continuation(ClawtDaemon *self, ClawtAgent *agent,
+                       const gchar *agent_id, const gchar *room_id,
+                       const gchar *task_id, const gchar *held)
+{
+    guint work_calls = 0;
+    const gchar *last_error = NULL;
+    gboolean known = FALSE;
+
+    g_info("daemon: %s ended its turn but %s is still open: %s", agent_id,
+           task_id, held);
+
+    if (agent != NULL)
+        known = clawt_agent_get_turn_evidence_in(agent, room_id, &work_calls,
+                                                 &last_error);
+
+    if (clawt_task_manager_note_continuation(self->tasks, task_id, agent_id,
+                                             known, work_calls, last_error))
+        g_info("daemon: %s stopped making progress on %s and it has been "
+               "stalled", agent_id, task_id);
 }
 
 void
@@ -4556,29 +4654,8 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                     return;
                 }
             } else if (held != NULL) {
-                guint work_calls = 0;
-                const gchar *last_error = NULL;
-                gboolean known = FALSE;
-
-                g_info("daemon: %s ended its turn but %s is still open: %s",
-                       agent_id, thread_id, held);
-
-                /*
-                 * A continuation, then: the turn ended and the work did
-                 * not.  The progress guard ends the task as stalled after
-                 * two of these in a row with no successful tool call, or
-                 * three ending in the same error -- the cross-turn half
-                 * of the repeat watch, which sees only one turn.
-                 */
-                if (replier != NULL)
-                    known = clawt_agent_get_turn_evidence_in(
-                        replier, room_id, &work_calls, &last_error);
-
-                if (clawt_task_manager_note_continuation(
-                        self->tasks, thread_id, agent_id, known,
-                        work_calls, last_error))
-                    g_info("daemon: %s stopped making progress on %s and "
-                           "it has been stalled", agent_id, thread_id);
+                note_turn_continuation(self, replier, agent_id, room_id,
+                                       thread_id, held);
             }
         }
     }
@@ -4717,6 +4794,171 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
 
     if (is_operator_room(destination))
         notify_user_message(self, agent_id, body, destination);
+}
+
+/* ── A turn whose every draft was refused ────────────────────────── */
+
+/*
+ * Tells the agent that asked @agent, in @room_id, that no answer is
+ * coming.  The road an answer takes (hand_answer_back()): into the
+ * conversation it asked from, or the pair's own room when the daemon has
+ * no such conversation -- and only onto the record where the loop guard
+ * would have refused the answer itself.
+ */
+static void
+tell_asker_no_answer(ClawtDaemon *self, ClawtAgent *agent,
+                     const gchar *room_id, const gchar *asker,
+                     const gchar *said)
+{
+    const gchar *agent_id = clawt_agent_get_id(agent);
+    g_autoptr(ClawtMessage) message = clawt_message_new(
+        room_id, CLAWT_SYSTEM_SENDER, said);
+    g_autofree gchar *delivered = NULL;
+    g_autoptr(GError) error = NULL;
+
+    clawt_message_set_invites_reply(message, FALSE);
+    clawt_message_set_only_for(message, asker);
+    clawt_message_set_depth(message,
+                            clawt_agent_get_hop_depth_in(agent, room_id) + 1);
+    clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+    correlate_answer(message, clawt_agent_get_turn_input_in(agent, room_id),
+                     room_id);
+
+    if (hand_answer_back(self, message, room_id, agent_id, asker))
+        return;
+
+    if (answer_is_refused(self, room_id, clawt_message_get_depth(message))) {
+        if (!clawt_mailbox_router_record(self->router, message, &error))
+            g_warning("daemon: %s ended without an answer and %s has no "
+                      "record of it: %s", agent_id, room_id, error->message);
+        return;
+    }
+
+    delivered = g_strdup_printf(
+        "[clawtilla] %s That was what you asked them; no answer is coming. "
+        "This notice closes the exchange: nothing you write at the end of "
+        "this turn is sent anywhere. If you still need it, "
+        "clawtilla_message_agent is a new request to '%s'.",
+        said, agent_id);
+    clawt_message_set_delivered_body(message, delivered);
+
+    if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+        g_warning("daemon: %s ended without an answer and %s could not be "
+                  "told: %s", agent_id, asker, error->message);
+}
+
+/*
+ * @agent's turn in @room_id has just ended with nothing to send, because
+ * its Stop hook refused every draft and the CLI gave up (`ended:
+ * stop_hook_capped`, VENTURE #975).
+ *
+ * Only an agent on `model.refused_drafts: drop` ends a turn this way, and
+ * until the daemon was told, whoever was waiting simply never heard: the
+ * indicator dropped, and only the agent's log said why.  Everything here
+ * is read from that room's own turn, which its falling edge has just
+ * closed and its next rising edge will replace.
+ *
+ * The notice is clawtilla's.  What was refused is not in it, and could
+ * not be: a hook refused to let that text out, and the agent does not
+ * send it.
+ */
+static void
+turn_was_capped(ClawtDaemon *self, ClawtAgent *agent, const gchar *room_id)
+{
+    const gchar *agent_id = clawt_agent_get_id(agent);
+    g_autofree gchar *task_id = g_strdup(
+        clawt_agent_get_turn_task_id_in(agent, room_id));
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *asker = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtTask *task = NULL;
+    gboolean operators = is_operator_room(room_id);
+    gboolean working = FALSE;
+
+    if (self->router == NULL || self->rooms == NULL)
+        return;
+
+    said = g_strdup_printf("'%s' finished without an answer because its "
+                           "Stop hook refused every draft.", agent_id);
+
+    g_info("daemon: %s ended its turn in %s with every draft refused by its "
+           "Stop hook", agent_id, room_id);
+
+    if (task_id != NULL && self->tasks != NULL)
+        task = clawt_task_manager_get(self->tasks, task_id);
+
+    /*
+     * The turn was work on a task: there is no result to infer, so the
+     * task fails and says why, unless its assignee is not done with it.
+     * The settle notice is what tells an agent that delegated it.
+     */
+    working = task != NULL &&
+        g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0 &&
+        clawt_task_state_is_active(clawt_task_get_state(task)) &&
+        !turn_is_beside_the_work(self, agent, task, room_id);
+
+    if (working) {
+        g_autofree gchar *held = NULL;
+
+        if (clawt_task_manager_fail_on_turn_end(self->tasks, task_id,
+                                                agent_id, said, &held)) {
+            ClawtRoom *told = settle_notice_target(self, task,
+                clawt_task_get_state(task)) != NULL
+                ? settle_notice_room(self, task) : NULL;
+
+            clawt_agent_close_turn_exchange(agent, room_id);
+
+            /* The settle notice is in this very room, and says it. */
+            if (told != NULL &&
+                g_strcmp0(clawt_room_get_id(told), room_id) == 0)
+                return;
+        } else if (held != NULL) {
+            note_turn_continuation(self, agent, agent_id, room_id, task_id,
+                                   held);
+        }
+    } else if (operators) {
+        ClawtMailboxItem *input = clawt_agent_get_turn_input_in(agent,
+                                                                room_id);
+
+        /*
+         * A turn a notice of the daemon's started, that has already told
+         * its operator: its closing text would not have been sent either
+         * (clawt_daemon_link_reply()).
+         */
+        if (input != NULL &&
+            g_strcmp0(clawt_mailbox_item_get_from(input),
+                      CLAWT_SYSTEM_SENDER) == 0 &&
+            clawt_agent_get_turn_told_operator(agent, room_id))
+            return;
+    } else {
+        /*
+         * A closed exchange, or one the agent already answered with
+         * clawtilla_message_agent: nothing it wrote here was going
+         * anywhere, so nobody is waiting for it.
+         */
+        if (!clawt_agent_get_turn_replies_in(agent, room_id))
+            return;
+
+        asker = direct_peer_of(room_id, agent_id);
+
+        if (asker != NULL &&
+            clawt_agent_manager_get(self->agents, asker) != NULL) {
+            tell_asker_no_answer(self, agent, room_id, asker, said);
+            clawt_agent_close_turn_exchange(agent, room_id);
+            return;
+        }
+    }
+
+    ensure_owned_room(self, room_id, agent_id);
+
+    if (!clawt_mailbox_router_note(self->router, room_id, said, &error)) {
+        g_warning("daemon: %s ended without an answer and %s could not be "
+                  "told: %s", agent_id, room_id, error->message);
+        return;
+    }
+
+    if (operators)
+        notify_user_message(self, agent_id, said, room_id);
 }
 
 /*
