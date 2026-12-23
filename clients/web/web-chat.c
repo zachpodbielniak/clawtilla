@@ -1047,8 +1047,8 @@ unread_rule(void)
 }
 
 static HtmxElement *
-transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
-           const gchar *peer, const gchar *session_room)
+transcript(ClawtWebApp *app, const gchar *agent_id, gboolean is_room,
+           gboolean cleared, const gchar *peer, const gchar *session_room)
 {
     g_autoptr(HtmxDiv) scroll = htmx_div_new();
     g_autoptr(HtmxDiv) inner = htmx_div_new();
@@ -1086,7 +1086,12 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
             url = g_strdup_printf("/f/a/%s/transcript?with=%s", escaped,
                                   with);
         } else {
-            url = g_strdup_printf("/f/a/%s/transcript", escaped);
+            /*
+             * A room asks as a room: the fragment records what is being
+             * read, and an id alone does not say which of the two it is.
+             */
+            url = g_strdup_printf("/f/%s/%s/transcript", is_room ? "r" : "a",
+                                  escaped);
         }
         htmx_element_set_attribute(HTMX_ELEMENT(scroll), "hx-get", url);
         /*
@@ -1983,7 +1988,8 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, room_id, FALSE, NULL, NULL));
+        clawt_web_add(body, transcript(app, room_id, TRUE, FALSE, NULL,
+                                       NULL));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
         htmx_node_add_child(HTMX_NODE(main_el), HTMX_NODE(body));
     }
@@ -2314,7 +2320,7 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, agent_id, cleared,
+        clawt_web_add(body, transcript(app, agent_id, FALSE, cleared,
                                        in_session ? NULL : peer,
                                        session_room));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
@@ -2467,19 +2473,28 @@ conversation_document(ClawtWebApp *app, const gchar *agent_id,
 
     reply = clawt_web_app_call(app, "room.history",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
+
+    /* An empty document would claim that nothing was ever said. */
+    if (reply == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            clawt_web_app_last_error(app));
+        return NULL;
+    }
+
     root = clawt_web_root(reply);
     list = clawt_web_member_array(root, "messages");
     room = clawt_web_member(root, "room", agent_id);
 
     for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
-        JsonObject *message = json_array_get_object_element(list, i);
+        JsonObject *item = json_array_get_object_element(list, i);
+        ClawtMessage *message = clawt_message_new(
+            room, clawt_web_member(item, "sender", "?"),
+            clawt_web_member(item, "body", ""));
 
-        g_ptr_array_add(messages,
-                        clawt_message_new(room,
-                                          clawt_web_member(message, "sender",
-                                                           "?"),
-                                          clawt_web_member(message, "body",
-                                                           "")));
+        /* clawt_message_new() stamps now; when it was sent is the record */
+        clawt_message_set_timestamp(message,
+                                    clawt_web_member_int(item, "ts", 0));
+        g_ptr_array_add(messages, message);
     }
 
     return clawt_export_transcript(room, messages, format, error);
@@ -3615,8 +3630,30 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
      */
     clawt_web_app_set_viewing(app, agent_id);
 
-    fragment = transcript(app, agent_id, FALSE, peer,
+    fragment = transcript(app, agent_id, FALSE, FALSE, peer,
                           htmx_request_get_query_param(request, "session"));
+
+    return clawt_web_fragment_response(fragment);
+}
+
+/*
+ * The same for a room, which is its own selection.  Served by the agent's
+ * handler, a room was recorded as an agent called that: its row lost the
+ * selection at the first refresh, and its messages counted as unread
+ * while it was on screen (VENTURE #1002).
+ */
+static HtmxResponse *
+on_room_transcript_fragment(HtmxRequest *request, GHashTable *params,
+                            gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *room_id = clawt_web_param(params, "id");
+    g_autoptr(HtmxElement) fragment = NULL;
+
+    (void)request;
+
+    clawt_web_app_set_viewing_room(app, room_id);
+    fragment = transcript(app, room_id, TRUE, FALSE, NULL, NULL);
 
     return clawt_web_fragment_response(fragment);
 }
@@ -4441,6 +4478,8 @@ clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/react", on_react, app);
     htmx_router_get(router, "/f/emoji", on_emoji_fragment, app);
     htmx_router_get(router, "/f/a/:id/transcript", on_transcript_fragment, app);
+    htmx_router_get(router, "/f/r/:id/transcript", on_room_transcript_fragment,
+                    app);
     htmx_router_get(router, "/f/a/:id/sessions", on_session_fragment, app);
     htmx_router_get(router, "/f/a/:id/steps", on_steps_fragment, app);
     htmx_router_get(router, "/f/attachment/:id", on_attachment, app);

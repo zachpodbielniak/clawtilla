@@ -633,6 +633,234 @@ test_a_refused_save_says_so(void)
 	}
 }
 
+/* ── The browser view ────────────────────────────────────────────── */
+
+/* Its three forms are read as forms. */
+static void
+test_the_browser_forms_are_read(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *opened = NULL;
+	g_autofree gchar *clicked = NULL;
+	g_autofree gchar *revoked = NULL;
+	g_autoptr(JsonNode) open = NULL;
+	g_autoptr(JsonNode) click = NULL;
+	g_autoptr(JsonNode) set = NULL;
+	JsonObject *object;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "vault.list",
+	     "{\"entries\":[{\"name\":\"shop\",\"granted\":true},"
+	     "{\"name\":\"bank\",\"granted\":true}]}");
+
+	opened = post(&fixture, "/a/beta/browser/open",
+	              "url=https%3A%2F%2Fexample.org%2F");
+	g_assert_true(status_is(opened, 303));
+	open = asked(fixture.daemon, "browser.open");
+	g_assert_cmpstr(json_object_get_string_member_with_default(
+	                        json_node_get_object(open), "url", NULL),
+	                ==, "https://example.org/");
+
+	clicked = post(&fixture, "/a/beta/browser/click", "x=10&y=20");
+	g_assert_true(status_is(clicked, 303));
+	click = asked(fixture.daemon, "browser.click");
+	object = json_node_get_object(click);
+	g_assert_cmpint(json_object_get_int_member(object, "x"), ==, 10);
+	g_assert_cmpint(json_object_get_int_member(object, "y"), ==, 20);
+
+	revoked = post(&fixture, "/a/beta/browser/secret",
+	               "name=shop&grant=0");
+	g_assert_true(status_is(revoked, 303));
+	set = asked(fixture.daemon, "agent.set");
+	object = json_node_get_object(set);
+	g_assert_cmpstr(json_object_get_string_member(object, "key"), ==,
+	                "browser.secrets");
+	g_assert_null(strstr(json_object_get_string_member(object, "value"),
+	                     "shop"));
+	g_assert_nonnull(strstr(json_object_get_string_member(object, "value"),
+	                        "bank"));
+	fixture_teardown(&fixture);
+}
+
+/* ── The designer ────────────────────────────────────────────────── */
+
+/*
+ * No form starts inside another, anywhere on the draft's page.  A browser
+ * drops the inner one, and its button submits the outer.
+ */
+static void
+test_discard_is_a_form_of_its_own(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	const gchar *at;
+	gint depth = 0;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "design.agent",
+	     "{\"draft\":\"d1\",\"preview\":\"id: gamma\"}");
+	page = post(&fixture, "/design", "description=a+helper");
+	g_assert_nonnull(strstr(page, "action=\"/design/commit\""));
+	g_assert_nonnull(strstr(page, "action=\"/design/discard\""));
+
+	for (at = page; (at = strchr(at, '<')) != NULL; at++) {
+		if (g_str_has_prefix(at, "<form"))
+			depth++;
+		else if (g_str_has_prefix(at, "</form"))
+			depth--;
+		g_assert_cmpint(depth, <=, 1);
+	}
+	g_assert_cmpint(depth, ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* ── The sidebar ─────────────────────────────────────────────────── */
+
+/* The address the element with @id re-fetches itself from. */
+static gchar *
+refetch_url(const gchar *page, const gchar *id)
+{
+	g_autofree gchar *mark = g_strdup_printf("id=\"%s\"", id);
+	const gchar *at = strstr(page, mark);
+	const gchar *start;
+	const gchar *url;
+	g_auto(GStrv) parts = NULL;
+	g_autofree gchar *raw = NULL;
+
+	g_assert_nonnull(at);
+	for (start = at; *start != '<'; start--)
+		;
+	url = strstr(start, "hx-get=\"");
+	g_assert_nonnull(url);
+	g_assert_true(url < strchr(at, '>') );
+	url += strlen("hx-get=\"");
+	raw = g_strndup(url, strcspn(url, "\""));
+	parts = g_strsplit(raw, "&amp;", -1);
+
+	return g_strjoinv("&", parts);
+}
+
+/*
+ * The sidebar that replaces the sidebar still has the open agent
+ * selected, with its move and team controls.
+ */
+static void
+test_the_sidebar_keeps_its_selection(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *again = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/a/beta/chat");
+	g_assert_nonnull(strstr(page, "/a/beta/reorder?direction=up"));
+
+	url = refetch_url(page, "sidebar");
+	fragment = get(&fixture, url);
+	g_assert_nonnull(strstr(fragment, "/a/beta/reorder?direction=up"));
+	g_assert_nonnull(strstr(fragment, "agent-row selected"));
+
+	/* and the one after that, which is fetched from this one */
+	again = refetch_url(fragment, "sidebar");
+	g_assert_cmpstr(again, ==, url);
+	fixture_teardown(&fixture);
+}
+
+/* A room stays the room being read when its transcript refreshes. */
+static void
+test_a_room_stays_selected(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *sidebar = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/r/ops");
+	g_assert_cmpstr(clawt_web_app_get_viewing_room(fixture.app), ==, "ops");
+
+	url = refetch_url(page, "transcript");
+	fragment = get(&fixture, url);
+	g_assert_true(status_is(fragment, 200));
+	g_assert_cmpstr(clawt_web_app_get_viewing_room(fixture.app), ==, "ops");
+	g_assert_null(clawt_web_app_get_viewing(fixture.app));
+
+	sidebar = get(&fixture, "/f/sidebar");
+	g_assert_nonnull(strstr(sidebar, "/r/ops/reorder?direction=up"));
+	fixture_teardown(&fixture);
+}
+
+/* ── The chat ────────────────────────────────────────────────────── */
+
+/* An export carries when each message was sent, and is never made up. */
+static void
+test_an_export_keeps_the_dates(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *document = NULL;
+	g_autofree gchar *failed = NULL;
+	g_autofree gchar *kind = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "room.history",
+	     "{\"room\":\"dm:beta:user\",\"messages\":["
+	     "{\"id\":\"m1\",\"sender\":\"user\",\"body\":\"first\","
+	     "\"ts\":1000000000},"
+	     "{\"id\":\"m2\",\"sender\":\"beta\",\"body\":\"second\","
+	     "\"ts\":1200000000}]}");
+	document = get(&fixture, "/a/beta/export?format=markdown");
+	g_assert_nonnull(strstr(document, "2001-09-"));
+	g_assert_nonnull(strstr(document, "2008-01-"));
+
+	refuses(fixture.daemon, "room.history", "no history for you");
+	failed = get(&fixture, "/a/beta/export?format=markdown");
+	kind = header(failed, "Content-Disposition");
+	g_assert_null(kind);
+	g_assert_nonnull(strstr(failed, "no history for you"));
+	fixture_teardown(&fixture);
+}
+
+/* ── The connection ──────────────────────────────────────────────── */
+
+/* The daemon somebody switched to is watched as the first one was. */
+static void
+test_a_switched_daemon_is_watched(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = NULL;
+	FakeDaemon *second;
+	g_autoptr(ClawtConnection) connection = NULL;
+	g_autoptr(GSocketConnection) stream = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ready = NULL;
+	g_autofree gchar *heard = NULL;
+
+	fixture_setup(&fixture);
+	path = g_build_filename(fixture.dir, "two.sock", NULL);
+	second = fake_daemon_new(path);
+	connection = clawt_connection_new_local("two", path);
+	clawt_web_app_switch(fixture.app, connection, &error);
+	g_assert_no_error(error);
+	clawt_client_set_auto_reconnect(clawt_web_app_get_client(fixture.app),
+	                                FALSE);
+
+	stream = dial(&fixture);
+	send_text(stream, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+	ready = read_until(&fixture, stream, "connected");
+	g_assert_nonnull(strstr(ready, "connected"));
+
+	fake_daemon_hang_up(second);
+	heard = read_until(&fixture, stream, "connection.changed");
+	g_assert_nonnull(strstr(heard, "connection.changed"));
+
+	g_io_stream_close(G_IO_STREAM(stream), NULL, NULL);
+	fixture_teardown(&fixture);
+	fake_daemon_free(second);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -649,6 +877,16 @@ main(int argc, char *argv[])
 	                test_an_empty_number_is_not_zero);
 	g_test_add_func("/web-pages/integration/refusal-is-said",
 	                test_a_refused_save_says_so);
+	g_test_add_func("/web-pages/browser/forms",
+	                test_the_browser_forms_are_read);
+	g_test_add_func("/web-pages/design/discard",
+	                test_discard_is_a_form_of_its_own);
+	g_test_add_func("/web-pages/sidebar/selection",
+	                test_the_sidebar_keeps_its_selection);
+	g_test_add_func("/web-pages/room/selection", test_a_room_stays_selected);
+	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
+	g_test_add_func("/web-pages/connection/switched",
+	                test_a_switched_daemon_is_watched);
 
 	return g_test_run();
 }

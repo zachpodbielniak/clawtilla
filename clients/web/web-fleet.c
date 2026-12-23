@@ -1169,8 +1169,22 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
      * shows state, queue depth and busy for every agent at once, so it is
      * the surface that goes stale fastest and the one somebody is most
      * likely to be looking at while it does.
+     *
+     * With the selection and the page, because the fragment that replaces
+     * this one knows nothing else about where it is going: without them
+     * the first event of any kind unselected the open agent and took its
+     * move and team controls away (VENTURE #1001).
      */
-    htmx_element_set_attribute(aside, "hx-get", "/f/sidebar");
+    {
+        g_autofree gchar *escaped = (selected != NULL)
+            ? g_uri_escape_string(selected, NULL, FALSE) : NULL;
+        g_autofree gchar *url = g_strdup_printf(
+            "/f/sidebar?view=%s%s%s", clawt_page_nick(view),
+            escaped != NULL ? "&agent=" : "",
+            escaped != NULL ? escaped : "");
+
+        htmx_element_set_attribute(aside, "hx-get", url);
+    }
     htmx_element_set_attribute(aside, "hx-trigger", "sse:fleet");
     htmx_element_set_attribute(aside, "hx-swap", "outerHTML");
 
@@ -3017,6 +3031,14 @@ on_design(HtmxRequest *request, GHashTable *params, gpointer user_data)
             htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
             htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
 
+            htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
+            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
+
+            /*
+             * After the commit form, never in it: a browser drops a form
+             * that starts inside another, and its button then submits the
+             * outer one -- so Discard created the agent (VENTURE #1001).
+             */
             {
                 g_autoptr(HtmxForm) discard = clawt_web_form("/design/discard");
                 g_autoptr(HtmxButton) drop = clawt_web_button("Discard",
@@ -3026,11 +3048,8 @@ on_design(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 htmx_element_set_attribute(HTMX_ELEMENT(drop), "type",
                                            "submit");
                 htmx_node_add_child(HTMX_NODE(discard), HTMX_NODE(drop));
-                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(discard));
+                htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(discard));
             }
-
-            htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
-            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
         }
 
         htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));

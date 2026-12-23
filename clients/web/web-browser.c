@@ -229,7 +229,7 @@ on_browser_open(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
-    g_autofree gchar *url = clawt_web_param(params, "url");
+    const gchar *url = clawt_web_form_value(request, "url");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
 
@@ -245,8 +245,8 @@ on_browser_click(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
-    g_autofree gchar *x = clawt_web_param(params, "x");
-    g_autofree gchar *y = clawt_web_param(params, "y");
+    const gchar *x = clawt_web_form_value(request, "x");
+    const gchar *y = clawt_web_form_value(request, "y");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
 
@@ -278,8 +278,8 @@ on_browser_secret(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
-    g_autofree gchar *name = clawt_web_param(params, "name");
-    g_autofree gchar *grant = clawt_web_param(params, "grant");
+    const gchar *name = clawt_web_form_value(request, "name");
+    const gchar *grant = clawt_web_form_value(request, "grant");
     g_autoptr(ClawtWebPayload) ask = clawt_web_payload_new();
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) listing = NULL;

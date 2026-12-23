@@ -647,8 +647,7 @@ clawt_web_app_get_client(ClawtWebApp *self)
     return self->client;
 }
 
-static void on_daemon_event(ClawtClient *client, ClawtEvent *event,
-                            gpointer user_data);
+static void watch_client(ClawtWebApp *self);
 
 const gchar *
 clawt_web_app_get_connection_name(ClawtWebApp *self)
@@ -771,8 +770,7 @@ clawt_web_app_switch(ClawtWebApp *self, ClawtConnection *connection,
     }
 
     self->client = g_steal_pointer(&fresh);
-    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
-                     self);
+    watch_client(self);
 
     clawt_web_app_set_connection(self, connection);
 
@@ -1215,6 +1213,33 @@ on_resync(ClawtClient *client, gpointer user_data)
 
 /* ── Construction ────────────────────────────────────────────────── */
 
+/*
+ * Everything this app listens to on its daemon client, in one place.
+ *
+ * The first client was given four handlers and the one a switch of
+ * connection made was given one: after a switch, a daemon that went away
+ * said nothing and one that came back was never re-read (VENTURE #1001).
+ */
+static void
+watch_client(ClawtWebApp *self)
+{
+    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
+                     self);
+
+    /*
+     * A daemon that goes away mid-session is otherwise indistinguishable
+     * from a fleet that has gone quiet -- and here the reader is a
+     * browser, so there is not even a process exiting to notice.  Both
+     * signals simply push every open page to re-render, which is how the
+     * banner gets drawn and undrawn.
+     */
+    g_signal_connect(self->client, "disconnected",
+                     G_CALLBACK(on_connection_changed), self);
+    g_signal_connect(self->client, "connected",
+                     G_CALLBACK(on_connection_changed), self);
+    g_signal_connect(self->client, "resync", G_CALLBACK(on_resync), self);
+}
+
 ClawtWebApp *
 clawt_web_app_new(ClawtClient *client)
 {
@@ -1226,21 +1251,7 @@ clawt_web_app_new(ClawtClient *client)
     self->client = g_object_ref(client);
     self->connected_at = g_get_real_time();
 
-    g_signal_connect(client, "event", G_CALLBACK(on_daemon_event), self);
-
-    /*
-     * A daemon that goes away mid-session is otherwise indistinguishable
-     * from a fleet that has gone quiet -- and here the reader is a
-     * browser, so there is not even a process exiting to notice.  Both
-     * signals simply push every open page to re-render, which is how the
-     * banner gets drawn and undrawn.
-     */
-    g_signal_connect(client, "disconnected",
-                     G_CALLBACK(on_connection_changed), self);
-    g_signal_connect(client, "connected",
-                     G_CALLBACK(on_connection_changed), self);
-    g_signal_connect(client, "resync", G_CALLBACK(on_resync), self);
-
+    watch_client(self);
     note_daemon_version(self);
 
     return self;
@@ -1459,17 +1470,6 @@ clawt_web_payload_set_int(ClawtWebPayload *self, const gchar *key,
     json_builder_add_int_value(self->builder, value);
 }
 
-void
-clawt_web_payload_set_bool(ClawtWebPayload *self, const gchar *key,
-                           gboolean value)
-{
-    g_return_if_fail(self != NULL);
-
-    json_builder_set_member_name(self->builder, key);
-    json_builder_add_boolean_value(self->builder, value);
-}
-
-void
 gboolean
 clawt_web_payload_set_int_field(ClawtWebPayload             *self,
                                 const ClawtIntegrationField *field,
@@ -1481,6 +1481,17 @@ clawt_web_payload_set_int_field(ClawtWebPayload             *self,
     return clawt_integration_field_add_int(field, self->builder, text, error);
 }
 
+void
+clawt_web_payload_set_bool(ClawtWebPayload *self, const gchar *key,
+                           gboolean value)
+{
+    g_return_if_fail(self != NULL);
+
+    json_builder_set_member_name(self->builder, key);
+    json_builder_add_boolean_value(self->builder, value);
+}
+
+void
 clawt_web_payload_set_list(ClawtWebPayload *self, const gchar *key,
                            const gchar *const *values)
 {
