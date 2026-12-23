@@ -86,6 +86,17 @@ typedef struct {
     gchar         *fingerprint;
 
     /*
+     * The cron it is on, "" when it has none that can be read, and since
+     * when (Unix time): no time before that was ever scheduled.  A daily
+     * routine moved at 16:00 from 18:00 to 09:00 has not missed 09:00,
+     * and one that has never run has missed what came after it was
+     * added.  schedule_since is 0 where it is not known -- a state file
+     * from before this -- and last_run alone decides, as it did.
+     */
+    gchar         *schedule;
+    gint64         schedule_since;
+
+    /*
      * What happened at each scheduled time, oldest first, as
      * #ClawtRunEntry -- bounded by age and count (prune_history()).
      *
@@ -132,6 +143,7 @@ run_record_free(RunRecord *self)
     g_free(self->task_id);
     g_free(self->off_error);
     g_free(self->fingerprint);
+    g_free(self->schedule);
     g_clear_pointer(&self->history, g_ptr_array_unref);
     g_free(self);
 }
@@ -286,6 +298,14 @@ load_state(ClawtRoutineRunner *self)
         if (node != NULL)
             record->fingerprint = g_strdup(yaml_node_get_string(node));
 
+        node = yaml_mapping_get_member(fields, "schedule");
+        if (node != NULL)
+            record->schedule = g_strdup(yaml_node_get_string(node));
+
+        node = yaml_mapping_get_member(fields, "schedule_since");
+        if (node != NULL)
+            record->schedule_since = yaml_node_get_int(node);
+
         /*
          * The history, absent in a file from before 0.78.0.  An entry
          * that cannot be read is dropped rather than failing the file:
@@ -426,6 +446,21 @@ save_state(ClawtRoutineRunner *self)
                 yaml_node_new_string(record->fingerprint);
 
             yaml_mapping_set_member(fields, "fingerprint", fingerprint);
+        }
+
+        if (record->schedule != NULL) {
+            g_autoptr(YamlNode) schedule =
+                yaml_node_new_string(record->schedule);
+
+            yaml_mapping_set_member(fields, "schedule", schedule);
+        }
+
+        if (record->schedule_since > 0) {
+            g_autoptr(YamlNode) schedule_since =
+                yaml_node_new_int(record->schedule_since);
+
+            yaml_mapping_set_member(fields, "schedule_since",
+                                    schedule_since);
         }
 
         if (record->history != NULL && record->history->len > 0) {
@@ -666,6 +701,78 @@ routine_fingerprint(
 }
 
 /*
+ * Keeps since when @routine has been on the schedule it is on.
+ * @edited: some field of it changed since the runner last looked.
+ *
+ * Returns: whether the record changed
+ */
+static gboolean
+sync_schedule(
+	ClawtRoutineRunner *self,
+	ClawtRoutine       *routine,
+	RunRecord          *record,
+	gboolean            edited
+){
+	g_autofree gchar *schedule = clawt_routine_get_cron(routine, NULL);
+	gint64 now = clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;
+	gboolean first = record->schedule == NULL;
+	gboolean moved;
+
+	if (schedule == NULL)
+		schedule = g_strdup("");
+
+	moved = g_strcmp0(record->schedule, schedule) != 0;
+
+	/*
+	 * One that has never run counts from its last edit whatever that
+	 * was: turned on a month after it was written, it did not miss the
+	 * month.  One that has run counts from last_run, and only a new
+	 * schedule moves it.
+	 */
+	if (!moved && !(edited && record->last_run == 0))
+		return FALSE;
+
+	if (first && !edited) {
+		/*
+		 * Just added, or a state file from before this.  A minute back,
+		 * so a time due as it was added is still found by the tick.
+		 */
+		if (record->last_run == 0)
+			record->schedule_since = now - 60;
+	} else {
+		record->schedule_since = now;
+	}
+
+	g_free(record->schedule);
+	record->schedule = g_steal_pointer(&schedule);
+
+	return TRUE;
+}
+
+/*
+ * The moment after which a time of @record's schedule counts: its last
+ * run, or when it came to be on this schedule if that is later.
+ */
+static GDateTime *
+due_since(
+	RunRecord *record,
+	GDateTime *now
+){
+	gint64 since = 0;
+
+	if (record != NULL) {
+		since = record->last_run;
+
+		/* One in the future is a clock that was set back, not a time. */
+		if (record->schedule_since <= g_date_time_to_unix(now))
+			since = MAX(since, record->schedule_since);
+	}
+
+	return (since > 0) ? g_date_time_new_from_unix_local(since)
+	                   : g_date_time_add_minutes(now, -1);
+}
+
+/*
  * Notices every routine that changed since the runner last looked.
  *
  * An edit sets the count of failed starts back to zero and stamps when
@@ -703,6 +810,11 @@ sync_edits(
 
 		fingerprint = routine_fingerprint(routine);
 		record = record_for(self, id);
+
+		if (sync_schedule(self, routine, record,
+		                  record->fingerprint != NULL &&
+		                  g_strcmp0(record->fingerprint, fingerprint) != 0))
+			changed = TRUE;
 
 		if (record->fingerprint == NULL) {
 			record->fingerprint = g_steal_pointer(&fingerprint);
@@ -1523,10 +1635,7 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         if (record != NULL && record->jitter != NULL)
             continue;
 
-        since = (record != NULL && record->last_run > 0)
-            ? g_date_time_new_from_unix_local(record->last_run)
-            : g_date_time_add_minutes(now, -1);
-
+        since = due_since(record, now);
         due = clawt_cron_next(cron, since);
 
         if (due == NULL || g_date_time_compare(due, now) > 0)
@@ -1689,7 +1798,7 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
             continue;
         }
 
-        since = g_date_time_new_from_unix_local(record->last_run);
+        since = due_since(record, now);
         due = clawt_cron_next(cron, since);
 
         if (due == NULL || g_date_time_compare(due, now) > 0)
