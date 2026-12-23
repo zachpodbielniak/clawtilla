@@ -39,6 +39,7 @@ typedef struct {
 	gchar *decision_id;
 	gchar *agent_id;
 	gchar *loss;
+	gchar *by;          /* who approved it, to start a sentence */
 } RebuildJob;
 
 static void
@@ -50,6 +51,7 @@ rebuild_job_free(
 	g_free(job->decision_id);
 	g_free(job->agent_id);
 	g_free(job->loss);
+	g_free(job->by);
 	g_free(job);
 }
 
@@ -345,21 +347,22 @@ run_rebuild(
 	/* 3. Back up if it was up, and told either way. */
 	if (rebuilt)
 		body = g_strdup_printf(
-			"[clawtilla] Your operator approved the rebuild you asked for, "
+			"[clawtilla] %s approved the rebuild you asked for, "
 			"and it is done: your computer was destroyed and built fresh "
 			"from the configuration. What went with it: %s\n\nAnything you "
 			"had installed or left inside it has to be set up again. Your "
 			"turn was stopped for the rebuild and will not be resumed, so "
 			"pick up from what your conversation says was last done.%s%s",
+			job->by,
 			job->loss != NULL ? job->loss : "the old machine.",
 			note != NULL ? "\n\nNote from the teardown: " : "",
 			note != NULL ? note : "");
 	else
 		body = g_strdup_printf(
-			"[clawtilla] Your operator approved the rebuild you asked for, "
+			"[clawtilla] %s approved the rebuild you asked for, "
 			"and it failed: %s\n\nYour computer may be gone or half-built. "
 			"Do not ask again straight away; tell your operator what you "
-			"see.", error != NULL ? error->message : "no reason given");
+			"see.", job->by, error != NULL ? error->message : "no reason given");
 
 	if (!rebuilt)
 		g_warning("rebuild %s: %s's computer was not rebuilt: %s",
@@ -429,6 +432,7 @@ clawt_daemon_rebuild_settle(
 ){
 	const gchar *agent_id;
 	const gchar *answer;
+	const gchar *who;
 	g_autofree gchar *body = NULL;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
@@ -440,6 +444,8 @@ clawt_daemon_rebuild_settle(
 
 	agent_id = clawt_decision_get_agent(decision);
 	answer = clawt_decision_get_answer(decision);
+	who = clawt_daemon_cli_agent() != NULL ? clawt_daemon_cli_agent()
+	                                       : "Your operator";
 
 	/*
 	 * Only the exact word approves.  Anything typed into the answer box
@@ -454,6 +460,7 @@ clawt_daemon_rebuild_settle(
 		job->decision_id = g_strdup(clawt_decision_get_id(decision));
 		job->agent_id = g_strdup(agent_id);
 		job->loss = loss_from(decision);
+		job->by = g_strdup(who);
 
 		if (self->rebuild_pending == NULL)
 			self->rebuild_pending = g_ptr_array_new_with_free_func(
@@ -479,16 +486,18 @@ clawt_daemon_rebuild_settle(
 		g_autofree gchar *said = clawt_preamble_escape(answer);
 
 		body = g_strdup_printf(
-			"[clawtilla] Your operator declined the rebuild you asked for "
+			"[clawtilla] %s declined the rebuild you asked for "
 			"(their answer: %s). Your computer is as it was. Carry on with "
 			"it, or tell them what you need instead.%s",
+			who,
 			said != NULL ? said : "decline",
 			g_ascii_strcasecmp(answer != NULL ? answer : "", "decline") != 0
 				? " Their words are their instructions." : "");
 	} else {
-		body = g_strdup(
-			"[clawtilla] Your operator withdrew the rebuild you asked for "
-			"without approving it. Your computer is as it was.");
+		body = g_strdup_printf(
+			"[clawtilla] %s withdrew the rebuild you asked for "
+			"without approving it. Your computer is as it was.",
+			who);
 	}
 
 	tell_agent(self, agent_id, body);
@@ -534,10 +543,12 @@ clawt_daemon_rebuild_teardown(
 		for (i = 0; i < self->rebuild_pending->len; i++) {
 			RebuildJob *job = g_ptr_array_index(self->rebuild_pending, i);
 
-			tell_agent(self, job->agent_id,
-				"[clawtilla] Your operator approved the rebuild you asked "
+			g_autofree gchar *body = g_strdup_printf(
+				"[clawtilla] %s approved the rebuild you asked "
 				"for, but the daemon stopped before it ran, so nothing was "
-				"rebuilt. Ask again if it is still needed.");
+				"rebuilt. Ask again if it is still needed.", job->by);
+
+			tell_agent(self, job->agent_id, body);
 		}
 		g_clear_pointer(&self->rebuild_pending, g_ptr_array_unref);
 	}

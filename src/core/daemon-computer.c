@@ -752,6 +752,7 @@ clawt_daemon_handle_computer(
                 error != NULL ? error->message : "no command given");
 
         job = g_new0(ExecJob, 1);
+        job->by = g_strdup(clawt_daemon_request_actor());
         job->daemon = g_object_ref(self);
         job->pending = clawt_ipc_server_defer(self->ipc_server, request);
 

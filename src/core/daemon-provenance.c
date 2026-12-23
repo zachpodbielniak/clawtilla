@@ -160,6 +160,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
     ClawtDaemon *self = user_data;
     g_autoptr(ClawtProvenanceStep) row = NULL;
+    g_autofree gchar *whose = NULL;
     const gchar *agent_id;
     const gchar *by;
     const gchar *turn = NULL;
@@ -184,9 +185,13 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
     row->task = g_strdup(task);
     row->room = g_strdup(clawt_event_get_detail(event, "room"));
     row->tool = g_strdup(by != NULL ? "computer.exec" : "clawtilla_computer_exec");
+    if (by != NULL && g_strcmp0(by, "user") != 0)
+        whose = g_strdup_printf("(from %s's shell) ", by);
+
     row->detail = g_strdup_printf("exit %" G_GINT64_FORMAT ": %s%s",
                                   clawt_event_get_detail_int(event, "exit"),
-                                  by != NULL ? "(the operator's) " : "",
+                                  whose != NULL ? whose
+                                  : by != NULL ? "(the operator's) " : "",
                                   clawt_event_get_detail(event, "command") != NULL
                                       ? clawt_event_get_detail(event, "command")
                                       : "");

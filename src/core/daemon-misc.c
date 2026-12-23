@@ -680,6 +680,61 @@ on_ledger_read(GObject *source, GAsyncResult *result, gpointer data)
                               ledger_job_reply(job));
 }
 
+/*
+ * Why the agent whose shell this request comes from may not settle
+ * decision @id, or NULL when it may (VENTURE #977).  NULL for a person.
+ *
+ * An agent does not answer what it asked itself: an approval it gives
+ * itself is no approval.  It may still withdraw its own question, by
+ * dismissing or deleting it, which gets it nothing (@answering FALSE).  A
+ * review or a best-of pick filed as a decision is the operator's either
+ * way: the reviewer of a task gives its verdict with task.review, which
+ * already refuses everybody else, and closing the card would hide the
+ * question from the one person it is for.
+ *
+ * Like every use of the name it stops a mistake, not a pretence.
+ */
+gchar *
+clawt_daemon_decision_refusal(
+	ClawtDaemon *self,
+	const gchar *id,
+	gboolean     answering
+){
+	const gchar *agent = clawt_daemon_cli_agent();
+	g_autoptr(ClawtDecision) decision = NULL;
+	const gchar *asker;
+	const gchar *routed;
+
+	if (agent == NULL)
+		return NULL;
+
+	if (clawt_daemon_review_owns(id) || clawt_daemon_best_of_owns(id))
+		return g_strdup_printf(
+			"'%s' was put to your operator, and only they decide it, in "
+			"any client or their own terminal. A task's reviewer answers "
+			"with `clawtilla task review`.", id);
+
+	if (!answering)
+		return NULL;
+
+	if (self->decisions != NULL)
+		decision = clawt_decision_store_get(self->decisions, id);
+	asker = decision != NULL ? clawt_decision_get_agent(decision)
+		: clawt_daemon_matrix_verify_agent(self, id);
+	routed = decision != NULL ? clawt_decision_get_routed_to(decision) : NULL;
+
+	if (g_strcmp0(asker, agent) != 0)
+		return NULL;
+
+	return routed != NULL && g_strcmp0(routed, agent) != 0
+		? g_strdup_printf(
+			"You asked '%s' yourself, so you cannot answer it. '%s', who "
+			"delegated the work, or your operator can.", id, routed)
+		: g_strdup_printf(
+			"You asked '%s' yourself, so you cannot answer it. Your "
+			"operator can, in any client or their own terminal.", id);
+}
+
 static JsonNode *
 usage_ledger_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 {
@@ -1314,6 +1369,15 @@ clawt_daemon_handle_misc(
                 request, CLAWT_ERROR_INVALID_ARGUMENT,
                 "'via' is chat, inbox or cli");
 
+        {
+            g_autofree gchar *refusal = clawt_daemon_decision_refusal(
+                self, id, TRUE);
+
+            if (refusal != NULL)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_PERMISSION_DENIED, refusal);
+        }
+
         /* A Matrix verification card is answered to its agent (#476). */
         if (clawt_daemon_matrix_verify_owns(id))
             return clawt_daemon_matrix_verify_answer(self, request, id,
@@ -1351,8 +1415,9 @@ clawt_daemon_handle_misc(
          * is passed through so a press on a deleted decision reads as
          * NOT_FOUND rather than as a generic failure.
          */
-        settled = clawt_decision_store_answer_via(self->decisions, id, answer,
-                                                  via, &answer_error);
+        settled = clawt_decision_store_answer_from(
+            self->decisions, id, answer, via, clawt_daemon_cli_agent(),
+            &answer_error);
 
         if (settled == NULL)
             return clawt_ipc_error_new(request, answer_error->code,
@@ -1431,6 +1496,15 @@ clawt_daemon_handle_misc(
                                        "dismissing needs a decision: "
                                        "\"decision\", its id");
 
+        {
+            g_autofree gchar *refusal = clawt_daemon_decision_refusal(
+                self, id, FALSE);
+
+            if (refusal != NULL)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_PERMISSION_DENIED, refusal);
+        }
+
         if (clawt_daemon_matrix_verify_owns(id))
             return clawt_daemon_matrix_verify_refuse_close(self, request, id);
 
@@ -1489,6 +1563,15 @@ clawt_daemon_handle_misc(
         if (id == NULL || *id == '\0')
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "deleting needs a decision");
+
+        {
+            g_autofree gchar *refusal = clawt_daemon_decision_refusal(
+                self, id, FALSE);
+
+            if (refusal != NULL)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_PERMISSION_DENIED, refusal);
+        }
 
         if (clawt_daemon_matrix_verify_owns(id))
             return clawt_daemon_matrix_verify_refuse_close(self, request, id);

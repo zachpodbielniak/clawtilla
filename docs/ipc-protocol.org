@@ -1220,6 +1220,14 @@ Events: ~view.offered~ (also on renew) and ~view.withdrawn~. Their subject is th
 ~msg.send~ (~target~, ~body~, ~from~) → ~queued~, the number of mailboxes
 it went into, and ~target_state~ when ~target~ names an agent.
 
+With an ~acting_agent~ (a CLI in an agent's shell) it is that agent's
+message, made with its own tool, and never marked as typed (since 0.99.1,
+VENTURE #977): ~from~ in the payload is ignored, the reply carries ~from~
+(the agent) and ~said~ (what the tool answered, which the CLI prints),
+~queued~ is 0 when a room that needs a name was given none, and a refusal
+is an error in the tool's words.  An action rule that asks holds the
+reply until somebody answers.
+
 What ~msg.send~ queues is marked as words a person typed, and since
 0.83.2 only such a delivery goes to libreclaw with =$OVERRIDE(=
 allowed (VENTURE #180; docs/orchestration.org, "Only the operator's
@@ -3465,10 +3473,21 @@ so a change made from an agent's shell is attributed to that agent in
 the change notes and the revision history.  The ~task.*~ verbs that act
 (comment, review, rank, cancel, assign, unblock, retry, create and
 checkout_remove) take their caller from it too, instead of ~user~; see
-[[file:tasks.org][tasks.org]].  It is a name, never a
+[[file:tasks.org][tasks.org]].  Since 0.99.1 (VENTURE #977) so do
+~msg.send~, ~message.react~ and ~message.unreact~, ~decision.answer~,
+~decision.dismiss~ and ~decision.delete~, ~skill.proposal_resolve~,
+~memory.proposal_accept~, ~rehearsal.start~ and ~rehearsal.cancel~,
+~grok.send~ and ~grok.remove~, ~wait.cancel~ and ~computer.exec~; an
+agent's approval of what it asked for itself is refused with
+~PERMISSION_DENIED~ ([[file:security.org][security.org]]).  It is a name, never a
 credential: the request is judged on the connection's credential, and a
 name that is not one of the fleet's agents is ignored.  A caller that
-leaves it out is ~user~.
+leaves it out is ~user~.  ~acting_room~ (since 0.99.1) goes with it, from
+~CLAWTILLA_ROOM_ID~: the conversation the shell belongs to, so that work
+made with ~task.create~ or handed out with ~task.assign~ there is judged
+by that turn and reports back to it.  It is worth what a ~tool.rpc~'s
+~room~ is: believed for a turn's state only while the agent has a turn
+running there.
 
 ~turn.step~ is one step of a turn that is still running: a tool the
 agent reached for, or a paragraph it wrote between two of them.  It

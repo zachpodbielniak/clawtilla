@@ -847,10 +847,19 @@ clawt_daemon_handle_memory_review(
 		return proposals_reply(self, request, agent_id);
 
 	if (g_strcmp0(kind, "memory.proposal_accept") == 0 ||
-		g_strcmp0(kind, "memory.proposal_reject") == 0)
+		g_strcmp0(kind, "memory.proposal_reject") == 0) {
+		/* A change to its memories waits for a person, not for itself. */
+		if (g_strcmp0(kind, "memory.proposal_accept") == 0 &&
+			g_strcmp0(clawt_daemon_cli_agent(), agent_id) == 0)
+			return clawt_ipc_error_new(request,
+				CLAWT_ERROR_PERMISSION_DENIED,
+				"these changes are to your own memories, so you cannot "
+				"accept them; your operator can, in any client");
+
 		return settle_proposal(self, request, agent_id,
 			clawt_ipc_payload_string(payload, "id"),
 			g_strcmp0(kind, "memory.proposal_accept") == 0);
+	}
 
 	/* memory.review: a pass now, for somebody who asked for one. */
 	{

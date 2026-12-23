@@ -485,6 +485,18 @@ clawt_decision_store_answer_as(
     return answer_full(self, id, answer, NULL, who, error);
 }
 
+ClawtDecision *
+clawt_decision_store_answer_from(
+    ClawtDecisionStore *self,
+    const gchar        *id,
+    const gchar        *answer,
+    const gchar        *via,
+    const gchar        *who,
+    GError            **error
+){
+    return answer_full(self, id, answer, via, who, error);
+}
+
 /*
  * Every answer, from whichever surface and whoever gives it: a person
  * through the chat, the inbox or the CLI (@via), or the delegator a

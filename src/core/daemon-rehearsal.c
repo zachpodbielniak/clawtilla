@@ -3935,7 +3935,9 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 		/* the first copy cloned on a thread when the answer can wait */
 		if (self->ipc_server != NULL &&
 		    clawt_ipc_server_can_defer(self->ipc_server)) {
-			rehearsal_start_async(self, payload, "user", NULL,
+			rehearsal_start_async(self, payload,
+			                      clawt_daemon_request_actor(),
+			                      clawt_daemon_cli_room(request),
 			                      on_ipc_rehearsal_started,
 			                      clawt_ipc_server_defer(self->ipc_server,
 			                                             request),
@@ -3943,7 +3945,8 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 			return NULL;
 		}
 
-		r = rehearsal_start(self, payload, "user", NULL, &error);
+		r = rehearsal_start(self, payload, clawt_daemon_request_actor(),
+		                    clawt_daemon_cli_room(request), &error);
 		if (r == NULL)
 			return clawt_ipc_error_new(request, error->code, error->message);
 
@@ -3977,12 +3980,15 @@ clawt_daemon_handle_rehearsal(ClawtDaemon  *self,
 
 	if (g_strcmp0(kind, "rehearsal.cancel") == 0) {
 		g_autoptr(JsonBuilder) builder = json_builder_new();
+		g_autofree gchar *why = NULL;
 
 		if (r == NULL || !rehearsal_is_running(r))
 			return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
 			                           "no such rehearsal running");
 
-		rehearsal_finish(self, r, "cancelled", "cancelled by the operator");
+		why = g_strdup_printf("cancelled by %s", clawt_daemon_cli_agent() != NULL
+		                      ? clawt_daemon_cli_agent() : "the operator");
+		rehearsal_finish(self, r, "cancelled", why);
 
 		json_builder_begin_object(builder);
 		add_summary(builder, r, TRUE);

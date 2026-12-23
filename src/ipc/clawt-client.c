@@ -2182,9 +2182,18 @@ begin_request(ClawtClient *self, const gchar *kind, JsonNode *payload,
         const gchar *acting = g_getenv("CLAWTILLA_AGENT_ID");
 
         if (acting != NULL && *acting != '\0' &&
-            JSON_NODE_HOLDS_OBJECT(request))
+            JSON_NODE_HOLDS_OBJECT(request)) {
+            const gchar *room = g_getenv("CLAWTILLA_ROOM_ID");
+
             json_object_set_string_member(json_node_get_object(request),
                                           "acting_agent", acting);
+
+            /* Which of its conversations, so work made from it reports
+             * back there (VENTURE #974).  As much a hint as the name. */
+            if (room != NULL && *room != '\0')
+                json_object_set_string_member(json_node_get_object(request),
+                                              "acting_room", room);
+        }
     }
 
     pending = g_new0(Pending, 1);

@@ -807,9 +807,9 @@ clawt_daemon_project_place(
 	 */
 	if (!review_given && spec->review_by != NULL) {
 		g_autoptr(GError) review_error = NULL;
-		g_autofree gchar *reviewer = clawt_task_resolve_reviewer(
-			self->config, spec->review_by, clawt_task_get_origin(task),
-			clawt_task_get_assignee(task), &review_error);
+		g_autofree gchar *reviewer = clawt_task_resolve_default_reviewer(
+			self->config, task, spec->review_by,
+			clawt_task_get_origin(task), &review_error);
 
 		if (review_error != NULL)
 			g_warning("project %s: review_by '%s' names nobody usable: %s",

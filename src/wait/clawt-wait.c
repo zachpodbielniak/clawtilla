@@ -946,8 +946,11 @@ compose_notice(
 
 	case CLAWT_WAIT_CANCELLED:
 		g_string_append_printf(body,
-			"[clawtilla] Your operator cancelled your wait: %s\n\n"
+			"[clawtilla] %s cancelled your wait: %s\n\n"
 			"Nothing is checking %s any more.\n",
+			/* told while the request that cancelled it is answered */
+			g_strcmp0(clawt_change_actor_get_via(), "cli") == 0
+				? clawt_change_actor_get() : "Your operator",
 			label, escaped_condition);
 		break;
 

@@ -198,6 +198,9 @@ struct _ClawtTask {
     gchar   *pinned_base;
     gboolean rank_sent;
 
+    /* Handed out with the CLI, from its delegator's own shell (#974). */
+    gboolean from_cli;
+
     /*
      * When the hold was armed, in g_get_real_time() microseconds, so that
      * work the turn did *after* the note can be told from work before it:
@@ -380,6 +383,7 @@ clawt_task_copy(ClawtTask *self)
     copy->pinned_base = g_strdup(self->pinned_base);
     copy->tags = g_strdupv(self->tags);
     copy->rank_sent = self->rank_sent;
+    copy->from_cli = self->from_cli;
     copy->state = self->state;
     copy->depth = self->depth;
     copy->created_at = self->created_at;
@@ -1662,6 +1666,8 @@ clawt_task_to_json(ClawtTask *self)
     add_strv(builder, "tags", self->tags);
     if (self->rank_sent)
         add_bool(builder, "rank_sent", TRUE);
+    if (self->from_cli)
+        add_bool(builder, "from_cli", TRUE);
 
     json_builder_end_object(builder);
 
@@ -1922,6 +1928,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->rank_merge = dup_member(object, "rank_merge");
     self->pinned_base = dup_member(object, "pinned_base");
     self->rank_sent = bool_member(object, "rank_sent");
+    self->from_cli = bool_member(object, "from_cli");
 
     self->tags = tag_set_member(object, "tags");
 
@@ -2164,6 +2171,20 @@ clawt_task_set_rank_sent(ClawtTask *self, gboolean sent)
 }
 
 gboolean
+clawt_task_get_from_cli(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    return self->from_cli;
+}
+
+void
+clawt_task_set_from_cli(ClawtTask *self, gboolean from_cli)
+{
+    g_return_if_fail(self != NULL);
+    self->from_cli = from_cli;
+}
+
+gboolean
 clawt_task_is_best_of_group(ClawtTask *self)
 {
     return self != NULL && self->best_of && self->candidate_index < 0;
@@ -2273,6 +2294,51 @@ clawt_task_resolve_reviewer(ClawtConfig  *config,
         return g_strdup("user");
 
     return g_strdup(who);
+}
+
+gchar *
+clawt_task_resolve_default_reviewer(ClawtConfig  *config,
+                                    ClawtTask    *task,
+                                    const gchar  *spec,
+                                    const gchar  *origin,
+                                    GError      **error)
+{
+    g_autoptr(GError) local = NULL;
+    g_autofree gchar *who = NULL;
+    const gchar *lead = NULL;
+
+    g_return_val_if_fail(task != NULL, NULL);
+
+    who = clawt_task_resolve_reviewer(config, spec, origin, task->assignee,
+                                      &local);
+
+    if (local != NULL) {
+        g_propagate_error(error, g_steal_pointer(&local));
+        return NULL;
+    }
+
+    /* Named outright (an agent, the operator) or no review: as it says. */
+    if (!task->from_cli || (g_strcmp0(spec, "delegator") != 0 &&
+                            g_strcmp0(spec, "lead") != 0))
+        return g_steal_pointer(&who);
+
+    g_clear_pointer(&who, g_free);
+
+    if (config != NULL && task->origin != NULL)
+        lead = clawt_incident_resolve_recipient(config, task->origin,
+                                                CLAWT_INCIDENT_TO_LEAD, NULL);
+
+    /*
+     * Asked as the lead's own delegation, not by its id: an agent may be
+     * called "lead", and that word in a spec means something else.
+     */
+    if (lead != NULL && g_strcmp0(lead, task->assignee) != 0)
+        who = clawt_task_resolve_reviewer(config, "delegator", lead,
+                                          task->assignee, NULL);
+
+    return who != NULL ? g_steal_pointer(&who)
+        : clawt_task_resolve_reviewer(config, "operator", origin,
+                                      task->assignee, NULL);
 }
 
 void

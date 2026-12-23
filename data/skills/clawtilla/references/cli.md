@@ -98,7 +98,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 
 | Command | What it does |
 |---|---|
-| `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held until the turn ends (`Held:`); under `agents.steer: all` it goes into the running turn instead (`Sent into ...'s running turn`), which the agent reads before it answers. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`) |
+| `clawtilla send <agent-or-room-or-AGENT@FLEET> <message...>` | send; words after the target are joined, quoting optional. Mid-turn in your conversation it is held until the turn ends (`Held:`); under `agents.steer: all` it goes into the running turn instead (`Sent into ...'s running turn`), which the agent reads before it answers. `AGENT@FLEET` writes to a linked fleet's agent and prints the `fed:` room (read it with `room history`). In an agent's shell it is that agent's own `clawtilla_message_agent`/`clawtilla_post_room`: from you, same limits and refusals, prints what the tool says, and `$OVERRIDE(` in it is plain text |
 | `clawtilla view status [--watch]` / `view off [--agent ID \| --room ROOM \| --all]` / `view relay --agent ID` | Remote view: which conversations have the operator's screen on, and with `--watch` every lease change and call; the kill switch (default: every lease); the agent's `clawtilla-view` MCP server, started from its `.mcp.json`, never by hand. See remote-view.md |
 | `clawtilla point [--agent ID] [--work]` | Point and Chat: asks the running clawtilla-gtk (its `app.point` over the session bus), else clawtilla-lrg (`org.clawtilla.Lrg.Point`), else starts `clawtilla-gtk --point`, to capture what the pointer is on and open the bubble. Talks to the client, never the daemon: no socket, no token. Bind it to a key on any desktop (point.md) |
 | `clawtilla chat <agent> [--session <sid\|name>]` | interactive chat; prints the agent's replies in the operator's DM (or the `--session` room) as they arrive, no history replay; `--session` sends into that named session's room |
@@ -155,8 +155,8 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 |---|---|
 | `clawtilla task list [--history] [--state S] [--agent A] [--origin A] [--limit N] [--before CURSOR] [--json [--fields a,b]]` | tasks (default verb), newest first; `--agent` does it, `--origin` asked for it; every filter works with and without `--history`. stdout is only the tasks; with `--json` the last stderr line is `{"next":CURSOR or null,"skipped":N,"skipped_tasks":[...]}` |
 | `clawtilla task show <task> [--journal]` | one task, and what happened to it |
-| `clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead\|delegator\|operator\|AGENT\|none] [--repo DIR [--base REF]] [--project ID] "<what to do>"` | without `--agent` it goes on the backlog, keeping `--review AGENT|operator|delegator` through assignment (`lead` is refused there; no `--review` takes the assignee's `review_by` at `task assign`); `--agent AGENT@FLEET` hands it to a linked fleet (a proxy task here) |
-| `clawtilla task assign <task> <agent>` | hand a backlog task out |
+| `clawtilla task create [--agent A] [--title T] [--after T1,T2] [--review lead\|delegator\|operator\|AGENT\|none] [--repo DIR [--base REF]] [--project ID] "<what to do>"` | without `--agent` it goes on the backlog, keeping `--review AGENT|operator|delegator` through assignment (`lead` is refused there; no `--review` takes the assignee's `review_by` at `task assign`); `--agent AGENT@FLEET` hands it to a linked fleet (a proxy task here). In an agent's shell the task is that agent's: a backlog item it wrote down, or with `--agent` its own `clawtilla_delegate` (same refusals; the result comes back to it) |
+| `clawtilla task assign <task> <agent>` | hand a backlog task out; from an agent's shell only to somebody it may delegate to |
 | `clawtilla task comment <task> <text>` | add a note, sent on to the assignee while it works; run in an agent's shell it is that agent's, never the operator's |
 | `clawtilla task link <task> <waits-for>` / `unlink <task> <waits-for>` | dependencies |
 | `clawtilla task review <task> accept` / `review <task> changes "<what>"` | verdict |
@@ -172,5 +172,5 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again |
 | `clawtilla task incidents` | broken runs, and who was told |
 | `clawtilla decision [list [--all]]` | what agents asked you, with each one's `options:` when it has a fixed set |
-| `clawtilla decision answer <id> "<free text>"` / `dismiss <id>` / `delete <id>` | answer; dismiss = agent uses its default; delete = remove for good |
+| `clawtilla decision answer <id> "<free text>"` / `dismiss <id>` / `delete <id>` | answer; dismiss = agent uses its default; delete = remove for good. In an agent's shell the answer is recorded as yours; you cannot answer what you asked yourself (dismiss/delete it to withdraw), nor touch a `review-*` or `best-of-*` card, which is the operator's (use `task review` if you are the reviewer) |
 | `clawtilla wait list [agent]` / `wait cancel <id>` | what agents are waiting for |

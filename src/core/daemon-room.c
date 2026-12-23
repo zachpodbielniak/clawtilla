@@ -393,6 +393,111 @@ mark_room_read(ClawtDaemon  *self,
     return TRUE;
 }
 
+/* What an agent's own send comes to, as msg.send answers it. */
+static JsonNode *
+on_cli_sent(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
+            gboolean refused, const gchar *said, gpointer data)
+{
+    g_autofree gchar *target = data;
+    const gchar *body = clawt_ipc_payload_string(
+        clawt_ipc_frame_get_payload(request), "body");
+    g_autoptr(JsonBuilder) builder = NULL;
+    ClawtRoom *room;
+    ClawtAgent *agent;
+    gboolean reached;
+
+    if (refused)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, said);
+
+    room = clawt_room_manager_get(self->rooms, target);
+    agent = clawt_agent_manager_get(self->agents, target);
+
+    /* A post that names nobody where a name is needed interrupts nobody. */
+    reached = room == NULL || !clawt_room_get_require_mention(room) ||
+              clawt_room_names_any_member(room, body, self->agents);
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "queued");
+    json_builder_add_int_value(builder, reached ? 1 : 0);
+    json_builder_set_member_name(builder, "steered");
+    json_builder_add_boolean_value(builder, FALSE);
+    json_builder_set_member_name(builder, "steering");
+    json_builder_add_boolean_value(builder, FALSE);
+    clawt_daemon_add_string_member(builder, "from", agent_id);
+    clawt_daemon_add_string_member(builder, "said", said);
+
+    if (agent != NULL)
+        clawt_daemon_add_string_member(builder, "target_state",
+            clawt_enum_to_nick(CLAWT_TYPE_AGENT_STATE,
+                               clawt_agent_get_state(agent)));
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/*
+ * `clawtilla send` in an agent's shell is that agent's message (VENTURE
+ * #977): sent with the tool it would have used, so it is stamped with the
+ * agent, counted by the hop limit and the budgets, held to the action
+ * rules, and never the operator's typing -- the one delivery whose
+ * $OVERRIDE( is obeyed.  Before, it went out as the operator and renewed
+ * every budget on its way.
+ */
+static JsonNode *
+send_as_agent(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
+              const gchar *target, const gchar *body)
+{
+    gboolean post = clawt_room_manager_get(self->rooms, target) != NULL;
+    JsonObject *arguments = json_object_new();
+
+    json_object_set_string_member(arguments, post ? "room_id" : "agent_id",
+                                  target);
+    json_object_set_string_member(arguments, "body", body);
+
+    return clawt_daemon_run_cli_tool(
+        self, request, agent_id,
+        post ? "clawtilla_post_room" : "clawtilla_message_agent",
+        arguments, on_cli_sent, g_strdup(target));
+}
+
+/* A reaction's answer, which is the same whoever reacted. */
+static JsonNode *
+reaction_reply(JsonNode *request, const gchar *room_id,
+               const gchar *message_id, const gchar *key, gboolean add)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    clawt_daemon_add_string_member(builder, "room", room_id);
+    clawt_daemon_add_string_member(builder, "message", message_id);
+    clawt_daemon_add_string_member(builder, "emoji", key);
+    json_builder_set_member_name(builder, "added");
+    json_builder_add_boolean_value(builder, add);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static JsonNode *
+on_cli_reacted(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
+               gboolean refused, const gchar *said, gpointer data)
+{
+    JsonObject *payload = clawt_ipc_frame_get_payload(request);
+    g_autofree gchar *key = clawt_emoji_reaction_key(
+        clawt_ipc_payload_string(payload, "emoji"));
+
+    (void)self;
+    (void)agent_id;
+
+    if (refused)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, said);
+
+    return reaction_reply(request, clawt_ipc_payload_string(payload, "room"),
+                          clawt_ipc_payload_string(payload, "message"), key,
+                          GPOINTER_TO_INT(data));
+}
+
 JsonNode *
 clawt_daemon_handle_room(
     ClawtDaemon  *self,
@@ -428,6 +533,11 @@ clawt_daemon_handle_room(
         if (target == NULL || body == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "target and body are both required");
+
+        /* Whatever `from` says: an agent's shell speaks for the agent. */
+        if (clawt_daemon_cli_agent() != NULL)
+            return send_as_agent(self, request, clawt_daemon_cli_agent(),
+                                 target, body);
 
         /*
          * Another fleet's agent, `AGENT@ALIAS` (0.68.0): said in the
@@ -495,14 +605,16 @@ clawt_daemon_handle_room(
          * carry a $OVERRIDE( libreclaw obeys (VENTURE #180).  The daemon
          * sends triggers, routines and notices under `user` too, and
          * those quote what somebody else wrote.  msg.send is an
-         * operator-socket verb (not in agent_verbs[]), so an agent
-         * cannot reach this.
+         * operator-socket verb (not in agent_verbs[]), and an agent's CLI
+         * on that socket was answered above (VENTURE #977); a caller
+         * naming anybody but the operator as `from` is not them either.
          */
         {
             g_autoptr(ClawtMessage) typed = clawt_message_new(
                 target, from != NULL ? from : "user", body);
 
-            clawt_message_set_operator_typed(typed, TRUE);
+            clawt_message_set_operator_typed(
+                typed, from == NULL || g_strcmp0(from, "user") == 0);
             queued = clawt_mailbox_router_send(self->router, typed, &error);
         }
 
@@ -1067,8 +1179,8 @@ clawt_daemon_handle_room(
      */
     /*
      * An emoji reaction on a message, put on or taken back (0.83.0).
-     * The client is the operator's, so the reaction is "user"'s: the
-     * same door every other reaction goes through, clawt_daemon_react().
+     * A person's, or the agent's whose shell the CLI runs in, which
+     * reacts with its own tool and so only in a room it is in.
      */
     if (g_strcmp0(kind, "message.react") == 0 ||
         g_strcmp0(kind, "message.unreact") == 0) {
@@ -1082,22 +1194,24 @@ clawt_daemon_handle_room(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "room, message and emoji are required");
 
+        if (clawt_daemon_cli_agent() != NULL) {
+            JsonObject *arguments = json_object_new();
+
+            json_object_set_string_member(arguments, "room_id", room_id);
+            json_object_set_string_member(arguments, "message_id", message_id);
+            json_object_set_string_member(arguments, "emoji", emoji);
+
+            return clawt_daemon_run_cli_tool(
+                self, request, clawt_daemon_cli_agent(),
+                add ? "clawtilla_react" : "clawtilla_unreact", arguments,
+                on_cli_reacted, GINT_TO_POINTER(add));
+        }
+
         if (!clawt_daemon_react(self, room_id, message_id, "user", NULL,
                                 emoji, add, NULL, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "room");
-        json_builder_add_string_value(builder, room_id);
-        json_builder_set_member_name(builder, "message");
-        json_builder_add_string_value(builder, message_id);
-        json_builder_set_member_name(builder, "emoji");
-        json_builder_add_string_value(builder, key);
-        json_builder_set_member_name(builder, "added");
-        json_builder_add_boolean_value(builder, add);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return reaction_reply(request, room_id, message_id, key, add);
     }
 
     if (g_strcmp0(kind, "room.read") == 0) {

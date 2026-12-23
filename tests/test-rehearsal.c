@@ -849,16 +849,21 @@ test_copies_cloned_off_the_loop(void)
 		g_assert_true(clawt_client_connect(client, &error));
 		g_assert_no_error(error);
 		memset(&probe, 0, sizeof probe);
+		/* from an agent's shell, so it is that agent's (VENTURE #977) */
+		g_setenv("CLAWTILLA_AGENT_ID", "chief", TRUE);
 		clawt_client_request_async(client, "rehearsal.start",
 			parse_json("{\"agent_id\":\"worker\","
 			           "\"brief\":\"Plan the month.\"}"),
 			NULL, on_client_answer, &probe);
+		g_unsetenv("CLAWTILLA_AGENT_ID");
 		assert_loop_turns_while(&fixture, &probe, &ticks);
 		wait_for(&fixture, &probe);
 		g_assert_no_error(probe.error);
 		started = g_steal_pointer(&probe.reply);
 		g_assert_cmpstr(json_object_get_string_member(
 			json_node_get_object(started), "state"), ==, "running");
+		g_assert_cmpstr(json_object_get_string_member(
+			json_node_get_object(started), "started_by"), ==, "chief");
 	}
 
 	clawt_daemon_rehearsal_set_clone_delay(0);

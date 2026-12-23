@@ -30,6 +30,53 @@
 
 G_BEGIN_DECLS
 
+/* The argument a clawtilla_delegate call carries its CLI token in. */
+#define CLAWT_MCP_TOOLS_CLI_CALL "clawtilla_cli_call"
+
+/*
+ * clawt_mcp_tools_cli_call_begin:
+ * @self: a #ClawtMcpTools
+ *
+ * `clawtilla task create --agent` in an agent's shell is that agent's
+ * delegation (VENTURE #974), so the daemon makes it with the tool the
+ * agent would have used.  The token, passed as %CLAWT_MCP_TOOLS_CLI_CALL,
+ * marks the task it makes as one from the CLI and says afterwards which
+ * task that was; a delegation can be answered minutes later, by a rule
+ * that asks a person or a checkout on a worker.
+ *
+ * Returns: (transfer full): the call's token
+ */
+gchar *clawt_mcp_tools_cli_call_begin(ClawtMcpTools *self);
+
+/*
+ * clawt_mcp_tools_cli_call_end:
+ * @self: a #ClawtMcpTools
+ * @token: from clawt_mcp_tools_cli_call_begin()
+ *
+ * Forgets @token.  Called exactly once for each, however the call ended.
+ *
+ * Returns: (transfer full) (nullable): the task the call made, or %NULL
+ */
+gchar *clawt_mcp_tools_cli_call_end(ClawtMcpTools *self, const gchar *token);
+
+/*
+ * clawt_mcp_tools_cli_refusal:
+ * @self: a #ClawtMcpTools
+ * @agent_id: the agent whose shell the CLI runs in
+ * @room_id: (nullable): its conversation, as the frame said
+ * @tool: the tool that does what the CLI is asked to
+ *
+ * A CLI verb with a tool twin is held to the tool's answer: whether the
+ * agent has it, the action rules, a consultation, a read-only run.  So
+ * its shell is no way round what its tools refuse.
+ *
+ * Returns: (transfer full) (nullable): why not, or %NULL when it may
+ */
+gchar *clawt_mcp_tools_cli_refusal(ClawtMcpTools *self,
+                                   const gchar   *agent_id,
+                                   const gchar   *room_id,
+                                   const gchar   *tool);
+
 /*
  * ClawtMcpToolsCaptureBegin:
  * @user_data: as given to clawt_mcp_tools_set_capture_funcs()

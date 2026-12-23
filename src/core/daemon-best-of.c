@@ -2048,6 +2048,13 @@ clawt_daemon_tasks_rank(
 }
 
 gboolean
+clawt_daemon_best_of_owns(
+	const gchar *decision_id
+){
+	return g_str_has_prefix(decision_id, BEST_OF_DECISION_PREFIX);
+}
+
+gboolean
 clawt_daemon_best_of_settle(
 	ClawtDaemon   *self,
 	ClawtDecision *decision,
@@ -2269,8 +2276,7 @@ clawt_daemon_best_of_rank_frame(
 
 	/* An agent's shell ranks as that agent (VENTURE #919). */
 	said = clawt_daemon_tasks_rank(
-		self, clawt_change_actor_get() != NULL ? clawt_change_actor_get()
-		                                       : "user", task_id, pick,
+		self, clawt_daemon_request_actor(), task_id, pick,
 		clawt_ipc_payload_string(payload, "ranking"),
 		clawt_ipc_payload_string(payload, "reasons"),
 		clawt_ipc_payload_string(payload, "merge_suggestion"),

@@ -1208,6 +1208,29 @@ gboolean clawt_task_get_rank_sent(ClawtTask *self);
 void clawt_task_set_rank_sent(ClawtTask *self, gboolean sent);
 
 /**
+ * clawt_task_get_from_cli:
+ * @self: a #ClawtTask
+ *
+ * Whether the agent the task came from made it with the `clawtilla`
+ * command line in its own shell, rather than with a tool.  It decides
+ * who reviews the task when nobody was named: see
+ * clawt_task_resolve_default_reviewer().
+ *
+ * Returns: %TRUE for one made that way
+ * Since: 0.99.1
+ */
+gboolean clawt_task_get_from_cli(ClawtTask *self);
+
+/**
+ * clawt_task_set_from_cli:
+ * @self: a #ClawtTask
+ * @from_cli: whether its origin made it with the command line
+ *
+ * Since: 0.99.1
+ */
+void clawt_task_set_from_cli(ClawtTask *self, gboolean from_cli);
+
+/**
  * clawt_task_is_best_of_group:
  * @self: (nullable): a #ClawtTask
  *
@@ -1265,6 +1288,34 @@ gchar *clawt_task_resolve_reviewer(ClawtConfig  *config,
                                    const gchar  *origin,
                                    const gchar  *assignee,
                                    GError      **error);
+
+/**
+ * clawt_task_resolve_default_reviewer:
+ * @config: (nullable): the fleet
+ * @task: the task, with its origin and assignee
+ * @spec: (nullable): the configured `review_by`, as for
+ *   clawt_task_resolve_reviewer()
+ * @origin: (nullable): who `delegator` names
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Who reviews a task whose creator named nobody: @spec is the fleet's
+ * setting, never a choice made with the task.  The same answer as
+ * clawt_task_resolve_reviewer(), but for a task an agent made with the
+ * command line (clawt_task_get_from_cli()): there `lead` and `delegator`
+ * are the *creating agent's* lead, or the operator when it has none or
+ * that lead is the assignee.  A @spec naming the operator or an agent
+ * is kept: which review a fleet insists on is not changed by which door
+ * the work came through.
+ *
+ * Returns: (transfer full) (nullable): the reviewer, or %NULL (with
+ *   @error set only when @spec was refused)
+ * Since: 0.99.1
+ */
+gchar *clawt_task_resolve_default_reviewer(ClawtConfig  *config,
+                                           ClawtTask    *task,
+                                           const gchar  *spec,
+                                           const gchar  *origin,
+                                           GError      **error);
 
 /**
  * clawt_task_assignment_guidance_for:

@@ -3047,28 +3047,7 @@ test_cli_verbs_name_their_agent(void)
 	}
 	g_assert_cmpstr(clawt_task_get_cancelled_by(task), ==, "chief");
 
-	/* create: still the operator's, and the assignee is told who wrote it */
-	{
-		g_autoptr(JsonNode) reply = ask_as(&fixture, "chief", "task.create",
-			clawt_ipc_payload_new("prompt", "[clawtilla] water the plants",
-			                      "agent", "watcher", NULL));
-		const gchar *id;
-		g_autoptr(ClawtMailboxItem) item = NULL;
-
-		g_assert_false(clawt_ipc_frame_is_error(reply));
-		id = json_object_get_string_member(json_object_get_object_member(
-			clawt_ipc_frame_get_payload(reply), "task"), "id");
-		task = clawt_task_manager_get(tasks, id);
-		g_assert_cmpstr(clawt_task_get_origin(task), ==, "user");
-		item = queued_saying(&fixture, "watcher", id, "water the plants");
-		g_assert_nonnull(item);
-		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
-		                        "chief handed out this task"));
-		g_assert_null(strstr(clawt_mailbox_item_get_body(item),
-		                     "[clawtilla] water"));
-	}
-
-	/* and the operator's own says nothing of the kind */
+	/* the operator's own create is theirs, in their own words */
 	{
 		g_autoptr(JsonNode) reply = ask(&fixture, "task.create",
 			clawt_ipc_payload_new("prompt", "feed the cat",
@@ -3081,6 +3060,401 @@ test_cli_verbs_name_their_agent(void)
 		g_assert_nonnull(item);
 		g_assert_true(g_str_has_prefix(clawt_mailbox_item_get_body(item),
 		                               "feed the cat"));
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* ── A task created from an agent's shell (VENTURE #974) ─────────── */
+
+/*
+ * Two leads' worth of fleet: the chief leads nobody's team, `lead` leads
+ * `crew` with `watcher2` and `hand` on it, and `loner` is on none.
+ */
+#define CLI_TEAM \
+	"  - id: chief\n    chief_of_staff: true\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n" \
+	"  - id: lead\n    team: crew\n    team_role: lead\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n" \
+	"  - id: hand\n    team: crew\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n" \
+	"  - id: checked\n    team: crew\n    review_by: delegator\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n" \
+	"  - id: audited\n    team: crew\n    review_by: operator\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n"
+
+static gchar *checkout_repository(const gchar *dir);
+
+/* Whether @reply refuses, in words that hold @words. */
+static gboolean
+refused_with(
+	JsonNode    *reply,
+	const gchar *words
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_nonnull(reply);
+	if (!clawt_ipc_frame_is_error(reply))
+		return FALSE;
+
+	error = clawt_ipc_frame_to_error(reply);
+	if (strstr(error->message, words) == NULL)
+		g_test_message("refused, but: %s", error->message);
+
+	return strstr(error->message, words) != NULL;
+}
+
+/* The task a task.create or task.assign reply is about. */
+static ClawtTask *
+replied_task(
+	DaemonFixture *fixture,
+	JsonNode      *reply
+){
+	g_assert_nonnull(reply);
+	if (clawt_ipc_frame_is_error(reply)) {
+		g_autoptr(GError) error = clawt_ipc_frame_to_error(reply);
+
+		g_error("refused: %s", error->message);
+	}
+
+	return clawt_task_manager_get(fixture->daemon->tasks,
+		json_object_get_string_member(json_object_get_object_member(
+			clawt_ipc_frame_get_payload(reply), "task"), "id"));
+}
+
+/* Puts @agent in a turn in @room on @task_id, @depth hops in. */
+static void
+in_a_turn(
+	DaemonFixture *fixture,
+	const gchar   *agent,
+	const gchar   *room,
+	gint           depth,
+	const gchar   *task_id
+){
+	ClawtAgent *found = clawt_agent_manager_get(fixture->daemon->agents,
+	                                            agent);
+
+	clawt_agent_deliver_turn(found, room, depth, TRUE, "user", task_id);
+	clawt_agent_note_typing(found, room, TRUE);
+}
+
+/*
+ * No assignee: a to-do, unassigned and nobody's turn, with the agent
+ * that wrote it down as its origin.  Handing it out afterwards is held
+ * to the rule a delegation is, and goes as that agent's.
+ */
+static void
+test_cli_create_without_an_assignee_is_a_backlog_item(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "hand", "task.create",
+			clawt_ipc_payload_new("prompt", "sweep the yard", NULL));
+
+		task = replied_task(&fixture, reply);
+	}
+	id = g_strdup(clawt_task_get_id(task));
+	g_assert_cmpstr(clawt_task_get_origin(task), ==, "hand");
+	g_assert_null(clawt_task_get_assignee(task));
+	g_assert_null(clawt_task_get_reviewer(task));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_UNASSIGNED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", id), ==, 0);
+	g_assert_cmpuint(queued_for(&fixture, "hand", id), ==, 0);
+
+	/* a member assigns to nobody, not even what it wrote down itself */
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "hand", "task.assign",
+			clawt_ipc_payload_new("task", id, "agent", "checked", NULL));
+
+		g_assert_true(refused_with(reply, "not its lead"));
+	}
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_UNASSIGNED);
+
+	/* its lead does: from the lead, counted a hop deeper than its turn */
+	in_a_turn(&fixture, "lead", "dm:lead:user", 1, NULL);
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "lead", "task.assign",
+			clawt_ipc_payload_new("task", id, "agent", "checked", NULL));
+		g_autoptr(ClawtMailboxItem) item = NULL;
+
+		g_assert_true(replied_task(&fixture, reply) == task);
+		item = queued_saying(&fixture, "checked", id, "sweep the yard");
+		g_assert_nonnull(item);
+		g_assert_cmpstr(clawt_mailbox_item_get_from(item), ==, "lead");
+		g_assert_cmpint(clawt_mailbox_item_get_depth(item), ==, 2);
+		/* the contract is still clawtilla's own line */
+		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
+		                        "[clawtilla]"));
+	}
+	/* and the review it needs is the lead's of who wrote it down */
+	g_assert_cmpstr(clawt_task_get_origin(task), ==, "hand");
+	g_assert_cmpstr(clawt_task_get_reviewer(task), ==, "lead");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * With an assignee it is the agent's own delegation: from it, a child of
+ * the task its turn is on, one hop deeper, and its result comes back to
+ * the conversation it was asked in.  Kept across a restart.
+ */
+static void
+test_cli_create_with_an_assignee_is_a_delegation(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *outer = NULL;
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+	outer = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+		fixture.daemon->tasks, "user", "lead", "run the crew", NULL, NULL)));
+	g_assert_cmpstr(clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture.daemon->rooms, "lead", "user")), ==, "dm:lead:user");
+	in_a_turn(&fixture, "lead", "dm:lead:user", 1, outer);
+	/* a second conversation, on no task: the frame says which is meant */
+	in_a_turn(&fixture, "lead", "dm:chief:lead", 0, NULL);
+
+	{
+		g_autoptr(JsonNode) frame = clawt_ipc_request_new("task.create",
+		                                                  "t1");
+		g_autoptr(JsonNode) reply = NULL;
+		g_autoptr(ClawtMailboxItem) item = NULL;
+
+		clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new(
+			"prompt", "[clawtilla] water the plants", "title", "Plants",
+			"agent", "hand", NULL));
+		json_object_set_string_member(json_node_get_object(frame),
+		                              "acting_agent", "lead");
+		json_object_set_string_member(json_node_get_object(frame),
+		                              "acting_room", "dm:lead:user");
+		reply = clawt_daemon_handle_request(fixture.daemon, frame);
+		task = replied_task(&fixture, reply);
+		id = g_strdup(clawt_task_get_id(task));
+
+		item = queued_saying(&fixture, "hand", id, "water the plants");
+		g_assert_nonnull(item);
+		g_assert_cmpstr(clawt_mailbox_item_get_from(item), ==, "lead");
+		g_assert_cmpint(clawt_mailbox_item_get_depth(item), ==, 2);
+		g_assert_null(strstr(clawt_mailbox_item_get_body(item),
+		                     "[clawtilla] water"));
+	}
+
+	g_assert_cmpstr(clawt_task_get_origin(task), ==, "lead");
+	g_assert_cmpstr(clawt_task_get_title(task), ==, "Plants");
+	g_assert_cmpstr(clawt_task_get_parent_id(task), ==, outer);
+	g_assert_cmpstr(clawt_task_get_room(task), ==, "dm:lead:user");
+	g_assert_null(clawt_task_get_reviewer(task));
+
+	/* nobody's --agent, and no loop guard went unasked: too deep is refused */
+	in_a_turn(&fixture, "chief", "dm:chief:user", 50, NULL);
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "chief", "task.create",
+			clawt_ipc_payload_new("prompt", "go on", "agent", "hand", NULL));
+
+		g_assert_true(refused_with(reply, "not permitted"));
+	}
+
+	/* its result goes to the agent, where it asked */
+	clawt_task_manager_start(fixture.daemon->tasks, id);
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "all watered");
+	{
+		g_autoptr(ClawtMailboxItem) notice = queued_saying(&fixture, "lead",
+			id, "all watered");
+
+		g_assert_nonnull(notice);
+		g_assert_cmpstr(clawt_mailbox_item_get_room(notice), ==,
+		                "dm:lead:user");
+	}
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_nonnull(task);
+	g_assert_true(clawt_task_get_from_cli(task));
+	g_assert_cmpstr(clawt_task_get_origin(task), ==, "lead");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Work an agent may not assign is refused whichever way it is spelled,
+ * and leaves no task behind.
+ */
+static void
+test_cli_create_is_held_to_the_team_rule(void)
+{
+	DaemonFixture fixture = { 0 };
+	static const struct {
+		const gchar *who;
+		const gchar *to;
+		const gchar *why;
+	} refused[] = {
+		{ "hand", "checked", "not its lead" },   /* a member */
+		{ "lead", "watcher", "not on your team" },
+		{ "lead", "lead", "that is you" },
+	};
+	guint before;
+	guint i;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+	{
+		g_autoptr(GPtrArray) all = clawt_task_manager_list(
+			fixture.daemon->tasks, NULL, TRUE);
+
+		before = all->len;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		g_autoptr(JsonNode) reply = ask_as(&fixture, refused[i].who,
+			"task.create", clawt_ipc_payload_new("prompt", "do it",
+			                                     "agent", refused[i].to,
+			                                     NULL));
+
+		g_assert_true(refused_with(reply, refused[i].why));
+	}
+
+	/* the same words from a person are an ordinary task */
+	{
+		g_autoptr(JsonNode) reply = ask(&fixture, "task.create",
+			clawt_ipc_payload_new("prompt", "do it", "agent", "watcher",
+			                      NULL));
+		ClawtTask *task = replied_task(&fixture, reply);
+
+		g_assert_cmpstr(clawt_task_get_origin(task), ==, "user");
+		g_assert_false(clawt_task_get_from_cli(task));
+	}
+	{
+		g_autoptr(GPtrArray) all = clawt_task_manager_list(
+			fixture.daemon->tasks, NULL, TRUE);
+
+		g_assert_cmpuint(all->len, ==, before + 1);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Who reviews: the creator's lead, else the operator; a --review and a
+ * fleet's review_by naming somebody are kept; the end of a turn nobody
+ * reported on goes to the same reviewer.
+ */
+static void
+test_cli_create_is_reviewed_by_the_creators_lead(void)
+{
+	DaemonFixture fixture = { 0 };
+	static const struct {
+		const gchar *who;
+		const gchar *to;
+		const gchar *review;
+		const gchar *reviewer;
+	} rows[] = {
+		{ "lead", "checked", NULL, "chief" },       /* lead of a lead */
+		{ "chief", "checked", NULL, "user" },       /* no lead */
+		{ "lead", "checked", "delegator", "lead" }, /* as given */
+		{ "lead", "checked", "none", NULL },
+		{ "lead", "audited", NULL, "user" },        /* the fleet's own */
+		{ "lead", "hand", NULL, NULL },             /* needs none */
+	};
+	ClawtConfig *config;
+	guint i;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+	config = fixture.daemon->config;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autoptr(JsonNode) reply = ask_as(&fixture, rows[i].who,
+			"task.create", rows[i].review != NULL
+				? clawt_ipc_payload_new("prompt", "do it", "agent",
+				                        rows[i].to, "review",
+				                        rows[i].review, NULL)
+				: clawt_ipc_payload_new("prompt", "do it", "agent",
+				                        rows[i].to, NULL));
+
+		g_assert_cmpstr(clawt_task_get_reviewer(
+			replied_task(&fixture, reply)), ==, rows[i].reviewer);
+	}
+
+	/* a member's helper: the member's lead, unless that is who does it */
+	{
+		g_autoptr(ClawtTask) task = clawt_task_new("hand", "watcher", "x");
+		g_autoptr(ClawtTask) by_lead = clawt_task_new("hand", "lead", "x");
+		g_autofree gchar *first = NULL;
+		g_autofree gchar *second = NULL;
+		g_autofree gchar *tool = NULL;
+
+		tool = clawt_task_resolve_default_reviewer(config, task, "delegator",
+		                                           "hand", NULL);
+		g_assert_cmpstr(tool, ==, "hand");
+		clawt_task_set_from_cli(task, TRUE);
+		clawt_task_set_from_cli(by_lead, TRUE);
+		first = clawt_task_resolve_default_reviewer(config, task,
+			"delegator", "hand", NULL);
+		second = clawt_task_resolve_default_reviewer(config, by_lead,
+			"lead", "hand", NULL);
+		g_assert_cmpstr(first, ==, "lead");
+		g_assert_cmpstr(second, ==, "user");
+	}
+
+	/* a result inferred from the end of a turn needs a review too */
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "lead", "task.create",
+			clawt_ipc_payload_new("prompt", "do it", "agent", "hand", NULL));
+		g_autofree gchar *who = clawt_daemon_tasks_inferred_reviewer(
+			replied_task(&fixture, reply), fixture.daemon);
+
+		g_assert_cmpstr(who, ==, "chief");
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* With --repo: the checkout is made, and one that cannot be is refused. */
+static void
+test_cli_create_with_a_repo(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+	repo = checkout_repository(fixture.dir);
+
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "lead", "task.create",
+			clawt_ipc_payload_new("prompt", "fix the build", "agent", "hand",
+			                      "repo", repo, NULL));
+		ClawtTask *task = replied_task(&fixture, reply);
+		g_autoptr(ClawtMailboxItem) item = queued_saying(&fixture, "hand",
+			clawt_task_get_id(task), "fix the build");
+
+		g_assert_cmpstr(clawt_task_get_origin(task), ==, "lead");
+		g_assert_cmpstr(clawt_task_get_checkout_repo(task), ==, repo);
+		g_assert_nonnull(item);
+		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
+		                        clawt_task_get_checkout_path(task)));
+	}
+	{
+		g_autoptr(JsonNode) reply = ask_as(&fixture, "lead", "task.create",
+			clawt_ipc_payload_new("prompt", "fix it", "agent", "hand",
+			                      "repo", "/nowhere/at/all", NULL));
+
+		g_assert_true(clawt_ipc_frame_is_error(reply));
 	}
 
 	daemon_teardown(&fixture);
@@ -8432,6 +8806,16 @@ main(
 	                test_cli_comment_from_an_agent_is_not_the_operators);
 	g_test_add_func("/task-store/daemon/cli-comment-is-worded-as-its-agent",
 	                test_cli_comment_is_worded_as_its_agent);
+	g_test_add_func("/task-store/daemon/cli-create/backlog",
+	                test_cli_create_without_an_assignee_is_a_backlog_item);
+	g_test_add_func("/task-store/daemon/cli-create/delegation",
+	                test_cli_create_with_an_assignee_is_a_delegation);
+	g_test_add_func("/task-store/daemon/cli-create/team-rule",
+	                test_cli_create_is_held_to_the_team_rule);
+	g_test_add_func("/task-store/daemon/cli-create/reviewer",
+	                test_cli_create_is_reviewed_by_the_creators_lead);
+	g_test_add_func("/task-store/daemon/cli-create/repo",
+	                test_cli_create_with_a_repo);
 	g_test_add_func("/task-store/daemon/cli-verbs-name-their-agent",
 	                test_cli_verbs_name_their_agent);
 	g_test_add_func("/task-store/daemon/assign-asks-the-project",

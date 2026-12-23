@@ -509,11 +509,21 @@ trusted the payload's ~agent~ outright; on the operator socket they
 still do, since the operator may act for any agent.  There,
 ~acting_agent~ is attribution and not authentication: it stops an
 agent's CLI from being recorded as the operator by accident (its task
-comments and verdicts were, until VENTURE #919), and a process that
-leaves it out still is.  The read verbs
+comments and verdicts were, until VENTURE #919, and its messages and
+decision answers until #977), and a process that leaves it out still is.
+See /The CLI in an agent's shell/ below.  The read verbs
 pass their payload through: an ~agent~ there (~task.list~, ~wait.list~)
 is a filter over fleet state rather than an identity, and none of them
 reveals an agent's private data.
+
+*The CLI in an agent's shell acts as that agent.*  Since 0.99.1 (VENTURE #977) every verb that says who did a thing has one rule (=clawt_daemon_request_actor()= in =src/core/daemon-task.c=): the frame's ~acting_agent~ when it names an agent of this fleet, else the operator.
+
+- *A message* (~msg.send~, ~clawtilla send~) is sent with the agent's own ~clawtilla_message_agent~ or ~clawtilla_post_room~.  It is from the agent, whatever ~from~ says; the hop limit, the pair and tree budgets, room membership, ~tools.*~, a consultation and the action rules apply; and it is never ~operator_typed~, so a =$OVERRIDE(= in it is text.  Before, it went out as typed by the operator, renewed every budget on its way, and could choose the recipient's model.
+- *A reaction* (~message.react~, ~message.unreact~) is the agent's, made with ~clawtilla_react~ and so only in a room it is in.
+- *An answer to a decision* records the agent (~answered_by~), and the agent that asked is told whose answer it was.  An agent cannot answer what it asked itself -- a policy ask, a rebuild, a skill proposal, a proposal about its own memories, a Matrix verification of its own device -- and the refusal says who can: the delegator it was routed to, or the operator.  It may still withdraw its own question (dismiss, delete, reject).  A review (~review-*~) or best-of pick (~best-of-*~) in the inbox is the operator's, and no agent answers or closes one; a task's reviewer uses ~clawtilla task review~.
+- *The rest* are recorded as the agent's: ~rehearsal.start~ (which reports back to it) and ~rehearsal.cancel~, ~grok.send~ (a hop deeper than its turn) and ~grok.remove~, ~computer.exec~ in the audit trail, ~wait.cancel~ in what the waiting agent is told.
+
+*This stops a mistake, not a pretence.*  ~acting_agent~ is a name an agent's process sends about itself.  Honouring it only ever narrows what a request may do, and a process that can open the operator's socket and leaves the name out /is/ the operator to clawtilla: it can approve its own request.  What stops that is the box: with ~runtime.confine: bwrap~ an agent has its own socket, on which none of these verbs is served at all.  Tested by =tests/test-cli-actor.c=.
 
 *An agent acts only in its own rooms.*  A ~room~ in a request names a conversation: ~tool.rpc~ and ~policy.check~ take it as the turn the call belongs to (whether that turn is a read-only routine run, a consultation or work for a linked fleet, and where a delegation it makes reports back), ~connector.result_trimmed~ and ~connector.app~ post a notice or an app card into it, and ~decision.list room=~ lists that conversation's decisions with the operator's answers.  Since VENTURE #75 one rule covers every verb on an agent socket, in the same filter as the ~agent~ rule (=agent_may_name_room()= in =src/core/daemon-agent-socket.c=): a room the daemon has is served only if the connection's agent is one of its members, and refused with ~AUTH~ otherwise.  A room the daemon does not have is served for an act -- a turn on one of the agent's own channels has a room that lives in libreclaw, not in the daemon -- and refused for a read, since the daemon cannot say whose conversation it is.  Since VENTURE #87 an id of a kind the daemon derives (~dm:~, ~routine:~, ~trigger:~, ~task:~, ~inbox:~, ~skill-test:~, ~incidents:~, ~fed:~, ~fedroom:~) that it does not have is refused for an act too, unless the room would be the agent's own: see *Daemon notices stay in the party's rooms*, below.  A ~room~ that is not a string is refused; an empty one counts as none.  Before this the four act verbs and ~decision.list~ took the room from the payload unchecked, so an agent could pick another agent's read-only status, post into another agent's conversation, or read the decisions asked and answered in it.  The operator socket is unchanged: the operator may name any room.
 

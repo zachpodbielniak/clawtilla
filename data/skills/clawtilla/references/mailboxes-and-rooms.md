@@ -143,7 +143,7 @@ Messages from sender `clawtilla` (settled tasks, wait endings, interrupted turns
 
 Since 0.74.0, when an agent changes another agent's configuration (or its own) -- a setting, a routine or trigger that runs as it, a mount, an integration, its skills or team -- the daemon records one compact note in the operator's chat with the agent that was changed: "Disabled routine Bass Pro watch / by oxpecker". It is found by comparing `clawtilla.yaml` before and after every save, so every writer is covered; fleet-wide keys (`defaults.*`, `orchestration.*`) are not about one agent and are not noted.
 
-- **Who**: a tool call is its agent; an IPC request is the operator, unless the `clawtilla` CLI runs in an agent's shell (`CLAWTILLA_AGENT_ID` is set there), which is attributed to that agent "via the CLI" -- a label, never a permission. A hand edit names nobody and is never noted.
+- **Who**: a tool call is its agent; an IPC request is the operator, unless the `clawtilla` CLI runs in an agent's shell (`CLAWTILLA_AGENT_ID` is set there), which is attributed to that agent "via the CLI" -- a label, never a permission. The same holds for a message, a reaction, a decision answer and a task made there (0.99.1): they are the agent's, not the operator's. A hand edit names nobody and is never noted.
 - **Which**: `orchestration.config_notes`: `agents` (default: changes by agents and other fleets), `all` (the operator's too), `off`.
 - **It is not a message to the agent.** Recorded, never delivered: no turn, no reply, no mailbox, never unread. **If the agent you changed must act on the change, tell it yourself** with `clawtilla_message_agent`; the note does not.
 - Credentials and anything in `env:`/`credentials:` are never shown, only that they changed.
