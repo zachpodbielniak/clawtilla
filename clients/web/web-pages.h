@@ -839,19 +839,10 @@ gboolean clawt_web_move_entry(ClawtWebApp  *app,
 /* ── Files sent with a message (web-files.c) ─────────────────────── */
 
 /**
- * CLAWT_WEB_ATTACHMENT_MAX:
- *
- * The largest file the composer hands to `attachment.put`: 32 MB, the
- * limit the lrg client refuses at.  The bytes cross the socket base64
- * encoded in one frame, and the daemon reads a frame whole.
- */
-#define CLAWT_WEB_ATTACHMENT_MAX (32u * 1024u * 1024u)
-
-/**
  * CLAWT_WEB_COMPOSER_MAX_BODY:
  *
  * The largest composer post clawtilla-web takes: four files at
- * #CLAWT_WEB_ATTACHMENT_MAX and a mebibyte for the text and the
+ * #CLAWT_ATTACHMENT_MAX_BYTES and a mebibyte for the text and the
  * multipart framing (138412032 bytes; a plain literal, because the
  * page's script spells it too).  htmx-glib's own default, 64 MiB, was
  * below three files the composer allowed one at a time, and its refusal
@@ -867,7 +858,7 @@ gboolean clawt_web_move_entry(ClawtWebApp  *app,
  * ClawtWebPutFunc:
  * @agent_id: whose exchange the file goes in
  * @name: the file's name, as the browser gave it
- * @encoded: its bytes, base64
+ * @bytes: what is in it
  * @user_data: what was passed beside the function
  *
  * Stores one file the way `attachment.put` does.  The routes pass one
@@ -878,7 +869,7 @@ gboolean clawt_web_move_entry(ClawtWebApp  *app,
  */
 typedef JsonNode *(*ClawtWebPutFunc)(const gchar *agent_id,
                                      const gchar *name,
-                                     const gchar *encoded,
+                                     GBytes      *bytes,
                                      gpointer     user_data);
 
 /**
@@ -930,7 +921,7 @@ gchar *clawt_web_room_file_agent(JsonArray *members);
  * The message to send: @body, then the attachment block naming every
  * file, built with clawt_attachment_block_new() so it is spelled exactly
  * as the GTK and lrg clients spell it.  A file @put refuses, an empty
- * one, or one over #CLAWT_WEB_ATTACHMENT_MAX is listed as "(could not be
+ * one, or one over #CLAWT_ATTACHMENT_MAX_BYTES is listed as "(could not be
  * saved)" rather than dropped.
  *
  * Returns: (transfer full): the body for `msg.send`

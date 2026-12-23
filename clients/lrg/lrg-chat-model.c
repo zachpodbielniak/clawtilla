@@ -1797,12 +1797,6 @@ clawt_lrg_body_with_attachments(const gchar *body, GPtrArray *files)
     return g_string_free(out, FALSE);
 }
 
-gboolean
-clawt_lrg_attachment_too_big(gsize size)
-{
-    return size > 32u * 1024u * 1024u;
-}
-
 /* ── Mentions and conversations ───────────────────────────────────── */
 
 GPtrArray *

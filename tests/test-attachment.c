@@ -783,6 +783,52 @@ test_a_thumbnail_id_is_checked(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A picked file over the limit is refused by its size, before it is
+ * read, with a sentence naming it, how big it is and the limit
+ * (VENTURE #976).
+ */
+static void
+test_a_picked_file_over_the_limit_is_refused(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-pick-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "film.mkv", NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autoptr(GBytes) bytes = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_file_set_contents(path, "abc", 3, NULL));
+    bytes = clawt_attachment_load(file, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(g_bytes_get_size(bytes), ==, 3);
+    g_clear_pointer(&bytes, g_bytes_unref);
+
+    g_assert_cmpint(truncate(path, (off_t)CLAWT_ATTACHMENT_MAX_BYTES), ==, 0);
+    bytes = clawt_attachment_load(file, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(g_bytes_get_size(bytes), ==, CLAWT_ATTACHMENT_MAX_BYTES);
+    g_clear_pointer(&bytes, g_bytes_unref);
+
+    /* One byte over does not read as "32.0 MiB, over the 32 MiB". */
+    g_assert_cmpint(truncate(path, (off_t)CLAWT_ATTACHMENT_MAX_BYTES + 1),
+                    ==, 0);
+    bytes = clawt_attachment_load(file, &error);
+    g_assert_null(bytes);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_assert_cmpstr(error->message, ==,
+                    "film.mkv is 32.1 MiB, over the 32 MiB a file sent with "
+                    "a message may be; put it in a shared folder instead");
+    g_clear_error(&error);
+
+    /* Without opening it: one nobody may read is still judged by size. */
+    g_assert_cmpint(g_chmod(path, 0), ==, 0);
+    bytes = clawt_attachment_load(file, &error);
+    g_assert_null(bytes);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -793,6 +839,8 @@ main(int argc, char *argv[])
     g_test_add_func("/attachment/name-survives", test_the_name_survives);
     g_test_add_func("/attachment/named-file-stays-in-its-workspace",
                     test_a_named_file_stays_in_its_workspace);
+    g_test_add_func("/attachment/picked-over-the-limit",
+                    test_a_picked_file_over_the_limit_is_refused);
     g_test_add_func("/attachment/hostile-name",
                     test_a_hostile_name_becomes_harmless);
     g_test_add_func("/attachment/id-from-the-wire",

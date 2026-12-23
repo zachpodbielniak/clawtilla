@@ -804,9 +804,6 @@ void clawt_lrg_sent_file_free(ClawtLrgSentFile *file);
  */
 gchar *clawt_lrg_body_with_attachments(const gchar *body, GPtrArray *files);
 
-/* Over 32 MB: base64 over the socket would stall the daemon. */
-gboolean clawt_lrg_attachment_too_big(gsize size);
-
 /**
  * clawt_lrg_room_roster:
  * @rooms: (nullable): `room.list`

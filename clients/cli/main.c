@@ -16167,25 +16167,23 @@ cmd_attachment(int argc, char *argv[])
     /* get */
     {
         const gchar *output = flag_value(argc, argv, "-o", used);
-        const gchar *encoded;
+        g_autofree gchar *sent_name = NULL;
         g_autofree gchar *name = NULL;
-        g_autofree guchar *bytes = NULL;
+        g_autoptr(GBytes) file = NULL;
         g_autoptr(GError) error = NULL;
+        const gchar *bytes;
         gsize length = 0;
 
-        reply = call(client, "attachment.get",
-                     clawt_ipc_payload_new("id", what, NULL));
-        if (reply == NULL)
-            return EXIT_FAILURE;
-
-        encoded = member_or(json_node_get_object(reply), "base64", NULL);
-
-        if (encoded == NULL) {
-            g_printerr("clawtilla: the daemon sent no bytes\n");
+        /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
+        file = clawt_client_get_attachment(client, what, &sent_name, &error);
+        if (file == NULL) {
+            g_printerr("clawtilla: %s\n", error->message);
             return EXIT_FAILURE;
         }
 
-        bytes = g_base64_decode(encoded, &length);
+        bytes = g_bytes_get_data(file, &length);
+        if (bytes == NULL)
+            bytes = "";
 
         if (g_strcmp0(output, "-") == 0) {
             if (fwrite(bytes, 1, length, stdout) != length) {
@@ -16201,7 +16199,7 @@ cmd_attachment(int argc, char *argv[])
          * a basename, so it cannot name a path outside this directory.
          */
         name = g_path_get_basename(
-            member_or(json_node_get_object(reply), "name", what));
+            sent_name != NULL ? sent_name : what);
 
         /*
          * The default name is the sender's choice, so it may not replace
@@ -16236,8 +16234,8 @@ cmd_attachment(int argc, char *argv[])
             }
 
             close(fd);
-        } else if (!g_file_set_contents(output, (const gchar *)bytes,
-                                        (gssize)length, &error)) {
+        } else if (!g_file_set_contents(output, bytes, (gssize)length,
+                                        &error)) {
             g_printerr("clawtilla: %s\n", error->message);
             return EXIT_FAILURE;
         }

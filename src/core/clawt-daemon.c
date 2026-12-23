@@ -10139,6 +10139,7 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->skills);
 
     clawt_daemon_view_stop(self);
+    clawt_daemon_attachments_stop(self);
     g_clear_object(&self->ipc_server);
     g_clear_object(&self->devices);
     g_clear_object(&self->link_server);
@@ -13317,6 +13318,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      * remote-view call in flight, and those answers go out through it.
      */
     clawt_daemon_view_stop(self);
+    clawt_daemon_attachments_stop(self);
 
     /* Likewise what another fleet sent and is still being recorded. */
     clawt_daemon_federation_quiesce(self);
@@ -16369,6 +16371,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_hold,
     clawt_daemon_handle_device,
     clawt_daemon_handle_view,
+    clawt_daemon_handle_attachment,
     clawt_daemon_handle_misc,
     clawt_daemon_handle_agent,
     clawt_daemon_handle_memory,

@@ -313,6 +313,48 @@ clawt_web_app_call(ClawtWebApp *self,
     return reply;
 }
 
+/* What clawt_web_app_call() records about a request, for a file's. */
+static void
+note_transfer(ClawtWebApp *self, gboolean ok, const GError *error)
+{
+    g_clear_pointer(&self->last_error, g_free);
+    g_clear_pointer(&self->last_refusal, g_free);
+
+    if (!ok)
+        self->last_error = g_strdup(error != NULL ? error->message
+                                                  : "the daemon did not answer");
+}
+
+JsonNode *
+clawt_web_app_put_attachment(ClawtWebApp *self, const gchar *agent_id,
+                             const gchar *name, GBytes *bytes)
+{
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply;
+
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
+
+    reply = clawt_client_put_attachment(self->client, agent_id, name, bytes,
+                                        &error);
+    note_transfer(self, reply != NULL, error);
+
+    return reply;
+}
+
+GBytes *
+clawt_web_app_get_attachment(ClawtWebApp *self, const gchar *id, gchar **name)
+{
+    g_autoptr(GError) error = NULL;
+    GBytes *bytes;
+
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
+
+    bytes = clawt_client_get_attachment(self->client, id, name, &error);
+    note_transfer(self, bytes != NULL, error);
+
+    return bytes;
+}
+
 const gchar *
 clawt_web_app_last_error(ClawtWebApp *self)
 {

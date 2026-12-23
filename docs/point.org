@@ -200,7 +200,7 @@ in the README returns 404
 - *Enter* (=ask=): your text, a blank line, the block.
 - *Ctrl+Enter* (=work=): the work-item instruction, a blank line, your text, a blank line, the block.
 
-The picture is uploaded first with ~attachment.put~ and named in the message with the attachment block every client writes (=clawt_attachment_block_*()=), so the agent opens it with its own tools.  Follow-ups are the text alone.  Changing the recipient starts a new conversation: the next message carries the context again.
+The picture is uploaded first (~attachment.put~, or in pieces when it is over what one frame holds) and named in the message with the attachment block every client writes (=clawt_attachment_block_*()=), so the agent opens it with its own tools.  Follow-ups are the text alone.  Changing the recipient starts a new conversation: the next message carries the context again.
 
 The instruction is word for word the one VENTURE #427 fixed (=clawt_point_work_preamble_default()=); the =work_preamble= setting replaces it, and an empty one means the default:
 

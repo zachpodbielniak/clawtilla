@@ -248,6 +248,7 @@
 #include "ipc/clawt-ipc-proto.h"
 #include "ipc/clawt-ipc-server.h"
 #include "ipc/clawt-client.h"
+#include "ipc/clawt-client-attachment.h"
 #include "ipc/clawt-connection.h"
 #include "ipc/clawt-device-store.h"
 #include "ipc/clawt-pair-uri.h"

@@ -1248,24 +1248,38 @@ attachment_cache_path(const gchar *id)
                             "attachments", safe, NULL);
 }
 
-static void
-on_agent_attachment(ClawtLrgApp *app, JsonNode *reply, const GError *error,
-                    gpointer user_data)
+/*
+ * Keeps a fetched file where every preview looks for it.
+ *
+ * Returns: (transfer full) (nullable): its path here, or %NULL
+ */
+static gchar *
+cache_attachment(const gchar *id, GBytes *file)
 {
-    AttachmentFetch *fetch = user_data;
-    const gchar *encoded = clawt_ipc_payload_string(
-        clawt_ipc_reply_object(reply), "base64");
-    g_autofree gchar *path = attachment_cache_path(fetch->id);
+    g_autofree gchar *path = attachment_cache_path(id);
     g_autofree gchar *dir = g_path_get_dirname(path);
-    g_autofree guchar *bytes = NULL;
+    const gchar *data;
     gsize length = 0;
 
-    if (encoded == NULL || g_mkdir_with_parents(dir, 0700) != 0)
-        return;
+    if (file == NULL || g_mkdir_with_parents(dir, 0700) != 0)
+        return NULL;
 
-    bytes = g_base64_decode(encoded, &length);
+    data = g_bytes_get_data(file, &length);
 
-    if (!g_file_set_contents(path, (const gchar *)bytes, (gssize)length, NULL))
+    if (!g_file_set_contents(path, data != NULL ? data : "", (gssize)length,
+                             NULL))
+        return NULL;
+
+    return g_steal_pointer(&path);
+}
+
+static void
+on_agent_attachment(ClawtLrgApp *app, GBytes *file, gpointer user_data)
+{
+    AttachmentFetch *fetch = user_data;
+    g_autofree gchar *path = cache_attachment(fetch->id, file);
+
+    if (path == NULL)
         return;
 
     append_attachment(app, fetch->into, path, fetch->from_user);
@@ -1295,9 +1309,8 @@ fetch_agent_attachment(ClawtLrgApp *app, LrgWidget *into, const gchar *id,
     fetch->from_user = from_user;
     fetch->id = g_strdup(id);
 
-    clawt_lrg_request(app, "attachment.get",
-                      clawt_ipc_payload_new("id", id, NULL), CLAWT_LRG_QUIET,
-                      on_agent_attachment, fetch, attachment_fetch_free);
+    clawt_lrg_get_attachment(app, id, CLAWT_LRG_QUIET, on_agent_attachment,
+                             fetch, attachment_fetch_free);
 }
 
 /*
@@ -1362,26 +1375,14 @@ gallery_fill_with(ClawtLrgApp *app, GalleryFill *fill, LrgWidget *widget)
 
 /* attachment.get answered: cache the bytes and draw the picture. */
 static void
-on_gallery_picture(ClawtLrgApp *app, JsonNode *reply, const GError *error,
-                   gpointer user_data)
+on_gallery_picture(ClawtLrgApp *app, GBytes *file, gpointer user_data)
 {
     GalleryFill *fill = user_data;
-    const gchar *encoded = clawt_ipc_payload_string(
-        clawt_ipc_reply_object(reply), "base64");
-    g_autofree gchar *path = attachment_cache_path(fill->id);
-    g_autofree gchar *dir = g_path_get_dirname(path);
-    g_autofree guchar *bytes = NULL;
+    g_autofree gchar *path = cache_attachment(fill->id, file);
     g_autoptr(GrlImage) image = NULL;
     g_autoptr(GrlTexture) texture = NULL;
-    gsize length = 0;
 
-    if (encoded == NULL || g_mkdir_with_parents(dir, 0700) != 0)
-        return;
-
-    bytes = g_base64_decode(encoded, &length);
-
-    if (!g_file_set_contents(path, (const gchar *)bytes, (gssize)length,
-                             NULL))
+    if (path == NULL)
         return;
 
     image = grl_image_new_from_file(path);
@@ -1472,10 +1473,9 @@ gallery_request_picture(ClawtLrgApp *app, LrgWidget *holder,
     fill->kind = g_strdup(row->kind);
 
     if (g_strcmp0(row->kind, "image") == 0) {
-        clawt_lrg_request(app, "attachment.get",
-                          clawt_ipc_payload_new("id", row->target, NULL),
-                          CLAWT_LRG_QUIET, on_gallery_picture, fill,
-                          gallery_fill_free);
+        clawt_lrg_get_attachment(app, row->target, CLAWT_LRG_QUIET,
+                                 on_gallery_picture, fill,
+                                 gallery_fill_free);
     } else {
         JsonNode *payload = clawt_ipc_payload_new("id", row->target, NULL);
 
@@ -1524,24 +1524,18 @@ gallery_act(ClawtLrgApp *app, const gchar *action, const gchar *path)
 }
 
 static void
-on_gallery_fetched(ClawtLrgApp *app, JsonNode *reply, const GError *error,
-                   gpointer user_data)
+on_gallery_fetched(ClawtLrgApp *app, GBytes *file, gpointer user_data)
 {
     GalleryOpen *open = user_data;
-    const gchar *encoded = clawt_ipc_payload_string(
-        clawt_ipc_reply_object(reply), "base64");
-    g_autofree gchar *path = attachment_cache_path(open->id);
-    g_autofree gchar *dir = g_path_get_dirname(path);
-    g_autofree guchar *bytes = NULL;
-    gsize length = 0;
+    g_autofree gchar *path = NULL;
 
-    if (encoded == NULL || g_mkdir_with_parents(dir, 0700) != 0)
+    /* a failure to read it has been toasted already */
+    if (file == NULL)
         return;
 
-    bytes = g_base64_decode(encoded, &length);
+    path = cache_attachment(open->id, file);
 
-    if (!g_file_set_contents(path, (const gchar *)bytes, (gssize)length,
-                             NULL)) {
+    if (path == NULL) {
         clawt_lrg_toast(app, "That file could not be kept here.");
         return;
     }
@@ -1582,10 +1576,8 @@ gallery_resolve(ClawtLrgApp *app, const gchar *target, const gchar *action)
     open = g_new0(GalleryOpen, 1);
     open->id = g_strdup(target);
     open->action = g_strdup(action);
-    clawt_lrg_request(app, "attachment.get",
-                      clawt_ipc_payload_new("id", target, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_gallery_fetched, open,
-                      gallery_open_free);
+    clawt_lrg_get_attachment(app, target, CLAWT_LRG_REQUEST_NONE,
+                             on_gallery_fetched, open, gallery_open_free);
 }
 
 static void
@@ -4564,17 +4556,14 @@ static void
 queue_attachment(ClawtLrgApp *app, const gchar *name, GBytes *bytes)
 {
     PendingFile *file;
+    g_autoptr(GError) error = NULL;
 
     if (bytes == NULL || g_bytes_get_size(bytes) == 0)
         return;
 
-    /*
-     * Bounded: this crosses the socket base64-encoded, and a 400 MB video
-     * would block the daemon's main context while it decodes.
-     */
-    if (clawt_lrg_attachment_too_big(g_bytes_get_size(bytes))) {
-        clawt_lrg_toast(app, "that file is over 32 MB; put it in a shared "
-                             "folder instead");
+    /* The one limit, for a pasted picture too; a picked file met it first. */
+    if (!clawt_attachment_check_size(name, g_bytes_get_size(bytes), &error)) {
+        clawt_lrg_toast(app, error->message);
         return;
     }
 
@@ -4610,21 +4599,17 @@ on_files_chosen(GObject *source, GAsyncResult *result, gpointer user_data)
     for (i = 0; i < g_list_model_get_n_items(files); i++) {
         g_autoptr(GFile) file = g_list_model_get_item(files, i);
         g_autofree gchar *name = g_file_get_basename(file);
-        g_autofree gchar *contents = NULL;
+        g_autoptr(GBytes) bytes = NULL;
         g_autoptr(GError) read_error = NULL;
-        gsize length = 0;
 
-        if (!g_file_load_contents(file, NULL, &contents, &length, NULL,
-                                  &read_error)) {
+        bytes = clawt_attachment_load(file, &read_error);
+
+        if (bytes == NULL) {
             clawt_lrg_toast(app, read_error->message);
             continue;
         }
 
-        {
-            g_autoptr(GBytes) bytes = g_bytes_new(contents, length);
-
-            queue_attachment(app, name, bytes);
-        }
+        queue_attachment(app, name, bytes);
     }
 }
 
@@ -5906,7 +5891,7 @@ typedef struct {
     gchar     *typed;      /* what the composer held, to clear it after */
     gchar     *body;       /* what goes, before the attachment block */
     GPtrArray *files;      /* ClawtLrgSentFile, in queue order */
-    guint      waiting;    /* attachment.put replies outstanding */
+    guint      waiting;    /* files not yet answered for */
 } SendJob;
 
 static void
@@ -6032,20 +6017,16 @@ send_with_attachments(ClawtLrgApp *app, SendJob *job)
         PendingFile *pending = g_ptr_array_index(chat.pending, i);
         ClawtLrgSentFile *file = g_new0(ClawtLrgSentFile, 1);
         PutJob *put = g_new0(PutJob, 1);
-        gsize length = 0;
-        const guchar *data = g_bytes_get_data(pending->bytes, &length);
-        g_autofree gchar *encoded = g_base64_encode(data, length);
 
         file->name = g_strdup(pending->name);
         g_ptr_array_add(job->files, file);
         put->job = job;
         put->index = i;
 
-        clawt_lrg_request(app, "attachment.put",
-                          clawt_ipc_payload_new("agent", app->agent_id,
-                                                "name", pending->name,
-                                                "data", encoded, NULL),
-                          CLAWT_LRG_REQUEST_NONE, on_put, put, g_free);
+        /* they go one after another; the library holds the queue */
+        clawt_lrg_put_attachment(app, app->agent_id, pending->name,
+                                 pending->bytes, CLAWT_LRG_REQUEST_NONE,
+                                 on_put, put, g_free);
     }
 
     g_ptr_array_set_size(chat.pending, 0);

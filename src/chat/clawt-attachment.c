@@ -107,6 +107,88 @@ clawt_attachment_store(const gchar *dir, const gchar *path, GError **error)
     return g_steal_pointer(&id);
 }
 
+gboolean
+clawt_attachment_check_size(const gchar *name, guint64 size, GError **error)
+{
+    if (size <= CLAWT_ATTACHMENT_MAX_BYTES)
+        return TRUE;
+
+    /* Rounded up, so a file one byte over does not read as the limit. */
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "%s is %.1f MiB, over the %d MiB a file sent with a message "
+                "may be; put it in a shared folder instead",
+                name != NULL ? name : "this file",
+                (gdouble)((size * 10 + 1048575) / 1048576) / 10.0,
+                CLAWT_ATTACHMENT_MAX_MIB);
+
+    return FALSE;
+}
+
+GBytes *
+clawt_attachment_load(GFile *file, GError **error)
+{
+    g_autoptr(GFileInfo) info = NULL;
+    g_autoptr(GBytes) bytes = NULL;
+    g_autofree gchar *name = NULL;
+
+    g_return_val_if_fail(G_IS_FILE(file), NULL);
+
+    name = g_file_get_basename(file);
+    info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_SIZE,
+                             G_FILE_QUERY_INFO_NONE, NULL, error);
+
+    if (info == NULL ||
+        !clawt_attachment_check_size(name,
+                                     (guint64)g_file_info_get_size(info),
+                                     error))
+        return NULL;
+
+    bytes = g_file_load_bytes(file, NULL, NULL, error);
+
+    /* Again, for one that grew between the two. */
+    if (bytes == NULL ||
+        !clawt_attachment_check_size(name, g_bytes_get_size(bytes), error))
+        return NULL;
+
+    return g_steal_pointer(&bytes);
+}
+
+gchar *
+clawt_attachment_store_bytes(const gchar  *dir,
+                             const gchar  *name,
+                             GBytes       *bytes,
+                             GError      **error)
+{
+    g_autofree gchar *random = NULL;
+    g_autofree gchar *safe = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *target = NULL;
+    const gchar *data;
+    gsize size = 0;
+
+    g_return_val_if_fail(dir != NULL, NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+    g_return_val_if_fail(bytes != NULL, NULL);
+
+    if (g_mkdir_with_parents(dir, 0700) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not create %s", dir);
+        return NULL;
+    }
+
+    random = clawt_generate_id(NULL);
+    safe = safe_name(name);
+    id = g_strdup_printf("%s-%s", random, safe);
+    target = g_build_filename(dir, id, NULL);
+    data = g_bytes_get_data(bytes, &size);
+
+    if (!clawt_write_file_atomic(target, data != NULL ? data : "",
+                                 (gssize)size, 0600, FALSE, error))
+        return NULL;
+
+    return g_steal_pointer(&id);
+}
+
 /* What every refusal of a path says, so none says more than another. */
 static void
 set_not_in_root(GError **error, const gchar *path, const gchar *root)

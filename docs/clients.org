@@ -2987,6 +2987,16 @@ Naming them at all is what makes them reachable: an agent reads files
 with its own tools, and one it has not been told about is one it will
 not open.
 
+**** How large a file may be
+
+32 MiB, in every client (=CLAWT_ATTACHMENT_MAX_MIB= in =src/chat/clawt-attachment.h=, the only place the number is written; the same limit holds for a file an agent sends). A larger one is refused when you pick, paste or drop it, before anything is sent: "film.mkv is 41.3 MiB, over the 32 MiB a file sent with a message may be; put it in a shared folder instead". The GTK and libregnum clients do not read such a file at all.
+
+Several files in one message are sent one after another, so what they add up to does not matter to the socket. Only the web client has a limit on the total, 132 MiB for one post ([[file:web-client.org::*Sending files with a message][web-client.org]]).
+
+Before 0.99.1 a file over about 5.95 MiB was accepted and then not sent, because it did not fit one frame of the socket; it now goes in pieces ([[file:ipc-protocol.org::*A file larger than one frame][ipc-protocol.org]]). Opening a large file an agent sent works the same way, in the clients and in ~clawtilla attachment get~. Both ends have to be 0.99.1 or newer for a file over 5.95 MiB; with an older daemon the client says so and sends the message with the file marked ~(could not be saved)~.
+
+The GTK composer waits while files go, with the window live. The message goes to the conversation it was written in even if you select another meanwhile, a second Return does not send it twice, and the text is cleared only if you have not changed it.
+
 *** Sending files from the web client
 
 Since 0.52.0 the web composer sends files *with* a message, as GTK and libregnum do: *Attach* beside *Send*, a paste that carries files, or files dropped on the composer, each shown as a chip with an × until you send.  The text and the files are one multipart post to =/a/<id>/send=; each file goes through ~attachment.put~ and the body is built with the same block builder, so the agent receives the block above, byte for byte.  Before 0.52.0 the web client's Attach only wrote the file into the agent's exchange and said nothing, so the agent never knew to open it.
@@ -3043,8 +3053,8 @@ width to zero -- with it left alone the preview was squeezed down to a
 few dozen pixels by the layout around it.
 
 The name is rebuilt from its basename rather than trusted --
-"../../.ssh/authorized_keys" is a filename -- and 32 MB is the cap,
-because this crosses the IPC socket base64-encoded.
+"../../.ssh/authorized_keys" is a filename -- and 32 MiB is the cap
+([[*How large a file may be][How large a file may be]]).
 
 
 

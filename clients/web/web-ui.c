@@ -2894,14 +2894,36 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "x.className='file-chip-drop';x.dataset.index=String(n);"
         "x.setAttribute('aria-label','Do not send '+f.name);"
         "x.textContent='\\u00d7';s.appendChild(x);c.appendChild(s);});}"
+        /*
+         * A file over the limit is refused as it is chosen, by name and
+         * with the limit, and the others stay (VENTURE #976).  Every way
+         * in -- the picker, a paste, a drop -- ends in fit_files().  The
+         * notice is outside the chips' own redraw, which would erase it.
+         */
+        "function fit_files(){var i=picked();if(!i){return;}"
+        "var max=" G_STRINGIFY(CLAWT_ATTACHMENT_MAX_MIB) "*1048576,big=[];"
+        "Array.prototype.forEach.call(i.files,function(f){"
+        "if(f.size>max){big.push(f);}});"
+        "if(big.length){"
+        "if(typeof DataTransfer==='undefined'){i.value='';}else{"
+        "var d=new DataTransfer();"
+        "Array.prototype.forEach.call(i.files,function(f){"
+        "if(f.size<=max){d.items.add(f);}});i.files=d.files;}}"
+        "chips();var c=document.getElementById('composer-chips');"
+        "big.forEach(function(f){if(!c){return;}"
+        "var m=document.createElement('span');m.className='file-chip';"
+        "m.textContent=f.name+' is '+(Math.ceil(f.size/104857.6)/10)"
+        ".toFixed(1)+' MiB, over the " G_STRINGIFY(CLAWT_ATTACHMENT_MAX_MIB)
+        " MiB a file sent with a message may be; put it in a shared folder "
+        "instead';c.appendChild(m);});}"
         "function add_files(list){var i=picked();"
         "if(!i||!list||!list.length||typeof DataTransfer==='undefined'){"
         "return false;}var d=new DataTransfer();"
         "Array.prototype.forEach.call(i.files,function(f){d.items.add(f);});"
         "Array.prototype.forEach.call(list,function(f){d.items.add(f);});"
-        "i.files=d.files;chips();return true;}"
+        "i.files=d.files;fit_files();return true;}"
         "document.addEventListener('change',function(e){"
-        "if(e.target&&e.target.id==='composer-files'){chips();}});"
+        "if(e.target&&e.target.id==='composer-files'){fit_files();}});"
         "document.addEventListener('click',function(e){"
         "var b=e.target.closest?e.target.closest('.file-chip-drop'):null;"
         "var i=picked();if(!b||!i){return;}e.preventDefault();"

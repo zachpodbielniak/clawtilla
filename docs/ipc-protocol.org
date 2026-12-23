@@ -299,7 +299,8 @@ operator's own image is previewed through ~attachment.get~ wherever the
 client runs.  Before, the preview was drawn only by a client that could
 open the host path itself.  ~attachment.get~ is
 the other direction: it takes an ~id~ and answers with ~name~, ~bytes~
-and ~base64~, which is how a client gets at a file an agent sent.
+and ~base64~, which is how a client gets at a file an agent sent.  Both
+have a form for a file too large for one frame, below.
 
 The bytes travel rather than the path because a client may be on another
 machine, and an id is checked rather than trusted: anything outside the
@@ -313,6 +314,25 @@ is rebuilt from its own basename and resolved through the exchange, the
 same way ~attachment.put~ does, so a client asking to delete
 ~../../../etc/passwd~ gets a refusal about a file in its own drop-box
 that does not exist.
+
+**** A file larger than one frame
+
+A file sent with a message may be 32 MiB (=CLAWT_ATTACHMENT_MAX_MIB=, the one definition every client and the daemon read) and a frame is 8 MiB, which in base64 is a file of about 5.95 MiB (=CLAWT_ATTACHMENT_FRAME_BYTES=). Until 0.99.1 every client accepted a 32 MB file, and anything over that was then refused at the socket; an agent's larger file was listed and could not be opened. Since 0.99.1 a larger file goes in pieces (VENTURE #976). The frame cap itself is not raised: it bounds what a connection makes the daemon hold before it has proved who it is.
+
+| Frame | Request | Answer |
+|---|---|---|
+| ~attachment.begin~ | ~agent~, ~name~, ~bytes~ (the whole size) | ~upload~, an id |
+| ~attachment.piece~ | ~upload~, ~offset~, ~data~ (base64) | ~received~; for the piece that completes the file, what ~attachment.put~ answers |
+| ~attachment.abort~ | ~upload~ | nothing; the upload is forgotten |
+| ~attachment.get~ with ~offset~ | ~id~, ~offset~ | ~name~, ~bytes~ (the whole size), ~offset~ and ~base64~, at most 2 MiB of file (=CLAWT_ATTACHMENT_PIECE_BYTES=) from there |
+
+- A piece starts exactly where the last one ended. A gap, an overlap, or more than was declared refuses the piece *and drops the upload*.
+- An upload belongs to the connection that began it. No other connection can add to it or end it, and it is dropped when that connection closes.
+- One connection may have 4 unfinished uploads (=CLAWT_ATTACHMENT_MAX_UPLOADS=) of 64 MiB declared together (=CLAWT_ATTACHMENT_MAX_UPLOAD_BYTES=). Both are judged at ~attachment.begin~, by the declared size, before a byte is held.
+- Pieces are held in memory. Nothing reaches a disk until the file is whole, so an upload given up on leaves nothing behind. The file is written on a worker thread and the last piece is answered when that is done; ~attachment.put~ is answered the same way.
+- ~attachment.get~ without ~offset~ still answers the whole file, and refuses one over a frame by saying how large it is and to ask with ~offset~.
+
+A client does not write this out. =clawt_client_put_attachment()= and =clawt_client_get_attachment()= (and their ~_async~ forms) choose the form by the file's size and send one file at a time per connection. A file that fits a frame still goes as one ~attachment.put~, so a daemon from before 0.99.1 takes it as it always did. That daemon refuses ~attachment.begin~ at once, and the client says the daemon is older than 0.99.1, how large the file is and how much that daemon can take.
 
 **** attachment.list and attachment.thumbnail: a conversation's files
 

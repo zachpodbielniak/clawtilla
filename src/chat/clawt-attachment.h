@@ -14,7 +14,7 @@
 #error "Only <clawtilla.h> can be included directly."
 #endif
 
-#include <glib.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 
@@ -54,13 +54,81 @@ gchar *clawt_attachment_store(const gchar  *dir,
                               GError      **error);
 
 /**
+ * CLAWT_ATTACHMENT_MAX_MIB:
+ *
+ * #CLAWT_ATTACHMENT_MAX_BYTES in mebibytes, a plain literal because the
+ * web client's page script spells it too.
+ *
+ * Since: 0.99.1
+ */
+#define CLAWT_ATTACHMENT_MAX_MIB 32
+
+/**
  * CLAWT_ATTACHMENT_MAX_BYTES:
  *
- * The most an agent may attach in one file: the web composer's own
- * per-file limit, so whatever an agent sends a person could also have
- * sent the agent.
+ * The most one file sent with a message may hold, in either direction:
+ * what an agent may attach, and what every client accepts and the daemon
+ * takes.  The one definition of it (VENTURE #976); a client asks
+ * clawt_attachment_check_size() when a file is picked.
  */
-#define CLAWT_ATTACHMENT_MAX_BYTES (32u * 1024u * 1024u)
+#define CLAWT_ATTACHMENT_MAX_BYTES (CLAWT_ATTACHMENT_MAX_MIB * 1024u * 1024u)
+
+/**
+ * clawt_attachment_check_size:
+ * @name: (nullable): the file's name, for the message
+ * @size: its size in bytes
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether a file may be sent with a message.  The refusal is a sentence
+ * for the person who picked it: the file, its size and the limit.
+ *
+ * Returns: %TRUE when @size is within #CLAWT_ATTACHMENT_MAX_BYTES
+ *
+ * Since: 0.99.1
+ */
+gboolean clawt_attachment_check_size(const gchar  *name,
+                                     guint64       size,
+                                     GError      **error);
+
+/**
+ * clawt_attachment_load:
+ * @file: the file somebody picked
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Reads a picked file, refusing one over the limit by its size before
+ * any of it is read: a client that read first held a whole video in
+ * memory to say it was too big.
+ *
+ * Blocking, for as long as the disk takes over at most
+ * #CLAWT_ATTACHMENT_MAX_BYTES.
+ *
+ * Returns: (transfer full) (nullable): its contents, or %NULL
+ *
+ * Since: 0.99.1
+ */
+GBytes *clawt_attachment_load(GFile *file, GError **error);
+
+/**
+ * clawt_attachment_store_bytes:
+ * @dir: the directory to keep attachments in
+ * @name: the file's name
+ * @bytes: its contents
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_attachment_store() for a file that is already in memory, so what
+ * is kept is what was sent and not whatever is at a path by now.
+ *
+ * Blocking: call it from a worker for anything a loop is waiting on.
+ *
+ * Returns: (transfer full) (nullable): an id naming the stored copy, or
+ *   %NULL on failure
+ *
+ * Since: 0.99.1
+ */
+gchar *clawt_attachment_store_bytes(const gchar  *dir,
+                                    const gchar  *name,
+                                    GBytes       *bytes,
+                                    GError      **error);
 
 /**
  * clawt_attachment_store_within:
