@@ -759,7 +759,12 @@ with ~files~, which is ~removed~ or the reason it was not.  ~removed~
 means the workspace, state directory and transcripts are gone: the reply
 is held until the removal has finished.  The paths are snapshotted before
 the config entry is dropped, and the directories are removed after that
-drop so the agent's mailbox is closed first.  A start still in flight is
+drop so the agent's mailbox is closed first.  Nothing is stopped, torn
+down or deleted until the save of the configuration without the agent has
+landed: a refused save is the answer, and the agent is as it was.  Until
+the machine and the files have gone, ~agent.create~, ~agent.import~ and an
+~agent.rename~ to that id are refused with =AGENT_STATE=.  An id the
+configuration does not have is =NOT_FOUND=.  A start still in flight is
 refused to its caller, with nothing launched and nothing written back,
 and that refusal is logged at info.
 

@@ -268,7 +268,8 @@ name_taken(const gchar *name, gpointer user_data)
     ClawtDaemon *self = user_data;
 
     return clawt_config_get_agent(self->config, name) != NULL ||
-           clawt_agent_id_is_reserved(name);
+           clawt_agent_id_is_reserved(name) ||
+           clawt_daemon_id_refusal(self, name, NULL);
 }
 
 /* ── Starting, and starting again (VENTURE #721) ───────────────── */
@@ -740,6 +741,118 @@ open_tasks(ClawtDaemon *self, const gchar *agent_id)
     return out != NULL ? g_string_free(out, FALSE) : NULL;
 }
 
+/* A helper that is gone from the fleet, its machine and files not yet. */
+typedef struct {
+    ClawtDaemon         *daemon;       /* owned */
+    gchar               *agent_id;
+    ClawtAgentPurge     *purge;        /* NULL when it could not begin */
+    GError              *purge_error;
+    gboolean             wait;
+    ClawtAgentPurgeDone  done;
+    gpointer             data;
+    GDestroyNotify       destroy;
+} Reaping;
+
+static void
+reaping_free(gpointer data)
+{
+    Reaping *reap = data;
+
+    if (reap->destroy != NULL)
+        reap->destroy(reap->data);
+    g_clear_error(&reap->purge_error);
+    g_free(reap->agent_id);
+    g_object_unref(reap->daemon);
+    g_free(reap);
+}
+
+static void
+on_reaping_purged(gboolean ok, gboolean was_linked, const GError *error,
+                  gpointer data)
+{
+    Reaping *reap = data;
+
+    g_hash_table_remove(reap->daemon->removing, reap->agent_id);
+
+    if (reap->done != NULL)
+        reap->done(ok, was_linked, error, reap->data);
+    else if (!ok)
+        g_warning("ephemeral agent %s: files not removed: %s",
+                  reap->agent_id, error != NULL ? error->message : "?");
+}
+
+/* Its files, after the machine that had them mounted. */
+static void
+reaping_files(Reaping *reap)
+{
+    ClawtAgentPurge *purge = g_steal_pointer(&reap->purge);
+    Reaping *rest;
+
+    /* Nothing to remove: told now, or @done would wait for ever. */
+    if (purge == NULL) {
+        on_reaping_purged(FALSE, FALSE, reap->purge_error, reap);
+        return;
+    }
+
+    if (reap->wait) {
+        g_autoptr(GError) error = NULL;
+        gboolean ok = clawt_daemon_agent_purge_finish(reap->daemon, purge,
+                                                      NULL, &error);
+
+        on_reaping_purged(ok, FALSE, error, reap);
+        return;
+    }
+
+    /* The caller frees @reap; the purge outlives it. */
+    rest = g_new0(Reaping, 1);
+    rest->daemon = g_object_ref(reap->daemon);
+    rest->agent_id = g_strdup(reap->agent_id);
+    rest->done = reap->done;
+    rest->data = g_steal_pointer(&reap->data);
+    rest->destroy = reap->destroy;
+    reap->destroy = NULL;
+    clawt_daemon_agent_purge_finish_then(reap->daemon, purge,
+                                         on_reaping_purged, rest,
+                                         reaping_free);
+}
+
+/*
+ * A container is the helper's own and goes with it: only stopping one
+ * left it on the host, named for an agent that no longer existed
+ * (VENTURE #1001).  What has no machine is only let go of.
+ */
+static gboolean
+reaping_destroys(ClawtComputer *computer)
+{
+    return clawt_computer_type_has_machine(
+        clawt_computer_get_computer_type(computer));
+}
+
+static void
+reaping_computer_down(ClawtComputer *computer, GError **error)
+{
+    if (reaping_destroys(computer))
+        clawt_computer_teardown(computer, error);
+    else
+        clawt_computer_stop(computer, error);
+}
+
+static void
+on_reaping_computer_down(ClawtDaemon *self, const GError *error,
+                         gpointer data)
+{
+    Reaping *reap = data;
+
+    (void)self;
+
+    /* podman's "no such container": never started, or already gone */
+    if (error != NULL && strstr(error->message, "HTTP 404") == NULL)
+        g_warning("ephemeral agent %s: its computer was not removed: %s",
+                  reap->agent_id, error->message);
+
+    reaping_files(reap);
+}
+
 /*
  * @wait: in-process only.  A serving caller passes %FALSE and either
  * @done or a detach, so this loop does not block in the removal.
@@ -761,6 +874,8 @@ ephemeral_reap(ClawtDaemon         *self,
     g_autofree gchar *busy = NULL;
     ClawtAgentPurge *purge = NULL;
     g_autoptr(GError) purge_error = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+    Reaping *reap;
 
     if (agent == NULL || !clawt_agent_config_is_ephemeral(agent)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -795,9 +910,18 @@ ephemeral_reap(ClawtDaemon         *self,
         g_warning("ephemeral agent %s: files not removed: %s", agent_id,
                   purge_error != NULL ? purge_error->message : "?");
 
-    clawt_daemon_stop_agent_for_good(self, agent_id, TRUE,
+    /* Off its config entry as well, while there is one. */
+    computer = clawt_daemon_agent_own_computer(self, agent_id);
+
+    /*
+     * A machine of its own is destroyed below, off this thread; a shared
+     * one is only stopped, and only when nobody else is on it.
+     */
+    clawt_daemon_stop_agent_for_good(self, agent_id, computer == NULL,
                                      "the helper agent handling this was "
                                      "reaped");
+    if (computer != NULL)
+        clawt_daemon_starts_teardown(self, agent_id);
 
     clawt_observer_drop_agent(self->observer, agent_id);
     clawt_takeover_clear_agent(self->takeover, agent_id);
@@ -810,30 +934,40 @@ ephemeral_reap(ClawtDaemon         *self,
     /* agent.removed: on_agent_removed_announce(), for every removal */
     clawt_agent_manager_load(self->agents, NULL);
 
-    if (purge == NULL) {
-        /*
-         * Nothing was queued, so a caller waiting for @done would wait
-         * for ever.  Tell it now.  @data is taken, as on the queued path.
-         */
-        if (done != NULL) {
-            done(FALSE, FALSE, purge_error, data);
-            if (destroy != NULL)
-                destroy(data);
-        }
+    /* The name is free again once its machine and files have gone. */
+    if (self->removing == NULL)
+        self->removing = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    g_hash_table_add(self->removing, g_strdup(agent_id));
+
+    reap = g_new0(Reaping, 1);
+    reap->daemon = g_object_ref(self);
+    reap->agent_id = g_strdup(agent_id);
+    reap->purge = purge;
+    reap->purge_error = g_steal_pointer(&purge_error);
+    reap->wait = wait;
+    reap->done = done;
+    reap->data = data;
+    reap->destroy = destroy;
+
+    if (computer == NULL) {
+        reaping_files(reap);
+        reaping_free(reap);
         return TRUE;
     }
 
     if (wait) {
-        if (!clawt_daemon_agent_purge_finish(self, purge, NULL, &purge_error))
-            g_warning("ephemeral agent %s: files not removed: %s", agent_id,
-                      purge_error != NULL ? purge_error->message : "?");
+        g_autoptr(GError) local = NULL;
+
+        reaping_computer_down(computer, &local);
+        on_reaping_computer_down(self, local, reap);
+        reaping_free(reap);
         return TRUE;
     }
 
-    if (done != NULL)
-        clawt_daemon_agent_purge_finish_then(self, purge, done, data, destroy);
-    else
-        clawt_daemon_agent_purge_detach(self, purge);
+    clawt_daemon_computer_down_then(
+        self, computer, reaping_destroys(computer),
+        on_reaping_computer_down, reap, reaping_free);
 
     return TRUE;
 }

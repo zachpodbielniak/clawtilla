@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -1807,7 +1808,6 @@ typedef struct {
     ClawtIpcPending *pending;
     JsonNode        *request;          /* owned */
     gchar           *agent_id;
-    gchar           *computer_detail;
     gchar          **matrix_paths;     /* unlinked after a successful reap */
     GWeakRef         daemon;           /* for the forget's config check */
 } AgentRemoveAnswer;
@@ -1825,7 +1825,6 @@ agent_remove_answer_free(gpointer data)
                                 "files were removed"));
     g_clear_pointer(&answer->request, json_node_unref);
     g_free(answer->agent_id);
-    g_free(answer->computer_detail);
     g_strfreev(answer->matrix_paths);
     g_weak_ref_clear(&answer->daemon);
     g_free(answer);
@@ -1880,9 +1879,8 @@ on_agent_files_purged(gboolean      ok,
         files = "not removed";
 
     /*
-     * Ephemeral reap stashes the Matrix token paths here. A failed reap
-     * leaves the agent, so the tokens stay. The ordinary agent.remove
-     * path unlinks before this callback and leaves the pointer NULL.
+     * The Matrix token paths of a reaped helper. A failed reap leaves
+     * the agent, so the tokens stay.
      */
     if (ok) {
         g_autoptr(ClawtDaemon) self = g_weak_ref_get(&answer->daemon);
@@ -1894,8 +1892,371 @@ on_agent_files_purged(gboolean      ok,
 
     clawt_ipc_pending_respond(
         g_steal_pointer(&answer->pending),
-        agent_remove_frame(answer->request, answer->agent_id,
-                           answer->computer_detail, files, was_linked));
+        agent_remove_frame(answer->request, answer->agent_id, NULL, files,
+                           was_linked));
+}
+
+/*
+ * One agent.remove, from the config entry gone to its answer.
+ *
+ * Nothing is destroyed until the save that takes the agent out of the
+ * file has landed: the file may have been edited by hand meanwhile, and
+ * then the save is refused and the agent stays (VENTURE #1001, #1002).
+ * It used to be stopped, and its container and files deleted, first.
+ */
+typedef struct {
+    ClawtDaemon     *daemon;           /* owned */
+    ClawtIpcPending *pending;          /* NULL in-process */
+    JsonNode        *request;          /* owned */
+    JsonNode        *reply;            /* settled before remove returned */
+    gchar           *agent_id;
+    ClawtComputer   *computer;         /* owned: to destroy, or NULL */
+    gchar           *computer_detail;
+    ClawtAgentPurge *purge;            /* its files, or NULL */
+    gchar           *files_detail;
+    gboolean         linked_workspace;
+    gchar          **matrix_paths;
+} AgentRemoval;
+
+static void
+agent_removal_clear(gpointer data)
+{
+    AgentRemoval *removal = data;
+
+    if (removal->purge != NULL)
+        clawt_daemon_agent_purge_cancel(removal->daemon, removal->purge);
+    if (removal->pending != NULL)
+        clawt_ipc_pending_respond(
+            removal->pending,
+            clawt_ipc_error_new(removal->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the agent was "
+                                "removed"));
+    if (removal->daemon->removing != NULL)
+        g_hash_table_remove(removal->daemon->removing, removal->agent_id);
+    g_clear_pointer(&removal->request, json_node_unref);
+    g_clear_pointer(&removal->reply, json_node_unref);
+    g_clear_object(&removal->computer);
+    g_free(removal->agent_id);
+    g_free(removal->computer_detail);
+    g_free(removal->files_detail);
+    g_strfreev(removal->matrix_paths);
+    g_clear_object(&removal->daemon);
+}
+
+static void
+agent_removal_release(gpointer data)
+{
+    g_rc_box_release_full(data, agent_removal_clear);
+}
+
+/* Over: the id is free again, and whoever asked is answered. */
+static void
+agent_removal_answer(AgentRemoval *removal)
+{
+    JsonNode *reply = agent_remove_frame(
+        removal->request, removal->agent_id, removal->computer_detail,
+        removal->files_detail, removal->linked_workspace);
+
+    if (removal->daemon->removing != NULL)
+        g_hash_table_remove(removal->daemon->removing, removal->agent_id);
+
+    if (removal->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&removal->pending), reply);
+    else if (!clawt_daemon_settle_reply(removal->daemon, reply))
+        removal->reply = reply;
+}
+
+static void
+agent_removal_note_files(AgentRemoval *removal, gboolean ok,
+                         gboolean was_linked, const GError *error)
+{
+    g_free(removal->files_detail);
+    removal->files_detail = g_strdup(
+        ok ? "removed"
+           : (error != NULL && error->message != NULL) ? error->message
+                                                       : "not removed");
+    removal->linked_workspace = was_linked;
+}
+
+static void
+on_removal_purged(gboolean ok, gboolean was_linked, const GError *error,
+                  gpointer data)
+{
+    agent_removal_note_files(data, ok, was_linked, error);
+    agent_removal_answer(data);
+}
+
+/* The files, after the machine that may have had them mounted. */
+static void
+agent_removal_files(AgentRemoval *removal)
+{
+    ClawtAgentPurge *purge = g_steal_pointer(&removal->purge);
+
+    if (purge == NULL) {
+        agent_removal_answer(removal);
+        return;
+    }
+
+    /*
+     * Over a connection the reply waits until the trees are gone, so
+     * `files: removed` is not sent first.  In-process there is nobody to
+     * answer later, and the caller checks the directory when this
+     * returns, so the removal is waited for here.
+     */
+    if (removal->pending != NULL) {
+        clawt_daemon_agent_purge_finish_then(
+            removal->daemon, purge, on_removal_purged,
+            g_rc_box_acquire(removal), agent_removal_release);
+        return;
+    }
+
+    {
+        g_autoptr(GError) error = NULL;
+        gboolean linked = FALSE;
+        gboolean ok = clawt_daemon_agent_purge_finish(removal->daemon, purge,
+                                                      &linked, &error);
+
+        agent_removal_note_files(removal, ok, linked, error);
+        agent_removal_answer(removal);
+    }
+}
+
+static void
+on_removal_computer_down(ClawtDaemon *self, const GError *error,
+                         gpointer data)
+{
+    AgentRemoval *removal = data;
+
+    (void)self;
+
+    /*
+     * Reported, not fatal.  The agent is gone, and failing its removal
+     * because its container had already been deleted by hand would be
+     * absurd.
+     */
+    g_free(removal->computer_detail);
+    removal->computer_detail = g_strdup(error != NULL ? error->message
+                                                      : "removed");
+    if (error != NULL)
+        g_warning("agent %s: computer not removed: %s", removal->agent_id,
+                  error->message);
+
+    agent_removal_files(removal);
+}
+
+static void
+on_removal_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    AgentRemoval *removal = data;
+
+    if (refused != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        /*
+         * The agent stays, exactly as it was -- it was never stopped --
+         * and memory goes back to what the file says.
+         */
+        clawt_daemon_agent_purge_cancel(self,
+                                        g_steal_pointer(&removal->purge));
+        g_hash_table_remove(self->removing, removal->agent_id);
+
+        if (!clawt_daemon_reload(self, &error))
+            g_warning("config: reload after a refused save failed: %s",
+                      error->message);
+
+        /* In-process the refusal is the request's answer already. */
+        if (removal->pending != NULL)
+            clawt_ipc_pending_respond(
+                g_steal_pointer(&removal->pending),
+                clawt_ipc_error_new(removal->request, refused->code,
+                                    refused->message));
+        return;
+    }
+
+    /*
+     * Even when remove_files is false. A per-agent Matrix token left
+     * behind is renewed by the sidecar. The shared integration file is
+     * not in this list.
+     */
+    clawt_daemon_matrix_forget_async(
+        self, (const gchar *const *)removal->matrix_paths);
+
+    clawt_daemon_stop_agent_for_good(self, removal->agent_id, FALSE,
+                                     "the agent handling this was removed");
+
+    /* A start still on its way brings no machine up behind this. */
+    if (removal->computer != NULL)
+        clawt_daemon_starts_teardown(self, removal->agent_id);
+
+    /*
+     * The screen goes with the agent.
+     *
+     * A watch is a timer holding a reference to a computer, and a lease
+     * outlives every client on purpose -- so an agent removed while
+     * somebody was watching it would leave both behind, grabbing a
+     * machine that no longer belongs to anybody.
+     */
+    clawt_observer_drop_agent(self->observer, removal->agent_id);
+    clawt_takeover_clear_agent(self->takeover, removal->agent_id);
+
+    /* agent.removed: on_agent_removed_announce(), for every removal */
+    clawt_agent_manager_load(self->agents, NULL);
+
+    /* its helpers are the chief's now, with a notice, not reaped */
+    clawt_daemon_ephemeral_reparent(self, removal->agent_id);
+
+    if (removal->computer == NULL) {
+        agent_removal_files(removal);
+        return;
+    }
+
+    /*
+     * Podman and libvirt answer when they answer, so over a connection
+     * the machine goes on a worker and every other client is served
+     * meanwhile (VENTURE #1001).
+     */
+    if (removal->pending != NULL) {
+        clawt_daemon_computer_down_then(
+            self, removal->computer, TRUE, on_removal_computer_down,
+            g_rc_box_acquire(removal), agent_removal_release);
+        return;
+    }
+
+    {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_computer_teardown(removal->computer, &error) &&
+            error == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "could not be removed");
+        on_removal_computer_down(self, error, removal);
+    }
+}
+
+/* agent.remove of an agent the file has. */
+static JsonNode *
+agent_remove(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
+             gboolean with_computer, gboolean with_files)
+{
+    ClawtAgentConfig *config = clawt_config_get_agent(self->config, agent_id);
+    const gchar *shared;
+    AgentRemoval *removal;
+    JsonNode *reply;
+    g_autoptr(GError) error = NULL;
+
+    if (config == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                   "no such agent");
+
+    /* Being renamed: which id has its files is not settled. */
+    if (clawt_daemon_id_refusal(self, agent_id, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    removal = g_rc_box_new0(AgentRemoval);
+    removal->daemon = g_object_ref(self);
+    removal->request = json_node_ref(request);
+    removal->agent_id = g_strdup(agent_id);
+    removal->matrix_paths = clawt_daemon_matrix_agent_token_paths(self,
+                                                                  agent_id);
+
+    /*
+     * The container or VM goes with the agent only when asked, because
+     * it may hold work that was never anywhere else.  Looked up now: it
+     * is built from the config entry, and afterwards there is nothing
+     * left to build it from.
+     *
+     * Never a shared machine: it belongs to the computers: entry, and
+     * the other agents on it are still using it.  Said in the reply
+     * rather than done quietly or refused -- the agent is still removed,
+     * its machine stays.
+     */
+    shared = clawt_daemon_shared_computer_id(self, agent_id);
+    if (with_computer && shared != NULL)
+        removal->computer_detail = g_strdup_printf(
+            "kept: it is the shared computer '%s'; remove it from computers: "
+            "and rebuild to delete it", shared);
+    else if (with_computer)
+        removal->computer = clawt_daemon_agent_own_computer(self, agent_id);
+
+    /*
+     * Paths off the config entry before it goes, and the render skip
+     * with them.  The trees themselves wait until the agent has been
+     * dropped, so the mailbox close is already queued ahead of the
+     * removal (VENTURE #465).
+     *
+     * Without remove_files the agent's state directory -- its mailbox,
+     * its transcripts, its rendered config -- is left on disk.  Removing
+     * an agent from the fleet is reversible; deleting its history is
+     * not, so it is asked for rather than assumed.
+     */
+    if (with_files) {
+        g_autoptr(GError) purge_error = NULL;
+
+        removal->purge = clawt_daemon_agent_purge_begin(self, config,
+                                                        &purge_error);
+        if (removal->purge == NULL)
+            removal->files_detail = g_strdup(
+                purge_error != NULL ? purge_error->message : "not removed");
+    }
+
+    /* The id is not free until its machine and its files have gone. */
+    if (self->removing == NULL)
+        self->removing = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    g_hash_table_add(self->removing, g_strdup(agent_id));
+
+    clawt_config_remove_agent(self->config, agent_id);
+
+    if (!clawt_config_save(self->config, &error)) {
+        g_autoptr(GError) reload_error = NULL;
+
+        if (!clawt_daemon_reload(self, &reload_error))
+            g_warning("config: reload after a refused save failed: %s",
+                      reload_error->message);
+        reply = clawt_ipc_error_new(request, error->code, error->message);
+        agent_removal_release(removal);
+        return reply;
+    }
+
+    if (self->ipc_server != NULL &&
+        clawt_ipc_server_can_defer(self->ipc_server))
+        removal->pending = clawt_ipc_server_defer(self->ipc_server, request);
+
+    if (removal->pending != NULL) {
+        clawt_daemon_after_save(self, on_removal_saved, removal,
+                                agent_removal_release);
+        return NULL;
+    }
+
+    clawt_daemon_after_save(self, on_removal_saved,
+                            g_rc_box_acquire(removal), agent_removal_release);
+
+    /* Answered already outside a request; else as the saves settle. */
+    reply = g_steal_pointer(&removal->reply);
+    if (reply == NULL)
+        reply = agent_remove_frame(request, agent_id, NULL, NULL, FALSE);
+    agent_removal_release(removal);
+    return reply;
+}
+
+/*
+ * Where a forgotten directory goes: the first free name ending in
+ * `.discarded`, which agent.discover leaves out.  The plain one may be
+ * taken by an earlier agent of the same name, and rename() then refuses.
+ */
+static gchar *
+discarded_path(const gchar *path)
+{
+    gchar *aside = g_strconcat(path, ".discarded", NULL);
+    guint n;
+
+    for (n = 2; g_file_test(aside, G_FILE_TEST_EXISTS) ||
+                g_file_test(aside, G_FILE_TEST_IS_SYMLINK); n++) {
+        g_free(aside);
+        aside = g_strdup_printf("%s.%u.discarded", path, n);
+    }
+
+    return aside;
 }
 
 JsonNode *
@@ -2765,6 +3126,9 @@ clawt_daemon_handle_agent(
                                        "there is already an agent with that "
                                        "id");
 
+        if (clawt_daemon_id_refusal(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         if (self->importing != NULL &&
             g_hash_table_contains(self->importing, agent_id))
             return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
@@ -2806,8 +3170,13 @@ clawt_daemon_handle_agent(
         g_autofree gchar *workspace_root = NULL;
         g_autofree gchar *workspace_path = NULL;
 
-        if (agent_id == NULL || strchr(agent_id, '/') != NULL ||
-            g_strcmp0(agent_id, "..") == 0)
+        /*
+         * One directory's name and nothing else: an empty one, or ".",
+         * is the directory every agent is in (VENTURE #1001).
+         */
+        if (agent_id == NULL || *agent_id == '\0' ||
+            strchr(agent_id, '/') != NULL ||
+            g_strcmp0(agent_id, ".") == 0 || g_strcmp0(agent_id, "..") == 0)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "not a plain agent id");
 
@@ -2815,6 +3184,9 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_AGENT_STATE,
                 "that agent is in the config; remove it with agent.remove");
+
+        if (clawt_daemon_id_refusal(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         state_path = g_build_filename(self->state_dir, "agents", agent_id,
                                       NULL);
@@ -2832,6 +3204,7 @@ clawt_daemon_handle_agent(
          */
         {
             g_autoptr(GString) moved = g_string_new(NULL);
+            g_autoptr(GString) failed = g_string_new(NULL);
             g_autofree gchar *login_path = clawt_login_private_root(
                 self->config, agent_id);
             const gchar *paths[] = { state_path, workspace_path,
@@ -2845,15 +3218,43 @@ clawt_daemon_handle_agent(
                     !g_file_test(paths[i], G_FILE_TEST_IS_DIR))
                     continue;
 
-                aside = g_strconcat(paths[i], ".discarded", NULL);
+                aside = discarded_path(paths[i]);
 
                 if (g_rename(paths[i], aside) == 0) {
                     if (moved->len > 0)
                         g_string_append(moved, ", ");
 
                     g_string_append(moved, aside);
+                } else {
+                    g_string_append_printf(failed, "%s%s: %s",
+                                           failed->len > 0 ? "; " : "",
+                                           paths[i], g_strerror(errno));
                 }
             }
+
+            /*
+             * Said, not answered as success: the listing would go on
+             * offering the same directory (VENTURE #1002).
+             */
+            if (failed->len > 0) {
+                g_autofree gchar *text = g_strdup_printf(
+                    "not put aside: %s%s%s", failed->str,
+                    moved->len > 0 ? " (moved: " : "",
+                    moved->len > 0 ? moved->str : "");
+
+                if (moved->len > 0) {
+                    g_autofree gchar *closed = g_strconcat(text, ")", NULL);
+
+                    return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                               closed);
+                }
+                return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, text);
+            }
+
+            if (moved->len == 0)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_NOT_FOUND,
+                    "nothing on disk belongs to an agent of that name");
 
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "moved");
@@ -2968,9 +3369,6 @@ clawt_daemon_handle_agent(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         gboolean with_computer =
             clawt_ipc_payload_boolean(payload, "remove_computer", FALSE);
-        g_autofree gchar *computer_detail = NULL;
-        g_autofree gchar *files_detail = NULL;
-        gboolean linked_workspace = FALSE;
 
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -3023,198 +3421,9 @@ clawt_daemon_handle_agent(
             }
         }
 
-        /*
-         * The container or VM, torn down before the agent goes.
-         *
-         * Removing an agent used to leave its computer running, with a
-         * name derived from an agent that no longer existed -- so the
-         * only way to find it again was to remember what it had been
-         * called. Opt-in, because a container may hold work that was
-         * never anywhere else.
-         *
-         * Done before the config entry is dropped: the computer is built
-         * from that config, and afterwards there is nothing left to
-         * build it from.
-         */
-        /*
-         * Never a shared machine: it belongs to the computers: entry, and
-         * the other agents on it are still using it. Said in the reply
-         * rather than done quietly or refused -- the agent is still
-         * removed, its machine stays.
-         */
-        if (with_computer && clawt_daemon_shared_computer_id(self, agent_id) != NULL) {
-            computer_detail = g_strdup_printf(
-                "kept: it is the shared computer '%s'; remove it from computers: "
-                "and rebuild to delete it",
-                clawt_daemon_shared_computer_id(self, agent_id));
-            with_computer = FALSE;
-        }
-
-        if (with_computer) {
-            ClawtAgent *agent = clawt_agent_manager_get(self->agents,
-                                                         agent_id);
-            ClawtComputer *computer = (agent != NULL)
-                                      ? clawt_agent_get_computer(agent)
-                                      : NULL;
-            g_autoptr(ClawtComputer) built = NULL;
-
-            /*
-             * An agent that was never started has no computer object,
-             * but its container may still be there from a previous run.
-             * Building one from the config finds it by name.
-             */
-            if (computer == NULL) {
-                ClawtAgentConfig *agent_config =
-                    clawt_config_get_agent(self->config, agent_id);
-
-                if (agent_config != NULL) {
-                    g_autoptr(GPtrArray) defaults =
-                        clawt_config_get_default_mounts(self->config);
-
-                    built = clawt_computer_factory_create(agent_config,
-                                                          defaults,
-                                                          self->pod_bridge,
-                                                          NULL);
-                    computer = built;
-                }
-            }
-
-            if (computer != NULL &&
-                clawt_computer_get_computer_type(computer) !=
-                    CLAWT_COMPUTER_NONE) {
-                g_autoptr(GError) teardown_error = NULL;
-
-                if (clawt_computer_teardown(computer, &teardown_error)) {
-                    computer_detail = g_strdup("removed");
-                } else {
-                    /*
-                     * Reported, not fatal.  The agent is still going, and
-                     * refusing to remove it because its container had
-                     * already been deleted by hand would be absurd.
-                     */
-                    computer_detail = g_strdup(
-                        teardown_error != NULL ? teardown_error->message
-                                               : "could not be removed");
-                    g_warning("agent %s: computer not removed: %s", agent_id,
-                              computer_detail);
-                }
-            }
-        }
-
-        /*
-         * Paths off the config entry before it goes, and the render
-         * skip with them, before the stop.  The trees themselves wait
-         * until the agent has been dropped, so the mailbox close is
-         * already queued ahead of the removal (VENTURE #465).
-         */
-        {
-            ClawtAgentPurge *purge = NULL;
-            g_auto(GStrv) matrix_paths =
-                clawt_daemon_matrix_agent_token_paths(self, agent_id);
-
-            if (clawt_ipc_payload_boolean(payload, "remove_files", FALSE)) {
-                ClawtAgentConfig *doomed =
-                    clawt_config_get_agent(self->config, agent_id);
-                g_autoptr(GError) purge_error = NULL;
-
-                if (doomed != NULL) {
-                    purge = clawt_daemon_agent_purge_begin(self, doomed,
-                                                           &purge_error);
-                    if (purge == NULL)
-                        files_detail = g_strdup(purge_error != NULL
-                                                ? purge_error->message
-                                                : "not removed");
-                }
-            }
-
-            clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
-                "the agent handling this was removed");
-
-            if (!clawt_config_remove_agent(self->config, agent_id)) {
-                clawt_daemon_agent_purge_cancel(self, purge);
-                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                           "no such agent");
-            }
-
-            if (!clawt_config_save(self->config, &error)) {
-                clawt_daemon_agent_purge_cancel(self, purge);
-                return clawt_ipc_error_new(request, error->code,
-                                           error->message);
-            }
-
-            /*
-             * Even when remove_files is false. A per-agent Matrix token
-             * left behind is renewed by the sidecar. The shared
-             * integration file is not in this list.
-             */
-            clawt_daemon_matrix_forget_async(
-                self, (const gchar *const *)matrix_paths);
-
-        /*
-         * Without remove_files the agent's state directory -- its
-         * mailbox, its transcripts, its rendered config -- is left on
-         * disk. Removing an agent from the fleet is reversible; deleting
-         * its history is not, so it is asked for rather than assumed.
-         */
-        /*
-         * The screen goes with the agent.
-         *
-         * A watch is a timer holding a reference to a computer, and a
-         * lease outlives every client on purpose -- so an agent removed
-         * while somebody was watching it would leave both behind,
-         * grabbing a machine that no longer belongs to anybody.
-         */
-        clawt_observer_drop_agent(self->observer, agent_id);
-        clawt_takeover_clear_agent(self->takeover, agent_id);
-
-        /* agent.removed: on_agent_removed_announce(), for every removal */
-        clawt_agent_manager_load(self->agents, NULL);
-
-        /* its helpers are the chief's now, with a notice, not reaped */
-        clawt_daemon_ephemeral_reparent(self, agent_id);
-
-        /*
-         * Over a connection the reply waits until the trees are gone,
-         * so `files: removed` is not sent first.  In-process there is
-         * nobody to answer later, and the caller checks the directory
-         * when this returns, so the removal is waited for here.
-         */
-        if (purge != NULL &&
-            self->ipc_server != NULL &&
-            clawt_ipc_server_can_defer(self->ipc_server)) {
-            ClawtIpcPending *pending =
-                clawt_ipc_server_defer(self->ipc_server, request);
-
-            if (pending != NULL) {
-                AgentRemoveAnswer *answer = g_new0(AgentRemoveAnswer, 1);
-
-                answer->pending = pending;
-                answer->request = json_node_ref(request);
-                answer->agent_id = g_strdup(agent_id);
-                answer->computer_detail = g_steal_pointer(&computer_detail);
-                clawt_daemon_agent_purge_finish_then(
-                    self, purge, on_agent_files_purged, answer,
-                    agent_remove_answer_free);
-                return NULL;
-            }
-        }
-
-        if (purge != NULL) {
-            g_autoptr(GError) purge_error = NULL;
-
-            if (!clawt_daemon_agent_purge_finish(self, purge,
-                                                 &linked_workspace,
-                                                 &purge_error))
-                files_detail = g_strdup(purge_error != NULL
-                                        ? purge_error->message
-                                        : "not removed");
-            else if (files_detail == NULL)
-                files_detail = g_strdup("removed");
-        }
-
-        return agent_remove_frame(request, agent_id, computer_detail,
-                                  files_detail, linked_workspace);
-        }
+        return agent_remove(
+            self, request, agent_id, with_computer,
+            clawt_ipc_payload_boolean(payload, "remove_files", FALSE));
     }
 
     if (g_strcmp0(kind, "agent.reorder") == 0) {

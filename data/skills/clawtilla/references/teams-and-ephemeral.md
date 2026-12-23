@@ -103,7 +103,7 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 1. `clawtilla_ephemeral_spawn`: `description` (required, one line), optional `purpose` (its instructions), `name`, `provider`, `model`, `computer`, `container_image`. Returns its id; it is started.
 2. `clawtilla_delegate` to it as to any agent. Its task is a child of the parent's turn task, so cancel cascades and tree budgets count it.
 3. It answers; the task settles back as usual.
-4. `clawtilla_ephemeral_reap` (`agent_id`, optional `force`): stopped, workspace and state removed, removed from rooms, `agent.removed` published.
+4. `clawtilla_ephemeral_reap` (`agent_id`, optional `force`): stopped, its own container destroyed, workspace and state removed, removed from rooms, `agent.removed` published.
 `clawtilla_ephemeral_list`: each helper's purpose, running, open work.
 
 ### Gates and limits
