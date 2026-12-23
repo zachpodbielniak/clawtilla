@@ -810,6 +810,59 @@ test_list_page_with_an_unreadable_row_is_not_short(
 	                oldest);
 }
 
+/*
+ * Paging with the documented cursor -- the next page's @before and
+ * @before_id come from this one's @next -- visits every task exactly
+ * once, even when a page ends partway through a second that holds
+ * several tasks.
+ */
+static void
+test_list_pages_through_a_shared_second(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskQuery query = { NULL, -1, 0, 2, NULL, NULL };
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+	                                                   g_str_equal,
+	                                                   g_free, NULL);
+	g_autofree gchar *cursor = NULL;
+	guint pages = 0;
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < 3; i++)
+		g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+		                 now - 100, now - 50));
+	g_free(save_aged(fixture->store, "scout", CLAWT_TASK_COMPLETED,
+	                 now - 200, now - 50));
+
+	for (;;) {
+		g_autoptr(ClawtTaskPage) page = clawt_task_store_list_page(
+			fixture->store, &query, NULL);
+
+		g_assert_nonnull(page);
+		g_assert_cmpuint(++pages, <=, 4);
+
+		for (i = 0; i < page->tasks->len; i++) {
+			ClawtTask *task = g_ptr_array_index(page->tasks, i);
+
+			g_assert_true(g_hash_table_add(
+				seen, g_strdup(clawt_task_get_id(task))));
+		}
+
+		if (page->next == NULL)
+			break;
+		g_free(cursor);
+		cursor = g_steal_pointer(&page->next);
+		g_assert_true(clawt_task_cursor_parse(cursor, &query.before,
+		                                      &query.before_id));
+	}
+
+	g_assert_cmpuint(g_hash_table_size(seen), ==, 4);
+}
+
 /* Makes the rows @where picks unreadable, with the store closed. */
 static void
 damage_rows(
@@ -7819,6 +7872,9 @@ main(
 	           StoreFixture, NULL, store_setup,
 	           test_list_page_with_an_unreadable_row_is_not_short,
 	           store_teardown);
+	g_test_add("/task-store/store/list-pages-through-a-shared-second",
+	           StoreFixture, NULL, store_setup,
+	           test_list_pages_through_a_shared_second, store_teardown);
 	g_test_add("/task-store/store/pages-filled-past-damage", StoreFixture,
 	           NULL, store_setup, test_pages_are_filled_past_damaged_rows,
 	           store_teardown);
