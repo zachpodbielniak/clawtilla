@@ -2324,9 +2324,12 @@ An agent's id is in a lot of places: its workspace directory, its state director
 - the state directory (mailbox, sessions, memories, rendered config), its own exchange directory (=<exchange>/<id>=, since 0.92.1) and the workspace, when the workspace is where clawtilla put it.  A =workspace:= you set yourself stays where you set it;
 - the rooms whose id carries the agent -- =dm:=, =session:= and =inbox:= -- under their new ids, with each transcript line's =room= and the agent's own =sender= rewritten; in every other room it is a member under the new id;
 - every task that names it -- asked for, assigned, reviewing, waiting on, its owner history -- finished ones included, since the same agent did that work; and its named sessions in ~sessions.db~;
+- a hold on it (~clawtilla pause scout~), so a held agent does not come up under its new id at the next start (since 0.102.0, VENTURE #1001);
 - its pending waits (since 0.96.0, VENTURE #785), with the room each one's notice goes to renamed the same way.  Before, they stayed under the old id and were dropped at their next look as an agent that no longer existed, telling nobody.
 
 The files move on the daemon's store writer, after anything still queued for those transcripts and after every render of the agent's files already queued; no new render is queued for it until the rename is done, so nothing writes into the old workspace after it has moved.  The request is answered when they have: the daemon never waits on the disk.  A step that fails undoes the ones before it, and nothing is moved over anything already there.
+
+*The save is one of those steps* (since 0.102.0, VENTURE #998).  A save is answered before it is written, and is refused if ~clawtilla.yaml~ was edited by hand meanwhile.  The rename waits for it: refused, the files, the transcripts and the container go back and the answer is the refusal; landed, the rooms, tasks, waits, sessions and hold follow, and only then are the old transcripts deleted, with any line that arrived during the move carried across.  Until it is over neither id can be started, created, imported or removed.
 
 *** An agent with a container of its own
 :PROPERTIES:
@@ -2338,6 +2341,8 @@ Since 0.92.1 a container agent is renamed too, and keeps what it installed.  A c
 1. asks podman whether the container is there -- a listing filtered to its exact name, because =podman container exists= also exits 1 when podman itself fails, and reading that as "no container" would lose everything in it;
 2. stops it, commits it to =localhost/clawtilla/<new-id>:renamed-<when>=, and renames it to =<name>.before-rename= -- kept, not removed, and never adopted by mistake, since no agent id has a dot;
 3. sets the agent's ~computer.container.image~ to the commit.
+
+The commit can take minutes for a large container.  It runs on a thread of its own, not on the store writer, so the daemon answers and goes on writing messages, tasks and events meanwhile (since 0.102.0, VENTURE #1002).
 
 The next start makes =clawt-<new-id>= from the commit with the new mounts, and adopts it on every start after.  Bind mounts are not in a commit: the workspace and the exchange are files on the host, and they move with the rest.  Remove the set-aside container (=podman rm=) once you are happy; set the image back to rebuild from scratch.  podman is reached the way the container computer reaches it (~computer.container.connection~, or the rootless socket), and a podman that cannot be asked refuses the rename with its own words.  A container that was never made has nothing to keep.
 

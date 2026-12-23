@@ -385,6 +385,32 @@ clawt_hold_release(ClawtHold *self, const gchar *agent_id)
 }
 
 gboolean
+clawt_hold_rename_agent(ClawtHold *self, const gchar *from, const gchar *to)
+{
+    gboolean changed = FALSE;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_HOLD(self), FALSE);
+    g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+    if (g_hash_table_remove(self->agents, from)) {
+        g_hash_table_add(self->agents, g_strdup(to));
+        changed = TRUE;
+    }
+
+    for (i = 0; i < self->running->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(self->running, i), from) != 0)
+            continue;
+
+        g_free(self->running->pdata[i]);
+        self->running->pdata[i] = g_strdup(to);
+        changed = TRUE;
+    }
+
+    return changed;
+}
+
+gboolean
 clawt_hold_release_all(ClawtHold *self)
 {
     gboolean changed;
