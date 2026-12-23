@@ -3389,23 +3389,14 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
                                   CLAWT_PAGE_CHAT, NULL);
 }
 
-/* attachment.put through the daemon, for clawt_web_body_with_files(). */
+/* Through the daemon, for clawt_web_body_with_files(). */
 static JsonNode *
 put_through_daemon(const gchar *agent_id,
                    const gchar *name,
-                   const gchar *encoded,
+                   GBytes      *bytes,
                    gpointer     user_data)
 {
-    ClawtWebApp *app = user_data;
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-
-    clawt_web_payload_set(payload, "agent", agent_id);
-    clawt_web_payload_set(payload, "name", name);
-    clawt_web_payload_set(payload, "data", encoded);
-
-    return clawt_web_app_call(app, "attachment.put",
-                              clawt_web_payload_take(
-                                  g_steal_pointer(&payload)));
+    return clawt_web_app_put_attachment(user_data, agent_id, name, bytes);
 }
 
 /*
@@ -3682,34 +3673,22 @@ on_attachment(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *id = clawt_web_param(params, "id");
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *sent_name = NULL;
     g_autoptr(GBytes) bytes = NULL;
     HtmxResponse *response;
-    const gchar *encoded;
     const gchar *name;
-    guchar *raw;
-    gsize length = 0;
 
     (void)request;
 
-    clawt_web_payload_set(payload, "id", id);
-
-    reply = clawt_web_app_call(app, "attachment.get",
-                               clawt_web_payload_take(
-                                   g_steal_pointer(&payload)));
-
-    if (reply == NULL)
+    if (id == NULL)
         return htmx_response_not_found();
 
-    encoded = clawt_web_member(clawt_web_root(reply), "base64", NULL);
-    name = clawt_web_member(clawt_web_root(reply), "name", "file");
+    bytes = clawt_web_app_get_attachment(app, id, &sent_name);
 
-    if (encoded == NULL)
+    if (bytes == NULL)
         return htmx_response_not_found();
 
-    raw = g_base64_decode(encoded, &length);
-    bytes = g_bytes_new_take(raw, length);
+    name = sent_name != NULL ? sent_name : "file";
 
     response = htmx_response_new();
     htmx_response_set_bytes(response, bytes);

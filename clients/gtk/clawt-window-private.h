@@ -1155,6 +1155,7 @@ struct _ClawtWindow {
      * agent's exchange directory.
      */
     GPtrArray         *pending;      /* Attachment* */
+    gboolean           sending;      /* the composer's message is going */
     GtkWidget         *attachments;  /* the strip above the entry */
     /*
      * The command list is a revealer above the entry, not a popover.

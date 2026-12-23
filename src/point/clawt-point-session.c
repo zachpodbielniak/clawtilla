@@ -556,11 +556,8 @@ on_rendered(GObject *source, GAsyncResult *res, gpointer user_data)
     RenderJob *render = g_task_get_task_data(G_TASK(res));
     g_autoptr(GBytes) png = NULL;
     g_autoptr(GError) error = NULL;
-    g_autofree gchar *encoded = NULL;
     g_autoptr(GDateTime) now = g_date_time_new_now_utc();
     g_autofree gchar *stamp = g_date_time_format(now, "%Y%m%d-%H%M%S");
-    const guchar *data;
-    gsize size = 0;
 
     (void)source;
     png = g_task_propagate_pointer(G_TASK(res), &error);
@@ -576,15 +573,11 @@ on_rendered(GObject *source, GAsyncResult *res, gpointer user_data)
                   error != NULL ? error->message : "no reason given");
         png = g_bytes_ref(render->png);
     }
-    data = g_bytes_get_data(png, &size);
     job->image_name = g_strdup_printf("point-%s.png", stamp);
-    encoded = g_base64_encode(data, size);
-    clawt_client_request_async(self->client, "attachment.put",
-                               payload("agent", self->agent,
-                                       "name", job->image_name,
-                                       "data", encoded, NULL),
-                               g_task_get_cancellable(task), on_attached,
-                               task);
+    clawt_client_put_attachment_async(self->client, self->agent,
+                                      job->image_name, png,
+                                      g_task_get_cancellable(task),
+                                      on_attached, task);
 }
 
 static void
@@ -596,7 +589,8 @@ on_attached(GObject *source, GAsyncResult *res, gpointer user_data)
     g_autoptr(GError) error = NULL;
     JsonObject *o;
 
-    reply = clawt_client_request_finish(CLAWT_CLIENT(source), res, &error);
+    reply = clawt_client_put_attachment_finish(CLAWT_CLIENT(source), res,
+                                               &error);
     o = (reply != NULL && JSON_NODE_HOLDS_OBJECT(reply))
         ? json_node_get_object(reply) : NULL;
     /*

@@ -2353,9 +2353,35 @@ test_the_composer_stays_under_the_body_cap(void)
     g_assert_cmpuint((guint64)CLAWT_WEB_COMPOSER_MAX_BODY, >,
                      HTMX_CONFIG_DEFAULT_MAX_BODY_SIZE);
     g_assert_cmpuint((guint64)CLAWT_WEB_COMPOSER_MAX_BODY, >=,
-                     (guint64)CLAWT_WEB_ATTACHMENT_MAX * 4);
+                     (guint64)CLAWT_ATTACHMENT_MAX_BYTES * 4);
     g_assert_nonnull(strstr(html, "addEventListener('htmx:beforeRequest'"));
     g_assert_nonnull(strstr(html, cap));
+}
+
+/*
+ * A file over the limit is refused when it is chosen, whichever way it
+ * was chosen, and the limit is the library's (VENTURE #976).  The page
+ * checked only what a whole post adds up to, so a 40 MB file was taken,
+ * uploaded, and listed to the agent as "(could not be saved)".
+ */
+static void
+test_the_composer_refuses_a_large_file_when_picked(void)
+{
+    g_autoptr(HtmxDiv) body = htmx_div_new();
+    g_autofree gchar *html = clawt_web_page(NULL, "alpha", CLAWT_PAGE_CHAT,
+                                            HTMX_ELEMENT(body), NULL);
+    g_autofree gchar *limit = g_strdup_printf(
+        "var max=%u*1048576", CLAWT_ATTACHMENT_MAX_BYTES / (1024u * 1024u));
+    g_autofree gchar *said = g_strdup_printf(
+        "over the %d MiB a file sent with a message may be",
+        CLAWT_ATTACHMENT_MAX_MIB);
+
+    g_assert_nonnull(strstr(html, limit));
+    g_assert_nonnull(strstr(html, said));
+    /* the picker, and what a paste and a drop go through */
+    g_assert_nonnull(strstr(html,
+                            "e.target.id==='composer-files'){fit_files();}"));
+    g_assert_nonnull(strstr(html, "i.files=d.files;fit_files();return true;"));
 }
 
 /* ── Descriptions in the agent list ────────────────────────────── */
@@ -3593,6 +3619,8 @@ main(int argc, char *argv[])
     g_test_add_func("/web/face/picker-is-a-form",
                     test_the_face_picker_is_a_form);
     g_test_add_func("/web/face/page-script", test_the_page_script_moves_faces);
+    g_test_add_func("/web/composer/refuses-a-large-file-when-picked",
+                    test_the_composer_refuses_a_large_file_when_picked);
     g_test_add_func("/web/composer/stays-under-the-body-cap",
                     test_the_composer_stays_under_the_body_cap);
     g_test_add_func("/web/face/form-writes-only-changes",

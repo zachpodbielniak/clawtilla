@@ -146,6 +146,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/ipc/clawt-tailscale-serve.h \
 	$(SRCDIR)/ipc/clawt-ipc-server.h \
 	$(SRCDIR)/ipc/clawt-client.h \
+	$(SRCDIR)/ipc/clawt-client-attachment.h \
 	$(SRCDIR)/ipc/clawt-connection.h \
 	$(SRCDIR)/ipc/clawt-device-store.h \
 	$(SRCDIR)/ipc/clawt-pair-uri.h \
@@ -494,6 +495,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/ipc/clawt-tailscale-serve.c \
 	$(SRCDIR)/ipc/clawt-ipc-server.c \
 	$(SRCDIR)/ipc/clawt-client.c \
+	$(SRCDIR)/ipc/clawt-client-attachment.c \
 	$(SRCDIR)/ipc/clawt-connection.c \
 	$(SRCDIR)/ipc/clawt-device-store.c \
 	$(SRCDIR)/ipc/clawt-pair-uri.c \
@@ -720,7 +722,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-drain.c \
 	$(SRCDIR)/core/daemon-held.c \
 	$(SRCDIR)/core/daemon-device.c \
-	$(SRCDIR)/core/daemon-view.c
+	$(SRCDIR)/core/daemon-view.c \
+	$(SRCDIR)/core/daemon-attachment.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
@@ -1084,6 +1087,11 @@ endif
 
 # test-web-app.c #includes the web client's state, for the same reason.
 $(OUTDIR)/tests/test-web-app: $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
+                              $(WEB_SRCDIR)/web-pages.h $(WEB_SRCDIR)/clawt-web.h
+
+# test-attachment-transfer.c #includes them too, for the composer's path.
+$(OUTDIR)/tests/test-attachment-transfer: $(WEB_SRCDIR)/web-app.c \
+                              $(WEB_SRCDIR)/web-files.c \
                               $(WEB_SRCDIR)/web-pages.h $(WEB_SRCDIR)/clawt-web.h
 
 # test-office-feed.c #includes the feed, which is not in libclawt.

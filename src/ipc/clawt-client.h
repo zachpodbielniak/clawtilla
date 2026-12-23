@@ -381,6 +381,19 @@ JsonNode *clawt_client_request_finish(ClawtClient   *self,
                                       GError       **error);
 
 /**
+ * clawt_client_get_context:
+ * @self: a #ClawtClient
+ *
+ * The context this client's connection is read on: the thread-default
+ * one when it first needed one.
+ *
+ * Returns: (transfer none): the context
+ *
+ * Since: 0.99.1
+ */
+GMainContext *clawt_client_get_context(ClawtClient *self);
+
+/**
  * clawt_client_subscribe:
  * @self: a #ClawtClient
  * @cursor: the last cursor seen, or 0 for everything the daemon still holds

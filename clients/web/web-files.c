@@ -131,28 +131,20 @@ clawt_web_body_with_files(const gchar      *agent_id,
         const gchar *name = htmx_uploaded_file_get_filename(file);
         GBytes *bytes = htmx_uploaded_file_get_data(file);
         g_autoptr(JsonNode) reply = NULL;
-        g_autofree gchar *encoded = NULL;
-        const guint8 *data = NULL;
-        gsize size = 0;
+        gsize size = bytes != NULL ? g_bytes_get_size(bytes) : 0;
         JsonObject *root;
 
-        if (bytes != NULL)
-            data = g_bytes_get_data(bytes, &size);
-
         /*
-         * Empty, or past what the socket carries well.  Listed rather
-         * than put: base64 over IPC grows a file by a third, and the
-         * daemon reads a frame whole, so a very large one stalls every
-         * other client waiting behind it.  The same 32 MB the lrg
-         * client refuses at.
+         * Empty, or past the one limit every client has.  The page
+         * refuses such a file when it is chosen; this is for a post that
+         * did not come from the page, or a browser without its script.
          */
-        if (data == NULL || size == 0 || size > CLAWT_WEB_ATTACHMENT_MAX) {
+        if (size == 0 || !clawt_attachment_check_size(name, size, NULL)) {
             clawt_attachment_block_add_unsaved(out, name);
             continue;
         }
 
-        encoded = g_base64_encode(data, size);
-        reply = put(agent_id, name, encoded, user_data);
+        reply = put(agent_id, name, bytes, user_data);
 
         if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply)) {
             clawt_attachment_block_add_unsaved(out, name);

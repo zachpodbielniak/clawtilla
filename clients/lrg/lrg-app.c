@@ -54,6 +54,7 @@ typedef struct {
     ClawtLrgRequestFlags  flags;
     guint                 generation;
     ClawtLrgReplyFunc     func;
+    ClawtLrgFileFunc      file_func;   /* for a file, in place of func */
     gpointer              user_data;
     GDestroyNotify        destroy;
 } Pending;
@@ -68,15 +69,15 @@ pending_free(Pending *pending)
     g_free(pending);
 }
 
+/*
+ * The end every request shares: whether anybody still wants the answer,
+ * the toast, the callback.  A file's answer is @file, any other's @reply.
+ */
 static void
-on_request_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+finish_pending(Pending *pending, JsonNode *reply, GBytes *file,
+               const GError *error)
 {
-    Pending *pending = user_data;
     ClawtLrgApp *app = pending->app;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(JsonNode) reply = NULL;
-
-    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
 
     /*
      * A reply to a selection that has moved on is dropped whole -- not
@@ -99,8 +100,59 @@ on_request_finished(GObject *source, GAsyncResult *result, gpointer user_data)
     if (pending->func != NULL)
         pending->func(app, reply, error, pending->user_data);
 
+    if (pending->file_func != NULL)
+        pending->file_func(app, file, pending->user_data);
+
     clawt_lrg_app_wake(app);
     pending_free(pending);
+}
+
+static void
+on_request_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+    finish_pending(user_data, reply, NULL, error);
+}
+
+static void
+on_put_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+
+    reply = clawt_client_put_attachment_finish(CLAWT_CLIENT(source), result,
+                                               &error);
+    finish_pending(user_data, reply, NULL, error);
+}
+
+static void
+on_get_finished(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) file = NULL;
+
+    file = clawt_client_get_attachment_finish(CLAWT_CLIENT(source), result,
+                                              NULL, &error);
+    finish_pending(user_data, NULL, file, error);
+}
+
+static Pending *
+pending_new(ClawtLrgApp *app, const gchar *kind, ClawtLrgRequestFlags flags,
+            gpointer user_data, GDestroyNotify destroy)
+{
+    Pending *pending = g_new0(Pending, 1);
+
+    pending->app = app;
+    pending->kind = g_strdup(kind);
+    pending->flags = flags;
+    pending->generation = app->generation;
+    pending->user_data = user_data;
+    pending->destroy = destroy;
+
+    return pending;
 }
 
 void
@@ -113,14 +165,8 @@ clawt_lrg_request(ClawtLrgApp *app, const gchar *kind, JsonNode *payload,
     g_return_if_fail(app != NULL);
     g_return_if_fail(kind != NULL);
 
-    pending = g_new0(Pending, 1);
-    pending->app = app;
-    pending->kind = g_strdup(kind);
-    pending->flags = flags;
-    pending->generation = app->generation;
+    pending = pending_new(app, kind, flags, user_data, destroy);
     pending->func = func;
-    pending->user_data = user_data;
-    pending->destroy = destroy;
 
     /*
      * The thread-default is pushed around the call so the GTask inside
@@ -131,6 +177,47 @@ clawt_lrg_request(ClawtLrgApp *app, const gchar *kind, JsonNode *payload,
     g_main_context_push_thread_default(app->context);
     clawt_client_request_async(app->client, kind, payload, NULL,
                                on_request_finished, pending);
+    g_main_context_pop_thread_default(app->context);
+}
+
+void
+clawt_lrg_put_attachment(ClawtLrgApp *app, const gchar *agent,
+                         const gchar *name, GBytes *bytes,
+                         ClawtLrgRequestFlags flags, ClawtLrgReplyFunc func,
+                         gpointer user_data, GDestroyNotify destroy)
+{
+    Pending *pending;
+
+    g_return_if_fail(app != NULL);
+    g_return_if_fail(name != NULL && bytes != NULL);
+
+    pending = pending_new(app, "put", flags, user_data, destroy);
+    pending->func = func;
+
+    /* on our context, as in clawt_lrg_request() */
+    g_main_context_push_thread_default(app->context);
+    clawt_client_put_attachment_async(app->client, agent, name, bytes, NULL,
+                                      on_put_finished, pending);
+    g_main_context_pop_thread_default(app->context);
+}
+
+void
+clawt_lrg_get_attachment(ClawtLrgApp *app, const gchar *id,
+                         ClawtLrgRequestFlags flags, ClawtLrgFileFunc func,
+                         gpointer user_data, GDestroyNotify destroy)
+{
+    Pending *pending;
+
+    g_return_if_fail(app != NULL);
+    g_return_if_fail(id != NULL);
+
+    pending = pending_new(app, "get", flags, user_data, destroy);
+    pending->file_func = func;
+
+    /* on our context, as in clawt_lrg_request() */
+    g_main_context_push_thread_default(app->context);
+    clawt_client_get_attachment_async(app->client, id, NULL, on_get_finished,
+                                      pending);
     g_main_context_pop_thread_default(app->context);
 }
 

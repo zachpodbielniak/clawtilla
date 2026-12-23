@@ -1047,6 +1047,16 @@ ensure_context(ClawtClient *self)
                                        : g_main_context_default());
 }
 
+GMainContext *
+clawt_client_get_context(ClawtClient *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CLIENT(self), NULL);
+
+    ensure_context(self);
+
+    return self->context;
+}
+
 static void
 schedule_reconnect(ClawtClient *self)
 {

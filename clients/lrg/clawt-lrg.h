@@ -277,6 +277,58 @@ void clawt_lrg_request(ClawtLrgApp          *app,
                        gpointer              user_data,
                        GDestroyNotify        destroy);
 
+/**
+ * clawt_lrg_put_attachment:
+ * @app: the app
+ * @agent: whose exchange the file goes in
+ * @name: the file's name
+ * @bytes: its contents
+ * @flags: #ClawtLrgRequestFlags
+ * @func: (nullable): called with `attachment.put`'s reply
+ * @user_data: for @func
+ * @destroy: (nullable): frees @user_data after @func ran or was dropped
+ *
+ * clawt_lrg_request() for a file, sent in pieces when it is large
+ * (clawt_client_put_attachment_async()).
+ */
+void clawt_lrg_put_attachment(ClawtLrgApp          *app,
+                              const gchar          *agent,
+                              const gchar          *name,
+                              GBytes               *bytes,
+                              ClawtLrgRequestFlags  flags,
+                              ClawtLrgReplyFunc     func,
+                              gpointer              user_data,
+                              GDestroyNotify        destroy);
+
+/**
+ * ClawtLrgFileFunc:
+ * @app: the app
+ * @bytes: (nullable): the file, or %NULL if it could not be read
+ *   (already toasted unless %CLAWT_LRG_QUIET)
+ * @user_data: what the caller passed
+ */
+typedef void (*ClawtLrgFileFunc)(ClawtLrgApp *app,
+                                 GBytes      *bytes,
+                                 gpointer     user_data);
+
+/**
+ * clawt_lrg_get_attachment:
+ * @app: the app
+ * @id: the daemon's id for the file
+ * @flags: #ClawtLrgRequestFlags
+ * @func: called with the file on a later frame
+ * @user_data: for @func
+ * @destroy: (nullable): frees @user_data after @func ran or was dropped
+ *
+ * Reads the daemon's copy of a file, in pieces when it is large.
+ */
+void clawt_lrg_get_attachment(ClawtLrgApp          *app,
+                              const gchar          *id,
+                              ClawtLrgRequestFlags  flags,
+                              ClawtLrgFileFunc      func,
+                              gpointer              user_data,
+                              GDestroyNotify        destroy);
+
 /* Shows @text as a toast, unless it is the same sentence as a second ago. */
 void clawt_lrg_toast(ClawtLrgApp *app, const gchar *text);
 

@@ -196,6 +196,38 @@ void clawt_web_app_notices_changed(ClawtWebApp *self);
 gchar *clawt_web_app_connection_notice(ClawtWebApp *self);
 
 /**
+ * clawt_web_app_put_attachment:
+ * @self: a #ClawtWebApp
+ * @agent_id: whose exchange the file goes in
+ * @name: the file's name
+ * @bytes: its contents
+ *
+ * Sends one file to the daemon, in pieces when it is large
+ * (clawt_client_put_attachment()).  A failure is in
+ * clawt_web_app_last_error(), as after clawt_web_app_call().
+ *
+ * Returns: (transfer full) (nullable): `attachment.put`'s reply payload
+ */
+JsonNode *clawt_web_app_put_attachment(ClawtWebApp *self,
+                                       const gchar *agent_id,
+                                       const gchar *name,
+                                       GBytes      *bytes);
+
+/**
+ * clawt_web_app_get_attachment:
+ * @self: a #ClawtWebApp
+ * @id: the daemon's id for the file
+ * @name: (out) (optional) (transfer full) (nullable): its name
+ *
+ * Reads the daemon's copy of a file, in pieces when it is large.
+ *
+ * Returns: (transfer full) (nullable): the file, or %NULL
+ */
+GBytes *clawt_web_app_get_attachment(ClawtWebApp *self,
+                                     const gchar *id,
+                                     gchar      **name);
+
+/**
  * clawt_web_app_last_error:
  * @self: a #ClawtWebApp
  *

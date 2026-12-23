@@ -1239,6 +1239,20 @@ on_message_action(ClawtWindow *self, const gchar *action, gpointer target)
 #define ATTACHMENT_MARKER CLAWT_ATTACHMENT_MARKER
 
 /*
+ * A file that did not travel, said as clawt_window_request() says any
+ * failure: by the shared rule, which keeps quiet about a lost connection
+ * because the banner is already up.
+ */
+static void
+toast_transfer_error(ClawtWindow *self, const GError *error)
+{
+    g_autofree gchar *text = clawt_ipc_reply_toast_text(error, NULL);
+
+    if (text != NULL)
+        clawt_window_toast(self, text);
+}
+
+/*
  * Brings an agent-sent file to this machine, once.
  *
  * An attachment the *operator* sent is a path on this host, because the
@@ -1255,9 +1269,9 @@ fetch_attachment(ClawtWindow *self, const gchar *id)
 {
     g_autofree gchar *dir = NULL;
     g_autofree gchar *path = NULL;
-    g_autoptr(JsonNode) reply = NULL;
-    const gchar *encoded;
-    guchar *bytes;
+    g_autoptr(GBytes) file = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *data;
     gsize length = 0;
 
     if (id == NULL || *id == '\0')
@@ -1270,29 +1284,22 @@ fetch_attachment(ClawtWindow *self, const gchar *id)
     if (g_file_test(path, G_FILE_TEST_EXISTS))
         return g_steal_pointer(&path);
 
-    reply = clawt_window_request(self, "attachment.get",
-                                 clawt_build_payload("id", id, NULL));
+    /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
+    file = clawt_client_get_attachment(self->client, id, NULL, &error);
 
-    if (reply == NULL)
+    if (file == NULL) {
+        toast_transfer_error(self, error);
         return NULL;
-
-    encoded = clawt_json_string(clawt_payload_of(reply), "base64", NULL);
-
-    if (encoded == NULL)
-        return NULL;
+    }
 
     if (g_mkdir_with_parents(dir, 0700) != 0)
         return NULL;
 
-    bytes = g_base64_decode(encoded, &length);
+    data = g_bytes_get_data(file, &length);
 
-    if (!g_file_set_contents(path, (const gchar *)bytes, (gssize)length,
-                             NULL)) {
-        g_free(bytes);
+    if (!g_file_set_contents(path, data != NULL ? data : "", (gssize)length,
+                             NULL))
         return NULL;
-    }
-
-    g_free(bytes);
 
     return g_steal_pointer(&path);
 }
@@ -4069,18 +4076,14 @@ static void
 queue_attachment(ClawtWindow *self, const gchar *name, GBytes *bytes)
 {
     Attachment *attachment;
+    g_autoptr(GError) error = NULL;
 
     if (bytes == NULL || g_bytes_get_size(bytes) == 0)
         return;
 
-    /*
-     * Bounded, because this crosses the IPC socket base64-encoded and a
-     * client that queues a 400 MB video would block the daemon's main
-     * context for as long as it takes to decode.
-     */
-    if (g_bytes_get_size(bytes) > 32u * 1024u * 1024u) {
-        clawt_window_toast(self, "that file is over 32 MB; put it in a "
-                                 "shared folder instead");
+    /* The one limit, for a pasted picture too; a picked file met it first. */
+    if (!clawt_attachment_check_size(name, g_bytes_get_size(bytes), &error)) {
+        clawt_window_toast(self, error->message);
         return;
     }
 
@@ -4171,21 +4174,17 @@ on_files_chosen(GObject *source, GAsyncResult *result, gpointer user_data)
     for (i = 0; i < g_list_model_get_n_items(files); i++) {
         g_autoptr(GFile) file = g_list_model_get_item(files, i);
         g_autofree gchar *name = g_file_get_basename(file);
-        g_autofree gchar *contents = NULL;
+        g_autoptr(GBytes) bytes = NULL;
         g_autoptr(GError) read_error = NULL;
-        gsize length = 0;
 
-        if (!g_file_load_contents(file, NULL, &contents, &length, NULL,
-                                  &read_error)) {
+        bytes = clawt_attachment_load(file, &read_error);
+
+        if (bytes == NULL) {
             clawt_window_toast(self, read_error->message);
             continue;
         }
 
-        {
-            g_autoptr(GBytes) bytes = g_bytes_new(contents, length);
-
-            queue_attachment(self, name, bytes);
-        }
+        queue_attachment(self, name, bytes);
     }
 
     g_object_unref(self);
@@ -4216,13 +4215,25 @@ on_attach_clicked(GtkButton *button, gpointer user_data)
  * Returns: (transfer full): the body to actually send
  */
 static gchar *
-body_with_attachments(ClawtWindow *self, const gchar *body)
+body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body)
 {
+    g_autoptr(GPtrArray) files = NULL;
     GString *out = NULL;
     guint i;
 
     if (self->pending->len == 0)
         return g_strdup(body);
+
+    /*
+     * Taken from the composer before the first is sent.  Sending waits
+     * with the window alive, for seconds when a file is large, and a chip
+     * removed or a file added meanwhile would change the list under the
+     * loop below.
+     */
+    files = g_steal_pointer(&self->pending);
+    self->pending = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_gtk_attachment_free);
+    refresh_attachment_strip(self);
 
     /*
      * The block itself is clawt_attachment_block_*()'s, shared with lrg
@@ -4231,22 +4242,17 @@ body_with_attachments(ClawtWindow *self, const gchar *body)
      */
     out = clawt_attachment_block_new(body);
 
-    for (i = 0; i < self->pending->len; i++) {
-        Attachment *attachment = g_ptr_array_index(self->pending, i);
+    for (i = 0; i < files->len; i++) {
+        Attachment *attachment = g_ptr_array_index(files, i);
         g_autoptr(JsonNode) reply = NULL;
-        g_autofree gchar *encoded = NULL;
-        gsize length = 0;
-        const guchar *data = g_bytes_get_data(attachment->bytes, &length);
+        g_autoptr(GError) error = NULL;
 
-        encoded = g_base64_encode(data, length);
-
-        reply = clawt_window_request(
-            self, "attachment.put",
-            clawt_build_payload("agent", self->selected_agent,
-                                "name", attachment->name,
-                                "data", encoded, NULL));
+        reply = clawt_client_put_attachment(self->client, agent,
+                                            attachment->name,
+                                            attachment->bytes, &error);
 
         if (reply == NULL) {
+            toast_transfer_error(self, error);
             clawt_attachment_block_add_unsaved(out, attachment->name);
             continue;
         }
@@ -4268,9 +4274,6 @@ body_with_attachments(ClawtWindow *self, const gchar *body)
                 clawt_json_string(result, "id", NULL));
         }
     }
-
-    g_ptr_array_set_size(self->pending, 0);
-    refresh_attachment_strip(self);
 
     return g_string_free(out, FALSE);
 }
@@ -6018,14 +6021,17 @@ clawt_gtk_load_history(ClawtWindow *self)
 }
 
 static void
-on_send(GtkWidget *widget, gpointer user_data)
+send_composer(ClawtWindow *self)
 {
-    ClawtWindow *self = user_data;
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *full = NULL;
     g_autofree gchar *body = NULL;
-
-    (void)widget;
+    g_autofree gchar *typed = NULL;
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *target = NULL;
+    g_autofree gchar *key = NULL;
+    gboolean still_here;
+    gboolean sent_all;
 
     /* A room, or a named session, is somewhere to send to. */
     if (self->selected_agent == NULL && self->selected_room_entry == NULL &&
@@ -6036,6 +6042,8 @@ on_send(GtkWidget *widget, gpointer user_data)
 
     if (body == NULL || *body == '\0')
         return;
+
+    typed = g_strdup(body);
 
     /*
      * A command never reaches the agent.  A mistyped one arriving as a
@@ -6082,23 +6090,29 @@ on_send(GtkWidget *widget, gpointer user_data)
         body = decorated;
     }
 
-    full = body_with_attachments(self, body);
-
     /*
      * The room when one is selected, the named session's room next, the
      * agent otherwise. msg.send resolves either: a room id names the
      * room, an agent id names the direct conversation with it.
+     *
+     * Read before the files go, not after.  A large one takes seconds,
+     * the window is alive meanwhile, and a message must not follow
+     * whatever is selected by the time its files have arrived.
      */
+    agent = g_strdup(self->selected_agent);
+    key = g_strdup(selected_label(self));
+    target = g_strdup((self->selected_room_entry != NULL)
+                          ? self->selected_room_entry
+                          : (self->selected_session != NULL)
+                              ? self->selected_session
+                              : self->selected_agent);
+
+    full = body_with_attachments(self, agent, body);
+
     reply = clawt_window_request(
         self, "msg.send",
-        clawt_build_payload(
-            "target",
-            (self->selected_room_entry != NULL)
-                ? self->selected_room_entry
-                : (self->selected_session != NULL)
-                    ? self->selected_session
-                    : self->selected_agent,
-            "body", full, "from", "user", NULL));
+        clawt_build_payload("target", target, "body", full, "from", "user",
+                            NULL));
 
     if (reply == NULL)
         return;
@@ -6109,8 +6123,27 @@ on_send(GtkWidget *widget, gpointer user_data)
      * own would put it on screen twice -- and the event is the version
      * that carries the room, which is what the transcript is filtered
      * on.
+     *
+     * The composer is emptied only while it still holds what was sent:
+     * somebody may have gone on typing, or gone to another conversation.
      */
-    clawt_gtk_entry_set_text(self, "");
+    still_here = g_strcmp0(key, selected_label(self)) == 0;
+
+    {
+        g_autofree gchar *now = clawt_gtk_entry_text(self);
+
+        /*
+         * Leaving a conversation keeps what its composer held as its
+         * draft: gone if that is what was just sent, kept if it is not.
+         */
+        sent_all = g_strcmp0(still_here || key == NULL
+                                 ? now
+                                 : g_hash_table_lookup(self->drafts, key),
+                             typed) == 0;
+
+        if (still_here && sent_all)
+            clawt_gtk_entry_set_text(self, "");
+    }
 
     /*
      * Under whichever key the draft was saved with.  This said
@@ -6122,13 +6155,9 @@ on_send(GtkWidget *widget, gpointer user_data)
      * clawt_gtk_select_room() writes a room's draft under the room id,
      * so this is the same key it would have to clear.
      */
-    {
-        const gchar *key = selected_label(self);
-
-        if (key != NULL) {
-            g_hash_table_remove(self->drafts, key);
-            clawt_gtk_persist_draft(self, key, NULL);
-        }
+    if (key != NULL && sent_all) {
+        g_hash_table_remove(self->drafts, key);
+        clawt_gtk_persist_draft(self, key, NULL);
     }
 
     /*
@@ -6153,23 +6182,49 @@ on_send(GtkWidget *widget, gpointer user_data)
         if (steered) {
             g_autofree gchar *note = g_strdup_printf(
                 "%s is mid-turn -- held, and sent when this turn ends",
-                self->selected_agent);
+                agent);
 
             clawt_window_toast(self, note);
         } else if (state != NULL && g_strcmp0(state, "running") != 0) {
             g_autofree gchar *warning = g_strdup_printf(
                 "%s is %s -- held in its mailbox until it starts",
-                self->selected_agent, state);
+                agent, state);
 
-            clawt_gtk_set_activity(self, NULL);
+            if (still_here)
+                clawt_gtk_set_activity(self, NULL);
             clawt_window_toast(self, warning);
-        } else {
+        } else if (still_here) {
             clawt_gtk_set_activity(self, "delivered -- waiting for a reply");
         }
     }
 
+    if (!still_here)
+        return;
+
     clawt_gtk_set_following(self, TRUE);
     clawt_gtk_queue_scroll(self);
+}
+
+static void
+on_send(GtkWidget *widget, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)widget;
+
+    /*
+     * Once at a time.  Sending waits with the window alive, and until a
+     * large file has gone the text is still in the composer: a second
+     * Return would send it again, without the files.
+     */
+    if (self->sending)
+        return;
+
+    self->sending = TRUE;
+    g_object_ref(self);
+    send_composer(self);
+    self->sending = FALSE;
+    g_object_unref(self);
 }
 
 /*

@@ -1021,9 +1021,6 @@ test_body_with_attachments(void)
     g_assert_cmpstr(((ClawtLrgAttachmentRef *)
                      g_ptr_array_index(refs, 0))->value, ==,
                     "/host/shot.png");
-
-    g_assert_false(clawt_lrg_attachment_too_big(32u * 1024u * 1024u));
-    g_assert_true(clawt_lrg_attachment_too_big(32u * 1024u * 1024u + 1u));
 }
 
 /*

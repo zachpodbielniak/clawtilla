@@ -1054,6 +1054,13 @@ struct _ClawtDaemon {
     gchar   *attachment_dir;
 
     /*
+     * Files a client has begun and not finished sending: upload id to
+     * daemon-attachment.c's record of it, made at the first one.
+     */
+    GHashTable *attachment_uploads;
+    gulong      attachment_closed_handler;
+
+    /*
      * `runtime.network: gated` and `none`: the egress gate and the
      * provider-key broker, both made the first time an agent needs one
      * (daemon-egress.c), never at daemon start.
@@ -2408,6 +2415,19 @@ clawt_daemon_handle_view(ClawtDaemon  *self,
                          gboolean     *handled);
 void clawt_daemon_view_start(ClawtDaemon *self);
 void clawt_daemon_view_stop(ClawtDaemon *self);
+
+/*
+ * attachment.put, .begin, .piece, .abort and .get: a file's bytes, in one
+ * frame or several.  See src/core/daemon-attachment.c.
+ */
+JsonNode *
+clawt_daemon_handle_attachment(ClawtDaemon  *self,
+                               const gchar  *kind,
+                               JsonNode     *request,
+                               JsonObject   *payload,
+                               gboolean     *handled);
+/* Forgets every file half sent; before the IPC server goes. */
+void clawt_daemon_attachments_stop(ClawtDaemon *self);
 void clawt_daemon_devices_configure(ClawtDaemon *self);
 void clawt_daemon_devices_sweep(ClawtDaemon *self);
 

@@ -153,7 +153,7 @@ typedef struct {
 } FakePut;
 
 static JsonNode *
-fake_put(const gchar *agent_id, const gchar *name, const gchar *encoded,
+fake_put(const gchar *agent_id, const gchar *name, GBytes *bytes,
          gpointer user_data)
 {
     FakePut *fake = user_data;
@@ -161,7 +161,7 @@ fake_put(const gchar *agent_id, const gchar *name, const gchar *encoded,
     g_autofree gchar *host = NULL;
     g_autofree gchar *id = NULL;
 
-    g_assert_nonnull(encoded);
+    g_assert_nonnull(bytes);
     g_ptr_array_add(fake->agents, g_strdup(agent_id));
     g_ptr_array_add(fake->names, g_strdup(name));
 
