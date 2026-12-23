@@ -93,14 +93,150 @@ test_an_alternating_pair_is_stopped_within_a_bound(void)
     }
 
     /*
-     * One each.  The second time round alice repeats herself, which is
-     * the exact repeat that ends it -- and bob's reply after that is
-     * refused by the stall rather than by the cycle check, which is the
-     * difference this whole file is about.
+     * One each.  The second time round each repeat is refused, and the
+     * third time alice sends hers again, which ends it -- so everything
+     * after that is refused by the stall rather than by the cycle check,
+     * which is the difference this whole file is about.
      */
     g_assert_cmpuint(sent, ==, 2);
     g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
                     CLAWT_STALL_REPEATED_MESSAGE);
+}
+
+/*
+ * One repeat is refused and stops nothing: the sender is told, and the
+ * two go on talking.  Only the same text again, after that refusal, ends
+ * the exchange.
+ */
+static void
+test_the_first_repeat_is_refused_and_stops_nothing(void)
+{
+    g_autoptr(ClawtLoopGuard) guard = guard_with_peers();
+    g_autoptr(ClawtMessage) same = note("alice", "room", "any news?");
+    g_autoptr(ClawtMessage) reply = note("bob", "room", "not yet");
+    g_autoptr(ClawtMessage) other = note("alice", "room", "then use B");
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_loop_guard_check(guard, same, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, same, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+    g_assert_nonnull(strstr(error->message, "Nothing has been stopped"));
+    g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
+                    CLAWT_STALL_NONE);
+
+    g_assert_true(clawt_loop_guard_check(guard, reply, NULL));
+    g_assert_true(clawt_loop_guard_check(guard, other, NULL));
+
+    g_assert_false(clawt_loop_guard_check(guard, same, NULL));
+    g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
+                    CLAWT_STALL_REPEATED_MESSAGE);
+}
+
+/*
+ * Two agents share one direct room for every task between them.  The
+ * same words about another task, or about none, are not a repeat, and
+ * neither are the same words with other numbers in them.
+ */
+static void
+test_the_same_words_about_another_task_are_not_a_repeat(void)
+{
+    static const gchar *const tasks[] = { "t-1", "t-2", NULL };
+    g_autoptr(ClawtLoopGuard) guard = guard_with_peers();
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(tasks); i++) {
+        g_autoptr(ClawtMessage) message = note("alice", "room", "carry on");
+
+        clawt_message_set_task_id(message, tasks[i]);
+        g_assert_true(clawt_loop_guard_check(guard, message, NULL));
+    }
+
+    for (i = 0; i < 12; i++) {
+        g_autofree gchar *id = g_strdup_printf("job-%u", i);
+        g_autofree gchar *body = g_strdup_printf("check module %u", i);
+        g_autoptr(ClawtMessage) message = note("alice", "room", body);
+
+        clawt_message_set_task_id(message, id);
+        g_assert_true(clawt_loop_guard_check(guard, message, NULL));
+    }
+
+    /* The same task again is one. */
+    {
+        g_autoptr(ClawtMessage) again = note("alice", "room", "carry on");
+
+        clawt_message_set_task_id(again, "t-1");
+        g_assert_false(clawt_loop_guard_check(guard, again, NULL));
+        g_assert_false(clawt_loop_guard_check(guard, again, NULL));
+        g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"),
+                        ==, CLAWT_STALL_REPEATED_MESSAGE);
+    }
+}
+
+/*
+ * clawtilla's own waiting question goes out in an agent's name with the
+ * same words each time.  It is neither refused as that agent repeating
+ * itself nor remembered as something the agent said.
+ */
+static void
+test_the_daemons_question_is_not_the_agents_words(void)
+{
+    g_autoptr(ClawtLoopGuard) guard = guard_with_peers();
+    g_autoptr(ClawtMessage) asked = note("alice", "room", "cannot go on");
+    g_autoptr(ClawtMessage) said = note("alice", "room", "cannot go on");
+    guint i;
+
+    clawt_message_set_wait_question(asked, TRUE);
+
+    for (i = 0; i < 4; i++)
+        g_assert_true(clawt_loop_guard_check(guard, asked, NULL));
+
+    g_assert_true(clawt_loop_guard_check(guard, said, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, said, NULL));
+    g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
+                    CLAWT_STALL_NONE);
+}
+
+static gboolean
+only_the_question(ClawtMessage *message, gpointer user_data)
+{
+    guint *asked = user_data;
+
+    (*asked)++;
+    return clawt_message_get_wait_question(message);
+}
+
+/*
+ * The wait function lets what it names past the hop limit and nothing
+ * else, is not asked about a message under the limit, and buys no way
+ * round a room that was ended.
+ */
+static void
+test_only_a_wait_passes_the_hop_limit(void)
+{
+    g_autoptr(ClawtLoopGuard) guard = guard_with_peers();
+    g_autoptr(ClawtMessage) question = note("alice", "room", "may I?");
+    g_autoptr(ClawtMessage) plain = note("alice", "room", "and also");
+    guint asked = 0;
+
+    clawt_loop_guard_set_limits(guard, 4, 0, 20);
+    clawt_loop_guard_set_wait_func(guard, only_the_question, &asked, NULL);
+    clawt_message_set_wait_question(question, TRUE);
+
+    clawt_message_set_depth(question, 3);
+    g_assert_true(clawt_loop_guard_check(guard, question, NULL));
+    g_assert_cmpuint(asked, ==, 0);
+
+    clawt_message_set_depth(question, 9);
+    clawt_message_set_depth(plain, 9);
+    g_assert_true(clawt_loop_guard_check(guard, question, NULL));
+    g_assert_cmpint(clawt_message_get_depth(question), ==, 9);
+    g_assert_false(clawt_loop_guard_check(guard, plain, NULL));
+
+    g_assert_true(clawt_loop_guard_stall_room(guard, "room",
+        CLAWT_STALL_REPEATED_MESSAGE, "round"));
+    g_assert_false(clawt_loop_guard_check(guard, question, NULL));
+
+    clawt_loop_guard_set_wait_func(guard, NULL, NULL, NULL);
 }
 
 /*
@@ -120,6 +256,7 @@ test_a_stalled_room_refuses_without_advice_to_retry(void)
     g_autoptr(GError) error = NULL;
 
     g_assert_true(clawt_loop_guard_check(guard, first, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, second, NULL));
     g_assert_false(clawt_loop_guard_check(guard, second, NULL));
 
     g_assert_false(clawt_loop_guard_check(guard, third, &error));
@@ -149,6 +286,7 @@ test_a_system_notice_passes_a_stalled_room(void)
 
     g_assert_true(clawt_loop_guard_check(guard, first, NULL));
     g_assert_false(clawt_loop_guard_check(guard, second, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, second, NULL));
 
     g_assert_true(clawt_loop_guard_check(guard, notice, NULL));
 
@@ -175,6 +313,9 @@ test_a_person_reopens_a_stalled_exchange(void)
 
     g_assert_true(clawt_loop_guard_check(guard, first, NULL));
     g_assert_false(clawt_loop_guard_check(guard, second, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, second, NULL));
+    g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
+                    CLAWT_STALL_REPEATED_MESSAGE);
 
     g_assert_true(clawt_loop_guard_check(guard, operator_line, NULL));
     g_assert_cmpint(clawt_loop_guard_get_stall_reason(guard, "room"), ==,
@@ -417,6 +558,7 @@ test_clearing_a_stall_forgets_what_was_repeating(void)
 
     g_assert_true(clawt_loop_guard_check(guard, first, NULL));
     g_assert_false(clawt_loop_guard_check(guard, second, NULL));
+    g_assert_false(clawt_loop_guard_check(guard, second, NULL));
 
     g_assert_true(clawt_loop_guard_clear_stall(guard, "room"));
     g_assert_true(clawt_loop_guard_check(guard, third, NULL));
@@ -463,6 +605,8 @@ test_the_stall_signal_names_the_room_and_the_text(void)
 
     g_assert_true(clawt_loop_guard_check(guard, first, NULL));
     g_assert_false(clawt_loop_guard_check(guard, second, NULL));
+    g_assert_cmpuint(report.fired, ==, 0);
+    g_assert_false(clawt_loop_guard_check(guard, second, NULL));
 
     /* And once only, however many more messages arrive. */
     g_assert_false(clawt_loop_guard_check(guard, third, NULL));
@@ -483,6 +627,14 @@ main(int argc, char **argv)
 
     g_test_add_func("/loop-guard/an-alternating-pair-is-stopped",
                     test_an_alternating_pair_is_stopped_within_a_bound);
+    g_test_add_func("/loop-guard/the-first-repeat-stops-nothing",
+                    test_the_first_repeat_is_refused_and_stops_nothing);
+    g_test_add_func("/loop-guard/another-task-is-not-a-repeat",
+                    test_the_same_words_about_another_task_are_not_a_repeat);
+    g_test_add_func("/loop-guard/the-daemons-question-is-not-a-repeat",
+                    test_the_daemons_question_is_not_the_agents_words);
+    g_test_add_func("/loop-guard/only-a-wait-passes-the-hop-limit",
+                    test_only_a_wait_passes_the_hop_limit);
     g_test_add_func("/loop-guard/a-stalled-room-does-not-advise-a-retry",
                     test_a_stalled_room_refuses_without_advice_to_retry);
     g_test_add_func("/loop-guard/a-system-notice-passes-a-stalled-room",

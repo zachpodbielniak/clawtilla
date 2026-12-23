@@ -93,7 +93,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 | `task_budget_usd` | 5.0 | provider-reported spend booked on the task and every ancestor, so one budget covers a fan-out. A best-of candidate's dollars are booked on that candidate and also walk up to the group (0.82.0). The group's own guard figure is that sum | never | messages on that task, or on any task in its tree once the root is over, refused: "Stop and report what you have" |
 | `tree_message_budget` | 60 | deliberate requests per root task tree (one per call) | a task in the tree settling, except a best-of candidate; the group's finish renews once (before the settle notice) | hop tools withheld from that tree; alert `task.tree_budget` |
 | `pair_message_budget` | 12 | rounds of requests between two agents (one per sender turn); groups not counted | a person/routine/trigger writing to either, or `pair_quiet_minutes` (30) of silence | request refused (not withheld; may ask others); alert `crosstalk.pair_budget`; in memory, restart resets |
-| `cycle_window` / `cycle_seconds` | 10 / 300 | byte-identical (sender, room, body); also the 6th near-identical (numbers stripped) | window expiry | refused; an agent's exact repeat STALLS the room until a person speaks in it |
+| `cycle_window` / `cycle_seconds` | 10 / 300 | byte-identical (sender, room, task, body); also the 6th near-identical (numbers stripped) | window expiry | refused, nothing stopped; an agent repeating it AGAIN after that refusal STALLS the room |
 | `daily_fleet_budget_micros` / `daily_agent_budget_micros` | 0 / 0 | spend since local midnight | midnight or raised cap | new deliveries wait; see [spending-and-usage.md](spending-and-usage.md) |
 
 - Answers are never counted and never refused by tree or pair budgets. Settle notices and daemon notices pass unmeasured. A stopped agent's tasks handed back in the delegator's name are not counted against the delegator (tree, rate, cycle, pair); stall, hops and task budget still apply.
@@ -105,11 +105,17 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 
 | Loop | What clawtilla does |
 |---|---|
-| two agents sending the same thing | room stalled, its tasks `stalled`, one alert. Only a person posting in that room clears it |
+| two agents sending the same thing | first repeat refused, nothing stopped; the next one stalls the room, the tasks that run in it go `stalled` (`stopped_by` clawtilla), one alert. See below to restart |
 | a turn producing nothing | watchdog interrupts it (only if `agents.runtime.turn_timeout_seconds` > 0) |
 | a member holding a room | yielded (`rooms.turn_timeout_seconds` > 0) |
 | one turn calling the same tool repeatedly | lives inside the CLI: counted and noted in the thread at `orchestration.repeat_thresholds` (default `5,10,20`, exact hits only; key = tool name + args), interrupted at the highest; `repeat_max_keys` 256 bounds the table. Empty list disables |
 | a task not moving across turns | progress guard: 2 continuations in a row with no successful tool call, or 3 ending in the same error, end the task `stalled` (fixed numbers) |
+
+Restarting an ended exchange:
+- Only tasks that run in that room stop: a task's own room (`task:<id>`) if it has one, else the direct room of its delegator and assignee. Not other work either agent holds.
+- Operator: `clawtilla send dm:a:b "..."` (that room, not your own chat with one of them) or `clawtilla task retry <task-id>` of any one of them. Either reopens the room and resumes every task stopped with it, once. Tasks stopped more than about a day ago need a retry each.
+- Agent (delegator, lead): `clawtilla_task_retry`. The conversation stays ended; the task goes on in a room of its own. Do not delegate the same work again.
+- `max_hops` never refuses a `waiting_on` question or its one answer; the pair and tree budgets end a chain of them.
 
 Watchdog details (`agents.runtime.*`, all off or permissive by default):
 - `turn_timeout_seconds` (0 = off) counts ACTIVITY, not duration: a message, a `clawtilla_*` call, or a streamed step. A turn parked on an open decision is exempt. It is also rendered into libreclaw as `session.watchdog_timeout_seconds`, which caps total duration (budget + `busy_max_seconds` while the busy check is on).
@@ -192,7 +198,7 @@ Moves an existing task and its responsibility; delegation creates new work and k
 - Opened for a task that `failed` or `stalled`, an `unstartable` agent with work waiting, a `routine-failed` run. One per run (repeat failures count up: "broke 3 times"); resolved when the task completes or is cancelled. An agent crash fails its `running` tasks (pending stay queued). Cancels and `agent stop` are not incidents (delegators still get settle notices).
 - `orchestration.incidents.enabled` (true); `orchestration.incidents.to`: `lead` (default; chief if no/two leads or no team), `chief`, `none` (recorded only). Never the failing agent, never the delegator.
 - Filed in room `incidents:<team>` (or `incidents:+fleet`), "Problems to look at". Report is from clawtilla, depth 0, invites no reply, no task id; held while the lead is mid-turn. Log lines fenced as untrusted data.
-- Retry: agent `clawtilla_task_retry` (`incident_id` or `task_id`, optional `reason`), only for runs it could assign, at most twice per incident; then tell the operator. Operator: `clawtilla task incidents`, `clawtilla task retry <task-id|incident-id> [reason]` (not counted). Only `failed`/`stalled` are retryable; same task id is reopened.
+- Retry: agent `clawtilla_task_retry` (`incident_id` or `task_id`, optional `reason`), only for runs it could assign, at most twice per incident; then tell the operator. Operator: `clawtilla task incidents`, `clawtilla task retry <task-id|incident-id> [reason]` (not counted; also reopens the ended room the task stopped with). Only `failed`/`stalled` are retryable; same task id is reopened.
 
 ## Changing orchestration settings: what each needs
 

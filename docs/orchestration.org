@@ -221,8 +221,9 @@ The room itself is only *stalled* --- ended, needing a person to restart
 it --- when it holds two members.  There the exchange is the two of
 them, and ending it is the only thing that stops a member spending every
 budget the same way.  In a group it would freeze everybody: one slow
-agent refusing four other members' posts and stalling every task they
-hold.
+agent refusing four other members' posts.  Ending a room stops the tasks
+that run in it, never the other work its members hold; see
+[[*A stalled exchange, and how it restarts][A stalled exchange, and how it restarts]].
 
 *** How many context windows a member is
 
@@ -1351,6 +1352,7 @@ Per incident, the report carries the agent, the run's room, the task and its del
 What a retry does:
 
 - *A task* must be ~failed~ or ~stalled~ (~clawt_task_state_is_retryable()~). A running or pending one has nothing to retry, a completed one would be redone, and a cancelled one was stopped on purpose -- each refused with that sentence. The task is reopened in place (~clawt_task_manager_retry()~): back to ~pending~, its result, reason and finish time cleared, ~retried_by~ and ~retries~ recorded, and its original work delivered to the assignee again with the assignment contract and one line saying which attempt this is and who asked. Same task id, so its delegator is told how it ends exactly as before.
+- *A task stopped with a conversation clawtilla ended* carries that room (~stalled_room~), and its work would be refused there. The operator's retry reopens the room first and resumes the other tasks stopped with it. An agent's retry does not reopen anything: the task moves into a room of its own (~task:<id>~) and is delivered there, so its delegator can pick it up at once while the ended conversation stays ended. See "A stalled exchange, and how it restarts".
 - *A routine's run* is run again through the routine runner (~routine.run~'s path), so it reads the routine as it is now, in its own room, with its own model. The new run's task carries the incident from then on.
 - *An unstartable incident* is refused: its work is still queued for an agent that will run it once it starts, and retrying would queue it twice.
 
@@ -2628,6 +2630,19 @@ accumulates depth rather than every message looking like the first.  Past
 
 This is what stops A → B → A → B running until somebody notices.
 
+*A question a task waits on, and its one answer, are the exception*
+(VENTURE #931).  When an assignee blocks its task with ~waiting_on~ and an
+agent's name, the daemon sends the question whatever the turn's depth,
+and the first message back from that agent in their direct room is let
+through whatever its depth.  Refused, they protected nothing: the task sat
+~blocked~ on a question nobody had heard, or on an answer that had been
+given and dropped.  The exemption is that narrow --- the next message from
+the same agent is measured as usual, and neither message has its depth
+reset, so whatever the assignee sends because of the answer is still as
+deep as it is.  Asking and answering for ever is ended by
+~pair_message_budget~, which counts every such question, and by
+~tree_message_budget~ and the rate limit; none of them has an exception.
+
 It applies to an agent's *ordinary reply* as well as to the
 orchestration tools, which was not always true and is the whole point.
 The router records how far each delivery had come and the tools read it
@@ -2991,7 +3006,7 @@ reach than it has sends you to the wrong layer when something goes wrong.
 
 | Loop | Owned by | What happens |
 |---+---+---|
-| Two agents sending the same thing | clawtilla --- it owns the mailbox router | The *exchange ends*.  The room is stalled, the tasks move to ~stalled~, one alert names both agents and the repeated text. |
+| Two agents sending the same thing | clawtilla --- it owns the mailbox router | The first repeat is refused and the sender told so.  Sent again, the *exchange ends*: the room is stalled, the tasks that run in it move to ~stalled~, one alert names both agents and the repeated text. |
 | A turn that produces nothing | clawtilla --- it owns the runtime | The turn is *interrupted*, the reason goes into the thread, and anything waiting on it is failed. |
 | A member holding a room's turn | clawtilla --- it owns the room | The turn is *yielded* and the room is stalled. |
 | One turn calling the same tool over and over | *Nobody on this side of the socket.*  The loop lives in the model's own CLI. | Counted and *reported* in the thread; at the last threshold, escalated to an interrupt.  That is the whole of its reach. |
@@ -3003,13 +3018,58 @@ and without a turn.  That is the point: the refusal an agent would
 otherwise get arrives *after* it has written the message, so a pair that
 will not stop is billed for every refusal.
 
-**A person saying something in the room clears it.**  Nothing else does,
-deliberately --- the stall was raised for somebody to look at, and an
-exchange that reopened on its own would reopen into the same loop.
+*What counts as a repeat.*  The same sender, in the same room, about the
+same task, with the same words, inside the window.  Two agents share one
+direct room for all the work between them, so the task is part of it: the
+same line about another task, or about none, is not a repeat.  The first
+exact repeat is *refused and stops nothing* --- the sender is told not to
+send it again, and the two go on talking.  Only an agent that repeats
+itself after that refusal ends the exchange.  Before, one repeat ended it
+(VENTURE #917).
 
-Only an agent's exact repeat stalls a room.  A person repeating
-themselves is refused exactly as before and the room stays open;
-clawtilla does not end a person's conversation.
+clawtilla's own words are never held against an agent.  The question the
+daemon sends for ~waiting_on~ goes out in the assignee's name and reads
+the same each time ("B cannot go on with task T..."); it is neither
+refused as a repeat nor remembered as one.  A person repeating themselves
+is refused exactly as before and the room stays open; clawtilla does not
+end a person's conversation.
+
+*What stops with it.*  The tasks that run in that room, and nothing else:
+a task with a room of its own (~thread:new~, ~task:<id>~) runs there, and
+any other runs in the direct room of its delegator and its assignee.  The
+room a task was /delegated from/ does not count.  No such task means none
+is stalled.  Before, every unfinished task either agent was a party to
+was stopped, with its subtasks, so two agents going round stopped a
+third agent's work (VENTURE #918).
+
+*Who stopped it is recorded.*  Such a task carries ~stopped_by~
+(=clawtilla=, also on every other stop a limit makes) and the room
+(~stalled_room~), both stored with it, so they survive a restart.
+~clawtilla_task_status~ says "stopped by clawtilla: ..."; it used to print
+the guard's text as the delegator's own reason (VENTURE #918).
+
+*Restarting it.*  The notice names both ways, with the ids filled in:
+
+- *A person says something in the room*: ~clawtilla send dm:a:b "..."~, or
+  the composer in any client.  That reopens the room *and* resumes every
+  task stopped with it.
+- *A person retries one of the tasks*: ~clawtilla task retry <task-id>~,
+  or Retry in a client.  That reopens the room too, and the other tasks
+  stopped with it come back as well, without a retry of each.
+- *The delegator retries it* with ~clawtilla_task_retry~.  An agent may not
+  reopen a conversation clawtilla ended, so the task moves into a room of
+  its own and goes on there, at most twice per incident.
+
+Nothing else reopens a room, deliberately --- the stall was raised for
+somebody to look at, and an exchange that reopened on its own would reopen
+into the same loop.  A task is resumed once per stop: what brings it back
+clears ~stalled_room~, so the next thing the person says hands nothing out
+a second time.  Tasks another limit stopped, and tasks stopped with another
+room, are left alone.  The room's own stall is kept in memory and is gone
+after a daemon restart, but the tasks are still ~stalled~ and either way
+above still brings them back.  Only a task still in memory is resumed by
+itself, which is any that stopped within about the last day; an older one
+needs its own ~task retry~.
 
 *** Counting up is not progress
 

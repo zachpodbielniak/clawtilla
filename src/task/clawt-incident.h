@@ -552,6 +552,35 @@ void clawt_incident_desk_set_routine_hooks(ClawtIncidentDesk          *self,
                                            gpointer                    user_data);
 
 /**
+ * ClawtIncidentReopenFunc:
+ * @task: the task being retried, already back in `pending`
+ * @stalled_room: (nullable): the exchange whose ending stalled it
+ * @who: who retries it: an agent id, or "user"
+ * @user_data: what was passed to clawt_incident_desk_set_reopen_hook()
+ *
+ * Makes sure the room the next attempt is sent into takes it.
+ */
+typedef void (*ClawtIncidentReopenFunc)(ClawtTask   *task,
+                                        const gchar *stalled_room,
+                                        const gchar *who,
+                                        gpointer     user_data);
+
+/**
+ * clawt_incident_desk_set_reopen_hook:
+ * @self: a #ClawtIncidentDesk
+ * @reopen: (nullable) (scope forever): called between a retried task's
+ *   reopening and its delivery
+ * @user_data: passed to it
+ *
+ * The loop guard belongs to the daemon.  Without this a retry of a task
+ * whose exchange was ended went into the same ended room, was refused
+ * there and failed the task again (VENTURE #917).
+ */
+void clawt_incident_desk_set_reopen_hook(ClawtIncidentDesk       *self,
+                                         ClawtIncidentReopenFunc  reopen,
+                                         gpointer                 user_data);
+
+/**
  * clawt_incident_desk_is_enabled:
  * @self: a #ClawtIncidentDesk
  *

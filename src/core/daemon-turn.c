@@ -229,11 +229,14 @@ stop_expired_turn(ClawtDaemon      *self,
      * And anything that was waiting on this turn.  A task left running
      * behind a turn that no longer exists is the state a chief of staff
      * reads as "still working" and waits on for ever.
+     *
+     * The agent's own work only.  What it handed to somebody else is in
+     * that agent's turn, which nobody has stopped (VENTURE #918).
      */
     if (self->tasks != NULL) {
         guint i;
 
-        tasks = clawt_task_manager_list_involving(self->tasks, agent_id, FALSE);
+        tasks = clawt_task_manager_list(self->tasks, agent_id, FALSE);
 
         for (i = 0; tasks != NULL && i < tasks->len; i++) {
             ClawtTask *task = g_ptr_array_index(tasks, i);
@@ -698,8 +701,11 @@ on_guard_stalled(ClawtLoopGuard *guard,
     ClawtDaemon *self = user_data;
     ClawtRoom *room;
     g_autoptr(GString) who = NULL;
+    g_autoptr(GString) text = NULL;
+    g_autoptr(GPtrArray) bound = NULL;
     g_autofree gchar *message = NULL;
     g_autofree gchar *clipped = NULL;
+    guint t;
 
     (void)guard;
 
@@ -740,13 +746,50 @@ on_guard_stalled(ClawtLoopGuard *guard,
 		clipped = quoted;
 	}
 
-    message = g_strdup_printf(
-        "[clawtilla] The exchange in %s has been ended: %s kept sending the "
-        "same thing and each refusal was costing a turn. What was going "
-        "round: %s\nSay something here to restart it.",
-        room_id,
-        (who->len > 0) ? who->str : "the agents in it",
-        (clipped != NULL) ? clipped : "(nothing recorded)");
+    bound = clawt_daemon_tasks_in_exchange(self, room_id);
+
+    /* What ended it, which is not always a repeat. */
+    text = g_string_new(NULL);
+
+    if ((ClawtStallReason)reason == CLAWT_STALL_REPEATED_MESSAGE)
+        g_string_append_printf(text,
+            "[clawtilla] The exchange in %s has been ended: %s kept sending "
+            "the same thing after a repeat of it was refused, and each "
+            "refusal was costing a turn. What was going round: %s\n",
+            room_id,
+            (who->len > 0) ? who->str : "the agents in it",
+            (clipped != NULL) ? clipped : "(nothing recorded)");
+    else
+        g_string_append_printf(text,
+            "[clawtilla] The exchange in %s has been ended: %s\n",
+            room_id,
+            (clipped != NULL) ? clipped : "it stopped making progress");
+
+    /*
+     * Which tasks went with it, and commands that do reopen it: the
+     * operator reads this in a room the clients may not offer a composer
+     * for, and "say something here" was no help there (VENTURE #917).
+     */
+    if (bound->len > 0) {
+        guint i;
+
+        g_string_append(text, "Stopped with it: ");
+        for (i = 0; i < bound->len; i++)
+            g_string_append_printf(text, "%s%s", i > 0 ? ", " : "",
+                                   (gchar *)g_ptr_array_index(bound, i));
+        g_string_append_printf(text,
+            ". To reopen it a person says something in it, "
+            "`clawtilla send %s \"...\"`, or retries one of its tasks, "
+            "`clawtilla task retry %s`. Either hands back every task "
+            "stopped with it.", room_id,
+            (gchar *)g_ptr_array_index(bound, 0));
+    } else {
+        g_string_append_printf(text,
+            "No task was stopped. To reopen it a person says something in "
+            "it: `clawtilla send %s \"...\"`.", room_id);
+    }
+
+    message = g_string_free(g_steal_pointer(&text), FALSE);
 
     publish_stall(self, room_id, "exchange.stalled",
                   (ClawtStallReason)reason, clipped);
@@ -755,31 +798,15 @@ on_guard_stalled(ClawtLoopGuard *guard,
         clawt_mailbox_router_note(self->router, room_id, message, NULL);
 
     /*
-     * And every task the members were working on, because a task behind
-     * a stalled exchange is work nobody is doing and nothing will report.
+     * And the tasks being worked on in this exchange, because a task
+     * behind one that ended is work nobody is doing and nothing will
+     * report.  Only those: every task either member had anywhere used to
+     * be stopped, and its subtasks' owners with it, for one repeated
+     * line in one room (VENTURE #918).
      */
-    if (self->tasks != NULL && room != NULL) {
-        GPtrArray *members = clawt_room_get_members(room);
-        guint i;
-
-        for (i = 0; i < members->len; i++) {
-            const gchar *member = g_ptr_array_index(members, i);
-            g_autoptr(GPtrArray) tasks =
-                clawt_task_manager_list_involving(self->tasks, member, FALSE);
-            guint j;
-
-            for (j = 0; tasks != NULL && j < tasks->len; j++) {
-                ClawtTask *task = g_ptr_array_index(tasks, j);
-
-                /* as above: only what was with its assignee */
-                if (!clawt_task_state_is_active(clawt_task_get_state(task)))
-                    continue;
-
-                clawt_task_manager_stall(self->tasks,
-                                         clawt_task_get_id(task), message);
-            }
-        }
-    }
+    for (t = 0; t < bound->len; t++)
+        clawt_task_manager_stall_by(self->tasks, g_ptr_array_index(bound, t),
+                                    CLAWT_SYSTEM_SENDER, room_id, message);
 }
 
 /*

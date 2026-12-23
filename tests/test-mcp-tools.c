@@ -3992,25 +3992,24 @@ test_waiting_on_an_agent_obeys_the_ask_rule(void)
 }
 
 /*
- * A question from a turn at depth N is hop N+1, and N+1 at the ceiling
- * is refused.
+ * A question a task waits on is asked whatever the turn's depth.
  *
- * The guard's default ceiling is 8.  A turn at 4 may still ask (the
- * message would be 5).  A turn at 7 would send at 8, which check_hops()
- * refuses, and the task is not blocked on an ask that never left.
+ * It used to stop at the ceiling, 8 here, so an assignee deep in a chain
+ * could not ask, and its task sat blocked on something nobody had heard
+ * (VENTURE #931).  What ends a chain of them is the pair budget, not the
+ * tool: /daemon/task/an-endless-ask-and-answer-ends.
  */
 static void
-test_waiting_on_an_agent_stops_at_max_hops(void)
+test_waiting_on_an_agent_is_asked_past_max_hops(void)
 {
     Fixture fixture = { 0 };
     g_autoptr(JsonNode) allowed = NULL;
-    g_autoptr(JsonNode) refused = NULL;
+    g_autoptr(JsonNode) deep = NULL;
     g_autofree gchar *arguments = NULL;
     ClawtAgent *oryx;
     ClawtTask *first;
     ClawtTask *second;
     gboolean is_error = TRUE;
-    const gchar *text;
 
     fixture_setup(&fixture, "agents:\n  - id: chief\n"
                             "    chief_of_staff: true\n  - id: oryx\n");
@@ -4037,17 +4036,16 @@ test_waiting_on_an_agent_stops_at_max_hops(void)
     g_assert_cmpint(clawt_agent_get_hop_depth_in(oryx, NULL), ==, 7);
 
     second = clawt_task_manager_create(fixture.tasks, "chief", "oryx",
-                                       "the hop that does not fit", NULL, NULL);
+                                       "past the ceiling", NULL, NULL);
     arguments = g_strdup_printf(
         "{\"task_id\":\"%s\",\"note\":\"held\",\"waiting_on\":\"chief\","
         "\"question\":\"And now?\"}", clawt_task_get_id(second));
-    refused = call_tool(&fixture, "oryx", "clawtilla_task_progress",
-                        arguments);
-    text = response_text(refused, &is_error);
-    g_assert_true(is_error);
-    g_assert_nonnull(strstr(text, "hops"));
-    g_assert_nonnull(strstr(text, "8"));
-    g_assert_cmpint(clawt_task_get_state(second), !=, CLAWT_TASK_BLOCKED);
+    deep = call_tool(&fixture, "oryx", "clawtilla_task_progress",
+                     arguments);
+    response_text(deep, &is_error);
+    g_assert_false(is_error);
+    g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_BLOCKED);
+    g_assert_cmpstr(clawt_task_get_waiting_on(second), ==, "chief");
 
     fixture_teardown(&fixture);
 }
@@ -6440,7 +6438,7 @@ main(int argc, char *argv[])
     g_test_add_func("/mcp/task-progress/ask-rule-covers-an-agent",
                     test_waiting_on_an_agent_obeys_the_ask_rule);
     g_test_add_func("/mcp/task-progress/stops-at-max-hops",
-                    test_waiting_on_an_agent_stops_at_max_hops);
+                    test_waiting_on_an_agent_is_asked_past_max_hops);
     g_test_add_func("/mcp/task-progress/refused-once-finished",
                     test_progress_on_a_finished_task_is_refused);
     g_test_add_func("/mcp/task-result/an-inferred-result-is-labelled",

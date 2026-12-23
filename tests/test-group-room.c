@@ -438,7 +438,15 @@ test_direct_room_stall_identity(void)
 	g_assert_no_error(error);
 	room = clawt_room_manager_get_direct(fixture.rooms, "alice", "bob");
 
-	/* A canonical resend must see the first agent-addressed message. */
+	/*
+	 * A canonical resend must see the first agent-addressed message, and
+	 * the one after that, by the other address, ends the exchange.
+	 */
+	g_assert_cmpint(clawt_mailbox_router_send(fixture.router, message, &error), ==, -1);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+	g_clear_error(&error);
+	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.guard,
+		clawt_room_get_id(room)), ==, CLAWT_STALL_NONE);
 	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "alice",
 		clawt_room_get_id(room), "Please check the result.", NULL, 1,
 		&error), ==, -1);
@@ -469,6 +477,7 @@ test_direct_room_stall_identity(void)
 	g_assert_no_error(error);
 	g_assert_cmpint(clawt_mailbox_router_send(fixture.router, message, &error), ==, 1);
 	g_assert_no_error(error);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture.router, message, NULL), ==, -1);
 	g_assert_cmpint(clawt_mailbox_router_send(fixture.router, message, &error), ==, -1);
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
 	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.guard,
@@ -571,14 +580,14 @@ test_only_a_non_agent_sender_may_broadcast(void)
 }
 
 /*
- * Saying the same thing twice to nobody does not end the room.
+ * Saying the same thing over and over to nobody does not end the room.
  *
- * The cycle detector fingerprints sender, room and body, and for an
- * agent sender an exact repeat inside `cycle_seconds` does not refuse
- * -- it **stalls the room**, which takes a person to undo and stalls
- * every task its members hold.  Once a group records the closing text
- * of every turn, one member writing "Acknowledged." twice in five
- * minutes would have ended the standup.
+ * The cycle detector fingerprints sender, room, task and body, and an
+ * agent that repeats itself again after a refusal inside `cycle_seconds`
+ * **stalls the room**, which takes a person to undo.  Once a group
+ * records the closing text of every turn, one member writing
+ * "Acknowledged." three times in five minutes would have ended the
+ * standup.
  */
 static void
 test_a_repeat_that_reaches_nobody_does_not_stall_the_room(void)
@@ -590,6 +599,7 @@ test_a_repeat_that_reaches_nobody_does_not_stall_the_room(void)
 
     g_assert_cmpint(post(&fixture, "alice", "Acknowledged."), ==, 0);
     g_assert_cmpint(post(&fixture, "alice", "Acknowledged."), ==, 0);
+    g_assert_cmpint(post(&fixture, "alice", "Acknowledged."), ==, 0);
 
     g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.guard,
                                                       "standup"),
@@ -599,7 +609,7 @@ test_a_repeat_that_reaches_nobody_does_not_stall_the_room(void)
 }
 
 /*
- * And saying it twice to somebody still does.
+ * And saying it again to somebody, after a refusal, still does.
  *
  * The guard is not being switched off in group rooms -- a genuine
  * mutual-mention ping-pong is exactly what it is for, and this is the
@@ -615,6 +625,7 @@ test_a_repeat_that_reaches_somebody_still_stalls_the_room(void)
     mention_room(&fixture);
 
     g_assert_cmpint(post(&fixture, "alice", "@bob same thing"), ==, 1);
+    g_assert_cmpint(post(&fixture, "alice", "@bob same thing"), <, 0);
     g_assert_cmpint(post(&fixture, "alice", "@bob same thing"), <, 0);
 
     g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.guard,

@@ -2344,16 +2344,52 @@ clawt_task_manager_stall(ClawtTaskManager *self,
                          const gchar      *task_id,
                          const gchar      *reason)
 {
+    return clawt_task_manager_stall_by(self, task_id, CLAWT_SYSTEM_SENDER,
+                                       NULL, reason);
+}
+
+gboolean
+clawt_task_manager_stall_by(ClawtTaskManager *self,
+                            const gchar      *task_id,
+                            const gchar      *stopped_by,
+                            const gchar      *room,
+                            const gchar      *reason)
+{
     ClawtTask *task = clawt_task_manager_get(self, task_id);
 
     if (task == NULL || clawt_task_is_finished(task))
         return FALSE;
 
+    /* Before the state, as cancel() has it: the one emission reads them. */
     clawt_task_set_reason(task, reason);
+    clawt_task_set_stopped_by(task, stopped_by);
+    clawt_task_set_stalled_room(task, room);
     clawt_task_set_state(task, CLAWT_TASK_STALLED);
     emit_changed(self, task, reason);
 
     return TRUE;
+}
+
+void
+clawt_task_manager_note_unasked(ClawtTaskManager *self,
+                                const gchar      *task_id,
+                                const gchar      *party,
+                                const gchar      *question)
+{
+    ClawtTask *task;
+    g_autofree gchar *unasked = NULL;
+
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+    g_return_if_fail(party != NULL);
+
+    task = clawt_task_manager_get(self, task_id);
+    if (task == NULL || clawt_task_is_finished(task))
+        return;
+
+    unasked = g_strdup_printf("%s: %s", party,
+                              question != NULL ? question : "");
+    clawt_task_set_unasked(task, unasked);
+    clawt_task_manager_save(self, task, NULL);
 }
 
 guint
@@ -3145,6 +3181,7 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
         /* Back to what it was: still running, or the wait it had. */
         clawt_task_set_waiting_on(task, was_waiting ? was_on : NULL);
         clawt_task_set_question(task, was_waiting ? was_asked : NULL);
+        clawt_task_manager_note_unasked(self, task_id, waiting_on, question);
         note(self, task, clawt_task_get_assignee(task),
              CLAWT_TASK_NOTE_PROGRESS, body);
         emit_changed(self, task, body);
@@ -3153,6 +3190,11 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
                     "%s could not be asked: %s", waiting_on, unsent);
         return FALSE;
     }
+
+    /* A colleague has been asked after all, so nothing is left unheard. */
+    if (g_strcmp0(waiting_on, "operator") != 0 &&
+        !g_str_has_prefix(waiting_on, "external:"))
+        clawt_task_set_unasked(task, NULL);
 
     if (note_text != NULL)
         clawt_task_set_progress_note(task, note_text);

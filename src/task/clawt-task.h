@@ -275,6 +275,74 @@ void           clawt_task_set_cancelled_by(ClawtTask *self,
 const gchar   *clawt_task_get_retried_by(ClawtTask *self);
 
 /**
+ * clawt_task_get_stopped_by:
+ * @self: a #ClawtTask
+ *
+ * Who stalled it: "clawtilla" when one of its own limits did, or
+ * "fleet:ALIAS" when the fleet doing the work reported it.  Recorded
+ * when the task is stalled, so a reader never has to guess the author
+ * from the reason's text -- a stop by the loop guard used to be shown as
+ * the delegator's reason (VENTURE #918).  Cleared when it is reopened.
+ *
+ * Returns: (transfer none) (nullable): who, or %NULL for a task nobody
+ *   stopped, or one stalled before this was recorded
+ */
+const gchar   *clawt_task_get_stopped_by(ClawtTask *self);
+
+/**
+ * clawt_task_set_stopped_by:
+ * @self: a #ClawtTask
+ * @value: (nullable): who stalled it
+ *
+ * Set by clawt_task_manager_stall_by() before the state changes.
+ */
+void           clawt_task_set_stopped_by(ClawtTask *self,
+                                         const gchar *value);
+
+/**
+ * clawt_task_get_stalled_room:
+ * @self: a #ClawtTask
+ *
+ * The exchange whose ending stalled this task.  Set only when the loop
+ * guard ended the room the task runs in, and what lets a person who
+ * reopens that room get its tasks back without a retry each.  Cleared
+ * when the task is reopened, so one reopening resumes it once.
+ *
+ * Returns: (transfer none) (nullable): a room id, or %NULL
+ */
+const gchar   *clawt_task_get_stalled_room(ClawtTask *self);
+
+/**
+ * clawt_task_set_stalled_room:
+ * @self: a #ClawtTask
+ * @value: (nullable): the room id
+ *
+ * Set by clawt_task_manager_stall_by() before the state changes.
+ */
+void           clawt_task_set_stalled_room(ClawtTask *self,
+                                           const gchar *value);
+
+/**
+ * clawt_task_get_unasked:
+ * @self: a #ClawtTask
+ *
+ * The last question its assignee tried to ask with `waiting_on` that was
+ * refused, as "PARTY: question".  Kept until a question does go out or
+ * the delegator has been told about it: an assignee that then blocks on
+ * something outside the fleet is waiting on a question nobody heard.
+ *
+ * Returns: (transfer none) (nullable): the question, or %NULL
+ */
+const gchar   *clawt_task_get_unasked(ClawtTask *self);
+
+/**
+ * clawt_task_set_unasked:
+ * @self: a #ClawtTask
+ * @value: (nullable): "PARTY: question"
+ */
+void           clawt_task_set_unasked(ClawtTask *self, const gchar *value);
+
+/**
  * clawt_task_get_retries:
  * @self: a #ClawtTask
  *

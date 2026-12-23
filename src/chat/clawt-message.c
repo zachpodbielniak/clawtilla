@@ -38,6 +38,7 @@ struct _ClawtMessage {
 	gboolean      by_hand;
 	gboolean      composed;
 	gboolean      redelivery;
+	gboolean      wait_question;
 	gboolean      one_way;
 	gboolean      operator_typed;
 	gint64        stuck_since;
@@ -157,6 +158,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->by_hand = self->by_hand;
 	copy->composed = self->composed;
 	copy->redelivery = self->redelivery;
+	copy->wait_question = self->wait_question;
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
 	copy->stuck_since = self->stuck_since;
@@ -394,6 +396,23 @@ clawt_message_set_redelivery(
 	self->redelivery = redelivery;
 }
 
+gboolean
+clawt_message_get_wait_question(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+	return self->wait_question;
+}
+
+void
+clawt_message_set_wait_question(
+	ClawtMessage *self,
+	gboolean      wait_question
+){
+	g_return_if_fail(self != NULL);
+	self->wait_question = wait_question;
+}
+
 ClawtPriority
 clawt_message_get_priority(ClawtMessage *self)
 {
@@ -458,10 +477,15 @@ clawt_message_body_fingerprint(ClawtMessage *self)
      * Sender and room are part of it, not just the body.  Two agents both
      * saying "on it" is normal; one agent saying "on it" in the same room
      * for the fourth time is a loop.
+     *
+     * And the task it names: two agents share one direct room for every
+     * task between them, and "please carry on" said once for each of two
+     * tasks was taken for a repeat (VENTURE #916).
      */
-    combined = g_strdup_printf("%s\x1f%s\x1f%s",
+    combined = g_strdup_printf("%s\x1f%s\x1f%s\x1f%s",
                                self->sender_id != NULL ? self->sender_id : "",
                                self->room_id != NULL ? self->room_id : "",
+                               self->task_id != NULL ? self->task_id : "",
                                self->body != NULL ? self->body : "");
 
     return g_compute_checksum_for_string(G_CHECKSUM_SHA256, combined, -1);

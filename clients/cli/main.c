@@ -9863,6 +9863,11 @@ cmd_task(int argc, char *argv[])
             g_print("result:   %s\n",
                     json_object_get_string_member(task, "result"));
 
+        /* Whose words the reason is: clawtilla's own when a limit stopped it. */
+        if (json_object_has_member(task, "stopped_by"))
+            g_print("stopped by: %s\n",
+                    json_object_get_string_member(task, "stopped_by"));
+
         if (json_object_has_member(task, "reason"))
             g_print("reason:   %s\n",
                     json_object_get_string_member(task, "reason"));

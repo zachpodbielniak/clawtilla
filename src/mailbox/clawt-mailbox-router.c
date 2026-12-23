@@ -1819,11 +1819,11 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
      * -- and every one of those used to be charged against two limits
      * it has no business touching.  The rate limit is the smaller half.
      * The cycle detector is the sharp one: it fingerprints sender, room
-     * and body, and for a peer sender an exact repeat inside
-     * `orchestration.cycle_seconds` does not refuse but **stalls the
-     * whole room**, which takes a person to undo and stalls every task
-     * its members hold.  One agent writing "Acknowledged." twice in a
-     * standup would have ended the standup.
+     * task and body, and for a peer sender an exact repeat inside
+     * `orchestration.cycle_seconds` is refused and the next one **stalls
+     * the whole room**, which takes a person to undo and stalls every
+     * task worked on in it.  One agent writing "Acknowledged." three
+     * times in a standup would have ended the standup.
      */
     for (i = 0; i < members->len; i++) {
         const gchar *member = g_ptr_array_index(members, i);
@@ -2173,8 +2173,21 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 
         queued++;
 
-        publish(self, "mailbox.queued", member, sender, "room",
-                clawt_room_get_id(room));
+        /*
+         * `typed` when a person wrote it: `user` alone also signs work
+         * the daemon hands over for the operator, and only a person
+         * reopens an exchange's tasks (VENTURE #917).
+         */
+        if (self->bus != NULL) {
+            g_autoptr(ClawtEvent) event = clawt_event_new("mailbox.queued",
+                                                          member);
+
+            clawt_event_set_detail(event, "from", sender);
+            clawt_event_set_detail(event, "room", clawt_room_get_id(room));
+            if (clawt_message_get_operator_typed(message))
+                clawt_event_set_detail(event, "typed", "true");
+            clawt_event_bus_publish(self->bus, event);
+        }
     }
 
     /*

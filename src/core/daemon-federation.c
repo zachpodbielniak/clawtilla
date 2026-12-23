@@ -5606,7 +5606,8 @@ receive_task_state(
     } else if (g_strcmp0(state, "failed") == 0) {
         clawt_task_manager_fail(self->tasks, proxy_id, detail != NULL ? detail : "it failed there");
     } else if (g_strcmp0(state, "stalled") == 0) {
-        clawt_task_manager_stall(self->tasks, proxy_id, detail != NULL ? detail : "it stalled there");
+        clawt_task_manager_stall_by(self->tasks, proxy_id, who, NULL,
+                                    detail != NULL ? detail : "it stalled there");
     } else if (g_strcmp0(state, "cancelled") == 0) {
         clawt_task_manager_cancel(self->tasks, proxy_id,
                                   detail != NULL ? detail : "cancelled by the fleet doing it", who);

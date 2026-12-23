@@ -829,7 +829,11 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Every message carries the depth it was sent at. A chief-of-staff\n"
   "delegating to a worker that asks a specialist is three hops; anything\n"
-  "much beyond that is usually a loop rather than a plan.", "0.1.0" },
+  "much beyond that is usually a loop rather than a plan.\n"
+  "\n"
+  "A question a task waits on (`waiting_on`) and its one answer are let\n"
+  "through at any depth; orchestration.pair_message_budget ends a chain of\n"
+  "those.", "0.1.0" },
 
 { "orchestration.restart_drain_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "120", NULL,
@@ -947,7 +951,9 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "A message repeating one already in the window is refused. This catches\n"
   "the case the hop limit does not: two agents alternating the same two\n"
-  "replies, each one a fresh chain.\n"
+  "replies, each one a fresh chain. An agent that sends it once more after\n"
+  "that refusal ends the exchange: the room refuses both agents until a\n"
+  "person speaks in it. The same words about another task are not a repeat.\n"
   "\n"
   "This bounds the memory. How far back the check looks in time is\n"
   "orchestration.cycle_seconds.", "0.1.0" },

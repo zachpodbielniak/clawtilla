@@ -29,6 +29,7 @@ typedef struct {
     gchar  *fingerprint;
     gchar  *near;         /* the same, with every run of digits collapsed */
     gint64  at;           /* monotonic microseconds */
+    gboolean refused;     /* a repeat of it was refused, and said so */
 } CycleEntry;
 
 static void
@@ -102,11 +103,13 @@ near_fingerprint(ClawtMessage *message)
     }
 
     combined = g_strdup_printf(
-        "%s\x1f%s\x1f%s",
+        "%s\x1f%s\x1f%s\x1f%s",
         clawt_message_get_sender_id(message) != NULL
             ? clawt_message_get_sender_id(message) : "",
         clawt_message_get_room_id(message) != NULL
             ? clawt_message_get_room_id(message) : "",
+        clawt_message_get_task_id(message) != NULL
+            ? clawt_message_get_task_id(message) : "",
         collapsed->str);
 
     return g_compute_checksum_for_string(G_CHECKSUM_SHA256, combined, -1);
@@ -212,6 +215,10 @@ struct _ClawtLoopGuard {
     gpointer               peer_data;
     GDestroyNotify         peer_notify;
 
+    ClawtLoopGuardWaitFunc wait_func;
+    gpointer               wait_data;
+    GDestroyNotify         wait_notify;
+
     ClawtLoopGuardTreeFunc tree_func;
     gpointer               tree_data;
     GDestroyNotify         tree_notify;
@@ -243,6 +250,23 @@ clawt_loop_guard_set_peer_func(ClawtLoopGuard         *self,
     self->peer_func = func;
     self->peer_data = user_data;
     self->peer_notify = notify;
+}
+
+void
+clawt_loop_guard_set_wait_func(
+	ClawtLoopGuard         *self,
+	ClawtLoopGuardWaitFunc  func,
+	gpointer                user_data,
+	GDestroyNotify          notify
+){
+	g_return_if_fail(CLAWT_IS_LOOP_GUARD(self));
+
+	if (self->wait_notify != NULL && self->wait_data != NULL)
+		self->wait_notify(self->wait_data);
+
+	self->wait_func = func;
+	self->wait_data = user_data;
+	self->wait_notify = notify;
 }
 
 static void
@@ -319,6 +343,16 @@ check_hops(ClawtLoopGuard *self, ClawtMessage *message, guint limit,
         limit = self->max_hops;
 
     if (limit == 0 || depth < (gint)limit)
+        return TRUE;
+
+    /*
+     * A task's waiting question and the one answer that settles it go
+     * through at any depth.  Refused, the assignee was left blocked on
+     * something nobody had been told about (VENTURE #931).  The depth
+     * stays on the message, so nothing sent because of it starts a fresh
+     * chain, and the pair budget still counts every question.
+     */
+    if (self->wait_func != NULL && self->wait_func(message, self->wait_data))
         return TRUE;
 
     /*
@@ -471,6 +505,15 @@ check_cycle(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
     if (clawt_message_get_by_hand(message))
         return TRUE;
 
+    /*
+     * Nor is clawtilla's own wording.  "B cannot go on with task T until
+     * you answer" goes out in B's name every time B waits, so the second
+     * honest question read as B repeating itself and ended the exchange
+     * (VENTURE #916).  The pair budget is what bounds these.
+     */
+    if (clawt_message_get_wait_question(message))
+        return TRUE;
+
     now = g_get_monotonic_time();
     cutoff = now - (gint64)G_USEC_PER_SEC * (gint64)self->cycle_seconds;
 
@@ -547,14 +590,34 @@ check_cycle(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
          * retried.
          */
         /*
+         * The first repeat is refused and stops nothing.  One is not a
+         * loop: an agent that got no answer asks again, and ending the
+         * exchange for it stopped work nobody was looping on
+         * (VENTURE #916).  The refusal says what the next one costs.
+         */
+        if (sender_is_peer(self, message) && !entry->refused) {
+            entry->refused = TRUE;
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+                        "this exact message has already gone to '%s' "
+                        "within the last %u seconds, so this copy was not "
+                        "sent. Nothing has been stopped. "
+                        "Do not send it again: that ends the exchange. If "
+                        "you are waiting for an answer, end your turn and "
+                        "it will reach you; if something has changed, say "
+                        "what.", room, self->cycle_seconds);
+
+            return FALSE;
+        }
+
+        /*
          * And this is where an exchange between agents *ends* rather
          * than being refused one more time.
          *
-         * The refusal on its own was advice, and the agent it was given
-         * to had just demonstrated that it produces this same text --
-         * so the next turn produced it again, and was refused again, and
-         * every one of those turns had already been paid for.  A pair
-         * that will not stop has to be stopped.
+         * The sender was told and sent the same text again, so another
+         * refusal would be advice it has just shown it does not take,
+         * and every one of those turns is paid for.  A pair that will
+         * not stop has to be stopped.
          *
          * Only between agents.  A person repeating themselves is a
          * person, and clawtilla does not end their conversation.
@@ -566,7 +629,8 @@ check_cycle(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
 
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
                         "this exact message has already gone to '%s' "
-                        "within the last %u seconds, so the exchange has "
+                        "within the last %u seconds and a repeat of it was "
+                        "already refused, so the exchange has "
                         "been ended rather than refused again -- each "
                         "refusal was costing a turn. Report what you have "
                         "to whoever asked for it; a person restarting the "
@@ -1529,6 +1593,9 @@ clawt_loop_guard_finalize(GObject *object)
 
     if (self->tree_notify != NULL && self->tree_data != NULL)
         self->tree_notify(self->tree_data);
+
+    if (self->wait_notify != NULL && self->wait_data != NULL)
+        self->wait_notify(self->wait_data);
 
     g_clear_pointer(&self->trees, g_hash_table_unref);
     g_clear_pointer(&self->pairs, g_hash_table_unref);

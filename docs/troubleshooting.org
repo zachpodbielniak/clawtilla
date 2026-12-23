@@ -732,17 +732,27 @@ clawtilla event list dm:chief:worker
 
 *** Restarting it
 
-**Say something in the room.**  That is the only thing that clears a
-stall, and it is deliberate: an exchange that reopened on its own would
-reopen into the same loop.
+**Say something in the room**, the one the alert names, not in your own
+chat with either agent:
 
 #+begin_src bash
-clawtilla msg chief "stop doing that and summarise what you found"
+clawtilla send dm:chief:worker "stop doing that and summarise what you found"
 #+end_src
 
-Anything a *person* sends into the room clears it.  Anything an agent
-sends is refused, immediately and without costing a turn --- which is the
-whole reason the exchange was ended rather than left refusing.
+That reopens it, and every task stopped with it goes on.  Retrying one of
+those tasks does the same:
+
+#+begin_src bash
+clawtilla task retry <task-id>
+#+end_src
+
+Anything an agent sends into the ended room is refused, immediately and
+without costing a turn --- which is the whole reason the exchange was
+ended rather than left refusing.  The delegator can still pick a stopped
+task up itself with ~clawtilla_task_retry~: it goes on in a room of its
+own.  Before this fix a retry went into the ended room, was refused there
+and failed the task, and every other task needed one of its own (VENTURE
+#917).  See [[file:orchestration.org][orchestration.org]], "A stalled exchange, and how it restarts".
 
 *** Why it is not a refusal
 
@@ -2759,7 +2769,7 @@ unaffected because ~agent.list~ reads ~order~ straight from the config.
 
 Fixed.  ~rooms.turn_timeout_seconds~ is a budget per member, and when it
 ran out the *room* was stalled --- refusing every other member's posts
-and stalling every task they held, with a notice claiming the agent
+and, at the time, stalling every task they held, with a notice claiming the agent
 "held this room's turn" when it held only its own.
 
 A group now stops that member and tells the room, in a note that costs

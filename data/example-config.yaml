@@ -734,6 +734,10 @@ orchestration:
   # Every message carries the depth it was sent at. A chief-of-staff
   # delegating to a worker that asks a specialist is three hops; anything
   # much beyond that is usually a loop rather than a plan.
+  #
+  # A question a task waits on (`waiting_on`) and its one answer are let
+  # through at any depth; orchestration.pair_message_budget ends a chain of
+  # those.
   max_hops: 8
 
   # Seconds a stopping daemon waits for running turns to finish before it
@@ -837,7 +841,9 @@ orchestration:
   #
   # A message repeating one already in the window is refused. This catches
   # the case the hop limit does not: two agents alternating the same two
-  # replies, each one a fresh chain.
+  # replies, each one a fresh chain. An agent that sends it once more after
+  # that refusal ends the exchange: the room refuses both agents until a
+  # person speaks in it. The same words about another task are not a repeat.
   #
   # This bounds the memory. How far back the check looks in time is
   # orchestration.cycle_seconds.

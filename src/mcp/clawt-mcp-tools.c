@@ -12019,50 +12019,22 @@ waiting_question_shape_refusal(const gchar *question)
 }
 
 /*
- * The hop ceiling the question would be judged against.
- *
- * The direct room's own limit when it has one, the fleet's otherwise.
- * The same rule check_hops() applies, and 0 in either place means "not
- * set" rather than "unlimited" -- a room of 0 falls through to the fleet.
- */
-static guint
-waiting_hop_limit(ClawtMcpTools *self, const gchar *from, const gchar *to)
-{
-    guint fleet = 0;
-    guint room_limit = 0;
-
-    if (self->guard != NULL)
-        fleet = clawt_loop_guard_get_max_hops(self->guard);
-
-    if (self->room_manager != NULL && from != NULL && to != NULL) {
-        g_autofree gchar *room_id = clawt_room_manager_direct_id(from, to);
-        ClawtRoom *room = clawt_room_manager_get(self->room_manager, room_id);
-
-        if (room != NULL)
-            room_limit = clawt_room_get_max_hops(room);
-    }
-
-    return (room_limit != 0) ? room_limit : fleet;
-}
-
-/*
  * Why a question to another agent does not go out, or %NULL when it may.
  *
  * waiting_on names an agent is clawtilla_ask_agent by another door: the
- * caller's rule for that tool decides, and the question is one hop past
- * this turn, which is what check_hops() will read on the message.  A
- * reworded question used to leave at depth 0, so the limit never arrived.
+ * caller's rule for that tool decides.  Not the hop limit: a task whose
+ * question was refused for its depth stayed blocked on something nobody
+ * had heard (VENTURE #931).  The question still carries its true depth,
+ * and the pair budget ends a chain of them.
  *
  * `operator` and `external:` are not that tool.  They are not asked here.
  */
 static gchar *
 waiting_on_agent_refusal(ClawtMcpTools *self, const gchar *agent_id,
-                         const gchar *turn_room, const gchar *waiting_on,
-                         gint depth)
+                         const gchar *turn_room)
 {
     g_autofree gchar *rule = NULL;
     ClawtPolicyMode mode;
-    guint limit;
 
     mode = policy_mode(self, agent_id, turn_room, "clawtilla_ask_agent",
                        NULL, NULL, &rule);
@@ -12079,15 +12051,6 @@ waiting_on_agent_refusal(ClawtMcpTools *self, const gchar *agent_id,
             "route cannot wait for one.",
             rule != NULL ? rule : "clawtilla_ask_agent");
     }
-
-    limit = waiting_hop_limit(self, agent_id, waiting_on);
-
-    if (limit > 0 && depth >= (gint)limit)
-        return g_strdup_printf(
-            "this message is %d hops from the original request, and the "
-            "limit is %u. Delegation has gone deeper than intended; "
-            "answer directly rather than passing it on again.",
-            depth, limit);
 
     return NULL;
 }
@@ -12315,6 +12278,66 @@ append_result_excerpt(GString *out, const gchar *result)
                              "of it.");
 }
 
+/*
+ * The task's reason, under the name of whoever gave it.
+ *
+ * It starts as the delegator's reason for handing the work out, and
+ * whatever ends the task writes over it.  Always naming the delegator
+ * put clawtilla's own "the exchange has been ended" in the mouth of an
+ * agent that had said nothing (VENTURE #918).  Read from what was
+ * recorded, never from the text; an ending with nobody recorded -- a
+ * failure, or a row from before `stopped_by` -- names nobody.
+ */
+static void
+append_reason(
+	GString   *out,
+	ClawtTask *task
+){
+	const gchar *reason = clawt_task_get_reason(task);
+	const gchar *who = NULL;
+
+	if (reason == NULL)
+		return;
+
+	switch (clawt_task_get_state(task)) {
+	case CLAWT_TASK_STALLED:
+		if (clawt_task_get_stopped_by(task) != NULL) {
+			g_string_append_printf(out, " - stopped by %s: %s",
+			                       clawt_task_get_stopped_by(task), reason);
+			return;
+		}
+		break;
+
+	case CLAWT_TASK_FAILED:
+		break;
+
+	case CLAWT_TASK_CANCELLED:
+		who = clawt_task_get_cancelled_by(task);
+		break;
+
+	case CLAWT_TASK_PENDING:
+	case CLAWT_TASK_RUNNING:
+	case CLAWT_TASK_UNASSIGNED:
+	case CLAWT_TASK_BLOCKED:
+	case CLAWT_TASK_REVIEW:
+	case CLAWT_TASK_RANKING:
+	case CLAWT_TASK_AWAITING_PICK:
+	case CLAWT_TASK_COMPLETED:
+	case CLAWT_TASK_CHOSEN:
+	case CLAWT_TASK_NOT_CHOSEN:
+		who = clawt_task_get_origin(task) != NULL
+			? clawt_task_get_origin(task) : "the delegator";
+		break;
+	}
+
+	if (who == NULL)
+		g_string_append_printf(out, " - reason: %s", reason);
+	else
+		g_string_append_printf(out, " - %s's reason: %s",
+		                       g_strcmp0(who, "user") == 0
+		                           ? "the operator" : who, reason);
+}
+
 static gchar *
 tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                  JsonObject *arguments, gboolean *is_error)
@@ -12402,11 +12425,7 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                                clawt_task_get_room(task));
 
     if (clawt_task_get_reason(task) != NULL)
-        g_string_append_printf(out, " - %s's reason: %s",
-                               clawt_task_get_origin(task) != NULL
-                                   ? clawt_task_get_origin(task)
-                                   : "the delegator",
-                               clawt_task_get_reason(task));
+        append_reason(out, task);
 
     /*
      * What it is waiting on, when it is waiting on something it started.
@@ -19237,12 +19256,15 @@ tools_call_run(ClawtMcpTools *self,
             if (asks_agent) {
                 depth = outbound_depth(self, agent_id, turn_room);
                 ask_refusal = waiting_on_agent_refusal(
-                    self, agent_id, turn_room, waiting_on, depth);
+                    self, agent_id, turn_room);
             }
 
             g_autoptr(GError) wait_error = NULL;
 
             if (ask_refusal != NULL) {
+                if (self->tasks != NULL)
+                    clawt_task_manager_note_unasked(self->tasks, task_id,
+                                                    waiting_on, question);
                 is_error = TRUE;
                 text = g_steal_pointer(&ask_refusal);
             } else if (self->tasks != NULL &&
