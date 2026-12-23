@@ -29,7 +29,7 @@ Inside an `agents[]` entry a key is written without the `agents.` prefix (`compu
 | `chief_of_staff` | receives fleet-addressed work; at most one agent (or name it with `orchestration.chief_of_staff`). Does **not** grant `tools.manage_fleet`. |
 | `team`, `team_role` (`member`/`lead`) | a lead may assign to its own team only; a member may talk to anyone but not delegate. One lead per team. |
 | `review_by` | `lead`, `delegator`, `operator`, an agent id, or empty. See [tasks-and-projects.md](tasks-and-projects.md). |
-| `model.provider/model/effort/account/fallbacks/command` | below |
+| `model.provider/model/effort/account/fallbacks/command/refused_drafts` | below |
 | `persona.identity_files` / `persona.system_prompt` | mutually exclusive; both set = shadow |
 | `prompt_suffix` | appended to every turn (after clawtilla's own suffix for computer agents). Costs tokens every turn. |
 | `session.routing_mode` | `sender-room` (default), `room`, `agent`. Role default: chief and leads get `agent`; a member of a room with >2 members gets `room` (explicit `sender-room` there is replaced). Change needs restart (re-keys sessions). |
@@ -76,6 +76,19 @@ libreclaw drives CLIs only. `lc_provider_type_normalize()` accepts eight; anythi
 | `acp` | `acp-agent`, `acp_agent` | any Agent Client Protocol program from `model.command` (or `$AI_ACP_COMMAND`); model is always `default`; cannot steer |
 
 Trap: `claude`/`grok` in `model.provider` mean the CLI, not the HTTP API (HTTP providers only drive the agent *designer*). `clawtilla model` lists providers and models (refreshing from the CLIs) and marks which can run an agent. `model.effort`: low/medium/high/xhigh/max. `model.routing_profile` is reserved and read by nothing.
+
+## Drafts a Stop hook refused (model.refused_drafts)
+
+For an agent whose Claude Code blocking `Stop` hook checks its replies:
+
+```bash
+clawtilla agent set researcher model.refused_drafts drop   # keep = default
+clawtilla agent restart researcher
+```
+
+- `keep`: the refused draft and what follows go out as one message. `drop`: only the text after the last refusal is sent, in the room, in Matrix and to an agent that asked; the draft is not shown as a step either.
+- `drop` and a hook that never accepts: Claude Code stops the turn after nine refusals in a row and **nothing is sent**. Look for `stop-hook-block-cap` in the agent's log.
+- Only `claude-code`. `claude-tmux` always answers with the first draft, refused or not, so do not gate replies there. Other CLIs ignore the key; `drop` on them is a load warning (`clawtilla config validate`).
 
 ## Accounts (separate logins)
 

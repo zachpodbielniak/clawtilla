@@ -379,6 +379,31 @@ The model is the agent's own default: ACP has no request that picks
 one, so model.model is not sent and the program's own configuration
 (or its command line) chooses.
 
+### `agents.model.refused_drafts`
+
+- Type: enum
+- Values: keep, drop
+- Default: `keep`
+- Since: 0.98.1
+
+What the reply does with a draft a blocking Stop hook refused.
+
+A Claude Code Stop hook that blocks does not end the turn: the agent
+is told why and writes again. keep, the default, sends the refused
+draft and what follows it as one message, which is right for a hook
+that asks for more work after a good answer. drop sends only what
+the agent writes after the last refusal, which is right for a hook
+that checks the answer itself: in the room, in Matrix, and in the
+answer to an agent that asked.
+
+With drop a refused draft is not shown as a step either, and a turn
+whose hook accepted nothing sends nothing.
+
+Only claude-code can do it. claude-tmux answers with the first draft
+even when a Stop hook refused it, and the other CLIs ignore the key;
+drop on any of them is a warning. Takes effect at the agent's next
+start.
+
 ### `agents.model.account`
 
 - Type: string

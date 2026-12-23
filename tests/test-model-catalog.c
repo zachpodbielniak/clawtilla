@@ -443,6 +443,123 @@ test_an_acp_agents_command_is_rendered(void)
     clawt_test_remove_tree(dir);
 }
 
+/* Renders @id and has libreclaw read it back; @text gets the YAML. */
+static LcConfig *
+render_and_read(ClawtConfig *config, const gchar *id, gchar **text)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-drafts-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    LcConfig *parsed = lc_config_new();
+
+    *text = clawt_config_render_agent(config,
+        clawt_config_get_agent(config, id), "/tmp/s.sock", "/tmp/state",
+        &error);
+    g_assert_no_error(error);
+    g_assert_true(g_file_set_contents(path, *text, -1, &error));
+    g_assert_true(lc_config_load_from_path(parsed, path, &error));
+    g_assert_no_error(error);
+    clawt_test_remove_tree(dir);
+
+    return parsed;
+}
+
+/*
+ * model.refused_drafts reaches libreclaw as ai.claude.refused_drafts,
+ * beside the settings file and not in place of it (VENTURE #930): a
+ * second `claude:` would silently discard the first, and with it the
+ * hook that puts the CLI's tools through the action rules.  Left out, or
+ * set to the default, the agent renders what it always did.
+ */
+static void
+test_refused_drafts_are_rendered(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "agents:\n"
+        "  - id: one\n"
+        "    policy:\n"
+        "      rules: [exec=ask]\n"
+        "    model:\n"
+        "      provider: claude-code\n", &error);
+    ClawtAgentConfig *agent;
+    g_autoptr(LcConfig) before = NULL;
+    g_autoptr(LcConfig) kept = NULL;
+    g_autoptr(LcConfig) dropped = NULL;
+    g_autofree gchar *before_text = NULL;
+    g_autofree gchar *kept_text = NULL;
+    g_autofree gchar *dropped_text = NULL;
+
+    g_assert_no_error(error);
+    agent = clawt_config_get_agent(config, "one");
+
+    before = render_and_read(config, "one", &before_text);
+    g_assert_null(strstr(before_text, "refused_drafts"));
+    g_assert_cmpstr(lc_config_get_ai_claude_refused_drafts(before), ==,
+                    "keep");
+    g_assert_nonnull(lc_config_get_ai_claude_settings(before));
+
+    g_assert_true(clawt_agent_config_set_string(
+        agent, "model.refused_drafts", "keep"));
+    kept = render_and_read(config, "one", &kept_text);
+    g_assert_cmpstr(kept_text, ==, before_text);
+
+    g_assert_true(clawt_agent_config_set_string(
+        agent, "model.refused_drafts", "drop"));
+    dropped = render_and_read(config, "one", &dropped_text);
+    g_assert_cmpstr(lc_config_get_ai_claude_refused_drafts(dropped), ==,
+                    "drop");
+    g_assert_cmpstr(lc_config_get_ai_claude_settings(dropped), ==,
+                    lc_config_get_ai_claude_settings(before));
+}
+
+/* Whether a load warning names @id and holds @needle. */
+static gboolean
+warned(ClawtConfig *config, const gchar *id, const gchar *needle)
+{
+    GPtrArray *warnings = clawt_config_get_warnings(config);
+    g_autofree gchar *who = g_strdup_printf("agent '%s'", id);
+    guint i;
+
+    for (i = 0; i < warnings->len; i++) {
+        const gchar *said = g_ptr_array_index(warnings, i);
+
+        if (strstr(said, who) != NULL && strstr(said, needle) != NULL)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * drop where it cannot be honoured is said at load, once per agent, and
+ * the agent still runs: somebody relying on a Stop hook has to hear that
+ * claude-tmux sends the refused draft.
+ */
+static void
+test_refused_drafts_warn_on_another_cli(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "agents:\n"
+        "  - id: code\n"
+        "    model: {provider: claude-code, refused_drafts: drop}\n"
+        "  - id: tmux\n"
+        "    model: {provider: claude-tmux, refused_drafts: drop}\n"
+        "  - id: codex\n"
+        "    model: {provider: codex-cli, refused_drafts: drop}\n"
+        "  - id: quiet\n"
+        "    model: {provider: codex-cli}\n", &error);
+
+    g_assert_no_error(error);
+    g_assert_false(warned(config, "code", "refused_drafts"));
+    g_assert_true(warned(config, "tmux", "first draft"));
+    g_assert_true(warned(config, "codex", "does nothing"));
+    g_assert_false(warned(config, "quiet", "refused_drafts"));
+    g_assert_false(clawt_agent_config_is_shadow(
+        clawt_config_get_agent(config, "tmux")));
+}
+
 /*
  * The synchronous fetch asks under the context it waits on, and a
  * provider that answers after the timeout writes into nothing that has
@@ -494,6 +611,10 @@ main(int argc, char *argv[])
                     test_acp_is_an_agent_with_its_own_default);
     g_test_add_func("/model-catalog/acp-command-is-rendered",
                     test_an_acp_agents_command_is_rendered);
+    g_test_add_func("/model-catalog/refused-drafts-rendered",
+                    test_refused_drafts_are_rendered);
+    g_test_add_func("/model-catalog/refused-drafts-warn-on-another-cli",
+                    test_refused_drafts_warn_on_another_cli);
 
     g_test_add_func("/model-catalog/agent-providers-are-libreclaws",
                     test_agent_providers_are_the_ones_libreclaw_runs);

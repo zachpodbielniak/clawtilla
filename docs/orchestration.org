@@ -640,7 +640,9 @@ acknowledgement, as *one* message, so the turn's last reply -- the one a
 task settles on -- is the answer.  A turn no hook blocked replies as
 before.  The stream shape is recorded in ai-glib's
 =tests/fixtures/claude-code-stop-hook-block.jsonl= and documented in its
-=docs/providers/claude-code.org=, "A turn a Stop hook blocked".
+=docs/providers/claude-code.org=, "A turn a Stop hook blocked".  For a
+hook that checks the answer itself, ~model.refused_drafts: drop~ sends only
+what the hook accepted: see [[file:agents.org::#refused-drafts][Drafts a Stop hook refused]].
 
 ~clawtilla_task_complete~ is the assignee's verb and nobody else's --
 the same whose-turn rule, applied to the explicit tool.  A delegator
@@ -782,7 +784,10 @@ for and the prose it writes between them -- and both clients draw them
 at the live end of the conversation.  A run of tool calls collapses to
 one line ("Ran 6 commands", "Ran 13 commands (1 failed)") so the prose
 between them stays readable; hovering it in the GTK client shows each
-command.
+command.  Prose is shown when a tool call or reasoning follows it, never
+while it is being written; the last of it is the reply, not a step.  A
+draft a =Stop= hook refused is not a step when ~model.refused_drafts~ is
+~drop~ (since 0.98.1).
 
 **** A step is not a message, and that is the whole design
 

@@ -525,6 +525,7 @@ struct _ClawtWindow {
     GtkWidget         *display_backend_row;
     GtkWidget         *display_resolution_row;
     GtkWidget         *acp_command_row;  /* model.command */
+    GtkWidget         *refused_drafts_row;  /* model.refused_drafts */
     /*
      * Which login the agent's CLI uses. The ids are kept beside the
      * combo because its labels say more than the id ("work -- Claude

@@ -4989,6 +4989,26 @@ static const ClawtSchemaEntry schema[] = {
   "one, so model.model is not sent and the program's own configuration\n"
   "(or its command line) chooses.", "0.28.0" },
 
+{ "agents.model.refused_drafts", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "keep", clawt_refused_drafts_get_type,
+  "What the reply does with a draft a blocking Stop hook refused.\n"
+  "\n"
+  "A Claude Code Stop hook that blocks does not end the turn: the agent\n"
+  "is told why and writes again. keep, the default, sends the refused\n"
+  "draft and what follows it as one message, which is right for a hook\n"
+  "that asks for more work after a good answer. drop sends only what\n"
+  "the agent writes after the last refusal, which is right for a hook\n"
+  "that checks the answer itself: in the room, in Matrix, and in the\n"
+  "answer to an agent that asked.\n"
+  "\n"
+  "With drop a refused draft is not shown as a step either, and a turn\n"
+  "whose hook accepted nothing sends nothing.\n"
+  "\n"
+  "Only claude-code can do it. claude-tmux answers with the first draft\n"
+  "even when a Stop hook refused it, and the other CLIs ignore the key;\n"
+  "drop on any of them is a warning. Takes effect at the agent's next\n"
+  "start.", "0.98.1" },
+
 { "agents.model.account", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Which entry of accounts this agent's CLI logs in as. Unset is the CLI's\n"
   "default login. The account's provider must be this agent's provider.", "0.2.0" },

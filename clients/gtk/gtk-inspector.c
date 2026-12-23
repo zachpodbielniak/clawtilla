@@ -980,6 +980,18 @@ on_save_agent(GtkButton *button, gpointer user_data)
         ok &= clawt_gtk_apply_setting(self, "model.command",
                   gtk_editable_get_text(GTK_EDITABLE(self->acp_command_row)));
 
+    /* Only when changed, so a save does not spell out the default. */
+    if (self->refused_drafts_row != NULL) {
+        guint chosen = adw_combo_row_get_selected(
+            ADW_COMBO_ROW(self->refused_drafts_row));
+        guint shown = GPOINTER_TO_UINT(g_object_get_data(
+            G_OBJECT(self->refused_drafts_row), "shown"));
+
+        if (chosen != shown)
+            ok &= clawt_gtk_apply_setting(self, "model.refused_drafts",
+                      clawt_refused_drafts_nick((ClawtRefusedDrafts)chosen));
+    }
+
     /* A value, not an index: "" is the model's own default (0.51.3). */
     ok &= clawt_gtk_apply_setting(self, "model.effort",
                                   clawt_gtk_value_row_get(self->effort_row));
@@ -1791,6 +1803,55 @@ crosstalk_to_row_new(const gchar *current)
     on_crosstalk_to_selected(G_OBJECT(row), NULL, NULL);
     g_signal_connect(row, "notify::selected",
                      G_CALLBACK(on_crosstalk_to_selected), NULL);
+
+    return row;
+}
+
+/*
+ * What the choice does to the reply, or why it does nothing on this
+ * agent's CLI, following the choice.
+ */
+static void
+on_refused_drafts_selected(GObject *row, GParamSpec *pspec, gpointer user_data)
+{
+    ClawtRefusedDrafts chosen = (ClawtRefusedDrafts)
+        adw_combo_row_get_selected(ADW_COMBO_ROW(row));
+    const gchar *notice = clawt_refused_drafts_notice(
+        chosen, g_object_get_data(row, "provider"));
+
+    (void)pspec;
+    (void)user_data;
+
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+        notice != NULL ? notice : clawt_refused_drafts_explanation(chosen));
+}
+
+/*
+ * model.refused_drafts, walked from libclawt in order, so the row's
+ * position is the enumeration value.
+ */
+static GtkWidget *
+refused_drafts_row_new(const gchar *current, const gchar *provider)
+{
+    g_autoptr(GtkStringList) labels = gtk_string_list_new(NULL);
+    GtkWidget *row = clawt_gtk_combo_row_new();
+    guint shown = (guint)clawt_refused_drafts_from_nick(current);
+    guint i;
+
+    for (i = 0; i < clawt_refused_drafts_count(); i++)
+        gtk_string_list_append(labels, clawt_refused_drafts_label(
+            (ClawtRefusedDrafts)i));
+
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
+                                  clawt_refused_drafts_title());
+    adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(labels));
+    adw_combo_row_set_selected(ADW_COMBO_ROW(row), shown);
+    g_object_set_data(G_OBJECT(row), "shown", GUINT_TO_POINTER(shown));
+    g_object_set_data_full(G_OBJECT(row), "provider", g_strdup(provider),
+                           g_free);
+    on_refused_drafts_selected(G_OBJECT(row), NULL, NULL);
+    g_signal_connect(row, "notify::selected",
+                     G_CALLBACK(on_refused_drafts_selected), NULL);
 
     return row;
 }
@@ -3892,6 +3953,16 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
                            clawt_model_catalog_acp_command_hint());
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
                               self->acp_command_row);
+
+    self->refused_drafts_row = refused_drafts_row_new(
+        (payload != NULL && json_object_has_member(payload, "settings"))
+            ? clawt_json_string(
+                  json_object_get_object_member(payload, "settings"),
+                  "model.refused_drafts", NULL)
+            : NULL,
+        clawt_json_string(agent, "provider", NULL));
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
+                              self->refused_drafts_row);
 
     self->account_row = account_row_build(
         self,

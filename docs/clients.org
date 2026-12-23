@@ -890,6 +890,7 @@ Some settings are strings in the schema but only take certain values. From 0.51.
 | Setting | Where | Entries | From |
 |---------+-------+---------+------|
 | ~model.effort~ | agent | "The model's default" (empty), Low, Medium, High, Extra high, Maximum | =clawt_effort_*()= |
+| ~model.refused_drafts~ | agent | Keep in the reply, Leave out of the reply; under it, what the choice does, or why it does nothing on the agent's CLI ([[file:agents.org::#refused-drafts][agents.org]]) | =clawt_refused_drafts_*()= |
 | ~review_by~ | agent and project | Not set, Nobody, You (the operator), Whoever delegated the task, The team's lead, then each agent | =clawt_review_by_*()= and ~agent.list~ |
 | ~computer.vm.resolution~, ~computer.display.resolution~ | agent | twelve common sizes, 1024x768 to 3840x2160 | =clawt_resolution_*()= |
 | ~computer.display.backend~ | agent (display computers) | auto, gowl, xvnc, xvfb | the enumeration |

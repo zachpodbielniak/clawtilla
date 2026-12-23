@@ -27,6 +27,8 @@
 
 #include <glib.h>
 
+#include "clawt-enums.h"
+
 G_BEGIN_DECLS
 
 /* ── model.effort ────────────────────────────────────────────────── */
@@ -55,6 +57,84 @@ const gchar *clawt_effort_nth(guint n);
  * Returns: (transfer none): how the entry reads
  */
 const gchar *clawt_effort_nth_label(guint n);
+
+/* ── model.refused_drafts ────────────────────────────────────────── */
+
+/**
+ * clawt_refused_drafts_count:
+ *
+ * Returns: how many values #ClawtRefusedDrafts has
+ *
+ * Since: 0.98.1
+ */
+guint clawt_refused_drafts_count(void);
+
+/**
+ * clawt_refused_drafts_nick:
+ * @setting: a #ClawtRefusedDrafts
+ *
+ * Returns: (transfer none): the value written to `model.refused_drafts`
+ *
+ * Since: 0.98.1
+ */
+const gchar *clawt_refused_drafts_nick(ClawtRefusedDrafts setting);
+
+/**
+ * clawt_refused_drafts_from_nick:
+ * @nick: (nullable): a value of `model.refused_drafts`
+ *
+ * Returns: the setting, %CLAWT_REFUSED_DRAFTS_KEEP for %NULL or a value
+ *   that is not one
+ *
+ * Since: 0.98.1
+ */
+ClawtRefusedDrafts clawt_refused_drafts_from_nick(const gchar *nick);
+
+/**
+ * clawt_refused_drafts_title:
+ *
+ * Returns: (transfer none): what the clients call the setting
+ *
+ * Since: 0.98.1
+ */
+const gchar *clawt_refused_drafts_title(void);
+
+/**
+ * clawt_refused_drafts_label:
+ * @setting: a #ClawtRefusedDrafts
+ *
+ * Returns: (transfer none): how the choice reads
+ *
+ * Since: 0.98.1
+ */
+const gchar *clawt_refused_drafts_label(ClawtRefusedDrafts setting);
+
+/**
+ * clawt_refused_drafts_explanation:
+ * @setting: a #ClawtRefusedDrafts
+ *
+ * Returns: (transfer none): what the choice does, for the line under it
+ *
+ * Since: 0.98.1
+ */
+const gchar *clawt_refused_drafts_explanation(ClawtRefusedDrafts setting);
+
+/**
+ * clawt_refused_drafts_notice:
+ * @setting: a #ClawtRefusedDrafts
+ * @provider: (nullable): the agent's `model.provider`
+ *
+ * Why @setting has no effect on @provider.  Only claude-code can drop a
+ * refused draft; claude-tmux takes the first draft as the answer, refused
+ * or not.
+ *
+ * Returns: (transfer none) (nullable): the sentence, or %NULL when the
+ *   setting does what it says
+ *
+ * Since: 0.98.1
+ */
+const gchar *clawt_refused_drafts_notice(ClawtRefusedDrafts  setting,
+                                         const gchar        *provider);
 
 /* ── routines.weekday ────────────────────────────────────────────── */
 

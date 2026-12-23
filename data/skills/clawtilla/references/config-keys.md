@@ -684,6 +684,7 @@ see security.md).
 | `agents.model.model` | string |  |  | Model name. |
 | `agents.model.effort` | string |  |  | Reasoning effort: low, medium, high, xhigh or max, when the model has one. |
 | `agents.model.command` | string |  |  | The command line an acp agent is started from, e.g. "gemini --experimental-acp". |
+| `agents.model.refused_drafts` | enum | `keep` |  | What the reply does with a draft a blocking Stop hook refused. |
 | `agents.model.account` | string |  |  | Which entry of accounts this agent's CLI logs in as. |
 | `agents.model.routing_profile` | string |  |  | Reserved. |
 | `agents.model.fallbacks` | list of mappings |  |  | Where this agent's conversations continue, in order, when its own backend refuses a turn: a usage limit, a rate limit, a sign-out or an outage. |

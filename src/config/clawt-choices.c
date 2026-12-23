@@ -48,6 +48,90 @@ clawt_effort_nth_label(guint n)
     return n < G_N_ELEMENTS(efforts) ? efforts[n].label : NULL;
 }
 
+/* ── model.refused_drafts ────────────────────────────────────────── */
+
+guint
+clawt_refused_drafts_count(void)
+{
+    return CLAWT_REFUSED_DRAFTS_DROP + 1;
+}
+
+const gchar *
+clawt_refused_drafts_nick(ClawtRefusedDrafts setting)
+{
+    return clawt_enum_to_nick(CLAWT_TYPE_REFUSED_DRAFTS, (gint)setting);
+}
+
+ClawtRefusedDrafts
+clawt_refused_drafts_from_nick(const gchar *nick)
+{
+    gint value = CLAWT_REFUSED_DRAFTS_KEEP;
+
+    if (nick == NULL ||
+        !clawt_enum_from_nick(CLAWT_TYPE_REFUSED_DRAFTS, nick, &value))
+        return CLAWT_REFUSED_DRAFTS_KEEP;
+
+    return (ClawtRefusedDrafts)value;
+}
+
+const gchar *
+clawt_refused_drafts_title(void)
+{
+    return "Drafts a Stop hook refused";
+}
+
+const gchar *
+clawt_refused_drafts_label(ClawtRefusedDrafts setting)
+{
+    switch (setting) {
+    case CLAWT_REFUSED_DRAFTS_KEEP: return "Keep in the reply";
+    case CLAWT_REFUSED_DRAFTS_DROP: return "Leave out of the reply";
+    }
+
+    return "";
+}
+
+const gchar *
+clawt_refused_drafts_explanation(ClawtRefusedDrafts setting)
+{
+    switch (setting) {
+    case CLAWT_REFUSED_DRAFTS_KEEP:
+        return "A draft your blocking Stop hook refused is sent with what "
+               "the agent writes next, as one message.";
+    case CLAWT_REFUSED_DRAFTS_DROP:
+        return "Only what the agent writes after the hook's last refusal is "
+               "sent. If the hook never accepts, nothing is.";
+    }
+
+    return "";
+}
+
+const gchar *
+clawt_refused_drafts_notice(ClawtRefusedDrafts setting, const gchar *provider)
+{
+    const gchar *cli;
+
+    if (setting != CLAWT_REFUSED_DRAFTS_DROP)
+        return NULL;
+
+    /* An alias is the CLI it names; anything unknown is not claude-code. */
+    cli = provider != NULL && *provider != '\0'
+        ? lc_provider_type_normalize(provider, "model.refused_drafts")
+        : "claude-code";
+
+    if (g_strcmp0(cli, "claude-code") == 0)
+        return NULL;
+
+    if (g_strcmp0(cli, "claude-tmux") == 0)
+        return "claude-tmux cannot leave a refused draft out: it answers "
+               "with the agent's first draft, even one a Stop hook refused, "
+               "and never reads the corrected one. Use claude-code for an "
+               "agent whose replies a Stop hook checks.";
+
+    return "Only claude-code can leave a refused draft out; on this agent's "
+           "own provider the setting does nothing.";
+}
+
 /* ── routines.weekday ────────────────────────────────────────────── */
 
 /* Sunday first, as cron and clawt_cron's parser count. */

@@ -288,7 +288,7 @@ model:
   effort: high              # low | medium | high | xhigh | max
 #+end_src
 
-These three keys pick the agent's own backend.  A fourth, ~model.account~, picks its login (see Accounts below), and a fifth, ~model.fallbacks~, picks where its conversations go when that backend refuses (see Limit failover below).
+These three keys pick the agent's own backend.  A fourth, ~model.account~, picks its login (see Accounts below), and a fifth, ~model.fallbacks~, picks where its conversations go when that backend refuses (see Limit failover below).  ~model.refused_drafts~ decides what a Claude Code agent sends when a =Stop= hook refused its draft (see Drafts a Stop hook refused below).
 
 ~model.routing_profile~ is *reserved*: it is in the schema, nothing reads it, and the loader warns when it is set.  libreclaw's smart routing picks a model per message by scoring the prompt against a price table of named providers.  An agent here runs one CLI backend with one model, so a profile would have nothing to choose between.  The things it might have been reached for have their own keys: ~model.fallbacks~ moves off a backend that refuses, and a routine's ~model~ runs one scheduled job on a cheaper model.  (It would not have worked as once documented either: libreclaw knows ~off~, ~eco~, ~auto~, ~premium~ and ~free~, and reads anything else, ~default~ included, as ~off~ without saying so.)
 
@@ -296,6 +296,31 @@ The Claude Code backend takes aliases rather than dated model ids --
 ~opus~, ~sonnet~, ~fable~, ~haiku~ -- because an alias keeps working when
 a new snapshot lands and a pinned id quietly does not.  ~fable~ is the
 one to reach for when an agent writes prose rather than code.
+
+*** Drafts a Stop hook refused
+:PROPERTIES:
+:CUSTOM_ID: refused-drafts
+:END:
+
+A Claude Code =Stop= hook that blocks does not end the turn: the agent is told why and writes again (since 0.98.1, VENTURE #930).  ~model.refused_drafts~ says what happens to the draft it refused.
+
+| Value | What is sent | For a hook that |
+|-------+--------------+-----------------|
+| ~keep~ (default) | the refused draft, a blank line, and what the agent wrote next, as one message | asks for something more after a good answer: "save your notes" |
+| ~drop~ | only what the agent wrote after the last refusal | checks the answer itself: a citation gate, a style gate |
+
+#+begin_src sh
+clawtilla agent set researcher model.refused_drafts drop
+clawtilla agent restart researcher
+#+end_src
+
+- *Where it applies.*  To the reply itself, so to every place the reply goes: the clawtilla room, a Matrix room, the answer handed to an agent that asked, and a task's inferred result.  It is rendered as libreclaw's ~ai.claude.refused_drafts~, and only when it is ~drop~.
+- *What a client shows meanwhile.*  Prose is never shown while it is being written: a client draws the turn as running, and prose becomes a step only when a tool call or reasoning follows it.  With ~drop~ a refused draft does not become a step either.  With ~keep~ it does, when the agent goes on to call a tool.  What the agent said before a tool call was already shown when the call began, before any hook ran, and stays as a step.
+- *A hook that never accepts.*  Claude Code ends the turn itself after a number of refusals in a row (nine, unless =CLAUDE_CODE_STOP_HOOK_BLOCK_CAP= says otherwise).  With ~drop~ nothing was accepted, so *nothing is sent*, to a person or to an agent that asked; the agent's log says =stop-hook-block-cap=.  With ~keep~ every draft is in the reply.
+- *claude-tmux cannot do it.*  It takes the turn to be over at Claude's first stop, so it answers with the first draft even when your hook refused it, and the corrected one is never read.  Neither value changes that: use ~claude-code~ for an agent whose replies a =Stop= hook checks.
+- *The other CLIs* ignore the key.  ~drop~ on an agent whose own provider is not ~claude-code~ is a warning when the fleet loads, and the settings page says it beside the choice.  A ~claude-code~ entry in ~model.fallbacks~ does honour it.
+
+Tested by =/model-catalog/refused-drafts-*= and =/choices/refused-drafts=, and in libreclaw by =/session/refused-draft/*= and =/reply-parts/refused-drafts-*=.
 
 *** Limit failover: where the conversation goes when the backend refuses
 

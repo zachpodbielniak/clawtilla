@@ -5175,6 +5175,30 @@ warn_about_selinux_levels(ClawtConfig *self)
 }
 
 /*
+ * model.refused_drafts: drop on a CLI that cannot drop one.  A warning:
+ * the agent works, but somebody who set it expects their Stop hook to
+ * decide what is sent, and there it does not.
+ */
+static void
+warn_about_refused_drafts(ClawtConfig *self)
+{
+    guint i;
+
+    for (i = 0; i < self->agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(self->agents, i);
+        const gchar *notice = clawt_refused_drafts_notice(
+            (ClawtRefusedDrafts)clawt_agent_config_get_enum(
+                agent, "model.refused_drafts"),
+            clawt_agent_config_get_string(agent, "model.provider"));
+
+        if (notice != NULL)
+            g_ptr_array_add(self->warnings, g_strdup_printf(
+                "agent '%s': model.refused_drafts is drop. %s",
+                clawt_agent_config_get_id(agent), notice));
+    }
+}
+
+/*
  * A mount or a confine_paths entry that would show daemon.sock, every
  * agent socket, or a desktop VNC password inside a box.  Said at load,
  * the same sentences clawt_config_validate() returns and team.list
@@ -5280,6 +5304,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
      * reload_integrations() has built the instance list.
      */
     warn_about_socket_mounts(self);
+    warn_about_refused_drafts(self);
     reload_routines(self);
     reload_triggers(self);
     warn_about_triggers(self);

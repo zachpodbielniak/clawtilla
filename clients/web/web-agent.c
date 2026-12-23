@@ -632,6 +632,23 @@ control_for(ClawtWebApp *app, const gchar *agent_id, const ClawtSchemaEntry *ent
             (const gchar *const *)ids, (const gchar *const *)names, value));
     }
 
+    /* What a refused draft does to the reply, likewise. */
+    if (g_strcmp0(key, "model.refused_drafts") == 0) {
+        guint n = clawt_refused_drafts_count();
+        g_autofree const gchar **ids = g_new0(const gchar *, n + 1);
+        g_autofree const gchar **names = g_new0(const gchar *, n + 1);
+        guint i;
+
+        for (i = 0; i < n; i++) {
+            ids[i] = clawt_refused_drafts_nick((ClawtRefusedDrafts)i);
+            names[i] = clawt_refused_drafts_label((ClawtRefusedDrafts)i);
+        }
+
+        return HTMX_ELEMENT(clawt_web_select_field(
+            clawt_refused_drafts_title(), field_name,
+            (const gchar *const *)ids, (const gchar *const *)names, value));
+    }
+
     /* Where those summaries go, likewise. */
     if (g_strcmp0(key, "crosstalk_summary_to") == 0) {
         guint n = clawt_crosstalk_summary_to_count();
@@ -1611,6 +1628,25 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
                     clawt_web_add(group_body, clawt_web_text(
                         clawt_model_catalog_acp_command_hint(),
                         "small muted"));
+
+                /*
+                 * What the choice does to the reply, and why it does
+                 * nothing on this agent's CLI when it does not.
+                 */
+                if (g_strcmp0(key, "model.refused_drafts") == 0) {
+                    ClawtRefusedDrafts refused =
+                        clawt_refused_drafts_from_nick(value);
+                    const gchar *notice = clawt_refused_drafts_notice(
+                        refused, clawt_web_member(agent, "provider", NULL));
+
+                    clawt_web_add(group_body, clawt_web_text(
+                        clawt_refused_drafts_explanation(refused),
+                        "small muted"));
+
+                    if (notice != NULL)
+                        clawt_web_add(group_body,
+                                      clawt_web_notice(notice, "bad"));
+                }
 
                 /*
                  * What crosstalk_summary's current choice does, in

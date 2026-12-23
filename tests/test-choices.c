@@ -184,6 +184,52 @@ test_efforts_match_the_schema(void)
 	g_assert_null(clawt_effort_nth(clawt_effort_count()));
 }
 
+/*
+ * model.refused_drafts: the values are the enumeration's, the default is
+ * the schema's, and a CLI that cannot drop a draft says so -- for drop
+ * only, since keep promises nothing there.
+ */
+static void
+test_refused_drafts(void)
+{
+	const ClawtSchemaEntry *entry =
+		clawt_config_schema_lookup("agents.model.refused_drafts");
+	GEnumClass *klass = g_type_class_ref(CLAWT_TYPE_REFUSED_DRAFTS);
+	guint i;
+
+	g_assert_nonnull(entry);
+	g_assert_cmpstr(entry->default_value, ==, "keep");
+	g_assert_cmpuint(clawt_refused_drafts_count(), ==, klass->n_values);
+
+	for (i = 0; i < clawt_refused_drafts_count(); i++) {
+		ClawtRefusedDrafts setting = (ClawtRefusedDrafts)i;
+		const gchar *nick = clawt_refused_drafts_nick(setting);
+
+		g_assert_cmpstr(nick, ==, klass->values[i].value_nick);
+		g_assert_cmpint(clawt_refused_drafts_from_nick(nick), ==, setting);
+		g_assert_cmpstr(clawt_refused_drafts_label(setting), !=, "");
+		g_assert_cmpstr(clawt_refused_drafts_explanation(setting), !=, "");
+	}
+
+	g_assert_cmpint(clawt_refused_drafts_from_nick(NULL), ==,
+	                CLAWT_REFUSED_DRAFTS_KEEP);
+	g_assert_cmpint(clawt_refused_drafts_from_nick("bogus"), ==,
+	                CLAWT_REFUSED_DRAFTS_KEEP);
+
+	g_assert_null(clawt_refused_drafts_notice(CLAWT_REFUSED_DRAFTS_KEEP,
+	                                          "claude-tmux"));
+	g_assert_null(clawt_refused_drafts_notice(CLAWT_REFUSED_DRAFTS_DROP,
+	                                          "claude-code"));
+	g_assert_null(clawt_refused_drafts_notice(CLAWT_REFUSED_DRAFTS_DROP,
+	                                          "claude"));
+	g_assert_nonnull(strstr(clawt_refused_drafts_notice(
+		CLAWT_REFUSED_DRAFTS_DROP, "claude-tmux"), "first draft"));
+	g_assert_nonnull(strstr(clawt_refused_drafts_notice(
+		CLAWT_REFUSED_DRAFTS_DROP, "codex-cli"), "does nothing"));
+
+	g_type_class_unref(klass);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -196,6 +242,7 @@ main(int argc, char **argv)
 	g_test_add_func("/choices/resolutions-parse", test_resolutions_parse);
 	g_test_add_func("/choices/efforts-match-the-schema",
 	                test_efforts_match_the_schema);
+	g_test_add_func("/choices/refused-drafts", test_refused_drafts);
 
 	return g_test_run();
 }

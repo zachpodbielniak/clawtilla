@@ -1231,6 +1231,16 @@ clawt_lrg_agent_form(JsonObject *settings)
         } else if (g_strcmp0(key, "model.command") == 0) {
             field->label = g_strdup(clawt_model_catalog_acp_command_label());
             field->hint = g_strdup(clawt_model_catalog_acp_command_hint());
+        } else if (g_strcmp0(key, "model.refused_drafts") == 0) {
+            ClawtRefusedDrafts refused = clawt_refused_drafts_from_nick(
+                string_or(settings, key, NULL));
+            const gchar *notice = clawt_refused_drafts_notice(
+                refused, string_or(settings, "model.provider", NULL));
+
+            /* What the choice does, or why it does nothing on this CLI. */
+            field->label = g_strdup(clawt_refused_drafts_title());
+            field->hint = g_strdup(notice != NULL
+                ? notice : clawt_refused_drafts_explanation(refused));
         } else if (g_strcmp0(key, "crosstalk_summary") == 0) {
             const gchar *current = string_or(settings, key, "");
 

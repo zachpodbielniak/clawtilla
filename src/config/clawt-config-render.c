@@ -1620,11 +1620,32 @@ render_agent(ClawtConfig       *config,
      * condition that writes the file.  background_wait_ms above stays as
      * the safety net for whatever still leaves work open.
      */
-    if (clawt_workspace_agent_needs_claude_settings(agent) && state_dir != NULL) {
-        g_autofree gchar *settings = clawt_workspace_claude_settings_path(state_dir);
+    {
+        gboolean settings_wanted =
+            clawt_workspace_agent_needs_claude_settings(agent) &&
+            state_dir != NULL;
+        ClawtRefusedDrafts refused = (ClawtRefusedDrafts)
+            clawt_agent_config_get_enum(agent, "model.refused_drafts");
 
-        g_string_append(out, "  claude:\n");
-        append_key_value(out, 4, "settings_path", settings);
+        /* One `claude:` for both: YAML keeps only the last of two. */
+        if (settings_wanted || refused != CLAWT_REFUSED_DRAFTS_KEEP)
+            g_string_append(out, "  claude:\n");
+
+        if (settings_wanted) {
+            g_autofree gchar *settings =
+                clawt_workspace_claude_settings_path(state_dir);
+
+            append_key_value(out, 4, "settings_path", settings);
+        }
+
+        /*
+         * Whatever the provider is, since a fallback may be claude-code.
+         * Left out for the default, so an agent that never asked renders
+         * exactly what it did before (VENTURE #930).
+         */
+        if (refused != CLAWT_REFUSED_DRAFTS_KEEP)
+            append_key_value(out, 4, "refused_drafts",
+                             clawt_refused_drafts_nick(refused));
     }
     g_string_append(out, "\n");
 

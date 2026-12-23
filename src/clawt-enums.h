@@ -186,6 +186,23 @@ typedef enum {
 } ClawtSteerPolicy;
 
 /**
+ * ClawtRefusedDrafts:
+ * @CLAWT_REFUSED_DRAFTS_KEEP: the refused draft stays in the reply, with
+ *   what the agent wrote after it -- the default
+ * @CLAWT_REFUSED_DRAFTS_DROP: the reply is only what the agent wrote
+ *   after the last refusal
+ *
+ * What an agent does with a draft a blocking `Stop` hook refused
+ * (`model.refused_drafts`).
+ *
+ * Since: 0.98.1
+ */
+typedef enum {
+    CLAWT_REFUSED_DRAFTS_KEEP = 0,
+    CLAWT_REFUSED_DRAFTS_DROP
+} ClawtRefusedDrafts;
+
+/**
  * ClawtCrosstalkSummary:
  * @CLAWT_CROSSTALK_SUMMARY_CHIEF: only the chief of staff's conversation
  *   with you is told -- the fleet default
@@ -1635,6 +1652,7 @@ GType clawt_runtime_type_get_type(void) G_GNUC_CONST;
 GType clawt_runtime_confine_get_type(void) G_GNUC_CONST;
 GType clawt_runtime_network_get_type(void) G_GNUC_CONST;
 GType clawt_steer_policy_get_type(void) G_GNUC_CONST;
+GType clawt_refused_drafts_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_summary_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_summary_to_get_type(void) G_GNUC_CONST;
 GType clawt_tools_listing_get_type(void) G_GNUC_CONST;
@@ -1702,6 +1720,7 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_RUNTIME_NETWORK  (clawt_runtime_network_get_type())
 #define CLAWT_TYPE_NET_ADDRESS_CLASS (clawt_net_address_class_get_type())
 #define CLAWT_TYPE_STEER_POLICY     (clawt_steer_policy_get_type())
+#define CLAWT_TYPE_REFUSED_DRAFTS   (clawt_refused_drafts_get_type())
 #define CLAWT_TYPE_CROSSTALK_SUMMARY (clawt_crosstalk_summary_get_type())
 #define CLAWT_TYPE_CROSSTALK_SUMMARY_TO (clawt_crosstalk_summary_to_get_type())
 #define CLAWT_TYPE_TOOLS_LISTING (clawt_tools_listing_get_type())

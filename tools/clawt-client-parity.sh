@@ -529,6 +529,9 @@ declare -A AFFORDANCES=(
     #
     ["steered messages"]="clawt_message_steered_label|clawt_message_steered_label|clawt_message_steered_label"
     ["explain an agent's steer level"]="clawt_steer_policy_explanation|clawt_steer_policy_explanation|clawt_steer_policy_explanation"
+    # What a draft a Stop hook refused does to the reply
+    # (model.refused_drafts), and why it does nothing on another CLI.
+    ["drafts a Stop hook refused"]="clawt_refused_drafts_notice|clawt_refused_drafts_notice|clawt_refused_drafts_notice"
     #
     # Cross-talk summaries (orchestration.crosstalk_summary): the
     # daemon's note of an agent-to-agent exchange is drawn as one, with
