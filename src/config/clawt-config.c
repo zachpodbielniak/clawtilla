@@ -8690,8 +8690,27 @@ clawt_integration_config_get_shadow_reason(ClawtIntegrationConfig *self)
 }
 
 /*
+ * A key with nothing after it is not a value.  A form that posted back an
+ * empty box had `url: ''` written beside a server's command, and its
+ * presence alone made it a remote server at no address.
+ */
+static gboolean
+node_is_blank(YamlNode *node)
+{
+    const gchar *text;
+
+    if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SCALAR)
+        return FALSE;
+
+    text = yaml_node_get_string(node);
+
+    return text != NULL && *text == '\0';
+}
+
+/*
  * Where a key is read from, in order: the agent's own override, then the
- * instance, then nothing.
+ * instance, then nothing.  A blank one is not there, so an override left
+ * blank is the instance's value and not the schema's.
  *
  * The schema fallback is applied by the callers rather than here, because
  * only they know what type to turn the default string into.
@@ -8709,11 +8728,13 @@ integration_node_for(ClawtIntegrationConfig *self,
 
         node = node_at_path(self->node, path, FALSE);
 
-        if (node != NULL)
+        if (node != NULL && !node_is_blank(node))
             return node;
     }
 
-    return node_at_path(self->node, key, FALSE);
+    node = node_at_path(self->node, key, FALSE);
+
+    return node_is_blank(node) ? NULL : node;
 }
 
 /*
@@ -8741,14 +8762,8 @@ clawt_integration_config_get_string(ClawtIntegrationConfig *self,
 
     node = integration_node_for(self, agent_id, key);
 
-    /*
-     * A key with nothing after it is not a value.  A form that posted
-     * back an empty box had `url: ''` written beside a server's command,
-     * and its presence alone made it a remote server at no address.
-     */
     if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR &&
-        yaml_node_get_string(node) != NULL &&
-        *yaml_node_get_string(node) != '\0')
+        yaml_node_get_string(node) != NULL)
         return yaml_node_get_string(node);
 
     {

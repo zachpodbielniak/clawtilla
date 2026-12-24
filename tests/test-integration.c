@@ -618,6 +618,9 @@ test_a_blank_value_is_not_set(void)
         "    scope: all\n"
         "    command: npx\n"
         "    url: ''\n"
+        "    per_agent:\n"
+        "      researcher:\n"
+        "        command: ''\n"
         "agents:\n"
         "  - id: researcher\n"
         "    integrations:\n"
@@ -628,6 +631,13 @@ test_a_blank_value_is_not_set(void)
     instance = clawt_config_get_integration(fixture.config, "tools");
     g_assert_null(clawt_integration_config_get_string(instance, NULL, "url"));
     g_assert_cmpstr(clawt_integration_config_get_string(instance, NULL,
+                                                        "command"),
+                    ==, "npx");
+    g_assert_false(clawt_integration_config_has_key(instance, NULL, "url"));
+
+    /* an override left blank is the instance's value, not the schema's */
+    g_assert_cmpstr(clawt_integration_config_get_string(instance,
+                                                        "researcher",
                                                         "command"),
                     ==, "npx");
 
