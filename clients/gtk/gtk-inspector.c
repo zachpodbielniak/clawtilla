@@ -18,8 +18,6 @@
 #include "clawt-window-private.h"
 #include "clawt-gtk-face.h"
 
-static gboolean     apply_schema_rows(ClawtWindow *self);
-static gboolean     apply_computer_limits(ClawtWindow *self);
 static const gchar *use_row_value(ClawtWindow *self);
 
 /* ── Inspector ───────────────────────────────────────────────────── */
@@ -169,20 +167,16 @@ on_rehearse_agent(GtkButton *button, gpointer user_data)
 }
 
 /*
- * Sends one setting, and reports it if the daemon refuses.
+ * Sends one of @agent_id's settings, and reports it if the daemon
+ * refuses.  The agent is always named by the caller: "the selected one"
+ * is a different agent by the second of two requests.
  *
  * Returns: %TRUE if it was accepted
  */
 gboolean
-clawt_gtk_apply_setting(ClawtWindow *self, const gchar *key, const gchar *value)
-{
-    return clawt_gtk_apply_setting_for(self, self->selected_agent, key, value);
-}
-
-/* The same, for a named agent -- the sidebar menu's Team submenu. */
-gboolean
 clawt_gtk_apply_setting_for(ClawtWindow *self, const gchar *agent_id,
-                            const gchar *key, const gchar *value)
+                            const gchar *key, const gchar *value,
+                            gboolean *restart_required)
 {
     g_autoptr(JsonNode) reply = NULL;
 
@@ -200,12 +194,12 @@ clawt_gtk_apply_setting_for(ClawtWindow *self, const gchar *agent_id,
     /*
      * An AI CLI lists its tools once, when its session starts, so a
      * permission changed under a running agent reaches its files and not
-     * its session. Remembered rather than toasted here, because a save
+     * its session. Handed back rather than toasted here, because a save
      * applies a dozen settings and a dozen toasts is not an answer.
      */
-    if (clawt_json_boolean(clawt_payload_of(reply), "restart_required",
-                           FALSE))
-        self->settings_need_restart = TRUE;
+    if (restart_required != NULL)
+        *restart_required = clawt_json_boolean(clawt_payload_of(reply),
+                                               "restart_required", FALSE);
 
     return TRUE;
 }
@@ -773,16 +767,661 @@ clawt_gtk_inspector_sync_failover(ClawtWindow *self, JsonObject *agent)
                            clawt_json_string(agent, "failover_message", ""));
 }
 
+/*
+ * One row built from a schema entry, and the key it writes.
+ */
+typedef struct {
+    GtkWidget       *row;
+    gchar           *key;
+    ClawtSchemaType  type;
+    GStrv            choices;               /* for an enum */
+} SchemaRow;
+
+void
+clawt_gtk_schema_row_free(gpointer data)
+{
+    SchemaRow *row = data;
+
+    g_free(row->key);
+    g_strfreev(row->choices);
+    g_free(row);
+}
+
+/* ── Saving ──────────────────────────────────────────────────────── */
+
+/* Where in a save a setting goes; see on_save_agent(). */
+typedef enum {
+    SETTING_BEFORE_MODEL,
+    SETTING_BACKEND,    /* model.*, checked together: see save_backend() */
+    SETTING_AFTER_MODEL
+} SettingStage;
+
+typedef enum {
+    SETTING_PLAIN   = 0,
+    SETTING_MACHINE = 1 << 0,   /* the machine's own: skipped on a shared one */
+    SETTING_INHERIT = 1 << 1    /* empty, or the fleet's, until moved here */
+} SettingFlags;
+
+typedef struct {
+    SettingStage  stage;
+    SettingFlags  flags;
+    gchar        *key;
+    gchar        *value;
+} Setting;
+
+static void
+setting_free(gpointer data)
+{
+    Setting *setting = data;
+
+    g_free(setting->key);
+    g_free(setting->value);
+    g_free(setting);
+}
+
+static void
+add_setting(GPtrArray *settings, SettingStage stage, SettingFlags flags,
+            const gchar *key, const gchar *value)
+{
+    Setting *setting;
+
+    if (value == NULL)
+        return;
+
+    setting = g_new0(Setting, 1);
+    setting->stage = stage;
+    setting->flags = flags;
+    setting->key = g_strdup(key);
+    setting->value = g_strdup(value);
+    g_ptr_array_add(settings, setting);
+}
+
+static void
+add_text(GPtrArray *settings, SettingStage stage, SettingFlags flags,
+         const gchar *key, GtkWidget *row)
+{
+    if (row != NULL)
+        add_setting(settings, stage, flags, key,
+                    gtk_editable_get_text(GTK_EDITABLE(row)));
+}
+
+/* An empty field here means "leave it", not "clear it". */
+static void
+add_filled_text(GPtrArray *settings, const gchar *key, const gchar *value)
+{
+    if (value != NULL && *value != '\0')
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_MACHINE, key,
+                    value);
+}
+
+/* A limit or a wake command: trimmed, and empty takes it off. */
+static void
+add_trimmed_text(GPtrArray *settings, const gchar *key, GtkWidget *row)
+{
+    g_autofree gchar *text = NULL;
+
+    if (row == NULL)
+        return;
+
+    text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(row))));
+    add_setting(settings, SETTING_AFTER_MODEL,
+                SETTING_MACHINE | SETTING_INHERIT, key, text);
+}
+
+static void
+add_switch(GPtrArray *settings, SettingFlags flags, const gchar *key,
+           GtkWidget *row)
+{
+    if (row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, flags, key,
+                    adw_switch_row_get_active(ADW_SWITCH_ROW(row))
+                        ? "true" : "false");
+}
+
+static void
+add_schema_settings(ClawtWindow *self, GPtrArray *settings)
+{
+    guint i;
+
+    for (i = 0; i < self->schema_rows->len; i++) {
+        SchemaRow *record = g_ptr_array_index(self->schema_rows, i);
+        const gchar *value = NULL;
+
+        switch (record->type) {
+        case CLAWT_SCHEMA_BOOLEAN:
+            value = adw_switch_row_get_active(ADW_SWITCH_ROW(record->row))
+                ? "true" : "false";
+            break;
+
+        case CLAWT_SCHEMA_ENUM: {
+            guint selected =
+                adw_combo_row_get_selected(ADW_COMBO_ROW(record->row));
+
+            if (record->choices != NULL &&
+                selected < g_strv_length(record->choices))
+                value = record->choices[selected];
+            break;
+        }
+
+        default:
+            value = gtk_editable_get_text(GTK_EDITABLE(record->row));
+            break;
+        }
+
+        add_setting(settings, SETTING_BEFORE_MODEL, SETTING_PLAIN,
+                    record->key, value);
+    }
+}
+
+/*
+ * Every setting the page's rows hold right now, in the order a save
+ * sends them.
+ *
+ * One reader for both halves of "was it changed": what the page was
+ * drawn with is this list taken as it was drawn, and what a save would
+ * write is this list taken when Save is pressed.  Each row used to keep
+ * its own idea of what it had shown, or none -- the ones with none were
+ * written on every save, which pinned the fleet's values onto the agent,
+ * and the others were not told that a save had gone through.
+ *
+ * Copies throughout, because a save's requests iterate the main loop
+ * and a rebuild in there frees the rows.
+ */
+static GPtrArray *
+collect_settings(ClawtWindow *self)
+{
+    static const gchar *const restarts[] = { "never", "on-failure",
+                                             "always" };
+    static const gchar *const roles[] = { "member", "lead" };
+    GPtrArray *settings = g_ptr_array_new_with_free_func(setting_free);
+
+    add_schema_settings(self, settings);
+    add_text(settings, SETTING_BEFORE_MODEL, SETTING_PLAIN, "name",
+             self->name_row);
+    add_text(settings, SETTING_BEFORE_MODEL, SETTING_PLAIN, "description",
+             self->description_row);
+    add_text(settings, SETTING_BEFORE_MODEL, SETTING_PLAIN, "skills",
+             self->skills_row);
+    add_text(settings, SETTING_BEFORE_MODEL, SETTING_PLAIN, "policy.rules",
+             self->policy_row);
+
+    /* ── The backend ── */
+    if (self->account_row != NULL && self->account_ids != NULL) {
+        guint chosen = adw_combo_row_get_selected(
+            ADW_COMBO_ROW(self->account_row));
+
+        if (chosen < self->account_ids->len)
+            add_setting(settings, SETTING_BACKEND, SETTING_PLAIN,
+                        "model.account",
+                        g_ptr_array_index(self->account_ids, chosen));
+    }
+
+    {
+        g_autofree gchar *model =
+            clawt_gtk_chooser_model(&self->inspector_models);
+
+        add_setting(settings, SETTING_BACKEND, SETTING_PLAIN,
+                    "model.provider",
+                    clawt_gtk_chooser_provider_id(&self->inspector_models));
+        add_setting(settings, SETTING_BACKEND, SETTING_PLAIN, "model.model",
+                    model);
+    }
+
+    add_text(settings, SETTING_BACKEND, SETTING_PLAIN, "model.command",
+             self->acp_command_row);
+
+    if (self->refused_drafts_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                    "model.refused_drafts",
+                    clawt_refused_drafts_nick((ClawtRefusedDrafts)
+                        adw_combo_row_get_selected(
+                            ADW_COMBO_ROW(self->refused_drafts_row))));
+
+    /* A value, not an index: "" is the model's own default (0.51.3). */
+    add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN, "model.effort",
+                clawt_gtk_value_row_get(self->effort_row));
+
+    if (self->review_by_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                    "review_by",
+                    clawt_gtk_value_row_get(self->review_by_row));
+
+    /* ── The computer: the shared machine first ── */
+    add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN, "computer.use",
+                use_row_value(self));
+
+    if (self->computer_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_MACHINE,
+                    "computer.type",
+                    clawt_gtk_computer_type_nick_at(
+                        adw_combo_row_get_selected(
+                            ADW_COMBO_ROW(self->computer_row))));
+
+    if (self->display_backend_row != NULL) {
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_MACHINE,
+                    "computer.display.backend",
+                    clawt_gtk_value_row_get(self->display_backend_row));
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_MACHINE,
+                    "computer.display.resolution",
+                    clawt_gtk_value_row_get(self->display_resolution_row));
+    }
+
+    if (self->vm_cpus_row != NULL) {
+        g_autofree gchar *image =
+            clawt_gtk_disk_chooser_value(&self->inspector_disk);
+
+        add_filled_text(settings, "computer.vm.image", image);
+        add_filled_text(settings, "computer.vm.cpus",
+                        gtk_editable_get_text(
+                            GTK_EDITABLE(self->vm_cpus_row)));
+        add_filled_text(settings, "computer.vm.memory_mb",
+                        gtk_editable_get_text(
+                            GTK_EDITABLE(self->vm_memory_row)));
+        add_filled_text(settings, "computer.vm.disk_gb",
+                        gtk_editable_get_text(
+                            GTK_EDITABLE(self->vm_disk_row)));
+
+        /*
+         * Read out of the model rather than from a fixed table, because
+         * the list is built per agent: one whose size is not among the
+         * common ones has it added, so saving cannot silently replace
+         * it with the first entry.
+         */
+        if (self->vm_resolution_row != NULL)
+            add_filled_text(settings, "computer.vm.resolution",
+                            clawt_gtk_value_row_get(self->vm_resolution_row));
+
+        add_filled_text(settings, "computer.vm.ssh_host",
+                        gtk_editable_get_text(
+                            GTK_EDITABLE(self->vm_ssh_host_row)));
+        add_switch(settings, SETTING_MACHINE, "computer.desktop.enabled",
+                   self->vm_desktop_row);
+        add_switch(settings, SETTING_MACHINE, "computer.desktop.allow_input",
+                   self->vm_desktop_input_row);
+    }
+
+    if (self->inspector_image.row != NULL) {
+        g_autofree gchar *image =
+            clawt_gtk_image_chooser_value(&self->inspector_image);
+
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_MACHINE,
+                    "computer.container.image", image);
+    }
+
+    /*
+     * The start choice, the podman limits and the wake command.  A limit
+     * reaches a running machine in place (podman update); the other two
+     * are read the next time they are needed.
+     */
+    if (self->computer_start_row != NULL) {
+        guint selected = adw_combo_row_get_selected(
+            ADW_COMBO_ROW(self->computer_start_row));
+
+        if (selected < clawt_computer_start_count())
+            add_setting(settings, SETTING_AFTER_MODEL,
+                        SETTING_MACHINE | SETTING_INHERIT, "computer.start",
+                        clawt_computer_start_nth_nick(selected));
+    }
+
+    add_trimmed_text(settings, "computer.container.cpus",
+                     self->container_cpus_row);
+    add_trimmed_text(settings, "computer.container.cpu_weight",
+                     self->container_cpu_weight_row);
+    add_trimmed_text(settings, "computer.container.cpuset",
+                     self->container_cpuset_row);
+    add_trimmed_text(settings, "computer.container.pids_limit",
+                     self->container_pids_row);
+    add_trimmed_text(settings, "computer.container.memory",
+                     self->container_memory_row);
+    add_trimmed_text(settings, "computer.container.memory_swap",
+                     self->container_swap_row);
+    /* One command line; the daemon splits it and refuses shell syntax. */
+    add_trimmed_text(settings, "computer.ssh.wake_command",
+                     self->ssh_wake_row);
+
+    /* ── The process ── */
+    add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                "runtime.restart",
+                restarts[MIN(adw_combo_row_get_selected(
+                                 ADW_COMBO_ROW(self->restart_row)), 2)]);
+    add_switch(settings, SETTING_PLAIN, "runtime.autostart",
+               self->autostart_row);
+
+    /*
+     * The network rides with the sandbox, and the daemon refuses either
+     * one that would leave a gated network without a box -- so the order
+     * matters: opening the network goes first, before the sandbox it
+     * depended on is turned off; gating it goes after the sandbox is on.
+     */
+    {
+        const gchar *network = network_row_value(self);
+        gboolean network_first = g_strcmp0(network, "open") == 0;
+
+        if (network_first)
+            add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                        "runtime.network", network);
+
+        if (self->confine_row != NULL)
+            add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                        "runtime.confine",
+                        adw_switch_row_get_active(
+                            ADW_SWITCH_ROW(self->confine_row))
+                            ? "bwrap" : "none");
+
+        if (!network_first)
+            add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                        "runtime.network", network);
+    }
+
+    add_switch(settings, SETTING_PLAIN, "computer.confine_tools",
+               self->confine_tools_row);
+
+    /* ── Who it is among the others ── */
+    if (self->team_row != NULL && self->team_ids != NULL) {
+        guint chosen = adw_combo_row_get_selected(
+            ADW_COMBO_ROW(self->team_row));
+
+        /* "" is "No team", and is written: that is how it leaves one. */
+        if (chosen < g_strv_length(self->team_ids))
+            add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN, "team",
+                        self->team_ids[chosen]);
+    }
+
+    if (self->steer_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN, "steer",
+                    clawt_steer_policy_nick((ClawtSteerPolicy)
+                        adw_combo_row_get_selected(
+                            ADW_COMBO_ROW(self->steer_row))));
+
+    if (self->crosstalk_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                    "crosstalk_summary",
+                    clawt_crosstalk_summary_nick((ClawtCrosstalkSummary)
+                        adw_combo_row_get_selected(
+                            ADW_COMBO_ROW(self->crosstalk_row))));
+
+    if (self->crosstalk_to_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN,
+                    "crosstalk_summary_to",
+                    clawt_crosstalk_summary_to_nick((ClawtCrosstalkSummaryTo)
+                        adw_combo_row_get_selected(
+                            ADW_COMBO_ROW(self->crosstalk_to_row))));
+
+    if (self->team_role_row != NULL)
+        add_setting(settings, SETTING_AFTER_MODEL, SETTING_PLAIN, "team_role",
+                    roles[MIN(adw_combo_row_get_selected(
+                                  ADW_COMBO_ROW(self->team_role_row)), 1)]);
+
+    add_switch(settings, SETTING_PLAIN, "chief_of_staff", self->chief_row);
+    add_switch(settings, SETTING_PLAIN, "tools.manage_fleet",
+               self->manage_fleet_row);
+
+    return settings;
+}
+
+static const gchar *
+setting_value(GPtrArray *settings, const gchar *key)
+{
+    guint i;
+
+    for (i = 0; i < settings->len; i++) {
+        Setting *setting = g_ptr_array_index(settings, i);
+
+        if (g_strcmp0(setting->key, key) == 0)
+            return setting->value;
+    }
+
+    return NULL;
+}
+
+/*
+ * One drawing of the Agent page: whose it is, and what each setting
+ * holds on the daemon as far as this page knows -- what it was drawn
+ * with, then what a save wrote.
+ *
+ * Shared by the window and any save still running over it, so a save
+ * whose page has been replaced finishes on the agent it was pressed for
+ * and updates its own page, not the new one.
+ */
+struct _InspectorPage {
+    gint        refs;
+    gchar      *agent;
+    GHashTable *saved;      /* key -> value */
+    gchar      *provider;   /* the backend agent.show gave, for putting */
+    gchar      *account;    /* one back; the rows may show it otherwise */
+    gchar      *model;
+    gchar      *fallbacks;  /* NULL: could not be read, so never written */
+};
+
+static InspectorPage *
+page_ref(InspectorPage *page)
+{
+    page->refs++;
+
+    return page;
+}
+
+void
+clawt_gtk_inspector_page_unref(gpointer data)
+{
+    InspectorPage *page = data;
+
+    if (page == NULL || --page->refs > 0)
+        return;
+
+    g_free(page->agent);
+    g_hash_table_unref(page->saved);
+    g_free(page->provider);
+    g_free(page->account);
+    g_free(page->model);
+    g_free(page->fallbacks);
+    g_free(page);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(InspectorPage, clawt_gtk_inspector_page_unref)
+
+/* The rows of a drawn page are what the agent has; notes each of them. */
+static void
+page_note_drawn(InspectorPage *page, GPtrArray *settings)
+{
+    const gchar *use = setting_value(settings, "computer.use");
+    gboolean shared = use != NULL && *use != '\0';
+    guint i;
+
+    for (i = 0; i < settings->len; i++) {
+        Setting *setting = g_ptr_array_index(settings, i);
+
+        /*
+         * On a shared machine these rows show the machine's settings, not
+         * the agent's.  Left out, so taking the agent off it writes them
+         * -- except the ones that only ever say "follow the default".
+         */
+        if (shared && (setting->flags & SETTING_MACHINE) &&
+            !(setting->flags & SETTING_INHERIT))
+            continue;
+
+        g_hash_table_insert(page->saved, g_strdup(setting->key),
+                            g_strdup(setting->value));
+    }
+}
+
+static InspectorPage *
+page_new(const gchar *agent)
+{
+    InspectorPage *page = g_new0(InspectorPage, 1);
+
+    page->refs = 1;
+    page->agent = g_strdup(agent);
+    page->saved = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        g_free);
+
+    return page;
+}
+
+static gboolean
+page_differs(InspectorPage *page, const gchar *key, const gchar *value)
+{
+    const gchar *saved = g_hash_table_lookup(page->saved, key);
+
+    return value != NULL && (saved == NULL || strcmp(saved, value) != 0);
+}
+
+static void
+keep_text(gchar **slot, const gchar *value)
+{
+    g_free(*slot);
+    *slot = g_strdup(value);
+}
+
+/*
+ * One save in progress.  Everything it needs is its own: the requests
+ * iterate the main loop, and somebody may choose another agent -- and
+ * save that one -- before this is done.
+ */
+typedef struct {
+    ClawtWindow   *window;
+    ClawtClient   *client;      /* the daemon the page came from */
+    InspectorPage *page;
+    gboolean       restart;     /* a write needs the agent restarted */
+} Save;
+
+static void
+forget_machine(InspectorPage *page, GPtrArray *settings)
+{
+    guint i;
+
+    for (i = 0; i < settings->len; i++) {
+        Setting *setting = g_ptr_array_index(settings, i);
+
+        if ((setting->flags & SETTING_MACHINE) &&
+            !(setting->flags & SETTING_INHERIT))
+            g_hash_table_remove(page->saved, setting->key);
+    }
+}
+
+/* Sends one setting to the save's own agent, and notes that it holds. */
+static gboolean
+save_send(Save *save, const gchar *key, const gchar *value)
+{
+    InspectorPage *page = save->page;
+    gboolean restart = FALSE;
+
+    /*
+     * An agent id means nothing without its daemon: after a switch, the
+     * same id is somebody else's agent.
+     */
+    if (save->window->client != save->client)
+        return FALSE;
+
+    if (!clawt_gtk_apply_setting_for(save->window, page->agent, key, value,
+                                     &restart))
+        return FALSE;
+
+    save->restart |= restart;
+    g_hash_table_insert(page->saved, g_strdup(key), g_strdup(value));
+
+    if (strcmp(key, "model.provider") == 0)
+        keep_text(&page->provider, value);
+    else if (strcmp(key, "model.account") == 0)
+        keep_text(&page->account, value);
+    else if (strcmp(key, "model.model") == 0)
+        keep_text(&page->model, value);
+    else if (strcmp(key, "model.fallbacks") == 0)
+        keep_text(&page->fallbacks, value);
+
+    return TRUE;
+}
+
+/* The settings of one stage that are not what the agent already has. */
+static gboolean
+save_stage(Save *save, GPtrArray *settings, SettingStage stage)
+{
+    gboolean ok = TRUE;
+    guint i;
+
+    for (i = 0; i < settings->len; i++) {
+        Setting *setting = g_ptr_array_index(settings, i);
+
+        if (setting->stage != stage ||
+            !page_differs(save->page, setting->key, setting->value))
+            continue;
+
+        /*
+         * Nothing else under computer.* while there is a shared machine:
+         * those keys are the machine's, kept under computers:, and the
+         * daemon refuses to write them onto an agent that uses it.
+         */
+        if (setting->flags & SETTING_MACHINE) {
+            const gchar *use = setting_value(settings, "computer.use");
+
+            if (use != NULL && *use != '\0')
+                continue;
+        }
+
+        if (!save_send(save, setting->key, setting->value)) {
+            ok = FALSE;
+            continue;
+        }
+
+        /*
+         * Now on a shared machine: its own settings are unknown again,
+         * so taking it off writes them (page_note_drawn()).
+         */
+        if (strcmp(setting->key, "computer.use") == 0 &&
+            *setting->value != '\0')
+            forget_machine(save->page, settings);
+    }
+
+    return ok;
+}
+
+/*
+ * Memory and memory-plus-swap changed together go in the order podman
+ * accepts them, which depends on what they were.
+ */
+static void
+order_memory_settings(InspectorPage *page, GPtrArray *settings)
+{
+    Setting *memory = NULL;
+    guint at = 0;
+    guint i;
+
+    for (i = 0; i < settings->len; i++) {
+        Setting *setting = g_ptr_array_index(settings, i);
+
+        if (strcmp(setting->key, "computer.container.memory") == 0) {
+            memory = setting;
+            at = i;
+        } else if (memory != NULL &&
+                   strcmp(setting->key,
+                          "computer.container.memory_swap") == 0) {
+            const gchar *had = g_hash_table_lookup(page->saved, memory->key);
+            const gchar *had_swap = g_hash_table_lookup(page->saved,
+                                                        setting->key);
+
+            if (page_differs(page, memory->key, memory->value) &&
+                page_differs(page, setting->key, setting->value) &&
+                clawt_container_limits_swap_first(had, had_swap,
+                                                  memory->value,
+                                                  setting->value)) {
+                settings->pdata[at] = setting;
+                settings->pdata[i] = memory;
+            }
+            return;
+        }
+    }
+}
+
 /* Sends @plan in order, stopping at the first refusal. */
 static gboolean
-apply_model_plan(ClawtWindow *self, GPtrArray *plan)
+save_model_plan(Save *save, GPtrArray *plan)
 {
     guint i;
 
     for (i = 0; i < plan->len; i++) {
         ClawtModelSetting *setting = g_ptr_array_index(plan, i);
 
-        if (!clawt_gtk_apply_setting(self, setting->key, setting->value))
+        if (!save_send(save, setting->key, setting->value))
             return FALSE;
     }
 
@@ -797,36 +1436,113 @@ apply_model_plan(ClawtWindow *self, GPtrArray *plan)
  * then the old backend with it.
  */
 static void
-restore_fallbacks(ClawtWindow *self)
+restore_fallbacks(Save *save, const gchar *fallbacks, const gchar *provider,
+                  const gchar *account, const gchar *model)
 {
     g_autoptr(GPtrArray) keep = NULL;
     g_autoptr(GPtrArray) undo = NULL;
 
-    keep = clawt_model_fallback_restore_plan(self->fallbacks_saved,
-                                             self->inspector_provider,
-                                             self->inspector_account,
-                                             self->inspector_model, FALSE);
+    keep = clawt_model_fallback_restore_plan(fallbacks, provider, account,
+                                             model, FALSE);
 
-    if (apply_model_plan(self, keep)) {
-        clawt_window_toast(self, "The fallback list was not saved; the "
-                                 "agent keeps the list it had.");
+    /* gone to another daemon; on_save_agent() says so */
+    if (save->window->client != save->client)
+        return;
+
+    if (save_model_plan(save, keep)) {
+        clawt_window_toast(save->window,
+                           "The fallback list was not saved; the "
+                           "agent keeps the list it had.");
         return;
     }
 
-    undo = clawt_model_fallback_restore_plan(self->fallbacks_saved,
-                                             self->inspector_provider,
-                                             self->inspector_account,
-                                             self->inspector_model, TRUE);
+    undo = clawt_model_fallback_restore_plan(fallbacks, provider, account,
+                                             model, TRUE);
 
-    if (apply_model_plan(self, undo))
-        clawt_window_toast(self, "The fallback list was not saved, and the "
-                                 "list the agent had does not fit the new "
-                                 "provider -- so the provider and account "
-                                 "are back as they were, with that list.");
+    if (save_model_plan(save, undo))
+        clawt_window_toast(save->window,
+                           "The fallback list was not saved, and the "
+                           "list the agent had does not fit the new "
+                           "provider -- so the provider and account "
+                           "are back as they were, with that list.");
     else
-        clawt_window_toast(self, "The fallback list could not be put back. "
-                                 "Check Model and fallbacks before saving "
-                                 "again.");
+        clawt_window_toast(save->window,
+                           "The fallback list could not be put back. "
+                           "Check Model and fallbacks before saving "
+                           "again.");
+}
+
+/*
+ * The provider, the account, the model and the fallback list, each
+ * checked by the daemon against the others.
+ *
+ * The account is cleared before the provider changes and set after:
+ * setting a codex provider while the agent still names a Claude login is
+ * refused.  Only when it changes: with a fallback list, the agent's own
+ * CLI on its default login can be a rotation the daemon refuses, so
+ * clearing an account nobody touched would fail a save about something
+ * else.  The fallback list is checked against the backend it is the
+ * fallback of, so it comes off before that backend changes and goes back
+ * on after -- the account's own rule, one level up.
+ */
+static gboolean
+save_backend(Save *save, GPtrArray *settings, const gchar *fallbacks)
+{
+    InspectorPage *page = save->page;
+    const gchar *account = setting_value(settings, "model.account");
+    const gchar *provider = setting_value(settings, "model.provider");
+    const gchar *model = setting_value(settings, "model.model");
+    const gchar *command = setting_value(settings, "model.command");
+    g_autofree gchar *had_fallbacks = g_strdup(page->fallbacks);
+    g_autofree gchar *had_provider = g_strdup(page->provider);
+    g_autofree gchar *had_account = g_strdup(page->account);
+    g_autofree gchar *had_model = g_strdup(page->model);
+    gboolean account_changes = page_differs(page, "model.account", account);
+    gboolean provider_changes = page_differs(page, "model.provider",
+                                             provider);
+    gboolean list_changes = fallbacks != NULL &&
+                            g_strcmp0(fallbacks, had_fallbacks) != 0;
+    gboolean cleared = FALSE;
+    gboolean command_ok = TRUE;
+    gboolean ok = TRUE;
+
+    if (list_changes && (account_changes || provider_changes) &&
+        had_fallbacks != NULL && *had_fallbacks != '\0') {
+        cleared = save_send(save, "model.fallbacks", "");
+        ok &= cleared;
+    }
+
+    if (account_changes && had_account != NULL && *had_account != '\0')
+        ok &= save_send(save, "model.account", "");
+
+    if (provider_changes)
+        ok &= save_send(save, "model.provider", provider);
+
+    if (account_changes && *account != '\0')
+        ok &= save_send(save, "model.account", account);
+
+    /* a new provider is told its model even when the name is the same */
+    if (model != NULL &&
+        (provider_changes || page_differs(page, "model.model", model)))
+        ok &= save_send(save, "model.model", model);
+
+    /* the program an acp agent runs; not something the list hangs on */
+    if (page_differs(page, "model.command", command))
+        command_ok = save_send(save, "model.command", command);
+
+    if (list_changes)
+        ok &= save_send(save, "model.fallbacks", fallbacks);
+
+    /*
+     * Cleared and then refused somewhere: the old list goes back before
+     * anything else, or the agent is left with none until somebody
+     * notices and saves again.  The page keeps showing what was typed.
+     */
+    if (cleared && !ok)
+        restore_fallbacks(save, had_fallbacks, had_provider, had_account,
+                          had_model);
+
+    return ok && command_ok;
 }
 
 /*
@@ -854,13 +1570,13 @@ on_confine_tools_reset(AdwAlertDialog *dialog, gchar *response,
 }
 
 static void
-offer_confine_tools_reset(ClawtWindow *self)
+offer_confine_tools_reset(ClawtWindow *self, const gchar *agent)
 {
     AdwAlertDialog *dialog = ADW_ALERT_DIALOG(
         adw_alert_dialog_new("Saved", clawt_agent_confine_tools_reset_note()));
 
     g_object_set_data_full(G_OBJECT(dialog), "agent-id",
-                           g_strdup(self->selected_agent), g_free);
+                           g_strdup(agent), g_free);
     adw_alert_dialog_add_response(dialog, "later", "Later");
     adw_alert_dialog_add_response(dialog, "reset", "Reset");
     adw_alert_dialog_set_response_appearance(dialog, "reset",
@@ -869,39 +1585,45 @@ offer_confine_tools_reset(ClawtWindow *self)
     adw_alert_dialog_set_close_response(dialog, "later");
     g_signal_connect(dialog, "response", G_CALLBACK(on_confine_tools_reset),
                      self);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
+/*
+ * Writes what was changed on the page, to the agent the page is about.
+ *
+ * Everything is read before the first request.  Each one iterates the
+ * main loop, and this used to read the rows and the selected agent again
+ * for every setting: choosing another agent while a slow daemon was
+ * answering sent the rest of the settings to that one (VENTURE #998).
+ *
+ * Only what differs is written.  A row may be showing the fleet's value,
+ * and writing that back pins the agent to it -- a later change of the
+ * fleet's setting would then reach nobody.
+ */
 static void
 on_save_agent(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
-
-    /* Per save, not per session. */
-    self->settings_need_restart = FALSE;
-
-    g_autofree gchar *model = NULL;
+    g_autoptr(ClawtWindow) held_window = NULL;
+    g_autoptr(GtkWidget) held_button = NULL;
+    g_autoptr(InspectorPage) page = NULL;
+    g_autoptr(GPtrArray) settings = NULL;
     g_autofree gchar *fallbacks = NULL;
-    gboolean fallbacks_change = FALSE;
-    gboolean fallbacks_cleared = FALSE;
-    gboolean model_ok = TRUE;
-    gboolean backend_changes;
-    const gchar *account = NULL;
-    const gchar *provider;
-    static const gchar *const restarts[] = { "never", "on-failure",
-                                             "always" };
+    g_autoptr(ClawtClient) held_client = NULL;
+    Save save = { NULL, NULL, NULL, FALSE };
+    gboolean confine_changes;
+    gboolean confine_saved;
     gboolean ok = TRUE;
 
-    (void)button;
-
-    if (self->selected_agent == NULL)
+    if (self->inspector_page == NULL || self->client == NULL)
         return;
 
     /*
      * Spelled first: a fallback with no model stops the save before
      * anything is sent, rather than halfway through it.
      */
-    if (self->fallbacks_row != NULL && self->fallbacks_saved != NULL) {
+    if (self->fallbacks_row != NULL &&
+        self->inspector_page->fallbacks != NULL) {
         g_autoptr(GError) why = NULL;
 
         fallbacks = fallback_editor_spell(self, &why);
@@ -910,367 +1632,51 @@ on_save_agent(GtkButton *button, gpointer user_data)
             clawt_window_toast(self, why->message);
             return;
         }
-
-        fallbacks_change = g_strcmp0(fallbacks, self->fallbacks_saved) != 0;
     }
 
-    ok &= apply_schema_rows(self);
-    ok &= clawt_gtk_apply_setting(self, "name",
-                                  gtk_editable_get_text(GTK_EDITABLE(self->name_row)));
-    ok &= clawt_gtk_apply_setting(self, "description",
-                                  gtk_editable_get_text(
-                            GTK_EDITABLE(self->description_row)));
-    ok &= clawt_gtk_apply_setting(self, "skills",
-                                  gtk_editable_get_text(
-                            GTK_EDITABLE(self->skills_row)));
-    if (self->policy_row != NULL)
-        ok &= clawt_gtk_apply_setting(self, "policy.rules",
-                                      gtk_editable_get_text(
-                                GTK_EDITABLE(self->policy_row)));
+    held_window = g_object_ref(self);
+    page = page_ref(self->inspector_page);
+    settings = collect_settings(self);
+    order_memory_settings(page, settings);
+    held_client = g_object_ref(self->client);
+    save.window = self;
+    save.client = held_client;
+    save.page = page;
+    confine_changes = page_differs(
+        page, "computer.confine_tools",
+        setting_value(settings, "computer.confine_tools"));
 
-    /*
-     * The account is cleared before the provider changes and set after:
-     * the daemon checks the pair, and setting a codex provider while the
-     * agent still names a Claude login is refused.  Only when it changes:
-     * with a fallback list, the agent's own CLI on its default login can
-     * be a rotation the daemon refuses, so clearing an account nobody
-     * touched would fail a save about something else.
-     */
-    if (self->account_row != NULL && self->account_ids != NULL) {
-        guint chosen = adw_combo_row_get_selected(ADW_COMBO_ROW(self->account_row));
+    /* a second press would send all of it again, interleaved with this */
+    held_button = g_object_ref(GTK_WIDGET(button));
+    gtk_widget_set_sensitive(held_button, FALSE);
 
-        if (chosen < self->account_ids->len)
-            account = g_ptr_array_index(self->account_ids, chosen);
+    ok &= save_stage(&save, settings, SETTING_BEFORE_MODEL);
+    ok &= save_backend(&save, settings, fallbacks);
+    ok &= save_stage(&save, settings, SETTING_AFTER_MODEL);
+
+    gtk_widget_set_sensitive(held_button, TRUE);
+    confine_saved = confine_changes &&
+        !page_differs(page, "computer.confine_tools",
+                      setting_value(settings, "computer.confine_tools"));
+
+    if (self->client != held_client) {
+        g_autofree gchar *text = g_strdup_printf(
+            "The daemon was changed during the save, so not everything was "
+            "saved on %s.", page->agent);
+
+        clawt_window_toast(self, text);
+        return;
     }
-
-    provider = clawt_gtk_chooser_provider_id(&self->inspector_models);
-    backend_changes = (account != NULL &&
-                       g_strcmp0(account, self->inspector_account) != 0) ||
-                      (provider != NULL &&
-                       g_strcmp0(provider, self->inspector_provider) != 0);
-
-    /*
-     * The fallback list is checked against the backend it is the
-     * fallback of, so it comes off before that backend changes and goes
-     * back on after -- the account's own rule, one level up.
-     */
-    if (fallbacks_change && backend_changes && *self->fallbacks_saved != '\0') {
-        fallbacks_cleared = clawt_gtk_apply_setting(self, "model.fallbacks",
-                                                    "");
-        model_ok &= fallbacks_cleared;
-    }
-
-    if (account != NULL && g_strcmp0(account, self->inspector_account) != 0 &&
-        self->inspector_account != NULL && *self->inspector_account != '\0')
-        model_ok &= clawt_gtk_apply_setting(self, "model.account", "");
-
-    if (provider != NULL)
-        model_ok &= clawt_gtk_apply_setting(self, "model.provider", provider);
-
-    if (account != NULL && *account != '\0' &&
-        g_strcmp0(account, self->inspector_account) != 0)
-        model_ok &= clawt_gtk_apply_setting(self, "model.account", account);
-
-    model = clawt_gtk_chooser_model(&self->inspector_models);
-
-    if (model != NULL)
-        model_ok &= clawt_gtk_apply_setting(self, "model.model", model);
-
-    if (self->acp_command_row != NULL)
-        ok &= clawt_gtk_apply_setting(self, "model.command",
-                  gtk_editable_get_text(GTK_EDITABLE(self->acp_command_row)));
-
-    /* Only when changed, so a save does not spell out the default. */
-    if (self->refused_drafts_row != NULL) {
-        guint chosen = adw_combo_row_get_selected(
-            ADW_COMBO_ROW(self->refused_drafts_row));
-        guint shown = GPOINTER_TO_UINT(g_object_get_data(
-            G_OBJECT(self->refused_drafts_row), "shown"));
-
-        if (chosen != shown)
-            ok &= clawt_gtk_apply_setting(self, "model.refused_drafts",
-                      clawt_refused_drafts_nick((ClawtRefusedDrafts)chosen));
-    }
-
-    /* A value, not an index: "" is the model's own default (0.51.3). */
-    ok &= clawt_gtk_apply_setting(self, "model.effort",
-                                  clawt_gtk_value_row_get(self->effort_row));
-
-    if (self->review_by_row != NULL)
-        ok &= clawt_gtk_apply_setting(
-            self, "review_by", clawt_gtk_value_row_get(self->review_by_row));
-
-    /* After the model it falls back from, for the reason given above. */
-    if (fallbacks_change)
-        model_ok &= clawt_gtk_apply_setting(self, "model.fallbacks", fallbacks);
-
-    /*
-     * Cleared and then refused somewhere: the old list goes back before
-     * anything else, or the agent is left with none until somebody
-     * notices and saves again.  The page keeps showing what was typed.
-     */
-    if (fallbacks_cleared && !model_ok)
-        restore_fallbacks(self);
-
-    ok &= model_ok;
-
-    /*
-     * The shared machine first, and nothing else under computer.* when
-     * there is one: those keys are the machine's, kept under computers:,
-     * and the daemon refuses to write them onto an agent that uses it.
-     */
-    ok &= clawt_gtk_apply_setting(self, "computer.use", use_row_value(self));
-
-    if (*use_row_value(self) == '\0')
-        ok &= clawt_gtk_apply_setting(self, "computer.type",
-                                      clawt_gtk_computer_type_nick_at(adw_combo_row_get_selected(
-                                ADW_COMBO_ROW(self->computer_row))));
-
-    if (self->display_backend_row != NULL) {
-        ok &= clawt_gtk_apply_setting(
-            self, "computer.display.backend",
-            clawt_gtk_value_row_get(self->display_backend_row));
-        ok &= clawt_gtk_apply_setting(
-            self, "computer.display.resolution",
-            clawt_gtk_value_row_get(self->display_resolution_row));
-    }
-
-    if (self->vm_cpus_row != NULL && *use_row_value(self) == '\0') {
-        g_autofree gchar *image = clawt_gtk_disk_chooser_value(&self->inspector_disk);
-        const gchar *cpus = gtk_editable_get_text(
-            GTK_EDITABLE(self->vm_cpus_row));
-        const gchar *memory = gtk_editable_get_text(
-            GTK_EDITABLE(self->vm_memory_row));
-        const gchar *disk = gtk_editable_get_text(
-            GTK_EDITABLE(self->vm_disk_row));
-        const gchar *ssh_host = gtk_editable_get_text(
-            GTK_EDITABLE(self->vm_ssh_host_row));
-
-        if (image != NULL && *image != '\0')
-            ok &= clawt_gtk_apply_setting(self, "computer.vm.image", image);
-
-        if (cpus != NULL && *cpus != '\0')
-            ok &= clawt_gtk_apply_setting(self, "computer.vm.cpus", cpus);
-
-        if (memory != NULL && *memory != '\0')
-            ok &= clawt_gtk_apply_setting(self, "computer.vm.memory_mb", memory);
-
-        if (disk != NULL && *disk != '\0')
-            ok &= clawt_gtk_apply_setting(self, "computer.vm.disk_gb", disk);
-
-        /*
-         * Read out of the model rather than from a fixed table, because
-         * the list is built per agent: one whose size is not among the
-         * common ones has it added, so saving cannot silently replace
-         * it with the first entry.
-         */
-        if (self->vm_resolution_row != NULL) {
-            const gchar *resolution =
-                clawt_gtk_value_row_get(self->vm_resolution_row);
-
-            if (resolution != NULL && *resolution != '\0')
-                ok &= clawt_gtk_apply_setting(self, "computer.vm.resolution",
-                                              resolution);
-        }
-
-        if (ssh_host != NULL && *ssh_host != '\0')
-            ok &= clawt_gtk_apply_setting(self, "computer.vm.ssh_host", ssh_host);
-
-        /*
-         * Written unconditionally, unlike the entries above.  A switch
-         * turned *off* is a value of its own, and skipping an empty one
-         * the way an empty text field is skipped would make the desktop
-         * impossible to turn back off from here.
-         */
-        ok &= clawt_gtk_apply_setting(
-            self, "computer.desktop.enabled",
-            adw_switch_row_get_active(
-                ADW_SWITCH_ROW(self->vm_desktop_row)) ? "true" : "false");
-        ok &= clawt_gtk_apply_setting(
-            self, "computer.desktop.allow_input",
-            adw_switch_row_get_active(
-                ADW_SWITCH_ROW(self->vm_desktop_input_row)) ? "true"
-                                                            : "false");
-    }
-
-    if (self->inspector_image.row != NULL && *use_row_value(self) == '\0') {
-        g_autofree gchar *image = clawt_gtk_image_chooser_value(&self->inspector_image);
-
-        if (image != NULL)
-            ok &= clawt_gtk_apply_setting(self, "computer.container.image", image);
-    }
-
-    /* The same rule as above: on a shared machine these are the machine's. */
-    if (*use_row_value(self) == '\0')
-        ok &= apply_computer_limits(self);
-
-    ok &= clawt_gtk_apply_setting(self, "runtime.restart",
-                                  restarts[MIN(adw_combo_row_get_selected(
-                                         ADW_COMBO_ROW(self->restart_row)),
-                                               2)]);
-
-    ok &= clawt_gtk_apply_setting(self, "runtime.autostart",
-                                  adw_switch_row_get_active(
-                            ADW_SWITCH_ROW(self->autostart_row))
-                            ? "true" : "false");
-
-    /*
-     * Written only when it was changed here.  An agent that says nothing
-     * follows defaults.confine, and writing the switch back on every save
-     * would pin the fleet's answer onto it for good -- so turning the
-     * fleet default off later would quietly skip every agent somebody had
-     * merely opened.
-     */
-    /*
-     * The network rides with the sandbox, and the daemon refuses either
-     * one that would leave a gated network without a box -- so the order
-     * matters: opening the network goes first, before the sandbox it
-     * depended on is turned off; gating it goes after the sandbox is on.
-     */
-    {
-        const gchar *network = network_row_value(self);
-        gboolean network_changed =
-            self->network_row != NULL &&
-            adw_combo_row_get_selected(ADW_COMBO_ROW(self->network_row)) !=
-                self->network_shown;
-        gboolean network_first = g_strcmp0(network, "open") == 0;
-
-        if (network_changed && network_first)
-            ok &= clawt_gtk_apply_setting(self, "runtime.network", network);
-
-        if (self->confine_row != NULL) {
-            gboolean active = adw_switch_row_get_active(
-                ADW_SWITCH_ROW(self->confine_row));
-
-            if (active != self->confine_shown)
-                ok &= clawt_gtk_apply_setting(self, "runtime.confine",
-                                              active ? "bwrap" : "none");
-        }
-
-        if (network_changed && !network_first)
-            ok &= clawt_gtk_apply_setting(self, "runtime.network", network);
-    }
-
-    /* Only when changed, like the sandbox switch: a default stays one. */
-    self->confine_tools_saved = FALSE;
-    if (self->confine_tools_row != NULL) {
-        gboolean active = adw_switch_row_get_active(
-            ADW_SWITCH_ROW(self->confine_tools_row));
-
-        if (active != self->confine_tools_shown) {
-            gboolean applied = clawt_gtk_apply_setting(
-                self, "computer.confine_tools", active ? "true" : "false");
-
-            ok &= applied;
-            self->confine_tools_saved = applied;
-        }
-    }
-
-    if (self->team_row != NULL && self->team_ids != NULL) {
-        guint chosen = adw_combo_row_get_selected(
-            ADW_COMBO_ROW(self->team_row));
-        guint count = g_strv_length(self->team_ids);
-
-        /*
-         * Written even when empty -- that is how an agent is taken off a
-         * team, and skipping a blank would make "No team" the one choice
-         * in this dialog that does nothing.
-         */
-        if (chosen < count)
-            ok &= clawt_gtk_apply_setting(self, "team", self->team_ids[chosen]);
-    }
-
-    if (self->steer_row != NULL)
-        ok &= clawt_gtk_apply_setting(self, "steer",
-                  clawt_steer_policy_nick((ClawtSteerPolicy)
-                      adw_combo_row_get_selected(
-                          ADW_COMBO_ROW(self->steer_row))));
-
-    /*
-     * Only when it was changed: the row shows what the agent resolves to,
-     * which may be the fleet's value, and writing that back on every
-     * save would pin the agent to it -- a later change of the fleet's
-     * orchestration.crosstalk_summary would then reach nobody.
-     */
-    if (self->crosstalk_row != NULL) {
-        guint chosen = adw_combo_row_get_selected(
-            ADW_COMBO_ROW(self->crosstalk_row));
-        guint shown = GPOINTER_TO_UINT(g_object_get_data(
-            G_OBJECT(self->crosstalk_row), "shown"));
-
-        if (chosen != shown)
-            ok &= clawt_gtk_apply_setting(self, "crosstalk_summary",
-                      clawt_crosstalk_summary_nick(
-                          (ClawtCrosstalkSummary)chosen));
-    }
-
-    /* Likewise only when changed: the fleet's value may be what shows. */
-    if (self->crosstalk_to_row != NULL) {
-        guint chosen = adw_combo_row_get_selected(
-            ADW_COMBO_ROW(self->crosstalk_to_row));
-        guint shown = GPOINTER_TO_UINT(g_object_get_data(
-            G_OBJECT(self->crosstalk_to_row), "shown"));
-
-        if (chosen != shown)
-            ok &= clawt_gtk_apply_setting(self, "crosstalk_summary_to",
-                      clawt_crosstalk_summary_to_nick(
-                          (ClawtCrosstalkSummaryTo)chosen));
-    }
-
-    if (self->team_role_row != NULL) {
-        static const gchar *const roles[] = { "member", "lead" };
-
-        ok &= clawt_gtk_apply_setting(self, "team_role",
-                                      roles[MIN(adw_combo_row_get_selected(
-                                          ADW_COMBO_ROW(self->team_role_row)),
-                                                1)]);
-    }
-
-    ok &= clawt_gtk_apply_setting(self, "chief_of_staff",
-                                  adw_switch_row_get_active(
-                            ADW_SWITCH_ROW(self->chief_row))
-                            ? "true" : "false");
-
-    ok &= clawt_gtk_apply_setting(self, "tools.manage_fleet",
-                                  adw_switch_row_get_active(
-                            ADW_SWITCH_ROW(self->manage_fleet_row))
-                            ? "true" : "false");
 
     if (!ok)
         return;
-
-    /*
-     * What the page now stands for, since a save does not redraw it: a
-     * second save compares against these, and must not clear a list or
-     * an account it already wrote.
-     */
-    if (fallbacks_change) {
-        g_free(self->fallbacks_saved);
-        self->fallbacks_saved = g_steal_pointer(&fallbacks);
-    }
-
-    if (account != NULL) {
-        g_free(self->inspector_account);
-        self->inspector_account = g_strdup(account);
-    }
-
-    if (provider != NULL) {
-        g_free(self->inspector_provider);
-        self->inspector_provider = g_strdup(provider);
-    }
-
-    if (model != NULL) {
-        g_free(self->inspector_model);
-        self->inspector_model = g_strdup(model);
-    }
 
     /*
      * Said plainly, because most of these only take effect on the next
      * start -- the model and the computer especially.  A reload does not
      * restart running agents on purpose, and an interface that implied
      * otherwise would have people wondering why nothing changed.
-     */
-    /*
+     *
      * The tool list is named separately when it changed, because it is
      * the one where "restart it" is not general advice but the whole
      * answer: an AI CLI lists its tools once, at session start, so a
@@ -1278,9 +1684,9 @@ on_save_agent(GtkButton *button, gpointer user_data)
      * its session -- and the agent then says, accurately, that it does
      * not have the tool.
      */
-    if (self->settings_need_restart && self->confine_tools_saved) {
-        offer_confine_tools_reset(self);
-    } else if (self->settings_need_restart) {
+    if (save.restart && confine_saved) {
+        offer_confine_tools_reset(self, page->agent);
+    } else if (save.restart) {
         clawt_window_toast(self,
                            "Saved. Restart the agent -- it lists its tools "
                            "when it starts, so it cannot see the change "
@@ -1295,6 +1701,39 @@ on_save_agent(GtkButton *button, gpointer user_data)
 }
 
 /* ── Deleting ────────────────────────────────────────────────────── */
+
+/*
+ * Who a question is about, kept on the question.  Asked of the window
+ * when it was answered, a selection changed underneath meanwhile made
+ * "Delete scout?" delete somebody else.
+ */
+static void
+ask_about(AdwAlertDialog *dialog, const gchar *agent)
+{
+    g_object_set_data_full(G_OBJECT(dialog), "agent-id", g_strdup(agent),
+                           g_free);
+}
+
+static const gchar *
+asked_about(AdwAlertDialog *dialog)
+{
+    return g_object_get_data(G_OBJECT(dialog), "agent-id");
+}
+
+/* @agent has gone from the fleet: off the screen too, if it is on it. */
+static void
+leave_agent(ClawtWindow *self, const gchar *agent)
+{
+    if (g_strcmp0(self->selected_agent, agent) != 0)
+        return;
+
+    g_clear_pointer(&self->selected_agent, g_free);
+    g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
+    clawt_gtk_clear_box(self->inspector);
+    /* nobody's now: empties it, and ends a load that is still under way */
+    clawt_gtk_load_history(self);
+}
 
 static void
 on_delete_confirmed_twice(AdwAlertDialog *dialog, gchar *response,
@@ -1312,7 +1751,7 @@ on_delete_confirmed_twice(AdwAlertDialog *dialog, gchar *response,
     if (g_strcmp0(response, "delete") != 0)
         return;
 
-    agent_id = g_strdup(self->selected_agent);
+    agent_id = g_strdup(asked_about(dialog));
     with_computer = check != NULL &&
                     gtk_check_button_get_active(GTK_CHECK_BUTTON(check));
     purge = purge_check != NULL &&
@@ -1328,10 +1767,7 @@ on_delete_confirmed_twice(AdwAlertDialog *dialog, gchar *response,
     if (reply == NULL)
         return;
 
-    g_clear_pointer(&self->selected_agent, g_free);
-    g_clear_pointer(&self->selected_room, g_free);
-    clawt_gtk_clear_box(self->inspector);
-    clawt_gtk_reset_transcript(self);
+    leave_agent(self, agent_id);
 
     {
         const gchar *computer = clawt_json_string(clawt_payload_of(reply),
@@ -1366,8 +1802,6 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
     ClawtWindow *self = user_data;
     AdwAlertDialog *second;
 
-    (void)dialog;
-
     if (g_strcmp0(response, "delete") != 0)
         return;
 
@@ -1378,6 +1812,7 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
      */
     second = ADW_ALERT_DIALOG(
         adw_alert_dialog_new("ARE YOU REALLY SURE!?", NULL));
+    ask_about(second, asked_about(dialog));
 
     adw_alert_dialog_set_body(
         second,
@@ -1407,7 +1842,7 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
                 "Also delete its %s, clawt-%s",
                 g_strcmp0(self->inspector_computer, "vm") == 0
                     ? "virtual machine" : "container",
-                self->selected_agent);
+                asked_about(dialog));
 
             check = gtk_check_button_new_with_label(label);
             gtk_box_append(GTK_BOX(box), check);
@@ -1451,7 +1886,7 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
     g_signal_connect(second, "response",
                      G_CALLBACK(on_delete_confirmed_twice), self);
 
-    adw_dialog_present(ADW_DIALOG(second), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(second), GTK_WIDGET(self));
 }
 
 void
@@ -1466,6 +1901,7 @@ clawt_gtk_delete_agent(ClawtWindow *self)
     heading = g_strdup_printf("Delete %s?", self->selected_agent);
 
     first = ADW_ALERT_DIALOG(adw_alert_dialog_new("Are you sure?", NULL));
+    ask_about(first, self->selected_agent);
 
     adw_alert_dialog_set_body(first, heading);
     adw_alert_dialog_add_response(first, "cancel", "Cancel");
@@ -1478,7 +1914,7 @@ clawt_gtk_delete_agent(ClawtWindow *self)
     g_signal_connect(first, "response",
                      G_CALLBACK(on_delete_confirmed_once), self);
 
-    adw_dialog_present(ADW_DIALOG(first), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(first), GTK_WIDGET(self));
 }
 
 /* ── Reaping a helper (0.55.0) ───────────────────────────────────── */
@@ -1491,10 +1927,10 @@ on_reap_confirmed(AdwAlertDialog *dialog, gchar *response, gpointer user_data)
     g_autofree gchar *agent_id = NULL;
     g_autofree gchar *message = NULL;
 
-    if (g_strcmp0(response, "reap") != 0 || self->selected_agent == NULL)
+    if (g_strcmp0(response, "reap") != 0)
         return;
 
-    agent_id = g_strdup(self->selected_agent);
+    agent_id = g_strdup(asked_about(dialog));
     /* asked once, so open work goes with it: the dialog said so */
     reply = clawt_window_request(self, "agent.reap",
                                  clawt_build_payload("agent", agent_id,
@@ -1502,10 +1938,7 @@ on_reap_confirmed(AdwAlertDialog *dialog, gchar *response, gpointer user_data)
     if (reply == NULL)
         return;
 
-    g_clear_pointer(&self->selected_agent, g_free);
-    g_clear_pointer(&self->selected_room, g_free);
-    clawt_gtk_clear_box(self->inspector);
-    clawt_gtk_reset_transcript(self);
+    leave_agent(self, agent_id);
     message = g_strdup_printf("Reaped %s.", agent_id);
     clawt_window_toast(self, message);
     clawt_gtk_refresh_agents(self);
@@ -1526,13 +1959,14 @@ on_reap_agent(GtkButton *button, gpointer user_data)
         "It stops and its workspace is removed. Any work still open on it is "
         "dropped. Normally the agent that spawned it reaps it when the work "
         "is done."));
+    ask_about(confirm, self->selected_agent);
     adw_alert_dialog_add_response(confirm, "cancel", "Keep it");
     adw_alert_dialog_add_response(confirm, "reap", "Reap");
     adw_alert_dialog_set_response_appearance(confirm, "reap", ADW_RESPONSE_DESTRUCTIVE);
     adw_alert_dialog_set_default_response(confirm, "cancel");
     adw_alert_dialog_set_close_response(confirm, "cancel");
     g_signal_connect(confirm, "response", G_CALLBACK(on_reap_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 static void
@@ -1739,8 +2173,7 @@ on_crosstalk_selected(GObject *row, GParamSpec *pspec, gpointer user_data)
 /*
  * crosstalk_summary: whether this agent's conversations with other
  * agents and bots are summarised into your chat with it.  Walked from
- * libclawt in order, so the row's position is the enumeration value;
- * the value shown is remembered so a save writes it only when changed.
+ * libclawt in order, so the row's position is the enumeration value.
  */
 static GtkWidget *
 crosstalk_row_new(const gchar *current)
@@ -1758,7 +2191,6 @@ crosstalk_row_new(const gchar *current)
                                   clawt_crosstalk_summary_title());
     adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(labels));
     adw_combo_row_set_selected(ADW_COMBO_ROW(row), shown);
-    g_object_set_data(G_OBJECT(row), "shown", GUINT_TO_POINTER(shown));
     on_crosstalk_selected(G_OBJECT(row), NULL, NULL);
     g_signal_connect(row, "notify::selected",
                      G_CALLBACK(on_crosstalk_selected), NULL);
@@ -1799,7 +2231,6 @@ crosstalk_to_row_new(const gchar *current)
                                   clawt_crosstalk_summary_to_title());
     adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(labels));
     adw_combo_row_set_selected(ADW_COMBO_ROW(row), shown);
-    g_object_set_data(G_OBJECT(row), "shown", GUINT_TO_POINTER(shown));
     on_crosstalk_to_selected(G_OBJECT(row), NULL, NULL);
     g_signal_connect(row, "notify::selected",
                      G_CALLBACK(on_crosstalk_to_selected), NULL);
@@ -1846,7 +2277,6 @@ refused_drafts_row_new(const gchar *current, const gchar *provider)
                                   clawt_refused_drafts_title());
     adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(labels));
     adw_combo_row_set_selected(ADW_COMBO_ROW(row), shown);
-    g_object_set_data(G_OBJECT(row), "shown", GUINT_TO_POINTER(shown));
     g_object_set_data_full(G_OBJECT(row), "provider", g_strdup(provider),
                            g_free);
     on_refused_drafts_selected(G_OBJECT(row), NULL, NULL);
@@ -2000,26 +2430,6 @@ build_egress(ClawtWindow *self, JsonObject *payload)
     gtk_box_append(self->inspector, group);
 }
 
-/*
- * One row built from a schema entry, and the key it writes.
- */
-typedef struct {
-    GtkWidget       *row;
-    gchar           *key;
-    ClawtSchemaType  type;
-    GStrv            choices;               /* for an enum */
-} SchemaRow;
-
-void
-clawt_gtk_schema_row_free(gpointer data)
-{
-    SchemaRow *row = data;
-
-    g_free(row->key);
-    g_strfreev(row->choices);
-    g_free(row);
-}
-
 static GtkWidget *
 entry_row(const gchar *title, const gchar *value)
 {
@@ -2042,44 +2452,15 @@ switch_row(const gchar *title, const gchar *subtitle, gboolean active)
     return row;
 }
 
-/*
- * A text row that remembers what it was opened with.
- *
- * The rows below are written only when changed, and "changed" has to
- * include "cleared": an empty field is how a memory limit or a wake
- * command is taken off, so skipping empty text the way the VM rows do
- * would make those impossible to remove from here -- while writing every
- * field back on every save would pin podman's defaults onto an agent
- * somebody merely opened.
- */
+/* A text row with its explanation under it. */
 static GtkWidget *
-remembering_entry_row(const gchar *title, const gchar *value,
-                      const gchar *hint)
+hinted_entry_row(const gchar *title, const gchar *value, const gchar *hint)
 {
     GtkWidget *row = entry_row(title, value);
 
-    g_object_set_data_full(G_OBJECT(row), "clawt-shown",
-                           g_strdup(value != NULL ? value : ""), g_free);
     clawt_gtk_set_row_hint(row, hint);
 
     return row;
-}
-
-/* What a remembering row holds now, trimmed, or NULL when unchanged. */
-static gchar *
-remembering_entry_changed(GtkWidget *row)
-{
-    g_autofree gchar *text = NULL;
-
-    if (row == NULL)
-        return NULL;
-
-    text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(row))));
-
-    if (g_strcmp0(text, g_object_get_data(G_OBJECT(row), "clawt-shown")) == 0)
-        return NULL;
-
-    return (gchar *)g_steal_pointer(&text);
 }
 
 /*
@@ -2139,7 +2520,7 @@ container_limit_rows(ClawtWindow *self, GtkWidget *group, JsonObject *agent)
             : g_strdup(placeholder);
         GtkWidget *row;
 
-        row = remembering_entry_row(
+        row = hinted_entry_row(
             rows[i].title,
             clawt_json_string(agent, rows[i].member, ""),
             hint);
@@ -2165,8 +2546,6 @@ container_limit_rows(ClawtWindow *self, GtkWidget *group, JsonObject *agent)
 /*
  * When the machine starts, walked from the library's enumeration so a
  * choice added there is offered here, with the library's own labels.
- * The index it opened on is kept: the row is written only when moved,
- * so an agent following the fleet's default is not pinned to it.
  */
 static GtkWidget *
 computer_start_row_build(const gchar *current)
@@ -2192,95 +2571,8 @@ computer_start_row_build(const gchar *current)
         "On first use leaves the machine off until the agent first runs a "
         "command in it; the agent's own tools run on the host either way.");
     adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 0);
-    g_object_set_data(G_OBJECT(row), "clawt-shown",
-                      GUINT_TO_POINTER(selected));
 
     return row;
-}
-
-/*
- * Writes the start choice, the podman limits and the wake command, each
- * only when it was changed here.  A limit reaches a running machine in
- * place (podman update); the start choice and the wake command are read
- * the next time they are needed.
- */
-static gboolean
-apply_computer_limits(ClawtWindow *self)
-{
-    gboolean ok = TRUE;
-
-    if (self->computer_start_row != NULL) {
-        guint selected = adw_combo_row_get_selected(
-            ADW_COMBO_ROW(self->computer_start_row));
-
-        if (selected < clawt_computer_start_count() &&
-            selected != GPOINTER_TO_UINT(g_object_get_data(
-                            G_OBJECT(self->computer_start_row),
-                            "clawt-shown")))
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.start",
-                clawt_computer_start_nth_nick(selected));
-    }
-
-    {
-        g_autofree gchar *cpus =
-            remembering_entry_changed(self->container_cpus_row);
-        g_autofree gchar *weight =
-            remembering_entry_changed(self->container_cpu_weight_row);
-        g_autofree gchar *cpuset =
-            remembering_entry_changed(self->container_cpuset_row);
-        g_autofree gchar *pids =
-            remembering_entry_changed(self->container_pids_row);
-
-        if (cpus != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.cpus", cpus);
-        if (weight != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.cpu_weight", weight);
-        if (cpuset != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.cpuset", cpuset);
-        if (pids != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.pids_limit", pids);
-    }
-
-    if (self->container_memory_row != NULL &&
-        self->container_swap_row != NULL) {
-        g_autofree gchar *memory =
-            remembering_entry_changed(self->container_memory_row);
-        g_autofree gchar *swap =
-            remembering_entry_changed(self->container_swap_row);
-        gboolean swap_first = memory != NULL && swap != NULL &&
-            clawt_container_limits_swap_first(
-                g_object_get_data(G_OBJECT(self->container_memory_row),
-                                  "clawt-shown"),
-                g_object_get_data(G_OBJECT(self->container_swap_row),
-                                  "clawt-shown"),
-                memory, swap);
-
-        if (swap_first)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.memory_swap", swap);
-        if (memory != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.memory", memory);
-        if (swap != NULL && !swap_first)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.container.memory_swap", swap);
-    }
-
-    {
-        g_autofree gchar *wake = remembering_entry_changed(self->ssh_wake_row);
-
-        /* One command line; the daemon splits it and refuses shell syntax. */
-        if (wake != NULL)
-            ok &= clawt_gtk_apply_setting(
-                self, "computer.ssh.wake_command", wake);
-    }
-
-    return ok;
 }
 
 /*
@@ -2396,51 +2688,15 @@ build_schema_rows(ClawtWindow *self, JsonObject *settings)
         return;
     }
 
-    gtk_box_append(self->inspector, group);
-}
+    if (self->inspector_page != NULL) {
+        g_autoptr(GPtrArray) drawn =
+            g_ptr_array_new_with_free_func(setting_free);
 
-/*
- * Writes back whatever the generic rows hold.
- */
-static gboolean
-apply_schema_rows(ClawtWindow *self)
-{
-    gboolean ok = TRUE;
-    guint i;
-
-    for (i = 0; i < self->schema_rows->len; i++) {
-        SchemaRow *record = g_ptr_array_index(self->schema_rows, i);
-        g_autofree gchar *value = NULL;
-
-        switch (record->type) {
-        case CLAWT_SCHEMA_BOOLEAN:
-            value = g_strdup(
-                adw_switch_row_get_active(ADW_SWITCH_ROW(record->row))
-                ? "true" : "false");
-            break;
-
-        case CLAWT_SCHEMA_ENUM: {
-            guint selected =
-                adw_combo_row_get_selected(ADW_COMBO_ROW(record->row));
-
-            if (record->choices == NULL ||
-                selected >= g_strv_length(record->choices))
-                continue;
-
-            value = g_strdup(record->choices[selected]);
-            break;
-        }
-
-        default:
-            value = g_strdup(
-                gtk_editable_get_text(GTK_EDITABLE(record->row)));
-            break;
-        }
-
-        ok &= clawt_gtk_apply_setting(self, record->key, value);
+        add_schema_settings(self, drawn);
+        page_note_drawn(self->inspector_page, drawn);
     }
 
-    return ok;
+    gtk_box_append(self->inspector, group);
 }
 
 /*
@@ -3292,7 +3548,8 @@ on_rebuild_confirmed(AdwAlertDialog *dialog, const gchar *response,
 
     reply = clawt_window_request(
         self, "computer.rebuild",
-        clawt_build_payload("agent", self->selected_agent, NULL));
+        clawt_build_payload("agent",
+                            asked_about(dialog), NULL));
 
     if (reply == NULL)
         return;
@@ -3326,8 +3583,9 @@ on_rebuild_computer(GtkButton *button, gpointer user_data)
                                              ADW_RESPONSE_DESTRUCTIVE);
     adw_alert_dialog_set_default_response(ask, "cancel");
 
+    ask_about(ask, self->selected_agent);
     g_signal_connect(ask, "response", G_CALLBACK(on_rebuild_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 /* ── The profile picture ─────────────────────────────────────────── */
@@ -3409,7 +3667,7 @@ avatar_upload_bytes(ClawtWindow *self, const gchar *agent_id, GBytes *bytes)
     if (reply == NULL)
         return;
 
-    clawt_gtk_avatar_invalidate(agent_id);
+    clawt_gtk_avatar_invalidate(self->client, agent_id);
     clawt_window_toast(self, "Profile picture updated.");
     clawt_gtk_refresh_selected(self);
     clawt_gtk_refresh_agents(self);
@@ -3606,7 +3864,7 @@ on_avatar_clear_clicked(GtkButton *button, gpointer user_data)
     if (reply == NULL)
         return;
 
-    clawt_gtk_avatar_invalidate(self->selected_agent);
+    clawt_gtk_avatar_invalidate(self->client, self->selected_agent);
     clawt_gtk_refresh_selected(self);
     clawt_gtk_refresh_agents(self);
 }
@@ -3743,6 +4001,16 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
     const gchar *state = clawt_json_string(agent, "state", "stopped");
     const gchar *caps = clawt_json_string(agent, "caps", "");
     gboolean is_shadow = g_strcmp0(state, "shadow") == 0;
+    gboolean confine_tools = clawt_json_boolean(agent, "confine_tools", FALSE);
+    gboolean confined = g_strcmp0(clawt_json_string(agent, "confine", "none"),
+                                  "bwrap") == 0;
+    guint network_index = CLAWT_RUNTIME_NETWORK_OPEN;
+    g_autoptr(InspectorPage) page =
+        page_new(clawt_json_string(agent, "id", NULL));
+
+    /* the old page's rows go below; a save still running holds its own */
+    g_clear_pointer(&self->inspector_page, clawt_gtk_inspector_page_unref);
+    g_ptr_array_set_size(self->schema_rows, 0);
 
     clawt_gtk_board_agent_reset(self);
     clawt_gtk_clear_box(self->inspector);
@@ -3972,17 +4240,13 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
             : NULL);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), self->account_row);
 
-    g_free(self->inspector_provider);
-    self->inspector_provider = g_strdup(clawt_json_string(agent, "provider",
-                                                          NULL));
-    g_free(self->inspector_account);
-    self->inspector_account = g_strdup(
+    page->provider = g_strdup(clawt_json_string(agent, "provider", NULL));
+    page->account = g_strdup(
         (payload != NULL && json_object_has_member(payload, "settings"))
             ? clawt_json_string(json_object_get_object_member(payload, "settings"),
                                 "model.account", "")
             : "");
-    g_free(self->inspector_model);
-    self->inspector_model = g_strdup(
+    page->model = g_strdup(
         (payload != NULL && json_object_has_member(payload, "settings"))
             ? clawt_json_string(json_object_get_object_member(payload, "settings"),
                                 "model.model", NULL)
@@ -4031,23 +4295,21 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
                                                  "confine_tools_refusal",
                                                  NULL);
 
-        self->confine_tools_shown = clawt_json_boolean(agent, "confine_tools",
-                                                       FALSE);
         self->confine_tools_row = switch_row(clawt_agent_confine_tools_label(),
                                              clawt_agent_confine_tools_explanation(),
-                                             self->confine_tools_shown);
+                                             confine_tools);
         adw_action_row_set_subtitle_lines(
             ADW_ACTION_ROW(self->confine_tools_row), 0);
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
                                   self->confine_tools_row);
 
         if (refusal != NULL) {
-            GtkWidget *row = info_row(self->confine_tools_shown
+            GtkWidget *row = info_row(confine_tools
                                           ? "Disabled because of this"
                                           : "Cannot be confined here",
                                       refusal);
 
-            if (!self->confine_tools_shown)
+            if (!confine_tools)
                 gtk_widget_set_sensitive(self->confine_tools_row, FALSE);
             adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(row), 0);
             gtk_widget_add_css_class(row, "warning");
@@ -4239,7 +4501,7 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
         json_object_has_member(agent, "ssh_wake_command")) {
         GtkWidget *note;
 
-        self->ssh_wake_row = remembering_entry_row(
+        self->ssh_wake_row = hinted_entry_row(
             "Wake command",
             clawt_json_string(agent, "ssh_wake_command", ""),
             "e.g. wakeonlan aa:bb:cc:dd:ee:ff -- empty for none");
@@ -4279,12 +4541,9 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
     {
         const gchar *notice;
 
-        self->confine_shown =
-            g_strcmp0(clawt_json_string(agent, "confine", "none"),
-                      "bwrap") == 0;
         self->confine_row = switch_row(clawt_agent_confine_label(),
                                        clawt_agent_confine_explanation(),
-                                       self->confine_shown);
+                                       confined);
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(self->confine_row),
                                           0);
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
@@ -4319,15 +4578,13 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
             clawt_json_string(agent, "network", "open");
         guint i;
 
-        self->network_shown = CLAWT_RUNTIME_NETWORK_OPEN;
-
         for (i = 0; i < klass->n_values; i++) {
             gtk_string_list_append(
                 labels, clawt_egress_network_choice_label(
                             klass->values[i].value_nick));
 
             if (g_strcmp0(klass->values[i].value_nick, current) == 0)
-                self->network_shown = i;
+                network_index = i;
         }
 
         self->network_row = clawt_gtk_combo_row_new();
@@ -4336,7 +4593,7 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
         adw_combo_row_set_model(ADW_COMBO_ROW(self->network_row),
                                 G_LIST_MODEL(labels));
         adw_combo_row_set_selected(ADW_COMBO_ROW(self->network_row),
-                                   self->network_shown);
+                                   network_index);
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(self->network_row),
                                           0);
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(group),
@@ -4346,8 +4603,8 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
          * A gated network on an agent whose sandbox is off is a shadow;
          * the row says so in the library's words rather than being reset.
          */
-        if (!self->confine_shown &&
-            self->network_shown != CLAWT_RUNTIME_NETWORK_OPEN) {
+        if (!confined &&
+            network_index != CLAWT_RUNTIME_NETWORK_OPEN) {
             GtkWidget *row = info_row(
                 "Cannot be gated here",
                 clawt_egress_network_notice(current,
@@ -4451,6 +4708,19 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
     gtk_widget_set_margin_top(save, 12);
     g_signal_connect(save, "clicked", G_CALLBACK(on_save_agent), self);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), save);
+
+    /*
+     * Noted before the rows are on screen, so nothing typed while the
+     * rest of the page is still being asked for is taken for what the
+     * agent already had.
+     */
+    {
+        g_autoptr(GPtrArray) drawn = collect_settings(self);
+
+        page->fallbacks = g_strdup(self->fallbacks_saved);
+        page_note_drawn(page, drawn);
+        self->inspector_page = page_ref(page);
+    }
 
     gtk_box_append(self->inspector, group);
 

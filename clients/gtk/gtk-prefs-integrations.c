@@ -396,7 +396,7 @@ on_integration_saved(GtkButton *button, gpointer user_data)
 
     clawt_gtk_refresh_settings_integrations(dialog->window);
     clawt_gtk_refresh_selected(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -424,7 +424,7 @@ on_integration_removed(GtkButton *button, gpointer user_data)
                        "disk.");
     clawt_gtk_refresh_settings_integrations(dialog->window);
     clawt_gtk_refresh_selected(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /*
@@ -735,7 +735,7 @@ on_matrix_login_done(GObject *source, GAsyncResult *result, gpointer user_data)
 
     matrix_show_signed_in(sign_in, call->window, clawt_payload_of(reply));
     matrix_sign_in_release(sign_in);
-    adw_dialog_close(sign_in->dialog);
+    clawt_gtk_close_dialog(sign_in->dialog);
 }
 
 static void
@@ -992,7 +992,7 @@ matrix_sign_in_present(ClawtWindow *window, IntegrationDialog *editor,
 
     g_object_set_data_full(G_OBJECT(dialog), "sign-in", sign_in,
                            matrix_sign_in_free);
-    adw_dialog_present(dialog, GTK_WIDGET(window));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(window));
 }
 
 /* What the homeserver offers came back: draw the dialog, if still wanted. */
@@ -1087,7 +1087,7 @@ on_rooms_chosen(GtkButton *button, gpointer user_data)
     text = g_string_free(chosen, FALSE);
     gtk_editable_set_text(GTK_EDITABLE(field_row(editor, "rooms")), text);
 
-    adw_dialog_close(ADW_DIALOG(g_object_get_data(G_OBJECT(button),
+    clawt_gtk_close_dialog(ADW_DIALOG(g_object_get_data(G_OBJECT(button),
                                                   "dialog")));
 }
 
@@ -1187,7 +1187,7 @@ on_choose_rooms(GtkButton *button, gpointer user_data)
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
     adw_dialog_set_child(dialog, toolbar);
 
-    adw_dialog_present(dialog, GTK_WIDGET(editor->window));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(editor->window));
 }
 
 /* ── The editor ──────────────────────────────────────────────────── */
@@ -1726,7 +1726,7 @@ open_integration_editor(ClawtWindow *self, const gchar *name,
 
     g_object_set_data_full(G_OBJECT(window), "dialog", dialog,
                            integration_dialog_free);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /* ── Adding one ──────────────────────────────────────────────────── */
@@ -1810,7 +1810,7 @@ on_integration_added(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_settings_integrations(add->window);
-    adw_dialog_close(add->dialog);
+    clawt_gtk_close_dialog(add->dialog);
 
     /*
      * Straight into the editor.  An integration with nothing but a name
@@ -1948,7 +1948,7 @@ on_add_integration(GtkButton *button, gpointer user_data)
 
     g_object_set_data_full(G_OBJECT(dialog), "add", add,
                            add_integration_free);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── The settings list ───────────────────────────────────────────── */

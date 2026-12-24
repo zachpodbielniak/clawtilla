@@ -552,6 +552,22 @@ gchar *clawt_vault_entry_label(JsonObject *entry);
  */
 gchar *clawt_vault_grants_with(JsonObject *reply, const gchar *name, gboolean granted);
 
+/**
+ * clawt_vault_set_granted:
+ * @reply: (nullable): a client's own copy of a `vault.list` reply
+ * @name: the entry that was switched
+ * @granted: what it was switched to
+ *
+ * Records a switch in the copy clawt_vault_grants_with() reads, without
+ * waiting for the daemon.  That function sends the whole list, so a
+ * second switch thrown before the first was answered was built from the
+ * list as it stood before either, and undid the first.
+ *
+ * The daemon's answer is still the truth: ask `vault.list` again once
+ * the last `agent.set` has been answered.
+ */
+void clawt_vault_set_granted(JsonObject *reply, const gchar *name, gboolean granted);
+
 /* ── The sessions a daemon holds ──────────────────────────────────── */
 
 #define CLAWT_TYPE_BROWSER_MANAGER (clawt_browser_manager_get_type())

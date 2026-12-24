@@ -125,9 +125,13 @@ typedef enum {
     CLAWT_N_REFRESH
 } ClawtRefreshKind;
 
+/* What the Agent page was drawn from; gtk-inspector.c's own. */
+typedef struct _InspectorPage InspectorPage;
+
 struct _ClawtWindow {
     AdwApplicationWindow parent_instance;
 
+    gboolean           closing;         /* closed inside a wait; hidden */
     ClawtClient       *client;
 
     /*
@@ -533,10 +537,11 @@ struct _ClawtWindow {
      */
     GtkWidget         *account_row;
     GPtrArray         *account_ids;
-    /* model.account as the inspector was drawn, so a save clears it only on a change */
-    gchar             *inspector_account;
-    gchar             *inspector_provider;  /* model.provider, likewise */
-    gchar             *inspector_model;     /* model.model, for putting a backend back */
+    /*
+     * Whose page is drawn, and what each setting on it holds on the
+     * daemon: what Save compares with (gtk-inspector.c).
+     */
+    InspectorPage     *inspector_page;
 
     /*
      * model.fallbacks: the expander holding the editor (weak), its
@@ -559,12 +564,8 @@ struct _ClawtWindow {
     GtkWidget         *restart_row;
     GtkWidget         *autostart_row;
     GtkWidget         *confine_row;   /* runtime.confine, as a switch */
-    gboolean           confine_shown; /* what it held when drawn */
     GtkWidget         *confine_tools_row;   /* computer.confine_tools */
-    gboolean           confine_tools_shown; /* what it held when drawn */
-    gboolean           confine_tools_saved; /* changed by this save */
     GtkWidget         *network_row;   /* runtime.network, as a combo */
-    guint              network_shown; /* the enum index drawn */
     GtkWidget         *chief_row;
     GtkWidget         *manage_fleet_row;
     GtkWidget         *team_row;
@@ -573,7 +574,6 @@ struct _ClawtWindow {
     GtkWidget         *crosstalk_row;  /* crosstalk_summary, likewise */
     GtkWidget         *crosstalk_to_row;  /* crosstalk_summary_to, likewise */
     GStrv              team_ids;
-    gboolean           settings_need_restart;
 
     /*
      * The rows built straight from the schema, and the key each one
@@ -621,6 +621,7 @@ struct _ClawtWindow {
      * composer; hidden while there is no offer for the selected agent.
      */
     GtkWidget         *rescue_box;
+    guint              rescue_generation;   /* which refresh owns the card */
     /*
      * The Screen view's saved steps (gtk-steps.c): the last turn's line,
      * the name field and Save, and the saved lists.
@@ -641,8 +642,7 @@ struct _ClawtWindow {
     /*
      * When the machine starts, its podman limits and an ssh machine's
      * wake command.  Each is NULL unless the daemon reported the member
-     * behind it, and each row carries what it was opened with as
-     * "clawt-shown" so a save writes only what was changed.
+     * behind it.
      */
     GtkWidget         *computer_start_row;
     GtkWidget         *container_pids_row;
@@ -682,6 +682,7 @@ struct _ClawtWindow {
     GtkBox            *browser_secrets;
     JsonObject        *browser_vault;     /* the last vault.list reply, owned */
     gboolean           browser_vault_filling;   /* drawing it: toggles are not the person */
+    guint              browser_grants;    /* agent.set still unanswered */
     GtkListBox        *computer_mount_list;
     GtkListBox        *exchange_list;
 
@@ -903,6 +904,8 @@ struct _ClawtWindow {
      * reaches it without anybody reselecting anything.
      */
     GHashTable        *room_rosters;
+    GHashTable        *room_file_agents;    /* room id -> whose exchange its files go in */
+    GtkWidget         *attach_button;
 
     /*
      * Which row of the open completion list the keyboard is on, or -1
@@ -950,6 +953,25 @@ struct _ClawtWindow {
      * every event the iteration dispatches would nest another request.
      */
     guint              history_inflight;
+
+    /*
+     * Events that arrived between a conversation's messages and the rest
+     * of what it is drawn from, in order; clawt_gtk_release_events()
+     * handles them once it is on screen.
+     */
+    gboolean           events_held;
+    GPtrArray         *held_events;         /* ClawtEvent */
+
+    /*
+     * Where the selected agent has a turn running: room id -> what the
+     * activity line says for it ("" for a frame that names no room).
+     */
+    GHashTable        *typing_rooms;
+    guint              typing_edges;    /* frames heard, for a listing */
+
+    /* Which fill owns each menu; see clawt_gtk_fill_session_menu(). */
+    guint              session_menu_generation;
+    guint              conversation_menu_generation;
 
     /*
      * Which of the selected agent's conversations is on screen: NULL for
@@ -1114,6 +1136,7 @@ struct _ClawtWindow {
     GtkWidget         *flow_subtitle;
     GtkWidget         *flow_include_user;
     gchar             *flow_room;
+    guint              flow_generation;   /* moves with flow_room */
     ClawtGtkFollow     flow_follow;
 
     /*
@@ -1208,6 +1231,7 @@ typedef struct {
      * views that leave it out are zero-filled to NULL.
      */
     const gchar  *fold_viewer;
+    const guint  *generation;   /* moves when the view is taken over */
 } TranscriptView;
 
 /*
@@ -1394,7 +1418,7 @@ void
 clawt_gtk_append_message(ClawtWindow *self, const gchar *sender, const gchar *body,
                          gboolean from_user, gint64 ts);
 
-void
+gboolean
 clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                             const gchar *sender, const gchar *body, gboolean from_user,
                             gint64 ts, const gchar *task, gint64 depth,
@@ -1402,7 +1426,7 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                             gint64 consult, gboolean interrupted,
                             const gchar *steered);
 
-void
+gboolean
 clawt_gtk_append_message_marked(ClawtWindow *self, const gchar *sender,
                                 const gchar *body, gboolean from_user,
                                 gint64 ts, gboolean acknowledged,
@@ -1704,6 +1728,8 @@ clawt_gtk_refresh_screen(ClawtWindow *self);
 GtkWidget *clawt_gtk_build_browser_view(ClawtWindow *self);
 void       clawt_gtk_browser_set_agent(ClawtWindow *self, JsonObject *agent);
 void       clawt_gtk_browser_set_showing(ClawtWindow *self, gboolean showing);
+/* Takes down everything the view holds about its agent. */
+void       clawt_gtk_browser_forget(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_computer_mounts(ClawtWindow *self);
@@ -1896,6 +1922,83 @@ clawt_gtk_refresh_flow(ClawtWindow *self);
 void
 clawt_gtk_open_flow_room(ClawtWindow *self, const gchar *room_id);
 
+/* Attach is offered where a file has one agent to go to; gtk-chat.c. */
+void
+clawt_gtk_sync_attach(ClawtWindow *self);
+
+/* A turn of the selected agent began, or ended (@doing %NULL), in @room. */
+void
+clawt_gtk_note_typing(ClawtWindow *self, const gchar *room,
+                      const gchar *doing);
+
+/* Handles what arrived while a conversation was being drawn, in order. */
+void
+clawt_gtk_release_events(ClawtWindow *self);
+
+/*
+ * Keeps @text as the draft to @id on @connection, for a conversation that
+ * may no longer be on screen, or a window that has closed.  %TRUE when it
+ * is on screen, and @text belongs in the composer.
+ */
+gboolean
+clawt_gtk_keep_draft(ClawtWindow *self, const gchar *connection,
+                     const gchar *id, const gchar *text);
+
+/* Empties the composer's queue of files. */
+void
+clawt_gtk_drop_attachments(ClawtWindow *self);
+
+/* ── Defined in clawt-gtk-util.c: waiting for an answer ──────────── */
+
+/*
+ * Around anything that iterates the main loop until an answer comes.
+ *
+ * Everything else goes on meanwhile, closing the window included, and
+ * the code that asked still holds the window -- so a window closed
+ * inside a wait is hidden at once and destroyed when the last wait has
+ * returned (clawt_window_close_request()).
+ */
+void
+clawt_gtk_wait_begin(void);
+
+void
+clawt_gtk_wait_end(void);
+
+gboolean
+clawt_gtk_is_waiting(void);
+
+/*
+ * clawt_client_request() inside such a pair.  The one spelling of a
+ * synchronous request in this client: clawt_window_request() is it with
+ * the failure toasted.
+ */
+JsonNode *
+clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
+                  GError **error);
+
+/*
+ * Every dialog here is presented and closed through these two: one
+ * closed during a wait stays alive until the wait is over, and closing
+ * one the person has already closed does nothing.
+ */
+void
+clawt_gtk_present_dialog(AdwDialog *dialog, GtkWidget *parent);
+
+void
+clawt_gtk_close_dialog(AdwDialog *dialog);
+
+/* Destroys the windows closed during a wait, once none is running. */
+void
+clawt_window_close_waiting(void);
+
+/* Closed by the person, and only still here because of a wait. */
+gboolean
+clawt_window_is_closing(ClawtWindow *self);
+
+/* The window somebody last used, or NULL; never one that is closing. */
+ClawtWindow *
+clawt_window_get_active(GtkApplication *app);
+
 /* ── Defined in gtk-inspector.c: the inspector page ──────────────── */
 
 void
@@ -1906,11 +2009,13 @@ clawt_gtk_agent_action_for(ClawtWindow *self, const gchar *agent_id,
                            const gchar *kind);
 
 gboolean
-clawt_gtk_apply_setting(ClawtWindow *self, const gchar *key, const gchar *value);
-
-gboolean
 clawt_gtk_apply_setting_for(ClawtWindow *self, const gchar *agent_id,
-                            const gchar *key, const gchar *value);
+                            const gchar *key, const gchar *value,
+                            gboolean *restart_required);
+
+/* For the window's finalize; takes NULL. */
+void
+clawt_gtk_inspector_page_unref(gpointer data);
 
 void
 clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payload);
@@ -1961,6 +2066,10 @@ clawt_gtk_build_rescue(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_rescue(ClawtWindow *self);
+
+/* Takes the card down: the conversation it was about has been left. */
+void
+clawt_gtk_clear_rescue(ClawtWindow *self);
 
 /*
  * The Screen view's saved steps (gtk-steps.c): built under the screen,
@@ -2043,6 +2152,15 @@ clawt_gtk_build_appearance_page(ClawtWindow *self);
    under the pointer and opens the bubble; _add_prefs puts the settings
    group on a page. */
 void clawt_gtk_point_install(GtkApplication *app, ClawtClient *client);
+/* Closes @client's connection unless a window or a bubble is on it. */
+void clawt_gtk_client_release(GtkApplication *app, ClawtClient *client);
+/*
+ * Which daemon Point and Chat asks: the one the window somebody last
+ * used is on.  A bubble already open keeps the one it was opened on.
+ */
+void clawt_gtk_point_set_client(GtkApplication *app, ClawtClient *client);
+/* Whether the key or an open bubble still needs @client's connection. */
+gboolean clawt_gtk_point_uses(GtkApplication *app, ClawtClient *client);
 void clawt_gtk_point_bind_key(GtkApplication *app);
 void clawt_gtk_point_open(GApplication   *app,
                           const gchar    *agent,

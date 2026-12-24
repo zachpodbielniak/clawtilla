@@ -47,7 +47,7 @@ on_restore_clicked(GtkButton *button, gpointer user_data)
                            "now.", view->id);
     clawt_window_toast(view->window, said);
     clawt_gtk_refresh_settings_history(view->window);
-    adw_dialog_close(view->dialog);
+    clawt_gtk_close_dialog(view->dialog);
 }
 
 static void
@@ -111,7 +111,7 @@ on_revision_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
     adw_dialog_set_child(view->dialog, toolbar);
     g_object_set_data_full(G_OBJECT(view->dialog), "clawt-revision-view",
                            view, revision_view_free);
-    adw_dialog_present(view->dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(view->dialog, GTK_WIDGET(self));
 }
 
 void

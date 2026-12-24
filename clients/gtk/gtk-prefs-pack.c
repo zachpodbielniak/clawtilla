@@ -22,12 +22,10 @@ typedef struct {
     GtkWidget   *preview;
 } PackPage;
 
-static PackPage pack;
-
 static const gchar *
-pack_directory(void)
+pack_directory(PackPage *pack)
 {
-    return gtk_editable_get_text(GTK_EDITABLE(pack.directory));
+    return gtk_editable_get_text(GTK_EDITABLE(pack->directory));
 }
 
 /* The preview's items and to-fill list, as plain lines. */
@@ -65,14 +63,14 @@ preview_text(JsonObject *preview)
 static void
 on_export_clicked(GtkButton *button, gpointer user_data)
 {
+    PackPage *pack = user_data;
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *said = NULL;
 
     (void)button;
-    (void)user_data;
 
-    reply = clawt_window_request(pack.window, "fleet.export",
-                                 clawt_build_payload("dir", pack_directory(),
+    reply = clawt_window_request(pack->window, "fleet.export",
+                                 clawt_build_payload("dir", pack_directory(pack),
                                                      NULL));
     if (reply == NULL)
         return;
@@ -82,53 +80,53 @@ on_export_clicked(GtkButton *button, gpointer user_data)
                            clawt_json_int(clawt_payload_of(reply), "agents", 0),
                            clawt_json_int(clawt_payload_of(reply), "skills",
                                           0));
-    clawt_window_toast(pack.window, said);
+    clawt_window_toast(pack->window, said);
 }
 
 static void
 on_preview_clicked(GtkButton *button, gpointer user_data)
 {
+    PackPage *pack = user_data;
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *text = NULL;
 
     (void)button;
-    (void)user_data;
 
-    reply = clawt_window_request(pack.window, "fleet.import_preview",
-                                 clawt_build_payload("dir", pack_directory(),
+    reply = clawt_window_request(pack->window, "fleet.import_preview",
+                                 clawt_build_payload("dir", pack_directory(pack),
                                                      NULL));
     if (reply == NULL)
         return;
 
     text = preview_text(clawt_payload_of(reply));
-    gtk_label_set_text(GTK_LABEL(pack.preview), text);
+    gtk_label_set_text(GTK_LABEL(pack->preview), text);
 }
 
 static void
 on_import_clicked(GtkButton *button, gpointer user_data)
 {
+    PackPage *pack = user_data;
     g_autoptr(JsonNode) reply = NULL;
     const gchar *resolutions =
-        gtk_editable_get_text(GTK_EDITABLE(pack.resolutions));
+        gtk_editable_get_text(GTK_EDITABLE(pack->resolutions));
 
     (void)button;
-    (void)user_data;
 
-    reply = clawt_window_request(pack.window, "fleet.import",
-        clawt_build_payload("dir", pack_directory(),
+    reply = clawt_window_request(pack->window, "fleet.import",
+        clawt_build_payload("dir", pack_directory(pack),
                             "resolutions", *resolutions != '\0'
                                 ? resolutions : NULL,
                             "allow_dangerous",
                             adw_switch_row_get_active(
-                                ADW_SWITCH_ROW(pack.dangerous))
+                                ADW_SWITCH_ROW(pack->dangerous))
                                 ? "true" : NULL,
                             NULL));
     if (reply == NULL)
         return;
 
-    clawt_window_toast(pack.window, "Imported. Agents are held and skills "
+    clawt_window_toast(pack->window, "Imported. Agents are held and skills "
                                     "disabled until you start and read them.");
-    clawt_gtk_refresh_agents(pack.window);
+    clawt_gtk_refresh_agents(pack->window);
 }
 
 GtkWidget *
@@ -140,8 +138,10 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
     GtkWidget *export_button = gtk_button_new_with_label("Export");
     GtkWidget *preview_button = gtk_button_new_with_label("Preview import");
     GtkWidget *import_button = gtk_button_new_with_label("Import");
+    PackPage *pack = g_new0(PackPage, 1);
 
-    pack.window = self;
+    pack->window = self;
+    g_object_set_data_full(G_OBJECT(page), "clawt-pack", pack, g_free);
 
     adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page),
                                    "Export & import");
@@ -157,36 +157,36 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
         "skills disabled, and nothing that turns on a dangerous setting "
         "comes in unless you allow it.");
 
-    pack.directory = clawt_gtk_add_entry(group,
+    pack->directory = clawt_gtk_add_entry(group,
         "Directory (absolute path on the daemon's machine)", "");
-    pack.resolutions = clawt_gtk_add_entry(group,
+    pack->resolutions = clawt_gtk_add_entry(group,
         "On import: agent:scout=rename:scout2, team:crew=replace, ...", "");
 
-    pack.dangerous = adw_switch_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(pack.dangerous),
+    pack->dangerous = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(pack->dangerous),
                                   "Allow items that turn on dangerous "
                                   "settings");
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), pack.dangerous);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), pack->dangerous);
 
     gtk_widget_add_css_class(import_button, "suggested-action");
     g_signal_connect(export_button, "clicked", G_CALLBACK(on_export_clicked),
-                     NULL);
+                     pack);
     g_signal_connect(preview_button, "clicked",
-                     G_CALLBACK(on_preview_clicked), NULL);
+                     G_CALLBACK(on_preview_clicked), pack);
     g_signal_connect(import_button, "clicked", G_CALLBACK(on_import_clicked),
-                     NULL);
+                     pack);
     gtk_box_append(GTK_BOX(buttons), export_button);
     gtk_box_append(GTK_BOX(buttons), preview_button);
     gtk_box_append(GTK_BOX(buttons), import_button);
     gtk_widget_set_margin_top(buttons, 12);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), buttons);
 
-    pack.preview = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(pack.preview), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(pack.preview), TRUE);
-    gtk_label_set_selectable(GTK_LABEL(pack.preview), TRUE);
-    gtk_widget_set_margin_top(pack.preview, 12);
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), pack.preview);
+    pack->preview = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(pack->preview), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(pack->preview), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(pack->preview), TRUE);
+    gtk_widget_set_margin_top(pack->preview, 12);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), pack->preview);
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                              ADW_PREFERENCES_GROUP(group));

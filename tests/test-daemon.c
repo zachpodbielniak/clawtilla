@@ -18277,6 +18277,41 @@ trigger_fired_count(ClawtDaemon *daemon)
     return count;
 }
 
+/*
+ * A filter that cannot be read reaches the editors under the name they
+ * look for, and never beside an empty `match` a save would write back.
+ */
+static void
+test_an_unreadable_match_is_said(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) listed = NULL;
+    JsonObject *trigger;
+    GLogLevelFlags was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    guint handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING,
+                                      swallow_warnings, NULL);
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: builder\n"
+        "triggers:\n  - id: ci\n    agent: builder\n"
+        "    match: opened\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    listed = request(&fixture, "trigger.list", NULL);
+    trigger = json_array_get_object_element(
+        json_object_get_array_member(payload_of(listed), "triggers"), 0);
+    g_assert_nonnull(strstr(
+        json_object_get_string_member(trigger, "match_error"),
+        "list of path/value pairs"));
+    g_assert_false(json_object_has_member(trigger, "match"));
+
+    fixture_teardown(&fixture);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
+}
+
 static void
 test_replay_is_explicit_filtered_and_durable(void)
 {
@@ -21364,6 +21399,8 @@ main(int argc, char *argv[])
                     test_the_listing_says_what_can_be_powered);
     g_test_add_func("/daemon/trigger/secret-shown-once",
                     test_adding_a_trigger_shows_its_secret_once);
+    g_test_add_func("/daemon/trigger/unreadable-match-is-said",
+                    test_an_unreadable_match_is_said);
     g_test_add_func("/daemon/trigger/listing-has-no-secret",
                     test_a_listing_never_carries_the_secret);
     g_test_add_func("/daemon/trigger/enable-before-verified",

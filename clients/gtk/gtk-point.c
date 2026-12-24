@@ -70,10 +70,15 @@ point_app(GApplication *app)
 typedef struct {
     PointApp           *pa;
     GtkWindow          *window;
+    /* the daemon it was opened on, whichever one a window goes to next */
+    ClawtClient        *client;
     ClawtPointSession  *session;
     ClawtPointMode      enter_mode;     /* what Enter sends */
     gchar              *requested;      /* --agent / the action's agent */
     gulong              event_handler;
+    guint               scroll_idle;
+    guint               draws;          /* which on_session_changed() draws */
+    gboolean            closed;         /* its widgets are gone */
     GCancellable       *cancel;
     gboolean            filling_picker;
 
@@ -102,16 +107,41 @@ typedef struct {
     GtkWidget          *work_button;
 } Bubble;
 
+/*
+ * The bubble has been closed.  Nothing may draw into it from here on: a
+ * message still being sent holds the session, whose last "changed" --
+ * the cancelled send saying so -- used to arrive after all of this was
+ * freed.
+ */
+static void
+on_bubble_destroy(GtkWidget *widget, gpointer user_data)
+{
+    Bubble *b = user_data;
+
+    (void)widget;
+
+    if (b->closed)
+        return;
+
+    b->closed = TRUE;
+    g_cancellable_cancel(b->cancel);
+    g_clear_handle_id(&b->scroll_idle, g_source_remove);
+    g_clear_signal_handler(&b->event_handler, b->client);
+    if (b->session != NULL)
+        g_signal_handlers_disconnect_by_data(b->session, b);
+    if (b->client != NULL)
+        clawt_gtk_client_release(b->pa->app, b->client);
+}
+
 static void
 bubble_free(gpointer p)
 {
     Bubble *b = p;
 
-    g_cancellable_cancel(b->cancel);
+    on_bubble_destroy(NULL, b);
     g_clear_object(&b->cancel);
-    if (b->event_handler != 0 && b->pa->client != NULL)
-        g_signal_handler_disconnect(b->pa->client, b->event_handler);
     g_clear_object(&b->session);
+    g_clear_object(&b->client);
     g_clear_pointer(&b->picker_ids, g_ptr_array_unref);
     if (b->editor != NULL)
         gtk_window_destroy(b->editor);
@@ -152,11 +182,13 @@ turn_label(const gchar *text, gboolean from_user)
 }
 
 static void
-scroll_to_end(Bubble *b)
+scroll_to_end(gpointer user_data)
 {
+    Bubble *b = user_data;
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
         GTK_SCROLLED_WINDOW(b->scroller));
 
+    b->scroll_idle = 0;
     gtk_adjustment_set_value(adj, gtk_adjustment_get_upper(adj));
 }
 
@@ -172,10 +204,10 @@ recipient_face(Bubble *b, gint size)
     const gchar *agent = clawt_point_session_get_agent(s);
     const gchar *name = clawt_point_session_get_agent_name(s);
 
-    if (agent == NULL || b->pa->client == NULL)
+    if (agent == NULL || b->client == NULL)
         return NULL;
     clawt_gtk_face_note(agent, clawt_point_session_get_agent_face(s));
-    return clawt_gtk_build_avatar(b->pa->client, name, agent,
+    return clawt_gtk_build_avatar(b->client, name, agent,
                                   clawt_point_session_get_agent_has_avatar(s),
                                   clawt_point_session_get_agent_color(s),
                                   size);
@@ -237,18 +269,27 @@ answer_row(Bubble *b, const gchar *text)
     return row;
 }
 
-/* The face beside the picker follows the recipient. */
-static void
-update_picker_face(Bubble *b)
+/*
+ * Puts @child into @box, unless the drawing it was built for is over.
+ *
+ * The first look at a face asks the daemon for the picture and waits
+ * with the bubble alive, so it may have been closed by then, or drawn
+ * again for something newer.  Then @child is dropped.
+ *
+ * Returns: %TRUE while drawing @draw is still the one to finish
+ */
+static gboolean
+append_drawn(Bubble *b, guint draw, GtkWidget *box, GtkWidget *child)
 {
-    GtkWidget *child;
-    GtkWidget *face;
+    if (b->closed || draw != b->draws) {
+        if (child != NULL)
+            g_object_unref(g_object_ref_sink(child));
+        return FALSE;
+    }
 
-    while ((child = gtk_widget_get_first_child(b->picker_face)) != NULL)
-        gtk_box_remove(GTK_BOX(b->picker_face), child);
-    face = recipient_face(b, 24);
-    if (face != NULL)
-        gtk_box_append(GTK_BOX(b->picker_face), face);
+    if (child != NULL)
+        gtk_box_append(GTK_BOX(box), child);
+    return TRUE;
 }
 
 /* Everything the session draws, from the session. */
@@ -258,24 +299,36 @@ on_session_changed(ClawtPointSession *session, gpointer user_data)
     Bubble *b = user_data;
     ClawtPointSessionState state = clawt_point_session_get_state(session);
     const gchar *status = clawt_point_session_get_status(session);
+    g_autoptr(GtkWindow) window = g_object_ref(b->window);
     GtkWidget *child;
+    guint draw = ++b->draws;
     guint i;
     gboolean busy;
 
-    update_picker_face(b);
+    /* The face beside the picker follows the recipient. */
+    while ((child = gtk_widget_get_first_child(b->picker_face)) != NULL)
+        gtk_box_remove(GTK_BOX(b->picker_face), child);
+    if (!append_drawn(b, draw, b->picker_face, recipient_face(b, 24)))
+        return;
     while ((child = gtk_widget_get_first_child(b->conversation)) != NULL)
         gtk_box_remove(GTK_BOX(b->conversation), child);
-    if (clawt_point_session_get_turn_count(session) == 0)
-        gtk_box_append(GTK_BOX(b->conversation), greeting(b));
+    if (clawt_point_session_get_turn_count(session) == 0 &&
+        !append_drawn(b, draw, b->conversation, greeting(b)))
+        return;
     for (i = 0; i < clawt_point_session_get_turn_count(session); i++) {
         gboolean from_user = FALSE;
         const gchar *text = clawt_point_session_get_turn(session, i,
                                                          &from_user);
 
-        gtk_box_append(GTK_BOX(b->conversation),
-                       from_user ? turn_label(text, TRUE)
-                                 : answer_row(b, text));
+        if (!append_drawn(b, draw, b->conversation,
+                          from_user ? turn_label(text, TRUE)
+                                    : answer_row(b, text)))
+            return;
     }
+
+    /* read again: a wait above may have seen it move on */
+    state = clawt_point_session_get_state(session);
+    status = clawt_point_session_get_status(session);
 
     busy = state == CLAWT_POINT_SESSION_SENDING ||
            state == CLAWT_POINT_SESSION_WAITING;
@@ -291,7 +344,8 @@ on_session_changed(ClawtPointSession *session, gpointer user_data)
                              state != CLAWT_POINT_SESSION_SENDING);
     gtk_widget_set_sensitive(b->work_button,
                              state != CLAWT_POINT_SESSION_SENDING);
-    g_idle_add_once((GSourceOnceFunc)scroll_to_end, b);
+    if (b->scroll_idle == 0)
+        b->scroll_idle = g_idle_add_once(scroll_to_end, b);
 }
 
 static void
@@ -319,11 +373,13 @@ on_sent(GObject *source, GAsyncResult *res, gpointer user_data)
 static void
 bubble_send(Bubble *b, ClawtPointMode mode)
 {
+    g_autoptr(GtkWindow) window = g_object_ref(b->window);
     const gchar *text = gtk_editable_get_text(GTK_EDITABLE(b->entry));
 
     clawt_point_session_send_async(b->session, mode, text, b->cancel,
                                    on_sent, NULL);
-    gtk_editable_set_text(GTK_EDITABLE(b->entry), "");
+    if (!b->closed)
+        gtk_editable_set_text(GTK_EDITABLE(b->entry), "");
 }
 
 static void
@@ -424,12 +480,15 @@ static void
 on_agents(GObject *source, GAsyncResult *res, gpointer user_data)
 {
     Bubble *b = user_data;
+    g_autoptr(GtkWindow) window = NULL;
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
     JsonObject *o;
 
     reply = clawt_client_request_finish(CLAWT_CLIENT(source), res, &error);
-    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    /* the client says CLAWT_ERROR_CANCELLED; the bubble went with it */
+    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         return;
     if (reply == NULL) {
         gtk_label_set_text(GTK_LABEL(b->status), error != NULL
@@ -438,14 +497,17 @@ on_agents(GObject *source, GAsyncResult *res, gpointer user_data)
         return;
     }
     o = json_node_get_object(reply);
+    /* each of these draws, and the first drawing waits for a face */
+    window = g_object_ref(b->window);
     clawt_point_session_set_agents(
         b->session,
         json_object_has_member(o, "agents")
             ? json_object_get_array_member(o, "agents") : NULL,
         clawt_json_string(o, "chief_of_staff", NULL));
-    if (b->requested != NULL)
+    if (!b->closed && b->requested != NULL)
         clawt_point_session_set_agent(b->session, b->requested);
-    fill_picker(b);
+    if (!b->closed)
+        fill_picker(b);
 }
 
 /* ── Opening the full chat ───────────────────────────────────────────── */
@@ -455,29 +517,24 @@ on_open_full(GtkButton *button, gpointer user_data)
 {
     Bubble *b = user_data;
     GtkApplication *app = b->pa->app;
-    ClawtWindow *window = NULL;
-    GList *l;
-    const gchar *agent = clawt_point_session_get_agent(b->session);
+    /* opening the chat waits for it, and the bubble may be closed then */
+    g_autoptr(GtkWindow) bubble = g_object_ref(b->window);
+    g_autofree gchar *agent =
+        g_strdup(clawt_point_session_get_agent(b->session));
+    ClawtWindow *window = clawt_window_get_active(app);
 
     (void)button;
-    for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
-        if (CLAWT_IS_WINDOW(l->data)) {
-            window = l->data;
-            break;
-        }
     if (window == NULL) {
         g_application_activate(G_APPLICATION(app));
-        for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
-            if (CLAWT_IS_WINDOW(l->data)) {
-                window = l->data;
-                break;
-            }
+        window = clawt_window_get_active(app);
     }
     if (window != NULL && agent != NULL) {
         clawt_window_open_target(window, agent);
-        gtk_window_present(GTK_WINDOW(window));
+        if (!clawt_window_is_closing(window))
+            gtk_window_present(GTK_WINDOW(window));
     }
-    gtk_window_close(b->window);
+    if (!b->closed)
+        gtk_window_close(bubble);
 }
 
 /* ── Building it ─────────────────────────────────────────────────────── */
@@ -1418,7 +1475,8 @@ open_bubble(Opening *o)
     b->requested = g_strdup(o->agent);
     b->cancel = g_cancellable_new();
     b->picker_ids = g_ptr_array_new_with_free_func(g_free);
-    b->session = clawt_point_session_new(o->pa->client, o->settings);
+    b->client = g_object_ref(o->pa->client);
+    b->session = clawt_point_session_new(b->client, o->settings);
     if (o->context != NULL)
         clawt_point_session_set_context(b->session, o->context);
 
@@ -1427,6 +1485,7 @@ open_bubble(Opening *o)
     gtk_window_set_application(b->window, o->pa->app);
     g_object_set_data_full(G_OBJECT(window), "clawt-point-bubble", b,
                            bubble_free);
+    g_signal_connect(window, "destroy", G_CALLBACK(on_bubble_destroy), b);
 
     /* The picture as decoded on the worker, kept unmarked so the marks
        can change; the capture's own marks kept for Reset. */
@@ -1446,9 +1505,9 @@ open_bubble(Opening *o)
 
     g_signal_connect(b->session, "changed", G_CALLBACK(on_session_changed),
                      b);
-    b->event_handler = g_signal_connect(o->pa->client, "event",
+    b->event_handler = g_signal_connect(b->client, "event",
                                         G_CALLBACK(on_client_event), b);
-    clawt_client_request_async(o->pa->client, "agent.list", NULL, b->cancel,
+    clawt_client_request_async(b->client, "agent.list", NULL, b->cancel,
                                on_agents, b);
     on_session_changed(b->session, b);
 
@@ -1638,6 +1697,43 @@ clawt_gtk_point_install(GtkApplication *app, ClawtClient *client)
     /* app.point: what `clawtilla point` activates over D-Bus, and the key */
     g_signal_connect(action, "activate", G_CALLBACK(on_point_action), app);
     g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(action));
+}
+
+void
+clawt_gtk_point_set_client(GtkApplication *app, ClawtClient *client)
+{
+    PointApp *pa = point_app(G_APPLICATION(app));
+
+    g_autoptr(ClawtClient) old = NULL;
+
+    if (pa == NULL || pa->client == client)
+        return;
+
+    old = pa->client;
+    pa->client = g_object_ref(client);
+    if (old != NULL)
+        clawt_gtk_client_release(app, old);
+}
+
+gboolean
+clawt_gtk_point_uses(GtkApplication *app, ClawtClient *client)
+{
+    PointApp *pa = point_app(G_APPLICATION(app));
+    GList *l;
+
+    if (pa == NULL)
+        return FALSE;
+    if (pa->client == client)
+        return TRUE;
+
+    for (l = gtk_application_get_windows(app); l != NULL; l = l->next) {
+        Bubble *b = g_object_get_data(G_OBJECT(l->data), "clawt-point-bubble");
+
+        if (b != NULL && !b->closed && b->client == client)
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 void
@@ -1847,7 +1943,7 @@ on_gnome_shortcut_clicked(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "add",
                                              ADW_RESPONSE_SUGGESTED);
     g_signal_connect(dialog, "response", G_CALLBACK(on_gnome_confirmed), row);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 void

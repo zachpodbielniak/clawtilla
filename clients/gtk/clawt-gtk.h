@@ -247,7 +247,9 @@ JsonNode *clawt_build_payload(const gchar *first_key, ...) G_GNUC_NULL_TERMINATE
  * @client: the daemon connection
  * @agent_id: the agent to fetch a picture for
  *
- * This agent's profile picture, decoded once and cached by id.
+ * This agent's profile picture, decoded once and cached by id on
+ * @client: an id names an agent of one fleet, so two connections never
+ * share an answer.
  *
  * Fetches `agent.avatar` and decodes the reply through
  * gdk_pixbuf_new_from_stream_at_scale() to %CLAWT_AVATAR_DECODE_SIZE,
@@ -255,9 +257,10 @@ JsonNode *clawt_build_payload(const gchar *first_key, ...) G_GNUC_NULL_TERMINATE
  * which only ever worked when the client and the daemon shared a
  * filesystem.
  *
- * A miss (no picture, a refused request, bytes that will not decode) is
- * cached too, as "nothing to draw", so a face-less agent costs one
- * request per session rather than one per redraw. Call
+ * A miss the daemon confirmed (no picture, or bytes that will not
+ * decode) is cached too, as "nothing to draw", so a face-less agent costs
+ * one request per session rather than one per redraw. A request that got
+ * no answer is not, and is made again at the next redraw. Call
  * clawt_gtk_avatar_invalidate() when the agent's own `agent.changed`
  * arrives, since that is the only signal that the cached answer might
  * now be wrong.
@@ -270,6 +273,7 @@ GdkTexture *clawt_gtk_avatar_texture(ClawtClient *client,
 
 /**
  * clawt_gtk_avatar_invalidate:
+ * @client: (nullable): the connection the answer came down
  * @agent_id: (nullable): the agent whose cached picture is stale, or
  *   %NULL to drop every entry
  *
@@ -278,7 +282,7 @@ GdkTexture *clawt_gtk_avatar_texture(ClawtClient *client,
  * picture" -- that `agent.avatar_set` or `agent.avatar_clear` has since
  * made wrong.
  */
-void clawt_gtk_avatar_invalidate(const gchar *agent_id);
+void clawt_gtk_avatar_invalidate(ClawtClient *client, const gchar *agent_id);
 
 /**
  * clawt_gtk_avatar_preview_texture:
@@ -357,6 +361,24 @@ GtkWidget *clawt_gtk_build_avatar(ClawtClient  *client,
                                   gboolean      has_avatar,
                                   const gchar  *color,
                                   gint          size);
+
+/**
+ * clawt_gtk_build_avatar_from:
+ * @texture: (nullable): the agent's picture, or %NULL for its face or
+ *   initials
+ *
+ * The same, for a caller that has asked for the picture already with
+ * clawt_gtk_avatar_texture() -- the transcript does, because asking waits
+ * and it has to look at what is on screen again afterwards.  This one
+ * never waits.
+ *
+ * Returns: (transfer floating): the avatar
+ */
+GtkWidget *clawt_gtk_build_avatar_from(GdkTexture   *texture,
+                                       const gchar  *name,
+                                       const gchar  *agent_id,
+                                       const gchar  *color,
+                                       gint          size);
 
 /**
  * clawt_gtk_combo_row_new:

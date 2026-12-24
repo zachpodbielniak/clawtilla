@@ -87,7 +87,7 @@ on_routine_prompt(GtkButton *button, gpointer user_data)
         "carries its own instructions for reporting back, so this only "
         "sets the bot's habits.",
         clawt_json_string(clawt_payload_of(reply), "text", ""));
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -121,7 +121,7 @@ on_mint_confirmed(AdwAlertDialog *confirm, gchar *response,
                           "(not reachable yet -- see the top of the page)"),
         clawt_json_string(root, "key", "?"));
 
-    adw_dialog_present(
+    clawt_gtk_present_dialog(
         text_dialog("Copy this now",
                     json_object_has_member(root, "secret_shown_once") &&
                         json_object_get_boolean_member(root,
@@ -157,7 +157,7 @@ on_mint_key(GtkButton *button, gpointer user_data)
     g_object_set_data_full(G_OBJECT(confirm), "bot", g_strdup(bot), g_free);
     g_signal_connect(confirm, "response", G_CALLBACK(on_mint_confirmed),
                      self);
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 /* ── Setting a bot up in one step (VENTURE #349) ────────────────── */
@@ -215,7 +215,7 @@ on_setup_done(GObject *source, GAsyncResult *result, gpointer user_data)
     root = clawt_payload_of(reply);
 
     if (setup->dialog != NULL)
-        adw_dialog_close(setup->dialog);
+        clawt_gtk_close_dialog(setup->dialog);
 
     /* Said as shown-once, and as replaced, because the daemon said so. */
     lead = g_strdup_printf(
@@ -229,7 +229,7 @@ on_setup_done(GObject *source, GAsyncResult *result, gpointer user_data)
                                 "This replaced the bot's MCP key.")
             : "");
 
-    adw_dialog_present(text_dialog("Paste this into Grok", lead,
+    clawt_gtk_present_dialog(text_dialog("Paste this into Grok", lead,
                                    clawt_json_string(root, "text", "")),
                        GTK_WIDGET(self));
     clawt_gtk_refresh_grok(self);
@@ -347,7 +347,7 @@ on_setup_bot(GtkButton *button, gpointer user_data)
 
     g_signal_connect(window, "closed", G_CALLBACK(on_setup_dialog_closed),
                      setup);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /* ── Sending ─────────────────────────────────────────────────────── */
@@ -536,7 +536,7 @@ ask_remove(GtkWidget *row)
     adw_alert_dialog_set_close_response(ask, "cancel");
     g_object_set_data_full(G_OBJECT(ask), "job", g_strdup(id), g_free);
     g_signal_connect(ask, "response", G_CALLBACK(on_remove_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 static void

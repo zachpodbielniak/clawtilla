@@ -100,7 +100,7 @@ on_stop_idle(GtkButton *button, gpointer user_data)
     g_object_set_data_full(G_OBJECT(confirm), "agent-ids", copy,
                            (GDestroyNotify)g_ptr_array_unref);
     g_signal_connect(confirm, "response", G_CALLBACK(on_stop_idle_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 static JsonObject *

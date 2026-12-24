@@ -44,7 +44,7 @@ navigation_activate(GtkListBox *list, GtkListBoxRow *row, gpointer user_data)
 	(void)list;
 	if (kind != 2 && self->collapsed_teams != NULL)
 		g_hash_table_remove(self->collapsed_teams, team != NULL ? team : "");
-	adw_dialog_close(nav->dialog);
+	clawt_gtk_close_dialog(nav->dialog);
 	if (kind == 0) {
 		clawt_gtk_select_agent(self, target);
 	} else if (kind == 1) {
@@ -159,8 +159,8 @@ on_navigate(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 
 	/* Quiet failures remain visible in the dialog instead of producing a
      * toast behind it; page navigation remains available while disconnected. */
-	agents_reply = clawt_client_request(self->client, "agent.list", NULL, NULL);
-	rooms_reply = clawt_client_request(self->client, "room.list", NULL, NULL);
+	agents_reply = clawt_gtk_request(self->client, "agent.list", NULL, NULL);
+	rooms_reply = clawt_gtk_request(self->client, "room.list", NULL, NULL);
 	if (agents_reply != NULL)
 		agents = json_object_get_array_member(clawt_payload_of(agents_reply), "agents");
 	if (rooms_reply != NULL)
@@ -203,7 +203,7 @@ on_navigate(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 	g_signal_connect(nav->entry, "activate", G_CALLBACK(navigation_enter), nav);
 	g_signal_connect(nav->list, "row-activated", G_CALLBACK(navigation_activate), nav);
 	adw_dialog_set_focus(nav->dialog, nav->entry);
-	adw_dialog_present(nav->dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(nav->dialog, GTK_WIDGET(self));
 }
 
 /* Register once per window; the visible button advertises the accelerator. */

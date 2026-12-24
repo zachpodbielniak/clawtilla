@@ -215,6 +215,18 @@ JsonNode *clawt_ipc_frame_from_line(const gchar *line, GError **error);
 
 /* Payload helpers, so callers do not repeat the null checks. */
 const gchar *clawt_ipc_payload_string(JsonObject *payload, const gchar *key);
+
+/**
+ * clawt_ipc_payload_int:
+ * @payload: (nullable): a request payload
+ * @key: the member to read
+ * @fallback: what to answer when there is no such number
+ *
+ * Reads a whole number, given as a JSON integer or as a decimal string:
+ * a client that builds its payload from string pairs sends the second.
+ *
+ * Returns: the number, or @fallback
+ */
 gint64       clawt_ipc_payload_int(JsonObject  *payload,
                                    const gchar *key,
                                    gint64       fallback);

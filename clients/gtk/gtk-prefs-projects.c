@@ -128,7 +128,7 @@ on_project_delete_clicked(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_close_response(confirm, "cancel");
     g_signal_connect(confirm, "response", G_CALLBACK(on_project_removed),
                      editor);
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(editor->window));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(editor->window));
 }
 
 /* A project's fields as the dialog shows them: text, a list, a number. */
@@ -259,7 +259,7 @@ on_project_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
                              ADW_PREFERENCES_GROUP(group));
     adw_preferences_dialog_add(ADW_PREFERENCES_DIALOG(dialog),
                                ADW_PREFERENCES_PAGE(page));
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -315,7 +315,7 @@ on_project_add_clicked(GtkButton *button, gpointer user_data)
     g_object_set_data(G_OBJECT(dialog), "clawt-project-id", entry);
     g_signal_connect(dialog, "response", G_CALLBACK(on_project_add_response),
                      self);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 void

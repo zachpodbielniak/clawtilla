@@ -27,12 +27,11 @@
 #include <string.h>
 
 /*
- * The page's widgets and what it is showing.  One per process, as the
- * Schedule page's is: a second window builds its own page, and `window`
- * says which one this struct belongs to.
+ * The page's widgets and what it is showing.  One per window, hung on
+ * it: one for the process belonged to whichever window was built last,
+ * and the others' pages drew into nothing (#1001).
  */
-static struct {
-	ClawtWindow	       *window;
+typedef struct {
 	GtkWidget	       *list;
 	GtkWidget	       *banner;
 	GtkWidget	       *empty;
@@ -45,7 +44,44 @@ static struct {
 	gchar		       *state;
 	gboolean		filling;
 	gboolean		loading;
-} reh;
+} Rehearsals;
+
+static void
+rehearsals_free(gpointer data)
+{
+	Rehearsals *reh = data;
+
+	g_free(reh->selected);
+	g_free(reh->state);
+	g_free(reh);
+}
+
+/* @self's own page state, made the first time it is asked for. */
+static Rehearsals *
+reh_of(ClawtWindow *self)
+{
+	Rehearsals *reh = g_object_get_data(G_OBJECT(self),
+					    "clawt-rehearsals");
+
+	if (reh == NULL) {
+		reh = g_new0(Rehearsals, 1);
+		g_object_set_data_full(G_OBJECT(self), "clawt-rehearsals",
+				       reh, rehearsals_free);
+	}
+
+	return reh;
+}
+
+/* The page has gone with its window: nothing may draw into it now. */
+static void
+on_rehearsals_destroy(GtkWidget *widget, gpointer user_data)
+{
+	Rehearsals *reh = user_data;
+
+	(void)widget;
+
+	reh->list = NULL;
+}
 
 /*
  * The Rehearse form.  Freed with the dialog, as the routine and trigger
@@ -76,12 +112,12 @@ rehearse_form_free(gpointer data)
 
 /* The daemon's own sentence for a failed read, in place of the list. */
 static void
-set_banner(const gchar *text)
+set_banner(Rehearsals *reh, const gchar *text)
 {
 	gboolean show = text != NULL && *text != '\0';
 
-	gtk_label_set_text(GTK_LABEL(reh.banner), show ? text : "");
-	gtk_widget_set_visible(reh.banner, show);
+	gtk_label_set_text(GTK_LABEL(reh->banner), show ? text : "");
+	gtk_widget_set_visible(reh->banner, show);
 }
 
 /*
@@ -91,13 +127,13 @@ set_banner(const gchar *text)
  * only fail should not be offered.
  */
 static void
-sync_buttons(void)
+sync_buttons(Rehearsals *reh)
 {
-	gboolean have = reh.selected != NULL;
-	gboolean running = have && clawt_rehearsal_state_is_running(reh.state);
+	gboolean have = reh->selected != NULL;
+	gboolean running = have && clawt_rehearsal_state_is_running(reh->state);
 
-	gtk_widget_set_sensitive(reh.cancel, have && running);
-	gtk_widget_set_sensitive(reh.remove, have && !running);
+	gtk_widget_set_sensitive(reh->cancel, have && running);
+	gtk_widget_set_sensitive(reh->remove, have && !running);
 }
 
 /*
@@ -114,7 +150,7 @@ sync_buttons(void)
  * are relied on, and both are the documented contract.
  */
 static void
-highlight_held(void)
+highlight_held(Rehearsals *reh)
 {
 	GtkTextIter start;
 	GtkTextIter end;
@@ -123,9 +159,9 @@ highlight_held(void)
 	gboolean in_section = FALSE;
 	gboolean after_held = FALSE;
 
-	gtk_text_buffer_get_bounds(reh.buffer, &start, &end);
-	gtk_text_buffer_remove_tag_by_name(reh.buffer, "held", &start, &end);
-	lines = gtk_text_buffer_get_line_count(reh.buffer);
+	gtk_text_buffer_get_bounds(reh->buffer, &start, &end);
+	gtk_text_buffer_remove_tag_by_name(reh->buffer, "held", &start, &end);
+	lines = gtk_text_buffer_get_line_count(reh->buffer);
 
 	for (i = 0; i < lines; i++) {
 		g_autofree gchar *text = NULL;
@@ -133,7 +169,7 @@ highlight_held(void)
 		const gchar *p;
 		gboolean held;
 
-		gtk_text_buffer_get_iter_at_line(reh.buffer, &start, i);
+		gtk_text_buffer_get_iter_at_line(reh->buffer, &start, i);
 		end = start;
 		/*
 		 * forward_to_line_end() on an empty line moves on to the end
@@ -141,7 +177,7 @@ highlight_held(void)
 		 */
 		if (!gtk_text_iter_ends_line(&end))
 			gtk_text_iter_forward_to_line_end(&end);
-		text = gtk_text_buffer_get_text(reh.buffer, &start, &end, FALSE);
+		text = gtk_text_buffer_get_text(reh->buffer, &start, &end, FALSE);
 
 		/* A section starts at its title and ends at a blank line. */
 		if (g_str_has_prefix(text, "What would have left the fleet")) {
@@ -172,45 +208,45 @@ highlight_held(void)
 			after_held = held;
 
 		if (held)
-			gtk_text_buffer_apply_tag_by_name(reh.buffer, "held",
+			gtk_text_buffer_apply_tag_by_name(reh->buffer, "held",
 							  &start, &end);
 	}
 }
 
 /* Empties the report side, with a sentence saying why it is empty. */
 static void
-clear_report(const gchar *text)
+clear_report(Rehearsals *reh, const gchar *text)
 {
-	g_clear_pointer(&reh.state, g_free);
-	gtk_label_set_text(GTK_LABEL(reh.heading),
+	g_clear_pointer(&reh->state, g_free);
+	gtk_label_set_text(GTK_LABEL(reh->heading),
 			   text != NULL ? text : "");
-	gtk_text_buffer_set_text(reh.buffer, "", -1);
-	sync_buttons();
+	gtk_text_buffer_set_text(reh->buffer, "", -1);
+	sync_buttons(reh);
 }
 
 /* One report, as libclawt writes it, with its held lines marked. */
 static void
-show_report(JsonObject *report)
+show_report(Rehearsals *reh, JsonObject *report)
 {
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *line = NULL;
 
-	g_free(reh.state);
-	reh.state = g_strdup(clawt_json_string(report, "state", NULL));
+	g_free(reh->state);
+	reh->state = g_strdup(clawt_json_string(report, "state", NULL));
 
 	line = clawt_rehearsal_summary_line(report);
-	gtk_label_set_text(GTK_LABEL(reh.heading), line);
+	gtk_label_set_text(GTK_LABEL(reh->heading), line);
 
 	text = clawt_rehearsal_render_text(report);
-	gtk_text_buffer_set_text(reh.buffer, text != NULL ? text : "", -1);
-	highlight_held();
-	sync_buttons();
+	gtk_text_buffer_set_text(reh->buffer, text != NULL ? text : "", -1);
+	highlight_held(reh);
+	sync_buttons(reh);
 }
 
 /*
  * Asks for the selected rehearsal's report and draws it.
  *
- * Through clawt_client_request() rather than clawt_window_request(): a
+ * Through clawt_gtk_request() rather than clawt_window_request(): a
  * rehearsal removed by another client answers NOT_FOUND, and that is
  * said in place of the report rather than toasted every time a step
  * event refreshes the page.  Guarded, because the request iterates the
@@ -220,38 +256,39 @@ show_report(JsonObject *report)
 static void
 load_report(ClawtWindow *self)
 {
+	Rehearsals *reh = reh_of(self);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) reply = NULL;
 	g_autofree gchar *id = NULL;
 	JsonObject *report;
 
-	if (reh.selected == NULL) {
-		clear_report("Choose a rehearsal to read its report.");
+	if (reh->selected == NULL) {
+		clear_report(reh, "Choose a rehearsal to read its report.");
 		return;
 	}
 
-	if (reh.loading || self->client == NULL)
+	if (reh->loading || self->client == NULL)
 		return;
 
-	reh.loading = TRUE;
-	id = g_strdup(reh.selected);
-	reply = clawt_client_request(self->client, "rehearsal.get",
+	reh->loading = TRUE;
+	id = g_strdup(reh->selected);
+	reply = clawt_gtk_request(self->client, "rehearsal.get",
 				     clawt_build_payload("id", id, NULL),
 				     &error);
-	reh.loading = FALSE;
+	reh->loading = FALSE;
 
 	/* Another one was chosen while this was in flight: not its report. */
-	if (g_strcmp0(id, reh.selected) != 0)
+	if (g_strcmp0(id, reh->selected) != 0)
 		return;
 
 	report = (reply != NULL) ? clawt_payload_of(reply) : NULL;
 	if (report == NULL) {
-		clear_report(error != NULL ? error->message
+		clear_report(reh, error != NULL ? error->message
 					   : "The daemon sent no report.");
 		return;
 	}
 
-	show_report(report);
+	show_report(reh, report);
 }
 
 /*
@@ -296,6 +333,7 @@ summary_row(JsonObject *summary)
 static void
 load_list(ClawtWindow *self)
 {
+	Rehearsals *reh = reh_of(self);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) reply = NULL;
 	GtkListBoxRow *keep = NULL;
@@ -307,25 +345,25 @@ load_list(ClawtWindow *self)
 	if (self->client == NULL)
 		return;
 
-	reply = clawt_client_request(self->client, "rehearsal.list", NULL,
+	reply = clawt_gtk_request(self->client, "rehearsal.list", NULL,
 				     &error);
 
 	/*
 	 * The list is emptied with the selection handler muted: clearing
 	 * selects nothing, and that is not somebody choosing nothing.
 	 */
-	reh.filling = TRUE;
-	clawt_gtk_clear_list(GTK_LIST_BOX(reh.list));
+	reh->filling = TRUE;
+	clawt_gtk_clear_list(GTK_LIST_BOX(reh->list));
 
 	if (reply == NULL) {
-		reh.filling = FALSE;
-		set_banner(error != NULL ? error->message
+		reh->filling = FALSE;
+		set_banner(reh, error != NULL ? error->message
 					 : "The daemon did not answer.");
-		gtk_widget_set_visible(reh.empty, FALSE);
+		gtk_widget_set_visible(reh->empty, FALSE);
 		return;
 	}
 
-	set_banner(NULL);
+	set_banner(reh, NULL);
 	root = clawt_payload_of(reply);
 	rehearsals = (root != NULL && json_object_has_member(root, "rehearsals") &&
 		      JSON_NODE_HOLDS_ARRAY(json_object_get_member(root,
@@ -342,22 +380,22 @@ load_list(ClawtWindow *self)
 			continue;
 
 		row = summary_row(summary);
-		gtk_list_box_append(GTK_LIST_BOX(reh.list), row);
+		gtk_list_box_append(GTK_LIST_BOX(reh->list), row);
 
-		if (reh.selected != NULL &&
+		if (reh->selected != NULL &&
 		    g_strcmp0(clawt_json_string(summary, "id", NULL),
-			      reh.selected) == 0)
+			      reh->selected) == 0)
 			keep = GTK_LIST_BOX_ROW(row);
 	}
 
-	gtk_widget_set_visible(reh.empty, count == 0);
+	gtk_widget_set_visible(reh->empty, count == 0);
 
 	if (keep != NULL)
-		gtk_list_box_select_row(GTK_LIST_BOX(reh.list), keep);
+		gtk_list_box_select_row(GTK_LIST_BOX(reh->list), keep);
 	else
-		g_clear_pointer(&reh.selected, g_free);
+		g_clear_pointer(&reh->selected, g_free);
 
-	reh.filling = FALSE;
+	reh->filling = FALSE;
 	load_report(self);
 }
 
@@ -367,11 +405,12 @@ load_list(ClawtWindow *self)
 static void
 on_row_selected(GtkListBox *list, GtkListBoxRow *row, gpointer user_data)
 {
+	Rehearsals *reh = reh_of(user_data);
 	const gchar *id;
 
 	(void)list;
 
-	if (reh.filling)
+	if (reh->filling)
 		return;
 
 	/*
@@ -380,8 +419,8 @@ on_row_selected(GtkListBox *list, GtkListBoxRow *row, gpointer user_data)
 	 */
 	id = row != NULL ? g_object_get_data(G_OBJECT(row), "rehearsal-id")
 			 : NULL;
-	g_free(reh.selected);
-	reh.selected = (id != NULL && *id != '\0') ? g_strdup(id) : NULL;
+	g_free(reh->selected);
+	reh->selected = (id != NULL && *id != '\0') ? g_strdup(id) : NULL;
 	load_report(user_data);
 }
 
@@ -389,9 +428,10 @@ on_row_selected(GtkListBox *list, GtkListBoxRow *row, gpointer user_data)
 static void
 on_cancel(GtkButton *button, gpointer user_data)
 {
+	Rehearsals *reh = reh_of(user_data);
 	ClawtWindow *self = user_data;
 	g_autoptr(JsonNode) reply = NULL;
-	g_autofree gchar *id = g_strdup(reh.selected);
+	g_autofree gchar *id = g_strdup(reh->selected);
 	g_autofree gchar *said = NULL;
 
 	(void)button;
@@ -413,9 +453,10 @@ on_cancel(GtkButton *button, gpointer user_data)
 static void
 on_remove(GtkButton *button, gpointer user_data)
 {
+	Rehearsals *reh = reh_of(user_data);
 	ClawtWindow *self = user_data;
 	g_autoptr(JsonNode) reply = NULL;
-	g_autofree gchar *id = g_strdup(reh.selected);
+	g_autofree gchar *id = g_strdup(reh->selected);
 	g_autofree gchar *said = NULL;
 
 	(void)button;
@@ -430,7 +471,7 @@ on_remove(GtkButton *button, gpointer user_data)
 
 	said = g_strdup_printf("Removed rehearsal %s.", id);
 	clawt_window_toast(self, said);
-	g_clear_pointer(&reh.selected, g_free);
+	g_clear_pointer(&reh->selected, g_free);
 	clawt_gtk_refresh_rehearsals(self);
 }
 
@@ -461,6 +502,7 @@ on_rehearse(GtkButton *button, gpointer user_data)
 gboolean
 clawt_gtk_rehearsal_start(ClawtWindow *self, JsonNode *payload)
 {
+	Rehearsals *reh = reh_of(self);
 	g_autoptr(JsonNode) reply = NULL;
 	g_autofree gchar *said = NULL;
 	const gchar *id;
@@ -475,9 +517,9 @@ clawt_gtk_rehearsal_start(ClawtWindow *self, JsonNode *payload)
 	clawt_window_toast(self, said);
 
 	/* Selected before the page opens, so its first refresh reads it. */
-	if (id != NULL && reh.window == self) {
-		g_free(reh.selected);
-		reh.selected = g_strdup(id);
+	if (id != NULL) {
+		g_free(reh->selected);
+		reh->selected = g_strdup(id);
 	}
 
 	clawt_gtk_show_page(self, CLAWT_PAGE_REHEARSALS);
@@ -554,7 +596,7 @@ on_form_start(GtkButton *button, gpointer user_data)
 	json_builder_end_object(builder);
 
 	if (clawt_gtk_rehearsal_start(window, json_builder_get_root(builder)))
-		adw_dialog_close(dialog);
+		clawt_gtk_close_dialog(dialog);
 }
 
 /**
@@ -674,7 +716,7 @@ clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id)
 
 	g_object_set_data_full(G_OBJECT(dialog), "form", form,
 			       rehearse_form_free);
-	adw_dialog_present(dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── The page ────────────────────────────────────────────────────── */
@@ -689,7 +731,9 @@ clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id)
 void
 clawt_gtk_refresh_rehearsals(ClawtWindow *self)
 {
-	if (reh.list == NULL || reh.window != self)
+	Rehearsals *reh = reh_of(self);
+
+	if (reh->list == NULL)
 		return;
 
 	if (!clawt_gtk_refresh_enter(self, CLAWT_REFRESH_REHEARSALS))
@@ -712,6 +756,7 @@ clawt_gtk_refresh_rehearsals(ClawtWindow *self)
 GtkWidget *
 clawt_gtk_build_rehearsals_page(ClawtWindow *self)
 {
+	Rehearsals *reh = reh_of(self);
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 	GtkWidget *title = gtk_label_new("Rehearsals");
@@ -723,9 +768,8 @@ clawt_gtk_build_rehearsals_page(ClawtWindow *self)
 	GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 	GtkWidget *view_scroll = gtk_scrolled_window_new();
 
-	reh.window = self;
-	g_clear_pointer(&reh.selected, g_free);
-	g_clear_pointer(&reh.state, g_free);
+	g_clear_pointer(&reh->selected, g_free);
+	g_clear_pointer(&reh->state, g_free);
 
 	gtk_widget_set_margin_top(box, 12);
 	gtk_widget_set_margin_bottom(box, 12);
@@ -744,32 +788,32 @@ clawt_gtk_build_rehearsals_page(ClawtWindow *self)
 	gtk_box_append(GTK_BOX(top), rehearse);
 	gtk_box_append(GTK_BOX(box), top);
 
-	reh.banner = gtk_label_new("");
-	gtk_label_set_wrap(GTK_LABEL(reh.banner), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(reh.banner), 0.0f);
-	gtk_widget_add_css_class(reh.banner, "error");
-	gtk_widget_set_visible(reh.banner, FALSE);
-	gtk_box_append(GTK_BOX(box), reh.banner);
+	reh->banner = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(reh->banner), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(reh->banner), 0.0f);
+	gtk_widget_add_css_class(reh->banner, "error");
+	gtk_widget_set_visible(reh->banner, FALSE);
+	gtk_box_append(GTK_BOX(box), reh->banner);
 
 	/* ── The list ── */
-	reh.empty = gtk_label_new("No rehearsals yet. Rehearse a routine, a "
+	reh->empty = gtk_label_new("No rehearsals yet. Rehearse a routine, a "
 				  "trigger, a task or a brief to see what it "
 				  "would do.");
-	gtk_label_set_wrap(GTK_LABEL(reh.empty), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(reh.empty), 0.0f);
-	gtk_widget_add_css_class(reh.empty, "dim-label");
-	gtk_widget_set_visible(reh.empty, FALSE);
-	gtk_box_append(GTK_BOX(left), reh.empty);
+	gtk_label_set_wrap(GTK_LABEL(reh->empty), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(reh->empty), 0.0f);
+	gtk_widget_add_css_class(reh->empty, "dim-label");
+	gtk_widget_set_visible(reh->empty, FALSE);
+	gtk_box_append(GTK_BOX(left), reh->empty);
 
-	reh.list = gtk_list_box_new();
-	gtk_list_box_set_selection_mode(GTK_LIST_BOX(reh.list),
+	reh->list = gtk_list_box_new();
+	gtk_list_box_set_selection_mode(GTK_LIST_BOX(reh->list),
 					GTK_SELECTION_SINGLE);
-	gtk_widget_add_css_class(reh.list, "boxed-list");
-	gtk_widget_set_valign(reh.list, GTK_ALIGN_START);
-	g_signal_connect(reh.list, "row-selected",
+	gtk_widget_add_css_class(reh->list, "boxed-list");
+	gtk_widget_set_valign(reh->list, GTK_ALIGN_START);
+	g_signal_connect(reh->list, "row-selected",
 			 G_CALLBACK(on_row_selected), self);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(list_scroll),
-				      reh.list);
+				      reh->list);
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(list_scroll),
 				       GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
 	gtk_widget_set_vexpand(list_scroll, TRUE);
@@ -777,51 +821,51 @@ clawt_gtk_build_rehearsals_page(ClawtWindow *self)
 	gtk_widget_set_size_request(left, 320, -1);
 
 	/* ── The report ── */
-	reh.heading = gtk_label_new("");
-	gtk_label_set_xalign(GTK_LABEL(reh.heading), 0.0f);
-	gtk_label_set_selectable(GTK_LABEL(reh.heading), TRUE);
-	gtk_label_set_ellipsize(GTK_LABEL(reh.heading), PANGO_ELLIPSIZE_END);
-	gtk_widget_add_css_class(reh.heading, "monospace");
-	gtk_widget_set_hexpand(reh.heading, TRUE);
-	gtk_box_append(GTK_BOX(buttons), reh.heading);
+	reh->heading = gtk_label_new("");
+	gtk_label_set_xalign(GTK_LABEL(reh->heading), 0.0f);
+	gtk_label_set_selectable(GTK_LABEL(reh->heading), TRUE);
+	gtk_label_set_ellipsize(GTK_LABEL(reh->heading), PANGO_ELLIPSIZE_END);
+	gtk_widget_add_css_class(reh->heading, "monospace");
+	gtk_widget_set_hexpand(reh->heading, TRUE);
+	gtk_box_append(GTK_BOX(buttons), reh->heading);
 
-	reh.cancel = gtk_button_new_with_label("Cancel");
-	gtk_widget_set_tooltip_text(reh.cancel, "Stop it now; the report is "
+	reh->cancel = gtk_button_new_with_label("Cancel");
+	gtk_widget_set_tooltip_text(reh->cancel, "Stop it now; the report is "
 						"kept, marked cancelled");
-	g_signal_connect(reh.cancel, "clicked", G_CALLBACK(on_cancel), self);
-	gtk_box_append(GTK_BOX(buttons), reh.cancel);
+	g_signal_connect(reh->cancel, "clicked", G_CALLBACK(on_cancel), self);
+	gtk_box_append(GTK_BOX(buttons), reh->cancel);
 
-	reh.remove = gtk_button_new_with_label("Remove");
-	gtk_widget_add_css_class(reh.remove, "destructive-action");
-	gtk_widget_set_tooltip_text(reh.remove, "Delete its report and "
+	reh->remove = gtk_button_new_with_label("Remove");
+	gtk_widget_add_css_class(reh->remove, "destructive-action");
+	gtk_widget_set_tooltip_text(reh->remove, "Delete its report and "
 						"transcripts");
-	g_signal_connect(reh.remove, "clicked", G_CALLBACK(on_remove), self);
-	gtk_box_append(GTK_BOX(buttons), reh.remove);
+	g_signal_connect(reh->remove, "clicked", G_CALLBACK(on_remove), self);
+	gtk_box_append(GTK_BOX(buttons), reh->remove);
 	gtk_box_append(GTK_BOX(right), buttons);
 
-	reh.view = gtk_text_view_new();
-	reh.buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(reh.view));
-	gtk_text_view_set_editable(GTK_TEXT_VIEW(reh.view), FALSE);
-	gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(reh.view), FALSE);
-	gtk_text_view_set_monospace(GTK_TEXT_VIEW(reh.view), TRUE);
-	gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(reh.view), GTK_WRAP_WORD_CHAR);
-	gtk_text_view_set_top_margin(GTK_TEXT_VIEW(reh.view), 8);
-	gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(reh.view), 8);
-	gtk_text_view_set_left_margin(GTK_TEXT_VIEW(reh.view), 8);
-	gtk_text_view_set_right_margin(GTK_TEXT_VIEW(reh.view), 8);
+	reh->view = gtk_text_view_new();
+	reh->buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(reh->view));
+	gtk_text_view_set_editable(GTK_TEXT_VIEW(reh->view), FALSE);
+	gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(reh->view), FALSE);
+	gtk_text_view_set_monospace(GTK_TEXT_VIEW(reh->view), TRUE);
+	gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(reh->view), GTK_WRAP_WORD_CHAR);
+	gtk_text_view_set_top_margin(GTK_TEXT_VIEW(reh->view), 8);
+	gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(reh->view), 8);
+	gtk_text_view_set_left_margin(GTK_TEXT_VIEW(reh->view), 8);
+	gtk_text_view_set_right_margin(GTK_TEXT_VIEW(reh->view), 8);
 
 	/*
 	 * A translucent wash rather than a foreground colour, so the held
 	 * lines read on the light and the dark palette alike.
 	 */
-	gtk_text_buffer_create_tag(reh.buffer, "held",
+	gtk_text_buffer_create_tag(reh->buffer, "held",
 				   "weight", PANGO_WEIGHT_BOLD,
 				   "paragraph-background",
 				   "rgba(229,165,10,0.25)",
 				   NULL);
 
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(view_scroll),
-				      reh.view);
+				      reh->view);
 	gtk_widget_add_css_class(view_scroll, "card");
 	gtk_widget_set_vexpand(view_scroll, TRUE);
 	gtk_widget_set_hexpand(view_scroll, TRUE);
@@ -835,7 +879,10 @@ clawt_gtk_build_rehearsals_page(ClawtWindow *self)
 	gtk_widget_set_vexpand(paned, TRUE);
 	gtk_box_append(GTK_BOX(box), paned);
 
-	clear_report("Choose a rehearsal to read its report.");
+	clear_report(reh, "Choose a rehearsal to read its report.");
+
+	g_signal_connect(box, "destroy", G_CALLBACK(on_rehearsals_destroy),
+			 reh);
 
 	return box;
 }

@@ -73,8 +73,12 @@ typedef struct {
 	guint		 n_days;
 } TrendGeometry;
 
-static struct {
-	ClawtWindow	*window;
+/*
+ * One per window, hung on it: a second window's page used to take the
+ * process's one over, and the first window's Spend page was blank for
+ * good (#1001).
+ */
+typedef struct {
 	GtkWidget	*root;
 	GtkWidget	*periods[8];
 	GtkWidget	*views[8];
@@ -104,7 +108,51 @@ static struct {
 	gint		 tip_day;
 	GSource		*settle;
 	gboolean	 filling;
-} spend;
+} Spend;
+
+static void
+spend_clear(
+	Spend *spend
+){
+	if (spend->settle != NULL) {
+		g_source_destroy(spend->settle);
+		g_clear_pointer(&spend->settle, g_source_unref);
+	}
+	g_clear_object(&spend->tip);
+	g_clear_object(&spend->share_group);
+	g_clear_object(&spend->cost_group);
+	g_clear_pointer(&spend->model, json_node_unref);
+	g_clear_pointer(&spend->agent_ids, g_ptr_array_unref);
+	g_clear_pointer(&spend->agent, g_free);
+	g_clear_pointer(&spend->highlight, g_free);
+	memset(spend, 0, sizeof(*spend));
+	spend->hover = -1;
+}
+
+static void
+spend_free(
+	gpointer data
+){
+	spend_clear(data);
+	g_free(data);
+}
+
+/* @self's own page state, made the first time it is asked for. */
+static Spend *
+spend_of(
+	ClawtWindow *self
+){
+	Spend *spend = g_object_get_data(G_OBJECT(self), "clawt-spend");
+
+	if (spend == NULL) {
+		spend = g_new0(Spend, 1);
+		spend->hover = -1;
+		g_object_set_data_full(G_OBJECT(self), "clawt-spend", spend,
+				       spend_free);
+	}
+
+	return spend;
+}
 
 /* ── Small drawing helpers ───────────────────────────────────────── */
 
@@ -198,12 +246,12 @@ small_layout(
 }
 
 static JsonObject *
-model_object(void)
+model_object(Spend *spend)
 {
-	if (spend.model == NULL || !JSON_NODE_HOLDS_OBJECT(spend.model))
+	if (spend->model == NULL || !JSON_NODE_HOLDS_OBJECT(spend->model))
 		return NULL;
 
-	return json_node_get_object(spend.model);
+	return json_node_get_object(spend->model);
 }
 
 static JsonArray *
@@ -622,9 +670,9 @@ dots_new(
 /* ── The trend ───────────────────────────────────────────────────── */
 
 static JsonObject *
-trend_object(void)
+trend_object(Spend *spend)
 {
-	return member_object(model_object(), "trend");
+	return member_object(model_object(spend), "trend");
 }
 
 /*
@@ -681,12 +729,13 @@ layout_width(
 /* Where everything goes, from the size and the trend; FALSE with no days. */
 static gboolean
 trend_geometry(
+	Spend *spend,
 	GtkWidget	*widget,
 	gint		 width,
 	gint		 height,
 	TrendGeometry	*geo
 ){
-	JsonObject *trend = trend_object();
+	JsonObject *trend = trend_object(spend);
 	JsonArray *days = member_array(trend, "days");
 	g_autofree gchar *top_label = NULL;
 	gint label_h = 0;
@@ -732,24 +781,26 @@ trend_day_at(
 
 static gboolean
 series_dimmed(
+	Spend *spend,
 	JsonArray	*series,
 	guint		 index_
 ){
 	JsonObject *one;
 
-	if (spend.highlight == NULL || series == NULL ||
+	if (spend->highlight == NULL || series == NULL ||
 	    index_ >= json_array_get_length(series))
 		return FALSE;
 
 	one = json_array_get_object_element(series, index_);
 
 	return g_strcmp0(clawt_json_string(one, "key", NULL),
-			 spend.highlight) != 0;
+			 spend->highlight) != 0;
 }
 
 /* One day's column: its series stacked in order, the top rounded. */
 static void
 draw_trend_day(
+	Spend *spend,
 	GtkWidget		*widget,
 	cairo_t			*cr,
 	const TrendGeometry	*geo,
@@ -822,7 +873,7 @@ draw_trend_day(
 		y1 = base - h * running / 1000.0;
 		model_rgba(widget, clawt_json_string(one, "color", NULL),
 			   &rgba);
-		if (series_dimmed(series, j))
+		if (series_dimmed(spend, series, j))
 			rgba.alpha *= 0.22;
 		gdk_cairo_set_source_rgba(cr, &rgba);
 		cairo_rectangle(cr, cx - bar_w / 2.0, y1, bar_w, y0 - y1);
@@ -845,8 +896,9 @@ draw_trend(
 	gint		 height,
 	gpointer	 user_data
 ){
+	Spend *spend = user_data;
 	GtkWidget *widget = GTK_WIDGET(area);
-	JsonObject *trend = trend_object();
+	JsonObject *trend = trend_object(spend);
 	JsonArray *days = member_array(trend, "days");
 	JsonArray *series = member_array(trend, "series");
 	gint64 max_micros = clawt_json_int(trend, "max_micros", 0);
@@ -858,7 +910,7 @@ draw_trend(
 	guint every;
 	guint i;
 
-	if (!trend_geometry(widget, width, height, &geo))
+	if (!trend_geometry(spend, widget, width, height, &geo))
 		return;
 
 	ink(widget, &fg);
@@ -885,16 +937,16 @@ draw_trend(
 		pango_cairo_show_layout(cr, layout);
 	}
 
-	if (spend.hover >= 0 && (guint)spend.hover < geo.n_days) {
+	if (spend->hover >= 0 && (guint)spend->hover < geo.n_days) {
 		set_ink_alpha(cr, &fg, 0.06);
-		path_rounded(cr, geo.plot_x + geo.slot * spend.hover + 1.0,
+		path_rounded(cr, geo.plot_x + geo.slot * spend->hover + 1.0,
 			     geo.plot_y - 2.0, MAX(geo.slot - 2.0, 1.0),
 			     geo.plot_h + 2.0, 6.0);
 		cairo_fill(cr);
 	}
 
 	for (i = 0; i < geo.n_days; i++)
-		draw_trend_day(widget, cr, &geo, series,
+		draw_trend_day(spend, widget, cr, &geo, series,
 			       json_array_get_object_element(days, i), i, &fg,
 			       max_micros);
 
@@ -930,17 +982,18 @@ on_trend_motion(
 	gdouble				 y,
 	gpointer			 user_data
 ){
+	Spend *spend = user_data;
 	GtkWidget *widget = gtk_event_controller_get_widget(
 		GTK_EVENT_CONTROLLER(motion));
 	TrendGeometry geo;
 	gint day = -1;
 
-	if (trend_geometry(widget, gtk_widget_get_width(widget),
+	if (trend_geometry(spend, widget, gtk_widget_get_width(widget),
 			   gtk_widget_get_height(widget), &geo))
 		day = trend_day_at(&geo, x);
 
-	if (day != spend.hover) {
-		spend.hover = day;
+	if (day != spend->hover) {
+		spend->hover = day;
 		gtk_widget_queue_draw(widget);
 	}
 }
@@ -950,10 +1003,12 @@ on_trend_leave(
 	GtkEventControllerMotion	*motion,
 	gpointer			 user_data
 ){
-	if (spend.hover < 0)
+	Spend *spend = user_data;
+
+	if (spend->hover < 0)
 		return;
 
-	spend.hover = -1;
+	spend->hover = -1;
 	gtk_widget_queue_draw(gtk_event_controller_get_widget(
 		GTK_EVENT_CONTROLLER(motion)));
 }
@@ -1048,12 +1103,13 @@ on_trend_tooltip(
 	GtkTooltip	*tooltip,
 	gpointer	 user_data
 ){
-	JsonObject *trend = trend_object();
+	Spend *spend = user_data;
+	JsonObject *trend = trend_object(spend);
 	JsonArray *days = member_array(trend, "days");
 	TrendGeometry geo;
 	gint day;
 
-	if (!trend_geometry(widget, gtk_widget_get_width(widget),
+	if (!trend_geometry(spend, widget, gtk_widget_get_width(widget),
 			    gtk_widget_get_height(widget), &geo))
 		return FALSE;
 
@@ -1062,15 +1118,15 @@ on_trend_tooltip(
 		return FALSE;
 
 	/* one widget per day: rebuilding on every motion makes it flicker */
-	if (spend.tip == NULL || spend.tip_day != day) {
-		g_clear_object(&spend.tip);
-		spend.tip = g_object_ref_sink(trend_tip_new(
+	if (spend->tip == NULL || spend->tip_day != day) {
+		g_clear_object(&spend->tip);
+		spend->tip = g_object_ref_sink(trend_tip_new(
 			json_array_get_object_element(days, (guint)day),
 			member_array(trend, "series")));
-		spend.tip_day = day;
+		spend->tip_day = day;
 	}
 
-	gtk_tooltip_set_custom(tooltip, spend.tip);
+	gtk_tooltip_set_custom(tooltip, spend->tip);
 
 	return TRUE;
 }
@@ -1079,6 +1135,7 @@ on_trend_tooltip(
 
 static void
 mark_highlight_in(
+	Spend *spend,
 	GtkWidget *parent
 ){
 	GtkWidget *child;
@@ -1092,9 +1149,9 @@ mark_highlight_in(
 						     "spend-key");
 
 		if (key == NULL)
-			mark_highlight_in(child);
-		else if (spend.highlight != NULL &&
-			 g_strcmp0(key, spend.highlight) == 0)
+			mark_highlight_in(spend, child);
+		else if (spend->highlight != NULL &&
+			 g_strcmp0(key, spend->highlight) == 0)
 			gtk_widget_add_css_class(child, "clawt-spend-on");
 		else
 			gtk_widget_remove_css_class(child, "clawt-spend-on");
@@ -1104,19 +1161,20 @@ mark_highlight_in(
 /* One series at full strength in the trend, the rest faded; again clears. */
 static void
 spend_toggle_highlight(
+	Spend *spend,
 	const gchar *key
 ){
-	if (key == NULL || g_strcmp0(spend.highlight, key) == 0) {
-		g_clear_pointer(&spend.highlight, g_free);
+	if (key == NULL || g_strcmp0(spend->highlight, key) == 0) {
+		g_clear_pointer(&spend->highlight, g_free);
 	} else {
-		g_free(spend.highlight);
-		spend.highlight = g_strdup(key);
+		g_free(spend->highlight);
+		spend->highlight = g_strdup(key);
 	}
 
-	mark_highlight_in(spend.trend_legend);
-	mark_highlight_in(spend.breakdown);
-	if (spend.trend_area != NULL)
-		gtk_widget_queue_draw(spend.trend_area);
+	mark_highlight_in(spend, spend->trend_legend);
+	mark_highlight_in(spend, spend->breakdown);
+	if (spend->trend_area != NULL)
+		gtk_widget_queue_draw(spend->trend_area);
 }
 
 static void
@@ -1124,13 +1182,15 @@ on_legend_clicked(
 	GtkButton	*button,
 	gpointer	 user_data
 ){
-	spend_toggle_highlight(g_object_get_data(G_OBJECT(button),
+	Spend *spend = user_data;
+	spend_toggle_highlight(spend, g_object_get_data(G_OBJECT(button),
 						 "spend-key"));
 }
 
 /* A legend entry: a chip and a name, a toggle for the trend's highlight. */
 static GtkWidget *
 legend_chip_new(
+	Spend *spend,
 	JsonObject	*entry,
 	gboolean	 clickable
 ){
@@ -1158,13 +1218,14 @@ legend_chip_new(
 			       g_strdup(clawt_json_string(entry, "key", "")),
 			       g_free);
 	g_signal_connect(outer, "clicked", G_CALLBACK(on_legend_clicked),
-			 NULL);
+			 spend);
 
 	return outer;
 }
 
 static void
 fill_legend(
+	Spend *spend,
 	GtkWidget	*flow,
 	JsonArray	*entries,
 	gboolean	 clickable
@@ -1174,7 +1235,7 @@ fill_legend(
 	gtk_flow_box_remove_all(GTK_FLOW_BOX(flow));
 
 	for (i = 0; entries != NULL && i < json_array_get_length(entries); i++) {
-		GtkWidget *chip = legend_chip_new(
+		GtkWidget *chip = legend_chip_new(spend,
 			json_array_get_object_element(entries, i), clickable);
 
 		gtk_flow_box_append(GTK_FLOW_BOX(flow), chip);
@@ -1189,16 +1250,17 @@ fill_legend(
 
 static gboolean
 view_is(
+	Spend *spend,
 	const gchar *nick
 ){
-	return g_strcmp0(clawt_usage_chart_view_nth(spend.view), nick) == 0;
+	return g_strcmp0(clawt_usage_chart_view_nth(spend->view), nick) == 0;
 }
 
 /* The filter applies on Tags and Agents x tags (docs/spending.org). */
 static gboolean
-view_takes_agent(void)
+view_takes_agent(Spend *spend)
 {
-	return view_is("tags") || view_is("agent-tags");
+	return view_is(spend, "tags") || view_is(spend, "agent-tags");
 }
 
 /*
@@ -1208,6 +1270,7 @@ view_takes_agent(void)
  */
 static GtkWidget *
 breakdown_row_new(
+	Spend *spend,
 	JsonObject	*row,
 	GtkWidget	*lead,
 	GtkWidget	*bar,
@@ -1250,13 +1313,13 @@ breakdown_row_new(
 	gtk_widget_add_css_class(share, "dim-label");
 	gtk_widget_add_css_class(share, "numeric");
 	gtk_label_set_xalign(GTK_LABEL(share), 1.0f);
-	gtk_size_group_add_widget(spend.share_group, share);
+	gtk_size_group_add_widget(spend->share_group, share);
 	gtk_box_append(GTK_BOX(top), share);
 
 	gtk_widget_add_css_class(cost, "heading");
 	gtk_widget_add_css_class(cost, "numeric");
 	gtk_label_set_xalign(GTK_LABEL(cost), 1.0f);
-	gtk_size_group_add_widget(spend.cost_group, cost);
+	gtk_size_group_add_widget(spend->cost_group, cost);
 	gtk_box_append(GTK_BOX(top), cost);
 
 	gtk_box_append(GTK_BOX(box), top);
@@ -1293,19 +1356,21 @@ append_nothing(
  */
 static void
 fill_breakdown(
+	Spend *spend,
 	JsonObject *model
 ){
-	gboolean agent_tags = view_is("agent-tags");
-	gboolean clickable = view_is("agents") || view_is("tags") || agent_tags;
+	gboolean agent_tags = view_is(spend, "agent-tags");
+	gboolean clickable = view_is(spend, "agents") ||
+		view_is(spend, "tags") || agent_tags;
 	JsonArray *rows = member_array(model, agent_tags ? "agents" : "rows");
 	const gchar *hint = NULL;
 	guint i;
 
-	gtk_list_box_remove_all(GTK_LIST_BOX(spend.breakdown));
+	gtk_list_box_remove_all(GTK_LIST_BOX(spend->breakdown));
 
-	if (view_is("agents"))
+	if (view_is(spend, "agents"))
 		hint = "Show this agent's tags";
-	else if (view_is("tags"))
+	else if (view_is(spend, "tags"))
 		hint = "Highlight in the trend";
 	else if (agent_tags)
 		hint = "Only this agent, or every agent again";
@@ -1313,8 +1378,8 @@ fill_breakdown(
 	for (i = 0; rows != NULL && i < json_array_get_length(rows); i++) {
 		JsonObject *row = json_array_get_object_element(rows, i);
 
-		gtk_list_box_append(GTK_LIST_BOX(spend.breakdown),
-			breakdown_row_new(row, NULL,
+		gtk_list_box_append(GTK_LIST_BOX(spend->breakdown),
+			breakdown_row_new(spend, row, NULL,
 				bar_new(clawt_json_int(row, "bar", 0),
 					clawt_json_string(row, "color", NULL),
 					agent_tags ? member_array(row,
@@ -1325,16 +1390,17 @@ fill_breakdown(
 	}
 
 	if (rows == NULL || json_array_get_length(rows) == 0)
-		append_nothing(spend.breakdown);
+		append_nothing(spend->breakdown);
 
-	fill_legend(spend.breakdown_legend,
+	fill_legend(spend, spend->breakdown_legend,
 		    agent_tags ? member_array(model, "legend") : NULL, FALSE);
-	mark_highlight_in(spend.breakdown);
+	mark_highlight_in(spend, spend->breakdown);
 }
 
 /* The UpSet list: every exact set of tags, the Tags view only. */
 static void
 fill_sets(
+	Spend *spend,
 	JsonObject *model
 ){
 	JsonArray *sets = member_array(model, "sets");
@@ -1342,7 +1408,7 @@ fill_sets(
 	g_autoptr(JsonArray) named = json_array_new();
 	guint i;
 
-	gtk_list_box_remove_all(GTK_LIST_BOX(spend.sets));
+	gtk_list_box_remove_all(GTK_LIST_BOX(spend->sets));
 
 	/* untagged is the empty set, not a column of its own */
 	for (i = 0; columns != NULL && i < json_array_get_length(columns); i++) {
@@ -1358,15 +1424,15 @@ fill_sets(
 	for (i = 0; sets != NULL && i < json_array_get_length(sets); i++) {
 		JsonObject *set = json_array_get_object_element(sets, i);
 
-		gtk_list_box_append(GTK_LIST_BOX(spend.sets),
-			breakdown_row_new(set,
+		gtk_list_box_append(GTK_LIST_BOX(spend->sets),
+			breakdown_row_new(spend, set,
 				dots_new(named, member_array(set, "tags")),
 				bar_new(clawt_json_int(set, "bar", 0), NULL,
 					NULL, member_array(set, "colors")),
 				FALSE, NULL));
 	}
 
-	gtk_widget_set_visible(spend.sets_card, view_is("tags") &&
+	gtk_widget_set_visible(spend->sets_card, view_is(spend, "tags") &&
 			       sets != NULL && json_array_get_length(sets) > 0);
 }
 
@@ -1411,18 +1477,19 @@ card_new(
 
 static void
 fill_cards(
+	Spend *spend,
 	JsonObject *model
 ){
 	JsonArray *cards = member_array(model, "cards");
 	guint i;
 
-	gtk_flow_box_remove_all(GTK_FLOW_BOX(spend.cards));
+	gtk_flow_box_remove_all(GTK_FLOW_BOX(spend->cards));
 
 	for (i = 0; cards != NULL && i < json_array_get_length(cards); i++) {
 		GtkWidget *card = card_new(json_array_get_object_element(cards,
 									  i));
 
-		gtk_flow_box_append(GTK_FLOW_BOX(spend.cards), card);
+		gtk_flow_box_append(GTK_FLOW_BOX(spend->cards), card);
 		gtk_widget_set_focusable(gtk_widget_get_parent(card), FALSE);
 	}
 }
@@ -1431,45 +1498,46 @@ fill_cards(
 
 static void
 set_banner(
+	Spend *spend,
 	const gchar *text
 ){
-	gtk_label_set_text(GTK_LABEL(spend.banner), text != NULL ? text : "");
-	gtk_widget_set_visible(spend.banner, text != NULL);
+	gtk_label_set_text(GTK_LABEL(spend->banner), text != NULL ? text : "");
+	gtk_widget_set_visible(spend->banner, text != NULL);
 }
 
 static void
-draw_model(void)
+draw_model(Spend *spend)
 {
-	JsonObject *model = model_object();
+	JsonObject *model = model_object(spend);
 	JsonObject *trend = member_object(model, "trend");
 	JsonArray *series = member_array(trend, "series");
 	const gchar *note = clawt_json_string(model, "note", NULL);
 
-	g_clear_object(&spend.tip);
-	spend.hover = -1;
+	g_clear_object(&spend->tip);
+	spend->hover = -1;
 
-	fill_cards(model);
+	fill_cards(spend, model);
 
 	/* a single series is "Total": nothing to pick out of one */
-	gtk_widget_set_visible(spend.trend_card, trend != NULL);
-	fill_legend(spend.trend_legend, series,
+	gtk_widget_set_visible(spend->trend_card, trend != NULL);
+	fill_legend(spend, spend->trend_legend, series,
 		    series != NULL && json_array_get_length(series) > 1);
-	mark_highlight_in(spend.trend_legend);
-	gtk_widget_queue_draw(spend.trend_area);
+	mark_highlight_in(spend, spend->trend_legend);
+	gtk_widget_queue_draw(spend->trend_area);
 
-	gtk_label_set_text(GTK_LABEL(spend.breakdown_title),
-			   clawt_usage_chart_view_label(spend.view));
-	gtk_widget_set_visible(gtk_widget_get_parent(spend.breakdown),
+	gtk_label_set_text(GTK_LABEL(spend->breakdown_title),
+			   clawt_usage_chart_view_label(spend->view));
+	gtk_widget_set_visible(gtk_widget_get_parent(spend->breakdown),
 			       model != NULL);
 	if (model != NULL) {
-		fill_breakdown(model);
-		fill_sets(model);
+		fill_breakdown(spend, model);
+		fill_sets(spend, model);
 	} else {
-		gtk_widget_set_visible(spend.sets_card, FALSE);
+		gtk_widget_set_visible(spend->sets_card, FALSE);
 	}
 
-	gtk_label_set_text(GTK_LABEL(spend.note), note != NULL ? note : "");
-	gtk_widget_set_visible(spend.note, note != NULL && *note != '\0');
+	gtk_label_set_text(GTK_LABEL(spend->note), note != NULL ? note : "");
+	gtk_widget_set_visible(spend->note, note != NULL && *note != '\0');
 }
 
 /* ── Reading ─────────────────────────────────────────────────────── */
@@ -1482,6 +1550,7 @@ draw_model(void)
  */
 static JsonObject *
 read_agents(
+	Spend *spend,
 	ClawtWindow *self
 ){
 	g_autoptr(JsonNode) reply = clawt_window_request_quiet(self,
@@ -1518,17 +1587,17 @@ read_agents(
 	 * a menu that cannot show the current value would quietly put
 	 * "All agents" in its place.
 	 */
-	if (spend.agent != NULL &&
-	    !g_ptr_array_find_with_equal_func(ids, spend.agent, g_str_equal,
+	if (spend->agent != NULL &&
+	    !g_ptr_array_find_with_equal_func(ids, spend->agent, g_str_equal,
 					      NULL)) {
-		g_ptr_array_add(ids, g_strdup(spend.agent));
-		g_ptr_array_add(names, g_strdup(spend.agent));
+		g_ptr_array_add(ids, g_strdup(spend->agent));
+		g_ptr_array_add(names, g_strdup(spend->agent));
 	}
 
-	same = spend.agent_ids != NULL && spend.agent_ids->len == ids->len;
+	same = spend->agent_ids != NULL && spend->agent_ids->len == ids->len;
 	for (i = 0; same && i < ids->len; i++)
 		same = g_strcmp0(g_ptr_array_index(ids, i),
-				 g_ptr_array_index(spend.agent_ids, i)) == 0;
+				 g_ptr_array_index(spend->agent_ids, i)) == 0;
 
 	if (!same) {
 		g_autoptr(GtkStringList) list = gtk_string_list_new(NULL);
@@ -1538,18 +1607,18 @@ read_agents(
 			gtk_string_list_append(list,
 					       g_ptr_array_index(names, i));
 			if (g_strcmp0(g_ptr_array_index(ids, i),
-				      spend.agent) == 0)
+				      spend->agent) == 0)
 				want = i;
 		}
 
-		spend.filling = TRUE;
-		gtk_drop_down_set_model(spend.agent_drop, G_LIST_MODEL(list));
-		gtk_drop_down_set_selected(spend.agent_drop, want);
-		spend.filling = FALSE;
+		spend->filling = TRUE;
+		gtk_drop_down_set_model(spend->agent_drop, G_LIST_MODEL(list));
+		gtk_drop_down_set_selected(spend->agent_drop, want);
+		spend->filling = FALSE;
 
-		if (spend.agent_ids != NULL)
-			g_ptr_array_unref(spend.agent_ids);
-		spend.agent_ids = g_steal_pointer(&ids);
+		if (spend->agent_ids != NULL)
+			g_ptr_array_unref(spend->agent_ids);
+		spend->agent_ids = g_steal_pointer(&ids);
 	}
 
 	return colors;
@@ -1564,7 +1633,7 @@ read_ledger(
 	const gchar	*agent,
 	GError		**error
 ){
-	return clawt_client_request(self->client, "usage.ledger",
+	return clawt_gtk_request(self->client, "usage.ledger",
 				    clawt_usage_ledger_payload(since, by, agent),
 				    error);
 }
@@ -1573,19 +1642,20 @@ static void
 refresh_spend_once(
 	ClawtWindow *self
 ){
+	Spend *spend = spend_of(self);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GError) trend_error = NULL;
 	g_autoptr(JsonNode) breakdown = NULL;
 	g_autoptr(JsonNode) trend = NULL;
 	g_autoptr(JsonObject) colors = NULL;
 	const gchar *agent;
-	const gchar *trend_by = clawt_usage_chart_view_trend_by(spend.view);
+	const gchar *trend_by = clawt_usage_chart_view_trend_by(spend->view);
 	gint64 since = clawt_usage_chart_period_since(
-		spend.period, g_get_real_time() / G_USEC_PER_SEC);
+		spend->period, g_get_real_time() / G_USEC_PER_SEC);
 
-	colors = read_agents(self);
-	agent = view_takes_agent() ? spend.agent : NULL;
-	gtk_widget_set_visible(spend.agent_box, view_takes_agent());
+	colors = read_agents(spend, self);
+	agent = view_takes_agent(spend) ? spend->agent : NULL;
+	gtk_widget_set_visible(spend->agent_box, view_takes_agent(spend));
 
 	/*
 	 * Not clawt_window_request(): a failure here would be a toast on
@@ -1593,13 +1663,13 @@ refresh_spend_once(
 	 * goes in the page's own line instead, verbatim.
 	 */
 	breakdown = read_ledger(self, since,
-				clawt_usage_chart_view_by(spend.view), agent,
+				clawt_usage_chart_view_by(spend->view), agent,
 				&error);
 	if (breakdown == NULL) {
-		set_banner(error != NULL ? error->message
+		set_banner(spend, error != NULL ? error->message
 					 : "The ledger did not answer.");
-		g_clear_pointer(&spend.model, json_node_unref);
-		draw_model();
+		g_clear_pointer(&spend->model, json_node_unref);
+		draw_model(spend);
 		return;
 	}
 
@@ -1615,19 +1685,21 @@ refresh_spend_once(
 		trend = read_ledger(self, since, "day", agent, &trend_error);
 	}
 
-	set_banner(NULL);
-	g_clear_pointer(&spend.model, json_node_unref);
-	spend.model = clawt_usage_chart_model(
+	set_banner(spend, NULL);
+	g_clear_pointer(&spend->model, json_node_unref);
+	spend->model = clawt_usage_chart_model(
 		clawt_payload_of(breakdown),
 		trend != NULL ? clawt_payload_of(trend) : NULL, colors);
-	draw_model();
+	draw_model(spend);
 }
 
 void
 clawt_gtk_refresh_spend(
 	ClawtWindow *self
 ){
-	if (spend.root == NULL || spend.window != self)
+	Spend *spend = spend_of(self);
+
+	if (spend->root == NULL)
 		return;
 
 	if (!clawt_gtk_refresh_enter(self, CLAWT_REFRESH_SPEND))
@@ -1662,9 +1734,10 @@ static gboolean
 on_settled(
 	gpointer user_data
 ){
+	Spend *spend = spend_of(user_data);
 	ClawtWindow *self = user_data;
 
-	g_clear_pointer(&spend.settle, g_source_unref);
+	g_clear_pointer(&spend->settle, g_source_unref);
 
 	if (clawt_gtk_current_page(self) == CLAWT_PAGE_SPEND)
 		clawt_gtk_refresh_spend(self);
@@ -1677,23 +1750,24 @@ clawt_gtk_spend_on_event(
 	ClawtWindow	*self,
 	ClawtEvent	*event
 ){
+	Spend *spend = spend_of(self);
 	g_autoptr(GMainContext) context = NULL;
 
-	if (spend.root == NULL || spend.window != self ||
+	if (spend->root == NULL ||
 	    clawt_gtk_current_page(self) != CLAWT_PAGE_SPEND ||
 	    !spend_event_refreshes(clawt_event_get_kind(event)))
 		return;
 
 	/* already waiting: this event rides on that read */
-	if (spend.settle != NULL)
+	if (spend->settle != NULL)
 		return;
 
 	/* the context the source runs on is named here, where it is attached */
 	context = g_main_context_ref_thread_default();
-	spend.settle = g_timeout_source_new(SPEND_SETTLE_MS);
-	g_source_set_callback(spend.settle, on_settled, g_object_ref(self),
+	spend->settle = g_timeout_source_new(SPEND_SETTLE_MS);
+	g_source_set_callback(spend->settle, on_settled, g_object_ref(self),
 			      g_object_unref);
-	g_source_attach(spend.settle, context);
+	g_source_attach(spend->settle, context);
 }
 
 /* ── Controls ────────────────────────────────────────────────────── */
@@ -1703,26 +1777,29 @@ on_period_toggled(
 	GtkToggleButton	*button,
 	gpointer	 user_data
 ){
-	if (spend.filling || !gtk_toggle_button_get_active(button))
+	Spend *spend = spend_of(user_data);
+
+	if (spend->filling || !gtk_toggle_button_get_active(button))
 		return;
 
-	spend.period = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),
+	spend->period = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),
 							  "index"));
 	clawt_gtk_refresh_spend(user_data);
 }
 
 static void
 select_view(
+	Spend *spend,
 	guint view
 ){
-	spend.view = view;
-	g_clear_pointer(&spend.highlight, g_free);
+	spend->view = view;
+	g_clear_pointer(&spend->highlight, g_free);
 
-	spend.filling = TRUE;
-	if (view < G_N_ELEMENTS(spend.views) && spend.views[view] != NULL)
+	spend->filling = TRUE;
+	if (view < G_N_ELEMENTS(spend->views) && spend->views[view] != NULL)
 		gtk_toggle_button_set_active(
-			GTK_TOGGLE_BUTTON(spend.views[view]), TRUE);
-	spend.filling = FALSE;
+			GTK_TOGGLE_BUTTON(spend->views[view]), TRUE);
+	spend->filling = FALSE;
 }
 
 static void
@@ -1730,30 +1807,33 @@ on_view_toggled(
 	GtkToggleButton	*button,
 	gpointer	 user_data
 ){
-	if (spend.filling || !gtk_toggle_button_get_active(button))
+	Spend *spend = spend_of(user_data);
+
+	if (spend->filling || !gtk_toggle_button_get_active(button))
 		return;
 
-	select_view(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),
+	select_view(spend, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),
 						       "index")));
 	clawt_gtk_refresh_spend(user_data);
 }
 
 static void
 select_agent(
+	Spend *spend,
 	const gchar *id
 ){
 	guint i;
 
-	g_clear_pointer(&spend.agent, g_free);
+	g_clear_pointer(&spend->agent, g_free);
 	if (id != NULL && *id != '\0')
-		spend.agent = g_strdup(id);
+		spend->agent = g_strdup(id);
 
-	spend.filling = TRUE;
-	for (i = 0; spend.agent_ids != NULL && i < spend.agent_ids->len; i++)
-		if (g_strcmp0(g_ptr_array_index(spend.agent_ids, i),
+	spend->filling = TRUE;
+	for (i = 0; spend->agent_ids != NULL && i < spend->agent_ids->len; i++)
+		if (g_strcmp0(g_ptr_array_index(spend->agent_ids, i),
 			      id != NULL ? id : "") == 0)
-			gtk_drop_down_set_selected(spend.agent_drop, i);
-	spend.filling = FALSE;
+			gtk_drop_down_set_selected(spend->agent_drop, i);
+	spend->filling = FALSE;
 }
 
 static void
@@ -1762,15 +1842,16 @@ on_agent_selected(
 	GParamSpec	*pspec,
 	gpointer	 user_data
 ){
-	guint index_ = gtk_drop_down_get_selected(spend.agent_drop);
+	Spend *spend = spend_of(user_data);
+	guint index_ = gtk_drop_down_get_selected(spend->agent_drop);
 
-	if (spend.filling || spend.agent_ids == NULL ||
-	    index_ >= spend.agent_ids->len)
+	if (spend->filling || spend->agent_ids == NULL ||
+	    index_ >= spend->agent_ids->len)
 		return;
 
-	g_clear_pointer(&spend.agent, g_free);
+	g_clear_pointer(&spend->agent, g_free);
 	if (index_ > 0)
-		spend.agent = g_strdup(g_ptr_array_index(spend.agent_ids,
+		spend->agent = g_strdup(g_ptr_array_index(spend->agent_ids,
 							 index_));
 	clawt_gtk_refresh_spend(user_data);
 }
@@ -1787,33 +1868,35 @@ on_row_activated(
 	GtkListBoxRow	*row,
 	gpointer	 user_data
 ){
+	Spend *spend = spend_of(user_data);
 	const gchar *key = g_object_get_data(G_OBJECT(row), "spend-key");
 	g_autofree gchar *agent = NULL;
 
 	if (key == NULL)
 		return;
 
-	if (view_is("tags")) {
-		spend_toggle_highlight(key);
+	if (view_is(spend, "tags")) {
+		spend_toggle_highlight(spend, key);
 		return;
 	}
 
 	/* the row goes in the refresh below; keep the id it carried */
 	agent = g_strdup(key);
 
-	if (view_is("agents")) {
-		gboolean listed = spend.agent_ids != NULL &&
-			g_ptr_array_find_with_equal_func(spend.agent_ids, agent,
+	if (view_is(spend, "agents")) {
+		gboolean listed = spend->agent_ids != NULL &&
+			g_ptr_array_find_with_equal_func(spend->agent_ids, agent,
 							 g_str_equal, NULL);
 
-		select_view(clawt_usage_chart_view_index("agent-tags"));
-		select_agent(listed ? agent : NULL);
+		select_view(spend, clawt_usage_chart_view_index("agent-tags"));
+		select_agent(spend, listed ? agent : NULL);
 		clawt_gtk_refresh_spend(user_data);
 		return;
 	}
 
-	if (view_is("agent-tags")) {
-		select_agent(g_strcmp0(spend.agent, agent) == 0 ? NULL : agent);
+	if (view_is(spend, "agent-tags")) {
+		select_agent(spend, g_strcmp0(spend->agent, agent) == 0
+					    ? NULL : agent);
 		clawt_gtk_refresh_spend(user_data);
 	}
 }
@@ -1908,28 +1991,17 @@ on_root_destroy(
 	GtkWidget	*widget,
 	gpointer	 user_data
 ){
-	if (spend.root != widget)
-		return;
+	Spend *spend = user_data;
 
-	if (spend.settle != NULL) {
-		g_source_destroy(spend.settle);
-		g_clear_pointer(&spend.settle, g_source_unref);
-	}
-	g_clear_object(&spend.tip);
-	g_clear_object(&spend.share_group);
-	g_clear_object(&spend.cost_group);
-	g_clear_pointer(&spend.model, json_node_unref);
-	g_clear_pointer(&spend.agent_ids, g_ptr_array_unref);
-	g_clear_pointer(&spend.agent, g_free);
-	g_clear_pointer(&spend.highlight, g_free);
-	memset(&spend, 0, sizeof(spend));
-	spend.hover = -1;
+	if (spend->root == widget)
+		spend_clear(spend);
 }
 
 GtkWidget *
 clawt_gtk_build_spend_page(
 	ClawtWindow *self
 ){
+	Spend *spend = spend_of(self);
 	GtkWidget *scroll = gtk_scrolled_window_new();
 	GtkWidget *clamp = adw_clamp_new();
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
@@ -1942,21 +2014,16 @@ clawt_gtk_build_spend_page(
 	GtkWidget *sets_caption;
 	GtkStringList *all = gtk_string_list_new(NULL);
 
-	/* a second window's page takes the state over from the first */
-	if (spend.root != NULL)
-		on_root_destroy(spend.root, NULL);
-
-	spend.window = self;
-	spend.root = scroll;
-	spend.hover = -1;
-	spend.tip_day = -1;
-	spend.period = clawt_usage_chart_period_default();
-	spend.view = 0;
-	spend.share_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
-	spend.cost_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+	spend->root = scroll;
+	spend->hover = -1;
+	spend->tip_day = -1;
+	spend->period = clawt_usage_chart_period_default();
+	spend->view = 0;
+	spend->share_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+	spend->cost_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
 
 	/* setting the toggles' first state is building, not a change */
-	spend.filling = TRUE;
+	spend->filling = TRUE;
 
 	gtk_widget_set_margin_top(box, 18);
 	gtk_widget_set_margin_bottom(box, 24);
@@ -1964,122 +2031,122 @@ clawt_gtk_build_spend_page(
 	gtk_widget_set_margin_end(box, 18);
 
 	/* the view on the first line; the period and the agent filter under it */
-	views = toggle_group_new(spend.views, G_N_ELEMENTS(spend.views),
+	views = toggle_group_new(spend->views, G_N_ELEMENTS(spend->views),
 				 clawt_usage_chart_view_count(),
-				 clawt_usage_chart_view_label, spend.view,
+				 clawt_usage_chart_view_label, spend->view,
 				 G_CALLBACK(on_view_toggled), self);
 	gtk_widget_set_halign(views, GTK_ALIGN_START);
 	gtk_box_append(GTK_BOX(controls), views);
 
-	periods = toggle_group_new(spend.periods, G_N_ELEMENTS(spend.periods),
+	periods = toggle_group_new(spend->periods, G_N_ELEMENTS(spend->periods),
 				   clawt_usage_chart_period_count(),
 				   clawt_usage_chart_period_label,
-				   spend.period,
+				   spend->period,
 				   G_CALLBACK(on_period_toggled), self);
 	gtk_widget_set_hexpand(periods, TRUE);
 	gtk_widget_set_halign(periods, GTK_ALIGN_START);
 	gtk_box_append(GTK_BOX(second), periods);
 
-	spend.agent_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+	spend->agent_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	gtk_widget_add_css_class(agent_label, "dim-label");
 	gtk_string_list_append(all, "All agents");
-	spend.agent_drop = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(all),
+	spend->agent_drop = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(all),
 							   NULL));
 	/* a fleet can be long: type to find an agent, matched on its name */
 	{
 		g_autoptr(GtkExpression) name = gtk_property_expression_new(
 			GTK_TYPE_STRING_OBJECT, NULL, "string");
 
-		gtk_drop_down_set_expression(spend.agent_drop, name);
+		gtk_drop_down_set_expression(spend->agent_drop, name);
 	}
-	gtk_drop_down_set_enable_search(spend.agent_drop, TRUE);
-	gtk_box_append(GTK_BOX(spend.agent_box), agent_label);
-	gtk_box_append(GTK_BOX(spend.agent_box), GTK_WIDGET(spend.agent_drop));
-	gtk_box_append(GTK_BOX(second), spend.agent_box);
+	gtk_drop_down_set_enable_search(spend->agent_drop, TRUE);
+	gtk_box_append(GTK_BOX(spend->agent_box), agent_label);
+	gtk_box_append(GTK_BOX(spend->agent_box), GTK_WIDGET(spend->agent_drop));
+	gtk_box_append(GTK_BOX(second), spend->agent_box);
 	gtk_box_append(GTK_BOX(controls), second);
 	gtk_box_append(GTK_BOX(box), controls);
 
-	spend.banner = gtk_label_new("");
-	gtk_label_set_wrap(GTK_LABEL(spend.banner), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(spend.banner), 0.0f);
-	gtk_widget_add_css_class(spend.banner, "error");
-	gtk_widget_set_visible(spend.banner, FALSE);
-	gtk_box_append(GTK_BOX(box), spend.banner);
+	spend->banner = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(spend->banner), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(spend->banner), 0.0f);
+	gtk_widget_add_css_class(spend->banner, "error");
+	gtk_widget_set_visible(spend->banner, FALSE);
+	gtk_box_append(GTK_BOX(box), spend->banner);
 
 	/* the headline cards, as many to a line as fit */
-	spend.cards = gtk_flow_box_new();
-	gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(spend.cards),
+	spend->cards = gtk_flow_box_new();
+	gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(spend->cards),
 					GTK_SELECTION_NONE);
-	gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(spend.cards), TRUE);
-	gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(spend.cards), 2);
-	gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(spend.cards), 5);
-	gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(spend.cards), 12);
-	gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(spend.cards), 12);
-	gtk_box_append(GTK_BOX(box), spend.cards);
+	gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(spend->cards), TRUE);
+	gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(spend->cards), 2);
+	gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(spend->cards), 5);
+	gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(spend->cards), 12);
+	gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(spend->cards), 12);
+	gtk_box_append(GTK_BOX(box), spend->cards);
 
 	/* the trend */
-	spend.trend_card = section_card_new("Daily spend", NULL);
-	gtk_widget_add_css_class(spend.trend_card, "card");
-	gtk_widget_add_css_class(spend.trend_card, "clawt-spend-section");
-	spend.trend_legend = legend_flow_new();
-	gtk_box_append(GTK_BOX(spend.trend_card), spend.trend_legend);
-	spend.trend_area = gtk_drawing_area_new();
-	gtk_widget_set_size_request(spend.trend_area, -1, TREND_HEIGHT);
-	gtk_widget_set_hexpand(spend.trend_area, TRUE);
-	gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(spend.trend_area),
-				       draw_trend, NULL, NULL);
-	gtk_widget_set_has_tooltip(spend.trend_area, TRUE);
-	g_signal_connect(spend.trend_area, "query-tooltip",
-			 G_CALLBACK(on_trend_tooltip), NULL);
+	spend->trend_card = section_card_new("Daily spend", NULL);
+	gtk_widget_add_css_class(spend->trend_card, "card");
+	gtk_widget_add_css_class(spend->trend_card, "clawt-spend-section");
+	spend->trend_legend = legend_flow_new();
+	gtk_box_append(GTK_BOX(spend->trend_card), spend->trend_legend);
+	spend->trend_area = gtk_drawing_area_new();
+	gtk_widget_set_size_request(spend->trend_area, -1, TREND_HEIGHT);
+	gtk_widget_set_hexpand(spend->trend_area, TRUE);
+	gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(spend->trend_area),
+				       draw_trend, spend, NULL);
+	gtk_widget_set_has_tooltip(spend->trend_area, TRUE);
+	g_signal_connect(spend->trend_area, "query-tooltip",
+			 G_CALLBACK(on_trend_tooltip), spend);
 	{
 		GtkEventController *motion = gtk_event_controller_motion_new();
 
 		g_signal_connect(motion, "motion",
-				 G_CALLBACK(on_trend_motion), NULL);
+				 G_CALLBACK(on_trend_motion), spend);
 		g_signal_connect(motion, "leave", G_CALLBACK(on_trend_leave),
-				 NULL);
-		gtk_widget_add_controller(spend.trend_area, motion);
+				 spend);
+		gtk_widget_add_controller(spend->trend_area, motion);
 	}
-	gtk_box_append(GTK_BOX(spend.trend_card), spend.trend_area);
-	gtk_widget_set_visible(spend.trend_card, FALSE);
-	gtk_box_append(GTK_BOX(box), spend.trend_card);
+	gtk_box_append(GTK_BOX(spend->trend_card), spend->trend_area);
+	gtk_widget_set_visible(spend->trend_card, FALSE);
+	gtk_box_append(GTK_BOX(box), spend->trend_card);
 
 	/* the breakdown */
-	breakdown_card = section_card_new("", &spend.breakdown_title);
-	spend.breakdown_legend = legend_flow_new();
-	gtk_box_append(GTK_BOX(breakdown_card), spend.breakdown_legend);
-	spend.breakdown = spend_list_new();
-	g_signal_connect(spend.breakdown, "row-activated",
+	breakdown_card = section_card_new("", &spend->breakdown_title);
+	spend->breakdown_legend = legend_flow_new();
+	gtk_box_append(GTK_BOX(breakdown_card), spend->breakdown_legend);
+	spend->breakdown = spend_list_new();
+	g_signal_connect(spend->breakdown, "row-activated",
 			 G_CALLBACK(on_row_activated), self);
-	gtk_box_append(GTK_BOX(breakdown_card), spend.breakdown);
+	gtk_box_append(GTK_BOX(breakdown_card), spend->breakdown);
 	gtk_widget_set_visible(breakdown_card, FALSE);
 	gtk_box_append(GTK_BOX(box), breakdown_card);
 
 	/* the exact tag sets, under Tags */
-	spend.sets_card = section_card_new("Tag sets", NULL);
+	spend->sets_card = section_card_new("Tag sets", NULL);
 	sets_caption = caption_label(
 		"Each exact set of tags a turn carried, a dot per tag in the "
 		"order above.", TRUE);
 	gtk_label_set_xalign(GTK_LABEL(sets_caption), 0.0f);
 	gtk_label_set_wrap(GTK_LABEL(sets_caption), TRUE);
-	gtk_box_append(GTK_BOX(spend.sets_card), sets_caption);
-	spend.sets = spend_list_new();
-	gtk_box_append(GTK_BOX(spend.sets_card), spend.sets);
-	gtk_widget_set_visible(spend.sets_card, FALSE);
-	gtk_box_append(GTK_BOX(box), spend.sets_card);
+	gtk_box_append(GTK_BOX(spend->sets_card), sets_caption);
+	spend->sets = spend_list_new();
+	gtk_box_append(GTK_BOX(spend->sets_card), spend->sets);
+	gtk_widget_set_visible(spend->sets_card, FALSE);
+	gtk_box_append(GTK_BOX(box), spend->sets_card);
 
-	spend.note = gtk_label_new("");
-	gtk_label_set_wrap(GTK_LABEL(spend.note), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(spend.note), 0.0f);
-	gtk_widget_add_css_class(spend.note, "dim-label");
-	gtk_widget_set_visible(spend.note, FALSE);
-	gtk_box_append(GTK_BOX(box), spend.note);
+	spend->note = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(spend->note), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(spend->note), 0.0f);
+	gtk_widget_add_css_class(spend->note, "dim-label");
+	gtk_widget_set_visible(spend->note, FALSE);
+	gtk_box_append(GTK_BOX(box), spend->note);
 
 	/* connected after the initial selection, so building is not a change */
-	g_signal_connect(spend.agent_drop, "notify::selected",
+	g_signal_connect(spend->agent_drop, "notify::selected",
 			 G_CALLBACK(on_agent_selected), self);
-	spend.filling = FALSE;
-	g_signal_connect(scroll, "destroy", G_CALLBACK(on_root_destroy), NULL);
+	spend->filling = FALSE;
+	g_signal_connect(scroll, "destroy", G_CALLBACK(on_root_destroy), spend);
 
 	adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 1100);
 	adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 800);

@@ -337,5 +337,5 @@ clawt_gtk_show_exchange(
 				     adw_header_bar_new());
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), scroll);
 	adw_dialog_set_child(dialog, toolbar);
-	adw_dialog_present(dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }

@@ -11,7 +11,7 @@
  * lrg-schedule-model.c, which this file is compiled with.  This file
  * only draws that and sends routine.occurrences / routine.upcoming.
  *
- * The request goes through clawt_client_request() rather than
+ * The request goes through clawt_gtk_request() rather than
  * clawt_window_request(): the latter toasts and drops the GError, and
  * a window past daemon.calendar_max_days or calendar_max_occurrences
  * has to be shown as the sentence the daemon wrote.
@@ -33,7 +33,7 @@ typedef struct {
 	gchar		       *expand_key;
 } SchedClick;
 
-static struct {
+typedef struct {
 	ClawtWindow	       *window;
 	GtkWidget	       *list;
 	GtkWidget	       *banner;
@@ -60,7 +60,53 @@ static struct {
 	gboolean		filters_ready;
 	JsonNode	       *cached;
 	GPtrArray	       *marks;
-} sched;
+} Sched;
+
+static void
+sched_free(gpointer data)
+{
+	Sched *sched = data;
+
+	g_clear_pointer(&sched->agent_ids, g_ptr_array_unref);
+	g_clear_pointer(&sched->team_ids, g_ptr_array_unref);
+	g_clear_pointer(&sched->marks, g_ptr_array_unref);
+	g_clear_pointer(&sched->expanded, g_hash_table_unref);
+	g_clear_pointer(&sched->tasks, g_hash_table_unref);
+	g_clear_pointer(&sched->cached, json_node_unref);
+	g_free(sched->zone_name);
+	g_free(sched);
+}
+
+/*
+ * @self's own page state, made the first time it is asked for.  One per
+ * window: a single one for the process left the first window's Schedule
+ * empty for good once a second had been opened (#1001).
+ */
+static Sched *
+sched_of(ClawtWindow *self)
+{
+	Sched *sched = g_object_get_data(G_OBJECT(self), "clawt-schedule");
+
+	if (sched == NULL) {
+		sched = g_new0(Sched, 1);
+		sched->window = self;
+		g_object_set_data_full(G_OBJECT(self), "clawt-schedule",
+				       sched, sched_free);
+	}
+
+	return sched;
+}
+
+/* The page has gone with its window: nothing may draw into it now. */
+static void
+on_schedule_destroy(GtkWidget *widget, gpointer user_data)
+{
+	Sched *sched = user_data;
+
+	(void)widget;
+
+	sched->list = NULL;
+}
 
 static void load_schedule(ClawtWindow *self, gboolean allow_realign);
 static void draw_schedule(ClawtWindow *self);
@@ -130,7 +176,7 @@ select_id(AdwComboRow *row, GPtrArray *ids, const gchar *id)
 }
 
 static void
-fill_combo(AdwComboRow *row, GPtrArray *ids, JsonArray *items,
+fill_combo(Sched *sched, AdwComboRow *row, GPtrArray *ids, JsonArray *items,
 	   const gchar *id_key, const gchar *label_key)
 {
 	GtkStringList *labels = gtk_string_list_new(NULL);
@@ -156,22 +202,23 @@ fill_combo(AdwComboRow *row, GPtrArray *ids, JsonArray *items,
 		g_ptr_array_add(ids, g_strdup(id));
 	}
 
-	sched.filling = TRUE;
+	sched->filling = TRUE;
 	adw_combo_row_set_model(row, G_LIST_MODEL(labels));
 	select_id(row, ids, keep);
-	sched.filling = FALSE;
+	sched->filling = FALSE;
 	g_object_unref(labels);
 }
 
 static void
 ensure_filters(ClawtWindow *self)
 {
+	Sched *sched = sched_of(self);
 	g_autoptr(JsonNode) agents = NULL;
 	g_autoptr(JsonNode) teams = NULL;
 	JsonObject *root;
 	JsonArray *items;
 
-	if (sched.filters_ready || sched.agent == NULL)
+	if (sched->filters_ready || sched->agent == NULL)
 		return;
 
 	agents = clawt_window_request_quiet(self, "agent.list", NULL);
@@ -183,32 +230,33 @@ ensure_filters(ClawtWindow *self)
 	root = clawt_payload_of(agents);
 	items = (root != NULL && json_object_has_member(root, "agents"))
 		? json_object_get_array_member(root, "agents") : NULL;
-	fill_combo(sched.agent, sched.agent_ids, items, "id", "id");
+	fill_combo(sched, sched->agent, sched->agent_ids, items, "id", "id");
 
 	root = clawt_payload_of(teams);
 	items = (root != NULL && json_object_has_member(root, "teams"))
 		? json_object_get_array_member(root, "teams") : NULL;
-	fill_combo(sched.team, sched.team_ids, items, "id", "name");
-	sched.filters_ready = TRUE;
+	fill_combo(sched, sched->team, sched->team_ids, items, "id", "name");
+	sched->filters_ready = TRUE;
 }
 
 static gboolean
-expanded_has(const gchar *key)
+expanded_has(Sched *sched, const gchar *key)
 {
-	return key != NULL && sched.expanded != NULL &&
-		g_hash_table_contains(sched.expanded, key);
+	return key != NULL && sched->expanded != NULL &&
+		g_hash_table_contains(sched->expanded, key);
 }
 
 static void
-note_task(const gchar *task)
+note_task(Sched *sched, const gchar *task)
 {
-	if (task != NULL && *task != '\0' && sched.tasks != NULL)
-		g_hash_table_add(sched.tasks, g_strdup(task));
+	if (task != NULL && *task != '\0' && sched->tasks != NULL)
+		g_hash_table_add(sched->tasks, g_strdup(task));
 }
 
 static void
 on_card(GtkButton *button, gpointer user_data)
 {
+	Sched *sched = sched_of(user_data);
 	ClawtWindow *self = user_data;
 	SchedClick *click = g_object_get_data(G_OBJECT(button), "click");
 
@@ -223,16 +271,16 @@ on_card(GtkButton *button, gpointer user_data)
 		clawt_gtk_edit_routine(self, click->routine);
 		break;
 	case CLAWT_LRG_SCHED_ACT_DETAIL:
-		gtk_label_set_text(GTK_LABEL(sched.detail),
+		gtk_label_set_text(GTK_LABEL(sched->detail),
 				   click->tooltip != NULL ? click->tooltip
 							  : "");
-		gtk_widget_set_visible(sched.detail, TRUE);
+		gtk_widget_set_visible(sched->detail, TRUE);
 		break;
 	case CLAWT_LRG_SCHED_ACT_EXPAND:
-		if (expanded_has(click->expand_key))
-			g_hash_table_remove(sched.expanded, click->expand_key);
+		if (expanded_has(sched, click->expand_key))
+			g_hash_table_remove(sched->expanded, click->expand_key);
 		else
-			g_hash_table_add(sched.expanded,
+			g_hash_table_add(sched->expanded,
 					 g_strdup(click->expand_key));
 		draw_schedule(self);
 		break;
@@ -302,8 +350,8 @@ card_button(ClawtWindow *self, const ClawtLrgSchedRow *row,
 }
 
 static void
-append_row(ClawtWindow *self, GtkWidget *into, const ClawtLrgSchedRow *row,
-	   gboolean indent)
+append_row(Sched *sched, ClawtWindow *self, GtkWidget *into,
+	   const ClawtLrgSchedRow *row, gboolean indent)
 {
 	g_autofree gchar *key = NULL;
 	GtkWidget *button;
@@ -321,16 +369,16 @@ append_row(ClawtWindow *self, GtkWidget *into, const ClawtLrgSchedRow *row,
 	gtk_box_append(GTK_BOX(into), button);
 
 	if (row->action == CLAWT_LRG_SCHED_ACT_TASK)
-		note_task(row->task);
+		note_task(sched, row->task);
 
-	if (row->group && expanded_has(key) && row->children != NULL) {
+	if (row->group && expanded_has(sched, key) && row->children != NULL) {
 		guint i;
 
 		for (i = 0; i < row->children->len; i++) {
 			const ClawtLrgSchedRow *child =
 				g_ptr_array_index(row->children, i);
 
-			append_row(self, into, child, TRUE);
+			append_row(sched, self, into, child, TRUE);
 		}
 	}
 }
@@ -376,6 +424,7 @@ rows_for_day(GPtrArray *rows, const gchar *day, GPtrArray *out)
 static void
 draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 {
+	Sched *sched = sched_of(self);
 	GtkWidget *grid = gtk_grid_new();
 	g_autoptr(GDateTime) start = noon_of(from);
 	gint column;
@@ -426,7 +475,7 @@ draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 			gtk_box_append(GTK_BOX(cell), heading);
 			{
 				g_autofree gchar *ticks =
-					clawt_lrg_condition_marks_line(sched.marks,
+					clawt_lrg_condition_marks_line(sched->marks,
 								       ymd);
 				GtkWidget *caption;
 
@@ -451,11 +500,11 @@ draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 			more_key = g_strdup_printf("more\t%s", ymd);
 			shown = mine->len;
 
-			if (shown > MONTH_FIT && !expanded_has(more_key))
+			if (shown > MONTH_FIT && !expanded_has(sched, more_key))
 				shown = MONTH_FIT;
 
 			for (i = 0; i < shown; i++)
-				append_row(self, cell,
+				append_row(sched, self, cell,
 					   g_ptr_array_index(mine, i), FALSE);
 
 			if (mine->len > shown) {
@@ -481,7 +530,7 @@ draw_month(ClawtWindow *self, GPtrArray *rows, const gchar *from)
 		}
 	}
 
-	gtk_box_append(GTK_BOX(sched.list), grid);
+	gtk_box_append(GTK_BOX(sched->list), grid);
 }
 
 static void
@@ -510,9 +559,9 @@ day_order(gconstpointer left, gconstpointer right)
 }
 
 static void
-append_ticks(const gchar *day)
+append_ticks(Sched *sched, const gchar *day)
 {
-	g_autofree gchar *ticks = clawt_lrg_condition_marks_line(sched.marks,
+	g_autofree gchar *ticks = clawt_lrg_condition_marks_line(sched->marks,
 								day);
 	GtkWidget *caption;
 
@@ -524,12 +573,13 @@ append_ticks(const gchar *day)
 	gtk_label_set_xalign(GTK_LABEL(caption), 0.0f);
 	gtk_widget_add_css_class(caption, "caption");
 	gtk_widget_add_css_class(caption, "dim-label");
-	gtk_box_append(GTK_BOX(sched.list), caption);
+	gtk_box_append(GTK_BOX(sched->list), caption);
 }
 
 static void
 draw_list(ClawtWindow *self, GPtrArray *rows)
 {
+	Sched *sched = sched_of(self);
 	g_autoptr(GPtrArray) days = g_ptr_array_new_with_free_func(g_free);
 	guint i;
 
@@ -539,8 +589,8 @@ draw_list(ClawtWindow *self, GPtrArray *rows)
 		remember_day(days, row->day);
 	}
 
-	for (i = 0; sched.marks != NULL && i < sched.marks->len; i++) {
-		ClawtLrgCondMark *mark = g_ptr_array_index(sched.marks, i);
+	for (i = 0; sched->marks != NULL && i < sched->marks->len; i++) {
+		ClawtLrgCondMark *mark = g_ptr_array_index(sched->marks, i);
 
 		remember_day(days, mark->day);
 	}
@@ -555,14 +605,14 @@ draw_list(ClawtWindow *self, GPtrArray *rows)
 		gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
 		gtk_widget_add_css_class(heading, "heading");
 		gtk_widget_set_margin_top(heading, 8);
-		gtk_box_append(GTK_BOX(sched.list), heading);
-		append_ticks(day);
+		gtk_box_append(GTK_BOX(sched->list), heading);
+		append_ticks(sched, day);
 
 		for (r = 0; r < rows->len; r++) {
 			const ClawtLrgSchedRow *row = g_ptr_array_index(rows, r);
 
 			if (g_strcmp0(row->day, day) == 0)
-				append_row(self, sched.list, row, FALSE);
+				append_row(sched, self, sched->list, row, FALSE);
 		}
 	}
 
@@ -571,18 +621,19 @@ draw_list(ClawtWindow *self, GPtrArray *rows)
 
 		gtk_widget_add_css_class(empty, "dim-label");
 		gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
-		gtk_box_append(GTK_BOX(sched.list), empty);
+		gtk_box_append(GTK_BOX(sched->list), empty);
 	}
 }
 
 static void
 draw_unscheduled(ClawtWindow *self)
 {
-	g_autoptr(GPtrArray) rows = clawt_lrg_schedule_unscheduled(sched.cached);
+	Sched *sched = sched_of(self);
+	g_autoptr(GPtrArray) rows = clawt_lrg_schedule_unscheduled(sched->cached);
 	guint i;
 
-	clear_box(sched.unscheduled);
-	gtk_widget_set_visible(sched.unscheduled, rows->len > 0);
+	clear_box(sched->unscheduled);
+	gtk_widget_set_visible(sched->unscheduled, rows->len > 0);
 
 	if (rows->len == 0)
 		return;
@@ -593,18 +644,19 @@ draw_unscheduled(ClawtWindow *self)
 
 		gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
 		gtk_widget_add_css_class(heading, "heading");
-		gtk_box_append(GTK_BOX(sched.unscheduled), heading);
+		gtk_box_append(GTK_BOX(sched->unscheduled), heading);
 	}
 
 	for (i = 0; i < rows->len; i++)
-		append_row(self, sched.unscheduled,
+		append_row(sched, self, sched->unscheduled,
 			   g_ptr_array_index(rows, i), FALSE);
 }
 
 static void
 draw_schedule(ClawtWindow *self)
 {
-	g_autoptr(GPtrArray) rows = clawt_lrg_schedule_rows(sched.cached);
+	Sched *sched = sched_of(self);
+	g_autoptr(GPtrArray) rows = clawt_lrg_schedule_rows(sched->cached);
 	g_autofree gchar *from = NULL;
 	g_autofree gchar *to = NULL;
 	g_autofree gchar *line = NULL;
@@ -612,62 +664,63 @@ draw_schedule(ClawtWindow *self)
 
 	(void)self;
 
-	if (sched.list == NULL)
+	if (sched->list == NULL)
 		return;
 
-	g_hash_table_remove_all(sched.tasks);
-	clear_box(sched.list);
-	line = clawt_lrg_schedule_zone_line(sched.cached);
-	gtk_label_set_text(GTK_LABEL(sched.zone), line);
+	g_hash_table_remove_all(sched->tasks);
+	clear_box(sched->list);
+	line = clawt_lrg_schedule_zone_line(sched->cached);
+	gtk_label_set_text(GTK_LABEL(sched->zone), line);
 
-	if (sched.view == CLAWT_LRG_SCHED_UPCOMING)
+	if (sched->view == CLAWT_LRG_SCHED_UPCOMING)
 		title = g_strdup("Upcoming");
-	else if (sched.view == CLAWT_LRG_SCHED_MONTH)
-		title = g_strdup_printf("%04d-%02d", sched.y, sched.m);
-	else if (sched.view == CLAWT_LRG_SCHED_DAY)
-		title = g_strdup_printf("%04d-%02d-%02d", sched.y, sched.m,
-					sched.d);
+	else if (sched->view == CLAWT_LRG_SCHED_MONTH)
+		title = g_strdup_printf("%04d-%02d", sched->y, sched->m);
+	else if (sched->view == CLAWT_LRG_SCHED_DAY)
+		title = g_strdup_printf("%04d-%02d-%02d", sched->y, sched->m,
+					sched->d);
 	else {
-		clawt_lrg_schedule_range(sched.view, sched.y, sched.m, sched.d,
+		clawt_lrg_schedule_range(sched->view, sched->y, sched->m, sched->d,
 					 &from, &to);
 		title = g_strdup_printf("%s to %s", from, to);
 	}
 
-	gtk_label_set_text(GTK_LABEL(sched.heading), title);
+	gtk_label_set_text(GTK_LABEL(sched->heading), title);
 
-	if (sched.view == CLAWT_LRG_SCHED_MONTH) {
+	if (sched->view == CLAWT_LRG_SCHED_MONTH) {
 		g_clear_pointer(&from, g_free);
 		g_clear_pointer(&to, g_free);
-		clawt_lrg_schedule_range(sched.view, sched.y, sched.m, sched.d,
+		clawt_lrg_schedule_range(sched->view, sched->y, sched->m, sched->d,
 					 &from, &to);
-		draw_month(sched.window, rows, from);
+		draw_month(sched->window, rows, from);
 	} else {
-		draw_list(sched.window, rows);
+		draw_list(sched->window, rows);
 	}
 
-	draw_unscheduled(sched.window);
+	draw_unscheduled(sched->window);
 }
 
 static void
-set_banner(const gchar *text)
+set_banner(Sched *sched, const gchar *text)
 {
 	gboolean show = text != NULL && *text != '\0';
 
-	gtk_label_set_text(GTK_LABEL(sched.banner), show ? text : "");
-	gtk_widget_set_visible(sched.banner, show);
+	gtk_label_set_text(GTK_LABEL(sched->banner), show ? text : "");
+	gtk_widget_set_visible(sched->banner, show);
 }
 
 static void
 collect_marks(ClawtWindow *self)
 {
+	Sched *sched = sched_of(self);
 	g_autoptr(JsonNode) listed = NULL;
 	JsonObject *root;
 	JsonArray *routines;
-	const gchar *agent = selected_id(sched.agent, sched.agent_ids);
+	const gchar *agent = selected_id(sched->agent, sched->agent_ids);
 	guint i;
 
-	g_clear_pointer(&sched.marks, g_ptr_array_unref);
-	sched.marks = g_ptr_array_new_with_free_func(
+	g_clear_pointer(&sched->marks, g_ptr_array_unref);
+	sched->marks = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_lrg_condition_mark_free);
 	listed = clawt_window_request_quiet(self, "routine.list", NULL);
 	root = (listed != NULL) ? clawt_payload_of(listed) : NULL;
@@ -698,10 +751,10 @@ collect_marks(ClawtWindow *self)
 		json_node_take_object(node, body);
 		history = clawt_window_request_quiet(self, "routine.history",
 						     node);
-		marks = clawt_lrg_condition_marks(history, sched.zone_name, id);
+		marks = clawt_lrg_condition_marks(history, sched->zone_name, id);
 
 		while (marks->len > 0)
-			g_ptr_array_add(sched.marks,
+			g_ptr_array_add(sched->marks,
 					g_ptr_array_steal_index(marks, 0));
 	}
 }
@@ -709,6 +762,7 @@ collect_marks(ClawtWindow *self)
 static void
 load_schedule(ClawtWindow *self, gboolean allow_realign)
 {
+	Sched *sched = sched_of(self);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) reply = NULL;
 	g_autoptr(JsonNode) payload = NULL;
@@ -720,30 +774,30 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 	const gchar *team;
 	gboolean disabled;
 
-	if (!sched.have_day) {
-		clawt_lrg_schedule_today(sched.zone_name, &sched.y, &sched.m,
-					 &sched.d);
-		sched.have_day = TRUE;
-		sched.snapped = TRUE;
+	if (!sched->have_day) {
+		clawt_lrg_schedule_today(sched->zone_name, &sched->y, &sched->m,
+					 &sched->d);
+		sched->have_day = TRUE;
+		sched->snapped = TRUE;
 	}
 
-	agent = selected_id(sched.agent, sched.agent_ids);
-	team = selected_id(sched.team, sched.team_ids);
-	disabled = sched.disabled != NULL &&
-		gtk_switch_get_active(sched.disabled);
+	agent = selected_id(sched->agent, sched->agent_ids);
+	team = selected_id(sched->team, sched->team_ids);
+	disabled = sched->disabled != NULL &&
+		gtk_switch_get_active(sched->disabled);
 
-	if (sched.view == CLAWT_LRG_SCHED_UPCOMING) {
+	if (sched->view == CLAWT_LRG_SCHED_UPCOMING) {
 		payload = clawt_lrg_schedule_upcoming_payload(agent, team);
-		reply = clawt_client_request(self->client, "routine.upcoming",
+		reply = clawt_gtk_request(self->client, "routine.upcoming",
 					     g_steal_pointer(&payload),
 					     &error);
 	} else {
-		clawt_lrg_schedule_range(sched.view, sched.y, sched.m, sched.d,
+		clawt_lrg_schedule_range(sched->view, sched->y, sched->m, sched->d,
 					 &from, &to);
 		payload = clawt_lrg_schedule_occurrences_payload(
 			from, to, agent, team, disabled,
-			clawt_lrg_schedule_wants_collapse(sched.view));
-		reply = clawt_client_request(self->client,
+			clawt_lrg_schedule_wants_collapse(sched->view));
+		reply = clawt_gtk_request(self->client,
 					     "routine.occurrences",
 					     g_steal_pointer(&payload),
 					     &error);
@@ -752,59 +806,59 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 	if (reply == NULL) {
 		g_autofree gchar *text = clawt_lrg_schedule_error_text(error);
 
-		set_banner(text);
-		g_clear_pointer(&sched.cached, json_node_unref);
-		g_clear_pointer(&sched.marks, g_ptr_array_unref);
+		set_banner(sched, text);
+		g_clear_pointer(&sched->cached, json_node_unref);
+		g_clear_pointer(&sched->marks, g_ptr_array_unref);
 		draw_schedule(self);
 		return;
 	}
 
-	set_banner(NULL);
+	set_banner(sched, NULL);
 	root = clawt_payload_of(reply);
 	zone = (root != NULL) ? clawt_json_string(root, "time_zone", NULL)
 			      : NULL;
 
-	if (allow_realign && sched.snapped && zone != NULL &&
-	    g_strcmp0(zone, sched.zone_name) != 0) {
+	if (allow_realign && sched->snapped && zone != NULL &&
+	    g_strcmp0(zone, sched->zone_name) != 0) {
 		gint y;
 		gint m;
 		gint d;
 
-		g_free(sched.zone_name);
-		sched.zone_name = g_strdup(zone);
-		clawt_lrg_schedule_today(sched.zone_name, &y, &m, &d);
+		g_free(sched->zone_name);
+		sched->zone_name = g_strdup(zone);
+		clawt_lrg_schedule_today(sched->zone_name, &y, &m, &d);
 
-		if (y != sched.y || m != sched.m || d != sched.d) {
-			sched.y = y;
-			sched.m = m;
-			sched.d = d;
+		if (y != sched->y || m != sched->m || d != sched->d) {
+			sched->y = y;
+			sched->m = m;
+			sched->d = d;
 			load_schedule(self, FALSE);
 			return;
 		}
-	} else if (zone != NULL && sched.zone_name == NULL) {
-		sched.zone_name = g_strdup(zone);
+	} else if (zone != NULL && sched->zone_name == NULL) {
+		sched->zone_name = g_strdup(zone);
 	}
 
-	g_clear_pointer(&sched.cached, json_node_unref);
-	sched.cached = g_steal_pointer(&reply);
+	g_clear_pointer(&sched->cached, json_node_unref);
+	sched->cached = g_steal_pointer(&reply);
 	collect_marks(self);
 	draw_schedule(self);
 }
 
 static void
-mark_view(void)
+mark_view(Sched *sched)
 {
 	guint i;
 
 	for (i = 0; i < 4; i++) {
-		if (sched.views[i] == NULL)
+		if (sched->views[i] == NULL)
 			continue;
 
-		if (i == (guint)sched.view)
-			gtk_widget_add_css_class(sched.views[i],
+		if (i == (guint)sched->view)
+			gtk_widget_add_css_class(sched->views[i],
 						  "suggested-action");
 		else
-			gtk_widget_remove_css_class(sched.views[i],
+			gtk_widget_remove_css_class(sched->views[i],
 						    "suggested-action");
 	}
 }
@@ -812,38 +866,42 @@ mark_view(void)
 static void
 on_view(GtkButton *button, gpointer user_data)
 {
-	sched.view = (ClawtLrgSchedView)GPOINTER_TO_INT(
+	Sched *sched = sched_of(user_data);
+
+	sched->view = (ClawtLrgSchedView)GPOINTER_TO_INT(
 		g_object_get_data(G_OBJECT(button), "view"));
-	mark_view();
-	g_hash_table_remove_all(sched.expanded);
+	mark_view(sched);
+	g_hash_table_remove_all(sched->expanded);
 	clawt_gtk_refresh_schedule(user_data);
 }
 
 static void
 on_move(GtkButton *button, gpointer user_data)
 {
+	Sched *sched = sched_of(user_data);
 	gint direction = GPOINTER_TO_INT(
 		g_object_get_data(G_OBJECT(button), "direction"));
 	gint ty;
 	gint tm;
 	gint td;
 
-	clawt_lrg_schedule_today(sched.zone_name, &ty, &tm, &td);
-	sched.snapped = direction == 0;
-	clawt_lrg_schedule_move(sched.view, direction, ty, tm, td,
-				&sched.y, &sched.m, &sched.d);
-	sched.have_day = TRUE;
-	g_hash_table_remove_all(sched.expanded);
+	clawt_lrg_schedule_today(sched->zone_name, &ty, &tm, &td);
+	sched->snapped = direction == 0;
+	clawt_lrg_schedule_move(sched->view, direction, ty, tm, td,
+				&sched->y, &sched->m, &sched->d);
+	sched->have_day = TRUE;
+	g_hash_table_remove_all(sched->expanded);
 	clawt_gtk_refresh_schedule(user_data);
 }
 
 static void
 on_filter_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
 {
+	Sched *sched = sched_of(user_data);
 	(void)object;
 	(void)pspec;
 
-	if (sched.filling)
+	if (sched->filling)
 		return;
 
 	clawt_gtk_refresh_schedule(user_data);
@@ -852,7 +910,9 @@ on_filter_changed(GObject *object, GParamSpec *pspec, gpointer user_data)
 void
 clawt_gtk_refresh_schedule(ClawtWindow *self)
 {
-	if (sched.list == NULL || sched.window != self)
+	Sched *sched = sched_of(self);
+
+	if (sched->list == NULL)
 		return;
 
 	if (!clawt_gtk_refresh_enter(self, CLAWT_REFRESH_SCHEDULE))
@@ -867,16 +927,18 @@ clawt_gtk_refresh_schedule(ClawtWindow *self)
 gboolean
 clawt_gtk_schedule_shows_task(ClawtWindow *self, const gchar *task_id)
 {
-	if (self == NULL || sched.window != self || task_id == NULL ||
-	    sched.tasks == NULL)
+	Sched *sched = sched_of(self);
+
+	if (task_id == NULL || sched->tasks == NULL)
 		return FALSE;
 
-	return g_hash_table_contains(sched.tasks, task_id);
+	return g_hash_table_contains(sched->tasks, task_id);
 }
 
 GtkWidget *
 clawt_gtk_build_schedule_page(ClawtWindow *self)
 {
+	Sched *sched = sched_of(self);
 	GtkWidget *scroll = gtk_scrolled_window_new();
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	GtkWidget *nav = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -887,47 +949,46 @@ clawt_gtk_build_schedule_page(ClawtWindow *self)
 	GtkWidget *next;
 	guint i;
 
-	sched.window = self;
-	sched.view = CLAWT_LRG_SCHED_WEEK;
-	sched.agent_ids = g_ptr_array_new_with_free_func(g_free);
-	sched.team_ids = g_ptr_array_new_with_free_func(g_free);
-	sched.expanded = g_hash_table_new_full(g_str_hash, g_str_equal,
+	sched->view = CLAWT_LRG_SCHED_WEEK;
+	sched->agent_ids = g_ptr_array_new_with_free_func(g_free);
+	sched->team_ids = g_ptr_array_new_with_free_func(g_free);
+	sched->expanded = g_hash_table_new_full(g_str_hash, g_str_equal,
 					       g_free, NULL);
-	sched.tasks = g_hash_table_new_full(g_str_hash, g_str_equal,
+	sched->tasks = g_hash_table_new_full(g_str_hash, g_str_equal,
 					    g_free, NULL);
-	g_ptr_array_add(sched.agent_ids, g_strdup(""));
-	g_ptr_array_add(sched.team_ids, g_strdup(""));
+	g_ptr_array_add(sched->agent_ids, g_strdup(""));
+	g_ptr_array_add(sched->team_ids, g_strdup(""));
 
 	gtk_widget_set_margin_top(box, 12);
 	gtk_widget_set_margin_bottom(box, 12);
 	gtk_widget_set_margin_start(box, 12);
 	gtk_widget_set_margin_end(box, 12);
 
-	sched.banner = gtk_label_new("");
-	gtk_label_set_wrap(GTK_LABEL(sched.banner), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(sched.banner), 0.0f);
-	gtk_widget_add_css_class(sched.banner, "error");
-	gtk_widget_set_visible(sched.banner, FALSE);
-	gtk_box_append(GTK_BOX(box), sched.banner);
+	sched->banner = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(sched->banner), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(sched->banner), 0.0f);
+	gtk_widget_add_css_class(sched->banner, "error");
+	gtk_widget_set_visible(sched->banner, FALSE);
+	gtk_box_append(GTK_BOX(box), sched->banner);
 
-	sched.heading = gtk_label_new("");
-	gtk_widget_add_css_class(sched.heading, "title-2");
-	gtk_label_set_xalign(GTK_LABEL(sched.heading), 0.0f);
-	gtk_box_append(GTK_BOX(box), sched.heading);
+	sched->heading = gtk_label_new("");
+	gtk_widget_add_css_class(sched->heading, "title-2");
+	gtk_label_set_xalign(GTK_LABEL(sched->heading), 0.0f);
+	gtk_box_append(GTK_BOX(box), sched->heading);
 
-	sched.zone = gtk_label_new("");
-	gtk_widget_add_css_class(sched.zone, "dim-label");
-	gtk_label_set_xalign(GTK_LABEL(sched.zone), 0.0f);
-	gtk_box_append(GTK_BOX(box), sched.zone);
+	sched->zone = gtk_label_new("");
+	gtk_widget_add_css_class(sched->zone, "dim-label");
+	gtk_label_set_xalign(GTK_LABEL(sched->zone), 0.0f);
+	gtk_box_append(GTK_BOX(box), sched->zone);
 
 	for (i = 0; i < clawt_lrg_schedule_view_count(); i++) {
-		sched.views[i] = gtk_button_new_with_label(
+		sched->views[i] = gtk_button_new_with_label(
 			clawt_lrg_schedule_view_label((ClawtLrgSchedView)i));
-		g_object_set_data(G_OBJECT(sched.views[i]), "view",
+		g_object_set_data(G_OBJECT(sched->views[i]), "view",
 				  GINT_TO_POINTER((gint)i));
-		g_signal_connect(sched.views[i], "clicked",
+		g_signal_connect(sched->views[i], "clicked",
 				 G_CALLBACK(on_view), self);
-		gtk_box_append(GTK_BOX(nav), sched.views[i]);
+		gtk_box_append(GTK_BOX(nav), sched->views[i]);
 	}
 
 	previous = gtk_button_new_with_label("Previous");
@@ -944,63 +1005,65 @@ clawt_gtk_build_schedule_page(ClawtWindow *self)
 	gtk_box_append(GTK_BOX(nav), today);
 	gtk_box_append(GTK_BOX(nav), next);
 	gtk_box_append(GTK_BOX(box), nav);
-	mark_view();
+	mark_view(sched);
 
-	sched.agent = ADW_COMBO_ROW(adw_combo_row_new());
-	sched.team = ADW_COMBO_ROW(adw_combo_row_new());
-	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sched.agent),
+	sched->agent = ADW_COMBO_ROW(adw_combo_row_new());
+	sched->team = ADW_COMBO_ROW(adw_combo_row_new());
+	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sched->agent),
 				      "Agent");
-	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sched.team),
+	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(sched->team),
 				      "Team");
 	{
 		GtkStringList *one = gtk_string_list_new(NULL);
 
 		gtk_string_list_append(one, "All");
-		adw_combo_row_set_model(sched.agent, G_LIST_MODEL(one));
+		adw_combo_row_set_model(sched->agent, G_LIST_MODEL(one));
 		g_object_unref(one);
 		one = gtk_string_list_new(NULL);
 		gtk_string_list_append(one, "All");
-		adw_combo_row_set_model(sched.team, G_LIST_MODEL(one));
+		adw_combo_row_set_model(sched->team, G_LIST_MODEL(one));
 		g_object_unref(one);
 	}
 	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(disabled_row),
 				      "Show turned-off routines");
-	sched.disabled = GTK_SWITCH(gtk_switch_new());
-	gtk_widget_set_valign(GTK_WIDGET(sched.disabled), GTK_ALIGN_CENTER);
+	sched->disabled = GTK_SWITCH(gtk_switch_new());
+	gtk_widget_set_valign(GTK_WIDGET(sched->disabled), GTK_ALIGN_CENTER);
 	adw_action_row_add_suffix(ADW_ACTION_ROW(disabled_row),
-				  GTK_WIDGET(sched.disabled));
+				  GTK_WIDGET(sched->disabled));
 	gtk_list_box_set_selection_mode(GTK_LIST_BOX(filters),
 					GTK_SELECTION_NONE);
 	gtk_widget_add_css_class(filters, "boxed-list");
-	gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(sched.agent));
-	gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(sched.team));
+	gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(sched->agent));
+	gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(sched->team));
 	gtk_list_box_append(GTK_LIST_BOX(filters), disabled_row);
 	gtk_box_append(GTK_BOX(box), filters);
 
-	g_signal_connect(sched.agent, "notify::selected",
+	g_signal_connect(sched->agent, "notify::selected",
 			 G_CALLBACK(on_filter_changed), self);
-	g_signal_connect(sched.team, "notify::selected",
+	g_signal_connect(sched->team, "notify::selected",
 			 G_CALLBACK(on_filter_changed), self);
-	g_signal_connect(sched.disabled, "notify::active",
+	g_signal_connect(sched->disabled, "notify::active",
 			 G_CALLBACK(on_filter_changed), self);
 
-	sched.detail = gtk_label_new("");
-	gtk_label_set_wrap(GTK_LABEL(sched.detail), TRUE);
-	gtk_label_set_xalign(GTK_LABEL(sched.detail), 0.0f);
-	gtk_label_set_selectable(GTK_LABEL(sched.detail), TRUE);
-	gtk_widget_add_css_class(sched.detail, "caption");
-	gtk_widget_set_visible(sched.detail, FALSE);
-	gtk_box_append(GTK_BOX(box), sched.detail);
+	sched->detail = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(sched->detail), TRUE);
+	gtk_label_set_xalign(GTK_LABEL(sched->detail), 0.0f);
+	gtk_label_set_selectable(GTK_LABEL(sched->detail), TRUE);
+	gtk_widget_add_css_class(sched->detail, "caption");
+	gtk_widget_set_visible(sched->detail, FALSE);
+	gtk_box_append(GTK_BOX(box), sched->detail);
 
-	sched.list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-	gtk_box_append(GTK_BOX(box), sched.list);
-	sched.unscheduled = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-	gtk_widget_set_visible(sched.unscheduled, FALSE);
-	gtk_box_append(GTK_BOX(box), sched.unscheduled);
+	sched->list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+	gtk_box_append(GTK_BOX(box), sched->list);
+	sched->unscheduled = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+	gtk_widget_set_visible(sched->unscheduled, FALSE);
+	gtk_box_append(GTK_BOX(box), sched->unscheduled);
 
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
 				       GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+	g_signal_connect(scroll, "destroy", G_CALLBACK(on_schedule_destroy),
+			 sched);
 
 	return scroll;
 }

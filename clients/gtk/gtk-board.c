@@ -29,7 +29,12 @@ typedef struct {
     guint        count;
 } TimeRow;
 
-static struct {
+/*
+ * One per window, hung on it: a second window builds its own page, and
+ * one struct for the process left the first window's Board, filters and
+ * agent card acting on widgets of a window that had closed (#1001).
+ */
+typedef struct {
     ClawtWindow        *window;
     GtkStack           *stack;
     GtkWidget          *views[3];
@@ -66,12 +71,69 @@ static struct {
     gboolean            card_again;
     guint               card_idle;
     gchar              *card_agent;
-} board;
+} Board;
+
+static void
+board_free(gpointer data)
+{
+    Board *board = data;
+
+    g_clear_pointer(&board->agent_ids, g_ptr_array_unref);
+    g_clear_pointer(&board->team_ids, g_ptr_array_unref);
+    g_clear_pointer(&board->window_ids, g_ptr_array_unref);
+    g_clear_pointer(&board->model, clawt_lrg_board_free);
+    g_clear_pointer(&board->card_model, clawt_lrg_board_free);
+    g_clear_pointer(&board->rows, g_array_unref);
+    g_free(board->force_agent);
+    g_free(board->card_agent);
+    g_free(board);
+}
+
+/* @self's own board, made the first time it is asked for. */
+static Board *
+board_of(ClawtWindow *self)
+{
+    Board *board = g_object_get_data(G_OBJECT(self), "clawt-board");
+
+    if (board == NULL) {
+        board = g_new0(Board, 1);
+        board->window = self;
+        g_object_set_data_full(G_OBJECT(self), "clawt-board", board,
+                               board_free);
+    }
+
+    return board;
+}
+
+/*
+ * The page has gone with its window: an idle still queued for it finds
+ * no widgets, rather than freed ones.
+ */
+static void
+on_board_destroy(GtkWidget *widget, gpointer user_data)
+{
+    Board *board = user_data;
+
+    (void)widget;
+
+    board->stack = NULL;
+    board->board_box = NULL;
+    board->banner = NULL;
+    board->filters = NULL;
+    board->step = NULL;
+    board->timeline = NULL;
+    board->agent = NULL;
+    board->team = NULL;
+    board->window_row = NULL;
+    board->lanes = NULL;
+    board->done = NULL;
+    memset(board->views, 0, sizeof(board->views));
+}
 
 static void schedule_board(ClawtWindow *self);
 static void schedule_card(ClawtWindow *self);
-static void redraw_board(void);
-static void redraw_card(void);
+static void redraw_board(Board *board);
+static void redraw_card(Board *board);
 
 static const gchar *
 blank_id(AdwComboRow *row, GPtrArray *ids)
@@ -114,7 +176,7 @@ select_id(AdwComboRow *row, GPtrArray *ids, const gchar *id)
 }
 
 static void
-fill_combo(AdwComboRow *row, GPtrArray *ids, JsonArray *items,
+fill_combo(Board *board, AdwComboRow *row, GPtrArray *ids, JsonArray *items,
            const gchar *id_key, const gchar *label_key,
            const gchar *blank)
 {
@@ -141,23 +203,24 @@ fill_combo(AdwComboRow *row, GPtrArray *ids, JsonArray *items,
         g_ptr_array_add(ids, g_strdup(id));
     }
 
-    board.filling = TRUE;
+    board->filling = TRUE;
     adw_combo_row_set_model(row, G_LIST_MODEL(labels));
     select_id(row, ids, keep);
-    board.filling = FALSE;
+    board->filling = FALSE;
     g_object_unref(labels);
 }
 
 static void
 ensure_filters(ClawtWindow *self)
 {
+    Board *board = board_of(self);
     g_autoptr(JsonNode) agents = NULL;
     g_autoptr(JsonNode) teams = NULL;
     JsonObject *root;
     JsonArray *items;
     const gchar *want;
 
-    if (board.filters_ready || board.agent == NULL)
+    if (board->filters_ready || board->agent == NULL)
         return;
 
     agents = clawt_window_request_quiet(self, "agent.list", NULL);
@@ -169,61 +232,61 @@ ensure_filters(ClawtWindow *self)
     root = clawt_payload_of(agents);
     items = (root != NULL && json_object_has_member(root, "agents"))
         ? json_object_get_array_member(root, "agents") : NULL;
-    fill_combo(board.agent, board.agent_ids, items, "id", "name",
+    fill_combo(board, board->agent, board->agent_ids, items, "id", "name",
                "(team lead)");
 
     root = clawt_payload_of(teams);
     items = (root != NULL && json_object_has_member(root, "teams"))
         ? json_object_get_array_member(root, "teams") : NULL;
-    fill_combo(board.team, board.team_ids, items, "id", "name",
+    fill_combo(board, board->team, board->team_ids, items, "id", "name",
                "This agent's team");
 
-    board.filters_ready = TRUE;
+    board->filters_ready = TRUE;
 
-    if (board.picked)
+    if (board->picked)
         return;
 
-    want = board.force_agent != NULL ? board.force_agent
+    want = board->force_agent != NULL ? board->force_agent
                                       : self->selected_agent;
-    board.filling = TRUE;
+    board->filling = TRUE;
 
     if (want != NULL && *want != '\0')
-        select_id(board.agent, board.agent_ids, want);
-    else if (board.agent_ids->len > 1)
-        adw_combo_row_set_selected(board.agent, 1);
+        select_id(board->agent, board->agent_ids, want);
+    else if (board->agent_ids->len > 1)
+        adw_combo_row_set_selected(board->agent, 1);
 
-    board.filling = FALSE;
-    board.picked = TRUE;
+    board->filling = FALSE;
+    board->picked = TRUE;
 }
 
 static void
-mark_view(void)
+mark_view(Board *board)
 {
     guint i;
 
     for (i = 0; i < 3; i++) {
-        if (board.views[i] == NULL)
+        if (board->views[i] == NULL)
             continue;
 
-        if (i == (guint)board.view)
-            gtk_widget_add_css_class(board.views[i], "suggested-action");
+        if (i == (guint)board->view)
+            gtk_widget_add_css_class(board->views[i], "suggested-action");
         else
-            gtk_widget_remove_css_class(board.views[i], "suggested-action");
+            gtk_widget_remove_css_class(board->views[i], "suggested-action");
     }
 
-    if (board.filters != NULL)
-        gtk_widget_set_visible(board.filters,
-                               board.view != CLAWT_LRG_BOARD_VIEW_LIST);
+    if (board->filters != NULL)
+        gtk_widget_set_visible(board->filters,
+                               board->view != CLAWT_LRG_BOARD_VIEW_LIST);
 
-    if (board.stack == NULL)
+    if (board->stack == NULL)
         return;
 
-    if (board.view == CLAWT_LRG_BOARD_VIEW_BOARD)
-        gtk_stack_set_visible_child_name(board.stack, "board");
-    else if (board.view == CLAWT_LRG_BOARD_VIEW_TIMELINE)
-        gtk_stack_set_visible_child_name(board.stack, "timeline");
+    if (board->view == CLAWT_LRG_BOARD_VIEW_BOARD)
+        gtk_stack_set_visible_child_name(board->stack, "board");
+    else if (board->view == CLAWT_LRG_BOARD_VIEW_TIMELINE)
+        gtk_stack_set_visible_child_name(board->stack, "timeline");
     else
-        gtk_stack_set_visible_child_name(board.stack, "list");
+        gtk_stack_set_visible_child_name(board->stack, "list");
 }
 
 static void
@@ -243,25 +306,25 @@ tone_rgba(const gchar *tone, GdkRGBA *rgba)
 }
 
 static void
-rebuild_rows(void)
+rebuild_rows(Board *board)
 {
     guint i;
 
-    g_clear_pointer(&board.rows, g_array_unref);
+    g_clear_pointer(&board->rows, g_array_unref);
 
-    if (board.model == NULL || board.model->bars == NULL)
+    if (board->model == NULL || board->model->bars == NULL)
         return;
 
-    board.rows = g_array_new(FALSE, TRUE, sizeof(TimeRow));
+    board->rows = g_array_new(FALSE, TRUE, sizeof(TimeRow));
 
-    for (i = 0; i < board.model->bars->len; i++) {
-        ClawtLrgBoardBar *bar = g_ptr_array_index(board.model->bars, i);
+    for (i = 0; i < board->model->bars->len; i++) {
+        ClawtLrgBoardBar *bar = g_ptr_array_index(board->model->bars, i);
         TimeRow *last = NULL;
         TimeRow row;
 
-        if (board.rows->len > 0)
-            last = &g_array_index(board.rows, TimeRow,
-                                  board.rows->len - 1);
+        if (board->rows->len > 0)
+            last = &g_array_index(board->rows, TimeRow,
+                                  board->rows->len - 1);
 
         if (last != NULL && last->depth == bar->depth &&
             g_strcmp0(last->task_id, bar->task_id) == 0) {
@@ -274,7 +337,7 @@ rebuild_rows(void)
         row.depth = bar->depth;
         row.first = i;
         row.count = 1;
-        g_array_append_val(board.rows, row);
+        g_array_append_val(board->rows, row);
     }
 }
 
@@ -282,17 +345,17 @@ static void
 draw_timeline(GtkDrawingArea *area, cairo_t *cr, gint width, gint height,
               gpointer user_data)
 {
+    Board *board = user_data;
     GdkRGBA ink;
     guint i;
     gdouble axis_w;
 
     (void)area;
-    (void)user_data;
 
     cairo_set_source_rgba(cr, 0.12, 0.12, 0.12, 1);
     cairo_paint(cr);
 
-    if (board.model == NULL || board.rows == NULL)
+    if (board->model == NULL || board->rows == NULL)
         return;
 
     axis_w = (gdouble)width - LABEL_W - BAR_PAD;
@@ -304,8 +367,8 @@ draw_timeline(GtkDrawingArea *area, cairo_t *cr, gint width, gint height,
                            CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 11);
 
-    for (i = 0; i < board.rows->len; i++) {
-        TimeRow *row = &g_array_index(board.rows, TimeRow, i);
+    for (i = 0; i < board->rows->len; i++) {
+        TimeRow *row = &g_array_index(board->rows, TimeRow, i);
         gdouble y = BAR_PAD + (gdouble)i * ROW_H;
         guint s;
 
@@ -314,7 +377,7 @@ draw_timeline(GtkDrawingArea *area, cairo_t *cr, gint width, gint height,
         cairo_show_text(cr, row->label != NULL ? row->label : "");
 
         for (s = 0; s < row->count; s++) {
-            ClawtLrgBoardBar *bar = g_ptr_array_index(board.model->bars,
+            ClawtLrgBoardBar *bar = g_ptr_array_index(board->model->bars,
                                                       row->first + s);
             gdouble x0 = LABEL_W + bar->x0 * axis_w;
             gdouble x1 = LABEL_W + bar->x1 * axis_w;
@@ -329,8 +392,8 @@ draw_timeline(GtkDrawingArea *area, cairo_t *cr, gint width, gint height,
         }
     }
 
-    if (board.model->now_x >= 0.0 && board.model->now_x <= 1.0) {
-        gdouble x = LABEL_W + board.model->now_x * axis_w;
+    if (board->model->now_x >= 0.0 && board->model->now_x <= 1.0) {
+        gdouble x = LABEL_W + board->model->now_x * axis_w;
         static const gdouble dash[] = { 3.0, 3.0 };
 
         cairo_set_source_rgba(cr, 0.95, 0.95, 0.95, 0.9);
@@ -349,14 +412,14 @@ static void
 on_timeline_click(GtkGestureClick *gesture, gint n_press, gdouble x,
                   gdouble y, gpointer user_data)
 {
+    Board *board = user_data;
     guint index;
 
     (void)gesture;
     (void)n_press;
     (void)x;
-    (void)user_data;
 
-    if (board.rows == NULL || board.window == NULL)
+    if (board->rows == NULL || board->window == NULL)
         return;
 
     if (y < BAR_PAD)
@@ -364,54 +427,52 @@ on_timeline_click(GtkGestureClick *gesture, gint n_press, gdouble x,
 
     index = (guint)((y - BAR_PAD) / ROW_H);
 
-    if (index >= board.rows->len)
+    if (index >= board->rows->len)
         return;
 
-    clawt_gtk_show_task(board.window,
-                        g_array_index(board.rows, TimeRow, index).task_id);
+    clawt_gtk_show_task(board->window,
+                        g_array_index(board->rows, TimeRow, index).task_id);
 }
 
 static void
-sync_timeline_size(void)
+sync_timeline_size(Board *board)
 {
-    guint n = board.rows != NULL ? board.rows->len : 0;
+    guint n = board->rows != NULL ? board->rows->len : 0;
     gint height = (gint)(BAR_PAD * 2.0 + (gdouble)n * ROW_H);
 
     if (height < 48)
         height = 48;
 
-    if (board.timeline == NULL)
+    if (board->timeline == NULL)
         return;
 
-    gtk_drawing_area_set_content_width(board.timeline, 760);
-    gtk_drawing_area_set_content_height(board.timeline, height);
-    gtk_widget_queue_draw(GTK_WIDGET(board.timeline));
+    gtk_drawing_area_set_content_width(board->timeline, 760);
+    gtk_drawing_area_set_content_height(board->timeline, height);
+    gtk_widget_queue_draw(GTK_WIDGET(board->timeline));
 }
 
 static void
 on_open_task(GtkButton *button, gpointer user_data)
 {
+    Board *board = user_data;
     const gchar *id = g_object_get_data(G_OBJECT(button), "task");
 
-    (void)user_data;
-
-    if (id != NULL && board.window != NULL)
-        clawt_gtk_show_task(board.window, id);
+    if (id != NULL && board->window != NULL)
+        clawt_gtk_show_task(board->window, id);
 }
 
 static void
 on_open_url(GtkButton *button, gpointer user_data)
 {
+    Board *board = user_data;
     const gchar *url = g_object_get_data(G_OBJECT(button), "url");
     GtkWidget *root;
     g_autoptr(GtkUriLauncher) launcher = NULL;
 
-    (void)user_data;
-
-    if (url == NULL || board.window == NULL)
+    if (url == NULL || board->window == NULL)
         return;
 
-    root = GTK_WIDGET(board.window);
+    root = GTK_WIDGET(board->window);
     launcher = gtk_uri_launcher_new(url);
     gtk_uri_launcher_launch(launcher,
                             GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL,
@@ -419,7 +480,7 @@ on_open_url(GtkButton *button, gpointer user_data)
 }
 
 static GtkWidget *
-task_button(const gchar *label, const gchar *task_id)
+task_button(Board *board, const gchar *label, const gchar *task_id)
 {
     GtkWidget *button = gtk_button_new_with_label(label != NULL ? label
                                                                 : "");
@@ -428,7 +489,7 @@ task_button(const gchar *label, const gchar *task_id)
     gtk_widget_set_halign(button, GTK_ALIGN_START);
     g_object_set_data_full(G_OBJECT(button), "task", g_strdup(task_id),
                            g_free);
-    g_signal_connect(button, "clicked", G_CALLBACK(on_open_task), NULL);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_open_task), board);
     return button;
 }
 
@@ -470,7 +531,7 @@ add_chips(GtkWidget *box, ClawtLrgBoardCard *card)
 }
 
 static GtkWidget *
-card_widget(ClawtLrgBoardCard *card, gboolean review)
+card_widget(Board *board, ClawtLrgBoardCard *card, gboolean review)
 {
     GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     GtkWidget *inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
@@ -519,7 +580,7 @@ card_widget(ClawtLrgBoardCard *card, gboolean review)
     gtk_button_set_child(GTK_BUTTON(button), inner);
     g_object_set_data_full(G_OBJECT(button), "task", g_strdup(card->id),
                            g_free);
-    g_signal_connect(button, "clicked", G_CALLBACK(on_open_task), NULL);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_open_task), board);
     gtk_box_append(GTK_BOX(outer), button);
 
     /*
@@ -533,7 +594,7 @@ card_widget(ClawtLrgBoardCard *card, gboolean review)
         gtk_widget_set_halign(link, GTK_ALIGN_START);
         g_object_set_data_full(G_OBJECT(link), "url",
                                g_strdup(card->ticket_url), g_free);
-        g_signal_connect(link, "clicked", G_CALLBACK(on_open_url), NULL);
+        g_signal_connect(link, "clicked", G_CALLBACK(on_open_url), board);
         gtk_box_append(GTK_BOX(outer), link);
     }
 
@@ -541,7 +602,7 @@ card_widget(ClawtLrgBoardCard *card, gboolean review)
 }
 
 static void
-fill_columns(GtkWidget *host, ClawtLrgBoard *model, gboolean show_done)
+fill_columns(Board *board, GtkWidget *host, ClawtLrgBoard *model, gboolean show_done)
 {
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     guint c;
@@ -580,7 +641,7 @@ fill_columns(GtkWidget *host, ClawtLrgBoard *model, gboolean show_done)
                 ClawtLrgBoardCard *card = g_ptr_array_index(column->cards, i);
 
                 gtk_box_append(GTK_BOX(box),
-                               card_widget(card,
+                               card_widget(board, card,
                                            g_strcmp0(column->id,
                                                      "review") == 0));
             }
@@ -593,7 +654,7 @@ fill_columns(GtkWidget *host, ClawtLrgBoard *model, gboolean show_done)
 }
 
 static void
-fill_lanes(GtkWidget *host, ClawtLrgBoard *model)
+fill_lanes(Board *board, GtkWidget *host, ClawtLrgBoard *model)
 {
     GtkWidget *box;
     guint i;
@@ -620,7 +681,7 @@ fill_lanes(GtkWidget *host, ClawtLrgBoard *model)
 
         if (lane->current_id != NULL)
             gtk_box_append(GTK_BOX(line),
-                           task_button(lane->current_title, lane->current_id));
+                           task_button(board, lane->current_title, lane->current_id));
 
         gtk_box_append(GTK_BOX(line), meta_label(lane->queue_label, TRUE));
 
@@ -634,7 +695,7 @@ fill_lanes(GtkWidget *host, ClawtLrgBoard *model)
 }
 
 static void
-fill_header(GtkWidget *host, ClawtLrgBoard *model, gboolean store_step)
+fill_header(Board *board, GtkWidget *host, ClawtLrgBoard *model, gboolean store_step)
 {
     ClawtLrgBoardHeader *header = &model->header;
     GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -648,7 +709,7 @@ fill_header(GtkWidget *host, ClawtLrgBoard *model, gboolean store_step)
     gtk_widget_set_margin_end(line, 12);
 
     gtk_box_append(GTK_BOX(line),
-                   clawt_gtk_build_avatar(board.window->client,
+                   clawt_gtk_build_avatar(board->window->client,
                                           header->name, header->agent,
                                           FALSE, NULL, 36));
 
@@ -662,11 +723,11 @@ fill_header(GtkWidget *host, ClawtLrgBoard *model, gboolean store_step)
     gtk_box_append(GTK_BOX(text), step);
 
     if (store_step)
-        board.step = step;
+        board->step = step;
 
     if (header->current_id != NULL)
         gtk_box_append(GTK_BOX(text),
-                       task_button(header->current_title, header->current_id));
+                       task_button(board, header->current_title, header->current_id));
 
     mail = g_strdup_printf("mailbox %u", header->mailbox);
     gtk_box_append(GTK_BOX(text), meta_label(mail, TRUE));
@@ -676,61 +737,61 @@ fill_header(GtkWidget *host, ClawtLrgBoard *model, gboolean store_step)
 }
 
 static void
-set_banner(const gchar *text)
+set_banner(Board *board, const gchar *text)
 {
-    if (board.banner == NULL)
+    if (board->banner == NULL)
         return;
 
-    gtk_label_set_text(GTK_LABEL(board.banner), text != NULL ? text : "");
-    gtk_widget_set_visible(board.banner, text != NULL && text[0] != '\0');
+    gtk_label_set_text(GTK_LABEL(board->banner), text != NULL ? text : "");
+    gtk_widget_set_visible(board->banner, text != NULL && text[0] != '\0');
 }
 
 static void
-redraw_board(void)
+redraw_board(Board *board)
 {
     gboolean lanes;
     gboolean done;
 
-    if (board.board_box == NULL)
+    if (board->board_box == NULL)
         return;
 
-    board.step = NULL;
-    clawt_gtk_clear_box(GTK_BOX(board.board_box));
-    rebuild_rows();
-    sync_timeline_size();
+    board->step = NULL;
+    clawt_gtk_clear_box(GTK_BOX(board->board_box));
+    rebuild_rows(board);
+    sync_timeline_size(board);
 
-    if (board.model == NULL)
+    if (board->model == NULL)
         return;
 
-    lanes = board.lanes != NULL &&
-        gtk_switch_get_active(board.lanes);
-    done = board.done != NULL && gtk_switch_get_active(board.done);
-    fill_header(board.board_box, board.model, TRUE);
+    lanes = board->lanes != NULL &&
+        gtk_switch_get_active(board->lanes);
+    done = board->done != NULL && gtk_switch_get_active(board->done);
+    fill_header(board, board->board_box, board->model, TRUE);
 
     if (lanes)
-        fill_lanes(board.board_box, board.model);
+        fill_lanes(board, board->board_box, board->model);
 
-    fill_columns(board.board_box, board.model, done);
+    fill_columns(board, board->board_box, board->model, done);
 }
 
 static void
-redraw_card(void)
+redraw_card(Board *board)
 {
-    if (board.card_body == NULL)
+    if (board->card_body == NULL)
         return;
 
-    clawt_gtk_clear_box(GTK_BOX(board.card_body));
+    clawt_gtk_clear_box(GTK_BOX(board->card_body));
 
-    if (board.card_model == NULL)
+    if (board->card_model == NULL)
         return;
 
-    fill_header(board.card_body, board.card_model, FALSE);
+    fill_header(board, board->card_body, board->card_model, FALSE);
 }
 
 static JsonNode *
-board_payload_for(const gchar *agent, const gchar *team)
+board_payload_for(Board *board, const gchar *agent, const gchar *team)
 {
-    const gchar *window = blank_id(board.window_row, board.window_ids);
+    const gchar *window = blank_id(board->window_row, board->window_ids);
 
     if (agent == NULL && team == NULL)
         return NULL;
@@ -763,183 +824,194 @@ take_reply(JsonNode *reply, const GError *error, ClawtLrgBoard **slot,
 static void
 fetch_board(ClawtWindow *self)
 {
+    Board *board = board_of(self);
     const gchar *agent;
     const gchar *team;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = NULL;
 
-    if (board.view == CLAWT_LRG_BOARD_VIEW_LIST)
+    if (board->view == CLAWT_LRG_BOARD_VIEW_LIST)
         return;
 
     ensure_filters(self);
-    agent = blank_id(board.agent, board.agent_ids);
-    team = blank_id(board.team, board.team_ids);
+    agent = blank_id(board->agent, board->agent_ids);
+    team = blank_id(board->team, board->team_ids);
 
     if (agent == NULL && team == NULL) {
-        set_banner("Pick an agent, or a team with (team lead).");
-        g_clear_pointer(&board.model, clawt_lrg_board_free);
-        redraw_board();
+        set_banner(board, "Pick an agent, or a team with (team lead).");
+        g_clear_pointer(&board->model, clawt_lrg_board_free);
+        redraw_board(board);
         return;
     }
 
-    reply = clawt_client_request(self->client, "task.board",
-                                 board_payload_for(agent, team), &error);
+    reply = clawt_gtk_request(self->client, "task.board",
+                                 board_payload_for(board, agent, team), &error);
 
-    if (!take_reply(reply, error, &board.model, NULL))
-        set_banner(error != NULL ? error->message
+    if (!take_reply(reply, error, &board->model, NULL))
+        set_banner(board, error != NULL ? error->message
                                  : "The board did not answer.");
     else
-        set_banner(NULL);
+        set_banner(board, NULL);
 
-    redraw_board();
+    redraw_board(board);
 }
 
 static void
 fetch_card(ClawtWindow *self)
 {
+    Board *board = board_of(self);
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = NULL;
 
-    if (board.card_agent == NULL || board.card_body == NULL)
+    if (board->card_agent == NULL || board->card_body == NULL)
         return;
 
-    reply = clawt_client_request(self->client, "task.board",
+    reply = clawt_gtk_request(self->client, "task.board",
                                  clawt_ipc_payload_new("agent",
-                                                       board.card_agent,
+                                                       board->card_agent,
                                                        "timeline", "true",
                                                        NULL),
                                  &error);
 
-    if (!take_reply(reply, error, &board.card_model, NULL) &&
-        board.card_body != NULL) {
-        clawt_gtk_clear_box(GTK_BOX(board.card_body));
-        gtk_box_append(GTK_BOX(board.card_body),
+    if (!take_reply(reply, error, &board->card_model, NULL) &&
+        board->card_body != NULL) {
+        clawt_gtk_clear_box(GTK_BOX(board->card_body));
+        gtk_box_append(GTK_BOX(board->card_body),
                        meta_label(error != NULL ? error->message
                                                 : "The board did not answer.",
                                   TRUE));
         return;
     }
 
-    redraw_card();
+    redraw_card(board);
 }
 
 static gboolean
 board_idle(gpointer user_data)
 {
+    Board *board = board_of(user_data);
     ClawtWindow *self = user_data;
 
-    board.idle_id = 0;
-    board.fetching = TRUE;
+    board->idle_id = 0;
+    board->fetching = TRUE;
 
     do {
-        board.want_again = FALSE;
+        board->want_again = FALSE;
         fetch_board(self);
-    } while (board.want_again);
+    } while (board->want_again);
 
-    board.fetching = FALSE;
+    board->fetching = FALSE;
     return G_SOURCE_REMOVE;
 }
 
 static gboolean
 card_idle(gpointer user_data)
 {
+    Board *board = board_of(user_data);
     ClawtWindow *self = user_data;
 
-    board.card_idle = 0;
-    board.card_fetching = TRUE;
+    board->card_idle = 0;
+    board->card_fetching = TRUE;
 
     do {
-        board.card_again = FALSE;
+        board->card_again = FALSE;
         fetch_card(self);
-    } while (board.card_again);
+    } while (board->card_again);
 
-    board.card_fetching = FALSE;
+    board->card_fetching = FALSE;
     return G_SOURCE_REMOVE;
 }
 
 static void
 schedule_board(ClawtWindow *self)
 {
-    if (self == NULL || board.stack == NULL)
+    Board *board = board_of(self);
+
+    if (board->stack == NULL)
         return;
 
-    if (board.view == CLAWT_LRG_BOARD_VIEW_LIST)
+    if (board->view == CLAWT_LRG_BOARD_VIEW_LIST)
         return;
 
-    if (board.fetching) {
-        board.want_again = TRUE;
+    if (board->fetching) {
+        board->want_again = TRUE;
         return;
     }
 
-    if (board.idle_id != 0)
+    if (board->idle_id != 0)
         return;
 
-    board.idle_id = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, board_idle,
+    board->idle_id = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, board_idle,
                                     g_object_ref(self), g_object_unref);
 }
 
 static void
 schedule_card(ClawtWindow *self)
 {
-    if (self == NULL || board.card_body == NULL || board.card_agent == NULL)
+    Board *board = board_of(self);
+
+    if (board->card_body == NULL || board->card_agent == NULL)
         return;
 
-    if (board.card_fetching) {
-        board.card_again = TRUE;
+    if (board->card_fetching) {
+        board->card_again = TRUE;
         return;
     }
 
-    if (board.card_idle != 0)
+    if (board->card_idle != 0)
         return;
 
-    board.card_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, card_idle,
+    board->card_idle = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, card_idle,
                                       g_object_ref(self), g_object_unref);
 }
 
 static void
 on_view(GtkButton *button, gpointer user_data)
 {
-    board.view = (ClawtLrgBoardView)GPOINTER_TO_INT(
-        g_object_get_data(G_OBJECT(button), "view"));
-    mark_view();
+    Board *board = board_of(user_data);
 
-    if (board.view != CLAWT_LRG_BOARD_VIEW_LIST)
+    board->view = (ClawtLrgBoardView)GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(button), "view"));
+    mark_view(board);
+
+    if (board->view != CLAWT_LRG_BOARD_VIEW_LIST)
         schedule_board(user_data);
 }
 
 static void
 on_filter(GObject *object, GParamSpec *spec, gpointer user_data)
 {
+    Board *board = board_of(user_data);
     (void)object;
     (void)spec;
 
-    if (board.filling)
+    if (board->filling)
         return;
 
-    g_clear_pointer(&board.force_agent, g_free);
+    g_clear_pointer(&board->force_agent, g_free);
     schedule_board(user_data);
 }
 
 static void
 on_toggle(GObject *object, GParamSpec *spec, gpointer user_data)
 {
+    Board *board = board_of(user_data);
     (void)object;
     (void)spec;
-    (void)user_data;
 
-    if (board.filling)
+    if (board->filling)
         return;
 
-    redraw_board();
+    redraw_board(board);
 }
 
 static void
 on_open_board(GtkButton *button, gpointer user_data)
 {
+    Board *board = user_data;
     const gchar *agent = g_object_get_data(G_OBJECT(button), "agent");
 
-    (void)user_data;
-    clawt_gtk_show_agent_board(board.window, agent);
+    clawt_gtk_show_agent_board(board->window, agent);
 }
 
 static gchar *
@@ -957,6 +1029,7 @@ step_from_event(ClawtEvent *event)
 void
 clawt_gtk_board_on_event(ClawtWindow *self, ClawtEvent *event)
 {
+    Board *board = board_of(self);
     const gchar *kind = clawt_event_get_kind(event);
 
     if (kind == NULL)
@@ -964,7 +1037,7 @@ clawt_gtk_board_on_event(ClawtWindow *self, ClawtEvent *event)
 
     if (g_strcmp0(kind, "agent.created") == 0 ||
         g_strcmp0(kind, "agent.removed") == 0)
-        board.filters_ready = FALSE;
+        board->filters_ready = FALSE;
 
     if (clawt_lrg_board_event_is_step(kind)) {
         g_autofree gchar *line = step_from_event(event);
@@ -973,22 +1046,22 @@ clawt_gtk_board_on_event(ClawtWindow *self, ClawtEvent *event)
         gboolean page = FALSE;
         gboolean card = FALSE;
 
-        if (board.model != NULL)
-            page = clawt_lrg_board_patch_step(board.model, agent, line, at);
+        if (board->model != NULL)
+            page = clawt_lrg_board_patch_step(board->model, agent, line, at);
 
-        if (board.card_model != NULL)
-            card = clawt_lrg_board_patch_step(board.card_model, agent, line,
+        if (board->card_model != NULL)
+            card = clawt_lrg_board_patch_step(board->card_model, agent, line,
                                               at);
 
         if (page)
-            redraw_board();
-        else if (board.model == NULL &&
-                 board.view != CLAWT_LRG_BOARD_VIEW_LIST)
+            redraw_board(board);
+        else if (board->model == NULL &&
+                 board->view != CLAWT_LRG_BOARD_VIEW_LIST)
             schedule_board(self);
 
         if (card)
-            redraw_card();
-        else if (board.card_model == NULL)
+            redraw_card(board);
+        else if (board->card_model == NULL)
             schedule_card(self);
 
         return;
@@ -999,7 +1072,7 @@ clawt_gtk_board_on_event(ClawtWindow *self, ClawtEvent *event)
         return;
 
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_TASKS &&
-        board.view != CLAWT_LRG_BOARD_VIEW_LIST)
+        board->view != CLAWT_LRG_BOARD_VIEW_LIST)
         schedule_board(self);
 
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_AGENT)
@@ -1009,36 +1082,37 @@ clawt_gtk_board_on_event(ClawtWindow *self, ClawtEvent *event)
 void
 clawt_gtk_board_agent_reset(ClawtWindow *self)
 {
-    (void)self;
-    board.card = NULL;
-    board.card_body = NULL;
+    Board *board = board_of(self);
+
+    board->card = NULL;
+    board->card_body = NULL;
 }
 
 void
 clawt_gtk_board_mount_agent(ClawtWindow *self)
 {
+    Board *board = board_of(self);
     GtkWidget *group = adw_preferences_group_new();
     GtkWidget *open;
 
-    board.window = self;
-    board.card = group;
-    board.card_body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    g_free(board.card_agent);
-    board.card_agent = g_strdup(self->selected_agent);
-    g_clear_pointer(&board.card_model, clawt_lrg_board_free);
+    board->card = group;
+    board->card_body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    g_free(board->card_agent);
+    board->card_agent = g_strdup(self->selected_agent);
+    g_clear_pointer(&board->card_model, clawt_lrg_board_free);
 
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Board");
     adw_preferences_group_set_description(
         ADW_PREFERENCES_GROUP(group),
         "Live state, the current task, and the column counts.");
-    gtk_box_append(GTK_BOX(board.card_body),
+    gtk_box_append(GTK_BOX(board->card_body),
                    meta_label("Loading the board…", TRUE));
-    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), board.card_body);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), board->card_body);
 
     open = gtk_button_new_with_label("Open board");
     g_object_set_data_full(G_OBJECT(open), "agent",
                            g_strdup(self->selected_agent), g_free);
-    g_signal_connect(open, "clicked", G_CALLBACK(on_open_board), NULL);
+    g_signal_connect(open, "clicked", G_CALLBACK(on_open_board), board);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), open);
     gtk_box_append(self->inspector, group);
     schedule_card(self);
@@ -1047,20 +1121,21 @@ clawt_gtk_board_mount_agent(ClawtWindow *self)
 void
 clawt_gtk_show_agent_board(ClawtWindow *self, const gchar *agent_id)
 {
-    board.window = self;
-    g_free(board.force_agent);
-    board.force_agent = g_strdup(agent_id);
-    board.view = CLAWT_LRG_BOARD_VIEW_BOARD;
-    board.picked = FALSE;
+    Board *board = board_of(self);
 
-    if (board.agent != NULL && board.filters_ready) {
-        board.filling = TRUE;
-        select_id(board.agent, board.agent_ids, agent_id);
-        board.filling = FALSE;
-        board.picked = TRUE;
+    g_free(board->force_agent);
+    board->force_agent = g_strdup(agent_id);
+    board->view = CLAWT_LRG_BOARD_VIEW_BOARD;
+    board->picked = FALSE;
+
+    if (board->agent != NULL && board->filters_ready) {
+        board->filling = TRUE;
+        select_id(board->agent, board->agent_ids, agent_id);
+        board->filling = FALSE;
+        board->picked = TRUE;
     }
 
-    mark_view();
+    mark_view(board);
     clawt_gtk_show_page(self, CLAWT_PAGE_TASKS);
     schedule_board(self);
 }
@@ -1079,6 +1154,7 @@ void
 clawt_gtk_board_install(ClawtWindow *self, GtkWidget *outer,
                         GtkWidget *list_scroll)
 {
+    Board *board = board_of(self);
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *stack = gtk_stack_new();
     GtkWidget *board_scroll = gtk_scrolled_window_new();
@@ -1086,54 +1162,53 @@ clawt_gtk_board_install(ClawtWindow *self, GtkWidget *outer,
     GtkStringList *windows = gtk_string_list_new(NULL);
     guint i;
 
-    board.window = self;
-    board.view = CLAWT_LRG_BOARD_VIEW_LIST;
-    board.stack = GTK_STACK(stack);
-    board.board_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    board.banner = gtk_label_new(NULL);
-    board.timeline = GTK_DRAWING_AREA(gtk_drawing_area_new());
+    board->view = CLAWT_LRG_BOARD_VIEW_LIST;
+    board->stack = GTK_STACK(stack);
+    board->board_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    board->banner = gtk_label_new(NULL);
+    board->timeline = GTK_DRAWING_AREA(gtk_drawing_area_new());
 
-    gtk_label_set_xalign(GTK_LABEL(board.banner), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(board.banner), TRUE);
-    gtk_widget_add_css_class(board.banner, "error");
-    gtk_widget_set_margin_start(board.banner, 12);
-    gtk_widget_set_margin_end(board.banner, 12);
-    gtk_widget_set_visible(board.banner, FALSE);
+    gtk_label_set_xalign(GTK_LABEL(board->banner), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(board->banner), TRUE);
+    gtk_widget_add_css_class(board->banner, "error");
+    gtk_widget_set_margin_start(board->banner, 12);
+    gtk_widget_set_margin_end(board->banner, 12);
+    gtk_widget_set_visible(board->banner, FALSE);
 
     gtk_widget_set_margin_top(bar, 8);
     gtk_widget_set_margin_start(bar, 12);
     gtk_widget_set_margin_end(bar, 12);
 
     for (i = 0; i < clawt_lrg_board_view_count(); i++) {
-        board.views[i] = gtk_button_new_with_label(
+        board->views[i] = gtk_button_new_with_label(
             clawt_lrg_board_view_label((ClawtLrgBoardView)i));
-        g_object_set_data(G_OBJECT(board.views[i]), "view",
+        g_object_set_data(G_OBJECT(board->views[i]), "view",
                           GINT_TO_POINTER((gint)i));
-        g_signal_connect(board.views[i], "clicked", G_CALLBACK(on_view),
+        g_signal_connect(board->views[i], "clicked", G_CALLBACK(on_view),
                          self);
-        gtk_box_append(GTK_BOX(bar), board.views[i]);
+        gtk_box_append(GTK_BOX(bar), board->views[i]);
     }
 
-    board.agent = ADW_COMBO_ROW(combo_new("Agent", &board.agent_ids));
-    board.team = ADW_COMBO_ROW(combo_new("Team", &board.team_ids));
-    board.window_row = ADW_COMBO_ROW(combo_new("Window", &board.window_ids));
+    board->agent = ADW_COMBO_ROW(combo_new("Agent", &board->agent_ids));
+    board->team = ADW_COMBO_ROW(combo_new("Team", &board->team_ids));
+    board->window_row = ADW_COMBO_ROW(combo_new("Window", &board->window_ids));
     gtk_string_list_append(windows, "Today");
     gtk_string_list_append(windows, "24 hours");
     gtk_string_list_append(windows, "7 days");
-    g_ptr_array_add(board.window_ids, g_strdup(""));
-    g_ptr_array_add(board.window_ids, g_strdup("24h"));
-    g_ptr_array_add(board.window_ids, g_strdup("7d"));
-    adw_combo_row_set_model(board.window_row, G_LIST_MODEL(windows));
+    g_ptr_array_add(board->window_ids, g_strdup(""));
+    g_ptr_array_add(board->window_ids, g_strdup("24h"));
+    g_ptr_array_add(board->window_ids, g_strdup("7d"));
+    adw_combo_row_set_model(board->window_row, G_LIST_MODEL(windows));
     g_object_unref(windows);
 
-    board.lanes = GTK_SWITCH(gtk_switch_new());
-    board.done = GTK_SWITCH(gtk_switch_new());
-    gtk_widget_set_valign(GTK_WIDGET(board.lanes), GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(GTK_WIDGET(board.done), GTK_ALIGN_CENTER);
+    board->lanes = GTK_SWITCH(gtk_switch_new());
+    board->done = GTK_SWITCH(gtk_switch_new());
+    gtk_widget_set_valign(GTK_WIDGET(board->lanes), GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(GTK_WIDGET(board->done), GTK_ALIGN_CENTER);
     {
         GtkWidget *filters = gtk_list_box_new();
 
-        board.filters = filters;
+        board->filters = filters;
         GtkWidget *lanes_row = adw_action_row_new();
         GtkWidget *done_row = adw_action_row_new();
 
@@ -1148,52 +1223,53 @@ clawt_gtk_board_install(ClawtWindow *self, GtkWidget *outer,
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(done_row),
                                       "Show done");
         adw_action_row_add_suffix(ADW_ACTION_ROW(lanes_row),
-                                  GTK_WIDGET(board.lanes));
+                                  GTK_WIDGET(board->lanes));
         adw_action_row_add_suffix(ADW_ACTION_ROW(done_row),
-                                  GTK_WIDGET(board.done));
-        gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(board.agent));
-        gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(board.team));
+                                  GTK_WIDGET(board->done));
+        gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(board->agent));
+        gtk_list_box_append(GTK_LIST_BOX(filters), GTK_WIDGET(board->team));
         gtk_list_box_append(GTK_LIST_BOX(filters),
-                            GTK_WIDGET(board.window_row));
+                            GTK_WIDGET(board->window_row));
         gtk_list_box_append(GTK_LIST_BOX(filters), lanes_row);
         gtk_list_box_append(GTK_LIST_BOX(filters), done_row);
         gtk_box_append(GTK_BOX(outer), bar);
         gtk_box_append(GTK_BOX(outer), filters);
     }
 
-    g_signal_connect(board.agent, "notify::selected", G_CALLBACK(on_filter),
+    g_signal_connect(board->agent, "notify::selected", G_CALLBACK(on_filter),
                      self);
-    g_signal_connect(board.team, "notify::selected", G_CALLBACK(on_filter),
+    g_signal_connect(board->team, "notify::selected", G_CALLBACK(on_filter),
                      self);
-    g_signal_connect(board.window_row, "notify::selected",
+    g_signal_connect(board->window_row, "notify::selected",
                      G_CALLBACK(on_filter), self);
-    g_signal_connect(board.lanes, "notify::active", G_CALLBACK(on_toggle),
+    g_signal_connect(board->lanes, "notify::active", G_CALLBACK(on_toggle),
                      self);
-    g_signal_connect(board.done, "notify::active", G_CALLBACK(on_toggle),
+    g_signal_connect(board->done, "notify::active", G_CALLBACK(on_toggle),
                      self);
 
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(board_scroll),
                                    GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(board_scroll),
-                                  board.board_box);
-    gtk_drawing_area_set_draw_func(board.timeline, draw_timeline, NULL, NULL);
-    board.timeline_click = gtk_gesture_click_new();
-    g_signal_connect(board.timeline_click, "released",
-                     G_CALLBACK(on_timeline_click), NULL);
-    gtk_widget_add_controller(GTK_WIDGET(board.timeline),
-                              GTK_EVENT_CONTROLLER(board.timeline_click));
+                                  board->board_box);
+    gtk_drawing_area_set_draw_func(board->timeline, draw_timeline, board, NULL);
+    board->timeline_click = gtk_gesture_click_new();
+    g_signal_connect(board->timeline_click, "released",
+                     G_CALLBACK(on_timeline_click), board);
+    gtk_widget_add_controller(GTK_WIDGET(board->timeline),
+                              GTK_EVENT_CONTROLLER(board->timeline_click));
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(time_scroll),
                                    GTK_POLICY_AUTOMATIC,
                                    GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(time_scroll),
-                                  GTK_WIDGET(board.timeline));
+                                  GTK_WIDGET(board->timeline));
 
-    gtk_stack_add_named(board.stack, list_scroll, "list");
-    gtk_stack_add_named(board.stack, board_scroll, "board");
-    gtk_stack_add_named(board.stack, time_scroll, "timeline");
+    gtk_stack_add_named(board->stack, list_scroll, "list");
+    gtk_stack_add_named(board->stack, board_scroll, "board");
+    gtk_stack_add_named(board->stack, time_scroll, "timeline");
     gtk_widget_set_vexpand(stack, TRUE);
-    gtk_box_append(GTK_BOX(outer), board.banner);
+    gtk_box_append(GTK_BOX(outer), board->banner);
     gtk_box_append(GTK_BOX(outer), stack);
-    mark_view();
+    g_signal_connect(stack, "destroy", G_CALLBACK(on_board_destroy), board);
+    mark_view(board);
 }

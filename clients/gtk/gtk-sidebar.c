@@ -1597,7 +1597,7 @@ on_new_room_create(GtkButton *button, gpointer user_data)
     else
         clawt_window_toast(self, "Created.");
 
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
     clawt_gtk_refresh_agents(self);
 }
 
@@ -1698,7 +1698,7 @@ clawt_gtk_on_new_room(GtkButton *button, gpointer user_data)
     gtk_box_append(GTK_BOX(box), create);
 
     adw_dialog_set_child(window, box);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 void
@@ -2420,8 +2420,10 @@ refresh_agents_once(ClawtWindow *self)
     g_autoptr(GHashTable) rooms_emitted = g_hash_table_new_full(g_str_hash,
                                                                 g_str_equal,
                                                                 g_free, NULL);
+    guint typing_edges;
     guint i;
 
+    typing_edges = self->typing_edges;
     reply = clawt_window_request(self, "agent.list", NULL);
 
     if (reply == NULL)
@@ -2681,8 +2683,21 @@ refresh_agents_once(ClawtWindow *self)
                        "interrupt") != NULL;
 
             clawt_gtk_sync_stop_turn(self,
-                                     json_object_has_member(agent, "busy") &&
-                                     json_object_get_boolean_member(agent, "busy"));
+                                     clawt_json_boolean(agent, "busy", FALSE));
+
+            /*
+             * An agent that died mid-turn, or whose last frame was missed,
+             * says so here and nowhere else, so its line goes too.  Not
+             * "delivered -- waiting", which names no turn, and not on a
+             * listing older than a frame that has come in since.
+             */
+            if (!clawt_json_boolean(agent, "busy", FALSE) &&
+                typing_edges == self->typing_edges &&
+                g_hash_table_size(self->typing_rooms) > 0) {
+                g_hash_table_remove_all(self->typing_rooms);
+                clawt_gtk_set_activity(self, NULL);
+                clawt_gtk_steps_seal(self);
+            }
         }
     }
 
@@ -2955,7 +2970,8 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
         g_strcmp0(g_variant_get_string(state, NULL), team) == 0)
         return;
 
-    if (!clawt_gtk_apply_setting_for(self, self->menu_agent, "team", team))
+    if (!clawt_gtk_apply_setting_for(self, self->menu_agent, "team", team,
+                                     NULL))
         return;
 
     g_simple_action_set_state(action, g_variant_new_string(team));
@@ -3126,7 +3142,7 @@ on_menu_computer_maybe_confirm(GSimpleAction *action, GVariant *parameter,
 
     g_signal_connect(ask, "response", G_CALLBACK(on_removing_stop_confirmed),
                      confirm);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 /*

@@ -723,6 +723,39 @@ test_the_server_sends_nothing_its_client_would_refuse(void)
     alarm(0);
 }
 
+/*
+ * A payload built from string pairs carries its numbers as strings, and
+ * the bundled clients build every payload that way.  "limit": "5000" was
+ * read as no limit given, so an export of a long conversation held the
+ * daemon's default fifty messages and called itself whole.
+ */
+static void
+test_a_number_in_a_string_is_a_number(void)
+{
+    g_autoptr(JsonNode) node = clawt_ipc_payload_new("limit", "5000",
+                                                     "back", "-3",
+                                                     "word", "many",
+                                                     "part", "50 or so",
+                                                     "none", "",
+                                                     NULL);
+    JsonObject *payload = json_node_get_object(node);
+
+    json_object_set_int_member(payload, "whole", 7);
+    json_object_set_double_member(payload, "half", 1.5);
+
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "limit", 50), ==, 5000);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "back", 50), ==, -3);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "whole", 50), ==, 7);
+
+    /* what is not a whole number is still not one */
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "word", 50), ==, 50);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "part", 50), ==, 50);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "none", 50), ==, 50);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "half", 50), ==, 50);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "missing", 50), ==, 50);
+    g_assert_cmpint(clawt_ipc_payload_int(NULL, "limit", 50), ==, 50);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -746,6 +779,9 @@ main(int argc, char *argv[])
                     test_an_oversized_request_is_not_sent);
     g_test_add_func("/ipc-framing/server-never-sends-over-the-limit",
                     test_the_server_sends_nothing_its_client_would_refuse);
+
+    g_test_add_func("/ipc-framing/number-in-a-string",
+                    test_a_number_in_a_string_is_a_number);
 
     return g_test_run();
 }

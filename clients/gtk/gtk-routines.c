@@ -323,7 +323,7 @@ on_routine_saved(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_routines(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -341,7 +341,7 @@ on_routine_removed(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_routines(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -379,7 +379,7 @@ on_routine_rehearse(GtkButton *button, gpointer user_data)
     if (clawt_gtk_rehearsal_start(dialog->window,
                                   clawt_build_payload("routine_id",
                                                       dialog->id, NULL)))
-        adw_dialog_close(window);
+        clawt_gtk_close_dialog(window);
 }
 
 static void
@@ -467,6 +467,26 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
             gtk_string_list_append(agent_labels,
                                    clawt_json_string(agent, "name", id));
             g_ptr_array_add(ids, g_strdup(id));
+        }
+    }
+
+    /*
+     * One that has left the fleet, or was never in it, is offered as
+     * itself.  A combo cannot show a value it does not have, so it
+     * showed the first agent, and saving any other field moved the
+     * routine there.
+     */
+    if (existing != NULL) {
+        const gchar *agent = clawt_json_string(existing, "agent", "");
+
+        if (*agent != '\0' &&
+            !g_ptr_array_find_with_equal_func(ids, agent, g_str_equal,
+                                              NULL)) {
+            g_autofree gchar *label =
+                g_strdup_printf("%s (not in the fleet)", agent);
+
+            gtk_string_list_append(agent_labels, label);
+            g_ptr_array_add(ids, g_strdup(agent));
         }
     }
 
@@ -812,7 +832,7 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
                            routine_dialog_free);
 
     update_schedule_rows(dialog);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /*
@@ -858,7 +878,7 @@ on_pick_simple(GtkButton *button, gpointer user_data)
 						    ADW_TYPE_DIALOG);
 
 	if (dialog != NULL)
-		adw_dialog_close(ADW_DIALOG(dialog));
+		clawt_gtk_close_dialog(ADW_DIALOG(dialog));
 
 	open_routine_editor(user_data, NULL);
 }
@@ -870,7 +890,7 @@ on_pick_conditional(GtkButton *button, gpointer user_data)
 						    ADW_TYPE_DIALOG);
 
 	if (dialog != NULL)
-		adw_dialog_close(ADW_DIALOG(dialog));
+		clawt_gtk_close_dialog(ADW_DIALOG(dialog));
 
 	clawt_gtk_open_conditional_routine(user_data, NULL);
 }
@@ -901,7 +921,7 @@ clawt_gtk_choose_new_routine(ClawtWindow *self)
 	gtk_box_append(GTK_BOX(box), simple);
 	gtk_box_append(GTK_BOX(box), conditional);
 	adw_dialog_set_child(window, box);
-	adw_dialog_present(window, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 static void

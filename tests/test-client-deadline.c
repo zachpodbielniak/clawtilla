@@ -326,6 +326,75 @@ test_late_reply_before_deadline(void)
     fake_daemon_stop(fake);
 }
 
+/* Closes the client and drops the last reference while a request waits. */
+static gboolean
+drop_the_client(gpointer user_data)
+{
+    ClawtClient **slot = user_data;
+
+    clawt_client_disconnect(*slot);
+    g_clear_object(slot);
+
+    /*
+     * And something of its own that waits, as the first request to the
+     * new daemon does: the closed one's read ends in here, and that was
+     * the last thing holding the client.
+     */
+    while (g_main_context_iteration(g_main_context_get_thread_default(), FALSE))
+        ;
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The wait iterates the caller's loop, and something on that loop may
+ * close the client and let go of it: the GTK client switching to another
+ * daemon does.  The request went on reading a freed client.  It keeps
+ * its own hold now, so it ends with an error, and the client goes when
+ * the request has returned -- not later, which would be a leak instead.
+ */
+static void
+test_client_dropped_during_the_wait(void)
+{
+    FakeDaemon *fake = fake_daemon_start(FAKE_LATE);
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(GSource) drop = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtClient *client;
+    gpointer watched;
+
+    g_main_context_push_thread_default(context);
+    alarm(30);
+
+    client = clawt_client_new(fake->path);
+    g_assert_true(clawt_client_connect(client, &error));
+    g_assert_no_error(error);
+    watched = client;
+    g_object_add_weak_pointer(G_OBJECT(client), &watched);
+
+    drop = g_timeout_source_new(FAKE_LATE_MS / 6);
+    g_source_set_callback(drop, drop_the_client, &client, NULL);
+    g_source_attach(drop, context);
+
+    reply = clawt_client_request_full(client, "task.show",
+                                      clawt_ipc_payload_new("id", "t-1", NULL),
+                                      5, &error);
+
+    alarm(0);
+    g_assert_null(client);
+    g_assert_null(reply);
+    g_assert_nonnull(error);
+
+    /* the cancelled read ends on the context, and held the client too */
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_assert_null(watched);
+
+    g_main_context_pop_thread_default(context);
+    fake_daemon_stop(fake);
+}
+
 typedef struct {
     gboolean  done;
     GError   *error;
@@ -408,6 +477,8 @@ main(gint argc, gchar *argv[])
                     test_silent_daemon_times_out);
     g_test_add_func("/client-deadline/late-reply-before-deadline",
                     test_late_reply_before_deadline);
+    g_test_add_func("/client-deadline/client-dropped-during-the-wait",
+                    test_client_dropped_during_the_wait);
     g_test_add_func("/client-deadline/cancel-from-another-thread",
                     test_cancel_from_another_thread);
 

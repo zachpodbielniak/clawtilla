@@ -342,7 +342,7 @@ on_match_check(GtkButton *button, gpointer user_data)
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
 	adw_dialog_set_child(window, toolbar);
 
-	adw_dialog_present(window, GTK_WIDGET(dialog->dialog));
+	clawt_gtk_present_dialog(window, GTK_WIDGET(dialog->dialog));
 }
 
 /*
@@ -443,7 +443,7 @@ show_secret_once(ClawtWindow *self, JsonObject *reply, const gchar *lead)
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
     adw_dialog_set_child(window, toolbar);
 
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 static gchar *
@@ -626,7 +626,7 @@ on_trigger_saved(GtkButton *button, gpointer user_data)
                          "what it sends.");
 
     clawt_gtk_refresh_triggers(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -644,7 +644,7 @@ on_trigger_removed(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_triggers(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -667,7 +667,7 @@ on_trigger_rotated(GtkButton *button, gpointer user_data)
                      "will be accepted again.");
 
     clawt_gtk_refresh_triggers(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /*
@@ -727,7 +727,7 @@ on_trigger_capture(GtkButton *button, gpointer user_data)
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), scroll);
     adw_dialog_set_child(window, toolbar);
 
-    adw_dialog_present(window, GTK_WIDGET(dialog->window));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(dialog->window));
 }
 
 /*
@@ -781,7 +781,7 @@ on_trigger_test(GtkButton *button, gpointer user_data)
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), scroll);
     adw_dialog_set_child(window, toolbar);
 
-    adw_dialog_present(window, GTK_WIDGET(dialog->window));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(dialog->window));
 }
 
 /*
@@ -805,7 +805,7 @@ on_trigger_rehearse(GtkButton *button, gpointer user_data)
                                                       dialog->id,
                                                       "payload", "{}",
                                                       NULL)))
-        adw_dialog_close(window);
+        clawt_gtk_close_dialog(window);
 }
 
 static void
@@ -1106,6 +1106,26 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
         }
     }
 
+    /*
+     * One that has left the fleet, or was never in it, is offered as
+     * itself.  A combo cannot show a value it does not have, so it
+     * showed the first agent, and saving any other field moved the
+     * trigger there.
+     */
+    if (existing != NULL) {
+        const gchar *agent = clawt_json_string(existing, "agent", "");
+
+        if (*agent != '\0' &&
+            !g_ptr_array_find_with_equal_func(ids, agent, g_str_equal,
+                                              NULL)) {
+            g_autofree gchar *label =
+                g_strdup_printf("%s (not in the fleet)", agent);
+
+            gtk_string_list_append(agent_labels, label);
+            g_ptr_array_add(ids, g_strdup(agent));
+        }
+    }
+
     g_ptr_array_add(ids, NULL);
     dialog->agent_ids = (GStrv)g_ptr_array_free(g_steal_pointer(&ids), FALSE);
 
@@ -1348,7 +1368,7 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
     g_object_set_data_full(G_OBJECT(window), "dialog", dialog,
                            trigger_dialog_free);
 
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 static void

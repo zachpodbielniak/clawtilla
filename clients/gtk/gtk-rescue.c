@@ -27,16 +27,17 @@ on_rescue_action(
 	gpointer   user_data
 ){
 	ClawtWindow *self = user_data;
-	const gchar *action = g_object_get_data(G_OBJECT(button), "clawt-action");
+	const gchar *agent = g_object_get_data(G_OBJECT(button), "clawt-agent");
 	const gchar *room = g_object_get_data(G_OBJECT(button), "clawt-room");
 	const gchar *model = g_object_get_data(G_OBJECT(button), "clawt-model");
+	/* read after the request, by when the card may have been redrawn */
+	g_autofree gchar *action = g_strdup(
+		g_object_get_data(G_OBJECT(button), "clawt-action"));
 	g_autoptr(JsonNode) reply = NULL;
 
-	if (self->selected_agent == NULL)
-		return;
-
+	/* the agent and the room of one offer, whoever is selected now */
 	reply = clawt_window_request(self, "turn.rescue",
-		clawt_build_payload("action", action, "agent", self->selected_agent,
+		clawt_build_payload("action", action, "agent", agent,
 			"room", room, "model", model, NULL));
 
 	if (reply != NULL)
@@ -53,6 +54,7 @@ action_button(
 	ClawtWindow *self,
 	const gchar *label,
 	const gchar *action,
+	const gchar *agent,
 	const gchar *room,
 	const gchar *model,
 	const gchar *tooltip
@@ -61,6 +63,8 @@ action_button(
 
 	gtk_widget_set_tooltip_text(button, tooltip);
 	g_object_set_data_full(G_OBJECT(button), "clawt-action", g_strdup(action),
+		g_free);
+	g_object_set_data_full(G_OBJECT(button), "clawt-agent", g_strdup(agent),
 		g_free);
 	g_object_set_data_full(G_OBJECT(button), "clawt-room", g_strdup(room),
 		g_free);
@@ -72,15 +76,13 @@ action_button(
 }
 
 void
-clawt_gtk_refresh_rescue(
+clawt_gtk_clear_rescue(
 	ClawtWindow *self
 ){
-	g_autoptr(JsonNode) reply = NULL;
-	JsonObject *payload;
-	JsonArray *offers;
 	GtkWidget *child;
-	guint shown = 0;
-	guint i;
+
+	/* and a refresh still waiting has nothing to draw any more */
+	self->rescue_generation++;
 
 	if (self->rescue_box == NULL)
 		return;
@@ -88,20 +90,40 @@ clawt_gtk_refresh_rescue(
 	while ((child = gtk_widget_get_first_child(self->rescue_box)) != NULL)
 		gtk_box_remove(GTK_BOX(self->rescue_box), child);
 
-	if (self->selected_agent == NULL) {
-		gtk_widget_set_visible(self->rescue_box, FALSE);
-		return;
-	}
+	gtk_widget_set_visible(self->rescue_box, FALSE);
+}
 
+void
+clawt_gtk_refresh_rescue(
+	ClawtWindow *self
+){
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *agent = NULL;
+	JsonObject *payload;
+	JsonArray *offers;
+	guint generation;
+	guint shown = 0;
+	guint i;
+
+	clawt_gtk_clear_rescue(self);
+
+	if (self->rescue_box == NULL || self->selected_agent == NULL)
+		return;
+
+	generation = self->rescue_generation;
+	agent = g_strdup(self->selected_agent);
 	reply = clawt_window_request(self, "turn.rescue",
-		clawt_build_payload("action", "list", "agent", self->selected_agent,
-			NULL));
+		clawt_build_payload("action", "list", "agent", agent, NULL));
 	payload = (reply != NULL) ? clawt_payload_of(reply) : NULL;
 	offers = (payload != NULL && json_object_has_member(payload, "offers"))
 		? json_object_get_array_member(payload, "offers") : NULL;
 
-	/* The request iterates the loop; the chat may have gone. */
-	if (self->rescue_box == NULL)
+	/*
+	 * The request iterates the loop.  Another refresh inside it has the
+	 * later answer and has drawn it, and somebody who chose another
+	 * conversation cleared the card: either way these are not drawn.
+	 */
+	if (generation != self->rescue_generation)
 		return;
 
 	for (i = 0; offers != NULL && i < json_array_get_length(offers); i++) {
@@ -110,7 +132,7 @@ clawt_gtk_refresh_rescue(
 		JsonArray *choices = json_object_has_member(offer, "choices")
 			? json_object_get_array_member(offer, "choices") : NULL;
 		g_autofree gchar *text = clawt_rescue_offer_text(
-			self->selected_agent, clawt_json_int(offer, "seconds", 0));
+			agent, clawt_json_int(offer, "seconds", 0));
 		GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 		GtkWidget *label = gtk_label_new(text);
 		GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -121,7 +143,7 @@ clawt_gtk_refresh_rescue(
 		gtk_box_append(GTK_BOX(card), label);
 
 		gtk_box_append(GTK_BOX(buttons), action_button(self, "Stop", "stop",
-			room, NULL, "Stop what this agent is doing now -- this turn and "
+			agent, room, NULL, "Stop what this agent is doing now -- this turn and "
 			"anything else it is running. The agent stays up."));
 
 		for (j = 0; choices != NULL && j < json_array_get_length(choices);
@@ -133,7 +155,7 @@ clawt_gtk_refresh_rescue(
 				"Anything else the agent is running stops too.", model);
 
 			gtk_box_append(GTK_BOX(buttons), action_button(self, switch_label,
-				"switch", room, model, tooltip));
+				"switch", agent, room, model, tooltip));
 		}
 
 		gtk_box_append(GTK_BOX(card), buttons);

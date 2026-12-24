@@ -1270,6 +1270,37 @@ test_a_stale_control_socket_is_removed(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A client's grant list is sent whole, so a switch it does not record in
+ * its own copy is undone by the next one thrown before the daemon answers.
+ */
+static void
+test_a_grant_builds_on_the_last(void)
+{
+    g_autoptr(JsonNode) node = json_from_string(
+        "{\"entries\":[{\"name\":\"mail\",\"granted\":false},"
+        "{\"name\":\"forge\",\"granted\":false},"
+        "{\"name\":\"bank\",\"granted\":true}]}", NULL);
+    JsonObject *reply = json_node_get_object(node);
+    g_autofree gchar *first = clawt_vault_grants_with(reply, "mail", TRUE);
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *third = NULL;
+
+    g_assert_cmpstr(first, ==, "mail,bank");
+
+    clawt_vault_set_granted(reply, "mail", TRUE);
+    second = clawt_vault_grants_with(reply, "forge", TRUE);
+    g_assert_cmpstr(second, ==, "mail,forge,bank");
+
+    clawt_vault_set_granted(reply, "forge", TRUE);
+    clawt_vault_set_granted(reply, "nobody", TRUE);
+    third = clawt_vault_grants_with(reply, "bank", FALSE);
+    g_assert_cmpstr(third, ==, "mail,forge");
+
+    /* nothing read yet, and a reply with no list */
+    clawt_vault_set_granted(NULL, "mail", TRUE);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1302,6 +1333,8 @@ main(int argc, char *argv[])
     g_test_add_func("/browser/tools/secrets-never-seen", test_secrets_never_seen);
     g_test_add_func("/browser/start/stale-control-socket-removed",
                     test_a_stale_control_socket_is_removed);
+    g_test_add_func("/browser/vault/a-grant-builds-on-the-last",
+                    test_a_grant_builds_on_the_last);
     g_test_add_func("/browser/env/extras-replace-the-allowlist",
                     test_extras_replace_the_allowlist);
 

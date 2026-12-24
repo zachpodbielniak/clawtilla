@@ -434,6 +434,10 @@ clawt_window_toast(ClawtWindow *self, const gchar *text)
 
     g_return_if_fail(CLAWT_IS_WINDOW(self));
 
+    /* closed, and only still here for whoever was waiting */
+    if (self->drafts == NULL)
+        return;
+
     /*
      * The same sentence twice while the first is still up is one
      * sentence.  A polled request that keeps failing raises a toast per
@@ -521,7 +525,7 @@ clawt_window_request(ClawtWindow *self, const gchar *kind, JsonNode *payload)
 
     g_return_val_if_fail(CLAWT_IS_WINDOW(self), NULL);
 
-    reply = clawt_client_request(self->client, kind, payload, &error);
+    reply = clawt_gtk_request(self->client, kind, payload, &error);
 
     /*
      * Every failure is surfaced except "not connected", which the banner
@@ -549,7 +553,7 @@ clawt_window_request_quiet(ClawtWindow *self, const gchar *kind,
     g_return_val_if_fail(CLAWT_IS_WINDOW(self), NULL);
 
     /* the caller says the failure in its own view; see the header */
-    return clawt_client_request(self->client, kind, payload, NULL);
+    return clawt_gtk_request(self->client, kind, payload, NULL);
 }
 
 /*
@@ -847,16 +851,18 @@ static void
 refresh_selected_once(ClawtWindow *self)
 {
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *asked = g_strdup(self->selected_agent);
     JsonObject *agent;
 
-    if (self->selected_agent == NULL)
+    if (asked == NULL)
         return;
 
     reply = clawt_window_request(
         self, "agent.show",
-        clawt_build_payload("agent", self->selected_agent, NULL));
+        clawt_build_payload("agent", asked, NULL));
 
-    if (reply == NULL)
+    /* somebody else is on screen now; their own refresh is queued */
+    if (reply == NULL || g_strcmp0(self->selected_agent, asked) != 0)
         return;
 
     agent = json_object_get_object_member(clawt_payload_of(reply), "agent");
@@ -931,9 +937,94 @@ clawt_gtk_stored_draft(ClawtWindow *self, const gchar *agent_id)
     return clawt_draft_store_get(NULL, key);
 }
 
+/*
+ * Keeps what is in the composer as the draft of whatever is on screen,
+ * an agent or a room, before it stops being on screen.
+ *
+ * Every way of leaving a conversation comes through here.  They used to
+ * have a copy each, and each copy forgot something: the agent one a
+ * group's text, the window's own dispose the same, and switching to
+ * another daemon had none at all.
+ */
+static void
+stash_draft(ClawtWindow *self)
+{
+    const gchar *leaving = (self->selected_room_entry != NULL)
+        ? self->selected_room_entry : self->selected_agent;
+    g_autofree gchar *draft = NULL;
+
+    if (leaving == NULL)
+        return;
+
+    draft = clawt_gtk_entry_text(self);
+    clawt_gtk_persist_draft(self, leaving, draft);
+
+    if (draft != NULL && draft[0] != '\0')
+        g_hash_table_insert(self->drafts, g_strdup(leaving),
+                            g_steal_pointer(&draft));
+    else
+        g_hash_table_remove(self->drafts, leaving);
+}
+
+/* And what was left in @id's, or nothing. */
+static void
+restore_draft(ClawtWindow *self, const gchar *id)
+{
+    const gchar *held = g_hash_table_lookup(self->drafts, id);
+    g_autofree gchar *stored = NULL;
+
+    /*
+     * Memory first, then the file.  Within one run the table is
+     * authoritative -- it is what a draft cleared by sending was
+     * removed from -- and the file is what makes the first visit
+     * after a restart find the text still there.
+     */
+    if (held == NULL) {
+        stored = clawt_gtk_stored_draft(self, id);
+        held = stored;
+    }
+
+    clawt_gtk_entry_set_text(self, held);
+}
+
+/* What is about the conversation that was on screen, and stays with it. */
+static void
+leave_conversation(ClawtWindow *self)
+{
+    clawt_gtk_clear_rescue(self);
+    g_hash_table_remove_all(self->typing_rooms);
+}
+
+gboolean
+clawt_gtk_keep_draft(ClawtWindow *self, const gchar *connection,
+                     const gchar *id, const gchar *text)
+{
+    g_autofree gchar *key = clawt_draft_key(connection, id);
+    /* a closed window's composer is gone; the file is what is left */
+    gboolean here = self->drafts != NULL &&
+        g_strcmp0(connection, self->active_connection != NULL
+                      ? clawt_connection_get_name(self->active_connection)
+                      : NULL) == 0;
+
+    if (here && g_strcmp0(id, self->selected_room_entry != NULL
+                              ? self->selected_room_entry
+                              : self->selected_agent) == 0)
+        return TRUE;
+
+    clawt_draft_store_set(NULL, key, text, NULL);
+
+    /* the table is read before the file when it is next opened */
+    if (here)
+        g_hash_table_insert(self->drafts, g_strdup(id), g_strdup(text));
+
+    return FALSE;
+}
+
 void
 clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
 {
+    g_autofree gchar *id = NULL;
+
     if (room_id == NULL || *room_id == '\0')
         return;
 
@@ -948,20 +1039,15 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
         return;
     }
 
+    /*
+     * The row this id may be borrowed from goes at the next rebuild of
+     * the sidebar, and the requests below let one happen.
+     */
+    id = g_strdup(room_id);
+    room_id = id;
+
     /* Keep what was being written wherever we are leaving. */
-    if (self->selected_agent != NULL || self->selected_room_entry != NULL) {
-        const gchar *leaving = (self->selected_room_entry != NULL)
-            ? self->selected_room_entry : self->selected_agent;
-        g_autofree gchar *draft = clawt_gtk_entry_text(self);
-
-        clawt_gtk_persist_draft(self, leaving, draft);
-
-        if (draft != NULL && draft[0] != '\0')
-            g_hash_table_insert(self->drafts, g_strdup(leaving),
-                                g_steal_pointer(&draft));
-        else
-            g_hash_table_remove(self->drafts, leaving);
-    }
+    stash_draft(self);
 
     /*
      * A room is not an agent, and the two selections are exclusive.
@@ -977,6 +1063,7 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
 
     g_free(self->selected_room_entry);
     self->selected_room_entry = g_strdup(room_id);
+    leave_conversation(self);
 
     self->selected_has_avatar = FALSE;
     g_clear_pointer(&self->selected_color, g_free);
@@ -986,17 +1073,7 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
     if (g_hash_table_remove(self->unread, room_id))
         clawt_gtk_update_unread_tab(self);
 
-    {
-        const gchar *held = g_hash_table_lookup(self->drafts, room_id);
-        g_autofree gchar *stored = NULL;
-
-        if (held == NULL) {
-            stored = clawt_gtk_stored_draft(self, room_id);
-            held = stored;
-        }
-
-        clawt_gtk_entry_set_text(self, held);
-    }
+    restore_draft(self, room_id);
 
     /*
      * A conversation with another fleet's agent is titled for whom it
@@ -1016,8 +1093,19 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
         }
     }
 
+    clawt_gtk_sync_attach(self);
+
+    /*
+     * Each of these waits with the window alive.  Somebody who chose
+     * another conversation meanwhile has had all of this done for that
+     * one, and the rest of it here would be drawn over it.
+     */
     clawt_gtk_load_history(self);
+    if (g_strcmp0(self->selected_room_entry, room_id) != 0)
+        return;
     clawt_gtk_fill_conversation_menu(self);
+    if (g_strcmp0(self->selected_room_entry, room_id) != 0)
+        return;
     clawt_gtk_refresh_selected(self);
 
     if (adw_overlay_split_view_get_collapsed(self->split)) {
@@ -1079,6 +1167,8 @@ clawt_gtk_reopen_agent(ClawtWindow *self)
 void
 clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
 {
+    g_autofree gchar *id = NULL;
+
     if (agent_id == NULL || *agent_id == '\0')
         return;
 
@@ -1110,37 +1200,16 @@ clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
         return;
     }
 
-    /*
-     * Keep what was being written wherever we are leaving -- an agent or
-     * a room.
-     *
-     * This tested `selected_agent` alone, so clicking an agent while a
-     * group was open threw that group's half-typed message away.  The
-     * room path already handled both directions; the agent one handled
-     * one, which is the shape two copies of a rule always drift into.
-     */
-    {
-        const gchar *leaving = (self->selected_room_entry != NULL)
-            ? self->selected_room_entry : self->selected_agent;
+    /* copied for the reason clawt_gtk_select_room() gives */
+    id = g_strdup(agent_id);
+    agent_id = id;
 
-        if (leaving != NULL) {
-            g_autofree gchar *draft = clawt_gtk_entry_text(self);
-
-            clawt_gtk_persist_draft(self, leaving, draft);
-
-            if (draft != NULL && draft[0] != '\0')
-                g_hash_table_insert(self->drafts, g_strdup(leaving),
-                                    g_steal_pointer(&draft));
-            else
-                g_hash_table_remove(self->drafts, leaving);
-        }
-    }
+    /* Keep what was being written wherever we are leaving. */
+    stash_draft(self);
 
     g_free(self->selected_agent);
     self->selected_agent = g_strdup(agent_id);
-
-    /* The rescue card is about the agent on screen, so it is re-read. */
-    clawt_gtk_refresh_rescue(self);
+    leave_conversation(self);
 
     /*
      * And no longer a room.  The two selections are exclusive, and a
@@ -1186,23 +1255,7 @@ clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
     self->selected_color = g_strdup(clawt_gtk_agent_row_data(self, agent_id,
                                                              "agent-color"));
 
-    {
-        const gchar *held = g_hash_table_lookup(self->drafts, agent_id);
-        g_autofree gchar *stored = NULL;
-
-        /*
-         * Memory first, then the file.  Within one run the table is
-         * authoritative -- it is what a draft cleared by sending was
-         * removed from -- and the file is what makes the first visit
-         * after a restart find the text still there.
-         */
-        if (held == NULL) {
-            stored = clawt_gtk_stored_draft(self, agent_id);
-            held = stored;
-        }
-
-        clawt_gtk_entry_set_text(self, held);
-    }
+    restore_draft(self, agent_id);
 
     adw_window_title_set_title(
         ADW_WINDOW_TITLE(g_object_get_data(G_OBJECT(self), "title")),
@@ -1210,8 +1263,25 @@ clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
     if (self->fed_banner != NULL)
         adw_banner_set_revealed(ADW_BANNER(self->fed_banner), FALSE);
 
+    clawt_gtk_sync_attach(self);
+
+    /*
+     * Everything above says whose conversation this is, and none of it
+     * waits; everything below waits, and the choice may have changed when
+     * it returns.  The rescue card's request used to come first: a second
+     * click inside it was then given the first agent's title and draft,
+     * and Enter sent that draft to the second agent.
+     */
     clawt_gtk_load_history(self);
+    if (g_strcmp0(self->selected_agent, agent_id) != 0)
+        return;
     clawt_gtk_fill_conversation_menu(self);
+    if (g_strcmp0(self->selected_agent, agent_id) != 0)
+        return;
+    /* The rescue card is about the agent on screen, so it is re-read. */
+    clawt_gtk_refresh_rescue(self);
+    if (g_strcmp0(self->selected_agent, agent_id) != 0)
+        return;
     clawt_gtk_refresh_selected(self);
 
     /*
@@ -1809,7 +1879,7 @@ on_grok_remove(GSimpleAction *action, GVariant *parameter,
 
     g_signal_connect(ask, "response", G_CALLBACK(on_grok_remove_answered),
                      remove);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 /* A section heading: what the rows under it are, and how many. */
@@ -2867,12 +2937,9 @@ build_alerts_panel(ClawtWindow *self)
 /* ── Events ──────────────────────────────────────────────────────── */
 
 static void
-on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
+handle_event(ClawtWindow *self, ClawtEvent *event)
 {
-    ClawtWindow *self = user_data;
     const gchar *kind = clawt_event_get_kind(event);
-
-    (void)client;
 
     /*
      * Before the branches that return.  The board listens for agent
@@ -2982,6 +3049,9 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     if (g_strcmp0(kind, "message") == 0) {
         const gchar *from = clawt_event_get_detail(event, "from");
         const gchar *body = clawt_event_get_detail(event, "body");
+        g_autoptr(ClawtClient) client = self->client != NULL
+            ? g_object_ref(self->client) : NULL;
+        gboolean in_place;
 
         /*
          * Matched on the room, and only on the room.
@@ -3025,7 +3095,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
              */
             /* The id rides along so the row can be forked (#152). */
             self->appending_message_id = clawt_event_get_detail(event, "id");
-            clawt_gtk_append_message_marked(self, from != NULL ? from : "?",
+            in_place = clawt_gtk_append_message_marked(self, from != NULL ? from : "?",
                                      body != NULL ? body : "",
                                      g_strcmp0(from, "user") == 0,
                                      clawt_event_get_timestamp(event) /
@@ -3036,6 +3106,18 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                      clawt_event_get_detail_int(event, "interrupted") != 0,
                                      NULL);
             self->appending_message_id = NULL;
+
+            /* the window went to another daemon: nothing here is its */
+            if (self->client != client)
+                return;
+
+            /*
+             * Another conversation was opened while this was drawn, so
+             * it was not: what is below is about the one on screen.
+             */
+            if (!in_place)
+                goto counted;
+
             clawt_gtk_mark_crosstalk(self,
                                      clawt_event_get_detail(event, "crosstalk_room"),
                                      clawt_event_get_detail(event, "answer_from"));
@@ -3052,8 +3134,11 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
              * enough that relying on the indicator alone leaves a
              * spinner running under an answer that has already arrived.
              */
-            if (clawt_chat_reply_ends_wait(from, self->selected_agent))
+            if (self->selected_room != NULL &&
+                clawt_chat_reply_ends_wait(from, self->selected_agent)) {
+                g_hash_table_remove(self->typing_rooms, self->selected_room);
                 clawt_gtk_set_activity(self, NULL);
+            }
 
             clawt_gtk_queue_scroll(self);
 
@@ -3095,6 +3180,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
             clawt_gtk_load_history(self);
         }
 
+    counted:
         /*
          * Anything that was not for the room on screen counts.  Done
          * before the refresh below, because that is what draws the pill.
@@ -3315,28 +3401,8 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
             else if (g_strcmp0(typing, "true") == 0)
                 what = g_strdup("thinking");
 
-            clawt_gtk_set_activity(self, what);
-
-            /*
-             * And the steps of the turn that just ended are sealed
-             * where they are, not removed.
-             *
-             * They used to be removed, so a turn's tool calls vanished
-             * the moment its answer appeared -- which took away the
-             * working and left the conclusion, and read as text being
-             * deleted from a conversation somebody was reading,
-             * because it was.  The next turn starts a block of its own
-             * underneath.
-             */
-            if (g_strcmp0(typing, "true") != 0)
-                clawt_gtk_steps_seal(self);
-
-            /*
-             * And the button that ends it.  The caps come from the
-             * listing rather than the event, so this asks the row we
-             * already drew rather than inventing a second answer.
-             */
-            clawt_gtk_sync_stop_turn(self, g_strcmp0(typing, "true") == 0);
+            clawt_gtk_note_typing(self, clawt_event_get_detail(event, "room"),
+                                  what);
         }
 
         /*
@@ -3360,7 +3426,8 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
          * rather than guessing which agent moved.
          */
         if (g_strcmp0(kind, "agent.changed") == 0)
-            clawt_gtk_avatar_invalidate(clawt_event_get_subject(event));
+            clawt_gtk_avatar_invalidate(self->client,
+                                        clawt_event_get_subject(event));
 
         clawt_gtk_refresh_agents(self);
         clawt_gtk_refresh_mailbox(self);
@@ -3492,6 +3559,48 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
         clawt_gtk_skill_commands_forget(self);
         clawt_gtk_refresh_skills(self);
     }
+}
+
+/* What the transcript is drawn from as it happens. */
+static gboolean
+event_is_drawn(const gchar *kind)
+{
+    return g_strcmp0(kind, "message") == 0 ||
+           g_strcmp0(kind, "turn.step") == 0 ||
+           g_strcmp0(kind, "agent.typing") == 0 ||
+           (kind != NULL && g_str_has_prefix(kind, "decision."));
+}
+
+static void
+on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    (void)client;
+
+    if (self->events_held && event_is_drawn(clawt_event_get_kind(event))) {
+        g_ptr_array_add(self->held_events, clawt_event_copy(event));
+        return;
+    }
+
+    handle_event(self, event);
+}
+
+void
+clawt_gtk_release_events(ClawtWindow *self)
+{
+    /*
+     * Still holding while they are handled: handling one may wait for
+     * the daemon, and what arrives then goes behind the rest.
+     */
+    while (self->held_events != NULL && self->held_events->len > 0) {
+        g_autoptr(ClawtEvent) event = g_ptr_array_steal_index(
+            self->held_events, 0);
+
+        handle_event(self, event);
+    }
+
+    self->events_held = FALSE;
 }
 
 /* ── New agent ───────────────────────────────────────────────────── */
@@ -4357,7 +4466,7 @@ on_create_manually(GtkButton *button, gpointer user_data)
             self, "agent.avatar_set",
             clawt_build_payload("agent", agent_id, "data", encoded, NULL));
         if (sent != NULL)
-            clawt_gtk_avatar_invalidate(agent_id);
+            clawt_gtk_avatar_invalidate(self->client, agent_id);
     }
 
     report_created(self, reply, agent_id);
@@ -4369,7 +4478,7 @@ on_create_manually(GtkButton *button, gpointer user_data)
      * its GtkWindow ancestor finds the main window -- which either does
      * nothing useful or closes the application.
      */
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -4418,7 +4527,7 @@ on_preview_response(AdwAlertDialog *dialog, gchar *response,
      * so designing an agent left the New agent dialog sitting open over
      * a fleet that already contained it.
      */
-    adw_dialog_close(new_agent->dialog);
+    clawt_gtk_close_dialog(new_agent->dialog);
 }
 
 /* An answer, or NULL when the row was left empty. */
@@ -4563,10 +4672,13 @@ on_design_with_ai(GtkButton *button, gpointer user_data)
         g_object_set_data_full(
             G_OBJECT(preview), "draft",
             g_strdup(clawt_json_string(result, "draft", NULL)), g_free);
+        /* The form may be closed while its proposal is being read. */
+        g_object_set_data_full(G_OBJECT(preview), "form",
+                               g_object_ref(dialog->dialog), g_object_unref);
         g_signal_connect(preview, "response",
                          G_CALLBACK(on_preview_response), dialog);
 
-        adw_dialog_present(ADW_DIALOG(preview), GTK_WIDGET(self));
+        clawt_gtk_present_dialog(ADW_DIALOG(preview), GTK_WIDGET(self));
     }
 }
 
@@ -4930,7 +5042,7 @@ clawt_gtk_on_new_agent(GtkButton *button, gpointer user_data)
         adw_dialog_set_child(window, toolbar);
     }
 
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /*
@@ -5011,7 +5123,7 @@ on_adopt_found(GtkButton *button, gpointer user_data)
                                    "starting it.");
     }
     clawt_gtk_refresh_agents(self);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /*
@@ -5112,7 +5224,9 @@ static void
 on_import_folder_chosen(GObject *source, GAsyncResult *result,
                         gpointer user_data)
 {
-    ImportAgentDialog *dialog = user_data;
+    /* held for the chooser, which may outlast the form */
+    g_autoptr(AdwDialog) form = ADW_DIALOG(user_data);
+    ImportAgentDialog *dialog = g_object_get_data(G_OBJECT(form), "dialog");
     g_autoptr(GFile) folder = NULL;
     g_autoptr(GError) error = NULL;
 
@@ -5152,7 +5266,8 @@ on_import_choose_folder(GtkButton *button, gpointer user_data)
     gtk_file_dialog_set_title(chooser, "The agent's workspace");
     gtk_file_dialog_select_folder(chooser,
                                   GTK_WINDOW(dialog->window), NULL,
-                                  on_import_folder_chosen, dialog);
+                                  on_import_folder_chosen,
+                                  g_object_ref(dialog->dialog));
     g_object_unref(chooser);
 }
 
@@ -5244,7 +5359,7 @@ on_import_from_directory(GtkButton *button, gpointer user_data)
 
     clawt_window_toast(self, "Imported. Check it over before starting it.");
     clawt_gtk_refresh_agents(self);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -5381,7 +5496,7 @@ on_import_agent(GtkButton *button, gpointer user_data)
         adw_dialog_set_child(window, toolbar);
     }
 
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /* ── Connections ─────────────────────────────────────────────────── */
@@ -5504,13 +5619,15 @@ note_daemon_version(ClawtWindow *self)
 {
     g_autoptr(JsonNode) reply = NULL;
 
+    if (self->client != NULL)
+        reply = clawt_window_request(self, "control.status", NULL);
+
+    /* after the wait, which another of these may have run inside */
     g_clear_pointer(&self->daemon_version, g_free);
     g_clear_pointer(&self->daemon_update, g_free);
 
     if (self->client == NULL)
         return;
-
-    reply = clawt_window_request(self, "control.status", NULL);
 
     if (reply != NULL) {
         JsonObject *payload = clawt_payload_of(reply);
@@ -5614,6 +5731,10 @@ reload_after_connect(gpointer user_data)
 {
     ClawtWindow *self = user_data;
 
+    /* closed before this came round */
+    if (self->client == NULL)
+        return G_SOURCE_REMOVE;
+
     note_daemon_version(self);
     clawt_gtk_refresh_agents(self);
     clawt_gtk_refresh_selected(self);
@@ -5640,6 +5761,45 @@ reload_after_connect(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+static void on_page_shown(ClawtWindow *self);
+
+/*
+ * And one whose daemon came back too late to replay what was missed.
+ *
+ * Everything the first read reads, because no event will correct any of
+ * it now.  This was a list of its own -- the agents and the chat -- so
+ * with a group open the Tasks and Decisions badges went on counting what
+ * had been there before.  The page on screen as well, which otherwise is read only when
+ * it is opened.
+ */
+static gboolean
+reload_after_gap(gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    reload_after_connect(self);
+
+    if (self->client != NULL)
+        on_page_shown(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * A daemon that came back may be a newer one: the way it is upgraded is
+ * to stop it.
+ */
+static gboolean
+version_after_reconnect(gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    if (self->client != NULL)
+        note_daemon_version(self);
+
+    return G_SOURCE_REMOVE;
+}
+
 static void
 on_client_connected(ClawtClient *client, gpointer user_data)
 {
@@ -5662,10 +5822,11 @@ on_client_connected(ClawtClient *client, gpointer user_data)
      * replay, and ::resync already re-reads the case where the replay
      * could not reach back far enough; re-reading every reconnect would
      * throw away the reader's place in the transcript over a blip.
+     * Which daemon it is, though, no replay says.
      */
-    if (first)
-        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, reload_after_connect,
-                        g_object_ref(self), g_object_unref);
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+                    first ? reload_after_connect : version_after_reconnect,
+                    g_object_ref(self), g_object_unref);
 }
 
 static void
@@ -5693,9 +5854,9 @@ on_client_resync(ClawtClient *client, gpointer user_data)
 
     (void)client;
 
-    clawt_gtk_refresh_agents(self);
-    clawt_gtk_refresh_selected(self);
-    clawt_gtk_load_history(self);
+    /* from an idle, for the reasons reload_after_connect() gives */
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, reload_after_gap,
+                    g_object_ref(self), g_object_unref);
 
     clawt_window_toast(self,
                        "Reconnected after a long gap. Some events were "
@@ -5776,10 +5937,34 @@ static void
 forget_daemon_state(ClawtWindow *self)
 {
     g_clear_pointer(&self->selected_agent, g_free);
+    /* a room is one fleet's too: left set, the next message went there */
+    g_clear_pointer(&self->selected_room_entry, g_free);
     g_clear_pointer(&self->selected_room, g_free);
     g_clear_pointer(&self->selected_conversation, g_free);
     clawt_gtk_clear_session(self);
     g_clear_pointer(&self->flow_room, g_free);
+    self->flow_generation++;
+
+    leave_conversation(self);
+    clawt_gtk_browser_forget(self);
+    /* whatever was held for a transcript belongs to that daemon as well */
+    g_ptr_array_set_size(self->held_events, 0);
+    self->events_held = FALSE;
+    self->history_generation++;
+
+    /* and the header stops naming who was open there */
+    adw_window_title_set_title(
+        ADW_WINDOW_TITLE(g_object_get_data(G_OBJECT(self), "title")),
+        "clawtilla");
+    if (self->fed_banner != NULL)
+        adw_banner_set_revealed(ADW_BANNER(self->fed_banner), FALSE);
+
+    /*
+     * The composer goes with them.  Its text was kept as a draft before
+     * the switch; its files were for somebody on the other daemon.
+     */
+    clawt_gtk_entry_set_text(self, "");
+    clawt_gtk_drop_attachments(self);
 
     g_hash_table_remove_all(self->shown);
     g_hash_table_remove_all(self->flow_shown);
@@ -5834,10 +6019,23 @@ forget_daemon_state(ClawtWindow *self)
 static void
 publish_connection(ClawtWindow *self)
 {
+    GtkApplication *app = gtk_window_get_application(GTK_WINDOW(self));
     g_autoptr(GError) error = NULL;
 
     if (self->active_connection == NULL)
         return;
+
+    /*
+     * And inside this process: the next window opens where this one is,
+     * and Point and Chat asks the daemon on screen.  Both used to keep
+     * what the client was started with, which a switch disconnects.
+     */
+    if (app != NULL) {
+        g_object_set_data_full(G_OBJECT(app), "connection",
+                               clawt_connection_copy(self->active_connection),
+                               (GDestroyNotify)clawt_connection_free);
+        clawt_gtk_point_set_client(app, self->client);
+    }
 
     if (!clawt_connection_current_save(NULL, self->active_connection,
                                        &error))
@@ -5856,10 +6054,37 @@ on_window_active_changed(GObject    *object,
         publish_connection(CLAWT_WINDOW(object));
 }
 
+/*
+ * Closes @client's connection once no window and no Point and Chat
+ * bubble is on it.  Dropping the last reference to one does not: the
+ * read waiting on the socket holds the client, so it stayed connected,
+ * and counted by the daemon as somebody watching, for the life of the
+ * process.
+ */
+void
+clawt_gtk_client_release(GtkApplication *app, ClawtClient *client)
+{
+    GList *l;
+
+    if (app != NULL) {
+        if (clawt_gtk_point_uses(app, client))
+            return;
+
+        for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
+            if (CLAWT_IS_WINDOW(l->data) &&
+                CLAWT_WINDOW(l->data)->client == client)
+                return;
+    }
+
+    clawt_client_disconnect(client);
+}
+
 static void
 switch_connection(ClawtWindow *self, ClawtConnection *connection)
 {
     g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(ClawtClient) old = NULL;
+    ClawtClient *current;
     g_autoptr(GError) error = NULL;
 
     g_return_if_fail(connection != NULL);
@@ -5892,13 +6117,30 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
 
     clawt_client_set_auto_reconnect(client, TRUE);
 
-    if (self->client != NULL) {
-        g_signal_handlers_disconnect_by_data(self->client, self);
-        clawt_client_disconnect(self->client);
-        g_object_unref(self->client);
-    }
+    /* under the old connection's name, while it is still the active one */
+    stash_draft(self);
 
-    self->client = g_steal_pointer(&client);
+    old = self->client;
+    if (old != NULL)
+        g_signal_handlers_disconnect_by_data(old, self);
+
+    self->client = g_object_ref(client);
+    current = self->client;
+
+    /*
+     * Everything that names the daemon changes together, before the
+     * first request below lets anything else run: a draft kept, or a
+     * message sent, in between would be filed under the wrong one.
+     */
+    if (self->active_connection != NULL)
+        clawt_connection_free(self->active_connection);
+
+    self->active_connection = clawt_connection_copy(connection);
+    publish_connection(self);
+    if (old != NULL)
+        clawt_gtk_client_release(
+            gtk_window_get_application(GTK_WINDOW(self)), old);
+    forget_daemon_state(self);
 
     /* chosen now, by the person: no longer the memory's choice */
     self->connection_remembered = FALSE;
@@ -5933,15 +6175,14 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
      * nothing in another's; asking a fresh daemon to resume from it
      * either replays the wrong events or reports it cannot resume.
      */
+    clawt_gtk_wait_begin();
     clawt_client_subscribe(self->client, 0, NULL, NULL);
+    clawt_gtk_wait_end();
 
-    if (self->active_connection != NULL)
-        clawt_connection_free(self->active_connection);
+    /* switched again inside the wait: that one has done all of this */
+    if (self->client != current)
+        return;
 
-    self->active_connection = clawt_connection_copy(connection);
-    publish_connection(self);
-
-    forget_daemon_state(self);
     update_connection_label(self);
     rebuild_connection_menu(self);
 
@@ -6857,7 +7098,7 @@ on_manage_connections(GtkButton *button, gpointer user_data)
         adw_dialog_set_child(window, toolbar);
     }
 
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /*
@@ -7291,7 +7532,7 @@ on_settings_activate(GSimpleAction *action, GVariant *parameter,
     (void)parameter;
 
     if (self->settings != NULL) {
-        adw_dialog_present(self->settings, GTK_WIDGET(self));
+        clawt_gtk_present_dialog(self->settings, GTK_WIDGET(self));
         return;
     }
 
@@ -7444,7 +7685,7 @@ on_settings_activate(GSimpleAction *action, GVariant *parameter,
     clawt_gtk_refresh_settings_connectors(self);
     clawt_gtk_refresh_settings_devices(self);
     clawt_gtk_refresh_settings_federation(self);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── Construction ────────────────────────────────────────────────── */
@@ -8509,7 +8750,13 @@ static void
 clawt_window_dispose(GObject *object)
 {
     ClawtWindow *self = CLAWT_WINDOW(object);
-    GtkApplication *app = gtk_window_get_application(GTK_WINDOW(self));
+    GApplication *running = g_application_get_default();
+    /*
+     * Asked of the process: gtk_window_destroy() has taken the window out
+     * of its application by now, so asking the window answers NULL.
+     */
+    GtkApplication *app = GTK_IS_APPLICATION(running)
+        ? GTK_APPLICATION(running) : NULL;
 
     /*
      * Closing one of several windows: the process is still on whatever
@@ -8523,7 +8770,8 @@ clawt_window_dispose(GObject *object)
 
         for (windows = gtk_application_get_windows(app); windows != NULL;
              windows = windows->next) {
-            if (windows->data != self && CLAWT_IS_WINDOW(windows->data)) {
+            if (windows->data != self && CLAWT_IS_WINDOW(windows->data) &&
+                !clawt_window_is_closing(CLAWT_WINDOW(windows->data))) {
                 publish_connection(CLAWT_WINDOW(windows->data));
                 break;
             }
@@ -8545,11 +8793,8 @@ clawt_window_dispose(GObject *object)
      * the message you were part-way through when you quit is the only
      * one that does not come back.
      */
-    if (self->selected_agent != NULL && self->drafts != NULL) {
-        g_autofree gchar *draft = clawt_gtk_entry_text(self);
-
-        clawt_gtk_persist_draft(self, self->selected_agent, draft);
-    }
+    if (self->drafts != NULL)
+        stash_draft(self);
 
     /*
      * Before the client goes, because letting go of a screen is a
@@ -8561,10 +8806,12 @@ clawt_window_dispose(GObject *object)
 
     clawt_gtk_view_detach(self);
 
-    if (self->client != NULL)
-        g_signal_handlers_disconnect_by_data(self->client, self);
+    if (self->client != NULL) {
+        g_autoptr(ClawtClient) client = g_steal_pointer(&self->client);
 
-    g_clear_object(&self->client);
+        g_signal_handlers_disconnect_by_data(client, self);
+        clawt_gtk_client_release(app, client);
+    }
 
     /*
      * A popover parented to a widget outlives that widget's own dispose
@@ -8638,6 +8885,9 @@ clawt_window_dispose(GObject *object)
     g_clear_pointer(&self->dm_rooms, g_hash_table_unref);
     g_clear_pointer(&self->sidebar_rooms, g_hash_table_unref);
     g_clear_pointer(&self->room_rosters, g_hash_table_unref);
+    g_clear_pointer(&self->room_file_agents, g_hash_table_unref);
+    g_clear_pointer(&self->typing_rooms, g_hash_table_unref);
+    g_clear_pointer(&self->held_events, g_ptr_array_unref);
     if (self->notices_refresh != NULL) {
         g_source_destroy(self->notices_refresh);
         g_clear_pointer(&self->notices_refresh, g_source_unref);
@@ -8672,9 +8922,7 @@ clawt_window_finalize(GObject *object)
     g_clear_pointer(&self->schema_rows, g_ptr_array_unref);
     g_clear_pointer(&self->account_ids, g_ptr_array_unref);
     g_clear_pointer(&self->use_ids, g_ptr_array_unref);
-    g_clear_pointer(&self->inspector_account, g_free);
-    g_clear_pointer(&self->inspector_provider, g_free);
-    g_clear_pointer(&self->inspector_model, g_free);
+    g_clear_pointer(&self->inspector_page, clawt_gtk_inspector_page_unref);
     clawt_gtk_fallback_editor_clear(self);
 
     /*
@@ -8691,10 +8939,150 @@ clawt_window_finalize(GObject *object)
     G_OBJECT_CLASS(clawt_window_parent_class)->finalize(object);
 }
 
+/* Windows and dialogs closed inside a wait, held until it is over. */
+static GPtrArray *closing = NULL;
+static guint      closing_idle = 0;
+
+static gboolean
+release_closing(gpointer user_data)
+{
+    g_autoptr(GPtrArray) held = NULL;
+    guint i;
+
+    (void)user_data;
+    closing_idle = 0;
+
+    /* run from inside another wait: the end of that one asks again */
+    if (clawt_gtk_is_waiting())
+        return G_SOURCE_REMOVE;
+
+    held = g_steal_pointer(&closing);
+
+    /* A dialog is already closed; dropping the reference finishes it. */
+    for (i = 0; held != NULL && i < held->len; i++)
+        if (GTK_IS_WINDOW(g_ptr_array_index(held, i)))
+            gtk_window_destroy(GTK_WINDOW(g_ptr_array_index(held, i)));
+
+    return G_SOURCE_REMOVE;
+}
+
+void
+clawt_window_close_waiting(void)
+{
+    /* From an idle: whoever waited still has code to run. */
+    if (closing != NULL && closing_idle == 0)
+        closing_idle = g_idle_add(release_closing, NULL);
+}
+
+static void
+hold_closing(gpointer object)
+{
+    if (closing == NULL)
+        closing = g_ptr_array_new_with_free_func(g_object_unref);
+
+    g_ptr_array_add(closing, g_object_ref(object));
+}
+
+/*
+ * A dialog closed while a handler of its own is waiting, or about to.
+ *
+ * The same thing as the window's, one level down: Escape in the middle
+ * of a slow Save took the dialog's struct and every row in it from under
+ * the function that asked, which then read them.  Here rather than a
+ * reference in each of those functions, because there are dozens and the
+ * next one would not have it.
+ *
+ * Held whether or not anything is waiting now: a button that closes its
+ * dialog and only then asks -- Add on a connector, which goes on to ask
+ * how to sign in -- starts its wait with the dialog already on its way out.
+ */
+static void
+on_dialog_closed(AdwDialog *dialog, gpointer user_data)
+{
+    (void)user_data;
+
+    hold_closing(dialog);
+
+    /* or the end of the wait asks */
+    if (!clawt_gtk_is_waiting())
+        clawt_window_close_waiting();
+}
+
+void
+clawt_gtk_present_dialog(AdwDialog *dialog, GtkWidget *parent)
+{
+    /* once, however often a kept dialog is raised */
+    g_signal_handlers_disconnect_by_func(dialog, on_dialog_closed, NULL);
+    g_signal_connect(dialog, "closed", G_CALLBACK(on_dialog_closed), NULL);
+    adw_dialog_present(dialog, parent);
+}
+
+void
+clawt_gtk_close_dialog(AdwDialog *dialog)
+{
+    /* Closed by the person meanwhile; libadwaita warns of a second one. */
+    if (gtk_widget_get_parent(GTK_WIDGET(dialog)) != NULL)
+        adw_dialog_close(dialog);
+}
+
+gboolean
+clawt_window_is_closing(ClawtWindow *self)
+{
+    return self->closing;
+}
+
+ClawtWindow *
+clawt_window_get_active(GtkApplication *app)
+{
+    GList *l;
+
+    /* most recently focused first, which GTK keeps for us */
+    for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
+        if (CLAWT_IS_WINDOW(l->data) &&
+            !clawt_window_is_closing(CLAWT_WINDOW(l->data)))
+            return CLAWT_WINDOW(l->data);
+
+    return NULL;
+}
+
+/*
+ * A close that arrives while something is waiting for the daemon.
+ *
+ * The wait iterates the main loop, so the close is dispatched inside a
+ * function that is still using this window, and destroying it there
+ * freed it under them all -- the refreshes a daemon event starts most of
+ * all, which hold nothing.  Taking a reference in each of the hundred
+ * callers would keep the memory and not the widgets.  So the window goes
+ * from the screen at once and is destroyed when the last wait is over.
+ */
+static gboolean
+clawt_window_close_request(GtkWindow *window)
+{
+    ClawtWindow *self = CLAWT_WINDOW(window);
+
+    if (GTK_WINDOW_CLASS(clawt_window_parent_class)->close_request(window))
+        return TRUE;
+
+    if (!clawt_gtk_is_waiting())
+        return FALSE;
+
+    if (!self->closing) {
+        self->closing = TRUE;
+
+        hold_closing(self);
+        gtk_widget_set_visible(GTK_WIDGET(self), FALSE);
+    }
+
+    return TRUE;
+}
+
 static void
 clawt_window_class_init(ClawtWindowClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS(klass);
+    GtkWindowClass *window_class = GTK_WINDOW_CLASS(klass);
+
+    window_class->close_request = clawt_window_close_request;
 
     object_class->dispose = clawt_window_dispose;
     object_class->finalize = clawt_window_finalize;
@@ -8744,6 +9132,12 @@ clawt_window_init(ClawtWindow *self)
      */
     self->completion_highlight = -1;
 
+    self->room_file_agents = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                   g_free, g_free);
+    self->typing_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
+    self->held_events = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_event_free);
     self->room_rosters = g_hash_table_new_full(
                              g_str_hash, g_str_equal, g_free,
                              (GDestroyNotify)g_ptr_array_unref);

@@ -972,6 +972,8 @@ string pairs, and a flag sent as a string used to read as the default,
 which is the worst failure a boolean can have: the request succeeds and
 does the other thing.
 
+Whole numbers are read the same way, as JSON numbers or as decimal strings (~"limit": "5000"~).  A string that is not entirely a decimal number is the option's default, as a missing one is.
+
 ~agent.files~ (~agent~) → ~workspace~ and a ~files~ array of
 {~name~, ~path~, ~title~, ~identity~, ~generated~, ~exists~}.  ~identity~
 says whether the file reaches the system prompt; ~generated~ says

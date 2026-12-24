@@ -188,7 +188,7 @@ on_tests_clicked(GtkButton *button, gpointer user_data)
     owned->name = g_strdup(action->name);
     g_signal_connect_data(dialog, "response", G_CALLBACK(on_tests_response),
                           owned, skill_action_free, 0);
-    adw_dialog_present(dialog, GTK_WIDGET(action->window));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(action->window));
 }
 
 static void
@@ -227,7 +227,7 @@ on_remove_clicked(GtkButton *button, gpointer user_data)
     g_signal_connect_data(dialog, "response",
                           G_CALLBACK(on_remove_confirmed), owned,
                           skill_action_free, 0);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 /*
@@ -507,7 +507,7 @@ on_teach_show(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), scroll);
     adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
                                    "close", "Close", NULL);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 static void
@@ -621,7 +621,7 @@ on_teach_start_clicked(GtkButton *button, gpointer user_data)
     g_object_set_data(G_OBJECT(dialog), "goal", goal);
     g_signal_connect(dialog, "response",
                      G_CALLBACK(on_teach_start_response), self);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 /*
@@ -949,7 +949,7 @@ on_import_clicked(GtkButton *button, gpointer user_data)
     g_object_set_data(G_OBJECT(dialog), "origin", origin);
     g_signal_connect(dialog, "response", G_CALLBACK(on_import_response),
                      self);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 static void
@@ -1016,7 +1016,7 @@ on_new_clicked(GtkButton *button, gpointer user_data)
     g_object_set_data(G_OBJECT(dialog), "name", name);
     g_object_set_data(G_OBJECT(dialog), "description", description);
     g_signal_connect(dialog, "response", G_CALLBACK(on_new_response), self);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 static void

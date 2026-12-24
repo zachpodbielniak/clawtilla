@@ -18,6 +18,11 @@
  * One read is in flight at a time, and a generation guards a reply that
  * arrives after the view moved to another agent.
  *
+ * Each request holds the window until it is answered, and starting a
+ * browser takes seconds.  With a second window on the same connection,
+ * closing this one leaves the request waiting, and its answer used to be
+ * written through the window that had been freed.
+ *
  * The picture is drawn at its own size in a scrolling box, so a click's
  * widget coordinates are the page's CSS pixels with no scaling to undo.
  *
@@ -35,23 +40,62 @@
 static void request_frame(ClawtWindow *self);
 static void request_vault(ClawtWindow *self);
 
+/* One request: who asked, and which agent the view was on. */
+typedef struct {
+    ClawtWindow *window;        /* held */
+    guint        generation;
+} BrowserCall;
+
+static void
+browser_request(ClawtWindow *self, const gchar *kind, JsonNode *payload,
+                GAsyncReadyCallback callback)
+{
+    BrowserCall *call = g_new0(BrowserCall, 1);
+
+    call->window = g_object_ref(self);
+    call->generation = self->browser_generation;
+    clawt_client_request_async(self->client, kind, payload, NULL, callback, call);
+}
+
+/*
+ * The end of one.  @current is whether the view is still on the agent it
+ * was asked about; clawt_gtk_browser_forget() has already written off
+ * anything older.
+ *
+ * Returns: (transfer full) (nullable): the window, or %NULL when it has
+ *   closed or gone to another daemon, and the answer is about nothing
+ */
+static ClawtWindow *
+browser_call_end(gpointer user_data, GObject *source, gboolean *current)
+{
+    BrowserCall *call = user_data;
+    g_autoptr(ClawtWindow) self = call->window;
+
+    *current = call->generation == self->browser_generation;
+    g_free(call);
+
+    return self->client != NULL && G_OBJECT(self->client) == source
+        ? (ClawtWindow *)g_steal_pointer(&self) : NULL;
+}
+
 static void
 on_frame_reply(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
+    gboolean current = FALSE;
+    g_autoptr(ClawtWindow) self = browser_call_end(user_data, source, &current);
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = clawt_client_request_finish(CLAWT_CLIENT(source),
                                                             result, &error);
-    guint generation = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(source),
-                                                          "clawt-browser-generation"));
     JsonObject *payload;
     g_autofree gchar *line = NULL;
     const gchar *encoded;
 
+    /* About an agent the view has since left: drop it. */
+    if (self == NULL || !current)
+        return;
     self->browser_in_flight = FALSE;
 
-    /* About an agent the view has since left: drop it. */
-    if (generation != self->browser_generation || self->browser_line == NULL)
+    if (self->browser_line == NULL)
         goto done;
 
     if (reply == NULL) {
@@ -94,11 +138,9 @@ request_frame(ClawtWindow *self)
         return;
     }
     self->browser_in_flight = TRUE;
-    g_object_set_data(G_OBJECT(self->client), "clawt-browser-generation",
-                      GUINT_TO_POINTER(self->browser_generation));
-    clawt_client_request_async(self->client, "browser.frame",
-                               clawt_build_payload("agent", self->browser_agent, NULL),
-                               NULL, on_frame_reply, self);
+    browser_request(self, "browser.frame",
+                    clawt_build_payload("agent", self->browser_agent, NULL),
+                    on_frame_reply);
 }
 
 static gboolean
@@ -127,14 +169,20 @@ clawt_gtk_browser_set_showing(ClawtWindow *self, gboolean showing)
 static void
 on_grant_reply(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
+    gboolean current = FALSE;
+    g_autoptr(ClawtWindow) self = browser_call_end(user_data, source, &current);
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = clawt_client_request_finish(CLAWT_CLIENT(source),
                                                             result, &error);
 
+    if (self == NULL)
+        return;
     if (reply == NULL && error != NULL)
         clawt_window_toast(self, error->message);
-    request_vault(self);
+
+    /* once nothing sent is unanswered, the daemon's list is the truth */
+    if (current && --self->browser_grants == 0)
+        request_vault(self);
 }
 
 static void
@@ -145,21 +193,26 @@ on_grant_toggled(GtkCheckButton *check, gpointer user_data)
     g_autofree gchar *value = NULL;
 
     if (self->browser_vault_filling || self->client == NULL || self->browser_agent == NULL ||
-        name == NULL)
+        self->browser_vault == NULL || name == NULL)
         return;
     value = clawt_vault_grants_with(self->browser_vault, name,
                                     gtk_check_button_get_active(check));
-    clawt_client_request_async(self->client, "agent.set",
-                               clawt_build_payload("agent", self->browser_agent,
-                                                   "key", "browser.secrets",
-                                                   "value", value, NULL),
-                               NULL, on_grant_reply, self);
+    /* the next switch builds on this one, answered or not */
+    clawt_vault_set_granted(self->browser_vault, name,
+                            gtk_check_button_get_active(check));
+    self->browser_grants++;
+    browser_request(self, "agent.set",
+                    clawt_build_payload("agent", self->browser_agent,
+                                        "key", "browser.secrets",
+                                        "value", value, NULL),
+                    on_grant_reply);
 }
 
 static void
 on_vault_reply(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
+    gboolean current = FALSE;
+    g_autoptr(ClawtWindow) self = browser_call_end(user_data, source, &current);
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = clawt_client_request_finish(CLAWT_CLIENT(source),
                                                             result, &error);
@@ -168,7 +221,9 @@ on_vault_reply(GObject *source, GAsyncResult *result, gpointer user_data)
     GtkWidget *child;
     guint i;
 
-    if (self->browser_secrets == NULL || reply == NULL)
+    /* read before a switch that is still on its way: asked again after it */
+    if (self == NULL || !current || self->browser_secrets == NULL || reply == NULL ||
+        self->browser_grants > 0)
         return;
     payload = clawt_payload_of(reply);
     if (payload == NULL ||
@@ -214,24 +269,38 @@ on_vault_reply(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 static void
+clear_secrets(ClawtWindow *self)
+{
+    GtkWidget *child;
+
+    g_clear_pointer(&self->browser_vault, json_object_unref);
+    while (self->browser_secrets != NULL &&
+           (child = gtk_widget_get_first_child(GTK_WIDGET(self->browser_secrets))) != NULL)
+        gtk_box_remove(self->browser_secrets, child);
+}
+
+static void
 request_vault(ClawtWindow *self)
 {
     if (self->client == NULL || self->browser_agent == NULL)
         return;
-    clawt_client_request_async(self->client, "vault.list",
-                               clawt_build_payload("agent", self->browser_agent, NULL),
-                               NULL, on_vault_reply, self);
+    browser_request(self, "vault.list",
+                    clawt_build_payload("agent", self->browser_agent, NULL),
+                    on_vault_reply);
 }
 
 /* An action's answer: say what failed, then read the page again. */
 static void
 on_action_reply(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
+    gboolean current = FALSE;
+    g_autoptr(ClawtWindow) self = browser_call_end(user_data, source, &current);
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = clawt_client_request_finish(CLAWT_CLIENT(source),
                                                             result, &error);
 
+    if (self == NULL)
+        return;
     if (reply == NULL && error != NULL)
         clawt_window_toast(self, error->message);
     request_frame(self);
@@ -247,10 +316,10 @@ on_open(GtkWidget *widget, gpointer user_data)
     if (self->client == NULL || self->browser_agent == NULL || url == NULL || *url == '\0')
         return;
     gtk_label_set_text(self->browser_line, "Opening\xe2\x80\xa6");
-    clawt_client_request_async(self->client, "browser.open",
-                               clawt_build_payload("agent", self->browser_agent,
-                                                   "url", url, NULL),
-                               NULL, on_action_reply, self);
+    browser_request(self, "browser.open",
+                    clawt_build_payload("agent", self->browser_agent,
+                                        "url", url, NULL),
+                    on_action_reply);
 }
 
 static void
@@ -261,9 +330,9 @@ on_stop(GtkButton *button, gpointer user_data)
     (void)button;
     if (self->client == NULL || self->browser_agent == NULL)
         return;
-    clawt_client_request_async(self->client, "browser.stop",
-                               clawt_build_payload("agent", self->browser_agent, NULL),
-                               NULL, on_action_reply, self);
+    browser_request(self, "browser.stop",
+                    clawt_build_payload("agent", self->browser_agent, NULL),
+                    on_action_reply);
 }
 
 static void
@@ -287,9 +356,9 @@ on_picture_pressed(GtkGestureClick *gesture, gint n_press, gdouble x, gdouble y,
     json_builder_set_member_name(builder, "y");
     json_builder_add_int_value(builder, (gint64)y);
     json_builder_end_object(builder);
-    clawt_client_request_async(self->client, "browser.click",
-                               json_builder_get_root(builder), NULL, on_action_reply,
-                               self);
+    browser_request(self, "browser.click",
+                    json_builder_get_root(builder),
+                    on_action_reply);
 }
 
 GtkWidget *
@@ -357,6 +426,22 @@ clawt_gtk_build_browser_view(ClawtWindow *self)
 }
 
 void
+clawt_gtk_browser_forget(ClawtWindow *self)
+{
+    g_clear_pointer(&self->browser_agent, g_free);
+    self->browser_generation++;
+    self->browser_in_flight = FALSE;
+    self->browser_again = FALSE;
+    self->browser_grants = 0;
+    if (self->browser_picture != NULL)
+        gtk_picture_set_paintable(self->browser_picture, NULL);
+    if (self->browser_line != NULL)
+        gtk_label_set_text(self->browser_line, "");
+    /* one agent's switches would write that agent's list onto the next */
+    clear_secrets(self);
+}
+
+void
 clawt_gtk_browser_set_agent(ClawtWindow *self, JsonObject *agent)
 {
     const gchar *id = clawt_json_string(agent, "id", NULL);
@@ -367,14 +452,8 @@ clawt_gtk_browser_set_agent(ClawtWindow *self, JsonObject *agent)
         adw_view_stack_page_set_visible(self->computer_browser_page, has_browser);
 
     if (g_strcmp0(id, self->browser_agent) != 0) {
-        g_free(self->browser_agent);
+        clawt_gtk_browser_forget(self);
         self->browser_agent = has_browser ? g_strdup(id) : NULL;
-        self->browser_generation++;
-        if (self->browser_picture != NULL)
-            gtk_picture_set_paintable(self->browser_picture, NULL);
-        if (self->browser_line != NULL)
-            gtk_label_set_text(self->browser_line, "");
-        g_clear_pointer(&self->browser_vault, json_object_unref);
         if (self->browser_tick != 0) {
             request_frame(self);
             request_vault(self);

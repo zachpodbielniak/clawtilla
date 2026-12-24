@@ -77,7 +77,7 @@ on_connector_awaited(GObject *source, GAsyncResult *result,
     dialog = g_weak_ref_get(&flow->dialog);
 
     if (dialog != NULL)
-        adw_dialog_close(dialog);
+        clawt_gtk_close_dialog(dialog);
 
     if (done != NULL)
         clawt_window_toast(flow->window, "Connected.");
@@ -156,7 +156,7 @@ on_connector_begun(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     adw_alert_dialog_add_response(dialog, "close", "Close");
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
     g_weak_ref_set(&flow->dialog, dialog);
 
     /*
@@ -206,7 +206,7 @@ on_connector_connect(GtkButton *button, gpointer user_data)
 {
     ConnectorAction *action = user_data;
 
-    adw_dialog_close(action->dialog);
+    clawt_gtk_close_dialog(action->dialog);
     connector_run_flow(action->window, action->name);
 }
 
@@ -216,7 +216,7 @@ on_connector_sign_in(GtkButton *button, gpointer user_data)
 {
     ConnectorAction *action = user_data;
 
-    adw_dialog_close(action->dialog);
+    clawt_gtk_close_dialog(action->dialog);
     connector_run_flow(action->window, action->name);
 }
 
@@ -256,11 +256,16 @@ on_connector_key_entered(AdwAlertDialog *dialog, const gchar *response,
 static void
 on_connector_key(GtkButton *button, gpointer user_data)
 {
-    ConnectorAction *action = user_data;
+    ConnectorAction *from = user_data;
+    ConnectorAction *action = g_new0(ConnectorAction, 1);
     AdwAlertDialog *ask;
     GtkWidget *entry;
 
-    adw_dialog_close(action->dialog);
+    /* The question's own: the button's goes with the dialog it is on. */
+    action->window = from->window;
+    action->name = g_strdup(from->name);
+
+    clawt_gtk_close_dialog(from->dialog);
 
     ask = ADW_ALERT_DIALOG(adw_alert_dialog_new(
         "Paste a token",
@@ -283,7 +288,7 @@ on_connector_key(GtkButton *button, gpointer user_data)
                           G_CALLBACK(on_connector_key_entered), action,
                           connector_action_free, 0);
 
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(action->window));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(action->window));
 }
 
 static void
@@ -292,7 +297,7 @@ on_connector_refresh(GtkButton *button, gpointer user_data)
     ConnectorAction *action = user_data;
     g_autoptr(JsonNode) reply = NULL;
 
-    adw_dialog_close(action->dialog);
+    clawt_gtk_close_dialog(action->dialog);
 
     reply = clawt_window_request(action->window, "connector.refresh",
                                  clawt_build_payload("name", action->name,
@@ -310,7 +315,7 @@ on_connector_revoke(GtkButton *button, gpointer user_data)
     ConnectorAction *action = user_data;
     g_autoptr(JsonNode) reply = NULL;
 
-    adw_dialog_close(action->dialog);
+    clawt_gtk_close_dialog(action->dialog);
 
     reply = clawt_window_request(action->window, "connector.revoke",
                                  clawt_build_payload("name", action->name,
@@ -345,7 +350,7 @@ on_connector_remove(GtkButton *button, gpointer user_data)
     g_autoptr(JsonNode) revoked = NULL;
     g_autoptr(JsonNode) reply = NULL;
 
-    adw_dialog_close(action->dialog);
+    clawt_gtk_close_dialog(action->dialog);
 
     /*
      * The credential first. Removing the integration and leaving the
@@ -720,7 +725,7 @@ on_connector_activated(GtkListBox *list, GtkListBoxRow *row,
 
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), box);
     adw_dialog_set_child(dialog, toolbar);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /*
@@ -1501,7 +1506,7 @@ on_create_connector(GtkButton *button, gpointer user_data)
     if (reply == NULL)
         return;
 
-    adw_dialog_close(add->dialog);
+    clawt_gtk_close_dialog(add->dialog);
     clawt_gtk_refresh_settings_connectors(add->window);
 
     /*
@@ -1566,7 +1571,7 @@ on_add_connector(GtkButton *button, gpointer user_data)
     if (reply == NULL) {
         g_object_unref(labels);
         add_connector_free(add, NULL);
-        adw_dialog_close(dialog);
+        clawt_gtk_close_dialog(dialog);
         return;
     }
 
@@ -1668,7 +1673,7 @@ on_add_connector(GtkButton *button, gpointer user_data)
                              ADW_PREFERENCES_GROUP(group));
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
     adw_dialog_set_child(dialog, toolbar);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 GtkWidget *
