@@ -4639,6 +4639,12 @@ void clawt_daemon_tasks_stop(ClawtDaemon *self);
 gboolean clawt_daemon_tasks_release_ready(ClawtDaemon *self,
                                           const gchar *task_id);
 /*
+ * Looks again, once @wait microseconds are over, at everything that waits
+ * for a sender's rate limit: held hand-overs, and handoffs left queued.
+ */
+void clawt_daemon_tasks_wait_for_rate(ClawtDaemon *self, gint64 wait);
+
+/*
  * Asks again for the held tasks that waited only for their project's
  * spend to be read.  @read_failed: the read that ended did not answer,
  * so they are asked again in a minute rather than at once.

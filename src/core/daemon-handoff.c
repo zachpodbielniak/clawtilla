@@ -645,6 +645,23 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
 		clawt_daemon_task_notice_route(self, task, from, to, &target,
 		                               &sender);
 
+		/*
+		 * In the task's room it goes out as the delegator's, and what the
+		 * delegator has sent this minute is nothing the giver can help:
+		 * it stays queued until the limit has room.  Refused, the task
+		 * was left with an agent whose turn had ended on handing it over.
+		 */
+		if (g_strcmp0(sender, from) != 0 &&
+			clawt_sender_kind_of(sender) != CLAWT_SENDER_SYSTEM) {
+			gint64 wait = clawt_loop_guard_rate_wait(self->guard, sender);
+
+			if (wait > 0) {
+				share_task_room(self, task, clawt_task_get_assignee(task));
+				clawt_daemon_tasks_wait_for_rate(self, wait);
+				return FALSE;
+			}
+		}
+
 		message = clawt_message_new(target, sender, body);
 		if (g_strcmp0(target, to) != 0)
 			clawt_message_set_only_for(message, to);

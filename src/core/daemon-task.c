@@ -400,12 +400,29 @@ send_agent_comment(
 }
 
 /*
+ * Whether @task's own hand-over is still kept, for its sender's rate limit.
+ * Said to its assignee now, a comment would start a turn on work it has not
+ * been given; the task is then running, and what was kept is never sent.
+ */
+static gboolean
+waits_for_rate(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	return self->task_store != NULL &&
+	       clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+	       clawt_task_store_has_delivery(self->task_store,
+	                                     clawt_task_get_id(task));
+}
+
+/*
  * A comment on a task: kept as a note by @author and, while the task is
  * with its assignee, said to it in the conversation the work is in.  The
  * router does what it does with any message for a busy agent -- steers
  * it into the running turn when steering is on, or queues it for the
  * next -- so a comment never starts a turn of its own on a busy agent.
- * A backlog or finished task, or one held for other tasks, only keeps it.
+ * A backlog or finished task, or one held for other tasks or for its
+ * sender's rate limit, only keeps it.
  *
  * A task that waits on somebody is with its assignee too (VENTURE
  * #1013).  A comment by @party, when that is who it waits on, is the
@@ -474,6 +491,7 @@ clawt_daemon_task_comment(
 	} else if (task != NULL &&
 	    (waits_on != NULL ||
 	     clawt_task_state_is_active(clawt_task_get_state(task))) &&
+	    !waits_for_rate(self, task) &&
 	    clawt_task_get_assignee(task) != NULL &&
 	    (agent == NULL ||
 	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
@@ -3353,13 +3371,16 @@ clawt_daemon_tasks_setup(
 			    clawt_task_get_assignee(task) == NULL)
 				continue;
 
-			/* Handed back to its delegator before 0.105: no room of two. */
+			/*
+			 * Handed back to its delegator before 0.105: it has no room
+			 * of two any more.  The room is still made this once, for
+			 * mail that was queued in it.
+			 */
 			if (!clawt_task_is_finished(task) &&
 			    g_strcmp0(clawt_task_get_origin(task),
 			              clawt_task_get_assignee(task)) == 0) {
 				clawt_task_set_thread_room(task, NULL);
 				clawt_task_manager_save(self->tasks, task, NULL);
-				continue;
 			}
 
 			clawt_room_manager_get_task(self->rooms, clawt_task_get_id(task),
@@ -5523,6 +5544,7 @@ on_rate_held_tick(
 
 	g_clear_pointer(&self->rate_held, g_source_unref);
 	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
+	clawt_daemon_handoff_pump(self);
 
 	return G_SOURCE_REMOVE;
 }
@@ -5550,6 +5572,16 @@ arm_rate_held(
 	self->rate_held = clawt_timeout_add_seconds(
 		(guint)((wait + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC),
 		on_rate_held_tick, self);
+}
+
+void
+clawt_daemon_tasks_wait_for_rate(
+	ClawtDaemon *self,
+	gint64       wait
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	arm_rate_held(self, wait);
 }
 
 gboolean

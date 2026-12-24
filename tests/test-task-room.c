@@ -756,6 +756,75 @@ test_a_turn_running_when_it_moved_still_ends(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * The notice goes out as the delegator's.  While the delegator is over its
+ * rate the handoff waits, and one the room refuses leaves the task and its
+ * room with whoever had them.
+ */
+static void
+test_a_notice_that_cannot_go_out_moves_nothing(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *second = NULL;
+	g_autoptr(ClawtHandoff) deep = NULL;
+	g_autoptr(ClawtHandoff) settled = NULL;
+	ClawtTask *task;
+	ClawtTask *stopped;
+
+	fixture_setup(&fixture, "  rate_limit_per_minute: 1\n");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	/* Its one message this minute. */
+	task = chief_delegates(&fixture, &worker, "Build the parser.",
+		",\"thread\":\"new\"", &room);
+	turn(&fixture, &worker, room, TRUE);
+	hand_on(&fixture, "worker", room, task, "helper");
+	turn(&fixture, &worker, room, FALSE);
+	link_flush(&fixture, &worker);
+
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+	assert_members(&fixture, room, "chief", "worker");
+	assert_nothing_handed(&fixture, "helper", "It is in your files.");
+	g_assert_nonnull(fixture.daemon->rate_held);
+
+	/* A minute later. */
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	clawt_daemon_handoff_pump(fixture.daemon);
+	assert_heard(&fixture, &helper, "It is in your files.", room, "chief");
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "helper");
+	assert_members(&fixture, room, "chief", "helper");
+
+	/* One busy with what it was just given would be waited for. */
+	turn(&fixture, &helper, room, TRUE);
+	turn(&fixture, &helper, room, FALSE);
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	stopped = chief_delegates(&fixture, &worker, "Build the printer.",
+		",\"thread\":\"new\"", &second);
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	turn(&fixture, &worker, second, TRUE);
+	deep = clawt_handoff_new(clawt_task_get_id(stopped), "worker", "helper",
+		"Yours.");
+	clawt_handoff_set_depth(deep, 99);
+	g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs, deep,
+		NULL));
+	turn(&fixture, &worker, second, FALSE);
+	clawt_daemon_handoff_pump(fixture.daemon);
+	settled = clawt_handoff_store_get(fixture.daemon->handoffs,
+		clawt_handoff_get_id(deep));
+	g_assert_cmpint(clawt_handoff_get_state(settled), ==,
+		CLAWT_HANDOFF_FAILED);
+	g_assert_cmpstr(clawt_task_get_assignee(stopped), ==, "worker");
+	assert_members(&fixture, second, "chief", "worker");
+
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
 /* Held for another task, handed on, then released: the same room. */
 static void
 test_a_held_task_takes_its_room_along(void)
@@ -1052,6 +1121,25 @@ test_a_burst_of_releases_waits_its_turn(void)
 	g_assert_nonnull(fixture.daemon->rate_held);
 	g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), >, 0);
 
+	/*
+	 * A comment on one that waits is kept and not said: it would start a
+	 * turn on work nobody has been given, and the work would never go.
+	 */
+	for (i = 0; i < waiting->len; i++) {
+		ClawtTask *late = g_ptr_array_index(waiting, i);
+		gboolean told = TRUE;
+
+		if (!clawt_task_store_has_delivery(fixture.daemon->task_store,
+		                                   clawt_task_get_id(late)))
+			continue;
+
+		g_assert_cmpint(clawt_daemon_task_comment(fixture.daemon,
+			clawt_task_get_id(late), "user", "operator", NULL,
+			"Mind the tabs.", &told, NULL), >, 0);
+		g_assert_false(told);
+	}
+	assert_nothing_handed(&fixture, "helper", "Mind the tabs.");
+
 	/* A minute later. */
 	clawt_loop_guard_reset(fixture.daemon->guard);
 	g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), ==, 0);
@@ -1150,6 +1238,8 @@ main(int argc, char *argv[])
 		test_the_room_goes_with_the_task);
 	g_test_add_func("/task-room/a-running-turn-still-ends",
 		test_a_turn_running_when_it_moved_still_ends);
+	g_test_add_func("/task-room/cannot-go-out",
+		test_a_notice_that_cannot_go_out_moves_nothing);
 	g_test_add_func("/task-room/held", test_a_held_task_takes_its_room_along);
 	g_test_add_func("/task-room/back-with-its-delegator",
 		test_back_with_its_delegator_it_has_no_room);
