@@ -2056,6 +2056,9 @@ struct _ClawtBroker {
 	/* the flavour's secret, resolved for the build in progress; wiped */
 	gchar            *secret;
 
+	/* a digest of the secret the last-built containers hold, or NULL */
+	gchar            *secret_digest;
+
 	/*
 	 * Bumped by every start and stop, and carried by everything that
 	 * answers later: a container step or a probe that finishes after the
@@ -2106,6 +2109,7 @@ struct _ClawtBroker {
 G_DEFINE_FINAL_TYPE(ClawtBroker, clawt_broker, G_TYPE_OBJECT)
 
 static void broker_begin_start(ClawtBroker *self);
+static gchar *digest_of(const gchar *secret);
 
 static void
 set_state(
@@ -2191,9 +2195,12 @@ build_computers(
 	if (spec == NULL)
 		return FALSE;
 
-	if (self->flavour->secret_env != NULL && self->secret != NULL)
-		clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
-		                              self->secret);
+	g_clear_pointer(&self->secret_digest, g_free);
+
+	if (self->flavour->secret_env != NULL && self->secret != NULL &&
+	    clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
+	                                  self->secret) > 0)
+		self->secret_digest = digest_of(self->secret);
 
 	/* Spent: the container environment holds it now, the broker never. */
 	if (self->secret != NULL) {
@@ -2647,6 +2654,140 @@ clawt_broker_restart(
 		self->start_after_stop = TRUE;
 	else
 		broker_begin_start(self);
+}
+
+/* What tells two secrets apart without keeping either. */
+static gchar *
+digest_of(
+	const gchar *secret
+){
+	g_autofree gchar *trimmed = g_strstrip(g_strdup(secret));
+	gchar *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, trimmed,
+	                                              -1);
+
+	memset(trimmed, 0, strlen(trimmed));
+	return digest;
+}
+
+typedef struct {
+	guint generation;
+} Refresh;
+
+/* Restarts when the containers would be built with another @secret. */
+static void
+refresh_judge(
+	GTask       *task,
+	const gchar *secret
+){
+	ClawtBroker *self = g_task_get_source_object(task);
+	Refresh *refresh = g_task_get_task_data(task);
+	g_autoptr(GPtrArray) spec = NULL;
+	g_autofree gchar *digest = NULL;
+	GError *error = NULL;
+
+	/* stopped or restarted meanwhile: the next start reads it anyway */
+	if (refresh->generation != self->generation ||
+	    self->state != CLAWT_BROKER_STATE_RUNNING) {
+		g_task_return_boolean(task, FALSE);
+		return;
+	}
+
+	/* the spec says whether it wants the secret at all */
+	spec = self->flavour->build_spec(self->config, self->state_dir, &error);
+	if (spec == NULL) {
+		g_task_return_error(task, error);
+		return;
+	}
+
+	if (secret != NULL &&
+	    clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
+	                                  secret) > 0)
+		digest = digest_of(secret);
+
+	if (g_strcmp0(digest, self->secret_digest) == 0) {
+		g_task_return_boolean(task, FALSE);
+		return;
+	}
+
+	clawt_broker_restart(self);
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_refresh_secret(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+	ClawtBroker *self = g_task_get_source_object(task);
+	GError *error = NULL;
+	gchar *value = clawt_secret_ref_resolve_finish(result, &error);
+
+	(void)source;
+
+	if (value == NULL) {
+		g_prefix_error(&error, "%s: ", self->flavour->secret_key);
+		g_task_return_error(task, error);
+		return;
+	}
+
+	refresh_judge(task, value);
+	memset(value, 0, strlen(value));
+	g_free(value);
+}
+
+void
+clawt_broker_refresh_async(
+	ClawtBroker         *self,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	g_autoptr(GTask) task = NULL;
+	Refresh *refresh = g_new0(Refresh, 1);
+
+	g_return_if_fail(CLAWT_IS_BROKER(self));
+
+	g_main_context_push_thread_default(self->context);
+	task = g_task_new(self, NULL, callback, user_data);
+	refresh->generation = self->generation;
+	g_task_set_task_data(task, refresh, g_free);
+
+	if (self->state != CLAWT_BROKER_STATE_RUNNING || self->config == NULL ||
+	    self->flavour->secret_key == NULL) {
+		g_task_return_boolean(task, FALSE);
+		g_main_context_pop_thread_default(self->context);
+		return;
+	}
+
+	ref = clawt_config_get_secret(self->config, self->flavour->secret_key);
+
+	if (ref == NULL) {
+		refresh_judge(task, NULL);
+	} else {
+		g_autofree gchar *secrets_dir =
+			clawt_config_get_path_value(self->config, "secrets.dir");
+
+		clawt_secret_ref_resolve_async(
+			ref, secrets_dir,
+			(guint)clawt_config_get_int(self->config,
+			                            "secrets.command_timeout_seconds"),
+			NULL, on_refresh_secret, g_object_ref(task));
+	}
+	g_main_context_pop_thread_default(self->context);
+}
+
+gboolean
+clawt_broker_refresh_finish(
+	ClawtBroker   *self,
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(CLAWT_IS_BROKER(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 void
@@ -3797,6 +3938,7 @@ clawt_broker_finalize(
 	g_free(self->health_url);
 	g_free(self->tailnet_address);
 	g_free(self->public_url);
+	g_free(self->secret_digest);
 	if (self->secret != NULL) {
 		memset(self->secret, 0, strlen(self->secret));
 		g_free(self->secret);

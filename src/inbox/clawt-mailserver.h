@@ -66,6 +66,16 @@ G_BEGIN_DECLS
 #define CLAWT_MAILSERVER_RELAY_ROUTE "clawtilla-relay"
 
 /**
+ * CLAWT_MAILSERVER_DIRECT_ROUTE:
+ *
+ * Stalwart's own route to a domain's mail exchangers, which outbound
+ * mail goes back to when `mailserver.relay_host` is taken out.
+ *
+ * Since: 0.102.0
+ */
+#define CLAWT_MAILSERVER_DIRECT_ROUTE "mx"
+
+/**
  * clawt_mailserver_get_mode:
  * @config: the fleet's config
  *
@@ -203,8 +213,9 @@ typedef struct {
  * Brings the server to @setup.  A server still in bootstrap mode has its
  * first-run setup finished and nothing else -- it has to restart before
  * anything more can be set, which the finish says.  A configured one has
- * the domain made if it is missing and the relay route written when
- * @setup names one.  Idempotent: a second run changes nothing.
+ * the domain made if it is missing, and the relay route written when
+ * @setup names one and removed, with outbound mail sent directly again,
+ * when it names none.  Idempotent: a second run changes nothing.
  */
 void
 clawt_mailserver_configure_async(

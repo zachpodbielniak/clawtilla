@@ -235,6 +235,34 @@ ensure_mailserver(
 	return self->mailserver;
 }
 
+/*
+ * A running server after a reload.  A changed relay password restarts
+ * it, and the arrival at running then configures it; anything else is
+ * configured in place.
+ */
+static void
+on_mailserver_refreshed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	ClawtDaemon *self = user_data;
+	ClawtBroker *broker = CLAWT_BROKER(source);
+	g_autoptr(GError) error = NULL;
+	gboolean restarting = clawt_broker_refresh_finish(broker, result, &error);
+
+	if (error != NULL)
+		g_warning("mailserver: %s; it keeps running with the password it "
+		          "has", error->message);
+
+	/* the daemon let go of it, or it is on its way down and up */
+	if (self->mailserver == broker && !restarting &&
+	    clawt_broker_get_state(broker) == CLAWT_BROKER_STATE_RUNNING)
+		configure_now(self);
+
+	g_object_unref(self);
+}
+
 void
 clawt_daemon_mailserver_sync(
 	ClawtDaemon *self
@@ -266,7 +294,8 @@ clawt_daemon_mailserver_sync(
 		clawt_broker_start(self->mailserver);
 	else if (state == CLAWT_BROKER_STATE_RUNNING)
 		/* a reload that changed the domain or the relay applies it now */
-		configure_now(self);
+		clawt_broker_refresh_async(self->mailserver, on_mailserver_refreshed,
+		                           g_object_ref(self));
 }
 
 void

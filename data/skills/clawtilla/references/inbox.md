@@ -73,7 +73,8 @@ the inbox and an **inbox-scoped** key (read, label, send) stored at
   setup (needs `mailserver.domain`) and **restarts it** -- expected, not a
   crash. Later starts make the domain and the `clawtilla-relay` route
   (`relay_host/port/username/password`; the password is an env var, never
-  in Stalwart's store).
+  in Stalwart's store; changing it replaces the container at the reload, and
+  removing `relay_host` takes the route back out).
 - **No public MX on a home machine**: a public server must be the MX and
   relay in over the tailnet; outbound needs `relay_host`. `mailserver dns`
   prints the records. Often simplest: `mode: external` on a public Stalwart.
