@@ -1071,7 +1071,8 @@ clawt_condition_decide_fire(ClawtConditionResult result,
 	else if (max_per_day > 0 && fires_today >= max_per_day)
 		why = "cap";
 	else if (cooldown_us > 0 && last_fire_us > 0 &&
-	         now_us < last_fire_us + cooldown_us)
+	         !clawt_clock_is_due(now_us, last_fire_us + cooldown_us,
+	                             cooldown_us))
 		why = "cooldown";
 	else if (fire == CLAWT_ROUTINE_FIRE_ON_CHANGE && was_true)
 		why = "edge";

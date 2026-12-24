@@ -519,7 +519,11 @@ clawt_daemon_project_spend_known(
 		? g_hash_table_lookup(self->project_spend, project_id) : NULL;
 
 	if (cached != NULL && cached->month == month &&
-	    now - cached->read_at < PROJECT_SPEND_TTL_SECONDS) {
+	    !clawt_clock_is_due(now * G_USEC_PER_SEC,
+	                        (cached->read_at + PROJECT_SPEND_TTL_SECONDS) *
+	                        G_USEC_PER_SEC,
+	                        (gint64)PROJECT_SPEND_TTL_SECONDS *
+	                        G_USEC_PER_SEC)) {
 		if (out_micros != NULL)
 			*out_micros = cached->micros;
 		return TRUE;

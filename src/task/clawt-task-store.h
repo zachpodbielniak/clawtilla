@@ -185,6 +185,15 @@ gboolean clawt_task_cursor_parse(const gchar  *text,
                                  const gchar **before_id);
 
 /**
+ * CLAWT_TASK_STORE_OUTBOX_WAIT_MAX:
+ *
+ * The longest an outbox row waits before it is sent again, in seconds.
+ * One due further ahead than this was put off by a clock since set back,
+ * and is due.
+ */
+#define CLAWT_TASK_STORE_OUTBOX_WAIT_MAX (1800)
+
+/**
  * clawt_task_store_new:
  * @path: the database file, created with its directory when missing
  * @error: (out) (optional): return location for a #GError

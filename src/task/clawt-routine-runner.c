@@ -757,6 +757,43 @@ sync_schedule(
 }
 
 /*
+ * Notices that the clock was set back since @record last ran.
+ *
+ * Every time the schedule has up to a last run that has not come yet reads
+ * as done, so the routine ran nothing until the clock got there and the
+ * list still said it was due in a minute (VENTURE #1024).  It is stamped a
+ * minute back instead, the first look a new routine gets, and nothing is
+ * owed for the time in between: nobody can say which of it was real.
+ *
+ * Returns: whether the record changed
+ */
+static gboolean
+settle_clock(
+	const gchar *id,
+	RunRecord   *record,
+	GDateTime   *now
+){
+	gint64 now_s = g_date_time_to_unix(now);
+	g_autoptr(GDateTime) ran = NULL;
+	g_autofree gchar *when = NULL;
+
+	if (record == NULL ||
+	    record->last_run <= now_s + CLAWT_CLOCK_SLACK_USEC / G_USEC_PER_SEC)
+		return FALSE;
+
+	ran = g_date_time_new_from_unix_local(record->last_run);
+	when = ran != NULL ? g_date_time_format(ran, "%Y-%m-%d %H:%M") : NULL;
+	g_message("routine '%s' last ran at %s, which is still to come: the "
+	          "clock was set back, so its schedule counts from now", id,
+	          when != NULL ? when : "a time that is no date");
+
+	record->last_run = now_s - 60;
+	record->schedule_since = MIN(record->schedule_since, record->last_run);
+
+	return TRUE;
+}
+
+/*
  * The moment after which a time of @record's schedule counts: its last
  * run, or when it came to be on this schedule if that is later.
  */
@@ -1702,6 +1739,9 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         if (record != NULL && record->jitter != NULL)
             continue;
 
+        if (settle_clock(id, record, now))
+            save_state(self);
+
         since = due_since(record, now);
         due = clawt_cron_next(cron, since);
 
@@ -1881,6 +1921,8 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
             continue;
         }
 
+        /* Saved at the end, with everything else this pass finds. */
+        (void)settle_clock(id, record, now);
         since = due_since(record, now);
         due = clawt_cron_next(cron, since);
 

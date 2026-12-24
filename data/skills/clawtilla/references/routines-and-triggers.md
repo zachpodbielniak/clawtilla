@@ -73,6 +73,7 @@ The agent's prompt is the instructions plus a note that nobody is waiting: do th
 ### catch_up and run state
 
 - Routines fire only while the daemon runs. A missed slot shows `missed: due ..., but the daemon was not running`; missed is not failed.
+- A `last_run` (or a conditional routine's last check) more than five minutes in the future means the clock was set back: the schedule counts from now, nothing is owed, and the daemon's log says so once (VENTURE #1024). Older daemons stay silent until the clock reaches it.
 - `catch_up: true` runs **once** at daemon start however many were missed. A schedule counts from when the routine came to be on it: adding one, or moving its time, never runs it for a time already past. Off by default.
 - Run state: `<state_dir>/routines.yaml` (0600), never `clawtilla.yaml`: `last_run`, outcome (`ok|failed|missed|never`), detail, task id, start-failure count/error, edit fingerprint, and (0.78.0+) the per-time `history` the calendar reads. Unparseable file = warning + empty slate (nothing catches up).
 

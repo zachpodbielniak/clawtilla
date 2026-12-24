@@ -182,6 +182,13 @@ write_fd_all(gint fd, const gchar *contents, gsize to_write, const gchar *path,
 }
 
 gboolean
+clawt_clock_is_due(gint64 now_us, gint64 due_us, gint64 wait_us)
+{
+    return now_us >= due_us ||
+           due_us - now_us > wait_us + CLAWT_CLOCK_SLACK_USEC;
+}
+
+gboolean
 clawt_append_line_to_fd(gint fd, const gchar *line, const gchar *path,
                         GError **error)
 {

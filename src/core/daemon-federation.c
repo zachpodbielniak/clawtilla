@@ -4888,7 +4888,12 @@ on_tick(
         if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0 && ps->told_at != 0
             && (!tell_rotation(self, peer) || ps->told_at == 0))
             flush_soon(self, ps->alias);
-        if (peer == NULL || ps->link == NULL || ps->in_flight || now < ps->next_try)
+        if (peer == NULL || ps->link == NULL || ps->in_flight)
+            continue;
+        if (!clawt_clock_is_due(now * G_USEC_PER_SEC, ps->next_try * G_USEC_PER_SEC,
+                                MAX((gint64)ps->backoff,
+                                    clawt_config_get_int(self->config, "federation.ping_seconds"))
+                                    * G_USEC_PER_SEC))
             continue;
         if (g_strcmp0(peer->status, "revoked") == 0)
             continue;

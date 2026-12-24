@@ -79,6 +79,38 @@ gboolean clawt_ensure_dir(const gchar  *path,
                           GError      **error);
 
 /**
+ * CLAWT_CLOCK_SLACK_USEC:
+ *
+ * How far ahead of the clock a time clawtilla itself wrote down may be
+ * and still be believed.  Time sync moves a clock by seconds; a time this
+ * far ahead was written while the clock was wrong.
+ */
+#define CLAWT_CLOCK_SLACK_USEC ((gint64)300 * G_USEC_PER_SEC)
+
+/**
+ * clawt_clock_is_due:
+ * @now_us: the time now
+ * @due_us: when it is due: a time clawtilla worked out as "then, plus
+ *   @wait_us"
+ * @wait_us: how long after "then" that is
+ *
+ * Whether something that recurs is due, when the clock may have been set
+ * back since the last time.
+ *
+ * Something due further ahead than it ever waits was put there by a clock
+ * that has been corrected since: it is due now.  Waiting for the clock to
+ * reach it held a routine silent for as long as the clock had been ahead,
+ * a month in one case, with nothing said (VENTURE #1024).
+ *
+ * All three in microseconds.
+ *
+ * Returns: %TRUE when it is due
+ */
+gboolean clawt_clock_is_due(gint64 now_us,
+                            gint64 due_us,
+                            gint64 wait_us);
+
+/**
  * clawt_append_line:
  * @path: the file, made with mode 0600 when it is not there
  * @line: the record, without its newline

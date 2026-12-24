@@ -706,8 +706,11 @@ clawt_wait_manager_tick(
 			continue;
 		}
 
-		if (wait->in_flight || now < wait->next_check_at ||
-		    self->probe == NULL)
+		if (wait->in_flight || self->probe == NULL ||
+		    !clawt_clock_is_due(now, wait->next_check_at,
+		                        (gint64)clawt_wait_interval_seconds(
+		                            wait->kind, wait->failures) *
+		                        G_USEC_PER_SEC))
 			continue;
 
 		wait->in_flight = TRUE;

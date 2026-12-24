@@ -1542,11 +1542,14 @@ db_outbox_due(ClawtTaskStore  *self,
      * per task, so a comment never reaches VENTURE before the ticket it
      * belongs to, and a task waiting out a backoff holds its own later
      * rows without holding anybody else's.
+     *
+     * A backoff ends within the longest one there is: a row due further
+     * ahead than that was put off by a clock since set back.
      */
     if (sqlite3_prepare_v2(self->db,
             "SELECT o.id, o.task_id, o.kind, o.note_id, o.attempts, o.gen "
             "FROM venture_outbox o "
-            "WHERE o.state = 0 AND o.next_at <= ?1 "
+            "WHERE o.state = 0 AND (o.next_at <= ?1 OR o.next_at > ?3) "
             "AND o.id = "
             "  (SELECT MIN(i.id) FROM venture_outbox i "
             "   WHERE i.task_id = o.task_id AND i.state = 0) "
@@ -1557,6 +1560,8 @@ db_outbox_due(ClawtTaskStore  *self,
 
     sqlite3_bind_int64(stmt, 1, now);
     sqlite3_bind_int(stmt, 2, (gint)limit);
+    sqlite3_bind_int64(stmt, 3, now + CLAWT_TASK_STORE_OUTBOX_WAIT_MAX +
+                                CLAWT_CLOCK_SLACK_USEC / G_USEC_PER_SEC);
 
     rows = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_venture_outbox_row_free);

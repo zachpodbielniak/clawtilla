@@ -913,7 +913,10 @@ clawt_inbox_service_tick(
 	while (g_hash_table_iter_next(&iter, NULL, &value)) {
 		Account *account = value;
 
-		if (!account->polling && now >= account->next_poll_at)
+		if (!account->polling &&
+		    clawt_clock_is_due(now, account->next_poll_at,
+		                       (gint64)account->poll_seconds *
+		                       G_USEC_PER_SEC))
 			g_ptr_array_add(due, account_ref(account));
 	}
 	for (i = 0; i < due->len; i++)
@@ -921,7 +924,8 @@ clawt_inbox_service_tick(
 
 	process_due(self);
 
-	if (now >= self->next_prune) {
+	if (clawt_clock_is_due(now, self->next_prune,
+	                       (gint64)24 * 3600 * G_USEC_PER_SEC)) {
 		clawt_inbox_store_prune(self->store,
 		                        now - (gint64)KEEP_DAYS * 24 * 3600 * G_USEC_PER_SEC);
 		self->next_prune = now + (gint64)24 * 3600 * G_USEC_PER_SEC;

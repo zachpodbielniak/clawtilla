@@ -1226,6 +1226,13 @@ test_unavailable_backs_off(Fixture *fixture, gconstpointer data)
                                       g_get_real_time() / G_USEC_PER_SEC, 10,
                                       NULL);
     g_assert_cmpuint(due->len, ==, 0);
+
+    /* unless the clock has been set back since: no backoff is that long */
+    g_clear_pointer(&due, g_ptr_array_unref);
+    due = clawt_task_store_outbox_due(
+        fixture->store, g_get_real_time() / G_USEC_PER_SEC - 30 * 86400, 10,
+        NULL);
+    g_assert_cmpuint(due->len, ==, 1);
     g_assert_null(find_sent(fixture, "POST", "/api/v1/ticket"));
 }
 
