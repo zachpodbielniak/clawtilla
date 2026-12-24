@@ -110,7 +110,7 @@ clawtilla agent restart scout
 
 ### Paths
 
-- `computer.host.deny_paths` beats `allow_paths` (`~/.ssh` stays out even when `~` is in). Under bwrap a denied dir is an empty tmpfs, a denied file `/dev/null`. A hard-linked second name for a denied/ro file is refused before spawn.
+- `computer.host.deny_paths` beats `allow_paths` (`~/.ssh` stays out even when `~` is in). Under bwrap a denied dir is an empty tmpfs, a denied file `/dev/null`, at every name a bind gives it. A denied path that does not exist yet is covered only from the next command (exec) or the next agent start (`runtime.confine`). A hard-linked second name for a denied/ro file is refused before spawn.
 - Shared paths are `computer.mounts` (per agent) and `defaults.mounts` (fleet, with `scope`); what the predicate grants, the sandbox binds. The exchange dir (`computer.exchange`) is a mount too. Rootless podman cannot relabel files you do not own: use `relabel: none` (computers.md).
 
 ## Network: runtime.network

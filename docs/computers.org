@@ -454,6 +454,23 @@ bind brought in.  A denied *directory* is covered with an empty
 naming a path no bind brings in needs no operation, since the namespace
 starts from nothing and the path is already absent.
 
+A denial names the host's path and covers it wherever a bind shows it,
+which may be at another name inside the box.  Two limits:
+
+- *A denied path that does not exist yet is not covered.*  bwrap would
+  have to make it: an empty file left on the host under a writable bind,
+  and a box that never starts under a read-only one.  It is covered from
+  the next box built after it appears -- the next command for
+  ~clawtilla_computer_exec~, the next *agent start* for
+  ~runtime.confine: bwrap~, whose one box lasts as long as the agent.
+- *Denying a directory above a bind does not take the bind away.*  The
+  narrower grant is what somebody asked for.  Deny the path itself.
+
+A command's working directory is resolved and checked first, and the box
+is started in it (~--chdir~); a relative one is relative to ~root~, as it
+is in every other mode.  So is a relative path given to a copy in or out
+of the computer.
+
 Until 0.1.0 they were emitted nowhere at all.  The argument scan returns
 early for this mode -- rightly, since scanning arguments is a guess and a
 namespace is a wall -- and the wall was built without the denials in it,

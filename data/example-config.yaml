@@ -5411,7 +5411,9 @@ agents:
         # Under bwrap a denied directory is covered with an empty tmpfs and a
         # denied file with /dev/null, so the kernel enforces it rather than the
         # argument scan; a path outside every bind needs nothing, since bwrap
-        # starts from nothing.
+        # starts from nothing. A path that does not exist yet is covered from the
+        # next command after it does, or the next agent start for an agent under
+        # runtime.confine: bwrap.
         deny_paths: []
 
         # Whether the agent's commands can reach the network.

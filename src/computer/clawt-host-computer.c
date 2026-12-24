@@ -1418,6 +1418,24 @@ translate_mount_path(ClawtComputer *computer, const gchar *path)
 }
 
 /*
+ * Where a path an agent or a client named really is: a relative one is
+ * the root's, as clawt_sandbox_path_is_allowed() reads it, and never the
+ * daemon's own directory; a mount target is where the mount points.  One
+ * function, because the check and the use of a path have to agree about
+ * which file it is.
+ */
+static gchar *
+host_resolve_path(ClawtHostComputer *self, const gchar *path)
+{
+    const gchar *root = clawt_sandbox_get_root(self->sandbox);
+
+    if (path != NULL && root != NULL && path[0] != '/' && path[0] != '~')
+        return g_build_filename(root, path, NULL);
+
+    return translate_mount_path(CLAWT_COMPUTER(self), path);
+}
+
+/*
  * Whether a path falls inside a mount declared read-only.
  */
 static gboolean
@@ -1625,9 +1643,6 @@ host_exec_full(ClawtComputer        *computer,
     if (!clawt_sandbox_check_links(self->sandbox, error))
         return NULL;
 
-    wrapped = clawt_sandbox_wrap_argv(self->sandbox,
-                                      (const gchar * const *)translated);
-
     /*
      * The command gets the same allowlisted environment a supervised
      * agent process does.  It used to inherit the daemon's, which meant
@@ -1656,17 +1671,9 @@ host_exec_full(ClawtComputer        *computer,
      * root; now it is.  A relative directory is the root's too, as a
      * relative argument is (clawt_sandbox_path_is_allowed()).
      */
-    {
-        const gchar *root = clawt_sandbox_get_root(self->sandbox);
-
-        if (working_dir == NULL)
-            cwd = g_strdup(root);
-        else if (root != NULL && working_dir[0] != '/' &&
-                 working_dir[0] != '~')
-            cwd = g_build_filename(root, working_dir, NULL);
-        else
-            cwd = clawt_expand_path(working_dir);
-    }
+    cwd = (working_dir != NULL)
+        ? host_resolve_path(self, working_dir)
+        : g_strdup(clawt_sandbox_get_root(self->sandbox));
 
     if (cwd != NULL && !clawt_sandbox_path_is_allowed(self->sandbox, cwd)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
@@ -1693,6 +1700,15 @@ host_exec_full(ClawtComputer        *computer,
                     "the command was not run anywhere else instead", cwd);
         return NULL;
     }
+
+    /*
+     * The box is given the directory as well as the spawn: bwrap changes
+     * into its own --chdir, so a directory only the spawn knew about was
+     * lost at the box's door and the command ran in the root.
+     */
+    wrapped = clawt_sandbox_wrap_argv_in(self->sandbox,
+                                         (const gchar * const *)translated,
+                                         working_dir != NULL ? cwd : NULL);
 
     memset(&wait, 0, sizeof(wait));
     wait.pidfd = -1;
@@ -1867,8 +1883,7 @@ host_put_file(ClawtComputer  *computer,
               GError        **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
-    g_autofree gchar *destination = translate_mount_path(computer,
-                                                         remote_path);
+    g_autofree gchar *destination = host_resolve_path(self, remote_path);
 
     if (!clawt_sandbox_path_is_allowed(self->sandbox, destination)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
@@ -1903,7 +1918,7 @@ host_get_file(ClawtComputer  *computer,
               GError        **error)
 {
     ClawtHostComputer *self = CLAWT_HOST_COMPUTER(computer);
-    g_autofree gchar *source = translate_mount_path(computer, remote_path);
+    g_autofree gchar *source = host_resolve_path(self, remote_path);
 
     if (!clawt_sandbox_path_is_allowed(self->sandbox, source)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,

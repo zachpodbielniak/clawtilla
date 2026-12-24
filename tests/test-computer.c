@@ -362,6 +362,114 @@ test_host_file_transfer_respects_the_boundary(void)
 }
 
 /*
+ * A relative path is the workspace's, in both directions.  It used to be
+ * checked as that and then opened from wherever the daemon was started,
+ * so the check and the copy were about two different files.
+ */
+static void
+test_host_relative_copy_is_the_workspace(void)
+{
+    HostFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *elsewhere = g_dir_make_tmp("clawt-cp-XXXXXX", NULL);
+    g_autofree gchar *here = g_get_current_dir();
+    g_autofree gchar *source = NULL;
+    g_autofree gchar *landed = NULL;
+    g_autofree gchar *stray = NULL;
+    g_autofree gchar *back = NULL;
+    g_autofree gchar *text = NULL;
+
+    host_setup(&fixture);
+    source = g_build_filename(elsewhere, "from.txt", NULL);
+    back = g_build_filename(elsewhere, "back.txt", NULL);
+    landed = g_build_filename(fixture.root, "note.txt", NULL);
+    stray = g_build_filename(elsewhere, "note.txt", NULL);
+    g_assert_true(g_file_set_contents(source, "the workspace's", -1, NULL));
+
+    g_assert_cmpint(g_chdir(elsewhere), ==, 0);
+    g_assert_true(clawt_computer_put_file(fixture.computer, source,
+                                          "note.txt", &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_test(landed, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(stray, G_FILE_TEST_EXISTS));
+
+    /* And the one read back is that one, with a namesake in the way. */
+    g_assert_true(g_file_set_contents(stray, "the daemon's", -1, NULL));
+    g_assert_true(clawt_computer_get_file(fixture.computer, "note.txt", back,
+                                          &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_get_contents(back, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "the workspace's");
+
+    g_assert_false(clawt_computer_get_file(fixture.computer, "../x", back,
+                                           &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+
+    g_assert_cmpint(g_chdir(here), ==, 0);
+    g_unlink(landed);
+    clawt_test_remove_tree(elsewhere);
+    host_teardown(&fixture);
+}
+
+/*
+ * Under bwrap a command starts where it was asked to: the box is told the
+ * directory, because bwrap changes into its own and not the one it was
+ * spawned in.  A stand-in bwrap prints what it was told.
+ */
+static void
+test_bwrap_starts_in_the_working_directory(void)
+{
+    g_autofree gchar *base = g_dir_make_tmp("clawt-cwd-XXXXXX", NULL);
+    g_autofree gchar *real = clawt_canonicalize_missing(base);
+    g_autofree gchar *workspace = g_build_filename(real, "ws", NULL);
+    g_autofree gchar *sub = g_build_filename(workspace, "sub", NULL);
+    g_autofree gchar *bin = g_build_filename(real, "bin", NULL);
+    g_autofree gchar *program = g_build_filename(bin, "bwrap", NULL);
+    g_autofree gchar *saved = g_strdup(g_getenv("PATH"));
+    g_autofree gchar *path = g_strdup_printf("%s:%s", bin, saved);
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(ClawtComputer) computer = NULL;
+    const gchar *argv[] = { "pwd", NULL };
+    static const struct {
+        const gchar *asked;
+        const gchar *under;
+    } cases[] = {
+        { NULL, "" }, { "sub", "/sub" }, { "sub/../sub", "/sub" },
+    };
+    gsize i;
+
+    g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(
+        program,
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  [ \"$1\" = --chdir ] && echo \"$2\"\n"
+        "  shift\n"
+        "done\n", -1, NULL));
+    g_assert_cmpint(g_chmod(program, 0755), ==, 0);
+    g_setenv("PATH", path, TRUE);
+
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_BWRAP, workspace);
+    computer = clawt_host_computer_new("boxed", sandbox);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(ClawtExecResult) result = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *want = g_strdup_printf("%s%s\n", workspace,
+                                                 cases[i].under);
+
+        result = clawt_computer_exec(computer, argv, cases[i].asked, 30, NULL,
+                                     &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(clawt_exec_result_get_stdout(result), ==, want);
+    }
+
+    g_setenv("PATH", saved, TRUE);
+    clawt_test_remove_tree(base);
+}
+
+/*
  * Unbounded output is a real failure mode: `find /` produces a reply too
  * large to send and too large to reason about.  Truncation is reported, or
  * an agent treats a cut-short listing as complete.
@@ -7310,6 +7418,10 @@ main(int argc, char *argv[])
                     test_host_refuses_a_command_outside_the_boundary);
     g_test_add_func("/computer/host/cwd-outside",
                     test_host_refuses_a_working_directory_outside);
+    g_test_add_func("/computer/host/relative-copy",
+                    test_host_relative_copy_is_the_workspace);
+    g_test_add_func("/computer/host/bwrap-working-directory",
+                    test_bwrap_starts_in_the_working_directory);
     g_test_add_func("/computer/host/timeout", test_host_times_out_a_hanging_command);
     g_test_add_func("/computer/start-reconciles-first",
                     test_starting_a_computer_reconciles_it_first);

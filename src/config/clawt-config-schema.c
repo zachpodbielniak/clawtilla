@@ -5885,7 +5885,9 @@ static const ClawtSchemaEntry schema[] = {
   "Under bwrap a denied directory is covered with an empty tmpfs and a\n"
   "denied file with /dev/null, so the kernel enforces it rather than the\n"
   "argument scan; a path outside every bind needs nothing, since bwrap\n"
-  "starts from nothing.", "0.1.0" },
+  "starts from nothing. A path that does not exist yet is covered from the\n"
+  "next command after it does, or the next agent start for an agent under\n"
+  "runtime.confine: bwrap.", "0.1.0" },
 
 { "agents.computer.host.allow_network", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "true", NULL,

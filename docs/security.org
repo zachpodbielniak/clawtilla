@@ -1140,7 +1140,11 @@ the binds: an empty ~--tmpfs~ over a denied directory, ~/dev/null~ over a
 denied file.  They used to be emitted nowhere, so the mode with the
 strongest column in that table was the one where denials did nothing --
 and the identical config under ~allowlist~ refused the same path, which
-is what kept it hidden.
+is what kept it hidden.  A denial holds wherever a bind shows the
+denied path, at whatever name.  A denied path that does not exist when the
+box is built is not covered in that box: for ~clawtilla_computer_exec~ that
+is one command, and for ~runtime.confine: bwrap~ it is until the agent's
+next start, so make the path before starting the agent if it matters.
 
 If ~bwrap~ is requested and missing, the agent starts in ~SHADOW~ with
 the reason.  It never silently downgrades -- a confinement that quietly
