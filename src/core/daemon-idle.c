@@ -89,7 +89,11 @@ stop_idle_agents(ClawtDaemon *self, gint64 now)
                   "until a message arrives (agents.runtime.idle_stop_hours)",
                   id, hours);
 
-        if (!clawt_daemon_stop_agent(self, id, TRUE))
+        /*
+         * Its machine goes down off this loop.  A message that wakes it
+         * meanwhile is not lost: that start waits for the machine.
+         */
+        if (!clawt_daemon_stop_agent_then(self, id, NULL, NULL, NULL))
             continue;
 
         g_hash_table_add(self->idle_stopped, g_strdup(id));
@@ -163,9 +167,12 @@ on_wake(gpointer user_data)
 {
     Wake *wake = user_data;
 
-    /* Its machine is being rebuilt: this start is kept until it is there. */
-    if (!clawt_daemon_computer_check_not_rebuilding(wake->daemon,
-                                                    wake->agent_id, NULL)) {
+    /*
+     * Its machine is still going down from the idle stop, or is being
+     * rebuilt: this start is kept until that is over.
+     */
+    if (!clawt_daemon_machine_check_startable(wake->daemon, wake->agent_id,
+                                              NULL)) {
         clawt_daemon_start_agent_background(wake->daemon, wake->agent_id);
         return G_SOURCE_REMOVE;
     }

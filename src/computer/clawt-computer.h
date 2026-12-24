@@ -263,6 +263,8 @@ gboolean clawt_computer_ensure_started(ClawtComputer *self, GError **error);
  * @CLAWT_COMPUTER_LIFECYCLE_FIRST_USE: clawt_computer_ensure_started():
  *   bring up a machine that starts on first use, sharing a start already
  *   under way; nothing for one that started with its agent
+ * @CLAWT_COMPUTER_LIFECYCLE_TEARDOWN: clawt_computer_teardown(): destroy
+ *   the machine and what is in it
  *
  * Which verb clawt_computer_lifecycle_async() should run.
  */
@@ -270,13 +272,14 @@ typedef enum {
     CLAWT_COMPUTER_LIFECYCLE_START = 0,
     CLAWT_COMPUTER_LIFECYCLE_STOP,
     CLAWT_COMPUTER_LIFECYCLE_RESTART,
-    CLAWT_COMPUTER_LIFECYCLE_FIRST_USE
+    CLAWT_COMPUTER_LIFECYCLE_FIRST_USE,
+    CLAWT_COMPUTER_LIFECYCLE_TEARDOWN
 } ClawtComputerLifecycle;
 
 /**
  * clawt_computer_lifecycle_async:
  * @self: a #ClawtComputer
- * @op: which of the three to run
+ * @op: which verb to run
  * @context: (nullable): the context to answer on, or %NULL for the
  *   thread-default at the time of the call
  * @cancellable: (nullable): a #GCancellable

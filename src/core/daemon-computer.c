@@ -599,7 +599,7 @@ computer_build(ClawtDaemon       *self,
 typedef struct {
     ClawtDaemon            *daemon;
     gchar                  *agent_id;
-    gchar                  *owner;     /* the machine, in daemon->rebuilding */
+    gchar                  *owner;     /* the machine, in daemon->machines_busy */
     ClawtComputer          *built;
     gchar                  *note;      /* why nothing was torn down */
     ClawtDaemonRebuiltFunc  func;
@@ -621,9 +621,32 @@ rebuild_work_free(gpointer data)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(RebuildWork, rebuild_work_free)
 
-/* The name of the machine @agent_id is on, as its computer carries it. */
-static gchar *
-machine_owner(ClawtDaemon *self, const gchar *agent_id)
+/* ── A machine one thing at a time is done to (VENTURE #1014) ────── */
+
+typedef struct {
+    ClawtMachineWork   work;
+    void             (*run)(gpointer data);
+    gpointer           data;
+} MachineTurn;
+
+/* A machine somebody has, in daemon->machines_busy. */
+typedef struct {
+    ClawtMachineWork  work;
+    GQueue            waiting;   /* MachineTurn, in the order they came */
+} MachineBusy;
+
+static void
+machine_busy_free(gpointer data)
+{
+    MachineBusy *busy = data;
+
+    /* Each turn still here holds the daemon, so there is none by finalize. */
+    g_queue_clear_full(&busy->waiting, g_free);
+    g_free(busy);
+}
+
+gchar *
+clawt_daemon_machine_owner(ClawtDaemon *self, const gchar *agent_id)
 {
     const gchar *use = clawt_daemon_shared_computer_id(self, agent_id);
 
@@ -631,33 +654,163 @@ machine_owner(ClawtDaemon *self, const gchar *agent_id)
                        : g_strdup(agent_id);
 }
 
+static MachineBusy *
+machine_busy(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autofree gchar *owner = NULL;
+
+    if (self->machines_busy == NULL || agent_id == NULL)
+        return NULL;
+
+    owner = clawt_daemon_machine_owner(self, agent_id);
+    return g_hash_table_lookup(self->machines_busy, owner);
+}
+
+static const gchar *
+machine_work_text(ClawtMachineWork work)
+{
+    switch (work) {
+    case CLAWT_MACHINE_REBUILD:
+        return "rebuilt";
+    case CLAWT_MACHINE_START:
+        return "started";
+    case CLAWT_MACHINE_RESTART:
+        return "restarted";
+    case CLAWT_MACHINE_STOP:
+        return "stopped";
+    case CLAWT_MACHINE_TEARDOWN:
+        return "removed";
+    }
+
+    return "changed";
+}
+
+static gboolean
+machine_refuse(const gchar *agent_id, ClawtMachineWork work, GError **error)
+{
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                "%s's computer is being %s; try again once that has "
+                "finished", agent_id, machine_work_text(work));
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_machine_check_free(ClawtDaemon *self, const gchar *agent_id,
+                                GError **error)
+{
+    MachineBusy *busy;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    busy = machine_busy(self, agent_id);
+    return busy == NULL || machine_refuse(agent_id, busy->work, error);
+}
+
+gboolean
+clawt_daemon_machine_check_startable(ClawtDaemon *self,
+                                     const gchar *agent_id, GError **error)
+{
+    MachineBusy *busy;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* Not with a stop next in line: it would take the agent's machine. */
+    busy = machine_busy(self, agent_id);
+    return busy == NULL ||
+           (busy->work == CLAWT_MACHINE_START &&
+            g_queue_is_empty(&busy->waiting)) ||
+           machine_refuse(agent_id, busy->work, error);
+}
+
 gboolean
 clawt_daemon_computer_check_not_rebuilding(ClawtDaemon  *self,
                                            const gchar  *agent_id,
                                            GError      **error)
 {
-    g_autofree gchar *owner = NULL;
+    MachineBusy *busy;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-    if (self->rebuilding == NULL || agent_id == NULL)
-        return TRUE;
+    busy = machine_busy(self, agent_id);
+    return busy == NULL || busy->work != CLAWT_MACHINE_REBUILD ||
+           machine_refuse(agent_id, busy->work, error);
+}
 
-    owner = machine_owner(self, agent_id);
-    if (!g_hash_table_contains(self->rebuilding, owner))
-        return TRUE;
+void
+clawt_daemon_machine_take(ClawtDaemon *self, const gchar *owner,
+                          ClawtMachineWork work)
+{
+    MachineBusy *busy;
 
-    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
-                "%s's computer is being rebuilt; try again once that has "
-                "finished", agent_id);
-    return FALSE;
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(owner != NULL);
+
+    if (self->machines_busy == NULL)
+        self->machines_busy = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, machine_busy_free);
+    g_return_if_fail(!g_hash_table_contains(self->machines_busy, owner));
+
+    busy = g_new0(MachineBusy, 1);
+    busy->work = work;
+    g_queue_init(&busy->waiting);
+    g_hash_table_insert(self->machines_busy, g_strdup(owner), busy);
+}
+
+void
+clawt_daemon_machine_queue(ClawtDaemon *self, const gchar *owner,
+                           ClawtMachineWork work,
+                           void (*run)(gpointer data), gpointer data)
+{
+    MachineBusy *busy;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(owner != NULL && run != NULL);
+
+    busy = self->machines_busy != NULL
+        ? g_hash_table_lookup(self->machines_busy, owner) : NULL;
+
+    if (busy != NULL) {
+        MachineTurn *turn = g_new0(MachineTurn, 1);
+
+        turn->work = work;
+        turn->run = run;
+        turn->data = data;
+        g_queue_push_tail(&busy->waiting, turn);
+        return;
+    }
+
+    clawt_daemon_machine_take(self, owner, work);
+    run(data);
+}
+
+void
+clawt_daemon_machine_release(ClawtDaemon *self, const gchar *owner)
+{
+    MachineBusy *busy;
+    g_autofree MachineTurn *turn = NULL;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    busy = self->machines_busy != NULL
+        ? g_hash_table_lookup(self->machines_busy, owner) : NULL;
+    if (busy == NULL)
+        return;
+
+    turn = g_queue_pop_head(&busy->waiting);
+    if (turn == NULL) {
+        g_hash_table_remove(self->machines_busy, owner);
+        return;
+    }
+
+    busy->work = turn->work;
+    turn->run(turn->data);
 }
 
 /*
  * Everything a rebuild decides, on the daemon's context: the refusals,
  * the computer to build, and every agent on the machine letting go of the
  * one it held.  From here until rebuild_end() the machine is in
- * daemon->rebuilding, and nothing else may start, stop or rebuild it.
+ * daemon->machines_busy, and nothing else may start, stop or rebuild it.
  *
  * The operator's `computer.rebuild` and an approved
  * clawtilla_request_rebuild (daemon-rebuild.c) both come through here, so
@@ -698,7 +851,7 @@ rebuild_begin(ClawtDaemon  *self,
 
     /* Stopped by its state, with its machine still going up or down. */
     if (agent != NULL && clawt_daemon_agent_unsettled(self, agent_id, error))
-        return FALSE;
+        return NULL;
 
     if ((ClawtComputerType)clawt_agent_config_get_enum(
             agent_config, "computer.type") == CLAWT_COMPUTER_NONE) {
@@ -719,7 +872,7 @@ rebuild_begin(ClawtDaemon  *self,
         }
     }
 
-    if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id, error))
+    if (!clawt_daemon_machine_check_free(self, agent_id, error))
         return NULL;
 
     /*
@@ -773,12 +926,8 @@ rebuild_begin(ClawtDaemon  *self,
 
     work->daemon = g_object_ref(self);
     work->agent_id = g_strdup(agent_id);
-    work->owner = machine_owner(self, agent_id);
-
-    if (self->rebuilding == NULL)
-        self->rebuilding = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                 g_free, NULL);
-    g_hash_table_add(self->rebuilding, g_strdup(work->owner));
+    work->owner = clawt_daemon_machine_owner(self, agent_id);
+    clawt_daemon_machine_take(self, work->owner, CLAWT_MACHINE_REBUILD);
 
     return g_steal_pointer(&work);
 }
@@ -809,8 +958,7 @@ rebuild_end(RebuildWork *work, gboolean ok)
 {
     ClawtDaemon *self = work->daemon;
 
-    if (self->rebuilding != NULL)
-        g_hash_table_remove(self->rebuilding, work->owner);
+    clawt_daemon_machine_release(self, work->owner);
 
     if (ok)
         clawt_event_bus_emit(self->bus, "agent.changed", work->agent_id);
@@ -860,19 +1008,18 @@ rebuild_worker(GTask *task, gpointer source, gpointer data,
         g_task_return_error(task, error);
 }
 
-/* The starts that were kept because their machine was being rebuilt. */
-static void
-start_the_waiting(ClawtDaemon *self)
+void
+clawt_daemon_start_the_waiting(ClawtDaemon *self)
 {
     g_autofree gpointer *ids = NULL;
     guint n = 0;
     guint i;
 
-    if (!self->running || self->rebuild_waiting == NULL)
+    if (!self->running || self->starts_waiting == NULL)
         return;
 
     /* A copy of the names: each start takes its own out of the set. */
-    ids = g_hash_table_get_keys_as_array(self->rebuild_waiting, &n);
+    ids = g_hash_table_get_keys_as_array(self->starts_waiting, &n);
     for (i = 0; i < n; i++)
         ids[i] = g_strdup(ids[i]);
 
@@ -880,11 +1027,13 @@ start_the_waiting(ClawtDaemon *self)
         g_autofree gchar *id = ids[i];
         ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
 
-        if (agent != NULL &&
+        /* Not one somebody has started since: a restart does, itself. */
+        if (agent != NULL && !clawt_daemon_start_pending(self, id) &&
+            clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STARTING &&
             clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING)
             clawt_daemon_start_agent_background(self, id);
         else
-            g_hash_table_remove(self->rebuild_waiting, id);
+            g_hash_table_remove(self->starts_waiting, id);
     }
 }
 
@@ -908,7 +1057,7 @@ on_rebuild_ran(GObject *source, GAsyncResult *result, gpointer user_data)
      */
     self = g_steal_pointer(&work->daemon);
     work->func(self, work->agent_id, work->note, error, work->func_data);
-    start_the_waiting(self);
+    clawt_daemon_start_the_waiting(self);
 }
 
 gboolean
@@ -1154,8 +1303,7 @@ clawt_daemon_handle_computer(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id,
-                                                        &error))
+        if (!clawt_daemon_machine_check_free(self, agent_id, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         op = (g_strcmp0(kind, "computer.start") == 0)
@@ -1252,6 +1400,18 @@ clawt_daemon_handle_computer(
         job->computer = g_object_ref(computer);
         job->agent_id = g_strdup(agent_id);
         job->op = op;
+
+        /*
+         * The machine is this verb's until it is done: a rebuild begun
+         * meanwhile destroyed it under the start (VENTURE #1014).
+         */
+        job->owner = clawt_daemon_machine_owner(self, agent_id);
+        clawt_daemon_machine_take(self, job->owner,
+                                  op == CLAWT_COMPUTER_LIFECYCLE_START
+                                      ? CLAWT_MACHINE_START
+                                  : op == CLAWT_COMPUTER_LIFECYCLE_STOP
+                                      ? CLAWT_MACHINE_STOP
+                                      : CLAWT_MACHINE_RESTART);
         job->removes = clawt_daemon_computer_stop_removes(agent_config);
 
         clawt_computer_lifecycle_async(

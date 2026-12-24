@@ -400,6 +400,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-search.c \
 	$(SRCDIR)/core/daemon-policy.c \
 	$(SRCDIR)/core/daemon-idle.c \
+	$(SRCDIR)/core/daemon-teardown.c \
 	$(SRCDIR)/core/daemon-browser.c \
 	$(SRCDIR)/core/daemon-shared-computer.c \
 	$(SRCDIR)/core/daemon-activity.c \

@@ -974,6 +974,8 @@ container or VM down before removing it, forcing it if it is running.
 Off by default. The reply carries ~computer~ saying what happened, or
 omits it when there was nothing to remove.
 
+What ~remove_computer~ and ~remove_files~ will destroy is written under ~<state_dir>/teardowns/~ before the agent leaves the configuration, and the removal is refused when that fails.  A daemon that stops part way finishes it at its next start, which also tries again to remove a machine that ~computer~ says would not go: see [[file:maintenance.org][maintenance]], "A removal the daemon did not finish".
+
 Booleans in a payload may be sent as real JSON booleans or as the
 strings "true"/"false" -- both bundled clients build payloads from
 string pairs, and a flag sent as a string used to read as the default,

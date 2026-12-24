@@ -779,6 +779,7 @@ on_reaping_purged(gboolean ok, gboolean was_linked, const GError *error,
 {
     Reaping *reap = data;
 
+    clawt_daemon_teardown_files_done(reap->daemon, reap->agent_id);
     g_hash_table_remove(reap->daemon->removing, reap->agent_id);
 
     if (reap->done != NULL)
@@ -850,7 +851,7 @@ on_reaping_computer_down(ClawtDaemon *self, const GError *error,
 {
     Reaping *reap = data;
 
-    (void)self;
+    clawt_daemon_teardown_computer_done(self, reap->agent_id, error);
 
     /* podman's "no such container": never started, or already gone */
     if (error != NULL && strstr(error->message, "HTTP 404") == NULL)
@@ -920,6 +921,13 @@ ephemeral_reap(ClawtDaemon         *self,
     /* Off its config entry as well, while there is one. */
     computer = clawt_daemon_agent_own_computer(self, agent_id);
 
+    /* Before anything is undone, as in agent_remove() (VENTURE #1014). */
+    if (!clawt_daemon_teardown_record(self, agent, computer, purge != NULL,
+                                      error)) {
+        clawt_daemon_agent_purge_cancel(self, purge);
+        return FALSE;
+    }
+
     /*
      * A machine of its own is destroyed below, off this thread; a shared
      * one is only stopped, and only when nobody else is on it.
@@ -936,6 +944,7 @@ ephemeral_reap(ClawtDaemon         *self,
     clawt_config_remove_ephemeral_agent(self->config, agent_id);
     if (!clawt_daemon_ephemeral_save(self, error)) {
         clawt_daemon_agent_purge_cancel(self, purge);
+        clawt_daemon_teardown_forget(self, agent_id);
         return FALSE;
     }
     /* agent.removed: on_agent_removed_announce(), for every removal */
@@ -973,7 +982,7 @@ ephemeral_reap(ClawtDaemon         *self,
     }
 
     clawt_daemon_computer_down_then(
-        self, computer, reaping_destroys(computer),
+        self, agent_id, computer, reaping_destroys(computer),
         on_reaping_computer_down, reap, reaping_free);
 
     return TRUE;

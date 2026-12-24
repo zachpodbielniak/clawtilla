@@ -57,6 +57,43 @@ clawt_daemon_shared_users(ClawtDaemon *self, const gchar *computer_id,
     return out;
 }
 
+GPtrArray *
+clawt_daemon_shared_in_use(ClawtDaemon *self, const gchar *computer_id,
+                           const gchar *except)
+{
+    GPtrArray *users = clawt_daemon_shared_users(self, computer_id, FALSE,
+                                                 except);
+    guint i = 0;
+
+    while (i < users->len) {
+        const gchar *id = g_ptr_array_index(users, i);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
+        gboolean in_use = clawt_daemon_start_pending(self, id);
+
+        if (!in_use && agent != NULL) {
+            switch (clawt_agent_get_state(agent)) {
+            case CLAWT_AGENT_STATE_STARTING:
+            case CLAWT_AGENT_STATE_RUNNING:
+            case CLAWT_AGENT_STATE_DEGRADED:
+            case CLAWT_AGENT_STATE_STOPPING:
+                in_use = TRUE;
+                break;
+            case CLAWT_AGENT_STATE_STOPPED:
+            case CLAWT_AGENT_STATE_ERROR:
+            case CLAWT_AGENT_STATE_SHADOW:
+                break;
+            }
+        }
+
+        if (in_use)
+            i++;
+        else
+            g_ptr_array_remove_index(users, i);
+    }
+
+    return users;
+}
+
 gchar *
 clawt_daemon_shared_busy_refusal(ClawtDaemon *self, const gchar *agent_id,
                                  const gchar *what)
@@ -64,25 +101,36 @@ clawt_daemon_shared_busy_refusal(ClawtDaemon *self, const gchar *agent_id,
     const gchar *use = clawt_daemon_shared_computer_id(self, agent_id);
     g_autoptr(GPtrArray) running = NULL;
     g_autoptr(GString) names = NULL;
+    gboolean all_up = TRUE;
     guint i;
 
     if (use == NULL)
         return NULL;
 
-    running = clawt_daemon_shared_users(self, use, TRUE, agent_id);
+    /* One on its way up has the machine too, or is about to (#1014). */
+    running = clawt_daemon_shared_in_use(self, use, agent_id);
     if (running->len == 0)
         return NULL;
 
     names = g_string_new(NULL);
-    for (i = 0; i < running->len; i++)
-        g_string_append_printf(names, "%s%s", i == 0 ? "" : ", ",
-                               (const gchar *)g_ptr_array_index(running, i));
+    for (i = 0; i < running->len; i++) {
+        const gchar *id = g_ptr_array_index(running, i);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
+
+        g_string_append_printf(names, "%s%s", i == 0 ? "" : ", ", id);
+        if (agent == NULL ||
+            clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING)
+            all_up = FALSE;
+    }
 
     /* The names, twice: "stop it first" left the reader to work out who "it" was. */
-    return g_strdup_printf("'%s' is on the shared computer '%s', and %s %s still "
-                           "running on it; stop %s before you %s",
+    return g_strdup_printf("'%s' is on the shared computer '%s', and %s %s "
+                           "%s it; stop %s before you %s",
                            agent_id, use, names->str,
-                           running->len == 1 ? "is" : "are", names->str, what);
+                           running->len == 1 ? "is" : "are",
+                           all_up ? "still running on"
+                                  : "running or on the way up on",
+                           names->str, what);
 }
 
 /* Adds a mount unless the machine already has one at that path. */

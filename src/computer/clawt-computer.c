@@ -595,11 +595,19 @@ lifecycle_worker(GTask *task, gpointer source, gpointer data,
     case CLAWT_COMPUTER_LIFECYCLE_FIRST_USE:
         ok = clawt_computer_ensure_started(self, &local);
         break;
+    case CLAWT_COMPUTER_LIFECYCLE_TEARDOWN:
+        ok = clawt_computer_teardown(self, &local);
+        break;
     case CLAWT_COMPUTER_LIFECYCLE_RESTART:
     default:
         ok = clawt_computer_restart(self, &local);
         break;
     }
+
+    /* A backend that failed and did not say why: a task needs a reason. */
+    if (!ok && local == NULL)
+        g_set_error_literal(&local, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "no reason given");
 
     if (ok)
         g_task_return_boolean(task, TRUE);

@@ -43,7 +43,8 @@ typedef struct {
 	gchar *by;          /* who approved it, to start a sentence */
 
 	gboolean was_running;  /* start it again afterwards */
-	gboolean abandoned;    /* the daemon stopped while it was rebuilt */
+	gboolean stopping;     /* its machine is going down first */
+	gboolean abandoned;    /* the daemon stopped while it was under way */
 } RebuildJob;
 
 static void
@@ -309,6 +310,31 @@ tell_agent(
 			error != NULL ? error->message : "unknown");
 }
 
+/* The daemon stopped with @job under way: how far it had got. */
+static void
+tell_cut_short(
+	ClawtDaemon *self,
+	RebuildJob  *job
+){
+	g_autofree gchar *body = NULL;
+
+	if (job->stopping)
+		body = g_strdup_printf(
+			"[clawtilla] %s approved the rebuild you asked for, but the "
+			"daemon stopped while your computer was still going down, so "
+			"nothing was rebuilt. Ask again if it is still needed.",
+			job->by);
+	else
+		body = g_strdup_printf(
+			"[clawtilla] %s approved the rebuild you asked for, and the "
+			"daemon stopped while your computer was being rebuilt. It "
+			"may be fresh, gone or half-built: look before you rely on "
+			"anything in it, and tell your operator what you see.",
+			job->by);
+
+	tell_agent(self, job->agent_id, body);
+}
+
 /*
  * Step 3, once the machine is there or is not: told either way, and back
  * up if it was up.
@@ -351,7 +377,7 @@ finish_rebuild(
 	 */
 	tell_agent(self, job->agent_id, body);
 
-	if (job->was_running)
+	if (job->was_running && self->running)
 		clawt_daemon_start_agent_background(self, job->agent_id);
 }
 
@@ -377,6 +403,65 @@ on_rebuilt(
 }
 
 /*
+ * The agent and its machine are down: the rebuild, through the operator's
+ * own path.  Takes @user_data, the job.
+ */
+static void
+on_rebuild_stopped(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	gboolean     was_running,
+	gpointer     user_data
+){
+	RebuildJob *job = user_data;
+	g_autofree gchar *note = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)agent_id;
+
+	/* The daemon stopped meanwhile, and has said so to the agent. */
+	if (job->abandoned) {
+		rebuild_job_free(job);
+		return;
+	}
+
+	/* It is stopping now, and waited for the machine: nothing is begun. */
+	if (!self->running) {
+		tell_cut_short(self, job);
+		g_ptr_array_remove(self->rebuild_running, job);
+		rebuild_job_free(job);
+		return;
+	}
+
+	job->stopping = FALSE;
+	/* asked of the stop: a start on its way is running too, to whoever asked */
+	job->was_running = was_running;
+
+	/* Removed while its machine was going down. */
+	if (clawt_agent_manager_get(self->agents, job->agent_id) == NULL) {
+		g_message("rebuild %s: %s no longer exists", job->decision_id,
+			job->agent_id);
+		g_ptr_array_remove(self->rebuild_running, job);
+		rebuild_job_free(job);
+		return;
+	}
+
+	g_message("rebuild %s: rebuilding %s's computer", job->decision_id,
+		job->agent_id);
+
+	if (self->rebuild_func != NULL)
+		self->rebuild_func(self, job->agent_id, &note,
+		                   self->rebuild_func_data, &error);
+	else if (clawt_daemon_computer_rebuild_async(self, job->agent_id,
+			on_rebuilt, job, &error))
+		return;
+
+	g_ptr_array_remove(self->rebuild_running, job);
+	finish_rebuild(self, job, note, error);
+	rebuild_job_free(job);
+}
+
+/*
  * One approved rebuild, in the order the header gives.  Each step is
  * logged, because a rebuild that went wrong is reconstructed from the
  * log and the agent's notice, and both have to say where it stopped.
@@ -387,43 +472,26 @@ run_rebuild(
 	ClawtDaemon *self,
 	RebuildJob  *job
 ){
-	ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->agent_id);
-	g_autofree gchar *note = NULL;
-	g_autoptr(GError) error = NULL;
-
-	if (agent == NULL) {
+	if (clawt_agent_manager_get(self->agents, job->agent_id) == NULL) {
 		g_message("rebuild %s: %s no longer exists", job->decision_id,
 			job->agent_id);
 		rebuild_job_free(job);
 		return;
 	}
 
-	/* 1. Its turns end, unrerun, and it stops working on the machine. */
+	if (self->rebuild_running == NULL)
+		self->rebuild_running = g_ptr_array_new();
+	g_ptr_array_add(self->rebuild_running, job);
+	job->stopping = TRUE;
+
+	/*
+	 * Its turns end, unrerun, and it stops working on the machine, which
+	 * goes down off this loop (VENTURE #1014): on_rebuild_stopped().
+	 */
 	clawt_daemon_turns_abandon(self, job->agent_id,
 		"it was stopped so its computer could be rebuilt, as it asked");
-	/* asked of the stop: a start on its way is running too, to whoever asked */
-	job->was_running = clawt_daemon_stop_agent(self, job->agent_id, TRUE);
-
-	/* 2. The rebuild, through the operator's own path. */
-	g_message("rebuild %s: rebuilding %s's computer", job->decision_id,
-		job->agent_id);
-
-	if (self->rebuild_func != NULL) {
-		self->rebuild_func(self, job->agent_id, &note,
-		                   self->rebuild_func_data, &error);
-	} else {
-		if (self->rebuild_running == NULL)
-			self->rebuild_running = g_ptr_array_new();
-		g_ptr_array_add(self->rebuild_running, job);
-
-		if (clawt_daemon_computer_rebuild_async(self, job->agent_id,
-				on_rebuilt, job, &error))
-			return;
-		g_ptr_array_remove(self->rebuild_running, job);
-	}
-
-	finish_rebuild(self, job, note, error);
-	rebuild_job_free(job);
+	clawt_daemon_stop_agent_then(self, job->agent_id, on_rebuild_stopped,
+		job, NULL);
 }
 
 static gboolean
@@ -599,8 +667,8 @@ clawt_daemon_rebuild_teardown(
 		g_clear_pointer(&self->rebuild_pending, g_ptr_array_unref);
 	}
 
-	if (self->rebuild_waiting != NULL)
-		g_hash_table_remove_all(self->rebuild_waiting);
+	if (self->starts_waiting != NULL)
+		g_hash_table_remove_all(self->starts_waiting);
 
 	/*
 	 * And one on the worker goes on without us -- a create cannot be
@@ -612,15 +680,9 @@ clawt_daemon_rebuild_teardown(
 
 		for (i = 0; i < self->rebuild_running->len; i++) {
 			RebuildJob *job = g_ptr_array_index(self->rebuild_running, i);
-			g_autofree gchar *body = g_strdup_printf(
-				"[clawtilla] %s approved the rebuild you asked for, and the "
-				"daemon stopped while your computer was being rebuilt. It "
-				"may be fresh, gone or half-built: look before you rely on "
-				"anything in it, and tell your operator what you see.",
-				job->by);
 
 			job->abandoned = TRUE;
-			tell_agent(self, job->agent_id, body);
+			tell_cut_short(self, job);
 		}
 		g_clear_pointer(&self->rebuild_running, g_ptr_array_unref);
 	}
