@@ -18191,6 +18191,40 @@ test_a_reload_moves_what_is_kept_for_a_server(void)
     g_unsetenv("CLAWT_TEST_INBOX_TOKEN");
 }
 
+/*
+ * A rotation drops the secret kept from the last delivery.  It is kept
+ * under the trigger and its file, which a rotation does not change, so
+ * deliveries signed with the new one were refused for a minute (#1002).
+ */
+static void
+test_rotating_drops_the_kept_secret(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) rotated = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+
+    /* stands in for the entry a delivery leaves; only its key is read */
+    g_assert_null(fixture.daemon->trigger_secrets);
+    fixture.daemon->trigger_secrets = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(fixture.daemon->trigger_secrets, g_strdup("ci"),
+                        g_strdup("kept"));
+
+    rotated = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(rotated));
+    g_assert_false(g_hash_table_contains(fixture.daemon->trigger_secrets,
+                                         "ci"));
+
+    fixture_teardown(&fixture);
+}
+
 /* What a rotation that was not saved must leave as it was. */
 static void
 assert_not_rotated(Fixture *fixture, const gchar *path, const gchar *secret,
@@ -21671,6 +21705,8 @@ main(int argc, char *argv[])
                     test_a_failed_trigger_add_leaves_no_secret);
     g_test_add_func("/daemon/reload/moves-what-is-kept-for-a-server",
                     test_a_reload_moves_what_is_kept_for_a_server);
+    g_test_add_func("/daemon/trigger/rotate-drops-the-kept-secret",
+                    test_rotating_drops_the_kept_secret);
     g_test_add_func("/daemon/trigger/failed-rotate-changes-nothing",
                     test_a_failed_rotation_changes_nothing);
     g_test_add_func("/daemon/trigger/receipts-pruned-hourly",
