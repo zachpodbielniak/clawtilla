@@ -189,7 +189,15 @@ add_routine_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
             continue;
         }
 
-        clawt_web_add(form, clawt_web_field(leaf, leaf, value, entry->doc));
+        /*
+         * A new routine shows what a blank box would have meant, as the
+         * drop-downs and the numbers above do: `at` was left empty with
+         * its default only in the documentation under it.
+         */
+        clawt_web_add(form, clawt_web_field(
+            leaf, leaf,
+            (existing == NULL && value == NULL) ? entry->default_value : value,
+            entry->doc));
     }
 
     {

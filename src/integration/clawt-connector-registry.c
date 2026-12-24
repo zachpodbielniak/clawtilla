@@ -1060,7 +1060,8 @@ clawt_connector_registry_updated_since_for(gint64 fetched_at)
 
     at = g_date_time_new_from_unix_utc(fetched_at);
 
-    return g_date_time_format_iso8601(at);
+    /* A stamp that is no date asks for everything, as no stamp does. */
+    return (at != NULL) ? g_date_time_format_iso8601(at) : NULL;
 }
 
 gboolean

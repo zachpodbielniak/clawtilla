@@ -386,6 +386,11 @@ clawt_cron_next(ClawtCron *self, GDateTime *after)
 	/* Use UTC only as a calendar counter; actual firings use local time. */
 	zone = g_time_zone_new_local();
 	local_after = g_date_time_to_timezone(after, zone);
+
+	/* The calendar ends at year 9999, and a zone can push a time past it. */
+	if (local_after == NULL)
+		return NULL;
+
 	after_seconds = g_date_time_to_unix(after);
 	day = g_date_time_new_utc(g_date_time_get_year(local_after),
 		g_date_time_get_month(local_after),
@@ -461,31 +466,47 @@ clawt_cron_next(ClawtCron *self, GDateTime *after)
 static gboolean
 parse_at(const gchar *at, gint *out_hour, gint *out_minute, GError **error)
 {
+    const gchar *given;
     gchar *end = NULL;
     gint64 hour;
     gint64 minute;
 
-    /* An unset time means the top of the hour, which is what people mean. */
+    /*
+     * Blank is not set, and not set is the documented default.  It meant
+     * midnight here and 09:00 in the schema, so a form that posted an
+     * empty box scheduled a routine nine hours early (VENTURE #1023).
+     */
     if (at == NULL || *at == '\0') {
-        *out_hour = 0;
-        *out_minute = 0;
-        return TRUE;
+        const ClawtSchemaEntry *entry = clawt_config_schema_lookup(
+            "routines.at");
+
+        g_return_val_if_fail(entry != NULL && entry->default_value != NULL &&
+                             *entry->default_value != '\0', FALSE);
+        at = entry->default_value;
     }
 
+    given = at;
     hour = g_ascii_strtoll(at, &end, 10);
 
     if (end == at || *end != ':' || hour < 0 || hour > 23) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a time of day such as 09:00", at);
+                    "'%s' is not a time of day such as 09:00 or 21:30", given);
         return FALSE;
     }
 
     at = end + 1;
     minute = g_ascii_strtoll(at, &end, 10);
 
-    if (end == at || minute < 0 || minute > 59) {
+    /*
+     * Anything after the minutes is part of the time somebody meant:
+     * `9:30pm` was read as 09:30 and ran twelve hours early.
+     */
+    while (end != at && g_ascii_isspace(*end))
+        end++;
+
+    if (end == at || *end != '\0' || minute < 0 || minute > 59) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a time of day such as 09:00", at);
+                    "'%s' is not a time of day such as 09:00 or 21:30", given);
         return FALSE;
     }
 
@@ -493,6 +514,33 @@ parse_at(const gchar *at, gint *out_hour, gint *out_minute, GError **error)
     *out_minute = (gint)minute;
 
     return TRUE;
+}
+
+gchar *
+clawt_cron_leading_time(const gchar *at)
+{
+    const gchar *cursor = at;
+    g_autofree gchar *leading = NULL;
+    gint hour;
+    gint minute;
+
+    if (cursor == NULL)
+        return NULL;
+
+    while (*cursor != '\0' && *cursor != ':')
+        cursor++;
+
+    if (*cursor != ':')
+        return NULL;
+
+    cursor++;
+    while (g_ascii_isdigit(*cursor))
+        cursor++;
+
+    leading = g_strndup(at, (gsize)(cursor - at));
+
+    return parse_at(leading, &hour, &minute, NULL)
+        ? g_steal_pointer(&leading) : NULL;
 }
 
 gchar *

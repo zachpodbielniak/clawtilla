@@ -570,6 +570,7 @@ gather_routine(
 	guint jitter = clawt_routine_jitter_seconds(routine);
 	gint64 now_s = g_date_time_to_unix(now);
 	gint64 pending = 0;
+	gint64 interval;
 	g_autofree gchar *expression = NULL;
 	g_autoptr(GError) cron_error = NULL;
 	g_autoptr(ClawtCron) cron = NULL;
@@ -584,17 +585,32 @@ gather_routine(
 	if (schedule == NULL)
 		schedule = "manual";
 
-	expression = clawt_routine_get_cron(routine, &cron_error);
+	interval = clawt_routine_get_interval(routine);
 
-	if (expression != NULL)
-		cron = clawt_cron_parse(expression, &cron_error);
+	if (interval > 0) {
+		/*
+		 * Checked every so often, from its last check: no fixed times to
+		 * draw, and its schedule -- the default, nobody wrote one -- is not
+		 * what checks it.  What it did is still in the history below.
+		 */
+		schedule = "every";
+		add_routine_index(gather->unscheduled, CLAWT_CALENDAR_SOURCE_ROUTINE,
+		                  id, agent, title,
+		                  clawt_routine_get_boolean(routine, "enabled"), NULL,
+		                  NULL, jitter, 0, interval, NULL);
+	} else {
+		expression = clawt_routine_get_cron(routine, &cron_error);
 
-	add_routine_index(gather->routines, CLAWT_CALENDAR_SOURCE_ROUTINE, id,
-	                  agent, title,
-	                  clawt_routine_get_boolean(routine, "enabled"), schedule,
-	                  expression, jitter,
-	                  (cron != NULL) ? repeat_every(cron, from) : 0, 0,
-	                  (cron_error != NULL) ? cron_error->message : NULL);
+		if (expression != NULL)
+			cron = clawt_cron_parse(expression, &cron_error);
+
+		add_routine_index(gather->routines, CLAWT_CALENDAR_SOURCE_ROUTINE,
+		                  id, agent, title,
+		                  clawt_routine_get_boolean(routine, "enabled"),
+		                  schedule, expression, jitter,
+		                  (cron != NULL) ? repeat_every(cron, from) : 0, 0,
+		                  (cron_error != NULL) ? cron_error->message : NULL);
+	}
 
 	/* What the runner remembers, keyed by the time it was for. */
 	by_slot = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -1030,8 +1046,10 @@ group_label(
 
 	first_local = g_date_time_new_from_unix_local(first->at);
 	last_local = g_date_time_new_from_unix_local(last->at);
-	from_text = g_date_time_format(first_local, "%H:%M");
-	to_text = g_date_time_format(last_local, "%H:%M");
+	from_text = (first_local != NULL)
+		? g_date_time_format(first_local, "%H:%M") : g_strdup("?");
+	to_text = (last_local != NULL)
+		? g_date_time_format(last_local, "%H:%M") : g_strdup("?");
 
 	return g_strdup_printf("%s, %s-%s", how, from_text, to_text);
 }
@@ -1139,7 +1157,8 @@ local_day(
 ){
 	g_autoptr(GDateTime) local = g_date_time_new_from_unix_local(when);
 
-	return g_date_time_format(local, "%Y-%m-%d");
+	return (local != NULL) ? g_date_time_format(local, "%Y-%m-%d")
+	                       : g_strdup("");
 }
 
 /*
@@ -1246,9 +1265,22 @@ clawt_routine_calendar_occurrences(
 	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_ROUTINE_CALENDAR(self), NULL);
-	g_return_val_if_fail(from != NULL && to != NULL && now != NULL, NULL);
+	g_return_val_if_fail(now != NULL, NULL);
 
 	/* ── the window ── */
+
+	/*
+	 * An error and not a precondition: both come from date arithmetic on
+	 * what a client sent, which answers NULL past year 9999, and a caller
+	 * reads @error when this returns %NULL (VENTURE #1022).
+	 */
+	if (from == NULL || to == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the window ends past the last date there is, "
+		                    "9999-12-31");
+		return NULL;
+	}
+
 	span = g_date_time_difference(to, from) / G_USEC_PER_SEC;
 	max_days = limit_of(self, self->max_days, "daemon.calendar_max_days",
 	                    DEFAULT_MAX_DAYS);
@@ -1405,6 +1437,10 @@ clawt_routine_calendar_upcoming(
 		if (!clawt_routine_get_boolean(routine, "enabled") ||
 		    !agent_matches(self, clawt_routine_get_string(routine, "agent"),
 		                   agent, team))
+			continue;
+
+		/* checked by the interval: every minute is not a list of runs */
+		if (clawt_routine_get_interval(routine) > 0)
 			continue;
 
 		expression = clawt_routine_get_cron(routine, NULL);

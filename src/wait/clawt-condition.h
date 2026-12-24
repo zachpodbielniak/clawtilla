@@ -305,10 +305,32 @@ gboolean clawt_condition_validate(ClawtCondition  *self,
                                   GError         **error);
 
 /**
+ * CLAWT_CONDITION_DURATION_MAX:
+ *
+ * The longest duration clawt_condition_parse_duration() accepts, in
+ * seconds.  Far past anything meant, and small enough that the same
+ * length in microseconds, added to a time, still fits a #gint64.
+ */
+#define CLAWT_CONDITION_DURATION_MAX (G_GINT64_CONSTANT(1000000000000))
+
+/**
+ * CLAWT_ROUTINE_TICK_SLACK_US:
+ *
+ * How early, in microseconds, a routine tick may be and still count as
+ * the one an interval was waiting for.  The scheduler's timer is not
+ * exact: a tick a few milliseconds short of `every` or `cooldown` was
+ * told to wait, and the check slipped a whole tick.
+ */
+#define CLAWT_ROUTINE_TICK_SLACK_US (G_USEC_PER_SEC)
+
+/**
  * clawt_condition_parse_duration:
  * @text: `30`, `30s`, `5m`, `1h` or `2d`
  * @out_seconds: (out): the length in seconds
  * @error: (out) (optional): return location for a #GError
+ *
+ * At most %CLAWT_CONDITION_DURATION_MAX, so a caller may turn the answer
+ * into microseconds and add it to a time.
  *
  * Returns: %TRUE when @text is a duration
  */

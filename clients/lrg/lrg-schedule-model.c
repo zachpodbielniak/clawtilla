@@ -698,6 +698,7 @@ clawt_lrg_schedule_unscheduled(JsonNode *reply)
         JsonObject *one = json_array_get_object_element(list, i);
         ClawtLrgSchedRow *row;
         const gchar *problem;
+        gboolean ours;
         gint64 every;
 
         if (one == NULL)
@@ -711,7 +712,10 @@ clawt_lrg_schedule_unscheduled(JsonNode *reply)
 
         row->agent = g_strdup(clawt_ipc_payload_string(one, "agent"));
         row->routine = g_strdup(clawt_ipc_payload_string(one, "id"));
-        row->source_note = g_strdup("libreclaw cron");
+        ours = g_strcmp0(clawt_ipc_payload_string(one, "source"),
+                         CLAWT_CALENDAR_SOURCE_ROUTINE) == 0;
+        row->source_note = g_strdup(ours ? "checked by its interval"
+                                         : "libreclaw cron");
         row->status = g_strdup("unknown");
         row->status_label = g_strdup("not on the calendar");
         row->tone = g_strdup("dim");
@@ -722,8 +726,8 @@ clawt_lrg_schedule_unscheduled(JsonNode *reply)
         if (every > 0)
             row->tooltip = g_strdup_printf(
                 "Every %" G_GINT64_FORMAT
-                " seconds from when the agent started. Not a fixed time.",
-                every);
+                " seconds from %s. Not a fixed time.",
+                every, ours ? "its last check" : "when the agent started");
         else if (problem != NULL)
             row->tooltip = g_strdup(problem);
         else

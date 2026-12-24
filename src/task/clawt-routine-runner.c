@@ -1076,6 +1076,20 @@ clawt_routine_runner_next_run_after(ClawtRoutineRunner *self,
         return NULL;
 
     /*
+     * A conditional routine with an `every` is checked by that and never
+     * by its schedule, whose default would answer "daily at 09:00" for
+     * one checked each minute.  An `every` that cannot be read is never
+     * due at all.
+     */
+    if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                  "conditional") == 0) {
+        const gchar *every = clawt_routine_get_string(routine, "every");
+
+        if (every != NULL && *every != '\0')
+            return clawt_routine_runner_next_check(self, routine, after);
+    }
+
+    /*
      * NULL rather than `self`: this is the read path `routine.list`
      * calls, once per routine per refresh, and a client opening a page
      * is not an occasion to say anything to the log.  What the client

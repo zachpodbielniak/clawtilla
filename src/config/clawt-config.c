@@ -5229,6 +5229,41 @@ warn_about_triggers(ClawtConfig *self)
 }
 
 /*
+ * A routine that cannot do what it says, said once at load.  A warning:
+ * the file loads, and every other routine in it runs.  The daemon refuses
+ * the same thing where it is written (clawt_daemon_routine_save()).
+ */
+static void
+warn_about_routines(ClawtConfig *self)
+{
+    guint i;
+
+    for (i = 0; i < self->routines->len; i++) {
+        ClawtRoutine *routine = g_ptr_array_index(self->routines, i);
+        g_autofree gchar *read_as = NULL;
+        g_autoptr(GError) why = NULL;
+
+        if (!clawt_routine_check(routine, &why)) {
+            g_ptr_array_add(self->warnings, g_strdup(why->message));
+            continue;
+        }
+
+        /* `every` decides when a conditional one is checked, not these. */
+        if (clawt_routine_get_interval(routine) > 0 ||
+            clawt_routine_check_schedule(routine, &why))
+            continue;
+
+        read_as = clawt_routine_get_cron(routine, NULL);
+
+        /* one with no schedule at all has been said where it was read */
+        if (read_as != NULL)
+            g_ptr_array_add(self->warnings, g_strdup_printf(
+                "routine %s: %s; it runs as cron '%s'",
+                clawt_routine_get_id(routine), why->message, read_as));
+    }
+}
+
+/*
  * Container computers sharing a writable folder at different SELinux
  * levels: a warning, because the config is valid and the agents start --
  * they just cannot read each other's files in there.  Teams are compared
@@ -5378,6 +5413,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_about_socket_mounts(self);
     warn_about_refused_drafts(self);
     reload_routines(self);
+    warn_about_routines(self);
     reload_triggers(self);
     warn_about_triggers(self);
 
@@ -6322,131 +6358,165 @@ validate_routine_duration(const gchar *id, const gchar *key,
     return FALSE;
 }
 
+/*
+ * One routine, judged as a whole.  `config validate`, the load's warnings
+ * and the daemon's save all ask this, so a save cannot write a routine
+ * that the check would then call broken (VENTURE #1023).
+ */
+gboolean
+clawt_routine_check(ClawtRoutine *routine, GError **error)
+{
+    const gchar *id = clawt_routine_get_id(routine);
+    const gchar *kind = clawt_routine_get_string(routine, "kind");
+    const gchar *fire = clawt_routine_get_string(routine, "fire");
+    const gchar *every = NULL;
+    const gchar *cooldown = NULL;
+    gboolean conditional;
+
+    if (g_strcmp0(kind, "simple") != 0 &&
+        g_strcmp0(kind, "conditional") != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "routine %s: kind: must be simple or conditional",
+                    id);
+        return FALSE;
+    }
+
+    /* What its result is notified with (VENTURE #246). */
+    {
+        const gchar *notify = clawt_routine_get_string(routine,
+                                                       "notify_result");
+        gint value;
+
+        if (!clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY, notify,
+                                  &value)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: notify_result: must be full, "
+                        "summary or none", id);
+            return FALSE;
+        }
+    }
+
+    if (g_strcmp0(fire, "on_change") != 0 &&
+        g_strcmp0(fire, "while_true") != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "routine %s: fire: must be on_change or while_true",
+                    id);
+        return FALSE;
+    }
+
+    conditional = (g_strcmp0(kind, "conditional") == 0);
+
+    if (conditional && !clawt_routine_has_key(routine, "when")) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "routine %s: a conditional routine needs when", id);
+        return FALSE;
+    }
+
+    if (!conditional && clawt_routine_has_key(routine, "when")) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "routine %s: when belongs on a conditional routine",
+                    id);
+        return FALSE;
+    }
+
+    if (clawt_routine_has_key(routine, "every"))
+        every = clawt_routine_get_string(routine, "every");
+
+    if (clawt_routine_has_key(routine, "cooldown"))
+        cooldown = clawt_routine_get_string(routine, "cooldown");
+
+    if (!validate_routine_duration(id, "every", every, error) ||
+        !validate_routine_duration(id, "cooldown", cooldown, error))
+        return FALSE;
+
+    if (clawt_routine_get_int(routine, "max_runs_per_day") < 0 ||
+        clawt_routine_get_int(routine, "error_limit") < 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "routine %s: max_runs_per_day and error_limit "
+                    "must not be negative", id);
+        return FALSE;
+    }
+
+    if (clawt_routine_has_key(routine, "expires")) {
+        const gchar *expires = clawt_routine_get_string(routine,
+                                                        "expires");
+
+        /* Blank is not set, as the runner reads it. */
+        if (expires != NULL && *expires != '\0' &&
+            !clawt_condition_parse_date(expires, NULL, NULL, NULL, NULL)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: expires: must be YYYY-MM-DD", id);
+            return FALSE;
+        }
+    }
+
+    if (!conditional)
+        return TRUE;
+
+    {
+        g_autoptr(GError) local = NULL;
+        g_autoptr(ClawtCondition) tree = NULL;
+        g_autoptr(GError) cron_error = NULL;
+        g_autofree gchar *cron = NULL;
+
+        tree = clawt_condition_from_routine(routine, &local);
+
+        if (tree == NULL ||
+            !clawt_condition_validate(tree, "when", &local)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: %s", id,
+                        local != NULL ? local->message
+                                      : "when could not be read");
+            return FALSE;
+        }
+
+        if (every != NULL && *every != '\0')
+            return TRUE;
+
+        cron = clawt_routine_get_cron(routine, &cron_error);
+
+        if (cron == NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "routine %s: %s", id,
+                        cron_error != NULL
+                        ? cron_error->message
+                        : "needs every or a schedule");
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+/*
+ * The schedule exactly as it is written, which clawt_routine_get_cron()
+ * reads leniently for a file saved before this was refused.
+ */
+gboolean
+clawt_routine_check_schedule(ClawtRoutine *routine, GError **error)
+{
+    g_autoptr(GError) local = NULL;
+    g_autofree gchar *expression = clawt_cron_from_preset(
+        clawt_routine_get_string(routine, "schedule"),
+        clawt_routine_get_string(routine, "at"),
+        clawt_routine_get_string(routine, "weekday"),
+        clawt_routine_get_string(routine, "cron"), &local);
+
+    if (local == NULL)
+        return TRUE;
+
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+}
+
 static gboolean
 validate_conditional_routines(ClawtConfig *self, GError **error)
 {
     guint i;
 
-    for (i = 0; i < self->routines->len; i++) {
-        ClawtRoutine *routine = g_ptr_array_index(self->routines, i);
-        const gchar *id = clawt_routine_get_id(routine);
-        const gchar *kind = clawt_routine_get_string(routine, "kind");
-        const gchar *fire = clawt_routine_get_string(routine, "fire");
-        const gchar *every = NULL;
-        const gchar *cooldown = NULL;
-        gboolean conditional;
-
-        if (g_strcmp0(kind, "simple") != 0 &&
-            g_strcmp0(kind, "conditional") != 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                        "routine %s: kind: must be simple or conditional",
-                        id);
+    for (i = 0; i < self->routines->len; i++)
+        if (!clawt_routine_check(g_ptr_array_index(self->routines, i), error))
             return FALSE;
-        }
-
-        /* What its result is notified with (VENTURE #246). */
-        {
-            const gchar *notify = clawt_routine_get_string(routine,
-                                                           "notify_result");
-            gint value;
-
-            if (!clawt_enum_from_nick(CLAWT_TYPE_ROUTINE_NOTIFY, notify,
-                                      &value)) {
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                            "routine %s: notify_result: must be full, "
-                            "summary or none", id);
-                return FALSE;
-            }
-        }
-
-        if (g_strcmp0(fire, "on_change") != 0 &&
-            g_strcmp0(fire, "while_true") != 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                        "routine %s: fire: must be on_change or while_true",
-                        id);
-            return FALSE;
-        }
-
-        conditional = (g_strcmp0(kind, "conditional") == 0);
-
-        if (conditional && !clawt_routine_has_key(routine, "when")) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                        "routine %s: a conditional routine needs when", id);
-            return FALSE;
-        }
-
-        if (!conditional && clawt_routine_has_key(routine, "when")) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                        "routine %s: when belongs on a conditional routine",
-                        id);
-            return FALSE;
-        }
-
-        if (clawt_routine_has_key(routine, "every"))
-            every = clawt_routine_get_string(routine, "every");
-
-        if (clawt_routine_has_key(routine, "cooldown"))
-            cooldown = clawt_routine_get_string(routine, "cooldown");
-
-        if (!validate_routine_duration(id, "every", every, error) ||
-            !validate_routine_duration(id, "cooldown", cooldown, error))
-            return FALSE;
-
-        if (clawt_routine_get_int(routine, "max_runs_per_day") < 0 ||
-            clawt_routine_get_int(routine, "error_limit") < 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                        "routine %s: max_runs_per_day and error_limit "
-                        "must not be negative", id);
-            return FALSE;
-        }
-
-        if (clawt_routine_has_key(routine, "expires")) {
-            const gchar *expires = clawt_routine_get_string(routine,
-                                                            "expires");
-
-            if (!clawt_condition_parse_date(expires, NULL, NULL, NULL,
-                                            NULL)) {
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                            "routine %s: expires: must be YYYY-MM-DD", id);
-                return FALSE;
-            }
-        }
-
-        if (!conditional)
-            continue;
-
-        {
-            g_autoptr(GError) local = NULL;
-            g_autoptr(ClawtCondition) tree = NULL;
-            g_autoptr(GError) cron_error = NULL;
-            g_autofree gchar *cron = NULL;
-
-            tree = clawt_condition_from_routine(routine, &local);
-
-            if (tree == NULL ||
-                !clawt_condition_validate(tree, "when", &local)) {
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                            "routine %s: %s", id,
-                            local != NULL ? local->message
-                                          : "when could not be read");
-                return FALSE;
-            }
-
-            if (every != NULL && *every != '\0')
-                continue;
-
-            cron = clawt_routine_get_cron(routine, &cron_error);
-
-            if (cron == NULL) {
-                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                            "routine %s: %s", id,
-                            cron_error != NULL
-                            ? cron_error->message
-                            : "needs every or a schedule");
-                return FALSE;
-            }
-        }
-    }
 
     return TRUE;
 }
@@ -9820,6 +9890,7 @@ struct _ClawtRoutine {
     ClawtConfig *config;      /* unowned; the config outlives its routines */
     gchar       *id;
     YamlNode    *node;        /* the routine's mapping, unowned */
+    YamlNode    *own_node;    /* the same one, when this is a draft */
 };
 
 static ClawtRoutine *
@@ -9854,8 +9925,29 @@ clawt_routine_unref(ClawtRoutine *self)
     if (!g_atomic_int_dec_and_test(&self->ref_count))
         return;
 
+    g_clear_pointer(&self->own_node, yaml_node_unref);
     g_free(self->id);
     g_free(self);
+}
+
+/*
+ * A copy that is in no config: what an edit would make of the routine,
+ * to be judged before the edit is made.
+ */
+ClawtRoutine *
+clawt_routine_draft(ClawtRoutine *self)
+{
+    g_autoptr(JsonNode) fields = NULL;
+    ClawtRoutine *draft;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    fields = clawt_config_json_from_yaml(self->node);
+    draft = clawt_routine_new(self->config, self->id, NULL);
+    draft->own_node = clawt_config_yaml_from_json(fields);
+    draft->node = draft->own_node;
+
+    return draft;
 }
 
 G_DEFINE_BOXED_TYPE(ClawtRoutine, clawt_routine,
@@ -10198,16 +10290,62 @@ clawt_routine_set_json(ClawtRoutine *self, const gchar *key, JsonNode *value)
     return set_scalar(self->node, key, node, schema_key);
 }
 
+gint64
+clawt_routine_get_interval(ClawtRoutine *self)
+{
+    const gchar *every;
+    gint64 seconds = 0;
+
+    g_return_val_if_fail(self != NULL, 0);
+
+    /* A simple routine is woken by its schedule, whatever `every` says. */
+    if (g_strcmp0(clawt_routine_get_string(self, "kind"), "conditional") != 0)
+        return 0;
+
+    every = clawt_routine_get_string(self, "every");
+
+    if (every == NULL || *every == '\0' ||
+        !clawt_condition_parse_duration(every, &seconds, NULL))
+        return 0;
+
+    /* `every: 0` is every tick, which is an interval and not none. */
+    return MAX(seconds, 1);
+}
+
 gchar *
 clawt_routine_get_cron(ClawtRoutine *self, GError **error)
 {
+    const gchar *schedule;
+    const gchar *at;
+    g_autoptr(GError) local = NULL;
+    gchar *expression;
+
     g_return_val_if_fail(self != NULL, NULL);
 
-    return clawt_cron_from_preset(clawt_routine_get_string(self, "schedule"),
-                                  clawt_routine_get_string(self, "at"),
-                                  clawt_routine_get_string(self, "weekday"),
-                                  clawt_routine_get_string(self, "cron"),
-                                  error);
+    schedule = clawt_routine_get_string(self, "schedule");
+    at = clawt_routine_get_string(self, "at");
+    expression = clawt_cron_from_preset(
+        schedule, at, clawt_routine_get_string(self, "weekday"),
+        clawt_routine_get_string(self, "cron"), &local);
+
+    /*
+     * `at: 9:30pm` was saved while only its beginning was read, and has
+     * been running at 09:30.  It keeps doing that, with a warning at load,
+     * rather than stopping for good on an upgrade.
+     */
+    if (local != NULL) {
+        g_autofree gchar *leading = clawt_cron_leading_time(at);
+
+        if (leading != NULL && g_strcmp0(leading, at) != 0)
+            expression = clawt_cron_from_preset(
+                schedule, leading, clawt_routine_get_string(self, "weekday"),
+                clawt_routine_get_string(self, "cron"), NULL);
+
+        if (expression == NULL)
+            g_propagate_error(error, g_steal_pointer(&local));
+    }
+
+    return expression;
 }
 
 static void

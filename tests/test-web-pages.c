@@ -898,6 +898,28 @@ test_a_routine_saved_in_part_says_so(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * The new-routine form shows what a blank box would mean: `at` was empty,
+ * and saving it as it was drawn ran the routine at midnight.
+ */
+static void
+test_a_new_routine_shows_its_time(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	const gchar *at;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "routine.list", "{\"routines\":[]}");
+	page = get(&fixture, "/a/beta/routines");
+	at = strstr(page, "name=\"at\"");
+	g_assert_nonnull(at);
+	at = g_strstr_len(at, 400, "value=\"");
+	g_assert_nonnull(at);
+	g_assert_true(g_str_has_prefix(at, "value=\"09:00\""));
+	fixture_teardown(&fixture);
+}
+
 /* The sidebar names what the daemon refused the fleet with. */
 static void
 test_the_sidebar_says_why_it_is_empty(void)
@@ -1762,6 +1784,8 @@ main(int argc, char *argv[])
 	                test_an_unchanged_list_is_saved_as_it_was);
 	g_test_add_func("/web-pages/said/refused-action",
 	                test_a_refused_action_says_why);
+	g_test_add_func("/web-pages/new-routine-shows-its-time",
+	                test_a_new_routine_shows_its_time);
 	g_test_add_func("/web-pages/said/routine-in-part",
 	                test_a_routine_saved_in_part_says_so);
 	g_test_add_func("/web-pages/said/sidebar",

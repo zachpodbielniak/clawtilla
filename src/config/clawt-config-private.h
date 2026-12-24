@@ -29,4 +29,20 @@ G_BEGIN_DECLS
 gboolean clawt_config_list_add(YamlNode *root, const gchar *section, YamlNode *item,
                                GError **error);
 
+/*
+ * Whether @routine is one the daemon could run as it says, judged as a
+ * whole: `when` with `conditional`, durations, dates, limits, the tree.
+ * The error names the routine and the key.
+ */
+gboolean clawt_routine_check(ClawtRoutine *routine, GError **error);
+
+/*
+ * Whether its schedule, `at`, `weekday` and `cron` are ones
+ * clawt_cron_from_preset() takes exactly as they are written.
+ */
+gboolean clawt_routine_check_schedule(ClawtRoutine *routine, GError **error);
+
+/* A copy of @self that is in no config, for judging an edit before it is made. */
+ClawtRoutine *clawt_routine_draft(ClawtRoutine *self);
+
 G_END_DECLS

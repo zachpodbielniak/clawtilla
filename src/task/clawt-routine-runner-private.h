@@ -96,6 +96,14 @@ gint64 clawt_routine_runner_watched_since(ClawtRoutineRunner *self,
                                           const gchar        *routine_id,
                                           gint64              now_s);
 
+/*
+ * When a conditional routine with an `every` is next checked, no earlier
+ * than @after; NULL when it has no interval of its own.
+ */
+GDateTime *clawt_routine_runner_next_check(ClawtRoutineRunner *self,
+                                           ClawtRoutine       *routine,
+                                           GDateTime          *after);
+
 /* The schedule's start, with the fence text consumed and cleared. */
 const gchar *clawt_routine_runner_wake(ClawtRoutineRunner *self,
                                        ClawtRoutine       *routine,
