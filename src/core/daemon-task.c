@@ -3080,6 +3080,10 @@ clawt_daemon_handle_task(
         const gchar *to = clawt_ipc_payload_string(payload, "to");
         g_autoptr(GError) error = NULL;
 
+        if (!clawt_daemon_fields_typed(payload, "orchestration.incidents.",
+                                       &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         /*
          * Refused where it arrives rather than saved and read back as
          * the default: an unknown recipient would otherwise become

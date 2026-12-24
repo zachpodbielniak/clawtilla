@@ -1665,20 +1665,39 @@ gboolean clawt_agent_config_set_string_list(ClawtAgentConfig   *self,
                                             const gchar        *key,
                                             const gchar *const *values);
 /**
+ * clawt_agent_config_check_text:
+ * @key: a dotted path, relative to the agent
+ * @text: (nullable): the value as text
+ * @error: (out) (optional): why it was refused
+ *
+ * Whether clawt_agent_config_set_from_string() can write @text at @key:
+ * clawt_config_schema_check_text() for its row, and the range of a number
+ * that has one.  For a caller that wants to say why.
+ *
+ * Returns: %TRUE when it can be written
+ *
+ * Since: 0.104.0
+ */
+gboolean clawt_agent_config_check_text(const gchar  *key,
+                                       const gchar  *text,
+                                       GError      **error);
+/**
  * clawt_agent_config_set_from_string:
  * @self: an agent's configuration
  * @key: dotted path below the agent, e.g. `computer.host.allow_paths`
  * @value: (nullable): the value as text; comma-separated for a list key
  *
  * Writes @value as whatever the schema says @key is: a sequence for a
- * %CLAWT_SCHEMA_STRING_LIST key, a scalar for anything else.
+ * %CLAWT_SCHEMA_STRING_LIST key, a scalar for anything else.  A flag is
+ * written as `true` or `false` whichever word it was given with, and a
+ * value clawt_agent_config_check_text() refuses is not written.
  *
  * This is what a caller holding a setting as text wants.
  * clawt_agent_config_set_string() writes a scalar unconditionally, and a
  * list written as a scalar is read back as the schema default -- so the
  * value is accepted, saved, and then quietly not used.
  *
- * Returns: %TRUE on success
+ * Returns: %TRUE on success; %FALSE, with nothing written, otherwise
  */
 gboolean clawt_agent_config_set_from_string(ClawtAgentConfig *self,
                                             const gchar      *key,

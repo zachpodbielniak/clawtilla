@@ -1334,6 +1334,41 @@ saved_and_rendered(
 	return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
+/*
+ * Whether the agents a project's @key names are in the fleet.  One it
+ * already lists may stay whatever became of it.
+ */
+static gboolean
+project_names_known(
+	ClawtDaemon  *self,
+	const gchar  *project_id,
+	const gchar  *key,
+	const gchar  *value,
+	GError      **error
+){
+	g_autoptr(ClawtProjectSpec) spec = NULL;
+	g_auto(GStrv) wanted = NULL;
+
+	if (value == NULL || *value == '\0')
+		return TRUE;
+
+	if (project_id != NULL)
+		spec = clawt_config_get_project(self->config, project_id);
+
+	if (g_strcmp0(key, "review_by") == 0)
+		return (spec != NULL && g_strcmp0(spec->review_by, value) == 0) ||
+		       clawt_daemon_reviewer_known(self, value, NULL, error);
+
+	if (g_strcmp0(key, "agents") != 0)
+		return TRUE;
+
+	/* split as clawt_config_set_project_value() splits it */
+	wanted = g_strsplit_set(value, ", ", -1);
+
+	return clawt_daemon_agents_known(self, (const gchar *const *)wanted,
+		spec != NULL ? (const gchar *const *)spec->agents : NULL, error);
+}
+
 JsonNode *
 clawt_daemon_handle_project(
 	ClawtDaemon  *self,
@@ -1367,7 +1402,14 @@ clawt_daemon_handle_project(
 	}
 
 	if (g_strcmp0(kind, "project.create") == 0) {
+		const gchar *team = clawt_ipc_payload_string(payload, "agents");
+		const gchar *reviewer = clawt_ipc_payload_string(payload,
+		                                                 "review_by");
+
 		if (!clawt_daemon_text_ok(payload, &error) ||
+		    !project_names_known(self, NULL, "agents", team, &error) ||
+		    !project_names_known(self, NULL, "review_by", reviewer,
+		                         &error) ||
 		    !clawt_config_add_project(self->config, project_id, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
@@ -1382,13 +1424,14 @@ clawt_daemon_handle_project(
 			guint i;
 
 			for (i = 0; fields[i] != NULL; i++) {
-				const gchar *value = clawt_ipc_payload_string(payload,
-				                                              fields[i]);
+				g_autofree gchar *value = NULL;
 
-				if (value != NULL &&
-				    !clawt_config_set_project_value(self->config, project_id,
-				                                    fields[i], value,
-				                                    &error)) {
+				if (!clawt_daemon_payload_text(payload, fields[i], &value,
+				                               &error) ||
+				    (value != NULL &&
+				     !clawt_config_set_project_value(self->config,
+				                                     project_id, fields[i],
+				                                     value, &error))) {
 					clawt_config_remove_project(self->config, project_id);
 					return clawt_ipc_error_new(request, error->code,
 					                           error->message);
@@ -1409,17 +1452,21 @@ clawt_daemon_handle_project(
 
 	if (g_strcmp0(kind, "project.set") == 0) {
 		const gchar *key = clawt_ipc_payload_string(payload, "key");
+		g_autofree gchar *value = NULL;
 
 		if (project_id == NULL || key == NULL)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 			                           "project and key are both required");
 
-		if (!clawt_daemon_text_ok(payload, &error))
+		if (!clawt_daemon_text_ok(payload, &error) ||
+		    !clawt_daemon_payload_text(payload, "value", &value, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
-		if (!clawt_config_set_project_value(
-		        self->config, project_id, key,
-		        clawt_ipc_payload_string(payload, "value"), &error))
+		if (!project_names_known(self, project_id, key, value, &error))
+			return clawt_ipc_error_new(request, error->code, error->message);
+
+		if (!clawt_config_set_project_value(self->config, project_id, key,
+		                                    value, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
 		return saved_and_rendered(self, request, builder, project_id);

@@ -5273,6 +5273,9 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
             clawt_mount_set_scope(mount, CLAWT_SCOPE_SELECTED);
     }
 
+    if (!clawt_daemon_fields_typed(payload, "agents.computer.mounts.", error))
+        return NULL;
+
     clawt_mount_set_create(
         mount, clawt_ipc_payload_boolean(payload, "create", FALSE));
     clawt_mount_set_required(
@@ -12478,6 +12481,170 @@ clawt_daemon_text_ok(JsonObject *payload, GError **error)
     return TRUE;
 }
 
+gboolean
+clawt_daemon_payload_text(JsonObject   *payload,
+                          const gchar  *member,
+                          gchar       **out,
+                          GError      **error)
+{
+    JsonNode *node = (payload != NULL)
+        ? json_object_get_member(payload, member) : NULL;
+
+    *out = NULL;
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return TRUE;
+
+    if (JSON_NODE_HOLDS_VALUE(node)) {
+        GType type = json_node_get_value_type(node);
+
+        if (type == G_TYPE_STRING)
+            *out = g_strdup(json_node_get_string(node));
+        else if (type == G_TYPE_BOOLEAN)
+            *out = g_strdup(json_node_get_boolean(node) ? "true" : "false");
+        else if (type == G_TYPE_INT64)
+            *out = g_strdup_printf("%" G_GINT64_FORMAT,
+                                   json_node_get_int(node));
+        else if (type == G_TYPE_DOUBLE) {
+            gchar text[G_ASCII_DTOSTR_BUF_SIZE];
+
+            *out = g_strdup(g_ascii_dtostr(text, sizeof text,
+                                           json_node_get_double(node)));
+        }
+
+        if (*out != NULL)
+            return TRUE;
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "%s is text, a number or true or false, not a list or an "
+                "object", member);
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_agent_known(ClawtDaemon  *self,
+                         const gchar  *id,
+                         GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (id == NULL || *id == '\0') {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "say which agent");
+        return FALSE;
+    }
+
+    if ((self->config != NULL &&
+         clawt_config_get_agent(self->config, id) != NULL) ||
+        (self->agents != NULL &&
+         clawt_agent_manager_get(self->agents, id) != NULL))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                "there is no agent called '%s'", id);
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_agents_known(ClawtDaemon         *self,
+                          const gchar *const  *wanted,
+                          const gchar *const  *already,
+                          GError             **error)
+{
+    gsize i;
+
+    for (i = 0; wanted != NULL && wanted[i] != NULL; i++) {
+        if (*wanted[i] == '\0' ||
+            (already != NULL && g_strv_contains(already, wanted[i])))
+            continue;
+
+        if (!clawt_daemon_agent_known(self, wanted[i], error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_daemon_reviewer_known(ClawtDaemon  *self,
+                            const gchar  *spec,
+                            const gchar  *assignee,
+                            GError      **error)
+{
+    g_autoptr(GError) why = NULL;
+    g_autofree gchar *who = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* the resolver a task asks, so what is saved is what will work */
+    who = clawt_task_resolve_reviewer(self->config, spec, NULL, assignee,
+                                      &why);
+    if (why == NULL)
+        return TRUE;
+
+    g_propagate_error(error, g_steal_pointer(&why));
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_field_cleared(JsonObject *payload, const gchar *member)
+{
+    JsonNode *node = (payload != NULL)
+        ? json_object_get_member(payload, member) : NULL;
+
+    if (node == NULL)
+        return FALSE;
+
+    return JSON_NODE_HOLDS_NULL(node) ||
+           (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING &&
+            *json_node_get_string(node) == '\0');
+}
+
+gboolean
+clawt_daemon_fields_typed(JsonObject   *payload,
+                          const gchar  *section,
+                          GError      **error)
+{
+    g_autoptr(GList) members = NULL;
+    GList *l;
+
+    if (payload == NULL)
+        return TRUE;
+
+    members = json_object_get_members(payload);
+
+    for (l = members; l != NULL; l = l->next) {
+        g_autofree gchar *member = g_strdup(l->data);
+        g_autofree gchar *key = g_strconcat(section, member, NULL);
+        g_autofree gchar *text = NULL;
+        gboolean on = FALSE;
+        const ClawtSchemaEntry *entry = clawt_config_schema_lookup(key);
+
+        if (entry == NULL || (entry->type != CLAWT_SCHEMA_BOOLEAN &&
+                              entry->type != CLAWT_SCHEMA_INT))
+            continue;
+
+        if (!clawt_daemon_payload_text(payload, member, &text, error) ||
+            !clawt_config_schema_check_text(entry, member, text, error))
+            return FALSE;
+
+        /*
+         * 1 and 0 sent as numbers are the words they are as text.  Made a
+         * flag here, where it is judged: the reader the handlers use takes
+         * no number for one, and would apply its fallback instead.
+         */
+        if (entry->type == CLAWT_SCHEMA_BOOLEAN &&
+            json_node_get_value_type(json_object_get_member(payload,
+                                                            member)) ==
+                G_TYPE_INT64 && clawt_boolean_from_text(text, &on))
+            json_object_set_boolean_member(payload, member, on);
+    }
+
+    return TRUE;
+}
+
 /*
  * Creating an agent, once.
  *
@@ -12514,7 +12681,8 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
     if (fields != NULL) {
         g_hash_table_iter_init(&iter, fields);
         while (g_hash_table_iter_next(&iter, &key, &value))
-            if (!clawt_daemon_value_ok(key, value, error))
+            if (!clawt_daemon_value_ok(key, value, error) ||
+                !clawt_agent_config_check_text(key, value, error))
                 goto refused;
     }
     if (clawt_daemon_id_refusal(self, agent_id, error))
@@ -16598,8 +16766,23 @@ add_integration_values(JsonBuilder            *builder,
             break;
 
         default: {
-            const gchar *value =
-                clawt_integration_config_get_string(instance, agent_id, leaf);
+            const gchar *value;
+
+            /*
+             * Written, as the kinds above ask: the schema has one default
+             * for a key several types share, and `backend`'s is notify's
+             * `desktop`.  A Matrix integration made before 0.94.0 was
+             * reported with it, no choice of the form's matched, and the
+             * next save of the unchanged form wrote whichever one the
+             * client had fallen back to.  A client that needs the value a
+             * missing one stands for asks its own type's field
+             * (clawt_integration_field_default()).
+             */
+            if (!clawt_integration_config_has_key(instance, agent_id, leaf))
+                break;
+
+            value = clawt_integration_config_get_string(instance, agent_id,
+                                                        leaf);
 
             if (value == NULL)
                 break;
@@ -16809,6 +16992,9 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
     gsize n_entries = 0;
     gsize i;
 
+    if (!clawt_daemon_fields_typed(payload, "integrations.", error))
+        return FALSE;
+
     entries = clawt_config_schema_get(&n_entries);
 
     for (i = 0; i < n_entries; i++) {
@@ -16869,9 +17055,13 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         }
 
         case CLAWT_SCHEMA_BOOLEAN:
-            clawt_integration_config_set_boolean(
-                instance, agent_id, leaf,
-                clawt_ipc_payload_boolean(payload, leaf, TRUE));
+            if (clawt_daemon_field_cleared(payload, leaf))
+                clawt_integration_config_set_string(instance, agent_id, leaf,
+                                                    NULL);
+            else
+                clawt_integration_config_set_boolean(
+                    instance, agent_id, leaf,
+                    clawt_ipc_payload_boolean(payload, leaf, TRUE));
             break;
 
         case CLAWT_SCHEMA_STRING_LIST: {

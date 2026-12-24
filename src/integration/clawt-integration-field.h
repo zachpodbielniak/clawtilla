@@ -143,7 +143,10 @@ gboolean clawt_integration_field_applies(const ClawtIntegrationField *field,
  *
  * The value a field has when nothing has been chosen.
  *
- * The first of @choices, for a choice; %NULL otherwise.  Wanted because
+ * For a choice, the schema's default for `integrations.<key>` when it is
+ * one of @choices, else the first of them; %NULL otherwise.  `integration.list`
+ * reports only what is written, so an editor shows this for a key that is
+ * absent, and saving it unchanged keeps what the daemon was reading.  Wanted because
  * a client resolving `when_key` has to resolve it the same way the
  * daemon will, and "unset" is not a value either of them uses.
  *

@@ -533,24 +533,6 @@ clawt_fed_grant_get(
     return NULL;
 }
 
-static gboolean
-parse_bool(
-    const gchar *value,
-    gboolean    *out
-){
-    if (g_ascii_strcasecmp(value, "true") == 0 || g_ascii_strcasecmp(value, "yes") == 0
-        || g_ascii_strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
-        *out = TRUE;
-        return TRUE;
-    }
-    if (g_ascii_strcasecmp(value, "false") == 0 || g_ascii_strcasecmp(value, "no") == 0
-        || g_ascii_strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0) {
-        *out = FALSE;
-        return TRUE;
-    }
-    return FALSE;
-}
-
 static gchar *
 enum_choices(
     GType type
@@ -595,7 +577,7 @@ clawt_fed_grant_set(
     switch (clawt_fed_grant_field_kind((guint)n)) {
     case CLAWT_FED_FIELD_BOOL: {
         gboolean b;
-        if (!parse_bool(value, &b)) {
+        if (!clawt_boolean_from_text(value, &b)) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                         "%s is true or false, not \"%s\"", name, value);
             return FALSE;

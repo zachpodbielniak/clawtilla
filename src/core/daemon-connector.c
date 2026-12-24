@@ -1568,6 +1568,21 @@ clawt_daemon_handle_connector(
         gboolean changed = FALSE;
         gsize k;
 
+        /* `abc` read as 0, which for each of these means "off". */
+        if (!clawt_daemon_fields_typed(payload, "connectors.", &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        for (k = 0; keys[k] != NULL; k++) {
+            if (clawt_daemon_field_cleared(payload, keys[k])) {
+                g_autofree gchar *message = g_strdup_printf(
+                    "%s takes a whole number; 0 turns it off", keys[k]);
+
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
+            }
+        }
+
         /*
          * Both checked before either is written, so a refused value
          * leaves the other where it was rather than half an edit saved.

@@ -702,7 +702,7 @@ stdout_matches: "^HIT"' \
     --instructions 'The price-watch script reported a hit. Read the output below, say which target was reached and at what price, and propose the order.'
 #+end_src
 
-~script_file~ runs a file in hornbill's workspace on hornbill's own computer; use =kind: command= with an argv for a program that is already installed. =on_change= wakes on the edge, so the target staying hit for a week is one wake and not six hundred and seventy-two. Conditional beats simple here because a simple every-15-minutes routine is ninety-six model turns a day to read the word "nothing".
+~script_file~ runs a file in hornbill's workspace on hornbill's own computer; use =kind: command= for a program that is already installed: =command= is one line of text, a program and its arguments, run without a shell -- a list is refused, and so is a bare pipe (write =bash -c "..."= for one). =on_change= wakes on the edge, so the target staying hit for a week is one wake and not six hundred and seventy-two. Conditional beats simple here because a simple every-15-minutes routine is ninety-six model turns a day to read the word "nothing".
 
 **** A watchlist gained a row (hornbill)
 
@@ -858,7 +858,7 @@ count_op: gt' \
 #+begin_src yaml
 when:
   kind: command
-  command: ["bash", "-c", "find /data/notes/00_inbox -maxdepth 1 -type f | wc -l"]
+  command: 'bash -c "find /data/notes/00_inbox -maxdepth 1 -type f | wc -l"'
   stdout_matches: "^([6-9]|[1-9][0-9]+)$"
 #+end_src
 

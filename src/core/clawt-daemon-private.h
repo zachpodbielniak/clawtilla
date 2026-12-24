@@ -4255,6 +4255,59 @@ gboolean clawt_daemon_value_ok(const gchar *key, const gchar *value,
                                GError **error);
 
 /*
+ * @member of @payload as the text a setting is written from: a string as
+ * it is, a JSON true, false or number as it is spelled.  %NULL in @out for
+ * one that is absent or null.  A list or an object is refused.  Read as a
+ * string only, `"value": true` was "no value", which clears the setting.
+ */
+gboolean clawt_daemon_payload_text(JsonObject   *payload,
+                                   const gchar  *member,
+                                   gchar       **out,
+                                   GError      **error);
+
+/*
+ * Whether every member of @payload that is a flag or a number under
+ * @section of the schema ("routines.") holds one; null and the empty
+ * string mean "not set" and pass.  Asked before a handler applies
+ * anything: the payload readers answer with a fallback for a value they
+ * cannot read, so a typo was applied as that fallback.  A flag sent as
+ * the number 1 or 0 is made the boolean it stands for in @payload.
+ */
+gboolean clawt_daemon_fields_typed(JsonObject   *payload,
+                                   const gchar  *section,
+                                   GError      **error);
+
+/*
+ * Whether @id is an agent this fleet has; CLAWT_ERROR_NOT_FOUND naming it
+ * otherwise.  For a request that would do nothing for an unknown one: "ok"
+ * to `agent stop typo` told its caller the agent they meant had stopped.
+ */
+gboolean clawt_daemon_agent_known(ClawtDaemon  *self,
+                                  const gchar  *id,
+                                  GError      **error);
+
+/*
+ * The same for each of @wanted.  One that is in @already passes whatever
+ * became of it, or a list holding a removed agent could not be edited.
+ */
+gboolean clawt_daemon_agents_known(ClawtDaemon         *self,
+                                   const gchar *const  *wanted,
+                                   const gchar *const  *already,
+                                   GError             **error);
+
+/*
+ * Whether @spec says who reviews work: `lead`, `delegator`, `operator`,
+ * `none`, nothing, or an agent this fleet has.
+ */
+gboolean clawt_daemon_reviewer_known(ClawtDaemon  *self,
+                                     const gchar  *spec,
+                                     const gchar  *assignee,
+                                     GError      **error);
+
+/* Whether @member is in @payload as null or the empty string. */
+gboolean clawt_daemon_field_cleared(JsonObject *payload, const gchar *member);
+
+/*
  * Sends @message for a sender with nobody left to be told of a refusal: a
  * turn's closing text, words typed at a busy agent, a post from another
  * fleet.  As clawt_mailbox_router_send(), except that a message refused

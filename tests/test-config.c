@@ -495,6 +495,80 @@ test_scratch_agent(void)
     g_assert_false(clawt_config_remove_scratch_agent(config, "skilltest-1"));
 }
 
+/*
+ * A copy made for a skill test never works in the copied agent's own
+ * container (VENTURE #1020): the name does not come with it, and what it
+ * makes instead goes when it stops.  Everything else about the machine is
+ * copied, and one on a shared machine stays on that.
+ */
+static void
+test_a_scratch_agent_has_its_own_container(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "computers:\n"
+        "  - id: alpha\n    type: container\n"
+        "agents:\n"
+        "  - id: boxed\n"
+        "    computer:\n"
+        "      type: container\n"
+        "      container:\n"
+        "        name: my-workbench\n"
+        "        image: registry.example/tools:1\n"
+        "        keep: true\n"
+        "  - id: crated\n"
+        "    computer:\n"
+        "      type: distrobox\n"
+        "      distrobox:\n"
+        "        name: my-crate\n"
+        "  - id: sharer\n"
+        "    computer:\n"
+        "      use: alpha\n",
+        &error);
+    ClawtAgentConfig *copy;
+
+    g_assert_no_error(error);
+
+    copy = clawt_config_add_scratch_agent(config, "skilltest-1", "boxed",
+                                          "s", "/tmp/nowhere", &error);
+    g_assert_no_error(error);
+    g_assert_null(clawt_agent_config_get_string(copy,
+                                                "computer.container.name"));
+    g_assert_cmpstr(clawt_agent_config_get_string(copy,
+                                                  "computer.container.image"),
+                    ==, "registry.example/tools:1");
+    g_assert_false(clawt_agent_config_get_boolean(copy,
+                                                  "computer.container.keep"));
+
+    copy = clawt_config_add_scratch_agent(config, "skilltest-2", "crated",
+                                          "s", "/tmp/nowhere", &error);
+    g_assert_no_error(error);
+    g_assert_null(clawt_agent_config_get_string(copy,
+                                                "computer.distrobox.name"));
+    g_assert_false(clawt_agent_config_get_boolean(copy,
+                                                  "computer.distrobox.keep"));
+
+    copy = clawt_config_add_scratch_agent(config, "skilltest-3", "sharer",
+                                          "s", "/tmp/nowhere", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(clawt_agent_config_get_string(copy, "computer.use"), ==,
+                    "alpha");
+
+    /* A helper's, too; its container is its own and may be kept. */
+    copy = clawt_config_add_ephemeral_agent(config, "helper", "crated",
+                                            &error);
+    g_assert_no_error(error);
+    g_assert_null(clawt_agent_config_get_string(copy,
+                                                "computer.distrobox.name"));
+
+    /* And the agents themselves are as they were. */
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "boxed"),
+                        "computer.container.name"), ==, "my-workbench");
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(config, "boxed"), "computer.container.keep"));
+}
+
 static void
 test_add_and_remove_agent(void)
 {
@@ -4220,6 +4294,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/agents/list", test_agent_list_and_lookup);
     g_test_add_func("/config/agents/add-remove", test_add_and_remove_agent);
     g_test_add_func("/config/agents/scratch", test_scratch_agent);
+    g_test_add_func("/config/scratch-agent-container",
+                    test_a_scratch_agent_has_its_own_container);
     g_test_add_func("/config/agents/duplicate-id",
                     test_duplicate_agent_id_is_refused);
     g_test_add_func("/config/agents/invalid-ids",

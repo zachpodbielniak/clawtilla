@@ -225,7 +225,8 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
-    if (!clawt_daemon_text_ok(payload, error))
+    if (!clawt_daemon_text_ok(payload, error) ||
+        !clawt_daemon_fields_typed(payload, "routines.", error))
         return FALSE;
 
     /*
@@ -347,6 +348,14 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         if (strchr(leaf, '.') != NULL || g_strcmp0(leaf, "id") == 0 ||
             !json_object_has_member(payload, leaf))
             continue;
+
+        /* Not set: the key goes, and its default is what is read again. */
+        if ((entries[i].type == CLAWT_SCHEMA_BOOLEAN ||
+             entries[i].type == CLAWT_SCHEMA_INT) &&
+            clawt_daemon_field_cleared(payload, leaf)) {
+            clawt_routine_set_string(routine, leaf, NULL);
+            continue;
+        }
 
         switch (entries[i].type) {
         case CLAWT_SCHEMA_BOOLEAN:
@@ -1247,6 +1256,18 @@ clawt_daemon_handle_routine(
         if (history == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "the check history could not be read");
+
+        /*
+         * "No checks yet" is about a routine there is.  One removed since
+         * keeps its history until it is pruned, and that is still shown.
+         */
+        if (clawt_config_get_routine(self->config, id) == NULL &&
+            json_array_get_length(json_object_get_array_member(
+                json_node_get_object(history), "checks")) == 0) {
+            json_node_unref(history);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "there is no routine called that");
+        }
 
         return clawt_ipc_response_new(request, history);
     }

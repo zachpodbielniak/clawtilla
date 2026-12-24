@@ -22,6 +22,7 @@
 
 #include "clawt-integration-field.h"
 #include "clawt-error.h"
+#include "clawt-util.h"
 #include "config/clawt-config-schema.h"
 
 #include <string.h>
@@ -868,10 +869,29 @@ clawt_integration_field_applies(const ClawtIntegrationField *field,
 const gchar *
 clawt_integration_field_default(const ClawtIntegrationField *field)
 {
+    g_autofree gchar *key = NULL;
+    const ClawtSchemaEntry *entry;
+    gsize i;
+
     g_return_val_if_fail(field != NULL, NULL);
 
     if (field->kind != CLAWT_FIELD_CHOICE || field->choices == NULL)
         return NULL;
+
+    /*
+     * What the daemon reads for an unwritten key, which need not be the
+     * first shown: a notifier's `priority` is `normal` and the list runs
+     * from `low`.  `backend` is one key with two types' values and its
+     * schema default is notify's, so for Matrix it is no choice and the
+     * first stands.
+     */
+    key = g_strdup_printf("integrations.%s", field->key);
+    entry = clawt_config_schema_lookup(key);
+
+    for (i = 0; entry != NULL && field->choices[i] != NULL; i++) {
+        if (g_strcmp0(field->choices[i], entry->default_value) == 0)
+            return field->choices[i];
+    }
 
     return field->choices[0];
 }
@@ -881,6 +901,7 @@ clawt_integration_field_flag_default(const ClawtIntegrationField *field)
 {
     g_autofree gchar *key = NULL;
     const ClawtSchemaEntry *entry;
+    gboolean on = FALSE;
 
     g_return_val_if_fail(field != NULL, FALSE);
 
@@ -888,11 +909,8 @@ clawt_integration_field_flag_default(const ClawtIntegrationField *field)
     key = g_strdup_printf("integrations.%s", field->key);
     entry = clawt_config_schema_lookup(key);
 
-    return entry != NULL && entry->default_value != NULL &&
-           (g_ascii_strcasecmp(entry->default_value, "true") == 0 ||
-            g_ascii_strcasecmp(entry->default_value, "yes") == 0 ||
-            g_ascii_strcasecmp(entry->default_value, "on") == 0 ||
-            g_strcmp0(entry->default_value, "1") == 0);
+    return entry != NULL &&
+           clawt_boolean_from_text(entry->default_value, &on) && on;
 }
 
 const gchar *

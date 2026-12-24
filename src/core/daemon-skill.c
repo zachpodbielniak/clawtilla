@@ -454,6 +454,19 @@ clawt_daemon_handle_skill(
         if (name == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
+        /*
+         * Assigning one the library does not have gives nobody anything.
+         * Taking one off is how a list naming a removed skill is mended.
+         */
+        if (add && (self->skills == NULL ||
+                    clawt_skill_library_lookup(self->skills, name) == NULL)) {
+            g_autofree gchar *message = g_strdup_printf(
+                "there is no skill called '%s' in the library", name);
+
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       message);
+        }
+
         if ((agent_id != NULL) + (team_id != NULL) + (fleet ? 1 : 0) != 1)
             return clawt_ipc_error_new(
                 request, CLAWT_ERROR_INVALID_ARGUMENT,

@@ -11,6 +11,12 @@
  *
  *   - free text with a control character or a line separator in it, from a
  *     client or an agent's tool, is refused before anything is written;
+ *   - text that is not a number, or not true or false, is refused for a
+ *     setting that is one, at every door, and one list of words says what
+ *     true and false are;
+ *   - a name the fleet does not have is refused by a request that would
+ *     otherwise do nothing for it, or save it for nobody;
+ *   - what an integration does not write is not reported as if it did;
  *   - a value set under a section the file left empty is really set, and
  *     one that has nowhere to go is refused;
  *   - room.set judges everything before it applies any of it, and its
@@ -279,6 +285,462 @@ test_text_is_judged_where_it_arrives(void)
 	assert_done(&fixture, "agent.set",
 	            "{\"agent\":\"chief\",\"key\":\"description\","
 	            "\"value\":\"a\\r\\nb\\n\\tc\"}");
+
+	fixture_teardown(&fixture);
+}
+
+/* ── Numbers and flags ───────────────────────────────────────────── */
+
+typedef struct {
+	const gchar *kind;
+	const gchar *payload;
+	const gchar *needle;
+} Door;
+
+static const gchar FURNISHED[] =
+	"agents:\n"
+	"  - id: chief\n"
+	"    computer:\n      type: none\n"
+	"  - id: bob\n"
+	"    computer:\n      type: none\n"
+	"teams:\n"
+	"  - id: crew\n"
+	"projects:\n"
+	"  - id: site\n"
+	"rooms:\n"
+	"  - id: ops\n    members: [chief]\n"
+	"routines:\n"
+	"  - id: r1\n    agent: chief\n    schedule: daily\n    at: '09:00'\n"
+	"    instructions: look\n    jitter_seconds: 7\n    enabled: false\n"
+	"triggers:\n"
+	"  - id: t1\n    agent: chief\n    instructions: look\n"
+	"integrations:\n"
+	"  - name: alerts\n    type: notify\n    scope: none\n";
+
+/*
+ * A number or a flag given as something else, at each door that writes
+ * one: refused, with nothing changed.  Every row was saved as 0, as false
+ * or as the reader's fallback, and reported as saved.
+ */
+static void
+test_numbers_and_flags_are_judged(void)
+{
+	static const Door doors[] = {
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_age_minutes\","
+		  "\"value\":\"abc\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_age_minutes\","
+		  "\"value\":\"3x\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_sessions\","
+		  "\"value\":\"0\"}", "positive number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"mailbox.max_depth\","
+		  "\"value\":\"lots\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"runtime.autostart\","
+		  "\"value\":\"maybe\"}", "true or false" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"runtime.autostart\","
+		  "\"value\":[true]}", "not a list" },
+		{ "agent.create",
+		  "{\"id\":\"new\",\"vm_cpus\":\"lots\"}", "whole number" },
+		{ "team.set",
+		  "{\"team\":\"crew\",\"key\":\"order\",\"value\":\"abc\"}",
+		  "whole number" },
+		{ "team.set",
+		  "{\"team\":\"crew\",\"key\":\"colour\",\"value\":\"red\"}",
+		  "no setting" },
+		{ "routine.update", "{\"id\":\"r1\",\"enabled\":\"maybe\"}",
+		  "true or false" },
+		{ "routine.update", "{\"id\":\"r1\",\"jitter_seconds\":\"soon\"}",
+		  "whole number" },
+		{ "trigger.update", "{\"id\":\"t1\",\"worktree\":\"maybe\"}",
+		  "true or false" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"enabled\":\"maybe\"}", "true or false" },
+		{ "room.set", "{\"room\":\"ops\",\"require_mention\":\"maybe\"}",
+		  "true or false" },
+		{ "room.create",
+		  "{\"room\":\"two\",\"require_mention\":\"maybe\"}",
+		  "true or false" },
+		{ "incident.configure", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "office.set", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "broker.serve", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "connector.settings", "{\"max_result_bytes\":\"abc\"}",
+		  "whole number" },
+		{ "agent.mount.add",
+		  "{\"agent\":\"chief\",\"source\":\"/usr/share\","
+		  "\"relabel\":\"none\",\"target\":\"/mnt/x\","
+		  "\"required\":\"maybe\"}", "true or false" }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(doors); i++)
+		assert_refused(&fixture, doors[i].kind, doors[i].payload,
+		               doors[i].needle);
+
+	/* And a JSON number is a number, not a value left out. */
+	assert_done(&fixture, "agent.create", "{\"id\":\"new\",\"vm_cpus\":3}");
+	g_assert_cmpint(clawt_agent_config_get_int(
+		clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+		                       "new"), "computer.vm.cpus"), ==, 3);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What is accepted is what is read: one list of words for a flag, at
+ * every door, and written as the flag it is.
+ */
+static void
+test_a_flag_is_one_list_of_words(void)
+{
+	static const struct {
+		const gchar *json;
+		gboolean     on;
+	} words[] = {
+		{ "\"on\"", TRUE },    { "\"off\"", FALSE },
+		{ "\"Yes\"", TRUE },   { "\"No\"", FALSE },
+		{ "\"1\"", TRUE },     { "\"0\"", FALSE },
+		{ "\"TRUE\"", TRUE },  { "\"false\"", FALSE },
+		{ "true", TRUE },      { "false", FALSE },
+		{ "1", TRUE },         { "0", FALSE }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(words); i++) {
+		g_autofree gchar *agent = g_strdup_printf(
+			"{\"agent\":\"chief\",\"key\":\"browser.allow_scripts\","
+			"\"value\":%s}", words[i].json);
+		g_autofree gchar *routine = g_strdup_printf(
+			"{\"id\":\"r1\",\"worktree\":%s}", words[i].json);
+		g_autofree gchar *room = g_strdup_printf(
+			"{\"room\":\"ops\",\"require_mention\":%s}", words[i].json);
+		g_autofree gchar *integration = g_strdup_printf(
+			"{\"name\":\"alerts\",\"enabled\":%s}", words[i].json);
+		g_autofree gchar *text = NULL;
+		g_autoptr(ClawtConfig) again = NULL;
+		g_autoptr(GError) error = NULL;
+		ClawtAgentConfig *chief;
+
+		assert_done(&fixture, "agent.set", agent);
+		assert_done(&fixture, "routine.update", routine);
+		assert_done(&fixture, "room.set", room);
+		assert_done(&fixture, "integration.update", integration);
+
+		g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL,
+		                                  NULL));
+		again = clawt_config_load_from_string(text, &error);
+		g_assert_no_error(error);
+		chief = clawt_config_get_agent(again, "chief");
+		g_assert_cmpstr(clawt_agent_config_get_string(chief,
+		                                              "browser.allow_scripts"),
+		                ==, words[i].on ? "true" : "false");
+		g_assert_cmpint(clawt_routine_get_boolean(
+			clawt_config_get_routine(again, "r1"), "worktree"), ==,
+			words[i].on);
+		g_assert_cmpint(clawt_integration_config_get_enabled(
+			clawt_config_get_integration(again, "alerts")), ==,
+			words[i].on);
+	}
+
+	/* An empty field is "not set": the default is read again. */
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"r1\",\"jitter_seconds\":\"\"}");
+	g_assert_false(clawt_routine_has_key(
+		clawt_config_get_routine(clawt_daemon_get_config(fixture.daemon),
+		                         "r1"), "jitter_seconds"));
+
+	fixture_teardown(&fixture);
+}
+
+/* The setter itself, for a door that has no check of its own. */
+static void
+test_the_setter_refuses_what_it_cannot_read(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+		"agents:\n  - id: chief\n    session:\n      max_sessions: 4\n",
+		&error);
+	ClawtAgentConfig *chief = clawt_config_get_agent(config, "chief");
+
+	g_assert_no_error(error);
+	g_assert_false(clawt_agent_config_set_from_string(
+		chief, "session.max_sessions", "abc"));
+	g_assert_cmpint(clawt_agent_config_get_int(chief, "session.max_sessions"),
+	                ==, 4);
+	g_assert_false(clawt_agent_config_set_from_string(
+		chief, "runtime.autostart", "maybe"));
+	g_assert_false(clawt_agent_config_has_key(chief, "runtime.autostart"));
+	g_assert_true(clawt_agent_config_set_from_string(
+		chief, "session.max_sessions", "6"));
+	g_assert_cmpint(clawt_agent_config_get_int(chief, "session.max_sessions"),
+	                ==, 6);
+	g_assert_true(clawt_agent_config_set_from_string(
+		chief, "runtime.autostart", "On"));
+	g_assert_cmpstr(clawt_agent_config_get_string(chief, "runtime.autostart"),
+	                ==, "true");
+}
+
+/*
+ * The same mistake made by hand in the file is said at load, and a file
+ * without one says nothing.
+ */
+static void
+test_a_bad_number_in_the_file_is_said(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+		"daemon:\n  tailscale: perhaps\n"
+		"agents:\n  - id: chief\n    session:\n      max_age_minutes: 3x\n"
+		"routines:\n  - id: r1\n    agent: chief\n    instructions: a\n"
+		"    schedule: daily\n    at: '09:00'\n    enabled: 1\n"
+		"    worktree: si\n", &error);
+	g_autofree gchar *said = NULL;
+	GPtrArray *warnings;
+
+	g_assert_no_error(error);
+	warnings = clawt_config_get_warnings(config);
+	g_ptr_array_add(warnings, NULL);
+	said = g_strjoinv("\n", (gchar **)warnings->pdata);
+	g_ptr_array_set_size(warnings, (gint)warnings->len - 1);
+
+	g_assert_nonnull(strstr(said, "'perhaps' is not a value for "
+	                              "daemon.tailscale"));
+	g_assert_nonnull(strstr(said, "'3x' is not a value for "
+	                              "session.max_age_minutes"));
+	g_assert_nonnull(strstr(said, "'si' is not a value for worktree"));
+	g_assert_null(strstr(said, "for enabled"));
+	g_assert_true(clawt_routine_get_boolean(
+		clawt_config_get_routine(config, "r1"), "enabled"));
+}
+
+/* ── Names nobody has ────────────────────────────────────────────── */
+
+/*
+ * A typo in a name, at each door that answered "ok" to one: refused as
+ * not found, naming it where the message can, and nothing written.
+ */
+static void
+test_an_unknown_name_is_refused(void)
+{
+	static const Door doors[] = {
+		{ "agent.stop", "{\"agent\":\"typo\"}", "typo" },
+		{ "agent.reorder", "{\"agents\":\"typo,other\"}", "typo" },
+		{ "fleet.reorder", "{\"entries\":\"a:typo,r:nowhere\"}", "typo" },
+		{ "control.resume", "{\"agent\":\"typo\"}", "typo" },
+		{ "notice.unmute", "{\"agent\":\"typo\"}", "no agent" },
+		{ "computer.release", "{\"agent\":\"typo\"}", "typo" },
+		{ "teach.remove", "{\"id\":\"typo\"}", "no recording" },
+		{ "routine.history", "{\"id\":\"typo\"}", "no routine" },
+		{ "trigger.capture", "{\"id\":\"typo\"}", "no trigger" },
+		{ "trigger.deliveries", "{\"id\":\"typo\"}", "no trigger" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agent\":\"typo\"}", "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agents\":\"bob, typo\"}",
+		  "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agents\":[\"typo\"]}",
+		  "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"typo\"}",
+		  "no room" },
+		{ "trigger.add",
+		  "{\"id\":\"t2\",\"agent\":\"typo\",\"instructions\":\"x\"}",
+		  "typo" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"scope\":\"selected\","
+		  "\"agents\":[\"bob\",\"typo\"]}", "typo" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"agent\":\"typo\",\"title\":\"x\"}",
+		  "typo" },
+		{ "integration.add",
+		  "{\"name\":\"more\",\"type\":\"notify\","
+		  "\"scope\":\"selected\",\"agents\":[\"typo\"]}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"agents\","
+		  "\"value\":\"bob,typo\"}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"review_by\","
+		  "\"value\":\"typo\"}", "typo" },
+		{ "project.create",
+		  "{\"project\":\"new\",\"review_by\":\"typo\"}", "typo" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"typo\"}", "typo" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"chief\"}", "own work" },
+		{ "skill.assign", "{\"name\":\"typo\",\"agent\":\"chief\"}",
+		  "no skill" }
+	};
+	/* And the same requests with a name there is. */
+	static const Door fine[] = {
+		{ "agent.reorder", "{\"agents\":\"bob,typo,chief\"}", NULL },
+		{ "fleet.reorder", "{\"entries\":\"r:ops,a:chief\"}", NULL },
+		{ "control.resume", "{\"agent\":\"chief\"}", NULL },
+		{ "computer.release", "{\"agent\":\"chief\"}", NULL },
+		{ "routine.history", "{\"id\":\"r1\"}", NULL },
+		{ "trigger.capture", "{\"id\":\"t1\"}", NULL },
+		{ "trigger.deliveries", "{\"id\":\"t1\"}", NULL },
+		{ "trigger.deliveries", "{}", NULL },
+		{ "trigger.update",
+		  "{\"id\":\"t1\",\"agent\":\"bob\",\"agents\":\"chief\","
+		  "\"room\":\"ops\"}", NULL },
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"dm:chief:user\"}",
+		  NULL },
+		/* an agent's id is the operator's chat with it */
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"bob\"}", NULL },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"scope\":\"selected\","
+		  "\"agents\":[\"bob\"]}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"agents\","
+		  "\"value\":\"bob, chief\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"review_by\","
+		  "\"value\":\"lead\"}", NULL },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"operator\"}", NULL },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"bob\"}", NULL },
+		{ "agent.stop", "{\"agent\":\"chief\"}", NULL }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(doors); i++)
+		assert_refused(&fixture, doors[i].kind, doors[i].payload,
+		               doors[i].needle);
+
+	for (i = 0; i < G_N_ELEMENTS(fine); i++)
+		assert_done(&fixture, fine[i].kind, fine[i].payload);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What an entry already names may stay: every client sends a list back
+ * whole, so refusing a removed agent in it would freeze the entry.
+ */
+static void
+test_a_name_already_there_may_stay(void)
+{
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n    computer:\n      type: none\n"
+		"projects:\n"
+		"  - id: site\n    agents: [gone]\n    review_by: gone\n"
+		"triggers:\n"
+		"  - id: t1\n    agent: gone\n    agents: [gone2]\n"
+		"    room: attic\n    instructions: look\n"
+		"integrations:\n"
+		"  - name: alerts\n    type: notify\n    scope: selected\n"
+		"    agents: [gone]\n");
+
+	assert_done(&fixture, "project.set",
+	            "{\"project\":\"site\",\"key\":\"agents\","
+	            "\"value\":\"gone,chief\"}");
+	assert_done(&fixture, "project.set",
+	            "{\"project\":\"site\",\"key\":\"review_by\","
+	            "\"value\":\"gone\"}");
+	assert_done(&fixture, "trigger.update",
+	            "{\"id\":\"t1\",\"agent\":\"gone\",\"agents\":\"gone2\","
+	            "\"room\":\"attic\",\"instructions\":\"look again\"}");
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"alerts\",\"scope\":\"selected\","
+	            "\"agents\":[\"gone\",\"chief\"]}");
+
+	fixture_teardown(&fixture);
+}
+
+/* ── What an integration reports ─────────────────────────────────── */
+
+/*
+ * `integration.list` reports what is written, and the form's default for
+ * the rest is what the daemon reads (VENTURE #1020): an editor saves every
+ * choice it draws, so a wrong value for a missing key is a change nobody
+ * made.  A Matrix integration with no `backend` was reported on
+ * `desktop`, notify's.
+ */
+static void
+test_an_unwritten_choice_is_not_reported(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	JsonArray *list;
+	guint i;
+	guint choices = 0;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n    computer:\n      type: none\n"
+		"integrations:\n"
+		"  - name: home\n    type: matrix\n    scope: none\n"
+		"  - name: alerts\n    type: notify\n    scope: none\n"
+		"  - name: mail\n    type: agentmail\n    scope: none\n"
+		"  - name: books\n    type: connector\n    scope: none\n"
+		"  - name: loud\n    type: notify\n    scope: none\n"
+		"    backend: ntfy\n    priority: high\n");
+
+	reply = ask(&fixture, "integration.list", "{}");
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	list = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(reply), "integrations");
+	g_assert_cmpuint(json_array_get_length(list), ==, 5);
+
+	for (i = 0; i < json_array_get_length(list); i++) {
+		JsonObject *one = json_array_get_object_element(list, i);
+		const gchar *name = json_object_get_string_member(one, "name");
+		ClawtIntegrationConfig *instance = clawt_config_get_integration(
+			clawt_daemon_get_config(fixture.daemon), name);
+		const ClawtIntegrationField *fields;
+		gsize n = 0;
+		gsize f;
+
+		if (g_strcmp0(name, "loud") == 0) {
+			g_assert_cmpstr(json_object_get_string_member(one, "backend"),
+			                ==, "ntfy");
+			g_assert_cmpstr(json_object_get_string_member(one, "priority"),
+			                ==, "high");
+			continue;
+		}
+
+		fields = clawt_integration_fields(
+			json_object_get_string_member(one, "type"), &n);
+
+		for (f = 0; f < n; f++) {
+			const gchar *stands_for =
+				clawt_integration_field_default(&fields[f]);
+
+			if (fields[f].kind != CLAWT_FIELD_CHOICE)
+				continue;
+
+			choices++;
+			g_test_message("%s.%s", name, fields[f].key);
+			g_assert_false(json_object_has_member(one, fields[f].key));
+
+			if (g_strcmp0(name, "home") == 0 &&
+			    g_strcmp0(fields[f].key, "backend") == 0)
+				g_assert_cmpstr(stands_for, ==, "libsoup");
+			else
+				g_assert_cmpstr(stands_for, ==,
+				                clawt_integration_config_get_string(
+				                    instance, NULL, fields[f].key));
+		}
+	}
+
+	g_assert_cmpuint(choices, >=, 7);
 
 	fixture_teardown(&fixture);
 }
@@ -780,6 +1242,23 @@ main(
 	                test_a_full_mailbox_refuses_the_message);
 	g_test_add_func("/config-doors/a-forgotten-transcript-stays-gone",
 	                test_a_forgotten_transcript_stays_gone);
+
+	g_test_add_func("/config-doors/numbers-and-flags-are-judged",
+	                test_numbers_and_flags_are_judged);
+	g_test_add_func("/config-doors/a-flag-is-one-list-of-words",
+	                test_a_flag_is_one_list_of_words);
+	g_test_add_func("/config-doors/the-setter-refuses",
+	                test_the_setter_refuses_what_it_cannot_read);
+	g_test_add_func("/config-doors/a-bad-number-in-the-file-is-said",
+	                test_a_bad_number_in_the_file_is_said);
+
+	g_test_add_func("/config-doors/an-unknown-name-is-refused",
+	                test_an_unknown_name_is_refused);
+	g_test_add_func("/config-doors/a-name-already-there-may-stay",
+	                test_a_name_already_there_may_stay);
+
+	g_test_add_func("/config-doors/an-unwritten-choice-is-not-reported",
+	                test_an_unwritten_choice_is_not_reported);
 
 	return g_test_run();
 }

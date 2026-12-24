@@ -319,14 +319,38 @@ clawt_daemon_handle_team(
     if (g_strcmp0(kind, "team.set") == 0) {
         const gchar *team_id = clawt_ipc_payload_string(payload, "team");
         const gchar *key = clawt_ipc_payload_string(payload, "key");
-        const gchar *value = clawt_ipc_payload_string(payload, "value");
+        g_autofree gchar *value = NULL;
 
         if (team_id == NULL || key == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "team and key are both required");
 
-        if (!clawt_daemon_text_ok(payload, &error))
+        if (!clawt_daemon_text_ok(payload, &error) ||
+            !clawt_daemon_payload_text(payload, "value", &value, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
+
+        /*
+         * A key a team does not have was written, reported as saved and
+         * read by nothing; `colour` left the team its old colour.  And a
+         * value of the wrong type was read back as 0.
+         */
+        {
+            g_autofree gchar *full = g_strdup_printf("teams.%s", key);
+            const ClawtSchemaEntry *known = clawt_config_schema_lookup(full);
+
+            if (known == NULL || known->type == CLAWT_SCHEMA_SECTION) {
+                g_autofree gchar *message = g_strdup_printf(
+                    "teams have no setting '%s'", key);
+
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
+            }
+
+            if (!clawt_config_schema_check_text(known, key, value, &error))
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
+        }
 
         if (!clawt_broker_check_setting(self->config, NULL, team_id, key,
                                         value, &error))

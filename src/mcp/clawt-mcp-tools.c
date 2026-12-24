@@ -7002,11 +7002,11 @@ argument_boolean(JsonObject *arguments, const gchar *name, gboolean fallback)
 
     if (json_node_get_value_type(json_object_get_member(arguments, name)) ==
         G_TYPE_STRING) {
-        const gchar *text = json_object_get_string_member(arguments, name);
+        gboolean parsed = FALSE;
 
-        return g_ascii_strcasecmp(text, "true") == 0 ||
-               g_strcmp0(text, "1") == 0 ||
-               g_ascii_strcasecmp(text, "yes") == 0;
+        return clawt_boolean_from_text(
+                   json_object_get_string_member(arguments, name),
+                   &parsed) && parsed;
     }
 
     return fallback;

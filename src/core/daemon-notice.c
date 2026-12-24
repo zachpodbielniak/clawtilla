@@ -1320,6 +1320,15 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
             job = notice_job_new(NOTICE_JOB_MUTE);
             job->until = until;
         } else {
+            /*
+             * Nor an unmute for a typo, which left the muted one muted.
+             * A removed agent's own mute can still be taken off.
+             */
+            if (clawt_config_get_agent(self->config, agent) == NULL &&
+                g_hash_table_lookup(mutes_table(self), agent) == NULL)
+                return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                           "there is no agent by that id");
+
             job = notice_job_new(NOTICE_JOB_UNMUTE);
         }
 

@@ -2180,6 +2180,68 @@ test_a_helper_has_its_own_container_name(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A skill test's scratch agent takes its machine down with it (VENTURE
+ * #1020): the container is the copy's own, made for the one run, and was
+ * left running under an agent that no longer existed.
+ */
+static void
+test_a_skill_test_stops_its_machine(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    g_autoptr(JsonNode) ran = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *skill = NULL;
+    g_autofree gchar *test = NULL;
+    JsonObject *run;
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    fixture_setup(&fixture, "agents:\n  - id: oryx\n    computer:\n"
+                            "      type: none\n    env:\n"
+                            "      FAKE_LIBRECLAW_SLEEP: \"60\"\n");
+    dir = g_build_filename(fixture.dir, "skills", "notes", "tests", NULL);
+    skill = g_build_filename(fixture.dir, "skills", "notes", "SKILL.md",
+                             NULL);
+    test = g_build_filename(dir, "a.yaml", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(skill,
+        "---\nname: notes\ndescription: Use this for notes\n---\nx\n", -1,
+        NULL));
+    g_assert_true(g_file_set_contents(test,
+        "input: \"Notes\"\nexpect: [\"ok\"]\n", -1, NULL));
+    ask_ok(&fixture, "skill.reload", "{}");
+
+    ran = handle(&fixture, "skill.test_run",
+                 "{\"skill\":\"notes\",\"agent\":\"oryx\"}");
+    g_assert_false(clawt_ipc_frame_is_error(ran));
+    run = json_array_get_object_element(json_object_get_array_member(
+        clawt_ipc_frame_get_payload(ran), "runs"), 0);
+
+    /* Launched is enough: the fake never dials in, so it stays STARTING. */
+    while (clawt_agent_get_state(agent_of(&fixture,
+               json_object_get_string_member(run, "agent"))) ==
+           CLAWT_AGENT_STATE_STOPPED) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    box = give_box(&fixture, json_object_get_string_member(run, "agent"), 0);
+
+    clawt_task_manager_complete(clawt_daemon_get_tasks(fixture.daemon),
+                                json_object_get_string_member(run, "task"),
+                                "ok");
+
+    /* The agent goes from an idle, and its machine on a thread. */
+    while (agent_of(&fixture, json_object_get_string_member(run, "agent")) !=
+               NULL || g_atomic_int_get(&box->stops) == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, TRUE);
+    }
+    g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
 /* ── A start that fails ──────────────────────────────────────────── */
 
 /* It lets go of its state directory: the next start may be here too. */
@@ -2317,6 +2379,8 @@ main(int argc, char **argv)
                     test_a_reaped_helper_takes_its_container);
     g_test_add_func("/agent-lifecycle/helper/has-its-own-container-name",
                     test_a_helper_has_its_own_container_name);
+    g_test_add_func("/agent-lifecycle/skill-test/stops-its-machine",
+                    test_a_skill_test_stops_its_machine);
     g_test_add_func("/agent-lifecycle/daemon/a-failed-start-lets-go",
                     test_a_failed_start_lets_go);
 

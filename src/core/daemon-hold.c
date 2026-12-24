@@ -355,6 +355,14 @@ clawt_daemon_handle_hold(
                 "change nothing; use `resume` with no agent");
 
         /*
+         * An agent since removed may still be held by name, and its hold
+         * has to come off; any other unknown name is a typo.
+         */
+        if (agent_id != NULL && !clawt_hold_covers(self->hold, agent_id) &&
+            !clawt_daemon_agent_known(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        /*
          * `all: true` takes every hold off; with no agent, only the
          * fleet's -- an agent paused by name stays paused (VENTURE #223).
          */

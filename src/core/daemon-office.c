@@ -964,6 +964,8 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         if (!has_enabled && world == NULL && renderer == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "nothing to set: send enabled, world or renderer");
+        if (!clawt_daemon_fields_typed(payload, "office.", &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
         if (renderer != NULL && g_strcmp0(renderer, "auto") != 0 &&
             g_strcmp0(renderer, "2d") != 0 && g_strcmp0(renderer, "3d") != 0)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,

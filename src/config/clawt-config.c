@@ -388,42 +388,28 @@ lookup_string(YamlNode *root, const gchar *key)
     return scalar_string(node_at_path(root, key, FALSE));
 }
 
+/*
+ * Every flag in the file is read by the words clawt_boolean_from_text()
+ * knows, in any case, and by no other list: `1` was true for an agent and
+ * false for a routine, and a value the setters accept has to be the value
+ * the getters read.
+ */
 static gboolean
 string_to_boolean(const gchar *value, gboolean fallback)
 {
+    gboolean parsed = FALSE;
+
     if (value == NULL)
         return fallback;
 
-    if (g_ascii_strcasecmp(value, "true") == 0 ||
-        g_ascii_strcasecmp(value, "yes") == 0 ||
-        g_ascii_strcasecmp(value, "on") == 0 ||
-        g_strcmp0(value, "1") == 0)
-        return TRUE;
-
-    return FALSE;
+    return clawt_boolean_from_text(value, &parsed) && parsed;
 }
 
-/*
- * Whether @value is one of the words string_to_boolean() reads -- or one
- * of their negatives.  For a key where reading a typo as false is not
- * harmless; see computer.container.init.
- */
+/* A flag's scalar, read as string_to_boolean() reads it. */
 static gboolean
-string_is_boolean(const gchar *value)
+node_to_boolean(YamlNode *node)
 {
-    static const gchar *const words[] = {
-        "true", "false", "yes", "no", "on", "off", "1", "0", NULL
-    };
-    guint i;
-
-    if (value == NULL)
-        return FALSE;
-
-    for (i = 0; words[i] != NULL; i++)
-        if (g_ascii_strcasecmp(value, words[i]) == 0)
-            return TRUE;
-
-    return FALSE;
+    return string_to_boolean(scalar_string(node), FALSE);
 }
 
 /* ── Agent configuration ─────────────────────────────────────────── */
@@ -665,7 +651,7 @@ agent_validate(ClawtAgentConfig *self)
         const gchar *init =
             clawt_agent_config_get_string(self, CLAWT_CONTAINER_INIT_KEY);
 
-        if (init != NULL && !string_is_boolean(init)) {
+        if (init != NULL && !clawt_boolean_from_text(init, NULL)) {
             agent_mark_shadow(self,
                               "%s: '%s' is not true or false",
                               CLAWT_CONTAINER_INIT_KEY, init);
@@ -2326,14 +2312,40 @@ clawt_agent_config_set_from_string(ClawtAgentConfig *self,
                                    const gchar      *key,
                                    const gchar      *value)
 {
-    g_autofree gchar *schema_key = NULL;
     const ClawtSchemaEntry *entry;
 
     g_return_val_if_fail(self != NULL, FALSE);
     g_return_val_if_fail(key != NULL, FALSE);
 
-    schema_key = g_strdup_printf("agents.%s", key);
-    entry = clawt_config_schema_lookup(schema_key);
+    /*
+     * Through the same resolver the getters use, so `mailbox.max_depth`
+     * -- the schema's `orchestration.mailbox.max_depth` -- is judged and
+     * written as the number it is.
+     */
+    entry = agent_schema_entry(key);
+
+    /*
+     * Refused here and not only where a client's text arrives: create,
+     * the designer, a pack and a removed agent's record all write through
+     * this one function, and each of them saved `abc` for a number, said
+     * so, and ran with 0.
+     */
+    if (!clawt_agent_config_check_text(key, value, NULL))
+        return FALSE;
+
+    if (entry != NULL && value != NULL && *value != '\0') {
+        gboolean flag = FALSE;
+        gint64 number = 0;
+
+        if (entry->type == CLAWT_SCHEMA_BOOLEAN &&
+            clawt_boolean_from_text(value, &flag))
+            return clawt_agent_config_set_boolean(self, key, flag);
+
+        if (entry->type == CLAWT_SCHEMA_INT &&
+            g_ascii_string_to_signed(value, 10, G_MININT64, G_MAXINT64,
+                                     &number, NULL))
+            return clawt_agent_config_set_int(self, key, number);
+    }
 
     /*
      * The one list of mappings that has a text spelling.  Written as a
@@ -3240,7 +3252,7 @@ clawt_config_get_accounts(ClawtConfig *self)
             spec->pay_per_use =
                 flag != NULL &&
                 yaml_node_get_node_type(flag) == YAML_NODE_SCALAR &&
-                yaml_node_get_boolean(flag);
+                node_to_boolean(flag);
         }
         g_ptr_array_add(out, spec);
     }
@@ -4137,7 +4149,7 @@ clawt_config_get_rooms(ClawtConfig *self)
              */
             spec->require_mention_set = (node != NULL);
             spec->require_mention = (node != NULL)
-                ? yaml_node_get_boolean(node)
+                ? node_to_boolean(node)
                 : g_strcmp0(schema_default_for("rooms.require_mention"),
                             "true") == 0;
         }
@@ -4779,7 +4791,15 @@ warn_block_keys(ClawtConfig *self,
                               entry->enum_type != NULL &&
                               g_strcmp0(section, "agents") == 0;
 
-        if (!inert && !scalar && !agent_enum)
+        /*
+         * A number or a flag written as something else reads as 0 or as
+         * false, in silence.  Not computer.container.init, which an agent
+         * already refuses with a shadow and the reason.
+         */
+        gboolean typed = entry->type == CLAWT_SCHEMA_INT ||
+                         entry->type == CLAWT_SCHEMA_BOOLEAN;
+
+        if (!inert && !scalar && !agent_enum && !typed)
             continue;
 
         if (prefix == NULL) {
@@ -4816,6 +4836,30 @@ warn_block_keys(ClawtConfig *self,
                 : g_strdup_printf("'%s' is set, and nothing in this build "
                                   "reads it; the value is accepted and has "
                                   "no effect", entry->key));
+            continue;
+        }
+
+        if (typed) {
+            g_autoptr(GError) why = NULL;
+
+            if (yaml_node_get_node_type(node) == YAML_NODE_SCALAR &&
+                g_strcmp0(path, CLAWT_CONTAINER_INIT_KEY) != 0 &&
+                !clawt_config_schema_check_text(entry, path,
+                                                yaml_node_get_string(node),
+                                                &why)) {
+                g_autofree gchar *said = g_strdup_printf(
+                    "%s%s%s; it reads as %s",
+                    (where != NULL) ? where : "", (where != NULL) ? ": " : "",
+                    why->message,
+                    entry->type == CLAWT_SCHEMA_INT
+                        ? "the number it starts with, or 0" : "false");
+
+                /* once: two rows can spell one path inside an agent */
+                if (!g_ptr_array_find_with_equal_func(self->warnings, said,
+                                                      g_str_equal, NULL))
+                    g_ptr_array_add(self->warnings, g_steal_pointer(&said));
+            }
+
             continue;
         }
 
@@ -5257,7 +5301,7 @@ validate_checkout(ClawtConfig *self, GError **error)
     const gchar *provenance = lookup_string(self->root, "checkout.provenance");
     gint parsed = 0;
 
-    if (provenance != NULL && !string_is_boolean(provenance)) {
+    if (provenance != NULL && !clawt_boolean_from_text(provenance, NULL)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
                     "checkout.provenance: '%s' is not true or false",
                     provenance);
@@ -5273,7 +5317,7 @@ validate_checkout(ClawtConfig *self, GError **error)
         return FALSE;
     }
 
-    if (trailers != NULL && !string_is_boolean(trailers)) {
+    if (trailers != NULL && !clawt_boolean_from_text(trailers, NULL)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
                     "checkout.trailers: '%s' is not true or false",
                     trailers);
@@ -6058,6 +6102,53 @@ validate_daily_limit(const gchar *value, const gchar *key, GError **error)
 	return FALSE;
 }
 
+gboolean
+clawt_agent_config_check_text(
+	const gchar  *key,
+	const gchar  *text,
+	GError      **error
+){
+	static const gchar *const non_negative_keys[] = {
+		"session.max_wait_queue_depth",
+		"session.max_queue_wait_seconds",
+		"session.max_parked",
+		"session.max_age_minutes",
+		NULL
+	};
+	const ClawtSchemaEntry *entry;
+	gint64 number = 0;
+
+	g_return_val_if_fail(key != NULL, FALSE);
+
+	entry = agent_schema_entry(key);
+
+	if (!clawt_config_schema_check_text(entry, key, text, error))
+		return FALSE;
+
+	if (entry == NULL || entry->type != CLAWT_SCHEMA_INT ||
+	    text == NULL || *text == '\0')
+		return TRUE;
+
+	/*
+	 * The ranges clawt_config_validate() holds an agent to.  A value it
+	 * would refuse is refused where it arrives: accepted, it stops the
+	 * next `config reload` instead, a long way from who typed it.
+	 */
+	g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64, &number,
+	                         NULL);
+
+	if (g_str_equal(key, "daily_agent_budget_micros"))
+		return validate_daily_limit(text, key, error);
+	if (g_str_equal(key, "session.timeout_minutes"))
+		return validate_session_timeout_minutes(number, key, error);
+	if (g_str_equal(key, "session.max_sessions"))
+		return validate_session_max_sessions(number, key, error);
+	if (g_strv_contains(non_negative_keys, key))
+		return validate_session_non_negative(number, key, error);
+
+	return TRUE;
+}
+
 /*
  * @message with every "computer.container." replaced by @spelling, so a
  * refusal about a fleet default names the key as the file writes it.
@@ -6549,7 +6640,7 @@ clawt_config_validate(ClawtConfig *self, GError **error)
 				const gchar *init = clawt_agent_config_get_string(
 					agent, CLAWT_CONTAINER_INIT_KEY);
 
-				if (init != NULL && !string_is_boolean(init)) {
+				if (init != NULL && !clawt_boolean_from_text(init, NULL)) {
 					g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 					            "agent %s: %s: '%s' is not true or false",
 					            clawt_agent_config_get_id(agent),
@@ -6574,7 +6665,7 @@ clawt_config_validate(ClawtConfig *self, GError **error)
 				const gchar *init = clawt_config_get_computer_string(
 					self, id, "container.init");
 
-				if (init != NULL && !string_is_boolean(init)) {
+				if (init != NULL && !clawt_boolean_from_text(init, NULL)) {
 					g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 					            "computer %s: container.init: '%s' is not "
 					            "true or false", id, init);
@@ -7012,6 +7103,49 @@ copy_never_autostarts(YamlMapping *mapping)
                                    "autostart", "false");
 }
 
+/*
+ * A copy's container is its own, never the copied agent's.
+ *
+ * `container.name` copied made the copy adopt that agent's container:
+ * recreated because the copy's mounts differ, taking whatever had been
+ * installed in it, and then stopped or left holding the copy's mounts.
+ * Without a name it is named for the copy's own id.  A distrobox's name is
+ * the same thing under another key.
+ *
+ * With @throwaway it is also removed when the copy stops: nobody comes
+ * back to a skill test's container, and one was left behind by every run.
+ */
+static void
+copy_owns_its_container(YamlMapping *mapping, gboolean throwaway)
+{
+    static const gchar *const kinds[] = { "container", "distrobox" };
+    YamlNode *computer = yaml_mapping_get_member(mapping, "computer");
+    YamlMapping *machine;
+    gsize i;
+
+    if (computer != NULL &&
+        yaml_node_get_node_type(computer) != YAML_NODE_MAPPING)
+        return;
+
+    machine = ensure_member_mapping(mapping, "computer");
+
+    /* On a shared machine every other computer key is that machine's. */
+    if (yaml_mapping_has_member(machine, "use"))
+        return;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        YamlNode *box = yaml_mapping_get_member(machine, kinds[i]);
+
+        if (box != NULL && yaml_node_get_node_type(box) == YAML_NODE_MAPPING &&
+            yaml_mapping_has_member(yaml_node_get_mapping(box), "name"))
+            yaml_mapping_remove_member(yaml_node_get_mapping(box), "name");
+
+        if (throwaway)
+            yaml_mapping_set_string_member(
+                ensure_member_mapping(machine, kinds[i]), "keep", "false");
+    }
+}
+
 ClawtAgentConfig *
 clawt_config_add_scratch_agent(ClawtConfig  *self,
                                const gchar  *id,
@@ -7053,6 +7187,7 @@ clawt_config_add_scratch_agent(ClawtConfig  *self,
         if (yaml_mapping_has_member(mapping, SCRATCH_DROPPED[i]))
             yaml_mapping_remove_member(mapping, SCRATCH_DROPPED[i]);
     copy_never_autostarts(mapping);
+    copy_owns_its_container(mapping, TRUE);
 
     yaml_mapping_set_string_member(mapping, "id", id);
     name = g_strdup_printf("Skill test of %s (as %s)", skill, from_id);
@@ -7435,11 +7570,8 @@ static const gchar *const EPHEMERAL_LIBRECLAW_DROPPED[] = {
  *    refused), so `none` is the most a helper could have had by
  *    default; the spawn sets `container` over it when one is asked for
  *    and allowed.
- *  - Nor the parent's own container.  `computer.container.name` copied
- *    would make a helper's container the parent's: adopted, or recreated
- *    because the helper's mounts differ, and stopped when the helper is
- *    reaped.  Without a name it is named for the helper's own id
- *    (VENTURE #1001).
+ *  - Nor the parent's own container (copy_owns_its_container(),
+ *    VENTURE #1001).
  *  - It never runs the parent's startup steps, schedule or channels
  *    from the libreclaw passthrough (EPHEMERAL_LIBRECLAW_DROPPED).
  */
@@ -7461,14 +7593,8 @@ ephemeral_strip_inherited(YamlMapping *mapping)
         yaml_mapping_set_string_member(yaml_node_get_mapping(own), "type",
                                        "none");
         yaml_mapping_set_member(mapping, "computer", own);
-    } else if (computer != NULL &&
-               yaml_node_get_node_type(computer) == YAML_NODE_MAPPING) {
-        YamlNode *box = yaml_mapping_get_member(
-            yaml_node_get_mapping(computer), "container");
-
-        if (box != NULL && yaml_node_get_node_type(box) == YAML_NODE_MAPPING &&
-            yaml_mapping_has_member(yaml_node_get_mapping(box), "name"))
-            yaml_mapping_remove_member(yaml_node_get_mapping(box), "name");
+    } else if (computer != NULL) {
+        copy_owns_its_container(mapping, FALSE);
     }
 
     libreclaw = yaml_mapping_get_member(mapping, "libreclaw");
@@ -8445,7 +8571,7 @@ clawt_integration_config_get_boolean(ClawtIntegrationConfig *self,
     node = integration_node_for(self, agent_id, key);
 
     if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
-        return yaml_node_get_boolean(node);
+        return node_to_boolean(node);
 
     schema_key = integration_schema_key(key);
 
@@ -9586,7 +9712,7 @@ clawt_routine_get_boolean(ClawtRoutine *self, const gchar *key)
     node = node_at_path(self->node, key, FALSE);
 
     if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
-        return yaml_node_get_boolean(node);
+        return node_to_boolean(node);
 
     schema_key = routine_schema_key(key);
 
@@ -10196,7 +10322,7 @@ clawt_trigger_get_boolean(ClawtTrigger *self, const gchar *key)
     node = node_at_path(self->node, key, FALSE);
 
     if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
-        return yaml_node_get_boolean(node);
+        return node_to_boolean(node);
 
     schema_key = trigger_schema_key(key);
 
@@ -10837,7 +10963,7 @@ project_from_node(YamlNode *entry)
         ? (gint)CLAMP(yaml_node_get_int(node), 1, 100) : 80;
 
     node = yaml_mapping_get_member(mapping, "budget_hard_stop");
-    spec->budget_hard_stop = (node != NULL) && yaml_node_get_boolean(node);
+    spec->budget_hard_stop = (node != NULL) && node_to_boolean(node);
 
     node = yaml_mapping_get_member(mapping, "venture_repo_id");
     spec->venture_repo_id = (node != NULL) ? MAX(yaml_node_get_int(node), 0) : 0;
@@ -10973,12 +11099,21 @@ clawt_config_set_project_value(ClawtConfig  *self,
         return TRUE;
     }
 
+    /*
+     * Judged as the schema says first, by the check every other setting
+     * has: a hard stop given as `on` was saved as false and reported as
+     * saved, and a cap somebody believes is on is worse than none.
+     */
+    schema_key = g_strdup_printf("projects.%s", key);
+    if (!clawt_config_schema_check_text(clawt_config_schema_lookup(schema_key),
+                                        key, value, error))
+        return FALSE;
+
     /* Typed as the schema says, so the file reads as it would by hand. */
     if (g_strcmp0(key, "monthly_budget_usd") == 0) {
-        gchar *end = NULL;
-        gdouble amount = g_ascii_strtod(value, &end);
+        gdouble amount = g_ascii_strtod(value, NULL);
 
-        if (end == value || *end != '\0' || amount < 0) {
+        if (amount < 0) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                         "'%s' is not an amount of dollars", value);
             return FALSE;
@@ -11009,9 +11144,7 @@ clawt_config_set_project_value(ClawtConfig  *self,
 
         node = yaml_node_new_int(id);
     } else if (g_strcmp0(key, "budget_hard_stop") == 0) {
-        node = yaml_node_new_boolean(g_ascii_strcasecmp(value, "true") == 0 ||
-                                     g_ascii_strcasecmp(value, "yes") == 0 ||
-                                     g_strcmp0(value, "1") == 0);
+        node = yaml_node_new_boolean(string_to_boolean(value, FALSE));
     } else if (g_strcmp0(key, "agents") == 0) {
         g_auto(GStrv) ids = g_strsplit_set(value, ", ", -1);
         guint i;
@@ -11032,7 +11165,6 @@ clawt_config_set_project_value(ClawtConfig  *self,
     }
 
     yaml_mapping_set_member(yaml_node_get_mapping(entry), key, node);
-    schema_key = g_strdup_printf("projects.%s", key);
     apply_schema_comment(yaml_mapping_get_member(yaml_node_get_mapping(entry),
                                                  key), schema_key);
 
