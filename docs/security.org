@@ -1639,6 +1639,8 @@ Every clawtilla tool declares its class in its own definition, so a tool added l
 
 *An ask lives exactly as long as the call waiting on it.* The decision is stored; the call is in the daemon's memory. So an ask is withdrawn -- dismissed, published as settled, the call refused -- when the turn that raised it ends any other way: the agent is interrupted (the Activity page's *Stop agent*, ~agent.interrupt~), stopped, or released by the turn grace timer. And a daemon that starts dismisses every policy ask it finds open, because it is waiting on none of them -- whether the last one stopped cleanly or was killed. Before 0.6.1 both cases left an ask in the inbox with an *Approve* that could do nothing, found during a live check by stopping a turn held on one.
 
+*A review is a wait of the same kind.*  A call the ~review~ mode is still judging is refused when its turn ends any of those ways, or the daemon stops, and the reviewer is let go: its verdict neither runs the call nor posts a question for a turn that is over (VENTURE #1020).
+
 A rule that does not parse makes the agent a shadow, with the rule in the reason: an agent whose ~exec=ask~ was misspelt must not run every command unasked while its config says it asks. ~agent.set~ refuses one where it arrives.
 
 *** What each route can see

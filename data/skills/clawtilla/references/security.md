@@ -81,7 +81,7 @@ agents:
 | `deny` | refused, told it is a standing rule |
 | `hand_back` | refused and filed in the operator's decision inbox |
 | `ask` | approve/deny decision; waits; timeout = refused (*defaulted*) |
-| `review` | `defaults.policy.reviewer` scores fit to role; >= 0.8 runs, else becomes `ask` |
+| `review` | `defaults.policy.reviewer` scores fit to role; >= 0.8 runs, else becomes `ask`; refused if the turn ends first |
 
 - Answer with `clawtilla decision list` / `clawtilla decision answer <id> approve` or any client's Decisions page. An ask lives only as long as its turn: interrupt, stop or restart withdraws it.
 - A rule that does not parse makes the agent a SHADOW (never runs unasked).
