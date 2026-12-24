@@ -205,6 +205,18 @@ struct _ClawtTaskStore {
     guint         delay_ms;  /* tests: every job waits this long first */
     guint         failures;  /* queued writes that failed */
 
+    /*
+     * Writes the disk would not take, oldest first (VENTURE #1023).  The
+     * queue and the time of the write being made are the store thread's
+     * alone; the count and the reason are what others read, under lock.
+     */
+    GQueue        backlog;       /* StoreJob, owned */
+    gint64        writing_at;    /* when the running write was asked for */
+    guint         unsaved;       /* the backlog's length */
+    gchar        *unsaved_why;   /* nullable: why the oldest is refused */
+    GSource      *retry;         /* nullable: the next attempt's timer */
+    GSource      *announce;      /* nullable: ::unsaved-changed, queued */
+
     /* The caller's copies (caller's thread only). */
     GHashTable *open_tasks;      /* id -> TRUE: rows with finished_at 0 */
     GHashTable *blockers;        /* blocked -> GPtrArray of blocker ids */
@@ -220,6 +232,38 @@ struct _ClawtTaskStore {
 };
 
 static void store_start_thread(ClawtTaskStore *self);
+
+enum {
+    SIGNAL_UNSAVED_CHANGED,
+    N_SIGNALS
+};
+
+static guint signals[N_SIGNALS];
+
+/* How long the store waits between two attempts at a refused write. */
+#define RETRY_SECONDS (15)
+
+/*
+ * SQLite's code for the last error set_sqlite_error() reported on this
+ * thread.  What decides whether a refused write is kept is the reason,
+ * and by the time the job has returned a ROLLBACK has replaced it on the
+ * connection and the message is only words.
+ */
+static GPrivate last_code;
+
+static void set_sqlite_error(GError **error, sqlite3 *db, const gchar *what);
+
+/*
+ * When the write now running was asked for, in seconds.  A write that
+ * waited out a full disk is stamped with the time of the change, not of
+ * the attempt that landed.
+ */
+static gint64
+write_time(ClawtTaskStore *self)
+{
+    return (self->writing_at > 0 ? self->writing_at : g_get_real_time())
+           / G_USEC_PER_SEC;
+}
 
 /* Whether a row is queued for @task_id: the mirror is on and wants it. */
 static gboolean
@@ -253,8 +297,7 @@ outbox_add(ClawtTaskStore *self, const gchar *task_id, const gchar *kind,
             "ON CONFLICT(task_id, kind, note_id) WHERE state = 0 "
             "DO UPDATE SET gen = gen + 1, next_at = MIN(next_at, excluded.next_at)",
             -1, &stmt, NULL) != SQLITE_OK) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "preparing an outbox row: %s", sqlite3_errmsg(self->db));
+        set_sqlite_error(error, self->db, "preparing an outbox row");
         return FALSE;
     }
 
@@ -267,8 +310,7 @@ outbox_add(ClawtTaskStore *self, const gchar *task_id, const gchar *kind,
     ok = sqlite3_step(stmt) == SQLITE_DONE;
 
     if (!ok)
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "adding an outbox row: %s", sqlite3_errmsg(self->db));
+        set_sqlite_error(error, self->db, "adding an outbox row");
 
     sqlite3_finalize(stmt);
     return ok;
@@ -279,6 +321,7 @@ G_DEFINE_FINAL_TYPE(ClawtTaskStore, clawt_task_store, G_TYPE_OBJECT)
 static void
 set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
 {
+    g_private_set(&last_code, GINT_TO_POINTER(sqlite3_errcode(db) & 0xff));
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                 "%s: %s", what, sqlite3_errmsg(db));
 }
@@ -525,7 +568,7 @@ db_save(ClawtTaskStore  *self,
         }
 
         sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(stmt, 2, now_seconds());
+        sqlite3_bind_int64(stmt, 2, write_time(self));
         sqlite3_bind_int(stmt, 3, state);
         sqlite3_bind_text(stmt, 4, what, -1, SQLITE_TRANSIENT);
 
@@ -584,7 +627,7 @@ db_add_journal(ClawtTaskStore  *self,
     }
 
     sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, now_seconds());
+    sqlite3_bind_int64(stmt, 2, write_time(self));
     sqlite3_bind_int(stmt, 3, (gint)state);
     sqlite3_bind_text(stmt, 4, what, -1, SQLITE_TRANSIENT);
 
@@ -1503,10 +1546,11 @@ db_outbox_due(ClawtTaskStore  *self,
     if (sqlite3_prepare_v2(self->db,
             "SELECT o.id, o.task_id, o.kind, o.note_id, o.attempts, o.gen "
             "FROM venture_outbox o "
-            "WHERE o.state = 0 AND o.next_at <= ? AND o.id = "
+            "WHERE o.state = 0 AND o.next_at <= ?1 "
+            "AND o.id = "
             "  (SELECT MIN(i.id) FROM venture_outbox i "
             "   WHERE i.task_id = o.task_id AND i.state = 0) "
-            "ORDER BY o.id LIMIT ?", -1, &stmt, NULL) != SQLITE_OK) {
+            "ORDER BY o.id LIMIT ?2", -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "reading the outbox");
         return NULL;
     }
@@ -1740,24 +1784,6 @@ db_put_venture_ref(ClawtTaskStore        *self,
     return ok;
 }
 
-static void
-db_put_venture_cursor(ClawtTaskStore *self, const gchar *key,
-                                    const gchar *value)
-{
-    sqlite3_stmt *stmt = NULL;
-
-    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
-
-    if (sqlite3_prepare_v2(self->db,
-            "INSERT OR REPLACE INTO venture_cursors (key, value) "
-            "VALUES (?, ?)", -1, &stmt, NULL) != SQLITE_OK)
-        return;
-
-    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-}
 
 static gboolean
 db_add_team_selinux_level(ClawtTaskStore  *self,
@@ -2018,6 +2044,10 @@ db_condition_log(ClawtTaskStore *self, const gchar *owner,
     if (detail == NULL)
         detail = "{}";
 
+    /* The row and its pruning together: a retry must not add it twice. */
+    if (!exec(self, "BEGIN IMMEDIATE", error))
+        return FALSE;
+
     if (sqlite3_prepare_v2(self->db,
             "INSERT INTO condition_log "
             "(owner, at_us, result, fired, suppress, detail) "
@@ -2072,7 +2102,7 @@ db_condition_log(ClawtTaskStore *self, const gchar *owner,
         set_sqlite_error(error, self->db, "pruning the condition log");
 
     sqlite3_finalize(stmt);
-    return ok;
+    return ok && exec(self, "COMMIT", error);
 }
 
 /* ── The store's thread: jobs, in order (VENTURE #242) ────────────── */
@@ -2081,8 +2111,9 @@ db_condition_log(ClawtTaskStore *self, const gchar *owner,
  * One job: @run on the store's thread with @args, then one of three
  * endings.  With @task, the result (or error) goes back through it, on
  * the context the task was made on.  With @sync, the caller is waiting
- * on `changed` for @done.  With neither, it is a write nobody waits for,
- * and a failure is logged and counted.
+ * on `changed` for @done.  With neither, it is a write nobody waits for:
+ * one the disk refuses is kept and tried again (see "Writes the disk
+ * would not take"), and any other failure is logged and counted.
  */
 typedef gpointer (*StoreRun)(ClawtTaskStore *self, gpointer args,
                              GError **error);
@@ -2094,6 +2125,8 @@ typedef struct {
     GDestroyNotify  result_free;
     const gchar    *what;        /* static: what a failed write was */
     GTask          *task;        /* nullable, owned */
+    gint64          asked_at;    /* a write: when it was queued, in us */
+    gboolean        refused;     /* a write: logged and counted already */
     gboolean        sync;
     gboolean        done;        /* under self->lock */
     gpointer        result;      /* sync: handed to the waiter */
@@ -2110,35 +2143,219 @@ store_job_free(StoreJob *job)
     g_free(job);
 }
 
+/* ── Writes the disk would not take (VENTURE #1023) ──────────────── */
+
+/*
+ * A queued write used to be tried once: a disk that was full for a
+ * minute lost every change to a task made in it, and only a restart,
+ * which read the older rows back, showed that it had.
+ *
+ * Now such a write is kept, in the order it was made, and tried again
+ * ahead of every later job, on a timer, and at the last flush.  Order is
+ * the rule that matters: a newer row must never be replaced by an older
+ * one that landed late, so while anything is kept a new write goes
+ * behind it instead of being tried by itself.
+ */
+
+/*
+ * Whether a write refused with @code is worth trying again.  The disk,
+ * a lock, a file that cannot be opened or memory: the store's trouble,
+ * which passes, and the same row will go in when it has.  Anything else
+ * is about this one row or a damaged database, where trying again would
+ * hold every other write behind one that never succeeds.
+ */
+static gboolean
+code_passes(gint code)
+{
+    switch (code) {
+    case SQLITE_FULL:
+    case SQLITE_IOERR:
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_READONLY:
+    case SQLITE_CANTOPEN:
+    case SQLITE_PERM:
+    case SQLITE_PROTOCOL:
+    case SQLITE_NOMEM:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+/*
+ * Runs the queued write @job.  FALSE when it has to be kept; TRUE when it
+ * is over, written or given up on.  On FALSE @why (transfer full) says
+ * what refused it.
+ */
+static gboolean
+write_attempt(ClawtTaskStore *self, StoreJob *job, gchar **why)
+{
+    g_autoptr(GError) error = NULL;
+    gpointer result;
+    gint code;
+
+    g_private_set(&last_code, GINT_TO_POINTER(SQLITE_OK));
+    self->writing_at = job->asked_at;
+    result = job->run(self, job->args, &error);
+    self->writing_at = 0;
+
+    if (result != NULL && job->result_free != NULL)
+        job->result_free(result);
+
+    code = GPOINTER_TO_INT(g_private_get(&last_code));
+
+    /*
+     * A COMMIT the disk refused can leave its transaction open, and then
+     * every later BEGIN fails as one inside another.
+     */
+    if (!sqlite3_get_autocommit(self->db))
+        sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+
+    if (error == NULL)
+        return TRUE;
+
+    if (!job->refused) {
+        job->refused = TRUE;
+        g_atomic_int_inc((gint *)&self->failures);
+        g_warning("task store: %s failed: %s%s", job->what, error->message,
+                  code_passes(code) ? "; it is kept and tried again" : "");
+    }
+
+    if (!code_passes(code))
+        return TRUE;
+
+    *why = g_strdup(error->message);
+    return FALSE;
+}
+
+/* Tries what is kept, oldest first, up to the first refusal. */
+static gboolean
+backlog_retry(ClawtTaskStore *self, gchar **why)
+{
+    while (!g_queue_is_empty(&self->backlog)) {
+        if (!write_attempt(self, g_queue_peek_head(&self->backlog), why))
+            return FALSE;
+
+        store_job_free(g_queue_pop_head(&self->backlog));
+    }
+
+    return TRUE;
+}
+
+/* Nothing by itself: what is kept is tried before every job. */
+static gpointer
+run_nothing(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    (void)self;
+    (void)args;
+    (void)error;
+
+    return NULL;
+}
+
+static void backlog_supersede(ClawtTaskStore *self, StoreJob *job);
+
+static gboolean
+on_retry_due(gpointer data)
+{
+    ClawtTaskStore *self = data;
+
+    g_mutex_lock(&self->lock);
+    g_clear_pointer(&self->retry, g_source_unref);
+    g_mutex_unlock(&self->lock);
+
+    clawt_task_store_retry(self);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_announce(gpointer data)
+{
+    g_autoptr(ClawtTaskStore) self = g_object_ref(data);
+    g_autofree gchar *why = NULL;
+    guint unsaved;
+
+    g_mutex_lock(&self->lock);
+    g_clear_pointer(&self->announce, g_source_unref);
+    unsaved = self->unsaved;
+    why = g_strdup(self->unsaved_why);
+    g_mutex_unlock(&self->lock);
+
+    g_signal_emit(self, signals[SIGNAL_UNSAVED_CHANGED], 0, unsaved, why);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * What is kept, published for the other threads; and while something is,
+ * the next attempt, on the store's context.
+ */
+static void
+backlog_publish(ClawtTaskStore *self, const gchar *why)
+{
+    guint before;
+
+    g_mutex_lock(&self->lock);
+
+    before = self->unsaved;
+    self->unsaved = g_queue_get_length(&self->backlog);
+
+    if (self->unsaved == 0 || why != NULL) {
+        g_free(self->unsaved_why);
+        self->unsaved_why = self->unsaved > 0 ? g_strdup(why) : NULL;
+    }
+
+    if (self->unsaved > 0 && self->retry == NULL) {
+        self->retry = g_timeout_source_new_seconds(RETRY_SECONDS);
+        g_source_set_callback(self->retry, on_retry_due, self, NULL);
+        g_source_attach(self->retry, self->context);
+    }
+
+    if ((before == 0) != (self->unsaved == 0) && self->announce == NULL) {
+        self->announce = g_idle_source_new();
+        g_source_set_callback(self->announce, on_announce, self, NULL);
+        g_source_attach(self->announce, self->context);
+    }
+
+    g_mutex_unlock(&self->lock);
+}
+
 static void
 store_worker(gpointer data, gpointer user_data)
 {
     StoreJob *job = data;
     ClawtTaskStore *self = user_data;
     GError *error = NULL;
-    gpointer result;
+    g_autofree gchar *why = NULL;
+    gpointer result = NULL;
+    gboolean had_backlog = !g_queue_is_empty(&self->backlog);
+    gboolean clear;
     gboolean sync;
 
     if (self->delay_ms > 0)
         g_usleep((gulong)self->delay_ms * 1000);
 
-    result = job->run(self, job->args, &error);
+    /* What is kept goes first, so a read sees it and a write follows it. */
+    clear = backlog_retry(self, &why);
 
-    if (job->task != NULL) {
+    if (job->task == NULL && !job->sync && job->run != run_nothing &&
+        (!clear || !write_attempt(self, job, &why))) {
+        backlog_supersede(self, job);
+        g_queue_push_tail(&self->backlog, g_steal_pointer(&job));
+    }
+
+    /* Before an answer goes out, since the answer is asked about it. */
+    if (had_backlog || !g_queue_is_empty(&self->backlog))
+        backlog_publish(self, why);
+
+    if (job != NULL && (job->task != NULL || job->sync))
+        result = job->run(self, job->args, &error);
+
+    if (job != NULL && job->task != NULL) {
         if (error != NULL)
             g_task_return_error(job->task, error);
         else
             g_task_return_pointer(job->task, result, job->result_free);
-    } else if (!job->sync) {
-        if (error != NULL) {
-            g_warning("task store: %s failed: %s", job->what,
-                      error->message);
-            g_error_free(error);
-            g_atomic_int_inc((gint *)&self->failures);
-        }
-
-        if (result != NULL && job->result_free != NULL)
-            job->result_free(result);
     }
 
     /*
@@ -2147,9 +2364,9 @@ store_worker(gpointer data, gpointer user_data)
      * reference -- a task's, and through it the store's -- is left on
      * this thread to be the last one dropped here.
      */
-    sync = job->sync;
+    sync = job != NULL && job->sync;
 
-    if (!sync)
+    if (job != NULL && !sync)
         store_job_free(job);
 
     g_mutex_lock(&self->lock);
@@ -2187,6 +2404,7 @@ store_queue(ClawtTaskStore *self, const gchar *what, StoreRun run,
     job->args = args;
     job->args_free = args_free;
     job->what = what;
+    job->asked_at = g_get_real_time();
     store_push(self, job);
 }
 
@@ -2268,14 +2486,69 @@ clawt_task_store_set_main_context(ClawtTaskStore *self, GMainContext *context)
     if (context != NULL)
         g_main_context_ref(context);
 
+    /* The store's thread attaches its retry to it. */
+    g_mutex_lock(&self->lock);
     g_clear_pointer(&self->context, g_main_context_unref);
     self->context = context;
+    g_mutex_unlock(&self->lock);
+}
+
+void
+clawt_task_store_retry(ClawtTaskStore *self)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    if (clawt_task_store_dup_unsaved(self, NULL) > 0)
+        store_queue(self, "trying again", run_nothing, NULL, NULL);
+}
+
+void
+clawt_task_store_settle_async(ClawtTaskStore      *self,
+                              GCancellable        *cancellable,
+                              GAsyncReadyCallback  callback,
+                              gpointer             user_data)
+{
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    store_async(self, clawt_task_store_settle_async, run_nothing, NULL, NULL,
+                NULL, cancellable, callback, user_data);
+}
+
+guint
+clawt_task_store_settle_finish(ClawtTaskStore *self, GAsyncResult *result,
+                               gchar **reason)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    (void)store_finish(self, result, clawt_task_store_settle_async, NULL);
+    return clawt_task_store_dup_unsaved(self, reason);
+}
+
+guint
+clawt_task_store_dup_unsaved(ClawtTaskStore *self, gchar **reason)
+{
+    guint unsaved;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), 0);
+
+    g_mutex_lock(&self->lock);
+    unsaved = self->unsaved;
+
+    if (reason != NULL)
+        *reason = g_strdup(self->unsaved_why);
+
+    g_mutex_unlock(&self->lock);
+
+    return unsaved;
 }
 
 void
 clawt_task_store_flush(ClawtTaskStore *self)
 {
     g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+
+    /* One more attempt at what is kept: at a stop, the last one. */
+    clawt_task_store_retry(self);
 
     g_mutex_lock(&self->lock);
 
@@ -3436,6 +3709,61 @@ clawt_task_store_edit_held_body(ClawtTaskStore *self, const gchar *task_id,
     clawt_task_store_hold_delivery(self, task_id, node, NULL);
 }
 
+/*
+ * @job is about to be kept.  When it saves a task whose earlier save is
+ * kept too, the earlier copy of the task says nothing any more: only what
+ * it would have put in the journal is left of it.  A task's row can hold
+ * a long prompt, so without this a disk that stays full for a day would
+ * be paid for in memory, once per change.
+ */
+static void
+backlog_supersede(ClawtTaskStore *self, StoreJob *job)
+{
+    SaveArgs *later;
+    GList *l;
+
+    if (job->run != run_save)
+        return;
+
+    later = job->args;
+
+    for (l = self->backlog.tail; l != NULL; l = l->prev) {
+        StoreJob *kept = l->data;
+        SaveArgs *earlier;
+        JournalArgs *line;
+
+        if (kept->run != run_save)
+            continue;
+
+        earlier = kept->args;
+
+        if (g_strcmp0(clawt_task_get_id(earlier->task),
+                      clawt_task_get_id(later->task)) != 0)
+            continue;
+
+        later->mirror |= earlier->mirror;
+
+        /* A field only, or a move the later save journals itself. */
+        if (earlier->what == NULL && clawt_task_get_state(earlier->task) ==
+            clawt_task_get_state(later->task)) {
+            store_job_free(kept);
+            g_queue_delete_link(&self->backlog, l);
+            return;
+        }
+
+        line = g_new0(JournalArgs, 1);
+        line->task_id = g_strdup(clawt_task_get_id(earlier->task));
+        line->state = clawt_task_get_state(earlier->task);
+        line->what = g_steal_pointer(&earlier->what);
+
+        save_args_free(earlier);
+        kept->run = run_add_journal;
+        kept->args = line;
+        kept->args_free = (GDestroyNotify)journal_args_free;
+        return;
+    }
+}
+
 typedef struct {
     gchar *from;
     gchar *to;
@@ -4033,9 +4361,8 @@ run_put_venture_cursor(ClawtTaskStore *self, gpointer args, GError **error)
 {
     TwoText *t = args;
 
-    (void)error;
-
-    db_put_venture_cursor(self, t->a, t->b);
+    run_text2(self, "INSERT OR REPLACE INTO venture_cursors (key, value) "
+                    "VALUES (?, ?)", t->a, t->b, error);
     return NULL;
 }
 
@@ -4513,10 +4840,29 @@ static void
 clawt_task_store_finalize(GObject *object)
 {
     ClawtTaskStore *self = CLAWT_TASK_STORE(object);
+    g_autofree gchar *why = NULL;
 
     /* Every queued write lands before the database is closed. */
     if (self->pool != NULL)
         g_thread_pool_free(self->pool, FALSE, TRUE);
+
+    /* The thread is gone, so what it kept is this thread's to say. */
+    if (!backlog_retry(self, &why))
+        g_warning("task store: %u change(s) were never written to %s and "
+                  "are lost with this process: %s",
+                  g_queue_get_length(&self->backlog), self->path, why);
+
+    g_queue_clear_full(&self->backlog, (GDestroyNotify)store_job_free);
+
+    if (self->retry != NULL)
+        g_source_destroy(self->retry);
+
+    if (self->announce != NULL)
+        g_source_destroy(self->announce);
+
+    g_clear_pointer(&self->retry, g_source_unref);
+    g_clear_pointer(&self->announce, g_source_unref);
+    g_free(self->unsaved_why);
 
     if (self->db != NULL)
         sqlite3_close_v2(self->db);
@@ -4547,6 +4893,21 @@ static void
 clawt_task_store_class_init(ClawtTaskStoreClass *klass)
 {
     G_OBJECT_CLASS(klass)->finalize = clawt_task_store_finalize;
+
+    /**
+     * ClawtTaskStore::unsaved-changed:
+     * @self: the store
+     * @unsaved: how many changes are waiting to be written; 0 when the
+     *   last of them has been
+     * @reason: (nullable): why the oldest was refused
+     *
+     * The disk stopped taking changes, or took everything it owed.
+     * Emitted on the store's main context.
+     */
+    signals[SIGNAL_UNSAVED_CHANGED] =
+        g_signal_new("unsaved-changed", G_TYPE_FROM_CLASS(klass),
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                     G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_STRING);
 }
 
 static void
@@ -4554,6 +4915,7 @@ clawt_task_store_init(ClawtTaskStore *self)
 {
     g_mutex_init(&self->lock);
     g_cond_init(&self->changed);
+    g_queue_init(&self->backlog);
 
     self->open_tasks = g_hash_table_new_full(g_str_hash, g_str_equal,
                                              g_free, NULL);

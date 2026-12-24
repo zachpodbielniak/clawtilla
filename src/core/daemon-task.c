@@ -3278,6 +3278,159 @@ clawt_daemon_start_stores_free(
 	g_free(stores);
 }
 
+/* ── Changes that are not on disk (VENTURE #1023) ────────────────── */
+
+/*
+ * The store keeps a change the disk refused and tries it again, but
+ * until it lands a restart loses it, and nothing else would tell the
+ * operator: every task reads as it should.  Said once when it begins and
+ * once when it ends, not once per change.
+ */
+static void
+on_unsaved_changed(
+	ClawtTaskStore *store,
+	guint           unsaved,
+	const gchar    *reason,
+	gpointer        user_data
+){
+	ClawtDaemon *self = user_data;
+	g_autoptr(ClawtEvent) event = NULL;
+	g_autofree gchar *line = NULL;
+
+	event = clawt_event_new(unsaved > 0 ? "store.unsaved" : "store.saved",
+	                        "tasks");
+
+	if (unsaved > 0)
+		line = g_strdup_printf(
+			"Changes to tasks cannot be saved to %s (%s). clawtilla goes on "
+			"trying; free the space, and do not restart it before it says "
+			"they are saved, or they are lost.",
+			clawt_task_store_get_path(store),
+			reason != NULL ? reason : "no reason given");
+	else
+		line = g_strdup("Every change to a task is saved to disk again.");
+
+	clawt_event_set_detail(event, "message", line);
+	clawt_event_set_detail_int(event, "count", (gint64)unsaved);
+
+	if (reason != NULL)
+		clawt_event_set_detail(event, "reason", reason);
+
+	clawt_event_bus_publish(self->bus, event);
+}
+
+/* Whether @request asks for a change to a task, not only for its record. */
+static gboolean
+request_changes_tasks(
+	JsonNode *request
+){
+	static const gchar *const reads[] = {
+		"task.list", "task.show", "task.diff", "task.board", NULL
+	};
+	const gchar *kind = clawt_ipc_frame_get_kind(request);
+
+	return kind != NULL && g_str_has_prefix(kind, "task.") &&
+	       !g_strv_contains(reads, kind);
+}
+
+/*
+ * The answer to @request when its change is made and not saved.  An
+ * error, because every client shows one and a script sees it in the exit
+ * status, where an extra member in a success is read by nobody; and it
+ * says the change stands, because making it again would make it twice.
+ */
+static JsonNode *
+unsaved_reply(
+	JsonNode    *request,
+	const gchar *reason
+){
+	g_autofree gchar *line = g_strdup_printf(
+		"the change is made and in use, but it is not saved yet: %s. "
+		"clawtilla goes on trying to save it. Do not make it again; free "
+		"the space first, since a restart before then loses it",
+		reason != NULL ? reason : "the disk refused it");
+
+	return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, line);
+}
+
+typedef struct {
+	ClawtDaemon     *daemon;    /* owned */
+	ClawtIpcPending *pending;
+	JsonNode        *response;
+	guint64          stamp;
+} TaskReply;
+
+static void
+on_task_reply_settled(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	TaskReply *held = user_data;
+	g_autofree gchar *reason = NULL;
+
+	if (clawt_task_store_settle_finish(CLAWT_TASK_STORE(source), result,
+	                                   &reason) > 0) {
+		json_node_unref(held->response);
+		held->response = unsaved_reply(
+			clawt_ipc_pending_get_request(held->pending), reason);
+	}
+
+	/* On to the renders it may also be waiting for. */
+	if (!clawt_daemon_render_reply_gate(held->pending, held->stamp,
+	                                    held->response, held->daemon))
+		clawt_ipc_pending_respond(held->pending, held->response);
+
+	g_object_unref(held->daemon);
+	g_free(held);
+}
+
+gboolean
+clawt_daemon_reply_gate(
+	ClawtIpcPending *pending,
+	guint64          stamp,
+	JsonNode        *response,
+	gpointer         user_data
+){
+	ClawtDaemon *self = CLAWT_DAEMON(user_data);
+	TaskReply *held;
+
+	if (self->task_store == NULL || clawt_ipc_frame_is_error(response) ||
+	    !request_changes_tasks(clawt_ipc_pending_get_request(pending)))
+		return clawt_daemon_render_reply_gate(pending, stamp, response,
+		                                      user_data);
+
+	held = g_new0(TaskReply, 1);
+	held->daemon = g_object_ref(self);
+	held->pending = pending;
+	held->response = response;
+	held->stamp = stamp;
+	clawt_task_store_settle_async(self->task_store, NULL,
+	                              on_task_reply_settled, held);
+	return TRUE;
+}
+
+JsonNode *
+clawt_daemon_task_settle_in_process(
+	ClawtDaemon *self,
+	JsonNode    *request,
+	JsonNode    *reply
+){
+	g_autofree gchar *reason = NULL;
+
+	if (reply == NULL || self->task_store == NULL ||
+	    clawt_ipc_frame_is_error(reply) || !request_changes_tasks(request))
+		return reply;
+
+	clawt_task_store_flush(self->task_store);
+
+	if (clawt_task_store_dup_unsaved(self->task_store, &reason) == 0)
+		return reply;
+
+	json_node_unref(reply);
+	return unsaved_reply(request, reason);
+}
+
 void
 clawt_daemon_tasks_setup(
 	ClawtDaemon            *self,
@@ -3303,6 +3456,9 @@ clawt_daemon_tasks_setup(
 
 	/* Where the store's async answers arrive (VENTURE #242). */
 	clawt_task_store_set_main_context(self->task_store, self->main_context);
+	g_signal_connect_object(self->task_store, "unsaved-changed",
+	                        G_CALLBACK(on_unsaved_changed), self,
+	                        G_CONNECT_DEFAULT);
 	clawt_task_manager_set_store(self->tasks, self->task_store);
 	clawt_daemon_set_wire_tasks(self->tasks);
 

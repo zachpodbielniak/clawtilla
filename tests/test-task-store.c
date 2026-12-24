@@ -34,6 +34,8 @@
 #include <glib/gstdio.h>
 #include <sqlite3.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -7531,6 +7533,287 @@ test_an_old_task_is_read_ahead_of_its_request(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── A disk that takes nothing (VENTURE #1023) ───────────────────── */
+
+/*
+ * No file of this process can grow, or is allowed to again: the write a
+ * full disk refuses, refused by the kernel.  Nothing is asserted while it
+ * is on, since a failed assertion could not write why.
+ */
+static void
+disk_refuses(
+	gboolean refuses
+){
+	static struct rlimit was;
+	struct rlimit limit;
+
+	if (!refuses) {
+		setrlimit(RLIMIT_FSIZE, &was);
+		return;
+	}
+
+	signal(SIGXFSZ, SIG_IGN);
+	getrlimit(RLIMIT_FSIZE, &was);
+	limit = was;
+	limit.rlim_cur = 1;
+	setrlimit(RLIMIT_FSIZE, &limit);
+}
+
+/* Swallows the store's warnings, which this suite makes fatal. */
+static GLogLevelFlags
+quiet_warnings(void)
+{
+	return g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+}
+
+static void
+on_unsaved(
+	ClawtTaskStore *store,
+	guint           unsaved,
+	const gchar    *reason,
+	gpointer        data
+){
+	GString *said = data;
+
+	(void)store;
+
+	g_string_append_printf(said, "%s ", unsaved == 0 ? "saved"
+	                       : reason != NULL ? "unsaved" : "no-reason");
+}
+
+/*
+ * Changes made while the disk takes nothing are kept, in order, and land
+ * when it does: the last state in the row, every named event in the
+ * journal once with the time it was made at, and the note.  Said once
+ * when it begins and once when it is over.
+ */
+static void
+test_refused_writes_are_kept_and_land(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(ClawtTask) task = clawt_task_new("user", "scout", "work");
+	g_autoptr(ClawtTask) other = clawt_task_new("user", "scout", "more");
+	g_autoptr(ClawtTask) back = NULL;
+	g_autoptr(ClawtTask) back_other = NULL;
+	g_autoptr(JsonNode) journal = NULL;
+	g_autoptr(JsonNode) notes = NULL;
+	g_autoptr(GString) said = g_string_new(NULL);
+	g_autofree gchar *reason = NULL;
+	GLogLevelFlags fatal = quiet_warnings();
+	JsonArray *rows;
+	guint kept;
+	guint behind;
+
+	(void)data;
+
+	g_signal_connect(fixture->store, "unsaved-changed",
+	                 G_CALLBACK(on_unsaved), said);
+	clawt_task_store_save(fixture->store, task, "created", NULL);
+	clawt_task_store_flush(fixture->store);
+
+	disk_refuses(TRUE);
+	clawt_task_set_state(task, CLAWT_TASK_RUNNING);
+	clawt_task_store_save(fixture->store, task, "started", NULL);
+	clawt_task_store_save(fixture->store, other, "created", NULL);
+	clawt_task_store_add_note(fixture->store, clawt_task_get_id(task),
+	                          "user", "comment", "hurry", NULL);
+	clawt_task_set_state(task, CLAWT_TASK_CANCELLED);
+	clawt_task_store_save(fixture->store, task, "cancelled", NULL);
+	clawt_task_store_flush(fixture->store);
+	kept = clawt_task_store_dup_unsaved(fixture->store, &reason);
+	disk_refuses(FALSE);
+
+	g_assert_cmpuint(kept, ==, 4);
+	g_assert_nonnull(reason);
+
+	/* A new write goes behind what is kept, never past it. */
+	clawt_task_set_reason(task, "no longer wanted");
+	clawt_task_store_save(fixture->store, task, NULL, NULL);
+	clawt_task_store_flush(fixture->store);
+	behind = clawt_task_store_dup_unsaved(fixture->store, NULL);
+	g_assert_cmpuint(behind, ==, 0);
+
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+
+	/* Both edges within one turn of the loop may be told as the last. */
+	g_assert_true(g_str_has_suffix(said->str, "saved "));
+
+	reopen(fixture);
+	g_log_set_always_fatal(fatal);
+
+	back = clawt_task_store_get(fixture->store, clawt_task_get_id(task));
+	g_assert_nonnull(back);
+	g_assert_cmpint(clawt_task_get_state(back), ==, CLAWT_TASK_CANCELLED);
+	g_assert_cmpstr(clawt_task_get_reason(back), ==, "no longer wanted");
+	back_other = clawt_task_store_get(fixture->store,
+	                                  clawt_task_get_id(other));
+	g_assert_nonnull(back_other);
+
+	journal = clawt_task_store_journal(fixture->store,
+	                                   clawt_task_get_id(task), NULL);
+	rows = json_node_get_array(journal);
+	g_assert_cmpuint(json_array_get_length(rows), ==, 3);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_array_get_object_element(rows, 1), "what"), ==, "started");
+	g_assert_cmpstr(json_object_get_string_member(
+		json_array_get_object_element(rows, 2), "what"), ==, "cancelled");
+	g_assert_cmpstr(json_object_get_string_member(
+		json_array_get_object_element(rows, 2), "state"), ==, "cancelled");
+
+	notes = clawt_task_store_notes(fixture->store, clawt_task_get_id(task),
+	                               NULL);
+	g_assert_cmpuint(json_array_get_length(json_node_get_array(notes)), ==,
+	                 1);
+}
+
+/*
+ * A row the database itself will never take is given up on, so it cannot
+ * hold every later write behind it for good.
+ */
+static void
+test_a_bad_row_holds_nothing_up(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(ClawtTask) task = clawt_task_new("user", "scout", "work");
+	GLogLevelFlags fatal = quiet_warnings();
+	sqlite3 *db = NULL;
+
+	(void)data;
+
+	g_assert_cmpint(sqlite3_open(fixture->path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db, "DROP TABLE venture_cursors", NULL,
+	                             NULL, NULL), ==, SQLITE_OK);
+	sqlite3_close(db);
+
+	clawt_task_store_put_venture_cursor(fixture->store, "tickets", "4");
+	clawt_task_store_save(fixture->store, task, "created", NULL);
+	clawt_task_store_flush(fixture->store);
+	g_log_set_always_fatal(fatal);
+
+	g_assert_cmpuint(clawt_task_store_get_failures(fixture->store), ==, 1);
+	g_assert_cmpuint(clawt_task_store_dup_unsaved(fixture->store, NULL), ==,
+	                 0);
+	reopen(fixture);
+	{
+		g_autoptr(ClawtTask) back = clawt_task_store_get(
+			fixture->store, clawt_task_get_id(task));
+
+		g_assert_nonnull(back);
+	}
+}
+
+static void
+on_store_event(
+	ClawtEventBus *bus,
+	ClawtEvent    *event,
+	gpointer       data
+){
+	GString *kinds = data;
+
+	(void)bus;
+
+	if (g_str_has_prefix(clawt_event_get_kind(event), "store.")) {
+		g_string_append_printf(kinds, "%s ", clawt_event_get_kind(event));
+		g_assert_nonnull(clawt_event_get_detail(event, "message"));
+	}
+}
+
+static void
+on_refusal(GObject *source, GAsyncResult *result, gpointer data)
+{
+	GError **error = data;
+	g_autoptr(JsonNode) reply = clawt_client_request_finish(
+		CLAWT_CLIENT(source), result, error);
+
+	if (reply != NULL)
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+		            "answered as done");
+}
+
+/*
+ * A task made while the disk takes nothing is not answered as done, over
+ * a connection or in-process; the operator is told; and once the disk
+ * takes writes again a restart has the task.
+ */
+static void
+test_a_change_not_on_disk_is_not_done(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *socket = NULL;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(JsonNode) listed = NULL;
+	g_autoptr(GError) refused = NULL;
+	g_autoptr(GString) kinds = g_string_new(NULL);
+	g_autoptr(GPtrArray) live = NULL;
+	GLogLevelFlags fatal;
+	guint i;
+	guint found = 0;
+
+	daemon_setup(&fixture);
+	g_signal_connect(clawt_daemon_get_event_bus(fixture.daemon), "event",
+	                 G_CALLBACK(on_store_event), kinds);
+	clawt_task_store_flush(fixture.daemon->task_store);
+
+	g_main_context_push_thread_default(fixture.context);
+	socket = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket);
+	g_assert_true(clawt_client_connect(client, NULL));
+
+	fatal = quiet_warnings();
+	disk_refuses(TRUE);
+	clawt_client_request_async(client, "task.create",
+		clawt_ipc_payload_new("prompt", "over the socket", NULL), NULL,
+		on_refusal, &refused);
+
+	while (refused == NULL)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	reply = ask(&fixture, "task.create", clawt_ipc_payload_new(
+		"prompt", "in this process", NULL));
+	/* What only reads is answered as ever. */
+	listed = ask(&fixture, "task.list", NULL);
+
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+
+	disk_refuses(FALSE);
+	g_main_context_pop_thread_default(fixture.context);
+
+	g_assert_error(refused, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+	g_assert_nonnull(strstr(refused->message, "not saved"));
+	g_assert_true(clawt_ipc_frame_is_error(reply));
+	g_assert_false(clawt_ipc_frame_is_error(listed));
+	g_assert_cmpstr(kinds->str, ==, "store.unsaved ");
+
+	clawt_task_store_flush(fixture.daemon->task_store);
+
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+
+	g_assert_cmpstr(kinds->str, ==, "store.unsaved store.saved ");
+	g_clear_object(&client);
+	daemon_stop(&fixture);
+	g_log_set_always_fatal(fatal);
+	daemon_start(&fixture);
+
+	live = clawt_task_manager_list(fixture.daemon->tasks, NULL, 0);
+
+	for (i = 0; i < live->len; i++) {
+		const gchar *prompt = clawt_task_get_prompt(
+			g_ptr_array_index(live, i));
+
+		found += g_strcmp0(prompt, "over the socket") == 0 ||
+		         g_strcmp0(prompt, "in this process") == 0;
+	}
+
+	g_assert_cmpuint(found, ==, 2);
+	daemon_teardown(&fixture);
+}
+
 /* ── Spend reads off the main loop (reset archives) ─────────────── */
 
 /*
@@ -9562,6 +9845,14 @@ main(
 	                test_writes_do_not_wait_for_the_disk);
 	g_test_add_func("/task-store/thread/loop-runs-through-slow-writes",
 	                test_the_loop_runs_through_slow_task_writes);
+	g_test_add("/task-store/refused/kept-and-land", StoreFixture, NULL,
+	           store_setup, test_refused_writes_are_kept_and_land,
+	           store_teardown);
+	g_test_add("/task-store/refused/bad-row-holds-nothing-up", StoreFixture,
+	           NULL, store_setup, test_a_bad_row_holds_nothing_up,
+	           store_teardown);
+	g_test_add_func("/task-store/refused/not-answered-as-done",
+	                test_a_change_not_on_disk_is_not_done);
 	g_test_add_func("/task-store/thread/old-task-read-ahead",
 	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",

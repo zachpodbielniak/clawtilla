@@ -13990,11 +13990,12 @@ daemon_start(ClawtDaemon *self, GError **error)
     /*
      * A reply waits for the renders its request queued (VENTURE #358):
      * the files are written on the render worker, and a client told
-     * "done" reads them next.
+     * "done" reads them next.  And one about a task waits for its row,
+     * so that "done" is not said of a change the disk refused (#1023).
      */
     clawt_ipc_server_set_reply_gate(self->ipc_server,
                                     clawt_daemon_render_reply_stamp,
-                                    clawt_daemon_render_reply_gate, self);
+                                    clawt_daemon_reply_gate, self);
     clawt_ipc_server_attach_bus(self->ipc_server, self->bus);
 
     /*
@@ -17826,8 +17827,10 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     if (reply != NULL &&
         (self->ipc_server == NULL ||
-         !clawt_ipc_server_can_defer(self->ipc_server)))
+         !clawt_ipc_server_can_defer(self->ipc_server))) {
+        reply = clawt_daemon_task_settle_in_process(self, request, reply);
         reply = clawt_daemon_render_settle_in_process(self, stamp, reply);
+    }
 
     return reply;
 }

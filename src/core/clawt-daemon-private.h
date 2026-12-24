@@ -2315,6 +2315,22 @@ GPtrArray *clawt_daemon_render_failures_between(ClawtDaemon *self,
                                                 guint64      stamp,
                                                 guint64      until);
 
+/*
+ * The IPC server's reply gate: a reply to a change made to a task waits
+ * until its row is written, and says so when it cannot be (daemon-task.c);
+ * then clawt_daemon_render_reply_gate() decides.
+ */
+gboolean clawt_daemon_reply_gate(ClawtIpcPending *pending,
+                                 guint64          stamp,
+                                 JsonNode        *response,
+                                 gpointer         user_data);
+
+/* The same for a request with no connection: @reply (transfer full), or
+ * the refusal in its place.  Waits for the store. */
+JsonNode *clawt_daemon_task_settle_in_process(ClawtDaemon *self,
+                                              JsonNode    *request,
+                                              JsonNode    *reply);
+
 /* The IPC server's reply gate (clawt_ipc_server_set_reply_gate()). */
 guint64 clawt_daemon_render_reply_stamp(gpointer user_data);
 gboolean clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
