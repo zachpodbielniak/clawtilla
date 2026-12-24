@@ -774,6 +774,14 @@ typedef struct {
 	GInputStream      *body;
 	GCancellable      *cancellable;
 	gulong             disconnected_id;
+	gulong             finished_id;
+	gulong             wrote_id;
+
+	/*
+	 * A chunk is on its way to the agent and nothing is being read from
+	 * the provider, so no callback is coming that would free this.
+	 */
+	gboolean           writing;
 } Forward;
 
 static void
@@ -783,6 +791,11 @@ forward_free(
 	if (forward->disconnected_id != 0)
 		g_signal_handler_disconnect(forward->request,
 		                            forward->disconnected_id);
+	if (forward->finished_id != 0)
+		g_signal_handler_disconnect(forward->request,
+		                            forward->finished_id);
+	if (forward->wrote_id != 0)
+		g_signal_handler_disconnect(forward->request, forward->wrote_id);
 
 	g_clear_object(&forward->body);
 	g_clear_object(&forward->upstream);
@@ -874,8 +887,28 @@ on_body_read(
 		return;
 	}
 
+	/*
+	 * The next read waits until this chunk has been written.  Reading on
+	 * regardless held whatever the provider sent and the agent had not
+	 * taken, so an agent that stopped reading a long answer grew the
+	 * daemon by all of it.
+	 */
+	forward->writing = TRUE;
 	soup_message_body_append_bytes(out, bytes);
 	soup_server_message_unpause(forward->request);
+}
+
+static void
+on_wrote_chunk(
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	Forward *forward = user_data;
+
+	if (!forward->writing)
+		return;
+
+	forward->writing = FALSE;
 	forward_read(forward);
 }
 
@@ -973,6 +1006,10 @@ on_disconnected(
 	Forward *forward = user_data;
 
 	g_cancellable_cancel(forward->cancellable);
+
+	/* Otherwise the call that was just cancelled frees it. */
+	if (forward->writing)
+		forward_free(forward);
 }
 
 /*
@@ -1092,6 +1129,10 @@ handle_request(
 	forward->cancellable = g_cancellable_new();
 	forward->disconnected_id = g_signal_connect(
 		message, "disconnected", G_CALLBACK(on_disconnected), forward);
+	forward->finished_id = g_signal_connect(
+		message, "finished", G_CALLBACK(on_disconnected), forward);
+	forward->wrote_id = g_signal_connect(
+		message, "wrote-chunk", G_CALLBACK(on_wrote_chunk), forward);
 
 	g_signal_connect_object(self->cancellable, "cancelled",
 	                        G_CALLBACK(g_cancellable_cancel),
@@ -1154,7 +1195,14 @@ clawt_egress_broker_listen(
 	g_main_context_push_thread_default(self->context);
 
 	if (self->session == NULL) {
-		self->session = clawt_http_session_new();
+		/*
+		 * An answer holds its connection for as long as the agent takes
+		 * to read it, and every agent on one provider shares the host:
+		 * libsoup's two to a host would let two slow readers stop the
+		 * rest of the fleet.
+		 */
+		self->session = clawt_http_session_new_with_options(
+			"max-conns", 256, "max-conns-per-host", 64, NULL);
 
 		/*
 		 * Bytes pass through as the provider sent them.  libsoup's
