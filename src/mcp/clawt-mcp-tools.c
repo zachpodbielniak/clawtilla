@@ -15,6 +15,7 @@
 #include "interfaces/clawt-tool-provider.h"
 #include "plugin/clawt-param-info.h"
 #include "wait/clawt-wait-manager.h"
+#include "config/clawt-config-private.h"
 #include "wait/clawt-condition-private.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-net.h"
@@ -7330,6 +7331,10 @@ routine_next_text(ClawtRoutine *routine)
     g_autoptr(ClawtCron) cron = NULL;
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     g_autoptr(GDateTime) next = NULL;
+    g_autoptr(GError) why = NULL;
+
+    if (!clawt_routine_check_wakes(routine, &why))
+        return g_strdup_printf("never: %s", why->message);
 
     /* `every` decides for a conditional one, and its schedule does not. */
     if (clawt_routine_get_interval(routine) > 0)

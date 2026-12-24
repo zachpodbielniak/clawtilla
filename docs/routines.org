@@ -1051,7 +1051,7 @@ which we guessed.
 
 - *Blank means not set*, for every key: a form sends each field it draws, so an empty =expires= or =at= takes the key out and its default is read again.  =agent= and =instructions= cannot be blank.
 - *A routine that was already broken can still be edited* -- renamed, given other instructions, switched off -- as long as the edit does not touch what is broken.  It cannot be switched on until it is mended.
-- *Making a routine =simple= takes its =when= out*, unless the same edit sends one.
+- *Making a routine =simple= takes its =when= out*, unless the same edit sends one.  One made simple before that still has its =when= in the file.  It runs on its schedule, so it can be edited and switched on like any other; the =when= is left alone, because a file that only forgot =kind: conditional= looks the same.
 
 =at= is the whole of a time: =11:30pm= and =09:00 on weekdays= are refused.  An =at= that is empty is the default, 09:00; it used to be midnight.
 
@@ -1084,6 +1084,10 @@ happen and one thing deliberately does not:
   now draw it.  ~clawtilla routine list~ shows ~never~ under NEXT and
   prints the reason; the GTK row says "will never run — ..."; the web
   client draws a red badge, which it already did.
+- The same goes for a =conditional= routine with no =when=, or one that
+  cannot be read (since 0.104.1): it was listed with the next time of a
+  schedule nothing looks at.  It has a ~problem~, no ~next_run~, and no
+  runs in the calendar.
 - An =at= with text after the time, such as =11:30pm=, was accepted
   before 0.104.1 and ran at the time it starts with.  In a file it still
   does, 11:30 in the morning, and the load says so.

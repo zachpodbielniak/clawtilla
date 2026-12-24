@@ -53,11 +53,30 @@ static const gchar ROUTINES[] =
 	"      start: \"08:00\"\n"
 	"      end: \"18:00\"\n"
 	"      timezone: UTC\n"
+	"      days: weekdays\n"
 	"  - id: hollow\n"
 	"    agent: chief\n"
 	"    instructions: look\n"
 	"    kind: conditional\n"
 	"    every: 30m\n"
+	"    at: ''\n"
+	"    expires: ''\n"
+	"  - id: bare\n"
+	"    agent: chief\n"
+	"    instructions: look\n"
+	"    kind: conditional\n"
+	"    schedule: daily\n"
+	"  - id: leftover\n"
+	"    agent: chief\n"
+	"    instructions: look\n"
+	"    schedule: daily\n"
+	"    enabled: false\n"
+	"    when:\n"
+	"      kind: time_window\n"
+	"      start: \"08:00\"\n"
+	"      end: \"18:00\"\n"
+	"      timezone: UTC\n"
+	"      days: weekdays\n"
 	"  - id: evening\n"
 	"    agent: chief\n"
 	"    instructions: look\n"
@@ -254,16 +273,35 @@ test_a_broken_one_can_be_dealt_with(void)
 
 	fixture_setup(&fixture);
 
+	/*
+	 * A form sends every field, blank where the file is.  First, because a
+	 * save writes the blank ones out of the file.
+	 */
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"hollow\",\"enabled\":false,"
+	            "\"kind\":\"conditional\",\"schedule\":\"daily\","
+	            "\"at\":\"\",\"expires\":\"\",\"cooldown\":\"\","
+	            "\"max_runs_per_day\":0}");
+	g_assert_false(clawt_routine_get_boolean(routine(&fixture, "hollow"),
+	                                         "enabled"));
+
 	/* the start-failure guard turns one off with just this */
 	assert_done(&fixture, "routine.update",
-	            "{\"id\":\"hollow\",\"enabled\":false}");
-	g_assert_false(clawt_routine_get_boolean(routine(&fixture, "hollow"),
+	            "{\"id\":\"bare\",\"enabled\":false}");
+	g_assert_false(clawt_routine_get_boolean(routine(&fixture, "bare"),
 	                                         "enabled"));
 	assert_done(&fixture, "routine.update",
 	            "{\"id\":\"evening\",\"instructions\":\"look hard\","
 	            "\"at\":\"11:30pm\"}");
 	assert_done(&fixture, "routine.update",
 	            "{\"id\":\"evening\",\"at\":\"23:30\",\"enabled\":true}");
+
+	/* a sound one takes a change to what is judged, and stays on */
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"gate\",\"every\":\"15m\",\"cooldown\":\"1h\","
+	            "\"enabled\":true}");
+	g_assert_cmpint(clawt_routine_get_interval(routine(&fixture, "gate")),
+	                ==, 15 * 60);
 
 	/* made simple, it has no condition left behind */
 	assert_done(&fixture, "routine.update",
@@ -276,6 +314,76 @@ test_a_broken_one_can_be_dealt_with(void)
 	}
 
 	fixture_teardown(&fixture);
+}
+
+/*
+ * Making a routine simple used to leave its `when` in the file.  It runs
+ * on its schedule all the same, so it can still be edited and switched on,
+ * and the condition stays: the file may only have forgotten `kind`.
+ */
+static void
+test_a_leftover_condition_is_no_obstacle(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) when = NULL;
+
+	fixture_setup(&fixture);
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"leftover\",\"at\":\"07:00\",\"enabled\":true}");
+	when = clawt_routine_get_json(routine(&fixture, "leftover"), "when");
+	g_assert_nonnull(when);
+
+	/* a new one is still refused, and so is a time that is none */
+	assert_refused(&fixture, "routine.update",
+	               "{\"id\":\"leftover\",\"at\":\"7am\"}", "7am");
+	assert_refused(&fixture, "routine.update",
+	               "{\"id\":\"morning\",\"when\":{\"kind\":\"time_window\","
+	               "\"start\":\"08:00\",\"end\":\"18:00\","
+	               "\"timezone\":\"UTC\",\"days\":\"weekdays\"}}",
+	               "conditional");
+	fixture_teardown(&fixture);
+}
+
+/* How many of @config's load warnings hold @needle. */
+static guint
+warned(ClawtConfig *config, const gchar *needle)
+{
+	GPtrArray *warnings = clawt_config_get_warnings(config);
+	guint found = 0;
+	guint i;
+
+	for (i = 0; i < warnings->len; i++)
+		if (strstr(g_ptr_array_index(warnings, i), needle) != NULL) {
+			g_test_message("%s", (gchar *)g_ptr_array_index(warnings, i));
+			found++;
+		}
+
+	return found;
+}
+
+/* One fault, one warning; and none about a schedule nothing reads. */
+static void
+test_a_fault_is_said_once(void)
+{
+	static const gchar WHEN[] =
+		"    when:\n      kind: time_window\n"
+		"      start: \"08:00\"\n      end: \"18:00\"\n"
+		"      timezone: UTC\n      days: weekdays\n";
+	g_autofree gchar *yaml = g_strdup_printf(
+		"agents:\n  - id: chief\n"
+		"routines:\n"
+		"  - id: often\n    agent: chief\n    instructions: look\n"
+		"    kind: conditional\n    every: 5m\n    at: noonish\n%s"
+		"  - id: badly\n    agent: chief\n    instructions: look\n"
+		"    kind: conditional\n    at: noonish\n%s",
+		WHEN, WHEN);
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(GError) error = NULL;
+
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(warned(config, "often"), ==, 0);
+	g_assert_cmpuint(warned(config, "badly"), ==, 1);
 }
 
 /* A web form sends every field, the empty ones too. */
@@ -291,6 +399,7 @@ test_blank_is_not_set(void)
 	fixture_setup(&fixture);
 	assert_done(&fixture, "routine.remove", "{\"id\":\"hollow\"}");
 	assert_done(&fixture, "routine.remove", "{\"id\":\"evening\"}");
+	assert_done(&fixture, "routine.remove", "{\"id\":\"bare\"}");
 	assert_done(&fixture, "routine.update",
 	            "{\"id\":\"morning\",\"at\":\"\",\"expires\":\"\","
 	            "\"every\":\"\",\"cooldown\":\"\",\"cron\":\"\"}");
@@ -399,6 +508,52 @@ test_every_is_listed_as_what_it_is(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A file may hold a conditional routine with nothing to check.  It never
+ * runs, and it was listed with the next time of its schedule.
+ */
+static void
+test_what_never_runs_has_no_next_run(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) list = NULL;
+	g_autoptr(JsonNode) calendar = NULL;
+	g_autoptr(JsonNode) upcoming = NULL;
+	g_autofree gchar *runs = NULL;
+	g_autofree gchar *text = NULL;
+	JsonObject *bare;
+
+	fixture_setup(&fixture);
+
+	list = ask(&fixture, "routine.list", "{}");
+	bare = entry_of(json_object_get_array_member(
+		clawt_ipc_frame_get_payload(list), "routines"), "bare");
+	g_assert_nonnull(bare);
+	g_assert_false(json_object_has_member(bare, "next_run"));
+	g_assert_nonnull(strstr(json_object_get_string_member(bare, "problem"),
+	                        "when"));
+
+	calendar = ask(&fixture, "routine.occurrences",
+	               "{\"from\":\"2126-06-01\",\"to\":\"2126-06-08\"}");
+	bare = entry_of(json_object_get_array_member(
+		clawt_ipc_frame_get_payload(calendar), "routines"), "bare");
+	g_assert_nonnull(bare);
+	g_assert_true(json_object_has_member(bare, "problem"));
+	{
+		JsonNode *node = json_object_get_member(
+			clawt_ipc_frame_get_payload(calendar), "occurrences");
+
+		runs = json_to_string(node, FALSE);
+		g_assert_null(strstr(runs, "bare"));
+	}
+
+	upcoming = ask(&fixture, "routine.upcoming", "{\"limit\":20}");
+	text = json_to_string(upcoming, FALSE);
+	g_assert_null(strstr(text, "bare"));
+
+	fixture_teardown(&fixture);
+}
+
 /* The last date there is has no day after it (VENTURE #1022). */
 static void
 test_a_window_past_the_last_date_is_refused(void)
@@ -414,6 +569,30 @@ test_a_window_past_the_last_date_is_refused(void)
 	assert_done(&fixture, "routine.occurrences",
 	            "{\"from\":\"2026-06-01\",\"to\":\"2026-06-02\"}");
 
+	/* at either end of the calendar: an answer or a refusal, no critical */
+	{
+		static const gchar *const edges[] = {
+			"{\"from\":\"9999-12-30\",\"to\":\"9999-12-31\"}",
+			"{\"from\":\"9999-12-24\"}",
+			"{\"from\":\"9999-12-31T00:00:00-14:00\","
+			"\"to\":\"9999-12-31T23:59:59-14:00\"}",
+			"{\"from\":\"9999-12-25T00:00:00+14:00\",\"collapse\":true,"
+			"\"to\":\"9999-12-31T23:59:59Z\"}",
+			"{\"from\":\"0001-01-01\"}",
+			"{\"from\":\"0001-01-01T00:00:00+14:00\","
+			"\"to\":\"0001-01-02T00:00:00Z\"}",
+			"{\"to\":\"0001-01-02\"}"
+		};
+		gsize i;
+
+		for (i = 0; i < G_N_ELEMENTS(edges); i++) {
+			g_autoptr(JsonNode) reply = ask(
+				&fixture, "routine.occurrences", edges[i]);
+
+			g_assert_nonnull(reply);
+		}
+	}
+
 	fixture_teardown(&fixture);
 }
 
@@ -427,6 +606,11 @@ main(int argc, char **argv)
 	g_test_add_func("/routine-save/a-broken-one",
 	                test_a_broken_one_can_be_dealt_with);
 	g_test_add_func("/routine-save/blank-is-not-set", test_blank_is_not_set);
+	g_test_add_func("/routine-save/a-leftover-condition",
+	                test_a_leftover_condition_is_no_obstacle);
+	g_test_add_func("/routine-save/said-once", test_a_fault_is_said_once);
+	g_test_add_func("/routine-save/never-runs",
+	                test_what_never_runs_has_no_next_run);
 	g_test_add_func("/routine-save/an-old-file", test_an_old_file_still_loads);
 	g_test_add_func("/routine-save/every-is-listed",
 	                test_every_is_listed_as_what_it_is);

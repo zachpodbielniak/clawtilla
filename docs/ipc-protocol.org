@@ -2518,7 +2518,9 @@ Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answe
 daemon works out: ~expression~ (what the schedule *means* as cron),
 ~next_run~ (ISO 8601) and ~last_run~ / ~last_state~ / ~last_detail~.  A
 conditional routine checked by its ~every~ has no ~expression~ (since
-0.104.1), and its ~next_run~ is its last check plus that interval.  A
+0.104.1), and its ~next_run~ is its last check plus that interval.  One
+whose ~when~ or ~every~ cannot be read is never checked: it has a
+~problem~ and no ~next_run~.  A
 client that had to turn "weekdays at 09:00" into an expression itself
 would be a second implementation of the schedule.  On an agent socket
 the reply omits every other agent's ~when~ tree; the operator socket

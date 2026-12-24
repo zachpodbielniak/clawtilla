@@ -804,6 +804,8 @@ test_a_boolean_word_command_survives_a_reload(void)
 		"\"when\": {\"kind\": \"command\", \"command\": \"true\"}}",
 		&is_error);
 	g_assert_false(is_error);
+	/* told how it is checked, not the default schedule nobody wrote */
+	g_assert_nonnull(strstr(text, "checked every 1h"));
 
 	/* the file says it is text */
 	g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,

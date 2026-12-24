@@ -372,6 +372,24 @@ static const gchar *const judged_keys[] = {
     NULL
 };
 
+/* A judged value, where blank is not set and not set is the default. */
+static const gchar *
+judged_value(ClawtRoutine *routine, const gchar *key)
+{
+    const gchar *value = clawt_routine_get_string(routine, key);
+    g_autofree gchar *schema_key = NULL;
+    const ClawtSchemaEntry *entry;
+
+    if (value != NULL && *value != '\0')
+        return value;
+
+    schema_key = g_strconcat("routines.", key, NULL);
+    entry = clawt_config_schema_lookup(schema_key);
+
+    return (entry != NULL && entry->default_value != NULL)
+        ? entry->default_value : "";
+}
+
 /* Whether an edit from @before to @after touches nothing that is judged. */
 static gboolean
 judged_the_same(ClawtRoutine *before, ClawtRoutine *after)
@@ -381,8 +399,8 @@ judged_the_same(ClawtRoutine *before, ClawtRoutine *after)
     gsize i;
 
     for (i = 0; judged_keys[i] != NULL; i++)
-        if (g_strcmp0(clawt_routine_get_string(before, judged_keys[i]),
-                      clawt_routine_get_string(after, judged_keys[i])) != 0)
+        if (g_strcmp0(judged_value(before, judged_keys[i]),
+                      judged_value(after, judged_keys[i])) != 0)
             return FALSE;
 
     if (old_when == NULL || new_when == NULL)
@@ -403,22 +421,35 @@ static gboolean
 edit_allowed(ClawtRoutine *routine, ClawtRoutine *draft, gboolean adding,
              GError **error)
 {
-    g_autoptr(ClawtRoutine) before = NULL;
+    g_autoptr(ClawtRoutine) before = clawt_routine_draft(routine);
+    g_autoptr(JsonNode) old_when = clawt_routine_get_json(before, "when");
+    g_autoptr(JsonNode) new_when = clawt_routine_get_json(draft, "when");
     g_autoptr(GError) why = NULL;
+
+    /*
+     * A simple routine that already holds a `when` runs on its schedule:
+     * one was left behind whenever a conditional routine was made simple.
+     * It is not this edit's to be refused for, and it is not removed
+     * either -- a file that only forgot `kind` would lose its condition.
+     */
+    if (old_when != NULL && new_when != NULL &&
+        json_node_equal(old_when, new_when) &&
+        g_strcmp0(judged_value(before, "kind"), "simple") == 0 &&
+        g_strcmp0(judged_value(draft, "kind"), "simple") == 0) {
+        /* judged without it; both of these are copies */
+        clawt_routine_set_json(before, "when", NULL);
+        clawt_routine_set_json(draft, "when", NULL);
+    }
 
     if ((clawt_routine_get_interval(draft) > 0 ||
          clawt_routine_check_schedule(draft, &why)) &&
         clawt_routine_check(draft, &why))
         return TRUE;
 
-    if (!adding) {
-        before = clawt_routine_draft(routine);
-
-        if (judged_the_same(before, draft) &&
-            (clawt_routine_get_boolean(before, "enabled") ||
-             !clawt_routine_get_boolean(draft, "enabled")))
-            return TRUE;
-    }
+    if (!adding && judged_the_same(before, draft) &&
+        (clawt_routine_get_boolean(before, "enabled") ||
+         !clawt_routine_get_boolean(draft, "enabled")))
+        return TRUE;
 
     g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                         why->message);
@@ -1256,15 +1287,20 @@ clawt_daemon_handle_routine(
                           "conditional") == 0)
                 clawt_routine_check(routine, &cron_error);
 
-            /* one checked by `every` has no expression: it is not cron's */
-            if (cron_error == NULL &&
-                clawt_routine_get_interval(routine) == 0)
-                expression = clawt_routine_get_cron(routine, &cron_error);
+            /*
+             * One checked by `every` has no expression: it is not cron's.
+             * One with a problem the runner reads past keeps its own.
+             */
+            if (clawt_routine_get_interval(routine) == 0)
+                expression = clawt_routine_get_cron(
+                    routine, cron_error == NULL ? &cron_error : NULL);
 
             if (expression != NULL) {
                 json_builder_set_member_name(builder, "expression");
                 json_builder_add_string_value(builder, expression);
-            } else if (cron_error != NULL) {
+            }
+
+            if (cron_error != NULL) {
                 json_builder_set_member_name(builder, "problem");
                 json_builder_add_string_value(builder, cron_error->message);
             }

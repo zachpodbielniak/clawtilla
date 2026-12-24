@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "task/clawt-routine-calendar.h"
+#include "config/clawt-config-private.h"
 
 #include <yaml-glib.h>
 
@@ -599,7 +600,9 @@ gather_routine(
 		                  clawt_routine_get_boolean(routine, "enabled"), NULL,
 		                  NULL, jitter, 0, interval, NULL);
 	} else {
-		expression = clawt_routine_get_cron(routine, &cron_error);
+		/* a condition nothing can read has no runs to draw */
+		if (clawt_routine_check_wakes(routine, &cron_error))
+			expression = clawt_routine_get_cron(routine, &cron_error);
 
 		if (expression != NULL)
 			cron = clawt_cron_parse(expression, &cron_error);
@@ -1440,7 +1443,8 @@ clawt_routine_calendar_upcoming(
 			continue;
 
 		/* checked by the interval: every minute is not a list of runs */
-		if (clawt_routine_get_interval(routine) > 0)
+		if (clawt_routine_get_interval(routine) > 0 ||
+		    !clawt_routine_check_wakes(routine, NULL))
 			continue;
 
 		expression = clawt_routine_get_cron(routine, NULL);

@@ -5241,10 +5241,17 @@ warn_about_routines(ClawtConfig *self)
     for (i = 0; i < self->routines->len; i++) {
         ClawtRoutine *routine = g_ptr_array_index(self->routines, i);
         g_autofree gchar *read_as = NULL;
+        g_autoptr(GError) unread = NULL;
         g_autoptr(GError) why = NULL;
 
+        read_as = clawt_routine_get_cron(routine, &unread);
+
         if (!clawt_routine_check(routine, &why)) {
-            g_ptr_array_add(self->warnings, g_strdup(why->message));
+            /* a schedule that cannot be read was said where it was read */
+            if (unread == NULL ||
+                !g_str_has_suffix(why->message, unread->message))
+                g_ptr_array_add(self->warnings, g_strdup(why->message));
+
             continue;
         }
 
@@ -5253,9 +5260,6 @@ warn_about_routines(ClawtConfig *self)
             clawt_routine_check_schedule(routine, &why))
             continue;
 
-        read_as = clawt_routine_get_cron(routine, NULL);
-
-        /* one with no schedule at all has been said where it was read */
         if (read_as != NULL)
             g_ptr_array_add(self->warnings, g_strdup_printf(
                 "routine %s: %s; it runs as cron '%s'",
@@ -6661,6 +6665,34 @@ clawt_routine_check(ClawtRoutine *routine, GError **error)
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_routine_check_wakes(ClawtRoutine *routine, GError **error)
+{
+    g_autoptr(ClawtCondition) tree = NULL;
+    g_autoptr(GError) local = NULL;
+    const gchar *id = clawt_routine_get_id(routine);
+
+    if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                  "conditional") != 0)
+        return TRUE;
+
+    if (!validate_routine_duration(id, "every",
+                                   clawt_routine_get_string(routine, "every"),
+                                   error))
+        return FALSE;
+
+    tree = clawt_condition_from_routine(routine, &local);
+
+    if (tree != NULL)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                "routine %s: %s", id,
+                local != NULL ? local->message
+                              : "a conditional routine needs when");
+    return FALSE;
 }
 
 /*
@@ -10616,7 +10648,9 @@ reload_routines(ClawtConfig *self)
             g_autofree gchar *expression = NULL;
             g_autoptr(GError) schedule_error = NULL;
 
-            expression = clawt_routine_get_cron(added, &schedule_error);
+            /* not of one `every` checks: its schedule decides nothing */
+            if (clawt_routine_get_interval(added) == 0)
+                expression = clawt_routine_get_cron(added, &schedule_error);
 
             if (expression == NULL && schedule_error != NULL)
                 g_ptr_array_add(

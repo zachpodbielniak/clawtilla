@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "task/clawt-routine-runner.h"
 #include "task/clawt-routine-runner-private.h"
+#include "config/clawt-config-private.h"
 
 #include <yaml-glib.h>
 
@@ -1075,19 +1076,17 @@ clawt_routine_runner_next_run_after(ClawtRoutineRunner *self,
     if (routine == NULL || !clawt_routine_get_boolean(routine, "enabled"))
         return NULL;
 
+    /* A condition that cannot be read is never looked at: no next time. */
+    if (!clawt_routine_check_wakes(routine, NULL))
+        return NULL;
+
     /*
      * A conditional routine with an `every` is checked by that and never
      * by its schedule, whose default would answer "daily at 09:00" for
-     * one checked each minute.  An `every` that cannot be read is never
-     * due at all.
+     * one checked each minute.
      */
-    if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
-                  "conditional") == 0) {
-        const gchar *every = clawt_routine_get_string(routine, "every");
-
-        if (every != NULL && *every != '\0')
-            return clawt_routine_runner_next_check(self, routine, after);
-    }
+    if (clawt_routine_get_interval(routine) > 0)
+        return clawt_routine_runner_next_check(self, routine, after);
 
     /*
      * NULL rather than `self`: this is the read path `routine.list`

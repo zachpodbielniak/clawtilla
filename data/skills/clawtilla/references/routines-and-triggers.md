@@ -55,7 +55,7 @@ routines:
 
 - Five fields only (min hour dom month dow); 4 or 6 fields refused at `add`/`set`. Ranges, lists, steps, names (`jan`, `mon`), Sunday = `0` and `7`, wrapping ranges (`22-2`, `fri-mon`) all work. A wrap with a step restarts at the field bottom: `23-4/2` = 23,0,2,4.
 - **Day-of-month OR day-of-week**: when *both* are restricted either matches. `0 0 13 * 5` = the 13th *and* every Friday, not Friday the 13th. A day field starting with `*` stays a wildcard even with a step (`0 9 */2 * mon` = odd-dated Mondays).
-- `add`/`set` judge the whole routine as the edit leaves it (0.104.1+): `kind: conditional` needs a `when`, `every`/`cooldown` must be durations, `expires` a date, `at` a time and nothing after it (`11:30pm` is refused). Blank = not set (`at` back to 09:00). A routine already broken can be renamed or disabled, not enabled, until it is mended. `kind=simple` drops `when`.
+- `add`/`set` judge the whole routine as the edit leaves it (0.104.1+): `kind: conditional` needs a `when`, `every`/`cooldown` must be durations, `expires` a date, `at` a time and nothing after it (`11:30pm` is refused). Blank = not set (`at` back to 09:00). A routine already broken can be renamed or disabled, not enabled, until it is mended. `kind=simple` drops `when`. A conditional one whose `when` or `every` cannot be read lists `never` and the reason.
 - Local time: spring-gap minutes are skipped, autumn-fold minutes fire twice.
 - "Next" searches 1464 days, so `0 0 29 2 *` works; `-` under NEXT for a `custom` schedule means it can never fire (`0 0 30 2 *`).
 - A hand-edited bad schedule is **not refused or deleted**: one fleet warning at load (`clawtilla config validate` shows it), NEXT shows `never` with the reason, `routine.list` carries `problem`.
