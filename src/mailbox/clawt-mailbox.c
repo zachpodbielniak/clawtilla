@@ -1823,7 +1823,12 @@ mailbox_open_free(
 
 static gboolean open_landed(gpointer data);
 
-/* How many rows the file holds that a copy would have to be given. */
+/*
+ * How much the file holds that a copy would have to be given: its rows,
+ * and where the turn numbers have got to.  A closed turn's row is deleted
+ * and its number is not used again, so a file with no rows left still has
+ * that number; a copy starting from one gave a new turn an old turn's.
+ */
 static gint64
 file_rows(
 	sqlite3 *db
@@ -1833,7 +1838,9 @@ file_rows(
 
 	if (sqlite3_prepare_v2(db,
 	        "SELECT (SELECT COUNT(*) FROM items) +"
-	        "       (SELECT COUNT(*) FROM turns)", -1, &stmt,
+	        "       (SELECT COUNT(*) FROM turns) +"
+	        "       COALESCE((SELECT seq FROM sqlite_sequence"
+	        "                 WHERE name = 'turns'), 0)", -1, &stmt,
 	        NULL) == SQLITE_OK &&
 	    sqlite3_step(stmt) == SQLITE_ROW)
 		rows = sqlite3_column_int64(stmt, 0);
@@ -2152,9 +2159,11 @@ drop_oldest_low_priority(ClawtMailbox *self)
     return dropped;
 }
 
-static gboolean
-enforce_capacity(ClawtMailbox *self, GError **error)
+gboolean
+clawt_mailbox_check_room(ClawtMailbox *self, GError **error)
 {
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+
     if (self->max_depth == 0)
         return TRUE;
 
@@ -2163,16 +2172,9 @@ enforce_capacity(ClawtMailbox *self, GError **error)
 
     switch (self->overflow) {
     case CLAWT_OVERFLOW_DROP_OLDEST:
-        if (drop_oldest_low_priority(self)) {
-            /*
-             * Logged, always.  A queue that silently discards is a queue
-             * that loses work nobody notices until much later.
-             */
-            g_warning("mailbox %s: full at %u items; dropped the oldest "
-                      "low-priority message to make room",
-                      self->agent_id, self->max_depth);
+        /* Only a waiting item can be dropped, never one being worked on. */
+        if (count_state(self, CLAWT_MAILBOX_PENDING) > 0)
             return TRUE;
-        }
         break;
 
     case CLAWT_OVERFLOW_BLOCK_SENDER:
@@ -2198,6 +2200,33 @@ enforce_capacity(ClawtMailbox *self, GError **error)
                 "%s's mailbox is full (%u items); the message was not queued",
                 self->agent_id, self->max_depth);
     return FALSE;
+}
+
+static gboolean
+enforce_capacity(ClawtMailbox *self, GError **error)
+{
+    if (!clawt_mailbox_check_room(self, error))
+        return FALSE;
+
+    if (self->max_depth == 0 || clawt_mailbox_depth(self) < self->max_depth)
+        return TRUE;
+
+    /* Full and still taking: drop-oldest. */
+    if (!drop_oldest_low_priority(self)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_FULL,
+                    "%s's mailbox is full (%u items); the message was not "
+                    "queued", self->agent_id, self->max_depth);
+        return FALSE;
+    }
+
+    /*
+     * Logged, always.  A queue that silently discards is a queue that
+     * loses work nobody notices until much later.
+     */
+    g_warning("mailbox %s: full at %u items; dropped the oldest "
+              "low-priority message to make room",
+              self->agent_id, self->max_depth);
+    return TRUE;
 }
 
 /*
@@ -2972,10 +3001,16 @@ clawt_mailbox_requeue(ClawtMailbox *self, const gchar *id, GError **error)
      * Attempts reset to zero.  Requeueing is a deliberate act after
      * somebody fixed whatever was broken, so it should get a full set of
      * tries rather than dying again on the next failure.
+     *
+     * And a full lifetime.  One that died of its age kept the expiry
+     * that killed it, so the next lease expired it again and the requeue
+     * had reported success for nothing.
      */
     if (sqlite3_prepare_v2(self->db,
-            "UPDATE items SET state = ?, attempts = 0, not_before = 0,"
-            " last_error = NULL WHERE id = ?",
+            "UPDATE items SET state = ?1, attempts = 0, not_before = 0,"
+            " last_error = NULL,"
+            " expires_at = CASE WHEN expires_at > 0 THEN ?3 ELSE 0 END"
+            " WHERE id = ?2",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "requeueing a message");
         return FALSE;
@@ -2983,6 +3018,8 @@ clawt_mailbox_requeue(ClawtMailbox *self, const gchar *id, GError **error)
 
     sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_PENDING);
     sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, self->default_ttl_seconds > 0
+        ? now_seconds() + self->default_ttl_seconds : 0);
 
     if (!step_write(self, stmt, "requeueing a message", error))
         return FALSE;

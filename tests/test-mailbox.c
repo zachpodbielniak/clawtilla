@@ -387,6 +387,54 @@ test_requeue_resets_attempts(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A dead letter whose time ran out is requeued with a new lifetime.  It
+ * kept the old one, so it was pending, counted, and never delivered.
+ */
+static void
+test_requeue_renews_the_lifetime(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *id = NULL;
+    g_autoptr(ClawtMailboxItem) item =
+        clawt_mailbox_item_new("researcher", "chief", "still wanted");
+    g_autoptr(ClawtMailboxItem) again = NULL;
+    g_autoptr(GError) error = NULL;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+    fixture_setup(&fixture);
+    clawt_mailbox_set_policy(fixture.mailbox, 1000, CLAWT_OVERFLOW_REJECT,
+                             1, 60, 0, 3600);
+    clawt_mailbox_item_set_expires_at(item, now + 1);
+    id = clawt_mailbox_post(fixture.mailbox, item, &error);
+    g_assert_no_error(error);
+
+    {
+        g_autoptr(ClawtMailboxItem) leased =
+            clawt_mailbox_lease(fixture.mailbox, 60);
+
+        g_assert_nonnull(leased);
+        g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                              "*dead-lettered*");
+        clawt_mailbox_nack(fixture.mailbox, id, "nope", &error);
+        g_test_assert_expected_messages();
+    }
+
+    /* its second has passed while it lay dead */
+    while (g_get_real_time() / G_USEC_PER_SEC <= now + 1)
+        g_usleep(50 * 1000);
+
+    g_assert_true(clawt_mailbox_requeue(fixture.mailbox, id, &error));
+    g_assert_no_error(error);
+
+    again = clawt_mailbox_lease(fixture.mailbox, 60);
+    g_assert_nonnull(again);
+    g_assert_cmpstr(clawt_mailbox_item_get_id(again), ==, id);
+    g_assert_cmpint(clawt_mailbox_item_get_expires_at(again), >=, now + 3600);
+
+    fixture_teardown(&fixture);
+}
+
 /* Requeueing something that is not dead makes no sense and is refused. */
 static void
 test_requeue_of_live_item_is_refused(void)
@@ -900,6 +948,8 @@ main(int argc, char *argv[])
     g_test_add_func("/mailbox/expired-lease", test_expired_lease_is_reclaimed);
     g_test_add_func("/mailbox/dead-letter", test_exhausted_attempts_dead_letter);
     g_test_add_func("/mailbox/requeue", test_requeue_resets_attempts);
+    g_test_add_func("/mailbox/requeue-renews-lifetime",
+                    test_requeue_renews_the_lifetime);
     g_test_add_func("/mailbox/requeue-live", test_requeue_of_live_item_is_refused);
     g_test_add_func("/mailbox/overflow-reject",
                     test_reject_policy_refuses_and_says_so);

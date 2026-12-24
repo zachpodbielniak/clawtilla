@@ -23,7 +23,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Dead letters | after `max_attempts` (5; 0 = never dead-letter). Never swept. |
 | TTL | `default_ttl_seconds` (604800 = a week) applied to every item; 0 = live until delivered/dead. Leased items never expire mid-turn. |
 | Sweep | once a minute: expire, reclaim abandoned leases, reap `acked` rows older than 24 h. |
-| Backpressure | depth = pending + leased vs `max_depth` (1000). `overflow`: `reject` (`mailbox-full`, do not retry), `drop-oldest` (lowest band first, logged), `block-sender` (`mailbox-busy`, retry later; never blocks a thread). A full member does not fail a room post to the others. |
+| Backpressure | depth = pending + leased vs `max_depth` (1000). `overflow`: `reject` (`mailbox-full`, do not retry), `drop-oldest` (lowest band first, logged), `block-sender` (`mailbox-busy`, retry later; never blocks a thread). Asked before anything is recorded: all recipients full = the send is refused, not in the history and not counted as a repeat; some full = the others get it and the message is marked not delivered to the rest ("their mailbox is full"). |
 | Idempotency | supported by the store, unused by the router: duplicate sends are duplicate items. |
 | Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.96.0). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"). |
 | Paused account | an agent out of session allowance is deliberately not drained (draining would consume the queue unanswered). |
@@ -34,7 +34,7 @@ Fleet keys `orchestration.mailbox.{max_depth,overflow,max_attempts,lease_seconds
 ```bash
 clawtilla mailbox list AGENT          # pending items + queued follow-ups, "N waiting for delivery"
 clawtilla mailbox dead AGENT          # dead letters with last_error
-clawtilla mailbox requeue AGENT ITEM  # resets attempts, not_before, last_error
+clawtilla mailbox requeue AGENT ITEM  # resets attempts, not_before, last_error, and the expiry
 clawtilla mailbox ack AGENT ITEM      # refused unless the item is leased
 clawtilla mailbox purge AGENT         # drop expired items now
 clawtilla pause [AGENT] ; clawtilla resume [AGENT]   # hold delivery fleet-wide or per agent; turns in flight finish

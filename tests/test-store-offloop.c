@@ -1141,6 +1141,51 @@ test_deferred_open_new_file(void)
 }
 
 /*
+ * A file whose rows are all gone but whose turn numbers have moved on,
+ * opened deferred: a turn opened after it lands does not take the number
+ * of one already closed.
+ */
+static void
+test_deferred_open_keeps_turn_numbers(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-dfr-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtMailbox) before = NULL;
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *items[] = { "item-1", NULL };
+	gint64 last = 0;
+	gint opened = 0;
+	guint i;
+
+	g_main_context_push_thread_default(context);
+
+	before = clawt_mailbox_new("chief", path, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < 3; i++) {
+		last = clawt_mailbox_turn_open(before, "room-a", items, 0, &error);
+		g_assert_no_error(error);
+		g_assert_true(clawt_mailbox_turn_close(before, last, &error));
+		g_assert_no_error(error);
+	}
+	g_clear_object(&before);
+
+	mailbox = clawt_mailbox_new_deferred("chief", path);
+	g_signal_connect(mailbox, "opened", G_CALLBACK(on_opened), &opened);
+	run_for(context, 0, (const gboolean *)&opened);
+	g_assert_cmpint(opened, ==, 1);
+
+	g_assert_cmpint(clawt_mailbox_turn_open(mailbox, "room-a", items, 0,
+	                                        &error), >, last);
+	g_assert_no_error(error);
+
+	g_clear_object(&mailbox);
+	g_main_context_pop_thread_default(context);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * A file that already holds a pending item and an open turn record,
  * opened deferred behind a slow store.  Until it lands the copy has
  * neither; a post and a turn record made meanwhile are not lost; once it
@@ -1553,6 +1598,8 @@ main(int argc, char *argv[])
 	                test_close_drains_then_stops);
 	g_test_add_func("/store-offloop/mailbox/deferred-open-new-file",
 	                test_deferred_open_new_file);
+	g_test_add_func("/store-offloop/mailbox/deferred-open-keeps-turn-numbers",
+	                test_deferred_open_keeps_turn_numbers);
 	g_test_add_func("/store-offloop/mailbox/deferred-open-loads-the-file",
 	                test_deferred_open_loads_the_file);
 	g_test_add_func("/store-offloop/agent/added-agent-opens-off-the-loop",

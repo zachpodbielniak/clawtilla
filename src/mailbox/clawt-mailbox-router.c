@@ -1708,7 +1708,7 @@ assign_round(ClawtMailboxRouter *self, ClawtRoom *room,
  */
 static gchar *
 skip_reason(guint in_chain, guint at_cap, guint chain_length, guint cap,
-            guint round)
+            guint round, guint full)
 {
 	g_autoptr(GString) out = g_string_new(NULL);
 
@@ -1725,6 +1725,14 @@ skip_reason(guint in_chain, guint at_cap, guint chain_length, guint cap,
 			"this thread already has %u repl%s, which is as long as "
 			"rooms.max_chain (%u) lets one thread of a round run",
 			chain_length, chain_length == 1 ? "y" : "ies", cap);
+	}
+
+	if (full > 0) {
+		if (out->len > 0)
+			g_string_append(out, "; ");
+
+		g_string_append(out, full == 1 ? "their mailbox is full"
+		                               : "their mailboxes are full");
 	}
 
 	return g_string_free(g_steal_pointer(&out), FALSE);
@@ -1772,7 +1780,10 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
     guint cap;
     guint in_chain = 0;
     guint at_cap = 0;
+    guint full = 0;
     guint queued = 0;
+    g_autoptr(GError) full_error = NULL;  /* the first mailbox's refusal */
+    g_autoptr(GError) post_error = NULL;  /* the last failed post */
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), -1);
@@ -1883,12 +1894,47 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
             continue;
         }
 
+        /*
+         * Asked here, before the message is recorded or charged.  Found
+         * out at the post, a full mailbox left the message in the room's
+         * history as said, with the sender told it had reached nobody --
+         * and its retries of the same words counted as a cycle, which
+         * ends in the room being stalled.
+         */
+        if (!clawt_mailbox_check_room(clawt_agent_get_mailbox(agent),
+                                      full_error == NULL ? &full_error
+                                                         : NULL)) {
+            g_ptr_array_add(withheld, g_strdup(member));
+            full++;
+            continue;
+        }
+
         g_ptr_array_add(recipients, agent);
+    }
+
+    /*
+     * Nobody it was for has room: refused whole, with the mailbox's own
+     * words, so the sender knows to wait rather than that it went.
+     */
+    if (full > 0 && recipients->len == 0) {
+        if (self->bus != NULL) {
+            g_autoptr(ClawtEvent) event =
+                clawt_event_new("message.refused", clawt_room_get_id(room));
+
+            clawt_event_set_detail(event, "from", sender);
+            clawt_event_set_detail(event, "to",
+                                   clawt_message_get_room_id(message));
+            clawt_event_set_detail(event, "reason", full_error->message);
+            clawt_event_bus_publish(self->bus, event);
+        }
+
+        g_propagate_error(error, g_steal_pointer(&full_error));
+        return -1;
     }
 
     if (withheld->len > 0) {
         g_autofree gchar *reason = skip_reason(in_chain, at_cap,
-            chain_length, cap, clawt_message_get_round(message));
+            chain_length, cap, clawt_message_get_round(message), full);
         g_autofree gchar *list = NULL;
 
         g_ptr_array_add(withheld, NULL);
@@ -2170,6 +2216,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
              */
             g_warning("could not queue for %s: %s", member,
                       local != NULL ? local->message : "unknown reason");
+            g_clear_error(&post_error);
+            post_error = g_steal_pointer(&local);
             continue;
         }
 
@@ -2200,6 +2248,12 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
      */
     for (i = 0; i < members->len; i++)
         clawt_mailbox_router_drain(self, g_ptr_array_index(members, i));
+
+    /* It was for somebody and no mailbox took it: not a success of 0. */
+    if (queued == 0 && post_error != NULL) {
+        g_propagate_error(error, g_steal_pointer(&post_error));
+        return -1;
+    }
 
     return (gint)queued;
 }

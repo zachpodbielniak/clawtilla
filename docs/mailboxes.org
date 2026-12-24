@@ -204,8 +204,10 @@ clawtilla mailbox dead researcher
 clawtilla mailbox requeue researcher <item-id>    # attempts reset
 #+end_src
 
-Requeueing resets ~attempts~ to zero and clears ~not_before~ and
-~last_error~.  It is a deliberate act after somebody fixed whatever was
+Requeueing resets ~attempts~ to zero, clears ~not_before~ and
+~last_error~, and gives an item that had an expiry a new one, a full
+~default_ttl_seconds~ from now (none when that is 0): one that died of
+its age used to keep it, and expired again unread (VENTURE #1001).  It is a deliberate act after somebody fixed whatever was
 broken, so it should get a full set of tries rather than dying again on
 the next failure.
 
@@ -290,9 +292,16 @@ tell the two refusals apart: ~reject~ reports ~mailbox-full~ (do not
 bother retrying), ~block-sender~ reports ~mailbox-busy~ (come back
 shortly).  A silent discard is the one option not offered.
 
-Note that a full mailbox does not fail a whole room post: a room of five
-where one member is backed up still reaches the other four, and the
-failure is reported rather than hidden.
+The router asks before it records or counts anything (VENTURE #1001).  A
+message every one of whose recipients is full is refused whole with the
+mailbox's own error: it is not in the room's history, a ~message.refused~
+event names the reason, and sending the same words again is not taken for
+a loop.
+
+A full mailbox does not fail a whole room post: a room of five where one
+member is backed up still reaches the other four, and the message is
+marked as not delivered to the fifth, "their mailbox is full", the way a
+mention held back by a round is.
 
 ** Idempotency
 
