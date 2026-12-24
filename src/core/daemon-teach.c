@@ -775,6 +775,10 @@ clawt_daemon_handle_teach(
                                        "that recording is still stopping; "
                                        "try again in a moment");
 
+        if (recorder == NULL && !g_file_test(directory, G_FILE_TEST_EXISTS))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "no recording of that name");
+
         g_hash_table_remove(self->teach_recorders, id);
         g_hash_table_remove(self->teach_drafts, id);
 

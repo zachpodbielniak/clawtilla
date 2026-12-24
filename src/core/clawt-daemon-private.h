@@ -4269,6 +4269,33 @@ gboolean clawt_daemon_fields_typed(JsonObject   *payload,
                                    const gchar  *section,
                                    GError      **error);
 
+/*
+ * Whether @id is an agent this fleet has; CLAWT_ERROR_NOT_FOUND naming it
+ * otherwise.  For a request that would do nothing for an unknown one: "ok"
+ * to `agent stop typo` told its caller the agent they meant had stopped.
+ */
+gboolean clawt_daemon_agent_known(ClawtDaemon  *self,
+                                  const gchar  *id,
+                                  GError      **error);
+
+/*
+ * The same for each of @wanted.  One that is in @already passes whatever
+ * became of it, or a list holding a removed agent could not be edited.
+ */
+gboolean clawt_daemon_agents_known(ClawtDaemon         *self,
+                                   const gchar *const  *wanted,
+                                   const gchar *const  *already,
+                                   GError             **error);
+
+/*
+ * Whether @spec says who reviews work: `lead`, `delegator`, `operator`,
+ * `none`, nothing, or an agent this fleet has.
+ */
+gboolean clawt_daemon_reviewer_known(ClawtDaemon  *self,
+                                     const gchar  *spec,
+                                     const gchar  *assignee,
+                                     GError      **error);
+
 /* Whether @member is in @payload as null or the empty string. */
 gboolean clawt_daemon_field_cleared(JsonObject *payload, const gchar *member);
 

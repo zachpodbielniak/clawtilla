@@ -1683,6 +1683,33 @@ add_trigger_object(ClawtDaemon *self, JsonBuilder *builder,
 }
 
 /*
+ * A posted list: an array, or a comma-separated string, because that is
+ * what a command line and an HTML form both produce, and both reach these
+ * handlers.
+ */
+static GStrv
+posted_list(
+	JsonObject  *payload,
+	const gchar *member
+){
+	const gchar *text = clawt_ipc_payload_string(payload, member);
+	GStrv values;
+	guint i;
+
+	if (text == NULL)
+		return clawt_ipc_payload_strv(payload, member);
+
+	if (*text == '\0')
+		return NULL;
+
+	values = g_strsplit(text, ",", -1);
+	for (i = 0; values[i] != NULL; i++)
+		g_strstrip(values[i]);
+
+	return values;
+}
+
+/*
  * Applies the posted fields, dispatching on what the schema says each
  * one is.
  *
@@ -1756,36 +1783,7 @@ apply_trigger_fields(ClawtTrigger *trigger, JsonObject *payload)
         }
 
         case CLAWT_SCHEMA_STRING_LIST: {
-            JsonNode *node = json_object_get_member(payload, leaf);
-            g_auto(GStrv) values = NULL;
-
-            if (JSON_NODE_HOLDS_ARRAY(node)) {
-                JsonArray *array = json_node_get_array(node);
-                guint length = json_array_get_length(array);
-                guint v;
-
-                values = g_new0(gchar *, length + 1);
-
-                for (v = 0; v < length; v++)
-                    values[v] = g_strdup(
-                        json_array_get_string_element(array, v));
-            } else {
-                /*
-                 * A comma-separated string too, because that is what a
-                 * command line and an HTML form both produce, and both
-                 * reach this handler.
-                 */
-                const gchar *text = clawt_ipc_payload_string(payload, leaf);
-
-                if (text != NULL && *text != '\0') {
-                    guint v;
-
-                    values = g_strsplit(text, ",", -1);
-
-                    for (v = 0; values[v] != NULL; v++)
-                        g_strstrip(values[v]);
-                }
-            }
+            g_auto(GStrv) values = posted_list(payload, leaf);
 
             clawt_trigger_set_string_list(trigger, leaf,
                                           (const gchar *const *)values);
@@ -1829,6 +1827,7 @@ apply_trigger_fields(ClawtTrigger *trigger, JsonObject *payload)
  */
 static gboolean
 check_trigger_fields(
+	ClawtDaemon   *self,
 	ClawtTrigger  *trigger,
 	JsonObject    *payload,
 	GError       **error
@@ -1839,6 +1838,51 @@ check_trigger_fields(
 	if (!clawt_daemon_text_ok(payload, error) ||
 	    !clawt_daemon_fields_typed(payload, "triggers.", error))
 		return FALSE;
+
+	/*
+	 * Who it runs and where it reports are there now.  An unknown one was
+	 * saved and refused at every delivery instead, a long way from the
+	 * typo.  What the entry already names may stay: a client sends every
+	 * field back, and a trigger outlives an agent that is removed.
+	 */
+	{
+		const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+		const gchar *named = clawt_ipc_payload_string(payload, "room");
+		g_auto(GStrv) agents = NULL;
+		g_auto(GStrv) already = (trigger != NULL)
+			? clawt_trigger_get_string_list(trigger, "agents") : NULL;
+
+		if (agent != NULL && *agent != '\0' &&
+		    (trigger == NULL ||
+		     g_strcmp0(agent, clawt_trigger_get_string(trigger,
+		                                               "agent")) != 0) &&
+		    !clawt_daemon_agent_known(self, agent, error))
+			return FALSE;
+
+		if (json_object_has_member(payload, "agents"))
+			agents = posted_list(payload, "agents");
+
+		if (!clawt_daemon_agents_known(self, (const gchar *const *)agents,
+		                               (const gchar *const *)already,
+		                               error))
+			return FALSE;
+
+		/*
+		 * A declared room is one somebody made.  A derived one
+		 * (`dm:...`, `trigger:...`) is made when it is first spoken in.
+		 */
+		if (named != NULL && *named != '\0' &&
+		    clawt_room_is_declared(named) &&
+		    (trigger == NULL ||
+		     g_strcmp0(named, clawt_trigger_get_string(trigger,
+		                                               "room")) != 0) &&
+		    (self->rooms == NULL ||
+		     clawt_room_manager_get(self->rooms, named) == NULL)) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "there is no room called '%s'", named);
+			return FALSE;
+		}
+	}
 
 	if (json_object_has_member(payload, "match")) {
 		g_autoptr(GPtrArray) matches = clawt_trigger_match_from_json(
@@ -1938,11 +1982,10 @@ clawt_daemon_handle_trigger(
         g_autofree gchar *endpoint = NULL;
 
         if (!check_trigger_fields(
-                adding || id == NULL
+                self, adding || id == NULL
                     ? NULL : clawt_config_get_trigger(self->config, id),
                 payload, &error))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       error->message);
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         if (adding) {
             trigger = clawt_config_add_trigger(self->config, id, &error);
@@ -2475,6 +2518,12 @@ clawt_daemon_handle_trigger(
 
         json_builder_end_array(builder);
 
+        /* A fifth is no answer about any trigger: there is none. */
+        if (rows->len == 0 && id != NULL && *id != '\0' &&
+            clawt_config_get_trigger(self->config, id) == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "there is no trigger called that");
+
         /*
          * An empty list has four causes and they are not the same
          * thing, so it says which one this is rather than leaving a
@@ -2595,6 +2644,11 @@ clawt_daemon_handle_trigger(
                                        "there is no trigger called that");
 
         capture = clawt_trigger_store_get_capture(self->trigger_store, id);
+
+        if (capture == NULL &&
+            clawt_config_get_trigger(self->config, id) == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "there is no trigger called that");
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "id");

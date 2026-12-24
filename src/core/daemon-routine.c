@@ -1257,6 +1257,18 @@ clawt_daemon_handle_routine(
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "the check history could not be read");
 
+        /*
+         * "No checks yet" is about a routine there is.  One removed since
+         * keeps its history until it is pruned, and that is still shown.
+         */
+        if (clawt_config_get_routine(self->config, id) == NULL &&
+            json_array_get_length(json_object_get_array_member(
+                json_node_get_object(history), "checks")) == 0) {
+            json_node_unref(history);
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                       "there is no routine called that");
+        }
+
         return clawt_ipc_response_new(request, history);
     }
 

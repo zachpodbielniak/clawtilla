@@ -12505,6 +12505,71 @@ clawt_daemon_payload_text(JsonObject   *payload,
 }
 
 gboolean
+clawt_daemon_agent_known(ClawtDaemon  *self,
+                         const gchar  *id,
+                         GError      **error)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (id == NULL || *id == '\0') {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "say which agent");
+        return FALSE;
+    }
+
+    if ((self->config != NULL &&
+         clawt_config_get_agent(self->config, id) != NULL) ||
+        (self->agents != NULL &&
+         clawt_agent_manager_get(self->agents, id) != NULL))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                "there is no agent called '%s'", id);
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_agents_known(ClawtDaemon         *self,
+                          const gchar *const  *wanted,
+                          const gchar *const  *already,
+                          GError             **error)
+{
+    gsize i;
+
+    for (i = 0; wanted != NULL && wanted[i] != NULL; i++) {
+        if (*wanted[i] == '\0' ||
+            (already != NULL && g_strv_contains(already, wanted[i])))
+            continue;
+
+        if (!clawt_daemon_agent_known(self, wanted[i], error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
+clawt_daemon_reviewer_known(ClawtDaemon  *self,
+                            const gchar  *spec,
+                            const gchar  *assignee,
+                            GError      **error)
+{
+    g_autoptr(GError) why = NULL;
+    g_autofree gchar *who = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* the resolver a task asks, so what is saved is what will work */
+    who = clawt_task_resolve_reviewer(self->config, spec, NULL, assignee,
+                                      &why);
+    if (why == NULL)
+        return TRUE;
+
+    g_propagate_error(error, g_steal_pointer(&why));
+    return FALSE;
+}
+
+gboolean
 clawt_daemon_field_cleared(JsonObject *payload, const gchar *member)
 {
     JsonNode *node = (payload != NULL)

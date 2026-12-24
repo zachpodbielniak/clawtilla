@@ -67,6 +67,31 @@ undo_refused_update(ClawtDaemon *self)
 }
 
 /*
+ * Whether the agents @payload names -- the scope's, and the one an
+ * override is for -- are in the fleet.  Asked before anything is applied:
+ * `integration scope mail typo` was saved, reached nobody and said so
+ * nowhere the person who typed it would look.
+ */
+static gboolean
+payload_agents_known(ClawtDaemon             *self,
+                     ClawtIntegrationConfig  *instance,
+                     JsonObject              *payload,
+                     GError                 **error)
+{
+    g_auto(GStrv) wanted = clawt_ipc_payload_strv(payload, "agents");
+    g_auto(GStrv) already = (instance != NULL)
+        ? clawt_integration_config_get_agents(instance) : NULL;
+    const gchar *agent = clawt_ipc_payload_string(payload, "agent");
+
+    if (agent != NULL && *agent != '\0' &&
+        !clawt_daemon_agent_known(self, agent, error))
+        return FALSE;
+
+    return clawt_daemon_agents_known(self, (const gchar *const *)wanted,
+                                     (const gchar *const *)already, error);
+}
+
+/*
  * The ids of the embedded agents whose Matrix channel @instance makes
  * libreclaw's matrix-glib one.
  *
@@ -343,7 +368,8 @@ clawt_daemon_handle_integration(
         const gchar *type_id = clawt_ipc_payload_string(payload, "type");
         ClawtIntegrationConfig *instance;
 
-        if (!clawt_daemon_text_ok(payload, &error))
+        if (!clawt_daemon_text_ok(payload, &error) ||
+            !payload_agents_known(self, NULL, payload, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         instance = clawt_config_add_integration(self->config, name, type_id,
@@ -447,7 +473,8 @@ clawt_daemon_handle_integration(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no integration called that");
 
-        if (!clawt_daemon_text_ok(payload, &error))
+        if (!clawt_daemon_text_ok(payload, &error) ||
+            !payload_agents_known(self, instance, payload, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
         broken_before = matrix_glib_embedded_agents(self->config, instance);

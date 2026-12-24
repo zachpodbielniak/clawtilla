@@ -14,6 +14,8 @@
  *   - text that is not a number, or not true or false, is refused for a
  *     setting that is one, at every door, and one list of words says what
  *     true and false are;
+ *   - a name the fleet does not have is refused by a request that would
+ *     otherwise do nothing for it, or save it for nobody;
  *   - a value set under a section the file left empty is really set, and
  *     one that has nowhere to go is refused;
  *   - room.set judges everything before it applies any of it, and its
@@ -518,6 +520,146 @@ test_a_bad_number_in_the_file_is_said(void)
 	g_assert_null(strstr(said, "for enabled"));
 	g_assert_true(clawt_routine_get_boolean(
 		clawt_config_get_routine(config, "r1"), "enabled"));
+}
+
+/* ── Names nobody has ────────────────────────────────────────────── */
+
+/*
+ * A typo in a name, at each door that answered "ok" to one: refused as
+ * not found, naming it where the message can, and nothing written.
+ */
+static void
+test_an_unknown_name_is_refused(void)
+{
+	static const Door doors[] = {
+		{ "agent.stop", "{\"agent\":\"typo\"}", "typo" },
+		{ "agent.reorder", "{\"agents\":\"typo,other\"}", "typo" },
+		{ "fleet.reorder", "{\"entries\":\"a:typo,r:nowhere\"}", "typo" },
+		{ "control.resume", "{\"agent\":\"typo\"}", "typo" },
+		{ "notice.unmute", "{\"agent\":\"typo\"}", "no agent" },
+		{ "computer.release", "{\"agent\":\"typo\"}", "typo" },
+		{ "teach.remove", "{\"id\":\"typo\"}", "no recording" },
+		{ "routine.history", "{\"id\":\"typo\"}", "no routine" },
+		{ "trigger.capture", "{\"id\":\"typo\"}", "no trigger" },
+		{ "trigger.deliveries", "{\"id\":\"typo\"}", "no trigger" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agent\":\"typo\"}", "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agents\":\"bob, typo\"}",
+		  "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"agents\":[\"typo\"]}",
+		  "typo" },
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"typo\"}",
+		  "no room" },
+		{ "trigger.add",
+		  "{\"id\":\"t2\",\"agent\":\"typo\",\"instructions\":\"x\"}",
+		  "typo" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"scope\":\"selected\","
+		  "\"agents\":[\"bob\",\"typo\"]}", "typo" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"agent\":\"typo\",\"title\":\"x\"}",
+		  "typo" },
+		{ "integration.add",
+		  "{\"name\":\"more\",\"type\":\"notify\","
+		  "\"scope\":\"selected\",\"agents\":[\"typo\"]}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"agents\","
+		  "\"value\":\"bob,typo\"}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"review_by\","
+		  "\"value\":\"typo\"}", "typo" },
+		{ "project.create",
+		  "{\"project\":\"new\",\"review_by\":\"typo\"}", "typo" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"typo\"}", "typo" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"chief\"}", "own work" },
+		{ "skill.assign", "{\"name\":\"typo\",\"agent\":\"chief\"}",
+		  "no skill" }
+	};
+	/* And the same requests with a name there is. */
+	static const Door fine[] = {
+		{ "agent.reorder", "{\"agents\":\"bob,typo,chief\"}", NULL },
+		{ "fleet.reorder", "{\"entries\":\"r:ops,a:chief\"}", NULL },
+		{ "control.resume", "{\"agent\":\"chief\"}", NULL },
+		{ "computer.release", "{\"agent\":\"chief\"}", NULL },
+		{ "routine.history", "{\"id\":\"r1\"}", NULL },
+		{ "trigger.capture", "{\"id\":\"t1\"}", NULL },
+		{ "trigger.deliveries", "{\"id\":\"t1\"}", NULL },
+		{ "trigger.deliveries", "{}", NULL },
+		{ "trigger.update",
+		  "{\"id\":\"t1\",\"agent\":\"bob\",\"agents\":\"chief\","
+		  "\"room\":\"ops\"}", NULL },
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"dm:chief:user\"}",
+		  NULL },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"scope\":\"selected\","
+		  "\"agents\":[\"bob\"]}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"agents\","
+		  "\"value\":\"bob, chief\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"review_by\","
+		  "\"value\":\"lead\"}", NULL },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"operator\"}", NULL },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"review_by\","
+		  "\"value\":\"bob\"}", NULL },
+		{ "agent.stop", "{\"agent\":\"chief\"}", NULL }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(doors); i++)
+		assert_refused(&fixture, doors[i].kind, doors[i].payload,
+		               doors[i].needle);
+
+	for (i = 0; i < G_N_ELEMENTS(fine); i++)
+		assert_done(&fixture, fine[i].kind, fine[i].payload);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What an entry already names may stay: every client sends a list back
+ * whole, so refusing a removed agent in it would freeze the entry.
+ */
+static void
+test_a_name_already_there_may_stay(void)
+{
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n    computer:\n      type: none\n"
+		"projects:\n"
+		"  - id: site\n    agents: [gone]\n    review_by: gone\n"
+		"triggers:\n"
+		"  - id: t1\n    agent: gone\n    agents: [gone2]\n"
+		"    room: attic\n    instructions: look\n"
+		"integrations:\n"
+		"  - name: alerts\n    type: notify\n    scope: selected\n"
+		"    agents: [gone]\n");
+
+	assert_done(&fixture, "project.set",
+	            "{\"project\":\"site\",\"key\":\"agents\","
+	            "\"value\":\"gone,chief\"}");
+	assert_done(&fixture, "project.set",
+	            "{\"project\":\"site\",\"key\":\"review_by\","
+	            "\"value\":\"gone\"}");
+	assert_done(&fixture, "trigger.update",
+	            "{\"id\":\"t1\",\"agent\":\"gone\",\"agents\":\"gone2\","
+	            "\"room\":\"attic\",\"instructions\":\"look again\"}");
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"alerts\",\"scope\":\"selected\","
+	            "\"agents\":[\"gone\",\"chief\"]}");
+
+	fixture_teardown(&fixture);
 }
 
 /* ── A section the file left empty ───────────────────────────────── */
@@ -1026,6 +1168,11 @@ main(
 	                test_the_setter_refuses_what_it_cannot_read);
 	g_test_add_func("/config-doors/a-bad-number-in-the-file-is-said",
 	                test_a_bad_number_in_the_file_is_said);
+
+	g_test_add_func("/config-doors/an-unknown-name-is-refused",
+	                test_an_unknown_name_is_refused);
+	g_test_add_func("/config-doors/a-name-already-there-may-stay",
+	                test_a_name_already_there_may_stay);
 
 	return g_test_run();
 }

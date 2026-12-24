@@ -65,7 +65,7 @@ project fields through `team set` / `project set`. Every key:
 | `clawtilla integration list [agent]` / `show <name>` | instances, and what an agent has |
 | `clawtilla integration add <name> <type> [key=value...]` | add one. A secret is `key=file:PATH`, `env:NAME` or `command:"..."`, as many as it needs; a yes/no is true/yes/on/1 or false/no/off/0; anything else is refused |
 | `clawtilla integration set <name> [key=value...]` / `set <name> --agent <id> key=value...` | change it, fleet-wide or for one agent |
-| `clawtilla integration scope <name> all\|none\|<ids>` | who gets it |
+| `clawtilla integration scope <name> all\|none\|<ids>` | who gets it; an agent that does not exist is refused |
 | `clawtilla integration rm <name>` / `health <agent> [name]` / `test <name>` | remove; reachability; send one notification |
 | `clawtilla integration matrix-login <name> <homeserver> <user>` | sign in (password on stdin, never stored) |
 | `clawtilla integration matrix-rooms <name>` | rooms that account is in |

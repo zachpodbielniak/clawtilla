@@ -206,6 +206,7 @@ renumber_fleet(ClawtDaemon  *self,
                GError      **error)
 {
     g_auto(GStrv) wanted = g_strsplit(entries, ",", -1);
+    guint placed = 0;
     gsize i;
 
     for (i = 0; wanted[i] != NULL; i++) {
@@ -239,6 +240,9 @@ renumber_fleet(ClawtDaemon  *self,
             ClawtRoom *room = (self->rooms != NULL)
                 ? clawt_room_manager_get(self->rooms, entry) : NULL;
 
+            if (room != NULL)
+                placed++;
+
             clawt_config_set_room_int(self->config, entry, "order",
                                       (gint64)position);
 
@@ -267,7 +271,20 @@ renumber_fleet(ClawtDaemon  *self,
 
             text = g_strdup_printf("%u", position);
             clawt_agent_config_set_string(config, "order", text);
+            placed++;
         }
+    }
+
+    /*
+     * One stale id among the others is skipped above: a client's view may
+     * be a moment old.  A list that placed nothing changed nothing, and
+     * "ok" to it is a typo reported as an arrangement.
+     */
+    if (placed == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "'%s' names nothing this fleet has, so nothing was "
+                    "moved", entries);
+        return FALSE;
     }
 
     return clawt_config_save(self->config, error);
@@ -2480,6 +2497,9 @@ clawt_daemon_handle_agent(
                                        external);
         }
 
+        if (!clawt_daemon_agent_known(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         /*
          * A stop somebody asked for is not a crash: the turn it cuts
          * ends as interrupted and is never rerun behind their back.
@@ -3585,6 +3605,11 @@ clawt_daemon_handle_agent(
         if (!clawt_agent_config_check_text(key, value, &error))
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        error->message);
+
+        /* A reviewer nobody is would refuse this agent's next task. */
+        if (g_strcmp0(key, "review_by") == 0 &&
+            !clawt_daemon_reviewer_known(self, value, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         /* The face and its colour: see appearance_setting_refusal(). */
         {

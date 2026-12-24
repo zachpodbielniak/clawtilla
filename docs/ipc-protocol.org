@@ -896,6 +896,8 @@ VM's thirty hold up nobody else.  ~agent.stop~ answers ~stopped~: %TRUE
 when the agent was running or a start of it was still on its way, which
 the stop ends.
 
+*A name nobody has is =NOT_FOUND=, never an ok.*  Every request that acts on, or saves, the name of an agent, room, trigger, routine, recording or skill says so when there is none: ~agent.stop~, ~control.resume~, ~notice.unmute~, ~computer.release~, ~teach.remove~, ~routine.history~, ~trigger.capture~, ~trigger.deliveries~, ~skill.assign~, the ~agent~, ~agents~ and ~room~ of a trigger, the ~agents~ of an integration or a project, and a ~review_by~.  ~agent.reorder~ and ~fleet.reorder~ still pass over a stale id among known ones and refuse a list in which no name is known.  A name the entry *already holds* may stay, since a client sends a list back whole; a hold or a mute left by an agent since removed can still be cleared.  A team nobody declared, and an agent's own ~skills~ list, stay warnings.
+
 **** activity.list
 
 ~activity.list~ (no payload) → ~now~ (the daemon's clock, microseconds) and ~turns~: one object per turn running anywhere in the fleet, an agent's oldest turn first. Each has ~agent~, ~agent_name~, ~room~ and ~room_name~ when the room has one, ~started~ (microseconds, taken on the typing indicator's rising edge and not moved by its keepalives), ~origin~ and ~task~ when the turn has them, ~steerable~, ~running_turns~ (how many the agent has, which is what Stop ends), ~step_count~ and ~steps~ -- that agent's most recent steps in that room since the turn began, at most =CLAWT_ACTIVITY_STEPS=, in the shape ~room.steps~ uses.

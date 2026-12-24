@@ -862,6 +862,11 @@ clawt_daemon_handle_screen(
     }
 
     if (g_strcmp0(kind, "computer.release") == 0) {
+        /* a removed agent's screen may still be held, and is let go */
+        if (!clawt_takeover_is_held(self->takeover, agent_id) &&
+            !clawt_daemon_agent_known(self, agent_id, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         clawt_takeover_release(self->takeover, agent_id);
 
         json_builder_begin_object(builder);
