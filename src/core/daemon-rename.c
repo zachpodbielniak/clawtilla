@@ -122,6 +122,7 @@ typedef struct {
     gboolean         forward;
     gboolean         stuck;            /* something is not where it belongs:
                                         * the record stays */
+    gchar           *record;           /* it, as last written or as read */
 
     gboolean         config_renamed;   /* in memory, whatever the file says */
     guint            references;
@@ -169,6 +170,7 @@ rename_job_clear(gpointer data)
     g_free(job->container);
     g_free(job->connection);
     g_free(job->backup);
+    g_free(job->record);
     g_free(job->snapshot);
     g_clear_error(&job->error);
 }
@@ -291,6 +293,8 @@ record_write(RenameJob *job, GError **error)
     if (job->daemon->state_dir == NULL)
         return TRUE;
 
+    /* No two alike: see record_unlink(). */
+    yaml_mapping_set_int_member(map, "written", g_get_real_time());
     set_string(map, "from", job->from);
     set_string(map, "to", job->to);
     set_string(map, "workspace", job->workspace);
@@ -337,16 +341,45 @@ record_write(RenameJob *job, GError **error)
         return FALSE;
     }
 
+    g_free(job->record);
+    job->record = g_steal_pointer(&text);
     return TRUE;
 }
 
+/* A record to remove, and what it said. */
+typedef struct {
+    gchar *path;
+    gchar *text;
+} RecordEnd;
+
+static void
+record_end_free(gpointer data)
+{
+    RecordEnd *end = data;
+
+    g_free(end->path);
+    g_free(end->text);
+    g_free(end);
+}
+
+/*
+ * On the store writer.  Only the one this rename wrote: the stores may
+ * have taken long enough that the id is given and renamed again since, and
+ * that rename's record is not ours to remove.
+ */
 static void
 record_unlink(gpointer data)
 {
-    const gchar *path = data;
+    RecordEnd *end = data;
+    g_autofree gchar *now = NULL;
 
-    if (g_unlink(path) != 0 && errno != ENOENT)
-        g_warning("%s could not be removed: %s", path, g_strerror(errno));
+    if (!g_file_get_contents(end->path, &now, NULL, NULL) ||
+        g_strcmp0(now, end->text) != 0)
+        return;
+
+    if (g_unlink(end->path) != 0 && errno != ENOENT)
+        g_warning("%s could not be removed: %s", end->path,
+                  g_strerror(errno));
 }
 
 static void
@@ -355,7 +388,7 @@ on_record_settled(GObject *source, GAsyncResult *result, gpointer data)
     (void)source;
     (void)result;
 
-    clawt_store_writer_push(record_unlink, data, g_free);
+    clawt_store_writer_push(record_unlink, data, record_end_free);
 }
 
 /*
@@ -367,21 +400,23 @@ static void
 record_forget(RenameJob *job)
 {
     ClawtDaemon *self = job->daemon;
-    gchar *path;
+    RecordEnd *end;
 
-    if (job->stuck || self->state_dir == NULL)
+    if (job->stuck || self->state_dir == NULL || job->record == NULL)
         return;
 
-    path = record_path(self, job->from);
+    end = g_new0(RecordEnd, 1);
+    end->path = record_path(self, job->from);
+    end->text = g_strdup(job->record);
 
     if (self->task_store == NULL) {
-        clawt_store_writer_push(record_unlink, path, g_free);
+        clawt_store_writer_push(record_unlink, end, record_end_free);
         return;
     }
 
     g_main_context_push_thread_default(job->context);
     clawt_task_store_settle_async(self->task_store, NULL, on_record_settled,
-                                  path);
+                                  end);
     g_main_context_pop_thread_default(job->context);
 }
 
@@ -428,6 +463,7 @@ record_read(ClawtDaemon *self, const gchar *from, GError **error)
     job->old_workspace = g_strdup(
         yaml_mapping_get_string_member(map, "old_workspace"));
     job->moves = g_ptr_array_new_with_free_func(rename_move_free);
+    job->record = g_strdup(text);
 
     box = yaml_mapping_get_mapping_member(map, "container");
     if (box != NULL) {
