@@ -1820,6 +1820,7 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
     gsize i;
     guint changed = 0;
     gboolean swap_first = FALSE;
+    gboolean account_off = FALSE;
 
     *out_restart = FALSE;
     *out_reset = FALSE;
@@ -1848,8 +1849,19 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
                                           error);
             if (reply == NULL)
                 return 0;
-            if (settings != NULL)
-                json_object_set_string_member(settings, "model.account", "");
+            json_object_set_string_member(settings, "model.account", "");
+
+            /*
+             * A change of its own until the walk puts the new one on: a
+             * provider refused in between leaves the agent on no account,
+             * and an account only taken off is all the save there was.
+             */
+            account_off = TRUE;
+            g_ptr_array_add(saved, g_strdup("model.account (taken off)"));
+            changed++;
+            if (clawt_web_member_bool(clawt_web_root(reply),
+                                      "restart_required", FALSE))
+                *out_restart = TRUE;
         }
     }
 
@@ -2006,6 +2018,12 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
             *out_restart = TRUE;
             if (g_strcmp0(key, "computer.confine_tools") == 0)
                 *out_reset = TRUE;
+        }
+
+        /* the first pass took it off, which was the start of this one */
+        if (account_off && g_strcmp0(key, "model.account") == 0) {
+            g_ptr_array_remove_index(saved, 0);
+            changed--;
         }
 
         g_ptr_array_add(saved, g_strdup(key));
@@ -2490,7 +2508,39 @@ on_face_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
         clawt_web_form_value(request, "saved_color"),
         clawt_web_form_value(request, "color"));
     g_autoptr(GPtrArray) saved = g_ptr_array_new();
+    g_autoptr(JsonNode) shown = NULL;
+    JsonObject *agent;
     guint i;
+
+    if (keys->len > 0)
+        shown = clawt_web_find_agent(app, agent_id);
+
+    agent = clawt_web_member_object(clawt_web_root(shown), "agent");
+
+    /*
+     * Changed in both places is refused, as in every other form.  The
+     * picker is rows of pictures and not boxes to compare, so it is asked
+     * here, of the values it was drawn from.
+     */
+    for (i = 0; agent != NULL && i < keys->len; i++) {
+        const gchar *key = g_ptr_array_index(keys, i);
+        gboolean face = g_strcmp0(key, "face") == 0;
+        const gchar *was = clawt_web_form_value(
+            request, face ? "saved_face" : "saved_color");
+        const gchar *now = clawt_web_member(
+            agent, face ? "face_configured" : "color", "");
+
+        if (g_strcmp0(now, was != NULL ? was : "") != 0 &&
+            g_strcmp0(now, clawt_web_form_value(request, key)) != 0) {
+            g_autofree gchar *why = g_strdup_printf(
+                "Not saved: the %s was changed somewhere else after you "
+                "opened the page. It is shown as it is now; pick again to "
+                "replace it.", key);
+
+            return clawt_web_error_page(app, request, agent_id,
+                                        CLAWT_PAGE_AGENT, why);
+        }
+    }
 
     for (i = 0; i < keys->len; i++) {
         const gchar *key = g_ptr_array_index(keys, i);

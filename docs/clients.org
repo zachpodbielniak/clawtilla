@@ -4172,8 +4172,8 @@ make web-smoke WEB_SMOKE_URL=http://127.0.0.1:8790 WEB_SMOKE_AGENT=chief
 These hold for every edit form of the web client, and for the editors of the GTK and libregnum clients that hold a whole thing at once (a routine, a trigger, an integration, a project, a team, an agent's settings), since 0.105.0:
 
 - *Only what was changed is sent.*  A form sent as it was opened sends nothing and says "Nothing changed."  A value the form can only show approximately -- a list on one line, a boolean in a condition, an argument with a line break in it -- is left as it is unless its own box was edited.
-- *A page left open undoes nothing.*  What somebody else changed meanwhile in a control nobody touched here stays.  In the web client, a control changed in both places is refused once, naming it and the value it has now, with what was typed still in the form; saving again replaces it.
-- *A refusal keeps what was typed.*  The web client draws the page again with every edited control as it was sent, the fold it is in open.  A credential is the exception: it is never sent back to a page.
+- *A page left open undoes nothing.*  What somebody else changed meanwhile in a control nobody touched here stays.  In the web client, a control changed in both places is refused once, naming it and the value it has now, with what was typed still in the form; saving again replaces it.  A setting drawn as several controls and saved whole (a notifier's events, a trigger's filter lines) counts as one: changing one part here and another elsewhere is refused too, and the form then shows both.
+- *A refusal keeps what was typed.*  The web client draws the page again with every edited control as it was sent, the fold it is in open.  A credential is the exception: it is never sent back to a page, a token or a pairing code typed for a connection included.
 - *A thing saved a field at a time says so.*  A project, a team and an agent's settings go up one field at a time, so a refusal part of the way names what was saved before it.
 - *Text of several lines is edited in a box of several lines*: a project's goal, a team's and an agent's description.
 

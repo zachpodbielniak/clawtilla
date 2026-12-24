@@ -697,6 +697,17 @@ HtmxInput *clawt_web_form_shown(const gchar *name, const gchar *value);
 gboolean clawt_web_form_moved(HtmxRequest *request, const gchar *name);
 
 /**
+ * clawt_web_form_group:
+ * @node: what holds the controls
+ * @group: the setting they are drawn from
+ *
+ * Marks every control under @node as a part of one setting, saved whole.
+ * When one of them was moved, clawt_web_form_stale() asks about all of
+ * them: the ones left alone are sent with it.
+ */
+void clawt_web_form_group(HtmxNode *node, const gchar *group);
+
+/**
  * clawt_web_form_stale:
  * @request: the request that posted a tracked form
  * @fresh: (transfer full): the same page or form drawn now

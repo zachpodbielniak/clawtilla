@@ -2592,6 +2592,157 @@ test_a_stale_form_undoes_nothing(void)
 }
 
 /*
+ * A setting drawn as several boxes is saved whole, so the one that was
+ * edited sends the others with it: the edit has to reach the daemon, and
+ * another part changed elsewhere meanwhile must not be put back.
+ */
+static void
+test_a_setting_of_several_boxes(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(JsonNode) filter = NULL;
+	g_autoptr(JsonNode) none = NULL;
+	g_autoptr(JsonNode) events = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *again = NULL;
+	PageForm *form;
+	PageForm *back;
+	JsonObject *root;
+	JsonArray *lines;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "trigger.update", "{}");
+	says(fixture.daemon, "integration.update", "{}");
+
+	/* a trigger's filter, and a number emptied, which is not 0 */
+	form = form_at(&fixture, "/a/beta/triggers", "/triggers/push/save",
+	               NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "match_value_1", "z");
+	form_type(form, "max_pending", "");
+	said = submit(&fixture, form);
+	g_assert_null(strstr(said, "Nothing changed."));
+
+	root = asked_object(fixture.daemon, "trigger.update", &filter);
+	lines = json_object_get_array_member(root, "match");
+	g_assert_cmpuint(json_array_get_length(lines), ==, 2);
+	g_assert_cmpstr(json_array_get_string_element(lines, 0), ==,
+	                "a.b= x y ");
+	g_assert_cmpstr(json_array_get_string_element(lines, 1), ==, "c=z");
+	g_assert_cmpstr(json_object_get_string_member(root, "max_pending"), ==,
+	                "");
+
+	/* one event switched here and another there, while the page was open */
+	form = form_at(&fixture, "/settings/integrations/quiet",
+	               "/settings/integrations/quiet/save", NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "events.question", "true");
+	says(fixture.daemon, "integration.list",
+	     "{\"integrations\":[{\"name\":\"quiet\",\"type\":\"notify\","
+	     "\"enabled\":false,\"backend\":\"desktop\","
+	     "\"events\":[\"error\"],\"effective_agents\":[]}]}");
+	refused = submit(&fixture, form);
+	none = asked(fixture.daemon, "integration.update");
+	g_assert_null(none);
+	g_assert_nonnull(strstr(refused, "events.error"));
+
+	/* and saving again is both */
+	back = form_on(refused, "/settings/integrations/quiet/save", NULL);
+	g_ptr_array_add(hold, back);
+	again = submit(&fixture, back);
+	root = asked_object(fixture.daemon, "integration.update", &events);
+	g_assert_cmpuint(json_array_get_length(
+		json_object_get_array_member(root, "events")), ==, 2);
+
+	fixture_teardown(&fixture);
+}
+
+/* What a refusal draws again holds no token and no pairing code. */
+static void
+test_a_refusal_returns_no_credential(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *added = NULL;
+	g_autofree gchar *paired = NULL;
+
+	fixture_setup(&fixture);
+
+	added = post(&fixture, "/settings/connections/add",
+	             "name=&socket=&host=cave.example&port=7654"
+	             "&token=fake-bearer-value");
+	g_assert_nonnull(strstr(added, "It needs a name."));
+	g_assert_nonnull(strstr(added, "cave.example"));
+	g_assert_null(strstr(added, "fake-bearer-value"));
+
+	paired = post(&fixture, "/settings/connections/pair",
+	              "name=cave&host=cave.example&port=99999999&code=918273");
+	g_assert_nonnull(strstr(paired, "cave.example"));
+	g_assert_null(strstr(paired, "918273"));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An account comes off before the provider changes.  That is a change
+ * made: a refusal after it says so, and taking the account off alone is
+ * not "Nothing changed."
+ */
+static void
+test_an_account_taken_off_is_said(void)
+{
+	Fixture fixture = { 0 };
+	static const gchar agent[] =
+		"{\"agent\":{\"id\":\"beta\",\"name\":\"Beta\","
+		"\"face_configured\":\"%s\",\"color\":\"\","
+		"\"state\":\"stopped\"},\"settings\":{\"name\":\"Beta\","
+		"\"model.provider\":\"claude-code\","
+		"\"model.account\":\"work\"}}";
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(JsonNode) none = NULL;
+	g_autofree gchar *plain = g_strdup_printf(agent, "");
+	g_autofree gchar *faced = g_strdup_printf(agent, "cat");
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *stale = NULL;
+	PageForm *form;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "agent.show", plain);
+	says(fixture.daemon, "agent.set", "{}");
+
+	form = form_at(&fixture, "/a/beta/agent", "/a/beta/set",
+	               "k:model.account");
+	g_ptr_array_add(hold, form);
+	g_assert_cmpstr(form_value(form, "k:model.account"), ==, "work");
+	form_type(form, "k:model.account", "");
+	said = submit(&fixture, form);
+	g_assert_null(strstr(said, "Nothing changed."));
+	g_assert_nonnull(strstr(said, "Saved 1 setting."));
+
+	/* the face picker keeps a face somebody else picked meanwhile */
+	form = form_at(&fixture, "/a/beta/agent", "/a/beta/face", NULL);
+	g_ptr_array_add(hold, form);
+	fixture_teardown(&fixture);
+
+	memset(&fixture, 0, sizeof fixture);
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "agent.show", faced);
+	form_type(form, "face", "robot");
+	stale = submit(&fixture, form);
+	none = asked(fixture.daemon, "agent.set");
+	g_assert_null(none);
+	g_assert_nonnull(strstr(stale, "changed somewhere else"));
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * Removing a connector gives its credential up first, as the other clients
  * do, and Revoke reports what the daemon said rather than its own hope.
  */
@@ -2738,6 +2889,12 @@ main(int argc, char *argv[])
 	                test_a_refused_save_keeps_the_text);
 	g_test_add_func("/web-pages/forms/stale",
 	                test_a_stale_form_undoes_nothing);
+	g_test_add_func("/web-pages/forms/group",
+	                test_a_setting_of_several_boxes);
+	g_test_add_func("/web-pages/forms/credential",
+	                test_a_refusal_returns_no_credential);
+	g_test_add_func("/web-pages/forms/account",
+	                test_an_account_taken_off_is_said);
 	g_test_add_func("/web-pages/connectors/token",
 	                test_a_connector_gives_its_token_up);
 	g_test_add_func("/web-pages/integrations/health",

@@ -278,6 +278,9 @@ add_match_editor(HtmxElement *form, JsonObject *existing, const gchar *id,
 			clawt_web_member(pair, "value", NULL), list_id));
 	}
 
+	/* saved as one filter, so one line moved puts them all at stake */
+	clawt_web_form_group(HTMX_NODE(field), "match");
+
 	/* Always posted, so a form whose lines are all empty clears the filter. */
 	clawt_web_add(field, clawt_web_hidden("match__present", "1"));
 
@@ -716,9 +719,14 @@ match_lines(HtmxRequest *request, gboolean *moved)
 		const gchar *path = htmx_request_get_form_value(request, path_name);
 		const gchar *value = htmx_request_get_form_value(request, value_name);
 
+		g_autofree gchar *trimmed = g_strstrip(g_strdup(path != NULL ? path : ""));
+
+		/* a line past the ones drawn was not on the page to be moved */
+		if (path == NULL && value == NULL)
+			continue;
+
 		*moved = *moved || clawt_web_form_moved(request, path_name) ||
 		         clawt_web_form_moved(request, value_name);
-		g_autofree gchar *trimmed = g_strstrip(g_strdup(path != NULL ? path : ""));
 
 		if (*trimmed == '\0' && (value == NULL || *value == '\0'))
 			continue;
@@ -763,7 +771,8 @@ trigger_payload(HtmxRequest *request, const gchar *id)
 
         if (entry->type == CLAWT_SCHEMA_LIST_OF) {
             if (g_strcmp0(leaf, "match") == 0 &&
-                clawt_web_form_had(request, "match__present")) {
+                htmx_request_get_form_value(request,
+                                            "match__present") != NULL) {
                 gboolean moved = FALSE;
                 g_auto(GStrv) lines = match_lines(request, &moved);
 
@@ -775,7 +784,8 @@ trigger_payload(HtmxRequest *request, const gchar *id)
                  * page drawing nothing, not somebody clearing it.
                  */
                 if (lines[0] == NULL &&
-                    clawt_web_form_had(request, "match__unreadable"))
+                    htmx_request_get_form_value(request,
+                                                "match__unreadable") != NULL)
                     continue;
 
                 clawt_web_payload_set_list(payload, leaf,
@@ -797,13 +807,10 @@ trigger_payload(HtmxRequest *request, const gchar *id)
         if (value == NULL)
             continue;
 
-        if (entry->type == CLAWT_SCHEMA_INT) {
-            clawt_web_payload_set_int(payload, leaf,
-                                      g_ascii_strtoll(value, NULL, 10));
-            continue;
-        }
-
         /*
+         * A number goes as it was typed: read here, an emptied box was 0
+         * and so was a word, and the daemon knows both for what they are.
+         *
          * A list goes over as the comma-separated string the field
          * holds; the daemon splits it, because it is the side that
          * knows the key is a list.

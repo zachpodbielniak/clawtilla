@@ -1470,6 +1470,7 @@ clawt_web_select_field(const gchar *label, const gchar *name,
 #define FORM_SHOWN_SUFFIX "__shown"
 #define FORM_PRESENT_SUFFIX "__present"
 #define FORM_REFUSED_KEY "clawt-web-form-refused"
+#define FORM_GROUP_ATTRIBUTE "data-form-group"
 
 typedef enum {
     CONTROL_NONE,   /* no name, or nothing a person fills in */
@@ -2062,12 +2063,48 @@ restore_refused_form(HtmxElement *body, HtmxRequest *request)
     }
 }
 
+void
+clawt_web_form_group(HtmxNode *node, const gchar *group)
+{
+    g_autoptr(GPtrArray) controls = form_controls(node);
+    guint i;
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+
+        htmx_element_set_attribute(HTMX_ELEMENT(control->node),
+                                   FORM_GROUP_ATTRIBUTE, group);
+    }
+}
+
+/* The settings made of several controls that had one of them moved. */
+static GHashTable *
+moved_groups(GPtrArray *controls, HtmxRequest *request)
+{
+    GHashTable *groups = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    guint i;
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+        gchar *group = node_attribute(control->node, FORM_GROUP_ATTRIBUTE);
+
+        if (group != NULL && clawt_web_form_moved(request, control->name))
+            g_hash_table_add(groups, group);
+        else
+            g_free(group);
+    }
+
+    return groups;
+}
+
 gchar *
 clawt_web_form_stale(HtmxRequest *request, HtmxElement *fresh)
 {
     g_autoptr(HtmxElement) owned = fresh;
     g_autoptr(GPtrArray) folds = g_ptr_array_new();
     g_autoptr(GPtrArray) controls = NULL;
+    g_autoptr(GHashTable) groups = NULL;
     g_autoptr(GString) names = g_string_new(NULL);
     HtmxNode *form = find_form(HTMX_NODE(fresh), request, folds);
     guint i;
@@ -2076,9 +2113,12 @@ clawt_web_form_stale(HtmxRequest *request, HtmxElement *fresh)
         return NULL;
 
     controls = form_controls(form);
+    groups = moved_groups(controls, request);
 
     for (i = 0; i < controls->len; i++) {
         const FormControl *control = g_ptr_array_index(controls, i);
+        g_autofree gchar *group = node_attribute(control->node,
+                                                 FORM_GROUP_ATTRIBUTE);
         const gchar *shown = posted_beside(request, control->name,
                                            FORM_SHOWN_SUFFIX);
         const gchar *posted = htmx_request_get_form_value(request,
@@ -2090,7 +2130,9 @@ clawt_web_form_stale(HtmxRequest *request, HtmxElement *fresh)
         g_autofree gchar *start = NULL;
         const gchar *title = strchr(control->name, ':');
 
-        if (shown == NULL || !clawt_web_form_moved(request, control->name))
+        if (shown == NULL ||
+            (!clawt_web_form_moved(request, control->name) &&
+             (group == NULL || !g_hash_table_contains(groups, group))))
             continue;
 
         if (control->kind == CONTROL_CHECK)

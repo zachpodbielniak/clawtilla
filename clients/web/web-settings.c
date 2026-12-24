@@ -2730,8 +2730,8 @@ connections_content(ClawtWebApp *app)
         clawt_web_add(form, clawt_web_field(
             "Host", "host", NULL, "100.72.0.41, as shown beside the code"));
         clawt_web_add(form, clawt_web_field("Port", "port", port, NULL));
-        clawt_web_add(form, clawt_web_field("Code", "code", NULL,
-                                            "123 456"));
+        clawt_web_add(form, clawt_web_secret_field("Code", "code",
+                                                   "123 456"));
 
         {
             g_autoptr(HtmxDiv) row = htmx_div_new();
@@ -2764,8 +2764,8 @@ connections_content(ClawtWebApp *app)
         clawt_web_add(form, clawt_web_field(
             "Host", "host", NULL, "100.72.0.41, or a tailnet name"));
         clawt_web_add(form, clawt_web_field("Port", "port", NULL, "7654"));
-        clawt_web_add(form, clawt_web_field(
-            "Bearer token", "token", NULL,
+        clawt_web_add(form, clawt_web_secret_field(
+            "Bearer token", "token",
             "what that daemon expects; stored 0600 and never shown again"));
 
         {

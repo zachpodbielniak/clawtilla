@@ -501,10 +501,14 @@ add_integration_fields(HtmxElement *form, const gchar *type,
                 g_autofree gchar *member =
                     g_strdup_printf("%s.%s", field->key, field->choices[c]);
 
-                clawt_web_add(form, clawt_web_switch_field(
+                HtmxDiv *one = clawt_web_switch_field(
                     field->choice_labels[c], member, NULL,
                     clawt_integration_field_has_flag(field, values,
-                                                     field->choices[c])));
+                                                     field->choices[c]));
+
+                /* one list: a switch moved sends the others with it */
+                clawt_web_form_group(HTMX_NODE(one), field->key);
+                clawt_web_add(form, one);
             }
 
             break;
