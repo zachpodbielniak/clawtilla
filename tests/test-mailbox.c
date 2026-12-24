@@ -695,6 +695,63 @@ test_corrupt_database_is_quarantined(void)
 }
 
 /*
+ * And what was still in its write-ahead log goes with it (VENTURE #1023).
+ * SQLite matches a log to a database by name alone: left behind, the
+ * damaged queue's pages were read as the fresh one's.  Here something
+ * else has the file open, so closing it does not take the log away.
+ */
+static void
+test_a_quarantine_takes_the_log(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-mbox-log-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtMailbox) mailbox = NULL;
+    g_autoptr(ClawtMailboxItem) item = NULL;
+    g_autoptr(GDir) listing = NULL;
+    g_autofree gchar *id = NULL;
+    const gchar *name;
+    guint logs = 0;
+    sqlite3 *held = NULL;
+    FILE *file;
+
+    g_assert_cmpint(sqlite3_open(path, &held), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(held,
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+        "CREATE TABLE t (a); PRAGMA wal_checkpoint(TRUNCATE);"
+        "INSERT INTO t VALUES (1)", NULL, NULL, NULL), ==, SQLITE_OK);
+
+    /* the root of its schema, past the file's header */
+    file = g_fopen(path, "r+b");
+    g_assert_nonnull(file);
+    g_assert_cmpint(fseek(file, 100, SEEK_SET), ==, 0);
+    g_assert_cmpuint(fwrite("\xff\xff\xff\xff\xff\xff\xff\xff", 1, 8, file),
+                     ==, 8);
+    fclose(file);
+
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING, "*moving it to*");
+    mailbox = clawt_mailbox_new("chief", path, &error);
+    g_test_assert_expected_messages();
+    g_assert_no_error(error);
+
+    listing = g_dir_open(dir, 0, NULL);
+    while ((name = g_dir_read_name(listing)) != NULL)
+        logs += g_str_has_prefix(name, "mailbox.db.corrupt-") &&
+                g_str_has_suffix(name, "-wal");
+    g_assert_cmpuint(logs, ==, 1);
+
+    item = clawt_mailbox_item_new("user", "chief", "fresh start");
+    id = clawt_mailbox_post(mailbox, item, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(id);
+
+    g_clear_object(&mailbox);
+    clawt_store_writer_flush();
+    sqlite3_close(held);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * A failure that is not corruption leaves the file alone (VENTURE
  * #778).  A mailbox from before a column was added needs an ALTER to
  * open; on a file it cannot write, the ALTER fails READONLY, which says
@@ -963,6 +1020,8 @@ main(int argc, char *argv[])
                     test_expired_items_are_not_leased);
     g_test_add_func("/mailbox/depth-matches-db", test_depth_matches_the_database);
     g_test_add_func("/mailbox/corrupt-db", test_corrupt_database_is_quarantined);
+    g_test_add_func("/mailbox/corrupt-db-log",
+                    test_a_quarantine_takes_the_log);
     g_test_add_func("/mailbox/unwritable-db-is-kept",
                     test_an_unwritable_mailbox_is_not_quarantined);
     g_test_add_func("/mailbox/filter-by-state", test_listing_filters_by_state);

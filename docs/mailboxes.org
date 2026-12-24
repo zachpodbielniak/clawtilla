@@ -887,7 +887,10 @@ A ~mailbox.db~ that SQLite calls damaged -- not a database
 (=SQLITE_NOTADB=), or pages that do not hold together (=SQLITE_CORRUPT=)
 -- is moved aside as ~mailbox.db.corrupt-<time>~ and recreated, with a
 warning.  A corrupt queue should cost the messages in it, not the agent
--- and certainly not the fleet.
+-- and certainly not the fleet.  Its ~-wal~ and ~-shm~ go with it, as
+~mailbox.db.corrupt-<time>-wal~ and ~-shm~ (VENTURE #1023): SQLite
+matches a log to a database by name alone, so one left behind could be
+read into the fresh queue.
 
 Anything else that stops it opening -- a full disk, a lock held past the
 busy timeout, a read-only file, an I/O error -- is "it could not say",
