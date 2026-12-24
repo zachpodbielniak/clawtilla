@@ -260,14 +260,8 @@ venture_send(ClawtVentureBridge *bridge, guint request_id,
 gchar *
 clawt_daemon_venture_token_for(ClawtIntegrationBinding *binding)
 {
-    const gchar *token_file =
-        clawt_integration_binding_get_string(binding, "token_file");
-    g_autoptr(ClawtOauthToken) token = NULL;
-
-    if (token_file == NULL)
-        return NULL;
-
-    token = clawt_oauth_token_load(token_file, NULL);
+    g_autoptr(ClawtOauthToken) token =
+        clawt_connector_load_token(binding, NULL, NULL);
 
     if (token == NULL || token->access_token == NULL)
         return NULL;

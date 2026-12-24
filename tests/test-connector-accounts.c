@@ -617,6 +617,166 @@ test_a_401_offers_a_sign_in(
 	daemon_teardown(&fixture);
 }
 
+/* Whether connector.list says @name has a credential. */
+static gboolean
+connected(
+	DaemonFixture *fixture,
+	const gchar   *name
+){
+	g_autoptr(JsonNode) list = ask(fixture, "connector.list", NULL);
+
+	return json_object_get_boolean_member(listed(list, name), "connected");
+}
+
+/* What the relay would send for notion right now, or NULL. */
+static gchar *
+sent_for_notion(
+	DaemonFixture *fixture
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConnectorPlan) plan = clawt_connector_plan_for_name(
+		fixture->daemon->config, "notion", NULL, &error);
+
+	g_assert_no_error(error);
+	return g_strdup(plan->header_value);
+}
+
+static void
+must(
+	DaemonFixture *fixture,
+	const gchar   *kind,
+	const gchar   *payload
+){
+	g_autoptr(JsonNode) reply = ask(fixture, kind, payload);
+
+	g_assert_true(reply_ok(reply));
+}
+
+#define ADD_NOTION(url) \
+	"{\"name\":\"notion\",\"type\":\"connector\"," \
+	"\"url\":\"" url "\",\"scope\":\"all\"}"
+
+/*
+ * A credential belongs to the server it was issued for.  Kept by the
+ * connector's name alone, it went to whatever that name pointed at next:
+ * after an edited URL, or a connector removed and added again.
+ */
+static void
+test_a_credential_stays_with_its_server(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *here = NULL;
+	g_autofree gchar *elsewhere = NULL;
+	g_autofree gchar *back = NULL;
+	g_autofree gchar *readded = NULL;
+
+	daemon_setup(&fixture);
+	must(&fixture, "integration.add",
+	     ADD_NOTION("https://mcp.notion.example/mcp"));
+	must(&fixture, "connector.key",
+	     "{\"name\":\"notion\",\"key\":\"nk-1\"}");
+	g_assert_true(connected(&fixture, "notion"));
+	here = sent_for_notion(&fixture);
+	g_assert_cmpstr(here, ==, "Bearer nk-1");
+
+	/* Pointed at another server: not connected, and nothing sent. */
+	must(&fixture, "integration.update",
+	     "{\"name\":\"notion\",\"url\":\"https://other.example/mcp\"}");
+	g_assert_false(connected(&fixture, "notion"));
+	elsewhere = sent_for_notion(&fixture);
+	g_assert_null(elsewhere);
+
+	/* Back where it was, it is good again. */
+	must(&fixture, "integration.update",
+	     "{\"name\":\"notion\",\"url\":\"https://mcp.notion.example/mcp\"}");
+	g_assert_true(connected(&fixture, "notion"));
+	back = sent_for_notion(&fixture);
+	g_assert_cmpstr(back, ==, "Bearer nk-1");
+
+	/* The same name, added again for another server. */
+	must(&fixture, "integration.remove", "{\"name\":\"notion\"}");
+	must(&fixture, "integration.add", ADD_NOTION("https://other.example/mcp"));
+	g_assert_false(connected(&fixture, "notion"));
+	readded = sent_for_notion(&fixture);
+	g_assert_null(readded);
+
+	/* And for the server it was for. */
+	must(&fixture, "integration.remove", "{\"name\":\"notion\"}");
+	must(&fixture, "integration.add",
+	     ADD_NOTION("https://mcp.notion.example/mcp"));
+	g_assert_true(connected(&fixture, "notion"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * integration.update writes its fields one by one, so one refused halfway
+ * left the earlier ones in memory, for the next save to write.
+ */
+static void
+test_a_refused_update_changes_nothing(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) refused = NULL;
+
+	daemon_setup(&fixture);
+	must(&fixture, "integration.add",
+	     ADD_NOTION("https://mcp.notion.example/mcp"));
+
+	refused = ask(&fixture, "integration.update",
+	              "{\"name\":\"notion\",\"url\":\"https://other.example/mcp\","
+	              "\"scope\":\"nonsense\"}");
+	g_assert_false(reply_ok(refused));
+	g_assert_nonnull(strstr(error_message(refused), "not a scope"));
+	g_assert_cmpstr(clawt_integration_config_get_string(
+		clawt_config_get_integration(fixture.daemon->config, "notion"),
+		NULL, "url"), ==, "https://mcp.notion.example/mcp");
+
+	daemon_teardown(&fixture);
+}
+
+static gboolean
+needs_sign_in(
+	DaemonFixture *fixture
+){
+	g_autoptr(JsonNode) list = ask(fixture, "connector.list", NULL);
+
+	return json_object_get_boolean_member(listed(list, "notion"),
+	                                      "needs_sign_in");
+}
+
+/*
+ * The mark a 401 leaves goes with whatever answers it: a new key as much
+ * as a sign-in, and the connector itself.
+ */
+static void
+test_a_new_key_answers_the_401(
+	void
+){
+	DaemonFixture fixture = { 0 };
+
+	daemon_setup(&fixture);
+	must(&fixture, "integration.add",
+	     ADD_NOTION("https://mcp.notion.example/mcp"));
+	must(&fixture, "connector.unauthorized", "{\"name\":\"notion\"}");
+	g_assert_true(needs_sign_in(&fixture));
+
+	must(&fixture, "connector.key",
+	     "{\"name\":\"notion\",\"key\":\"nk-1\"}");
+	g_assert_false(needs_sign_in(&fixture));
+
+	must(&fixture, "connector.unauthorized", "{\"name\":\"notion\"}");
+	g_assert_true(needs_sign_in(&fixture));
+	must(&fixture, "integration.remove", "{\"name\":\"notion\"}");
+	must(&fixture, "integration.add",
+	     ADD_NOTION("https://mcp.notion.example/mcp"));
+	g_assert_false(needs_sign_in(&fixture));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -641,6 +801,12 @@ main(
 	                test_a_second_account_needs_its_own_label);
 	g_test_add_func("/connector-accounts/daemon/401-offers-sign-in",
 	                test_a_401_offers_a_sign_in);
+	g_test_add_func("/connector-accounts/daemon/credential-stays-with-its-server",
+	                test_a_credential_stays_with_its_server);
+	g_test_add_func("/connector-accounts/daemon/refused-update-changes-nothing",
+	                test_a_refused_update_changes_nothing);
+	g_test_add_func("/connector-accounts/daemon/new-key-answers-the-401",
+	                test_a_new_key_answers_the_401);
 
 	return g_test_run();
 }

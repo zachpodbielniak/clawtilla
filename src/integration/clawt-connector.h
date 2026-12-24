@@ -37,6 +37,8 @@
 #include <glib-object.h>
 
 #include "clawt-enums.h"
+#include "integration/clawt-integration.h"
+#include "integration/clawt-oauth.h"
 
 G_BEGIN_DECLS
 
@@ -389,6 +391,45 @@ gchar *clawt_connector_legacy_token_path(const gchar *secrets_dir,
 gchar *clawt_connector_find_token_file(const gchar *secrets_dir,
                                        const gchar *name,
                                        const gchar *configured);
+
+/**
+ * clawt_connector_server_id:
+ * @binding: a connector
+ *
+ * Which server @binding's credential is for, as its own configuration
+ * names it: the provider, then the origin of its `url` and of its
+ * `instance` where it sets them.  Recorded in the credential's file when
+ * it is stored, and compared before the credential is used: a connector
+ * pointed somewhere else -- or a new one under a removed one's name --
+ * must sign in there, never present what the first server issued.
+ *
+ * Built from the configuration alone, so a catalogue that corrects a
+ * provider's address does not sign anybody out.
+ *
+ * Returns: (transfer full): the identity, for comparing and storing
+ */
+gchar *clawt_connector_server_id(ClawtIntegrationBinding *binding);
+
+/**
+ * clawt_connector_load_token:
+ * @binding: a connector
+ * @secrets_dir: (nullable): where the daemon keeps credentials, to find
+ *   one newer than the configuration (clawt_connector_find_token_file());
+ *   %NULL reads only the file @binding names
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The credential to present to @binding's server.  Every reader that is
+ * about to use one, or to say whether there is one, comes through here.
+ *
+ * %CLAWT_ERROR_NOT_FOUND means nothing is stored; %CLAWT_ERROR_AUTH that
+ * what is stored was issued for a different server.  Both read as "not
+ * connected".  Any other error is a file that could not be read.
+ *
+ * Returns: (transfer full) (nullable): the credential, or %NULL
+ */
+ClawtOauthToken *clawt_connector_load_token(ClawtIntegrationBinding  *binding,
+                                            const gchar              *secrets_dir,
+                                            GError                  **error);
 
 /**
  * clawt_connector_info_copy:

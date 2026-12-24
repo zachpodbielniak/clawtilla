@@ -718,7 +718,6 @@ read_connector(
 	g_autoptr(ClawtOauthToken) token = NULL;
 	g_autoptr(GError) local = NULL;
 	ClawtIntegrationConfig *instance;
-	const gchar *token_file;
 	JsonObject *fact;
 
 	(void)now_us;
@@ -746,11 +745,8 @@ read_connector(
 		instance != NULL ? clawt_integration_config_get_enabled(instance)
 		                 : binding != NULL);
 
-	token_file = (binding != NULL)
-	             ? clawt_integration_binding_get_string(binding, "token_file")
-	             : NULL;
-	token = (token_file != NULL) ? clawt_oauth_token_load(token_file, NULL)
-	                             : NULL;
+	token = (binding != NULL)
+	        ? clawt_connector_load_token(binding, NULL, NULL) : NULL;
 
 	json_object_set_boolean_member(fact, "connected",
 	                               token != NULL &&

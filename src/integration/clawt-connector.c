@@ -948,6 +948,125 @@ clawt_connector_find_token_file(const gchar *secrets_dir,
     return NULL;
 }
 
+/*
+ * scheme://host[:port] of @text, folded, or @text itself when it is not a
+ * URL -- compared, never dialled.  An address with no scheme gets https,
+ * as clawt_connector_resolve_url() gives it.
+ */
+static gchar *
+server_origin(const gchar *text)
+{
+    g_autofree gchar *full = NULL;
+    g_autofree gchar *scheme = NULL;
+    g_autofree gchar *host = NULL;
+    g_autoptr(GUri) uri = NULL;
+    gint port;
+
+    full = (strstr(text, "://") != NULL) ? g_strdup(text)
+                                         : g_strconcat("https://", text, NULL);
+    g_strstrip(full);
+    uri = g_uri_parse(full, G_URI_FLAGS_SCHEME_NORMALIZE, NULL);
+
+    if (uri == NULL || g_uri_get_host(uri) == NULL)
+        return g_strdup(text);
+
+    scheme = g_ascii_strdown(g_uri_get_scheme(uri), -1);
+    host = g_ascii_strdown(g_uri_get_host(uri), -1);
+    port = g_uri_get_port(uri);
+
+    /* An explicit default port names the same server as none. */
+    if (port <= 0)
+        port = (g_strcmp0(scheme, "http") == 0) ? 80 : 443;
+
+    return g_strdup_printf("%s://%s:%d", scheme, host, port);
+}
+
+gchar *
+clawt_connector_server_id(ClawtIntegrationBinding *binding)
+{
+    const gchar *provider;
+    const gchar *url;
+    const gchar *instance;
+    GString *out;
+
+    g_return_val_if_fail(binding != NULL, NULL);
+
+    provider = clawt_integration_binding_get_string(binding, "provider");
+    url = clawt_integration_binding_get_string(binding, "url");
+    instance = clawt_integration_binding_get_string(binding, "instance");
+
+    out = g_string_new(provider != NULL ? provider : "");
+
+    /*
+     * The two settings that move a connector to another server.  Not
+     * `command`: a tool server's new path is the same service.
+     */
+    if (url != NULL && *url != '\0') {
+        g_autofree gchar *origin = server_origin(url);
+
+        g_string_append_printf(out, " url=%s", origin);
+    }
+
+    if (instance != NULL && *instance != '\0') {
+        g_autofree gchar *origin = server_origin(instance);
+
+        g_string_append_printf(out, " instance=%s", origin);
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+ClawtOauthToken *
+clawt_connector_load_token(ClawtIntegrationBinding  *binding,
+                           const gchar              *secrets_dir,
+                           GError                  **error)
+{
+    const gchar *configured;
+    const gchar *name;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *server = NULL;
+    g_autoptr(ClawtOauthToken) token = NULL;
+
+    g_return_val_if_fail(binding != NULL, NULL);
+
+    name = clawt_integration_binding_get_name(binding);
+    configured = clawt_integration_binding_get_string(binding, "token_file");
+
+    if (secrets_dir != NULL && name != NULL)
+        path = clawt_connector_find_token_file(secrets_dir, name, configured);
+    else if (configured != NULL && *configured != '\0')
+        path = g_strdup(configured);
+
+    if (path == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "'%s' is not connected yet", name != NULL ? name : "");
+        return NULL;
+    }
+
+    token = clawt_oauth_token_load(path, error);
+
+    if (token == NULL)
+        return NULL;
+
+    server = clawt_connector_server_id(binding);
+
+    /*
+     * A file that names no server is one somebody wrote by hand, or one
+     * from before clawtilla recorded it, and the configuration naming it
+     * is the word for whose it is.  One nobody names is what a removed
+     * connector left under this name.
+     */
+    if (token->server == NULL ? (configured == NULL || *configured == '\0')
+                              : g_strcmp0(token->server, server) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                    "the credential kept for '%s' was issued for a different "
+                    "server; connect it again", name != NULL ? name : "");
+        return NULL;
+    }
+
+    return g_steal_pointer(&token);
+}
+
 gchar *
 clawt_connector_default_overlay_dir(void)
 {

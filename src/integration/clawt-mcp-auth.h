@@ -127,6 +127,23 @@ clawt_mcp_auth_metadata_free(
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtMcpAuthMetadata, clawt_mcp_auth_metadata_free)
 
 /**
+ * clawt_mcp_auth_metadata_is_for:
+ * @self: metadata
+ * @mcp_url: an MCP server's URL
+ *
+ * Whether @self was discovered for @mcp_url, by its @resource.  What was
+ * found for one server says nothing about another, and a sign-in made
+ * with it would obtain a credential for the wrong one.
+ *
+ * Returns: %TRUE when it was
+ */
+gboolean
+clawt_mcp_auth_metadata_is_for(
+	const ClawtMcpAuthMetadata *self,
+	const gchar                *mcp_url
+);
+
+/**
  * ClawtMcpAuthClient:
  * @client_id: the client id the authorization server issued
  * @client_secret: (nullable): a secret, when the server issued one

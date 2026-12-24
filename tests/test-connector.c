@@ -615,6 +615,137 @@ test_the_http_bridge_relays_a_successful_reply(void)
     clawt_test_remove_tree(dir);
 }
 
+typedef struct {
+    FakeMcpServer mcp;
+    GString      *credentials;   /* each request's, one a line */
+    gchar        *path;          /* the credential file */
+    gchar        *server;        /* who it is for */
+} RenewingServer;
+
+/*
+ * Answers as mcp_handler() does, and after each request changes what the
+ * daemon keeps: renewed, then moved to another server, then gone.
+ */
+static void
+renewing_handler(SoupServer        *server,
+                 SoupServerMessage *message,
+                 const char        *path,
+                 GHashTable        *query,
+                 gpointer           user_data)
+{
+    RenewingServer *seen = user_data;
+    const gchar *sent = soup_message_headers_get_one(
+        soup_server_message_get_request_headers(message), "Authorization");
+    ClawtOauthToken token = { 0 };
+    g_autoptr(GError) error = NULL;
+
+    g_string_append_printf(seen->credentials, "%s\n",
+                           sent != NULL ? sent : "none");
+    mcp_handler(server, message, path, query, &seen->mcp);
+
+    if (seen->mcp.requests == 1) {
+        token.access_token = (gchar *)"tk-renewed";
+        token.server = seen->server;
+    } else {
+        token.access_token = (gchar *)"tk-elsewhere";
+        token.server = (gchar *)"remote url=https://other.example instance=";
+    }
+
+    clawt_oauth_token_save(&token, seen->path, &error);
+    g_assert_no_error(error);
+}
+
+/*
+ * A relay lives as long as its agent and a credential does not.  Read
+ * once at the start, a renewed token was never sent -- every call a 401
+ * until the agent restarted -- and a withdrawn one went on being sent.
+ */
+static void
+test_the_bridge_reads_its_credential_each_time(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-relay-XXXXXX", NULL);
+    g_autofree gchar *sock = g_build_filename(dir, "mcp.sock", NULL);
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *token_dir = NULL;
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(sock);
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
+    g_autoptr(ClawtConnectorPlan) plan = NULL;
+    g_autoptr(GError) error = NULL;
+    static const gchar requests[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+        "\"params\":{}}\n"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+    ClawtOauthToken token = { 0 };
+    RenewingServer seen = { { 0 }, NULL, NULL, NULL };
+    RelayRun run = { 0 };
+    GThread *thread;
+    guint watchdog;
+
+    yaml = g_strdup_printf(
+        "secrets:\n  dir: \"%s/secrets\"\n"
+        "connectors:\n  dir: \"%s/connectors.d\"\n"
+        "integrations:\n"
+        "  - name: fake\n"
+        "    type: connector\n"
+        "    provider: remote\n"
+        "    url: http://127.0.0.1/mcp\n", dir, dir);
+    config = clawt_config_load_from_string(yaml, &error);
+    g_assert_no_error(error);
+    binding = clawt_integration_binding_for_instance(
+        clawt_config_get_integration(config, "fake"),
+        clawt_integration_find("connector"), NULL);
+
+    seen.credentials = g_string_new(NULL);
+    seen.server = clawt_connector_server_id(binding);
+    {
+        g_autofree gchar *secrets = g_build_filename(dir, "secrets", NULL);
+
+        token_dir = clawt_connector_token_dir(secrets, "fake");
+        seen.path = clawt_connector_token_path(secrets, "fake");
+    }
+    g_assert_cmpint(g_mkdir_with_parents(token_dir, 0700), ==, 0);
+    token.access_token = (gchar *)"tk-first";
+    token.server = seen.server;
+    g_assert_true(clawt_oauth_token_save(&token, seen.path, &error));
+    g_assert_no_error(error);
+
+    plan = clawt_connector_plan_for_name(config, "fake", NULL, &error);
+    g_assert_no_error(error);
+
+    soup_server_add_handler(server, NULL, renewing_handler, &seen, NULL);
+    g_assert_true(soup_server_listen(server, address, 0, &error));
+    g_assert_no_error(error);
+
+    run.plan = plan;
+    run.address = address;
+    run.input = g_bytes_new_static(requests, strlen(requests));
+    thread = g_thread_new("relay", relay_thread, &run);
+    watchdog = g_timeout_add_seconds(20, relay_watchdog, NULL);
+
+    while (!g_atomic_int_get(&run.done))
+        g_main_context_iteration(NULL, TRUE);
+
+    g_thread_join(thread);
+    g_source_remove(watchdog);
+
+    g_assert_cmpstr(seen.credentials->str, ==,
+                    "Bearer tk-first\nBearer tk-renewed\nnone\n");
+
+    soup_server_disconnect(server);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_bytes_unref(run.input);
+    g_free(run.output);
+    g_free(seen.mcp.methods);
+    g_free(seen.path);
+    g_free(seen.server);
+    g_string_free(seen.credentials, TRUE);
+    clawt_test_remove_tree(dir);
+}
+
 /*
  * A request the server never answered is answered by the relay, in the
  * shape the client reads: a failed tool result for a call, a JSON-RPC
@@ -1790,6 +1921,8 @@ main(int argc, char *argv[])
                     test_a_reply_body_is_copied_whole);
     g_test_add_func("/connector/relay/http-bridge-success",
                     test_the_http_bridge_relays_a_successful_reply);
+    g_test_add_func("/connector/relay/http-reads-its-credential-each-time",
+                    test_the_bridge_reads_its_credential_each_time);
     g_test_add_func("/connector/relay-failure-reply",
                     test_an_unreachable_server_still_answers_the_request);
 

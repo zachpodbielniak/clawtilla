@@ -1181,6 +1181,7 @@ typedef struct {
     gchar           *message;
     gint64           settled_at;
     GCancellable    *redirect_cancel;  /* its loopback wait, while it has one */
+    gchar           *server;       /* clawt_connector_server_id() at the start */
 } ConnectorFlow;
 
 /*
@@ -1221,6 +1222,7 @@ typedef struct {
 typedef struct {
     ClawtDaemon     *daemon;
     gchar           *name;
+    ClawtOauthToken *sent;      /* what is being renewed, as it was read */
     ClawtIpcPending *pending;
 } RefreshJob;
 
@@ -2178,6 +2180,23 @@ gboolean clawt_daemon_render_is_purging(ClawtDaemon *self,
 gboolean
 clawt_daemon_setting_needs_a_new_session(const gchar *key);
 
+/*
+ * The credential connector @instance presents, or NULL when it is not
+ * connected (clawt_connector_load_token()).
+ */
+ClawtOauthToken *
+clawt_daemon_connector_token(ClawtDaemon             *self,
+                             ClawtIntegrationConfig  *instance,
+                             GError                 **error);
+
+/* clawt_connector_server_id() of @instance as it is configured now. */
+gchar *
+clawt_daemon_connector_server(ClawtIntegrationConfig *instance);
+
+/*
+ * @token->server, when set, is the server the token was asked of; a
+ * connector that names another one by now is refused it.
+ */
 gboolean
 clawt_daemon_store_connector_token(ClawtDaemon      *self,
                                    const gchar      *name,

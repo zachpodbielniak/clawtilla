@@ -35,6 +35,7 @@
 
 #include <gio/gio.h>
 #include <glib-object.h>
+#include <libsoup/soup.h>
 
 G_BEGIN_DECLS
 
@@ -45,6 +46,8 @@ G_BEGIN_DECLS
  * @token_type: (nullable): usually "Bearer"
  * @scopes: (nullable): what was actually granted, which may be less than asked
  * @expires_at: when @access_token stops working, or 0 if it does not
+ * @server: (nullable): the server it was issued for, as
+ *   clawt_connector_server_id() spells it; %NULL when nothing recorded one
  *
  * A credential as a provider handed it over.
  *
@@ -66,6 +69,7 @@ typedef struct {
     gchar  *token_type;
     gchar  *scopes;
     gint64  expires_at;
+    gchar  *server;
 } ClawtOauthToken;
 
 #define CLAWT_TYPE_OAUTH_TOKEN (clawt_oauth_token_get_type())
@@ -593,6 +597,62 @@ void clawt_oauth_refresh_async(const gchar         *token_url,
  */
 ClawtOauthToken *clawt_oauth_refresh_finish(GAsyncResult  *result,
                                             GError       **error);
+
+/**
+ * clawt_oauth_parse_revocation:
+ * @status: the HTTP status the revocation endpoint answered with
+ * @body: (nullable): the response body
+ * @length: its length, or -1 if NUL-terminated
+ * @error: (out) (optional): return location for a #GError
+ *
+ * What a revocation endpoint's answer means.  RFC 7009 answers 200 for a
+ * token it withdrew and for one that was already dead; a 400 is a
+ * refusal, except the `invalid_token` some providers send for the
+ * second case.
+ *
+ * Returns: %TRUE when the token no longer works
+ */
+gboolean clawt_oauth_parse_revocation(guint         status,
+                                      const gchar  *body,
+                                      gssize        length,
+                                      GError      **error);
+
+/**
+ * clawt_oauth_revoke_grant_async:
+ * @revoke_url: the provider's revocation endpoint
+ * @client_id: (nullable): the application
+ * @client_secret: (nullable): if the provider insists on one
+ * @basic_auth: send the client's credentials as HTTP Basic rather than in
+ *   the body
+ * @refresh_token: (nullable): what the grant is renewed with, handed back
+ *   first
+ * @access_token: the credential to hand back
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when the provider has answered for both
+ * @user_data: for @callback
+ *
+ * Withdraws a whole grant: the refresh token and the access token, each
+ * in a request of its own.  Finish with clawt_oauth_revoke_finish(),
+ * which is %TRUE only when the provider accepted every one.
+ */
+void clawt_oauth_revoke_grant_async(const gchar         *revoke_url,
+                                    const gchar         *client_id,
+                                    const gchar         *client_secret,
+                                    gboolean             basic_auth,
+                                    const gchar         *refresh_token,
+                                    const gchar         *access_token,
+                                    GCancellable        *cancellable,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_oauth_set_session: (skip)
+ * @session: (nullable): the session every request here goes out on, or
+ *   %NULL for clawtilla's own
+ *
+ * For tests: points the provider at a socket the test serves.
+ */
+void clawt_oauth_set_session(SoupSession *session);
 
 /**
  * clawt_oauth_revoke_async:

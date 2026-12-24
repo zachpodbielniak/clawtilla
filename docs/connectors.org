@@ -59,6 +59,12 @@ See [[file:security.org::*Connectors in a confined box][Connectors in a confined
 What it buys everywhere: one place to revoke, renewal that happens
 before anything breaks, and a per-agent tool list.
 
+*** A credential belongs to the server it was issued for
+
+The file records which server its credential is for: the provider, and the origins of the ~url~ and ~instance~ the connector named when it was stored.  A connector pointed at another server -- an edited ~url~, a new ~provider~, or one removed and added again under the same name -- is *not connected*, and the old credential is sent nowhere; connect it again.  Pointed back at the server it was for, it is connected again.  A credential stored by an earlier release is recorded as belonging to the server its connector names when the daemon first starts with this one.
+
+A ~token_file~ you write yourself has no such record, and is used for whatever server the connector beside it names: you are the one saying it belongs there.
+
 *** Where the credential actually goes
 
 Into a 0600 file under =secrets.dir=, and nowhere else: one directory
@@ -283,7 +289,7 @@ clawtilla: there is already a github account here ('gh-work'); give this one an 
 
 The first account may go without; it has nothing to be told apart from yet, and its prefix falls back to its name if a second arrives.  A configuration written before this rule keeps loading: the check is on *adding*, never on reading.  Every client shows the label on the connector's row (~github -- work~), and the add form says it is required for a second account.
 
-Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.  A revocation is sent with the connector's client secret when it has one, as its token requests are; it was sent without, and a provider that wants a confidential client's secret refused it (VENTURE #828).
+Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.  A revocation is sent with the connector's client secret when it has one, as its token requests are; it was sent without, and a provider that wants a confidential client's secret refused it (VENTURE #828).  See [[*Revoking][Revoking]] for what is sent.
 
 ** Client IDs
 
@@ -1466,6 +1472,10 @@ daemon wrote -- including a relay inside a confined agent's box, which
 sees the renewal because its connector's directory, not the file, is
 bound in.  The reply carries no credential.
 
+The relay to a remote server reads the file again before every request, so an agent that has been running since yesterday sends the token renewed this morning, and sends none once the connector is revoked.  A stdio server is given its credential in its environment when it starts and keeps that one until the agent's CLI starts it again: restart the agent after a new sign-in, a pasted key or a revocation.
+
+A renewal replaces only the credential it renews.  If the connector was revoked, given a new key or pointed at another server while the provider was answering, the answer is dropped, and ~connector refresh~ says the credential was replaced or withdrawn meanwhile.
+
 An access token often lasts an hour.  The daemon renews any that is
 within ~connectors.refresh_margin_seconds~ of expiring, on a timer of its
 own -- not when a tool server starts, because a server started with a
@@ -1535,8 +1545,7 @@ The local copy goes whatever the provider says -- you asked for the fleet
 to stop using it now, and a provider that is unreachable must not leave
 an agent holding a working credential until the network comes back.
 
-Where the provider offers a revocation endpoint, clawtilla calls it and
-says so.  Where it does not, clawtilla says *that*, because deleting our
+Where the provider offers a revocation endpoint, clawtilla calls it -- with the refresh token first and then the access token, and with the client's own credentials the way the provider's token endpoint takes them, in the body or as HTTP Basic -- and says so only when the provider accepted both.  A refusal (a 400 that is not ~invalid_token~, which means it was dead already) is reported as one: the provider may still honour the credential.  Where it does not, clawtilla says *that*, because deleting our
 copy is not revocation: a token you forgot still works for anybody who
 has it, for as long as the provider says, which for a refresh token can
 be months.  Finishing the job means withdrawing it in their settings.

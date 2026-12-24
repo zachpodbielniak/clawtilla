@@ -1546,8 +1546,6 @@ clawt_integration_health_check_async(ClawtIntegrationBinding *binding,
      * every connector at once.
      */
     if (g_strcmp0(id, "connector") == 0) {
-        const gchar *token_file =
-            clawt_integration_binding_get_string(binding, "token_file");
         const gchar *provider =
             clawt_integration_binding_get_string(binding, "provider");
         g_autoptr(ClawtOauthToken) token = NULL;
@@ -1562,8 +1560,10 @@ clawt_integration_health_check_async(ClawtIntegrationBinding *binding,
             return;
         }
 
-        if (token_file == NULL || !g_file_test(token_file,
-                                               G_FILE_TEST_EXISTS)) {
+        token = clawt_connector_load_token(binding, NULL, &load_error);
+
+        if (g_error_matches(load_error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND) ||
+            g_error_matches(load_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
             g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AUTH,
                                     "not connected yet -- run "
                                     "`clawtilla connector add %s`",
@@ -1572,7 +1572,11 @@ clawt_integration_health_check_async(ClawtIntegrationBinding *binding,
             return;
         }
 
-        token = clawt_oauth_token_load(token_file, &load_error);
+        if (g_error_matches(load_error, CLAWT_ERROR, CLAWT_ERROR_AUTH)) {
+            g_task_return_error(task, g_steal_pointer(&load_error));
+            g_object_unref(task);
+            return;
+        }
 
         if (token == NULL) {
             g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AUTH,

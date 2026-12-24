@@ -1494,6 +1494,23 @@ test_the_bounded_reader_wipes_what_it_outgrows(void)
     soup_server_disconnect(server);
 }
 
+/* A refusal is not "it was dead already", and only the body says which. */
+static void
+test_a_refused_revocation_is_not_success(void)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_oauth_parse_revocation(200, NULL, 0, NULL));
+    g_assert_true(clawt_oauth_parse_revocation(
+        400, "{\"error\":\"invalid_token\"}", -1, NULL));
+
+    g_assert_false(clawt_oauth_parse_revocation(
+        400, "{\"error\":\"invalid_client\"}", -1, &error));
+    g_assert_nonnull(strstr(error->message, "invalid_client"));
+    g_assert_false(clawt_oauth_parse_revocation(400, "nonsense", -1, NULL));
+    g_assert_false(clawt_oauth_parse_revocation(503, NULL, 0, NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1556,6 +1573,8 @@ main(int argc, char *argv[])
                     test_a_silent_connection_times_out);
     g_test_add_func("/oauth/oversize-token-response",
                     test_an_oversize_token_response_is_refused);
+    g_test_add_func("/oauth/refused-revocation-is-not-success",
+                    test_a_refused_revocation_is_not_success);
     g_test_add_func("/oauth/connections-past-the-cap-are-closed",
                     test_connections_past_the_cap_are_closed);
     g_test_add_func("/oauth/redirect-line-is-wiped",

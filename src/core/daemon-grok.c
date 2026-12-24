@@ -6596,8 +6596,19 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
                                   ask->token_locator);
 
     if (!clawt_daemon_apply_integration_fields(instance, fields, &error) ||
-        !clawt_config_save(self->config, &error) ||
-        !clawt_daemon_reload_after_save_emit(self, "integration.changed",
+        !clawt_config_save(self->config, &error)) {
+        g_autoptr(GError) undo = NULL;
+
+        /* The fields are in memory already; a refusal leaves none there. */
+        if (!clawt_daemon_reload_from_saved(self, &undo))
+            g_warning("grok.setup: undoing a refused change: %s",
+                      undo->message);
+
+        grok_ask_free(ask);
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
+
+    if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
                                              name, &error)) {
         grok_ask_free(ask);
         return clawt_ipc_error_new(request, error->code, error->message);

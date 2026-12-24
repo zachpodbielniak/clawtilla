@@ -71,6 +71,11 @@ G_BEGIN_DECLS
  * @gateway: (nullable): the integration broker answering for this
  *   connector -- "AnythingMCP", "Jentic One" -- so a refusal it sends is
  *   named as its, never as clawtilla's
+ * @credential_info: (nullable): the catalogue entry that formats the
+ *   credential, owned by the plan; set with @credential_binding when the
+ *   credential is read again before each request
+ * @credential_binding: (nullable): the binding the credential is for
+ * @credential_dir: (nullable): where the daemon keeps credentials
  *
  * Everything needed to reach one connector's tools, worked out before
  * anything is started.
@@ -149,6 +154,10 @@ typedef struct {
     gchar             *provider;
     ClawtMcpRelayGate  repos_inner;
     gpointer           repos_inner_data;
+
+    ClawtConnectorInfo      *credential_info;
+    ClawtIntegrationBinding *credential_binding;
+    gchar                   *credential_dir;
 } ClawtConnectorPlan;
 
 /**
@@ -251,6 +260,12 @@ clawt_connector_plan_new(const ClawtConnectorInfo *info,
  * both come through here, so they reach the same server the same way.
  * A server reached by URL that nobody has signed in to yet still has a
  * plan, with no credential; its 401 is what asks for the sign-in.
+ * A credential issued for a different server than the one @name is now
+ * configured for counts as none.
+ *
+ * The plan for a remote server reads its credential again before each
+ * request, so a relay that outlives a renewal sends the renewed one and
+ * one that outlives a revocation sends none.
  *
  * Returns: (transfer full) (nullable): the plan, or %NULL on error
  */

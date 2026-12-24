@@ -274,6 +274,25 @@ normalise_resource(
 	return out;
 }
 
+gboolean
+clawt_mcp_auth_metadata_is_for(
+	const ClawtMcpAuthMetadata *self,
+	const gchar                *mcp_url
+){
+	g_autofree gchar *mine = NULL;
+
+	g_return_val_if_fail(self != NULL, FALSE);
+	g_return_val_if_fail(mcp_url != NULL, FALSE);
+
+	/* Stored without one by nothing this wrote; not refused for it. */
+	if (self->resource == NULL)
+		return TRUE;
+
+	mine = normalise_resource(mcp_url);
+
+	return g_strcmp0(mine, self->resource) == 0;
+}
+
 /* ── Reading documents ───────────────────────────────────────────── */
 
 gchar *

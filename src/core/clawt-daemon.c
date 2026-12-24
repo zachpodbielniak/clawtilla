@@ -10481,6 +10481,7 @@ connector_flow_free(ConnectorFlow *flow)
     g_free(flow->redirect_uri);
     g_free(flow->resource);
     g_free(flow->message);
+    g_free(flow->server);
     if (flow->redirect_cancel != NULL) {
         /* the port goes with the flow; the wait reports to nobody */
         g_cancellable_cancel(flow->redirect_cancel);
@@ -10787,6 +10788,35 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
     return TRUE;
 }
 
+static ClawtIntegrationBinding *
+connector_instance_binding(ClawtIntegrationConfig *instance)
+{
+    const ClawtIntegrationInfo *info = clawt_integration_find("connector");
+
+    return clawt_integration_binding_for_instance(instance, info, NULL);
+}
+
+gchar *
+clawt_daemon_connector_server(ClawtIntegrationConfig *instance)
+{
+    g_autoptr(ClawtIntegrationBinding) binding =
+        connector_instance_binding(instance);
+
+    return clawt_connector_server_id(binding);
+}
+
+ClawtOauthToken *
+clawt_daemon_connector_token(ClawtDaemon *self,
+                             ClawtIntegrationConfig *instance, GError **error)
+{
+    g_autoptr(ClawtIntegrationBinding) binding =
+        connector_instance_binding(instance);
+    g_autofree gchar *secrets_dir =
+        clawt_config_get_path_value(self->config, "secrets.dir");
+
+    return clawt_connector_load_token(binding, secrets_dir, error);
+}
+
 /*
  * Writes the credential and remembers where it went.
  *
@@ -10808,6 +10838,7 @@ clawt_daemon_store_connector_token(ClawtDaemon      *self,
     g_autofree gchar *dir = clawt_connector_token_dir(secrets_dir, name);
     g_autofree gchar *legacy =
         clawt_connector_legacy_token_path(secrets_dir, name);
+    g_autofree gchar *server = NULL;
     ClawtIntegrationConfig *instance =
         clawt_config_get_integration(self->config, name);
 
@@ -10817,12 +10848,34 @@ clawt_daemon_store_connector_token(ClawtDaemon      *self,
         return FALSE;
     }
 
+    /*
+     * Whose credential it is goes in the file with it.  A token asked of
+     * one server while the connector was moved to another is thrown
+     * away: stored, it would be presented to a server it was not for.
+     */
+    server = clawt_daemon_connector_server(instance);
+
+    if (token->server == NULL) {
+        token->server = g_steal_pointer(&server);
+    } else if (g_strcmp0(token->server, server) != 0) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                            "the connector was pointed at a different server "
+                            "meanwhile; connect it again");
+        return FALSE;
+    }
+
     if (!clawt_ensure_dir(secrets_dir, 0700, error) ||
         !clawt_ensure_dir(dir, 0700, error))
         return FALSE;
 
     if (!clawt_oauth_token_save(token, path, error))
         return FALSE;
+
+    /*
+     * Whatever 401 asked for a credential has its answer, whichever door
+     * it came through -- a sign-in, a pasted key, a renewal.
+     */
+    g_hash_table_remove(self->connector_sign_in_wanted, name);
 
     /*
      * A copy in the old flat layout is now a stale credential nobody
@@ -10892,14 +10945,14 @@ connector_flow_finish_token(ConnectorFlow *flow, ClawtOauthToken *token)
 {
     g_autoptr(GError) error = NULL;
 
+    g_free(token->server);
+    token->server = g_strdup(flow->server);
+
     if (!clawt_daemon_store_connector_token(flow->daemon, flow->name, token,
                                             &error)) {
         connector_flow_settle(flow, FALSE, error->message);
         return;
     }
-
-    /* Signed in: whatever 401 asked for one has had its answer. */
-    g_hash_table_remove(flow->daemon->connector_sign_in_wanted, flow->name);
 
     clawt_event_bus_emit(flow->daemon->bus, "integration.changed", flow->name);
     connector_flow_settle(flow, TRUE, NULL);
@@ -10949,6 +11002,7 @@ clawt_daemon_forget_connector_token(ClawtDaemon *self, const gchar *name,
     }
 
     clawt_integration_config_set_string(instance, NULL, "token_file", NULL);
+    g_hash_table_remove(self->connector_sign_in_wanted, name);
 
     if (!clawt_config_save(self->config, error))
         return FALSE;
@@ -11180,6 +11234,7 @@ void
 clawt_daemon_refresh_job_free(RefreshJob *job)
 {
     g_free(job->name);
+    clawt_oauth_token_free(job->sent);
     g_free(job);
 }
 
@@ -11211,6 +11266,24 @@ refresh_job_answer(RefreshJob *job, gboolean ok, const gchar *message)
                                json_builder_get_root(builder)));
 }
 
+/* Whether what is stored is still what @job was started to renew. */
+static gboolean
+refresh_still_wanted(RefreshJob *job)
+{
+    ClawtIntegrationConfig *instance =
+        clawt_config_get_integration(job->daemon->config, job->name);
+    g_autoptr(ClawtOauthToken) stored = NULL;
+
+    if (instance == NULL)
+        return FALSE;
+
+    stored = clawt_daemon_connector_token(job->daemon, instance, NULL);
+
+    return stored != NULL &&
+           g_strcmp0(stored->access_token, job->sent->access_token) == 0 &&
+           g_strcmp0(stored->refresh_token, job->sent->refresh_token) == 0;
+}
+
 void
 clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
                                     gpointer user_data)
@@ -11236,21 +11309,27 @@ clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
      * again for a reason they cannot see.
      */
     if (token->refresh_token == NULL || *token->refresh_token == '\0') {
-        g_autofree gchar *secrets_dir =
-            clawt_config_get_path_value(job->daemon->config, "secrets.dir");
-        ClawtIntegrationConfig *instance =
-            clawt_config_get_integration(job->daemon->config, job->name);
-        g_autofree gchar *path = clawt_connector_find_token_file(
-            secrets_dir, job->name,
-            instance != NULL
-                ? clawt_integration_config_get_string(instance, NULL,
-                                                      "token_file")
-                : NULL);
-        g_autoptr(ClawtOauthToken) previous =
-            (path != NULL) ? clawt_oauth_token_load(path, NULL) : NULL;
+        g_free(token->refresh_token);
+        token->refresh_token = g_strdup(job->sent->refresh_token);
+    }
 
-        if (previous != NULL && previous->refresh_token != NULL)
-            token->refresh_token = g_strdup(previous->refresh_token);
+    g_free(token->server);
+    token->server = g_strdup(job->sent->server);
+
+    /*
+     * Only over the credential it renews.  A request out for up to half a
+     * minute is long enough for somebody to revoke the connector or paste
+     * a key, and this answer is about the one they got rid of.
+     */
+    if (!refresh_still_wanted(job)) {
+        g_message("connector '%s': its credential was replaced or withdrawn "
+                  "while it was being renewed; the renewed one is dropped",
+                  job->name);
+        refresh_job_answer(job, FALSE,
+                           "the credential was replaced or withdrawn while it "
+                           "was being renewed");
+        clawt_daemon_refresh_job_free(job);
+        return;
     }
 
     if (!clawt_daemon_store_connector_token(job->daemon, job->name, token,
@@ -11273,8 +11352,6 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
                   gint64 margin)
 {
     const gchar *name = clawt_integration_config_get_name(instance);
-    const gchar *token_file =
-        clawt_integration_config_get_string(instance, NULL, "token_file");
     const ClawtConnectorInfo *connector;
     g_autoptr(ClawtOauthToken) token = NULL;
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
@@ -11287,10 +11364,7 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     RefreshJob *job;
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 
-    if (token_file == NULL)
-        return;
-
-    token = clawt_oauth_token_load(token_file, NULL);
+    token = clawt_daemon_connector_token(self, instance, NULL);
 
     if (token == NULL || token->refresh_token == NULL)
         return;
@@ -11313,9 +11387,13 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     job = g_new0(RefreshJob, 1);
     job->daemon = self;
     job->name = g_strdup(name);
+    job->sent = g_steal_pointer(&token);
+
+    if (job->sent->server == NULL)
+        job->sent->server = clawt_connector_server_id(binding);
 
     clawt_oauth_refresh_async(token_url, client_id, secret,
-                              token->refresh_token, resource, basic, NULL,
+                              job->sent->refresh_token, resource, basic, NULL,
                               clawt_daemon_on_connector_refreshed, job);
 }
 

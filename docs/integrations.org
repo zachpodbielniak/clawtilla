@@ -1271,7 +1271,9 @@ secret is =access_token=env:NAME= -- a *reference*, never a literal.
 
 Removing an integration leaves any credential file it wrote where it is.
 Removing one by mistake should cost a retype of the config, not another
-sign-in.
+sign-in.  A connector added again under that name takes it up only when it names the same server; for any other it starts not connected ([[file:connectors.org::*A credential belongs to the server it was issued for][connectors.org]]).
+
+An ~integration.update~ that is refused changes nothing: the fields before the one it objected to are not kept either.
 
 ** Adding a type
 

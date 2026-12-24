@@ -152,6 +152,10 @@ clawt_connector_plan_free(ClawtConnectorPlan *self)
     g_free(self->rehearsal_id);
     g_strfreev(self->repos);
     g_free(self->provider);
+    clawt_connector_info_free(self->credential_info);
+    g_clear_pointer(&self->credential_binding,
+                    clawt_integration_binding_unref);
+    g_free(self->credential_dir);
 
     g_free(self);
 }
@@ -860,6 +864,48 @@ deliver_stream(HttpBridge *bridge, const gchar *line,
     }
 }
 
+/*
+ * Takes the credential from its file again before a request goes out.
+ *
+ * The daemon renews a token by writing the file, and a relay lives as
+ * long as the CLI that started it -- which for a persistent one is days
+ * over an hour-long token.  Read once at the start, every call after the
+ * first renewal went out with the dead one and was told the sign-in had
+ * expired.  A small file on this machine, before a request over the
+ * network: not worth remembering its mtime for.
+ */
+static void
+refresh_credential(ClawtConnectorPlan *plan)
+{
+    g_autoptr(ClawtOauthToken) token = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (plan->credential_binding == NULL)
+        return;
+
+    token = clawt_connector_load_token(plan->credential_binding,
+                                       plan->credential_dir, &error);
+
+    if (token == NULL) {
+        /*
+         * Withdrawn, or no longer for this server: send nothing.  A file
+         * that merely could not be read just now keeps what was sent
+         * last, which the server judges.
+         */
+        if (!g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND) &&
+            !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AUTH) &&
+            !g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            return;
+    }
+
+    wipe(plan->header_value);
+    g_clear_pointer(&plan->header_value, g_free);
+
+    if (token != NULL)
+        plan->header_value = clawt_connector_format_credential(
+            plan->credential_info, token->access_token);
+}
+
 static void
 forward_one(HttpBridge *bridge, const gchar *line)
 {
@@ -891,6 +937,8 @@ forward_one(HttpBridge *bridge, const gchar *line)
 
     soup_message_headers_replace(headers, "Accept",
                                  "application/json, text/event-stream");
+
+    refresh_credential(bridge->plan);
 
     if (bridge->plan->header_value != NULL)
         soup_message_headers_replace(headers, bridge->plan->header_name,
@@ -1410,8 +1458,8 @@ clawt_connector_plan_for_name(ClawtConfig              *config,
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
     g_autoptr(ClawtOauthToken) token = NULL;
     g_autofree gchar *catalog_dir = NULL;
-    g_autofree gchar *token_file = NULL;
     g_autofree gchar *secrets_dir = NULL;
+    g_autoptr(GError) local = NULL;
     ClawtIntegrationConfig *instance;
     const ClawtIntegrationInfo *info;
     const ClawtConnectorInfo *connector;
@@ -1448,22 +1496,32 @@ clawt_connector_plan_for_name(ClawtConfig              *config,
      * with, and its connector's directory is what is bound in.
      */
     secrets_dir = clawt_config_get_path_value(config, "secrets.dir");
-    if (secrets_dir != NULL)
-        token_file = clawt_connector_find_token_file(
-            secrets_dir, name, clawt_integration_binding_get_string(binding, "token_file"));
-    else
-        token_file = g_strdup(clawt_integration_binding_get_string(binding, "token_file"));
+    token = clawt_connector_load_token(binding, secrets_dir, &local);
 
-    if (token_file != NULL) {
-        token = clawt_oauth_token_load(token_file, error);
-        if (token == NULL) {
-            g_prefix_error(error, "cannot read the credential for '%s': ", name);
-            return NULL;
-        }
+    /*
+     * Nothing stored, or something stored for the server this connector
+     * used to name: not connected either way, which a remote server's
+     * 401 and a stdio server's refusal below both say.
+     */
+    if (token == NULL &&
+        !g_error_matches(local, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND) &&
+        !g_error_matches(local, CLAWT_ERROR, CLAWT_ERROR_AUTH)) {
+        g_propagate_prefixed_error(error, g_steal_pointer(&local),
+                                   "cannot read the credential for '%s': ",
+                                   name);
+        return NULL;
     }
 
     plan = clawt_connector_plan_new(connector, binding,
                                     token != NULL ? token->access_token : NULL, error);
+
+    if (plan != NULL && plan->url != NULL &&
+        connector->placement == CLAWT_CREDENTIAL_PLACEMENT_HEADER) {
+        plan->credential_info = clawt_connector_info_copy(connector);
+        plan->credential_binding = clawt_integration_binding_ref(binding);
+        plan->credential_dir = g_strdup(secrets_dir);
+    }
+
     if (plan != NULL && out_binding != NULL)
         *out_binding = g_steal_pointer(&binding);
     return plan;

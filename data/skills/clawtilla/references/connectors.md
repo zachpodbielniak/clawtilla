@@ -13,7 +13,7 @@ Source docs: docs/connectors.org, docs/higgsfield.org, docs/tubealfred.org, docs
 
 ## Where the credential lives
 
-`secrets.dir/connectors/<name>/token.json` (dir 0700, file 0600); `secrets.dir` defaults to `~/.clawtilla/secrets`. Old flat `secrets.dir/connector-<name>.json` files are moved on daemon start (a hand-chosen `token_file` never is). Only the daemon writes or renews it; a relay asks the daemon over IPC (`connector.refresh`) and re-reads the file. Never in: the agent's `.mcp.json` (it names `clawtilla connector relay <name>` only), the agent's environment, any argv, any IPC reply.
+`secrets.dir/connectors/<name>/token.json` (dir 0700, file 0600); `secrets.dir` defaults to `~/.clawtilla/secrets`. Old flat `secrets.dir/connector-<name>.json` files are moved on daemon start (a hand-chosen `token_file` never is). Only the daemon writes or renews it; a relay asks the daemon over IPC (`connector.refresh`) and re-reads the file -- before every request for a remote server; a stdio server keeps the credential it started with, so restart the agent after a new key, sign-in or revoke. The file records the server it was issued for: after a changed `url`/`instance`/`provider`, or a remove and re-add for another server, the connector is not connected and needs a new sign-in. Never in: the agent's `.mcp.json` (it names `clawtilla connector relay <name>` only), the agent's environment, any argv, any IPC reply.
 
 What that buys depends on where the agent runs: container/VM agent -- a real boundary (relay on the host). Confined host agent (`runtime.confine: bwrap`) -- box binds only its own granted connectors' directories read-only; it can read those, nothing else in `secrets.dir`. Unconfined host agent -- prevents accidental leaks only; same user, `secrets.dir` is right there.
 
@@ -28,7 +28,7 @@ What that buys depends on where the agent runs: container/VM agent -- a real bou
 | `discover <name>` | ask a remote server how to sign in, without signing in |
 | `key <name>` | paste a token from stdin (echo off) |
 | `refresh <name>` | renew now |
-| `revoke <name>` | delete local copy always; call provider's revoke endpoint where one exists, else say it did not |
+| `revoke <name>` | delete local copy always; call provider's revoke endpoint (refresh token, then access token) where one exists; `told_provider` is true only when it accepted both, else say it did not |
 | `rm <name>` | remove the connector entirely |
 | `registry-refresh` | import the open MCP registry now (needs `connectors.registry_enabled: true`) |
 
@@ -56,7 +56,7 @@ After granting a connector, the agent's CLI reads its tool list at session start
 
 clawtilla ships no OAuth client ids; `connector catalog` says where to register (`client_id_help`). Discovery refuses redirects on every leg, plain http except loopback-from-loopback, documents about another resource/issuer, no S256, documents over 64 KiB. Catalogue `auth_url`/`token_url`, a configured `client_id`, and `connectors.discovery: false` always win over what a server publishes. Scopes asked for (and registered for), first that names any: the connector's own `scopes:`, then the catalogue entry's `scopes`, then the server's `scopes_supported` (since 0.92.4; before it the entry's were skipped, so a server listing too little -- TubeAlfred without `offline_access` -- gave a token with no refresh). `clawtilla connector refresh NAME` failing with "the provider issued nothing to renew with" means no refresh token was issued. A remote server answering 401 gets the relay's own refusal ("needs a sign-in ... Do not retry"), the daemon records it (`connector.unauthorized`), and every client shows *Sign in*. Credentialed HTTP never follows a redirect: set `url` to where it points.
 
-Renewal: the daemon renews within `connectors.refresh_margin_seconds` of expiry on its own timer. `expires_in` is stored as absolute `expires_at`. Requested `scopes` are never overwritten by granted ones (`granted_scopes` on `connector.list`); an empty refresh token never overwrites a good one.
+Renewal: the daemon renews within `connectors.refresh_margin_seconds` of expiry on its own timer. `expires_in` is stored as absolute `expires_at`. Requested `scopes` are never overwritten by granted ones (`granted_scopes` on `connector.list`); an empty refresh token never overwrites a good one. A renewal answered after the credential was revoked or replaced is dropped ("replaced or withdrawn while it was being renewed").
 
 ## The catalogue
 

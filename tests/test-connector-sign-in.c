@@ -46,6 +46,10 @@ typedef struct {
 	SoupServer   *server;
 	SoupSession  *session;
 	GPtrArray    *registrations;   /* each POST /register body's scope */
+	SoupServerMessage *renewal;    /* a POST /token, not yet answered */
+	GPtrArray    *revocations;     /* each POST /revoke: auth, then body */
+	guint         revoke_status;   /* what it answers, 0 for 200 */
+	const gchar  *revoke_body;
 } Fixture;
 
 /* ── The mock authorization and resource server ──────────────────── */
@@ -133,6 +137,33 @@ mock_handler(
 		return;
 	}
 
+	/* Held until the test answers it: what happens meanwhile is the test. */
+	if (g_strcmp0(path, "/token") == 0) {
+		g_assert_null(fixture->renewal);
+		fixture->renewal = g_object_ref(message);
+		soup_server_message_pause(message);
+		return;
+	}
+
+	if (g_strcmp0(path, "/revoke") == 0) {
+		g_autoptr(GBytes) bytes = soup_message_body_flatten(
+			soup_server_message_get_request_body(message));
+		const gchar *auth = soup_message_headers_get_one(
+			soup_server_message_get_request_headers(message),
+			"Authorization");
+
+		g_ptr_array_add(fixture->revocations, g_strdup_printf(
+			"%s %.*s", auth != NULL ? auth : "-",
+			(gint)g_bytes_get_size(bytes),
+			(const gchar *)g_bytes_get_data(bytes, NULL)));
+		respond_json(message,
+		             fixture->revoke_status != 0 ? fixture->revoke_status
+		                                         : 200,
+		             fixture->revoke_body != NULL ? fixture->revoke_body
+		                                          : "{}");
+		return;
+	}
+
 	soup_server_message_set_status(message, 404, NULL);
 }
 
@@ -151,6 +182,7 @@ fixture_setup(
 	fixture->config_path = g_build_filename(fixture->dir, "config.yaml",
 	                                        NULL);
 	fixture->registrations = g_ptr_array_new_with_free_func(g_free);
+	fixture->revocations = g_ptr_array_new_with_free_func(g_free);
 
 	/*
 	 * Three connectors on one mock server: the TubeAlfred entry, the
@@ -203,6 +235,7 @@ fixture_setup(
 	fixture->session = soup_session_new_with_options("remote-connectable",
 	                                                 address, NULL);
 	clawt_mcp_auth_set_session(fixture->session);
+	clawt_oauth_set_session(fixture->session);
 
 	fixture->daemon = clawt_daemon_new(fixture->config_path,
 	                                   fixture->context);
@@ -220,6 +253,7 @@ fixture_teardown(
 	g_clear_object(&fixture->daemon);
 
 	clawt_mcp_auth_set_session(NULL);
+	clawt_oauth_set_session(NULL);
 	soup_server_disconnect(fixture->server);
 	g_clear_object(&fixture->server);
 	g_clear_object(&fixture->session);
@@ -230,6 +264,7 @@ fixture_teardown(
 	g_main_context_unref(fixture->context);
 
 	g_ptr_array_unref(fixture->registrations);
+	g_ptr_array_unref(fixture->revocations);
 	clawt_test_remove_tree(fixture->dir);
 	g_free(fixture->dir);
 	g_free(fixture->config_path);
@@ -443,6 +478,238 @@ test_a_second_waiter_is_refused(
 	fixture_teardown(&fixture);
 }
 
+/* Signs "plain" in as far as knowing its provider, and gives it a grant. */
+static void
+give_plain_a_grant(
+	Fixture *fixture
+){
+	g_autofree gchar *scope = begin_sign_in(fixture, "plain");
+	g_autoptr(ClawtOauthToken) token = g_new0(ClawtOauthToken, 1);
+	g_autoptr(GError) error = NULL;
+
+	token->access_token = g_strdup("at-old");
+	token->refresh_token = g_strdup("rt-old");
+	g_assert_true(clawt_daemon_store_connector_token(fixture->daemon, "plain",
+	                                                 token, &error));
+	g_assert_no_error(error);
+}
+
+/* What is stored for "plain", or NULL. */
+static gchar *
+stored_for_plain(
+	Fixture *fixture
+){
+	g_autoptr(ClawtOauthToken) token = clawt_daemon_connector_token(
+		fixture->daemon,
+		clawt_config_get_integration(fixture->daemon->config, "plain"),
+		NULL);
+
+	return token != NULL ? g_strdup(token->access_token) : NULL;
+}
+
+typedef struct {
+	gboolean  done;
+	JsonNode *reply;
+	GError   *error;
+} Late;
+
+static void
+on_late(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Late *late = user_data;
+
+	late->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+	                                          &late->error);
+	late->done = TRUE;
+}
+
+static void
+pump_until(
+	Fixture        *fixture,
+	const gboolean *done
+){
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	while (!*done && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, FALSE);
+	g_assert_true(*done);
+}
+
+/*
+ * A renewal is out, and @meanwhile happens to the credential before the
+ * provider answers.  What is stored afterwards is what @meanwhile left.
+ */
+static gchar *
+renewed_while(
+	void (*meanwhile)(Fixture *fixture)
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *socket_path = NULL;
+	g_autoptr(ClawtClient) client = NULL;
+	g_autoptr(GError) error = NULL;
+	Late late = { 0 };
+	gchar *stored;
+	gint64 deadline;
+
+	fixture_setup(&fixture);
+	give_plain_a_grant(&fixture);
+
+	socket_path = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket_path);
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+	clawt_client_request_async_full(client, "connector.refresh",
+	                                json_from_string("{\"name\":\"plain\"}",
+	                                                 NULL), 0, NULL, on_late,
+	                                &late);
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (fixture.renewal == NULL && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, FALSE);
+	g_assert_nonnull(fixture.renewal);
+
+	if (meanwhile != NULL)
+		meanwhile(&fixture);
+
+	respond_json(fixture.renewal, 200,
+	             "{\"access_token\":\"at-new\",\"refresh_token\":\"rt-new\","
+	             "\"token_type\":\"bearer\",\"expires_in\":3600}");
+	soup_server_message_unpause(fixture.renewal);
+	pump_until(&fixture, &late.done);
+
+	stored = stored_for_plain(&fixture);
+
+	g_clear_error(&late.error);
+	g_clear_pointer(&late.reply, json_node_unref);
+	g_clear_object(&fixture.renewal);
+	clawt_client_disconnect(client);
+	fixture_teardown(&fixture);
+	return stored;
+}
+
+static void
+paste_a_key(
+	Fixture *fixture
+){
+	g_autoptr(ClawtOauthToken) token = g_new0(ClawtOauthToken, 1);
+
+	token->access_token = g_strdup("pasted");
+	g_assert_true(clawt_daemon_store_connector_token(fixture->daemon, "plain",
+	                                                 token, NULL));
+}
+
+static void
+withdraw(
+	Fixture *fixture
+){
+	g_assert_true(clawt_daemon_forget_connector_token(fixture->daemon,
+	                                                  "plain", NULL));
+}
+
+/*
+ * The answer to a renewal is about the credential it was asked for.
+ * Stored regardless, it brought a revoked connector back and replaced a
+ * key somebody had just pasted.
+ */
+static void
+test_a_renewal_only_replaces_what_it_renews(
+	void
+){
+	g_autofree gchar *renewed = renewed_while(NULL);
+	g_autofree gchar *pasted = renewed_while(paste_a_key);
+	g_autofree gchar *withdrawn = renewed_while(withdraw);
+
+	g_assert_cmpstr(renewed, ==, "at-new");
+	g_assert_cmpstr(pasted, ==, "pasted");
+	g_assert_null(withdrawn);
+}
+
+/* connector.revoke for "plain"; whether the reply says the provider knows. */
+static gboolean
+revoke_plain(
+	Fixture *fixture
+){
+	g_autofree gchar *socket_path = g_build_filename(fixture->dir, "d.sock",
+	                                                 NULL);
+	g_autoptr(ClawtClient) client = clawt_client_new(socket_path);
+	g_autoptr(JsonNode) reply = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean told;
+
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+	reply = clawt_client_request_full(client, "connector.revoke",
+	                                  json_from_string("{\"name\":\"plain\"}",
+	                                                   NULL), 30, &error);
+	g_assert_no_error(error);
+	told = json_object_get_boolean_member(json_node_get_object(reply),
+	                                      "told_provider");
+	clawt_client_disconnect(client);
+	return told;
+}
+
+/*
+ * The whole grant goes back, the refresh token first, and a refusal is
+ * reported as one: a 400 used to read as "withdrawn" while the provider
+ * went on honouring the token.
+ */
+static void
+test_a_revocation_is_the_whole_grant(
+	void
+){
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture);
+	give_plain_a_grant(&fixture);
+	g_assert_true(revoke_plain(&fixture));
+	g_assert_cmpuint(fixture.revocations->len, ==, 2);
+	g_assert_nonnull(strstr(g_ptr_array_index(fixture.revocations, 0),
+	                        "token=rt-old"));
+	g_assert_nonnull(strstr(g_ptr_array_index(fixture.revocations, 1),
+	                        "token=at-old"));
+
+	give_plain_a_grant(&fixture);
+	fixture.revoke_status = 400;
+	fixture.revoke_body = "{\"error\":\"unsupported_token_type\"}";
+	g_assert_false(revoke_plain(&fixture));
+
+	fixture_teardown(&fixture);
+}
+
+static void
+on_revoked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	(void)source;
+	g_assert_true(clawt_oauth_revoke_finish(result, NULL));
+	*(gboolean *)user_data = TRUE;
+}
+
+/* A provider that wants the client in a header is given it there. */
+static void
+test_a_revocation_can_use_basic(
+	void
+){
+	Fixture fixture = { 0 };
+	gboolean done = FALSE;
+	const gchar *sent;
+
+	fixture_setup(&fixture);
+	clawt_oauth_revoke_grant_async(MOCK_ORIGIN "/revoke", "cid", "shh", TRUE,
+	                               NULL, "at", NULL, on_revoked, &done);
+	pump_until(&fixture, &done);
+	g_assert_cmpuint(fixture.revocations->len, ==, 1);
+	sent = g_ptr_array_index(fixture.revocations, 0);
+	g_assert_true(g_str_has_prefix(sent, "Basic Y2lkOnNoaA=="));
+	g_assert_null(strstr(sent, "client_secret"));
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -458,6 +725,13 @@ main(
 	                test_with_none_the_servers_scopes_apply);
 	g_test_add_func("/connector-sign-in/configured-scopes-beat-the-entrys",
 	                test_configured_scopes_beat_the_entrys);
+
+	g_test_add_func("/connector-sign-in/a-renewal-only-replaces-what-it-renews",
+	                test_a_renewal_only_replaces_what_it_renews);
+	g_test_add_func("/connector-sign-in/a-revocation-is-the-whole-grant",
+	                test_a_revocation_is_the_whole_grant);
+	g_test_add_func("/connector-sign-in/a-revocation-can-use-basic",
+	                test_a_revocation_can_use_basic);
 
 	return g_test_run();
 }
