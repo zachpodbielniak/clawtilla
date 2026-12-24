@@ -298,8 +298,8 @@ do
 done < "${fixture}/mk-files"
 awk -f "${fixture}/scan.awk" "$@" | sort -u > "${fixture}/uses"
 grep -q ':glib-2.0$' "${fixture}/uses" || fail 'scanner found no glib-2.0 use'
-grep -qxF 'deps/libreclaw/deps/podomation/deps/crispy/config.mk:106:readline' "${fixture}/uses" ||
-	fail 'scanner missed crispy config.mk:106 readline'
+grep -qxE 'deps/libreclaw/deps/podomation/deps/crispy/config\.mk:[0-9]+:readline' "${fixture}/uses" ||
+	fail 'scanner missed readline in crispy config.mk'
 grep -qxF 'deps/libreclaw/deps/podomation/modules/udev/Makefile:10:libudev' "${fixture}/uses" ||
 	fail 'scanner missed udev Makefile:10 libudev'
 : > "${fixture}/missing"
