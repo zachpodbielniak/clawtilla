@@ -644,6 +644,36 @@ clawt_computer_file_glob(ClawtComputer  *self,
 
 /* ── Grep ────────────────────────────────────────────────────────── */
 
+/* How many of the search's own complaints are repeated after a page. */
+#define GREP_COMPLAINTS_SHOWN (5)
+
+/* @page with what the search could not read, in the search's own words. */
+static gchar *
+append_unsearched(const gchar *page, const gchar *said)
+{
+    g_autoptr(GString) out = g_string_new(page);
+    g_auto(GStrv) lines = g_strsplit(said != NULL ? said : "", "\n", -1);
+    guint total = 0;
+    guint i;
+
+    g_string_append(out, "[clawtilla] Not everything could be searched, so "
+                         "this may be incomplete:\n");
+
+    for (i = 0; lines[i] != NULL; i++) {
+        if (*g_strstrip(lines[i]) == '\0')
+            continue;
+        if (total < GREP_COMPLAINTS_SHOWN)
+            g_string_append_printf(out, "  %s\n", lines[i]);
+        total++;
+    }
+
+    if (total > GREP_COMPLAINTS_SHOWN)
+        g_string_append_printf(out, "  and %u more\n",
+                               total - GREP_COMPLAINTS_SHOWN);
+
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
 gchar *
 clawt_computer_file_grep(ClawtComputer  *self,
                          const gchar    *pattern,
@@ -659,6 +689,8 @@ clawt_computer_file_grep(ClawtComputer  *self,
 {
     g_autoptr(ClawtExecResult) result = NULL;
     g_autoptr(GPtrArray) args = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *page = NULL;
+    const gchar *text;
     gint status;
 
     g_return_val_if_fail(CLAWT_IS_COMPUTER(self), NULL);
@@ -694,16 +726,27 @@ clawt_computer_file_grep(ClawtComputer  *self,
         return NULL;
     }
 
-    /* Both tools: 0 matched, 1 matched nothing, anything else failed. */
+    /*
+     * Both tools: 0 matched, 1 matched nothing, anything else failed --
+     * except that one unreadable file under the directory is 2 as well,
+     * from both, with every match found elsewhere already printed.  Those
+     * matches are the answer, and what could not be read is said after
+     * them, so it is not taken for the whole tree.
+     */
     status = clawt_exec_result_get_exit_status(result);
     if (status == 1)
         return g_strdup_printf("No matches for %s in %s.", pattern, path);
-    if (status != 0) {
+    text = clawt_exec_result_get_stdout(result);
+    if (status != 0 && (status != 2 || text == NULL || *text == '\0')) {
         set_failed(error, path, result);
         return NULL;
     }
 
-    return page_lines(clawt_exec_result_get_stdout(result), offset, limit,
+    page = page_lines(text, offset, limit,
                       clawt_exec_result_get_truncated(result),
                       files_only ? "files" : "lines");
+    if (status == 0)
+        return g_steal_pointer(&page);
+
+    return append_unsearched(page, clawt_exec_result_get_stderr(result));
 }

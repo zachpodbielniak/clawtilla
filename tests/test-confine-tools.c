@@ -847,6 +847,48 @@ test_glob_and_grep(void)
 }
 
 /*
+ * One unreadable file does not cost the matches in all the others: both
+ * search tools exit 2 for it with everything they found already printed.
+ * What was not searched is said, and nothing found at all with something
+ * unreadable is still a failure.
+ */
+static void
+test_grep_past_an_unreadable_file(void)
+{
+    Host h = { 0 };
+    g_autofree gchar *a = NULL;
+    g_autofree gchar *shut = NULL;
+    g_autofree gchar *found = NULL;
+    g_autofree gchar *none = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (getuid() == 0) {
+        g_test_skip("root can read every file");
+        return;
+    }
+
+    host_setup(&h);
+    a = host_file(&h, "src/a.c", "int needle = 1;\n");
+    shut = host_file(&h, "src/shut.c", "int needle = 2;\n");
+    g_assert_cmpint(g_chmod(shut, 0), ==, 0);
+
+    found = clawt_computer_file_grep(h.computer, "needle", h.dir, NULL, FALSE,
+                                     FALSE, 0, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(found, "int needle = 1;"));
+    g_assert_nonnull(strstr(found, "Not everything could be searched"));
+    g_assert_nonnull(strstr(found, "shut.c"));
+
+    none = clawt_computer_file_grep(h.computer, "haystack", h.dir, NULL, FALSE,
+                                    FALSE, 0, 0, 0, NULL, &error);
+    g_assert_null(none);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_EXEC);
+    g_assert_nonnull(strstr(error->message, "shut.c"));
+
+    host_teardown(&h);
+}
+
+/*
  * deny_paths and the workspace boundary hold for the file tools exactly
  * as for exec: the path is an argument, checked by the same scan.
  */
@@ -1043,6 +1085,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/confine-tools/write-and-edit", test_write_and_edit);
     g_test_add_func("/confine-tools/replace-rules", test_replace_rules);
     g_test_add_func("/confine-tools/glob-and-grep", test_glob_and_grep);
+    g_test_add_func("/confine-tools/grep-past-unreadable",
+                    test_grep_past_an_unreadable_file);
     g_test_add_func("/confine-tools/deny-paths-and-the-boundary",
                     test_deny_paths_and_the_boundary);
     g_test_add_func("/confine-tools/read-only-mount", test_read_only_mount);
