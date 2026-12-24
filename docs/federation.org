@@ -372,7 +372,11 @@ Each conversation is a room of its own, =fed:ALIAS:LOCAL:REMOTE=, named for whom
 - From the CLI :: ~clawtilla send atlas@lab "can you check the nightly build?"~ -- it prints the room, and ~clawtilla room history fed:lab:user:atlas~ reads it.
 - From an agent :: ~clawtilla_message_agent~ with =agent_id: atlas@lab=, for an agent with =agents.tools.federation= (off by default; such an agent also sees other fleets' agents in ~clawtilla_list_agents~ and the links in ~clawtilla_federation_peers~).  An agent without it is told so, never silently dropped.
 
-A message goes to an *outbox* (~federation.db~, see [[#storage][Storage]]), sent at once when the fleet is reachable and the moment it answers again when it is not: on our link to it as a signed =message= envelope, or -- when it dials us -- pushed down the connection it keeps.  A message waiting longer than =federation.outbox_hours= (72) is given up, with a note saying so.
+A message goes to an *outbox* (~federation.db~, see [[#storage][Storage]]), sent at once when the fleet is reachable and the moment it answers again when it is not: on our link to it as a signed =message= envelope, or -- when it dials us -- pushed down the connection it keeps.   "Reachable" is either way round: when our link to a fleet does not answer but the fleet keeps a connection open to us -- its address works only from its own side of a NAT, say -- what is for it goes down that connection (VENTURE #1001).  A message waiting longer than =federation.outbox_hours= (72) is given up, with a note saying so, whether or not the fleet ever comes back; a task given up fails its proxy, and a shared room's word is noted in the room.
+
+What crosses is what was said, word for word.  Until 0.102.0 the text was taken from the ~message~ event, whose details are redacted for whoever watches the event stream, so anything that looked like a key -- a task's id among them -- reached the other fleet struck out.
+
+The same message may be sent twice, when the answer to the first copy was lost.  The receiving fleet knows it by its id: it is answered with what became of the first, and is not delivered or held again.
 
 *** What the receiving fleet does
 In this order, every step against the grant it gave *you*:
@@ -854,4 +858,5 @@ Every key is in [[file:configuration-options.org][configuration-options.org]]; t
 - ~room share~ is refused "your grant to that fleet does not let it join rooms" :: ~clawtilla federation set ALIAS join_rooms=true~.  The other fleet must allow it too, or its mirror is never made.
 - ~federation transcript~ is refused :: their grant's =transcripts= is =none=, or =own_tasks= and you asked by agent; ask by the task's id.
 - a message sits unsent :: the fleet is not reachable (=federation list= shows its health); it goes when it answers, or is given up after =federation.outbox_hours=.
-- "unknown fleet or key" from a peer :: it revoked or forgot you, or you rotated while it was unreachable for more than a day; link again.
+- a shared room says "Not posted to X: ..." or "This room is not shared with X: ..." :: their fleet refused it: the room is no longer shared there, or their grant to you lacks =join_rooms=.  Share it again once they allow it.  (To a fleet that dials you, a refusal has no way back: check ~clawtilla federation log~ there.)
+- "unknown fleet or key" from a peer :: it revoked or forgot you; link again.  (Before 0.102.0 also: you rotated while it was away.)

@@ -3564,6 +3564,45 @@ test_negative_skew_keeps_a_window(void)
 
 /* ── The sweep of 2026-12-23: federation ─────────────────────────── */
 
+/*
+ * Stops one of the pair's daemons, its client first.  The other goes on,
+ * and what it has for the one that is gone waits.
+ */
+static void
+one_down(
+    Pair     *p,
+    gboolean  is_a
+){
+    ClawtDaemon **daemon = is_a ? &p->a : &p->b;
+
+    clawt_client_disconnect(is_a ? p->ca : p->cb);
+    clawt_daemon_stop(*daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(daemon);
+    while (g_main_context_iteration(p->context, FALSE))
+        ;
+}
+
+/* ... and back again, from its own files. */
+static void
+one_up(
+    Pair     *p,
+    gboolean  is_a
+){
+    g_autofree gchar *path = g_build_filename(p->dir, is_a ? "a.yaml" : "b.yaml", NULL);
+    ClawtDaemon *daemon = clawt_daemon_new(path, p->context);
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    g_assert_no_error(error);
+    if (is_a)
+        p->a = daemon;
+    else
+        p->b = daemon;
+    g_assert_true(clawt_client_connect(is_a ? p->ca : p->cb, &error));
+    g_assert_no_error(error);
+}
+
 /* One request that must be granted. */
 static void
 must(
@@ -3575,6 +3614,50 @@ must(
     g_autoptr(JsonObject) r = ask(client, kind, json != NULL ? payload_of(json) : NULL, &error);
 
     g_assert_no_error(error);
+}
+
+/*
+ * VENTURE #1001.  What crosses is what was said.  The text was taken from
+ * the event, whose details are redacted for whoever watches the bus.
+ */
+static void
+test_words_cross_verbatim(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *said = "use api_key=sk-ant-abcdefghijklmnopqrstuvwxyz for the demo";
+    const gchar *mirror = "fedroom:bravo-lab:design";
+    g_autofree gchar *redacted = clawt_redact_secrets(said);
+    RoomWait w;
+
+    g_assert_cmpstr(redacted, !=, said);
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", said, "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", said))
+        goto out;
+
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    w.daemon = p.a;
+    w.room = mirror;
+    w.present = TRUE;
+    if (!wait_until(&p, "A to get the mirror", probe_room, &w))
+        goto out;
+    send_as_operator_plain(p.cb, "design", said);
+    if (!wait_for_line(&p, p.ca, mirror, said))
+        goto out;
+    send_as_operator_plain(p.ca, mirror, "mine: api_key=sk-ant-zyxwvutsrqponmlkjihgfedcba");
+    wait_for_line(&p, p.cb, "design", "mine: api_key=sk-ant-zyxwvutsrqponmlkjihgfedcba");
+out:
+    pair_down(&p);
 }
 
 /* How many things @daemon has waiting for other fleets, as stored. */
@@ -3604,6 +3687,223 @@ probe_outbox(
     (void)p;
     *out_seen = g_strdup_printf("%u waiting", n);
     return n == w->want;
+}
+
+/*
+ * VENTURE #1001.  federation.outbox_hours was looked at only while sending
+ * to the fleet, which nothing did while it was away.  B is away and stays
+ * away; the message A has for it, a month old, is given up in the
+ * conversation, and the one from now still waits.
+ */
+static void
+test_outbox_expires_unsent(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *room = "fed:bravo-lab:user:b-chief";
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    one_down(&p, FALSE);
+    if (!wait_for(&p, p.ca, "health", "offline"))
+        goto up;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "an old one", room);
+    g_assert_cmpuint(stored_outbox(p.a), ==, 1);
+    {
+        g_autoptr(JsonArray) all = clawt_fed_store_outbox(p.a->fed_store);
+        g_autoptr(JsonObject) one = json_object_ref(json_array_get_object_element(all, 0));
+
+        /* As if it had been queued a month ago, by the daemon before. */
+        json_object_set_int_member(one, "queued",
+                                   g_get_real_time() / G_USEC_PER_SEC - 30 * 24 * 3600);
+        one_down(&p, TRUE);
+        {
+            g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db",
+                                                    NULL);
+            g_autoptr(GError) error = NULL;
+            g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+
+            g_assert_no_error(error);
+            clawt_fed_store_outbox_put(store, one);
+        }
+        one_up(&p, TRUE);
+    }
+    send_as_operator(p.ca, "b-chief@bravo-lab", "a new one", room);
+    if (wait_for_line(&p, p.ca, room, "federation.outbox_hours ran out"))
+        g_assert_cmpuint(stored_outbox(p.a), ==, 1);
+up:
+    one_up(&p, FALSE);
+    if (!g_test_failed())
+        wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "a new one");
+    {
+        g_autofree gchar *there = room_lines(p.cb, "fed:alpha:b-chief:user");
+
+        g_assert_null(strstr(there, "an old one"));
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  B has an address for A that does not work from where B
+ * is, and A keeps a connection open to B.  All B had for A waited on the
+ * link that never answered.
+ */
+static void
+test_dead_endpoint_uses_the_connection(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *req = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    req = g_strdup_printf("{\"alias\":\"alpha\",\"endpoint\":\"unix:%s/nobody.sock\"}", p.dir);
+    must(p.cb, "federation.peer.set", req);
+    if (!wait_for(&p, p.cb, "health", "offline"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "are you there",
+                     "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "are you there"))
+        goto out;
+    {
+        g_autoptr(ClawtMessage) reply = clawt_message_new("fed:alpha:b-chief:user", "b-chief",
+                                                          "yes, over here");
+        g_assert_cmpint(clawt_mailbox_router_send(p.b->router, reply, &error), >=, 0);
+        g_assert_no_error(error);
+    }
+    if (!wait_for_line(&p, p.ca, "fed:bravo-lab:user:b-chief", "yes, over here"))
+        goto out;
+    /* The roster too: B's grant change is what A may see next. */
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"reach\":\"all\"}}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab b-worker@bravo-lab"))
+        goto out;
+    /* And the end of the link: the news of it goes the way that works. */
+    must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha\"}");
+    wait_for(&p, p.ca, "status", "revoked");
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  A room's word the other fleet refuses was kept and sent
+ * again on every ping, and nobody was told.  B stops sharing its room
+ * with A without A hearing of it; what A's operator then writes there is
+ * refused, once, and the room says so.  And A sharing a room B's grant
+ * does not let it join is told that, and is not sharing it.
+ */
+static void
+test_refused_room_words_settle(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *mirror = "fedroom:bravo-lab:design";
+    RoomWait w;
+    OutboxWait empty;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    w.daemon = p.a;
+    w.room = mirror;
+    w.present = TRUE;
+    if (!wait_until(&p, "A to get the mirror", probe_room, &w))
+        goto out;
+
+    g_assert_true(json_object_has_member(p.b->fed_shares, "design"));
+    json_object_remove_member(p.b->fed_shares, "design");
+    send_as_operator_plain(p.ca, mirror, "nobody hears this");
+    if (!wait_for_line(&p, p.ca, mirror, "Not posted to Bravo Lab"))
+        goto out;
+    empty.daemon = p.a;
+    empty.want = 0;
+    if (!wait_until(&p, "A to have nothing waiting", probe_outbox, &empty))
+        goto out;
+    run_for(&p, 2500);
+    g_assert_cmpuint(lines_with(p.ca, mirror, "Not posted to Bravo Lab"), ==, 1);
+
+    must(p.ca, "room.create", "{\"room\":\"plans\",\"members\":\"a-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"false\"}}");
+    must(p.ca, "room.share", "{\"room\":\"plans\",\"alias\":\"bravo-lab\"}");
+    if (!wait_for_line(&p, p.ca, "plans", "This room is not shared with Bravo Lab"))
+        goto out;
+    g_assert_false(json_object_has_member(p.a->fed_shares, "plans")
+                   && json_array_get_length(json_object_get_array_member(p.a->fed_shares,
+                                                                         "plans")) > 0);
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002.  An answer lost on the way back has the sender send the
+ * same thing again, and the second copy was judged as a repeat of the
+ * first.  The same id is the same message: delivered, once.
+ */
+static void
+test_second_copy_is_the_same(void)
+{
+    const Transport *t = &transports[1];
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *hello = "{\"id\":\"m1002\",\"from\":\"user\",\"to\":\"b-chief\","
+                         "\"body\":\"only once\",\"depth\":0,\"invites\":true}";
+    const gchar *asks = "{\"id\":\"m1002-b\",\"from\":\"user\",\"to\":\"b-chief\","
+                        "\"body\":\"held once\",\"depth\":0,\"invites\":true}";
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for(&p, p.cb, "health", "live"))
+        goto out;
+    for (i = 0; i < 3; i++) {
+        LinkAnswer answer = { 0 };
+
+        if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "message", hello,
+                         &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        g_assert_nonnull(strstr(answer.body, "delivered"));
+        link_answer_clear(&answer);
+    }
+    g_assert_cmpuint(lines_with(p.cb, "fed:alpha:b-chief:user", "only once"), ==, 1);
+
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"message\":\"ask\"}}");
+    for (i = 0; i < 2; i++) {
+        LinkAnswer answer = { 0 };
+
+        if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "message", asks,
+                         &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        g_assert_nonnull(strstr(answer.body, "held"));
+        link_answer_clear(&answer);
+        g_assert_cmpuint(g_hash_table_size(p.b->fed_holds), ==, 1);
+    }
+out:
+    pair_down(&p);
 }
 
 /* A's chief gives B's chief @what; the proxy's id. */
@@ -3900,6 +4200,8 @@ main(int argc, char *argv[])
                 { "held-tasks-are-limited", test_held_tasks_are_limited },
                 { "transcripts-and-deliveries-stay-theirs",
                   test_transcripts_and_deliveries_stay_theirs },
+                { "dead-endpoint-uses-the-connection", test_dead_endpoint_uses_the_connection },
+                { "refused-room-words-settle", test_refused_room_words_settle },
             };
             guint h;
 
@@ -3924,6 +4226,9 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);
     g_test_add_func("/fed-link/discover-and-migrate", test_discover_and_migrate);
     g_test_add_func("/fed-link/reach-admin-and-rules", test_reach_admin_and_rules);
+    g_test_add_func("/fed-link/words-cross-verbatim", test_words_cross_verbatim);
+    g_test_add_func("/fed-link/outbox-expires-unsent", test_outbox_expires_unsent);
+    g_test_add_func("/fed-link/second-copy-is-the-same", test_second_copy_is_the_same);
     g_test_add_func("/fed-link/accept-checks-the-alias-first", test_accept_checks_the_alias_first);
     g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);
     g_test_add_func("/fed-link/answer-errors", test_answer_errors);

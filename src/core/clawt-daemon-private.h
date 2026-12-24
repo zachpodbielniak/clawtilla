@@ -581,6 +581,7 @@ struct _ClawtDaemon {
     GHashTable              *fed_holds;       /* decision id -> JsonObject */
     GHashTable              *fed_invites;     /* message id -> invites a reply */
     GHashTable              *fed_sent;        /* message id -> its room */
+    GHashTable              *fed_heard;       /* alias + id of one handled -> what became of it */
     GHashTable              *fed_room_depth;  /* fed: room -> last depth in */
     JsonObject              *fed_shares;      /* our room -> [aliases]: rooms we share (0.70.0) */
     GHashTable              *fed_room_seen;   /* fed: room -> unix seconds of its last word */
