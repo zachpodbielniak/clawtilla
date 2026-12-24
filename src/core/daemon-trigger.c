@@ -1372,7 +1372,8 @@ add_trigger_object(ClawtDaemon *self, JsonBuilder *builder,
              * `match` is the one list of mappings a trigger holds.  One
              * that cannot be read is reported as the error rather than as
              * an empty list: an editor showing no rows would invite a
-             * save that quietly deletes the filter somebody wrote.
+             * save that quietly deletes the filter somebody wrote.  The
+             * member is `match_error`; all three clients read it.
              */
             g_autoptr(GError) local = NULL;
             g_autoptr(GPtrArray) matches = clawt_trigger_get_match(trigger,
