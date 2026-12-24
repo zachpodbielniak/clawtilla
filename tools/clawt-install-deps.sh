@@ -45,7 +45,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.'
 #       when absent) | probe (named so the drift check has a row, and
 #       not installed: the package is missing from a supported release,
 #       or it is only a fallback the build does not need) | runtime |
-#       runtime-x86_64 | runtime-aarch64
+#       runtime-x86_64 (only on that machine: a VM computer is an x86_64
+#       guest, and no other host can run one)
 #
 # A cell may hold several packages separated by spaces.  Every name was
 # checked against the distribution's own metadata (Fedora 45, Ubuntu
@@ -118,7 +119,6 @@ bwrap,runtime,bubblewrap,bubblewrap,bubblewrap
 virsh,runtime,libvirt-client,libvirt-clients,libvirt
 libvirtd,runtime,libvirt-daemon-kvm,libvirt-daemon-system,libvirt
 qemu-system-x86_64,runtime-x86_64,qemu-system-x86-core,qemu-system-x86,qemu-system-x86
-qemu-system-aarch64,runtime-aarch64,qemu-system-aarch64-core,qemu-system-arm,qemu-system-aarch64
 qemu-img,runtime,qemu-img,qemu-utils,qemu-img
 virtiofsd,runtime,virtiofsd,virtiofsd,virtiofsd
 passt,runtime,passt,passt,passt

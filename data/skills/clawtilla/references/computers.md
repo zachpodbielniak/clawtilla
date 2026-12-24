@@ -105,6 +105,8 @@ Limits have three levels, most specific wins key by key: the agent's `computer.c
 
 ## vm
 
+An x86_64 guest on both backends, so the host must be x86_64; on aarch64 use a container.
+
 ```yaml
 computer:
   type: vm

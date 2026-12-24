@@ -1311,6 +1311,9 @@ That is the whole configuration for a working VM.  ~ssh_key~,
 ~ssh_host~ and ~ssh_port~ are all optional: clawtilla generates the key,
 forwards the port and fills the address in itself.
 
+A VM computer is an x86_64 guest, on both backends, so it needs an x86_64
+host.  On an aarch64 one use a container.
+
 *** How big the VM is
 
 #+begin_src yaml
