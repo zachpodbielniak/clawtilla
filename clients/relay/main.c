@@ -59,6 +59,8 @@ typedef struct {
 typedef struct {
 	GSocketConnection *inside;
 	GSocketConnection *outside;
+	GCancellable      *cancellable;
+	guint              open;       /* directions still carrying */
 } Bridge;
 
 static GMainLoop   *loop;
@@ -71,19 +73,68 @@ bridge_free(
 ){
 	g_clear_object(&bridge->inside);
 	g_clear_object(&bridge->outside);
+	g_clear_object(&bridge->cancellable);
 	g_free(bridge);
 }
 
+/*
+ * One direction has ended, and the other side is told so at once, by
+ * shutting that half.  g_io_stream_splice_async() says it only when both
+ * have ended, so a client whose proxy had closed was not told: a browser
+ * sent its next request down the dead connection and waited for ever, and
+ * an answer that ends with its connection never ended.  An error one way
+ * is the end of both.
+ */
 static void
-on_spliced(
+direction_ended(
+	Bridge            *bridge,
+	GObject           *source,
+	GAsyncResult      *result,
+	GSocketConnection *to
+){
+	if (g_output_stream_splice_finish(G_OUTPUT_STREAM(source), result,
+	                                  NULL) < 0)
+		g_cancellable_cancel(bridge->cancellable);
+	else
+		g_socket_shutdown(g_socket_connection_get_socket(to), FALSE, TRUE,
+		                  NULL);
+
+	if (--bridge->open == 0)
+		bridge_free(bridge);
+}
+
+static void
+on_said(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
-	Bridge *bridge = user_data;
+	direction_ended(user_data, source, result, ((Bridge *)user_data)->outside);
+}
 
-	g_io_stream_splice_finish(result, NULL);
-	bridge_free(bridge);
+static void
+on_answered(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	direction_ended(user_data, source, result, ((Bridge *)user_data)->inside);
+}
+
+/* Carries @from to @to until @from ends. */
+static void
+carry(
+	Bridge              *bridge,
+	GSocketConnection   *from,
+	GSocketConnection   *to,
+	GAsyncReadyCallback  ended
+){
+	bridge->open++;
+	g_output_stream_splice_async(
+		g_io_stream_get_output_stream(G_IO_STREAM(to)),
+		g_io_stream_get_input_stream(G_IO_STREAM(from)),
+		G_OUTPUT_STREAM_SPLICE_NONE, G_PRIORITY_DEFAULT,
+		bridge->cancellable, ended, bridge);
 }
 
 static void
@@ -109,12 +160,9 @@ on_connected(
 		return;
 	}
 
-	g_io_stream_splice_async(G_IO_STREAM(bridge->inside),
-	                         G_IO_STREAM(bridge->outside),
-	                         G_IO_STREAM_SPLICE_CLOSE_STREAM1 |
-	                         G_IO_STREAM_SPLICE_CLOSE_STREAM2 |
-	                         G_IO_STREAM_SPLICE_WAIT_FOR_BOTH,
-	                         G_PRIORITY_DEFAULT, NULL, on_spliced, bridge);
+	bridge->cancellable = g_cancellable_new();
+	carry(bridge, bridge->inside, bridge->outside, on_said);
+	carry(bridge, bridge->outside, bridge->inside, on_answered);
 }
 
 static gboolean

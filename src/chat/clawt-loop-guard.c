@@ -820,17 +820,21 @@ check_budget(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
      * message waits rather than being let through on a zero.  The read
      * is a worker's, and short; the agent is told to try again.
      *
-     * Only an agent's.  A person's, a routine's or a hand-over's is
+     * Only an agent's own.  A person's, a routine's or a hand-over's is
      * checked against the figure as it stands: refusing those would fail
      * real work (a held task released in the window fails outright when
-     * its hand-over is refused), and none of them is a turn -- the daemon
+     * its hand-over is refused, and so does one handed back), and the
+     * daemon sends the last two in the delegator's name, so the sender
+     * does not tell them apart.  None of them is a turn -- the daemon
      * holds autostart until the read lands, the router holds every
      * delivery meanwhile (clawt_loop_guard_get_spend_pending()), and
      * each is checked again when it is delivered
      * (clawt_loop_guard_check_delivery()), against the figure that has
      * landed by then (VENTURE #311).
      */
-    if (self->spend_pending != NULL && sender_is_peer(self, message)) {
+    if (self->spend_pending != NULL && sender_is_peer(self, message) &&
+        !clawt_message_get_redelivery(message) &&
+        !clawt_message_get_hand_over(message)) {
         g_autofree gchar *pending_root = NULL;
 
         if (!g_hash_table_contains(self->spend_pending, task_id))

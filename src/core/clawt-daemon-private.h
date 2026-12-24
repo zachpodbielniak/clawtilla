@@ -3577,6 +3577,12 @@ clawt_daemon_handle_egress(
  * daemon's own stop and dispose.
  */
 gboolean clawt_daemon_egress_ensure(ClawtDaemon *self, GError **error);
+
+/* The gate's socket for @gate_id -- an agent, or a shared browser as
+ * "browser:ID" -- bound when it is not yet.  On the daemon's context. */
+gchar *clawt_daemon_egress_open_gate(ClawtDaemon  *self,
+                                     const gchar  *gate_id,
+                                     GError      **error);
 gboolean clawt_daemon_egress_prepare_agent(ClawtDaemon          *self,
                                            ClawtAgentConfig     *config,
                                            ClawtProcessRuntime  *runtime,

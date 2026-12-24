@@ -74,12 +74,13 @@ G_BEGIN_DECLS
 /**
  * ClawtEgressRequest:
  * @is_connect: %TRUE for `CONNECT host:port`, %FALSE for a plain HTTP
- *   request with an absolute http:// URL
+ *   request with an absolute http:// or ws:// URL
  * @host: the name or address literal asked for, without brackets
  * @port: the port asked for
  * @forward_head: (nullable): for plain HTTP, the head to send upstream:
  *   the request line in origin form, the client's headers without the
- *   proxy and hop-by-hop ones, and `Connection: close`
+ *   proxy and hop-by-hop ones, and `Connection: close` (`Upgrade` for a
+ *   WebSocket)
  *
  * One request to the gate, parsed.
  */
@@ -100,6 +101,29 @@ clawt_egress_request_free(
 );
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtEgressRequest, clawt_egress_request_free)
+
+/**
+ * clawt_egress_answer_head:
+ * @head: (array length=length) (element-type guint8): the head of an
+ *   answer to a plain request, blank line included
+ * @length: how long it is
+ *
+ * What the client is given in its place: the same head saying
+ * `Connection: close`, and nothing else about the connection.  One plain
+ * request is judged and one is carried, and a client that is not told so
+ * sends its next one down the same connection, whichever host that is for.
+ *
+ * Returns: (transfer full) (nullable): the head to send, or %NULL when
+ *   @head goes as it came: an interim answer (1xx), a protocol switched
+ *   to, or something that is not HTTP/1.x
+ *
+ * Since: 0.102.0
+ */
+gchar *
+clawt_egress_answer_head(
+	const gchar *head,
+	gsize        length
+);
 
 /**
  * clawt_egress_find_head_end:
@@ -129,7 +153,9 @@ clawt_egress_find_head_end(
  * request with an absolute http:// URL is forwarded with its request line
  * rewritten to origin form and `Connection: close`, so a second request
  * on the same connection cannot ride the first one's checked address to
- * a different host.  An https:// URL (which must be a CONNECT) and an
+ * a different host.  An absolute ws:// URL, which is how WebKit asks a
+ * proxy for a plain WebSocket, is forwarded the same way with its
+ * `Upgrade` kept.  An https:// or wss:// URL (which must be a CONNECT) and an
  * origin-form request (which is not a proxy request at all) are refused
  * with a sentence saying so, as is a host that is neither a name nor an
  * address literal.

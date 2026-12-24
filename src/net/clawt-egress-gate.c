@@ -30,6 +30,9 @@
  */
 #define MAX_CONNECTIONS 256
 
+/* A plain answer's head longer than this is carried as it came. */
+#define MAX_ANSWER_HEAD (64 * 1024)
+
 /* ── Requests ────────────────────────────────────────────────────── */
 
 void
@@ -155,7 +158,8 @@ split_authority(
 
 static gboolean
 header_is_dropped(
-	const gchar *line
+	const gchar *line,
+	gboolean     websocket
 ){
 	static const gchar *const dropped[] = {
 		"proxy-connection", "proxy-authorization", "connection",
@@ -170,6 +174,10 @@ header_is_dropped(
 
 	name = g_ascii_strdown(line, (gssize)(colon - line));
 	g_strstrip(name);
+
+	/* Hop-by-hop, and the whole of what a WebSocket asks for. */
+	if (websocket && g_strcmp0(name, "upgrade") == 0)
+		return FALSE;
 
 	for (i = 0; dropped[i] != NULL; i++)
 		if (g_strcmp0(name, dropped[i]) == 0)
@@ -190,6 +198,7 @@ clawt_egress_parse_request(
 	g_auto(GStrv) words = NULL;
 	const gchar *method;
 	const gchar *target;
+	gboolean websocket;
 
 	g_return_val_if_fail(head != NULL, NULL);
 
@@ -234,14 +243,22 @@ clawt_egress_parse_request(
 		return g_steal_pointer(&request);
 	}
 
-	if (g_ascii_strncasecmp(target, "https://", 8) == 0) {
+	if (g_ascii_strncasecmp(target, "https://", 8) == 0 ||
+	    g_ascii_strncasecmp(target, "wss://", 6) == 0) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
-		                    "an https:// URL goes through the gate as a "
+		                    "an https:// or wss:// URL goes through the gate as a "
 		                    "CONNECT tunnel, not as a plain request");
 		return NULL;
 	}
 
-	if (g_ascii_strncasecmp(target, "http://", 7) != 0) {
+	/*
+	 * WebKit sends a plain WebSocket to its proxy as `GET ws://...`, not
+	 * as the CONNECT the RFC asks for.  It is the same connection to the
+	 * same judged address, so it is let through as one.
+	 */
+	websocket = g_ascii_strncasecmp(target, "ws://", 5) == 0;
+
+	if (!websocket && g_ascii_strncasecmp(target, "http://", 7) != 0) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
 		                    "this is clawtilla's egress gate, an HTTP proxy: "
 		                    "send CONNECT host:port, or a request with an "
@@ -250,10 +267,11 @@ clawt_egress_parse_request(
 	}
 
 	{
-		const gchar *authority = target + 7;
+		const gchar *authority = target + (websocket ? 5 : 7);
 		const gchar *path = strchr(authority, '/');
 		g_autofree gchar *host_part = NULL;
 		GString *forward;
+		gboolean upgrades = FALSE;
 		guint i;
 
 		host_part = (path != NULL)
@@ -278,18 +296,58 @@ clawt_egress_parse_request(
 		                       path != NULL ? path : "/", words[2]);
 
 		for (i = 1; lines[i] != NULL && *lines[i] != '\0'; i++) {
-			if (header_is_dropped(lines[i]))
+			if (header_is_dropped(lines[i], websocket))
 				continue;
+
+			if (websocket &&
+			    g_ascii_strncasecmp(lines[i], "upgrade:", 8) == 0)
+				upgrades = TRUE;
 
 			g_string_append(forward, lines[i]);
 			g_string_append(forward, "\r\n");
 		}
 
-		g_string_append(forward, "Connection: close\r\n\r\n");
+		/* Without the header it is an ordinary request, and one only. */
+		g_string_append(forward, upgrades
+		                ? "Connection: Upgrade\r\n\r\n"
+		                : "Connection: close\r\n\r\n");
 		request->forward_head = g_string_free(forward, FALSE);
 	}
 
 	return g_steal_pointer(&request);
+}
+
+gchar *
+clawt_egress_answer_head(
+	const gchar *head,
+	gsize        length
+){
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+	GString *out;
+	guint i;
+
+	g_return_val_if_fail(head != NULL, NULL);
+
+	if (length < 12 || memchr(head, '\0', length) != NULL ||
+	    strncmp(head, "HTTP/1.", 7) != 0 || head[8] != ' ' || head[9] == '1')
+		return NULL;
+
+	text = g_strndup(head, length);
+	lines = g_strsplit(text, "\r\n", -1);
+
+	out = g_string_new(lines[0]);
+	g_string_append(out, "\r\nConnection: close\r\n");
+	for (i = 1; lines[i] != NULL && *lines[i] != '\0'; i++) {
+		if (g_ascii_strncasecmp(lines[i], "connection:", 11) == 0 ||
+		    g_ascii_strncasecmp(lines[i], "keep-alive:", 11) == 0)
+			continue;
+		g_string_append(out, lines[i]);
+		g_string_append(out, "\r\n");
+	}
+	g_string_append(out, "\r\n");
+
+	return g_string_free(out, FALSE);
 }
 
 /* ── Refusals ────────────────────────────────────────────────────── */
@@ -703,6 +761,13 @@ typedef struct {
 	GSource            *idle_check;    /* while it is */
 	gint64              last_activity; /* monotonic, a byte either way */
 	guint               pumps;         /* directions still open */
+
+	/*
+	 * The answer to a plain request until its head is whole, NULL once it
+	 * is: the rest is only carried.  And what is being written of it.
+	 */
+	GByteArray         *answer;
+	GByteArray         *sending;
 } Conn;
 
 static void
@@ -733,6 +798,8 @@ conn_free(
 	g_clear_pointer(&conn->addresses, g_ptr_array_unref);
 	g_clear_pointer(&conn->request, clawt_egress_request_free);
 	g_clear_pointer(&conn->buffer, g_byte_array_unref);
+	g_clear_pointer(&conn->answer, g_byte_array_unref);
+	g_clear_pointer(&conn->sending, g_byte_array_unref);
 	g_clear_object(&conn->cancellable);
 	g_clear_object(&conn->client);
 	g_object_unref(conn->gate);
@@ -834,6 +901,7 @@ typedef struct {
 } Pump;
 
 static void pump_read(Pump *pump);
+static void pump_answer(Pump *pump, gboolean ended);
 
 /* Both directions done, or the tunnel cut: close both and free. */
 static void
@@ -861,7 +929,7 @@ pump_done(
 /*
  * One direction has ended: pass the end on as a half-close where the
  * other side is a socket, so a client that shuts its write side still
- * reads the answer -- what G_IO_STREAM_SPLICE_WAIT_FOR_BOTH did.
+ * reads the answer.
  */
 static void
 pump_half_close(
@@ -890,7 +958,98 @@ on_pump_written(
 	}
 
 	pump->conn->last_activity = g_get_monotonic_time();
+
+	if (pump->out_stream == G_IO_STREAM(pump->conn->client))
+		g_clear_pointer(&pump->conn->sending, g_byte_array_unref);
+
+	/* An interim answer has gone, and more of it may be here already. */
+	if (pump->out_stream == G_IO_STREAM(pump->conn->client) &&
+	    pump->conn->answer != NULL) {
+		pump_answer(pump, FALSE);
+		return;
+	}
+
 	pump_read(pump);
+}
+
+/*
+ * Moves what can go to the client from @conn->answer to @conn->sending,
+ * and answers whether anything can.  An interim head (100 Continue) goes
+ * at once, since the client may be waiting for it with its body, and the
+ * answer is still to come.  The answer's own head goes when it is whole.
+ * One past the bound, or cut short by @ended, goes as it came: whether it
+ * is HTTP is the client's to say.
+ */
+static gboolean
+answer_take(
+	Conn     *conn,
+	gboolean  ended
+){
+	g_autofree gchar *head = NULL;
+	const gchar *start = (const gchar *)conn->answer->data;
+	gssize end;
+
+	if (conn->answer->len == 0)
+		return FALSE;
+
+	end = clawt_egress_find_head_end(conn->answer->data, conn->answer->len);
+	if (end < 0 && !ended && conn->answer->len < MAX_ANSWER_HEAD)
+		return FALSE;
+
+	if (end >= 12 && strncmp(start, "HTTP/1.", 7) == 0 && start[9] == '1' &&
+	    strncmp(start + 9, "101", 3) != 0) {
+		conn->sending = g_byte_array_new();
+		g_byte_array_append(conn->sending, conn->answer->data, (guint)end);
+		g_byte_array_remove_range(conn->answer, 0, (guint)end);
+		return TRUE;
+	}
+
+	if (end >= 0)
+		head = clawt_egress_answer_head(start, (gsize)end);
+	if (head != NULL) {
+		g_byte_array_remove_range(conn->answer, 0, (guint)end);
+		g_byte_array_prepend(conn->answer, (const guint8 *)head,
+		                     (guint)strlen(head));
+	}
+	conn->sending = g_steal_pointer(&conn->answer);
+	return TRUE;
+}
+
+/*
+ * The server has finished a plain answer, and with it the connection: the
+ * one request it was judged for is done, and nothing the client says after
+ * that is for this server.
+ */
+static void
+pump_answered(
+	Pump *pump
+){
+	g_cancellable_cancel(pump->conn->cancellable);
+	pump_done(pump);
+}
+
+/* What can go of the answer collected so far, or the next read. */
+static void
+pump_answer(
+	Pump     *pump,
+	gboolean  ended
+){
+	Conn *conn = pump->conn;
+
+	if (!answer_take(conn, ended)) {
+		if (ended)
+			pump_answered(pump);
+		else
+			pump_read(pump);
+		return;
+	}
+
+	WITH_CONTEXT(conn->gate,
+		g_output_stream_write_all_async(pump->out, conn->sending->data,
+		                                conn->sending->len,
+		                                G_PRIORITY_DEFAULT,
+		                                conn->cancellable,
+		                                on_pump_written, pump));
 }
 
 static void
@@ -908,6 +1067,23 @@ on_pump_read(
 		/* An error one way is the end of both. */
 		g_cancellable_cancel(pump->conn->cancellable);
 		pump_done(pump);
+		return;
+	}
+
+	/* A plain answer waits for its head, which has a word to be added. */
+	if (pump->out_stream == G_IO_STREAM(pump->conn->client) &&
+	    pump->conn->answer != NULL) {
+		Conn *conn = pump->conn;
+
+		conn->last_activity = g_get_monotonic_time();
+		g_byte_array_append(conn->answer, pump->buffer, (guint)count);
+		pump_answer(pump, count == 0);
+		return;
+	}
+
+	if (count == 0 && !pump->conn->request->is_connect &&
+	    pump->out_stream == G_IO_STREAM(pump->conn->client)) {
+		pump_answered(pump);
 		return;
 	}
 
@@ -986,6 +1162,9 @@ conn_splice(
 	down->in = g_io_stream_get_input_stream(conn->upstream);
 	down->out = g_io_stream_get_output_stream(G_IO_STREAM(conn->client));
 	down->out_stream = G_IO_STREAM(conn->client);
+
+	if (!conn->request->is_connect)
+		conn->answer = g_byte_array_new();
 
 	conn->pumps = 2;
 	pump_read(up);

@@ -6981,6 +6981,122 @@ test_venture_intake_waits_out_the_rate_limit(void)
     fixture_teardown(&fixture);
 }
 
+/* The daemon on the same files again, as after a restart. */
+static void
+restart_daemon(Fixture *fixture)
+{
+    clawt_daemon_stop(fixture->daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(&fixture->daemon);
+    while (g_main_context_iteration(fixture->context, FALSE))
+        ;
+    fixture->daemon = clawt_daemon_new(fixture->config_path, fixture->context);
+    g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+}
+
+/*
+ * What waited for the rate limit goes out at the next start, before that
+ * start has read back what the tasks had spent.  It goes in the delegator's
+ * name, and an agent's message about a restored task is refused until the
+ * figure is in: every one of them failed, on every restart (VENTURE #1014).
+ */
+static void
+test_a_held_delivery_survives_a_restart(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    guint held = 0;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  rate_limit_per_minute: 6\n"
+                  "agents:\n  - id: boss\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 10; i++) {
+        g_autofree gchar *title = g_strdup_printf("Ticket %u", i);
+        g_autofree gchar *url = g_strdup_printf(
+            "https://venture.test/ticket/%u", 60 + i);
+        gchar *id = clawt_daemon_venture_mirror_intake(fixture.daemon,
+            "worker", 60 + i, title, "d", url, "boss");
+
+        g_assert_nonnull(id);
+        g_ptr_array_add(ids, id);
+        held += clawt_task_store_has_delivery(fixture.daemon->task_store, id);
+    }
+    g_assert_cmpuint(held, ==, 4);
+
+    restart_daemon(&fixture);
+
+    for (i = 0; i < ids->len; i++) {
+        ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+                                                 g_ptr_array_index(ids, i));
+
+        g_assert_nonnull(task);
+        g_assert_cmpstr(clawt_task_get_reason(task), ==, NULL);
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+        g_assert_false(clawt_task_store_has_delivery(
+            fixture.daemon->task_store, g_ptr_array_index(ids, i)));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The tasks a restart cut are handed back once, in their delegator's name.
+ * On a busy machine that came before their spend had been read back, and
+ * each was refused with "try again in a moment" and failed; and past the
+ * sixth they met the delegator's rate limit, for messages it did not send
+ * (VENTURE #1014).  Here the figures never come in, which is as slow as a
+ * read can be.
+ */
+static void
+test_cut_tasks_go_back_while_the_spend_is_read(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    gint64 deadline;
+    guint back = 0;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  rate_limit_per_minute: 6\n"
+                  "agents:\n  - id: boss\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 8; i++) {
+        g_autofree gchar *brief = g_strdup_printf("chapter %u", i);
+        ClawtTask *task = clawt_task_manager_create(fixture.daemon->tasks,
+            "boss", "worker", brief, NULL, NULL);
+
+        g_assert_nonnull(task);
+        clawt_task_manager_start(fixture.daemon->tasks,
+                                 clawt_task_get_id(task));
+        g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
+    }
+
+    restart_daemon(&fixture);
+    g_assert_true(fixture.daemon->spend_seed_pending);
+    fixture.daemon->spend_seed_serial++;   /* the read lands on nobody */
+
+    deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+    while (back < ids->len) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+
+        for (back = 0, i = 0; i < ids->len; i++) {
+            ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+                                                     g_ptr_array_index(ids, i));
+
+            g_assert_cmpstr(clawt_task_get_reason(task), ==, NULL);
+            back += clawt_task_get_state(task) == CLAWT_TASK_PENDING;
+        }
+    }
+
+    g_assert_true(fixture.daemon->spend_seed_pending);
+    fixture_teardown(&fixture);
+}
+
 static void
 test_agent_messages_past_the_rate_limit_are_refused(void)
 {
@@ -14280,6 +14396,50 @@ pump_for(Fixture *fixture, guint ms)
     }
 }
 
+static gboolean
+on_marker_reached(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_marker_overdue(gpointer data)
+{
+    (void)data;
+    g_error("what was queued on the daemon's loop had not run in two minutes");
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Runs the loop until all that is queued on it has run.  Work the daemon
+ * puts off to an idle comes behind whatever is ready at a higher priority,
+ * which on a busy machine takes longer than any time given it here: the
+ * tests that pumped for 50 ms asserted before it had begun (VENTURE
+ * #1014).  The marker is behind that work, and behind what it queues in
+ * its turn, so its turn is the proof and no time is.
+ */
+static void
+run_queued(Fixture *fixture)
+{
+    GSource *marker = g_idle_source_new();
+    GSource *watchdog = g_timeout_source_new_seconds(120);
+    gboolean reached = FALSE;
+
+    g_source_set_priority(marker, G_PRIORITY_LOW);
+    g_source_set_callback(marker, on_marker_reached, &reached, NULL);
+    g_source_attach(marker, fixture->context);
+    g_source_set_callback(watchdog, on_marker_overdue, NULL, NULL);
+    g_source_attach(watchdog, fixture->context);
+
+    while (!reached)
+        g_main_context_iteration(fixture->context, TRUE);
+
+    g_source_destroy(watchdog);
+    g_source_unref(watchdog);
+    g_source_unref(marker);
+}
+
 static gchar *
 held_frame(const gchar *reason, gint64 retry_at, const gchar *message)
 {
@@ -14955,7 +15115,7 @@ test_a_wait_ends_when_the_party_answers(void)
     g_assert_cmpint(clawt_mailbox_router_send(fixture.daemon->router, aside,
                                               &error), >=, 0);
     g_assert_no_error(error);
-    pump_for(&fixture, 100);
+    run_queued(&fixture);
     g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
 
     /* the party's answer, in their direct room */
@@ -14964,7 +15124,7 @@ test_a_wait_ends_when_the_party_answers(void)
     g_assert_cmpint(clawt_mailbox_router_send(fixture.daemon->router, answer,
                                               &error), >=, 0);
     g_assert_no_error(error);
-    pump_for(&fixture, 100);
+    run_queued(&fixture);
 
     g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
     g_assert_null(clawt_task_get_waiting_on(task));
@@ -15119,7 +15279,7 @@ test_a_stalled_exchange_leaves_other_rooms_tasks_running(void)
 	                                          looping_room,
 	                                          CLAWT_STALL_REPEATED_MESSAGE,
 	                                          "the same thing again"));
-	pump_for(&fixture, 100);
+	run_queued(&fixture);
 
 	g_assert_cmpint(clawt_task_get_state(in_loop), ==, CLAWT_TASK_STALLED);
 	g_assert_cmpint(clawt_task_get_state(handed_on), ==, CLAWT_TASK_RUNNING);
@@ -15162,7 +15322,7 @@ test_a_stall_reason_is_not_attributed_to_the_delegator(void)
 	                                          looping_room,
 	                                          CLAWT_STALL_REPEATED_MESSAGE,
 	                                          "the same thing again"));
-	pump_for(&fixture, 100);
+	run_queued(&fixture);
 	g_assert_cmpint(clawt_task_get_state(in_loop), ==, CLAWT_TASK_STALLED);
 
 	status = task_status_text(&fixture, "beta", clawt_task_get_id(in_loop));
@@ -15215,7 +15375,7 @@ test_ending_one_dm_leaves_the_delegators_tasks_with_a_third_agent(void)
 
 	g_assert_true(clawt_loop_guard_stall_room(fixture.daemon->guard,
 		ended_room, CLAWT_STALL_REPEATED_MESSAGE, betas_text));
-	pump_for(&fixture, 100);
+	run_queued(&fixture);
 
 	for (i = 0; i < G_N_ELEMENTS(briefs); i++) {
 		const gchar *reason = clawt_task_get_reason(with_gamma[i]);
@@ -15265,19 +15425,9 @@ person_says(Fixture *fixture, const gchar *room, const gchar *body)
 	g_autofree gchar *payload = g_strdup_printf(
 		"{\"target\":\"%s\",\"body\":\"%s\"}", room, body);
 	g_autoptr(JsonNode) reply = request(fixture, "msg.send", payload);
-	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
 
 	g_assert_false(clawt_ipc_frame_is_error(reply));
-	pump_for(fixture, 50);
-
-	/*
-	 * What a word reopens is handed back from an idle, behind whatever
-	 * else is queued: on a busy machine the time above is spent in the
-	 * first of those.  So until nothing is left, and no longer.
-	 */
-	while (g_get_monotonic_time() < deadline &&
-	       g_main_context_iteration(fixture->context, FALSE))
-		;
+	run_queued(fixture);
 }
 
 /*
@@ -15392,7 +15542,7 @@ test_a_second_waiting_question_ends_nothing(void)
 		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
 		g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
 			"chief", "worker", answer, NULL, 1, NULL), ==, 1);
-		pump_for(&fixture, 50);
+		run_queued(&fixture);
 		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
 	}
 
@@ -15420,7 +15570,6 @@ test_a_person_reopening_a_room_resumes_its_tasks_once(void)
 	ClawtTask *second;
 	ClawtTask *own_limit;
 	ClawtTask *elsewhere;
-	guint i;
 
 	fixture_setup(&fixture,
 		"agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
@@ -15440,12 +15589,6 @@ test_a_person_reopening_a_room_resumes_its_tasks_once(void)
 	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_STALLED);
 
 	person_says(&fixture, room, "Carry on, use plan B.");
-
-	/* Handed back on a later iteration, which a busy machine delays. */
-	for (i = 0; i < 100 &&
-	     (clawt_task_get_state(first) != CLAWT_TASK_PENDING ||
-	      clawt_task_get_state(second) != CLAWT_TASK_PENDING); i++)
-		pump_for(&fixture, 50);
 
 	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_PENDING);
 	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_PENDING);
@@ -15551,7 +15694,7 @@ test_a_persons_retry_reopens_the_room(void)
 	payload = g_strdup_printf("{\"task\":\"%s\"}", clawt_task_get_id(first));
 	reply = request(&fixture, "task.retry", payload);
 	g_assert_false(clawt_ipc_frame_is_error(reply));
-	pump_for(&fixture, 50);
+	run_queued(&fixture);
 
 	g_assert_cmpint(clawt_loop_guard_get_stall_reason(fixture.daemon->guard,
 		room), ==, CLAWT_STALL_NONE);
@@ -15881,7 +16024,7 @@ test_a_question_at_the_last_hop_can_be_answered(void)
             g_ptr_array_index(queued, 0)) + 1);
         clawt_mailbox_router_send(fixture.daemon->router, answer, &error);
         g_assert_no_error(error);
-        pump_for(&fixture, 100);
+        run_queued(&fixture);
     }
 
     g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
@@ -15932,7 +16075,7 @@ test_a_delegator_hears_of_a_question_past_the_limit(void)
         g_assert_true(report_progress(&fixture, "worker", note_args));
         g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
     }
-    pump_for(&fixture, 100);
+    run_queued(&fixture);
 
     told = queued_bodies(&fixture, "chief");
     g_assert_nonnull(strstr(told, clawt_task_get_id(task)));
@@ -15983,7 +16126,7 @@ test_only_the_one_answer_passes_the_hop_limit(void)
 		"Yes.", NULL, 9, NULL), ==, 1);
 	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
 		"One more thing.", NULL, 9, NULL), <, 0);
-	pump_for(&fixture, 50);
+	run_queued(&fixture);
 	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
 	g_assert_cmpint(clawt_mailbox_router_send_to(router, "chief", "worker",
 		"And another.", NULL, 9, NULL), <, 0);
@@ -16045,7 +16188,7 @@ test_an_endless_ask_and_answer_ends(void)
 		clawt_message_set_depth(answer, (gint)(11 + i));
 		g_assert_cmpint(clawt_mailbox_router_send(fixture.daemon->router,
 			answer, NULL), ==, 1);
-		pump_for(&fixture, 20);
+		run_queued(&fixture);
 		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
 	}
 
@@ -21552,6 +21695,10 @@ main(int argc, char *argv[])
                     test_venture_intake_that_cannot_be_delivered);
     g_test_add_func("/daemon/venture-intake-waits-out-the-rate-limit",
                     test_venture_intake_waits_out_the_rate_limit);
+    g_test_add_func("/daemon/restart/a-held-delivery-goes-out",
+                    test_a_held_delivery_survives_a_restart);
+    g_test_add_func("/daemon/restart/cut-tasks-go-back-while-spend-is-read",
+                    test_cut_tasks_go_back_while_the_spend_is_read);
     g_test_add_func("/daemon/agent-messages-past-the-rate-limit-refused",
                     test_agent_messages_past_the_rate_limit_are_refused);
     g_test_add_func("/daemon/team-list-counts-and-warns",

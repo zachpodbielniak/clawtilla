@@ -354,6 +354,61 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         stop_in_background(self, browser);
 }
 
+/*
+ * Whether the session @key is one a gated agent drives.  A shared one is
+ * gated when any agent using it is: the page one agent leaves open is
+ * there for the next, so a session cannot be on the open network for some
+ * of its drivers.  @gate_id is whose gate it uses.
+ */
+static gboolean
+session_is_gated(ClawtDaemon *self, const gchar *key, gchar **gate_id)
+{
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    guint i;
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        const gchar *id = clawt_agent_get_id(g_ptr_array_index(agents, i));
+        ClawtAgentConfig *config = NULL;
+        g_autofree gchar *mine = key_for_agent(self, id, &config);
+
+        if (config == NULL || g_strcmp0(mine, key) != 0 ||
+            clawt_agent_config_get_enum(config, "runtime.network") !=
+                CLAWT_RUNTIME_NETWORK_GATED)
+            continue;
+
+        /* An agent's own refusals are counted as its; no agent id has a
+         * colon, so a shared session's gate is nobody else's. */
+        *gate_id = g_str_has_prefix(key, "shared:")
+            ? g_strconcat("browser:", key + strlen("shared:"), NULL)
+            : g_strdup(id);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * How a session reaches the network, said every time somebody asks for it
+ * (clawt_browser_manager_set_prepare()), so a changed runtime.network is
+ * seen by the next call.  A gate that cannot be opened is a browser that
+ * does not start.
+ */
+static void
+prepare_session(ClawtBrowser *browser, const gchar *key, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *gate_id = NULL;
+    g_autofree gchar *socket = NULL;
+
+    if (!session_is_gated(self, key, &gate_id)) {
+        clawt_browser_set_gate(browser, NULL, NULL);
+        return;
+    }
+
+    socket = clawt_daemon_egress_open_gate(self, gate_id, &error);
+    clawt_browser_set_gate(browser, socket, socket == NULL ? error->message : NULL);
+}
+
 void
 clawt_daemon_browser_setup(ClawtDaemon *self)
 {
@@ -367,6 +422,8 @@ clawt_daemon_browser_setup(ClawtDaemon *self)
         if (state_dir != NULL) {
             root = g_build_filename(state_dir, "browsers", NULL);
             self->browsers = clawt_browser_manager_new(root);
+            clawt_browser_manager_set_prepare(self->browsers, prepare_session,
+                                              self);
         }
     }
     if (self->mcp_tools != NULL)
@@ -388,8 +445,10 @@ clawt_daemon_browser_teardown(ClawtDaemon *self)
         clawt_mcp_tools_set_browsers(self->mcp_tools, NULL);
 
     /* Blocks a few seconds at most per session, and only at daemon stop. */
-    if (self->browsers != NULL)
+    if (self->browsers != NULL) {
+        clawt_browser_manager_set_prepare(self->browsers, NULL, NULL);
         clawt_browser_manager_stop_all(self->browsers);
+    }
     g_clear_object(&self->browsers);
 }
 

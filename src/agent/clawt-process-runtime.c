@@ -527,8 +527,8 @@ clawt_process_runtime_find_libreclaw(const gchar *configured)
  * them has it, which refuses the start -- never a gated agent quietly
  * given the open network instead.
  */
-static gchar *
-resolve_relay(const gchar *configured)
+gchar *
+clawt_process_runtime_resolve_relay(const gchar *configured)
 {
     g_autofree gchar *exe_dir = executable_dir();
 
@@ -709,7 +709,7 @@ prepare_network(StartPlan   *plan,
     GHashTable *environment;
     gboolean brokering;
 
-    relay = resolve_relay(plan->relay);
+    relay = clawt_process_runtime_resolve_relay(plan->relay);
 
     /*
      * Absolute, because the box starts in the workspace: a relative

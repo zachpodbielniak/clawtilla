@@ -130,6 +130,73 @@ void clawt_browser_configure(ClawtBrowser *self,
                              gint          idle_minutes);
 
 /**
+ * clawt_browser_set_gate:
+ * @self: a #ClawtBrowser
+ * @gate_socket: (nullable): the egress gate's socket the browser goes out
+ *   through, or %NULL
+ * @refusal: (nullable): why there is no gate for a browser that needs
+ *   one, or %NULL
+ *
+ * How the browser reaches the network.  Both %NULL is the machine's own
+ * network.  With @gate_socket the browser runs in a network namespace of
+ * its own, whose only way out is that gate, so everything a page asks for
+ * is judged there and not only the page's own address.  With @refusal it
+ * does not run: every start and call fails with it.
+ *
+ * A session running the other way is stopped by the next call and started
+ * again as asked.  Its page is lost and its profile kept.
+ *
+ * Since: 0.102.0
+ */
+void clawt_browser_set_gate(ClawtBrowser *self,
+                            const gchar  *gate_socket,
+                            const gchar  *refusal);
+
+/**
+ * clawt_browser_dup_gate_socket:
+ * @self: a #ClawtBrowser
+ *
+ * Returns: (transfer full) (nullable): the egress gate's socket the
+ *   browser goes out through, or %NULL for one that has none
+ *
+ * Since: 0.102.0
+ */
+gchar *clawt_browser_dup_gate_socket(ClawtBrowser *self);
+
+/**
+ * clawt_browser_gated_argv:
+ * @argv: (array zero-terminated=1): the browser's command, absolute
+ * @bwrap: the bubblewrap to run it with
+ * @relay: the clawtilla-relay to bridge the gate with
+ * @gate_socket: the egress gate's socket
+ * @dir: the session's directory
+ * @run_dir: the browser's own runtime directory, which must exist
+ * @x11_dir: the directory the X server's socket is in
+ * @display: the X server's display number
+ *
+ * The command that runs @argv in a network namespace holding nothing but
+ * loopback, with @gate_socket bridged to %CLAWT_EGRESS_PROXY_PORT there.
+ *
+ * The network is the wall, and the files are not: the browser still sees
+ * the filesystem, except the places a lookup or a request could leave the
+ * namespace by a unix socket -- /run and the user's runtime directory
+ * (name service, D-Bus, the operator's own compositor), and every X
+ * server but its own.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the command
+ *
+ * Since: 0.102.0
+ */
+GStrv clawt_browser_gated_argv(const gchar * const *argv,
+                               const gchar         *bwrap,
+                               const gchar         *relay,
+                               const gchar         *gate_socket,
+                               const gchar         *dir,
+                               const gchar         *run_dir,
+                               const gchar         *x11_dir,
+                               gint                 display);
+
+/**
  * clawt_browser_set_transport:
  * @self: a #ClawtBrowser
  * @transport: (nullable) (scope notified) (closure user_data): answers calls instead of gsurf
@@ -630,6 +697,36 @@ ClawtBrowser *clawt_browser_manager_lookup(ClawtBrowserManager *self,
  *   sorted by key
  */
 GPtrArray *clawt_browser_manager_list(ClawtBrowserManager *self);
+
+/**
+ * ClawtBrowserPrepareFunc:
+ * @browser: the session about to be used
+ * @key: its session key
+ * @user_data: what was given to clawt_browser_manager_set_prepare()
+ *
+ * Says how @browser reaches the network, with clawt_browser_set_gate().
+ *
+ * Since: 0.102.0
+ */
+typedef void (*ClawtBrowserPrepareFunc)(ClawtBrowser *browser,
+                                        const gchar  *key,
+                                        gpointer      user_data);
+
+/**
+ * clawt_browser_manager_set_prepare:
+ * @self: a #ClawtBrowserManager
+ * @prepare: (nullable) (scope forever) (closure user_data): called on
+ *   every clawt_browser_manager_obtain(), on the caller's thread
+ * @user_data: passed to @prepare
+ *
+ * Every session anybody drives comes from obtain(), so this is the one
+ * place the network is decided, whichever door the call came in by.
+ *
+ * Since: 0.102.0
+ */
+void clawt_browser_manager_set_prepare(ClawtBrowserManager     *self,
+                                       ClawtBrowserPrepareFunc  prepare,
+                                       gpointer                 user_data);
 
 /**
  * clawt_browser_manager_set_transport:

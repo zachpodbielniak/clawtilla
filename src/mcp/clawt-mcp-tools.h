@@ -136,13 +136,16 @@ void clawt_mcp_tools_set_deliver_turn_func(ClawtMcpTools *self,
  * @CLAWT_MCP_DELIVER_CONSULT: a consultation (`consult: true` on
  *   clawtilla_ask_agent): the turn it starts is offered no tool that
  *   acts.  A task's consultation is read off the task instead.
+ * @CLAWT_MCP_DELIVER_HELD: not sent now but kept by the daemon and sent
+ *   on (clawt_message_set_hand_over()); never set for a tool call
  *
  * How a message an agent sends is to be answered.
  */
 typedef enum {
 	CLAWT_MCP_DELIVER_NONE    = 0,
 	CLAWT_MCP_DELIVER_ONE_WAY = 1 << 0,
-	CLAWT_MCP_DELIVER_CONSULT = 1 << 1
+	CLAWT_MCP_DELIVER_CONSULT = 1 << 1,
+	CLAWT_MCP_DELIVER_HELD    = 1 << 2
 } ClawtMcpDeliverFlags;
 
 /**

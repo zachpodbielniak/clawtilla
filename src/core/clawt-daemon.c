@@ -6569,6 +6569,8 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	 * item and the receiver's turn is closed from the start.
 	 */
 	clawt_message_set_one_way(message, one_way);
+	clawt_message_set_hand_over(message,
+		(flags & CLAWT_MCP_DELIVER_HELD) != 0);
 
 	/*
 	 * A delegation that named a model: only the assignment itself, sent

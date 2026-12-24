@@ -18,7 +18,6 @@
 
 #include <sqlite3.h>
 #include <string.h>
-#include <time.h>
 
 #include "clawt-test-util.h"
 
@@ -531,43 +530,70 @@ test_history_is_seeded_after_a_live_message(void)
     fixture_teardown(&fixture);
 }
 
-/* This thread's CPU time over @count new messages, microseconds. */
-static gint64
-cost_of_adding(Fixture *fixture, guint count)
+/* What SQLite did since this was last set to zero, in its own steps. */
+static guint64 vm_steps = 0;
+
+static int
+count_steps(unsigned event, void *data, void *statement, void *nanoseconds)
 {
-    struct timespec start;
-    struct timespec end;
+    (void)event;
+    (void)data;
+    (void)nanoseconds;
+
+    vm_steps += (guint64)sqlite3_stmt_status(statement,
+                                             SQLITE_STMTSTATUS_VM_STEP, 1);
+    return 0;
+}
+
+/* Run by SQLite for each connection opened while it is registered. */
+static int
+count_on_open(sqlite3 *db, char **error, const void *api)
+{
+    (void)error;
+    (void)api;
+
+    return sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, count_steps, NULL);
+}
+
+/* The steps SQLite takes over @count new messages. */
+static guint64
+steps_to_add(Fixture *fixture, guint count)
+{
     guint i;
 
-    g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start), ==, 0);
+    vm_steps = 0;
     for (i = 0; i < count; i++)
         said(fixture, "ops", "alpha", "the deploy key expired again", 1000 + i);
-    g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &end), ==, 0);
 
-    return ((gint64)end.tv_sec - start.tv_sec) * G_USEC_PER_SEC +
-           (end.tv_nsec - start.tv_nsec) / 1000;
+    return vm_steps;
 }
 
 /*
  * A message costs the same to index however many are there already.  Each
  * one deleted its own id from the full-text table first, which reads every
- * row of it (VENTURE #1002).  CPU time of this thread, so a loaded machine
- * does not fail it; the old cost here was four times the first.
+ * row of it (VENTURE #1002).  Counted in SQLite's own steps and not timed:
+ * the work is the same on a loaded machine, and reading the table is not
+ * a few times the cost but a step or more for every row there is.
  */
 static void
 test_adding_does_not_grow_with_the_index(void)
 {
     Fixture fixture = { 0 };
-    gint64 empty;
-    gint64 full;
+    guint64 empty;
+    guint64 full;
 
+    g_assert_cmpint(sqlite3_auto_extension((void (*)(void))count_on_open), ==,
+                    SQLITE_OK);
     fixture_setup(&fixture);
-    empty = cost_of_adding(&fixture, 300);
-    cost_of_adding(&fixture, 6000);
-    full = cost_of_adding(&fixture, 300);
-    g_test_message("300 messages: %" G_GINT64_FORMAT " us, then %"
-                   G_GINT64_FORMAT " us", empty, full);
-    g_assert_cmpint(full, <, empty * 5 / 2);
+    sqlite3_cancel_auto_extension((void (*)(void))count_on_open);
+
+    empty = steps_to_add(&fixture, 100);
+    steps_to_add(&fixture, 2000);
+    full = steps_to_add(&fixture, 100);
+    g_test_message("100 messages: %" G_GUINT64_FORMAT " steps, then %"
+                   G_GUINT64_FORMAT, empty, full);
+    g_assert_cmpuint(empty, >, 0);
+    g_assert_cmpuint(full, <, empty * 2);
 
     fixture_teardown(&fixture);
 }
