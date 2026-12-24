@@ -17,6 +17,9 @@
 
 #include <ai-glib.h>
 
+/* set on a client whose token came from a `command:` reference */
+#define TOKEN_FROM_COMMAND "clawt-token-from-command"
+
 /*
  * The agent's libresearch binding, or NULL.  An integration is
  * one_per_agent, so the first is the only one.
@@ -85,6 +88,10 @@ clawt_daemon_search_client(ClawtDaemon *self, const gchar *agent_id,
     }
 
     client = ai_libresearch_search_new(url, token);
+    if (ref != NULL &&
+        clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND)
+        g_object_set_data(G_OBJECT(client), TOKEN_FROM_COMMAND,
+                          GINT_TO_POINTER(1));
     g_hash_table_insert(self->search_clients, g_steal_pointer(&key), g_object_ref(client));
     clawt_integration_binding_unref(binding);
 
@@ -102,14 +109,29 @@ search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
  * token in the same file was not read until the daemon was restarted.
  * Every client is made again at its next search after a reload; one in
  * use holds its own reference.
+ *
+ * Except, without @commands, one whose token a command answered.  That
+ * runs on the loop at the next search, so after every setting saved a
+ * locked password manager would hold the whole daemon; a reload somebody
+ * asked for runs it again.
  */
+static gboolean
+client_is_stale(gpointer key, gpointer client, gpointer commands)
+{
+    (void)key;
+
+    return GPOINTER_TO_INT(commands) ||
+           g_object_get_data(G_OBJECT(client), TOKEN_FROM_COMMAND) == NULL;
+}
+
 void
-clawt_daemon_search_forget(ClawtDaemon *self)
+clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
     if (self->search_clients != NULL)
-        g_hash_table_remove_all(self->search_clients);
+        g_hash_table_foreach_remove(self->search_clients, client_is_stale,
+                                    GINT_TO_POINTER(commands));
 }
 
 void

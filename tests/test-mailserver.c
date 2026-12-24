@@ -313,16 +313,24 @@ on_refreshed(
 
 /* Whether a refresh of @broker, claimed running, restarts it. */
 static gboolean
-refresh_restarts(
-	ClawtBroker *broker
+refresh_restarts_full(
+	ClawtBroker *broker,
+	gboolean     reread
 ){
 	Wait wait = { 0 };
 
 	clawt_broker_test_set_running(broker, NULL);
-	clawt_broker_refresh_async(broker, on_refreshed, &wait);
+	clawt_broker_refresh_async(broker, reread, on_refreshed, &wait);
 	wait_done(&wait);
 	g_assert_no_error(wait.error);
 	return wait.answer;
+}
+
+static gboolean
+refresh_restarts(
+	ClawtBroker *broker
+){
+	return refresh_restarts_full(broker, TRUE);
 }
 
 /* The start a restart began fails: there is no container module. */
@@ -388,7 +396,7 @@ test_a_changed_relay_password_restarts(
 	/* unreadable: said, and the server is left alone */
 	g_assert_cmpint(g_unlink(file), ==, 0);
 	clawt_broker_test_set_running(broker, NULL);
-	clawt_broker_refresh_async(broker, on_refreshed, &wait);
+	clawt_broker_refresh_async(broker, TRUE, on_refreshed, &wait);
 	wait_done(&wait);
 	g_assert_nonnull(wait.error);
 	g_assert_false(wait.answer);
@@ -409,6 +417,76 @@ test_a_changed_relay_password_restarts(
 	clawt_broker_set_config(broker, direct, fixture.state_dir);
 	g_assert_true(refresh_restarts(broker));
 	settle(broker);
+
+	fixture_teardown(&fixture);
+	clawt_test_remove_tree(dir);
+}
+
+/* @config's mail server on @port, its relay password from @command. */
+static ClawtConfig *
+command_config(
+	Fixture     *fixture,
+	const gchar *command,
+	guint        port
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n  state_dir: \"%s\"\n"
+		"mailserver:\n  mode: managed\n  domain: agents.test\n"
+		"  http_port: %u\n  relay_host: smtp.relay.test\n"
+		"  relay_password: {command: \"%s\"}\n",
+		fixture->state_dir, port, command);
+	ClawtConfig *config = clawt_config_load_from_string(yaml, &error);
+
+	g_assert_no_error(error);
+	return config;
+}
+
+/*
+ * A port is fixed when the container is made too, and the inboxes take
+ * their address from the configuration: left alone, the server went on
+ * publishing the old port while every inbox asked at the new one.  And a
+ * `command:` password is run again only for a reload somebody asked for,
+ * not after each setting that is saved.
+ */
+static void
+test_a_changed_port_restarts(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtBroker) broker = NULL;
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(ClawtConfig) moved = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-relay-port-XXXXXX", NULL);
+	g_autofree gchar *file = g_build_filename(dir, "pw", NULL);
+	g_autofree gchar *command = g_strdup_printf("cat %s", file);
+
+	fixture_setup(&fixture, "");
+	g_assert_true(g_file_set_contents(file, "one\n", -1, NULL));
+	config = command_config(&fixture, command, 47480);
+	g_assert_true(clawt_mailserver_flavour()->prepare(
+		config, fixture.state_dir, &error));
+
+	bridge = clawt_pod_bridge_new(dir);
+	broker = clawt_broker_new_flavoured(bridge, NULL,
+	                                    clawt_mailserver_flavour());
+	clawt_broker_set_config(broker, config, fixture.state_dir);
+	g_assert_true(refresh_restarts(broker));
+	settle(broker);
+
+	/* the command would answer something else, and is not run for a save */
+	g_assert_true(g_file_set_contents(file, "two\n", -1, NULL));
+	g_assert_false(refresh_restarts_full(broker, FALSE));
+	g_assert_true(refresh_restarts(broker));
+	settle(broker);
+
+	moved = command_config(&fixture, command, 47481);
+	clawt_broker_set_config(broker, moved, fixture.state_dir);
+	g_assert_true(refresh_restarts_full(broker, FALSE));
+	settle(broker);
+	g_assert_false(refresh_restarts(broker));
 
 	fixture_teardown(&fixture);
 	clawt_test_remove_tree(dir);
@@ -657,6 +735,8 @@ main(
 	                test_relay_command_is_not_run_by_the_build);
 	g_test_add_func("/mailserver/changed-relay-password-restarts",
 	                test_a_changed_relay_password_restarts);
+	g_test_add_func("/mailserver/changed-port-restarts",
+	                test_a_changed_port_restarts);
 	g_test_add_func("/mailserver/removed-relay-is-removed",
 	                test_a_removed_relay_is_removed);
 	g_test_add_func("/mailserver/modes", test_modes);

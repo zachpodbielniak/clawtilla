@@ -741,19 +741,22 @@ void clawt_broker_restart(ClawtBroker *self);
 /**
  * clawt_broker_refresh_async: (skip)
  * @self: a #ClawtBroker
+ * @reread: whether to run an unchanged `command:` reference again
  * @callback: called on the broker's context
  * @user_data: for @callback
  *
  * Restarts a running broker whose flavour's secret is no longer the one
- * its containers were given: an environment variable is fixed when a
- * container is made, so a new password in the configuration otherwise
- * waited for a restart somebody asked for.  The secret is resolved on a
+ * its containers were given, or whose ports are no longer the ones they
+ * publish: both are fixed when a container is made, so a new password or
+ * port in the configuration otherwise waited for a restart somebody asked
+ * for.  The secret is resolved on a
  * worker, and compared by digest.  One that cannot be resolved now leaves
  * the broker as it is, and is the error.
  *
  * Since: 0.102.0
  */
 void clawt_broker_refresh_async(ClawtBroker         *self,
+                                gboolean             reread,
                                 GAsyncReadyCallback  callback,
                                 gpointer             user_data);
 

@@ -2059,6 +2059,10 @@ struct _ClawtBroker {
 	/* a digest of the secret the last-built containers hold, or NULL */
 	gchar            *secret_digest;
 
+	/* where that secret was read from, and the ports those publish */
+	gchar            *secret_source;
+	gchar            *built_ports;
+
 	/*
 	 * Bumped by every start and stop, and carried by everything that
 	 * answers later: a container step or a probe that finishes after the
@@ -2110,6 +2114,8 @@ G_DEFINE_FINAL_TYPE(ClawtBroker, clawt_broker, G_TYPE_OBJECT)
 
 static void broker_begin_start(ClawtBroker *self);
 static gchar *digest_of(const gchar *secret);
+static gchar *source_of(ClawtSecretRef *ref);
+static gchar *ports_of(GPtrArray *spec);
 
 static void
 set_state(
@@ -2195,6 +2201,8 @@ build_computers(
 	if (spec == NULL)
 		return FALSE;
 
+	g_free(self->built_ports);
+	self->built_ports = ports_of(spec);
 	g_clear_pointer(&self->secret_digest, g_free);
 
 	if (self->flavour->secret_env != NULL && self->secret != NULL &&
@@ -2536,6 +2544,9 @@ broker_begin_start(
 	if (self->flavour->secret_key != NULL && self->config != NULL)
 		ref = clawt_config_get_secret(self->config, self->flavour->secret_key);
 
+	g_free(self->secret_source);
+	self->secret_source = source_of(ref);
+
 	if (ref != NULL) {
 		g_autofree gchar *secrets_dir =
 			clawt_config_get_path_value(self->config, "secrets.dir");
@@ -2669,20 +2680,55 @@ digest_of(
 	return digest;
 }
 
+/* Where @ref reads its secret, which is no secret itself; NULL for none. */
+static gchar *
+source_of(
+	ClawtSecretRef *ref
+){
+	return ref == NULL ? NULL
+		: g_strdup_printf("%d\x1f%s", (gint)clawt_secret_ref_get_backend(ref),
+		                  clawt_secret_ref_get_locator(ref));
+}
+
+/* Every port @spec's containers publish. */
+static gchar *
+ports_of(
+	GPtrArray *spec
+){
+	GString *out = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; i < spec->len; i++) {
+		ClawtBrokerContainerSpec *one = g_ptr_array_index(spec, i);
+
+		g_string_append_printf(out, "%s\n",
+		                       one->ports != NULL ? one->ports : "");
+	}
+
+	return g_string_free(out, FALSE);
+}
+
 typedef struct {
 	guint generation;
 } Refresh;
 
-/* Restarts when the containers would be built with another @secret. */
+/*
+ * Restarts when the containers would be built with another @secret, or
+ * would publish other ports: whoever reads the address from the
+ * configuration has moved to the new one already.  With @same_secret it
+ * was not read again, and only whether it is wanted counts.
+ */
 static void
 refresh_judge(
 	GTask       *task,
-	const gchar *secret
+	const gchar *secret,
+	gboolean     same_secret
 ){
 	ClawtBroker *self = g_task_get_source_object(task);
 	Refresh *refresh = g_task_get_task_data(task);
 	g_autoptr(GPtrArray) spec = NULL;
 	g_autofree gchar *digest = NULL;
+	g_autofree gchar *ports = NULL;
 	GError *error = NULL;
 
 	/* stopped or restarted meanwhile: the next start reads it anyway */
@@ -2699,12 +2745,19 @@ refresh_judge(
 		return;
 	}
 
-	if (secret != NULL &&
-	    clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
-	                                  secret) > 0)
+	ports = ports_of(spec);
+
+	if (same_secret) {
+		if (clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
+		                                  "") > 0)
+			digest = g_strdup(self->secret_digest);
+	} else if (secret != NULL &&
+	           clawt_broker_spec_fill_secret(spec, self->flavour->secret_env,
+	                                         secret) > 0)
 		digest = digest_of(secret);
 
-	if (g_strcmp0(digest, self->secret_digest) == 0) {
+	if (g_strcmp0(digest, self->secret_digest) == 0 &&
+	    g_strcmp0(ports, self->built_ports) == 0) {
 		g_task_return_boolean(task, FALSE);
 		return;
 	}
@@ -2732,7 +2785,7 @@ on_refresh_secret(
 		return;
 	}
 
-	refresh_judge(task, value);
+	refresh_judge(task, value, FALSE);
 	memset(value, 0, strlen(value));
 	g_free(value);
 }
@@ -2740,11 +2793,13 @@ on_refresh_secret(
 void
 clawt_broker_refresh_async(
 	ClawtBroker         *self,
+	gboolean             reread,
 	GAsyncReadyCallback  callback,
 	gpointer             user_data
 ){
 	g_autoptr(ClawtSecretRef) ref = NULL;
 	g_autoptr(GTask) task = NULL;
+	g_autofree gchar *source = NULL;
 	Refresh *refresh = g_new0(Refresh, 1);
 
 	g_return_if_fail(CLAWT_IS_BROKER(self));
@@ -2762,9 +2817,18 @@ clawt_broker_refresh_async(
 	}
 
 	ref = clawt_config_get_secret(self->config, self->flavour->secret_key);
+	source = source_of(ref);
 
-	if (ref == NULL) {
-		refresh_judge(task, NULL);
+	/*
+	 * Nothing to resolve: no secret, or a command the containers already
+	 * hold the answer of.  Running it again is asking a password manager
+	 * something at every setting somebody saves.
+	 */
+	if (ref == NULL ||
+	    (!reread && self->secret_digest != NULL &&
+	     clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND &&
+	     g_strcmp0(source, self->secret_source) == 0)) {
+		refresh_judge(task, NULL, ref != NULL);
 	} else {
 		g_autofree gchar *secrets_dir =
 			clawt_config_get_path_value(self->config, "secrets.dir");
@@ -3939,6 +4003,8 @@ clawt_broker_finalize(
 	g_free(self->tailnet_address);
 	g_free(self->public_url);
 	g_free(self->secret_digest);
+	g_free(self->secret_source);
+	g_free(self->built_ports);
 	if (self->secret != NULL) {
 		memset(self->secret, 0, strlen(self->secret));
 		g_free(self->secret);

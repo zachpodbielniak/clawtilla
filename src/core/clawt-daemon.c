@@ -13060,7 +13060,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * socket must not leave containers behind.
      */
     clawt_daemon_broker_sync(self);
-    clawt_daemon_mailserver_sync(self);
+    clawt_daemon_mailserver_sync(self, TRUE);
 
     /*
      * The one caller with nobody to answer.  Every other site that
@@ -13508,6 +13508,8 @@ clawt_daemon_reload_from_saved(ClawtDaemon *self, GError **error)
 static gboolean
 reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
 {
+    /* not the reload every saved setting ends in */
+    gboolean asked = !from_saved;
     g_autoptr(ClawtConfig) reloaded = NULL;
     g_autoptr(GHashTable) levels_before = NULL;
 
@@ -13614,7 +13616,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      * away, and nothing a reload changed ever took effect.
      */
     clawt_agent_manager_set_config(self->agents, self->config);
-    clawt_daemon_search_forget(self);
+    clawt_daemon_search_forget(self, asked);
     /* office.enabled may have changed */
     clawt_daemon_office_reconfigure(self);
     clawt_agent_manager_load(self->agents, NULL);
@@ -13690,7 +13692,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
     clawt_tailscale_set_socket_path(
         clawt_config_get_string(self->config, "daemon.tailscale_socket"));
     clawt_daemon_broker_sync(self);
-    clawt_daemon_mailserver_sync(self);
+    clawt_daemon_mailserver_sync(self, asked);
 
     /* inboxes added, changed or removed in the file */
     clawt_daemon_inbox_sync(self);

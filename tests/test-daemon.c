@@ -18144,6 +18144,9 @@ test_a_reload_moves_what_is_kept_for_a_server(void)
     g_autoptr(AiLibresearchSearch) search = NULL;
     g_autoptr(AiLibresearchSearch) same = NULL;
     g_autoptr(AiLibresearchSearch) again = NULL;
+    g_autoptr(AiLibresearchSearch) by_command = NULL;
+    g_autoptr(AiLibresearchSearch) kept = NULL;
+    g_autoptr(AiLibresearchSearch) reread = NULL;
     ClawtInboxBackend *now;
 
     g_setenv("CLAWT_TEST_INBOX_TOKEN", "fake", TRUE);
@@ -18179,6 +18182,25 @@ test_a_reload_moves_what_is_kept_for_a_server(void)
     g_assert_no_error(error);
     g_assert_nonnull(again);
     g_assert_true(again != search);
+
+    /*
+     * One whose token a command answered stays through the reload after a
+     * saved setting: the command runs on the loop.
+     */
+    reload_with_edit(&fixture, "url: http://127.0.0.1:1\n"
+                               "    token: {env: CLAWT_TEST_INBOX_TOKEN}",
+                     "url: http://127.0.0.1:1\n"
+                     "    token: {command: \"echo fake\"}");
+    by_command = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(by_command);
+    clawt_daemon_search_forget(fixture.daemon, FALSE);
+    kept = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_true(kept == by_command);
+    clawt_daemon_search_forget(fixture.daemon, TRUE);
+    reread = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_nonnull(reread);
+    g_assert_true(reread != by_command);
 
     reload_with_edit(&fixture, "mode: external\n  url: http://127.0.0.1:1",
                      "mode: external\n  url: http://127.0.0.1:2");

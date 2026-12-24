@@ -3454,9 +3454,12 @@ clawt_daemon_handle_inbox(
  * The fleet's Stalwart (daemon-mailserver.c).  sync() starts or stops a
  * managed one to match `mailserver.mode`; stop() and release() are the
  * daemon's own stop and dispose; provision makes an account for an
- * agent and answers its address, login and password.
+ * agent and answers its address, login and password.  @reread is whether
+ * a running one's `command:` relay password is run again though the
+ * reference is the same: for a reload somebody asked for, not for the one
+ * every saved setting ends in.
  */
-void clawt_daemon_mailserver_sync(ClawtDaemon *self);
+void clawt_daemon_mailserver_sync(ClawtDaemon *self, gboolean reread);
 void clawt_daemon_mailserver_stop(ClawtDaemon *self);
 void clawt_daemon_mailserver_release(ClawtDaemon *self);
 void clawt_daemon_mailserver_provision_async(ClawtDaemon         *self,
@@ -5604,8 +5607,11 @@ void clawt_daemon_decision_place(ClawtDaemon   *self,
                                  ClawtDecision *decision);
 void clawt_daemon_search_teardown(ClawtDaemon *self);
 
-/* Drops the clients kept, whose tokens a reload may have changed. */
-void clawt_daemon_search_forget(ClawtDaemon *self);
+/*
+ * Drops the clients kept, whose tokens a reload may have changed; one
+ * whose token a `command:` answered only with @commands.
+ */
+void clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands);
 
 /*
  * The libresearch client @agent_id's tools use.
