@@ -151,40 +151,56 @@ clawt_media_request_new(
 static JsonNode *
 image_node(
 	const gchar  *service,
+	const gchar  *root,
 	const gchar  *path,
+	gboolean      follow,
 	GError      **error
 ){
-	if (g_strcmp0(service, "meshy") == 0) {
-		g_autofree gchar *uri = ai_meshy_image_data_uri(path, error);
+	gboolean meshy = g_strcmp0(service, "meshy") == 0;
+	g_autoptr(GBytes) bytes = NULL;
+	gchar *data = NULL;
+	gsize length = 0;
+
+	if (!meshy && g_strcmp0(service, "pixellab") != 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "no media service called '%s'", service);
+		return NULL;
+	}
+
+	/*
+	 * Read here and not by ai-glib, which opens a path, nor mapped: the
+	 * file is the agent's, so what is behind the name can change after it
+	 * was judged, be a FIFO, or shrink while it is read (VENTURE #1021,
+	 * #1022).
+	 */
+	if (!clawt_beneath_read(root, path, follow,
+	                        meshy ? AI_MESHY_MAX_IMAGE_BYTES
+	                              : CLAWT_MEDIA_MAX_IMAGE_BYTES,
+	                        &data, &length, error))
+		return NULL;
+	bytes = g_bytes_new_take(data, length);
+
+	if (meshy) {
+		const gchar *mime = clawt_avatar_sniff_mime_type(
+			(const guchar *)data, length);
+		g_autofree gchar *encoded = NULL;
+		g_autofree gchar *uri = NULL;
 		JsonNode *node;
 
-		if (uri == NULL)
+		if (mime == NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is not a PNG, JPEG or WebP file, the formats "
+			            "Meshy takes", path);
 			return NULL;
+		}
+		encoded = g_base64_encode((const guchar *)data, length);
+		uri = g_strdup_printf("data:%s;base64,%s", mime, encoded);
 		node = json_node_new(JSON_NODE_VALUE);
 		json_node_set_string(node, uri);
 		return node;
 	}
 
-	if (g_strcmp0(service, "pixellab") == 0) {
-		g_autoptr(GMappedFile) file = g_mapped_file_new(path, FALSE, error);
-		g_autoptr(GBytes) bytes = NULL;
-
-		if (file == NULL)
-			return NULL;
-		if (g_mapped_file_get_length(file) > CLAWT_MEDIA_MAX_IMAGE_BYTES) {
-			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-			            "%s is larger than a picture PixelLab would take",
-			            path);
-			return NULL;
-		}
-
-		bytes = g_mapped_file_get_bytes(file);
-		return ai_pixellab_image_node_new(bytes, error);
-	}
-
-	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-	            "no media service called '%s'", service);
-	return NULL;
+	return ai_pixellab_image_node_new(bytes, error);
 }
 
 gboolean
@@ -192,7 +208,9 @@ clawt_media_request_add_image(
 	const gchar     *service,
 	AiMediaRequest  *request,
 	const gchar     *param,
+	const gchar     *root,
 	const gchar     *path,
+	gboolean         follow,
 	GError         **error
 ){
 	g_autoptr(JsonNode) node = NULL;
@@ -200,9 +218,10 @@ clawt_media_request_add_image(
 	g_return_val_if_fail(service != NULL, FALSE);
 	g_return_val_if_fail(request != NULL, FALSE);
 	g_return_val_if_fail(param != NULL, FALSE);
+	g_return_val_if_fail(root != NULL, FALSE);
 	g_return_val_if_fail(path != NULL, FALSE);
 
-	node = image_node(service, path, error);
+	node = image_node(service, root, path, follow, error);
 	if (node == NULL)
 		return FALSE;
 	ai_media_request_set_param_json(request, param, node);
@@ -214,7 +233,9 @@ clawt_media_request_add_images(
 	const gchar         *service,
 	AiMediaRequest      *request,
 	const gchar         *param,
+	const gchar * const *roots,
 	const gchar * const *paths,
+	gboolean             follow,
 	GError             **error
 ){
 	g_autoptr(JsonArray) list = NULL;
@@ -234,7 +255,8 @@ clawt_media_request_add_images(
 
 	list = json_array_new();
 	for (i = 0; paths[i] != NULL; i++) {
-		JsonNode *one = image_node(service, paths[i], error);
+		JsonNode *one = image_node(service, roots[i], paths[i], follow,
+		                           error);
 
 		if (one == NULL)
 			return FALSE;

@@ -244,13 +244,12 @@ static gboolean
 agent_picture(ClawtAgentConfig *agent, GBytes **out_bytes, gchar **out_name,
               gchar **out_mime)
 {
-    g_autofree gchar *path = clawt_daemon_office_agent_picture(agent);
     g_autofree gchar *data = NULL;
     const gchar *mime;
     const gchar *ext;
     gsize length = 0;
 
-    if (path == NULL || !g_file_get_contents(path, &data, &length, NULL))
+    if (!clawt_daemon_office_read_picture(agent, NULL, &data, &length, NULL))
         return FALSE;
     mime = clawt_avatar_sniff_mime_type((const guchar *)data, length);
     ext = clawt_avatar_extension_for_mime_type(mime);

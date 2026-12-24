@@ -1196,6 +1196,7 @@ typedef struct {
     gchar           *agent_id;
     gchar           *configured; /* agents.avatar, for a read */
     gchar           *workspace;
+    gboolean         follow;     /* clawt_agent_config_follows_links() */
     gint64           max_bytes;
     guchar          *bytes;      /* a write's input, a read's output */
     gsize            length;
@@ -1250,7 +1251,7 @@ avatar_run(AvatarJob *job)
     case AVATAR_READ: {
         guchar *bytes = NULL;
 
-        if (clawt_avatar_read(job->configured, job->workspace,
+        if (clawt_avatar_read(job->configured, job->workspace, job->follow,
                               job->max_bytes, &bytes, &job->length,
                               &job->mime, &job->etag, &job->error))
             job->bytes = bytes;
@@ -2785,6 +2786,7 @@ clawt_daemon_handle_agent(
         job = g_new0(AvatarJob, 1);
         job->op = AVATAR_READ;
         job->agent_id = g_strdup(agent_id);
+        job->follow = clawt_agent_config_follows_links(config);
         job->workspace = clawt_agent_config_get_workspace(config);
 
         if (job->workspace == NULL) {

@@ -741,8 +741,9 @@ static gchar *
 script_interpreter(const gchar *path)
 {
     gchar head[256];
-    gsize length;
-    FILE *file;
+    gssize length;
+    gint fd;
+    g_autofree gchar *dir = NULL;
     g_auto(GStrv) words = NULL;
     gchar *newline;
     const gchar *program;
@@ -753,12 +754,16 @@ script_interpreter(const gchar *path)
      * it on every agent start to learn it has no #! is a cost with
      * nothing to show for it.
      */
-    file = fopen(path, "rb");
-    if (file == NULL)
+    /* A program an agent named can be a FIFO: opened without waiting. */
+    dir = g_path_get_dirname(path);
+    fd = clawt_beneath_open(dir, path, TRUE, NULL, NULL);
+    if (fd < 0)
         return NULL;
 
-    length = fread(head, 1, sizeof(head) - 1, file);
-    fclose(file);
+    length = read(fd, head, sizeof(head) - 1);
+    close(fd);
+    if (length < 0)
+        return NULL;
     head[length] = '\0';
 
     if (length < 3 || head[0] != '#' || head[1] != '!')
@@ -994,11 +999,18 @@ static JsonObject *
 read_mcp_servers(const gchar *workspace)
 {
     g_autofree gchar *path = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autofree gchar *text = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     JsonNode *root;
     JsonNode *servers;
 
-    if (!json_parser_load_from_file(parser, path, NULL))
+    /*
+     * The agent's own file, and links are never followed here: this is
+     * the reading that decides what goes into its box.
+     */
+    if (!clawt_beneath_read(workspace, path, FALSE, CLAWT_BENEATH_TEXT_MAX,
+                            &text, NULL, NULL) ||
+        !json_parser_load_from_data(parser, text, -1, NULL))
         return NULL;
 
     root = json_parser_get_root(parser);

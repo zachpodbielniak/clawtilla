@@ -90,9 +90,38 @@ const gchar *clawt_avatar_extension_for_mime_type(const gchar *mime);
 gchar *clawt_avatar_compute_etag(const guchar *data, gsize length);
 
 /**
+ * clawt_avatar_load:
+ * @path: what clawt_avatar_resolve_path() answered
+ * @workspace: the agent's own directory
+ * @follow: clawt_agent_config_follows_links() for the agent
+ * @max_bytes: the largest picture to read; 0 for a generous default
+ * @out_bytes: (out) (transfer full) (array length=out_length) (element-type guint8):
+ *   the file's bytes
+ * @out_length: (out): how many
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The bytes of the picture at @path, whatever they are.  A picture in
+ * the workspace is the agent's file and is read as one, by
+ * clawt_beneath_read_named(); one the operator named anywhere else is
+ * his.
+ *
+ * Returns: %TRUE if it was read
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_avatar_load(const gchar  *path,
+                           const gchar  *workspace,
+                           gboolean      follow,
+                           gsize         max_bytes,
+                           gchar       **out_bytes,
+                           gsize        *out_length,
+                           GError      **error);
+
+/**
  * clawt_avatar_read:
  * @configured: (nullable): `agents.avatar`, as clawt_avatar_resolve_path() takes it
  * @workspace: the agent's own directory
+ * @follow: clawt_agent_config_follows_links() for the agent
  * @max_bytes: refuse anything over this; 0 or negative means no limit
  * @out_bytes: (out) (transfer full): the file's bytes
  * @out_length: (out): how many
@@ -119,6 +148,7 @@ gchar *clawt_avatar_compute_etag(const guchar *data, gsize length);
  */
 gboolean clawt_avatar_read(const gchar   *configured,
                            const gchar   *workspace,
+                           gboolean       follow,
                            gint64         max_bytes,
                            guchar       **out_bytes,
                            gsize         *out_length,

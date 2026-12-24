@@ -3302,6 +3302,11 @@ void     clawt_daemon_office_custodial_setup(ClawtDaemon *self);
 gchar   *clawt_daemon_office_custodial_team(ClawtDaemon *self);
 gchar   *clawt_daemon_office_characters_dir(ClawtDaemon *self);
 gchar   *clawt_daemon_office_agent_picture(ClawtAgentConfig *agent);
+gboolean clawt_daemon_office_read_picture(ClawtAgentConfig  *agent,
+                                          gchar            **out_name,
+                                          gchar            **out_data,
+                                          gsize             *out_length,
+                                          GError           **error);
 gboolean clawt_daemon_office_custodians_install(ClawtDaemon  *self,
                                                 const gchar  *team,
                                                 gboolean      start,

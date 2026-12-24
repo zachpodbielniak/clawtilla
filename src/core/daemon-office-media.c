@@ -111,13 +111,12 @@ static gchar *
 picture_uri(
 	ClawtAgentConfig *agent
 ){
-	g_autofree gchar *path = clawt_daemon_office_agent_picture(agent);
 	g_autofree gchar *data = NULL;
 	g_autofree gchar *encoded = NULL;
 	const gchar *mime;
 	gsize length = 0;
 
-	if (path == NULL || !g_file_get_contents(path, &data, &length, NULL))
+	if (!clawt_daemon_office_read_picture(agent, NULL, &data, &length, NULL))
 		return NULL;
 	mime = clawt_avatar_sniff_mime_type((const guchar *)data, length);
 	if (mime == NULL || g_strcmp0(mime, "image/svg+xml") == 0)

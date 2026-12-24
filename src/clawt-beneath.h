@@ -123,6 +123,34 @@ gboolean clawt_beneath_read(const gchar  *root,
                             GError      **error);
 
 /**
+ * clawt_beneath_read_named:
+ * @root: (nullable): the directory an agent can write
+ * @path: an absolute path somebody named, below @root or not
+ * @follow: whether links below @root may be followed
+ * @max_bytes: the largest file to read
+ * @contents: (out) (transfer full) (array length=length) (element-type guint8):
+ *   the bytes, with a NUL after them that @length does not count
+ * @length: (out) (optional): how many bytes
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_beneath_read() for a path that need not be in @root, as an
+ * agent's picture need not be: one that goes through @root, however it
+ * is spelled, is read by @root's rules, and any other is the operator's
+ * own file, followed, but still a regular one within @max_bytes.
+ *
+ * Returns: %TRUE if it was read
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_beneath_read_named(const gchar  *root,
+                                  const gchar  *path,
+                                  gboolean      follow,
+                                  gsize         max_bytes,
+                                  gchar       **contents,
+                                  gsize        *length,
+                                  GError      **error);
+
+/**
  * clawt_beneath_exists:
  * @root: the directory the path is below
  * @path: a path below @root, absolute or relative to it

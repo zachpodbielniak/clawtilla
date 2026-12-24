@@ -562,6 +562,221 @@ test_who_is_confined(Fixture *f, gconstpointer data)
 	}
 }
 
+/* A link and a FIFO as the names every reader below is given in turn. */
+static void
+plant(Fixture *f, guint which, const gchar *name)
+{
+	if (which == 0)
+		plant_link(f, f->secret, name);
+	else
+		plant_fifo(f, name);
+}
+
+/* A path somebody named is read by the root's rules however it is spelled. */
+static void
+test_read_named(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *alias = g_build_filename(f->dir, "alias", NULL);
+	g_autofree gchar *spelled = g_build_filename(alias, "scribe", "pic",
+	                                             NULL);
+	g_autofree gchar *agents = g_path_get_dirname(f->root);
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	(void)data;
+
+	g_assert_cmpint(symlink(agents, alias), ==, 0);
+
+	/* outside: the operator's own file, and his own link to it */
+	g_assert_true(clawt_beneath_read_named(f->root, f->secret, FALSE, 4096,
+	                                       &text, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(text, ==, SECRET "\n");
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *mine = at(f, "pic");
+		gchar *got = NULL;
+
+		plant(f, i, "pic");
+		g_assert_false(clawt_beneath_read_named(f->root, mine, FALSE, 4096,
+		                                        &got, NULL, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_clear_error(&error);
+		g_assert_false(clawt_beneath_read_named(f->root, spelled, FALSE,
+		                                        4096, &got, NULL, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_clear_error(&error);
+		g_assert_null(got);
+	}
+}
+
+/* An agent's picture, whatever its name was put on. */
+static void
+test_avatar(Fixture *f, gconstpointer data)
+{
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *path = at(f, "avatar.png");
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *bytes = NULL;
+		gsize length = 0;
+
+		plant(f, i, "avatar.png");
+		g_assert_false(clawt_avatar_load(path, f->root, FALSE, 0, &bytes,
+		                                 &length, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	}
+}
+
+/* A picture sent to a media service leaves the machine. */
+static void
+test_media_image(Fixture *f, gconstpointer data)
+{
+	const gchar *const services[] = { "pixellab", "meshy" };
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < 2 * G_N_ELEMENTS(services); i++) {
+		g_autoptr(AiMediaRequest) request = ai_media_request_new(NULL, NULL);
+		g_autofree gchar *path = at(f, "in.png");
+		g_autoptr(GError) error = NULL;
+
+		plant(f, i / 2, "in.png");
+		g_assert_false(clawt_media_request_add_image(services[i % 2],
+		                                             request, "image",
+		                                             f->root, path, FALSE,
+		                                             &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	}
+}
+
+/* What a persona file leads to is not kept as a version of it. */
+static void
+test_history(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *db = g_build_filename(f->dir, "revisions.db", NULL);
+	g_autofree gchar *path = at(f, "SOUL.org");
+	g_autoptr(ClawtRevisions) store = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	(void)data;
+
+	store = clawt_revisions_new(db, &error);
+	g_assert_no_error(error);
+
+	for (i = 0; i < 3; i++) {
+		g_autoptr(JsonNode) all = NULL;
+
+		if (i < 2) {
+			plant(f, i, "SOUL.org");
+		} else {
+			g_unlink(path);
+			g_assert_true(g_file_set_contents(path, "mine\n", -1, NULL));
+		}
+		clawt_revisions_record_below_later(store, "persona",
+		                                   "scribe/SOUL.org", f->root, path,
+		                                   FALSE, "scribe", NULL);
+		clawt_revisions_flush(store);
+		all = clawt_revisions_list(store, "persona", "scribe/SOUL.org", 0);
+		g_assert_cmpuint(json_array_get_length(json_node_get_array(all)), ==,
+		                 i < 2 ? 0 : 1);
+	}
+}
+
+/* Held results and saved apps, in directories the agent can swap. */
+static void
+test_held_by_mcp(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *results = at(f, "mcp-results");
+	g_autofree gchar *apps = at(f, "mcp-apps");
+	g_autofree gchar *held = g_build_filename(f->outside,
+	                                          "r00000000deadbeef.json", NULL);
+	g_autofree gchar *app = g_build_filename(f->outside,
+	                                         "a0123456789abcdef.json", NULL);
+	g_autoptr(JsonObject) record = json_object_new();
+	g_autoptr(JsonObject) loaded = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *answer = NULL;
+	gboolean is_error = FALSE;
+
+	(void)data;
+
+	plant_link(f, f->outside, "mcp-results");
+	plant_link(f, f->outside, "mcp-apps");
+	json_object_set_string_member(record, "html", "x");
+
+	g_assert_false(clawt_mcp_result_spill(results, "r00000000deadbeef", "{}",
+	                                      2, "gh", "list", 4096, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_clear_error(&error);
+	g_assert_false(clawt_mcp_app_save(apps, "a0123456789abcdef", record,
+	                                  &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_clear_error(&error);
+	g_assert_false(g_file_test(held, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(app, G_FILE_TEST_EXISTS));
+
+	/* nor read from there, nor cleared away there */
+	g_assert_true(g_file_set_contents(held, "{\"key\":\"" SECRET "\"}", -1,
+	                                  NULL));
+	g_assert_true(g_file_set_contents(app, "{\"html\":\"x\"}", -1, NULL));
+	answer = clawt_mcp_result_query(results, "r00000000deadbeef", ".", NULL,
+	                                0, 0, &is_error);
+	g_assert_true(is_error);
+	g_assert_null(strstr(answer, SECRET));
+	loaded = clawt_mcp_app_load(apps, "a0123456789abcdef", NULL);
+	g_assert_null(loaded);
+	g_assert_cmpuint(clawt_mcp_result_sweep(results, G_MAXINT32, 0, 0), ==, 0);
+	g_assert_cmpuint(clawt_mcp_app_sweep(apps, G_MAXINT32, 0, 0), ==, 0);
+	g_assert_true(g_file_test(held, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(app, G_FILE_TEST_EXISTS));
+}
+
+/* A checkout's `.git`, and the directory the turn record goes in. */
+static void
+test_checkout(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *turn = g_build_filename(f->outside, "clawtilla", "turn",
+	                                          NULL);
+	g_autofree gchar *base = g_path_get_dirname(turn);
+	g_autofree gchar *git = at(f, ".git");
+	g_autofree gchar *none = NULL;
+	guint i;
+
+	(void)data;
+
+	g_assert_cmpint(g_mkdir(base, 0700), ==, 0);
+
+	for (i = 0; i < 2; i++) {
+		g_autoptr(GError) error = NULL;
+
+		if (i == 0) {
+			plant_link(f, f->outside, ".git");
+		} else {
+			g_unlink(git);
+			g_assert_cmpint(g_mkdir(git, 0700), ==, 0);
+			plant_link(f, base, ".git/clawtilla");
+		}
+
+		g_assert_false(clawt_provenance_write_turn(f->root, "task-1", "scribe",
+		                                           "t1", "r1", &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_assert_false(g_file_test(turn, G_FILE_TEST_EXISTS));
+	}
+
+	/* one that is a FIFO is no checkout, and is not waited for */
+	clawt_test_remove_tree(git);
+	plant_fifo(f, ".git");
+	none = clawt_provenance_git_dir(f->root);
+	g_assert_null(none);
+}
+
 gint
 main(gint argc, gchar **argv)
 {
@@ -581,6 +796,12 @@ main(gint argc, gchar **argv)
 	    test_mcp_config_is_made_again);
 	ADD("/beneath/render/an-operators-links", test_an_operators_links);
 	ADD("/beneath/who-is-confined", test_who_is_confined);
+	ADD("/beneath/read-named", test_read_named);
+	ADD("/beneath/avatar", test_avatar);
+	ADD("/beneath/media-image", test_media_image);
+	ADD("/beneath/history", test_history);
+	ADD("/beneath/held-by-mcp", test_held_by_mcp);
+	ADD("/beneath/checkout", test_checkout);
 
 	return g_test_run();
 }

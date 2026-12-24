@@ -401,6 +401,64 @@ clawt_beneath_read(const gchar *root, const gchar *path, gboolean follow,
 	return ok;
 }
 
+/*
+ * What of @path is below @root, or NULL when it never goes through it.
+ * Asked of each directory on the way by device and inode, not by
+ * spelling: a workspace reached through a link to it is still the
+ * directory the agent writes in.
+ */
+static gchar *
+part_below(const gchar *root, const gchar *path)
+{
+	g_autofree gchar *plain = g_canonicalize_filename(path, "/");
+	const gchar *rest = NULL;
+	struct stat wanted;
+	gchar *slash;
+
+	if (stat(root, &wanted) != 0)
+		return NULL;
+
+	for (slash = strchr(plain + 1, '/'); slash != NULL;
+	     slash = strchr(slash + 1, '/')) {
+		struct stat st;
+		gboolean same;
+
+		*slash = '\0';
+		same = stat(plain, &st) == 0 && st.st_dev == wanted.st_dev &&
+		       st.st_ino == wanted.st_ino;
+		*slash = '/';
+
+		if (same)
+			rest = slash + 1;
+	}
+
+	return g_strdup(rest);
+}
+
+gboolean
+clawt_beneath_read_named(const gchar *root, const gchar *path, gboolean follow,
+                         gsize max_bytes, gchar **contents, gsize *length,
+                         GError **error)
+{
+	g_autofree gchar *below = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *name = NULL;
+
+	g_return_val_if_fail(path != NULL, FALSE);
+	g_return_val_if_fail(contents != NULL, FALSE);
+
+	below = root != NULL ? part_below(root, path) : NULL;
+	if (below != NULL)
+		return clawt_beneath_read(root, below, follow, max_bytes, contents,
+		                          length, error);
+
+	dir = g_path_get_dirname(path);
+	name = g_path_get_basename(path);
+
+	return clawt_beneath_read(dir, name, TRUE, max_bytes, contents, length,
+	                          error);
+}
+
 gboolean
 clawt_beneath_exists(const gchar *root, const gchar *path, gboolean follow)
 {

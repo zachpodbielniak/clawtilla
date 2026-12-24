@@ -53,6 +53,24 @@ rename(const char *from, const char *to)
 	return real_rename(from, to);
 }
 
+/* clawt_beneath_write() ends in this one, by the name inside a directory. */
+int
+renameat(int from_dir, const char *from, int to_dir, const char *to)
+{
+	static int (*real_renameat)(int, const char *, int, const char *) = NULL;
+	gint delay = g_atomic_int_get(&slow_ms);
+
+	if (real_renameat == NULL)
+		real_renameat = (int (*)(int, const char *, int, const char *))
+			dlsym(RTLD_NEXT, "renameat");
+	if (delay > 0 && slow_name != NULL &&
+	    g_strcmp0(to, slow_name + 1) == 0) {
+		g_atomic_int_inc(&slowed);
+		g_usleep((gulong)delay * 1000);
+	}
+	return real_renameat(from_dir, from, to_dir, to);
+}
+
 /* A 1x1 PNG, as PixelLab answers a picture: inline, as a data URL. */
 #define PNG_B64 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
@@ -1464,6 +1482,7 @@ test_image_list_pixellab(void)
 	g_autoptr(JsonNode) node = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *paths[] = { NULL, NULL, NULL };
+	const gchar *roots[] = { NULL, NULL };
 	const gchar *none[] = { NULL };
 	JsonArray *list;
 	gsize length = 0;
@@ -1473,8 +1492,11 @@ test_image_list_pixellab(void)
 	                                  NULL));
 	paths[0] = path;
 	paths[1] = path;
+	roots[0] = dir;
+	roots[1] = dir;
 	g_assert_true(clawt_media_request_add_images("pixellab", request,
-	                                             "style_images", paths, &error));
+	                                             "style_images", roots, paths,
+	                                             FALSE, &error));
 	g_assert_no_error(error);
 	{
 		g_autofree gchar *json = ai_media_request_to_json(request);
@@ -1493,7 +1515,8 @@ test_image_list_pixellab(void)
 	g_assert_true(JSON_NODE_HOLDS_OBJECT(json_array_get_element(list, 0)));
 
 	g_assert_false(clawt_media_request_add_images("pixellab", request,
-	                                              "style_images", none, &error));
+	                                              "style_images", none, none,
+	                                              FALSE, &error));
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
 
 	clawt_test_remove_tree(dir);

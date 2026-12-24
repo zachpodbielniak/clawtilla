@@ -623,7 +623,8 @@ clawt_provenance_git_dir(const gchar *checkout)
 		return g_steal_pointer(&dot_git);
 
 	/* A worktree: `.git` is a file saying `gitdir: <path>`. */
-	if (!g_file_get_contents(dot_git, &contents, NULL, NULL))
+	if (!clawt_beneath_read(checkout, dot_git, FALSE, CLAWT_BENEATH_TEXT_MAX,
+	                        &contents, NULL, NULL))
 		return NULL;
 
 	if (!g_str_has_prefix(contents, "gitdir:"))
@@ -638,6 +639,31 @@ clawt_provenance_git_dir(const gchar *checkout)
 		return g_strdup(pointer);
 
 	return g_build_filename(checkout, pointer, NULL);
+}
+
+/*
+ * The same for the two that write in it.  Its `.git` is never a link in a
+ * checkout clawtilla made, and the agent it was made for can have put one
+ * there since: what they write would land where it leads (VENTURE #1021).
+ */
+static gchar *
+own_git_dir(const gchar *checkout, GError **error)
+{
+	g_autofree gchar *dot_git = g_build_filename(checkout, ".git", NULL);
+	gchar *dir;
+
+	if (g_file_test(dot_git, G_FILE_TEST_IS_SYMLINK)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+		            "%s is a link, so nothing is written there", dot_git);
+		return NULL;
+	}
+
+	dir = clawt_provenance_git_dir(checkout);
+	if (dir == NULL)
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "%s is not a git checkout", checkout);
+
+	return dir;
 }
 
 /* ── Installing ──────────────────────────────────────────────────── */
@@ -712,22 +738,11 @@ static const gchar TRAILER_SCRIPT[] =
 	"exec git interpret-trailers --in-place --if-exists addIfDifferent \"$@\" \"$msg\"\n";
 
 static gboolean
-write_script(const gchar *path, const gchar *text, GError **error)
+write_script(const gchar *git_dir, const gchar *path, const gchar *text,
+             GError **error)
 {
-	if (!g_file_set_contents_full(path, text, -1,
-	                              G_FILE_SET_CONTENTS_CONSISTENT, 0755,
-	                              error))
-		return FALSE;
-
-	/* set_contents honours the umask on a new file; a hook must run. */
-	if (g_chmod(path, 0755) != 0) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "cannot make %s executable: %s", path,
-		            g_strerror(errno));
-		return FALSE;
-	}
-
-	return TRUE;
+	/* its mode set whatever the umask: a hook must run */
+	return clawt_beneath_write(git_dir, path, FALSE, text, -1, 0755, error);
 }
 
 /* `git config [--worktree] <key> <value>` in @checkout. */
@@ -764,22 +779,16 @@ clawt_provenance_install(
 	g_return_val_if_fail((author_name == NULL) == (author_email == NULL),
 	                     FALSE);
 
-	git_dir = clawt_provenance_git_dir(checkout);
+	git_dir = own_git_dir(checkout, error);
 
-	if (git_dir == NULL) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "%s is not a git checkout", checkout);
+	if (git_dir == NULL)
 		return FALSE;
-	}
 
 	base = g_build_filename(git_dir, PROVENANCE_DIR, NULL);
 	hooks = g_build_filename(base, PROVENANCE_HOOKS, NULL);
 
-	if (g_mkdir_with_parents(hooks, 0755) != 0) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "cannot make %s: %s", hooks, g_strerror(errno));
+	if (!clawt_beneath_mkdir(git_dir, hooks, FALSE, 0755, error))
 		return FALSE;
-	}
 
 	/*
 	 * For a worktree, the hooks it ran until now -- the repository's own,
@@ -801,9 +810,8 @@ clawt_provenance_install(
 		g_strstrip(original);
 
 		if (g_strcmp0(original, hooks) != 0 &&
-		    !g_file_set_contents_full(record, original, -1,
-		                              G_FILE_SET_CONTENTS_CONSISTENT, 0644,
-		                              error))
+		    !clawt_beneath_write(git_dir, record, FALSE, original, -1, 0644,
+		                         error))
 			return FALSE;
 	}
 
@@ -811,7 +819,7 @@ clawt_provenance_install(
 		g_autofree gchar *shim = g_build_filename(hooks, SHIM_HOOKS[i],
 		                                          NULL);
 
-		if (!write_script(shim, SHIM_SCRIPT, error))
+		if (!write_script(git_dir, shim, SHIM_SCRIPT, error))
 			return FALSE;
 	}
 
@@ -820,7 +828,7 @@ clawt_provenance_install(
 		                                             "prepare-commit-msg",
 		                                             NULL);
 
-		if (!write_script(trailer, trailers ? TRAILER_SCRIPT : SHIM_SCRIPT,
+		if (!write_script(git_dir, trailer, trailers ? TRAILER_SCRIPT : SHIM_SCRIPT,
 		                  error))
 			return FALSE;
 	}
@@ -881,13 +889,10 @@ clawt_provenance_write_turn(
 
 	g_return_val_if_fail(checkout != NULL, FALSE);
 
-	git_dir = clawt_provenance_git_dir(checkout);
+	git_dir = own_git_dir(checkout, error);
 
-	if (git_dir == NULL) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "%s is not a git checkout", checkout);
+	if (git_dir == NULL)
 		return FALSE;
-	}
 
 	base = g_build_filename(git_dir, PROVENANCE_DIR, NULL);
 
@@ -912,9 +917,8 @@ clawt_provenance_write_turn(
 
 #undef TURN_LINE
 
-	return g_file_set_contents_full(path, text->str, (gssize)text->len,
-	                                G_FILE_SET_CONTENTS_CONSISTENT, 0644,
-	                                error);
+	return clawt_beneath_write(git_dir, path, FALSE, text->str,
+	                           (gssize)text->len, 0644, error);
 }
 
 /* ── Reading: blame ──────────────────────────────────────────────── */
