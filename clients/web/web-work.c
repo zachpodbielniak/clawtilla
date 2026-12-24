@@ -2416,7 +2416,7 @@ on_incidents_configure(HtmxRequest *request, GHashTable *params,
 static RoutineAction *
 routine_action_new(ClawtWebApp *app, const gchar *kind, const gchar *done)
 {
-    RoutineAction *action = g_new0(RoutineAction, 1);
+    RoutineAction *action = clawt_web_app_keep(app, g_new0(RoutineAction, 1));
 
     action->app = app;
     action->kind = kind;
