@@ -189,6 +189,10 @@ struct _ClawtDaemon {
     GHashTable         *importing;
     /* agent ids an agent.rename is moving on the store writer (0.92.0) */
     GHashTable         *renaming;
+
+    /* Renames an earlier daemon did not finish, between their files and
+     * their stores (daemon-rename.c); NULL when there are none. */
+    GPtrArray          *renames_unfinished;
     /* agent ids stop_agent_internal() is stopping now (VENTURE #442) */
     GHashTable         *stopping;
     /*
@@ -4365,6 +4369,23 @@ gboolean clawt_daemon_room_member_ok(ClawtDaemon  *self,
  * without one; %NULL for the real one.  Only the rename reads it.
  */
 void clawt_daemon_rename_set_podman(const gchar *path);
+
+/* A test's: called after each step of a rename, on the thread it ran on. */
+typedef void (*ClawtDaemonRenameStep)(const gchar *step);
+void clawt_daemon_rename_set_step(ClawtDaemonRenameStep func);
+
+/*
+ * The files of every rename the last daemon did not finish: moved back, or
+ * the rest of the way.  Once the state lock is held and before anything
+ * looks for an agent's files, which would make new ones.
+ */
+void clawt_daemon_renames_resume_files(ClawtDaemon *self);
+
+/*
+ * And what follows them, once every store is open and before anything
+ * decides what to do about an agent there is not.
+ */
+void clawt_daemon_renames_resume_stores(ClawtDaemon *self);
 
 /*
  * clawt_daemon_avatar_known:
