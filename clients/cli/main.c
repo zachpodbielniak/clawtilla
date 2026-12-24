@@ -9428,6 +9428,26 @@ cmd_cost(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /* what the fleet's figure has beyond the lines above */
+    if (only_agent == NULL && json_object_has_member(root, "removed")) {
+        JsonObject *removed = json_object_get_object_member(root, "removed");
+        gint64 turns = json_object_get_int_member_with_default(removed,
+                                                               "turns", 0);
+        g_autofree gchar *cost = clawt_usage_format_cost(
+            json_object_get_int_member_with_default(removed, "cost_micros",
+                                                    0));
+
+        if (turns > 0)
+            g_print("%-20s %8" G_GINT64_FORMAT " %12" G_GINT64_FORMAT
+                    " %12" G_GINT64_FORMAT " %12s\n",
+                    "(removed)", turns,
+                    json_object_get_int_member_with_default(removed,
+                                                            "input_tokens", 0),
+                    json_object_get_int_member_with_default(removed,
+                                                            "output_tokens", 0),
+                    cost);
+    }
+
     /*
      * The fleet line is printed even when one agent was asked for,
      * because "is this agent most of the bill" is the reason somebody

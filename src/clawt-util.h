@@ -79,6 +79,73 @@ gboolean clawt_ensure_dir(const gchar  *path,
                           GError      **error);
 
 /**
+ * CLAWT_CLOCK_SLACK_USEC:
+ *
+ * How far ahead of the clock a time clawtilla itself wrote down may be
+ * and still be believed.  Time sync moves a clock by seconds; a time this
+ * far ahead was written while the clock was wrong.
+ */
+#define CLAWT_CLOCK_SLACK_USEC ((gint64)300 * G_USEC_PER_SEC)
+
+/**
+ * clawt_clock_is_due:
+ * @now_us: the time now
+ * @due_us: when it is due: a time clawtilla worked out as "then, plus
+ *   @wait_us"
+ * @wait_us: how long after "then" that is
+ *
+ * Whether something that recurs is due, when the clock may have been set
+ * back since the last time.
+ *
+ * Something due further ahead than it ever waits was put there by a clock
+ * that has been corrected since: it is due now.  Waiting for the clock to
+ * reach it held a routine silent for as long as the clock had been ahead,
+ * a month in one case, with nothing said (VENTURE #1024).
+ *
+ * All three in microseconds.
+ *
+ * Returns: %TRUE when it is due
+ */
+gboolean clawt_clock_is_due(gint64 now_us,
+                            gint64 due_us,
+                            gint64 wait_us);
+
+/**
+ * clawt_append_line:
+ * @path: the file, made with mode 0600 when it is not there
+ * @line: the record, without its newline
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Adds @line to a file of one record per line.
+ *
+ * A record goes in whole or not at all: an append a full disk cut short
+ * is taken back, and one that something else left without its newline is
+ * ended first.  Left where it was, the fragment took the next good record
+ * with it, since the two then made one line nobody could read.
+ *
+ * Returns: %TRUE when the whole line is in the file
+ */
+gboolean clawt_append_line(const gchar  *path,
+                           const gchar  *line,
+                           GError      **error);
+
+/**
+ * clawt_append_line_to_fd:
+ * @fd: a file opened for reading and appending (O_RDWR | O_APPEND)
+ * @line: the record, without its newline
+ * @path: what to call the file in an error
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_append_line() for a caller that keeps the file open.
+ *
+ * Returns: %TRUE when the whole line is in the file
+ */
+gboolean clawt_append_line_to_fd(gint          fd,
+                                 const gchar  *line,
+                                 const gchar  *path,
+                                 GError      **error);
+
+/**
  * clawt_write_file_atomic:
  * @path: file to write
  * @contents: data to write

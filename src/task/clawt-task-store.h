@@ -185,6 +185,15 @@ gboolean clawt_task_cursor_parse(const gchar  *text,
                                  const gchar **before_id);
 
 /**
+ * CLAWT_TASK_STORE_OUTBOX_WAIT_MAX:
+ *
+ * The longest an outbox row waits before it is sent again, in seconds.
+ * One due further ahead than this was put off by a clock since set back,
+ * and is due.
+ */
+#define CLAWT_TASK_STORE_OUTBOX_WAIT_MAX (1800)
+
+/**
  * clawt_task_store_new:
  * @path: the database file, created with its directory when missing
  * @error: (out) (optional): return location for a #GError
@@ -220,10 +229,63 @@ void clawt_task_store_set_main_context(ClawtTaskStore *self,
  * clawt_task_store_flush:
  * @self: a #ClawtTaskStore
  *
- * Waits until every job queued so far has run.  For shutdown and tests:
- * it blocks the caller for as long as the disk takes.
+ * Waits until every job queued so far has run, and tries once more what
+ * the disk refused before.  For shutdown and tests: it blocks the caller
+ * for as long as the disk takes.
  */
 void clawt_task_store_flush(ClawtTaskStore *self);
+
+/**
+ * clawt_task_store_retry:
+ * @self: a #ClawtTaskStore
+ *
+ * Tries the writes the disk refused again now, rather than at the next
+ * attempt the store makes by itself.  Does nothing when there are none.
+ */
+void clawt_task_store_retry(ClawtTaskStore *self);
+
+/**
+ * clawt_task_store_dup_unsaved:
+ * @self: a #ClawtTaskStore
+ * @reason: (out) (optional) (nullable) (transfer full): why the oldest
+ *   was refused
+ *
+ * A write the disk will not take -- it is full, or the file is locked --
+ * is kept in memory, in order, and tried again until it lands.
+ * #ClawtTaskStore::unsaved-changed says when that begins and ends.
+ *
+ * Returns: how many changes a restart now would lose
+ */
+guint clawt_task_store_dup_unsaved(ClawtTaskStore  *self,
+                                   gchar          **reason);
+
+/**
+ * clawt_task_store_settle_async: (skip)
+ * @self: a #ClawtTaskStore
+ * @cancellable: (nullable): to give up
+ * @callback: called once every write queued so far has been tried
+ * @user_data: for @callback
+ *
+ * For an answer that must not say "done" about a change that is only in
+ * memory.
+ */
+void clawt_task_store_settle_async(ClawtTaskStore      *self,
+                                   GCancellable        *cancellable,
+                                   GAsyncReadyCallback  callback,
+                                   gpointer             user_data);
+
+/**
+ * clawt_task_store_settle_finish: (skip)
+ * @self: a #ClawtTaskStore
+ * @result: what the callback was given
+ * @reason: (out) (optional) (nullable) (transfer full): why the oldest
+ *   change still waiting was refused
+ *
+ * Returns: how many changes are still not on disk
+ */
+guint clawt_task_store_settle_finish(ClawtTaskStore  *self,
+                                     GAsyncResult    *result,
+                                     gchar          **reason);
 
 /**
  * clawt_task_store_get_pending:
@@ -238,7 +300,8 @@ guint clawt_task_store_get_pending(ClawtTaskStore *self);
  * @self: a #ClawtTaskStore
  *
  * Queued writes fail with no caller left to tell; each is logged with a
- * warning and counted here.
+ * warning and counted here, once, whether it is kept to be tried again
+ * (clawt_task_store_dup_unsaved()) or given up on.
  *
  * Returns: how many queued writes have failed since the store opened
  */

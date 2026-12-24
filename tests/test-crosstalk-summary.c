@@ -200,6 +200,24 @@ test_busy_holds_until_stale(void)
 		g_ptr_array_index(stale, 0)), ==, CLAWT_CROSSTALK_NO_REPLY);
 }
 
+/* A clock set back an hour does not hold the summary for that hour. */
+static void
+test_a_clock_set_back_still_ends(void)
+{
+	g_autoptr(ClawtCrosstalk) tracker = clawt_crosstalk_new();
+	g_autoptr(GPtrArray) early = NULL;
+	g_autoptr(GPtrArray) ended = NULL;
+	gint64 t = 10000 * SECOND;
+	gint64 back = t - 3600 * SECOND;
+
+	clawt_crosstalk_note_message(tracker, "dm:alpha:beta", PAIR, "m1",
+	                             "alpha", "Is it out?", NULL, 0, t);
+	early = clawt_crosstalk_collect(tracker, back, NULL, NULL);
+	g_assert_cmpuint(early->len, ==, 0);
+	ended = clawt_crosstalk_collect(tracker, back + 60 * SECOND, NULL, NULL);
+	g_assert_cmpuint(ended->len, ==, 1);
+}
+
 /* A carried task is what the exchange waits on, and how it ended. */
 static void
 test_a_carried_task_decides_the_outcome(void)
@@ -1523,6 +1541,8 @@ main(int argc, char **argv)
 	                test_a_pair_ends_once_after_the_quiet);
 	g_test_add_func("/crosstalk/busy-until-stale",
 	                test_busy_holds_until_stale);
+	g_test_add_func("/crosstalk/clock-set-back",
+	                test_a_clock_set_back_still_ends);
 	g_test_add_func("/crosstalk/carried-task-outcome",
 	                test_a_carried_task_decides_the_outcome);
 	g_test_add_func("/crosstalk/round-is-one-exchange",

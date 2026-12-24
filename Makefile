@@ -517,6 +517,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/usage/clawt-agent-db.c \
 	$(SRCDIR)/usage/clawt-provider-usage.c \
 	$(SRCDIR)/usage/clawt-usage-ledger.c \
+	$(SRCDIR)/usage/clawt-usage-spent.c \
 	$(SRCDIR)/usage/clawt-usage-trace.c \
 	$(SRCDIR)/usage/clawt-usage-chart.c \
 	$(SRCDIR)/usage/clawt-task-sources.c \

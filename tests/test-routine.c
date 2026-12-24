@@ -878,12 +878,63 @@ test_a_first_run_missed_while_down_is_caught_up(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A routine that ran while the clock was a month ahead runs again at its
+ * next time once the clock is right, not a month later; nothing is owed
+ * for the time in between, on the tick or at a restart's catch-up; and a
+ * clock moved back by seconds does not run one time twice.
+ */
+static void
+test_a_clock_set_back_does_not_silence(void)
+{
+    Fixture fixture = { 0 };
+    gint64 now = june_us(29, 9, 0);
+
+    fixture_setup(&fixture, DAILY_AT("09:00"));
+    restart_runner(&fixture, DAILY_AT("09:00"), &now);
+    g_assert_nonnull(clawt_routine_runner_run_now(fixture.runner, "standup",
+                                                  NULL));
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    /* Corrected, before that day's time. */
+    now = june_us(2, 8, 0);
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+    now = june_us(2, 9, 0) + 5 * G_USEC_PER_SEC;
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 2);
+
+    /* A few seconds back over the time it just ran at. */
+    now = june_us(2, 9, 0) - 10 * G_USEC_PER_SEC;
+    clawt_routine_runner_tick(fixture.runner);
+    now = june_us(2, 9, 0) + 50 * G_USEC_PER_SEC;
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 2);
+
+    /* And found by a restart, whose catch-up owes it nothing. */
+    now = june_us(29, 9, 0);
+    g_assert_nonnull(clawt_routine_runner_run_now(fixture.runner, "standup",
+                                                  NULL));
+    now = june_us(3, 12, 0);
+    restart_runner(&fixture, DAILY_AT("09:00"), &now);
+    clawt_routine_runner_catch_up(fixture.runner);
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 3);
+    now = june_us(4, 9, 0) + 5 * G_USEC_PER_SEC;
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 4);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/routine/run-now", test_run_now_ignores_the_schedule);
+    g_test_add_func("/routine/clock-set-back",
+                    test_a_clock_set_back_does_not_silence);
     g_test_add_func("/routine/run-absent",
                     test_running_something_that_is_not_there);
     g_test_add_func("/routine/run-failed", test_a_failed_run_is_recorded);

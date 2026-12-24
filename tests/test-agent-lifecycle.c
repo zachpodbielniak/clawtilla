@@ -23,12 +23,15 @@
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <sqlite3.h>
+#include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 #define HELD_MS   (600)
 #define MIN_TICKS (8)
@@ -989,6 +992,8 @@ test_forget_names_one_directory(void)
     fixture_teardown(&fixture);
 }
 
+#define RENAME "{\"from\":\"kudu\",\"to\":\"zebra\"}"
+
 /* ── Renaming ────────────────────────────────────────────────────── */
 
 /*
@@ -1013,7 +1018,7 @@ fake_podman(Fixture *fixture, gboolean hold_commit)
         "case \"$1\" in --url|--connection) shift 2;; esac\n"
         "case \"$1\" in\n"
         "ps) n=$(cat '%s'); [ \"$4\" = \"name=^$(echo \"$n\" |"
-        " sed 's/[.-]/\\\\&/g')\\$\" ] || [ \"$4\" = \"name=^$n\\$\" ]"
+        " sed 's/[.]/\\\\&/g')\\$\" ] || [ \"$4\" = \"name=^$n\\$\" ]"
         " && echo \"$n\";;\n"
         "commit) %s;;\n"
         "rename) printf '%%s' \"$3\" > '%s';;\n"
@@ -1239,6 +1244,224 @@ test_a_rename_takes_what_was_said(void)
     fixture_teardown(&fixture);
 }
 
+static void wait_machines_down(Fixture *fixture);
+
+/* ── A rename the daemon did not live to finish (VENTURE #1023) ──── */
+
+static const gchar *cut_step;
+static gint cut_after;
+
+static void
+cut_here(const gchar *step)
+{
+    if (strcmp(step, cut_step) == 0 && g_atomic_int_dec_and_test(&cut_after))
+        kill(getpid(), SIGKILL);
+}
+
+/* The child: a rename on the parent's fleet, killed at the step asked. */
+static void
+test_a_rename_is_cut(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *podman = NULL;
+    Ask ask;
+
+    fixture.dir = g_strdup(g_getenv("CUT_DIR"));
+    if (fixture.dir == NULL)
+        return;
+
+    fixture.config_path = g_build_filename(fixture.dir, "config.yaml", NULL);
+    podman = g_build_filename(fixture.dir, "podman", NULL);
+    clawt_daemon_rename_set_podman(podman);
+    cut_step = g_getenv("CUT_STEP");
+    cut_after = atoi(g_getenv("CUT_AFTER"));
+    clawt_daemon_rename_set_step(cut_here);
+
+    fixture_up(&fixture);
+    ask_begin(&fixture, &ask, "agent.rename", RENAME);
+    ask_wait(&fixture, &ask);
+    g_assert_not_reached();
+}
+
+static void
+wait_for_no_record(Fixture *fixture)
+{
+    g_autofree gchar *record = g_build_filename(fixture->dir, "state",
+                                                "renames", "kudu.yaml", NULL);
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (g_file_test(record, G_FILE_TEST_EXISTS)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+    wait_machines_down(fixture);
+}
+
+/* What is left of @word in the names below the state directory. */
+static gboolean
+state_names(Fixture *fixture, const gchar *where, const gchar *word)
+{
+    g_autofree gchar *path = g_build_filename(fixture->dir, "state", where,
+                                              NULL);
+    g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL)
+        if (strstr(name, word) != NULL)
+            return TRUE;
+
+    return FALSE;
+}
+
+/*
+ * Killed at each step, the next start leaves one whole agent: the old one
+ * while the configuration still names it, the new one once it does not.
+ * And the same rename, or the one back, goes through afterwards.
+ */
+static void
+test_a_cut_rename_is_taken_up(void)
+{
+    static const struct {
+        const gchar *step;
+        const gchar *after;
+        gboolean     finished;
+    } cuts[] = {
+        { "container",  "1", FALSE },
+        { "move",       "1", FALSE },
+        { "move",       "2", FALSE },
+        { "transcript", "1", FALSE },
+        { "followed",   "1", TRUE },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cuts); i++) {
+        Fixture fixture = { 0 };
+        const gchar *id = cuts[i].finished ? "zebra" : "kudu";
+        g_autofree gchar *box_name = NULL;
+        g_autofree gchar *file = NULL;
+        g_autofree gchar *kept = NULL;
+        g_autofree gchar *transcript = NULL;
+        g_autofree gchar *now = NULL;
+        g_autofree gchar *said = NULL;
+        g_autofree gchar *name = NULL;
+        g_autofree gchar *task_id = NULL;
+        g_autofree gchar *tmp = g_strdup(g_getenv("TMPDIR"));
+        g_autofree gchar *room_id = clawt_room_manager_direct_id("user", id);
+        g_autoptr(GError) error = NULL;
+
+        g_test_message("%s %s", cuts[i].step, cuts[i].after);
+        fixture_setup(&fixture, BOXED_AGENT);
+        box_name = fake_podman(&fixture, FALSE);
+        g_free(put_file(&fixture, "kudu"));
+        transcript = say(&fixture, "kudu", "the aubergine plan");
+        task_id = g_strdup(clawt_task_get_id(clawt_task_manager_create(
+            fixture.daemon->tasks, "user", "kudu", "Measure it", NULL,
+            &error)));
+        g_assert_no_error(error);
+        /* finished, or the next start queues it again: work in a mailbox */
+        g_assert_true(clawt_task_manager_complete(fixture.daemon->tasks,
+                                                  task_id, "done"));
+        ask_ok(&fixture, "control.pause", "{\"agent\":\"kudu\"}");
+        fixture_down(&fixture);
+
+        g_setenv("CUT_DIR", fixture.dir, TRUE);
+        g_setenv("CUT_STEP", cuts[i].step, TRUE);
+        g_setenv("CUT_AFTER", cuts[i].after, TRUE);
+        /* what a killed process leaves goes with the fixture */
+        g_setenv("TMPDIR", fixture.dir, TRUE);
+        g_test_trap_subprocess(
+            "/agent-lifecycle/rename/cut-short/subprocess/cut",
+            60 * G_USEC_PER_SEC, 0);
+        g_unsetenv("CUT_DIR");
+        if (tmp != NULL)
+            g_setenv("TMPDIR", tmp, TRUE);
+        else
+            g_unsetenv("TMPDIR");
+        g_assert_false(g_test_trap_has_passed());
+        g_assert_false(g_test_trap_reached_timeout());
+        g_assert_true(state_names(&fixture, "renames", "kudu.yaml"));
+
+        /* and one it was writing when it was killed */
+        if (strcmp(cuts[i].step, "transcript") == 0) {
+            g_autofree gchar *stray = g_build_filename(
+                fixture.dir, "state", "transcripts",
+                "dm:user:zebra.ndjson.AB12CD", NULL);
+
+            g_assert_true(g_file_set_contents(stray, "{", -1, NULL));
+        }
+
+        fixture_up(&fixture);
+        wait_for_no_record(&fixture);
+
+        file = g_build_filename(fixture.dir, "agents", id, "NOTES.org", NULL);
+        g_assert_true(g_file_get_contents(file, &kept, NULL, NULL));
+        g_assert_cmpstr(kept, ==, "kept\n");
+        g_assert_nonnull(agent_of(&fixture, id));
+        g_assert_true(clawt_hold_covers(fixture.daemon->hold, id));
+        g_assert_cmpstr(clawt_task_get_assignee(clawt_task_manager_get(
+            fixture.daemon->tasks, task_id)), ==, id);
+        g_assert_true(g_file_get_contents(box_name, &name, NULL, NULL));
+
+        now = clawt_room_manager_get_transcript_path(
+            clawt_daemon_get_rooms(fixture.daemon), room_id);
+        g_assert_true(g_file_get_contents(now, &said, NULL, NULL));
+        g_assert_nonnull(strstr(said, "the aubergine plan"));
+        g_assert_cmpuint(recalled(&fixture, "aubergine"), ==, 1);
+
+        if (cuts[i].finished) {
+            g_assert_null(agent_of(&fixture, "kudu"));
+            g_assert_false(state_names(&fixture, "agents", "kudu"));
+            g_assert_false(state_names(&fixture, "transcripts", "kudu"));
+            g_assert_nonnull(strstr(said, room_id));
+            g_assert_cmpstr(name, ==, "clawt-kudu.before-rename");
+            /* another computer now: the box it had is podman's business */
+            clawt_agent_config_set_string(config_of(&fixture, "zebra"),
+                                          "computer.type", "none");
+            ask_ok(&fixture, "agent.rename",
+                   "{\"from\":\"zebra\",\"to\":\"kudu\"}");
+        } else {
+            assert_not_renamed(&fixture, file, transcript, box_name);
+            g_assert_false(state_names(&fixture, "agents", "zebra"));
+            g_assert_false(state_names(&fixture, "transcripts", "zebra"));
+            ask_ok(&fixture, "agent.rename", RENAME);
+            g_assert_nonnull(agent_of(&fixture, "zebra"));
+        }
+
+        clawt_daemon_rename_set_podman(NULL);
+        fixture_teardown(&fixture);
+    }
+}
+
+/* A stop lets a rename that has begun go through. */
+static void
+test_a_stop_waits_for_a_rename(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *file = NULL;
+    Ask ask;
+
+    fixture_setup(&fixture, ONE_AGENT);
+    g_free(put_file(&fixture, "kudu"));
+    g_free(say(&fixture, "kudu", "the aubergine plan"));
+
+    clawt_store_writer_push(hold_writer, NULL, NULL);
+    ask_begin(&fixture, &ask, "agent.rename", RENAME);
+    while (fixture.daemon->renaming == NULL)
+        g_main_context_iteration(fixture.context, TRUE);
+    fixture_down(&fixture);
+    ask_clear(&ask);
+    g_assert_false(state_names(&fixture, "renames", "kudu"));
+
+    fixture_up(&fixture);
+    file = g_build_filename(fixture.dir, "agents", "zebra", "NOTES.org",
+                            NULL);
+    g_assert_nonnull(agent_of(&fixture, "zebra"));
+    g_assert_null(agent_of(&fixture, "kudu"));
+    g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
 /* An agent on hold is on hold under its new id, across a restart too. */
 static void
 test_a_rename_keeps_the_hold(void)
@@ -1392,7 +1615,6 @@ test_a_rename_moves_its_decisions(void)
 
 /* ── A rename, wherever the agent is known ───────────────────────── */
 
-#define RENAME "{\"from\":\"kudu\",\"to\":\"zebra\"}"
 
 /* Where a store keeps what was said or done, as it was at the time. */
 static const gchar *const history[] = {
@@ -2845,6 +3067,121 @@ test_a_reaped_helper_takes_its_container(void)
     fixture_teardown(&fixture);
 }
 
+static gint64
+figure(JsonNode *reply, const gchar *part, const gchar *name)
+{
+    return json_object_get_int_member(
+        json_object_get_object_member(
+            clawt_ipc_frame_get_payload(reply), part), name);
+}
+
+/*
+ * What a removed helper spent stays spent (VENTURE #1023): the fleet's
+ * total, the task it was for, the ledger's line, and the day's cap as the
+ * running daemon holds it.  What it was told does not.
+ */
+static void
+test_a_reaped_helper_has_spent(void)
+{
+    static const gchar *const kinds[] = { "agent.reap", "agent.remove" };
+    Fixture fixture = { 0 };
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  daily_fleet_budget_micros: 100\n"
+                  "agents:\n  - id: kudu\n    tools:\n"
+                  "      ephemeral: true\n");
+    fixture.daemon->ephemeral_no_start = TRUE;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        g_autoptr(JsonNode) args = json_from_string(
+            "{\"description\":\"reads the logs\"}", NULL);
+        g_autoptr(GHashTable) ids = g_hash_table_new(g_str_hash, g_str_equal);
+        g_autoptr(GHashTable) spend = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, NULL);
+        g_autoptr(GPtrArray) dirs = NULL;
+        g_autoptr(ClawtUsageOrigin) origin = NULL;
+        g_autoptr(LcDatabase) db = NULL;
+        g_autoptr(JsonNode) before = NULL;
+        g_autoptr(JsonNode) after = NULL;
+        g_autoptr(JsonNode) ledger = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *child = NULL;
+        g_autofree gchar *json = NULL;
+        g_autofree gchar *state = NULL;
+        g_autofree gchar *sessions = NULL;
+        g_autofree gchar *path = NULL;
+        g_autofree gchar *text = NULL;
+        g_autofree gchar *line = NULL;
+        g_autofree gchar *tags = NULL;
+        gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+        child = clawt_daemon_ephemeral_spawn(fixture.daemon, "kudu",
+                                             json_node_get_object(args),
+                                             &error);
+        g_assert_no_error(error);
+        state = clawt_config_agent_state_dir(fixture.daemon->config, child);
+        path = clawt_usage_database_path(state);
+        sessions = g_path_get_dirname(path);
+        g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+        db = LC_DATABASE(lc_sqlite_database_new());
+        g_assert_true(lc_database_open(db, path, &error));
+        g_assert_true(lc_database_add_token_usage(
+            db, "s", "clawtilla", "r", "test", "test", 5, 7, 60,
+            g_get_real_time() / G_USEC_PER_SEC, &error));
+        lc_database_close(db);
+        origin = clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_AGENT, "kudu");
+        origin->task_id = g_strdup("t-1");
+        tags = clawt_usage_ledger_path_beside(path);
+        g_assert_true(clawt_usage_ledger_record(tags, 1, 1, "r", origin,
+                                                &error));
+        g_assert_no_error(error);
+
+        before = handle(&fixture, "usage.summary", "{\"days\":2}");
+        g_assert_cmpint(figure(before, "total", "cost_micros"), ==,
+                        60 * (i + 1));
+
+        json = g_strdup_printf("{\"agent\":\"%s\",\"force\":true%s}", child,
+                               i == 0 ? "" : ",\"remove_files\":true");
+        ask_ok(&fixture, kinds[i], json);
+        clawt_store_writer_flush();
+        g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+
+        after = handle(&fixture, "usage.summary", "{\"days\":2}");
+        g_assert_cmpint(figure(after, "total", "cost_micros"), ==,
+                        60 * (i + 1));
+        g_assert_cmpint(figure(after, "removed", "cost_micros"), ==,
+                        60 * (i + 1));
+        line = clawt_usage_fleet_summary(clawt_ipc_frame_get_payload(after));
+        g_assert_nonnull(strstr(line, "by agents since removed"));
+
+        ledger = handle(&fixture, "usage.ledger", "{\"by\":\"agent\"}");
+        text = json_to_string(ledger, FALSE);
+        g_assert_nonnull(strstr(text, child));
+
+        dirs = clawt_daemon_agent_state_dirs(fixture.daemon);
+        clawt_usage_spent_append(fixture.daemon->state_dir, dirs, 0);
+        g_hash_table_add(ids, (gpointer)"t-1");
+        g_assert_true(clawt_usage_agents_task_spend(dirs, ids, spend,
+                                                    &error));
+        g_assert_cmpint(GPOINTER_TO_SIZE(g_hash_table_lookup(spend, "t-1")),
+                        ==, 60 * (i + 1));
+
+        /* the figure the daemon keeps, once its read has landed */
+        while (i == 1 &&
+               clawt_mailbox_router_send_to(fixture.daemon->router, "user",
+                                            "kudu", "go on", NULL, 0,
+                                            &error) >= 0) {
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+            g_main_context_iteration(fixture.context, TRUE);
+        }
+        if (i == 1)
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* A helper stopped as it came up is not tried again behind the stop. */
 static void
 test_a_stopped_helper_is_not_retried(void)
@@ -3065,6 +3402,12 @@ main(int argc, char **argv)
                     test_a_refused_rename_is_undone);
     g_test_add_func("/agent-lifecycle/rename/leaves-the-writer-free",
                     test_a_rename_leaves_the_writer_free);
+    g_test_add_func("/agent-lifecycle/rename/cut-short",
+                    test_a_cut_rename_is_taken_up);
+    g_test_add_func("/agent-lifecycle/rename/cut-short/subprocess/cut",
+                    test_a_rename_is_cut);
+    g_test_add_func("/agent-lifecycle/rename/a-stop-waits",
+                    test_a_stop_waits_for_a_rename);
     g_test_add_func("/agent-lifecycle/rename/keeps-the-hold",
                     test_a_rename_keeps_the_hold);
     g_test_add_func("/agent-lifecycle/rename/moves-its-handoffs",
@@ -3109,6 +3452,8 @@ main(int argc, char **argv)
                     test_no_rebuild_under_a_start);
     g_test_add_func("/agent-lifecycle/machine/a-stopping-daemon-waits",
                     test_a_stopping_daemon_waits_for_the_machine);
+    g_test_add_func("/agent-lifecycle/reap/has-spent",
+                    test_a_reaped_helper_has_spent);
     g_test_add_func("/agent-lifecycle/reap/takes-its-container",
                     test_a_reaped_helper_takes_its_container);
     g_test_add_func("/agent-lifecycle/helper/has-its-own-container-name",

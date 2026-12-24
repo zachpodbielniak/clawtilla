@@ -488,7 +488,11 @@ clawt_daemon_provider_usage_snapshot(ClawtDaemon *self, gboolean refresh)
          * that fails would otherwise be spawned again on every refresh,
          * and a page refreshes on every message.
          */
-        if (login->asked_at == 0 || now - login->asked_at >= USAGE_REFRESH_SECONDS)
+        if (login->asked_at == 0 ||
+            clawt_clock_is_due(now * G_USEC_PER_SEC,
+                               (login->asked_at + USAGE_REFRESH_SECONDS) *
+                               G_USEC_PER_SEC,
+                               (gint64)USAGE_REFRESH_SECONDS * G_USEC_PER_SEC))
             start_query(self, login);
     }
 

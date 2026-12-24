@@ -45,7 +45,6 @@
 
 #define CLAWT_VENTURE_MIRROR_BATCH          (20)
 #define CLAWT_VENTURE_MIRROR_BACKOFF_FIRST  (30)
-#define CLAWT_VENTURE_MIRROR_BACKOFF_MAX    (1800)
 #define CLAWT_VENTURE_MIRROR_PROGRESS_GAP   (600)
 #define CLAWT_VENTURE_MIRROR_DESCRIPTION_MAX (8192)
 #define CLAWT_VENTURE_MIRROR_COMMENT_MAX    (16384)
@@ -427,10 +426,10 @@ job_later(Job *job, const gchar *why)
     gint64 wait = CLAWT_VENTURE_MIRROR_BACKOFF_FIRST;
     gint i;
 
-    for (i = 1; i < attempts && wait < CLAWT_VENTURE_MIRROR_BACKOFF_MAX; i++)
+    for (i = 1; i < attempts && wait < CLAWT_TASK_STORE_OUTBOX_WAIT_MAX; i++)
         wait *= 2;
 
-    wait = MIN(wait, CLAWT_VENTURE_MIRROR_BACKOFF_MAX);
+    wait = MIN(wait, CLAWT_TASK_STORE_OUTBOX_WAIT_MAX);
 
     clawt_task_store_outbox_retry(self->store, job->row->id, attempts,
                                   now_seconds() + wait, why);
@@ -4962,8 +4961,11 @@ poll_context_begin(PollJob *poll)
     guint i;
 
     if (self->context_milestones->len + self->context_goals->len == 0 ||
-        now_seconds() - self->context_read_at <
-            CLAWT_VENTURE_MIRROR_CONTEXT_SECONDS)
+        !clawt_clock_is_due(
+            now_seconds() * G_USEC_PER_SEC,
+            (self->context_read_at + CLAWT_VENTURE_MIRROR_CONTEXT_SECONDS) *
+                G_USEC_PER_SEC,
+            (gint64)CLAWT_VENTURE_MIRROR_CONTEXT_SECONDS * G_USEC_PER_SEC))
         return FALSE;
 
     poll->account = NULL;

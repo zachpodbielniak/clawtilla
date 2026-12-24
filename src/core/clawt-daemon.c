@@ -41,6 +41,7 @@ static void deferred_tool_capture_finish(gpointer held, JsonNode *request,
  * More than podman's ten seconds, less than the 30 a unit may give.
  */
 #define STOP_MACHINES_WAIT_SECONDS 20
+#define STOP_RENAME_WAIT_SECONDS (20)
 
 /* And for the qemu backend's guests, which end with the daemon. */
 #define STOP_QEMUS_WAIT_SECONDS 5
@@ -771,6 +772,7 @@ static const gchar GIT_BLOCK[] =
     "stores/\n"
     "agents/*.discarded/\n"
     "sessions.reset-*/\n"
+    "spent/\n"
     "\n"
     "*.sock\n"
     "daemon.lock\n"
@@ -5381,6 +5383,10 @@ purge_unskip_idle(gpointer data)
     PurgeUnskip *later = data;
 
     clawt_daemon_render_unskip_agent(later->daemon, later->agent_id);
+
+    /* What it spent is somewhere else now. */
+    if (later->daemon->router != NULL)
+        clawt_mailbox_router_note_removed(later->daemon->router);
     return G_SOURCE_REMOVE;
 }
 
@@ -5540,6 +5546,26 @@ purge_matrix_forget(ClawtAgentPurge *purge)
                purge->agent_id);
 }
 
+/*
+ * What it spent, kept before anything of its goes: the workspace may be
+ * the state directory.  Failing that the removal goes on, since it was
+ * asked for, and says what the totals will be short of.
+ */
+static void
+purge_keep_spent(ClawtAgentPurge *purge)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (purge->state_dir == NULL || purge->daemon->state_dir == NULL)
+        return;
+
+    if (!clawt_usage_spent_keep(purge->daemon->state_dir, purge->agent_id,
+                                purge->state_dir, &error))
+        g_warning("%s is removed, and what it spent is not in the totals or "
+                  "under the daily fleet cap any more: %s", purge->agent_id,
+                  error->message);
+}
+
 /* On the store writer.  The mailbox close was queued before this job. */
 static void
 purge_job(gpointer data)
@@ -5551,6 +5577,7 @@ purge_job(gpointer data)
 
     purge->ok = TRUE;
 
+    purge_keep_spent(purge);
     purge_matrix_forget(purge);
 
     /*
@@ -13398,6 +13425,9 @@ daemon_start(ClawtDaemon *self, GError **error)
         return FALSE;
     }
 
+    /* Before anything makes a file for an agent whose files are away. */
+    clawt_daemon_renames_resume_files(self);
+
     /*
      * The state directory as a repository, from the first start.
      *
@@ -14005,11 +14035,12 @@ daemon_start(ClawtDaemon *self, GError **error)
     /*
      * A reply waits for the renders its request queued (VENTURE #358):
      * the files are written on the render worker, and a client told
-     * "done" reads them next.
+     * "done" reads them next.  And one about a task waits for its row,
+     * so that "done" is not said of a change the disk refused (#1023).
      */
     clawt_ipc_server_set_reply_gate(self->ipc_server,
                                     clawt_daemon_render_reply_stamp,
-                                    clawt_daemon_render_reply_gate, self);
+                                    clawt_daemon_reply_gate, self);
     clawt_ipc_server_attach_bus(self->ipc_server, self->bus);
 
     /*
@@ -14352,6 +14383,9 @@ daemon_start(ClawtDaemon *self, GError **error)
      * that had been noticed rather than to the function, so the second
      * blocking thing in the same function was never looked at.
      */
+    /* Before what follows asks whether an agent a record names exists. */
+    clawt_daemon_renames_resume_stores(self);
+
     /*
      * Turns the last daemon left cut short, settled before any agent is
      * started: a rerun is queued ahead of anything new, and an
@@ -14486,6 +14520,29 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_daemon_ephemeral_retries_cancel(self);
     clawt_daemon_tasks_seed_cancel(self);
     clawt_daemon_project_prime_cancel(self);
+
+    /*
+     * A rename in progress goes through (VENTURE #1023), with a bound: its
+     * files move in a moment, and its container's commit may take an hour.
+     * While everything it needs is still up -- it may be waiting for a
+     * render, and it ends in a reload.  One that outlasts this is taken up
+     * by the next daemon from its record.
+     */
+    if (self->renaming != NULL && g_hash_table_size(self->renaming) > 0) {
+        GMainContext *context = (self->main_context != NULL)
+            ? self->main_context : g_main_context_default();
+        gint64 deadline = g_get_monotonic_time() +
+                          STOP_RENAME_WAIT_SECONDS * G_USEC_PER_SEC;
+
+        while (g_hash_table_size(self->renaming) > 0 &&
+               g_get_monotonic_time() < deadline) {
+            if (!g_main_context_iteration(context, FALSE))
+                g_usleep(10 * 1000);
+        }
+        if (g_hash_table_size(self->renaming) > 0)
+            g_message("a rename is still going on after %d s; the next start "
+                      "takes it up", STOP_RENAME_WAIT_SECONDS);
+    }
 
     /*
      * The render worker drained (VENTURE #358): every file a render
@@ -17841,8 +17898,10 @@ clawt_daemon_handle_request(ClawtDaemon *self, JsonNode *request)
 
     if (reply != NULL &&
         (self->ipc_server == NULL ||
-         !clawt_ipc_server_can_defer(self->ipc_server)))
+         !clawt_ipc_server_can_defer(self->ipc_server))) {
+        reply = clawt_daemon_task_settle_in_process(self, request, reply);
         reply = clawt_daemon_render_settle_in_process(self, stamp, reply);
+    }
 
     return reply;
 }
@@ -19477,6 +19536,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->degraded_said, g_hash_table_unref);
     g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->renaming, g_hash_table_unref);
+    g_clear_pointer(&self->renames_unfinished, g_ptr_array_unref);
     g_clear_pointer(&self->stopping, g_hash_table_unref);
     g_clear_pointer(&self->start_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->removing, g_hash_table_unref);

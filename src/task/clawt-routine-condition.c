@@ -425,6 +425,26 @@ check_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 	state = state_load(self, id);
 	last = state_int(state, "last_check_us");
 
+	/*
+	 * Checked at a time still to come: the clock was set back, and
+	 * waiting for it would leave the condition unwatched until then
+	 * (VENTURE #1024).  One on an interval is checked now.  One on a
+	 * schedule is stamped a minute ago, the first look at one never
+	 * checked, and that is written down: a daily one would find the same
+	 * again, and say so, every minute until its time.
+	 */
+	if (last > now_us + CLAWT_CLOCK_SLACK_USEC) {
+		g_message("routine '%s' was last checked at a time still to come: "
+		          "the clock was set back, so its checks count from now",
+		          id);
+		last = now_us - G_TIME_SPAN_MINUTE;
+		json_object_set_int_member(state, "last_check_us", last);
+		state_save(self, id, state);
+
+		if (every != NULL && *every != '\0')
+			return clawt_condition_parse_duration(every, &seconds, NULL);
+	}
+
 	if (every != NULL && *every != '\0') {
 		if (!clawt_condition_parse_duration(every, &seconds, NULL))
 			return FALSE;

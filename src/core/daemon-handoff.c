@@ -851,9 +851,12 @@ clawt_daemon_handoff_setup(ClawtDaemon *self)
      * Anything queued when the daemon last stopped runs now.  The point
      * of persisting the queue is that a handoff an agent was told was on
      * its way still happens -- it stopped being the source's problem the
-     * instant the tool answered.
+     * instant the tool answered.  Not while one may name an agent a
+     * rename has yet to follow through: it would be dropped as for an
+     * agent there is not (clawt_daemon_renames_resume_stores()).
      */
-    clawt_daemon_handoff_pump(self);
+    if (self->renames_unfinished == NULL)
+        clawt_daemon_handoff_pump(self);
 }
 
 void

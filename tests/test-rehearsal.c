@@ -37,6 +37,7 @@
 #include "clawt-test-util.h"
 
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 typedef struct {
 	gchar        *dir;
@@ -1399,6 +1400,30 @@ test_replay_sources(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * One paid turn, @cost_micros at @time, in the usage database of the
+ * agent whose state directory is @state: written as libreclaw writes it,
+ * so what reads it back is the real reader.
+ */
+static void
+add_cost(
+	const gchar *state,
+	gint64       cost_micros,
+	gint64       time
+){
+	g_autofree gchar *path = clawt_usage_database_path(state);
+	g_autofree gchar *sessions = g_path_get_dirname(path);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "s", "clawtilla", "r",
+		"test", "test", 1, 1, cost_micros, time, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+}
+
 /* ── The crash sweep ─────────────────────────────────────────────── */
 
 static void
@@ -1411,6 +1436,8 @@ test_sweep(void)
 	g_autofree gchar *workspace = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GPtrArray) none = g_ptr_array_new();
+	g_autoptr(GPtrArray) spent = NULL;
 	g_autoptr(GError) error = NULL;
 
 	fixture_setup(&fixture);
@@ -1429,6 +1456,7 @@ test_sweep(void)
 	agent_store = g_build_filename(fixture.dir, "state", "stores",
 	                               "rh0badf00d-chief", NULL);
 	write_file(agent_store, "mailbox.db", "x");
+	add_cost(agent_state, 30, g_get_real_time() / G_USEC_PER_SEC);
 	write_file(rdir, "report.json",
 	           "{\"id\":\"rh0badf00d\",\"state\":\"running\",\"created_at\":1,"
 	           "\"copies\":[{\"agent\":\"chief\",\"copy\":\"rh0badf00d-chief\"}]}");
@@ -1442,6 +1470,9 @@ test_sweep(void)
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_state, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_store, G_FILE_TEST_EXISTS));
+	/* What the copy spent is still counted (VENTURE #1023). */
+	spent = clawt_usage_spent_list(fixture.daemon->state_dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 1);
 	report_path = g_build_filename(rdir, "report.json", NULL);
 	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
 	g_assert_cmpstr(json_object_get_string_member(

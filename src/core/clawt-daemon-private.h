@@ -189,6 +189,10 @@ struct _ClawtDaemon {
     GHashTable         *importing;
     /* agent ids an agent.rename is moving on the store writer (0.92.0) */
     GHashTable         *renaming;
+
+    /* Renames an earlier daemon did not finish, between their files and
+     * their stores (daemon-rename.c); NULL when there are none. */
+    GPtrArray          *renames_unfinished;
     /* agent ids stop_agent_internal() is stopping now (VENTURE #442) */
     GHashTable         *stopping;
     /*
@@ -2315,6 +2319,22 @@ GPtrArray *clawt_daemon_render_failures_between(ClawtDaemon *self,
                                                 guint64      stamp,
                                                 guint64      until);
 
+/*
+ * The IPC server's reply gate: a reply to a change made to a task waits
+ * until its row is written, and says so when it cannot be (daemon-task.c);
+ * then clawt_daemon_render_reply_gate() decides.
+ */
+gboolean clawt_daemon_reply_gate(ClawtIpcPending *pending,
+                                 guint64          stamp,
+                                 JsonNode        *response,
+                                 gpointer         user_data);
+
+/* The same for a request with no connection: @reply (transfer full), or
+ * the refusal in its place.  Waits for the store. */
+JsonNode *clawt_daemon_task_settle_in_process(ClawtDaemon *self,
+                                              JsonNode    *request,
+                                              JsonNode    *reply);
+
 /* The IPC server's reply gate (clawt_ipc_server_set_reply_gate()). */
 guint64 clawt_daemon_render_reply_stamp(gpointer user_data);
 gboolean clawt_daemon_render_reply_gate(ClawtIpcPending *pending,
@@ -4354,6 +4374,23 @@ gboolean clawt_daemon_room_member_ok(ClawtDaemon  *self,
  * without one; %NULL for the real one.  Only the rename reads it.
  */
 void clawt_daemon_rename_set_podman(const gchar *path);
+
+/* A test's: called after each step of a rename, on the thread it ran on. */
+typedef void (*ClawtDaemonRenameStep)(const gchar *step);
+void clawt_daemon_rename_set_step(ClawtDaemonRenameStep func);
+
+/*
+ * The files of every rename the last daemon did not finish: moved back, or
+ * the rest of the way.  Once the state lock is held and before anything
+ * looks for an agent's files, which would make new ones.
+ */
+void clawt_daemon_renames_resume_files(ClawtDaemon *self);
+
+/*
+ * And what follows them, once every store is open and before anything
+ * decides what to do about an agent there is not.
+ */
+void clawt_daemon_renames_resume_stores(ClawtDaemon *self);
 
 /*
  * clawt_daemon_avatar_known:

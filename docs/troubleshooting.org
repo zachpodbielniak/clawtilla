@@ -75,6 +75,10 @@ This is checked up front because an over-long path does not fail at bind
 time: the socket is simply not created where you asked, and the first
 sign is an unrelated ENOENT further down.
 
+** The disk was full
+
+Transcripts, the event log and the paid-media ledger are files of one JSON record per line.  A record goes into them whole or not at all: one the disk cut short is taken back, and a fragment an older daemon or a crash left is ended before the next record is written (VENTURE #1023).  Before, the fragment took the next good record with it, since the two made one line that nothing could read.  A message the disk refuses is still in the conversation until the daemon restarts, and the log names the room it was not written for.  Tasks are kept and tried again: [[file:tasks.org][tasks.org]], "When the disk takes nothing".
+
 ** The daemon is running and nothing can reach it
 
 ~pgrep~ finds it, the journal shows it working, and every client says

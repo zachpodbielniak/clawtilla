@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -178,6 +179,83 @@ write_fd_all(gint fd, const gchar *contents, gsize to_write, const gchar *path,
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_clock_is_due(gint64 now_us, gint64 due_us, gint64 wait_us)
+{
+    return now_us >= due_us ||
+           due_us - now_us > wait_us + CLAWT_CLOCK_SLACK_USEC;
+}
+
+gboolean
+clawt_append_line_to_fd(gint fd, const gchar *line, const gchar *path,
+                        GError **error)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    struct stat info;
+    gboolean locked;
+    gboolean known;
+    gchar last;
+
+    g_return_val_if_fail(fd >= 0, FALSE);
+    g_return_val_if_fail(line != NULL, FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    /*
+     * Held for one line, so that what is cut off below is only ever our
+     * own.  Never waited for: some of these files an agent can open, and
+     * one that sat on the lock would hold a thread of the daemon.  Without
+     * it the line is added all the same, and nothing is cut off.
+     */
+    locked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    known = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+
+    /* A fragment somebody was killed over, or an old daemon left. */
+    if (known && info.st_size > 0 &&
+        pread(fd, &last, 1, info.st_size - 1) == 1 && last != '\n')
+        g_string_append_c(text, '\n');
+
+    g_string_append(text, line);
+    g_string_append_c(text, '\n');
+
+    if (!write_fd_all(fd, text->str, text->len, path, error)) {
+        /* The part of it that did go in is worth nothing: take it back. */
+        if (locked && known && ftruncate(fd, info.st_size) != 0)
+            g_debug("%s: a cut line stays: %s", path, g_strerror(errno));
+
+        if (locked)
+            flock(fd, LOCK_UN);
+
+        return FALSE;
+    }
+
+    if (locked)
+        flock(fd, LOCK_UN);
+
+    return TRUE;
+}
+
+gboolean
+clawt_append_line(const gchar *path, const gchar *line, GError **error)
+{
+    gboolean ok;
+    gint fd;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(line != NULL, FALSE);
+
+    fd = g_open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+
+    if (fd < 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not open %s: %s", path, g_strerror(errno));
+        return FALSE;
+    }
+
+    ok = clawt_append_line_to_fd(fd, line, path, error);
+    close(fd);
+    return ok;
 }
 
 /*

@@ -21,6 +21,7 @@
 #include "core/clawt-daemon-private.h"
 #include "wait/clawt-condition-private.h"
 #include "integration/clawt-venture-query.h"
+#include "usage/clawt-usage-private.h"
 
 #include <string.h>
 
@@ -446,6 +447,7 @@ query_venture(
 #define COST_READ_DIRS   "clawtilla.cost.dirs"
 #define COST_READ_SINCE  "clawtilla.cost.since"
 #define COST_READ_CREDIT "clawtilla.cost.credit"
+#define COST_READ_HOME   "clawtilla.cost.home"   /* the whole fleet's */
 
 /*
  * On the main loop: every login's windows (and a refresh started behind
@@ -543,6 +545,9 @@ read_usage(
 		json_object_set_int_member(fact, COST_READ_CREDIT,
 			clawt_config_get_int(self->config,
 			                     "orchestration.meshy_credit_micros"));
+		if (one == NULL && self->state_dir != NULL)
+			json_object_set_string_member(fact, COST_READ_HOME,
+			                              self->state_dir);
 		return fact;
 	}
 
@@ -590,15 +595,24 @@ read_cost(
 	JsonArray *dirs = json_object_get_array_member(where, COST_READ_DIRS);
 	gint64 since = json_object_get_int_member(where, COST_READ_SINCE);
 	gint64 credit = json_object_get_int_member(where, COST_READ_CREDIT);
+	g_autoptr(GPtrArray) all = g_ptr_array_new_with_free_func(g_free);
 	gint64 total = 0;
 	JsonObject *fact;
 	guint i;
 
-	for (i = 0; dirs != NULL && i < json_array_get_length(dirs); i++) {
+	for (i = 0; dirs != NULL && i < json_array_get_length(dirs); i++)
+		g_ptr_array_add(all, g_strdup(json_array_get_string_element(dirs, i)));
+
+	/* The cap counts the agents that are gone, so this does. */
+	if (json_object_has_member(where, COST_READ_HOME))
+		clawt_usage_spent_append(
+			json_object_get_string_member(where, COST_READ_HOME), all, since);
+
+	for (i = 0; i < all->len; i++) {
 		gint64 micros = 0;
 
 		if (!clawt_mailbox_router_spend_since_dir(
-		        json_array_get_string_element(dirs, i), since, credit,
+		        g_ptr_array_index(all, i), since, credit,
 		        &micros, error))
 			return NULL;
 

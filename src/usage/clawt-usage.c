@@ -568,12 +568,24 @@ clawt_usage_fleet_summary(JsonObject *reply)
     JsonObject *total = member_object(reply, "total");
     gint64 cost = clawt_ipc_payload_int(total, "cost_micros", 0);
     gint64 turns = clawt_ipc_payload_int(total, "turns", 0);
+    gint64 removed = clawt_ipc_payload_int(member_object(reply, "removed"),
+                                           "cost_micros", 0);
     g_autofree gchar *money = NULL;
 
     if (total == NULL || turns == 0)
         return g_strdup("Nothing spent in this period");
 
     money = clawt_usage_format_cost(cost);
+
+    /* Or the lines below it do not add up to it. */
+    if (removed > 0) {
+        g_autofree gchar *part = clawt_usage_format_cost(removed);
+
+        return g_strdup_printf("%s across %" G_GINT64_FORMAT " turn%s, %s of "
+                               "it by agents since removed", money, turns,
+                               turns == 1 ? "" : "s", part);
+    }
+
     return g_strdup_printf("%s across %" G_GINT64_FORMAT " turn%s", money,
                            turns, turns == 1 ? "" : "s");
 }

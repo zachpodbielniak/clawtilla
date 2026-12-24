@@ -836,8 +836,11 @@ file_quarantine_and_recreate(const gchar  *agent_id,
                              sqlite3     **db,
                              GError      **error)
 {
+    /* The write-ahead log and its index, before the file they are of. */
+    static const gchar *const parts[] = { "-wal", "-shm", "" };
     g_autofree gchar *quarantine = NULL;
     gint64 stamp = now_seconds();
+    guint i;
 
     quarantine = g_strdup_printf("%s.corrupt-%" G_GINT64_FORMAT,
                                  db_path, stamp);
@@ -845,22 +848,35 @@ file_quarantine_and_recreate(const gchar  *agent_id,
     g_warning("mailbox %s: the queue could not be opened; moving it to %s "
               "and starting a fresh one", agent_id, quarantine);
 
-    if (g_rename(db_path, quarantine) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "could not move the unreadable mailbox aside: %s",
-                    g_strerror(errno));
-        return FALSE;
-    }
-
     /*
      * The failed handle is closed before reopening.  sqlite3_open leaves
      * a usable handle even when it fails -- that is how sqlite3_errmsg()
      * works on it -- so overwriting the pointer would strand the whole
-     * connection, page cache included, for the life of the process.
+     * connection, page cache included, for the life of the process.  And
+     * before the files move: a close may still write to them, by name.
      */
     if (*db != NULL) {
         sqlite3_close_v2(*db);
         *db = NULL;
+    }
+
+    /*
+     * All of it, or the damaged queue's log is found beside the fresh
+     * file and replayed into it: a log is matched to its database by name
+     * alone.  The log first, so a daemon killed in between finds the
+     * damaged file still in place and does this again.
+     */
+    for (i = 0; i < G_N_ELEMENTS(parts); i++) {
+        g_autofree gchar *from = g_strconcat(db_path, parts[i], NULL);
+        g_autofree gchar *to = g_strconcat(quarantine, parts[i], NULL);
+
+        if (g_rename(from, to) != 0 &&
+            (errno != ENOENT || parts[i][0] == '\0')) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "could not move the unreadable mailbox aside: %s: %s",
+                        from, g_strerror(errno));
+            return FALSE;
+        }
     }
 
     if (sqlite3_open(db_path, db) != SQLITE_OK) {

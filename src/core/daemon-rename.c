@@ -42,6 +42,14 @@
  *
  * Any step up to the save failing undoes the ones before it
  * (rename_unwind()).
+ *
+ * And a daemon that ends in the middle -- killed, or stopped and out of
+ * patience -- leaves the rename to the next one (VENTURE #1023).  What is
+ * about to move is written to `<state_dir>/renames/<from>.yaml` before
+ * the first of it does, a plain list of steps, and the record goes once
+ * everything has followed.  At its start a daemon asks the configuration
+ * which way: it names the new id, so the save landed and the rest is
+ * done now; it names the old one, so what moved is moved back.
  */
 
 #include "clawtilla.h"
@@ -50,7 +58,10 @@
 
 #include <errno.h>
 #include <string.h>
+#include <yaml-glib.h>
 #include <glib/gstdio.h>
+
+#define RECORD_SUFFIX ".yaml"
 
 /* A worktree in the workspace, whose repository is told it moved. */
 typedef struct {
@@ -107,6 +118,12 @@ typedef struct {
     gchar           *snapshot;
     gboolean         set_aside;
 
+    /* An earlier daemon's, taken up at start; @forward: it is to be done. */
+    gboolean         forward;
+    gboolean         stuck;            /* something is not where it belongs:
+                                        * the record stays */
+    gchar           *record;           /* it, as last written or as read */
+
     gboolean         config_renamed;   /* in memory, whatever the file says */
     guint            references;
     guint            rooms;
@@ -153,6 +170,7 @@ rename_job_clear(gpointer data)
     g_free(job->container);
     g_free(job->connection);
     g_free(job->backup);
+    g_free(job->record);
     g_free(job->snapshot);
     g_clear_error(&job->error);
 }
@@ -220,6 +238,278 @@ add_move(RenameJob *job, const gchar *from, const gchar *to,
     move->old_room = g_strdup(old_room);
     move->new_room = g_strdup(new_room);
     g_ptr_array_add(job->moves, move);
+}
+
+/* ── The record of it ────────────────────────────────────────────── */
+
+/* A test's look at each step, on whichever thread it is taken. */
+static ClawtDaemonRenameStep rename_step = NULL;
+
+void
+clawt_daemon_rename_set_step(ClawtDaemonRenameStep func)
+{
+    rename_step = func;
+}
+
+static void
+note_step(const gchar *step)
+{
+    if (rename_step != NULL)
+        rename_step(step);
+}
+
+static gchar *
+record_path(ClawtDaemon *self, const gchar *from)
+{
+    g_autofree gchar *name = g_strconcat(from, RECORD_SUFFIX, NULL);
+
+    return g_build_filename(self->state_dir, "renames", name, NULL);
+}
+
+static void
+set_string(YamlMapping *map, const gchar *key, const gchar *value)
+{
+    if (value != NULL)
+        yaml_mapping_set_string_member(map, key, value);
+}
+
+/*
+ * Every step on the list, as it stands, before the first is taken.  Off
+ * the daemon's context: it is made durable, and that waits on the disk.
+ */
+static gboolean
+record_write(RenameJob *job, GError **error)
+{
+    g_autoptr(YamlNode) root = yaml_node_new_mapping(NULL);
+    g_autoptr(YamlNode) steps = yaml_node_new_sequence(NULL);
+    g_autoptr(YamlGenerator) generator = yaml_generator_new();
+    YamlMapping *map = yaml_node_get_mapping(root);
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *text = NULL;
+    guint i;
+
+    /* Never started: there is no next start to read it. */
+    if (job->daemon->state_dir == NULL)
+        return TRUE;
+
+    /* No two alike: see record_unlink(). */
+    yaml_mapping_set_int_member(map, "written", g_get_real_time());
+    set_string(map, "from", job->from);
+    set_string(map, "to", job->to);
+    set_string(map, "workspace", job->workspace);
+    set_string(map, "old_workspace", job->old_workspace);
+
+    if (job->snapshot != NULL) {
+        g_autoptr(YamlNode) box = yaml_node_new_mapping(NULL);
+        YamlMapping *box_map = yaml_node_get_mapping(box);
+
+        set_string(box_map, "name", job->container);
+        set_string(box_map, "connection", job->connection);
+        set_string(box_map, "set_aside", job->backup);
+        set_string(box_map, "image", job->snapshot);
+        yaml_mapping_set_member(map, "container", box);
+    }
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+        g_autoptr(YamlNode) step = yaml_node_new_mapping(NULL);
+        YamlMapping *step_map = yaml_node_get_mapping(step);
+
+        set_string(step_map, "step", move->transcript ? "transcript"
+                                                      : "move");
+        set_string(step_map, "from", move->from);
+        set_string(step_map, "to", move->to);
+        set_string(step_map, "room", move->old_room);
+        set_string(step_map, "new_room", move->new_room);
+        yaml_sequence_add_element(yaml_node_get_sequence(steps), step);
+    }
+    yaml_mapping_set_member(map, "steps", steps);
+
+    path = record_path(job->daemon, job->from);
+    dir = g_path_get_dirname(path);
+    yaml_generator_set_root(generator, root);
+    text = yaml_generator_to_data(generator, NULL, error);
+
+    if (text == NULL || !clawt_ensure_dir(dir, 0700, error) ||
+        !g_file_set_contents_full(path, text, -1,
+                                  G_FILE_SET_CONTENTS_CONSISTENT |
+                                  G_FILE_SET_CONTENTS_DURABLE,
+                                  0600, error)) {
+        g_prefix_error(error, "what the rename moves could not be written "
+                              "down first: ");
+        return FALSE;
+    }
+
+    g_free(job->record);
+    job->record = g_steal_pointer(&text);
+    return TRUE;
+}
+
+/* A record to remove, and what it said. */
+typedef struct {
+    gchar *path;
+    gchar *text;
+} RecordEnd;
+
+static void
+record_end_free(gpointer data)
+{
+    RecordEnd *end = data;
+
+    g_free(end->path);
+    g_free(end->text);
+    g_free(end);
+}
+
+/*
+ * On the store writer.  Only the one this rename wrote: the stores may
+ * have taken long enough that the id is given and renamed again since, and
+ * that rename's record is not ours to remove.
+ */
+static void
+record_unlink(gpointer data)
+{
+    RecordEnd *end = data;
+    g_autofree gchar *now = NULL;
+
+    if (!g_file_get_contents(end->path, &now, NULL, NULL) ||
+        g_strcmp0(now, end->text) != 0)
+        return;
+
+    if (g_unlink(end->path) != 0 && errno != ENOENT)
+        g_warning("%s could not be removed: %s", end->path,
+                  g_strerror(errno));
+}
+
+static void
+on_record_settled(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)source;
+    (void)result;
+
+    clawt_store_writer_push(record_unlink, data, record_end_free);
+}
+
+/*
+ * The rename is over: its record goes, behind every write the stores have
+ * queued for it.  Gone before them, a daemon killed then would leave
+ * tasks under an id nobody has and nothing to say so.
+ */
+static void
+record_forget(RenameJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+    RecordEnd *end;
+
+    if (job->stuck || self->state_dir == NULL || job->record == NULL)
+        return;
+
+    end = g_new0(RecordEnd, 1);
+    end->path = record_path(self, job->from);
+    end->text = g_strdup(job->record);
+
+    if (self->task_store == NULL) {
+        clawt_store_writer_push(record_unlink, end, record_end_free);
+        return;
+    }
+
+    g_main_context_push_thread_default(job->context);
+    clawt_task_store_settle_async(self->task_store, NULL, on_record_settled,
+                                  end);
+    g_main_context_pop_thread_default(job->context);
+}
+
+/* What a record says, or %NULL with @error when it says nothing sure. */
+static RenameJob *
+record_read(ClawtDaemon *self, const gchar *from, GError **error)
+{
+    g_autofree gchar *path = record_path(self, from);
+    g_autofree gchar *text = NULL;
+    g_autoptr(YamlParser) parser = yaml_parser_new();
+    YamlNode *root;
+    YamlMapping *map;
+    YamlMapping *box;
+    YamlSequence *steps;
+    const gchar *to;
+    RenameJob *job;
+    guint i;
+
+    if (!g_file_get_contents(path, &text, NULL, error) ||
+        !yaml_parser_load_from_data(parser, text, -1, error))
+        return NULL;
+
+    root = yaml_parser_get_root(parser);
+    map = root != NULL && yaml_node_get_node_type(root) == YAML_NODE_MAPPING
+        ? yaml_node_get_mapping(root) : NULL;
+    to = map != NULL ? yaml_mapping_get_string_member(map, "to") : NULL;
+
+    if (to == NULL || !clawt_is_valid_id(to) ||
+        g_strcmp0(yaml_mapping_get_string_member(map, "from"), from) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_PARSE,
+                    "it is not a record of renaming '%s'", from);
+        return NULL;
+    }
+
+    job = g_atomic_rc_box_new0(RenameJob);
+    job->daemon = g_object_ref(self);
+    job->context = g_main_context_ref(self->main_context != NULL
+                                          ? self->main_context
+                                          : g_main_context_default());
+    job->from = g_strdup(from);
+    job->to = g_strdup(to);
+    job->workspace = g_strdup(yaml_mapping_get_string_member(map,
+                                                             "workspace"));
+    job->old_workspace = g_strdup(
+        yaml_mapping_get_string_member(map, "old_workspace"));
+    job->moves = g_ptr_array_new_with_free_func(rename_move_free);
+    job->record = g_strdup(text);
+
+    box = yaml_mapping_get_mapping_member(map, "container");
+    if (box != NULL) {
+        job->container = g_strdup(
+            yaml_mapping_get_string_member(box, "name"));
+        job->connection = g_strdup(
+            yaml_mapping_get_string_member(box, "connection"));
+        job->backup = g_strdup(
+            yaml_mapping_get_string_member(box, "set_aside"));
+        job->snapshot = g_strdup(
+            yaml_mapping_get_string_member(box, "image"));
+    }
+
+    steps = yaml_mapping_get_sequence_member(map, "steps");
+    for (i = 0; steps != NULL && i < yaml_sequence_get_length(steps); i++) {
+        YamlMapping *step = yaml_sequence_get_mapping_element(steps, i);
+        const gchar *old_path = step != NULL
+            ? yaml_mapping_get_string_member(step, "from") : NULL;
+        const gchar *new_path = step != NULL
+            ? yaml_mapping_get_string_member(step, "to") : NULL;
+        const gchar *what = step != NULL
+            ? yaml_mapping_get_string_member(step, "step") : NULL;
+        RenameMove *move;
+
+        /* A kind of step a later daemon has: this one cannot judge it. */
+        if (old_path == NULL || new_path == NULL ||
+            (g_strcmp0(what, "move") != 0 &&
+             g_strcmp0(what, "transcript") != 0)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_PARSE,
+                        "its step %u could not be read", i + 1);
+            rename_job_release(job);
+            return NULL;
+        }
+
+        move = g_new0(RenameMove, 1);
+        move->from = g_strdup(old_path);
+        move->to = g_strdup(new_path);
+        move->transcript = strcmp(what, "transcript") == 0;
+        move->old_room = g_strdup(yaml_mapping_get_string_member(step,
+                                                                 "room"));
+        move->new_room = g_strdup(yaml_mapping_get_string_member(step,
+                                                                 "new_room"));
+        g_ptr_array_add(job->moves, move);
+    }
+
+    return job;
 }
 
 /* ── On the store writer ─────────────────────────────────────────── */
@@ -464,6 +754,12 @@ container_stage(RenameJob *job)
     job->snapshot = g_strdup_printf("localhost/clawtilla/%s:renamed-%s",
                                     repo, stamp);
 
+    /* Before anything of podman's changes its name. */
+    if (!record_write(job, &job->error)) {
+        g_clear_pointer(&job->snapshot, g_free);
+        return FALSE;
+    }
+
     {
         const gchar *commit[] = { "commit", job->container, job->snapshot,
                                   NULL };
@@ -491,6 +787,7 @@ container_stage(RenameJob *job)
     }
 
     job->set_aside = TRUE;
+    note_step("container");
     return TRUE;
 }
 
@@ -506,9 +803,11 @@ container_undo(RenameJob *job)
     if (!job->set_aside)
         return;
 
-    if (!podman_must(job, rename, RENAME_PODMAN_SECONDS, &error))
+    if (!podman_must(job, rename, RENAME_PODMAN_SECONDS, &error)) {
         g_warning("rename %s: could not give %s its name back (%s): %s",
                   job->from, job->backup, job->container, error->message);
+        job->stuck = TRUE;
+    }
 
     podman_call(job, rmi, RENAME_PODMAN_SECONDS, &ignored, NULL, NULL,
                 NULL);
@@ -538,6 +837,7 @@ undo_moves(RenameJob *job)
         } else if (g_rename(move->to, move->from) != 0) {
             g_warning("rename %s: could not move %s back to %s: %s",
                       job->from, move->to, move->from, g_strerror(errno));
+            job->stuck = TRUE;
         }
 
         move->done = FALSE;
@@ -584,7 +884,7 @@ rename_move_files(RenameJob *job)
     guint i;
 
     /* Again: a commit may have taken minutes. */
-    if (!destinations_free(job))
+    if (!destinations_free(job) || !record_write(job, &job->error))
         return;
 
     /*
@@ -615,6 +915,7 @@ rename_move_files(RenameJob *job)
         }
 
         move->done = TRUE;
+        note_step(move->transcript ? "transcript" : "move");
     }
 }
 
@@ -629,6 +930,8 @@ rename_drop_old(RenameJob *job)
 {
     g_autoptr(GError) index_error = NULL;
     guint i;
+
+    note_step("followed");
 
     /*
      * What recall searches is keyed on the room too: left under the old
@@ -715,16 +1018,10 @@ on_stage_done(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 static void
-stage_run(RenameJob *job, void (*stage)(RenameJob *),
-          void (*then)(RenameJob *))
+stage_start(RenameJob *job, void (*stage)(RenameJob *),
+            void (*then)(RenameJob *))
 {
     g_autoptr(GTask) task = NULL;
-
-    if (job->pending == NULL) {
-        stage(job);
-        then(job);
-        return;
-    }
 
     /* The daemon's context named: a task takes the ambient one. */
     g_main_context_push_thread_default(job->context);
@@ -735,6 +1032,20 @@ stage_run(RenameJob *job, void (*stage)(RenameJob *),
     g_task_set_task_data(task, g_atomic_rc_box_acquire(job),
                          rename_job_release);
     g_task_run_in_thread(task, stage_thread);
+}
+
+/* The same; done here when the request cannot be answered later. */
+static void
+stage_run(RenameJob *job, void (*stage)(RenameJob *),
+          void (*then)(RenameJob *))
+{
+    if (job->pending == NULL) {
+        stage(job);
+        then(job);
+        return;
+    }
+
+    stage_start(job, stage, then);
 }
 
 /* A stage on the store writer, behind everything queued before it. */
@@ -802,6 +1113,7 @@ rename_unwound(RenameJob *job)
     ClawtDaemon *self = job->daemon;
 
     g_hash_table_remove(self->renaming, job->from);
+    record_forget(job);
 
     /*
      * The file has the old id, or whatever somebody wrote there; memory
@@ -902,6 +1214,7 @@ rename_finish(RenameJob *job)
 
     /* Renders for both ids are wanted again: the reload makes them. */
     g_hash_table_remove(self->renaming, job->from);
+    record_forget(job);
 
     /*
      * The reload drops the old id -- agent.removed, its notices dismissed
@@ -1078,7 +1391,11 @@ busy_peer(ClawtDaemon *self, const gchar *id)
     return NULL;
 }
 
-/* The worktrees below the old workspace, before the tasks forget it. */
+/*
+ * The worktrees below the old workspace, before the tasks forget it.  With
+ * one an earlier daemon began they may have already: then they are below
+ * the new one, and git is told again, which changes nothing it knows.
+ */
 static void
 list_checkouts(RenameJob *job)
 {
@@ -1094,18 +1411,25 @@ list_checkouts(RenameJob *job)
         ClawtTask *task = g_ptr_array_index(tasks, i);
         const gchar *path = clawt_task_get_checkout_path(task);
         g_autofree gchar *under = g_strconcat(job->old_workspace, "/", NULL);
+        g_autofree gchar *moved = g_strconcat(job->workspace, "/", NULL);
+        const gchar *rest = NULL;
         RenameCheckout *checkout;
 
+        if (path != NULL && g_str_has_prefix(path, under))
+            rest = path + strlen(under);
+        else if (path != NULL && job->forward &&
+                 g_str_has_prefix(path, moved))
+            rest = path + strlen(moved);
+
         if (clawt_task_get_checkout_mode(task) != CLAWT_CHECKOUT_WORKTREE ||
-            path == NULL || !g_str_has_prefix(path, under) ||
+            rest == NULL ||
             clawt_task_get_checkout_repo(task) == NULL)
             continue;
 
         checkout = g_new0(RenameCheckout, 1);
         checkout->repository = g_strdup(clawt_task_get_checkout_repo(task));
-        checkout->from = g_strdup(path);
-        checkout->to = g_build_filename(job->workspace,
-                                        path + strlen(under), NULL);
+        checkout->from = g_build_filename(job->old_workspace, rest, NULL);
+        checkout->to = g_build_filename(job->workspace, rest, NULL);
 
         if (job->checkouts == NULL)
             job->checkouts = g_ptr_array_new_with_free_func(
@@ -1182,22 +1506,16 @@ rename_in_stores(RenameJob *job)
     clawt_daemon_forget_agent_token(self, job->from);
 }
 
-/* The save has landed, or was refused: the rest follows, or is undone. */
+/*
+ * The rooms, the tasks and every other store.  Asked again of a store that
+ * has followed already it finds nothing under the old id, which is how the
+ * next daemon can finish what this one began.
+ */
 static void
-rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
+rename_follow(RenameJob *job)
 {
-    RenameJob *job = data;
+    ClawtDaemon *self = job->daemon;
     g_autoptr(GError) error = NULL;
-
-    if (refused != NULL) {
-        job->error = g_error_copy(refused);
-        rename_unwind(job);
-        return;
-    }
-
-    add_transcripts(job, TRUE);
-    if (self->transcripts != NULL)
-        job->index = g_object_ref(self->transcripts);
 
     if (self->rooms != NULL)
         job->rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
@@ -1270,6 +1588,25 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
         g_hash_table_add(self->idle_stopped, g_strdup(job->to));
 
     rename_in_stores(job);
+}
+
+/* The save has landed, or was refused: the rest follows, or is undone. */
+static void
+rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    RenameJob *job = data;
+
+    if (refused != NULL) {
+        job->error = g_error_copy(refused);
+        rename_unwind(job);
+        return;
+    }
+
+    add_transcripts(job, TRUE);
+    if (self->transcripts != NULL)
+        job->index = g_object_ref(self->transcripts);
+
+    rename_follow(job);
 
     /*
      * Queued behind every line for the old files and, the rooms having
@@ -1370,6 +1707,353 @@ rename_after_renders(ClawtDaemon *self, gpointer data)
     (void)self;
 
     stage_run(data, rename_stage, rename_staged);
+}
+
+/* ── One an earlier daemon did not finish ────────────────────────── */
+
+/* The temporary files of a write of @path that was cut short. */
+static void
+sweep_temporaries(const gchar *path)
+{
+    g_autofree gchar *parent = g_path_get_dirname(path);
+    g_autofree gchar *name = g_path_get_basename(path);
+    g_autoptr(GDir) dir = g_dir_open(parent, 0, NULL);
+    gsize length = strlen(name);
+    const gchar *entry;
+
+    /* g_file_set_contents()'s: the name, a dot and six letters */
+    while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *stray = NULL;
+
+        if (strncmp(entry, name, length) != 0 || entry[length] != '.' ||
+            strlen(entry) != length + 7 || strchr(entry + length + 1, '.'))
+            continue;
+
+        stray = g_build_filename(parent, entry, NULL);
+        g_unlink(stray);
+    }
+}
+
+/* Whether anything at all is at @path, a link to nowhere included. */
+static gboolean
+is_there(const gchar *path)
+{
+    GStatBuf info;
+
+    return g_lstat(path, &info) == 0;
+}
+
+/* The save never landed: what moved goes back, the newest first. */
+static void
+resume_undo(RenameJob *job)
+{
+    guint i;
+
+    for (i = job->moves->len; i > 0; i--) {
+        RenameMove *move = g_ptr_array_index(job->moves, i - 1);
+
+        if (move->transcript) {
+            sweep_temporaries(move->to);
+
+            /* A copy, and only while there is what it is a copy of. */
+            if (is_there(move->from))
+                g_unlink(move->to);
+            continue;
+        }
+
+        if (!is_there(move->to))
+            continue;
+
+        if (is_there(move->from)) {
+            g_warning("rename %s: both %s and %s are there, so neither was "
+                      "moved; put the right one at %s", job->from,
+                      move->from, move->to, move->from);
+            job->stuck = TRUE;
+        } else if (g_rename(move->to, move->from) != 0) {
+            g_warning("rename %s: could not move %s back to %s: %s",
+                      job->from, move->to, move->from, g_strerror(errno));
+            job->stuck = TRUE;
+        }
+    }
+}
+
+/* Whether the copy at @path is one the record says was being made. */
+static RenameMove *
+move_to(RenameJob *job, const gchar *path)
+{
+    guint i;
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+
+        if (move->transcript && g_strcmp0(move->to, path) == 0)
+            return move;
+    }
+
+    return NULL;
+}
+
+/*
+ * The save landed, so every file had moved; what is left is the old
+ * transcripts, whose rooms would come back.  Found by looking rather than
+ * by the record: a conversation begun while the files moved is not in it.
+ *
+ * One still there holds everything said -- nothing is written to the new
+ * file before the old one is gone (rename_drop_old()) -- so the copy is
+ * made again and never merged.
+ */
+static void
+resume_files(RenameJob *job)
+{
+    g_autofree gchar *where = g_build_filename(job->daemon->state_dir,
+                                               "transcripts", NULL);
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GDir) dir = NULL;
+    const gchar *entry;
+    guint i;
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+
+        if (move->transcript) {
+            sweep_temporaries(move->to);
+        } else if (!is_there(move->to) && is_there(move->from) &&
+                   g_rename(move->from, move->to) != 0) {
+            g_warning("rename %s: could not move %s to %s: %s", job->from,
+                      move->from, move->to, g_strerror(errno));
+            job->stuck = TRUE;
+        }
+    }
+
+    dir = g_dir_open(where, 0, NULL);
+    while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL)
+        if (g_str_has_suffix(entry, ".ndjson"))
+            g_ptr_array_add(names, g_strdup(entry));
+
+    for (i = 0; i < names->len; i++) {
+        const gchar *name = g_ptr_array_index(names, i);
+        g_autofree gchar *room = g_strndup(name, strlen(name) -
+                                                     strlen(".ndjson"));
+        g_autofree gchar *renamed = clawt_room_id_rename_agent(
+            room, job->from, job->to);
+        g_autofree gchar *new_name = NULL;
+        g_autoptr(GError) error = NULL;
+        RenameMove move = { 0 };
+
+        if (renamed == NULL)
+            continue;
+
+        new_name = g_strconcat(renamed, ".ndjson", NULL);
+        move.from = g_build_filename(where, name, NULL);
+        move.to = g_build_filename(where, new_name, NULL);
+        move.new_room = renamed;
+
+        if (is_there(move.to) && move_to(job, move.to) == NULL)
+            g_warning("rename %s: %s was kept: %s already exists",
+                      job->from, move.from, move.to);
+        else if (!rewrite_transcript(&move, job->from, job->to, &error))
+            g_warning("rename %s: %s was kept: %s", job->from, move.from,
+                      error->message);
+        else
+            g_unlink(move.from);
+
+        g_free(move.from);
+        g_free(move.to);
+    }
+}
+
+void
+clawt_daemon_renames_resume_files(ClawtDaemon *self)
+{
+    g_autofree gchar *path = NULL;
+    g_autoptr(GDir) dir = NULL;
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    const gchar *name;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    path = g_build_filename(self->state_dir, "renames", NULL);
+    dir = g_dir_open(path, 0, NULL);
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *id = NULL;
+
+        /* the temporary file of a write cut short */
+        if (!g_str_has_suffix(name, RECORD_SUFFIX))
+            continue;
+
+        id = g_strndup(name, strlen(name) - strlen(RECORD_SUFFIX));
+        if (clawt_is_valid_id(id))
+            g_ptr_array_add(ids, g_steal_pointer(&id));
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        const gchar *from = g_ptr_array_index(ids, i);
+        g_autofree gchar *record = record_path(self, from);
+        g_autoptr(GError) error = NULL;
+        RenameJob *job = record_read(self, from, &error);
+        gboolean has_old;
+        gboolean has_new;
+
+        if (job == NULL) {
+            g_warning("%s: %s; nothing was moved", record, error->message);
+            continue;
+        }
+
+        has_old = clawt_config_get_agent(self->config, job->from) != NULL;
+        has_new = clawt_config_get_agent(self->config, job->to) != NULL;
+
+        /* The file was edited since: whose the directories are is not ours
+         * to say. */
+        if (has_old == has_new) {
+            g_warning("%s: renaming %s to %s was cut short, and the "
+                      "configuration has %s of them now; nothing was moved. "
+                      "Delete the record once their files are as they "
+                      "should be", record, job->from, job->to,
+                      has_old ? "both" : "neither");
+            rename_job_release(job);
+            continue;
+        }
+
+        job->forward = has_new;
+        if (has_new) {
+            g_message("renaming %s to %s was cut short after it was saved: "
+                      "finishing it now", job->from, job->to);
+            resume_files(job);
+        } else {
+            g_message("renaming %s to %s was cut short: undoing it now",
+                      job->from, job->to);
+            resume_undo(job);
+        }
+
+        if (self->renames_unfinished == NULL)
+            self->renames_unfinished = g_ptr_array_new_with_free_func(
+                rename_job_release);
+        g_ptr_array_add(self->renames_unfinished, job);
+    }
+}
+
+/*
+ * Its container back under its name.  Which of the three podman steps was
+ * the last taken is podman's to say: with the container under its own name
+ * there is only the copy to remove, if it was made at all.
+ */
+static void
+resume_container(RenameJob *job)
+{
+    gboolean aside = FALSE;
+    gboolean there = FALSE;
+    g_autoptr(GError) error = NULL;
+
+    if (!container_exists(job, job->backup, &aside, &error) ||
+        !container_exists(job, job->container, &there, &error)) {
+        g_warning("rename %s: its container may still be called %s: %s. The "
+                  "next daemon start asks again", job->from, job->backup,
+                  error->message);
+        job->stuck = TRUE;
+        return;
+    }
+
+    if (aside && there) {
+        g_warning("rename %s: both %s and %s are there, so neither was "
+                  "renamed; the first has what the agent installed",
+                  job->from, job->backup, job->container);
+        return;
+    }
+
+    job->set_aside = aside;
+    if (aside) {
+        container_undo(job);
+    } else if (!there) {
+        /* The copy may be all there is of it. */
+        g_warning("rename %s: neither %s nor %s is there any more; what it "
+                  "had installed is in %s, if that was made", job->from,
+                  job->container, job->backup, job->snapshot);
+    } else {
+        const gchar *rmi[] = { "rmi", job->snapshot, NULL };
+        gint ignored = 0;
+
+        podman_call(job, rmi, RENAME_PODMAN_SECONDS, &ignored, NULL, NULL,
+                    NULL);
+    }
+}
+
+/* Nobody waits for an answer: what follows is only the record. */
+static void
+resume_container_done(RenameJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+
+    self->machines_down--;
+    clawt_daemon_machine_release(self, job->from);
+    record_forget(job);
+    clawt_daemon_start_the_waiting(self);
+}
+
+static void
+resume_container_run(gpointer data)
+{
+    stage_start(data, resume_container, resume_container_done);
+    rename_job_release(data);
+}
+
+static void
+resume_checkouts_done(RenameJob *job)
+{
+    record_forget(job);
+}
+
+void
+clawt_daemon_renames_resume_stores(ClawtDaemon *self)
+{
+    g_autoptr(GPtrArray) jobs = NULL;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    jobs = g_steal_pointer(&self->renames_unfinished);
+
+    for (i = 0; jobs != NULL && i < jobs->len; i++) {
+        RenameJob *job = g_ptr_array_index(jobs, i);
+        g_autoptr(GError) error = NULL;
+
+        if (!job->forward) {
+            if (job->container == NULL || job->backup == NULL ||
+                job->snapshot == NULL) {
+                record_forget(job);
+                continue;
+            }
+
+            /*
+             * The machine is held until podman has answered, on a thread:
+             * the agent started meanwhile would get a new container, made
+             * from the image, under the name this one is to have back.
+             */
+            self->machines_down++;
+            clawt_daemon_machine_queue(self, job->from, CLAWT_MACHINE_STOP,
+                                       resume_container_run,
+                                       g_atomic_rc_box_acquire(job));
+            continue;
+        }
+
+        rename_follow(job);
+
+        if (self->transcripts != NULL &&
+            !clawt_transcript_index_rename_agent(self->transcripts,
+                                                 job->from, job->to, &error))
+            g_warning("rename %s: recall keeps its conversations under the "
+                      "old id: %s", job->from, error->message);
+
+        if (job->checkouts != NULL)
+            stage_start(job, rename_checkouts, resume_checkouts_done);
+        else
+            record_forget(job);
+    }
+
+    /* Held back by clawt_daemon_handoff_setup() until they had the id. */
+    if (jobs != NULL)
+        clawt_daemon_handoff_pump(self);
 }
 
 /* ── The request ─────────────────────────────────────────────────── */

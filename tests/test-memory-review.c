@@ -739,10 +739,27 @@ test_the_tick_skips_an_unread_list(
 	settle(&fixture);
 	g_assert_cmpuint(ai_mock_provider_get_call_count(mock), ==, 1);
 
+	/*
+	 * A last pass in what is now next month: the clock was set back, and
+	 * the review does not wait until then (VENTURE #1024).
+	 */
+	{
+		g_autofree gchar *dir = g_build_filename(
+			fixture.daemon->state_dir, "memory-review", NULL);
+		g_autoptr(GPtrArray) none = g_ptr_array_new();
+
+		g_assert_true(clawt_memory_proposals_save(dir, "alpha", none,
+			g_get_real_time() / G_USEC_PER_SEC + 30 * 86400, NULL));
+		ai_mock_provider_push_text(mock, text);
+		clawt_daemon_memory_review_tick(fixture.daemon);
+		settle(&fixture);
+		g_assert_cmpuint(ai_mock_provider_get_call_count(mock), ==, 2);
+	}
+
 	/* alpha has an unanswered proposal; beta has no memories to review. */
 	clawt_daemon_memory_review_tick(fixture.daemon);
 	settle(&fixture);
-	g_assert_cmpuint(ai_mock_provider_get_call_count(mock), ==, 1);
+	g_assert_cmpuint(ai_mock_provider_get_call_count(mock), ==, 2);
 
 	fixture_teardown(&fixture);
 }

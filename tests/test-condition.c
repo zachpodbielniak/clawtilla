@@ -1254,6 +1254,24 @@ test_agent_and_task(void)
 		NULL, table, prior, now_us + 6 * G_TIME_SPAN_MINUTE, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "true");
 	json_node_unref(node);
+
+	/* The clock set back an hour: held from now on, not in an hour. */
+	{
+		gint64 back_us = now_us - G_TIME_SPAN_HOUR;
+		JsonObject *again;
+
+		node = eval_tree("kind: agent\nstate: idle\nminutes: 5\n",
+			NULL, table, prior, back_us, FALSE, &error);
+		g_assert_cmpstr(result_text(node), ==, "false");
+		again = prior_take(node);
+		json_node_unref(node);
+		node = eval_tree("kind: agent\nstate: idle\nminutes: 5\n",
+			NULL, table, again, back_us + 6 * G_TIME_SPAN_MINUTE, FALSE,
+			&error);
+		g_assert_cmpstr(result_text(node), ==, "true");
+		json_node_unref(node);
+		json_object_unref(again);
+	}
 	json_object_unref(prior);
 
 	node = eval_tree(
@@ -1907,6 +1925,55 @@ test_while_true_honours_the_cooldown(void)
 	json_node_unref(node);
 
 	fix_teardown(&fix);
+}
+
+/*
+ * Checked, and fired, while the clock was a month ahead: once it is right
+ * the condition is looked at on the next tick, by an interval and by a
+ * schedule, and its cooldown is not a month long.
+ */
+static void
+clock_set_back_check(
+	const gchar *when
+){
+	Fix fix;
+	gint64 start;
+	g_autofree gchar *yaml = g_strdup_printf(
+		"routines:\n"
+		"  - id: gate\n"
+		"    agent: researcher\n"
+		"    instructions: \"Still up.\"\n"
+		"    kind: conditional\n"
+		"%s"
+		"    fire: while_true\n"
+		"    cooldown: 1h\n"
+		"    error_limit: 0\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n"
+		"      expect_exit: 0\n", when);
+
+	fix_setup(&fix, yaml, FALSE);
+	fix.exit_code = 0;
+	start = fix.now_us;
+
+	fix.now_us = start + 30 * G_TIME_SPAN_DAY;
+	json_node_unref(fix_check(&fix, "gate"));
+	g_assert_cmpuint(fix.started->len, ==, 1);
+
+	/* With a clock of its own the runner looks on this thread. */
+	fix.now_us = start + G_TIME_SPAN_MINUTE;
+	clawt_routine_runner_tick(fix.runner);
+	g_assert_cmpuint(fix.started->len, ==, 2);
+
+	fix_teardown(&fix);
+}
+
+static void
+test_a_clock_set_back_is_checked_at_once(void)
+{
+	clock_set_back_check("    every: 6h\n");
+	clock_set_back_check("    schedule: custom\n    cron: \"* * * * *\"\n");
 }
 
 static void
@@ -2689,6 +2756,8 @@ main(
 	g_test_add_func("/condition/on-change", test_on_change_wakes_once_per_edge);
 	g_test_add_func("/condition/on-change-error",
 	                test_on_change_error_keeps_the_edge);
+	g_test_add_func("/condition/clock-set-back",
+	                test_a_clock_set_back_is_checked_at_once);
 	g_test_add_func("/condition/cooldown", test_while_true_honours_the_cooldown);
 	g_test_add_func("/condition/errors",
 	                test_errors_raise_an_incident_and_do_not_wake);

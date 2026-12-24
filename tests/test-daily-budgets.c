@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "clawt-test-util.h"
+#include "usage/clawt-usage-private.h"
 
 /* Persist real usage rows so reconstruction tests the production reader. */
 static void
@@ -103,6 +104,119 @@ test_daily(void)
 	g_clear_object(&agents);
 	g_clear_object(&rooms);
 	g_clear_object(&config);
+	clawt_test_remove_tree(dir);
+}
+
+/* The fleet of @names with a cap of 100, over @dir. */
+static ClawtMailboxRouter *
+fleet_of(const gchar *dir, const gchar *names, ClawtConfig **config)
+{
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n  state_dir: '%s'\ndefaults:\n  workspace_root: '%s/work'\n"
+		"orchestration:\n  daily_fleet_budget_micros: 100\nagents:\n%s",
+		dir, dir, names);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtAgentManager) agents = NULL;
+	g_autoptr(ClawtRoomManager) rooms = clawt_room_manager_new(NULL);
+
+	*config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	agents = clawt_agent_manager_new(*config);
+	return clawt_mailbox_router_new(agents, rooms, NULL);
+}
+
+#define TURN_AWAY(router, agent, now) G_STMT_START {                         \
+	g_autoptr(GError) refused = NULL;                                        \
+	g_assert_false(clawt_mailbox_router_check_daily_budget(router, agent,    \
+	                                                       now, &refused));  \
+	g_assert_error(refused, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);            \
+} G_STMT_END
+
+/*
+ * What an agent spent stays under the fleet's cap once the agent is gone
+ * (VENTURE #1023): with its files left, with them removed, and once each
+ * way, however often the removal is gone through.
+ */
+static void
+test_removed_agents_still_count(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-daily-gone-XXXXXX", NULL);
+	g_autofree gchar *alice = g_build_filename(dir, "agents", "alice", NULL);
+	g_autofree gchar *aside = g_strconcat(alice, ".2.discarded", NULL);
+	g_autofree gchar *kept_dir = g_build_filename(dir, "spent", NULL);
+	guint alices = 0;
+	guint i;
+	g_autofree gchar *archive = g_build_filename(alice, "sessions.reset-1",
+	                                             NULL);
+	g_autofree gchar *sessions = g_build_filename(alice, "sessions", NULL);
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(ClawtConfig) later = NULL;
+	g_autoptr(ClawtMailboxRouter) router = NULL;
+	g_autoptr(GPtrArray) none = g_ptr_array_new();
+	g_autoptr(GPtrArray) spent = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+	router = fleet_of(dir, "  - id: alice\n  - id: bob\n", &config);
+	add_cost(config, "alice", 30, now);
+	g_assert_cmpint(g_rename(sessions, archive), ==, 0);
+	add_cost(config, "alice", 40, now);
+	add_cost(config, "bob", 29, now);
+	g_assert_true(clawt_mailbox_router_check_daily_budget(router, "bob", now,
+	                                                      &error));
+
+	/* out of the fleet, its files left */
+	g_clear_object(&router);
+	router = fleet_of(dir, "  - id: bob\n", &later);
+	g_assert_true(clawt_mailbox_router_check_daily_budget(router, "bob", now,
+	                                                      &error));
+	add_cost(config, "bob", 1, now);
+	TURN_AWAY(router, "bob", now);
+
+	/* put aside by `agent forget`: still what it spent, under its id */
+	g_assert_cmpint(g_rename(alice, aside), ==, 0);
+	TURN_AWAY(router, "bob", now);
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 2);
+	for (i = 0; i < spent->len; i++)
+		alices += g_strcmp0(((ClawtUsageSpent *)g_ptr_array_index(spent,
+			i))->agent_id, "alice") == 0;
+	g_assert_cmpuint(alices, ==, 1);
+	g_clear_pointer(&spent, g_ptr_array_unref);
+
+	/* and not taken for a later alice's, kept when she was removed */
+	add_cost(config, "alice", 5, now + 60);
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	g_assert_true(clawt_remove_tree(alice, dir, &error));
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 3);
+	g_clear_pointer(&spent, g_ptr_array_unref);
+	g_assert_true(clawt_remove_tree(kept_dir, dir, &error));
+	g_assert_cmpint(g_rename(aside, alice), ==, 0);
+
+	/* its files kept, and not yet removed: once, not twice */
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 2);    /* that, and bob's files */
+	g_clear_pointer(&spent, g_ptr_array_unref);
+
+	/* a removal that got as far as one of the two, gone through again */
+	g_assert_true(clawt_remove_tree(sessions, dir, &error));
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	g_assert_true(clawt_remove_tree(alice, dir, &error));
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	g_assert_no_error(error);
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 2);
+	TURN_AWAY(router, "bob", now);
+
+	/* and tomorrow is another day */
+	g_assert_true(clawt_mailbox_router_check_daily_budget(
+		router, "bob", now + 24 * 60 * 60, &error));
+	g_assert_no_error(error);
+
+	g_clear_object(&router);
 	clawt_test_remove_tree(dir);
 }
 
@@ -247,6 +361,8 @@ main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/daily-budgets/persisted-limits", test_daily);
 	g_test_add_func("/daily-budgets/delivery", test_delivery);
+	g_test_add_func("/daily-budgets/removed-agents-still-count",
+	                test_removed_agents_still_count);
 	g_test_add_func("/daily-budgets/invalid-limits", test_invalid_limits);
 	g_test_add_func("/daily-budgets/unavailable-paths", test_unavailable_paths);
 	return g_test_run();

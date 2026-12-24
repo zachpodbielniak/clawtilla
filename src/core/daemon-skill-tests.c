@@ -456,7 +456,6 @@ clawt_daemon_skill_tests_sweep(ClawtDaemon *self)
 {
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *agents_root = NULL;
-	g_autofree gchar *stores_root = NULL;
 	g_autoptr(GDir) dir = NULL;
 	const gchar *entry;
 
@@ -472,13 +471,11 @@ clawt_daemon_skill_tests_sweep(ClawtDaemon *self)
 	 */
 	root = scratch_root(self);
 	agents_root = g_build_filename(self->state_dir, "agents", NULL);
-	stores_root = clawt_agent_store_root(self->state_dir);
 	dir = g_dir_open(root, 0, NULL);
 
 	while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL) {
 		g_autofree gchar *workspace = NULL;
 		g_autofree gchar *state = NULL;
-		g_autofree gchar *store = NULL;
 
 		/* a scratch agent of this daemon's own, still running a test */
 		if (!g_str_has_prefix(entry, SCRATCH_PREFIX) ||
@@ -488,10 +485,12 @@ clawt_daemon_skill_tests_sweep(ClawtDaemon *self)
 
 		workspace = g_build_filename(root, entry, NULL);
 		state = g_build_filename(agents_root, entry, NULL);
-		clawt_store_writer_remove_tree(workspace, root, NULL);
-		store = clawt_agent_store_dir(self->state_dir, entry);
-		clawt_store_writer_remove_tree(state, agents_root, NULL);
-		clawt_store_writer_remove_tree(store, stores_root, NULL);
+
+		/* As one that ended is removed: its store too, and what it
+		 * spent is kept. */
+		clawt_daemon_purge_two_dirs(self, entry, workspace, root,
+		                            "a skill test's workspace", state,
+		                            agents_root, "a skill test's state");
 	}
 }
 

@@ -698,6 +698,11 @@ test_a_wait_survives_a_restart(void)
 	g_assert_cmpint(read->next_check_at - read->last_check_at, ==,
 	                120 * SECOND);
 
+	/* A clock set back since: looked at now, not when it gets there. */
+	fixture.probes = 0;
+	clawt_wait_manager_tick(fixture.manager, now - 20 * HOUR);
+	g_assert_cmpuint(fixture.probes, ==, 2);
+
 	manager_teardown(&fixture);
 }
 

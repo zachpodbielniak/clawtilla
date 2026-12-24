@@ -47,7 +47,7 @@ clawtilla why FILE --cost           # priced total; an unpriced turn is left out
 | best-of auto pick | `orchestration.best_of_auto_pick` | false | bool | whether the reviewer's pick stands | off: the operator's `best-of-<group>` card decides |
 | best-of deadline | `orchestration.best_of_deadline_seconds` | 0 | seconds | how long the group waits | 0 waits; otherwise stragglers are cancelled and ranking starts |
 | best-of rank wait | `orchestration.best_of_rank_seconds` | 600 | seconds | how long ranking waits for the reviewer | below 1 is read as 600; then the operator's card is posted and the group moves to `awaiting-pick` |
-| daily fleet cap | `orchestration.daily_fleet_budget_micros` | 0 (off) | integer micro-USD (1000000 = $1) | configured fleet, since local midnight | router refuses to queue/lease new deliveries until midnight or a raised cap |
+| daily fleet cap | `orchestration.daily_fleet_budget_micros` | 0 (off) | integer micro-USD (1000000 = $1) | the fleet, agents since removed included, since local midnight | router refuses to queue/lease new deliveries until midnight or a raised cap |
 | daily agent cap | `orchestration.daily_agent_budget_micros`; per agent `daily_agent_budget_micros` (0 disables that agent's cap) | 0 (off) | integer micro-USD | one agent | same, for that agent; the fleet cap still applies |
 | project budget | `projects[].monthly_budget_usd` + `budget_warn_percent` (80) + `budget_hard_stop` (false) | 0 (no budget) | USD | tasks made this calendar month in the project | warn once a month (`budget` notification); with hard stop, NEW work in the project refused `LOOP_LIMIT` ([tasks-and-projects.md](tasks-and-projects.md)) |
 
@@ -59,7 +59,7 @@ Task budget facts:
 
 Daily cap facts:
 - Admission limits, not billing ceilings: no reservation for in-flight work, a running turn can overshoot, internal model/tool iterations are not interrupted. Checked when work is queued and again before leasing each pending delivery; queued work waits and drains after midnight or a raised cap. Transcript-only notes still work.
-- Uses persisted usage since local midnight (DST-aware), including `sessions.reset-*` archives, so resetting a conversation does not restore today's allowance. Restart does not reset it. Unreadable existing databases refuse admission; missing ones count as zero. Removed agents drop out of the fleet total.
+- Uses persisted usage since local midnight (DST-aware), including `sessions.reset-*` archives, so resetting a conversation does not restore today's allowance. Restart does not reset it. Unreadable existing databases refuse admission; missing ones count as zero. A removed agent, reaped helper or forgotten (`.discarded`) one stays in the fleet total, its project's month and its task (`<state_dir>/spent/<id>.<time>/`, figures only): removing one does not free any budget. `clawtilla cost` shows them as one `(removed)` line; `usage.summary` as `removed`.
 - First block per scope per day publishes `spending.limit-reached` (subject `fleet` or `agent:<id>`, `cost_micros`, `limit_micros`): an alerts-drawer notice in every client and a `budget` event for notify integrations. See `clawtilla event list`.
 - Do not add a second daily budget key: `daily_fleet_budget_micros` is the cap (AGENTS.md "Grep the schema for the concept").
 

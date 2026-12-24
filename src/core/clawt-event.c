@@ -373,6 +373,14 @@ clawt_alert_tier_for_event(ClawtEvent *event)
     if (g_strcmp0(kind, "daemon.drain_timeout") == 0)
         return CLAWT_ALERT_NOTICE;
 
+    /*
+     * Changes the disk will not take (VENTURE #1023).  An error: nothing
+     * looks wrong, and a restart before somebody frees the space loses
+     * them.  Their landing ends it, and is routine.
+     */
+    if (g_strcmp0(kind, "store.unsaved") == 0)
+        return CLAWT_ALERT_ERROR;
+
     /* Two agents out of rounds with each other: the same, for a pair. */
     if (g_strcmp0(kind, "crosstalk.pair_budget") == 0)
         return CLAWT_ALERT_NOTICE;

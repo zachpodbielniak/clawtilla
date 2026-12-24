@@ -143,6 +143,17 @@ void clawt_mailbox_router_note_spend(ClawtMailboxRouter *self,
                                      const gchar        *agent_id);
 
 /**
+ * clawt_mailbox_router_note_removed:
+ * @self: a #ClawtMailboxRouter
+ *
+ * Says the files of an agent no longer in the fleet have moved or gone, so
+ * what agents that are gone spent today is read again.  It counts towards
+ * the fleet's daily cap: a helper that was removed has still been paid
+ * for.
+ */
+void clawt_mailbox_router_note_removed(ClawtMailboxRouter *self);
+
+/**
  * clawt_mailbox_router_get_daily_spend:
  * @self: a #ClawtMailboxRouter
  * @agent_id: an agent
