@@ -87,6 +87,29 @@ typedef struct {
 	GSource  *wait_timer;     /* the bound on a held delivery's wait */
 } SessionDir;
 
+/*
+ * A record with every member its operations read.  One place makes them:
+ * a release of a directory this daemon had not seen made its own, left
+ * @daemon unset, and a delivery held during that release was then settled
+ * through a NULL.
+ */
+static SessionDir *
+session_dir_new(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *room_id,
+	const gchar *path
+){
+	SessionDir *dir = g_new0(SessionDir, 1);
+
+	dir->daemon = self;
+	dir->agent = g_strdup(agent_id);
+	dir->room = g_strdup(room_id);
+	dir->path = g_strdup(path);
+
+	return dir;
+}
+
 static void
 wait_timer_clear(
 	SessionDir *dir
@@ -416,11 +439,7 @@ session_dir_for_turn(
 	dir = g_hash_table_lookup(self->session_dirs, key);
 
 	if (dir == NULL) {
-		dir = g_new0(SessionDir, 1);
-		dir->daemon = self;
-		dir->agent = g_strdup(agent_id);
-		dir->room = g_strdup(room_id);
-		dir->path = g_strdup(path);
+		dir = session_dir_new(self, agent_id, room_id, path);
 		g_hash_table_insert(self->session_dirs, g_steal_pointer(&key), dir);
 		start_make(self, config, dir, TRUE);
 		return wait_for(self, dir, out_pending);
@@ -671,10 +690,7 @@ clawt_daemon_session_dir_release(
 	}
 
 	if (dir == NULL) {
-		dir = g_new0(SessionDir, 1);
-		dir->agent = g_strdup(agent_id);
-		dir->room = g_strdup(room_id);
-		dir->path = g_steal_pointer(&path);
+		dir = session_dir_new(self, agent_id, room_id, path);
 		g_hash_table_insert(self->session_dirs, g_steal_pointer(&key), dir);
 		start_release(self, config, dir);
 		return;
