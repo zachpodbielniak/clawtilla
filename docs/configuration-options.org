@@ -5602,9 +5602,9 @@ policy.rules as view:ENDPOINT.TOOL with the desktop_input class.
 - Since :: 0.93.0
 
 The longest a client may turn remote view on for at once, in minutes.
-A longer request is shortened to this. A client renews its lease
-while the eye stays on, so this bounds how long an offer survives a
-client that stopped renewing without closing.
+A longer request, or a renewal (view.renew), is shortened to this.
+clawtilla's own clients do not renew: the eye goes off when the time
+is up, and turning it on again starts a new lease.
 
 *** =remote_view.call_timeout_seconds=
 

@@ -558,7 +558,7 @@ see security.md).
 | `remote_view` | section |  |  | Remote view: the eye beside a client's message box, which lets the agent in that one conversation see the operator's own screen -- and, with Drive switched on, act on it -- for as long as it stays on. |
 | `remote_view.enabled` | boolean | `true` |  | Whether any client may turn remote view on. |
 | `remote_view.allow_drive` | boolean | `true` |  | Whether a client may let an agent drive: type, click, launch apps or run code on the operator's machine. |
-| `remote_view.max_lease_minutes` | integer | `60` |  | The longest a client may turn remote view on for at once, in minutes. A longer request is shortened to this. |
+| `remote_view.max_lease_minutes` | integer | `60` |  | The longest a client may turn remote view on for at once, in minutes. A longer request, or a renewal (view.renew), is shortened to this. clawtilla's own clients do not renew: the eye goes off when the time is up, and turning it on again starts a new lease. |
 | `remote_view.call_timeout_seconds` | integer | `30` |  | How long the operator's client has to answer one remote-view call before the agent is told it did not. |
 
 ## `federation` ([config/federation.md](config/federation.md))
