@@ -5521,6 +5521,19 @@ purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
                                       g_ptr_array_index(gone, i));
     }
 
+    /* The named sessions' own rows too, or a new agent lists them. */
+    if (purge->transcripts && self->sessions != NULL) {
+        g_autoptr(GPtrArray) rows = clawt_session_store_list(
+            self->sessions, purge->agent_id, TRUE);
+        guint i;
+
+        for (i = 0; rows != NULL && i < rows->len; i++) {
+            ClawtSessionRow *row = g_ptr_array_index(rows, i);
+
+            clawt_session_store_remove(self->sessions, row->agent, row->sid);
+        }
+    }
+
     if (purge->transcripts && purge->index == NULL &&
         self->transcripts != NULL)
         purge->index = g_object_ref(self->transcripts);

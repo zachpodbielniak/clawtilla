@@ -1778,8 +1778,8 @@ because they are configured apart and can be anywhere:
   the rendered ~config.yaml~, the sessions and the usage history
 - its *conversations* -- every direct room it is either side of, its named
   sessions and inboxes, and what it said with other fleets' agents -- from
-  the transcripts on disk, from the running daemon, and from what
-  ~clawtilla_recall~ searches.  A new agent of the same id starts with none
+  the transcripts on disk, from the running daemon, from its list of named
+  sessions, and from what ~clawtilla_recall~ searches.  A new agent of the same id starts with none
   of them.  A group room it was a member of is everybody's and stays
 
 Removing an agent from the fleet is reversible; deleting what it wrote
