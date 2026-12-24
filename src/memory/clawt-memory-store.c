@@ -544,6 +544,22 @@ store_add(ClawtMemoryStore *self, ClawtMemory *memory,
     return g_strdup(id);
 }
 
+/*
+ * Every row of @stmt into @out.  %FALSE when sqlite stopped for anything
+ * but the end: a damaged page ends the rows early, and what was read is
+ * then not the answer.
+ */
+static gboolean
+collect_rows(sqlite3_stmt *stmt, GPtrArray *out)
+{
+    gint rc;
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        g_ptr_array_add(out, memory_from_row(stmt));
+
+    return rc == SQLITE_DONE;
+}
+
 static GPtrArray *
 store_search(ClawtMemoryStore *self, const gchar *query,
                           const gchar *category, guint limit,
@@ -635,8 +651,8 @@ store_search(ClawtMemoryStore *self, const gchar *query,
 
     sqlite3_bind_int(stmt, bind, (gint)limit);
 
-    while (sqlite3_step(stmt) == SQLITE_ROW)
-        g_ptr_array_add(out, memory_from_row(stmt));
+    if (!collect_rows(stmt, out))
+        fail(self, error, "could not read the memories");
 
     sqlite3_finalize(stmt);
     mark_accessed(self, out);
@@ -682,8 +698,8 @@ store_list(ClawtMemoryStore *self, const gchar *category,
 
     sqlite3_bind_int(stmt, bind, (gint)limit);
 
-    while (sqlite3_step(stmt) == SQLITE_ROW)
-        g_ptr_array_add(out, memory_from_row(stmt));
+    if (!collect_rows(stmt, out))
+        fail(self, error, "could not read the memories");
 
     sqlite3_finalize(stmt);
 

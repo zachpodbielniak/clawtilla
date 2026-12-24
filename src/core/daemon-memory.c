@@ -416,25 +416,31 @@ list_run(gpointer data, gboolean *changed, GError **error)
     g_autoptr(JsonBuilder) builder = json_builder_new();
     g_autoptr(GPtrArray) memories = NULL;
     gboolean searching = ask->query != NULL && *ask->query != '\0';
+    GError *problem = NULL;
     guint i;
 
     (void)changed;
-    (void)error;
 
     if (ask->scopes == NULL)
         memories = searching
             ? clawt_memory_store_search(ask->own, ask->query, ask->category,
-                                        ask->limit, NULL)
+                                        ask->limit, &problem)
             : clawt_memory_store_list(ask->own, ask->category,
-                                      ask->pinned_only, ask->limit, NULL);
+                                      ask->pinned_only, ask->limit, &problem);
     else
         memories = searching
             ? clawt_memory_scopes_search(ask->scopes, ask->own, ask->team,
                                          ask->query, ask->category,
-                                         ask->limit, NULL)
+                                         ask->limit, &problem)
             : clawt_memory_scopes_list(ask->scopes, ask->own, ask->team,
                                        ask->category, ask->pinned_only,
-                                       ask->limit, NULL);
+                                       ask->limit, &problem);
+
+    /* A store that cannot be read is not an empty one (VENTURE #1002). */
+    if (problem != NULL) {
+        g_propagate_error(error, problem);
+        return NULL;
+    }
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "total");
@@ -702,10 +708,10 @@ journal_run(gpointer data, gboolean *changed, GError **error)
     g_autoptr(JsonBuilder) builder = json_builder_new();
     g_autoptr(GPtrArray) all = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_memory_journal_entry_free);
+    g_autoptr(GError) failure = NULL;
     guint i;
 
     (void)changed;
-    (void)error;
 
     for (i = 0; i < ask->stores->len; i++) {
         ClawtMemoryStore *store = g_ptr_array_index(ask->stores, i);
@@ -719,7 +725,7 @@ journal_run(gpointer data, gboolean *changed, GError **error)
         rows = clawt_memory_store_journal(store,
             (clawt_memory_scope_nth(nth) == CLAWT_MEMORY_SCOPE_AGENT)
                 ? NULL : ask->agent_id,
-            ask->limit, NULL);
+            ask->limit, failure == NULL ? &failure : NULL);
 
         for (j = 0; rows != NULL && j < rows->len; j++) {
             ClawtMemoryJournalEntry *entry = g_ptr_array_index(rows, j);
@@ -731,6 +737,15 @@ journal_run(gpointer data, gboolean *changed, GError **error)
 
     /* Newest first across the three, then cut to the limit. */
     g_ptr_array_sort(all, journal_newest_first);
+
+    /* As a listing: empty because it could not be read is not empty. */
+    if (failure != NULL && all->len == 0) {
+        g_propagate_error(error, g_steal_pointer(&failure));
+        return NULL;
+    }
+    if (failure != NULL)
+        g_warning("agent %s: a memory journal could not be read: %s",
+                  ask->agent_id, failure->message);
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
