@@ -200,6 +200,25 @@ test_priorities_map_onto_each_backend(void)
     g_assert_cmpuint(clawt_notify_priority_for_desktop("urgent"), ==, 2);
 }
 
+/*
+ * A homeserver drops a message whose transaction id it has seen, and
+ * says it was sent: an agent that stops twice for one reason must still
+ * be heard twice.
+ */
+static void
+test_two_matrix_messages_are_two(void)
+{
+    g_autofree gchar *first = clawt_notify_matrix_send_url(
+        "https://hs.example", "!r/1:hs.example");
+    g_autofree gchar *second = clawt_notify_matrix_send_url(
+        "https://hs.example", "!r/1:hs.example");
+
+    g_assert_true(g_str_has_prefix(first,
+        "https://hs.example/_matrix/client/v3/rooms/%21r%2F1%3Ahs.example/"
+        "send/m.room.message/clawt-"));
+    g_assert_cmpstr(first, !=, second);
+}
+
 /* ── The line a lock screen shows ────────────────────────────────── */
 
 static void
@@ -698,6 +717,8 @@ main(int argc, char *argv[])
                     test_the_flags_parser_is_the_flags_parser);
     g_test_add_func("/notify/priorities",
                     test_priorities_map_onto_each_backend);
+    g_test_add_func("/notify/matrix-messages-are-distinct",
+                    test_two_matrix_messages_are_two);
     g_test_add_func("/notify/summary", test_a_summary_is_one_line);
     g_test_add_func("/notify/summary-code", test_code_fences_go_first);
     g_test_add_func("/notify/summary-long",
