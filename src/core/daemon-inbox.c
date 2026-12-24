@@ -421,6 +421,37 @@ schedule_retry(
 }
 
 /*
+ * Says why an account that never ran is not there, once per reason: it
+ * is tried again every minute, and a file nobody has made yet would
+ * otherwise be a line in the log for each.
+ */
+static void
+warn_not_watched(
+	ClawtDaemon *self,
+	const gchar *key,
+	const gchar *agent_id,
+	const gchar *label,
+	const gchar *why,
+	gboolean     retried
+){
+	GHashTable *said = g_object_get_data(G_OBJECT(self), "clawt-inbox-said");
+
+	if (said == NULL) {
+		said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+		g_object_set_data_full(G_OBJECT(self), "clawt-inbox-said", said,
+		                       (GDestroyNotify)g_hash_table_unref);
+	}
+
+	if (retried && g_strcmp0(g_hash_table_lookup(said, key), why) == 0)
+		return;
+
+	g_hash_table_replace(said, g_strdup(key), g_strdup(why));
+	g_warning("inbox: %s/%s: %s%s", agent_id, label, why,
+	          retried ? "; it is not watched, and is tried again every minute"
+	                  : "");
+}
+
+/*
  * Installs an account whose credential has been resolved, or keeps the
  * one that is running when it could not be.
  *
@@ -428,8 +459,12 @@ schedule_retry(
  * changed one setting while a `command:` secret timed out once took the
  * running account, its stream and its schedule away until the next
  * reload (VENTURE #907 item 4).  The account that works is kept, on its
- * previous settings, and the build is tried again.  An account that has
- * never run is still not watched at all.
+ * previous settings, and the build is tried again.
+ *
+ * An account that has never run is not watched, and is tried again too
+ * when it was the credential that failed: a password manager still
+ * locked when the daemon started left the inbox off until somebody
+ * reloaded.  A setting that is wrong waits for the reload that fixes it.
  */
 static void
 finish_account(
@@ -465,7 +500,10 @@ finish_account(
 			schedule_retry(self);
 			return;
 		}
-		g_warning("inbox: %s/%s: %s", agent_id, label, error->message);
+		warn_not_watched(self, key, agent_id, label, error->message,
+		                 resolve_error != NULL);
+		if (resolve_error != NULL)
+			schedule_retry(self);
 		/* never ran: a broken account is not watched with stale settings */
 		g_hash_table_remove(self->inbox_prints, key);
 		return;
@@ -503,6 +541,11 @@ finish_account(
 
 	clawt_inbox_service_set_account(self->inbox_service, &config, backend);
 	g_hash_table_replace(self->inbox_prints, g_strdup(key), g_strdup(print));
+
+	/* it runs: the same failure later is news again */
+	if (g_object_get_data(G_OBJECT(self), "clawt-inbox-said") != NULL)
+		g_hash_table_remove(g_object_get_data(G_OBJECT(self),
+		                                      "clawt-inbox-said"), key);
 }
 
 typedef struct {

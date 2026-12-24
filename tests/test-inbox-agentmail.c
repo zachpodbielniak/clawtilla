@@ -1129,6 +1129,46 @@ test_a_failed_rebuild_keeps_the_running_account(
 	teardown(&fixture);
 }
 
+/*
+ * A credential that fails the first time is tried again: a password
+ * manager still locked at daemon start left the inbox off until somebody
+ * reloaded, while an account already running was retried every minute.
+ */
+static void
+test_a_first_failure_is_tried_again(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX", NULL);
+	g_autofree gchar *unlocked = g_build_filename(dir, "unlocked", NULL);
+	g_autofree gchar *token = g_strdup_printf(
+		"    token: {command: \"cat %s\"}\n", unlocked);
+	GLogLevelFlags fatal;
+	GSource *retry;
+
+	token_yaml = token;
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	setup(&fixture, "");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+	wait_for_resolutions(&fixture);
+	g_log_set_always_fatal(fatal);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 0);
+
+	/* unlocked now; the minute is not waited for */
+	g_assert_true(g_file_set_contents(unlocked, KEY, -1, NULL));
+	retry = g_object_get_data(G_OBJECT(fixture.daemon), "clawt-inbox-retry");
+	g_assert_nonnull(retry);
+	g_source_set_ready_time(retry, 0);
+	while (g_object_get_data(G_OBJECT(fixture.daemon),
+	                         "clawt-inbox-retry") != NULL)
+		g_main_context_iteration(fixture.context, TRUE);
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
+
+	teardown(&fixture);
+	clawt_test_remove_tree(dir);
+}
+
 #define MAIL_ROUTINES \
 	"    wake: delayed\n    wake_delay_minutes: 60\n" \
 	"routines:\n" \
@@ -1254,6 +1294,8 @@ main(
 	                test_a_command_credential_does_not_hold_the_loop);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
+	g_test_add_func("/inbox-agentmail/first-failure-is-tried-again",
+	                test_a_first_failure_is_tried_again);
 	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
 	                test_mail_is_claimed_by_the_wake);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
