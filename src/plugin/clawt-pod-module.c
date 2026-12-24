@@ -335,7 +335,37 @@ struct _ClawtPodModule {
 
     GStrv               agents;       /* NULL means all of them */
     gboolean            running;
+
+    GMainContext       *context;      /* owned; NULL when started without one */
+    GQueue              waiting;      /* PendingEvent*, oldest first */
+    GSource            *delivery;     /* owned while events wait */
 };
+
+/* An event a pod has yet to be given. */
+typedef struct {
+    const gchar *name;      /* from events[], never freed */
+    GVariant    *payload;   /* owned */
+} PendingEvent;
+
+static void
+pending_event_free(gpointer data)
+{
+    PendingEvent *pending = data;
+
+    g_variant_unref(pending->payload);
+    g_free(pending);
+}
+
+static void
+forget_waiting(ClawtPodModule *self)
+{
+    g_queue_clear_full(&self->waiting, pending_event_free);
+
+    if (self->delivery != NULL) {
+        g_source_destroy(self->delivery);
+        g_clear_pointer(&self->delivery, g_source_unref);
+    }
+}
 
 static void event_source_iface_init(PodEventSourceInterface *iface);
 static void event_handler_iface_init(PodEventHandlerInterface *iface);
@@ -403,6 +433,71 @@ event_agent(ClawtEvent *event)
         return clawt_event_get_detail(event, "from");
 
     return clawt_event_get_detail(event, "agent");
+}
+
+/*
+ * One event, from the loop.
+ *
+ * One per dispatch and not the queue in one go: an action publishes
+ * events of its own, and a pod that answers one with another would hold
+ * the loop for ever.
+ */
+static gboolean
+deliver_one(gpointer data)
+{
+    ClawtPodModule *self = data;
+    PendingEvent *pending = g_queue_pop_head(&self->waiting);
+
+    if (pending != NULL) {
+        g_signal_emit_by_name(self, "event-fired", pending->name,
+                              pending->payload);
+        pending_event_free(pending);
+    }
+
+    if (!g_queue_is_empty(&self->waiting))
+        return G_SOURCE_CONTINUE;
+
+    /* Stopped while the pod was acting: the source is gone already. */
+    if (self->delivery == g_main_current_source())
+        g_clear_pointer(&self->delivery, g_source_unref);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Gives @payload to the pod's bindings, from the loop rather than from
+ * inside the publish.
+ *
+ * A pod's handler can act on the fleet, and another module's handler
+ * runs under a nested loop until it answers.  Emitted from
+ * clawt_event_bus_publish() both happened in the middle of whatever had
+ * published the event: an agent restarted by a pod while its own state
+ * change was still being made, and unrelated requests served before that
+ * change was finished (#999).
+ */
+static void
+fire(ClawtPodModule *self, const gchar *name, GVariant *payload)
+{
+    PendingEvent *pending;
+
+    if (self->context == NULL) {
+        g_signal_emit_by_name(self, "event-fired", name, payload);
+        return;
+    }
+
+    pending = g_new0(PendingEvent, 1);
+    pending->name = name;
+    pending->payload = g_variant_ref(payload);
+    g_queue_push_tail(&self->waiting, pending);
+
+    if (self->delivery != NULL)
+        return;
+
+    self->delivery = g_idle_source_new();
+    g_source_set_priority(self->delivery, G_PRIORITY_DEFAULT);
+    g_source_set_callback(self->delivery, deliver_one, g_object_ref(self),
+                          g_object_unref);
+    g_source_attach(self->delivery, self->context);
 }
 
 static void
@@ -525,7 +620,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         g_autoptr(GVariant) payload =
             g_variant_ref_sink(g_variant_builder_end(builder));
 
-        g_signal_emit_by_name(self, "event-fired", kind, payload);
+        fire(self, kind, payload);
     }
 }
 
@@ -537,8 +632,6 @@ clawt_pod_source_start(PodEventSource *source, GMainContext *context,
 {
     ClawtPodModule *self = CLAWT_POD_MODULE(source);
 
-    (void)context;
-
     if (self->bus == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
                             "this Clawtilla module has no daemon behind it");
@@ -548,6 +641,14 @@ clawt_pod_source_start(PodEventSource *source, GMainContext *context,
     if (self->bus_handler == 0)
         self->bus_handler = g_signal_connect(self->bus, "event",
                                              G_CALLBACK(on_bus_event), self);
+
+    if (context != self->context) {
+        forget_waiting(self);
+        g_clear_pointer(&self->context, g_main_context_unref);
+
+        if (context != NULL)
+            self->context = g_main_context_ref(context);
+    }
 
     self->running = TRUE;
 
@@ -560,6 +661,7 @@ clawt_pod_source_stop(PodEventSource *source)
     ClawtPodModule *self = CLAWT_POD_MODULE(source);
 
     self->running = FALSE;
+    forget_waiting(self);
 }
 
 static PodEventKind
@@ -808,6 +910,46 @@ clawt_pod_handle_event(PodEventHandler *handler, const gchar *event_name,
     return TRUE;
 }
 
+/*
+ * Carries the action out here, on the engine's context, and answers
+ * before returning.
+ *
+ * Without this podomation wraps handle_event() in a worker thread
+ * whenever `handler_timeout_seconds` is set, and its default is 30 -- so
+ * every action a pod took changed the daemon's agents, tasks and rooms
+ * from a second thread while the loop was using them (#999).  The other
+ * modules a pod can name keep that worker, and the timeout, because what
+ * they do is wait on something outside.
+ *
+ * @callback is called directly: g_task_return would leave the answer to
+ * a later iteration, and podomation runs a nested loop until it has one.
+ */
+static void
+clawt_pod_handle_event_async(PodEventHandler *handler,
+                             const gchar *event_name, GVariant *event_data,
+                             GVariant *params, GCancellable *cancellable,
+                             GAsyncReadyCallback callback, gpointer user_data)
+{
+    g_autoptr(GTask) task = g_task_new(handler, cancellable, NULL, NULL);
+    GVariant *result = NULL;
+
+    g_task_set_source_tag(task, clawt_pod_handle_event_async);
+    g_task_set_check_cancellable(task, FALSE);
+
+    if (clawt_pod_handle_event(handler, event_name, event_data, params,
+                               &result))
+        g_task_return_pointer(task,
+                              result != NULL ? g_variant_ref_sink(result)
+                                             : NULL,
+                              (GDestroyNotify)g_variant_unref);
+    else
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                "%s did not work", event_name);
+
+    if (callback != NULL)
+        callback(G_OBJECT(handler), G_ASYNC_RESULT(task), user_data);
+}
+
 static const gchar *const *
 clawt_pod_get_supported_handlers(PodEventHandler *handler)
 {
@@ -877,6 +1019,7 @@ static void
 event_handler_iface_init(PodEventHandlerInterface *iface)
 {
     iface->handle_event = clawt_pod_handle_event;
+    iface->handle_event_async = clawt_pod_handle_event_async;
     iface->get_supported_handlers = clawt_pod_get_supported_handlers;
     iface->get_handler_params = clawt_pod_get_handler_params;
     iface->get_handler_return_fields = clawt_pod_get_handler_return_fields;
@@ -907,6 +1050,7 @@ clawt_pod_module_deactivate(PodModule *module)
     ClawtPodModule *self = CLAWT_POD_MODULE(module);
 
     self->running = FALSE;
+    forget_waiting(self);
 }
 
 static const gchar *
@@ -1089,6 +1233,8 @@ clawt_pod_module_finalize(GObject *object)
     if (self->bus != NULL && self->bus_handler != 0)
         g_signal_handler_disconnect(self->bus, self->bus_handler);
 
+    forget_waiting(self);
+    g_clear_pointer(&self->context, g_main_context_unref);
     g_clear_object(&self->bus);
     g_clear_pointer(&self->agents, g_strfreev);
 
@@ -1116,7 +1262,7 @@ clawt_pod_module_class_init(ClawtPodModuleClass *klass)
 static void
 clawt_pod_module_init(ClawtPodModule *self)
 {
-    (void)self;
+    g_queue_init(&self->waiting);
 }
 
 ClawtPodModule *

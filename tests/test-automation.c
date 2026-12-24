@@ -289,6 +289,83 @@ test_a_missing_directory_is_not_a_problem(void)
     fixture_teardown(&fixture);
 }
 
+/* What a pod did, and where from. */
+typedef struct {
+    GThread *thread;
+    guint    calls;
+    gboolean publishing;
+    gboolean during;     /* an action ran inside the publish */
+} Acted;
+
+static gboolean
+note_action(const gchar *action, GHashTable *params,
+            GHashTable **out_result, gpointer user_data, GError **error)
+{
+    Acted *acted = user_data;
+
+    (void)action;
+    (void)params;
+    (void)error;
+
+    acted->thread = g_thread_self();
+    acted->during = acted->during || acted->publishing;
+    acted->calls++;
+    *out_result = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        g_free);
+    return TRUE;
+}
+
+/*
+ * A pod's action changes the fleet, so it runs on the daemon's loop and
+ * never inside the publish that set it off.  podomation puts a handler
+ * on a thread of its own when it has a timeout, which is its default,
+ * and emits an event where it was fired (#999).
+ */
+static void
+test_a_pod_acts_on_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(ClawtAutomation) automation = NULL;
+    g_autoptr(GError) error = NULL;
+    Acted acted = { NULL, 0, FALSE, FALSE };
+    gint64 deadline;
+    guint i;
+
+    g_main_context_push_thread_default(context);
+    fixture_setup(&fixture);
+    write_pod(&fixture, "watcher.pod", GOOD_POD);
+    automation = clawt_automation_new(fixture.bus, NULL, note_action, &acted);
+    g_assert_true(clawt_automation_load(automation, fixture.pods, &error));
+    g_assert_no_error(error);
+
+    for (i = 0; i < 2; i++) {
+        g_autoptr(ClawtEvent) event = clawt_event_new("agent.state",
+                                                      "researcher");
+
+        clawt_event_set_detail(event, "state", "idle");
+        acted.publishing = TRUE;
+        clawt_event_bus_publish(fixture.bus, event);
+        acted.publishing = FALSE;
+    }
+
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (acted.calls < 2 && g_get_monotonic_time() < deadline)
+        if (!g_main_context_iteration(context, FALSE))
+            g_usleep(1000);
+
+    g_assert_cmpuint(acted.calls, ==, 2);
+    g_assert_true(acted.thread == g_thread_self());
+    g_assert_false(acted.during);
+
+    clawt_automation_stop(automation);
+    g_clear_object(&automation);
+    fixture_teardown(&fixture);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_pop_thread_default(context);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -298,6 +375,8 @@ main(int argc, char *argv[])
                     test_a_pod_that_does_not_parse_is_a_problem_naming_the_file);
     g_test_add_func("/automation/good-pod-is-not-a-problem",
                     test_a_pod_that_parses_is_not_a_problem);
+    g_test_add_func("/automation/acts-on-the-loop",
+                    test_a_pod_acts_on_the_loop);
     g_test_add_func("/automation/second-load-refused",
                     test_a_second_load_is_refused_and_keeps_the_first_report);
     g_test_add_func("/automation/missing-directory",
