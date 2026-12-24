@@ -457,7 +457,7 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
 }
 
 static HtmxElement *
-decisions_body(ClawtWebApp *app, gboolean all)
+decisions_body(ClawtWebApp *app, gboolean all, const gchar *before)
 {
     g_autoptr(HtmxDiv) view = htmx_div_new();
     g_autoptr(JsonNode) reply = NULL;
@@ -471,6 +471,8 @@ decisions_body(ClawtWebApp *app, gboolean all)
         ClawtWebPayload *query = clawt_web_payload_new();
 
         clawt_web_payload_set_bool(query, "open", !all);
+        if (before != NULL && *before != '\0')
+            clawt_web_payload_set(query, "before", before);
         reply = clawt_web_app_call(app, "decision.list",
                                    clawt_web_payload_take(query));
     }
@@ -548,6 +550,21 @@ decisions_body(ClawtWebApp *app, gboolean all)
         clawt_web_add(view, decision_row(app, decision, now, proposal));
     }
 
+    /* The settled ones come a page at a time. */
+    {
+        const gchar *next = clawt_web_member(payload, "next", NULL);
+
+        if (next != NULL) {
+            g_autofree gchar *cursor = g_uri_escape_string(next, NULL, FALSE);
+            g_autofree gchar *href = g_strconcat(
+                "/decisions?all=1&before=", cursor, NULL);
+            HtmxA *older = htmx_a_new_with_href(href);
+
+            htmx_node_set_text_content(HTMX_NODE(older), "Older ones");
+            clawt_web_add(view, older);
+        }
+    }
+
     return HTMX_ELEMENT(g_steal_pointer(&view));
 }
 
@@ -563,7 +580,7 @@ clawt_web_decisions_body(ClawtWebApp *app, const gchar *agent_id)
 {
     (void)agent_id;
 
-    return decisions_body(app, FALSE);
+    return decisions_body(app, FALSE, NULL);
 }
 
 static HtmxResponse *
@@ -571,12 +588,13 @@ on_decisions(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     const gchar *all = htmx_request_get_query_param(request, "all");
+    const gchar *before = htmx_request_get_query_param(request, "before");
     g_autofree gchar *html = NULL;
     g_autoptr(HtmxElement) body = NULL;
 
     (void)params;
 
-    body = decisions_body(app, all != NULL && *all != '\0');
+    body = decisions_body(app, all != NULL && *all != '\0', before);
     html = clawt_web_page(app, NULL, CLAWT_PAGE_DECISIONS, body,
                           request);
 
@@ -629,9 +647,9 @@ on_answer(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 /*
- * The decision as the daemon now has it, found in its room's list -- or
- * in the whole inbox when the room is not known -- for redrawing a card
- * after a press the daemon refused.
+ * The decision as the daemon now has it, asked for by id, for redrawing a
+ * card after a press the daemon refused.  Still looked for in the answer:
+ * an older daemon ignores the id and sends the whole inbox.
  */
 static JsonNode *
 current_decision(ClawtWebApp *app, const gchar *id, JsonObject **found)
@@ -643,6 +661,7 @@ current_decision(ClawtWebApp *app, const gchar *id, JsonObject **found)
 
     *found = NULL;
     clawt_web_payload_set_bool(query, "open", FALSE);
+    clawt_web_payload_set(query, "decision", id);
     reply = clawt_web_app_call(app, "decision.list",
                                clawt_web_payload_take(query));
     items = clawt_web_member_array(clawt_web_root(reply), "decisions");

@@ -1962,6 +1962,9 @@ that have not finished and those that finished in the last day; the
 rest are in the history (task.list with history: true, or
 `clawtilla task list --history`). 0 keeps every task.
 
+A decision the operator has settled is kept as long as a task is, and
+is then removed too; one still open never is.
+
 *** =orchestration.task_amend_minutes=
 
 - Type :: integer

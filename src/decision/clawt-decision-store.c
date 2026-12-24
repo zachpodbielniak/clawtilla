@@ -411,12 +411,16 @@ clawt_decision_store_list_room(ClawtDecisionStore *self, const gchar *room)
      * than vanishing out of the middle of the transcript.
      */
     if (sqlite3_prepare_v2(self->db,
-                           SELECT_COLUMNS " WHERE room = ?"
+                           SELECT_COLUMNS " WHERE room = ?1 AND (state = 0"
+                           " OR id IN (SELECT id FROM decisions"
+                           "  WHERE room = ?1 AND state <> 0"
+                           "  ORDER BY created_at DESC, id DESC LIMIT ?2))"
                            " ORDER BY created_at ASC, id ASC",
                            -1, &stmt, NULL) != SQLITE_OK)
         return out;
 
     sqlite3_bind_text(stmt, 1, room, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, CLAWT_DECISION_PAGE);
 
     while (sqlite3_step(stmt) == SQLITE_ROW)
         g_ptr_array_add(out, decision_from_row(stmt));
@@ -424,6 +428,78 @@ clawt_decision_store_list_room(ClawtDecisionStore *self, const gchar *room)
     sqlite3_finalize(stmt);
 
     return out;
+}
+
+GPtrArray *
+clawt_decision_store_list_settled(ClawtDecisionStore *self,
+                                  guint               limit,
+                                  gint64              before,
+                                  const gchar        *before_id)
+{
+    GPtrArray *out;
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), NULL);
+
+    out = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_decision_free);
+
+    if (sqlite3_prepare_v2(self->db,
+                           SELECT_COLUMNS " WHERE state <> 0"
+                           " AND (?1 = 0 OR created_at < ?1"
+                           "  OR (created_at = ?1 AND id < ?2))"
+                           " ORDER BY created_at DESC, id DESC LIMIT ?3",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return out;
+
+    /* A NULL id compares as neither, which leaves a bare time exclusive. */
+    sqlite3_bind_int64(stmt, 1, before);
+    sqlite3_bind_text(stmt, 2, before_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, limit > 0 ? limit : CLAWT_DECISION_PAGE);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+        g_ptr_array_add(out, decision_from_row(stmt));
+
+    sqlite3_finalize(stmt);
+
+    return out;
+}
+
+/* How many rows one prune deletes at most; see the header. */
+#define PRUNE_AT_ONCE 2000
+
+guint
+clawt_decision_store_prune(ClawtDecisionStore *self, gint64 before)
+{
+    sqlite3_stmt *stmt = NULL;
+    guint removed = 0;
+
+    g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), 0);
+
+    /* A dismissed one has no answered_at: it counts from when it was asked. */
+    if (sqlite3_prepare_v2(self->db,
+                           "DELETE FROM decisions WHERE id IN"
+                           " (SELECT id FROM decisions WHERE state <> 0"
+                           "  AND max(created_at, answered_at) < ?1"
+                           "  LIMIT ?2)",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("decisions: could not prune old ones: %s",
+                  sqlite3_errmsg(self->db));
+        return 0;
+    }
+
+    sqlite3_bind_int64(stmt, 1, before);
+    sqlite3_bind_int(stmt, 2, PRUNE_AT_ONCE);
+
+    if (sqlite3_step(stmt) == SQLITE_DONE)
+        removed = (guint)sqlite3_changes(self->db);
+    else
+        g_warning("decisions: could not prune old ones: %s",
+                  sqlite3_errmsg(self->db));
+
+    sqlite3_finalize(stmt);
+
+    return removed;
 }
 
 ClawtDecision *

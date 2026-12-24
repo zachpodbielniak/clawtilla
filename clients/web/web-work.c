@@ -649,11 +649,8 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
      */
     if (reply != NULL) {
         JsonObject *root = clawt_web_root(reply);
-        g_autofree gchar *since = clawt_task_list_caption(
-            clawt_web_member_int(root, "since", 0),
-            clawt_web_member_bool(root, "kept", FALSE),
-            clawt_web_member_int(root, "retention_days", 0),
-            g_get_real_time() / G_USEC_PER_SEC);
+        g_autofree gchar *since = clawt_task_list_reply_caption(
+            root, g_get_real_time() / G_USEC_PER_SEC);
 
         clawt_web_add(pad, clawt_web_text(since, "small muted"));
     }

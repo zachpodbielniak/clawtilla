@@ -1713,6 +1713,90 @@ add_task_fields(JsonBuilder *builder, ClawtTask *task, GPtrArray *fields)
     json_builder_end_object(builder);
 }
 
+/* What of one text survives in a task that is too big for a reply. */
+#define TASK_LIST_TEXT_BYTES (64 * 1024)
+
+/* One task as the list sends it: all of it, or the members asked for. */
+static JsonNode *
+task_list_node(ClawtTask *task, GPtrArray *fields)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    if (fields != NULL)
+        add_task_fields(builder, task, fields);
+    else
+        clawt_daemon_add_task_object(builder, task);
+
+    return json_builder_get_root(builder);
+}
+
+/*
+ * A task that fills a reply by itself keeps its place in the list with
+ * its long texts cut: left out, it would be left out of every page, and
+ * the cursor would never get past it.
+ */
+static void
+shorten_task_texts(JsonNode *node)
+{
+    JsonObject *object = json_node_get_object(node);
+    g_autoptr(GList) names = json_object_get_members(object);
+    GList *l;
+
+    for (l = names; l != NULL; l = l->next) {
+        JsonNode *member = json_object_get_member(object, l->data);
+        const gchar *text;
+        g_autofree gchar *head = NULL;
+        g_autofree gchar *cut = NULL;
+
+        if (!JSON_NODE_HOLDS_VALUE(member) ||
+            json_node_get_value_type(member) != G_TYPE_STRING)
+            continue;
+
+        text = json_node_get_string(member);
+        if (text == NULL || strlen(text) <= TASK_LIST_TEXT_BYTES)
+            continue;
+
+        head = clawt_utf8_truncate(text, TASK_LIST_TEXT_BYTES, FALSE);
+        cut = g_strconcat(head, " [... cut to fit the list]", NULL);
+        json_object_set_string_member(object, l->data, cut);
+    }
+}
+
+/*
+ * The tasks of @page that fit in one reply, newest first.  @cut is how
+ * many did not; the last one that did is where the next page starts.
+ */
+static JsonArray *
+task_list_fitting(ClawtTaskPage *page, GPtrArray *fields, guint *cut)
+{
+    JsonArray *out = json_array_new();
+    gsize size = 0;
+    guint i;
+
+    *cut = 0;
+
+    for (i = 0; i < page->tasks->len; i++) {
+        g_autoptr(JsonNode) node = task_list_node(
+            g_ptr_array_index(page->tasks, i), fields);
+        gsize one = clawt_ipc_json_size(node) + 1;
+
+        if (one > CLAWT_IPC_LIST_BYTES) {
+            shorten_task_texts(node);
+            one = clawt_ipc_json_size(node) + 1;
+        }
+
+        if (i > 0 && size + one > CLAWT_IPC_LIST_BYTES) {
+            *cut = page->tasks->len - i;
+            break;
+        }
+
+        size += one;
+        json_array_add_element(out, g_steal_pointer(&node));
+    }
+
+    return out;
+}
+
 /*
  * task.list.  Two lists.  Without `history`, the live set from memory:
  * every task that has not finished and, unless `all` is false, those that
@@ -1720,6 +1804,10 @@ add_task_fields(JsonBuilder *builder, ClawtTask *task, GPtrArray *fields)
  * every task the store still holds, a page at a time.  Both newest first,
  * and both take the same filters: the live one used to ignore every one
  * but `agent`, and answer --state failed with everything (VENTURE #925).
+ *
+ * Either is cut to what one reply can carry.  Refused whole, as it was
+ * (VENTURE #926), a couple of hundred open tasks with long prompts left
+ * every client's Tasks page with an error and no way round it.
  */
 static JsonNode *
 handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
@@ -1729,7 +1817,10 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     g_autoptr(GPtrArray) fields = NULL;
     g_autoptr(GError) error = NULL;
     gboolean history = clawt_ipc_payload_boolean(payload, "history", FALSE);
+    gboolean all = clawt_ipc_payload_boolean(payload, "all", TRUE);
+    JsonArray *listed;
     ClawtTaskQuery query;
+    guint cut = 0;
     guint i;
 
     if (!clawt_daemon_task_list_query(payload, history, &query, &error) ||
@@ -1740,13 +1831,37 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         page = clawt_task_manager_list_history_page(self->tasks, &query,
                                                     &error);
     else
-        page = clawt_task_manager_list_live_page(
-            self->tasks, &query,
-            clawt_ipc_payload_boolean(payload, "all", TRUE));
+        page = clawt_task_manager_list_live_page(self->tasks, &query, all);
 
     if (page == NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                    error->message);
+
+    listed = task_list_fitting(page, fields, &cut);
+
+    if (cut > 0) {
+        /*
+         * An unlimited list is in the order the tasks were made in; one
+         * with a next must be in the order the cursor is defined over.
+         */
+        if (!history && query.limit == 0) {
+            query.limit = page->tasks->len;
+            clawt_task_page_free(page);
+            page = clawt_task_manager_list_live_page(self->tasks, &query,
+                                                     all);
+            json_array_unref(listed);
+            listed = task_list_fitting(page, fields, &cut);
+        }
+    }
+
+    if (cut > 0) {
+        ClawtTask *last = g_ptr_array_index(page->tasks,
+                                            page->tasks->len - cut - 1);
+
+        g_free(page->next);
+        page->next = clawt_task_cursor_new(clawt_task_get_created_at(last),
+                                           clawt_task_get_id(last));
+    }
 
     json_builder_begin_object(builder);
 
@@ -1764,18 +1879,18 @@ handle_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         self->config, "orchestration.task_retention_days"));
 
     json_builder_set_member_name(builder, "tasks");
-    json_builder_begin_array(builder);
+    {
+        JsonNode *node = json_node_new(JSON_NODE_ARRAY);
 
-    for (i = 0; i < page->tasks->len; i++) {
-        ClawtTask *task = g_ptr_array_index(page->tasks, i);
-
-        if (fields != NULL)
-            add_task_fields(builder, task, fields);
-        else
-            clawt_daemon_add_task_object(builder, task);
+        json_node_take_array(node, listed);
+        json_builder_add_value(builder, node);
     }
 
-    json_builder_end_array(builder);
+    /* How many of this page did not fit; they start the next one. */
+    if (cut > 0) {
+        json_builder_set_member_name(builder, "omitted");
+        json_builder_add_int_value(builder, cut);
+    }
 
     /* Only when there is more, so its absence is the end. */
     if (page->next != NULL) {
@@ -5336,6 +5451,16 @@ on_task_prune_tick(
 	 * notices.keep_days, and any mute that has lapsed.
 	 */
 	clawt_daemon_notices_prune(self, now);
+
+	/* What the operator settled is kept as long as the work it was about. */
+	if (self->decisions != NULL && days > 0) {
+		guint gone = clawt_decision_store_prune(
+			self->decisions, now - days * 24 * 60 * 60);
+
+		if (gone > 0)
+			g_message("decisions: removed %u settled more than %"
+			          G_GINT64_FORMAT " days ago", gone, days);
+	}
 
 	/* Webhook receipts too: each keeps its body, up to a megabyte. */
 	clawt_daemon_triggers_prune(self);

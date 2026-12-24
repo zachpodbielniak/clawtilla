@@ -2490,6 +2490,23 @@ test_the_list_caption(void)
 	g_assert_nonnull(strstr(forever, "with no age limit"));
 	g_assert_nonnull(strstr(one, "for 1 day "));
 	g_assert_nonnull(strstr(memory, "held in memory"));
+
+	/* And what a list too big for one reply left out. */
+	{
+		g_autoptr(JsonNode) whole = json_from_string(
+			"{\"kept\":true,\"retention_days\":180}", NULL);
+		g_autoptr(JsonNode) cut = json_from_string(
+			"{\"kept\":true,\"retention_days\":180,\"omitted\":3,"
+			"\"next\":\"99:task-a\"}", NULL);
+		g_autofree gchar *all = clawt_task_list_reply_caption(
+			json_node_get_object(whole), 2000);
+		g_autofree gchar *some = clawt_task_list_reply_caption(
+			json_node_get_object(cut), 2000);
+
+		g_assert_cmpstr(all, ==, kept);
+		g_assert_nonnull(strstr(some, "3 older tasks are left out"));
+		g_assert_nonnull(strstr(some, "--before 99:task-a"));
+	}
 }
 
 /*

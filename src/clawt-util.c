@@ -2085,6 +2085,27 @@ clawt_task_list_caption(gint64   since,
 }
 
 gchar *
+clawt_task_list_reply_caption(JsonObject *reply, gint64 now)
+{
+    gint64 omitted = clawt_ipc_payload_int(reply, "omitted", 0);
+    const gchar *next = clawt_ipc_payload_string(reply, "next");
+    g_autofree gchar *caption = clawt_task_list_caption(
+        clawt_ipc_payload_int(reply, "since", 0),
+        clawt_ipc_payload_boolean(reply, "kept", FALSE),
+        clawt_ipc_payload_int(reply, "retention_days", 0), now);
+
+    if (omitted <= 0)
+        return g_steal_pointer(&caption);
+
+    return g_strdup_printf(
+        "%s %" G_GINT64_FORMAT " older %s left out, because the list was too "
+        "big for one reply (clawtilla task list%s%s shows %s).",
+        caption, omitted, omitted == 1 ? "task is" : "tasks are",
+        next != NULL ? " --before " : "", next != NULL ? next : "",
+        omitted == 1 ? "it" : "them");
+}
+
+gchar *
 clawt_held_since_caption(gint64 since, gint64 now)
 {
     static const gchar tail[] =

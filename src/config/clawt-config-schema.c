@@ -1484,7 +1484,10 @@ static const ClawtSchemaEntry schema[] = {
   "may still be waiting on it. The clients' Tasks lists show the tasks\n"
   "that have not finished and those that finished in the last day; the\n"
   "rest are in the history (task.list with history: true, or\n"
-  "`clawtilla task list --history`). 0 keeps every task.", "0.35.0" },
+  "`clawtilla task list --history`). 0 keeps every task.\n"
+  "\n"
+  "A decision the operator has settled is kept as long as a task is, and\n"
+  "is then removed too; one still open never is.", "0.35.0" },
 
 { "orchestration.task_amend_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "60", NULL,

@@ -163,7 +163,7 @@ Since 0.74.0, when an agent changes another agent's configuration (or its own) -
 - **Decisions**: `clawtilla_ask_decision` files a choice with a required default and optional reversibility window (hours) and the agent keeps going. Inside delegated work it goes to the delegating agent first (`clawtilla_decision_answer`). Lapsed ones settle as *defaulted* every 15 s (`decision.settled`). Policy asks have ids `policy-...`; rebuild requests `rebuild-...`.
 
 ```bash
-clawtilla decision list [--all] ; clawtilla decision answer ID ANSWER
+clawtilla decision list [--all [--limit N] [--before NEXT]] ; clawtilla decision answer ID ANSWER
 clawtilla decision dismiss ID ; clawtilla decision delete ID
 ```
 

@@ -121,7 +121,7 @@ typed, dashes and all.
 | ~task list/show/cancel~ | |
 | ~task board --agent A [--team T] [--window today\vert{}<N>h\vert{}<N>d] [--no-timeline] [--json]~ | the agent board: one section per column, cards with their worker chips, then the lanes (0.78.0; [[*The agent board: ~task board~][below]]) |
 | ~activity~ | every turn running across the fleet, with its age and last step |
-| ~decision list [--all]~ | choices agents are waiting on you for |
+| ~decision list [--all [--limit N] [--before NEXT]]~ | choices agents are waiting on you for; ~--all~ adds the settled ones, newest first, 200 a page |
 | ~decision answer <id> <answer>~ | free text, quoted or not; it routes back to the agent |
 | ~decision dismiss <id>~ | it carries on with its default |
 | ~decision delete <id>~ | gone from the inbox for good, answered or not; an open one is withdrawn first |

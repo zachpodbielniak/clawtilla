@@ -30,7 +30,7 @@ typedef struct {
     LrgWidget   *list;
     guint        seq;
 
-    /* what both lists cover: clawt_task_list_caption() */
+    /* what both lists cover: clawt_task_list_reply_caption() */
     LrgWidget   *since;
 
     /*
@@ -1730,11 +1730,8 @@ on_tasks(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      */
     if (tasks.since != NULL) {
         JsonObject *root = clawt_ipc_reply_object(reply);
-        g_autofree gchar *since = clawt_task_list_caption(
-            clawt_ipc_payload_int(root, "since", 0),
-            clawt_ipc_payload_boolean(root, "kept", FALSE),
-            clawt_ipc_payload_int(root, "retention_days", 0),
-            g_get_real_time() / G_USEC_PER_SEC);
+        g_autofree gchar *since = clawt_task_list_reply_caption(
+            root, g_get_real_time() / G_USEC_PER_SEC);
 
         clawt_lrg_paragraph_set_text(tasks.since, since);
         lrg_widget_set_visible(tasks.since, reply != NULL);

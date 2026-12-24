@@ -824,6 +824,21 @@ gchar *clawt_task_list_caption(gint64   since,
                                gint64   now);
 
 /**
+ * clawt_task_list_reply_caption:
+ * @reply: (nullable): task.list's payload
+ * @now: the current time, as a Unix time
+ *
+ * clawt_task_list_caption() of what @reply says, and, when the daemon had
+ * to leave tasks out because together they were too big for one reply
+ * (`omitted`), how many and how to see them: a list that is silently
+ * short reads as a complete one.
+ *
+ * Returns: (transfer full): the sentences
+ */
+gchar *clawt_task_list_reply_caption(JsonObject *reply,
+                                     gint64      now);
+
+/**
  * clawt_held_since_caption:
  * @since: when the daemon started, as a Unix time; 0 or less when the
  *   daemon did not say (one older than `since` on task.list)

@@ -112,6 +112,29 @@ G_BEGIN_DECLS
 gboolean clawt_ipc_socket_keepalive(GSocket *socket, GError **error);
 
 /**
+ * CLAWT_IPC_LIST_BYTES:
+ *
+ * How much of a reply a list may fill.
+ *
+ * A list whose length nobody chose is cut to what fits rather than
+ * refused whole: the rest of the frame is for the list's own members and
+ * the envelope.
+ */
+#define CLAWT_IPC_LIST_BYTES (CLAWT_IPC_MAX_FRAME_BYTES - 256 * 1024)
+
+/**
+ * clawt_ipc_json_size: (skip)
+ * @node: (nullable): a value about to be sent
+ *
+ * How many bytes @node takes on the wire, at most: every character is
+ * counted at the length its escape would have.  A walk, without writing
+ * the text out.
+ *
+ * Returns: the bytes
+ */
+gsize clawt_ipc_json_size(JsonNode *node);
+
+/**
  * clawt_ipc_request_new:
  * @kind: the request kind, e.g. `agent.list`
  * @id: a correlation id the reply repeats back

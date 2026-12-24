@@ -16572,6 +16572,175 @@ record_turn(Fixture *fixture, const gchar *agent_id, gint64 cost_micros,
     lc_database_close(db);
 }
 
+/* The string @name of each object in @items, one per line. */
+static void
+collect_ids(JsonArray *items, GHashTable *seen)
+{
+    guint i;
+
+    for (i = 0; i < json_array_get_length(items); i++) {
+        const gchar *id = json_object_get_string_member(
+            json_array_get_object_element(items, i), "id");
+
+        /* on one page only */
+        g_assert_true(g_hash_table_add(seen, g_strdup(id)));
+    }
+}
+
+/*
+ * A list is cut to what one frame carries, and says so.  The Tasks pages
+ * ask with no limit, and a couple of hundred open tasks with long
+ * prompts answered them with a refusal for as long as the work lasted.
+ */
+static void
+test_a_task_list_is_cut_to_what_fits(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal, g_free,
+                                                       NULL);
+    /* half quotes: twice the size once they are escaped */
+    g_autofree gchar *huge = g_strnfill(5 * 1024 * 1024, '"');
+    g_autofree gchar *prompt = g_strnfill(45 * 1024, 'p');
+    g_autofree gchar *payload = g_strdup("{}");
+    guint pages = 0;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 260; i++)
+        g_assert_nonnull(clawt_task_manager_create(
+            fixture.daemon->tasks, NULL, "chief", i == 100 ? huge : prompt,
+            NULL, NULL));
+
+    while (payload != NULL) {
+        g_autoptr(JsonNode) reply = request(&fixture, "task.list", payload);
+        g_autofree gchar *line = NULL;
+        JsonObject *root;
+        const gchar *next;
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        line = clawt_ipc_frame_to_line(reply);
+        g_assert_cmpuint(strlen(line), <, CLAWT_IPC_MAX_FRAME_BYTES);
+        root = clawt_ipc_frame_get_payload(reply);
+        collect_ids(json_object_get_array_member(root, "tasks"), seen);
+        next = clawt_ipc_payload_string(root, "next");
+
+        /* the first page says what it left out */
+        if (pages == 0) {
+            g_assert_nonnull(next);
+            g_assert_cmpint(json_object_get_int_member(root, "omitted"), ==,
+                            260 - g_hash_table_size(seen));
+        }
+
+        pages++;
+        g_assert_cmpuint(pages, <, 10);
+        g_free(payload);
+        payload = next != NULL
+            ? g_strdup_printf("{\"limit\":1000,\"before\":\"%s\"}", next)
+            : NULL;
+    }
+
+    g_assert_cmpuint(g_hash_table_size(seen), ==, 260);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The decision history the same way: bounded with nothing asked for,
+ * every one of them reachable, and removed with the tasks once old.
+ */
+static void
+test_the_decision_history_is_paged(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal, g_free,
+                                                       NULL);
+    g_autofree gchar *question = g_strnfill(20 * 1024, 'q');
+    g_autofree gchar *payload = g_strdup("{\"open\":false}");
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    guint pages = 0;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 901; i++) {
+        g_autofree gchar *id = g_strdup_printf("d%04u", i);
+        g_autoptr(ClawtDecision) decision = clawt_decision_new(id, "chief",
+                                                               question);
+        g_autofree gchar *stored = NULL;
+
+        /* three hundred to a second, and one still open */
+        clawt_decision_set_created_at(decision,
+                                      now - 200 * 86400 + i / 300);
+        if (i > 0)
+            clawt_decision_set_state(decision, CLAWT_DECISION_DISMISSED);
+        stored = clawt_decision_store_post(fixture.daemon->decisions,
+                                           decision, NULL);
+        g_assert_nonnull(stored);
+    }
+
+    while (payload != NULL) {
+        g_autoptr(JsonNode) reply = request(&fixture, "decision.list",
+                                            payload);
+        g_autofree gchar *line = NULL;
+        JsonObject *root;
+        const gchar *next;
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        line = clawt_ipc_frame_to_line(reply);
+        g_assert_cmpuint(strlen(line), <, CLAWT_IPC_MAX_FRAME_BYTES);
+        root = clawt_ipc_frame_get_payload(reply);
+        collect_ids(json_object_get_array_member(root, "decisions"), seen);
+
+        /* the open one and a page; then as many as fit of the thousand */
+        if (pages == 0)
+            g_assert_cmpuint(g_hash_table_size(seen), ==,
+                             CLAWT_DECISION_PAGE + 1);
+        next = clawt_ipc_payload_string(root, "next");
+        pages++;
+        g_assert_cmpuint(pages, <, 10);
+        g_free(payload);
+        payload = next != NULL
+            ? g_strdup_printf("{\"open\":false,\"limit\":1000,"
+                              "\"before\":\"%s\"}", next)
+            : NULL;
+    }
+    g_assert_cmpuint(g_hash_table_size(seen), ==, 901);
+    g_assert_cmpuint(pages, >, 2);
+
+    /* one by its id, and a cursor nobody handed out */
+    {
+        g_autoptr(JsonNode) one = request(&fixture, "decision.list",
+                                          "{\"decision\":\"d0007\"}");
+        g_autoptr(JsonNode) bad = request(&fixture, "decision.list",
+                                          "{\"open\":false,"
+                                          "\"before\":\"soon\"}");
+        JsonArray *items = json_object_get_array_member(
+            clawt_ipc_frame_get_payload(one), "decisions");
+
+        g_assert_cmpuint(json_array_get_length(items), ==, 1);
+        g_assert_true(clawt_ipc_frame_is_error(bad));
+    }
+
+    /* older than orchestration.task_retention_days: gone, but the open */
+    g_source_destroy(fixture.daemon->task_prune);
+    g_clear_pointer(&fixture.daemon->task_prune, g_source_unref);
+    clawt_daemon_tasks_start_pruning(fixture.daemon);
+    {
+        g_autoptr(GPtrArray) left = clawt_decision_store_list(
+            fixture.daemon->decisions, FALSE);
+
+        g_assert_cmpuint(left->len, ==, 1);
+        g_assert_cmpstr(clawt_decision_get_id(g_ptr_array_index(left, 0)),
+                        ==, "d0000");
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* How often a usage history was looked for, and how often on the loop. */
 static gint history_reads;
 static gint history_reads_on_main;
@@ -21796,6 +21965,10 @@ main(int argc, char *argv[])
                     test_fallbacks_are_checked_where_they_arrive);
     g_test_add_func("/daemon/idle/sleeps-and-wakes",
                     test_an_idle_agent_sleeps_and_a_message_wakes_it);
+    g_test_add_func("/daemon/task-list-is-cut-to-what-fits",
+                    test_a_task_list_is_cut_to_what_fits);
+    g_test_add_func("/daemon/decision-history-is-paged",
+                    test_the_decision_history_is_paged);
     g_test_add_func("/daemon/idle/check-off-the-loop",
                     test_an_idle_check_reads_no_history_on_the_loop);
     g_test_add_func("/daemon/fleet-cost-off-the-loop",
