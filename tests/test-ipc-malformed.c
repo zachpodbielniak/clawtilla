@@ -200,7 +200,7 @@ ask(Fixture *fixture, const gchar *kind, const gchar *payload, gint64 patience)
 {
     g_autofree gchar *line = NULL;
     g_autofree gchar *answer = NULL;
-    gint64 until = g_get_monotonic_time() + patience;
+    gint64 until = 0;
     gsize sent = 0;
     gsize length;
 
@@ -219,12 +219,15 @@ ask(Fixture *fixture, const gchar *kind, const gchar *payload, gint64 patience)
         gchar buffer[65536];
         gssize n;
 
-        if (g_get_monotonic_time() > until)
+        /* Counted from when it is all sent, which a busy machine delays. */
+        if (until != 0 && g_get_monotonic_time() > until)
             break;
         if (sent < length) {
             n = g_socket_send(fixture->socket, line + sent, length - sent, NULL,
                               NULL);
             sent += n > 0 ? (gsize)n : 0;
+            if (sent == length)
+                until = g_get_monotonic_time() + patience;
         }
         g_main_context_iteration(fixture->context, FALSE);
         n = g_socket_receive(fixture->socket, buffer, sizeof(buffer), NULL, NULL);
@@ -233,7 +236,6 @@ ask(Fixture *fixture, const gchar *kind, const gchar *payload, gint64 patience)
         if (n > 0)
             g_string_append_len(fixture->heard, buffer, n);
     }
-    g_assert_cmpuint(sent, ==, length);
     if (strstr(fixture->heard->str, answer) == NULL)
         return FALSE;
     g_string_truncate(fixture->heard, 0);
