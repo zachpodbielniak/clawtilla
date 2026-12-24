@@ -1406,6 +1406,12 @@ refused only for ~type: none~ -- and, for every backend, while the agent
 is running.  For a distrobox it is the only way to change the image, the
 packages or ~share_home~, which are fixed when the box is created.
 
+The rebuild runs on a worker and the answer comes when it is done, so a
+client waits and the rest of the fleet does not.  Until then the machine
+belongs to the rebuild: starting the agent, removing it, and
+~computer.start~, ~stop~, ~restart~ or a second ~rebuild~ -- for any agent
+on that machine -- are refused with "is being rebuilt".
+
 *** An agent asking for a rebuild
 
 An agent whose machine is past repair -- a package database it broke, a
@@ -1447,9 +1453,9 @@ rule blocking it would block the way out.
 1. the agent's turns end -- recorded as interrupted and never rerun
    ([[file:mailboxes.org][mailboxes.org]], "A turn a restart cut short")
    -- and a running agent is stopped with its machine;
-2. ~clawt_daemon_computer_rebuild()~ -- the same function
+2. ~clawt_daemon_computer_rebuild_async()~ -- the same function
    ~computer.rebuild~ calls, with the same refusals (a shared machine
-   with another user running is refused);
+   with another user running is refused), on a worker;
 3. the agent is told, in a notice queued in its mailbox, what went and
    that anything it installed must be set up again (or that the rebuild
    failed, and not to ask again straight away); then a running agent is
@@ -1876,6 +1882,12 @@ clawtilla computer start oxpecker
 clawtilla computer restart oxpecker
 clawtilla computer stop oxpecker
 #+end_src
+
+They act on the machine the agent itself would start: with the same
+mounts, the exchange's included, and for an agent with ~computer.use~ the
+shared machine rather than one of its own.  Starting a kept container this
+way before the agent has started therefore adopts it, instead of finding
+a mount "removed" and replacing it.
 
 In the GTK client they are on the agent's right-click menu, under a
 =Computer (container)= submenu --- named, so the bare verbs underneath

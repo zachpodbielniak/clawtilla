@@ -510,36 +510,174 @@ computer_copy_begin(ClawtDaemon *self,
     return NULL;
 }
 
-/*
- * Destroys an agent's machine and provisions a fresh one from the config.
- *
- * The operator's `computer.rebuild`, and the only way a machine is
- * rebuilt: an approved clawtilla_request_rebuild comes through here too
- * (daemon-rebuild.c), so the refusals below -- a running agent, a
- * shared machine somebody else is using -- hold for both and cannot
- * drift apart.
- */
 gboolean
-clawt_daemon_computer_rebuild(ClawtDaemon  *self,
-                              const gchar  *agent_id,
-                              gchar       **out_note,
-                              GError      **error)
+clawt_daemon_computer_share_exchange(ClawtDaemon      *self,
+                                     ClawtAgentConfig *config,
+                                     ClawtComputer    *computer)
+{
+    g_autoptr(GPtrArray) mounts = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /*
+     * An ssh computer cannot hold one. The exchange is a directory under
+     * the daemon's state directory and there is no mount to make it
+     * appear on another machine, so adding it would tell an agent about
+     * /mnt/clawtilla/exchange over there and leave it looking for files
+     * its peers had "handed" it.
+     */
+    if (self->exchange == NULL ||
+        !clawt_computer_type_shares_host_paths(
+            clawt_computer_get_computer_type(computer)) ||
+        !clawt_agent_config_get_boolean(config, "computer.exchange"))
+        return FALSE;
+
+    mounts = clawt_exchange_get_mounts(self->exchange,
+                                       clawt_agent_config_get_id(config));
+
+    for (i = 0; i < mounts->len; i++)
+        clawt_computer_add_mount(computer, g_ptr_array_index(mounts, i));
+
+    return TRUE;
+}
+
+/*
+ * The computer an agent holding none would be started with, for the
+ * verbs that act on the machine without starting the agent.
+ *
+ * Every way of building one has to give the machine the same name and the
+ * same mounts.  A kept container is compared with the object asked to
+ * start it, so one built without the exchange read as "the exchange was
+ * removed" and replaced the container with everything installed in it
+ * (VENTURE #998); and one named after the agent, when the agent is on a
+ * shared machine, was a second machine nobody used (VENTURE #1001).
+ */
+static ClawtComputer *
+computer_build(ClawtDaemon       *self,
+               const gchar       *agent_id,
+               ClawtAgentConfig  *config,
+               GError           **error)
+{
+    g_autoptr(GPtrArray) defaults = NULL;
+    ClawtComputer *computer;
+
+    if (clawt_daemon_shared_computer_id(self, agent_id) != NULL) {
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+
+        if (agent == NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                        "'%s' is in the configuration but not loaded yet; "
+                        "run config reload first", agent_id);
+            return NULL;
+        }
+
+        return clawt_daemon_shared_computer_get(self, agent, error);
+    }
+
+    defaults = clawt_config_get_default_mounts(self->config);
+    computer = clawt_computer_factory_create(config, defaults,
+                                             self->pod_bridge, error);
+
+    if (computer != NULL)
+        clawt_daemon_computer_share_exchange(self, config, computer);
+
+    return computer;
+}
+
+/* ── computer.rebuild ───────────────────────────────────────────── */
+
+/*
+ * One rebuild.  It is begun and ended on the daemon's context and done
+ * wherever rebuild_run() is called: a teardown waits for a guest to shut
+ * down and a provision pulls an image, and on the main context either is
+ * a daemon that routes nothing meanwhile (VENTURE #1001).
+ */
+typedef struct {
+    ClawtDaemon            *daemon;
+    gchar                  *agent_id;
+    gchar                  *owner;     /* the machine, in daemon->rebuilding */
+    ClawtComputer          *built;
+    gchar                  *note;      /* why nothing was torn down */
+    ClawtDaemonRebuiltFunc  func;
+    gpointer                func_data;
+} RebuildWork;
+
+static void
+rebuild_work_free(gpointer data)
+{
+    RebuildWork *work = data;
+
+    g_clear_object(&work->built);
+    g_free(work->agent_id);
+    g_free(work->owner);
+    g_free(work->note);
+    g_clear_object(&work->daemon);
+    g_free(work);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(RebuildWork, rebuild_work_free)
+
+/* The name of the machine @agent_id is on, as its computer carries it. */
+static gchar *
+machine_owner(ClawtDaemon *self, const gchar *agent_id)
+{
+    const gchar *use = clawt_daemon_shared_computer_id(self, agent_id);
+
+    return use != NULL ? clawt_computer_shared_owner(use)
+                       : g_strdup(agent_id);
+}
+
+gboolean
+clawt_daemon_computer_check_not_rebuilding(ClawtDaemon  *self,
+                                           const gchar  *agent_id,
+                                           GError      **error)
+{
+    g_autofree gchar *owner = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    if (self->rebuilding == NULL || agent_id == NULL)
+        return TRUE;
+
+    owner = machine_owner(self, agent_id);
+    if (!g_hash_table_contains(self->rebuilding, owner))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                "%s's computer is being rebuilt; try again once that has "
+                "finished", agent_id);
+    return FALSE;
+}
+
+/*
+ * Everything a rebuild decides, on the daemon's context: the refusals,
+ * the computer to build, and every agent on the machine letting go of the
+ * one it held.  From here until rebuild_end() the machine is in
+ * daemon->rebuilding, and nothing else may start, stop or rebuild it.
+ *
+ * The operator's `computer.rebuild` and an approved
+ * clawtilla_request_rebuild (daemon-rebuild.c) both come through here, so
+ * the refusals below -- a running agent, a shared machine somebody else
+ * is using -- hold for both and cannot drift apart.
+ */
+static RebuildWork *
+rebuild_begin(ClawtDaemon  *self,
+              const gchar  *agent_id,
+              GError      **error)
 {
     ClawtAgent *agent = (agent_id != NULL)
                         ? clawt_agent_manager_get(self->agents, agent_id)
                         : NULL;
     ClawtAgentConfig *agent_config = (agent_id != NULL)
         ? clawt_config_get_agent(self->config, agent_id) : NULL;
-    g_autoptr(ClawtComputer) built = NULL;
-    g_autoptr(GError) teardown_error = NULL;
-    g_autofree gchar *removed = NULL;
-
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_autoptr(RebuildWork) work = NULL;
+    const gchar *use;
 
     if (agent_config == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                             "no such agent");
-        return FALSE;
+        return NULL;
     }
 
     /*
@@ -552,14 +690,14 @@ clawt_daemon_computer_rebuild(ClawtDaemon  *self,
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
                             "stop the agent first: rebuilding "
                             "destroys the computer it is using");
-        return FALSE;
+        return NULL;
     }
 
     if ((ClawtComputerType)clawt_agent_config_get_enum(
             agent_config, "computer.type") == CLAWT_COMPUTER_NONE) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
                             "this agent has no computer to rebuild");
-        return FALSE;
+        return NULL;
     }
 
     /* A shared machine is rebuilt only when every agent on it is stopped. */
@@ -570,63 +708,29 @@ clawt_daemon_computer_rebuild(ClawtDaemon  *self,
         if (busy != NULL) {
             g_set_error_literal(error, CLAWT_ERROR,
                                 CLAWT_ERROR_AGENT_STATE, busy);
-            return FALSE;
+            return NULL;
         }
     }
+
+    if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id, error))
+        return NULL;
 
     /*
      * Built from the config rather than taken from the agent, so
      * the teardown and provisioning run against what the config
-     * says now rather than what an earlier start remembered.
+     * says now rather than what an earlier start remembered.  A shared
+     * machine is rebuilt as itself, and the pool forgets it on both sides:
+     * the old object so a new one is built, and the new one so the next
+     * start asks the machine what it is instead of believing this object.
      */
-    {
-        g_autoptr(GPtrArray) defaults =
-            clawt_config_get_default_mounts(self->config);
+    work = g_new0(RebuildWork, 1);
+    use = clawt_daemon_shared_computer_id(self, agent_id);
+    clawt_daemon_shared_computer_forget(self, use);
+    work->built = computer_build(self, agent_id, agent_config, error);
+    clawt_daemon_shared_computer_forget(self, use);
 
-        /* A shared machine is rebuilt as itself, and the pool forgets it. */
-        if (clawt_daemon_shared_computer_id(self, agent_id) != NULL) {
-            const gchar *use = clawt_daemon_shared_computer_id(self, agent_id);
-            g_autoptr(GPtrArray) ids = clawt_daemon_shared_users(self, use, FALSE, NULL);
-            g_autoptr(GPtrArray) users = g_ptr_array_new();
-            guint u;
-
-            for (u = 0; u < ids->len; u++)
-                g_ptr_array_add(users, clawt_config_get_agent(self->config,
-                                                              g_ptr_array_index(ids, u)));
-            if (users->len == 0)
-                g_ptr_array_add(users, agent_config);
-            built = clawt_computer_factory_create_shared(use, users, defaults,
-                                                         self->pod_bridge, error);
-            clawt_daemon_shared_computer_forget(self, use);
-
-            /* Every agent on it lets go, so each next start takes the new one. */
-            for (u = 0; u < ids->len; u++) {
-                ClawtAgent *user = clawt_agent_manager_get(self->agents,
-                                                           g_ptr_array_index(ids, u));
-
-                if (user != NULL)
-                    clawt_agent_set_computer(user, NULL);
-            }
-        } else {
-            built = clawt_computer_factory_create(agent_config, defaults,
-                                                  self->pod_bridge, error);
-        }
-    }
-
-    if (built == NULL)
-        return FALSE;
-
-    /*
-     * A teardown that fails is reported and not fatal.  The common
-     * reason to reach for this is that the guest is already gone --
-     * deleted by hand in virt-manager -- and refusing to rebuild
-     * because there was nothing to tear down would be absurd.
-     */
-    if (!clawt_computer_teardown(built, &teardown_error)) {
-        removed = g_strdup(teardown_error->message);
-        g_message("agent %s: nothing to tear down before rebuilding "
-                  "(%s)", agent_id, removed);
-    }
+    if (work->built == NULL)
+        return NULL;
 
     /*
      * The agent's own record of the machine goes with the machine.
@@ -638,24 +742,198 @@ clawt_daemon_computer_rebuild(ClawtDaemon  *self,
      * recorded a fresh SSH port through its own object and the
      * reused one dialled the old port for as long as the daemon
      * lived -- with the ssh-port file, the passt command line and
-     * the domain XML all agreeing on the new one.  Dropped as soon
-     * as the teardown has run, whatever provisioning goes on to
-     * decide: either way the machine that object described is gone,
-     * and the next start builds one from the config the way a first
-     * start does.
+     * the domain XML all agreeing on the new one.  Whatever the
+     * teardown and the provisioning go on to decide, the next start
+     * builds one from the config the way a first start does.  Every
+     * agent on a shared machine lets go of it.
      */
+    if (use != NULL) {
+        g_autoptr(GPtrArray) ids = clawt_daemon_shared_users(self, use, FALSE,
+                                                             NULL);
+        guint u;
+
+        for (u = 0; u < ids->len; u++) {
+            ClawtAgent *user = clawt_agent_manager_get(self->agents,
+                                                       g_ptr_array_index(ids, u));
+
+            if (user != NULL)
+                clawt_agent_set_computer(user, NULL);
+        }
+    }
+
     if (agent != NULL)
         clawt_agent_set_computer(agent, NULL);
 
-    if (!clawt_computer_provision(built, error))
+    work->daemon = g_object_ref(self);
+    work->agent_id = g_strdup(agent_id);
+    work->owner = machine_owner(self, agent_id);
+
+    if (self->rebuilding == NULL)
+        self->rebuilding = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, NULL);
+    g_hash_table_add(self->rebuilding, g_strdup(work->owner));
+
+    return g_steal_pointer(&work);
+}
+
+/* Waits, on whichever thread it is called from; reads nothing of the daemon's. */
+static gboolean
+rebuild_run(RebuildWork *work, GError **error)
+{
+    g_autoptr(GError) teardown_error = NULL;
+
+    /*
+     * A teardown that fails is reported and not fatal.  The common
+     * reason to reach for this is that the guest is already gone --
+     * deleted by hand in virt-manager -- and refusing to rebuild
+     * because there was nothing to tear down would be absurd.
+     */
+    if (!clawt_computer_teardown(work->built, &teardown_error)) {
+        work->note = g_strdup(teardown_error->message);
+        g_message("agent %s: nothing to tear down before rebuilding "
+                  "(%s)", work->agent_id, work->note);
+    }
+
+    return clawt_computer_provision(work->built, error);
+}
+
+static void
+rebuild_end(RebuildWork *work, gboolean ok)
+{
+    ClawtDaemon *self = work->daemon;
+
+    if (self->rebuilding != NULL)
+        g_hash_table_remove(self->rebuilding, work->owner);
+
+    if (ok)
+        clawt_event_bus_emit(self->bus, "agent.changed", work->agent_id);
+}
+
+/*
+ * Destroys an agent's machine and provisions a fresh one from the config,
+ * waiting for it: for a caller that has no answer to defer.  Anything on a
+ * daemon that is serving uses clawt_daemon_computer_rebuild_async().
+ */
+gboolean
+clawt_daemon_computer_rebuild(ClawtDaemon  *self,
+                              const gchar  *agent_id,
+                              gchar       **out_note,
+                              GError      **error)
+{
+    g_autoptr(RebuildWork) work = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    work = rebuild_begin(self, agent_id, error);
+    if (work == NULL)
         return FALSE;
 
-    clawt_event_bus_emit(self->bus, "agent.changed", agent_id);
+    ok = rebuild_run(work, error);
+    rebuild_end(work, ok);
 
-    if (out_note != NULL)
-        *out_note = g_steal_pointer(&removed);
+    if (ok && out_note != NULL)
+        *out_note = g_steal_pointer(&work->note);
+
+    return ok;
+}
+
+static void
+rebuild_worker(GTask *task, gpointer source, gpointer data,
+               GCancellable *cancellable)
+{
+    GError *error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    if (rebuild_run(data, &error))
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_error(task, error);
+}
+
+static void
+on_rebuild_ran(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    RebuildWork *work = g_task_get_task_data(G_TASK(result));
+    g_autoptr(GError) error = NULL;
+    gboolean ok;
+
+    (void)source;
+    (void)user_data;
+
+    ok = g_task_propagate_boolean(G_TASK(result), &error);
+    rebuild_end(work, ok);
+    work->func(work->daemon, work->agent_id, work->note, error,
+               work->func_data);
+}
+
+gboolean
+clawt_daemon_computer_rebuild_async(ClawtDaemon             *self,
+                                    const gchar             *agent_id,
+                                    ClawtDaemonRebuiltFunc   func,
+                                    gpointer                 func_data,
+                                    GError                 **error)
+{
+    g_autoptr(GTask) task = NULL;
+    RebuildWork *work;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(func != NULL, FALSE);
+
+    work = rebuild_begin(self, agent_id, error);
+    if (work == NULL)
+        return FALSE;
+
+    work->func = func;
+    work->func_data = func_data;
+
+    /* Pushed, so the end of it is dispatched on the daemon's own loop. */
+    g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_rebuild_ran, NULL);
+    g_main_context_pop_thread_default(self->main_context);
+    g_task_set_task_data(task, work, rebuild_work_free);
+    g_task_run_in_thread(task, rebuild_worker);
 
     return TRUE;
+}
+
+/* What a rebuild that worked answers. */
+static JsonNode *
+rebuild_reply(JsonNode *request, const gchar *agent_id, const gchar *note)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "rebuilt");
+    json_builder_add_boolean_value(builder, TRUE);
+    clawt_daemon_add_string_member(builder, "agent", agent_id);
+
+    if (note != NULL)
+        clawt_daemon_add_string_member(builder, "note", note);
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+on_ipc_rebuilt(ClawtDaemon  *self,
+               const gchar  *agent_id,
+               const gchar  *note,
+               const GError *error,
+               gpointer      user_data)
+{
+    ClawtIpcPending *pending = user_data;
+    JsonNode *request = clawt_ipc_pending_get_request(pending);
+
+    (void)self;
+
+    clawt_ipc_pending_respond(pending,
+        error != NULL
+            ? clawt_ipc_error_new(request, error->code, error->message)
+            : rebuild_reply(request, agent_id, note));
 }
 
 JsonNode *
@@ -818,6 +1096,10 @@ clawt_daemon_handle_computer(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
+        if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id,
+                                                        &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         op = (g_strcmp0(kind, "computer.start") == 0)
              ? CLAWT_COMPUTER_LIFECYCLE_START
              : (g_strcmp0(kind, "computer.stop") == 0)
@@ -883,17 +1165,13 @@ clawt_daemon_handle_computer(
          * the computer is built at start -- and a machine outliving its
          * agent is the ordinary case here rather than an edge one: a
          * libvirt domain survives the daemon, and a container with
-         * keep: true survives everything. So one is built from the
-         * config, the same way computer.rebuild does.
+         * keep: true survives everything. So one is built, as the
+         * agent's own start would build it (computer_build()).
          */
         computer = (agent != NULL) ? clawt_agent_get_computer(agent) : NULL;
 
         if (computer == NULL) {
-            g_autoptr(GPtrArray) defaults =
-                clawt_config_get_default_mounts(self->config);
-
-            built = clawt_computer_factory_create(agent_config, defaults,
-                                                  self->pod_bridge, &error);
+            built = computer_build(self, agent_id, agent_config, &error);
 
             if (built == NULL)
                 return clawt_ipc_error_new(request, error->code,
@@ -934,21 +1212,29 @@ clawt_daemon_handle_computer(
     if (g_strcmp0(kind, "computer.rebuild") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         g_autofree gchar *removed = NULL;
+        ClawtIpcPending *pending;
 
-        if (!clawt_daemon_computer_rebuild(self, agent_id, &removed, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+        /* A caller with no connection to answer later on waits for it. */
+        if (!clawt_ipc_server_can_defer(self->ipc_server)) {
+            if (!clawt_daemon_computer_rebuild(self, agent_id, &removed,
+                                               &error))
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "rebuilt");
-        json_builder_add_boolean_value(builder, TRUE);
-        clawt_daemon_add_string_member(builder, "agent", agent_id);
+            return rebuild_reply(request, agent_id, removed);
+        }
 
-        if (removed != NULL)
-            clawt_daemon_add_string_member(builder, "note", removed);
+        pending = clawt_ipc_server_defer(self->ipc_server, request);
 
-        json_builder_end_object(builder);
+        /* The answer goes out from on_ipc_rebuilt(), or here if refused. */
+        if (!clawt_daemon_computer_rebuild_async(self, agent_id,
+                                                 on_ipc_rebuilt, pending,
+                                                 &error))
+            clawt_ipc_pending_respond(
+                pending, clawt_ipc_error_new(request, error->code,
+                                             error->message));
 
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return NULL;
     }
 
     /*

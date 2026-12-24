@@ -6649,9 +6649,6 @@ static void
 apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer,
              StartProbes *probes)
 {
-    ClawtAgentConfig *config = clawt_agent_get_config(agent);
-    guint i;
-
     /*
      * The agent's own mounts are NOT applied here.
      *
@@ -6668,12 +6665,6 @@ apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer,
      * agent turned it off, because the alternative is each pair of
      * agents needing a hand-wired mount before they can pass a file.
      *
-     * An ssh computer cannot hold one. The exchange is a directory under
-     * the daemon's state directory and there is no mount to make it
-     * appear on another machine, so adding it would tell an agent about
-     * /mnt/clawtilla/exchange over there and leave it looking for files
-     * its peers had "handed" it.
-     *
      * The mounts are added here and the directories made by the start
      * probes, before the computer is started (start_probes_run()):
      * making them -- and the cap's walk of the whole exchange -- was
@@ -6681,20 +6672,10 @@ apply_mounts(ClawtDaemon *self, ClawtAgent *agent, ClawtComputer *computer,
      * be made is warned about there, as it was here; the mounts carry
      * `create`, so the backend's own start makes or refuses them too.
      */
-    if (self->exchange != NULL &&
-        clawt_computer_type_shares_host_paths(
-            clawt_computer_get_computer_type(computer)) &&
-        clawt_agent_config_get_boolean(config, "computer.exchange")) {
-        g_autoptr(GPtrArray) exchange_mounts =
-            clawt_exchange_get_mounts(self->exchange,
-                                      clawt_agent_get_id(agent));
-
-        for (i = 0; i < exchange_mounts->len; i++)
-            clawt_computer_add_mount(
-                computer, g_ptr_array_index(exchange_mounts, i));
-
+    if (clawt_daemon_computer_share_exchange(self,
+                                             clawt_agent_get_config(agent),
+                                             computer))
         g_set_object(&probes->exchange, self->exchange);
-    }
 }
 
 /*
@@ -7592,6 +7573,10 @@ start_agent_prepare(ClawtDaemon    *self,
                     "stopped", agent_id);
         return FALSE;
     }
+
+    /* Nor under a rebuild: it would run on a machine being destroyed. */
+    if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id, error))
+        return FALSE;
 
     config = clawt_agent_get_config(agent);
 
@@ -18045,6 +18030,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->renaming, g_hash_table_unref);
     g_clear_pointer(&self->stopping, g_hash_table_unref);
+    g_clear_pointer(&self->rebuilding, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     g_clear_pointer(&self->checkout_busy, g_hash_table_unref);

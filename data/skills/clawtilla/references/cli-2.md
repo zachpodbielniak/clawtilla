@@ -25,7 +25,7 @@ See [spending-and-usage.md](spending-and-usage.md).
 | `clawtilla computer status <agent>` | the machine's state, and (0.89.0) a `disk:` line: `/tmp` and writable-layer size, "tmp not mounted, rebuild to apply", over `computer.tmp_warn_gb` |
 | `clawtilla computer start <agent>` | power it on |
 | `clawtilla computer stop <agent> [--remove]` / `restart <agent> [--remove]` | `--remove` is required when stopping destroys it (a container's default) |
-| `clawtilla computer rebuild <agent>` | rebuild the machine (refused while the agent runs) |
+| `clawtilla computer rebuild <agent>` | rebuild the machine (refused while the agent runs; returns when it is done) |
 | `clawtilla computer screen <agent>` / `takeover <agent>` / `release <agent>` | its screen; take the controls; give them back |
 | `clawtilla computer shared` | machines agents share, and who is on each |
 | `clawtilla computer desktop-mcp <agent>` | the guest-desktop MCP relay `.mcp.json` runs; not for people |
