@@ -37,6 +37,7 @@ typedef struct {
     gboolean  images;      /* the download script: see fake_image_event() */
     gboolean  hang_up;     /* close after the download, or without
                             * @images after the first request */
+    gboolean  ends_first;  /* with both: the download's end, then close */
     ClawtEvent *ring;      /* what a subscription from cursor 0 replays */
     ClawtEvent *live;      /* happens before the first request's answer */
     GSocket  *listener;
@@ -184,10 +185,12 @@ fake_thread(gpointer data)
             break;
 
         if (g_strcmp0(kind, "image.vm_download") == 0) {
-            if (fake->hang_up)
+            if (fake->hang_up && !fake->ends_first)
                 break;
             if (fake->images)
                 fake_image_event(out, 2, NULL);
+            if (fake->hang_up)
+                break;
         }
     }
 
@@ -602,6 +605,21 @@ test_integration_set_sends_every_secret(void)
                             "\"password\":{\"backend\":\"file\","
                             "\"locator\":\"/p:q\"}"));
     fake_stop(fake);
+
+    /* A secret's file is one the daemon opens: from here, not from there. */
+    {
+        g_autofree gchar *here = NULL;
+        g_autofree gchar *wanted = NULL;
+
+        fake = fake_start("{}");
+        here = realpath(fake->dir, NULL);
+        wanted = g_strdup_printf("\"locator\":\"%s/tok\"", here);
+        g_clear_pointer(&out, g_free);
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                                "home", "password=file:tok", NULL), ==, 0);
+        g_assert_nonnull(strstr(fake->sent, wanted));
+        fake_stop(fake);
+    }
 }
 
 /*
@@ -669,6 +687,18 @@ test_image_get_waits_for_its_own_download(void)
     g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
                             "img", NULL), ==, 1);
     g_assert_nonnull(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+
+    /* An end that arrived is the answer, though the daemon went with it. */
+    fake = fake_start("{\"name\":\"img\"}");
+    fake->images = TRUE;
+    fake->hang_up = TRUE;
+    fake->ends_first = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 0);
+    g_assert_nonnull(strstr(out, "img is ready: /new/img"));
+    g_assert_null(strstr(out, "lost the daemon"));
     fake_stop(fake);
 }
 
@@ -745,7 +775,9 @@ test_relative_paths_are_the_callers(void)
         { { "agent", "mount", "add", "scout", "PATH", "/work" }, "source" },
         { { "skill", "import", "PATH" }, "source" },
         { { "agent", "import", "scout", "--from", "PATH" }, "from" },
-        { { "account", "add", "work", "claude-code", "PATH" }, "config_dir" }
+        { { "account", "add", "work", "claude-code", "PATH" }, "config_dir" },
+        { { "integration", "set", "v", "service_token_file=PATH" },
+          "service_token_file" }
     };
     static const gchar *const typed[] = { ".", "./x/../y", "/abs/z", "~/w" };
     gsize i;
@@ -761,9 +793,16 @@ test_relative_paths_are_the_callers(void)
             const gchar *argv[6] = { NULL };
             gsize a;
 
-            for (a = 0; a < G_N_ELEMENTS(argv); a++)
+            g_autofree gchar *setting = NULL;
+
+            for (a = 0; a < G_N_ELEMENTS(argv); a++) {
                 argv[a] = g_strcmp0(verbs[i].argv[a], "PATH") == 0
                     ? typed[t] : verbs[i].argv[a];
+                if (argv[a] != NULL && g_str_has_suffix(argv[a], "=PATH"))
+                    argv[a] = setting = g_strdup_printf(
+                        "%.*s%s", (int)strlen(argv[a]) - 4, argv[a],
+                        typed[t]);
+            }
 
             wanted = (typed[t][0] == '.')
                 ? g_canonicalize_filename(typed[t], here)
@@ -792,7 +831,9 @@ test_free_text_is_sent_whole(void)
         { { "skill", "reject", "p1" }, "note" },
         { { "memory", "search", "scout" }, "query" },
         { { "team", "create", "forge" }, "description" },
-        { { "agent", "set", "scout", "description" }, "value" }
+        { { "agent", "set", "scout", "description" }, "value" },
+        { { "task", "retry", "t1" }, "reason" },
+        { { "teach", "start", "scout", "agent" }, "goal" }
     };
     gsize i;
 
@@ -944,7 +985,7 @@ static void
 test_federation_reads_option_values(void)
 {
     static const gchar *const options[] = {
-        "--task", "--agent", "--candidate", NULL
+        "--task", "--agent", "--limit", NULL
     };
     FakeDaemon *fake;
     g_autofree gchar *out = NULL;
@@ -956,7 +997,7 @@ test_federation_reads_option_values(void)
 
         fake = fake_start("{\"rooms\":[]}");
         g_assert_cmpint(run_cli(fake, fake->dir, &said, "federation",
-                                "transcript", options[i], "x1", "lab", NULL),
+                                "transcript", options[i], "7", "lab", NULL),
                         ==, 0);
         alias = sent_string(fake, "alias");
         g_assert_cmpstr(alias, ==, "lab");
@@ -1005,6 +1046,18 @@ test_unread_words_are_refused(void)
         { { "memory", "list", "foo", "--categry", "x" }, "'--categry'" },
         { { "federation", "invite", "--teir", "owned" }, "'--teir'" },
         { { "federation", "invite", "--expires", "soon" }, "'soon'" },
+        { { "federation", "revoke", "lab", "--tier", "owned" }, "'--tier'" },
+        { { "federation", "log", "-F" }, "'-F'" },
+        { { "agent", "forget", "foo", "--dry-run" }, "'--dry-run'" },
+        { { "agent", "rename", "foo", "bar", "baz" }, "'baz'" },
+        { { "team", "rm", "crew", "--dry-run" }, "'--dry-run'" },
+        { { "fleet", "export", "--help" }, "'--help'" },
+        { { "image", "vm", "rm", "img", "--froce" }, "'--froce'" },
+        { { "integration", "rm", "m", "--agent", "foo" }, "'--agent'" },
+        { { "task", "checkout-remove", "t", "--froce" }, "'--froce'" },
+        { { "resume", "--al" }, "'--al'" },
+        { { "grok", "jobs", "--opne" }, "'--opne'" },
+        { { "attachment", "get", "a", "--output", "f" }, "'--output'" },
         { { "federation", "log", "--limit", "x" }, "'x'" },
         { { "federation", "log", "--limit" }, "--limit needs a value" },
         { { "office", "character", "foo", "--driect" }, "'--driect'" },
@@ -1043,6 +1096,10 @@ test_known_words_are_sent(void)
         { { "agent", "rm", "foo", "--purge", "--with-computer" },
           "\"remove_files\":\"true\"" },
         { { "agent", "reap", "foo", "--force" }, "\"force\":\"true\"" },
+        { { "image", "vm", "rm", "img", "--force" }, "\"force\":true" },
+        { { "decision", "delete", "d1" }, "\"d1\"" },
+        { { "task", "assign", "t1", "foo" }, "\"agent\":\"foo\"" },
+        { { "history", "diff", "3", "4" }, "\"to\":\"4\"" },
         { { "computer", "stop", "foo", "--remove" }, "\"remove\":true" },
         { { "computer", "restart", "foo", "--remove" }, "\"remove\":true" },
         { { "session", "new", "foo", "My", "plan", "--", "two" },

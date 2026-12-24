@@ -18,7 +18,9 @@ can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 `clawtilla -s SOCK agent list` does.
 
 An option a command does not take, a missing value or a number that is not one
-is refused with exit 1 and nothing is sent. A session's name is words, never an
+is refused with exit 1 and nothing is sent, and so is a word too many after a
+command that takes only names. Free text (a message, an answer, a comment, a
+description) is sent as typed. A session's name is words, never an
 option: `session new scout --name x` is refused.
 
 | Option | Meaning |

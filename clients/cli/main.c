@@ -2929,9 +2929,9 @@ cmd_agent(int argc, char *argv[])
 
             if (!there) {
                 g_printerr("clawtilla: there is nothing on disk to adopt as "
-                           "'%s'. `clawtilla agent discover` lists what "
-                           "there is; --from, --link or --git bring one "
-                           "in.\n", target);
+                           "'%s', or it is an agent already. `clawtilla "
+                           "agent discover` lists what there is; --from, "
+                           "--link or --git bring one in.\n", target);
                 return EXIT_FAILURE;
             }
         }
@@ -5613,7 +5613,7 @@ cmd_team(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("%s: %s = %s\n", argv[3], argv[4], argv[5]);
+        g_print("%s: %s = %s\n", argv[3], argv[4], value);
 
         if (report_refusals(reply))
             return EXIT_FAILURE;
@@ -6531,40 +6531,67 @@ fed_option(int argc, char *argv[], const gchar *flag)
     return NULL;
 }
 
-/*
- * Every option a federation verb takes, so that none is a surprise: a
- * value left out of the first list was read as the fleet's alias, and a
- * mistyped `--teir owned` made an invite at the default tier (VENTURE
- * #1002).
- */
+/* Every option of a federation verb whose value is the next word. */
 static const gchar *const fed_valued[] = {
     "--tier", "--expires", "--note", "--endpoint", "--access-id", "--alias",
     "--tag", "--filter", "--label", "--owner", "--on-revoke", "--limit",
     "--hostname", "--task", "--agent", "--candidate", NULL
 };
-static const gchar *const fed_flags[] = {
-    "--json", "--confirm", "--qr", "--follow", "--cloudflare", NULL
+
+/*
+ * Which options each federation verb reads; every one reads --json, and a
+ * verb that is not here reads no other.  A value missing from the list
+ * above was read as the fleet's alias, a mistyped `--teir owned` made an
+ * invite at the default tier, and an option of another verb is no less
+ * dropped than one there is none of (VENTURE #1002).
+ */
+static const struct {
+    const gchar *verb;
+    const gchar *options;
+} fed_options[] = {
+    { "invite",     "--tier --expires --note --endpoint --access-id "
+                    "--confirm --qr" },
+    { "accept",     "--tier --alias --tag" },
+    { "link",       "--alias --tag" },
+    { "list",       "--filter" },
+    { "set",        "--tier --label --owner --endpoint --on-revoke" },
+    { "log",        "--limit --follow -f" },
+    { "discover",   "--candidate" },
+    { "transcript", "--task --agent --limit" },
+    { "expose",     "--cloudflare --hostname" }
 };
 
-/* Whether the options are ones of those, each with its value. */
+/* Whether the options are ones this verb reads, each with its value. */
 static gboolean
 fed_options_are_known(int argc, char *argv[])
 {
+    g_auto(GStrv) takes = NULL;
+    gsize v;
     gint i;
 
+    for (v = 0; v < G_N_ELEMENTS(fed_options); v++)
+        if (g_strcmp0(argv[2], fed_options[v].verb) == 0)
+            takes = g_strsplit(fed_options[v].options, " ", -1);
+
     for (i = 3; i < argc; i++) {
-        if (!g_str_has_prefix(argv[i], "--"))
+        if (argv[i][0] != '-' || argv[i][1] == '\0')
             continue;
-        if (g_strv_contains(fed_valued, argv[i])) {
-            if (++i < argc)
-                continue;
-            g_printerr("clawtilla: federation %s: %s needs a value\n",
-                       argv[2], argv[i - 1]);
-            return FALSE;
-        }
-        if (!g_strv_contains(fed_flags, argv[i])) {
+
+        /* `tag ALIAS -TAG` takes a tag away. */
+        if (g_strcmp0(argv[2], "tag") == 0 && argv[i][1] != '-')
+            continue;
+
+        if (g_strcmp0(argv[i], "--json") != 0 &&
+            (takes == NULL ||
+             !g_strv_contains((const gchar *const *)takes, argv[i]))) {
             g_printerr("clawtilla: federation %s does not take '%s'\n",
                        argv[2], argv[i]);
+            return FALSE;
+        }
+
+        if (g_strv_contains(fed_valued, argv[i]) && ++i >= argc) {
+            g_printerr("clawtilla: federation %s: %s needs a value\n",
+                       argv[2], argv[i - 1]);
             return FALSE;
         }
     }
@@ -10898,6 +10925,7 @@ cmd_task(int argc, char *argv[])
      * that never made a task is retried.
      */
     if (g_strcmp0(verb, "retry") == 0) {
+        g_autofree gchar *reason = join_from(argc, argv, 4);
         const gchar *key;
 
         if (argc < 4) {
@@ -10910,8 +10938,7 @@ cmd_task(int argc, char *argv[])
 
         reply = call(client, "task.retry",
                      build_payload(key, argv[3],
-                                   "reason", (argc > 4) ? argv[4] : NULL,
-                                   NULL));
+                                   "reason", reason, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -11870,6 +11897,7 @@ typedef struct {
     const gchar *name;
     GMainLoop   *loop;
     gint         status;
+    gboolean     finished;
 } ImageWatch;
 
 static gchar *
@@ -11950,30 +11978,9 @@ on_image_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                     clawt_event_get_detail(event, "path"));
         }
 
+        watch->finished = TRUE;
         g_main_loop_quit(watch->loop);
     }
-}
-
-/*
- * The connection went while the bar was being drawn.  Nothing else would
- * ever end the wait: the event it is for cannot arrive any more.
- */
-static void
-on_image_daemon_lost(ClawtClient *client, gpointer user_data)
-{
-    ImageWatch *watch = user_data;
-
-    (void)client;
-
-    /* Before the download was asked for, call() reports it. */
-    if (watch->name == NULL)
-        return;
-
-    g_printerr("\nclawtilla: lost the daemon while waiting for %s; "
-               "`clawtilla image vm list` says what came of it\n",
-               watch->name);
-    watch->status = EXIT_FAILURE;
-    g_main_loop_quit(watch->loop);
 }
 
 static gint
@@ -12059,7 +12066,6 @@ cmd_image_vm(int argc, char *argv[])
 
     if (g_strcmp0(verb, "get") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
-        g_autoptr(GMainContext) context = NULL;
         g_autoptr(GMainLoop) loop = NULL;
         ImageWatch watch;
         const gchar *url = (argc > 4) ? argv[4] : NULL;
@@ -12091,12 +12097,13 @@ cmd_image_vm(int argc, char *argv[])
          */
         watch.loop = loop = g_main_loop_new(NULL, FALSE);
         watch.status = EXIT_SUCCESS;
+        watch.finished = FALSE;
         watch.name = NULL;
 
         g_signal_connect(client, "event", G_CALLBACK(on_image_event),
                          &watch);
         g_signal_connect(client, "disconnected",
-                         G_CALLBACK(on_image_daemon_lost), &watch);
+                         G_CALLBACK(on_stream_lost), loop);
 
         if (!subscribe_from_now(client))
             return EXIT_FAILURE;
@@ -12112,10 +12119,21 @@ cmd_image_vm(int argc, char *argv[])
 
         g_print("Fetching %s\n", watch.name);
 
-        context = g_main_context_ref(g_main_context_default());
-        (void)context;
+        /* It may have gone with the answer, before there was a loop to quit. */
+        if (!watch.finished && clawt_client_is_connected(client))
+            g_main_loop_run(loop);
 
-        g_main_loop_run(loop);
+        /* Events are handed over from an idle; the last one read counts. */
+        while (!watch.finished && g_main_context_iteration(NULL, FALSE))
+            ;
+
+        /* Nothing else would end the wait: its event cannot arrive now. */
+        if (!watch.finished) {
+            g_printerr("\nclawtilla: lost the daemon while waiting for %s; "
+                       "`clawtilla image vm list` says what came of it\n",
+                       watch.name);
+            return EXIT_FAILURE;
+        }
 
         return watch.status;
     }
@@ -12396,11 +12414,19 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     switch (entry->type) {
     case CLAWT_SCHEMA_SECRET: {
         g_auto(GStrv) ref = g_strsplit(value, ":", 2);
+        g_autofree gchar *file = NULL;
 
         if (ref[0] == NULL || ref[1] == NULL) {
             g_printerr("clawtilla: %s must be a reference -- file:PATH, "
                        "env:NAME or command:\"...\"\n", key);
             return FALSE;
+        }
+
+        /* The daemon opens it, so the path is spelled for the daemon. */
+        if (g_ascii_strcasecmp(ref[0], "file") == 0 && *ref[1] != '\0') {
+            file = path_for_daemon(ref[1]);
+            if (file == NULL)
+                return FALSE;
         }
 
         /*
@@ -12413,9 +12439,22 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
         json_builder_set_member_name(builder, "backend");
         json_builder_add_string_value(builder, ref[0]);
         json_builder_set_member_name(builder, "locator");
-        json_builder_add_string_value(builder, ref[1]);
+        json_builder_add_string_value(builder, file != NULL ? file : ref[1]);
         json_builder_end_object(builder);
 
+        return TRUE;
+    }
+
+    case CLAWT_SCHEMA_PATH: {
+        g_autofree gchar *path = NULL;
+
+        /* Nothing after the = clears it. */
+        path = *value != '\0' ? path_for_daemon(value) : g_strdup("");
+        if (path == NULL)
+            return FALSE;
+
+        json_builder_set_member_name(builder, key);
+        json_builder_add_string_value(builder, path);
         return TRUE;
     }
 
@@ -15803,7 +15842,7 @@ cmd_teach(int argc, char *argv[])
     if (g_strcmp0(verb, "start") == 0) {
         const gchar *agent = (argc > 3) ? argv[3] : NULL;
         const gchar *kind = (argc > 4) ? argv[4] : "agent";
-        const gchar *goal = (argc > 5) ? argv[5] : NULL;
+        g_autofree gchar *goal = join_from(argc, argv, 5);
         JsonObject *trace;
 
         if (agent == NULL) {
@@ -16841,12 +16880,17 @@ cmd_attachment(int argc, char *argv[])
     /* get */
     {
         const gchar *output = flag_value(argc, argv, "-o", used);
+        static const gchar *const get_valued[] = { "-o", NULL };
         g_autofree gchar *sent_name = NULL;
         g_autofree gchar *name = NULL;
         g_autoptr(GBytes) file = NULL;
         g_autoptr(GError) error = NULL;
         const gchar *bytes;
         gsize length = 0;
+
+        if (!words_are_known(argc, argv, 4, "attachment get", no_options,
+                             get_valued, 0))
+            return EXIT_FAILURE;
 
         /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
         file = clawt_client_get_attachment(client, what, &sent_name, &error);
@@ -17030,7 +17074,15 @@ cmd_grok(int argc, char *argv[])
         g_autoptr(JsonBuilder) builder = json_builder_new();
         const gchar *only_bot = flag_value(argc, argv, "--bot", used);
         const gchar *agent = flag_value(argc, argv, "--agent", used);
+        static const gchar *const jobs_flags[] = { "--open", NULL };
+        static const gchar *const jobs_valued[] = {
+            "--bot", "--agent", NULL
+        };
         JsonArray *jobs;
+
+        if (!words_are_known(argc, argv, 3, "grok jobs", jobs_flags,
+                             jobs_valued, 0))
+            return EXIT_FAILURE;
 
         json_builder_begin_object(builder);
         if (only_bot != NULL) {
@@ -19318,6 +19370,205 @@ build_usage_text(void)
     return g_string_free(text, FALSE);
 }
 
+/*
+ * The commands whose words after their own name are only names and ids: how
+ * many, and the one option a few of them take.
+ *
+ * Checked before the command runs.  Each of these reads the words it wants
+ * and never looked at the rest, so `team rm crew --dry-run` removed crew
+ * and `fleet export --help` exported to a directory called --help (VENTURE
+ * #1002).  A command that reads options checks its own words, and is not
+ * here; nor is one with free text, where a dash is only a dash.
+ */
+static const struct {
+    const gchar *command;
+    gint         words;
+    const gchar *flags[2];
+} plain_commands[] = {
+    { "agent discover", 0, { NULL } },
+    { "agent files", 1, { NULL } },
+    { "agent forget", 1, { NULL } },
+    { "agent git-init", 1, { NULL } },
+    { "agent list", 0, { NULL } },
+    { "agent mount list", 1, { NULL } },
+    { "agent mount rm", 2, { NULL } },
+    { "agent rename", 2, { NULL } },
+    { "agent show", 1, { NULL } },
+    { "account list", 0, { NULL } },
+    { "account rm", 1, { NULL } },
+    { "activity", 0, { NULL } },
+    { "attachment list", 1, { NULL } },
+    { "broker key", 1, { NULL } },
+    { "broker logs", 0, { NULL } },
+    { "broker open", 0, { NULL } },
+    { "broker restart", 0, { NULL } },
+    { "broker serve", 1, { NULL } },
+    { "broker start", 0, { NULL } },
+    { "broker status", 0, { NULL } },
+    { "broker stop", 0, { NULL } },
+    { "browser click", 3, { NULL } },
+    { "browser list", 0, { NULL } },
+    { "browser open", 2, { NULL } },
+    { "browser screenshot", 2, { NULL } },
+    { "browser secrets", 1, { NULL } },
+    { "browser stop", 1, { NULL } },
+    { "computer shared", 0, { NULL } },
+    { "config edit", 0, { NULL } },
+    { "config reload", 0, { NULL } },
+    { "config render", 1, { NULL } },
+    { "config show", 0, { NULL } },
+    { "connector catalog", 0, { NULL } },
+    { "connector connect", 1, { NULL } },
+    { "connector discover", 1, { NULL } },
+    { "connector key", 1, { NULL } },
+    { "connector list", 0, { NULL } },
+    { "connector refresh", 1, { NULL } },
+    { "connector registry-refresh", 0, { NULL } },
+    { "connector revoke", 1, { NULL } },
+    { "connector rm", 1, { NULL } },
+    { "cp", 2, { NULL } },
+    { "daemon token", 0, { NULL } },
+    { "decision delete", 1, { NULL } },
+    { "decision dismiss", 1, { NULL } },
+    { "decision list", 0, { "--all", NULL } },
+    { "device list", 0, { NULL } },
+    { "device revoke", 1, { NULL } },
+    { "event list", 1, { NULL } },
+    { "fleet export", 1, { NULL } },
+    { "folders list", 0, { NULL } },
+    { "folders rm", 1, { NULL } },
+    { "grok bots", 0, { NULL } },
+    { "grok remove", 1, { NULL } },
+    { "history diff", 2, { NULL } },
+    { "history list", 2, { NULL } },
+    { "history restore", 1, { NULL } },
+    { "history show", 1, { NULL } },
+    { "image vm cancel", 1, { NULL } },
+    { "image vm catalog", 0, { NULL } },
+    { "image vm get", 2, { NULL } },
+    { "image vm list", 0, { NULL } },
+    { "image vm rm", 1, { "--force", NULL } },
+    { "inbox check", 2, { NULL } },
+    { "inbox list", 1, { NULL } },
+    { "inbox messages", 2, { NULL } },
+    { "integration health", 2, { NULL } },
+    { "integration list", 1, { NULL } },
+    { "integration rm", 1, { NULL } },
+    { "integration scope", 2, { NULL } },
+    { "integration show", 1, { NULL } },
+    { "integration test", 1, { NULL } },
+    { "integration types", 0, { NULL } },
+    { "mailbox ack", 2, { NULL } },
+    { "mailbox dead", 1, { NULL } },
+    { "mailbox list", 1, { NULL } },
+    { "mailbox purge", 1, { NULL } },
+    { "mailbox requeue", 2, { NULL } },
+    { "mailserver dns", 0, { NULL } },
+    { "mailserver logs", 0, { NULL } },
+    { "mailserver restart", 0, { NULL } },
+    { "mailserver start", 0, { NULL } },
+    { "mailserver status", 0, { NULL } },
+    { "mailserver stop", 0, { NULL } },
+    { "memory accept", 2, { NULL } },
+    { "memory journal", 1, { NULL } },
+    { "memory proposals", 1, { NULL } },
+    { "memory reject", 2, { NULL } },
+    { "memory review", 1, { NULL } },
+    { "model", 0, { NULL } },
+    { "office api-key", 1, { NULL } },
+    { "office choreography", 0, { "--json", NULL } },
+    { "office layout", 0, { "--json", NULL } },
+    { "office off", 0, { "--json", NULL } },
+    { "office on", 0, { "--json", NULL } },
+    { "office peer-pair", 2, { NULL } },
+    { "office peers", 0, { "--json", NULL } },
+    { "office renderer", 1, { "--json", NULL } },
+    { "office use", 1, { "--json", NULL } },
+    { "office who", 0, { "--json", NULL } },
+    { "office worlds", 0, { "--json", NULL } },
+    { "pause", 1, { NULL } },
+    { "plugin list", 0, { NULL } },
+    { "project list", 0, { NULL } },
+    { "project remove", 1, { NULL } },
+    { "project rm", 1, { NULL } },
+    { "remote list", 0, { NULL } },
+    { "remote rm", 1, { NULL } },
+    { "resume", 1, { "--all", NULL } },
+    { "room list", 0, { NULL } },
+    { "routine list", 0, { NULL } },
+    { "routine rm", 1, { NULL } },
+    { "routine run", 1, { NULL } },
+    { "routine test", 1, { NULL } },
+    { "session archive", 2, { NULL } },
+    { "session reset", 2, { NULL } },
+    { "skill assign", 2, { NULL } },
+    { "skill disable", 1, { NULL } },
+    { "skill enable", 1, { NULL } },
+    { "skill import", 2, { NULL } },
+    { "skill list", 0, { NULL } },
+    { "skill proposals", 0, { NULL } },
+    { "skill reload", 0, { NULL } },
+    { "skill rm", 1, { NULL } },
+    { "skill show", 1, { NULL } },
+    { "skill tests", 1, { NULL } },
+    { "skill unassign", 2, { NULL } },
+    { "status", 0, { NULL } },
+    { "task assign", 2, { NULL } },
+    { "task cancel", 1, { NULL } },
+    { "task candidates", 1, { NULL } },
+    { "task checkout-remove", 1, { "--force", NULL } },
+    { "task diff", 1, { NULL } },
+    { "task incidents", 0, { NULL } },
+    { "task link", 2, { NULL } },
+    { "task pick", 2, { NULL } },
+    { "task unlink", 2, { NULL } },
+    { "task venture-retry", 1, { NULL } },
+    { "team assign", 3, { NULL } },
+    { "team list", 0, { NULL } },
+    { "team rm", 1, { NULL } },
+    { "team unassign", 2, { NULL } },
+    { "teach commit", 1, { NULL } },
+    { "teach draft", 2, { NULL } },
+    { "teach list", 0, { NULL } },
+    { "teach remove", 1, { NULL } },
+    { "teach rm", 1, { NULL } },
+    { "teach show", 1, { NULL } },
+    { "teach stop", 1, { NULL } },
+    { "teach synthesize", 2, { NULL } },
+    { "trigger capture", 1, { NULL } },
+    { "trigger deliveries", 1, { NULL } },
+    { "trigger list", 0, { NULL } },
+    { "trigger rm", 1, { NULL } },
+    { "trigger rotate", 1, { NULL } },
+    { "wait cancel", 1, { NULL } },
+    { "wait list", 1, { NULL } }
+};
+
+/* Whether the words are ones a command of that table takes, or it is none. */
+static gboolean
+plain_words_are_known(gint argc, gchar **argv)
+{
+    gint depth;
+
+    /* The longest name first: `image vm rm` rather than an `image`. */
+    for (depth = MIN(3, argc - 1); depth > 0; depth--) {
+        g_autoptr(GString) name = g_string_new(argv[1]);
+        gsize i;
+        gint w;
+
+        for (w = 2; w <= depth; w++)
+            g_string_append_printf(name, " %s", argv[w]);
+
+        for (i = 0; i < G_N_ELEMENTS(plain_commands); i++)
+            if (g_strcmp0(name->str, plain_commands[i].command) == 0)
+                return words_are_known(argc, argv, depth + 1, name->str,
+                                       plain_commands[i].flags, no_options,
+                                       plain_commands[i].words);
+    }
+
+    return TRUE;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -19475,7 +19726,8 @@ main(int argc, char *argv[])
 
         for (i = 0; verbs[i].name != NULL; i++) {
             if (g_strcmp0(argv[1], verbs[i].name) == 0)
-                return verbs[i].run(argc, argv);
+                return plain_words_are_known(argc, argv)
+                    ? verbs[i].run(argc, argv) : EXIT_FAILURE;
         }
     }
 

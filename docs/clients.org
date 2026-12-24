@@ -67,6 +67,9 @@ An option a command does not take, an option with its value missing and a
 number that is not one are refused with exit 1, naming the word, and
 nothing is sent: ~clawtilla agent rm foo --prge~ removes nothing, and
 ~clawtilla cost --days l0~ prints no total (since 0.102.0, VENTURE #1002).
+A command that takes only names refuses a word too many the same way. Free
+text -- a message, an answer, a comment, a description -- is sent as it is
+typed, dashes and all.
 
 *** Commands
 

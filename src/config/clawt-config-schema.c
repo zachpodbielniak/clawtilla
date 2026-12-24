@@ -3659,7 +3659,7 @@ static const ClawtSchemaEntry schema[] = {
   "The domain agents' addresses are on, e.g. agents.example.org.\n"
   "\n"
   "managed: created on Stalwart at the first start, with DKIM keys it\n"
-  "makes and rotates; `clawtilla mailserver status --dns` prints the\n"
+  "makes and rotates; `clawtilla mailserver dns` prints the\n"
   "records to publish. Required for provisioning in both modes.",
   "0.79.0" },
 

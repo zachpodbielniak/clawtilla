@@ -145,7 +145,7 @@ integration is given its own `username` and `token` by hand.
 The domain agents' addresses are on, e.g. agents.example.org.
 
 managed: created on Stalwart at the first start, with DKIM keys it
-makes and rotates; `clawtilla mailserver status --dns` prints the
+makes and rotates; `clawtilla mailserver dns` prints the
 records to publish. Required for provisioning in both modes.
 
 ### `mailserver.relay_host`
