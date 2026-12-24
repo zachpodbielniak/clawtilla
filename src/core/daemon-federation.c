@@ -1402,7 +1402,12 @@ roster_build(
     return roster;
 }
 
-/* The cache key: everything about @peer its roster depends on. */
+/*
+ * The cache key: everything about @peer its roster depends on.  That
+ * includes the facts an agent's `federation_reach` selectors are matched
+ * against -- its tags, label and owner -- or tagging a fleet did nothing
+ * to what it sees until something else changed (VENTURE #1002).
+ */
 static gchar *
 roster_key(
     ClawtDaemon  *self,
@@ -1410,13 +1415,12 @@ roster_key(
 ){
     g_autoptr(ClawtFedGrant) grant = grant_for(self, peer, CLAWT_FED_HEALTH_LIVE, NULL, NULL);
     g_autoptr(JsonObject) grant_json = clawt_fed_grant_to_json(grant);
+    g_autoptr(JsonObject) facts = clawt_fed_peer_selector_json(peer, CLAWT_FED_HEALTH_LIVE);
     g_autofree gchar *grant_text = object_text(grant_json);
+    g_autofree gchar *facts_text = object_text(facts);
 
-    return g_strdup_printf("%p|%s|%s|%s|%s", (gpointer)self->config,
-                           peer->fleet_id != NULL ? peer->fleet_id : "",
-                           clawt_fed_tier_nick(peer->tier),
-                           peer->status != NULL ? peer->status : "",
-                           grant_text);
+    /* The facts carry its fleet id, tier and status too. */
+    return g_strdup_printf("%p|%s|%s", (gpointer)self->config, facts_text, grant_text);
 }
 
 /* One roster being built on a worker for one peer. */
@@ -3763,6 +3767,7 @@ make_link(
     if (link == NULL)
         return NULL;
     clawt_fed_link_set_peer(link, peer);
+    clawt_fed_link_set_skew(link, fed_skew(self));
     clawt_fed_link_set_tls_pin(link, peer->cert_pin);
     clawt_fed_link_set_seal(link, peer->seal_key != NULL
                             && clawt_fed_should_seal(
@@ -4537,7 +4542,7 @@ load_outbox(
         out->room = g_strdup(obj_str(o, "room"));
         out->queued = json_object_get_int_member_with_default(o, "queued", now_s());
         g_ptr_array_add(self->fed_outbox, out);
-        if (out->room != NULL)
+        if (out->room != NULL && g_strcmp0(out->kind, "message") == 0)
             g_hash_table_replace(self->fed_sent, sent_key(out->alias, out->id),
                                  g_strdup(out->room));
     }
@@ -4652,7 +4657,12 @@ enqueue(
     out->room = g_strdup(room);
     out->queued = now_s();
     g_ptr_array_add(self->fed_outbox, out);
-    if (room != NULL)
+    /*
+     * Only a message hears back as a delivery, which is what takes the
+     * entry out again: a post's or a reaction's stayed for as long as the
+     * daemon ran (VENTURE #1002).
+     */
+    if (room != NULL && g_strcmp0(kind, "message") == 0)
         g_hash_table_replace(self->fed_sent, sent_key(alias, id), g_strdup(room));
     /* the message's first tick: waiting to go (0.73.0) */
     if (room != NULL && g_strcmp0(kind, "message") == 0 && self->fed_store != NULL)
@@ -8539,7 +8549,7 @@ on_accepted(
         || g_strcmp0(fingerprint, a->invite->fleet_id) != 0
         || exchange->stamp == NULL
         || !clawt_fed_stamp_check(exchange->stamp, raw, self->fed_fleet_id, exchange->body,
-                                  binding, now, CLAWT_FED_DEFAULT_SKEW_SECONDS, &error)) {
+                                  binding, now, fed_skew(self), &error)) {
         audit(self, "out", a->alias, "invite.accept", "refused", "fingerprint mismatch");
         clawt_ipc_pending_respond(a->pending, clawt_ipc_error_new(request, CLAWT_ERROR_AUTH,
             "the fleet that answered is not the one that made the invite (its "
@@ -8636,10 +8646,19 @@ start_accept(
                                                   : clawt_fed_alias_suggest(invite->name);
     if (!clawt_fed_alias_check(alias, &error))
         return clawt_ipc_error_new(request, error->code, error->message);
-    if (clawt_fed_registry_get(self->fed_registry, alias) != NULL
-        && g_strcmp0(clawt_fed_registry_get(self->fed_registry, alias)->status, "revoked") != 0)
-        return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
-                                   "a peer already has that alias; pass another");
+    /*
+     * Held by anybody but this same fleet, whose revoked link is about to
+     * be replaced: a revoked *other* fleet was let through here and found
+     * only when the peer was added -- after the invite had been spent and
+     * the other side had linked us (VENTURE #1002).
+     */
+    {
+        ClawtFedPeer *holder = clawt_fed_registry_get(self->fed_registry, alias);
+
+        if (holder != NULL && g_strcmp0(holder->fleet_id, invite->fleet_id) != 0)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
+                                       "a peer already has that alias; pass another");
+    }
     for (i = 0; tags != NULL && tags[i] != NULL; i++)
         if (*tags[i] == '\0' || strlen(tags[i]) > 64)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -8991,26 +9010,49 @@ handle_peer_set(
     const gchar *owner = clawt_ipc_payload_string(payload, "owner");
     const gchar *on_revoke = clawt_ipc_payload_string(payload, "on_revoke");
     JsonNode *grant_node = payload != NULL ? json_object_get_member(payload, "grant") : NULL;
+    JsonObject *changes = NULL;
+    g_autoptr(GList) members = NULL;
     gboolean relink = FALSE;
     ClawtFedTier tier;
 
     if (peer == NULL)
         return error_reply;
-    if (tier_nick != NULL) {
-        if (!clawt_fed_tier_from_nick(tier_nick, &tier))
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "the tiers are owned, trusted, limited and untrusted");
-        peer->tier = tier;
-    }
-    if (endpoint != NULL) {
-        if (*endpoint == '\0') {
-            g_clear_pointer(&peer->endpoint, g_free);
-        } else {
-            if (!clawt_fed_endpoint_check(endpoint, &error))
+    tier = peer->tier;
+
+    /*
+     * Everything is judged before anything is set: a call refused for its
+     * grant had already moved the tier and the endpoint, unsaved and
+     * unannounced (VENTURE #1002).
+     */
+    if (tier_nick != NULL && !clawt_fed_tier_from_nick(tier_nick, &tier))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "the tiers are owned, trusted, limited and untrusted");
+    if (endpoint != NULL && *endpoint != '\0' && !clawt_fed_endpoint_check(endpoint, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+    if (on_revoke != NULL && g_strcmp0(on_revoke, "cancel") != 0
+        && g_strcmp0(on_revoke, "finish") != 0)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "on_revoke is cancel or finish");
+    if (grant_node != NULL && JSON_NODE_HOLDS_OBJECT(grant_node)) {
+        g_autoptr(ClawtFedGrant) scratch = clawt_fed_grant_preset(tier);
+        GList *l;
+
+        changes = json_node_get_object(grant_node);
+        members = json_object_get_members(changes);
+        for (l = members; l != NULL; l = l->next) {
+            const gchar *value = obj_str(changes, l->data);
+            if (value == NULL)
+                return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                           "grant values are strings");
+            if (*value != '\0' && !clawt_fed_grant_set(scratch, l->data, value, &error))
                 return clawt_ipc_error_new(request, error->code, error->message);
-            g_free(peer->endpoint);
-            peer->endpoint = g_strdup(endpoint);
         }
+    }
+
+    peer->tier = tier;
+    if (endpoint != NULL) {
+        g_free(peer->endpoint);
+        peer->endpoint = *endpoint != '\0' ? g_strdup(endpoint) : NULL;
         relink = TRUE;
     }
     if (label != NULL) {
@@ -9024,21 +9066,9 @@ handle_peer_set(
     if (on_revoke != NULL)
         peer->on_revoke = g_strcmp0(on_revoke, "finish") == 0 ? CLAWT_FED_ON_REVOKE_FINISH
                                                              : CLAWT_FED_ON_REVOKE_CANCEL;
-    /* Grant overrides, checked whole against a scratch grant first. */
-    if (grant_node != NULL && JSON_NODE_HOLDS_OBJECT(grant_node)) {
-        JsonObject *changes = json_node_get_object(grant_node);
-        g_autoptr(GList) members = json_object_get_members(changes);
-        g_autoptr(ClawtFedGrant) scratch = clawt_fed_grant_preset(peer->tier);
+    if (changes != NULL) {
         GList *l;
 
-        for (l = members; l != NULL; l = l->next) {
-            const gchar *value = obj_str(changes, l->data);
-            if (value == NULL)
-                return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                           "grant values are strings");
-            if (*value != '\0' && !clawt_fed_grant_set(scratch, l->data, value, &error))
-                return clawt_ipc_error_new(request, error->code, error->message);
-        }
         if (peer->overrides == NULL)
             peer->overrides = json_object_new();
         for (l = members; l != NULL; l = l->next) {

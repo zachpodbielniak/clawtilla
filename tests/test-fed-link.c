@@ -3562,6 +3562,274 @@ test_negative_skew_keeps_a_window(void)
     pair_down(&p);
 }
 
+/* ── The sweep of 2026-12-23: federation ─────────────────────────── */
+
+/* One request that must be granted. */
+static void
+must(
+    ClawtClient *client,
+    const gchar *kind,
+    const gchar *json
+){
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) r = ask(client, kind, json != NULL ? payload_of(json) : NULL, &error);
+
+    g_assert_no_error(error);
+}
+
+/* How many things @daemon has waiting for other fleets, as stored. */
+static guint
+stored_outbox(
+    ClawtDaemon *daemon
+){
+    g_autoptr(JsonArray) all = clawt_fed_store_outbox(daemon->fed_store);
+
+    return json_array_get_length(all);
+}
+
+typedef struct {
+    ClawtDaemon *daemon;
+    guint        want;
+} OutboxWait;
+
+static gboolean
+probe_outbox(
+    Pair     *p,
+    gpointer  data,
+    gchar   **out_seen
+){
+    OutboxWait *w = data;
+    guint n = stored_outbox(w->daemon);
+
+    (void)p;
+    *out_seen = g_strdup_printf("%u waiting", n);
+    return n == w->want;
+}
+
+/* A's chief gives B's chief @what; the proxy's id. */
+static gchar *
+delegate_to_b(
+    Pair        *p,
+    const gchar *what
+){
+    gboolean is_error = FALSE;
+    g_autofree gchar *args = g_strdup_printf(
+        "{\"agent_id\":\"b-chief@bravo-lab\",\"task\":\"%s\"}", what);
+    g_autofree gchar *said = call_tool(p->a, "a-chief", "clawtilla_delegate", args, &is_error);
+
+    g_assert_false(is_error);
+    return task_id_in(said);
+}
+
+/*
+ * VENTURE #1002.  An alias a *revoked* peer still holds was refused only
+ * when the accepted fleet was added: the invite was spent by then and the
+ * other side had linked us.  Refused first now, and the invite is good.
+ */
+static void
+test_accept_checks_the_alias_first(void)
+{
+    Pair p;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtFleetKey) other = clawt_fleet_key_generate(NULL);
+    g_autofree gchar *pub = clawt_fleet_key_public_text(other);
+    g_autoptr(JsonObject) invite = NULL;
+    g_autoptr(JsonObject) no = NULL;
+    g_autoptr(JsonObject) yes = NULL;
+    g_autofree gchar *req = NULL;
+    g_autofree gchar *taken = NULL;
+    g_autofree gchar *freed = NULL;
+    ClawtFedPeer *peer;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    peer = clawt_fed_peer_new("mine", "SHA256:another-fleet-altogether", pub);
+    g_free(peer->status);
+    peer->status = g_strdup("revoked");
+    g_assert_true(clawt_fed_registry_add(p.a->fed_registry, peer, &error));
+    g_assert_no_error(error);
+
+    req = g_strdup_printf("{\"tier\":\"limited\",\"endpoint\":\"unix:%s/b.sock#ipc\"}", p.dir);
+    invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
+    g_assert_no_error(error);
+    taken = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\",\"alias\":\"mine\"}",
+                            json_object_get_string_member(invite, "uri"));
+    no = ask(p.ca, "federation.invite.accept", payload_of(taken), &error);
+    g_assert_null(no);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS);
+    g_clear_error(&error);
+    g_assert_cmpstr(peer_field(p.cb, "alias"), ==, "");
+
+    freed = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\",\"alias\":\"theirs\"}",
+                            json_object_get_string_member(invite, "uri"));
+    yes = ask(p.ca, "federation.invite.accept", payload_of(freed), &error);
+    g_assert_no_error(error);
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002, on one pair.  A refused grant leaves the whole of
+ * federation.peer.set unapplied; a tag on the peer reaches the roster it
+ * decides; and only messages are kept waiting for their delivery's word.
+ */
+static void
+test_peer_records_stay_true(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    {
+        static const gchar *const refused[] = {
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"label\":\"Mine\",\"on_revoke\":\"finish\","
+            "\"grant\":{\"no_such_field\":\"1\"}}",
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"label\":\"Mine\",\"on_revoke\":\"never\"}",
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"endpoint\":\"nowhere at all\"}",
+        };
+        ClawtFedPeer *peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+            g_autoptr(JsonObject) r = ask(p.cb, "federation.peer.set", payload_of(refused[i]),
+                                          &error);
+
+            g_assert_null(r);
+            g_assert_nonnull(error);
+            g_clear_error(&error);
+            g_assert_cmpint(peer->tier, ==, CLAWT_FED_TIER_LIMITED);
+            g_assert_cmpstr(peer->label, ==, "Alpha");
+            g_assert_cmpint(peer->on_revoke, ==, CLAWT_FED_ON_REVOKE_CANCEL);
+            g_assert_null(peer->endpoint);
+        }
+    }
+
+    /* The chief may reach fleets tagged acme only; Alpha becomes one, then not. */
+    set_agent(p.cb, "b-chief", "federation_reach", "tag:acme");
+    if (!wait_for_refs(&p, p.ca, ""))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"add\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"remove\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, ""))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"add\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+
+    /* Only a message has a delivery to wait for. */
+    {
+        g_autofree gchar *task = NULL;
+        OutboxWait empty = { p.a, 0 };
+
+        must(p.cb, "federation.peer.set",
+             "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+        task = delegate_to_b(&p, "count the entries");
+        if (wait_for_doer_task(&p, task) == NULL
+            || !wait_until(&p, "A to have nothing waiting", probe_outbox, &empty))
+            goto out;
+        g_assert_cmpuint(g_hash_table_size(p.a->fed_sent), ==, 0);
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001: which answers mean "no" and which mean "not now".  A
+ * proxy in front of the fleet answers 502 while it restarts, and that
+ * settled -- refused -- everything that was queued.
+ */
+static void
+test_answer_errors(void)
+{
+    static const struct {
+        guint status;
+        gint  code;
+    } rows[] = {
+        { 400, CLAWT_ERROR_INVALID_ARGUMENT },
+        { 401, CLAWT_ERROR_AUTH },
+        { 403, CLAWT_ERROR_AUTH },
+        { 302, CLAWT_ERROR_NOT_CONNECTED },
+        { 500, CLAWT_ERROR_NOT_CONNECTED },
+        { 501, CLAWT_ERROR_NOT_SUPPORTED },
+        { 502, CLAWT_ERROR_NOT_CONNECTED },
+        { 503, CLAWT_ERROR_NOT_CONNECTED },
+        { 504, CLAWT_ERROR_NOT_CONNECTED },
+        { 530, CLAWT_ERROR_NOT_CONNECTED },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autoptr(GError) error = clawt_fed_answer_error(rows[i].status, "<html>no</html>");
+
+        g_test_message("%u", rows[i].status);
+        g_assert_error(error, CLAWT_ERROR, rows[i].code);
+    }
+}
+
+/*
+ * VENTURE #1002.  federation.clock_skew_seconds ruled what a daemon was
+ * asked and not what it was answered: a link kept to five minutes.  Two
+ * links of one second and of five minutes read an answer that is two
+ * seconds old, held back by not turning the loop once B has signed it.
+ */
+static void
+test_link_keeps_to_the_window(void)
+{
+    static const struct {
+        const gchar *id;
+        guint        skew;
+    } rounds[] = {
+        { "skew-wide", 300 },
+        { "skew-narrow", 1 },
+    };
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *endpoint = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for(&p, p.cb, "health", "live"))
+        goto out;
+    endpoint = g_strdup_printf("unix:%s/b.sock#ipc", p.dir);
+    for (i = 0; i < G_N_ELEMENTS(rounds); i++) {
+        g_autoptr(ClawtFedLink) link = clawt_fed_link_new(p.a->fed_key, p.a->fed_key_index,
+                                                          p.a->fed_fleet_id, endpoint,
+                                                          p.context, NULL);
+        g_autofree gchar *body = g_strdup_printf(
+            "{\"id\":\"%s\",\"from\":\"user\",\"to\":\"b-chief\",\"body\":\"%s\","
+            "\"depth\":0,\"invites\":true}", rounds[i].id, rounds[i].id);
+        gint64 deadline = g_get_monotonic_time() + (gint64)WAIT_SECONDS * G_USEC_PER_SEC;
+        LinkAnswer answer = { 0 };
+
+        g_assert_nonnull(link);
+        clawt_fed_link_set_peer(link, clawt_fed_registry_get(p.a->fed_registry, alias));
+        clawt_fed_link_set_skew(link, rounds[i].skew);
+        clawt_fed_link_request_async(link, "message", body, NULL, on_raw_answer, &answer);
+        while (find_said(p.b, "fed:alpha:b-chief:user", rounds[i].id) == NULL
+               && g_get_monotonic_time() < deadline)
+            step(&p);
+        g_assert_false(answer.done);
+        g_usleep(2200 * 1000);
+        g_assert_true(wait_until(&p, "the late answer", probe_raw_answer, &answer));
+        if (rounds[i].skew == 1)
+            g_assert_error(answer.error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
+        else
+            g_assert_no_error(answer.error);
+        link_answer_clear(&answer);
+        clawt_fed_link_close(link);
+    }
+out:
+    pair_down(&p);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3656,6 +3924,10 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);
     g_test_add_func("/fed-link/discover-and-migrate", test_discover_and_migrate);
     g_test_add_func("/fed-link/reach-admin-and-rules", test_reach_admin_and_rules);
+    g_test_add_func("/fed-link/accept-checks-the-alias-first", test_accept_checks_the_alias_first);
+    g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);
+    g_test_add_func("/fed-link/answer-errors", test_answer_errors);
+    g_test_add_func("/fed-link/link-keeps-to-the-window", test_link_keeps_to_the_window);
 
     {
         gint result = g_test_run();
