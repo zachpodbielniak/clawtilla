@@ -43,13 +43,11 @@ G_DECLARE_FINAL_TYPE(ClawtAutomation, clawt_automation, CLAWT, AUTOMATION,
  * @action: (scope notified): how to carry out an action
  * @user_data: data for @action
  *
- * @context is not optional in the way a nullable argument usually is.
- * podomation attaches every pod's event source to it, and dispatches a
- * handler by blocking in a nested #GMainLoop on it -- so an engine given
- * a context nobody iterates does not degrade, it stops: the pods load,
- * they appear in the engine's own listing, and the first event to reach
- * one never returns.  An embedded daemon owns its own context, which is
- * exactly the case that breaks.
+ * The pods themselves run on a thread and a context of their own, so a
+ * module that waits keeps nobody but the pods waiting.  @context is where
+ * @action is called, because that is where the agents, tasks and rooms it
+ * changes are used: an embedded daemon has to name the one it iterates,
+ * or a pod's first action is never answered.
  *
  * Returns: (transfer full): a new #ClawtAutomation
  */
@@ -59,14 +57,33 @@ ClawtAutomation *clawt_automation_new(ClawtEventBus      *bus,
                                       gpointer            user_data);
 
 /**
+ * clawt_automation_set_module_dir:
+ * @self: a #ClawtAutomation
+ * @module_dir: (nullable): the directory podomation's modules are in, or
+ *   %NULL to look where a build and an install put them
+ *
+ * Where the modules a pod names are loaded from.  Before
+ * clawt_automation_load().
+ */
+void clawt_automation_set_module_dir(ClawtAutomation *self,
+                                     const gchar     *module_dir);
+
+/**
  * clawt_automation_load:
  * @self: a #ClawtAutomation
  * @directory: where the pods live
  * @error: (out) (optional): return location for a #GError
  *
- * Reads every `*.pod` in @directory and starts what it finds.
+ * Reads every `*.pod` in @directory, by name, loads the podomation
+ * modules they use, and starts what it finds.  Waits a few seconds for
+ * the pods to be up and then returns, leaving them to it.
  *
- * A file that does not parse disables *that file* with a warning naming
+ * A pod file is code the daemon runs as its user, so one that another
+ * user owns or everybody may write to is a problem and is not read, and a
+ * @directory like that is an error.
+ *
+ * A file that does not parse, or that uses a module there is none of,
+ * disables *that file* with a warning naming
  * it, and the rest are loaded: one pod with a typo in it should not stop
  * the others, and a fleet whose automation silently all went away is
  * worse than one that lost a line of it loudly.
@@ -92,7 +109,9 @@ gboolean clawt_automation_load(ClawtAutomation  *self,
  * clawt_automation_stop:
  * @self: a #ClawtAutomation
  *
- * Stops every pod.
+ * Stops every pod, once each has been given `on_daemon_stopped`.  An
+ * action it asks of clawtilla then is refused; another module's runs.
+ * A handler that does not return within a few seconds is left behind.
  */
 void clawt_automation_stop(ClawtAutomation *self);
 

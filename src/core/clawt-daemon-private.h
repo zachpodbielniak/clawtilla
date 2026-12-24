@@ -2716,6 +2716,10 @@ clawt_daemon_handle_attachment(ClawtDaemon  *self,
 /* Forgets every file half sent; before the IPC server goes. */
 void clawt_daemon_attachments_stop(ClawtDaemon *self);
 
+/* What lets an agent write in the pods' directory, in words, or NULL. */
+gchar *clawt_daemon_automation_writer(ClawtDaemon *self,
+                                      const gchar *directory);
+
 /* The kept copies no transcript names any more, once a day, on a worker. */
 void clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now);
 void clawt_daemon_devices_configure(ClawtDaemon *self);

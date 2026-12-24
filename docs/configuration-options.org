@@ -76,7 +76,8 @@ could read every other agent's credentials.
 Where podomation's loadable modules are, if they are not found for you.
 
 The container and vm computers do their work through podomation's
-'container' and 'vm_virtmanager' modules, which libreclaw builds. They
+'container' and 'vm_virtmanager' modules, which libreclaw builds, and the
+pods in daemon.automation_dir load the ones they use the same way. They
 are looked for next to the running binary and then in the install
 location, so a normal build and a normal install both work without
 setting this.
@@ -329,8 +330,15 @@ The constructor's arguments are the scope, and it applies both ways:
 a pod named for one agent neither hears about the others nor can act
 on them. With no arguments, the whole fleet.
 
-A file that does not parse disables that file and warns; the rest are
-loaded.
+podomation's own modules (cron, timer, bash, gotify, matrix...) can be
+used as well; one is loaded when a pod file uses it.
+
+A pod file is code the daemon runs as you. Keep the directory where only
+you can write: one that everybody may write to, or that an agent was
+given to write in, is not read.
+
+A file that does not parse, or uses a module there is none of, disables
+that file and warns; the rest are loaded.
 
 *** =daemon.webhook_enabled=
 

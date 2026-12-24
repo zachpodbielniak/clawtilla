@@ -729,7 +729,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-held.c \
 	$(SRCDIR)/core/daemon-device.c \
 	$(SRCDIR)/core/daemon-view.c \
-	$(SRCDIR)/core/daemon-attachment.c
+	$(SRCDIR)/core/daemon-attachment.c \
+	$(SRCDIR)/core/daemon-automation.c
 
 # Object files
 LIB_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))

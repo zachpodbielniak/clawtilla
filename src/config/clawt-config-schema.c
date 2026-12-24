@@ -81,7 +81,8 @@ static const ClawtSchemaEntry schema[] = {
   "Where podomation's loadable modules are, if they are not found for you.\n"
   "\n"
   "The container and vm computers do their work through podomation's\n"
-  "'container' and 'vm_virtmanager' modules, which libreclaw builds. They\n"
+  "'container' and 'vm_virtmanager' modules, which libreclaw builds, and the\n"
+  "pods in daemon.automation_dir load the ones they use the same way. They\n"
   "are looked for next to the running binary and then in the install\n"
   "location, so a normal build and a normal install both work without\n"
   "setting this.\n"
@@ -264,8 +265,15 @@ static const ClawtSchemaEntry schema[] = {
   "a pod named for one agent neither hears about the others nor can act\n"
   "on them. With no arguments, the whole fleet.\n"
   "\n"
-  "A file that does not parse disables that file and warns; the rest are\n"
-  "loaded.", "0.2.0" },
+  "podomation's own modules (cron, timer, bash, gotify, matrix...) can be\n"
+  "used as well; one is loaded when a pod file uses it.\n"
+  "\n"
+  "A pod file is code the daemon runs as you. Keep the directory where only\n"
+  "you can write: one that everybody may write to, or that an agent was\n"
+  "given to write in, is not read.\n"
+  "\n"
+  "A file that does not parse, or uses a module there is none of, disables\n"
+  "that file and warns; the rest are loaded.", "0.2.0" },
 
 /* ── defaults ────────────────────────────────────────────────────── */
 { "daemon.webhook_enabled", CLAWT_SCHEMA_BOOLEAN,

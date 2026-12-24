@@ -176,6 +176,10 @@ operator's socket out of the box.  An *unconfined* agent runs as you and
 can still open ~daemon.sock~ by its path; the agent socket narrows what
 its tools are pointed at, not what its processes can reach.
 
+*** A pod file is the operator's own code
+
+A ~*.pod~ in ~daemon.automation_dir~ runs inside the daemon with everything the daemon has, and none of an agent's limits apply to it.  So the directory has to be one only the operator writes.  Since 0.105.0 (VENTURE #1023) the daemon reads no pod file or directory that another user owns or that everybody may write to, and loads nothing from a directory an agent was given to write in: its workspace, the exchange, a read-write mount, ~computer.host.allow_paths~ (=clawt_daemon_automation_writer()= in =src/core/daemon-automation.c=).  An agent with no confinement runs as the operator and is not covered by any of this.  See [[file:automation.org::*A pod file is code you trust][automation.org]].
+
 *** The transcript index holds message bodies too
 
 ~<state_dir>/transcripts.db~ is a searchable copy of every message the

@@ -13668,10 +13668,15 @@ daemon_start(ClawtDaemon *self, GError **error)
     {
         g_autofree gchar *pods =
             clawt_config_get_path_value(self->config, "daemon.automation_dir");
+        g_autofree gchar *writer = clawt_daemon_automation_writer(self, pods);
         g_autoptr(GError) local = NULL;
 
         self->automation = clawt_automation_new(self->bus, self->main_context,
                                                 clawt_daemon_pod_action, self);
+        if (clawt_config_has_key(self->config, "daemon.pod_module_dir"))
+            clawt_automation_set_module_dir(self->automation,
+                clawt_config_get_string(self->config,
+                                        "daemon.pod_module_dir"));
 
         /*
          * A failure here disables the automation and nothing else. Pods
@@ -13679,7 +13684,12 @@ daemon_start(ClawtDaemon *self, GError **error)
          * start because one of them had a syntax error would be the
          * convenience taking the thing it decorates down with it.
          */
-        if (!clawt_automation_load(self->automation, pods, &local))
+        if (writer != NULL)
+            g_warning("automation: no pod in %s is loaded: %s, and a pod "
+                      "file is code the daemon runs; point "
+                      "daemon.automation_dir somewhere only you write",
+                      pods, writer);
+        else if (!clawt_automation_load(self->automation, pods, &local))
             g_warning("automation: %s", local->message);
     }
 
