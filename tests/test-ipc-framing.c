@@ -776,6 +776,45 @@ test_a_number_sent_as_text_is_a_number(void)
     g_assert_cmpint(clawt_ipc_payload_int(payload, "absent", 7), ==, 7);
 }
 
+/*
+ * An editor sends what was changed in it.  What it merely holds is what
+ * the thing was when it was opened, and sending that puts back every
+ * change made elsewhere since.
+ */
+static void
+test_changes_are_all_that_is_sent(void)
+{
+    g_autoptr(JsonNode) before = json_from_string(
+        "{\"id\":\"a\",\"text\":\"one\",\"on\":true,\"n\":3,"
+        "\"list\":[\"x\",\"\"],\"until\":\"friday\"}", NULL);
+    g_autoptr(JsonNode) same = json_node_copy(before);
+    g_autoptr(JsonNode) now = json_from_string(
+        "{\"id\":\"a\",\"text\":\"two\",\"on\":true,\"n\":3,"
+        "\"list\":[\"x\"],\"new\":\"\"}", NULL);
+    g_autoptr(JsonNode) sent = NULL;
+    g_autoptr(JsonNode) kept = NULL;
+    g_autoptr(JsonNode) whole = NULL;
+    g_autoptr(JsonNode) wanted = NULL;
+    g_autofree gchar *without = NULL;
+
+    g_assert_null(clawt_ipc_payload_changes(same, before, "id", TRUE));
+
+    sent = clawt_ipc_payload_changes(now, before, "id", TRUE);
+    wanted = json_from_string(
+        "{\"id\":\"a\",\"text\":\"two\",\"list\":[\"x\"],\"new\":\"\","
+        "\"until\":null}", NULL);
+    g_assert_true(json_node_equal(sent, wanted));
+
+    /* a field that is not shown for this choice is left alone */
+    kept = clawt_ipc_payload_changes(now, before, "id", FALSE);
+    without = json_to_string(kept, FALSE);
+    g_assert_null(strstr(without, "until"));
+
+    /* a new thing has nothing before it: all of it goes */
+    whole = clawt_ipc_payload_changes(now, NULL, "id", TRUE);
+    g_assert_true(json_node_equal(whole, now));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -800,6 +839,8 @@ main(int argc, char *argv[])
     g_test_add_func("/ipc-framing/server-never-sends-over-the-limit",
                     test_the_server_sends_nothing_its_client_would_refuse);
 
+    g_test_add_func("/ipc-framing/only-changes-are-sent",
+                    test_changes_are_all_that_is_sent);
     g_test_add_func("/ipc-framing/number-in-a-string",
                     test_a_number_in_a_string_is_a_number);
     g_test_add_func("/ipc-framing/number-sent-as-text",

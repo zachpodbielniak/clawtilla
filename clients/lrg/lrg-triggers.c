@@ -109,6 +109,8 @@ typedef struct {
 
     GPtrArray   *extra_fields;
     GPtrArray   *extra_controls;
+
+    JsonNode    *before;         /* the payload it opened with */
 } TriggerEditor;
 
 /* One "path contains value" line in the editor. */
@@ -132,6 +134,7 @@ trigger_editor_clear(gpointer data)
     g_free(editor->shown_mode);
     g_clear_pointer(&editor->extra_fields, g_ptr_array_unref);
     g_clear_pointer(&editor->extra_controls, g_ptr_array_unref);
+    g_clear_pointer(&editor->before, json_node_unref);
     g_free(editor->id);
 }
 
@@ -363,7 +366,7 @@ on_match_check_clicked(LrgButton *button, gpointer user_data)
 }
 
 static JsonObject *
-collect_extras(TriggerEditor *editor)
+collect_extras(TriggerEditor *editor, GError **refusal)
 {
     JsonObject *extras = json_object_new();
     guint i;
@@ -383,10 +386,8 @@ collect_extras(TriggerEditor *editor)
                 field->kind, clawt_lrg_entry_text(control), FALSE, &error);
 
         if (value == NULL) {
-            g_autofree gchar *text = g_strdup_printf("%s: %s", field->leaf,
-                                                     error->message);
-
-            clawt_lrg_toast(editor->app, text);
+            g_set_error(refusal, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "%s: %s", field->leaf, error->message);
             json_object_unref(extras);
             return NULL;
         }
@@ -397,26 +398,20 @@ collect_extras(TriggerEditor *editor)
     return extras;
 }
 
-static gboolean
-on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
-        gpointer user_data)
+/* What the editor holds, as the daemon takes it, or NULL and why not. */
+static JsonNode *
+editor_payload(TriggerEditor *editor, GError **error)
 {
-    TriggerEditor *editor = user_data;
     ClawtLrgTriggerForm form;
     g_autofree gchar *instructions = clawt_lrg_editor_text(
         editor->instructions);
     g_autoptr(JsonObject) extras = NULL;
-    g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) match = NULL;
-    JsonNode *payload;
 
-    if (editor->busy)
-        return FALSE;
-
-    extras = collect_extras(editor);
+    extras = collect_extras(editor, error);
 
     if (extras == NULL)
-        return FALSE;
+        return NULL;
 
     form.creating = editor->creating;
     form.id = editor->creating ? clawt_lrg_entry_text(editor->id_entry)
@@ -462,17 +457,42 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         ? NULL : match;
     form.extras = extras;
 
-    payload = clawt_lrg_trigger_payload(&form, &error);
+    return clawt_lrg_trigger_payload(&form, error);
+}
+
+static gboolean
+on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+        gpointer user_data)
+{
+    TriggerEditor *editor = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) payload = NULL;
+    JsonNode *changes;
+
+    /* the form stays open while the daemon answers, and on a refusal */
+    if (editor->busy)
+        return FALSE;
+
+    payload = editor_payload(editor, &error);
 
     if (payload == NULL) {
         clawt_lrg_toast(app, error->message);
         return FALSE;
     }
 
+    /* Only what was changed here: the rest may have been, elsewhere. */
+    changes = clawt_ipc_payload_changes(payload, editor->before, "id", TRUE);
+
+    if (changes == NULL) {
+        clawt_lrg_toast(app, "Nothing changed.");
+        clawt_lrg_dialog_close(dialog);
+        return FALSE;
+    }
+
     editor->busy = TRUE;
     clawt_lrg_request(app, editor->creating ? "trigger.add"
                                             : "trigger.update",
-                      payload, CLAWT_LRG_REQUEST_NONE, on_saved,
+                      changes, CLAWT_LRG_REQUEST_NONE, on_saved,
                       editor_ref(editor), editor_unref);
     return FALSE;
 }
@@ -1033,6 +1053,10 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
     lrg_scroll_box_set_child(scroll, content);
     lrg_widget_set_min_size(LRG_WIDGET(scroll), 600.0f, 560.0f);
     editor->content = LRG_WIDGET(scroll);
+
+    /* read back off the controls, so it is what they would say unmoved */
+    if (!editor->creating)
+        editor->before = editor_payload(editor, NULL);
 
     dialog = clawt_lrg_dialog(app,
                               editor->creating ? "New trigger" : editor->id,

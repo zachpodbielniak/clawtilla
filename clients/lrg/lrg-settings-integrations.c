@@ -71,6 +71,7 @@ typedef struct {
     GPtrArray   *agent_switches;
     GHashTable  *controls;      /* slot -> control */
     GHashTable  *fields;        /* slot -> the field box, for hiding */
+    JsonNode    *before;        /* the payload it opened with */
 } Editor;
 
 static void
@@ -81,6 +82,7 @@ editor_clear(gpointer data)
     g_clear_weak_pointer(&editor->dialog);
     g_free(editor->name);
     g_free(editor->type_id);
+    g_clear_pointer(&editor->before, json_node_unref);
     g_clear_pointer(&editor->agent_switches, g_ptr_array_unref);
     g_clear_pointer(&editor->controls, g_hash_table_unref);
     g_clear_pointer(&editor->fields, g_hash_table_unref);
@@ -666,16 +668,13 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_show_page(app, app->page);
 }
 
-static gboolean
-on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
-        gpointer user_data)
+/* What the editor holds, as the daemon takes it, or NULL and why not. */
+static JsonNode *
+editor_payload(Editor *editor, GError **error)
 {
-    Editor *editor = user_data;
     g_autoptr(GHashTable) values = collect_values(editor);
     g_autoptr(GPtrArray) agents = g_ptr_array_new();
-    g_autoptr(GError) error = NULL;
     ClawtLrgIntegrationForm form = { 0 };
-    JsonNode *payload;
     guint i;
 
     /*
@@ -700,14 +699,34 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     form.agents = (const gchar *const *)agents->pdata;
     form.values = values;
 
-    payload = clawt_lrg_settings_integration_payload(&form, &error);
+    return clawt_lrg_settings_integration_payload(&form, error);
+}
+
+static gboolean
+on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
+        gpointer user_data)
+{
+    Editor *editor = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) payload = editor_payload(editor, &error);
+    JsonNode *changes;
 
     if (payload == NULL) {
         clawt_lrg_toast(app, error->message);
         return FALSE;
     }
 
-    clawt_lrg_dialog_request(app, dialog, "integration.update", payload,
+    /* Only what was changed here: the rest may have been, elsewhere. */
+    changes = clawt_ipc_payload_changes(payload, editor->before, "name",
+                                        FALSE);
+
+    if (changes == NULL) {
+        clawt_lrg_toast(app, "Nothing changed.");
+        clawt_lrg_dialog_close(dialog);
+        return FALSE;
+    }
+
+    clawt_lrg_dialog_request(app, dialog, "integration.update", changes,
                              on_saved,
                              g_rc_box_acquire(editor), editor_release);
 
@@ -1137,6 +1156,9 @@ on_editor_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     g_object_unref(content);
 
     apply_visibility(editor);
+
+    /* read back off the controls, so it is what they would say unmoved */
+    editor->before = editor_payload(editor, NULL);
 
     dialog = clawt_lrg_dialog(app, editor->name, NULL, LRG_WIDGET(scroll),
                               "Save", FALSE, on_save, editor,

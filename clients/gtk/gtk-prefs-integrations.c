@@ -63,6 +63,7 @@ typedef struct {
 
     /* Cancelled when the editor goes, so no answer finds it freed. */
     GCancellable *cancel;
+    JsonNode    *before;         /* the payload it opened with */
 } IntegrationDialog;
 
 /*
@@ -96,6 +97,7 @@ integration_dialog_free(gpointer data)
         g_object_unref(dialog->cancel);
     }
 
+    g_clear_pointer(&dialog->before, json_node_unref);
     g_free(dialog->name);
     g_free(dialog->type_id);
     g_strfreev(dialog->rooms);
@@ -184,15 +186,12 @@ add_string_member(JsonBuilder *builder, const gchar *member, GtkWidget *row)
                                   gtk_editable_get_text(GTK_EDITABLE(row)));
 }
 
-static void
-on_integration_saved(GtkButton *button, gpointer user_data)
+/* What the editor holds, as the daemon takes it, or NULL and why not. */
+static JsonNode *
+integration_payload(IntegrationDialog *dialog, GError **error)
 {
-    IntegrationDialog *dialog = user_data;
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonNode) reply = NULL;
     guint i;
-
-    (void)button;
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "name");
@@ -319,8 +318,9 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                 if (!clawt_integration_field_add_int(
                         field, builder,
                         gtk_editable_get_text(GTK_EDITABLE(row)), &problem)) {
-                    clawt_window_toast(dialog->window, problem->message);
-                    return;
+                    g_propagate_error(error,
+                        (GError *)g_steal_pointer(&problem));
+                    return NULL;
                 }
                 break;
             }
@@ -335,8 +335,9 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                 if (!clawt_integration_field_add_secret(
                         field, secrets,
                         gtk_editable_get_text(GTK_EDITABLE(row)), &problem)) {
-                    clawt_window_toast(dialog->window, problem->message);
-                    return;
+                    g_propagate_error(error,
+                        (GError *)g_steal_pointer(&problem));
+                    return NULL;
                 }
                 break;
             }
@@ -353,8 +354,37 @@ on_integration_saved(GtkButton *button, gpointer user_data)
 
     json_builder_end_object(builder);
 
+    return json_builder_get_root(builder);
+}
+
+static void
+on_integration_saved(GtkButton *button, gpointer user_data)
+{
+    IntegrationDialog *dialog = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) payload = integration_payload(dialog, &error);
+    g_autoptr(JsonNode) reply = NULL;
+    JsonNode *changes;
+
+    (void)button;
+
+    if (payload == NULL) {
+        clawt_window_toast(dialog->window, error->message);
+        return;
+    }
+
+    /* Only what was changed here: the rest may have been, elsewhere. */
+    changes = clawt_ipc_payload_changes(payload, dialog->before, "name",
+                                        FALSE);
+
+    if (changes == NULL) {
+        clawt_window_toast(dialog->window, "Nothing changed.");
+        clawt_gtk_close_dialog(dialog->dialog);
+        return;
+    }
+
     reply = clawt_window_request(dialog->window, "integration.update",
-                                 json_builder_get_root(builder));
+                                 changes);
 
     if (reply == NULL)
         return;
@@ -1434,38 +1464,20 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
         }
 
         case CLAWT_FIELD_FLAGS: {
-            g_autofree gchar *chosen =
-                join_strings(integration, field->key, ",");
             gsize c;
 
             for (c = 0; field->choices[c] != NULL; c++) {
                 GtkWidget *one = adw_switch_row_new();
                 g_autofree gchar *key = g_strdup_printf(
                     "%s.%s", field->key, field->choices[c]);
-                g_auto(GStrv) parts = g_strsplit(chosen, ",", -1);
-                guint k;
 
                 adw_preferences_row_set_title(ADW_PREFERENCES_ROW(one),
                                               field->choice_labels[c]);
 
-                /*
-                 * An instance with no list of its own is on the schema
-                 * default, which is question and error -- so an empty
-                 * list would show switches off that the daemon has on.
-                 */
-                if (*chosen == '\0') {
-                    adw_switch_row_set_active(
-                        ADW_SWITCH_ROW(one),
-                        g_strcmp0(field->choices[c], "question") == 0 ||
-                        g_strcmp0(field->choices[c], "error") == 0);
-                } else {
-                    for (k = 0; parts[k] != NULL; k++) {
-                        if (g_strcmp0(g_strstrip(parts[k]),
-                                      field->choices[c]) == 0)
-                            adw_switch_row_set_active(ADW_SWITCH_ROW(one),
-                                                      TRUE);
-                    }
-                }
+                adw_switch_row_set_active(
+                    ADW_SWITCH_ROW(one),
+                    clawt_integration_field_has_flag(field, integration,
+                                                     field->choices[c]));
 
                 adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), one);
                 g_hash_table_insert(dialog->rows, g_steal_pointer(&key), one);
@@ -1691,6 +1703,10 @@ open_integration_editor(ClawtWindow *self, const gchar *name,
 
     g_object_set_data_full(G_OBJECT(window), "dialog", dialog,
                            integration_dialog_free);
+
+    /* read back off the controls, so it is what they would say unmoved */
+    dialog->before = integration_payload(dialog, NULL);
+
     clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 

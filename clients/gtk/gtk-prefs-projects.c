@@ -32,53 +32,96 @@ typedef struct {
     gchar       *project_id;
     GtkWidget   *rows[G_N_ELEMENTS(project_fields)];
     GtkWidget   *hard_stop;
+    gchar       *shown[G_N_ELEMENTS(project_fields)]; /* what it has */
+    gboolean     shown_stop;
 } ProjectDialog;
 
 static void
 project_dialog_free(gpointer data)
 {
     ProjectDialog *editor = data;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(project_fields); i++)
+        g_free(editor->shown[i]);
 
     g_free(editor->project_id);
     g_free(editor);
 }
 
-/* Each field written back; an emptied one removes the key. */
+/*
+ * A row as the text of its field.  Read the same way when the dialog is
+ * drawn and when it is saved, so the two can be compared.
+ */
+static const gchar *
+row_text(ProjectDialog *editor, guint i)
+{
+    /* The reviewer is a drop-down (0.51.3); the rest are text. */
+    const gchar *value = ADW_IS_COMBO_ROW(editor->rows[i])
+        ? clawt_gtk_value_row_get(editor->rows[i])
+        : gtk_editable_get_text(GTK_EDITABLE(editor->rows[i]));
+
+    return value != NULL ? value : "";
+}
+
+/*
+ * Each field that was changed, written back; an emptied one removes the
+ * key.  Only those: the rest may have been changed somewhere else since
+ * the dialog opened, and saving would put back what it shows.
+ */
 static void
 on_project_saved(GtkButton *button, gpointer user_data)
 {
     ProjectDialog *editor = user_data;
+    g_autoptr(GPtrArray) saved = g_ptr_array_new();
+    gboolean stop = adw_switch_row_get_active(
+        ADW_SWITCH_ROW(editor->hard_stop));
     guint i;
 
     (void)button;
 
     for (i = 0; i < G_N_ELEMENTS(project_fields); i++) {
-        /* The reviewer is a drop-down (0.51.3); the rest are text. */
-        const gchar *value = ADW_IS_COMBO_ROW(editor->rows[i])
-            ? clawt_gtk_value_row_get(editor->rows[i])
-            : gtk_editable_get_text(GTK_EDITABLE(editor->rows[i]));
-        g_autoptr(JsonNode) reply = clawt_window_request(
+        g_autofree gchar *value = g_strdup(row_text(editor, i));
+        g_autoptr(JsonNode) reply = NULL;
+
+        if (g_strcmp0(value, editor->shown[i]) == 0)
+            continue;
+
+        reply = clawt_window_request(
             editor->window, "project.set",
             clawt_build_payload("project", editor->project_id,
                                 "key", project_fields[i].key,
-                                "value", value != NULL ? value : "",
-                                NULL));
+                                "value", value, NULL));
 
-        if (reply == NULL)
+        if (reply == NULL) {
+            clawt_gtk_toast_saved_before(editor->window, saved);
             return;
+        }
+
+        g_free(editor->shown[i]);
+        editor->shown[i] = g_steal_pointer(&value);
+        g_ptr_array_add(saved, (gpointer)project_fields[i].key);
     }
 
-    {
+    if (stop != editor->shown_stop) {
         g_autoptr(JsonNode) reply = clawt_window_request(
             editor->window, "project.set",
             clawt_build_payload("project", editor->project_id,
                                 "key", "budget_hard_stop", "value",
-                                adw_switch_row_get_active(
-                                    ADW_SWITCH_ROW(editor->hard_stop))
-                                    ? "true" : "false", NULL));
+                                stop ? "true" : "false", NULL));
 
-        if (reply == NULL)
+        if (reply == NULL) {
+            clawt_gtk_toast_saved_before(editor->window, saved);
             return;
+        }
+
+        editor->shown_stop = stop;
+        g_ptr_array_add(saved, (gpointer)"budget_hard_stop");
+    }
+
+    if (saved->len == 0) {
+        clawt_window_toast(editor->window, "Nothing changed.");
+        return;
     }
 
     clawt_window_toast(editor->window, "Saved.");
@@ -239,6 +282,12 @@ on_project_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
                                                     "budget_hard_stop",
                                                     FALSE));
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), editor->hard_stop);
+
+    for (i = 0; i < G_N_ELEMENTS(project_fields); i++)
+        editor->shown[i] = g_strdup(row_text(editor, i));
+
+    editor->shown_stop = adw_switch_row_get_active(
+        ADW_SWITCH_ROW(editor->hard_stop));
 
     save = gtk_button_new_with_label("Save changes");
     gtk_widget_add_css_class(save, "suggested-action");

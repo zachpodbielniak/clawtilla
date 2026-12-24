@@ -1251,6 +1251,17 @@ typedef struct {
 const gchar *
 clawt_gtk_answer_of(GtkWidget *row);
 
+/**
+ * clawt_gtk_toast_saved_before:
+ * @self: the window
+ * @saved: (element-type utf8): the fields saved before a refusal
+ *
+ * Says which fields a dialog had saved when one was refused; nothing when
+ * there were none.
+ */
+void
+clawt_gtk_toast_saved_before(ClawtWindow *self, GPtrArray *saved);
+
 GtkWidget *
 clawt_gtk_badge(const gchar *text, const gchar *css_class, const gchar *tooltip);
 

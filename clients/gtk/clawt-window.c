@@ -4539,6 +4539,27 @@ clawt_gtk_answer_of(GtkWidget *row)
     return (text != NULL && *text != '\0') ? text : NULL;
 }
 
+/*
+ * A dialog saved a field at a time stops at the first refusal, which has
+ * its toast; this says what had been saved by then.
+ */
+void
+clawt_gtk_toast_saved_before(ClawtWindow *self, GPtrArray *saved)
+{
+    g_autoptr(GString) text = g_string_new("Saved before that: ");
+    guint i;
+
+    if (saved->len == 0)
+        return;
+
+    for (i = 0; i < saved->len; i++)
+        g_string_append_printf(text, "%s%s", i > 0 ? ", " : "",
+                               (const gchar *)g_ptr_array_index(saved, i));
+
+    g_string_append(text, ". Nothing after it was saved.");
+    clawt_window_toast(self, text->str);
+}
+
 static void
 on_design_with_ai(GtkButton *button, gpointer user_data)
 {
