@@ -9711,17 +9711,45 @@ cmd_decision(int argc, char *argv[])
     if (g_strcmp0(verb, "list") == 0) {
         JsonArray *items;
         guint i;
-        gboolean all = (argc > 3 && g_strcmp0(argv[3], "--all") == 0);
+        gboolean all = FALSE;
+        const gchar *limit = NULL;
+        const gchar *before = NULL;
+        gint arg;
+
+        for (arg = 3; arg < argc; arg++) {
+            gint64 number;
+
+            if (g_strcmp0(argv[arg], "--all") == 0) {
+                all = TRUE;
+            } else if (g_strcmp0(argv[arg], "--limit") == 0 &&
+                       arg + 1 < argc) {
+                limit = argv[++arg];
+                if (!g_ascii_string_to_signed(limit, 10, 1, G_MAXINT,
+                                              &number, NULL)) {
+                    g_printerr("clawtilla: --limit needs a number, not %s\n",
+                               limit);
+                    return EXIT_FAILURE;
+                }
+            } else if (g_strcmp0(argv[arg], "--before") == 0 &&
+                       arg + 1 < argc) {
+                before = argv[++arg];
+            } else {
+                g_printerr("Usage: clawtilla decision list [--all "
+                           "[--limit N] [--before NEXT]]\n");
+                return EXIT_FAILURE;
+            }
+        }
 
         /*
-         * `--all` widens the list to the settled ones.  Sent as the
-         * string the payload builder takes rather than a boolean,
-         * because clawt_ipc_payload_boolean() reads "false" as false --
-         * and a second builder for one flag is a second thing to keep
-         * in step.
+         * `--all` widens the list to the settled ones, a page of them.
+         * A page is only of those, so naming one means it.  Sent as the
+         * strings the payload builder takes: the daemon reads "false" as
+         * false and a number in a string as a number.
          */
+        all = all || limit != NULL || before != NULL;
         reply = call(client, "decision.list",
-                     all ? build_payload("open", "false", NULL) : NULL);
+                     all ? build_payload("open", "false", "limit", limit,
+                                         "before", before, NULL) : NULL);
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -9823,6 +9851,17 @@ cmd_decision(int argc, char *argv[])
             g_print("\n");
         }
 
+        {
+            const gchar *next = member_or(json_node_get_object(reply),
+                                          "next", NULL);
+
+            if (next != NULL)
+                g_printerr("Older: clawtilla decision list --all%s%s "
+                           "--before %s\n",
+                           limit != NULL ? " --limit " : "",
+                           limit != NULL ? limit : "", next);
+        }
+
         return EXIT_SUCCESS;
     }
 
@@ -9897,7 +9936,7 @@ cmd_decision(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
-    g_printerr("Usage: clawtilla decision [list [--all] | answer <id> "
+    g_printerr("Usage: clawtilla decision [list [--all [--limit N] [--before NEXT]] | answer <id> "
                "<answer> | dismiss <id> | delete <id>]\n");
     return EXIT_FAILURE;
 }
@@ -10231,6 +10270,10 @@ print_page_json(JsonObject *root)
         page, "skipped",
         json_object_get_int_member_with_default(root, "skipped", 0));
 
+    json_object_set_int_member(
+        page, "omitted",
+        json_object_get_int_member_with_default(root, "omitted", 0));
+
     if (json_object_has_member(root, "skipped_tasks"))
         json_object_set_member(page, "skipped_tasks",
                                json_object_dup_member(root, "skipped_tasks"));
@@ -10371,12 +10414,8 @@ task_list(ClawtClient *client, int argc, char *argv[])
 
     /* What the list covers: the open tasks and the last day's. */
     if (!history) {
-        g_autofree gchar *since = clawt_task_list_caption(
-            json_object_get_int_member_with_default(root, "since", 0),
-            json_object_get_boolean_member_with_default(root, "kept", FALSE),
-            json_object_get_int_member_with_default(root, "retention_days",
-                                                    0),
-            g_get_real_time() / G_USEC_PER_SEC);
+        g_autofree gchar *since = clawt_task_list_reply_caption(
+            root, g_get_real_time() / G_USEC_PER_SEC);
 
         g_printerr("%s\n", since);
     }
@@ -19613,7 +19652,6 @@ static const struct {
     { "daemon token", 0, { NULL } },
     { "decision delete", 1, { NULL } },
     { "decision dismiss", 1, { NULL } },
-    { "decision list", 0, { "--all", NULL } },
     { "device list", 0, { NULL } },
     { "device revoke", 1, { NULL } },
     { "event list", 1, { NULL } },

@@ -497,14 +497,16 @@ on_summary_read(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 /*
- * Runs @thread on a worker with @job as its data, the callback landing
- * on the daemon's context.  No source object: the worker drops its
+ * Runs @thread on a worker with @job as its data, @callback landing on
+ * the daemon's context.  No source object: the worker drops its
  * reference to the task, and that must never be the daemon's last --
  * each job holds its own reference to the daemon instead.
  */
-static void
-usage_run_in_thread(ClawtDaemon *self, gpointer job, GDestroyNotify free_job,
-                    GTaskThreadFunc thread, GAsyncReadyCallback callback)
+void
+clawt_daemon_usage_run_in_thread(ClawtDaemon *self, gpointer job,
+                                 GDestroyNotify free_job,
+                                 GTaskThreadFunc thread,
+                                 GAsyncReadyCallback callback)
 {
     g_autoptr(GTask) task = NULL;
 
@@ -586,8 +588,8 @@ usage_summary_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return reply;
     }
 
-    usage_run_in_thread(self, job, summary_job_free, summary_job_thread,
-                        on_summary_read);
+    clawt_daemon_usage_run_in_thread(self, job, summary_job_free,
+                                     summary_job_thread, on_summary_read);
     return NULL;
 }
 
@@ -902,8 +904,8 @@ usage_ledger_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return reply;
     }
 
-    usage_run_in_thread(self, job, ledger_job_free, ledger_job_thread,
-                        on_ledger_read);
+    clawt_daemon_usage_run_in_thread(self, job, ledger_job_free,
+                                     ledger_job_thread, on_ledger_read);
     return NULL;
 }
 
@@ -1122,6 +1124,171 @@ clawt_daemon_event_reads_teardown(ClawtDaemon *self)
     g_free(reads);
 }
 
+/*
+ * Adds @decision to @out unless the reply is full; @size is what it
+ * holds so far.  The first always goes in.
+ */
+static gboolean
+decision_fits(JsonArray *out, gsize *size, ClawtDecision *decision, gint64 now)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonNode) node = NULL;
+    gsize one;
+
+    clawt_daemon_add_decision_object(builder, decision, now);
+    node = json_builder_get_root(builder);
+    one = clawt_ipc_json_size(node) + 1;
+
+    if (json_array_get_length(out) > 0 && *size + one > CLAWT_IPC_LIST_BYTES)
+        return FALSE;
+
+    *size += one;
+    json_array_add_element(out, g_steal_pointer(&node));
+
+    return TRUE;
+}
+
+/*
+ * decision.list: the open ones; with `open: false`, a page of the
+ * settled ones after them, newest first; with `room`, that
+ * conversation's view; with `decision`, that one alone.
+ *
+ * Settled decisions only accumulate, so nothing here sends all of them:
+ * after some thirteen thousand the reply was over the frame's limit and
+ * the history could not be read at all (VENTURE #1024).
+ */
+static JsonNode *
+handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonArray) out = json_array_new();
+    const gchar *before_id = NULL;
+    g_autofree gchar *next = NULL;
+    const gchar *room = clawt_ipc_payload_string(payload, "room");
+    const gchar *only = clawt_ipc_payload_string(payload, "decision");
+    const gchar *cursor = clawt_ipc_payload_string(payload, "before");
+    gboolean open_only = clawt_ipc_payload_boolean(payload, "open", TRUE);
+    gint64 limit = clawt_ipc_payload_int(payload, "limit",
+                                         CLAWT_DECISION_PAGE);
+    gint64 before = 0;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gboolean backwards = FALSE;
+    gsize size = 0;
+    guint i;
+    /*
+     * Matrix verification cards are the operator's alone (VENTURE
+     * #476).  A card carries the short authentication string while
+     * somebody compares it; an agent reading it from its own socket
+     * -- any agent, or a prompt-injected tool in one -- could hand
+     * the emoji to whoever sits in the middle, which is the whole
+     * attack SAS exists to stop.  So an agent's decision.list has no
+     * card, and does not count them either.
+     */
+    gboolean operator_view = (self->ipc_server == NULL ||
+        clawt_ipc_server_get_current_agent(self->ipc_server) == NULL);
+
+    if (self->decisions == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
+                                   "this daemon keeps no decisions");
+
+    limit = CLAMP(limit, 1, 1000);
+
+    if (cursor != NULL &&
+        !clawt_task_cursor_parse(cursor, &before, &before_id))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "before must be the next of an earlier "
+                                   "page");
+
+    if (only != NULL) {
+        g_autoptr(ClawtDecision) one = clawt_decision_store_get(
+            self->decisions, only);
+
+        if (one != NULL)
+            decision_fits(out, &size, one, now);
+    } else if (room != NULL) {
+        /*
+         * Every state, oldest first, because a chat draws a settled
+         * question where it was asked rather than dropping it out of the
+         * transcript.  `open` is ignored there for the same reason.
+         */
+        g_autoptr(GPtrArray) asked = clawt_decision_store_list_room(
+            self->decisions, room);
+
+        /* From the newest, so what does not fit is the oldest. */
+        for (i = asked != NULL ? asked->len : 0; i > 0; i--)
+            if (!decision_fits(out, &size, g_ptr_array_index(asked, i - 1),
+                               now))
+                break;
+        backwards = TRUE;
+    } else {
+        /* A page after the first is the rest of the settled ones. */
+        g_autoptr(GPtrArray) open = (cursor == NULL)
+            ? clawt_decision_store_list(self->decisions, TRUE) : NULL;
+        g_autoptr(GPtrArray) settled = NULL;
+
+        for (i = 0; open != NULL && i < open->len; i++)
+            if (!decision_fits(out, &size, g_ptr_array_index(open, i), now))
+                break;
+
+        /* One more than asked for says whether there is a next page. */
+        if (!open_only)
+            settled = clawt_decision_store_list_settled(
+                self->decisions, (guint)limit + 1, before, before_id);
+
+        for (i = 0; settled != NULL && i < settled->len; i++) {
+            ClawtDecision *one = g_ptr_array_index(settled, i);
+
+            if (i < limit && decision_fits(out, &size, one, now))
+                continue;
+
+            if (i > 0) {
+                ClawtDecision *last = g_ptr_array_index(settled, i - 1);
+
+                next = clawt_task_cursor_new(
+                    clawt_decision_get_created_at(last),
+                    clawt_decision_get_id(last));
+            }
+            break;
+        }
+    }
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "decisions");
+    json_builder_begin_array(builder);
+
+    for (i = 0; i < json_array_get_length(out); i++)
+        json_builder_add_value(
+            builder,
+            json_array_dup_element(out, backwards
+                                       ? json_array_get_length(out) - i - 1
+                                       : i));
+
+    /*
+     * The Matrix verification cards (VENTURE #476): open while they
+     * exist, and asked from no room, so a room's view has none.
+     */
+    if (room == NULL && only == NULL && cursor == NULL && operator_view)
+        clawt_daemon_matrix_verify_list(self, builder, now);
+
+    json_builder_end_array(builder);
+    json_builder_set_member_name(builder, "open");
+    json_builder_add_int_value(
+        builder, clawt_decision_store_count_open(self->decisions) +
+                 (operator_view
+                      ? clawt_daemon_matrix_verify_count_open(self)
+                      : 0));
+
+    /* Only when there is more, so its absence is the end. */
+    if (next != NULL) {
+        json_builder_set_member_name(builder, "next");
+        json_builder_add_string_value(builder, next);
+    }
+
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
 JsonNode *
 clawt_daemon_handle_misc(
     ClawtDaemon  *self,
@@ -1324,65 +1491,8 @@ clawt_daemon_handle_misc(
         return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
-    if (g_strcmp0(kind, "decision.list") == 0) {
-        gboolean open_only = clawt_ipc_payload_boolean(payload, "open", TRUE);
-        const gchar *room = clawt_ipc_payload_string(payload, "room");
-        g_autoptr(GPtrArray) decisions = NULL;
-        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
-        guint i;
-        /*
-         * Matrix verification cards are the operator's alone (VENTURE
-         * #476).  A card carries the short authentication string while
-         * somebody compares it; an agent reading it from its own socket
-         * -- any agent, or a prompt-injected tool in one -- could hand
-         * the emoji to whoever sits in the middle, which is the whole
-         * attack SAS exists to stop.  So an agent's decision.list has no
-         * card, and does not count them either.
-         */
-        gboolean operator_view = (self->ipc_server == NULL ||
-            clawt_ipc_server_get_current_agent(self->ipc_server) == NULL);
-
-        if (self->decisions == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
-                                       "this daemon keeps no decisions");
-
-        /*
-         * A room narrows it to that conversation's view: every state,
-         * oldest first, because a chat draws a settled question where
-         * it was asked rather than dropping it out of the transcript.
-         * `open` is ignored there for the same reason.
-         */
-        decisions = (room != NULL)
-            ? clawt_decision_store_list_room(self->decisions, room)
-            : clawt_decision_store_list(self->decisions, open_only);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "decisions");
-        json_builder_begin_array(builder);
-
-        for (i = 0; decisions != NULL && i < decisions->len; i++)
-            clawt_daemon_add_decision_object(
-                builder, g_ptr_array_index(decisions, i), now);
-
-        /*
-         * The Matrix verification cards (VENTURE #476): open while they
-         * exist, and asked from no room, so a room's view has none.
-         */
-        if (room == NULL && operator_view)
-            clawt_daemon_matrix_verify_list(self, builder, now);
-
-        json_builder_end_array(builder);
-        json_builder_set_member_name(builder, "open");
-        json_builder_add_int_value(
-            builder, clawt_decision_store_count_open(self->decisions) +
-                     (operator_view
-                          ? clawt_daemon_matrix_verify_count_open(self)
-                          : 0));
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request,
-                                      json_builder_get_root(builder));
-    }
+    if (g_strcmp0(kind, "decision.list") == 0)
+        return handle_decision_list(self, request, payload);
 
     if (g_strcmp0(kind, "decision.answer") == 0) {
         const gchar *id = clawt_ipc_payload_string(payload, "decision");
@@ -1693,47 +1803,6 @@ clawt_daemon_handle_misc(
                                        "this daemon keeps no event log");
 
         return event_list_start(self, request, payload);
-    }
-
-    if (g_strcmp0(kind, "attachment.remove") == 0) {
-        const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
-        const gchar *name = clawt_ipc_payload_string(payload, "name");
-        g_autofree gchar *safe = NULL;
-        g_autofree gchar *relative = NULL;
-        g_autofree gchar *host_path = NULL;
-
-        if (agent_id == NULL || name == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "agent and name are both required");
-
-        if (self->exchange == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
-                                       "there is no exchange directory");
-
-        /*
-         * Rebuilt from its basename and resolved through the exchange,
-         * exactly as attachment.put does. A client asking to delete
-         * "../../../etc/passwd" gets a refusal about a file in its own
-         * drop-box that does not exist.
-         */
-        safe = g_path_get_basename(name);
-        relative = g_build_filename(agent_id, safe, NULL);
-        host_path = clawt_exchange_resolve(self->exchange, agent_id, relative,
-                                           TRUE, &error);
-
-        if (host_path == NULL)
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        if (g_unlink(host_path) != 0)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       g_strerror(errno));
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "removed");
-        json_builder_add_string_value(builder, host_path);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
     }
 
     /* ── usage ── */

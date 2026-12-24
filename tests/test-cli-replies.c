@@ -1012,6 +1012,28 @@ test_following_replays_nothing(void)
     fake_stop(fake);
 }
 
+/* decision list reads its page options, sends them, and names the next. */
+static void
+test_decision_list_pages(void)
+{
+    FakeDaemon *fake = fake_start("{\"decisions\":[{\"id\":\"d1\","
+                                  "\"agent\":\"a\",\"question\":\"q\","
+                                  "\"state\":1,\"urgent\":false,"
+                                  "\"settled_by_default\":false}],"
+                                  "\"next\":\"99:d1\"}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "decision", "list",
+                            "--limit", "5", "--before", "120:d9", NULL),
+                    ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"open\":\"false\""));
+    g_assert_nonnull(strstr(fake->sent, "\"limit\":\"5\""));
+    g_assert_nonnull(strstr(fake->sent, "\"before\":\"120:d9\""));
+    g_assert_nonnull(strstr(out, "decision list --all --limit 5 "
+                                 "--before 99:d1"));
+    fake_stop(fake);
+}
+
 /* An option's value is not the fleet's alias, nor one of its settings. */
 static void
 test_federation_reads_option_values(void)
@@ -1168,6 +1190,8 @@ main(gint argc, gchar *argv[])
                     test_send_says_it_steered);
     g_test_add_func("/cli-replies/attachment-get-replaces-nothing",
                     test_attachment_get_replaces_nothing);
+    g_test_add_func("/cli-replies/decision-list-pages",
+                    test_decision_list_pages);
     g_test_add_func("/cli-replies/task-list-json",
                     test_task_list_json_keeps_stdout_clean);
     g_test_add_func("/cli-replies/task-list-json-end",

@@ -815,6 +815,10 @@ log_prune(
         clawt_fed_log_prune(self->fed_log,
             now - clawt_config_get_int(self->config, "federation.audit_retention_days") * 86400,
             now - (gint64)fed_skew(self) * 2);
+    /* The ticks go with the record of the requests they came from. */
+    if (self->fed_store != NULL)
+        clawt_fed_store_deliveries_prune(self->fed_store,
+            now - clawt_config_get_int(self->config, "federation.audit_retention_days") * 86400);
 }
 
 static void
@@ -9099,16 +9103,21 @@ clawt_daemon_federation_mention_names(
     return out;
 }
 
-/* What became of each message in @room_id, for its ticks; NULL for none. */
+/*
+ * What became of @message_id, said in @room_id, for its tick; NULL for
+ * none.  One at a time, because a page of history is what is drawn: the
+ * whole conversation's were read for every page of it.
+ */
 JsonObject *
-clawt_daemon_federation_deliveries(
+clawt_daemon_federation_delivery(
     ClawtDaemon *self,
-    const gchar *room_id
+    const gchar *room_id,
+    const gchar *message_id
 ){
     if (!fed_on(self) || self->fed_store == NULL || room_id == NULL
         || !clawt_fed_room_parse(room_id, NULL, NULL, NULL))
         return NULL;
-    return clawt_fed_store_deliveries(self->fed_store, room_id);
+    return clawt_fed_store_delivery_get(self->fed_store, message_id);
 }
 
 /* ---- the agent tools' hooks ------------------------------------------- */

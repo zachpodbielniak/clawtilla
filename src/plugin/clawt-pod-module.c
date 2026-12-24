@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "plugin/clawt-pod-module.h"
+#include "plugin/clawt-pod-module-private.h"
 
 #include <string.h>
 
@@ -335,6 +336,7 @@ struct _ClawtPodModule {
 
     GStrv               agents;       /* NULL means all of them */
     gboolean            running;
+    gboolean            immediate;    /* see set_immediate() */
 
     GMainContext       *context;      /* owned; NULL when started without one */
     GQueue              waiting;      /* PendingEvent*, oldest first */
@@ -480,7 +482,7 @@ fire(ClawtPodModule *self, const gchar *name, GVariant *payload)
 {
     PendingEvent *pending;
 
-    if (self->context == NULL) {
+    if (self->context == NULL || self->immediate) {
         g_signal_emit_by_name(self, "event-fired", name, payload);
         return;
     }
@@ -500,39 +502,58 @@ fire(ClawtPodModule *self, const gchar *name, GVariant *payload)
     g_source_attach(self->delivery, self->context);
 }
 
+/*
+ * The name a pod knows @event by, or NULL for one it is not shown.
+ *
+ * Only the documented kinds.  A pod that could bind to anything the
+ * daemon ever published would break the day an internal event was
+ * renamed, and nothing would have told anybody it was load-bearing.
+ */
+static const gchar *
+pod_name_of(ClawtEvent *event)
+{
+    const gchar *kind = clawt_event_get_kind(event);
+    gsize i;
+
+    /* Nor a rehearsal: an automation acts on what it is shown (#148). */
+    if (clawt_event_is_rehearsal(event))
+        return NULL;
+
+    for (i = 0; i < G_N_ELEMENTS(events); i++) {
+        if (g_strcmp0(events[i].bus_kind, kind) == 0)
+            return events[i].pod_name;
+    }
+
+    return NULL;
+}
+
+gboolean
+clawt_pod_module_hears(ClawtEvent *event)
+{
+    g_return_val_if_fail(event != NULL, FALSE);
+
+    return pod_name_of(event) != NULL;
+}
+
+void
+clawt_pod_module_set_immediate(ClawtPodModule *self)
+{
+    g_return_if_fail(CLAWT_IS_POD_MODULE(self));
+
+    self->immediate = TRUE;
+}
+
 static void
 on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
     ClawtPodModule *self = user_data;
     g_autoptr(GVariantBuilder) builder = NULL;
-    const gchar *kind = clawt_event_get_kind(event);
+    const gchar *kind = pod_name_of(event);
     const gchar *subject;
-    gsize i;
-    gboolean known = FALSE;
 
     (void)bus;
 
-    if (!self->running)
-        return;
-
-    /* Nor to an automation, which acts on what it is shown (#148). */
-    if (clawt_event_is_rehearsal(event))
-        return;
-
-    for (i = 0; i < G_N_ELEMENTS(events); i++) {
-        if (g_strcmp0(events[i].bus_kind, kind) == 0) {
-            known = TRUE;
-            kind = events[i].pod_name;
-            break;
-        }
-    }
-
-    /*
-     * Only the documented kinds.  A pod that could bind to anything the
-     * daemon ever published would break the day an internal event was
-     * renamed, and nothing would have told anybody it was load-bearing.
-     */
-    if (!known)
+    if (!self->running || kind == NULL)
         return;
 
     if (!clawt_pod_module_covers(self, event_agent(event)))
@@ -1109,6 +1130,7 @@ clawt_pod_module_create_instance(PodModule   *module,
         ? g_object_ref(template->bus) : NULL;
     instance->action = template->action;
     instance->action_data = template->action_data;
+    instance->immediate = template->immediate;
 
     if (constructor_args != NULL && constructor_args->len > 0) {
         g_autoptr(GPtrArray) ids = g_ptr_array_new();

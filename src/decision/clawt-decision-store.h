@@ -72,8 +72,9 @@ GPtrArray *clawt_decision_store_list(ClawtDecisionStore *self,
  * @self: a #ClawtDecisionStore
  * @room: (nullable): a room id
  *
- * Every decision asked from @room, in any state, oldest first: the
- * chat's view of the same records the inbox lists.  A %NULL or empty
+ * The decisions asked from @room, in any state, oldest first: the chat's
+ * view of the same records the inbox lists.  Every open one, and the
+ * newest %CLAWT_DECISION_PAGE of the rest -- a busy room asks thousands.  A %NULL or empty
  * @room matches nothing -- a decision nobody could place belongs to no
  * conversation, and listing those under every room would draw the same
  * question in all of them.
@@ -82,6 +83,45 @@ GPtrArray *clawt_decision_store_list(ClawtDecisionStore *self,
  */
 GPtrArray *clawt_decision_store_list_room(ClawtDecisionStore *self,
                                           const gchar        *room);
+
+/**
+ * CLAWT_DECISION_PAGE:
+ *
+ * How many settled decisions a list holds when nobody said.
+ */
+#define CLAWT_DECISION_PAGE 200
+
+/**
+ * clawt_decision_store_list_settled:
+ * @self: a #ClawtDecisionStore
+ * @limit: at most this many, 0 for %CLAWT_DECISION_PAGE
+ * @before: 0, or only those asked before this Unix time
+ * @before_id: (nullable): with @before, only those after this one in the
+ *   order below, so two asked in the same second are both listed
+ *
+ * The decisions that are no longer open, newest first: a page of a
+ * history that only grows.
+ *
+ * Returns: (transfer full) (element-type ClawtDecision): the decisions
+ */
+GPtrArray *clawt_decision_store_list_settled(ClawtDecisionStore *self,
+                                             guint               limit,
+                                             gint64              before,
+                                             const gchar        *before_id);
+
+/**
+ * clawt_decision_store_prune:
+ * @self: a #ClawtDecisionStore
+ * @before: a Unix time
+ *
+ * Deletes the decisions settled before @before.  One still open is never
+ * deleted, however old: somebody is waiting on it.  At most a few
+ * thousand at a time, because the store is on the daemon's loop; what is
+ * left goes at the next call.
+ *
+ * Returns: how many
+ */
+guint clawt_decision_store_prune(ClawtDecisionStore *self, gint64 before);
 
 /**
  * clawt_decision_store_get:

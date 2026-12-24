@@ -32,6 +32,7 @@
  * and the typing edge is exactly the wire between the two.
  */
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
 
 typedef struct {
@@ -3845,16 +3846,19 @@ test_a_pod_posts_in_rooms_not_to_agents(void)
            g_get_monotonic_time() < deadline)
         g_main_context_iteration(fixture.context, FALSE);
 
-    g_log_remove_handler("Clawtilla", handler);
-    g_log_set_always_fatal(was_fatal);
-
     g_assert_cmpuint(clawt_mailbox_depth(scribe_box), ==, 1);
     g_assert_cmpuint(warned, >=, 1);
     researcher_items = clawt_mailbox_list(clawt_agent_get_mailbox(
         clawt_agent_manager_get(agents, "researcher")), NULL);
     g_assert_true(researcher_items == NULL || researcher_items->len == 0);
 
+    /*
+     * The pods run on a thread, which says for itself that the action
+     * did not work, a moment after it was refused here.  Stopped first.
+     */
     fixture_teardown(&fixture);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
 }
 
 /*
@@ -4037,10 +4041,13 @@ test_a_pod_naming_a_level_that_is_not_one_writes_nothing(void)
     g_assert_cmpstr(((ClawtMemory *)g_ptr_array_index(found, 0))->content,
                     ==, "this one is fine");
 
+    /*
+     * The pods run on a thread, which says for itself that the action
+     * did not work, a moment after it was refused here.  Stopped first.
+     */
+    fixture_teardown(&fixture);
     g_log_remove_handler("Clawtilla", handler);
     g_log_set_always_fatal(was_fatal);
-
-    fixture_teardown(&fixture);
 }
 
 /*
@@ -16592,6 +16599,10 @@ test_an_idle_agent_sleeps_and_a_message_wakes_it(void)
     g_assert_nonnull(started);
     *started -= 2 * 3600;
     clawt_daemon_idle_tick(fixture.daemon);
+    for (spun = 0; spun < 5000 && fixture.daemon->idle_reading; spun++) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
     g_assert_true(clawt_daemon_idle_is_asleep(fixture.daemon, "sleeper"));
     g_assert_cmpuint(slept.seen, ==, 1);
     g_assert_cmpint(clawt_agent_get_state(agent), !=, CLAWT_AGENT_STATE_RUNNING);
@@ -16636,6 +16647,315 @@ record_turn(Fixture *fixture, const gchar *agent_id, gint64 cost_micros,
     g_assert_true(lc_database_add_token_usage(db, "k", "clawtilla", "r", "p", "m",
         1, 1, cost_micros, at, &error));
     lc_database_close(db);
+}
+
+/* The string @name of each object in @items, one per line. */
+static void
+collect_ids(JsonArray *items, GHashTable *seen)
+{
+    guint i;
+
+    for (i = 0; i < json_array_get_length(items); i++) {
+        const gchar *id = json_object_get_string_member(
+            json_array_get_object_element(items, i), "id");
+
+        /* on one page only */
+        g_assert_true(g_hash_table_add(seen, g_strdup(id)));
+    }
+}
+
+/*
+ * A list is cut to what one frame carries, and says so.  The Tasks pages
+ * ask with no limit, and a couple of hundred open tasks with long
+ * prompts answered them with a refusal for as long as the work lasted.
+ */
+static void
+test_a_task_list_is_cut_to_what_fits(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal, g_free,
+                                                       NULL);
+    /* half quotes: twice the size once they are escaped */
+    g_autofree gchar *huge = g_strnfill(5 * 1024 * 1024, '"');
+    g_autofree gchar *prompt = g_strnfill(45 * 1024, 'p');
+    g_autofree gchar *payload = g_strdup("{}");
+    guint pages = 0;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 260; i++)
+        g_assert_nonnull(clawt_task_manager_create(
+            fixture.daemon->tasks, NULL, "chief", i == 100 ? huge : prompt,
+            NULL, NULL));
+
+    while (payload != NULL) {
+        g_autoptr(JsonNode) reply = request(&fixture, "task.list", payload);
+        g_autofree gchar *line = NULL;
+        JsonObject *root;
+        const gchar *next;
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        line = clawt_ipc_frame_to_line(reply);
+        g_assert_cmpuint(strlen(line), <, CLAWT_IPC_MAX_FRAME_BYTES);
+        root = clawt_ipc_frame_get_payload(reply);
+        collect_ids(json_object_get_array_member(root, "tasks"), seen);
+        next = clawt_ipc_payload_string(root, "next");
+
+        /* the first page says what it left out */
+        if (pages == 0) {
+            g_assert_nonnull(next);
+            g_assert_cmpint(json_object_get_int_member(root, "omitted"), ==,
+                            260 - g_hash_table_size(seen));
+        }
+
+        pages++;
+        g_assert_cmpuint(pages, <, 10);
+        g_free(payload);
+        payload = next != NULL
+            ? g_strdup_printf("{\"limit\":1000,\"before\":\"%s\"}", next)
+            : NULL;
+    }
+
+    g_assert_cmpuint(g_hash_table_size(seen), ==, 260);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The decision history the same way: bounded with nothing asked for,
+ * every one of them reachable, and removed with the tasks once old.
+ */
+static void
+test_the_decision_history_is_paged(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal, g_free,
+                                                       NULL);
+    g_autofree gchar *question = g_strnfill(20 * 1024, 'q');
+    g_autofree gchar *payload = g_strdup("{\"open\":false}");
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    guint pages = 0;
+    guint i;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    for (i = 0; i < 901; i++) {
+        g_autofree gchar *id = g_strdup_printf("d%04u", i);
+        g_autoptr(ClawtDecision) decision = clawt_decision_new(id, "chief",
+                                                               question);
+        g_autofree gchar *stored = NULL;
+
+        /* three hundred to a second, and one still open */
+        clawt_decision_set_created_at(decision,
+                                      now - 200 * 86400 + i / 300);
+        if (i > 0)
+            clawt_decision_set_state(decision, CLAWT_DECISION_DISMISSED);
+        stored = clawt_decision_store_post(fixture.daemon->decisions,
+                                           decision, NULL);
+        g_assert_nonnull(stored);
+    }
+
+    while (payload != NULL) {
+        g_autoptr(JsonNode) reply = request(&fixture, "decision.list",
+                                            payload);
+        g_autofree gchar *line = NULL;
+        JsonObject *root;
+        const gchar *next;
+
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+        line = clawt_ipc_frame_to_line(reply);
+        g_assert_cmpuint(strlen(line), <, CLAWT_IPC_MAX_FRAME_BYTES);
+        root = clawt_ipc_frame_get_payload(reply);
+        collect_ids(json_object_get_array_member(root, "decisions"), seen);
+
+        /* the open one and a page; then as many as fit of the thousand */
+        if (pages == 0)
+            g_assert_cmpuint(g_hash_table_size(seen), ==,
+                             CLAWT_DECISION_PAGE + 1);
+        next = clawt_ipc_payload_string(root, "next");
+        pages++;
+        g_assert_cmpuint(pages, <, 10);
+        g_free(payload);
+        payload = next != NULL
+            ? g_strdup_printf("{\"open\":false,\"limit\":1000,"
+                              "\"before\":\"%s\"}", next)
+            : NULL;
+    }
+    g_assert_cmpuint(g_hash_table_size(seen), ==, 901);
+    g_assert_cmpuint(pages, >, 2);
+
+    /* one by its id, and a cursor nobody handed out */
+    {
+        g_autoptr(JsonNode) one = request(&fixture, "decision.list",
+                                          "{\"decision\":\"d0007\"}");
+        g_autoptr(JsonNode) bad = request(&fixture, "decision.list",
+                                          "{\"open\":false,"
+                                          "\"before\":\"soon\"}");
+        JsonArray *items = json_object_get_array_member(
+            clawt_ipc_frame_get_payload(one), "decisions");
+
+        g_assert_cmpuint(json_array_get_length(items), ==, 1);
+        g_assert_true(clawt_ipc_frame_is_error(bad));
+    }
+
+    /* older than orchestration.task_retention_days: gone, but the open */
+    g_source_destroy(fixture.daemon->task_prune);
+    g_clear_pointer(&fixture.daemon->task_prune, g_source_unref);
+    clawt_daemon_tasks_start_pruning(fixture.daemon);
+    {
+        g_autoptr(GPtrArray) left = clawt_decision_store_list(
+            fixture.daemon->decisions, FALSE);
+
+        g_assert_cmpuint(left->len, ==, 1);
+        g_assert_cmpstr(clawt_decision_get_id(g_ptr_array_index(left, 0)),
+                        ==, "d0000");
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/* How often a usage history was looked for, and how often on the loop. */
+static gint history_reads;
+static gint history_reads_on_main;
+
+static void
+on_history_read(const gchar *state_dir, gpointer user_data)
+{
+    (void)state_dir;
+
+    g_atomic_int_inc(&history_reads);
+    if (g_thread_self() == user_data)
+        g_atomic_int_inc(&history_reads_on_main);
+}
+
+static void
+wait_for_idle_read(Fixture *fixture)
+{
+    guint spun;
+
+    for (spun = 0; spun < 5000 && fixture->daemon->idle_reading; spun++) {
+        g_main_context_iteration(fixture->context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(fixture->daemon->idle_reading);
+}
+
+/*
+ * The idle check runs every minute over every running agent, and it read
+ * each one's whole history on the loop.  A history is read on a worker,
+ * only for an agent that has been quiet long enough to matter, and not
+ * again while the turn it found is recent.
+ */
+static void
+test_an_idle_check_reads_no_history_on_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
+                                              "fake-libreclaw", NULL);
+    g_autofree gchar *extra = NULL;
+    g_autoptr(GSocketConnection) link = NULL;
+    ClawtAgent *agent;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 *started;
+
+    extra = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: sleeper\n"
+        "    enabled: true\n"
+        "    runtime:\n"
+        "      idle_stop_hours: 1\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"30\"\n"
+        "    computer:\n"
+        "      type: none\n", fake);
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    link = run_one_agent(&fixture, "sleeper");
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "sleeper");
+    record_turn(&fixture, "sleeper", 1000, now - 60);
+
+    g_atomic_int_set(&history_reads, 0);
+    g_atomic_int_set(&history_reads_on_main, 0);
+    clawt_usage_set_scan_hook(on_history_read, g_thread_self());
+
+    /* just started: there is nothing to look up */
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 0);
+
+    /* two hours up, and a turn a minute ago: read once, and left running */
+    started = g_hash_table_lookup(fixture.daemon->idle_started, "sleeper");
+    g_assert_nonnull(started);
+    *started -= 2 * 3600;
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&history_reads_on_main), ==, 0);
+    g_assert_cmpint(clawt_agent_get_state(agent), ==,
+                    CLAWT_AGENT_STATE_RUNNING);
+
+    clawt_usage_set_scan_hook(NULL, NULL);
+    g_io_stream_close(G_IO_STREAM(link), NULL, NULL);
+    fixture_teardown(&fixture);
+}
+
+static void
+on_fleet_cost_answered(GObject *source, GAsyncResult *result, gpointer data)
+{
+    JsonNode **answer = data;
+
+    *answer = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source), result);
+}
+
+/* clawtilla_fleet_cost reads every agent's history: off the loop too. */
+static void
+test_fleet_cost_reads_no_history_on_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) request_node = NULL;
+    g_autoptr(JsonNode) answer = NULL;
+    g_autofree gchar *text = NULL;
+    ClawtMcpTools *tools;
+    guint spun;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n  - id: scribe\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    record_turn(&fixture, "scribe", 1500000,
+                g_get_real_time() / G_USEC_PER_SEC);
+    tools = fixture.daemon->mcp_tools;
+    request_node = json_from_string(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_fleet_cost\",\"arguments\":{}}}",
+        NULL);
+
+    g_atomic_int_set(&history_reads, 0);
+    g_atomic_int_set(&history_reads_on_main, 0);
+    clawt_usage_set_scan_hook(on_history_read, g_thread_self());
+
+    g_assert_true(clawt_mcp_tools_call_defers(tools, "chief", request_node));
+    clawt_mcp_tools_call_async(tools, "chief", NULL, request_node,
+                               on_fleet_cost_answered, &answer);
+    for (spun = 0; spun < 5000 && answer == NULL; spun++) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_nonnull(answer);
+    text = json_to_string(answer, FALSE);
+    g_assert_nonnull(strstr(text, "scribe: $1.50 over 1 turns"));
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 2);
+    g_assert_cmpint(g_atomic_int_get(&history_reads_on_main), ==, 0);
+
+    clawt_usage_set_scan_hook(NULL, NULL);
+    fixture_teardown(&fixture);
 }
 
 /*
@@ -20105,6 +20425,12 @@ test_first_turn_usage_is_charged(gconstpointer data)
 		clawt_usage_forget(fixture.daemon->usage, "worker");
 		g_signal_emit_by_name(links, "link-added", "worker");
 	}
+	/*
+	 * The baseline is read on the store writer.  A turn takes longer than
+	 * that; the row written below does not, and a baseline that already
+	 * held it would charge nothing.
+	 */
+	clawt_store_writer_flush();
 	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
 		"budgeted task", NULL, &error);
 	g_assert_no_error(error);
@@ -21722,6 +22048,14 @@ main(int argc, char *argv[])
                     test_fallbacks_are_checked_where_they_arrive);
     g_test_add_func("/daemon/idle/sleeps-and-wakes",
                     test_an_idle_agent_sleeps_and_a_message_wakes_it);
+    g_test_add_func("/daemon/task-list-is-cut-to-what-fits",
+                    test_a_task_list_is_cut_to_what_fits);
+    g_test_add_func("/daemon/decision-history-is-paged",
+                    test_the_decision_history_is_paged);
+    g_test_add_func("/daemon/idle/check-off-the-loop",
+                    test_an_idle_check_reads_no_history_on_the_loop);
+    g_test_add_func("/daemon/fleet-cost-off-the-loop",
+                    test_fleet_cost_reads_no_history_on_the_loop);
     g_test_add_func("/daemon/idle/a-reached-cap-is-a-notice",
                     test_a_reached_cap_is_a_notice);
     g_test_add_func("/daemon/starts", test_starts_with_an_empty_config);

@@ -9,6 +9,10 @@ daemon:
   automation_dir: "~/.clawtilla/pods"   # every *.pod loaded at daemon start; missing dir is fine
 ```
 
+- **A pod file is code.** It runs inside the daemon as the person, outside every agent limit and with no approval, so only the person puts one there. An agent proposes the text and says where it goes; it does not write the file. A file or directory that another user owns or everybody may write to is not read, and nothing in the directory loads while it, or the target of a link in it, lies in an agent's workspace, the exchange, a read-write mount, or a host computer's `computer.host.root` or `computer.host.allow_paths` (unless its `computer.host.deny_paths` covers it).
+- podomation's own modules work beside `clawtilla` (`cron`, `timer`, `bash`, `bacon`, `gotify`, `matrix`, ...; since 0.105.0). One is loaded when a pod file uses it; a file using a module that is not installed is refused, naming it. Inline: `fleet->on_incident_opened => bash { ... };` with the event in `$POD_EVENT_DATA_AGENT`, `$POD_EVENT_DATA_KIND` (field names in capitals). A module that is only called needs no `pod`: `gotify->config(url: "...", app_token: "...");` then `gotify->send_message(...)`.
+- Pods share one thread of their own: a slow handler delays other pods, never the daemon. Up to 1000 events wait; later ones are lost to the pods, with one warning.
+- A changed pod file is read at the next daemon start.
 - A file that fails to parse disables **that file** only; the daemon log is the only report (`automation: <file> could not be read: line N, column M ...` and `automation: N pod files loaded from <dir>`). No IPC verb lists pods or their errors.
 - An engine that will not start disables automation and nothing else.
 - `podomation validate` / `list-modules` (the standalone CLI) do **not** know the `clawtilla` module (it is not a `.so`), and `validate` checks syntax and module names only: a misspelled event or action passes and fails at dispatch.
@@ -21,7 +25,7 @@ clawtilla->new("researcher")            one agent
 clawtilla->new("researcher", "scribe")  a group
 ```
 
-Actions run on the daemon's loop, after the change that raised the event is finished, never inside it.
+clawtilla's actions run on the daemon's loop, after the change that raised the event is finished, never inside it.
 
 Scope fences **agents in both directions**: a pod scoped to `scribe` neither hears nor acts on `researcher` (refused with a warning). Events with no agent (daemon reload, routine failures) reach every pod; actions naming no agent (`post_room`, `run_routine`, `notify` without `agent:`) are unscoped -- except that `post_room` must name a room (an agent id is refused for every pod: use `message_agent`) and a scoped pod cannot post in another agent's `dm:` room (VENTURE #906).
 
@@ -71,7 +75,7 @@ fleet->on_agent_state where event->state == "error" =>
 fleet->on_agent_state where event->state == "error" =>
     clawtilla->notify(title: "{event->agent} fell over", body: "{event->detail}");
 
-# run a routine from podomation's cron (plain numbers only, see below)
+# run a routine from podomation's cron
 pod nightly = cron->new("0 3 * * *");
 nightly->on_schedule => clawtilla->run_routine(routine: "nightly-review");
 
@@ -86,7 +90,7 @@ every_ten->on_tick => clawtilla->message_agent(agent: "scribe", body: "Anything 
 - `#` is the only comment; `/* */` is a lexer error.
 - Handler arguments arrive as a padded positional tuple; clawtilla maps them back by its declared parameter order.
 - `on_message` fires for every message the scoped agent sends, replies included: a pod that delegates on it answers itself unless guarded (`where event->to == ...`).
-- **podomation's `cron` module parses plain numbers and `*` only.** `*/6` becomes `0`, `1-5` becomes `1`, `1,15` becomes `1`, silently. Anything with a range, list or step belongs in a clawtilla routine, run from a pod with `run_routine` if wanted.
+- podomation's `cron` module takes numbers, ranges, lists and steps like a routine, and has no catch-up: a time missed while the daemon was down is gone. Prefer a routine for an agent's work, run from a pod with `run_routine` if wanted.
 
 ## The other direction
 

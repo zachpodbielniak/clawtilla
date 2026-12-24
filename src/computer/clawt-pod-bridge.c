@@ -228,6 +228,26 @@ default_search_path(void)
     return (GStrv)g_ptr_array_free(g_steal_pointer(&dirs), FALSE);
 }
 
+GStrv
+clawt_pod_module_search_path(const gchar *module_dir)
+{
+    GStrv only;
+
+    if (module_dir == NULL)
+        return default_search_path();
+
+    /*
+     * Named explicitly, so it is the only place looked at.  A caller
+     * that says where the modules are is answered literally rather
+     * than quietly succeeding from somewhere else -- that is what
+     * makes the setting testable and its failure legible.
+     */
+    only = g_new0(gchar *, 2);
+    only[0] = clawt_expand_path(module_dir);
+
+    return only;
+}
+
 ClawtPodBridge *
 clawt_pod_bridge_new(const gchar *module_dir)
 {
@@ -236,18 +256,7 @@ clawt_pod_bridge_new(const gchar *module_dir)
     /* ::module-event is emitted where the bridge was made: the daemon's loop. */
     self->context = g_main_context_ref_thread_default();
 
-    if (module_dir != NULL) {
-        /*
-         * Named explicitly, so it is the only place looked at.  A caller
-         * that says where the modules are is answered literally rather
-         * than quietly succeeding from somewhere else -- that is what
-         * makes the setting testable and its failure legible.
-         */
-        self->search_path = g_new0(gchar *, 2);
-        self->search_path[0] = clawt_expand_path(module_dir);
-    } else {
-        self->search_path = default_search_path();
-    }
+    self->search_path = clawt_pod_module_search_path(module_dir);
 
     return self;
 }

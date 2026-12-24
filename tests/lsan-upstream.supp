@@ -1,7 +1,8 @@
 # LeakSanitizer suppressions for leaks in vendored dependencies, never in
 # clawtilla's own code.  Each entry names the upstream bug; remove it in
 # the change that pins the dependency release that fixes it.
-#
-#
-# No entries: podomation v1.0.1 (libreclaw v0.30.0) fixed the container
-# module leaks that were listed here in v0.17.0-v0.27.0.
+
+# podomation v1.3.0 never frees the matrix homeserver, access_token and
+# user_id of a PodConfig: one copy of each per config_from_file() of a
+# matrix account.  test-automation loads such a pod.
+leak:pod_config_read_module_string

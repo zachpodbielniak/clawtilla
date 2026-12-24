@@ -734,6 +734,292 @@ handle_get(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
+/* ── Removing one, and the ones nobody names ─────────────────────── */
+
+typedef struct {
+    ClawtDaemon     *daemon;       /* owned */
+    ClawtIpcPending *pending;      /* owned, until answered; or NULL */
+    JsonNode        *request;
+    gchar           *name;         /* a basename: a file's name, or an id */
+    gchar           *host_path;    /* that name in the agent's exchange */
+    gchar           *store_dir;    /* or NULL */
+    gchar           *transcripts;
+
+    /* what the worker found */
+    gchar           *removed;      /* the exchange file, or NULL */
+    guint            copies;
+    gint             failed;       /* errno of an unlink that did not work */
+} RemoveJob;
+
+static void
+remove_job_free(gpointer data)
+{
+    RemoveJob *job = data;
+
+    g_clear_object(&job->daemon);
+    g_clear_pointer(&job->request, json_node_unref);
+    g_free(job->name);
+    g_free(job->host_path);
+    g_free(job->store_dir);
+    g_free(job->transcripts);
+    g_free(job->removed);
+    g_free(job);
+}
+
+/*
+ * The agent's file, and the daemon's own copies of it.
+ *
+ * A client names what it has on screen, and that is the file's name for
+ * one the operator sent from this machine and the copy's id for anything
+ * it fetched.  Either way both go: "delete permanently" left the copy
+ * here, served to every client that asked, for as long as the state
+ * directory lived.  The other half is matched on its bytes as well as its
+ * name, so a later file of the same name is not taken with it; and a copy
+ * another conversation gives for another agent's file stays.
+ */
+static void
+remove_job_run(RemoveJob *job)
+{
+    g_autoptr(GPtrArray) ids = NULL;
+    g_autofree gchar *file = NULL;
+    guint i;
+
+    if (job->store_dir != NULL &&
+        clawt_attachment_is_stored(job->store_dir, job->name)) {
+        g_autofree gchar *copy = g_build_filename(job->store_dir, job->name,
+                                                  NULL);
+        g_autofree gchar *folder = g_path_get_dirname(job->host_path);
+        g_autoptr(GDir) exchange = g_dir_open(folder, 0, NULL);
+        const gchar *leaf;
+
+        while (file == NULL && exchange != NULL &&
+               (leaf = g_dir_read_name(exchange)) != NULL) {
+            g_autofree gchar *path = g_build_filename(folder, leaf, NULL);
+
+            if (clawt_attachment_names_match(job->name, leaf) &&
+                clawt_attachment_same_file(copy, path))
+                file = g_steal_pointer(&path);
+        }
+
+        ids = g_ptr_array_new_with_free_func(g_free);
+        g_ptr_array_add(ids, g_strdup(job->name));
+    } else {
+        file = g_strdup(job->host_path);
+        if (job->store_dir != NULL) {
+            ids = clawt_attachment_ids_of(job->store_dir, file);
+            clawt_attachment_keep_others(ids, job->transcripts, file);
+        }
+    }
+
+    if (file != NULL) {
+        if (g_unlink(file) == 0)
+            job->removed = g_strdup(file);
+        else if (errno != ENOENT)
+            job->failed = errno;
+    }
+
+    /* A file still there keeps its copies: nothing was deleted. */
+    for (i = 0; job->failed == 0 && ids != NULL && i < ids->len; i++)
+        if (clawt_attachment_delete(job->store_dir,
+                                    g_ptr_array_index(ids, i)))
+            job->copies++;
+}
+
+static JsonNode *
+remove_job_reply(RemoveJob *job)
+{
+    g_autoptr(JsonBuilder) builder = NULL;
+
+    if (job->failed != 0)
+        return clawt_ipc_error_new(job->request, CLAWT_ERROR_FAILED,
+                                   g_strerror(job->failed));
+
+    if (job->removed == NULL && job->copies == 0)
+        return clawt_ipc_error_new(job->request, CLAWT_ERROR_NOT_FOUND,
+                                   "that file is not there any more");
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "removed");
+    json_builder_add_string_value(builder, job->removed != NULL
+                                               ? job->removed : job->name);
+    json_builder_set_member_name(builder, "copies");
+    json_builder_add_int_value(builder, job->copies);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(job->request,
+                                  json_builder_get_root(builder));
+}
+
+static void
+remove_job_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+    (void)source;
+    (void)cancellable;
+
+    remove_job_run(data);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_removed(GObject *source, GAsyncResult *result, gpointer data)
+{
+    RemoveJob *job = g_task_get_task_data(G_TASK(result));
+
+    (void)source;
+    (void)data;
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
+                              remove_job_reply(job));
+
+    /* On this thread; see on_saved(). */
+    g_clear_object(&job->daemon);
+}
+
+static JsonNode *
+handle_remove(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
+    const gchar *name = clawt_ipc_payload_string(payload, "name");
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GTask) task = NULL;
+    g_autofree gchar *safe = NULL;
+    g_autofree gchar *relative = NULL;
+    g_autofree gchar *host_path = NULL;
+    RemoveJob *job;
+
+    if (agent_id == NULL || name == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "agent and name are both required");
+
+    if (self->exchange == NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
+                                   "there is no exchange directory");
+
+    /*
+     * Rebuilt from its basename and resolved through the exchange,
+     * exactly as attachment.put does. A client asking to delete
+     * "../../../etc/passwd" gets a refusal about a file in its own
+     * drop-box that does not exist.
+     */
+    safe = g_path_get_basename(name);
+    relative = g_build_filename(agent_id, safe, NULL);
+    host_path = clawt_exchange_resolve(self->exchange, agent_id, relative,
+                                       TRUE, &error);
+
+    if (host_path == NULL)
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    job = g_new0(RemoveJob, 1);
+    job->daemon = g_object_ref(self);
+    job->request = json_node_ref(request);
+    job->name = g_steal_pointer(&safe);
+    job->host_path = g_steal_pointer(&host_path);
+    job->store_dir = g_strdup(self->attachment_dir);
+    job->transcripts = g_build_filename(self->state_dir, "transcripts", NULL);
+
+    if (!clawt_ipc_server_can_defer(self->ipc_server) ||
+        (job->pending = clawt_ipc_server_defer(self->ipc_server,
+                                               request)) == NULL) {
+        JsonNode *reply;
+
+        remove_job_run(job);
+        reply = remove_job_reply(job);
+        remove_job_free(job);
+
+        return reply;
+    }
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    task = g_task_new(NULL, NULL, on_removed, NULL);
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, job, remove_job_free);
+    g_task_run_in_thread(task, remove_job_thread);
+
+    return NULL;
+}
+
+typedef struct {
+    gchar  *dir;
+    gchar  *transcripts;
+    gint64  before;
+} SweepJob;
+
+static void
+sweep_job_free(gpointer data)
+{
+    SweepJob *job = data;
+
+    g_free(job->dir);
+    g_free(job->transcripts);
+    g_free(job);
+}
+
+/* Holds nothing of the daemon's, so a stop does not wait for it. */
+static void
+sweep_job_thread(GTask *task, gpointer source, gpointer data,
+                 GCancellable *cancellable)
+{
+    SweepJob *job = data;
+    g_autoptr(GError) error = NULL;
+    guint removed;
+
+    (void)source;
+    (void)cancellable;
+
+    removed = clawt_attachment_sweep(job->dir, job->transcripts, job->before,
+                                     &error);
+
+    if (error != NULL)
+        g_warning("attachments: nothing removed: a transcript could not be "
+                  "read: %s", error->message);
+    else if (removed > 0)
+        g_message("attachments: removed %u kept cop%s no conversation names",
+                  removed, removed == 1 ? "y" : "ies");
+
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now)
+{
+    g_autoptr(GTask) task = NULL;
+    SweepJob *job;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    /* Once a day, and not before the daemon has been up for an hour. */
+    if (self->attachments_swept_at == 0)
+        self->attachments_swept_at = now - 23 * 60 * 60;
+
+    if (self->attachment_dir == NULL || self->state_dir == NULL ||
+        now - self->attachments_swept_at < 24 * 60 * 60)
+        return;
+
+    self->attachments_swept_at = now;
+
+    job = g_new0(SweepJob, 1);
+    job->dir = g_strdup(self->attachment_dir);
+    job->transcripts = g_build_filename(self->state_dir, "transcripts", NULL);
+    job->before = now - CLAWT_ATTACHMENT_ORPHAN_SECONDS;
+
+    /* Its end goes to the loop that runs, or an embedded daemon keeps it. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(task, job, sweep_job_free);
+    g_task_run_in_thread(task, sweep_job_thread);
+}
+
 JsonNode *
 clawt_daemon_handle_attachment(ClawtDaemon *self, const gchar *kind,
                                JsonNode *request, JsonObject *payload,
@@ -755,6 +1041,9 @@ clawt_daemon_handle_attachment(ClawtDaemon *self, const gchar *kind,
 
     if (g_strcmp0(kind, "attachment.abort") == 0)
         return handle_abort(self, request, payload);
+
+    if (g_strcmp0(kind, "attachment.remove") == 0)
+        return handle_remove(self, request, payload);
 
     *handled = FALSE;
     return NULL;

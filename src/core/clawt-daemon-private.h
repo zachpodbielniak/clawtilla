@@ -940,7 +940,9 @@ struct _ClawtDaemon {
 
     /* Idle agents put to sleep, and the day's spend (daemon-idle.c). */
     GSource           *idle_tick;
-    GHashTable        *idle_started;   /* agent -> gint64 unix start */
+    GHashTable        *idle_started;   /* agent -> gint64: its start, or a
+                                          later turn already read */
+    gboolean           idle_reading;   /* a last-turn read is on a worker */
     GHashTable        *idle_stopped;   /* agents asleep until a message */
     gulong             idle_bus_handler;
     /* Stuck tasks: the watch and what feeds it (daemon-stuck.c). */
@@ -1117,6 +1119,7 @@ struct _ClawtDaemon {
      * can serve the bytes to a client that may be on another machine.
      */
     gchar   *attachment_dir;
+    gint64   attachments_swept_at;  /* when unnamed copies were last removed */
 
     /*
      * Files a client has begun and not finished sending: upload id to
@@ -2797,6 +2800,13 @@ clawt_daemon_handle_attachment(ClawtDaemon  *self,
                                gboolean     *handled);
 /* Forgets every file half sent; before the IPC server goes. */
 void clawt_daemon_attachments_stop(ClawtDaemon *self);
+
+/* What lets an agent write in the pods' directory, in words, or NULL. */
+gchar *clawt_daemon_automation_writer(ClawtDaemon *self,
+                                      const gchar *directory);
+
+/* The kept copies no transcript names any more, once a day, on a worker. */
+void clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now);
 void clawt_daemon_devices_configure(ClawtDaemon *self);
 void clawt_daemon_devices_sweep(ClawtDaemon *self);
 
@@ -6044,6 +6054,17 @@ void     clawt_daemon_idle_setup(ClawtDaemon *self);
 void     clawt_daemon_idle_teardown(ClawtDaemon *self);
 /* One tick now, for tests: stop idle agents, check the day's spend. */
 void     clawt_daemon_idle_tick(ClawtDaemon *self);
+/*
+ * Reads usage databases: @thread on a worker with @job as its task data,
+ * @callback on the daemon's context.  @job holds its own reference to
+ * the daemon.
+ */
+void     clawt_daemon_usage_run_in_thread(ClawtDaemon         *self,
+                                          gpointer             job,
+                                          GDestroyNotify       free_job,
+                                          GTaskThreadFunc      thread,
+                                          GAsyncReadyCallback  callback);
+
 /* Whether the daemon stopped @agent_id for being idle and will wake it. */
 gboolean clawt_daemon_idle_is_asleep(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_policy_abandon(ClawtDaemon *self, const gchar *agent_id);
@@ -6487,7 +6508,9 @@ gchar    *clawt_daemon_federation_open(ClawtDaemon  *self,
                                        GError      **error);
 JsonArray *clawt_daemon_federation_remote_agents(ClawtDaemon *self);
 GPtrArray *clawt_daemon_federation_mention_names(ClawtDaemon *self, const gchar *room_id);
-JsonObject *clawt_daemon_federation_deliveries(ClawtDaemon *self, const gchar *room_id);
+JsonObject *clawt_daemon_federation_delivery(ClawtDaemon *self,
+                                             const gchar *room_id,
+                                             const gchar *message_id);
 /*
  * Another fleet's agents on a team here (VENTURE #232).
  *

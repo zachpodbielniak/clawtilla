@@ -640,7 +640,7 @@ Everything federation keeps between restarts is in two SQLite files under =<stat
 | File | Table | What |
 |------+-------+------|
 | ~federation.db~ | =msg_outbox= | envelopes waiting for a fleet that is not answering |
-| ~federation.db~ | =deliveries= | what became of each message sent: the ticks a conversation draws |
+| ~federation.db~ | =deliveries= | what became of each message sent: the ticks a conversation draws; pruned hourly to =federation.audit_retention_days=, except of a message still waiting to go (since 0.105.0, VENTURE #1024) |
 | ~federation.db~ | =kv= | held messages and tasks (=holds=), what work at each fleet has cost (=costs=), the rooms shared (=shares=), which peers have a rotation still to hear (=rotations=), whose each alias is (=aliases=) |
 | ~log.db~ | =audit= | every request between fleets ([[#audit][The audit]]), pruned to =federation.audit_retention_days= |
 | ~log.db~ | =nonces= | the nonces the replay guard has seen, so a restart does not reopen the window to a replay; pruned hourly to twice =federation.clock_skew_seconds= |

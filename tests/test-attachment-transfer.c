@@ -15,6 +15,8 @@
 
 #include <clawtilla.h>
 
+#include <glib/gstdio.h>
+#include <utime.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -242,6 +244,166 @@ test_over_the_limit_is_refused(Fixture *f, gconstpointer data)
     g_assert_null(begun);
     g_assert_nonnull(strstr(error->message, "32 MiB"));
     g_assert_cmpuint(held_uploads(f), ==, 0);
+}
+
+static gchar *
+put_small(Fixture *f, const gchar *name, const gchar *text, gchar **host_path)
+{
+    g_autoptr(GBytes) bytes = g_bytes_new(text, strlen(text));
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = clawt_client_put_attachment(
+        f->client, "alpha", name, bytes, &error);
+
+    g_assert_no_error(error);
+    *host_path = g_strdup(clawt_ipc_payload_string(
+        json_node_get_object(reply), "host_path"));
+    return g_strdup(clawt_ipc_payload_string(json_node_get_object(reply),
+                                             "id"));
+}
+
+/*
+ * "Delete permanently" deletes the daemon's copy as well as the agent's
+ * file, whichever of the two the client named, and nothing else of that
+ * name.
+ */
+static void
+test_a_removed_file_is_removed_everywhere(Fixture *f, gconstpointer data)
+{
+    const gchar *store = f->daemon->attachment_dir;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *path_again = NULL;
+    g_autofree gchar *path_other = NULL;
+    g_autofree gchar *first = put_small(f, "my notes.txt", "one", &path);
+    g_autofree gchar *second = put_small(f, "my notes.txt", "two",
+                                         &path_again);
+    g_autofree gchar *other = put_small(f, "other.txt", "two", &path_other);
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(JsonNode) missing = NULL;
+    g_autoptr(GError) error = NULL;
+
+    (void)data;
+
+    /* By name: the file as it is now, and the copy of that. */
+    g_assert_cmpstr(path, ==, path_again);
+    reply = clawt_client_request(
+        f->client, "attachment.remove",
+        clawt_ipc_payload_new("agent", "alpha", "name", "my notes.txt", NULL),
+        &error);
+    g_assert_no_error(error);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    g_assert_false(clawt_attachment_is_stored(store, second));
+    g_assert_true(clawt_attachment_is_stored(store, first));
+    g_assert_true(clawt_attachment_is_stored(store, other));
+    g_clear_pointer(&reply, json_node_unref);
+
+    /* By id, which is what a client that fetched it has on screen. */
+    reply = clawt_client_request(
+        f->client, "attachment.remove",
+        clawt_ipc_payload_new("agent", "alpha", "name", other, NULL), &error);
+    g_assert_no_error(error);
+    g_assert_false(g_file_test(path_other, G_FILE_TEST_EXISTS));
+    g_assert_false(clawt_attachment_is_stored(store, other));
+
+    /* One whose file the exchange lost already: the copy still goes. */
+    g_clear_pointer(&reply, json_node_unref);
+    reply = clawt_client_request(
+        f->client, "attachment.remove",
+        clawt_ipc_payload_new("agent", "alpha", "name", first, NULL), &error);
+    g_assert_no_error(error);
+    g_assert_false(clawt_attachment_is_stored(store, first));
+
+    missing = clawt_client_request(
+        f->client, "attachment.remove",
+        clawt_ipc_payload_new("agent", "alpha", "name", first, NULL), &error);
+    g_assert_null(missing);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+}
+
+/*
+ * One file sent to two agents is stored twice under one name with the
+ * same bytes.  Deleting the first agent's leaves what was said to the
+ * second as it was.
+ */
+static void
+test_another_agents_copy_stays(Fixture *f, gconstpointer data)
+{
+    const gchar *store = f->daemon->attachment_dir;
+    g_autofree gchar *said = g_build_filename(f->dir, "state", "transcripts",
+                                              NULL);
+    g_autofree gchar *file = g_build_filename(said, "dm:beta:user.ndjson",
+                                              NULL);
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *path_again = NULL;
+    g_autofree gchar *mine = put_small(f, "my \"plan\".txt", "one", &path);
+    g_autofree gchar *theirs = put_small(f, "my \"plan\".txt", "one",
+                                         &path_again);
+    g_autofree gchar *folder = g_path_get_dirname(path);
+    g_autofree gchar *root = g_path_get_dirname(folder);
+    g_autofree gchar *leaf = g_path_get_basename(path);
+    g_autofree gchar *other = g_build_filename(root, "beta", leaf, NULL);
+    g_autoptr(GString) lines = g_string_new(NULL);
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    (void)data;
+
+    for (i = 0; i < 2; i++) {
+        g_autoptr(GString) block = clawt_attachment_block_new("look");
+        g_autoptr(JsonNode) line = NULL;
+        g_autofree gchar *text = NULL;
+
+        clawt_attachment_block_add(block, leaf, i == 0 ? path : other, NULL,
+                                   i == 0 ? mine : theirs);
+        line = clawt_ipc_payload_new("body", block->str, NULL);
+        text = json_to_string(line, FALSE);
+        g_string_append_printf(lines, "%s\n", text);
+    }
+    g_assert_cmpint(g_mkdir_with_parents(said, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(file, lines->str, -1, NULL));
+
+    reply = clawt_client_request(
+        f->client, "attachment.remove",
+        clawt_ipc_payload_new("agent", "alpha", "name", leaf, NULL), &error);
+    g_assert_no_error(error);
+    g_assert_false(clawt_attachment_is_stored(store, mine));
+    g_assert_true(clawt_attachment_is_stored(store, theirs));
+}
+
+/* The daily sweep is reached, and only once a day. */
+static void
+test_unnamed_copies_are_swept(Fixture *f, gconstpointer data)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *id = put_small(f, "stray.txt", "one", &path);
+    g_autofree gchar *copy = clawt_attachment_path(f->daemon->attachment_dir,
+                                                   id);
+    g_autofree gchar *said = g_build_filename(f->dir, "state", "transcripts",
+                                              NULL);
+    struct utimbuf old = { 1000, 1000 };
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    guint spun;
+
+    (void)data;
+
+    /* a fleet where something has been said */
+    g_assert_cmpint(g_mkdir_with_parents(said, 0700), ==, 0);
+    g_assert_cmpint(g_utime(copy, &old), ==, 0);
+    clawt_daemon_attachments_sweep(f->daemon, now);
+    g_usleep(100000);
+    g_assert_true(g_file_test(copy, G_FILE_TEST_EXISTS));
+
+    /* Through the hourly tick, as a running daemon gets there. */
+    f->daemon->attachments_swept_at = now - 25 * 60 * 60;
+    g_source_destroy(f->daemon->task_prune);
+    g_clear_pointer(&f->daemon->task_prune, g_source_unref);
+    clawt_daemon_tasks_start_pruning(f->daemon);
+    for (spun = 0; spun < 5000 && g_file_test(copy, G_FILE_TEST_EXISTS);
+         spun++)
+        g_usleep(1000);
+    g_assert_false(g_file_test(copy, G_FILE_TEST_EXISTS));
+    /* the agent's own file is not the daemon's to sweep */
+    g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
 }
 
 typedef struct {
@@ -719,6 +881,10 @@ main(int argc, char *argv[])
     ADD("a-wrong-piece-drops-the-upload",
         test_a_wrong_piece_drops_the_upload);
     ADD("a-cancelled-send-is-forgotten", test_a_cancelled_send_is_forgotten);
+    ADD("a-removed-file-is-removed-everywhere",
+        test_a_removed_file_is_removed_everywhere);
+    ADD("another-agents-copy-stays", test_another_agents_copy_stays);
+    ADD("unnamed-copies-are-swept", test_unnamed_copies_are_swept);
     g_test_add_func("/attachment-transfer/an-older-daemon-is-told-apart",
                     test_an_older_daemon_is_told_apart);
 

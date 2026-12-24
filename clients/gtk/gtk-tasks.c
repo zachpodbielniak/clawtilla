@@ -1674,11 +1674,8 @@ refresh_tasks_once(ClawtWindow *self)
      */
     if (self->tasks_since != NULL) {
         JsonObject *root = (reply != NULL) ? clawt_payload_of(reply) : NULL;
-        g_autofree gchar *since = clawt_task_list_caption(
-            (root != NULL) ? clawt_json_int(root, "since", 0) : 0,
-            (root != NULL) ? clawt_json_boolean(root, "kept", FALSE) : FALSE,
-            (root != NULL) ? clawt_json_int(root, "retention_days", 0) : 0,
-            g_get_real_time() / G_USEC_PER_SEC);
+        g_autofree gchar *since = clawt_task_list_reply_caption(
+            root, g_get_real_time() / G_USEC_PER_SEC);
 
         gtk_label_set_text(GTK_LABEL(self->tasks_since), since);
         gtk_widget_set_visible(self->tasks_since, reply != NULL);

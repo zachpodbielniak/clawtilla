@@ -248,6 +248,93 @@ test_the_list_puts_the_deadline_first(void)
     clawt_test_remove_tree(dir);
 }
 
+/* One decision, settled unless @state is open, asked and settled @at. */
+static void
+store_one(ClawtDecisionStore *store, const gchar *id, const gchar *room,
+          ClawtDecisionState state, gint64 asked, gint64 answered)
+{
+    g_autoptr(ClawtDecision) decision = clawt_decision_new(id, "chief", id);
+    g_autofree gchar *stored = NULL;
+
+    clawt_decision_set_room(decision, room);
+    clawt_decision_set_created_at(decision, asked);
+    clawt_decision_set_answered_at(decision, answered);
+    clawt_decision_set_state(decision, state);
+    stored = clawt_decision_store_post(store, decision, NULL);
+    g_assert_nonnull(stored);
+}
+
+static const gchar *
+id_at(GPtrArray *decisions, guint i)
+{
+    return clawt_decision_get_id(g_ptr_array_index(decisions, i));
+}
+
+/*
+ * The settled ones are a history that only grows: read a page at a time,
+ * with nothing lost between two pages that meet within one second, and
+ * pruned by when each was settled -- an open one never.
+ */
+static void
+test_settled_ones_are_paged_and_pruned(void)
+{
+    g_autofree gchar *dir = NULL;
+    g_autoptr(ClawtDecisionStore) store = store_new(&dir);
+    g_autoptr(GPtrArray) first = NULL;
+    g_autoptr(GPtrArray) second = NULL;
+    g_autoptr(GPtrArray) left = NULL;
+
+    store_one(store, "open-old", NULL, CLAWT_DECISION_OPEN, 10, 0);
+    store_one(store, "a", NULL, CLAWT_DECISION_ANSWERED, 100, 5000);
+    store_one(store, "b", NULL, CLAWT_DECISION_DISMISSED, 200, 0);
+    store_one(store, "c", NULL, CLAWT_DECISION_DEFAULTED, 200, 300);
+    store_one(store, "d", NULL, CLAWT_DECISION_ANSWERED, 200, 300);
+
+    first = clawt_decision_store_list_settled(store, 2, 0, NULL);
+    g_assert_cmpuint(first->len, ==, 2);
+    g_assert_cmpstr(id_at(first, 0), ==, "d");
+    g_assert_cmpstr(id_at(first, 1), ==, "c");
+    second = clawt_decision_store_list_settled(store, 2, 200, "c");
+    g_assert_cmpuint(second->len, ==, 2);
+    g_assert_cmpstr(id_at(second, 0), ==, "b");
+    g_assert_cmpstr(id_at(second, 1), ==, "a");
+
+    g_assert_cmpuint(clawt_decision_store_prune(store, 1000), ==, 3);
+    left = clawt_decision_store_list(store, FALSE);
+    g_assert_cmpuint(left->len, ==, 2);
+    g_assert_cmpstr(id_at(left, 0), ==, "open-old");
+    g_assert_cmpstr(id_at(left, 1), ==, "a");
+
+    /* asked long ago and dismissed now: settled now */
+    g_assert_true(clawt_decision_store_dismiss(store, "open-old", NULL));
+    g_assert_cmpuint(clawt_decision_store_prune(store, 1000), ==, 0);
+
+    clawt_test_remove_tree(dir);
+}
+
+/* A busy room's view: what is open, and the newest of the rest. */
+static void
+test_a_busy_rooms_view_is_bounded(void)
+{
+    g_autofree gchar *dir = NULL;
+    g_autoptr(ClawtDecisionStore) store = store_new(&dir);
+    g_autoptr(GPtrArray) view = NULL;
+    guint i;
+
+    store_one(store, "still-open", "dm:x", CLAWT_DECISION_OPEN, 1, 0);
+    for (i = 0; i < CLAWT_DECISION_PAGE + 5; i++) {
+        g_autofree gchar *id = g_strdup_printf("s%04u", i);
+
+        store_one(store, id, "dm:x", CLAWT_DECISION_ANSWERED, 10 + i, 10 + i);
+    }
+
+    view = clawt_decision_store_list_room(store, "dm:x");
+    g_assert_cmpuint(view->len, ==, CLAWT_DECISION_PAGE + 1);
+    g_assert_cmpstr(id_at(view, 0), ==, "still-open");
+    g_assert_cmpstr(id_at(view, 1), ==, "s0005");
+    clawt_test_remove_tree(dir);
+}
+
 static void
 test_answering_settles_it_once(void)
 {
@@ -825,6 +912,10 @@ main(int argc, char *argv[])
                     test_a_decision_reads_back_off_the_wire);
     g_test_add_func("/decision/inline/settled-in-the-inbox",
                     test_settling_in_the_inbox_updates_the_inline_view);
+    g_test_add_func("/decision/settled-ones-are-paged-and-pruned",
+                    test_settled_ones_are_paged_and_pruned);
+    g_test_add_func("/decision/a-busy-rooms-view-is-bounded",
+                    test_a_busy_rooms_view_is_bounded);
     g_test_add_func("/decision/inline/each-outcome-says-who",
                     test_each_outcome_says_who_and_how);
     g_test_add_func("/decision/inline/stale-press-is-told",

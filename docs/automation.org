@@ -18,7 +18,19 @@ pod researcher = clawtilla->new("researcher");
 researcher->on_agent_state => clawtilla->notify(title: "the researcher changed state");
 #+end_src
 
-Every ~*.pod~ in ~daemon.automation_dir~ is loaded at start.
+Every ~*.pod~ in ~daemon.automation_dir~ is loaded at start, in the order of their names.  A pod may use podomation's own modules as well -- ~cron~, ~timer~, ~bash~, ~gotify~, ~matrix~ and the rest -- beside clawtilla's.
+
+** A pod file is code you trust
+
+A pod file is a program.  It runs inside the daemon, as you, with your files and your network: a ~bash {}~ body is a shell script that starts by itself when something happens in the fleet.  None of the limits an agent has apply to it -- no confinement, no action rules, no approval.  Read one before you put it there, as you would a script for your ~cron~.
+
+So nobody but you should be able to write in ~daemon.automation_dir~, and the daemon checks what it can:
+
+- A file, or the directory, that belongs to another user or that everybody may write to is not read.
+- Nothing in the directory is loaded while an agent has been given a place to write that holds it, or that holds the file a link in it leads to: its workspace, the exchange, a read-write mount, or a host computer's ~computer.host.root~ or ~computer.host.allow_paths~.  The log names the agent and the path.  The default directory is in none of them.  An agent allowed all of your home needs the directory in its ~computer.host.deny_paths~; that is honoured here too.
+- No client, tool or fleet pack writes there or changes ~daemon.automation_dir~.
+
+What it cannot check is an agent that is not confined at all.  Its commands run as you do, so it can write whatever you can, these files among them; give such an agent a box (~runtime.confine~, ~computer.host.confine~) if you use automation.
 
 For work that should only look -- a morning sweep of what needs attention -- a read-only or proactive routine ([[file:routines.org][routines.org]]) is the simpler tool: no podomation needed, and the run cannot act on what it finds.
 
@@ -122,7 +134,7 @@ event name, and every event podomation ships is named that way.
 | ~on_trigger_dropped~ | A delivery was dropped because the trigger had =max_pending= runs unfinished | ~reason~, ~delivery~, ~max_pending~ |
 | ~on_daemon_started~ | The daemon came up | --- |
 | ~on_daemon_reloaded~ | The configuration was reloaded | --- |
-| ~on_daemon_stopped~ | The daemon is going away | --- |
+| ~on_daemon_stopped~ | The daemon is going away; clawtilla's own actions are refused by then, another module's handler has three seconds | --- |
 
 Every event also carries ~timestamp~, which is microseconds since the
 epoch, and ~subject~ -- *what the event is about*, which is not always an
@@ -211,11 +223,11 @@ than quietly becoming ~low~, which is the band ~drop-oldest~ sheds
 first.  Absent means ~normal~.
 
 Every action runs on the daemon's own loop, where the agents, tasks and
-rooms it changes are used, and never inside whatever raised the event: a
-pod is given each event from the loop, in order, once the change behind
-it is finished.  podomation's =handler_timeout_seconds= moves a handler
-to a thread of its own; it does so for the other modules a pod can name,
-and not for this one.
+rooms it changes are used, and never inside whatever raised the event.
+The pods themselves run on a thread of their own (since 0.105.0, VENTURE #1023): a
+pod is given each event there, in order, once the change behind it is
+finished, and waits there for the action's answer.  See
+[[*What a slow pod costs][What a slow pod costs]].
 
 Only ~priority~, ~body~ on ~notify~, ~agent~ on ~notify~, ~timeout~ and
 ~memory_add~'s four classification fields -- ~category~, ~summary~,
@@ -300,11 +312,10 @@ list that stops halfway reads as the refusal being an oversight.
 
 ** Worked examples
 
-Each of these is a complete file.  They were checked with ~podomation
-validate~ against a build of the module, which is the only way to know a
-pod parses -- and worth remembering that ~validate~ checks *syntax* and
-module names and nothing else, so an event or action spelled wrongly
-passes it and fails at dispatch.
+Each of these is a complete file, and =tests/test-automation.c= loads
+every one of them as the daemon does.  Loading checks *syntax* and module
+names and nothing else, so an event or action spelled wrongly passes it
+and fails at dispatch.
 
 *** Restart an agent that fell over, and say so
 
@@ -330,13 +341,17 @@ the restart it just asked for.
 #+begin_src
 # ~/.clawtilla/pods/push.pod
 pod fleet = clawtilla->new();
-pod push  = gotify->new("https://gotify.example.com", "AxxxxxxxxxxA");
+gotify->config(url: "https://gotify.example.com", app_token: "AxxxxxxxxxxA");
 
 fleet->on_agent_state where event->state == "error" =>
-    push->send_message(message: "{event->agent}: {event->detail}",
-                       title: "an agent fell over",
-                       priority: "8");
+    gotify->send_message(message: "{event->agent}: {event->detail}",
+                         title: "an agent fell over",
+                         priority: "8");
 #+end_src
+
+A module that is only called needs no ~pod~ of its own: that is for one
+you want to hear from.  =pod inbox = gotify->new(...)= connects and waits
+for messages, which takes a client token as well.
 
 ~clawtilla->notify~ goes to whatever ~integrations~ the fleet has, which
 is the right answer when the fleet already has a notifier.  Reaching for
@@ -348,10 +363,22 @@ this one alert should go somewhere else.
 #+begin_src
 # ~/.clawtilla/pods/announce.pod
 pod fleet = clawtilla->new();
-pod room  = matrix->new("!fleet:example.com");
+matrix->config_from_file("/home/you/.config/clawtilla/matrix.yaml");
+pod room = matrix->new("!fleet:example.com");
 
 fleet->on_agent_created =>
     room->send_notice(message_text: "{event->agent} joined the fleet");
+#+end_src
+
+The room is given where the pod is made; the account is in the file, which you keep 0600:
+
+#+begin_src yaml
+modules:
+  matrix:
+    enabled: true
+    homeserver: "https://matrix.example.com"
+    access_token: "syt_..."
+    user_id: "@fleet:example.com"
 #+end_src
 
 ~send_notice~ rather than ~send_message~: an ~m.notice~ does not raise a
@@ -376,6 +403,20 @@ fleet->on_agent_state where event->state == "error" =>
 This one fails, loudly and per event, for an agent with
 ~memories.enabled~ off -- the refusal names the agent and the setting.
 It fails the same way for an ~importance~ that is not one of the four.
+
+*** Run a script of your own
+
+#+begin_src
+# ~/.clawtilla/pods/log.pod
+pod fleet = clawtilla->new();
+
+fleet->on_incident_opened => bash {
+    printf '%s %s: %s\n' "$(date -Is)" "$POD_EVENT_DATA_AGENT" "$POD_EVENT_DATA_KIND" >> "$HOME/incidents.log"
+};
+#+end_src
+
+Each field of the event is a variable: =POD_EVENT_DATA_= and its name in capitals.
+~bacon {}~ is the same in bacon.
 
 *** Run a routine on a schedule podomation owns
 
@@ -436,25 +477,21 @@ fleet->on_daemon_reloaded =>
 
 clawtilla has routines (~routines.*~ in ~clawtilla.yaml~) and podomation
 has its ~cron~ module, and a pod can reach both.  They are different
-implementations and they parse differently:
+implementations:
 
 | | ~routines.*.cron~ | ~cron->new(...)~ |
 |---+---+---|
 | ~*~ and a plain number | yes | yes |
-| a range, ~1-5~ | yes | *no* |
-| a list, ~1,15~ | yes | *no* |
-| a step, ~*/6~ | yes | *no* |
+| a range, ~1-5~ | yes | yes |
+| a list, ~1,15~ | yes | yes |
+| a step, ~*/6~ | yes | yes |
+| a run missed while the daemon was down | ~catch_up~ | never |
+| shown by ~clawtilla routine list~ and the calendar | yes | no |
 
-podomation's ~cron~ says so in its own help -- /Does not support ranges,
-lists, or step values/ -- and the sharp end is that it does not *refuse*
-one.  Each field goes through ~strtol~, which stops at the first
-character it cannot read: ~*/6~ becomes *0*, ~1-5~ becomes *1*, ~1,15~
-becomes *1*.  So ~0 */6 * * *~ is accepted, validates, appears in
-~simulate~, and runs once a day at midnight.  A schedule that is wrong is
-much harder to notice than one that never fires.
+podomation's ~cron~ took only ~*~ and plain numbers in older releases, and read ~*/6~ as 0 without a word; the one clawtilla ships now takes all of these and refuses a field it cannot read.  The refusal is in the daemon's log, as the pod starts.
 
-Anything with a range, a list or a step in it belongs in a routine, run
-from a pod with ~run_routine~ if a pod is what you want to write.
+For work an agent does, prefer a routine, run from a pod with
+~run_routine~ if a pod is what you want to write.
 
 A step is also the one thing that cannot be written in a *C block
 comment*, which is where a schedule tends to get recorded when somebody
@@ -462,9 +499,28 @@ explains it beside the code.  The ~*/~ ends the comment, and the
 compiler's complaint points at the line after it rather than at the
 expression.
 
+** The modules a pod uses
+
+A module is loaded when a pod file uses it, and only then: a ~pod~ of its, a handler, a ~config()~, or a body in ~bash~, ~bacon~ or ~crispy~.  clawtilla looks for =libpod-module-NAME.so= in ~daemon.pod_module_dir~ when that is set, and otherwise where the computers' modules are found (the last section).  An installed clawtilla and a built one both have podomation's whole set there.
+
+A file that uses a module there is none of is not loaded, and the log says which module and where it was looked for.  Before 0.105.0 no module but clawtilla's own was ever loaded.  A pod of ~cron~ or ~gotify~ was refused, and one with a ~bash {}~ body was counted as loaded and then did nothing.
+
+An ~include "FILE";~ takes a full path.  A relative one is read from the directory the daemon was started in, not from the pod's.
+
+** What a slow pod costs
+
+The pods, the engine and every module run on one thread that is not the daemon's.  A handler that waits -- a push to a server that does not answer, a script that sleeps -- keeps the other *pods* waiting and nothing else: agents, clients and routines go on.
+
+- podomation stops waiting for a handler after 30 seconds.  A ~bash {}~ or ~bacon {}~ body is one step of the pods' thread, so while it runs no other pod acts.
+- Events wait in order meanwhile, up to 1000 of them.  After that the pods miss what happens until they have caught up, and the log says so once.
+- A start waits at most five seconds for the pods to be up, and a stop at most three for a handler that is running.
+
+It is a thread and not a process.  A module that crashes takes the daemon with it, which is one more reason to run only what you trust.
+
 ** What a broken pod costs
 
-A file that does not parse disables *that file* -- all of it, not from the
+A file that does not parse, or uses a module there is none of, disables
+*that file* -- all of it, not from the
 line at fault on -- with a warning naming it, and the rest are loaded:
 
 #+begin_example

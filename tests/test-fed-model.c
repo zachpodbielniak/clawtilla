@@ -882,7 +882,29 @@ test_store(void)
             json_object_get_object_member(ticks, "m1"), "state"), ==, "held");
         g_assert_true(json_object_has_member(holds, "fed-hold-1"));
 
+        /* A tick is asked for by its message, and goes once it is old --
+         * but not while the message is still waiting to go. */
+        {
+            g_autoptr(JsonObject) tick = clawt_fed_store_delivery_get(store, "m1");
+
+            g_assert_cmpstr(json_object_get_string_member(tick, "state"), ==, "held");
+            g_assert_cmpstr(json_object_get_string_member(tick, "detail"), ==, "asks first");
+            g_assert_null(clawt_fed_store_delivery_get(store, "m2"));
+            clawt_fed_store_deliveries_prune(store, G_MAXINT64);
+            g_clear_pointer(&tick, json_object_unref);
+            tick = clawt_fed_store_delivery_get(store, "m1");
+            g_assert_nonnull(tick);
+        }
+
         clawt_fed_store_outbox_remove(store, "m1");
+        clawt_fed_store_deliveries_prune(store, 1000);
+        {
+            g_autoptr(JsonObject) tick = clawt_fed_store_delivery_get(store, "m1");
+
+            g_assert_nonnull(tick);
+            clawt_fed_store_deliveries_prune(store, G_MAXINT64);
+        }
+        g_assert_null(clawt_fed_store_delivery_get(store, "m1"));
         clawt_fed_store_kv_set(store, "holds", "fed-hold-1", NULL);
         clawt_fed_store_audit_prune(store, 150);
         pruned = clawt_fed_store_audit_list(store, NULL, 10);

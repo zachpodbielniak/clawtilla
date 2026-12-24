@@ -1477,6 +1477,30 @@ test_an_option_is_not_answered_with_nothing(void)
 	fixture_teardown(&fixture);
 }
 
+/* The settled ones come a page at a time, and the page says there is more. */
+static void
+test_settled_decisions_have_an_older_page(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *last = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "decision.list",
+	     "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"beta\","
+	     "\"question\":\"which?\",\"options\":[],\"state\":1}],"
+	     "\"next\":\"99:d1\"}");
+	page = get(&fixture, "/decisions?all=1");
+	g_assert_nonnull(strstr(page, "before=99%3Ad1"));
+
+	says(fixture.daemon, "decision.list",
+	     "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"beta\","
+	     "\"question\":\"which?\",\"options\":[],\"state\":1}]}");
+	last = get(&fixture, "/decisions?all=1&before=99%3Ad1");
+	g_assert_null(strstr(last, "Older ones"));
+	fixture_teardown(&fixture);
+}
+
 /*
  * A reaction the daemon refused is not answered as one it took: the page
  * script closes the picker, and empties it, on any answer that is good.
@@ -2893,6 +2917,8 @@ main(int argc, char *argv[])
 	                test_a_saved_file_keeps_its_line_ends);
 	g_test_add_func("/web-pages/decisions/option",
 	                test_an_option_is_not_answered_with_nothing);
+	g_test_add_func("/web-pages/settled-decisions-have-an-older-page",
+	                test_settled_decisions_have_an_older_page);
 	g_test_add_func("/web-pages/connection/one-name",
 	                test_a_profile_name_is_used_once);
 	g_test_add_func("/web-pages/connection/unreadable-file",

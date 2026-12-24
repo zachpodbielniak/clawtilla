@@ -94,6 +94,62 @@ clawt_ipc_socket_keepalive(GSocket *socket, GError **error)
     return TRUE;
 }
 
+static gsize
+json_text_size(const gchar *text)
+{
+    gsize size = 3;         /* the quotes, and what follows them */
+
+    for (; text != NULL && *text != '\0'; text++) {
+        guchar c = (guchar)*text;
+
+        size += (c < 0x20 || c == 0x7f) ? 6
+                : (c == '"' || c == '\\') ? 2 : 1;
+    }
+
+    return size;
+}
+
+gsize
+clawt_ipc_json_size(JsonNode *node)
+{
+    gsize size = 3;
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return 5;
+
+    if (JSON_NODE_HOLDS_OBJECT(node)) {
+        JsonObject *object = json_node_get_object(node);
+        JsonObjectIter iter;
+        const gchar *name;
+        JsonNode *member;
+
+        if (object == NULL)
+            return size;
+
+        json_object_iter_init(&iter, object);
+        while (json_object_iter_next(&iter, &name, &member))
+            size += json_text_size(name) + clawt_ipc_json_size(member) + 1;
+
+        return size;
+    }
+
+    if (JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *array = json_node_get_array(node);
+        guint length = array != NULL ? json_array_get_length(array) : 0;
+        guint i;
+
+        for (i = 0; i < length; i++)
+            size += clawt_ipc_json_size(json_array_get_element(array, i)) + 1;
+
+        return size;
+    }
+
+    if (json_node_get_value_type(node) == G_TYPE_STRING)
+        return json_text_size(json_node_get_string(node));
+
+    return 32;              /* a number or a boolean */
+}
+
 static JsonNode *
 frame_new(const gchar *kind, const gchar *id)
 {

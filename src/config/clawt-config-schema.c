@@ -81,7 +81,8 @@ static const ClawtSchemaEntry schema[] = {
   "Where podomation's loadable modules are, if they are not found for you.\n"
   "\n"
   "The container and vm computers do their work through podomation's\n"
-  "'container' and 'vm_virtmanager' modules, which libreclaw builds. They\n"
+  "'container' and 'vm_virtmanager' modules, which libreclaw builds, and the\n"
+  "pods in daemon.automation_dir load the ones they use the same way. They\n"
   "are looked for next to the running binary and then in the install\n"
   "location, so a normal build and a normal install both work without\n"
   "setting this.\n"
@@ -264,8 +265,15 @@ static const ClawtSchemaEntry schema[] = {
   "a pod named for one agent neither hears about the others nor can act\n"
   "on them. With no arguments, the whole fleet.\n"
   "\n"
-  "A file that does not parse disables that file and warns; the rest are\n"
-  "loaded.", "0.2.0" },
+  "podomation's own modules (cron, timer, bash, gotify, matrix...) can be\n"
+  "used as well; one is loaded when a pod file uses it.\n"
+  "\n"
+  "A pod file is code the daemon runs as you. Keep the directory where only\n"
+  "you can write: one that everybody may write to, or that an agent was\n"
+  "given to write in, is not read.\n"
+  "\n"
+  "A file that does not parse, or uses a module there is none of, disables\n"
+  "that file and warns; the rest are loaded.", "0.2.0" },
 
 /* ── defaults ────────────────────────────────────────────────────── */
 { "daemon.webhook_enabled", CLAWT_SCHEMA_BOOLEAN,
@@ -1484,7 +1492,10 @@ static const ClawtSchemaEntry schema[] = {
   "may still be waiting on it. The clients' Tasks lists show the tasks\n"
   "that have not finished and those that finished in the last day; the\n"
   "rest are in the history (task.list with history: true, or\n"
-  "`clawtilla task list --history`). 0 keeps every task.", "0.35.0" },
+  "`clawtilla task list --history`). 0 keeps every task.\n"
+  "\n"
+  "A decision the operator has settled is kept as long as a task is, and\n"
+  "is then removed too; one still open never is.", "0.35.0" },
 
 { "orchestration.task_amend_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "60", NULL,
@@ -4223,7 +4234,8 @@ static const ClawtSchemaEntry schema[] = {
 
 { "federation.audit_retention_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "90", NULL,
   "How long the record of every request between fleets\n"
-  "(<state_dir>/federation/log.db) is kept.", "0.66.0" },
+  "(<state_dir>/federation/log.db) is kept, and with it what became of\n"
+  "each message sent.", "0.66.0" },
 
 { "federation.rules", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,
   "Grant overrides for every linked fleet a selector matches, applied in\n"

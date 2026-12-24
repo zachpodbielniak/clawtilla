@@ -121,7 +121,7 @@ typed, dashes and all.
 | ~task list/show/cancel~ | |
 | ~task board --agent A [--team T] [--window today\vert{}<N>h\vert{}<N>d] [--no-timeline] [--json]~ | the agent board: one section per column, cards with their worker chips, then the lanes (0.78.0; [[*The agent board: ~task board~][below]]) |
 | ~activity~ | every turn running across the fleet, with its age and last step |
-| ~decision list [--all]~ | choices agents are waiting on you for |
+| ~decision list [--all [--limit N] [--before NEXT]]~ | choices agents are waiting on you for; ~--all~ adds the settled ones, newest first, 200 a page |
 | ~decision answer <id> <answer>~ | free text, quoted or not; it routes back to the agent |
 | ~decision dismiss <id>~ | it carries on with its default |
 | ~decision delete <id>~ | gone from the inbox for good, answered or not; an open one is withdrawn first |
@@ -3049,7 +3049,7 @@ Since 0.52.0 every client has a *Files* view for the conversation on screen: eve
 
 *How tiles are drawn.*  An image is its own thumbnail: the client decodes it at tile size from ~attachment.get~, as the transcript does.  A PDF's first page and a text file's first lines come from ~attachment.thumbnail~; the daemon draws the PDF with poppler-glib and caches the PNG under ~<state_dir>/attachments/.thumbs/~.  poppler is an optional build dependency (=CLAWT_HAVE_POPPLER=, Fedora ~poppler-glib-devel~ / ~poppler-glib~); without it a PDF tile shows its kind.  Each client asks for at most a few dozen pictures when the view opens, so a conversation with hundreds of files does not wait on hundreds of requests.
 
-*Opening one.*  A click opens the file -- GTK and libregnum fetch the daemon's copy into =$XDG_CACHE_HOME/clawtilla/attachments= and hand it to the desktop; the web client opens =/f/attachment/<id>=, served inert as below.  Right-click (GTK, libregnum) offers Open, Save a copy… and Copy path.  Not Delete: that removes a file from an agent's exchange, which is not where the gallery's copies are kept.
+*Opening one.*  A click opens the file -- GTK and libregnum fetch the daemon's copy into =$XDG_CACHE_HOME/clawtilla/attachments= and hand it to the desktop; the web client opens =/f/attachment/<id>=, served inert as below.  Right-click (GTK, libregnum) offers Open, Save a copy… and Copy path.  Not Delete: that is on the file in the message itself, where it can be seen what still names it.
 
 The frames are in [[file:ipc-protocol.org::*attachment.list and attachment.thumbnail: a conversation's files][ipc-protocol.org]]; what parsing a PDF inside the daemon costs is in [[file:security.org::*A PDF is parsed inside the daemon, one page of it][security.org]].
 
@@ -3287,7 +3287,7 @@ non-zero exit is reported in the echo area.
 |-------+--------------|
 | an agent in the sidebar | start, stop, restart; its machine's own start, stop and restart; its team; delete |
 | a message | copy it as markdown, text or org |
-| an attachment | open, save a copy, copy path, delete permanently |
+| an attachment | open, save a copy, copy path, delete permanently (the agent's file, the daemon's copy and this client's) |
 | the conversation | copy, open in $EDITOR, or save -- each as markdown, text or org |
 
 Attachments open with the desktop's own handler, so a PDF opens in

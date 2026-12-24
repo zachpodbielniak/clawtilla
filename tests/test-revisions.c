@@ -444,12 +444,71 @@ test_credential_names(void)
     }
 }
 
+/*
+ * More quick saves than versions are kept: the ones a prune would take
+ * are never written, so a daemon that is stopping does not work through
+ * them.  Shown by the row ids, which count every write.
+ */
+static void
+test_a_backlog_keeps_only_what_is_kept(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-revisions-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "revisions.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtRevisions) store = clawt_revisions_new(path, &error);
+    g_autoptr(JsonNode) kept = NULL;
+    g_autoptr(JsonNode) other = NULL;
+    g_autofree gchar *newest = NULL;
+    JsonArray *rows;
+    gint64 id;
+    guint i;
+
+    g_assert_no_error(error);
+    clawt_revisions_prune_later(store, 5);
+    clawt_revisions_flush(store);
+
+    /* the worker is held on the first while the rest arrive */
+    clawt_revisions_set_delay_for_testing(store, 20);
+    clawt_revisions_record_later(store, "skill", "other", "o", NULL, "me",
+                                 NULL);
+    for (i = 0; i < 100; i++) {
+        g_autofree gchar *text = g_strdup_printf("version %u", i);
+
+        /* twice: the same text again is not another version */
+        clawt_revisions_record_later(store, "skill", "s", text, NULL, "me",
+                                     NULL);
+        clawt_revisions_record_later(store, "skill", "s", text, NULL, "me",
+                                     NULL);
+    }
+    clawt_revisions_set_delay_for_testing(store, 0);
+    clawt_revisions_flush(store);
+
+    kept = clawt_revisions_list(store, "skill", "s", 100);
+    rows = json_node_get_array(kept);
+    g_assert_cmpuint(json_array_get_length(rows), >=, 5);
+    id = json_object_get_int_member(json_array_get_object_element(rows, 0),
+                                    "id");
+    g_assert_cmpint(id, <, 50);
+    newest = clawt_revisions_get(store, id, NULL, NULL);
+    g_assert_cmpstr(newest, ==, "version 99");
+
+    /* another subject's one version is its own */
+    other = clawt_revisions_list(store, "skill", "other", 100);
+    g_assert_cmpuint(json_array_get_length(json_node_get_array(other)), ==,
+                     1);
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/revisions/record-and-read", test_record_and_read);
+    g_test_add_func("/revisions/a-backlog-keeps-only-what-is-kept",
+                    test_a_backlog_keeps_only_what_is_kept);
     g_test_add_func("/revisions/config-redaction", test_config_redaction);
     g_test_add_func("/revisions/block-secret-leaves-the-next-key",
                     test_a_block_secret_leaves_the_next_key);

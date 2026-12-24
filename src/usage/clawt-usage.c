@@ -392,6 +392,38 @@ clawt_usage_read_agent_report(const gchar       *state_dir,
     return TRUE;
 }
 
+gint64
+clawt_usage_read_last_turn(const gchar *state_dir)
+{
+    g_autoptr(GPtrArray) paths = NULL;
+    gint64 last = 0;
+    guint i;
+
+    g_return_val_if_fail(state_dir != NULL, 0);
+
+    paths = clawt_usage_database_paths(state_dir, NULL);
+
+    for (i = 0; paths != NULL && i < paths->len; i++) {
+        g_autoptr(LcDatabase) db =
+            open_agent_database(g_ptr_array_index(paths, i), NULL);
+        g_autoptr(GPtrArray) rows = NULL;
+
+        if (db == NULL)
+            continue;
+
+        /* Newest first, so one row is the answer. */
+        rows = lc_database_query_token_usage(db, NULL, NULL, 0, 1, NULL);
+        if (rows != NULL && rows->len > 0) {
+            LcDbTokenUsage *row = g_ptr_array_index(rows, 0);
+
+            last = MAX(last, row->recorded_at);
+        }
+        lc_database_close(db);
+    }
+
+    return last;
+}
+
 ClawtIdleState
 clawt_usage_idle_state(gint64 last_turn_at, gint64 now, gint64 idle_hours)
 {

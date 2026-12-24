@@ -1153,8 +1153,17 @@ static void
 on_attachment_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                       gpointer user_data)
 {
+    const gchar *path = user_data;
+    g_autofree gchar *probe = attachment_cache_path("x");
+    g_autofree gchar *cache = g_path_get_dirname(probe);
+    g_autofree gchar *dir = g_path_get_dirname(path);
+
     if (reply == NULL)
         return;
+
+    /* And this machine's own copy, or the chat goes on showing it. */
+    if (g_strcmp0(dir, cache) == 0)
+        g_unlink(path);
 
     clawt_lrg_toast(app, "Deleted. The message still names it.");
     load_history(app);
@@ -1190,8 +1199,8 @@ on_attachment_delete_confirmed(ClawtLrgApp *app, gpointer user_data)
     clawt_lrg_request(app, "attachment.remove",
                       clawt_ipc_payload_new("agent", doomed->agent,
                                             "name", name, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_attachment_removed, NULL,
-                      NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_attachment_removed,
+                      g_strdup(doomed->path), g_free);
 }
 
 static void
@@ -1239,7 +1248,7 @@ on_attachment_menu(GSimpleAction *action, GVariant *parameter,
 
         body = g_strdup_printf(
             "\342\200\234%s\342\200\235 will be deleted from %s's exchange "
-            "directory. This cannot be undone, and the message will still "
+            "directory, with the daemon's own copy. This cannot be undone, and the message will still "
             "name the file.", base, owner);
         doomed = g_new0(DoomedFile, 1);
         doomed->path = g_strdup(path);
