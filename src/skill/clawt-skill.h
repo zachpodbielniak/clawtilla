@@ -84,6 +84,14 @@ const gchar *clawt_skill_get_body(ClawtSkill *self);
 const gchar *clawt_skill_get_directory(ClawtSkill *self);
 const gchar *clawt_skill_get_origin_url(ClawtSkill *self);
 const gchar *clawt_skill_get_digest(ClawtSkill *self);
+/**
+ * clawt_skill_get_imported_at:
+ * @self: a #ClawtSkill
+ *
+ * When the skill was imported or taught, whichever it was.
+ *
+ * Returns: seconds since the epoch, 0 for one written here by hand
+ */
 gint64       clawt_skill_get_imported_at(ClawtSkill *self);
 
 ClawtSkillSource clawt_skill_get_source(ClawtSkill *self);
@@ -237,6 +245,35 @@ gchar *clawt_skill_name_from_wire(const gchar *raw, GError **error);
  * Returns: (transfer full) (nullable): the directory, or %NULL
  */
 gchar *clawt_skill_directory_for(const gchar *skills_dir, const gchar *name);
+
+/**
+ * clawt_skill_quote_scalar:
+ * @value: some text
+ *
+ * @value as one YAML front-matter scalar, quoted only when it has to be:
+ * a description is prose, and prose has colons and hashes in it.
+ *
+ * Returns: (transfer full): the text to put after `key: `
+ *
+ * Since: 0.102.0
+ */
+gchar *clawt_skill_quote_scalar(const gchar *value);
+
+/**
+ * clawt_skill_set_meta_source:
+ * @self: a #ClawtSkill
+ * @key: a front-matter key set with clawt_skill_set_meta()
+ * @source: the lines @key was read from, `key:` line first
+ *
+ * How @key is written back.  Its value is a flattened string, which a
+ * list or a map cannot be written from, so clawt_skill_render() puts
+ * @source out as it stands.  Setting the key again forgets it.
+ *
+ * Since: 0.102.0
+ */
+void clawt_skill_set_meta_source(ClawtSkill  *self,
+                                 const gchar *key,
+                                 const gchar *source);
 
 /**
  * clawt_skill_render:

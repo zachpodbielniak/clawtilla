@@ -290,6 +290,9 @@ points_into_root(const gchar *target, const gchar *skills_dir)
 {
     g_autofree gchar *resolved = NULL;
     g_autofree gchar *root = NULL;
+    g_autofree gchar *parent = NULL;
+    g_autofree gchar *held_in = NULL;
+    g_autofree gchar *entry = NULL;
 
     if (target == NULL || skills_dir == NULL)
         return FALSE;
@@ -305,15 +308,30 @@ points_into_root(const gchar *target, const gchar *skills_dir)
      * TRUE when the two are the same path, and canonicalising both is
      * what makes that comparison mean anything.
      */
-    return clawt_path_is_within(resolved, root);
+    if (clawt_path_is_within(resolved, root))
+        return TRUE;
+
+    /*
+     * Or an entry *in* the root that is itself a link out of it, as every
+     * skill in ~/.agents/skills kept in a dotfiles checkout is: the place
+     * is the directory the entry is in, not where the entry leads.
+     */
+    entry = g_path_get_basename(target);
+    if (g_strcmp0(entry, "..") == 0 || g_strcmp0(entry, ".") == 0)
+        return FALSE;
+    parent = g_path_get_dirname(target);
+    held_in = clawt_canonicalize_missing(parent);
+
+    return held_in != NULL && clawt_path_is_within(held_in, root);
 }
 
 /*
- * Either of the library's roots: the fleet's skills.dir and the daemon's
- * own bundled directory. A link clawtilla made points into one or the
- * other, and recognising only the first left every link to a bundled
- * skill looking like somebody's hand-made entry -- never pruned, never
- * replaced.
+ * Any of the library's roots: the fleet's skills.dir, the daemon's own
+ * bundled directory, and each of skills.extra_dirs.  A link clawtilla made
+ * points into one of them, and a root left out here is every link into it
+ * looking like somebody's hand-made entry -- never pruned, never replaced,
+ * and warned about.  It was the bundled one first and the extra ones after
+ * (VENTURE #1001), so the list is the library's own.
  */
 static gboolean
 points_into_library(const gchar *target, const gchar *const *roots)
@@ -491,7 +509,9 @@ provision_entry_free(ProvisionEntry *entry)
 static gchar *
 render_command(const ProvisionEntry *entry)
 {
-    const gchar *description = entry->description;
+    /* Quoted as the skill's own front matter is: it is the same prose. */
+    g_autofree gchar *description = clawt_skill_quote_scalar(
+        entry->description != NULL ? entry->description : "");
 
     return g_strdup_printf(
         "---\n"
@@ -503,7 +523,7 @@ render_command(const ProvisionEntry *entry)
         "Use your `%s` skill for what follows, reading its SKILL.md first.\n"
         "\n"
         "$ARGUMENTS\n",
-        description != NULL ? description : "",
+        description,
         COMMAND_MARKER, entry->skill_name, entry->skill_name);
 }
 
@@ -709,7 +729,7 @@ write_manifest(const gchar        *directory,
 
 struct _ClawtSkillProvisionJob {
     gchar     *workspace;     /* NULL: nothing to do */
-    gchar     *roots[3];      /* the library's two directories, NULL-ended */
+    GStrv      roots;         /* every directory a skill may live in */
     gboolean   manifest;      /* the provider reads a manifest, not links */
     GStrv      skill_dirs;
     GStrv      command_dirs;
@@ -724,8 +744,7 @@ clawt_skill_provision_job_free(ClawtSkillProvisionJob *self)
         return;
 
     g_free(self->workspace);
-    g_free(self->roots[0]);
-    g_free(self->roots[1]);
+    g_strfreev(self->roots);
     g_strfreev(self->skill_dirs);
     g_strfreev(self->command_dirs);
     g_clear_pointer(&self->entries, g_ptr_array_unref);
@@ -752,8 +771,7 @@ clawt_skill_provision_prepare(ClawtConfig        *config,
 
     skills_dir = clawt_skill_library_get_directory(library);
     job->workspace = clawt_agent_config_get_workspace(agent);
-    job->roots[0] = g_strdup(skills_dir);
-    job->roots[1] = g_strdup(clawt_skill_library_get_bundled_directory(library));
+    job->roots = clawt_skill_library_get_roots(library);
 
     if (job->workspace == NULL || skills_dir == NULL) {
         g_clear_pointer(&job->workspace, g_free);
@@ -816,14 +834,12 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
                           GError                 **error)
 {
     g_autoptr(GHashTable) wanted = NULL;
-    const gchar *roots[3];
+    const gchar *const *roots;
     guint i;
 
     g_return_val_if_fail(job != NULL, FALSE);
 
-    roots[0] = job->roots[0];
-    roots[1] = job->roots[1];
-    roots[2] = NULL;
+    roots = (const gchar *const *)job->roots;
 
     if (job->workspace == NULL)
         goto done;

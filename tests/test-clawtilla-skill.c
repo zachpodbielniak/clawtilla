@@ -136,6 +136,34 @@ test_upgrade_removes_stale_files(void)
     clawt_test_remove_tree(dir);
 }
 
+/* Turned off by the operator, it stays off when a newer copy lands. */
+static void
+test_upgrade_keeps_it_turned_off(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-skills-XXXXXX", NULL);
+    g_autofree gchar *marker = g_build_filename(dir, "clawtilla",
+                                                CLAWT_SKILL_BUNDLED_MARKER, NULL);
+    g_autoptr(ClawtSkillLibrary) library = NULL;
+    g_autoptr(ClawtSkillLibrary) after = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_skill_install_bundled(dir, &error));
+    library = clawt_skill_library_new(dir);
+    clawt_skill_library_scan(library);
+    g_assert_true(clawt_skill_library_set_enabled(library, "clawtilla", FALSE, &error));
+    g_assert_no_error(error);
+    g_assert_true(g_file_set_contents(marker, "an-older-digest", -1, NULL));
+
+    g_assert_true(clawt_skill_install_bundled(dir, &error));
+    g_assert_no_error(error);
+    after = clawt_skill_library_new(dir);
+    clawt_skill_library_scan(after);
+    g_assert_nonnull(clawt_skill_library_lookup(after, "clawtilla"));
+    g_assert_false(clawt_skill_get_enabled(clawt_skill_library_lookup(after, "clawtilla")));
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -148,6 +176,8 @@ main(int argc, char *argv[])
                     test_chief_keeps_it_without_office);
     g_test_add_func("/clawtilla-skill/upgrade-removes-stale-files",
                     test_upgrade_removes_stale_files);
+    g_test_add_func("/clawtilla-skill/upgrade-keeps-it-off",
+                    test_upgrade_keeps_it_turned_off);
 
     return g_test_run();
 }

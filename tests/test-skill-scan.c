@@ -539,6 +539,82 @@ test_block_scalars_are_read(void)
     g_assert_cmpstr(clawt_skill_get_description(e), ==, "Kept.");
 }
 
+/*
+ * A key that is not ours is written back as it was read, whatever shape
+ * its value has.  Lists and maps were run together into one line, which no
+ * YAML parser reads (VENTURE #1001).
+ */
+static void
+test_a_list_or_map_survives_a_rewrite(void)
+{
+    static const gchar FRONT[] =
+        "allowed-tools:\n"
+        "  - Bash(git *)\n"
+        "  - Read\n"
+        "tags:\n"
+        "- one\n"
+        "- \"two: three\"\n"
+        "flow: [a, b]\n"
+        "metadata:\n"
+        "  author: somebody\n"
+        "  nested:\n"
+        "    deep: 1\n"
+        "note: |\n"
+        "  first line\n"
+        "  second line\n"
+        "license: MIT\n";
+    g_autofree gchar *text = g_strconcat("---\nname: release\ndescription: d\n",
+                                         FRONT, "---\nbody\n", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtSkill) skill = clawt_skill_parse(text, -1, NULL, &error);
+    g_autoptr(ClawtSkill) copy = NULL;
+    g_autoptr(ClawtSkill) again = NULL;
+    g_autofree gchar *once = NULL;
+    g_autofree gchar *twice = NULL;
+
+    g_assert_no_error(error);
+    copy = clawt_skill_copy(skill);
+    clawt_skill_set_body(copy, "another body");
+    once = clawt_skill_render(copy);
+    g_assert_nonnull(strstr(once, FRONT));
+
+    again = clawt_skill_parse(once, -1, NULL, &error);
+    g_assert_no_error(error);
+    twice = clawt_skill_render(again);
+    g_assert_cmpstr(once, ==, twice);
+
+    /* A key set again is written from its new value, not the old lines. */
+    clawt_skill_set_meta(copy, "flow", "c");
+    g_free(g_steal_pointer(&once));
+    once = clawt_skill_render(copy);
+    g_assert_nonnull(strstr(once, "\nflow: c\n"));
+    g_assert_null(strstr(once, "[a, b]"));
+}
+
+/* What would not read back as the text it is, is quoted. */
+static void
+test_a_scalar_is_quoted_when_it_must_be(void)
+{
+    static const gchar *const quoted[] = {
+        "- not a list", "? not a key", "a # is not a comment", "ends in:",
+        "a: b", "[not a list]", "", NULL
+    };
+    guint i;
+
+    for (i = 0; quoted[i] != NULL; i++) {
+        g_autofree gchar *out = clawt_skill_quote_scalar(quoted[i]);
+        g_autofree gchar *want = g_strdup_printf("\"%s\"", quoted[i]);
+
+        g_assert_cmpstr(out, ==, want);
+    }
+
+    {
+        g_autofree gchar *plain = clawt_skill_quote_scalar("Cut a release");
+
+        g_assert_cmpstr(plain, ==, "Cut a release");
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -595,6 +671,10 @@ main(int argc, char *argv[])
                     test_the_scan_covers_the_front_matter);
     g_test_add_func("/skill-scan/digest",
                     test_a_digest_changes_with_the_body);
+    g_test_add_func("/skill-scan/lists-and-maps-survive",
+                    test_a_list_or_map_survives_a_rewrite);
+    g_test_add_func("/skill-scan/scalar-quoting",
+                    test_a_scalar_is_quoted_when_it_must_be);
 
     return g_test_run();
 }

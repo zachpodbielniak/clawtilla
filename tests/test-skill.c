@@ -820,6 +820,41 @@ test_an_extra_root_is_read_and_never_written(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * One unit for "when it arrived", seconds, whichever way a skill came:
+ * a taught one was stamped in microseconds (VENTURE #1002), and the
+ * sidecars written so are read as what they are.
+ */
+static void
+test_a_taught_skill_is_stamped_in_seconds(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *sidecar = NULL;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    ClawtSkill *skill;
+
+    fixture_setup(&fixture, NULL);
+    skill = clawt_skill_library_create_taught(fixture.library, "release",
+                                              "Cut one", "Do it.",
+                                              "teach:one", &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(clawt_skill_get_imported_at(skill), >=, now - 5);
+    g_assert_cmpint(clawt_skill_get_imported_at(skill), <=, now + 60);
+
+    sidecar = g_build_filename(fixture.skills_dir, "release",
+                               CLAWT_SKILL_SIDECAR, NULL);
+    g_assert_true(g_file_set_contents(sidecar,
+        "source: taught\nimported_at: 1700000000123456\nenabled: true\n",
+        -1, NULL));
+    clawt_skill_library_scan(fixture.library);
+    skill = clawt_skill_library_lookup(fixture.library, "release");
+    g_assert_nonnull(skill);
+    g_assert_cmpint(clawt_skill_get_imported_at(skill), ==, 1700000000);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -863,6 +898,8 @@ main(int argc, char *argv[])
                     test_a_selector_matching_nothing_is_reported);
     g_test_add_func("/skill/assigned-but-disabled",
                     test_a_disabled_skill_is_assigned_and_not_active);
+    g_test_add_func("/skill/taught-stamped-in-seconds",
+                    test_a_taught_skill_is_stamped_in_seconds);
 
     return g_test_run();
 }

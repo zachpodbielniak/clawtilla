@@ -47,13 +47,23 @@ G_BEGIN_DECLS
 #define CLAWT_SKILL_BUNDLED_MARKER ".clawtilla-bundled"
 
 /**
+ * CLAWT_SKILL_SIDECAR:
+ *
+ * The file beside a `SKILL.md` that holds what clawtilla knows about the
+ * skill and the skill does not say: whether it is on, and where it came
+ * from.  Kept when a bundled skill is replaced by a newer copy.
+ */
+#define CLAWT_SKILL_SIDECAR ".clawtilla.yaml"
+
+/**
  * clawt_skill_install_bundled:
  * @skills_dir: the fleet's skills directory
  * @error: return location for the first failure
  *
  * Writes every bundled skill into @skills_dir that is missing, or that
  * clawtilla wrote and has since changed.  A skill of the same name that
- * somebody wrote themselves wins, untouched.
+ * somebody wrote themselves wins, untouched.  Replacing an older copy
+ * keeps whether it was turned off.
  *
  * Returns: %TRUE when every bundled skill is in place or deliberately left
  */

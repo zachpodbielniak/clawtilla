@@ -39,7 +39,7 @@
  * something, which it does not.  Beside it, and a dotfile, so it is
  * carried by the symlink and ignored by everyone.
  */
-#define SIDECAR_NAME ".clawtilla.yaml"
+#define SIDECAR_NAME CLAWT_SKILL_SIDECAR
 
 struct _ClawtSkillLibrary {
     GObject       parent_instance;
@@ -159,8 +159,18 @@ load_sidecar(ClawtSkill *skill, const gchar *directory)
         clawt_skill_set_digest(skill, yaml_node_get_string(node));
 
     node = yaml_mapping_get_member(fields, "imported_at");
-    if (node != NULL)
-        clawt_skill_set_imported_at(skill, yaml_node_get_int(node));
+    if (node != NULL) {
+        gint64 stamp = yaml_node_get_int(node);
+
+        /*
+         * Taught skills were stamped in microseconds until 0.102.0 and
+         * their sidecars still are; as seconds that is the year fifty
+         * million, so the size says which one was written.
+         */
+        if (stamp > G_GINT64_CONSTANT(100000000000))
+            stamp /= G_USEC_PER_SEC;
+        clawt_skill_set_imported_at(skill, stamp);
+    }
 
     node = yaml_mapping_get_member(fields, "skipped");
     if (node != NULL &&
@@ -774,7 +784,8 @@ library_create(ClawtSkillLibrary  *self,
     clawt_skill_set_origin_url(skill, origin);
 
     if (source != CLAWT_SKILL_SOURCE_USER)
-        clawt_skill_set_imported_at(skill, g_get_real_time());
+        clawt_skill_set_imported_at(skill,
+                                    g_get_real_time() / G_USEC_PER_SEC);
     clawt_skill_set_body(skill,
         (body != NULL && *body != '\0')
             ? body
@@ -1221,6 +1232,25 @@ clawt_skill_library_set_bundled_directory(ClawtSkillLibrary *self,
 
     g_free(self->bundled_directory);
     self->bundled_directory = g_strdup(directory);
+}
+
+GStrv
+clawt_skill_library_get_roots(ClawtSkillLibrary *self)
+{
+    g_autoptr(GStrvBuilder) roots = g_strv_builder_new();
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_SKILL_LIBRARY(self), NULL);
+
+    if (self->directory != NULL)
+        g_strv_builder_add(roots, self->directory);
+    if (self->bundled_directory != NULL)
+        g_strv_builder_add(roots, self->bundled_directory);
+    for (i = 0; i < self->extra_directories->len; i++)
+        g_strv_builder_add(roots,
+                           g_ptr_array_index(self->extra_directories, i));
+
+    return g_strv_builder_end(roots);
 }
 
 void
