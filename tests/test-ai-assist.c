@@ -505,6 +505,7 @@ test_a_starting_recording_is_left_alone(void)
     g_autoptr(JsonNode) second = NULL;
     g_autoptr(JsonNode) removed = NULL;
     g_autoptr(JsonNode) stopped = NULL;
+    g_autoptr(JsonNode) drafted = NULL;
     g_autoptr(JsonNode) listed = NULL;
     g_autofree gchar *directory = NULL;
     gboolean started = FALSE;
@@ -539,6 +540,13 @@ test_a_starting_recording_is_left_alone(void)
     stopped = in_process(&fixture, "teach.stop",
                          clawt_ipc_payload_new("id", "slow", NULL));
     g_assert_true(clawt_ipc_frame_is_error(stopped));
+
+    /* nor is a skill drafted from a trace that has nothing in it yet */
+    drafted = in_process(&fixture, "teach.synthesize",
+                         clawt_ipc_payload_new("id", "slow", NULL));
+    g_assert_true(clawt_ipc_frame_is_error(drafted));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+        json_node_get_object(drafted), "error"), "still starting"));
 
     g_atomic_int_set(&TEST_SLOW_RECORDER(recorder)->go, 1);
     while (!started)
