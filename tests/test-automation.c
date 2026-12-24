@@ -25,6 +25,7 @@
 #include "core/clawt-daemon-private.h"
 
 #include <glib/gstdio.h>
+#include <unistd.h>
 #include <string.h>
 
 #include "clawt-test-util.h"
@@ -818,21 +819,36 @@ test_an_agents_folder_holds_no_pods(void)
         const gchar *where;     /* the pods, under the fixture's root */
         const gchar *agent;     /* more of the agent's block */
         gboolean     loads;
+        const gchar *linked;    /* the file is here, and a link there */
     } cases[] = {
-        { "pods", "", TRUE },
-        { "agents/alpha/pods", "", FALSE },
-        { "exchange/pods", "", FALSE },
+        { "pods", "", TRUE, NULL },
+        { "agents/alpha/pods", "", FALSE, NULL },
+        { "exchange/pods", "", FALSE, NULL },
         { "share/pods",
           "    computer:\n      type: container\n      mounts:\n"
           "        - source: \"%s/share\"\n          target: /mnt/share\n"
-          "          mode: rw\n", FALSE },
+          "          mode: rw\n", FALSE, NULL },
         { "share/pods",
           "    computer:\n      type: container\n      mounts:\n"
           "        - source: \"%s/share\"\n          target: /mnt/share\n"
-          "          mode: ro\n", TRUE },
+          "          mode: ro\n", TRUE, NULL },
         { "share/pods",
           "    computer:\n      type: host\n      host:\n"
-          "        allow_paths: [\"%s/share\"]\n", FALSE }
+          "        allow_paths: [\"%s/share\"]\n", FALSE, NULL },
+        /* what the documentation asks of a broad allow */
+        { "share/pods",
+          "    computer:\n      type: host\n      host:\n"
+          "        allow_paths: [\"%s/share\"]\n"
+          "        deny_paths: [\"%s/share/pods\"]\n", TRUE, NULL },
+        /* left over from when it was a host computer */
+        { "share/pods",
+          "    computer:\n      type: container\n      host:\n"
+          "        allow_paths: [\"%s/share\"]\n", TRUE, NULL },
+        { "share/pods",
+          "    computer:\n      type: host\n      host:\n"
+          "        root: \"%s/share\"\n", FALSE, NULL },
+        /* the file is in the workspace, whatever the directory is */
+        { "pods", "", FALSE, "agents/alpha" }
     };
     guint i;
 
@@ -859,7 +875,18 @@ test_an_agents_folder_holds_no_pods(void)
 
         g_test_message("case %u: %s", i, cases[i].where);
         g_assert_cmpint(g_mkdir_with_parents(pods, 0700), ==, 0);
-        g_assert_true(g_file_set_contents(pod, GOOD_POD, -1, NULL));
+        if (cases[i].linked != NULL) {
+            g_autofree gchar *folder = g_build_filename(dir, cases[i].linked,
+                                                        NULL);
+            g_autofree gchar *target = g_build_filename(folder, "w.pod",
+                                                        NULL);
+
+            g_assert_cmpint(g_mkdir_with_parents(folder, 0700), ==, 0);
+            g_assert_true(g_file_set_contents(target, GOOD_POD, -1, NULL));
+            g_assert_cmpint(symlink(target, pod), ==, 0);
+        } else {
+            g_assert_true(g_file_set_contents(pod, GOOD_POD, -1, NULL));
+        }
         g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
 
         g_main_context_push_thread_default(context);

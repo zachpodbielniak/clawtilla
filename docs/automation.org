@@ -27,7 +27,7 @@ A pod file is a program.  It runs inside the daemon, as you, with your files and
 So nobody but you should be able to write in ~daemon.automation_dir~, and the daemon checks what it can:
 
 - A file, or the directory, that belongs to another user or that everybody may write to is not read.
-- Nothing in the directory is loaded while an agent has been given a place to write that holds it: its workspace, the exchange, a read-write mount or a ~computer.host.allow_paths~ entry.  The log names the agent and the path.  The default directory is in none of them.
+- Nothing in the directory is loaded while an agent has been given a place to write that holds it, or that holds the file a link in it leads to: its workspace, the exchange, a read-write mount, or a host computer's ~computer.host.root~ or ~computer.host.allow_paths~.  The log names the agent and the path.  The default directory is in none of them.  An agent allowed all of your home needs the directory in its ~computer.host.deny_paths~; that is honoured here too.
 - No client, tool or fleet pack writes there or changes ~daemon.automation_dir~.
 
 What it cannot check is an agent that is not confined at all.  Its commands run as you do, so it can write whatever you can, these files among them; give such an agent a box (~runtime.confine~, ~computer.host.confine~) if you use automation.
