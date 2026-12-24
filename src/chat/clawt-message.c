@@ -38,6 +38,7 @@ struct _ClawtMessage {
 	gboolean      by_hand;
 	gboolean      composed;
 	gboolean      redelivery;
+	gboolean      hand_over;
 	gboolean      wait_question;
 	gboolean      one_way;
 	gboolean      operator_typed;
@@ -159,6 +160,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->by_hand = self->by_hand;
 	copy->composed = self->composed;
 	copy->redelivery = self->redelivery;
+	copy->hand_over = self->hand_over;
 	copy->wait_question = self->wait_question;
 	copy->one_way = self->one_way;
 	copy->operator_typed = self->operator_typed;
@@ -396,6 +398,23 @@ clawt_message_set_redelivery(
 ){
 	g_return_if_fail(self != NULL);
 	self->redelivery = redelivery;
+}
+
+gboolean
+clawt_message_get_hand_over(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+	return self->hand_over;
+}
+
+void
+clawt_message_set_hand_over(
+	ClawtMessage *self,
+	gboolean      hand_over
+){
+	g_return_if_fail(self != NULL);
+	self->hand_over = hand_over;
 }
 
 gboolean

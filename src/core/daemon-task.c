@@ -5355,6 +5355,7 @@ send_held_delivery(
 	JsonNode     *held,
 	GError      **error
 ){
+	g_autoptr(ClawtMessage) message = NULL;
 	JsonObject *delivery;
 
 	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
@@ -5381,14 +5382,16 @@ send_held_delivery(
 	if (self->router == NULL)
 		return FALSE;
 
-	return clawt_mailbox_router_send_to(
-		self->router,
-		json_object_get_string_member_with_default(delivery, "from", "user"),
+	message = clawt_message_new(
 		json_object_get_string_member_with_default(delivery, "target", ""),
-		json_object_get_string_member_with_default(delivery, "body", ""),
-		task_id,
-		(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
-		error) >= 0;
+		json_object_get_string_member_with_default(delivery, "from", "user"),
+		json_object_get_string_member_with_default(delivery, "body", ""));
+	clawt_message_set_task_id(message, task_id);
+	clawt_message_set_depth(message,
+		(gint)json_object_get_int_member_with_default(delivery, "depth", 0));
+	clawt_message_set_hand_over(message, TRUE);
+
+	return clawt_mailbox_router_send(self->router, message, error) >= 0;
 }
 
 static gboolean

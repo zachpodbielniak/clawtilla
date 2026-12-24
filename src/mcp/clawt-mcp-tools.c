@@ -9935,7 +9935,8 @@ clawt_mcp_tools_deliver_held(ClawtMcpTools *self,
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
 
     return dispatch_delivery(self, from_agent, target, body, task_id, depth,
-                             priority, turn_room, 0, error);
+                             priority, turn_room, CLAWT_MCP_DELIVER_HELD,
+                             error);
 }
 
 /* A verdict through the review hook, which the daemon supplies. */

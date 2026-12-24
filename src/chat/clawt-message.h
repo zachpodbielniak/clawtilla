@@ -373,6 +373,37 @@ gboolean clawt_message_get_redelivery(ClawtMessage *self);
 void clawt_message_set_redelivery(ClawtMessage *self, gboolean redelivery);
 
 /**
+ * clawt_message_get_hand_over:
+ * @self: a #ClawtMessage
+ *
+ * Whether the daemon is sending on what it had held -- see
+ * clawt_message_set_hand_over().
+ *
+ * Returns: %TRUE for one
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_message_get_hand_over(ClawtMessage *self);
+
+/**
+ * clawt_message_set_hand_over:
+ * @self: a #ClawtMessage
+ * @hand_over: %TRUE when the daemon held this delegation and is sending
+ *   it on now
+ *
+ * Marks a delegation the daemon kept back -- for its blockers, or for its
+ * sender's rate limit -- and now sends under that sender's name.  It is the
+ * sender's and is measured as theirs.  What it is not is an agent that can
+ * be told to try again: refused, its task fails, so the loop guard lets it
+ * be queued while a restart is still reading back what the task has spent,
+ * and it is checked against the figure when it is delivered.  Held in
+ * memory only.
+ *
+ * Since: 0.102.0
+ */
+void clawt_message_set_hand_over(ClawtMessage *self, gboolean hand_over);
+
+/**
  * clawt_message_get_wait_question:
  * @self: a #ClawtMessage
  *

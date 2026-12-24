@@ -2083,7 +2083,7 @@ queue_attempt(
 	ClawtTask          *task,
 	const gchar        *assignee,
 	const gchar        *attempt_line,
-	gboolean            by_person,
+	gboolean            redelivery,
 	GError            **error
 ){
 	g_autoptr(GString) body = NULL;
@@ -2139,11 +2139,11 @@ queue_attempt(
 	clawt_message_set_depth(message, 0);
 
 	/*
-	 * A person asked for this one, so it is not charged to the
-	 * delegator it is sent from: a room of tasks reopened together
-	 * would fail every one past its rate limit.
+	 * A person or the daemon asked for this one, so it is not charged to
+	 * the delegator it is sent from: a room of tasks reopened together,
+	 * or all that a restart cut, would fail every one past its rate limit.
 	 */
-	clawt_message_set_redelivery(message, by_person);
+	clawt_message_set_redelivery(message, redelivery);
 
 	if (clawt_task_get_consult(task))
 		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
@@ -2402,7 +2402,7 @@ clawt_incident_desk_requeue_cut(
 		"tasks, messages to other agents) before doing any of it again.",
 		clawt_task_get_retries(task) + 1, task_id, cause);
 
-	if (!queue_attempt(self, task, assignee, attempt->str, FALSE, error))
+	if (!queue_attempt(self, task, assignee, attempt->str, TRUE, error))
 		return FALSE;
 
 	what = g_strdup_printf("task %s is queued for %s again after %s",
