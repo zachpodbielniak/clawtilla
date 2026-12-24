@@ -1723,6 +1723,43 @@ test_desktop_with_input_permits_acting(void)
 }
 
 /*
+ * The relay enforces the list and the check is what everything else asks,
+ * so the two have to say the same thing for every combination of grants.
+ * ~spawn~ was in the check and never in the list: the grant did nothing.
+ */
+static void
+test_desktop_list_agrees_with_the_check(void)
+{
+    static const gchar *const asked[] = {
+        "describe_desktop", "send_key", "mouse_click", "spawn",
+        "signal_client", "start_recording", "drain_recording", NULL
+    };
+    guint grants;
+
+    for (grants = 0; grants < 8; grants++) {
+        g_autoptr(ClawtDesktop) desktop =
+            clawt_desktop_new(CLAWT_DESKTOP_BACKEND_GOWL,
+                              "/tmp/nowhere.sock");
+        g_auto(GStrv) names = NULL;
+        guint i;
+
+        clawt_desktop_set_allow_input(desktop, (grants & 1) != 0);
+        clawt_desktop_set_allow_spawn(desktop, (grants & 2) != 0);
+        clawt_desktop_set_allow_recording(desktop, (grants & 4) != 0);
+        names = clawt_desktop_get_tool_names(desktop);
+
+        for (i = 0; asked[i] != NULL; i++)
+            g_assert_cmpint(
+                g_strv_contains((const gchar *const *)names, asked[i]), ==,
+                clawt_desktop_tool_is_permitted(desktop, asked[i]));
+
+        /* Its own grant, not one that needs allow_input as well. */
+        g_assert_cmpint(clawt_desktop_tool_is_permitted(desktop, "spawn"),
+                        ==, (grants & 2) != 0);
+    }
+}
+
+/*
  * Recording is a fourth grant, and it is off even for an agent that may
  * click.
  *
@@ -7667,6 +7704,8 @@ main(int argc, char *argv[])
                     test_desktop_observe_only_omits_input_tools);
     g_test_add_func("/computer/desktop/with-input",
                     test_desktop_with_input_permits_acting);
+    g_test_add_func("/desktop/list-agrees-with-the-check",
+                    test_desktop_list_agrees_with_the_check);
     g_test_add_func("/computer/vm/teardown-takes-the-vnc-password",
                     test_vm_teardown_takes_the_vnc_password);
     g_test_add_func("/computer/vm/taken-port-is-moved",

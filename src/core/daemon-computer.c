@@ -104,8 +104,13 @@ computer_desktop_reply(ClawtDaemon *self, JsonNode *request,
      * A display computer on gowl (0.51.0): the relay talks to the private
      * compositor's MCP socket through gowl's own stdio bridge, and the
      * tools are filtered by the display's grants -- looking always,
-     * acting with allow_input, starting apps with allow_spawn, recording
-     * never.
+     * acting with allow_input, recording never.
+     *
+     * spawn and signal_client never either, whatever
+     * computer.display.allow_spawn says.  The compositor is not in the
+     * agent's box, so a program it starts is not either; the grant is on
+     * by default and is about clawtilla_display_launch, which starts the
+     * app under the agent's own confinement.
      */
     if (computer != NULL && CLAWT_IS_DISPLAY_COMPUTER(computer)) {
         ClawtDisplayServer *server = clawt_display_computer_get_server(
@@ -139,9 +144,7 @@ computer_desktop_reply(ClawtDaemon *self, JsonNode *request,
         clawt_desktop_set_allow_input(
             gowl, clawt_agent_config_get_boolean(
                       agent_config, "computer.display.allow_input"));
-        clawt_desktop_set_allow_spawn(
-            gowl, clawt_agent_config_get_boolean(
-                      agent_config, "computer.display.allow_spawn"));
+        clawt_desktop_set_allow_spawn(gowl, FALSE);
         clawt_desktop_set_allow_recording(gowl, FALSE);
         tools = clawt_desktop_get_tool_names(gowl);
 
@@ -961,7 +964,23 @@ clawt_daemon_handle_computer(
         ClawtComputer *computer = (agent != NULL)
                                   ? clawt_agent_get_computer(agent) : NULL;
         g_auto(GStrv) argv = NULL;
+        gint64 timeout = clawt_ipc_payload_int(payload, "timeout", 120);
         ExecJob *job;
+
+        /*
+         * Checked before it becomes a guint, where -1 is 136 years and
+         * 2^32 + 1 is one second.  The ceiling is what a GLib timeout of
+         * whole seconds can hold.
+         */
+        if (timeout < 0 || timeout > (gint64)(G_MAXUINT / 1000)) {
+            g_autofree gchar *detail = g_strdup_printf(
+                "timeout is %" G_GINT64_FORMAT "; it must be a number of "
+                "seconds from 1 to %u, or 0 for no deadline", timeout,
+                G_MAXUINT / 1000);
+
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       detail);
+        }
 
         /*
          * The computer is built when the agent starts, so a stopped
@@ -1064,7 +1083,7 @@ clawt_daemon_handle_computer(
         clawt_computer_exec_async(
             computer, (const gchar * const *)argv,
             clawt_ipc_payload_string(payload, "cwd"),
-            (guint)clawt_ipc_payload_int(payload, "timeout", 120),
+            (guint)timeout,
             self->main_context, NULL, clawt_daemon_on_ipc_exec_finished, job);
 
         /*

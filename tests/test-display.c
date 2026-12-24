@@ -1633,6 +1633,40 @@ error_code(JsonNode *reply)
 }
 
 /*
+ * A timeout that is not a number of seconds is refused where it arrives.
+ * As a guint, -1 was a hundred and thirty-six years and 2^32 + 1 a second.
+ */
+static void
+test_exec_refuses_an_impossible_timeout(void)
+{
+    static const gchar *const payloads[] = {
+        "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":-1}",
+        "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":4294967297}"
+    };
+    DaemonFixture fixture = { 0 };
+    guint i;
+
+    daemon_setup(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(payloads); i++) {
+        g_autoptr(JsonNode) reply = ipc(&fixture, "computer.exec",
+                                        payloads[i]);
+
+        g_assert_cmpint(error_code(reply), ==, CLAWT_ERROR_INVALID_ARGUMENT);
+    }
+
+    /* 0 is "no deadline", and gets as far as looking for the agent. */
+    {
+        g_autoptr(JsonNode) reply = ipc(&fixture, "computer.exec",
+            "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":0}");
+
+        g_assert_cmpint(error_code(reply), ==, CLAWT_ERROR_NOT_FOUND);
+    }
+
+    daemon_teardown(&fixture);
+}
+
+/*
  * computer.act's refusals, each with the reason a client can show: no
  * such agent, no display, no such action, a grant that is off -- and a
  * person holding the screen, which is an answer (allowed: false, with
@@ -2512,6 +2546,8 @@ main(int argc, char *argv[])
     g_test_add_func("/display/tools/refused-while-held",
                     test_tools_refused_while_a_person_holds_the_screen);
     g_test_add_func("/display/ipc/act-refusals", test_act_refusals);
+    g_test_add_func("/display/daemon/exec-timeout-is-seconds",
+                    test_exec_refuses_an_impossible_timeout);
     g_test_add_func("/display/ipc/screen-status-names-the-backend",
                     test_screen_status_names_the_backend);
     g_test_add_func("/display/ipc/viewer-password-only-on-computer-viewer",

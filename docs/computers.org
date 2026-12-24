@@ -2636,7 +2636,7 @@ agent: clawtilla_display_type {"text": "hello from the agent\n"}
 agent: clawtilla_display_key {"key": "ctrl+s"}
 #+end_example
 
-On gowl the agent also has gowl's own tools under ~clawtilla-desktop~, filtered the same way: looking always, acting with ~allow_input~, ~spawn~ with ~allow_spawn~, recording never.  On an X server that relay answers that there is nothing to relay, and the ~clawtilla_display_*~ tools cover it.
+On gowl the agent also has gowl's own tools under ~clawtilla-desktop~, filtered the same way: looking always, acting with ~allow_input~, recording never.  gowl's ~spawn~ and ~signal_client~ are not offered there whatever ~allow_spawn~ says: gowl runs outside the agent's box, so what it starts would too.  Apps are started with ~clawtilla_display_launch~, which keeps the agent's confinement.  On an X server that relay answers that there is nothing to relay, and the ~clawtilla_display_*~ tools cover it.
 
 *The agent's own shell reaches the screen too.*  Its process is started with the display's ~DISPLAY~ or ~WAYLAND_DISPLAY~, retaken at every start because an X display number is chosen when the server starts.  So ~xterm &~ from the agent's own Bash appears on the virtual display, not on yours.
 

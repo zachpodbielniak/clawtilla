@@ -1486,8 +1486,11 @@ What it opens, and to whom:
 - *The agent's grants* are ~computer.display.allow_input~ and
   ~allow_spawn~, both on by default because the screen is private;
   ~computer.desktop.allow_input~ still guards your own desktop and
-  defaults off.  A takeover refuses the agent's acting tools, its own
-  and gowl's, until you release it.
+  defaults off.  ~allow_spawn~ there is ~clawtilla_display_launch~, which
+  starts an app under the agent's confinement; gowl's own ~spawn~ would
+  start it outside the box, so the relay never offers it.  A takeover
+  refuses the agent's acting tools, its own and gowl's, until you release
+  it.
 
 ** Desktop control
 

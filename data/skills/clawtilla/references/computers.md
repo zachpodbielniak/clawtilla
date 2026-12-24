@@ -156,7 +156,7 @@ computer:
   display: { backend: auto, resolution: 1280x800, startup: [firefox] }   # auto = gowl, then xvnc, then xvfb
 ```
 
-Tools: `clawtilla_display_screenshot`, `_windows`, `_launch` (needs `display.allow_spawn`), `_click`, `_move`, `_type`, `_key`, `_scroll` (need `display.allow_input`); both grants default **on** here. gowl also exposes its own tools via the `clawtilla-desktop` relay. `display.vnc_port` pins Xvnc's 127.0.0.1-only port; `display.gowl_binary` pins a gowl (must answer `--version`). The agent's own shell gets the display's `DISPLAY`/`WAYLAND_DISPLAY`. Files: `<state_dir>/displays/<id>/`.
+Tools: `clawtilla_display_screenshot`, `_windows`, `_launch` (needs `display.allow_spawn`), `_click`, `_move`, `_type`, `_key`, `_scroll` (need `display.allow_input`); both grants default **on** here. gowl also exposes its own tools via the `clawtilla-desktop` relay, except `spawn`, `signal_client` and recording: start apps with `clawtilla_display_launch`. `display.vnc_port` pins Xvnc's 127.0.0.1-only port; `display.gowl_binary` pins a gowl (must answer `--version`). The agent's own shell gets the display's `DISPLAY`/`WAYLAND_DISPLAY`. Files: `<state_dir>/displays/<id>/`.
 
 ## Desktop add-on (`computer.desktop.*`)
 
