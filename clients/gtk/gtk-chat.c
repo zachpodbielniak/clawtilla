@@ -23,6 +23,7 @@
 
 static void         on_send(GtkWidget *widget, gpointer user_data);
 static void         session_show(ClawtWindow *self, JsonObject *row);
+static const gchar *file_agent(ClawtWindow *self);
 
 /* ── Chat ────────────────────────────────────────────────────────── */
 
@@ -942,6 +943,7 @@ format_from_action(const gchar *action)
 static void
 on_conversation_saved(GObject *source, GAsyncResult *result, gpointer data)
 {
+    /* borrowed: the dialog holds the window, and lets it go itself */
     ClawtWindow *self = g_object_get_data(source, "window");
     g_autoptr(GFile) file = NULL;
     g_autoptr(GError) error = NULL;
@@ -956,7 +958,6 @@ on_conversation_saved(GObject *source, GAsyncResult *result, gpointer data)
                              GTK_DIALOG_ERROR_DISMISSED))
             clawt_window_toast(self, error->message);
 
-        g_object_unref(self);
         return;
     }
 
@@ -966,8 +967,6 @@ on_conversation_saved(GObject *source, GAsyncResult *result, gpointer data)
         clawt_window_toast(self, error->message);
     else
         clawt_window_toast(self, "Saved.");
-
-    g_object_unref(self);
 }
 
 static void
@@ -1409,6 +1408,7 @@ open_with_desktop(ClawtWindow *self, const gchar *path)
 static void
 on_attachment_saved(GObject *source, GAsyncResult *result, gpointer data)
 {
+    /* borrowed, as on_conversation_saved()'s is */
     ClawtWindow *self = g_object_get_data(source, "window");
     g_autoptr(GFile) target = NULL;
     g_autoptr(GFile) from = g_file_new_for_path(data);
@@ -1425,7 +1425,6 @@ on_attachment_saved(GObject *source, GAsyncResult *result, gpointer data)
                              GTK_DIALOG_ERROR_DISMISSED))
             clawt_window_toast(self, error->message);
 
-        g_object_unref(self);
         return;
     }
 
@@ -1434,8 +1433,41 @@ on_attachment_saved(GObject *source, GAsyncResult *result, gpointer data)
         clawt_window_toast(self, error->message);
     else
         clawt_window_toast(self, "Saved.");
+}
 
-    g_object_unref(self);
+/*
+ * Whose exchange directory the file at @path is in.
+ *
+ * The agent on screen.  In a group there is none: the path says it when
+ * the file is one a member put there (.../<agent>/<file>), and otherwise
+ * it is the one agent files sent here go to.
+ *
+ * Returns: (transfer none) (nullable): the agent, or %NULL in a room of
+ *   several when nothing says which
+ */
+static const gchar *
+attachment_owner(ClawtWindow *self, const gchar *path)
+{
+    g_autofree gchar *dir = g_path_get_dirname(path);
+    g_autofree gchar *holder = g_path_get_basename(dir);
+    GPtrArray *roster;
+    guint i;
+
+    if (self->selected_room_entry == NULL)
+        return self->selected_agent;
+
+    roster = g_hash_table_lookup(self->room_rosters,
+                                 self->selected_room_entry);
+
+    for (i = 0; roster != NULL && i < roster->len; i++) {
+        const gchar *member = g_ptr_array_index(roster, i);
+
+        if (g_strcmp0(member, holder) == 0 &&
+            g_strcmp0(member, "user") != 0)
+            return member;
+    }
+
+    return file_agent(self);
 }
 
 static void
@@ -1444,6 +1476,7 @@ on_attachment_delete_confirmed(AdwAlertDialog *dialog, const gchar *response,
 {
     ClawtWindow *self = user_data;
     const gchar *path = g_object_get_data(G_OBJECT(dialog), "path");
+    const gchar *agent = g_object_get_data(G_OBJECT(dialog), "agent");
     g_autofree gchar *name = NULL;
     g_autoptr(JsonNode) reply = NULL;
 
@@ -1459,8 +1492,7 @@ on_attachment_delete_confirmed(AdwAlertDialog *dialog, const gchar *response,
      */
     reply = clawt_window_request(
         self, "attachment.remove",
-        clawt_build_payload("agent", self->selected_agent, "name", name,
-                            NULL));
+        clawt_build_payload("agent", agent, "name", name, NULL));
 
     if (reply == NULL)
         return;
@@ -1500,11 +1532,22 @@ on_attachment_action(ClawtWindow *self, const gchar *action, gpointer target)
 
     if (g_strcmp0(action, "delete") == 0) {
         AdwAlertDialog *dialog;
+        const gchar *agent = attachment_owner(self, path);
         g_autofree gchar *name = g_path_get_basename(path);
-        g_autofree gchar *body = g_strdup_printf(
+        g_autofree gchar *body = NULL;
+
+        if (agent == NULL) {
+            clawt_window_toast(self,
+                               "This room has several agents, and the "
+                               "message does not say whose file this is. "
+                               "Delete it from the agent's own chat.");
+            return;
+        }
+
+        body = g_strdup_printf(
             "\xe2\x80\x9c%s\xe2\x80\x9d will be deleted from %s's exchange "
             "directory. This cannot be undone, and the message will still "
-            "name the file.", name, self->selected_agent);
+            "name the file.", name, agent);
 
         dialog = ADW_ALERT_DIALOG(
             adw_alert_dialog_new("Delete this file?", body));
@@ -1514,6 +1557,9 @@ on_attachment_action(ClawtWindow *self, const gchar *action, gpointer target)
                                                  ADW_RESPONSE_DESTRUCTIVE);
         adw_alert_dialog_set_default_response(dialog, "cancel");
         g_object_set_data_full(G_OBJECT(dialog), "path", g_strdup(path),
+                               g_free);
+        /* the one the question named, whatever is on screen at the answer */
+        g_object_set_data_full(G_OBJECT(dialog), "agent", g_strdup(agent),
                                g_free);
         g_signal_connect(dialog, "response",
                          G_CALLBACK(on_attachment_delete_confirmed), self);
@@ -4198,7 +4244,12 @@ queue_attachment(ClawtWindow *self, const gchar *name, GBytes *bytes)
 static void
 on_texture_pasted(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
+    /*
+     * Ours on every way out.  The way out of a picture that cannot be
+     * read kept it, and a window with a reference left over is never
+     * disposed of: closed, it went on handling every event.
+     */
+    g_autoptr(ClawtWindow) self = user_data;
     g_autoptr(GdkTexture) texture = NULL;
     g_autoptr(GBytes) png = NULL;
     g_autoptr(GError) error = NULL;
@@ -4225,7 +4276,6 @@ on_texture_pasted(GObject *source, GAsyncResult *result, gpointer user_data)
                            g_get_real_time() / G_USEC_PER_SEC);
 
     queue_attachment(self, name, png);
-    g_object_unref(self);
 }
 
 /*
@@ -4396,37 +4446,73 @@ body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body,
  * seeded with the current text so this extends a draft rather than
  * replacing it.
  */
+typedef struct {
+    ClawtWindow *window;        /* held */
+    gchar       *path;
+    gchar       *given;         /* (nullable): what the editor was opened on */
+    gchar       *connection;    /* (nullable) */
+    gchar       *id;            /* the conversation it was opened for */
+} Composing;
+
+static void
+composing_free(Composing *composing)
+{
+    g_unlink(composing->path);
+    g_object_unref(composing->window);
+    g_free(composing->path);
+    g_free(composing->given);
+    g_free(composing->connection);
+    g_free(composing->id);
+    g_free(composing);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(Composing, composing_free)
+
 static void
 on_compose_finished(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
-    g_autofree gchar *path = g_object_get_data(G_OBJECT(source), "path") != NULL
-        ? g_strdup(g_object_get_data(G_OBJECT(source), "path")) : NULL;
+    g_autoptr(Composing) composing = user_data;
+    ClawtWindow *self = composing->window;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *written = NULL;
 
+    /*
+     * An editor that failed is said, and what it saved is taken back all
+     * the same: the text is the person's, and the file is about to go.
+     */
     if (!g_subprocess_wait_check_finish(G_SUBPROCESS(source), result,
-                                        &error)) {
+                                        &error))
         clawt_window_toast(self, error->message);
-        g_object_unref(self);
+
+    if (!g_file_get_contents(composing->path, &written, NULL, NULL))
         return;
-    }
 
-    if (path != NULL && g_file_get_contents(path, &written, NULL, NULL)) {
-        /*
-         * Trailing newline stripped: every editor adds one, and it would
-         * otherwise arrive as an empty line at the end of every message
-         * composed this way.
-         */
-        g_strchomp(written);
+    /*
+     * Trailing newline stripped: every editor adds one, and it would
+     * otherwise arrive as an empty line at the end of every message
+     * composed this way.
+     */
+    g_strchomp(written);
+
+    /* left as it was found: nothing to put back over what is there now */
+    if (g_strcmp0(written, composing->given) == 0)
+        return;
+
+    /*
+     * Into the composer only while it is still that conversation's.  An
+     * editor is open for minutes, and this used to replace whatever was
+     * being written to whoever was on screen by then.
+     */
+    if (clawt_gtk_keep_draft(self, composing->connection, composing->id,
+                             written)) {
         clawt_gtk_entry_set_text(self, written);
+        entry_focus_end(self);
+    } else {
+        g_autofree gchar *note = g_strdup_printf(
+            "Kept as your draft to %s.", composing->id);
+
+        clawt_window_toast(self, note);
     }
-
-    if (path != NULL)
-        g_unlink(path);
-
-    entry_focus_end(self);
-    g_object_unref(self);
 }
 
 static void
@@ -4439,6 +4525,7 @@ compose_in_editor(ClawtWindow *self)
     g_autofree gchar *path = NULL;
     const gchar *editor = clawt_gtk_editor_command();
     g_autofree gchar *current = NULL;
+    Composing *composing;
     gint fd;
     gint i;
 
@@ -4446,6 +4533,9 @@ compose_in_editor(ClawtWindow *self)
         clawt_window_toast(self, "no editor found; set $EDITOR or $VISUAL");
         return;
     }
+
+    if (selected_label(self) == NULL)
+        return;
 
     /*
      * .md, so an editor that picks a mode by extension gives you one
@@ -4490,10 +4580,15 @@ compose_in_editor(ClawtWindow *self)
         return;
     }
 
-    g_object_set_data_full(G_OBJECT(process), "path", g_steal_pointer(&path),
-                           g_free);
+    composing = g_new0(Composing, 1);
+    composing->window = g_object_ref(self);
+    composing->path = g_steal_pointer(&path);
+    composing->given = g_steal_pointer(&current);
+    composing->connection = g_strdup(self->active_connection != NULL
+        ? clawt_connection_get_name(self->active_connection) : NULL);
+    composing->id = g_strdup(selected_label(self));
     g_subprocess_wait_check_async(process, NULL, on_compose_finished,
-                                  g_object_ref(self));
+                                  composing);
 }
 
 /* ── Slash commands ──────────────────────────────────────────────── */
@@ -6171,7 +6266,8 @@ send_composer(ClawtWindow *self)
 
     body = clawt_gtk_entry_text(self);
 
-    if (body == NULL || *body == '\0')
+    /* a file needs no words with it, as in the other clients */
+    if (body == NULL || (*body == '\0' && self->pending->len == 0))
         return;
 
     typed = g_strdup(body);

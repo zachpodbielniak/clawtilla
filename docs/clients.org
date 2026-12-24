@@ -3456,6 +3456,12 @@ the bottom without the client noticing it stopped following.
 Messages carry the time they were sent. What you were typing is kept per
 agent, so clicking another agent and coming back does not lose it.
 
+In GTK a message written in ~$EDITOR~ goes back to the conversation it
+was opened from.  If that one is no longer on screen when the editor
+exits, the text becomes its draft and a toast says so; what was being
+written to whoever is on screen now is left alone.  An editor that fails
+is reported, and what it had saved is kept all the same.
+
 
 *** The Rehearsals tab
 

@@ -1904,6 +1904,24 @@ clawt_gtk_open_flow_room(ClawtWindow *self, const gchar *room_id);
 void
 clawt_gtk_sync_attach(ClawtWindow *self);
 
+/* A turn of the selected agent began, or ended (@doing %NULL), in @room. */
+void
+clawt_gtk_note_typing(ClawtWindow *self, const gchar *room,
+                      const gchar *doing);
+
+/* Handles what arrived while a conversation was being drawn, in order. */
+void
+clawt_gtk_release_events(ClawtWindow *self);
+
+/*
+ * Keeps @text as the draft to @id on @connection, for a conversation that
+ * may no longer be on screen, or a window that has closed.  %TRUE when it
+ * is on screen, and @text belongs in the composer.
+ */
+gboolean
+clawt_gtk_keep_draft(ClawtWindow *self, const gchar *connection,
+                     const gchar *id, const gchar *text);
+
 /* Empties the composer's queue of files. */
 void
 clawt_gtk_drop_attachments(ClawtWindow *self);

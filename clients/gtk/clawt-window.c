@@ -434,6 +434,10 @@ clawt_window_toast(ClawtWindow *self, const gchar *text)
 
     g_return_if_fail(CLAWT_IS_WINDOW(self));
 
+    /* closed, and only still here for whoever was waiting */
+    if (self->drafts == NULL)
+        return;
+
     /*
      * The same sentence twice while the first is still up is one
      * sentence.  A polled request that keeps failing raises a toast per
@@ -981,6 +985,31 @@ restore_draft(ClawtWindow *self, const gchar *id)
     }
 
     clawt_gtk_entry_set_text(self, held);
+}
+
+gboolean
+clawt_gtk_keep_draft(ClawtWindow *self, const gchar *connection,
+                     const gchar *id, const gchar *text)
+{
+    g_autofree gchar *key = clawt_draft_key(connection, id);
+    /* a closed window's composer is gone; the file is what is left */
+    gboolean here = self->drafts != NULL &&
+        g_strcmp0(connection, self->active_connection != NULL
+                      ? clawt_connection_get_name(self->active_connection)
+                      : NULL) == 0;
+
+    if (here && g_strcmp0(id, self->selected_room_entry != NULL
+                              ? self->selected_room_entry
+                              : self->selected_agent) == 0)
+        return TRUE;
+
+    clawt_draft_store_set(NULL, key, text, NULL);
+
+    /* the table is read before the file when it is next opened */
+    if (here)
+        g_hash_table_insert(self->drafts, g_strdup(id), g_strdup(text));
+
+    return FALSE;
 }
 
 void
