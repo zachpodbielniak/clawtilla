@@ -308,6 +308,142 @@ test_config_redaction(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A secret in a block scalar is taken out up to its last line break: the
+ * key after it stays on a line of its own and the version still loads.
+ */
+static void
+test_a_block_secret_leaves_the_next_key(void)
+{
+    static const gchar *const forms[] = { "|", "|-", "|+", ">", NULL };
+    guint i;
+
+    for (i = 0; forms[i] != NULL; i++) {
+        g_autofree gchar *dir = NULL;
+        g_autoptr(ClawtRevisions) store = open_store(&dir);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtConfig) loaded = NULL;
+        g_autofree gchar *kept = NULL;
+        g_autofree gchar *text = g_strdup_printf(
+            "agents:\n"
+            "  - id: scout\n"
+            "    env:\n"
+            "      SSH_PRIVATE_KEY: %s\n"
+            "        hunter2hunter2\n"
+            "        hunter3hunter3\n"
+            "\n"
+            "    model:\n"
+            "      model: haiku\n", forms[i]);
+
+        g_assert_cmpint(clawt_revisions_record(store, "config", "config",
+                                               text, "user", NULL, &error),
+                        >, 0);
+        kept = clawt_revisions_get(store,
+            clawt_revisions_newest_id(store, "config", "config"), NULL, NULL);
+        g_test_message("kept:\n%s", kept);
+        g_assert_null(strstr(kept, "hunter"));
+        g_assert_nonnull(strstr(kept, "\n    model:\n"));
+
+        loaded = clawt_config_load_from_string(kept, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(clawt_agent_config_get_string(
+            clawt_config_get_agent(loaded, "scout"), "model.model"), ==,
+            "haiku");
+
+        clawt_test_remove_tree(dir);
+    }
+}
+
+/*
+ * What a version left out comes from the configuration in force, matched
+ * by key and by a list entry's id or name wherever it now is; with
+ * nothing there to take, the restore is refused by name.
+ */
+static void
+test_redacted_values_come_from_the_config(void)
+{
+    static const gchar *const kept =
+        "# by hand\n"
+        "agents:\n"
+        "  - id: scout\n"
+        "    env:\n"
+        "      API_TOKEN: \"[REDACTED]\"   # the forge\n"
+        "      MODE: old\n"
+        "integrations:\n"
+        "  - name: home\n"
+        "    access_token: \"[REDACTED]\"\n";
+    static const gchar *const now =
+        "agents:\n"
+        "  - id: other\n"
+        "    env:\n"
+        "      API_TOKEN: not-this-one\n"
+        "  - id: scout\n"
+        "    env:\n"
+        "      API_TOKEN: live-value\n"
+        "      MODE: new\n"
+        "integrations:\n"
+        "  - name: home\n"
+        "    access_token: {file: home-token}\n";
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *filled = NULL;
+    g_autofree gchar *plain = NULL;
+    g_autofree gchar *none = NULL;
+
+    filled = clawt_revisions_fill_redacted(kept, now, &error);
+    g_assert_no_error(error);
+    g_test_message("filled:\n%s", filled);
+    g_assert_null(strstr(filled, "REDACTED"));
+    g_assert_nonnull(strstr(filled, "live-value"));
+    g_assert_null(strstr(filled, "not-this-one"));
+    g_assert_nonnull(strstr(filled, "home-token"));
+    g_assert_nonnull(strstr(filled, "MODE: old"));
+    g_assert_nonnull(strstr(filled, "# by hand"));
+    g_assert_nonnull(strstr(filled, "# the forge"));
+
+    /* nothing left out: the bytes as they were */
+    plain = clawt_revisions_fill_redacted("a:   1 # [x]\n", now, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(plain, ==, "a:   1 # [x]\n");
+
+    none = clawt_revisions_fill_redacted(kept,
+        "agents:\n  - id: scout\n    env: {API_TOKEN: live}\n", &error);
+    g_assert_null(none);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message,
+                            "integrations[home].access_token"));
+    g_assert_null(strstr(error->message, "API_TOKEN"));
+}
+
+/* Credential names in any case and spelling, and a setting that is not. */
+static void
+test_credential_names(void)
+{
+    static const gchar *const secret[] = {
+        "access_token", "ACCESS_TOKEN", "GITHUB_TOKEN", "api-key", "ApiKey",
+        "OPENAI_API_KEY", "DB_PASS", "DB_PASSWORD", "SSH_PRIVATE_KEY",
+        "GITLAB_PAT", "client-secret", NULL
+    };
+    static const gchar *const plain[] = {
+        "agents.computer.vm.ssh_key", "id", "keyboard", "MODE", "monkey",
+        "path", NULL
+    };
+    guint i;
+
+    for (i = 0; secret[i] != NULL; i++) {
+        g_autofree gchar *path = g_strconcat("agents.env.", secret[i], NULL);
+
+        g_test_message("%s", secret[i]);
+        g_assert_true(clawt_change_key_is_credential(path, secret[i]));
+    }
+    for (i = 0; plain[i] != NULL; i++) {
+        const gchar *dot = strrchr(plain[i], '.');
+
+        g_test_message("%s", plain[i]);
+        g_assert_false(clawt_change_key_is_credential(plain[i],
+            dot != NULL ? dot + 1 : plain[i]));
+    }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -315,6 +451,11 @@ main(int argc, char **argv)
 
     g_test_add_func("/revisions/record-and-read", test_record_and_read);
     g_test_add_func("/revisions/config-redaction", test_config_redaction);
+    g_test_add_func("/revisions/block-secret-leaves-the-next-key",
+                    test_a_block_secret_leaves_the_next_key);
+    g_test_add_func("/revisions/redacted-values-come-from-the-config",
+                    test_redacted_values_come_from_the_config);
+    g_test_add_func("/revisions/credential-names", test_credential_names);
     g_test_add_func("/revisions/skill-test-runs", test_skill_test_runs);
     g_test_add_func("/revisions/diff", test_diff);
     g_test_add_func("/revisions/skill-test-verdict", test_skill_test_verdict);

@@ -319,10 +319,22 @@ restore_text(
 		 * person's name when the save lands, and the reload after it
 		 * reads the text it wrote.
 		 */
-		g_autoptr(ClawtConfig) check = clawt_config_load_from_string(text,
-		                                                             error);
+		g_autoptr(ClawtConfig) check = NULL;
+		g_autofree gchar *now = clawt_config_to_string(self->config);
+		g_autofree gchar *whole = NULL;
 		gboolean saved;
 
+		/*
+		 * The secrets the history left out come from the configuration
+		 * in force: written as kept, the version's "[REDACTED]" replaced
+		 * a live token and the restore reported success.
+		 */
+		whole = clawt_revisions_fill_redacted(text,
+		                                      now != NULL ? now : "", error);
+		if (whole == NULL)
+			return FALSE;
+
+		check = clawt_config_load_from_string(whole, error);
 		if (check == NULL)
 			return FALSE;
 
@@ -334,7 +346,7 @@ restore_text(
 			return FALSE;
 
 		clawt_change_actor_push("user", NULL);
-		saved = clawt_config_save_text(self->config, text, note, error);
+		saved = clawt_config_save_text(self->config, whole, note, error);
 		clawt_change_actor_pop();
 
 		return saved && clawt_daemon_reload_after_save(self, NULL, NULL,

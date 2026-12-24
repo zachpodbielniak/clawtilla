@@ -170,12 +170,12 @@ clawtilla task venture-retry <id>      # requeue given-up VENTURE writes (task.v
 
 ## Version history (`history`, since 0.41.0)
 
-`revisions.db` keeps every saved version of the config, each persona `.org` file, and every skill's `SKILL.md` (newest 200 per subject; >2 MiB refused; secrets redacted). A config version keeps secret references (`{file: x}`, `{env: X}`, a bare secret file name, `*_file` paths), comments and layout, and replaces only literal values -- credential-named scalars that are not references and anything token-shaped -- with `"[REDACTED]"`, so every version parses and restores (0.95.0; before, a version naming a token file could not be restored).
+`revisions.db` keeps every saved version of the config, each persona `.org` file, and every skill's `SKILL.md` (newest 200 per subject; >2 MiB refused; secrets redacted). A config version keeps secret references (`{file: x}`, `{env: X}`, a bare secret file name, `*_file` paths), comments and layout, and replaces only literal values -- credential-named scalars that are not references and anything token-shaped -- with `"[REDACTED]"`, so every version parses and restores (0.95.0; before, a version naming a token file could not be restored). A restore takes each `[REDACTED]` value from the live config (same keys, list entries by `id`/`name`) and is refused, naming the keys, when it has none there.
 ```
 clawtilla history [list] [config|persona|skill] [SUBJECT]   # persona subject: scout/SOUL.org
 clawtilla history show <id>
 clawtilla history diff <id> [<newer id>]                    # one id = compare with now
-clawtilla history restore <id>                              # goes through the edit path; becomes newest
+clawtilla history restore <id>                              # goes through the edit path; becomes newest; redacted secrets are taken from the live config, refused by key when it has none
 ```
 
 ## Fleet packs (`fleet`, since 0.42.0)
