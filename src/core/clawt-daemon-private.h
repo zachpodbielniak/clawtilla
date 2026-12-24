@@ -2227,6 +2227,9 @@ typedef JsonNode *(*ClawtDaemonFamilyFunc)(
  */
 void clawt_daemon_triggers_start(ClawtDaemon *self);
 
+/* Drops the receipts past their retention; at start and every hour. */
+void clawt_daemon_triggers_prune(ClawtDaemon *self);
+
 /*
  * Arms the update check, when daemon.update_check says to.
  *

@@ -480,7 +480,8 @@ until you enable it.
 ~clawtilla trigger rotate~ switches it off and puts it back to pending,
 because a rotation gives the trigger a new address as well as a new
 secret, and the next delivery comes from a registration nobody has yet
-seen work.
+seen work.  A rotation that cannot be saved changes nothing: the old
+secret, address and state are put back.
 
 ** What it acts on
 
@@ -732,8 +733,9 @@ access or an account -- and nothing in a JSON body distinguishes itself
 from an instruction.  So the agent is told which it is holding, in the
 same turn, *before* it reads any of it.
 
-The fence is nine backticks rather than three.  Three are what a body
-would plausibly contain -- a commit message with a code block closes a
+The fence is nine backticks rather than three, and one longer than the
+longest run in a body that has nine or more, so no body can close it.
+Three are what a body would plausibly contain -- a commit message with a code block closes a
 three-backtick fence and everything after it reads as prose the agent
 wrote itself.
 
@@ -914,7 +916,8 @@ cannot tell" as "already done" would drop real work.
 
 *** Retention is also the dedup window
 
-Receipts older than seven days are pruned at daemon start.  Seven days
+Receipts older than seven days are pruned at daemon start and every
+hour after (before 0.102.0, only at start).  Seven days
 is longer than any forge's retry schedule and short enough that a busy
 fleet's database does not grow by one row per push for ever.
 

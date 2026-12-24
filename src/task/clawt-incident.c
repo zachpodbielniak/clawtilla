@@ -177,6 +177,15 @@ clawt_incident_fence(
 	const gchar *label,
 	const gchar *text
 ){
+	return clawt_incident_fence_full(label, text, 3);
+}
+
+gchar *
+clawt_incident_fence_full(
+	const gchar *label,
+	const gchar *text,
+	guint        shortest
+){
 	g_autoptr(GString) out = NULL;
 	g_autofree gchar *fence = NULL;
 	const gchar *p;
@@ -197,7 +206,7 @@ clawt_incident_fence(
 		}
 	}
 
-	fence = g_strnfill((gsize)MAX(3, longest + 1), '`');
+	fence = g_strnfill((gsize)MAX(MAX(3, shortest), longest + 1), '`');
 	out = g_string_new(fence);
 
 	if (label != NULL)

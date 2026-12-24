@@ -283,6 +283,27 @@ void clawt_trigger_store_reset_verification(ClawtTriggerStore *self,
                                             const gchar       *trigger_id);
 
 /**
+ * clawt_trigger_store_restore_endpoint:
+ * @self: a #ClawtTriggerStore
+ * @trigger_id: which trigger
+ * @endpoint: the address it had
+ * @verified: whether its first delivery had arrived
+ * @capture: (nullable): that delivery's body
+ *
+ * Puts back what clawt_trigger_store_rotate_endpoint() replaced, for a
+ * rotation that could not be saved.
+ *
+ * Returns: %TRUE when it is back
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_trigger_store_restore_endpoint(ClawtTriggerStore *self,
+                                              const gchar       *trigger_id,
+                                              const gchar       *endpoint,
+                                              gboolean           verified,
+                                              const gchar       *capture);
+
+/**
  * clawt_trigger_store_forget_endpoint:
  * @self: a #ClawtTriggerStore
  * @trigger_id: a trigger that has been removed

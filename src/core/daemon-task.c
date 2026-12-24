@@ -5145,6 +5145,9 @@ on_task_prune_tick(
 	 */
 	clawt_daemon_notices_prune(self, now);
 
+	/* Webhook receipts too: each keeps its body, up to a megabyte. */
+	clawt_daemon_triggers_prune(self);
+
 	/* And the provenance ledger's provenance.keep_days (VENTURE #149). */
 	clawt_daemon_provenance_prune(self);
 
