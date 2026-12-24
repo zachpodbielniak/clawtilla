@@ -16945,6 +16945,12 @@ typedef struct {
     gboolean       shared;
     gint           allow_scripts;
 
+    /* What clawt_browser_url_refusal() judges by, read on the tools'
+     * context: the agent's network, and the one page its operator chose. */
+    ClawtRuntimeNetwork   network;
+    ClawtEgressAllowlist *allow;     /* owned, nullable */
+    gchar                *home;      /* nullable */
+
     /*
      * clawtilla_browser_fill_secret: the entry the reference was spent
      * on, looked up on the tools' context -- the config is not the
@@ -16966,6 +16972,8 @@ browser_job_free(gpointer data)
     g_free(job->agent_id);
     g_free(job->room_id);
     g_clear_pointer(&job->vault_entry, clawt_vault_entry_free);
+    g_clear_pointer(&job->allow, clawt_egress_allowlist_unref);
+    g_free(job->home);
     g_free(job->secrets_dir);
     g_free(job->tool);
     g_clear_pointer(&job->arguments, json_object_unref);
@@ -17288,20 +17296,95 @@ browser_fill_secret(BrowserJob *job)
     return make_response(job->request_id, text, FALSE);
 }
 
+/*
+ * Why this agent may not have @url in its browser, or NULL.  Its
+ * browser.home is the operator's own choice of page and is not judged.
+ */
+static gchar *
+browser_job_url_refusal(BrowserJob *job, const gchar *url)
+{
+    const gchar *rest = (job->home != NULL && *job->home != '\0' &&
+                         g_str_has_prefix(url, job->home))
+        ? url + strlen(job->home) : NULL;
+
+    /* The browser puts a slash after a bare host. */
+    if (rest != NULL && (*rest == '\0' || g_strcmp0(rest, "/") == 0))
+        return NULL;
+
+    return clawt_browser_url_refusal(url, job->network, job->allow);
+}
+
+/*
+ * The refusal for the page the session is on now, or NULL.  An open is
+ * judged by the address it was given, but a redirect, a click, the back
+ * button or a script can leave the session anywhere, so the page itself
+ * is judged round every call that acts on it or reads it.  A page that
+ * is refused is left at once: the next call must not find it.
+ */
+static JsonNode *
+browser_job_page_refusal(BrowserJob *job)
+{
+    g_autofree gchar *uri = NULL;
+    g_autofree gchar *why = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(JsonNode) params = NULL;
+    g_autoptr(JsonNode) left = NULL;
+
+    /* Not running: it will start on its home. */
+    if (!clawt_browser_is_running(job->browser))
+        return NULL;
+
+    clawt_browser_refresh_page(job->browser);
+    uri = clawt_browser_dup_uri(job->browser);
+
+    if (uri == NULL || *uri == '\0')
+        return NULL;
+
+    why = browser_job_url_refusal(job, uri);
+    if (why == NULL)
+        return NULL;
+
+    params = browser_params("uri", "about:blank", NULL);
+    left = clawt_browser_call(job->browser, "navigate", params, 30, NULL);
+    text = g_strdup_printf("The page your browser ended up on is not one you "
+                           "may see, so it was closed. %s", why);
+    return make_response(job->request_id, text, TRUE);
+}
+
+/*
+ * @url as something to navigate to: https:// is put before one with no
+ * scheme.  A scheme is only one at the front -- localhost:3000/?to=http://x
+ * has none.
+ */
+static gchar *
+browser_full_url(const gchar *url)
+{
+    const gchar *c = url;
+
+    while (g_ascii_isalnum(*c) || *c == '+' || *c == '-' || *c == '.')
+        c++;
+
+    if (g_str_has_prefix(c, "://") ||
+        g_ascii_strncasecmp(url, "about:", 6) == 0 ||
+        g_ascii_strncasecmp(url, "data:", 5) == 0 ||
+        g_ascii_strncasecmp(url, "file:", 5) == 0)
+        return g_strdup(url);
+
+    return g_strconcat("https://", url, NULL);
+}
+
+static JsonNode *browser_job_act(BrowserJob *job);
+
 /* Runs one tool on the worker.  Returns the response node. */
 static JsonNode *
 browser_job_run(BrowserJob *job)
 {
     ClawtBrowser *browser = job->browser;
-    JsonObject *arguments = job->arguments;
     g_autoptr(GError) error = NULL;
-    g_autoptr(JsonNode) params = NULL;
-    g_autoptr(JsonNode) result = NULL;
-    g_autofree gchar *where = NULL;
-    const gchar *tool = job->tool;
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    JsonNode *answer;
+    JsonNode *refused;
 
-    if (g_strcmp0(tool, "clawtilla_browser_release") == 0) {
+    if (g_strcmp0(job->tool, "clawtilla_browser_release") == 0) {
         gboolean held = job->shared && clawt_browser_release(browser, job->agent_id);
 
         return make_response(job->request_id,
@@ -17312,8 +17395,40 @@ browser_job_run(BrowserJob *job)
     }
 
     /* One driver at a time on a shared session; the claim is renewed by every call. */
-    if (job->shared && !clawt_browser_claim(browser, job->agent_id, now, &error))
+    if (job->shared && !clawt_browser_claim(browser, job->agent_id,
+                                            g_get_real_time() / G_USEC_PER_SEC, &error))
         return make_response(job->request_id, error->message, TRUE);
+
+    /* An open leaves the page behind, so only where it lands matters. */
+    if (g_strcmp0(job->tool, "clawtilla_browser_open") != 0) {
+        refused = browser_job_page_refusal(job);
+        if (refused != NULL)
+            return refused;
+    }
+
+    answer = browser_job_act(job);
+
+    /* And again: the call may have moved the page, or it moved meanwhile. */
+    refused = browser_job_page_refusal(job);
+    if (refused != NULL) {
+        json_node_unref(answer);
+        return refused;
+    }
+
+    return answer;
+}
+
+/* The tool itself, on a page browser_job_run() has judged. */
+static JsonNode *
+browser_job_act(BrowserJob *job)
+{
+    ClawtBrowser *browser = job->browser;
+    JsonObject *arguments = job->arguments;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) params = NULL;
+    g_autoptr(JsonNode) result = NULL;
+    g_autofree gchar *where = NULL;
+    const gchar *tool = job->tool;
 
     if (g_strcmp0(tool, "clawtilla_browser_fill_secret") == 0)
         return browser_fill_secret(job);
@@ -17338,13 +17453,15 @@ browser_job_run(BrowserJob *job)
     if (g_strcmp0(tool, "clawtilla_browser_open") == 0) {
         const gchar *url = argument_string(arguments, "url");
         g_autofree gchar *full = NULL;
+        g_autofree gchar *why = NULL;
         gboolean loaded;
 
         if (url == NULL || *url == '\0')
             return make_response(job->request_id, "Give a url to open.", TRUE);
-        full = strstr(url, "://") != NULL || g_str_has_prefix(url, "about:") ||
-               g_str_has_prefix(url, "data:") || g_str_has_prefix(url, "file:")
-            ? g_strdup(url) : g_strconcat("https://", url, NULL);
+        full = browser_full_url(url);
+        why = browser_job_url_refusal(job, full);
+        if (why != NULL)
+            return make_response(job->request_id, why, TRUE);
         result = clawt_browser_navigate(browser, full, 20, &loaded, &error);
         if (result == NULL)
             goto failed;
@@ -17829,6 +17946,15 @@ browser_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *room
     job->outer = outer;
     job->shared = mode == CLAWT_BROWSER_SHARED;
     job->allow_scripts = clawt_agent_config_get_boolean(config, "browser.allow_scripts");
+    job->home = g_strdup(clawt_agent_config_get_string(config, "browser.home"));
+    job->network = (ClawtRuntimeNetwork)clawt_agent_config_get_enum(config, "runtime.network");
+    if (job->network == CLAWT_RUNTIME_NETWORK_GATED && tools_config(self) != NULL) {
+        g_auto(GStrv) entries = clawt_config_get_string_list(tools_config(self),
+                                                             "egress.allow");
+
+        /* A list that will not parse opens nothing, as at the gate. */
+        job->allow = clawt_egress_allowlist_new((const gchar * const *)entries, NULL);
+    }
 
     /* A secret reference is spent here, on the tools' context, where the
      * config may be read; only the page and the value go to the worker. */

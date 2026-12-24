@@ -86,7 +86,7 @@ Offered only to an agent whose =agents.browser.mode= is not =none=, in a daemon 
 
 | Tool | What it does |
 |------+--------------|
-| =clawtilla_browser_open= | navigate (=https://= assumed), wait for the load, say where it ended up |
+| =clawtilla_browser_open= | navigate (=https://= assumed), wait for the load, say where it ended up; see [[#urls][What an agent may open]] |
 | =clawtilla_browser_read= | the page's text after its scripts ran, and its links |
 | =clawtilla_browser_html= | the HTML, of the document or of a selector |
 | =clawtilla_browser_click= | a click, by selector (preferred) or at x, y from a screenshot |
@@ -105,6 +105,23 @@ Offered only to an agent whose =agents.browser.mode= is not =none=, in a daemon 
 Click, type, key and fill_secret are =desktop-input= actions to the action rules, secret_ref is =read=, open and back are =external=, and eval is =exec=, so a policy can gate the browser the way it gates a screen.
 
 =clawtilla_browser_eval= is off by default: reading, clicking and typing cover what a person does, and a script can read every field and post anything as the logged-in user without a visible step.  It is refused at the call as well as left out of the listing.
+
+** What an agent may open
+:PROPERTIES:
+:CUSTOM_ID: urls
+:END:
+
+The browser is a child of the daemon.  It is not in the agent's sandbox and not behind its egress gate, so what those two withhold is withheld here, by one function (=clawt_browser_url_refusal()=):
+
+- =http= and =https=, =about:blank= and a self-contained =data:= page.  Nothing else: a =file:= address is refused for every agent, confined or not, because the browser would read it as the daemon's user and past =deny_paths=.  To look at a page the agent wrote, serve it on a local port, or open it as a =data:= address.
+- An agent on =runtime.network: gated= opens only what its gate would let it reach: public addresses, and a private one -- this machine, the LAN, the tailnet -- only when =egress.allow= names it, judged on every address the host resolves to.
+- An agent on =runtime.network: none= opens no host at all.
+
+=agents.browser.home= is the operator's choice and is not judged.  Neither is the operator's own ~clawtilla browser open~; the same command from an agent's shell is.
+
+The address is judged when it is opened, and the page the session is *on* is judged before and after every browser tool.  A redirect, a link, the back button or a script that leaves the session on a refused page gets that page closed (=about:blank=) and the call refused, so it is not read.
+
+*What this does not cover.*  It judges the address of a page, not what the page does.  What a page loads, the requests a redirect passed through, and what a script sends (=fetch=, a WebSocket, a form) all leave from the daemon's own network and are not seen, and a name can resolve to something else a moment after it was judged.  So a page can still send to a private address the agent itself may not open; do not give =agents.browser.mode= to an agent whose gate has to hold, and leave =agents.browser.allow_scripts= off for one that has it.
 
 ** Secrets the agent never sees
 

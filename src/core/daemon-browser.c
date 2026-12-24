@@ -94,6 +94,12 @@ typedef struct {
     ClawtBrowser    *browser;
     ClawtIpcPending *pending;   /* NULL for a stop nobody waits on */
     gchar           *url;
+
+    /* An agent asked, from its shell: judged as its own tool would be. */
+    gboolean              by_agent;
+    ClawtRuntimeNetwork   network;
+    ClawtEgressAllowlist *allow;    /* owned, nullable */
+
     gint             x;
     gint             y;
     JsonNode        *payload;   /* the answer, built on the worker */
@@ -107,6 +113,7 @@ job_free(gpointer data)
 
     g_clear_object(&job->browser);
     g_free(job->url);
+    g_clear_pointer(&job->allow, clawt_egress_allowlist_unref);
     g_clear_pointer(&job->payload, json_node_unref);
     g_clear_error(&job->error);
     g_free(job);
@@ -180,9 +187,18 @@ job_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellabl
         break;
 
     case JOB_OPEN: {
-        g_autoptr(JsonNode) result = clawt_browser_navigate(job->browser, job->url, 20,
-                                                            NULL, &job->error);
+        g_autoptr(JsonNode) result = NULL;
+        g_autofree gchar *why = job->by_agent
+            ? clawt_browser_url_refusal(job->url, job->network, job->allow) : NULL;
 
+        if (why != NULL) {
+            g_set_error_literal(&job->error, CLAWT_ERROR,
+                                CLAWT_ERROR_PERMISSION_DENIED, why);
+            break;
+        }
+
+        result = clawt_browser_navigate(job->browser, job->url, 20, NULL,
+                                        &job->error);
         (void)result;
         break;
     }
@@ -585,6 +601,21 @@ clawt_daemon_handle_browser(ClawtDaemon *self, const gchar *kind, JsonNode *requ
         job->kind = JOB_OPEN;
         job->url = strstr(url, "://") != NULL || g_str_has_prefix(url, "about:")
             ? g_strdup(url) : g_strconcat("https://", url, NULL);
+
+        if (clawt_daemon_cli_agent() != NULL) {
+            ClawtAgent *caller = clawt_agent_manager_get(self->agents,
+                                                         clawt_daemon_cli_agent());
+            g_auto(GStrv) entries = clawt_config_get_string_list(self->config,
+                                                                 "egress.allow");
+
+            job->by_agent = TRUE;
+            job->network = caller != NULL
+                ? (ClawtRuntimeNetwork)clawt_agent_config_get_enum(
+                      clawt_agent_get_config(caller), "runtime.network")
+                : CLAWT_RUNTIME_NETWORK_NONE;
+            job->allow = clawt_egress_allowlist_new(
+                (const gchar * const *)entries, NULL);
+        }
     } else {
         job->kind = JOB_CLICK;
         job->x = (gint)clawt_ipc_payload_int(payload, "x", -1);

@@ -1416,6 +1416,11 @@ Other VM facts:
   same name from the extras, and getenv() returns the first -- so an
   agent's `env:` could never override `XDG_CONFIG_HOME`, and nothing
   said so. Extras replace now; `tests/test-browser.c` asserts one copy.
+- **The browser is outside the agent's box and its gate.** What an agent
+  may open is `clawt_browser_url_refusal()`, one function: every door that
+  navigates for an agent asks it, and `browser_job_run()` asks it again of
+  the page the session is on before and after each tool.  A new browser
+  tool runs inside that; a new door calls the function.
 - **Never `pkill gsurf`.** The person runs gsurf as their browser. Stop
   a test's processes by pid, or through the daemon.
 - **A secret is filled, never handed over.** `clawtilla_secret_ref` gives

@@ -392,6 +392,39 @@ GBytes *clawt_browser_screenshot(ClawtBrowser *self, GError **error);
 gboolean clawt_browser_wait_loaded(ClawtBrowser *self, guint timeout_seconds);
 
 /**
+ * clawt_browser_url_refusal:
+ * @url: (nullable): an absolute URL an agent wants to open, or the one its
+ *   session is on
+ * @network: the agent's `runtime.network`
+ * @allow: (nullable): the fleet's `egress.allow`, for a gated agent
+ *
+ * Why an agent may not have @url in its browser, or %NULL when it may.
+ *
+ * The one place this is decided.  The browser is a child of the daemon,
+ * outside the agent's sandbox and outside its egress gate, so what those
+ * withhold has to be withheld here:
+ *
+ * - only `http` and `https`, `about:blank` and a self-contained `data:`
+ *   page.  Never `file:`: a browser that reads files reads them as the
+ *   daemon's user, whatever the agent's box or `deny_paths` say;
+ * - an agent whose network is `gated` reaches what its gate would let it
+ *   reach, decided by clawt_egress_decide() on every address the host
+ *   resolves to;
+ * - an agent whose network is `none` reaches no host at all.
+ *
+ * It judges a page's address and nothing a page does: what a page loads,
+ * where a redirect passed through and what a script sends are not seen.
+ *
+ * Blocks on a name lookup for a gated agent, so not for the daemon's own
+ * context.
+ *
+ * Returns: (transfer full) (nullable): a sentence for the agent, or %NULL
+ */
+gchar *clawt_browser_url_refusal(const gchar          *url,
+                                 ClawtRuntimeNetwork   network,
+                                 ClawtEgressAllowlist *allow);
+
+/**
  * clawt_browser_navigate:
  * @self: a #ClawtBrowser
  * @uri: the address to open
