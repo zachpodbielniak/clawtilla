@@ -1840,7 +1840,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt test-gtk-drafts
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt test-gtk-drafts test-gtk-lifetimes
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -1917,6 +1917,17 @@ $(OUTDIR)/test-gtk-verify-prompt: tests/integration/test-gtk-verify-prompt.c tes
 
 test-gtk-verify-prompt: $(OUTDIR)/test-gtk-verify-prompt
 	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-verify-prompt
+
+# What a person does while a window waits for the daemon (#998 #1001
+# #1002): a display and ASAN=1; its own fake daemons.
+GTK_LIFETIMES_INCLUDES := main.c clawt-window.c gtk-point.c
+$(OUTDIR)/test-gtk-lifetimes: tests/integration/test-gtk-lifetimes.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(addprefix $(GTK_SRCDIR)/,$(GTK_LIFETIMES_INCLUDES)),$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-lifetimes: $(OUTDIR)/test-gtk-lifetimes
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-lifetimes
 else
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2
