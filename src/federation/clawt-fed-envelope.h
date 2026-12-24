@@ -64,6 +64,18 @@ G_BEGIN_DECLS
  */
 #define CLAWT_FED_NONCES_PER_PEER (4096)
 
+/**
+ * CLAWT_FED_KEY_INDEX_MAX:
+ *
+ * The highest key index a stamp may name: a fleet's first key is 0, and
+ * each rotation adds one.  It bounds how many keys a peer can make this
+ * fleet keep for it, and how long a lineage may be.  Everything that
+ * counts keys reads it, the rotation that makes one first: a daemon that
+ * could rotate past what it can read signed what nobody accepted, and
+ * said the rotation had worked.
+ */
+#define CLAWT_FED_KEY_INDEX_MAX (255)
+
 #define CLAWT_TYPE_FED_STAMP (clawt_fed_stamp_get_type())
 
 /**

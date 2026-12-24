@@ -19144,6 +19144,21 @@ handle_request(ClawtDaemon *self, JsonNode *request)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                    "the daemon is not running");
 
+    /*
+     * A frame with no payload, or one that is not an object, is asked as
+     * an empty one: every handler looks for its members, and the ones
+     * that did it with json-glib directly handed it a NULL object.  Put
+     * on the frame, so it lives as long as a request kept to be answered
+     * later does.
+     */
+    if (payload == NULL) {
+        JsonNode *empty = json_node_new(JSON_NODE_OBJECT);
+
+        json_node_take_object(empty, json_object_new());
+        clawt_ipc_frame_set_payload(request, empty);
+        payload = clawt_ipc_frame_get_payload(request);
+    }
+
     for (i = 0; i < G_N_ELEMENTS(family_handlers); i++) {
         gboolean handled = FALSE;
         JsonNode *reply = family_handlers[i](self, kind, request, payload,

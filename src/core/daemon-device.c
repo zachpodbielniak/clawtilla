@@ -387,9 +387,12 @@ clawt_daemon_handle_device(
         clawt_device_store_cancel_pairing(self->devices);
 
         /* An empty reply is an empty object, never a missing one. */
-        return clawt_ipc_response_new(
-            request, json_node_init_object(json_node_alloc(),
-                                           json_object_new()));
+        {
+            JsonNode *empty = json_node_new(JSON_NODE_OBJECT);
+
+            json_node_take_object(empty, json_object_new());
+            return clawt_ipc_response_new(request, empty);
+        }
     }
 
     if (g_strcmp0(kind, "device.list") == 0)

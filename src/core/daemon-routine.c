@@ -218,7 +218,7 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
      * the precondition returned FALSE without setting @error -- which
      * the handler then read and crashed on (VENTURE #446).
      */
-    if (payload == NULL) {
+    if (payload == NULL || json_object_get_size(payload) == 0) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                             "a routine needs an object with its fields: "
                             "id, agent and instructions, and a schedule");

@@ -22,13 +22,15 @@ gboolean clawt_backup_create(const gchar *state_dir, const gchar *archive, GErro
  * @state_dir: fleet state directory
  * @archive: archive filename to create
  * @out_links: (out) (optional) (array zero-terminated=1) (transfer full):
- *   the agents left out because `agent import --link` made them a link to a
- *   directory elsewhere, as paths under @state_dir; empty when none were
+ *   the links left out, as paths under @state_dir: an agent that
+ *   `agent import --link` made one, and every link in an agent's directory;
+ *   empty when there were none
  * @error: (out) (optional): return location for an error
  *
- * clawt_backup_create(), saying what is not in the archive.  A linked
- * agent's files are where it was imported from and are not followed; any
- * other link refuses the backup.
+ * clawt_backup_create(), saying what is not in the archive.  A link under
+ * agents/ -- the ones clawtilla makes to an agent's skills, and whatever
+ * the agent made itself -- is left out, and where it leads is never read.
+ * A link anywhere else refuses the backup.
  *
  * Returns: %TRUE on success
  */

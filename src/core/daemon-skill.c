@@ -369,8 +369,8 @@ clawt_daemon_handle_skill(
         if (name == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        if (json_object_has_member(payload, "enabled"))
-            enabled = json_object_get_boolean_member(payload, "enabled");
+        /* A client that builds its payload from strings sends "false". */
+        enabled = clawt_ipc_payload_boolean(payload, "enabled", TRUE);
 
         if (!clawt_skill_library_set_enabled(library, name, enabled, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -443,8 +443,7 @@ clawt_daemon_handle_skill(
         gboolean add = g_strcmp0(kind, "skill.assign") == 0;
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         const gchar *team_id = clawt_ipc_payload_string(payload, "team");
-        gboolean fleet = json_object_has_member(payload, "fleet") &&
-                         json_object_get_boolean_member(payload, "fleet");
+        gboolean fleet = clawt_ipc_payload_boolean(payload, "fleet", FALSE);
         g_autofree gchar *name = NULL;
         g_auto(GStrv) current = NULL;
         g_auto(GStrv) updated = NULL;

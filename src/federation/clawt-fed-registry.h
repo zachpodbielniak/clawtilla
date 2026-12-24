@@ -378,7 +378,7 @@ gboolean clawt_fed_registry_add(ClawtFedRegistry  *self,
 /**
  * clawt_fed_registry_remove:
  * @self: a #ClawtFedRegistry
- * @alias: an alias
+ * @alias: (nullable): an alias
  *
  * Returns: %TRUE if there was such a peer
  */
@@ -396,7 +396,7 @@ void clawt_fed_registry_add_invite(ClawtFedRegistry      *self,
 /**
  * clawt_fed_registry_find_invite:
  * @self: a #ClawtFedRegistry
- * @id: an invite id
+ * @id: (nullable): an invite id
  *
  * Returns: (transfer none) (nullable): the invite
  */
@@ -406,7 +406,7 @@ ClawtFedPendingInvite *clawt_fed_registry_find_invite(ClawtFedRegistry *self,
 /**
  * clawt_fed_registry_remove_invite:
  * @self: a #ClawtFedRegistry
- * @id: an invite id
+ * @id: (nullable): an invite id
  *
  * Returns: %TRUE if there was such an invite
  */

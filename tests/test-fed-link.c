@@ -3672,6 +3672,246 @@ test_rotated_fleets_link(
     pair_down(&p);
 }
 
+/* Every member name the daemon reads off another fleet's words, once. */
+static GPtrArray *
+envelope_members(void)
+{
+    g_autofree gchar *path = g_build_filename(CLAWT_TEST_SRCDIR, "src", "core",
+                                              "daemon-federation.c", NULL);
+    g_autofree gchar *text = NULL;
+    g_autoptr(GRegex) regex = g_regex_new("\\(o, \"([a-z_]+)\"", 0, 0, NULL);
+    g_autoptr(GMatchInfo) match = NULL;
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_regex_match(regex, text, 0, &match);
+    while (g_match_info_matches(match)) {
+        g_autofree gchar *name = g_match_info_fetch(match, 1);
+
+        if (!g_ptr_array_find_with_equal_func(out, name, g_str_equal, NULL))
+            g_ptr_array_add(out, g_steal_pointer(&name));
+        g_match_info_next(match, NULL);
+    }
+    return out;
+}
+
+/*
+ * A linked fleet's words with members missing, or of another type, at
+ * both doors: its requests, and what it pushes down the connection it
+ * keeps.  Each is refused or ignored, and none reaches something that
+ * needed the member (#1020).  Criticals are fatal here, as a crash is.
+ */
+static void
+test_malformed_envelopes(void)
+{
+    static const gchar *const kinds[] = {
+        "room.share", "hello", "roster", "ping", "message", "delivery", "task",
+        "task.state", "task.cancel", "transcript", "whois", "room.post",
+        "room.react", "room.unshare", "rotate", "no.such.kind"
+    };
+    static const gchar *const wrong[] = {
+        "null", "7", "false", "\"\"", "\"nonsense\"", "{}", "[null]", "[{}]"
+    };
+    /* Right, these carry an envelope past its first check. */
+    static const gchar *const right[] = {
+        "", "\"id\":\"m1\",\"from\":\"a-chief\",\"to\":\"b-chief\",\"room\":\"lab\","
+            "\"task\":\"t1\",\"agent\":\"b-chief\",\"body\":\"x\",\"prompt\":\"x\""
+    };
+    const Transport *t = &transports[1];
+    g_autoptr(GPtrArray) members = envelope_members();
+    g_autoptr(GPtrArray) bodies = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *b_on_a = NULL;
+    GLogLevelFlags was_fatal;
+    Pair p;
+    guint pushed = 0;
+    guint i;
+    guint j;
+    guint k;
+
+    g_assert_cmpuint(members->len, >, 30);
+    for (i = 0; i < G_N_ELEMENTS(right); i++)
+        for (j = 0; j < G_N_ELEMENTS(wrong); j++) {
+            GString *body = g_string_new("{");
+
+            g_string_append(body, right[i]);
+            for (k = 0; k < members->len; k++) {
+                g_autofree gchar *name = g_strdup_printf(
+                    "\"%s\":", (gchar *)g_ptr_array_index(members, k));
+
+                if (strstr(right[i], name) == NULL)
+                    g_string_append_printf(body, "%s%s%s", body->len > 1 ? "," : "",
+                                           name, wrong[j]);
+            }
+            g_string_append_c(body, '}');
+            g_ptr_array_add(bodies, g_string_free(body, FALSE));
+        }
+    g_ptr_array_add(bodies, g_strdup("{}"));
+    g_ptr_array_add(bodies, g_strdup(""));
+    g_ptr_array_add(bodies, g_strdup("[]"));
+    g_ptr_array_add(bodies, g_strdup("7"));
+
+    /* A refused rotation warns, and is meant to. */
+    was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    b_on_a = g_strdup(peer_field(p.cb, "alias"));
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, b_on_a))
+        goto out;
+
+    /* A post in a room of B's that A mirrors, naming what is no agent. */
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    {
+        RoomWait w = { p.a, "fedroom:bravo-lab:design", TRUE };
+
+        if (!wait_until(&p, "A to get the mirror", probe_room, &w))
+            goto out;
+    }
+    for (i = 0; i < G_N_ELEMENTS(wrong); i++) {
+        g_autofree gchar *text = g_strdup_printf("mentions %u", i);
+        g_autofree gchar *id = g_strdup_printf("mention-%u", i);
+        g_autofree gchar *list = g_strdup_printf("[%s]", wrong[i]);
+        g_autofree gchar *post = hosted_post(&p, "design", id, "b-chief", text, 0);
+        g_auto(GStrv) halves = g_strsplit(post, "[\"a-chief\"]", 2);
+        g_autofree gchar *body = g_strjoinv(list, halves);
+
+        g_assert_cmpuint(g_strv_length(halves), ==, 2);
+        g_assert_cmpuint(clawt_daemon_federation_test_push(p.b, b_on_a, p.b->fed_key,
+                                                           p.b->fed_key_index, "room.post",
+                                                           body, 1), >, 0);
+        if (!wait_for_line(&p, p.ca, "fedroom:bravo-lab:design", text))
+            goto out;
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++)
+        for (j = 0; j < bodies->len; j++) {
+            const gchar *body = g_ptr_array_index(bodies, j);
+            LinkAnswer answer = { 0 };
+
+            g_test_message("%s %.200s", kinds[i], body);
+            if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, kinds[i],
+                             body, &answer))
+                goto out;
+            link_answer_clear(&answer);
+            pushed += clawt_daemon_federation_test_push(p.b, b_on_a, p.b->fed_key,
+                                                        p.b->fed_key_index, kinds[i],
+                                                        body, 1);
+        }
+
+    /* Both are still there, and still linked. */
+    g_assert_cmpuint(pushed, >, 0);
+    must(p.ca, "federation.status", NULL);
+    must(p.cb, "federation.status", NULL);
+    g_assert_cmpstr(peer_field(p.ca, "status"), ==, "active");
+    g_assert_cmpstr(peer_field(p.cb, "status"), ==, "active");
+out:
+    pair_down(&p);
+    g_log_set_always_fatal(was_fatal);
+}
+
+/*
+ * #1019: the 65th rotation answered "ok", and everything signed with the
+ * key it made was refused as malformed -- by our own reader.  Rotated that
+ * often, a fleet still links, is heard, and has its next rotation taken.
+ */
+static void
+test_many_rotations_still_link(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    for (i = 0; i < 66; i++) {
+        rotate_now(p.ca, NULL, NULL);
+        rotate_now(p.cb, NULL, NULL);
+    }
+    /* B's answer to the accept, and A's accept, are each signed with key 66. */
+    alias = link_them(&p, t);
+    g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, 67);
+    g_assert_cmpuint(keys_of(p.a, p.b->fed_fleet_id), ==, 67);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    rotate_now(p.ca, NULL, NULL);
+    {
+        KeysWait w = { p.b, p.a->fed_fleet_id, 68 };
+
+        if (!wait_until(&p, "B to learn A's 68th key", probe_keys, &w))
+            goto out;
+    }
+    send_as_operator(p.ca, "b-chief@bravo-lab", "after the rotations",
+                     "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "after the rotations");
+out:
+    pair_down(&p);
+}
+
+/*
+ * The last key a stamp can name is the last one a fleet may make or take:
+ * a rotation past it is refused on both sides, with nothing changed.
+ */
+static void
+test_the_last_rotation_is_the_last(void)
+{
+    const Transport *t = &transports[1];
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *rotation = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtFleetKey) newest = clawt_fleet_key_generate(NULL);
+    g_autofree gchar *pub = clawt_fleet_key_public_text(newest);
+    ClawtFleetKey *current;
+    ClawtFedPeer *peer;
+    LinkAnswer answer = { 0 };
+    guint index;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+
+    /* Our own: the key in use and its archive are as they were. */
+    index = p.a->fed_key_index;
+    current = p.a->fed_key;
+    p.a->fed_key_index = CLAWT_FED_KEY_INDEX_MAX;
+    {
+        g_autoptr(JsonObject) r = ask(p.ca, "federation.rotate_key", NULL, &error);
+
+        g_assert_null(r);
+        g_assert_nonnull(error);
+        g_assert_nonnull(strstr(error->message, "as often as a fleet can"));
+    }
+    g_assert_cmpuint(p.a->fed_key_index, ==, CLAWT_FED_KEY_INDEX_MAX);
+    g_assert_true(p.a->fed_key == current);
+    path = g_strdup_printf("%s/a-secrets/federation/fleet.ed25519.%u", p.dir,
+                           CLAWT_FED_KEY_INDEX_MAX);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    p.a->fed_key_index = index;
+
+    /* A peer's: signed by the newest key it may have, and one too many. */
+    peer = clawt_fed_registry_by_fleet(p.b->fed_registry, p.a->fed_fleet_id);
+    while (peer->keys->len <= CLAWT_FED_KEY_INDEX_MAX)
+        clawt_fed_peer_rotate(peer, pub, 0);
+    rotation = attacker_rotation(p.a->fed_fleet_id);
+    if (raw_request(&p, t, alias, newest, CLAWT_FED_KEY_INDEX_MAX, "rotate", rotation,
+                    &answer)) {
+        g_assert_nonnull(answer.error);
+        g_assert_nonnull(strstr(answer.error->message, "as often as a fleet can"));
+        link_answer_clear(&answer);
+    }
+    g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, CLAWT_FED_KEY_INDEX_MAX + 1);
+    pair_down(&p);
+}
+
 static void
 on_raw_exchange(
     GObject      *source,
@@ -5025,6 +5265,7 @@ main(int argc, char *argv[])
                 { "transcripts-and-deliveries-stay-theirs",
                   test_transcripts_and_deliveries_stay_theirs },
                 { "rotated-fleets-link", test_rotated_fleets_link },
+                { "many-rotations-still-link", test_many_rotations_still_link },
                 { "rotation-reaches-the-absent", test_rotation_reaches_the_absent },
                 { "words-behind-a-rotation", test_words_behind_a_rotation },
                 { "a-lost-answer-to-a-rotation", test_a_lost_answer_to_a_rotation },
@@ -5059,6 +5300,9 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/words-cross-verbatim", test_words_cross_verbatim);
     g_test_add_func("/fed-link/outbox-expires-unsent", test_outbox_expires_unsent);
     g_test_add_func("/fed-link/second-copy-is-the-same", test_second_copy_is_the_same);
+    g_test_add_func("/fed-link/the-last-rotation-is-the-last",
+                    test_the_last_rotation_is_the_last);
+    g_test_add_func("/fed-link/malformed-envelopes", test_malformed_envelopes);
     g_test_add_data_func("/fed-link/revoke-cancels-open-work", GINT_TO_POINTER(FALSE),
                          test_revoke_ends_open_work);
     g_test_add_data_func("/fed-link/revoke-lets-work-finish", GINT_TO_POINTER(TRUE),

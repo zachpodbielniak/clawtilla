@@ -106,8 +106,6 @@ typedef struct {
     gboolean  tried;      /* sent once at least: it may have arrived, unanswered */
 } FedOut;
 
-/* How many rotations a fleet's lineage may show: far more than anybody makes. */
-#define LINEAGE_MAX (255)
 /* How many archived keys are looked for; fleet.meta's index is only a file's word. */
 #define OLD_KEYS_MAX (4096)
 /*
@@ -604,7 +602,7 @@ keys_of_fleet(
     if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
         return NULL;
     steps = json_node_get_array(node);
-    if (json_array_get_length(steps) < 2 || json_array_get_length(steps) > LINEAGE_MAX + 1
+    if (json_array_get_length(steps) < 2 || json_array_get_length(steps) > CLAWT_FED_KEY_INDEX_MAX + 1
         || json_array_get_length(steps) - 1 != key_index)
         return NULL;
     for (i = 0; i < json_array_get_length(steps); i++) {
@@ -1374,6 +1372,21 @@ obj_str(
     if (n == NULL || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_STRING)
         return NULL;
     return json_node_get_string(n);
+}
+
+/*
+ * Element @index of a list somebody else sent, or NULL when it is not a
+ * string: json-glib's own getter needs to be told it is a value first.
+ */
+static const gchar *
+list_str(
+    JsonArray *list,
+    guint      index
+){
+    JsonNode *node = json_array_get_element(list, index);
+
+    return node != NULL && json_node_get_value_type(node) == G_TYPE_STRING
+        ? json_node_get_string(node) : NULL;
 }
 
 /* A short, single-line, printable copy of something another fleet said. */
@@ -3173,6 +3186,12 @@ receive_rotate(
     if (!key_may_rotate(peer, key_index)) {
         audit(self, "in", peer->alias, "rotate", "refused", "signed by a retired key");
         answer_error(answer, 403, "only the fleet's newest key may rotate it");
+        return;
+    }
+    /* One more would have an index that no stamp may name. */
+    if (peer->keys->len > CLAWT_FED_KEY_INDEX_MAX) {
+        audit(self, "in", peer->alias, "rotate", "refused", "too many rotations");
+        answer_error(answer, 409, "that fleet has rotated its key as often as a fleet can");
         return;
     }
     clawt_fed_peer_rotate(peer, key, now_s());
@@ -8472,7 +8491,7 @@ receive_room(
                 guint k;
 
                 for (k = 0; k < json_array_get_length(list) && k < 16; k++) {
-                    const gchar *mentioned = json_array_get_string_element(list, k);
+                    const gchar *mentioned = list_str(list, k);
                     ClawtAgent *agent = mentioned != NULL && clawt_is_valid_id(mentioned)
                         ? clawt_agent_manager_get(self->agents, mentioned) : NULL;
                     ClawtAgentConfig *config = agent != NULL ? clawt_agent_get_config(agent) : NULL;
@@ -8945,7 +8964,7 @@ handle_discover(
         guint i;
 
         for (i = 0; i < json_array_get_length(list); i++) {
-            const gchar *endpoint = json_array_get_string_element(list, i);
+            const gchar *endpoint = list_str(list, i);
             if (endpoint != NULL)
                 discover_probe(d, endpoint, NULL);
         }
@@ -10647,6 +10666,14 @@ handle_rotate(
     if (self->fed_rotating)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                    "a key rotation is already under way");
+    /* Refused before anything is written: the next key could sign nothing. */
+    if (self->fed_key_index >= CLAWT_FED_KEY_INDEX_MAX)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                   "this fleet has rotated its key "
+                                   G_STRINGIFY(CLAWT_FED_KEY_INDEX_MAX) " times, which is as "
+                                   "often as a fleet can; the key was not changed. To go on, "
+                                   "start a new fleet identity and link again "
+                                   "(docs/federation.org, Rotation)");
 
     job = g_new0(FedFileJob, 1);
     job->kind = FED_FILE_ROTATE;
@@ -10809,8 +10836,12 @@ clawt_daemon_handle_federation(
     if (g_strcmp0(kind, "federation.invite.accept") == 0)
         return handle_invite_accept(self, request, payload);
     if (g_strcmp0(kind, "federation.invite.revoke") == 0) {
-        if (!clawt_fed_registry_remove_invite(self->fed_registry,
-                                              clawt_ipc_payload_string(payload, "id")))
+        const gchar *id = clawt_ipc_payload_string(payload, "id");
+
+        if (id == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "federation.invite.revoke needs an id");
+        if (!clawt_fed_registry_remove_invite(self->fed_registry, id))
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND, "no such invite");
         save_registry(self);
         return reply_object(request, json_object_new());
@@ -10868,7 +10899,7 @@ clawt_daemon_handle_federation(
             g_autoptr(GError) error = NULL;
 
             for (i = 0; i < json_array_get_length(list); i++) {
-                const gchar *rule = json_array_get_string_element(list, i);
+                const gchar *rule = list_str(list, i);
 
                 if (rule == NULL || !clawt_fed_rule_check(rule, &error)) {
                     json_array_unref(out);

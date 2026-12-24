@@ -291,7 +291,7 @@ clawt_fed_stamp_from_json(
     stamp->binding = g_strdup(string_member(object, "binding"));
     stamp->signature = g_strdup(string_member(object, "sig"));
     if (!int_member(object, "time", &time) || !int_member(object, "key", &key)
-        || key < 0 || key > 64 || !stamp_is_well_formed(stamp)) {
+        || key < 0 || key > CLAWT_FED_KEY_INDEX_MAX || !stamp_is_well_formed(stamp)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH, "malformed stamp");
         return NULL;
     }
@@ -349,7 +349,8 @@ clawt_fed_stamp_from_headers(
     stamp->from = g_strndup(from, dot - from);
     errno = 0;
     index = g_ascii_strtoull(dot + 1, &end, 10);
-    if (errno != 0 || end == dot + 1 || *end != '\0' || index > 64)
+    if (errno != 0 || end == dot + 1 || *end != '\0'
+        || index > CLAWT_FED_KEY_INDEX_MAX)
         goto malformed;
     stamp->key_index = (guint)index;
     errno = 0;

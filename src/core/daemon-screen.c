@@ -862,6 +862,10 @@ clawt_daemon_handle_screen(
     }
 
     if (g_strcmp0(kind, "computer.release") == 0) {
+        if (agent_id == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "computer.release needs an agent");
+
         clawt_takeover_release(self->takeover, agent_id);
 
         json_builder_begin_object(builder);

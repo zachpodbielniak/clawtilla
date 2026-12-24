@@ -6878,6 +6878,104 @@ test_fleet_pack_round_trip(void)
 	clawt_test_remove_tree(pack_root);
 }
 
+/* A pack of @manifest's items, merged into @yaml; the text it makes. */
+static gchar *
+merge_pack(const gchar *yaml, const gchar *items, JsonObject *resolutions,
+           GPtrArray **taken, GError **error)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *manifest = g_strconcat(
+		"format: clawtilla-fleet\nformat_version: 1\n", items, NULL);
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(yaml, error);
+	gchar *text;
+
+	g_assert_nonnull(config);
+	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+	text = clawt_fleet_pack_merge(config, dir, resolutions, FALSE, taken,
+	                              error);
+	clawt_test_remove_tree(dir);
+	return text;
+}
+
+/*
+ * The merge becomes clawtilla.yaml, so it keeps the comments in it, and
+ * what it reports as taken in is in it (#1020): every comment was dropped,
+ * and an item for a section written as a bare `teams:` was dropped too,
+ * and listed as imported.
+ */
+static void
+test_fleet_import_keeps_what_was_written(void)
+{
+	const gchar *yaml =
+		"# top of the file\n"
+		"teams:\n"
+		"  # - id: old-crew\n"
+		"\n"
+		"projects:  # none yet\n"
+		"agents:\n"
+		"  # looks after the garden\n"
+		"  - id: scout\n"
+		"    team: crew  # since May\n"
+		"  # last of the agents\n";
+	const gchar *items =
+		"# a stranger's note\n"
+		"teams:\n  - id: crew  # their crew\n"
+		"projects:\n  - id: site\n    goal: ship it\n"
+		"agents:\n  - id: scout\n    description: theirs\n"
+		"  - id: new\n";
+	static const gchar *const kept[] = {
+		"# top of the file", "# - id: old-crew", "# none yet",
+		"# looks after the garden", "# last of the agents"
+	};
+	g_autoptr(GPtrArray) taken = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) skip = json_object_new();
+	g_autoptr(JsonObject) replace = json_object_new();
+	g_autoptr(ClawtConfig) merged = NULL;
+	g_autoptr(ClawtTeamSpec) crew = NULL;
+	g_autoptr(ClawtProjectSpec) site = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *replaced = NULL;
+	g_autofree gchar *refused = NULL;
+	guint i;
+
+	json_object_set_string_member(skip, "agent:scout", "skip");
+	text = merge_pack(yaml, items, skip, &taken, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < G_N_ELEMENTS(kept); i++)
+		if (strstr(text, kept[i]) == NULL)
+			g_error("the import lost \"%s\" from:\n%s", kept[i], text);
+	g_assert_nonnull(strstr(text, "# since May"));
+	g_assert_null(strstr(text, "stranger"));
+	g_assert_null(strstr(text, "their crew"));
+
+	g_assert_cmpuint(taken->len, ==, 3);
+	merged = clawt_config_load_from_string(text, &error);
+	g_assert_no_error(error);
+	crew = clawt_config_get_team(merged, "crew");
+	g_assert_nonnull(crew);
+	site = clawt_config_get_project(merged, "site");
+	g_assert_nonnull(site);
+	g_assert_nonnull(clawt_config_get_agent(merged, "new"));
+
+	/* Replaced, an item keeps the comment above it and none inside it. */
+	json_object_set_string_member(replace, "agent:scout", "replace");
+	replaced = merge_pack(yaml, items, replace, NULL, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < G_N_ELEMENTS(kept); i++)
+		if (strstr(replaced, kept[i]) == NULL)
+			g_error("the import lost \"%s\" from:\n%s", kept[i], replaced);
+	g_assert_null(strstr(replaced, "# since May"));
+
+	/* A section that is no list has no room for one: said, not dropped. */
+	refused = merge_pack("teams: {crew: {}}\n", "teams:\n  - id: ops\n", NULL,
+	                     NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	g_assert_nonnull(strstr(error->message, "teams: "));
+}
+
 /*
  * An import writes a whole new configuration, over a hand edit the
  * daemon has not reloaded (VENTURE #252).  Reload first and the edit
@@ -9468,6 +9566,8 @@ main(
 	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
+	g_test_add_func("/task-store/fleet/import-keeps-what-was-written",
+	                test_fleet_import_keeps_what_was_written);
 	g_test_add_func("/task-store/fleet/import-replaces-an-unloaded-edit",
 	                test_fleet_import_replaces_an_unloaded_edit);
 

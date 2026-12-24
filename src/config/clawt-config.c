@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "config/clawt-config.h"
+#include "config/clawt-config-private.h"
 #include "config/clawt-config-schema.h"
 #include "config/clawt-yaml-json.h"
 #include "computer/clawt-mount.h"
@@ -169,6 +170,17 @@ struct _ClawtAgentConfig {
 
 /* ── Path walking ────────────────────────────────────────────────── */
 
+/* What somebody wrote around @from, moved to the node that replaces it. */
+static void
+keep_comments(YamlNode *to, YamlNode *from)
+{
+    yaml_node_set_leading_comments(to, yaml_node_get_leading_comments(from));
+    yaml_node_set_trailing_comment(to, yaml_node_get_trailing_comment(from));
+    yaml_node_set_foot_comments(to, yaml_node_get_foot_comments(from),
+                                yaml_node_get_foot_blank_before(from));
+    yaml_node_set_blank_before(to, yaml_node_get_blank_before(from));
+}
+
 /*
  * Finds the node at a dotted path, optionally creating the mappings on the
  * way.  This is the whole of the "access by path" idea: one traversal, used
@@ -229,15 +241,7 @@ node_at_path(YamlNode    *root,
              */
             YamlNode *section = yaml_node_new_mapping(NULL);
 
-            yaml_node_set_leading_comments(section,
-                yaml_node_get_leading_comments(next));
-            yaml_node_set_trailing_comment(section,
-                yaml_node_get_trailing_comment(next));
-            yaml_node_set_foot_comments(section,
-                yaml_node_get_foot_comments(next),
-                yaml_node_get_foot_blank_before(next));
-            yaml_node_set_blank_before(section,
-                yaml_node_get_blank_before(next));
+            keep_comments(section, next);
             yaml_mapping_set_member(mapping, parts[i], section);
             yaml_node_unref(section);
 
@@ -274,6 +278,50 @@ apply_schema_comment(YamlNode *node, const gchar *schema_key)
 
     yaml_node_set_leading_comments(node, comment);
     yaml_node_set_blank_before(node, TRUE);
+}
+
+/* See clawt-config-private.h. */
+gboolean
+clawt_config_list_add(YamlNode *root, const gchar *section, YamlNode *item, GError **error)
+{
+    YamlMapping *mapping = yaml_node_get_mapping(root);
+    YamlNode *node = yaml_mapping_get_member(mapping, section);
+
+    if (node == NULL || yaml_node_get_node_type(node) == YAML_NODE_NULL) {
+        /*
+         * NULL, not a fresh sequence: yaml_node_new_sequence() refs what
+         * it is given, and the caller's reference would leak.
+         */
+        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
+
+        if (node != NULL) {
+            /*
+             * What is commented out under the section goes above its first
+             * item, where it stood: yaml-glib writes comments at the foot
+             * of a mapping, and of a list drops them.
+             */
+            if (yaml_node_get_foot_comments(node) != NULL) {
+                yaml_node_set_leading_comments(item, yaml_node_get_foot_comments(node));
+                yaml_node_set_blank_before(item, yaml_node_get_foot_blank_before(node));
+            }
+            keep_comments(fresh, node);
+            yaml_node_set_foot_comments(fresh, NULL, FALSE);
+        }
+        yaml_mapping_set_member(mapping, section, fresh);
+        node = yaml_mapping_get_member(mapping, section);
+        apply_schema_comment(node, section);
+    }
+
+    if (yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s: in the configuration is not a list, so nothing can "
+                    "be added to it; make each entry under it start with "
+                    "'- '", section);
+        return FALSE;
+    }
+
+    yaml_sequence_add_element(yaml_node_get_sequence(node), item);
+    return TRUE;
 }
 
 /* ── Reading, with schema defaults ───────────────────────────────── */
@@ -1943,7 +1991,6 @@ add_mount_to_node(YamlNode    *root,
     g_autoptr(YamlMapping) mapping = NULL;
     g_autoptr(YamlNode) element = NULL;
     YamlNode *computer;
-    YamlNode *list;
 
     g_return_val_if_fail(mount != NULL, FALSE);
     g_return_val_if_fail(clawt_mount_get_target(mount) != NULL, FALSE);
@@ -1952,27 +1999,6 @@ add_mount_to_node(YamlNode    *root,
 
     if (computer == NULL ||
         yaml_node_get_node_type(computer) != YAML_NODE_MAPPING)
-        return FALSE;
-
-    list = yaml_mapping_get_member(yaml_node_get_mapping(computer),
-                                    "mounts");
-
-    if (list == NULL ||
-        yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
-        /*
-         * NULL, not a fresh mapping: yaml_node_new_sequence() takes its
-         * argument (transfer none) and refs it, so passing one made here
-         * leaks this function's reference every time.
-         */
-        g_autoptr(YamlNode) created = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(computer), "mounts",
-                                 created);
-        list = yaml_mapping_get_member(yaml_node_get_mapping(computer),
-                                        "mounts");
-    }
-
-    if (list == NULL)
         return FALSE;
 
     mapping = yaml_mapping_new();
@@ -2095,7 +2121,8 @@ add_mount_to_node(YamlNode    *root,
     }
 
     element = yaml_node_new_mapping(mapping);
-    yaml_sequence_add_element(yaml_node_get_sequence(list), element);
+    if (!clawt_config_list_add(computer, "mounts", element, NULL))
+        return FALSE;
 
     return TRUE;
 }
@@ -3251,7 +3278,6 @@ clawt_config_add_account(ClawtConfig  *self,
                          const gchar  *description,
                          GError      **error)
 {
-    YamlNode *accounts_node;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(ClawtAccountSpec) existing = NULL;
     ClawtAccountSpec candidate = { NULL, NULL, NULL, NULL, FALSE };
@@ -3287,16 +3313,6 @@ clawt_config_add_account(ClawtConfig  *self,
     if (!clawt_account_check(&candidate, provider, error))
         return FALSE;
 
-    accounts_node = node_at_path(self->root, "accounts", FALSE);
-    if (accounts_node == NULL ||
-        yaml_node_get_node_type(accounts_node) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root), "accounts", fresh);
-        accounts_node = node_at_path(self->root, "accounts", FALSE);
-        apply_schema_comment(accounts_node, "accounts");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     mapping = yaml_node_get_mapping(entry);
     {
@@ -3314,7 +3330,8 @@ clawt_config_add_account(ClawtConfig  *self,
         yaml_mapping_set_member(mapping, "description", description_node);
     }
 
-    yaml_sequence_add_element(yaml_node_get_sequence(accounts_node), entry);
+    if (!clawt_config_list_add(self->root, "accounts", entry, error))
+        return FALSE;
     return TRUE;
 }
 
@@ -3500,7 +3517,6 @@ clawt_config_get_team(ClawtConfig *self, const gchar *team_id)
 gboolean
 clawt_config_add_team(ClawtConfig *self, const gchar *team_id, GError **error)
 {
-    YamlNode *teams_node;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
     g_autoptr(ClawtTeamSpec) existing = NULL;
@@ -3524,23 +3540,12 @@ clawt_config_add_team(ClawtConfig *self, const gchar *team_id, GError **error)
         return FALSE;
     }
 
-    teams_node = node_at_path(self->root, "teams", FALSE);
-
-    if (teams_node == NULL ||
-        yaml_node_get_node_type(teams_node) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "teams", fresh);
-        teams_node = node_at_path(self->root, "teams", FALSE);
-        apply_schema_comment(teams_node, "teams");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(team_id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
 
-    yaml_sequence_add_element(yaml_node_get_sequence(teams_node), entry);
+    if (!clawt_config_list_add(self->root, "teams", entry, error))
+        return FALSE;
 
     return TRUE;
 }
@@ -6899,7 +6904,9 @@ clawt_config_get_agent(ClawtConfig *self, const gchar *id)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(id != NULL, NULL);
+
+    if (id == NULL)
+        return NULL;
 
     for (i = 0; i < self->agents->len; i++) {
         ClawtAgentConfig *agent = g_ptr_array_index(self->agents, i);
@@ -6914,7 +6921,6 @@ clawt_config_get_agent(ClawtConfig *self, const gchar *id)
 ClawtAgentConfig *
 clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
 {
-    YamlNode *agents_node;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
 
@@ -6942,23 +6948,12 @@ clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
         return NULL;
     }
 
-    agents_node = node_at_path(self->root, "agents", FALSE);
-
-    if (agents_node == NULL ||
-        yaml_node_get_node_type(agents_node) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "agents", fresh);
-        agents_node = node_at_path(self->root, "agents", FALSE);
-        apply_schema_comment(agents_node, "agents");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
 
-    yaml_sequence_add_element(yaml_node_get_sequence(agents_node), entry);
+    if (!clawt_config_list_add(self->root, "agents", entry, error))
+        return NULL;
 
     reload_agents(self);
 
@@ -7775,7 +7770,6 @@ clawt_config_add_room(ClawtConfig  *self,
                       const gchar  *members,
                       GError      **error)
 {
-    YamlNode *rooms_node;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
 
@@ -7819,23 +7813,12 @@ clawt_config_add_room(ClawtConfig  *self,
         return FALSE;
     }
 
-    rooms_node = node_at_path(self->root, "rooms", FALSE);
-
-    if (rooms_node == NULL ||
-        yaml_node_get_node_type(rooms_node) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "rooms", fresh);
-        rooms_node = node_at_path(self->root, "rooms", FALSE);
-        apply_schema_comment(rooms_node, "rooms");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
 
-    yaml_sequence_add_element(yaml_node_get_sequence(rooms_node), entry);
+    if (!clawt_config_list_add(self->root, "rooms", entry, error))
+        return FALSE;
 
     if (name != NULL && *name != '\0')
         clawt_config_set_room_string(self, id, "name", name);
@@ -9227,7 +9210,9 @@ clawt_config_get_integration(ClawtConfig *self, const gchar *name)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(name != NULL, NULL);
+
+    if (name == NULL)
+        return NULL;
 
     for (i = 0; i < self->integrations->len; i++) {
         ClawtIntegrationConfig *instance =
@@ -9246,7 +9231,6 @@ clawt_config_add_integration(ClawtConfig  *self,
                              const gchar  *type_id,
                              GError      **error)
 {
-    YamlNode *list;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) name_node = NULL;
     g_autoptr(YamlNode) type_node = NULL;
@@ -9279,25 +9263,14 @@ clawt_config_add_integration(ClawtConfig  *self,
         return NULL;
     }
 
-    list = node_at_path(self->root, "integrations", FALSE);
-
-    if (list == NULL ||
-        yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "integrations", fresh);
-        list = node_at_path(self->root, "integrations", FALSE);
-        apply_schema_comment(list, "integrations");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     name_node = yaml_node_new_string(name);
     type_node = yaml_node_new_string(type_id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "name", name_node);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "type", type_node);
 
-    yaml_sequence_add_element(yaml_node_get_sequence(list), entry);
+    if (!clawt_config_list_add(self->root, "integrations", entry, error))
+        return NULL;
 
     reload_integrations(self);
 
@@ -10035,7 +10008,9 @@ clawt_config_get_routine(ClawtConfig *self, const gchar *id)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(id != NULL, NULL);
+
+    if (id == NULL)
+        return NULL;
 
     for (i = 0; i < self->routines->len; i++) {
         ClawtRoutine *routine = g_ptr_array_index(self->routines, i);
@@ -10050,7 +10025,6 @@ clawt_config_get_routine(ClawtConfig *self, const gchar *id)
 ClawtRoutine *
 clawt_config_add_routine(ClawtConfig *self, const gchar *id, GError **error)
 {
-    YamlNode *list;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
 
@@ -10070,21 +10044,11 @@ clawt_config_add_routine(ClawtConfig *self, const gchar *id, GError **error)
         return NULL;
     }
 
-    list = node_at_path(self->root, "routines", FALSE);
-
-    if (list == NULL || yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "routines", fresh);
-        list = node_at_path(self->root, "routines", FALSE);
-        apply_schema_comment(list, "routines");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
-    yaml_sequence_add_element(yaml_node_get_sequence(list), entry);
+    if (!clawt_config_list_add(self->root, "routines", entry, error))
+        return NULL;
 
     reload_routines(self);
 
@@ -10703,7 +10667,6 @@ clawt_config_add_trigger(ClawtConfig  *self,
                          const gchar  *id,
                          GError      **error)
 {
-    YamlNode *list;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
 
@@ -10723,21 +10686,11 @@ clawt_config_add_trigger(ClawtConfig  *self,
         return NULL;
     }
 
-    list = node_at_path(self->root, "triggers", FALSE);
-
-    if (list == NULL || yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "triggers", fresh);
-        list = node_at_path(self->root, "triggers", FALSE);
-        apply_schema_comment(list, "triggers");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
-    yaml_sequence_add_element(yaml_node_get_sequence(list), entry);
+    if (!clawt_config_list_add(self->root, "triggers", entry, error))
+        return NULL;
 
     reload_triggers(self);
 
@@ -10956,7 +10909,6 @@ clawt_config_add_project(ClawtConfig  *self,
                          const gchar  *project_id,
                          GError      **error)
 {
-    YamlNode *projects;
     g_autoptr(YamlNode) entry = NULL;
     g_autoptr(YamlNode) id_node = NULL;
 
@@ -10977,22 +10929,11 @@ clawt_config_add_project(ClawtConfig  *self,
         return FALSE;
     }
 
-    projects = node_at_path(self->root, "projects", FALSE);
-
-    if (projects == NULL ||
-        yaml_node_get_node_type(projects) != YAML_NODE_SEQUENCE) {
-        g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-        yaml_mapping_set_member(yaml_node_get_mapping(self->root),
-                                "projects", fresh);
-        projects = node_at_path(self->root, "projects", FALSE);
-        apply_schema_comment(projects, "projects");
-    }
-
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(project_id);
     yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
-    yaml_sequence_add_element(yaml_node_get_sequence(projects), entry);
+    if (!clawt_config_list_add(self->root, "projects", entry, error))
+        return FALSE;
 
     return TRUE;
 }
