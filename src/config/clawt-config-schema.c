@@ -3736,7 +3736,7 @@ static const ClawtSchemaEntry schema[] = {
   "30", NULL,
   "Days a settled job is kept for the Grok page and `grok jobs`.\n"
   "\n"
-  "An agent's reply is kept as long after the bot has read it.\n"
+  "An agent's reply goes at the same age once the bot has read it.\n"
   "Pruned at start and then hourly. A job still open is never pruned:\n"
   "it expires through grok.job_ttl_minutes first, and its agent is\n"
   "told. Clamped to 1..3650.", "0.52.0" },

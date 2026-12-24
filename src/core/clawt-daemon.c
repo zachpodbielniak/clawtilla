@@ -11318,6 +11318,13 @@ clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
 
     /* The daemon went while it was out, and its clients with it. */
     if (job->daemon == NULL) {
+        guint i;
+
+        /* Nobody to answer; each still holds its connection and request. */
+        for (i = 0; i < job->pending->len; i++)
+            clawt_ipc_pending_respond(g_ptr_array_index(job->pending, i),
+                                      NULL);
+
         clawt_daemon_refresh_job_free(job);
         return;
     }
