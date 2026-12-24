@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "chat/clawt-room-manager.h"
 #include "clawt-store-writer.h"
+#include "chat/clawt-room-private.h"
 
 #include <string.h>
 
@@ -1050,6 +1051,8 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
 static void
 forget_transcript_run(gpointer data)
 {
+    /* And its lines that found no room, or they would bring it back. */
+    clawt_room_unwritten_forget(data);
     g_unlink(data);
 }
 
@@ -1225,9 +1228,13 @@ clawt_room_manager_flush(ClawtRoomManager *self)
      * directory each flushed their own partial history over the other's,
      * and four messages of a real conversation were deleted that way.
      *
+     * Lines that found no room (VENTURE #1023) are tried once more, and
+     * not waited for beyond that.
+     *
      * Returns 0 because zero rooms needed writing.  A blocking wait: for
      * teardown and tests, never a context that is still serving.
      */
+    clawt_room_unwritten_try();
     clawt_store_writer_flush();
 
     return 0;

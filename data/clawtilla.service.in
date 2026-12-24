@@ -34,9 +34,6 @@ RestartSec=5
 # when the user's last session ends unless lingering is enabled.  If you
 # want the fleet to survive logout: loginctl enable-linger $USER
 KillMode=mixed
-# The daemon raises itself to the second number, since every connection,
-# agent and store is an open file; what it starts keeps the first.
-LimitNOFILE=1024:65536
 # A stop drains first: the daemon holds the fleet and waits up to
 # orchestration.restart_drain_seconds (120 by default) for running turns
 # to finish, then stops its agents.  This must be longer than that wait

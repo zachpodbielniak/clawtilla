@@ -14968,7 +14968,13 @@ clawt_daemon_stop(ClawtDaemon *self)
      * Then every drain that has run is landed here, so its turns are
      * tagged now -- the tags go to the ledger's writer, flushed next --
      * rather than on a turn of this context that may never come.
+     *
+     * Through the rooms, whose lines that found no descriptor or no room
+     * on the disk get a last try: every agent and client has let go of
+     * its own by now.
      */
+    if (self->rooms != NULL)
+        clawt_room_manager_flush(self->rooms);
     clawt_store_writer_flush();
     if (self->usage != NULL)
         clawt_usage_land_pending(self->usage);

@@ -172,7 +172,7 @@ systemctl --user start clawtilla
 | Daemon answers nothing, ignores SIGTERM | main thread blocked on podman/libvirt: `gdb -p $(pgrep -x clawtillad) -batch -ex 'thread 1' -ex bt` |
 | Fix built, daemon unchanged | `make test` does not relink `clawtillad`; run `make`, restart; `readlink /proc/$(pgrep -x clawtillad)/exe` |
 | Corrected config, agent still refuses | `config reload` then `agent start`; running machine needs `computer rebuild` |
-| "nearly out of file descriptors" or "a connection cannot be accepted" in the log | the hard limit on open files is too low for the fleet: `LimitNOFILE=1024:65536` in the unit (regenerate it), `daemon-reload`, restart. `agent X has 64 connections open` is that agent leaking sockets: restart it |
+| "nearly out of file descriptors" or "a connection cannot be accepted" in the log | the hard limit on open files is too low for the fleet: check `grep "open files" /proc/$(pgrep -x clawtillad)/limits`; below 65536, add `LimitNOFILE=1024:65536` to the unit (`systemctl --user edit clawtilla`), restart. `agent X has 64 connections open` is that agent leaking sockets: restart it |
 | "holds text that is not UTF-8" | the text or file sent is in another encoding: `iconv -t UTF-8` first |
 | Granted permission, agent says no tool | `agent restart` (tools) or `agent reset` (persona) |
 
