@@ -34,6 +34,7 @@
 #include <clawtilla.h>
 
 #include <glib/gstdio.h>
+#include <sqlite3.h>
 #include <string.h>
 
 #include "clawt-test-util.h"
@@ -113,6 +114,46 @@ test_a_queued_handoff_round_trips(void)
     g_assert_cmpint(clawt_handoff_get_depth(read), ==, 3);
     g_assert_cmpint(clawt_handoff_get_state(read), ==, CLAWT_HANDOFF_QUEUED);
     g_assert_false(clawt_handoff_is_settled(read));
+
+    store_teardown(&fixture);
+}
+
+/*
+ * A store from before `owner` keeps its queue: the column is added, a
+ * row written without one has none, and a new row has its own.
+ */
+static void
+test_an_older_store_gains_the_owner(void)
+{
+    StoreFixture fixture = { 0 };
+    g_autoptr(ClawtHandoff) old = NULL;
+    g_autoptr(ClawtHandoff) added = NULL;
+    g_autoptr(ClawtHandoff) read = NULL;
+    g_autoptr(GError) error = NULL;
+    sqlite3 *db = NULL;
+
+    store_setup(&fixture);
+    old = queue_one(&fixture, "task-1", "chief", "worker", 1);
+    g_clear_object(&fixture.store);
+
+    g_assert_cmpint(sqlite3_open(fixture.path, &db), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(db, "ALTER TABLE handoffs DROP COLUMN owner",
+                                 NULL, NULL, NULL), ==, SQLITE_OK);
+    sqlite3_close(db);
+
+    fixture.store = clawt_handoff_store_new(fixture.path, &error);
+    g_assert_no_error(error);
+    read = clawt_handoff_store_get(fixture.store, clawt_handoff_get_id(old));
+    g_assert_nonnull(read);
+    g_assert_null(clawt_handoff_get_owner(read));
+    g_clear_pointer(&read, clawt_handoff_free);
+
+    added = clawt_handoff_new("task-2", "chief", "worker", "yours");
+    clawt_handoff_set_owner(added, "chief");
+    g_assert_true(clawt_handoff_store_queue(fixture.store, added, &error));
+    read = clawt_handoff_store_get(fixture.store,
+                                   clawt_handoff_get_id(added));
+    g_assert_cmpstr(clawt_handoff_get_owner(read), ==, "chief");
 
     store_teardown(&fixture);
 }
@@ -603,6 +644,145 @@ test_a_handoff_runs_when_the_source_turn_settles(void)
 
     g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
     g_assert_cmpuint(clawt_task_get_owner_history(task)->len, ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
+/* The newest receipt of @task_id naming @to. */
+static ClawtHandoff *
+receipt_to(Fixture *fixture, const gchar *task_id, const gchar *to)
+{
+    g_autoptr(GPtrArray) history =
+        clawt_handoff_store_for_task(fixture->daemon->handoffs, task_id);
+    guint i;
+
+    for (i = 0; i < history->len; i++)
+        if (g_strcmp0(clawt_handoff_get_to_agent(
+                          g_ptr_array_index(history, i)), to) == 0)
+            return clawt_handoff_copy(g_ptr_array_index(history, i));
+
+    return NULL;
+}
+
+static guint
+told(Fixture *fixture, const gchar *agent_id)
+{
+    g_autoptr(GPtrArray) items = clawt_mailbox_list(
+        clawt_agent_get_mailbox(clawt_agent_manager_get(
+            clawt_daemon_get_agents(fixture->daemon), agent_id)), NULL);
+
+    return items->len;
+}
+
+#define FOUR_AGENTS \
+    TWO_AGENTS \
+    "  - id: beta\n" \
+    "  - id: gamma\n"
+
+/*
+ * A change of mind in one turn hands the task over once (VENTURE #1001):
+ * only the last agent named is told it is theirs, and the one before has
+ * a receipt saying why it is not.
+ */
+static void
+test_a_change_of_mind_tells_one_agent(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTask *task;
+    g_autofree gchar *task_id = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *answer = NULL;
+    g_autoptr(ClawtHandoff) dropped = NULL;
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture, FOUR_AGENTS
+                  "orchestration:\n  handoff_max_per_turn: 1\n");
+    task = make_task(&fixture, "chief", "chief");
+    task_id = g_strdup(clawt_task_get_id(task));
+    first = handoff_json(task_id, "beta");
+    second = handoff_json(task_id, "gamma");
+
+    mark_busy(&fixture, "chief", TRUE);
+    answer = call_tool(&fixture, "chief", "clawtilla_handoff", first,
+                       &is_error);
+    g_assert_false(is_error);
+    g_free(answer);
+
+    /* At a limit of one: the replaced one no longer counts. */
+    answer = call_tool(&fixture, "chief", "clawtilla_handoff", second,
+                       &is_error);
+    g_assert_false(is_error);
+
+    mark_busy(&fixture, "chief", FALSE);
+    clawt_daemon_turn_settle(fixture.daemon, "chief");
+
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "gamma");
+    g_assert_cmpuint(told(&fixture, "beta"), ==, 0);
+    g_assert_cmpuint(told(&fixture, "gamma"), ==, 1);
+
+    dropped = receipt_to(&fixture, task_id, "beta");
+    g_assert_nonnull(dropped);
+    g_assert_cmpint(clawt_handoff_get_state(dropped), ==,
+                    CLAWT_HANDOFF_DROPPED);
+    g_assert_nonnull(strstr(clawt_handoff_get_verdict(dropped), "gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The delegator and the assignee both hand one task over: the first to
+ * run moves it, and the second is dropped rather than taking it from
+ * whoever was just told it is theirs.
+ */
+static void
+test_two_givers_move_a_task_once(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTask *task;
+    g_autofree gchar *task_id = NULL;
+    g_autofree gchar *by_worker = NULL;
+    g_autofree gchar *by_chief = NULL;
+    g_autofree gchar *answer = NULL;
+    g_autoptr(ClawtHandoff) dropped = NULL;
+    gboolean is_error = TRUE;
+
+    /* The worker leads a team, so it may assign to beta. */
+    fixture_setup(&fixture,
+                  "teams:\n  - id: build\n"
+                  "agents:\n"
+                  "  - id: chief\n    chief_of_staff: true\n"
+                  "  - id: worker\n    team: build\n    team_role: lead\n"
+                  "  - id: beta\n    team: build\n"
+                  "  - id: gamma\n");
+    task = make_task(&fixture, "chief", "worker");
+    task_id = g_strdup(clawt_task_get_id(task));
+    by_worker = handoff_json(task_id, "beta");
+    by_chief = handoff_json(task_id, "gamma");
+
+    mark_busy(&fixture, "chief", TRUE);
+    mark_busy(&fixture, "worker", TRUE);
+    answer = call_tool(&fixture, "worker", "clawtilla_handoff", by_worker,
+                       &is_error);
+    g_assert_false(is_error);
+    g_free(answer);
+    answer = call_tool(&fixture, "chief", "clawtilla_handoff", by_chief,
+                       &is_error);
+    g_assert_false(is_error);
+
+    mark_busy(&fixture, "worker", FALSE);
+    clawt_daemon_turn_settle(fixture.daemon, "worker");
+    mark_busy(&fixture, "chief", FALSE);
+    clawt_daemon_turn_settle(fixture.daemon, "chief");
+
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "beta");
+    g_assert_cmpuint(told(&fixture, "beta"), ==, 1);
+    g_assert_cmpuint(told(&fixture, "gamma"), ==, 0);
+
+    dropped = receipt_to(&fixture, task_id, "gamma");
+    g_assert_nonnull(dropped);
+    g_assert_cmpint(clawt_handoff_get_state(dropped), ==,
+                    CLAWT_HANDOFF_DROPPED);
 
     fixture_teardown(&fixture);
 }
@@ -1204,6 +1384,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/handoff/store/round-trip",
                     test_a_queued_handoff_round_trips);
+    g_test_add_func("/handoff/store/an-older-store-gains-the-owner",
+                    test_an_older_store_gains_the_owner);
     g_test_add_func("/handoff/store/count-is-per-agent",
                     test_the_queue_count_is_per_agent);
     g_test_add_func("/handoff/store/settling-keeps-the-receipt",
@@ -1226,6 +1408,10 @@ main(int argc, char *argv[])
 
     g_test_add_func("/handoff/runs-at-settle",
                     test_a_handoff_runs_when_the_source_turn_settles);
+    g_test_add_func("/handoff/daemon/a-change-of-mind-tells-one-agent",
+                    test_a_change_of_mind_tells_one_agent);
+    g_test_add_func("/handoff/daemon/two-givers-move-a-task-once",
+                    test_two_givers_move_a_task_once);
 	g_test_add_func("/handoff/a-forged-line-in-a-handoff-reason-is-escaped",
 		test_a_forged_line_in_a_handoff_reason_is_escaped);
     g_test_add_func("/handoff/carries-the-whole-assignment",

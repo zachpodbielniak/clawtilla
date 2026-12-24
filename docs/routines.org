@@ -1144,7 +1144,12 @@ right now.  A routine added while the daemon is already running never
 passes through it; its first missed run is the ordinary kind.
 
 A routine that has *never* run has not missed anything, so adding one at
-four in the afternoon does not immediately fire its 09:00 slot.
+four in the afternoon does not immediately fire its 09:00 slot.  Nor
+does moving one: a schedule counts from when the routine came to be on
+it, so a daily routine moved at 16:00 from 18:00 to 09:00 next runs
+tomorrow.  A routine's *first* time is kept the same way as any other --
+if it passed while the daemon was busy, the next tick runs it, and if the
+daemon was down it is missed, or caught up (VENTURE #1002).
 
 With =catch_up= off, a missed run still advances the last-run time.  The
 "missed" note is shown once and then cleared, which is why =routine
@@ -1505,7 +1510,9 @@ every missed-run sweep.  Beside them it keeps what the start-failure
 guard needs (see [[#max-start-failures][When the computer will not
 start]]): the count, the error that turned the routine off, when the
 routine was last edited, and a fingerprint of its fields to notice the
-next edit by -- written atomically at 0600, since a run's task
+next edit by.  ~schedule~ and ~schedule_since~ are the cron it is on and
+since when, which is what stops a moved schedule running for a time
+before the move -- written atomically at 0600, since a run's task
 id is a handle onto somebody's work.
 
 Since 0.78.0 it also keeps each routine's *history*: one line per

@@ -271,6 +271,27 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
         return TRUE;
     }
 
+    /*
+     * Still with whoever had it when this was asked for.  The delegator
+     * and the assignee may each give one task away in turns that overlap,
+     * and both used to run: two agents were told "it is yours now" and
+     * worked in the same checkout (VENTURE #1001).  The first to run
+     * moves it; the other is told where it went.
+     */
+    if (clawt_handoff_get_owner(handoff) != NULL &&
+        g_strcmp0(clawt_handoff_get_owner(handoff),
+                  clawt_task_get_assignee(task)) != 0) {
+        g_autofree gchar *verdict = g_strdup_printf(
+            "Handing task %s to %s was dropped: it was %s's when that was "
+            "asked for and is %s's now, so it had already moved.",
+            task_id, to, clawt_handoff_get_owner(handoff),
+            clawt_task_get_assignee(task) != NULL
+                ? clawt_task_get_assignee(task) : "nobody");
+
+        settle(self, handoff, CLAWT_HANDOFF_DROPPED, verdict);
+        return TRUE;
+    }
+
     taker = (self->agents != NULL)
         ? clawt_agent_manager_get(self->agents, to) : NULL;
 
@@ -533,6 +554,26 @@ clawt_daemon_handoff_drop_queued(ClawtDaemon *self,
 
 /* ── The hook the tool calls ─────────────────────────────────────── */
 
+/* What @from already has queued for @task_id: a change of mind replaces it. */
+static GPtrArray *
+queued_for_task(ClawtDaemon *self, const gchar *from, const gchar *task_id)
+{
+    g_autoptr(GPtrArray) queued =
+        clawt_handoff_store_queued_from(self->handoffs, from);
+    GPtrArray *same = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_handoff_free);
+    guint i;
+
+    for (i = 0; from != NULL && i < queued->len; i++) {
+        ClawtHandoff *handoff = g_ptr_array_index(queued, i);
+
+        if (g_strcmp0(clawt_handoff_get_task_id(handoff), task_id) == 0)
+            g_ptr_array_add(same, clawt_handoff_copy(handoff));
+    }
+
+    return same;
+}
+
 /*
  * Queues one handoff on behalf of the agent that asked for it.
  *
@@ -553,9 +594,12 @@ queue_handoff_for_tools(const gchar  *from_agent,
 {
     ClawtDaemon *self = user_data;
     g_autoptr(ClawtHandoff) handoff = NULL;
+    g_autoptr(GPtrArray) replaced = NULL;
     ClawtAgent *giver;
+    ClawtTask *task;
     guint already;
     gint64 limit;
+    guint i;
 
     if (self->handoffs == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
@@ -564,7 +608,14 @@ queue_handoff_for_tools(const gchar  *from_agent,
         return FALSE;
     }
 
+    /*
+     * One queued handoff of a task per giver.  Naming beta and then gamma
+     * in one turn is a change of mind, not two owners: the later one is
+     * what the agent meant, and the earlier is settled as dropped below.
+     */
+    replaced = queued_for_task(self, from_agent, task_id);
     already = clawt_handoff_store_count_queued(self->handoffs, from_agent);
+    already -= MIN(already, replaced->len);
     limit = (self->config != NULL)
         ? clawt_config_get_int(self->config,
                                "orchestration.handoff_max_per_turn")
@@ -596,8 +647,24 @@ queue_handoff_for_tools(const gchar  *from_agent,
                             (giver != NULL)
                                 ? clawt_agent_get_hop_depth(giver) + 1 : 1);
 
+    task = (self->tasks != NULL)
+        ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+    if (task != NULL)
+        clawt_handoff_set_owner(handoff, clawt_task_get_assignee(task));
+
     if (!clawt_handoff_store_queue(self->handoffs, handoff, error))
         return FALSE;
+
+    for (i = 0; i < replaced->len; i++) {
+        ClawtHandoff *old = g_ptr_array_index(replaced, i);
+        g_autofree gchar *verdict = g_strdup_printf(
+            "Handing task %s to %s was dropped: %s named %s for it instead "
+            "before it had run.", task_id, clawt_handoff_get_to_agent(old),
+            from_agent, to_agent);
+
+        settle(self, old, CLAWT_HANDOFF_DROPPED, verdict);
+    }
 
     publish_handoff(self, "handoff.queued", handoff);
 

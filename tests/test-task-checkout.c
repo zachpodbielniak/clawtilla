@@ -913,10 +913,29 @@ test_clean_and_release_clone(void)
 	clawt_test_remove_tree(root);
 }
 
+/* What removing @dest would lose, or NULL; asserts it could be told. */
+static gchar *
+unkept_in(
+	const gchar       *repo,
+	const gchar       *dest,
+	const gchar       *branch,
+	ClawtCheckoutMode  mode
+){
+	g_autoptr(GError) error = NULL;
+	gchar *what = NULL;
+
+	g_assert_true(clawt_task_checkout_find_unkept(repo, dest, branch, mode,
+	                                              &what, &error));
+	g_assert_no_error(error);
+
+	return what;
+}
+
 /* A commit made in a submodule and on no remote keeps that submodule. */
 static void
 test_release_keeps_local_commits(void)
 {
+	g_autofree gchar *what = NULL;
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *repo = NULL;
 	g_autofree gchar *dest = NULL;
@@ -938,6 +957,28 @@ test_release_keeps_local_commits(void)
 	g_assert_no_error(error);
 
 	inner = g_build_filename(dest, "deps", "sub", NULL);
+
+	/*
+	 * On a branch of its own, the submodule back at the commit the
+	 * checkout names: clean, its HEAD on a remote, and the branch goes
+	 * with the modules directory all the same (VENTURE #998).
+	 */
+	git_in(inner, "checkout -q -b own");
+	git_in(inner, "commit -q --allow-empty -m own");
+	git_in(inner, "checkout -q --detach HEAD~1");
+	g_assert_false(clawt_task_checkout_is_dirty(dest));
+	what = unkept_in(repo, dest, "clawtilla/01lc", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, "submodule deps/sub");
+	g_assert_true(clawt_task_checkout_release_submodules(dest, NULL,
+	                                                     &released, &kept,
+	                                                     &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(released, ==, 0);
+	g_assert_cmpuint(kept, ==, 1);
+	git_in(inner, "branch -q -D own");
+	released = 9;
+	kept = 0;
+
 	write_in(inner, "f", "local\n");
 	git_in(inner, "commit -q -am local");
 	git_in(dest, "commit -q -am bump");
@@ -1222,6 +1263,278 @@ test_sync_untracked(void)
 	clawt_test_remove_tree(root);
 }
 
+/*
+ * VENTURE #998: only the task's branch is fetched back, so a commit on
+ * another branch, a stash or a tag in a clone, or on a detached HEAD in
+ * either shape, is named before a removal takes it -- and what the
+ * repository or the task's branch already holds is not.
+ */
+static void
+test_unkept_commits(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *tree = NULL;
+	g_autofree gchar *readme = NULL;
+	g_autofree gchar *what = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-unkept-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	git_in(repo, "tag v1");
+	dest = g_build_filename(root, "ws", "tasks", "01un", NULL);
+	readme = g_build_filename(dest, "README", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01un",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	/* Fresh, and with work on its own branch: nothing would be lost. */
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, NULL);
+	g_assert_true(g_file_set_contents(readme, "mine\n", -1, NULL));
+	git_in(dest, "commit -q -am mine");
+	git_in(dest, "branch merged");
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, NULL);
+
+	/* A commit on a branch of the agent's own, the tree clean. */
+	git_in(dest, "checkout -q -b fix/parser");
+	g_assert_true(g_file_set_contents(readme, "parser\n", -1, NULL));
+	git_in(dest, "commit -q -am parser");
+	g_assert_false(clawt_task_checkout_is_dirty(dest));
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, "branch fix/parser");
+	g_clear_pointer(&what, g_free);
+
+	/* Pushed to the repository itself: held there now. */
+	git_in(dest, "push -q origin fix/parser");
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, NULL);
+
+	/* A stash is a commit nobody else has. */
+	g_assert_true(g_file_set_contents(readme, "stashed\n", -1, NULL));
+	git_in(dest, "stash -q");
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, "a stash");
+	g_clear_pointer(&what, g_free);
+	git_in(dest, "stash drop -q");
+
+	/* A detached HEAD. */
+	git_in(dest, "checkout -q --detach");
+	git_in(dest, "commit -q --allow-empty -m loose");
+	what = unkept_in(repo, dest, "clawtilla/01un", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, "a detached HEAD");
+	g_clear_pointer(&what, g_free);
+
+	/* A worktree's branches are the repository's; a detached HEAD is not. */
+	tree = g_build_filename(root, "ws", "tasks", "02un", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, tree,
+	                                         "clawtilla/02un",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+	git_in(tree, "checkout -q -b other");
+	git_in(tree, "commit -q --allow-empty -m other");
+	what = unkept_in(repo, tree, "clawtilla/02un",
+	                 CLAWT_CHECKOUT_WORKTREE);
+	g_assert_cmpstr(what, ==, NULL);
+	git_in(tree, "checkout -q --detach");
+	git_in(tree, "commit -q --allow-empty -m loose");
+	what = unkept_in(repo, tree, "clawtilla/02un",
+	                 CLAWT_CHECKOUT_WORKTREE);
+	g_assert_cmpstr(what, ==, "a detached HEAD");
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * VENTURE #1002: fetching the branch back replaces the repository's copy
+ * of it, so a commit the operator made there refuses the removal; a
+ * commit the agent itself rewrote does not.
+ */
+static void
+test_remove_keeps_operator_commits(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *tasks = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *head = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-theirs-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	tasks = g_build_filename(root, "ws", "tasks", NULL);
+	dest = g_build_filename(tasks, "01th", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01th",
+	                                         CLAWT_CHECKOUT_CLONE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+	git_in(dest, "commit -q --allow-empty -m first-try");
+	git_in(dest, "push -q origin clawtilla/01th");
+	git_in(dest, "commit -q --amend --allow-empty -m second-try");
+
+	/* The operator commits on the branch in their own repository. */
+	git_in(repo, "checkout -q clawtilla/01th");
+	git_in(repo, "commit -q --allow-empty -m by-the-operator");
+	git_in(repo, "checkout -q main");
+	g_assert_false(clawt_task_checkout_remove(repo, tasks, dest,
+	                                          "clawtilla/01th",
+	                                          CLAWT_CHECKOUT_CLONE, &error));
+	g_test_message("%s", error->message);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+	g_assert_nonnull(strstr(error->message, "clawtilla/01th"));
+	g_clear_error(&error);
+	g_assert_true(g_file_test(dest, G_FILE_TEST_IS_DIR));
+	file = g_build_filename(repo, ".git", "logs", "refs", "heads",
+	                        "clawtilla", "01th", NULL);
+	g_assert_true(g_file_get_contents(file, &head, NULL, NULL));
+	g_assert_true(g_str_has_suffix(head, "by-the-operator\n"));
+
+	/* Back at what the agent pushed and then amended: its own to replace. */
+	git_in(repo, "branch -q -f clawtilla/01th clawtilla/01th~1");
+	g_assert_true(clawt_task_checkout_remove(repo, tasks, dest,
+	                                         "clawtilla/01th",
+	                                         CLAWT_CHECKOUT_CLONE, &error));
+	g_assert_no_error(error);
+	g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));
+
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * VENTURE #1001: a file that is not UTF-8 still gives a diff a client can
+ * parse, whichever door it comes through.
+ */
+static void
+test_diff_is_valid_utf8(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *readme = NULL;
+	g_autofree gchar *sync = NULL;
+	g_autoptr(GString) wide = g_string_new(NULL);
+	g_autoptr(GError) error = NULL;
+	DiffWait wait = { 0 };
+	guint i;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-latin-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	dest = g_build_filename(root, "ws", "tasks", "01la", NULL);
+	readme = g_build_filename(dest, "README", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01la",
+	                                         CLAWT_CHECKOUT_CLONE, &base,
+	                                         &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_set_contents(readme, "caf\xe9 au lait\n", -1,
+	                                  NULL));
+
+	diff_of(dest, base, NULL, 1 << 20, &wait);
+	g_assert_true(g_utf8_validate(wait.diff, -1, NULL));
+	g_assert_nonnull(strstr(wait.diff, " au lait"));
+	diff_wait_clear(&wait);
+	sync = clawt_task_checkout_diff_sync(dest, base, 1 << 20, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_utf8_validate(sync, -1, NULL));
+
+	/* One line past the limit is not cut inside a character. */
+	for (i = 0; i < 2000; i++)
+		g_string_append(wide, "\xe2\x82\xac");
+	g_assert_true(g_file_set_contents(readme, wide->str, -1, NULL));
+	for (i = 1024; i < 1027; i++) {
+		diff_of(dest, base, NULL, i, &wait);
+		g_assert_true(wait.truncated);
+		g_assert_true(g_utf8_validate(wait.diff, -1, NULL));
+		diff_wait_clear(&wait);
+	}
+
+	clawt_test_remove_tree(root);
+}
+
+static gboolean
+on_diff_hung(
+	gpointer user_data
+){
+	(void)user_data;
+	g_error("the diff never came: git is stuck on a full stderr");
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * VENTURE #1002: git warns about line endings once per file, and past
+ * 64 KiB nobody read stderr any more, so git stopped and so did we.
+ */
+static void
+test_diff_noisy_stderr(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *attributes = NULL;
+	g_autoptr(GError) error = NULL;
+	DiffWait wait = { 0 };
+	guint watchdog;
+	guint i;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-noisy-XXXXXX", NULL);
+	repo = scratch_repository(root);
+	attributes = g_build_filename(repo, ".gitattributes", NULL);
+	g_assert_true(g_file_set_contents(attributes, "*.txt text eol=crlf\n",
+	                                  -1, NULL));
+	for (i = 0; i < 2000; i++) {
+		g_autofree gchar *name = g_strdup_printf(
+			"a-file-with-a-rather-long-name-to-warn-about-%04u.txt", i);
+		g_autofree gchar *path = g_build_filename(repo, name, NULL);
+
+		g_assert_true(g_file_set_contents(path, "x\r\n", -1, NULL));
+	}
+	git_in(repo, "add .");
+	git_in(repo, "commit -q -m many");
+
+	dest = g_build_filename(root, "ws", "tasks", "01no", NULL);
+	g_assert_true(clawt_task_checkout_create(repo, NULL, dest,
+	                                         "clawtilla/01no",
+	                                         CLAWT_CHECKOUT_CLONE, &base,
+	                                         &error));
+	g_assert_no_error(error);
+	for (i = 0; i < 2000; i++) {
+		g_autofree gchar *name = g_strdup_printf(
+			"a-file-with-a-rather-long-name-to-warn-about-%04u.txt", i);
+		g_autofree gchar *path = g_build_filename(dest, name, NULL);
+
+		g_assert_true(g_file_set_contents(path, "y\n", -1, NULL));
+	}
+
+	watchdog = g_timeout_add_seconds(60, on_diff_hung, NULL);
+	diff_of(dest, base, NULL, 8 << 20, &wait);
+	g_source_remove(watchdog);
+	g_assert_nonnull(strstr(wait.diff, "-1999.txt"));
+	diff_wait_clear(&wait);
+
+	clawt_test_remove_tree(root);
+}
+
 int
 main(
 	int    argc,
@@ -1252,6 +1565,13 @@ main(
 	g_test_add_func("/task-checkout/worktree-guardrails",
 	                test_worktree_guardrails);
 	g_test_add_func("/task-checkout/tmp-age-out", test_tmp_age_out);
+	g_test_add_func("/task-checkout/unkept-commits", test_unkept_commits);
+	g_test_add_func("/task-checkout/remove-keeps-operator-commits",
+	                test_remove_keeps_operator_commits);
+	g_test_add_func("/task-checkout/diff-is-valid-utf8",
+	                test_diff_is_valid_utf8);
+	g_test_add_func("/task-checkout/diff-noisy-stderr",
+	                test_diff_noisy_stderr);
 
 	return g_test_run();
 }

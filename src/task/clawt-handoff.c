@@ -20,6 +20,7 @@ struct _ClawtHandoff {
     gchar *reason;
     gchar *room;
     gchar *verdict;
+    gchar *owner;
 
     ClawtHandoffState state;
     guint             attempts;
@@ -88,6 +89,7 @@ clawt_handoff_copy(ClawtHandoff *self)
     copy->reason = g_strdup(self->reason);
     copy->room = g_strdup(self->room);
     copy->verdict = g_strdup(self->verdict);
+    copy->owner = g_strdup(self->owner);
     copy->state = self->state;
     copy->attempts = self->attempts;
     copy->depth = self->depth;
@@ -113,6 +115,7 @@ clawt_handoff_free(ClawtHandoff *self)
     g_free(self->reason);
     g_free(self->room);
     g_free(self->verdict);
+    g_free(self->owner);
     g_free(self);
 }
 
@@ -131,6 +134,7 @@ GETTER(to_agent, to_agent)
 GETTER(reason, reason)
 GETTER(room, room)
 GETTER(verdict, verdict)
+GETTER(owner, owner)
 
 #undef GETTER
 
@@ -148,6 +152,7 @@ SETTER(id, id)
 SETTER(reason, reason)
 SETTER(room, room)
 SETTER(verdict, verdict)
+SETTER(owner, owner)
 
 #undef SETTER
 

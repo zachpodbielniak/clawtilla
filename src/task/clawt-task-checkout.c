@@ -646,6 +646,8 @@ read_git(
 	                   error);
 }
 
+static GPtrArray *populated_submodules(const gchar *directory, GError **error);
+static gboolean submodule_is_elsewhere(const gchar *path);
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
 static gchar *unquote_git_path(const gchar *text);
 
@@ -775,22 +777,31 @@ run_git_stream(
 				g_byte_array_append(all, buf, (guint)take);
 		}
 
-		if (err_bytes->len < 65536) {
-			gssize e = read_ready(stderr_pipe, buf,
-			                      MIN(sizeof buf,
-			                          (gsize)(65536 - err_bytes->len)),
-			                      &err_done, NULL);
+		/*
+		 * Always read, and kept only up to 64 KiB: git warns once per
+		 * file about line endings, and a stderr nobody reads any more
+		 * fills its pipe, which stops git -- and this wait -- for ever
+		 * (VENTURE #1002).
+		 */
+		if (!err_done) {
+			gssize e = read_ready(stderr_pipe, buf, sizeof buf, &err_done,
+			                      NULL);
 
-			if (e > 0)
-				g_byte_array_append(err_bytes, buf, (guint)e);
+			if (e < 0)
+				err_done = TRUE;
+			else if (e > 0 && err_bytes->len < 65536)
+				g_byte_array_append(err_bytes, buf,
+					(guint)MIN((gsize)e,
+					           (gsize)(65536 - err_bytes->len)));
 		}
 
 		if (hit_hard || out_done)
 			break;
 
+		/* A closed stderr is always ready: polling it would spin. */
 		fds[0].fd = out_fd;
 		fds[0].events = POLLIN;
-		fds[1].fd = err_fd;
+		fds[1].fd = err_done ? -1 : err_fd;
 		fds[1].events = POLLIN;
 		ready = poll(fds, 2, 1000);
 		(void)ready;
@@ -813,9 +824,17 @@ run_git_stream(
 		return FALSE;
 	}
 
-	g_byte_array_append(all, (const guint8 *)"", 1);
-	text = (gchar *)all->data;
-	length = all->len - 1;
+	/*
+	 * A diff is the bytes of somebody's files, in whatever encoding they
+	 * are, and every reader puts it in a JSON frame or a message: one
+	 * Latin-1 line made the whole reply one no client could parse
+	 * (VENTURE #1001).  Made valid here, where the bytes come in, not at
+	 * each reader.
+	 */
+	text = (all->len > 0)
+		? g_utf8_make_valid((const gchar *)all->data, (gssize)all->len)
+		: g_strdup("");
+	length = strlen(text);
 
 	if (length > keep_bytes || hit_hard) {
 		if (out_full != NULL)
@@ -824,9 +843,7 @@ run_git_stream(
 		if (out_truncated != NULL)
 			*out_truncated = TRUE;
 
-		text = cap_diff_text(g_strdup(text), keep_bytes, NULL);
-	} else {
-		text = g_strdup(text);
+		text = cap_diff_text(text, keep_bytes, NULL);
 	}
 
 	if (out_kept != NULL)
@@ -1228,6 +1245,205 @@ checkout_is_linked_worktree(
 	return linked;
 }
 
+/*
+ * Whether @repository's copy of @branch, if it has one, is a commit the
+ * clone's branch has or once had: behind it, or a tip it amended or
+ * rebased away (its reflog).  Anything else was made in the repository.
+ */
+static gboolean
+clone_had_branch_tip(
+	const gchar  *repository,
+	const gchar  *destination,
+	const gchar  *branch,
+	GError      **error
+){
+	g_autofree gchar *ref = g_strconcat("refs/heads/", branch, NULL);
+	g_autofree gchar *tip = resolve_commit(repository, ref, NULL);
+	const gchar *behind[] = { "merge-base", "--is-ancestor", tip, ref,
+	                          NULL };
+	const gchar *once[] = { "reflog", "show", "--format=%H", ref, NULL };
+	g_autofree gchar *listed = NULL;
+
+	if (tip == NULL)
+		return TRUE;
+
+	if (read_git(destination, behind, NULL, NULL))
+		return TRUE;
+
+	if (read_git(destination, once, &listed, NULL) && listed != NULL &&
+	    strstr(listed, tip) != NULL)
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+	            "branch %s in %s has commits the checkout does not, and "
+	            "removing the checkout would put the checkout's copy in "
+	            "their place; move them to another branch there first",
+	            branch, repository);
+	return FALSE;
+}
+
+/* Every object name one of @repository's refs points at. */
+static GHashTable *
+ref_objects(
+	const gchar *repository
+){
+	const gchar *args[] = { "for-each-ref", "--format=%(objectname)", NULL };
+	GHashTable *objects = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                            g_free, NULL);
+	g_autofree gchar *out = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint i;
+
+	if (!run_git(repository, args, &out, NULL) || out == NULL)
+		return objects;
+
+	lines = g_strsplit(out, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++)
+		if (*lines[i] != '\0')
+			g_hash_table_add(objects, g_strdup(lines[i]));
+
+	return objects;
+}
+
+/* Refs asked about one git at a time; more than this is not guessed at. */
+#define UNKEPT_REFS_MAX (64)
+
+gboolean
+clawt_task_checkout_find_unkept(
+	const gchar        *repository,
+	const gchar        *destination,
+	const gchar        *branch,
+	ClawtCheckoutMode   mode,
+	gchar             **out_what,
+	GError            **error
+){
+	g_autofree gchar *ref = NULL;
+	const gchar *refs[] = { "for-each-ref",
+	                        "--format=%(objectname) %(refname)",
+	                        "refs/heads", "refs/tags", "refs/stash", NULL };
+	const gchar *head[] = { "rev-parse", "--verify", "--quiet",
+	                        "HEAD^{commit}", NULL };
+	g_autofree gchar *at = NULL;
+	g_autoptr(GString) tips = g_string_new(NULL);
+	g_autoptr(GHashTable) kept = NULL;
+	g_autoptr(GPtrArray) lost = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) submodules = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint asked = 0;
+	guint i;
+
+	g_return_val_if_fail(repository != NULL, FALSE);
+	g_return_val_if_fail(destination != NULL, FALSE);
+	g_return_val_if_fail(branch != NULL, FALSE);
+	g_return_val_if_fail(out_what != NULL, FALSE);
+
+	*out_what = NULL;
+	ref = g_strconcat("refs/heads/", branch, NULL);
+
+	/*
+	 * A clone is a repository of its own: every branch, tag and stash in
+	 * it goes with it.  A worktree's are the operator's repository's
+	 * already, and only a detached HEAD is its own.
+	 */
+	if (mode == CLAWT_CHECKOUT_CLONE) {
+		g_autofree gchar *listed = NULL;
+
+		if (!read_git(destination, refs, &listed, error))
+			return FALSE;
+		g_string_append(tips, listed);
+	}
+
+	/* No HEAD commit is a checkout with nothing committed: nothing lost. */
+	if (read_git(destination, head, &at, NULL) && at != NULL)
+		g_string_append_printf(tips, "%s HEAD\n", g_strstrip(at));
+
+	kept = ref_objects(repository);
+	lines = g_strsplit(tips->str, "\n", -1);
+
+	for (i = 0; lines[i] != NULL && lost->len < 3; i++) {
+		gchar *name = strchr(lines[i], ' ');
+		const gchar *sha = lines[i];
+		const gchar *there[] = { "for-each-ref", "--count=1", "--contains",
+		                         NULL, NULL };
+		const gchar *here[] = { "for-each-ref", "--count=1", "--contains",
+		                        NULL, ref, "refs/remotes", NULL };
+		g_autofree gchar *found = NULL;
+		g_autofree gchar *also = NULL;
+
+		if (name == NULL)
+			continue;
+		*name++ = '\0';
+
+		/* The task's own branch is what a removal fetches back. */
+		if (strcmp(name, ref) == 0) {
+			g_hash_table_add(kept, g_strdup(sha));
+			continue;
+		}
+
+		if (g_hash_table_contains(kept, sha))
+			continue;
+
+		if (++asked > UNKEPT_REFS_MAX) {
+			g_ptr_array_add(lost, g_strdup("more branches and tags than "
+			                               "can be checked"));
+			break;
+		}
+
+		/* On the task's branch, or on a remote the clone knows. */
+		here[3] = sha;
+		if (mode == CLAWT_CHECKOUT_CLONE &&
+		    read_git(destination, here, &found, NULL) && found != NULL &&
+		    *g_strstrip(found) != '\0')
+			continue;
+
+		/* On any ref of the operator's repository. */
+		there[3] = sha;
+		if (run_git(repository, there, &also, NULL) && also != NULL &&
+		    *g_strstrip(also) != '\0')
+			continue;
+
+		if (strcmp(name, "HEAD") == 0)
+			g_ptr_array_add(lost, g_strdup("a detached HEAD"));
+		else if (strcmp(name, "refs/stash") == 0)
+			g_ptr_array_add(lost, g_strdup("a stash"));
+		else if (g_str_has_prefix(name, "refs/heads/"))
+			g_ptr_array_add(lost, g_strdup_printf("branch %s",
+				name + strlen("refs/heads/")));
+		else
+			g_ptr_array_add(lost, g_strdup_printf("tag %s",
+				g_str_has_prefix(name, "refs/tags/")
+					? name + strlen("refs/tags/") : name));
+
+		/* HEAD on a branch already named is that branch. */
+		g_hash_table_add(kept, g_strdup(sha));
+	}
+
+	/* A submodule's git directory goes with the checkout in either shape. */
+	submodules = populated_submodules(destination, error);
+	if (submodules == NULL)
+		return FALSE;
+
+	for (i = 0; i < submodules->len && lost->len < 3; i++) {
+		const gchar *relative = g_ptr_array_index(submodules, i);
+		g_autofree gchar *path = g_build_filename(destination, relative,
+		                                          NULL);
+
+		if (!submodule_is_elsewhere(path))
+			g_ptr_array_add(lost, g_strdup_printf("submodule %s",
+			                                      relative));
+	}
+
+	if (lost->len > 0) {
+		g_autofree gchar *raw = NULL;
+
+		g_ptr_array_add(lost, NULL);
+		raw = g_strjoinv(", ", (gchar **)lost->pdata);
+		*out_what = g_utf8_make_valid(raw, -1);
+	}
+
+	return TRUE;
+}
+
 gboolean
 clawt_task_checkout_remove(
 	const gchar        *repository,
@@ -1285,14 +1501,23 @@ clawt_task_checkout_remove(
 
 	/*
 	 * A clone's commits live only in the clone until they are fetched
-	 * back.  `+` because the branch belongs to this task alone and the
-	 * clone's copy is the newer one; refused outright if it cannot be
-	 * fetched, since then the delete would be the only copy going.
+	 * back.  `+` because the clone may have rewritten what an earlier
+	 * fetch left there; refused outright if it cannot be fetched, since
+	 * then the delete would be the only copy going.
 	 */
 	{
 		g_autofree gchar *refspec = g_strdup_printf("+%s:%s", branch, branch);
 		const gchar *fetch[] = { "fetch", "--quiet", destination, refspec,
 		                         NULL };
+
+		/*
+		 * The branch is this task's, but the repository is the
+		 * operator's, and `+` would take a commit they made on it there
+		 * (VENTURE #1002).
+		 */
+		if (!clone_had_branch_tip(repository, destination, branch, error))
+			return FALSE;
+
 		if (!run_git(repository, fetch, NULL, error))
 			return FALSE;
 
@@ -1528,24 +1753,26 @@ absolute_git_dir(
 }
 
 /*
- * Whether the submodule checked out at @path has its HEAD on some
- * remote-tracking ref -- so the commit exists somewhere besides this
- * checkout.  A commit an agent made inside a submodule and nowhere else
- * lives only in the checkout's modules directory, and releasing it would
- * be the only copy going.
+ * Whether everything committed in the submodule checked out at @path --
+ * its HEAD, its branches, its stash -- is on some remote-tracking ref, so
+ * it exists somewhere besides this checkout.  A commit an agent made
+ * inside a submodule and nowhere else lives only in the checkout's
+ * modules directory, and releasing it would be the only copy going,
+ * whichever branch it is on (VENTURE #998).
  */
 static gboolean
-submodule_head_is_elsewhere(
+submodule_is_elsewhere(
 	const gchar *path
 ){
-	const gchar *args[] = { "for-each-ref", "--count=1", "--contains",
-	                        "HEAD", "refs/remotes", NULL };
+	const gchar *args[] = { "rev-list", "--max-count=1", "HEAD",
+	                        "--branches", "--glob=refs/stash", "--not",
+	                        "--remotes", NULL };
 	g_autofree gchar *out = NULL;
 
-	if (!read_git(path, args, &out, NULL))
+	if (!read_git(path, args, &out, NULL) || out == NULL)
 		return FALSE;
 
-	return *g_strstrip(out) != '\0';
+	return *g_strstrip(out) == '\0';
 }
 
 gboolean
@@ -1614,7 +1841,7 @@ clawt_task_checkout_release_submodules(
 		g_autofree gchar *its_git = NULL;
 		g_autoptr(GError) local = NULL;
 
-		if (!submodule_head_is_elsewhere(path)) {
+		if (!submodule_is_elsewhere(path)) {
 			g_message("checkout %s: kept submodule %s, whose commit is on "
 			          "no remote it knows", top, relative);
 			kept++;
@@ -1780,6 +2007,7 @@ diff_in_thread(
 	const gchar *new_args[] = { "ls-files", "--others", "--exclude-standard",
 	                            NULL };
 	g_autofree gchar *untracked = NULL;
+	g_autofree gchar *stat = NULL;
 	GError *error = NULL;
 
 	(void)source;
@@ -1815,12 +2043,14 @@ diff_in_thread(
 		return;
 	}
 
-	read_git(job->destination, stat_args, &result->diffstat, NULL);
+	if (read_git(job->destination, stat_args, &stat, NULL) && stat != NULL)
+		result->diffstat = g_utf8_make_valid(stat, -1);
 
 	/* Untracked files exist only in a working checkout, not on a branch. */
 	if (job->head == NULL &&
 	    read_git(job->destination, new_args, &untracked, NULL)) {
-		g_auto(GStrv) lines = g_strsplit(g_strstrip(untracked), "\n", -1);
+		g_autofree gchar *valid = g_utf8_make_valid(g_strstrip(untracked), -1);
+		g_auto(GStrv) lines = g_strsplit(valid, "\n", -1);
 		g_autoptr(GStrvBuilder) names = g_strv_builder_new();
 		guint i;
 
@@ -1982,10 +2212,11 @@ cap_diff_text(
 
 	cut = g_strrstr_len(text, (gssize)max_bytes, "\n");
 
+	/* A line longer than that is cut between characters, not in one. */
 	if (cut != NULL)
 		cut[1] = '\0';
 	else
-		text[max_bytes] = '\0';
+		*g_utf8_find_prev_char(text, text + max_bytes + 1) = '\0';
 
 	if (out_truncated != NULL)
 		*out_truncated = TRUE;
@@ -2018,7 +2249,7 @@ untracked_lines(
 		g_string_append_printf(block, "new, not yet added: %s\n", lines[i]);
 	}
 
-	return g_string_free(g_steal_pointer(&block), FALSE);
+	return g_utf8_make_valid(block->str, (gssize)block->len);
 }
 
 gchar *
@@ -2031,6 +2262,7 @@ clawt_task_checkout_diffstat_sync(
 		"diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv",
 		NULL, NULL
 	};
+	g_autofree gchar *raw = NULL;
 	gchar *out = NULL;
 
 	g_return_val_if_fail(destination != NULL, NULL);
@@ -2038,8 +2270,9 @@ clawt_task_checkout_diffstat_sync(
 
 	args[5] = base;
 
-	if (!read_git(destination, args, &out, error))
+	if (!read_git(destination, args, &raw, error))
 		return NULL;
+	out = g_utf8_make_valid(raw != NULL ? raw : "", -1);
 
 	{
 		g_autofree gchar *extra = untracked_lines(destination);

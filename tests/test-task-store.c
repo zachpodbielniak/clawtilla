@@ -5825,6 +5825,70 @@ test_checkout_remove_refuses_dirty(void)
 }
 
 /*
+ * VENTURE #998: a clean checkout whose work is on a branch of the
+ * agent's own is not lost to a removal, asked for or swept.
+ */
+static void
+test_checkout_with_unkept_commits_is_kept(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+	ClawtTask *task;
+	const gchar *why;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	repo = checkout_repository(fixture.dir);
+	id = finished_task_with_checkout(&fixture, repo, &path);
+	{
+		gchar *argv[] = { git, "-C", path, "-c", "user.name=t", "-c",
+		                  "user.email=t@example.org", "-c",
+		                  "commit.gpgsign=false", "commit", "-q",
+		                  "--allow-empty", "-m", "loose", NULL };
+		gchar *detach[] = { git, "-C", path, "checkout", "-q", "--detach",
+		                    NULL };
+		gint status = 0;
+
+		g_assert_true(g_spawn_sync(NULL, detach, NULL, G_SPAWN_DEFAULT,
+		                           NULL, NULL, NULL, NULL, &status, NULL));
+		g_assert_cmpint(status, ==, 0);
+		g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL,
+		                           NULL, NULL, NULL, &status, NULL));
+		g_assert_cmpint(status, ==, 0);
+	}
+
+	refused = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, NULL));
+	g_assert_true(clawt_ipc_frame_is_error(refused));
+	why = json_object_get_string_member(json_node_get_object(refused),
+	                                    "error");
+	g_assert_nonnull(strstr(why, "a detached HEAD"));
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	/* The sweep keeps it past its days. */
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	clawt_task_set_finished_at(task, 1);
+	clawt_task_manager_save(fixture.daemon->tasks, task, NULL);
+	sweep_and_wait(&fixture, g_get_real_time() / G_USEC_PER_SEC, NULL);
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	removed = ask(&fixture, "task.checkout_remove",
+		clawt_ipc_payload_new("task", id, "force", "true", NULL));
+	assert_checkout_removed(removed, path);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * A checkout the finish tidy or the sweep holds is not removed under it:
  * task.checkout_remove ran git in a directory one of them could be
  * deleting at the same moment (VENTURE #828).
@@ -7727,6 +7791,297 @@ test_a_project_refresh_lists_archives_off_the_main_loop(void)
 	daemon_teardown(&fixture);
 }
 
+/* The state of @id as the daemon has it. */
+static ClawtTaskState
+state_of(
+	DaemonFixture *fixture,
+	const gchar   *id
+){
+	ClawtTask *task = clawt_task_manager_get(fixture->daemon->tasks, id);
+
+	g_assert_nonnull(task);
+	return clawt_task_get_state(task);
+}
+
+/* Makes one task over IPC and returns its id. */
+static gchar *
+make_over_ipc(
+	DaemonFixture *fixture,
+	const gchar   *prompt,
+	const gchar   *project,
+	const gchar   *after
+){
+	g_autoptr(JsonNode) made = NULL;
+	JsonNode *payload = clawt_ipc_payload_new("prompt", prompt, "agent",
+	                                          "watcher", NULL);
+
+	if (project != NULL)
+		json_object_set_string_member(json_node_get_object(payload),
+		                              "project", project);
+	if (after != NULL)
+		json_object_set_string_member(json_node_get_object(payload),
+		                              "after", after);
+	made = ask(fixture, "task.create", payload);
+
+	g_assert_false(clawt_ipc_frame_is_error(made));
+	return g_strdup(json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+		                              "task"), "id"));
+}
+
+#define HARD_STOP_PROJECT \
+	"projects:\n" \
+	"  - id: site\n" \
+	"    monthly_budget_usd: 10\n" \
+	"    budget_hard_stop: true\n"
+
+/* Runs the loop until no project's month is being read. */
+static void
+wait_for_projects(
+	DaemonFixture *fixture
+){
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	while ((fixture->daemon->spend_prime_pending ||
+	        (fixture->daemon->project_spend_reading != NULL &&
+	         g_hash_table_size(fixture->daemon->project_spend_reading) > 0)) &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture->context, TRUE);
+	g_assert_false(fixture->daemon->spend_prime_pending);
+}
+
+/*
+ * VENTURE #998.  A restart asks every held task again before the
+ * projects' month can have been read, and "not read yet" was taken for a
+ * refusal: the task was failed and its held delivery deleted.  It stays
+ * held until the figure is in, and is handed over then if its blocker
+ * finished before the stop.
+ */
+static void
+test_a_restart_keeps_work_held_for_an_unread_budget(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	SlowScan scan;
+
+	daemon_setup_with(&fixture, HARD_STOP_PROJECT);
+	wait_for_projects(&fixture);
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	held = make_over_ipc(&fixture, "Deploy", "site", blocker);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	wait_for_projects(&fixture);
+
+	/*
+	 * Done, and not handed over yet: written behind the manager, as a
+	 * stop between the two would leave it.
+	 */
+	{
+		g_autoptr(ClawtTask) done = clawt_task_copy(
+			clawt_task_manager_get(fixture.daemon->tasks, blocker));
+
+		clawt_task_set_state(done, CLAWT_TASK_COMPLETED);
+		clawt_task_set_finished_at(done,
+			g_get_real_time() / G_USEC_PER_SEC);
+		g_assert_true(clawt_task_store_save(
+			clawt_task_manager_get_store(fixture.daemon->tasks), done,
+			NULL, NULL));
+	}
+	daemon_stop(&fixture);
+
+	slow_scan_install(&scan);
+	daemon_start(&fixture);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(state_of(&fixture, blocker), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, 0);
+
+	slow_scan_release(&scan);
+	wait_for_projects(&fixture);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(state_of(&fixture, held), !=, CLAWT_TASK_FAILED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, 1);
+
+	slow_scan_remove(&scan);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #998.  A blocker that failed more than a day ago leaves the
+ * live set, and an id nothing knew read as met: the waiting task was
+ * started on work that never succeeded, at a restart or after the hourly
+ * forgetting.
+ */
+static void
+test_an_old_failed_blocker_still_holds(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+
+	daemon_setup(&fixture);
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	held = make_over_ipc(&fixture, "Deploy", NULL, blocker);
+	clawt_task_manager_fail(fixture.daemon->tasks, blocker, "broke");
+	{
+		ClawtTask *task = clawt_task_manager_get(fixture.daemon->tasks,
+		                                         blocker);
+
+		clawt_task_set_finished_at(task, g_get_real_time() /
+		                           G_USEC_PER_SEC - 25 * 60 * 60);
+		clawt_task_manager_save(fixture.daemon->tasks, task, NULL);
+	}
+
+	clawt_task_manager_forget_finished(fixture.daemon->tasks,
+	                                   g_get_real_time() / G_USEC_PER_SEC -
+	                                   24 * 60 * 60);
+	clawt_daemon_tasks_release_ready(fixture.daemon, held);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #998.  Waiting for a task that failed long ago, read back from
+ * the store only because it was named, holds just the same once the
+ * hourly forgetting has emptied what was read back.
+ */
+static void
+test_a_blocker_read_back_still_holds(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	clawt_task_manager_fail(fixture.daemon->tasks, blocker, "broke");
+	task = clawt_task_manager_get(fixture.daemon->tasks, blocker);
+	clawt_task_set_finished_at(task, now - 25 * 60 * 60);
+	clawt_task_manager_save(fixture.daemon->tasks, task, NULL);
+	clawt_task_manager_forget_finished(fixture.daemon->tasks,
+	                                   now - 24 * 60 * 60);
+	g_assert_null(clawt_task_manager_get(fixture.daemon->tasks, blocker));
+
+	held = make_over_ipc(&fixture, "Deploy", NULL, blocker);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	clawt_task_manager_forget_finished(fixture.daemon->tasks,
+	                                   now - 24 * 60 * 60);
+	clawt_daemon_tasks_release_ready(fixture.daemon, held);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #1001.  A task waiting on the operator is not released by a
+ * blocker completing, so its project being out of money has nothing to
+ * refuse: it goes on waiting instead of being failed.
+ */
+static void
+test_a_task_waiting_on_somebody_is_not_failed_by_its_project(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+	daemon_setup_with(&fixture, HARD_STOP_PROJECT);
+	wait_for_projects(&fixture);
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	held = make_over_ipc(&fixture, "Deploy", "site", NULL);
+	wait_for_projects(&fixture);
+	clawt_task_manager_start(fixture.daemon->tasks, held);
+	g_assert_true(clawt_task_manager_wait_on(fixture.daemon->tasks, held,
+	                                         "operator", "which host?",
+	                                         NULL, 0, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_task_manager_link(fixture.daemon->tasks, held,
+	                                      blocker, &error));
+	g_assert_no_error(error);
+	clawt_daemon_project_remember_spend(fixture.daemon, "site", 11000000,
+	                                    now);
+
+	clawt_task_manager_complete(fixture.daemon->tasks, blocker, "built");
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpstr(clawt_task_get_waiting_on(clawt_task_manager_get(
+		fixture.daemon->tasks, held)), ==, "operator");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #1002.  A spend that could not be read is not a spend of
+ * nothing: an over-budget project went on taking work after one failed
+ * read.  The last figure stands, and a project with none says why.
+ */
+static void
+test_a_failed_spend_read_is_not_zero(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *db_path = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	gint64 micros = 0;
+
+	daemon_setup_with(&fixture, HARD_STOP_PROJECT);
+	wait_for_projects(&fixture);
+	id = make_over_ipc(&fixture, "Fix the header", "site", NULL);
+	wait_for_projects(&fixture);
+	tag_turn(fixture.daemon, "watcher", "sessions", 500000, id);
+
+	/* A ledger that is not a database. */
+	state_dir = clawt_config_agent_state_dir(
+		clawt_daemon_get_config(fixture.daemon), "watcher");
+	db_path = g_build_filename(state_dir, "sessions", "libreclaw.db", NULL);
+	{
+		g_autofree gchar *ledger = clawt_usage_ledger_path_beside(db_path);
+		g_autofree gchar *junk = g_strnfill(8192, 'x');
+
+		g_assert_true(g_file_set_contents(ledger, junk, -1, NULL));
+	}
+
+	clawt_daemon_project_remember_spend(fixture.daemon, "site", 11000000,
+	                                    now - 61);
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "projects: could not read what site has spent*");
+	clawt_daemon_project_spend(fixture.daemon, "site", now);
+	wait_for_projects(&fixture);
+	g_test_assert_expected_messages();
+
+	g_assert_true(clawt_daemon_project_spend_known(fixture.daemon, "site",
+	                                               now, &micros));
+	g_assert_cmpint(micros, ==, 11000000);
+	g_assert_false(clawt_daemon_project_admit(fixture.daemon, "site",
+	                                          &error));
+	g_assert_nonnull(strstr(error->message, "$11.00"));
+	g_clear_error(&error);
+
+	/* No figure at all: refused, and said to be unreadable. */
+	g_hash_table_remove(fixture.daemon->project_spend, "site");
+	g_assert_false(clawt_daemon_project_admit(fixture.daemon, "site",
+	                                          &error));
+	g_assert_nonnull(strstr(error->message, "could not be read"));
+	wait_for_projects(&fixture);
+
+	daemon_teardown(&fixture);
+}
+
 /* ── The daily caps and the usage reports off the main loop (#311) ── */
 
 /* Iterates @fixture's loop without blocking until @done, or ten seconds. */
@@ -8749,6 +9104,16 @@ main(
 	                test_the_mirror_cost_is_read_off_the_main_loop);
 	g_test_add_func("/task-store/spend-off-loop/project-refresh",
 	                test_a_project_refresh_lists_archives_off_the_main_loop);
+	g_test_add_func("/task-store/restart-keeps-work-held-for-an-unread-budget",
+	                test_a_restart_keeps_work_held_for_an_unread_budget);
+	g_test_add_func("/task-store/an-old-failed-blocker-still-holds",
+	                test_an_old_failed_blocker_still_holds);
+	g_test_add_func("/task-store/a-blocker-read-back-still-holds",
+	                test_a_blocker_read_back_still_holds);
+	g_test_add_func("/task-store/waiting-on-somebody-is-not-failed-by-its-project",
+	                test_a_task_waiting_on_somebody_is_not_failed_by_its_project);
+	g_test_add_func("/task-store/a-failed-spend-read-is-not-zero",
+	                test_a_failed_spend_read_is_not_zero);
 	g_test_add_func("/task-store/spend-off-loop/daily-cap",
 	                test_the_daily_cap_is_read_off_the_main_loop);
 	g_test_add_func("/task-store/spend-off-loop/usage-reports",
@@ -8870,6 +9235,8 @@ main(
 	                     test_checkout_remove_keeps_the_loop);
 	g_test_add_func("/task-store/checkouts/remove-refuses-dirty",
 	                test_checkout_remove_refuses_dirty);
+	g_test_add_func("/task-store/checkout-with-unkept-commits-is-kept",
+	                test_checkout_with_unkept_commits_is_kept);
 	g_test_add_func("/task-store/checkout-remove-waits-for-a-claim",
 	                test_checkout_remove_waits_for_a_claim);
 	g_test_add_func("/task-store/checkouts/diff-checkout-and-branch",

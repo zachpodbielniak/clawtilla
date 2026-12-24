@@ -32,7 +32,7 @@
  */
 #define SELECT_COLUMNS \
     "id, task_id, from_agent, to_agent, reason, room, verdict, " \
-    "state, attempts, depth, created_at, settled_at"
+    "state, attempts, depth, created_at, settled_at, owner"
 
 static const gchar *SCHEMA_SQL =
     "CREATE TABLE IF NOT EXISTS handoffs ("
@@ -47,7 +47,8 @@ static const gchar *SCHEMA_SQL =
     "  attempts INTEGER NOT NULL DEFAULT 0,"
     "  depth INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
-    "  settled_at INTEGER NOT NULL DEFAULT 0"
+    "  settled_at INTEGER NOT NULL DEFAULT 0,"
+    "  owner TEXT"
     ");"
     "CREATE INDEX IF NOT EXISTS handoffs_queue"
     "  ON handoffs(state, from_agent, created_at);"
@@ -83,11 +84,9 @@ set_sqlite_error(GError **error, sqlite3 *db, const gchar *what)
  * ignore the error" cannot tell a column that is already present from a
  * database that cannot be written, and only one of those is survivable.
  *
- * There are no migrations here yet.  The helper is in place from the
- * first commit because the alternative -- a bare CREATE TABLE IF NOT
- * EXISTS and a column added later -- is the defect that quarantined
- * every mailbox in a live fleet as corrupt, and it is cheaper to have
- * the shape right than to remember the lesson twice.
+ * The alternative -- a bare CREATE TABLE IF NOT EXISTS and a column
+ * added later -- is the defect that quarantined every mailbox in a live
+ * fleet as corrupt.
  */
 static gboolean
 has_column(sqlite3 *db, const gchar *table, const gchar *column)
@@ -148,6 +147,14 @@ apply_schema(sqlite3 *db, GError **error)
         sqlite3_exec(db, "ALTER TABLE handoffs ADD COLUMN verdict TEXT",
                      NULL, NULL, NULL) != SQLITE_OK) {
         set_sqlite_error(error, db, "adding verdict to the handoff store");
+        return FALSE;
+    }
+
+    /* Later (VENTURE #1001): whose task it was when the handoff was asked for. */
+    if (!has_column(db, "handoffs", "owner") &&
+        sqlite3_exec(db, "ALTER TABLE handoffs ADD COLUMN owner TEXT",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, db, "adding owner to the handoff store");
         return FALSE;
     }
 
@@ -263,6 +270,7 @@ handoff_from_row(sqlite3_stmt *stmt)
     clawt_handoff_set_id(handoff, column_text(stmt, 0));
     clawt_handoff_set_room(handoff, column_text(stmt, 5));
     clawt_handoff_set_verdict(handoff, column_text(stmt, 6));
+    clawt_handoff_set_owner(handoff, column_text(stmt, 12));
 
     /*
      * The state is written before the stamps, because
@@ -308,8 +316,8 @@ clawt_handoff_store_queue(ClawtHandoffStore *self,
                            "INSERT INTO handoffs ("
                            "  id, task_id, from_agent, to_agent, reason,"
                            "  room, verdict, state, attempts, depth,"
-                           "  created_at, settled_at)"
-                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           "  created_at, settled_at, owner)"
+                           " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queuing a handoff");
         return FALSE;
@@ -327,6 +335,7 @@ clawt_handoff_store_queue(ClawtHandoffStore *self,
     sqlite3_bind_int(stmt, 10, clawt_handoff_get_depth(handoff));
     sqlite3_bind_int64(stmt, 11, clawt_handoff_get_created_at(handoff));
     sqlite3_bind_int64(stmt, 12, clawt_handoff_get_settled_at(handoff));
+    bind_text_or_null(stmt, 13, clawt_handoff_get_owner(handoff));
 
     ok = sqlite3_step(stmt) == SQLITE_DONE;
 

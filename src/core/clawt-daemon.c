@@ -10200,6 +10200,9 @@ release_components(ClawtDaemon *self)
         clawt_task_store_flush(self->task_store);
     g_clear_object(&self->task_store);
     g_clear_pointer(&self->project_spend, g_hash_table_unref);
+    g_clear_pointer(&self->project_spend_failed, g_hash_table_unref);
+    /* A task held again after the stop let go of these. */
+    g_clear_pointer(&self->release_deferred, g_hash_table_unref);
     clawt_daemon_project_drop_pending_spend(self);
     g_clear_pointer(&self->project_spend_reading, g_hash_table_unref);
     g_clear_pointer(&self->project_warned, g_hash_table_unref);

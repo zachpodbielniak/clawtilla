@@ -206,6 +206,36 @@ static void index_child(ClawtTaskManager *self, ClawtTask *task);
 /* How far up a task's parents are followed, so a damaged chain ends. */
 #define CLAWT_TASK_ANCESTORS_MAX (64)
 
+/* Moves @task_id from the cold set to the live one, if it is in it. */
+static void
+thaw(ClawtTaskManager *self, const gchar *task_id)
+{
+    gpointer key = NULL;
+    gpointer owned = NULL;
+    guint at = self->order->len;
+
+    if (!g_hash_table_steal_extended(self->cold, task_id, &key, &owned))
+        return;
+
+    /* Oldest first, as the live set is listed. */
+    while (at > 0) {
+        ClawtTask *before = g_hash_table_lookup(
+            self->tasks, g_ptr_array_index(self->order, at - 1));
+
+        if (before == NULL || clawt_task_get_created_at(before) <=
+                                  clawt_task_get_created_at(owned))
+            break;
+        at--;
+    }
+
+    g_hash_table_insert(self->tasks, key, owned);
+    g_ptr_array_insert(self->order, (gint)at,
+                       (gpointer)clawt_task_get_id(owned));
+
+    if (!indexed_under(self, owned, clawt_task_get_parent_id(owned)))
+        index_child(self, owned);
+}
+
 /*
  * An open task belongs in the live set, whatever set it was read into.
  *
@@ -230,30 +260,8 @@ keep_live(ClawtTaskManager *self, ClawtTask *task)
          steps++) {
         const gchar *task_id = clawt_task_get_id(task);
         const gchar *parent_id = clawt_task_get_parent_id(task);
-        gpointer key = NULL;
-        gpointer owned = NULL;
 
-        if (g_hash_table_steal_extended(self->cold, task_id, &key, &owned)) {
-            guint at = self->order->len;
-
-            /* Oldest first, as the live set is listed. */
-            while (at > 0) {
-                ClawtTask *before = g_hash_table_lookup(
-                    self->tasks, g_ptr_array_index(self->order, at - 1));
-
-                if (before == NULL || clawt_task_get_created_at(before) <=
-                                          clawt_task_get_created_at(owned))
-                    break;
-                at--;
-            }
-
-            g_hash_table_insert(self->tasks, key, owned);
-            g_ptr_array_insert(self->order, (gint)at,
-                               (gpointer)clawt_task_get_id(owned));
-
-            if (!indexed_under(self, owned, parent_id))
-                index_child(self, owned);
-        }
+        thaw(self, task_id);
 
         task = parent_id != NULL
             ? g_hash_table_lookup(self->cold, parent_id) : NULL;
@@ -525,6 +533,30 @@ clawt_task_manager_rename_agent(ClawtTaskManager *self, const gchar *from,
     return changed;
 }
 
+/*
+ * Whether an unfinished task waits for @task_id.  Asked of the store's
+ * links, which are in memory, and of the tasks here: an unfinished task
+ * always is.
+ */
+static gboolean
+is_awaited(ClawtTaskManager *self, const gchar *task_id)
+{
+    g_autoptr(GPtrArray) dependents =
+        clawt_task_store_blocked_by(self->store, task_id);
+    guint i;
+
+    for (i = 0; i < dependents->len; i++) {
+        ClawtTask *task = g_hash_table_lookup(self->tasks,
+                                              g_ptr_array_index(dependents,
+                                                                i));
+
+        if (task != NULL && !clawt_task_is_finished(task))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 guint
 clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                    gint64            finished_before)
@@ -559,6 +591,16 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
          */
         if (clawt_task_manager_count_unfinished_children(
                 self, clawt_task_get_id(task)) > 0)
+            continue;
+
+        /*
+         * Nor one an open task waits for.  A blocker that failed holds
+         * its dependent until it is retried or unlinked, and
+         * clawt_task_manager_waiting_on() can only ask one that is here:
+         * forgotten, it held nothing, and the dependent ran on work that
+         * never succeeded (VENTURE #998).
+         */
+        if (is_awaited(self, clawt_task_get_id(task)))
             continue;
 
         g_ptr_array_add(gone, g_strdup(clawt_task_get_id(task)));
@@ -3143,6 +3185,13 @@ clawt_task_manager_link(ClawtTaskManager  *self,
     if (!clawt_task_store_add_link(self->store, blocker_id, task_id, error))
         return FALSE;
 
+    /*
+     * A blocker that finished long ago was read back for this call alone.
+     * The next forgetting empties the cold set, and a failed one would
+     * then hold nothing (VENTURE #998).
+     */
+    thaw(self, blocker_id);
+
     {
         g_autofree gchar *what = g_strdup_printf("waits for %s", blocker_id);
 
@@ -3227,7 +3276,9 @@ clawt_task_manager_waiting_on(ClawtTaskManager *self, const gchar *task_id)
      * that failed, was cancelled, or was not chosen still holds the
      * task: its work was meant to come first, and it did not happen.
      * One that is gone altogether -- pruned long after it finished --
-     * holds nothing.
+     * holds nothing.  Missing here means pruned and never merely old: a
+     * blocker of an open task is loaded at start and not forgotten,
+     * however long ago it finished.
      */
     for (i = 0; i < blockers->len; i++) {
         const gchar *id = g_ptr_array_index(blockers, i);

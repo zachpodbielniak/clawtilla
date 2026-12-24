@@ -732,6 +732,152 @@ test_stopping_disarms_a_pending_jitter(void)
     fixture_teardown(&fixture);
 }
 
+/* ── Since when a schedule counts (VENTURE #1002) ───────────────── */
+
+static gint64
+stated_clock(gpointer user_data)
+{
+    return *(gint64 *)user_data;
+}
+
+/* A moment on 2026-06-<day> at <hour>:<minute>, in local time. */
+static gint64
+june_us(gint day, gint hour, gint minute)
+{
+    g_autoptr(GDateTime) when = g_date_time_new_local(2026, 6, day, hour,
+                                                      minute, 0);
+
+    return g_date_time_to_unix(when) * G_USEC_PER_SEC;
+}
+
+/* A runner over @routines on @state_path as it stands, at @now. */
+static void
+restart_runner(Fixture *fixture, const gchar *routines, gint64 *now)
+{
+    g_autofree gchar *yaml = g_strdup_printf(
+        "daemon:\n  state_dir: \"%s/state\"\n"
+        "agents:\n  - id: researcher\n%s", fixture->dir, routines);
+    ClawtConfig *config = clawt_config_load_from_string(yaml, NULL);
+
+    g_assert_nonnull(config);
+    g_clear_object(&fixture->runner);
+    g_clear_object(&fixture->config);
+    fixture->config = config;
+    fixture->runner = clawt_routine_runner_new(config, fixture->state_path);
+    clawt_routine_runner_set_run_func(fixture->runner, on_run, fixture);
+    clawt_routine_runner_set_clock(fixture->runner, stated_clock, now);
+}
+
+/* An edit under a running daemon: @routines read by the same runner. */
+static void
+edit_routines(Fixture *fixture, const gchar *routines)
+{
+    g_autofree gchar *yaml = g_strdup_printf(
+        "daemon:\n  state_dir: \"%s/state\"\n"
+        "agents:\n  - id: researcher\n%s", fixture->dir, routines);
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(yaml, NULL);
+
+    g_assert_nonnull(config);
+    clawt_routine_runner_set_config(fixture->runner, config);
+}
+
+#define DAILY_AT(time) \
+    "routines:\n" \
+    "  - id: standup\n" \
+    "    agent: researcher\n" \
+    "    instructions: \"Summarise the commits.\"\n" \
+    "    schedule: daily\n" \
+    "    at: \"" time "\"\n" \
+    "    catch_up: true\n"
+
+/*
+ * A daily routine moved at 16:00 from 18:00 to 09:00 has not missed this
+ * morning's 09:00: the next is tomorrow's, on the tick and at a restart.
+ */
+static void
+test_a_moved_schedule_does_not_fire_at_once(void)
+{
+    Fixture fixture = { 0 };
+    gint64 now = june_us(9, 18, 0);
+
+    fixture_setup(&fixture, DAILY_AT("18:00"));
+    restart_runner(&fixture, DAILY_AT("18:00"), &now);
+    now += 30 * G_USEC_PER_SEC;
+    g_assert_nonnull(clawt_routine_runner_run_now(fixture.runner, "standup",
+                                                  NULL));
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    now = june_us(10, 16, 0);
+    edit_routines(&fixture, DAILY_AT("09:00"));
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    /* Kept over a restart, whose catch-up asks the same question. */
+    now = june_us(10, 17, 0);
+    restart_runner(&fixture, DAILY_AT("09:00"), &now);
+    clawt_routine_runner_catch_up(fixture.runner);
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    now = june_us(11, 9, 0) + 5 * G_USEC_PER_SEC;
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A routine's first time ever, passed while the loop was held or the
+ * daemon was down, is still a time it was scheduled for.  Only the last
+ * minute used to be looked at, so it was lost.
+ */
+static void
+test_a_late_first_run_is_not_lost(void)
+{
+    Fixture fixture = { 0 };
+    gint64 now = june_us(9, 8, 0);
+
+    /* Set at 08:00 by the test's clock, which only an edit reads. */
+    fixture_setup(&fixture, DAILY_AT("10:00"));
+    restart_runner(&fixture, DAILY_AT("10:00"), &now);
+    edit_routines(&fixture, DAILY_AT("09:00"));
+
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 0);
+
+    now = june_us(9, 9, 3);
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The same with the daemon down over the first time: caught up at the
+ * next start, since the routine was on its schedule before the stop.
+ */
+static void
+test_a_first_run_missed_while_down_is_caught_up(void)
+{
+    Fixture fixture = { 0 };
+    gint64 now = june_us(9, 8, 0);
+
+    fixture_setup(&fixture, DAILY_AT("10:00"));
+    restart_runner(&fixture, DAILY_AT("10:00"), &now);
+    edit_routines(&fixture, DAILY_AT("09:00"));
+
+    now = june_us(9, 9, 30);
+    restart_runner(&fixture, DAILY_AT("09:00"), &now);
+    clawt_routine_runner_catch_up(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    /* Once. */
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -770,6 +916,12 @@ main(int argc, char *argv[])
                     test_running_by_hand_ignores_and_cancels_the_jitter);
     g_test_add_func("/routine/jitter-not-for-catch-up",
                     test_catch_up_does_not_jitter);
+    g_test_add_func("/routine/moved-schedule-does-not-fire",
+                    test_a_moved_schedule_does_not_fire_at_once);
+    g_test_add_func("/routine/late-first-run-is-not-lost",
+                    test_a_late_first_run_is_not_lost);
+    g_test_add_func("/routine/first-run-missed-while-down",
+                    test_a_first_run_missed_while_down_is_caught_up);
     g_test_add_func("/routine/jitter-disarmed-by-stop",
                     test_stopping_disarms_a_pending_jitter);
 

@@ -916,6 +916,56 @@ test_retry_is_gated_like_assignment(
 }
 
 /*
+ * The limit on an agent's retries is the task's, whatever incident is
+ * named beside it (VENTURE #1002): another run's, or one that is not
+ * there, does not start the count again.
+ */
+static void
+test_the_retry_limit_is_the_tasks_own(
+	void
+){
+	Fixture fixture = { 0 };
+	ClawtTask *task;
+	ClawtTask *other;
+	const gchar *named[2];
+	guint i;
+
+	fixture_setup(&fixture, NULL);
+
+	task = make_task(&fixture, "user", "reader");
+	other = make_task(&fixture, "user", "writer");
+	clawt_task_manager_fail(tasks(&fixture), clawt_task_get_id(other),
+	                        "broke");
+
+	for (i = 0; i <= CLAWT_INCIDENT_MAX_AGENT_RETRIES; i++) {
+		g_autofree gchar *now = NULL;
+
+		clawt_task_manager_fail(tasks(&fixture), clawt_task_get_id(task),
+		                        "broke");
+		if (i == CLAWT_INCIDENT_MAX_AGENT_RETRIES)
+			break;
+		now = clawt_incident_desk_retry(desk(&fixture),
+			clawt_task_get_id(task), NULL, "boss", NULL, NULL, NULL);
+		g_assert_nonnull(now);
+		clawt_task_manager_start(tasks(&fixture), clawt_task_get_id(task));
+	}
+
+	named[0] = clawt_incident_get_id(clawt_incident_desk_find_for_task(
+		desk(&fixture), clawt_task_get_id(other)));
+	named[1] = "incident-nope";
+
+	for (i = 0; i < G_N_ELEMENTS(named); i++) {
+		g_autofree gchar *why = NULL;
+
+		g_assert_false(clawt_incident_desk_may_retry(desk(&fixture), "boss",
+			clawt_task_get_id(task), named[i], &why));
+		g_assert_nonnull(strstr(why, "the limit"));
+	}
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * Only a failed or stalled task can be retried; a retry re-queues the
  * original work for the assignee, records who asked, and the incident
  * counts it.
@@ -1060,6 +1110,8 @@ main(
 	                test_report_invites_no_reply);
 	g_test_add_func("/incidents/retry-gated-like-assignment",
 	                test_retry_is_gated_like_assignment);
+	g_test_add_func("/incidents/retry-limit-is-the-tasks-own",
+	                test_the_retry_limit_is_the_tasks_own);
 	g_test_add_func("/incidents/retry-checks-state",
 	                test_retry_checks_the_task_state);
 	g_test_add_func("/incidents/recipients-enumerate",

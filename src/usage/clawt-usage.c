@@ -1347,6 +1347,7 @@ clawt_usage_task_spend(const gchar  *db_path,
     g_autoptr(LcDatabase) db = NULL;
     sqlite3 *ledger = NULL;
     sqlite3_stmt *stmt = NULL;
+    gint status;
     guint i;
 
     g_return_val_if_fail(db_path != NULL, FALSE);
@@ -1382,11 +1383,20 @@ clawt_usage_task_spend(const gchar  *db_path,
     usage_task = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
                                        g_free);
 
-    /* A ledger from before the task column has nothing tagged: not a fault. */
-    if (sqlite3_prepare_v2(ledger,
+    /*
+     * A ledger from before the task column has nothing tagged, which is
+     * SQLITE_ERROR and not a fault.  Any other answer -- locked, not a
+     * database, a disk error part way -- is one: read as no tags, it was
+     * a month that cost nothing (VENTURE #1002).
+     */
+    status = sqlite3_prepare_v2(ledger,
             "SELECT usage_id, task_id FROM turn_origin "
-            "WHERE task_id IS NOT NULL", -1, &stmt, NULL) == SQLITE_OK) {
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            "WHERE task_id IS NOT NULL", -1, &stmt, NULL);
+
+    if (status == SQLITE_ERROR) {
+        status = SQLITE_DONE;
+    } else if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
             const gchar *task_id = (const gchar *)sqlite3_column_text(stmt, 1);
             gint64 *key;
 
@@ -1398,7 +1408,24 @@ clawt_usage_task_spend(const gchar  *db_path,
             g_hash_table_insert(usage_task, key, g_strdup(task_id));
         }
 
+        /* The message is read before finalize can replace it. */
+        if (status != SQLITE_DONE)
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "reading %s: %s", ledger_path,
+                        sqlite3_errmsg(ledger));
         sqlite3_finalize(stmt);
+
+        if (status != SQLITE_DONE) {
+            sqlite3_close(ledger);
+            return FALSE;
+        }
+    }
+
+    if (status != SQLITE_DONE) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "reading %s: %s", ledger_path, sqlite3_errmsg(ledger));
+        sqlite3_close(ledger);
+        return FALSE;
     }
 
     sqlite3_close(ledger);

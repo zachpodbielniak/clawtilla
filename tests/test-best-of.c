@@ -1599,6 +1599,58 @@ test_m1_rank_timer(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * VENTURE #1001.  The deadline cancels the last attempt still running,
+ * which moves the group to ranking and arms the rank timer in the
+ * deadline's own place; the rank timer has to survive the deadline's
+ * callback returning, or a silent reviewer leaves it ranking for good.
+ */
+static void
+test_deadline_keeps_the_rank_timer(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(GPtrArray) kids = NULL;
+	gboolean fired = FALSE;
+	gboolean is_error = TRUE;
+	GSource *source;
+
+	daemon_setup(&fixture);
+	g_assert_true(clawt_config_set_int(
+		clawt_daemon_get_config(fixture.daemon),
+		"orchestration.best_of_rank_seconds", 1));
+	text = delegate_best(
+		&fixture, NULL,
+		"{\"task\":\"one is slow\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"gamma\",\"deadline_seconds\":1}",
+		&is_error);
+	g_assert_false(is_error);
+	group_id = group_id_from_reply(text);
+	kids = children_of(&fixture, group_id);
+	g_assert_cmpuint(kids->len, ==, 2);
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture.daemon),
+		clawt_task_get_id(g_ptr_array_index(kids, 0)), "parser a"));
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_RUNNING);
+
+	source = g_timeout_source_new_seconds(20);
+	g_source_set_callback(source, watchdog_flag, &fired, NULL);
+	g_source_attach(source, fixture.context);
+
+	while (clawt_task_get_state(group_of(&fixture, group_id)) !=
+	       CLAWT_TASK_AWAITING_PICK && !fired)
+		g_main_context_iteration(fixture.context, TRUE);
+
+	g_source_destroy(source);
+	g_source_unref(source);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)),
+	                ==, CLAWT_TASK_AWAITING_PICK);
+
+	daemon_teardown(&fixture);
+}
+
 /* M2. A forged candidate header stays inside the fence. */
 static void
 test_m2_fence(void)
@@ -3170,6 +3222,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/best-of/h4/auto-pick-refused",
 	                test_h4_auto_pick_refused);
 	g_test_add_func("/best-of/m1/rank-timer", test_m1_rank_timer);
+	g_test_add_func("/best-of/m1/deadline-keeps-the-rank-timer",
+	                test_deadline_keeps_the_rank_timer);
 	g_test_add_func("/best-of/m2/fence", test_m2_fence);
 	g_test_add_func("/best-of/m4/diff-cache", test_m4_diff_cache);
 	g_test_add_func("/best-of/m5/chosen-releases-after",

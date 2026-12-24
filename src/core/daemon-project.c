@@ -102,6 +102,7 @@ typedef struct {
 	gint64          now;
 	GPtrArray      *state_dirs; /* gchar *, owned */
 	gint64          total;
+	gchar          *error;      /* why the read is not the whole month */
 } SpendRead;
 
 static void
@@ -110,6 +111,7 @@ spend_read_free(SpendRead *read)
 	g_object_unref(read->store);
 	g_free(read->project_id);
 	g_ptr_array_unref(read->state_dirs);
+	g_free(read->error);
 	g_free(read);
 }
 
@@ -133,6 +135,10 @@ spend_read_new(ClawtDaemon *self, const gchar *project_id, gint64 now)
  * that ran into this one counts towards last month: a month is the work
  * started in it.  Disk only, no daemon state: run on a worker thread,
  * or (before the cache is primed) waited for.
+ *
+ * What could not be read is said in @read->error; the total is then only
+ * the part that was, and spend_read_land() does not take it for the
+ * month.
  */
 static void
 spend_read_run(SpendRead *read)
@@ -140,12 +146,13 @@ spend_read_run(SpendRead *read)
 	g_autoptr(GPtrArray) tasks = NULL;
 	g_autoptr(GHashTable) ids = NULL;
 	g_autoptr(GHashTable) spend = NULL;
+	g_autoptr(GError) error = NULL;
 	GHashTableIter iter;
 	gpointer value;
 	guint i;
 
 	tasks = clawt_task_store_project_tasks(read->store, read->project_id,
-	                                       read->month, NULL);
+	                                       read->month, &error);
 	ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	spend = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
@@ -153,7 +160,11 @@ spend_read_run(SpendRead *read)
 		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
 			g_ptr_array_index(tasks, i))));
 
-	clawt_usage_agents_task_spend(read->state_dirs, ids, spend, NULL);
+	if (error == NULL)
+		clawt_usage_agents_task_spend(read->state_dirs, ids, spend, &error);
+
+	if (error != NULL)
+		read->error = g_strdup(error->message);
 
 	read->total = 0;
 	g_hash_table_iter_init(&iter, spend);
@@ -172,6 +183,50 @@ spend_read_thread(GTask *task, gpointer source, gpointer data,
 	g_task_return_boolean(task, TRUE);
 }
 
+/*
+ * A read that is back.  One that failed is not a month that cost
+ * nothing: remembering its zero opened a hard stop that was over its
+ * budget (VENTURE #1002).  This month's last figure stands, raised to
+ * what the read did find -- a part of the spend is at least that much --
+ * and a project with no figure this month stays unknown.
+ */
+static void
+spend_read_land(ClawtDaemon *self, SpendRead *read)
+{
+	ProjectSpend *cached;
+
+	if (self->project_spend_reading != NULL)
+		g_hash_table_remove(self->project_spend_reading, read->project_id);
+
+	if (read->error == NULL) {
+		if (self->project_spend_failed != NULL)
+			g_hash_table_remove(self->project_spend_failed,
+			                    read->project_id);
+		clawt_daemon_project_remember_spend(self, read->project_id,
+		                                    read->total, read->now);
+		return;
+	}
+
+	if (self->project_spend_failed == NULL)
+		self->project_spend_failed = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, g_free);
+
+	/* Said once, not on every delegation that asks. */
+	if (g_strcmp0(g_hash_table_lookup(self->project_spend_failed,
+	                                  read->project_id), read->error) != 0)
+		g_warning("projects: could not read what %s has spent this month: "
+		          "%s", read->project_id, read->error);
+
+	g_hash_table_replace(self->project_spend_failed,
+	                     g_strdup(read->project_id), g_strdup(read->error));
+
+	cached = (self->project_spend != NULL)
+		? g_hash_table_lookup(self->project_spend, read->project_id) : NULL;
+
+	if (cached != NULL && cached->month == read->month)
+		cached->micros = MAX(cached->micros, read->total);
+}
+
 static void
 on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -180,11 +235,8 @@ on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
 
 	(void)source;
 
-	if (self->project_spend_reading != NULL)
-		g_hash_table_remove(self->project_spend_reading, read->project_id);
-
-	clawt_daemon_project_remember_spend(self, read->project_id, read->total,
-	                                    read->now);
+	spend_read_land(self, read);
+	clawt_daemon_tasks_release_deferred(self, read->error != NULL);
 }
 
 typedef struct {
@@ -353,6 +405,7 @@ on_prime_read(GObject *source, GAsyncResult *result, gpointer data)
 {
 	g_autoptr(ClawtDaemon) self = data;
 	PrimeRead *prime = g_task_get_task_data(G_TASK(result));
+	gboolean failed = FALSE;
 	guint i;
 
 	(void)source;
@@ -365,14 +418,14 @@ on_prime_read(GObject *source, GAsyncResult *result, gpointer data)
 	for (i = 0; i < prime->reads->len; i++) {
 		SpendRead *read = g_ptr_array_index(prime->reads, i);
 
-		if (self->project_spend_reading != NULL)
-			g_hash_table_remove(self->project_spend_reading,
-			                    read->project_id);
-		clawt_daemon_project_remember_spend(self, read->project_id,
-		                                    read->total, read->now);
+		spend_read_land(self, read);
+		failed = failed || read->error != NULL;
 	}
 
 	self->spend_prime_pending = FALSE;
+
+	/* What the restart's reconcile could not judge without a figure. */
+	clawt_daemon_tasks_release_deferred(self, failed);
 	clawt_daemon_autostart_after_seed(self);
 }
 
@@ -490,6 +543,11 @@ clawt_daemon_project_spend_known(
 	if (cached == NULL)
 		return FALSE;
 
+	/* A new month whose reads fail has not cost nothing: not known. */
+	if (cached->month != month && self->project_spend_failed != NULL &&
+	    g_hash_table_contains(self->project_spend_failed, project_id))
+		return FALSE;
+
 	if (out_micros != NULL)
 		*out_micros = (cached->month == month) ? cached->micros : 0;
 	return TRUE;
@@ -552,6 +610,28 @@ warn_once(
 }
 
 gboolean
+clawt_daemon_project_budget_unread(
+	ClawtDaemon *self,
+	const gchar *project_id
+){
+	g_autoptr(ClawtProjectSpec) spec = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	if (project_id == NULL)
+		return FALSE;
+
+	spec = clawt_config_get_project(self->config, project_id);
+
+	if (spec == NULL || spec->monthly_budget_usd <= 0 ||
+	    !spec->budget_hard_stop)
+		return FALSE;
+
+	return !clawt_daemon_project_spend_known(self, project_id,
+		g_get_real_time() / G_USEC_PER_SEC, NULL);
+}
+
+gboolean
 clawt_daemon_project_admit(
 	ClawtDaemon  *self,
 	const gchar  *project_id,
@@ -573,9 +653,22 @@ clawt_daemon_project_admit(
 		return TRUE;
 
 	if (!clawt_daemon_project_spend_known(self, project_id, now, &micros)) {
+		const gchar *failed = (self->project_spend_failed != NULL)
+			? g_hash_table_lookup(self->project_spend_failed, project_id)
+			: NULL;
+
 		/* not read yet (a project new since start): no figure, no warning */
 		if (!spec->budget_hard_stop)
 			return TRUE;
+
+		if (failed != NULL) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+			            "what project %s has spent this month could not be "
+			            "read (%s), so its budget cannot be checked, and it "
+			            "takes no new work until it can (budget_hard_stop). "
+			            "It is being read again.", project_id, failed);
+			return FALSE;
+		}
 
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
 		            "what project %s has spent this month is still being "
