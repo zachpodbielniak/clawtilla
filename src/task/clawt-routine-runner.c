@@ -1744,6 +1744,14 @@ clawt_routine_runner_stop(ClawtRoutineRunner *self)
     g_clear_pointer(&self->tick, g_source_unref);
 }
 
+/*
+ * A routine first seen as the runner was made is stamped a minute back
+ * (sync_schedule()), and catch-up runs moments after that: one on its
+ * schedule for less than this was added while the daemon was down, or as
+ * good as.
+ */
+#define NEW_ROUTINE_SECONDS (120)
+
 void
 clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
 {
@@ -1789,8 +1797,16 @@ clawt_routine_runner_catch_up(ClawtRoutineRunner *self)
          * this, adding one would fire it immediately -- which is exactly
          * the surprise somebody setting a 09:00 schedule at four in the
          * afternoon does not want.
+         *
+         * Unless it was already on its schedule before the daemon
+         * stopped: a first time that passed while it was down was missed
+         * like any other (VENTURE #1002).
          */
-        if (record == NULL || record->last_run == 0) {
+        if (record == NULL ||
+            (record->last_run == 0 &&
+             (record->schedule_since == 0 ||
+              record->schedule_since > g_date_time_to_unix(now) -
+                                           NEW_ROUTINE_SECONDS))) {
             record = record_for(self, id);
             record->last_run =
                 clawt_routine_runner_now_us(self) / G_USEC_PER_SEC;

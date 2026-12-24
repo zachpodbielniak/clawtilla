@@ -852,6 +852,32 @@ test_a_late_first_run_is_not_lost(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * The same with the daemon down over the first time: caught up at the
+ * next start, since the routine was on its schedule before the stop.
+ */
+static void
+test_a_first_run_missed_while_down_is_caught_up(void)
+{
+    Fixture fixture = { 0 };
+    gint64 now = june_us(9, 8, 0);
+
+    fixture_setup(&fixture, DAILY_AT("10:00"));
+    restart_runner(&fixture, DAILY_AT("10:00"), &now);
+    edit_routines(&fixture, DAILY_AT("09:00"));
+
+    now = june_us(9, 9, 30);
+    restart_runner(&fixture, DAILY_AT("09:00"), &now);
+    clawt_routine_runner_catch_up(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    /* Once. */
+    clawt_routine_runner_tick(fixture.runner);
+    g_assert_cmpuint(fixture.started->len, ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -894,6 +920,8 @@ main(int argc, char *argv[])
                     test_a_moved_schedule_does_not_fire_at_once);
     g_test_add_func("/routine/late-first-run-is-not-lost",
                     test_a_late_first_run_is_not_lost);
+    g_test_add_func("/routine/first-run-missed-while-down",
+                    test_a_first_run_missed_while_down_is_caught_up);
     g_test_add_func("/routine/jitter-disarmed-by-stop",
                     test_stopping_disarms_a_pending_jitter);
 
