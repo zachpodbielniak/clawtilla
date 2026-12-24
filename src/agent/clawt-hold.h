@@ -122,6 +122,23 @@ void clawt_hold_apply(ClawtHold *self, const gchar *agent_id);
 gboolean clawt_hold_release(ClawtHold *self, const gchar *agent_id);
 
 /**
+ * clawt_hold_rename_agent:
+ * @self: a #ClawtHold
+ * @from: the agent's id now
+ * @to: the id it is to have
+ *
+ * An agent held by name, and one recorded as running when the hold was
+ * put on, stays so under its new id.  Not saved: clawt_hold_save().
+ *
+ * Returns: %TRUE if the record named @from
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_hold_rename_agent(ClawtHold   *self,
+                                 const gchar *from,
+                                 const gchar *to);
+
+/**
  * clawt_hold_release_all:
  * @self: a #ClawtHold
  *

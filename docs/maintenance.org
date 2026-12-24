@@ -1028,7 +1028,8 @@ brings it back with its transcripts and memories intact.
 A directory left behind that way shows up in ~clawtilla agent discover~,
 and ~agent forget~ is what tidies one up.  It refuses anything still in
 the config -- it is the opposite of ~import~, not a second removal verb --
-and it moves the directory aside rather than deleting it:
+and it moves the directory aside rather than deleting it (to
+~<path>.2.discarded~ when an earlier one is still there):
 
 #+begin_example
 Moved aside: ~/.clawtilla/agents/scribe.discarded

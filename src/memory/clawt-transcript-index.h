@@ -143,6 +143,60 @@ void clawt_transcript_index_add_queued(ClawtTranscriptIndex *self,
                                        ClawtMessage         *message);
 
 /**
+ * clawt_transcript_index_forget_agent:
+ * @self: a #ClawtTranscriptIndex
+ * @agent_id: an agent whose conversations are being deleted
+ * @error: (nullable): return location for a #GError
+ *
+ * Deletes every message of the conversations that are @agent_id's own
+ * (clawt_room_id_is_of_agent()), so what its transcripts said cannot be
+ * recalled once they are gone.  SQLite on the calling thread: run it on
+ * the store writer, behind the inserts already queued.
+ *
+ * Returns: %TRUE unless the index could not be written
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_transcript_index_forget_agent(ClawtTranscriptIndex  *self,
+                                             const gchar           *agent_id,
+                                             GError               **error);
+
+/**
+ * clawt_transcript_index_rename_agent:
+ * @self: a #ClawtTranscriptIndex
+ * @from: the agent's id
+ * @to: the id it now has
+ * @error: (nullable): return location for a #GError
+ *
+ * Files the messages of @from's conversations under the ids those rooms
+ * have after a rename (clawt_room_id_rename_agent()), and those it sent in
+ * them as sent by @to, as its transcripts are rewritten.  SQLite on the
+ * calling thread: run it on the store writer, behind the inserts already
+ * queued.
+ *
+ * Returns: %TRUE unless the index could not be written
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_transcript_index_rename_agent(ClawtTranscriptIndex  *self,
+                                             const gchar           *from,
+                                             const gchar           *to,
+                                             GError               **error);
+
+/**
+ * clawt_transcript_index_forget_room_queued:
+ * @self: a #ClawtTranscriptIndex
+ * @room_id: a conversation that was deleted
+ *
+ * Deletes every message of @room_id, on the store writer.  A failure is
+ * logged there.
+ *
+ * Since: 0.102.0
+ */
+void clawt_transcript_index_forget_room_queued(ClawtTranscriptIndex *self,
+                                               const gchar          *room_id);
+
+/**
  * ClawtTranscriptGatherFunc:
  * @room_ids: (element-type utf8): fill with the room of each message
  * @messages: (element-type ClawtMessage): fill with copies of the messages

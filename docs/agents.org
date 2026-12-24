@@ -1437,6 +1437,18 @@ clawtilla agent interrupt researcher
 clawtilla agent logs researcher
 #+end_src
 
+A ~stop~ also ends a start that is still on its way.  Starting takes a
+while -- files are written, a container comes up, a credential command runs
+-- and the agent reads ~stopped~ until its process is launched.  Since
+0.102.0 (VENTURE #1001) a stop in that time is not lost: the start comes to
+nothing, whoever asked for it is told "stopped before it had started", and a
+machine it had already brought up is taken down again.  A helper stopped
+that way is not tried again, and ~agent reset~ ends such a start too.
+
+The other way round, an agent reads ~stopped~ while its machine is still
+going down.  Renaming it and rebuilding its computer are refused in both
+cases, saying which it is, until it has settled.
+
 *** What it is doing, and which process is doing it
 :PROPERTIES:
 :CUSTOM_ID: agent-introspection
@@ -1749,6 +1761,16 @@ container or VM.  Agents with no computer do not get one.
 A teardown that fails does not fail the removal -- the agent is still
 going -- and the reason is reported rather than swallowed.
 
+*Nothing is destroyed before the configuration has let go of the agent.*
+The entry is taken out of ~clawtilla.yaml~ first, and the stop, the
+teardown and the deletions wait until that save is on disk (since 0.102.0,
+VENTURE #1001).  If the save is refused -- somebody edited the file by hand
+meanwhile -- the agent is exactly as it was, still running if it was, and
+the answer is the refusal.  The machine is taken down on a thread of its
+own, so the daemon goes on serving; until it and the files have gone the id
+is not free, and creating, importing or renaming an agent to it is refused
+with "still being removed".
+
 *** Deleting what it wrote
 
 #+begin_src bash
@@ -1761,9 +1783,11 @@ because they are configured apart and can be anywhere:
 - the *workspace* -- persona, skills, ~.mcp.json~, anything else in there
 - ~<state_dir>/agents/<id>~ -- the mailbox, ~memory.db~, the link token,
   the rendered ~config.yaml~, the sessions and the usage history
-- every *transcript* naming that agent, matched by name rather than
-  built, because a transcript is named for the room rather than for the
-  agent
+- its *conversations* -- every direct room it is either side of, its named
+  sessions and inboxes, and what it said with other fleets' agents -- from
+  the transcripts on disk, from the running daemon, from its list of named
+  sessions, and from what ~clawtilla_recall~ searches.  A new agent of the same id starts with none
+  of them.  A group room it was a member of is everybody's and stays
 
 Removing an agent from the fleet is reversible; deleting what it wrote
 is not, so the two are different flags and both clients report which
@@ -1782,8 +1806,8 @@ a source tree.
 
 *The paths are taken before the config entry goes.* Every one of them is
 derived from the agent's block in ~clawtilla.yaml~, and afterwards there
-is nothing left to derive them from.  The computer is torn down before
-that again, for the same reason.  The entry itself is dropped before the
+is nothing left to derive them from.  The computer is looked up then too,
+for the same reason.  The entry itself is dropped before the
 directories are: that queues the mailbox close, and the directories are
 removed on the store writer only once that close has been queued and any
 render of the agent has finished.  Removing them first lost the race to
@@ -2305,11 +2329,14 @@ An agent's id is in a lot of places: its workspace directory, its state director
 
 - the configuration entry, and every value the schema marks as naming an agent (=CLAWT_SCHEMA_FLAG_AGENT_REF=), wherever it is written: at the top, in a list of entries, or inside another agent's block.  The schema is walked, so a key added later that names an agent and carries the flag is renamed too;
 - the state directory (mailbox, sessions, memories, rendered config), its own exchange directory (=<exchange>/<id>=, since 0.92.1) and the workspace, when the workspace is where clawtilla put it.  A =workspace:= you set yourself stays where you set it;
-- the rooms whose id carries the agent -- =dm:=, =session:= and =inbox:= -- under their new ids, with each transcript line's =room= and the agent's own =sender= rewritten; in every other room it is a member under the new id;
+- the rooms whose id carries the agent -- =dm:=, =session:= and =inbox:= -- under their new ids, with each transcript line's =room= and the agent's own =sender= rewritten; in every other room it is a member under the new id; what ~clawtilla_recall~ searches moves with the rooms (since 0.102.0);
 - every task that names it -- asked for, assigned, reviewing, waiting on, its owner history -- finished ones included, since the same agent did that work; and its named sessions in ~sessions.db~;
+- a hold on it (~clawtilla pause scout~), so a held agent does not come up under its new id at the next start (since 0.102.0, VENTURE #1001);
 - its pending waits (since 0.96.0, VENTURE #785), with the room each one's notice goes to renamed the same way.  Before, they stayed under the old id and were dropped at their next look as an agent that no longer existed, telling nobody.
 
 The files move on the daemon's store writer, after anything still queued for those transcripts and after every render of the agent's files already queued; no new render is queued for it until the rename is done, so nothing writes into the old workspace after it has moved.  The request is answered when they have: the daemon never waits on the disk.  A step that fails undoes the ones before it, and nothing is moved over anything already there.
+
+*The save is one of those steps* (since 0.102.0, VENTURE #998).  A save is answered before it is written, and is refused if ~clawtilla.yaml~ was edited by hand meanwhile.  The rename waits for it: refused, the files, the transcripts and the container go back and the answer is the refusal; landed, the rooms, tasks, waits, sessions and hold follow, and only then are the old transcripts deleted, with any line that arrived during the move carried across.  Until it is over neither id can be started, created, imported or removed.
 
 *** An agent with a container of its own
 :PROPERTIES:
@@ -2321,6 +2348,8 @@ Since 0.92.1 a container agent is renamed too, and keeps what it installed.  A c
 1. asks podman whether the container is there -- a listing filtered to its exact name, because =podman container exists= also exits 1 when podman itself fails, and reading that as "no container" would lose everything in it;
 2. stops it, commits it to =localhost/clawtilla/<new-id>:renamed-<when>=, and renames it to =<name>.before-rename= -- kept, not removed, and never adopted by mistake, since no agent id has a dot;
 3. sets the agent's ~computer.container.image~ to the commit.
+
+The commit can take minutes for a large container.  It runs on a thread of its own, not on the store writer, so the daemon answers and goes on writing messages, tasks and events meanwhile (since 0.102.0, VENTURE #1002).
 
 The next start makes =clawt-<new-id>= from the commit with the new mounts, and adopts it on every start after.  Bind mounts are not in a commit: the workspace and the exchange are files on the host, and they move with the rest.  Remove the set-aside container (=podman rm=) once you are happy; set the image back to rebuild from scratch.  podman is reached the way the container computer reaches it (~computer.container.connection~, or the rootless socket), and a podman that cannot be asked refuses the rename with its own words.  A container that was never made has nothing to keep.
 
@@ -2534,7 +2563,10 @@ that could treat an imported agent differently from a created one.
 clawtilla agent forget ghost-writer
 #+end_src
 
-renames it to ~<path>.discarded~ and stops listing it. Nothing is
+renames it to ~<path>.discarded~ -- or ~<path>.2.discarded~ and so on, when
+an earlier agent of that name was put aside too -- and stops listing it. An
+id with nothing on disk is refused, and so is a directory that could not be
+moved, saying why. Nothing is
 deleted: this is somebody's agent -- its transcripts, its memories --
 and "I never created this" is a thing people say about directories they
 later want back. Remove the ~.discarded~ ones yourself when you are

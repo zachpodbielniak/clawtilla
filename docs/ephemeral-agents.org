@@ -42,13 +42,14 @@ Integrations and channels are left out on purpose: a copied Matrix account or ma
 
 On top of the copy, two settings are forced off: ~tools.ephemeral~ (a helper cannot spawn helpers) and ~tools.manage_fleet~ (it cannot create agents).  Both are checked when the tool is offered *and* when it is called.
 
-Three more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
+Four more are taken away, and they are the ones a parent notices when they leak, because the helper starts doing the parent's job:
 
 - *~runtime.autostart~ is written as ~false~.*  A helper is never in the autostart set.  Since 0.94.0 the daemon's start starts one that has open work or that the hold says was running, through the helper's own start, which tries again when it fails ([[#start-failures][A helper that will not start]]).  Written rather than removed, because an absent key falls back to ~defaults.autostart~.  Before 0.82.0 the copy tried to drop a top-level ~autostart~ the schema has never had, so a helper of an autostarting parent autostarted.
 - *~computer.use~ is never copied.*  With it set, every other ~computer.*~ key reads from the shared machine's entry, so before 0.82.0 a helper of a parent on a shared container ran /in that container/ -- the parent's machine and setup -- whatever the table below says.  A helper of such a parent gets ~computer.type: none~, or a container of its own when it asks for one.
+- *~computer.container.name~ is never copied* (since 0.102.0, VENTURE #1001).  A helper's container is named for the helper; with the parent's name it was the parent's container, replaced when the helper's mounts differed and stopped when the helper was reaped.
 - *The parent's startup steps, schedule and channels from its ~libreclaw:~ passthrough are not copied* -- ~hooks.session_start~, ~cron~, ~heartbeat~ and ~channels~, the passthrough's spelling of routines and channels.  Every other hook point (~guardian~, ~pre_prompt~, ...) is copied: it may be a restriction, and a helper never has fewer of those than its parent.  ~prompt_suffix~ is copied for the same reason.
 
-The same three are applied to every entry read back from the store, so a helper saved by an older release is put right on the next start.
+The same four are applied to every entry read back from the store, so a helper saved by an older release is put right on the next start.
 
 *The computer is never stronger than the parent's:*
 
@@ -88,7 +89,7 @@ Within the team each helper is a member, and for assignment its *parent* counts 
 Only the parent, or you, may reap a helper.  A sibling or any other agent is refused.
 
 - *While it has work open* (any task assigned to it that is not finished), a reap is refused and the refusal names the tasks -- unless =force= is true, which drops that work.
-- *Reaping* stops the helper, takes it out of the config (which queues its mailbox close), then removes its workspace, state directory and transcripts on the store writer once that close is queued.  It publishes ~agent.removed~.  An in-process reap returns when the directories are gone.  The tool hook answers without waiting: the close is already ahead of the removal.  A start still in flight is refused to its caller: nothing is launched, the directories stay gone, and the log line is info.
+- *Reaping* stops the helper, takes it out of the config (which queues its mailbox close), destroys the container it had of its own (since 0.102.0, VENTURE #1001: it used to be stopped and left on the host), then removes its workspace, state directory and transcripts on the store writer once that close is queued.  It publishes ~agent.removed~.  The container is removed on a thread of its own, and the helper's name is not given out again until its container and files are gone.  An in-process reap returns when the directories are gone.  The tool hook answers without waiting: the close is already ahead of the removal.  A start still in flight is refused to its caller: nothing is launched, the directories stay gone, and the log line is info.
 - *Nothing is reaped automatically.*  Not on a timer and not when a task finishes: a parent that batches work hands a helper a second piece after the first, and a helper reaped under it is a turn talking to nobody.
 - *One reminder.*  A helper with finished work and nothing open for =orchestration.ephemeral_reap_reminder_hours= (24 by default) earns its parent one notice -- from the daemon, inviting no reply -- saying it can be reaped.  New work on the helper clears the record, so the next time it finishes it is reminded about afresh.  The clients badge a helper in that state amber.
 

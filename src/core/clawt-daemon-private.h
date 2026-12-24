@@ -191,6 +191,16 @@ struct _ClawtDaemon {
     GHashTable         *renaming;
     /* agent ids stop_agent_internal() is stopping now (VENTURE #442) */
     GHashTable         *stopping;
+    /*
+     * StartAgentJob, borrowed: the starts still on their way, where a
+     * stop finds them (VENTURE #1001).
+     */
+    GPtrArray          *start_jobs;
+    /*
+     * agent ids whose agent.remove is still taking their machine down or
+     * their files away: the id is not free until it has.
+     */
+    GHashTable         *removing;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
@@ -1433,6 +1443,85 @@ typedef void (*ClawtAgentPurgeDone)(gboolean      ok,
                                     gboolean      was_linked,
                                     const GError *error,
                                     gpointer      data);
+
+/* Told how taking a machine down went: @error is %NULL when it is gone. */
+typedef void (*ClawtDaemonComputerDown)(ClawtDaemon  *self,
+                                        const GError *error,
+                                        gpointer      data);
+
+/*
+ * clawt_daemon_computer_down_then:
+ * @teardown: destroy it (clawt_computer_teardown()), or only stop it
+ *
+ * Takes @computer down on a worker, and calls @func on the daemon's
+ * context: podman and libvirt answer when they answer.
+ */
+void clawt_daemon_computer_down_then(ClawtDaemon             *self,
+                                     ClawtComputer           *computer,
+                                     gboolean                 teardown,
+                                     ClawtDaemonComputerDown  func,
+                                     gpointer                 data,
+                                     GDestroyNotify           destroy);
+
+/*
+ * Whether @agent_id is not settled: the agent that had it is still losing
+ * its machine or its files, or a rename is under way from it or to it.
+ *
+ * Returns: %TRUE with @error set when it is refused
+ */
+gboolean clawt_daemon_id_refusal(ClawtDaemon *self, const gchar *agent_id,
+                                 GError **error);
+
+/*
+ * Whether @agent_id's machine and files may still change hands under
+ * whoever takes them now: a start is on its way, a stop is still taking
+ * its machine down, or clawt_daemon_id_refusal().  The agent's state says
+ * STOPPED in all of them, so what needs a stopped agent asks this too.
+ *
+ * Returns: %TRUE with @error set when it is refused
+ */
+gboolean clawt_daemon_agent_unsettled(ClawtDaemon *self,
+                                      const gchar *agent_id,
+                                      GError     **error);
+
+/*
+ * The computer that is @agent_id's alone, made from its configuration
+ * when it has not been started: %NULL for none and for a shared one.
+ *
+ * Returns: (transfer full) (nullable): the computer
+ */
+ClawtComputer *clawt_daemon_agent_own_computer(ClawtDaemon *self,
+                                               const gchar *agent_id);
+
+/*
+ * Stops the starts of @agent_id still on their way, and destroys a
+ * machine one of them brings up all the same.
+ */
+void clawt_daemon_starts_teardown(ClawtDaemon *self, const gchar *agent_id);
+
+/* Told when an agent, and its machine, are down. */
+typedef void (*ClawtDaemonAgentStopped)(ClawtDaemon *self,
+                                        const gchar *agent_id,
+                                        gboolean     was_running,
+                                        gpointer     data);
+
+/*
+ * clawt_daemon_stop_agent() with its machine, which is stopped on a
+ * worker; a start of the agent is refused until @func has been called.
+ * With no machine of its own to stop, @func is called before this
+ * returns.
+ */
+void clawt_daemon_stop_agent_then(ClawtDaemon             *self,
+                                  const gchar             *agent_id,
+                                  ClawtDaemonAgentStopped  func,
+                                  gpointer                 data,
+                                  GDestroyNotify           destroy);
+
+/* agent.stop, and agent.restart when @restart: answered once it is so. */
+JsonNode *clawt_daemon_stop_agent_answering(ClawtDaemon *self,
+                                            JsonNode    *request,
+                                            const gchar *agent_id,
+                                            gboolean     restart);
 
 /*
  * clawt_daemon_agent_purge_begin:

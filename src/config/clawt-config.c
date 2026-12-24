@@ -7440,6 +7440,11 @@ static const gchar *const EPHEMERAL_LIBRECLAW_DROPPED[] = {
  *    refused), so `none` is the most a helper could have had by
  *    default; the spawn sets `container` over it when one is asked for
  *    and allowed.
+ *  - Nor the parent's own container.  `computer.container.name` copied
+ *    would make a helper's container the parent's: adopted, or recreated
+ *    because the helper's mounts differ, and stopped when the helper is
+ *    reaped.  Without a name it is named for the helper's own id
+ *    (VENTURE #1001).
  *  - It never runs the parent's startup steps, schedule or channels
  *    from the libreclaw passthrough (EPHEMERAL_LIBRECLAW_DROPPED).
  */
@@ -7461,6 +7466,14 @@ ephemeral_strip_inherited(YamlMapping *mapping)
         yaml_mapping_set_string_member(yaml_node_get_mapping(own), "type",
                                        "none");
         yaml_mapping_set_member(mapping, "computer", own);
+    } else if (computer != NULL &&
+               yaml_node_get_node_type(computer) == YAML_NODE_MAPPING) {
+        YamlNode *box = yaml_mapping_get_member(
+            yaml_node_get_mapping(computer), "container");
+
+        if (box != NULL && yaml_node_get_node_type(box) == YAML_NODE_MAPPING &&
+            yaml_mapping_has_member(yaml_node_get_mapping(box), "name"))
+            yaml_mapping_remove_member(yaml_node_get_mapping(box), "name");
     }
 
     libreclaw = yaml_mapping_get_member(mapping, "libreclaw");

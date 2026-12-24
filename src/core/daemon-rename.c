@@ -14,20 +14,31 @@
  * watchdog killed it (VENTURE #440, #441).  A rename moves the agent
  * instead.
  *
- * Three stages, so the daemon's context never waits on the disk and the
- * files never disagree with the configuration:
+ * In stages, so the daemon's context never waits on the disk or on
+ * podman, and the files never disagree with the configuration:
  *
  *  1. On the context, the refusals: the agent must be stopped, with
  *     nothing in its mailbox and no machine of its own, and the new id
  *     must be free.
- *  2. On the store writer -- after every transcript line already queued
+ *  2. On a thread of its own, its container is committed and set aside
+ *     (container_stage()).  Not on the store writer: a commit takes as
+ *     long as the container is big, and every message, task and event
+ *     the daemon stores is written there (VENTURE #1002).
+ *  3. On the store writer -- after every transcript line already queued
  *     for the old rooms -- its state directory and its workspace are
- *     renamed and its rooms' transcripts rewritten under their new ids.
- *     Any step failing undoes the ones before it.
- *  3. Back on the context, the configuration (every value the schema
- *     marks as naming an agent), the rooms, the tasks and the named
- *     sessions follow, and the reload that the save causes drops the old
- *     id and starts the new one.
+ *     renamed and its rooms' transcripts written out under their new
+ *     ids, the old ones kept.
+ *  4. Back on the context, the configuration (every value the schema
+ *     marks as naming an agent) is changed and saved.  A save answers
+ *     before it is written, and is refused if the file was edited by
+ *     hand meanwhile, so nothing else follows until it has landed
+ *     (VENTURE #998).
+ *  5. Then the rooms, the tasks, the waits, the named sessions and the
+ *     hold follow, the reload drops the old id and starts the new one,
+ *     and only now are the old transcripts deleted.
+ *
+ * Any step up to the save failing undoes the ones before it
+ * (rename_unwind()).
  */
 
 #include "clawtilla.h"
@@ -45,14 +56,16 @@ typedef struct {
     gboolean  transcript;   /* rewrite `room` and `sender` on the way */
     gchar    *old_room;
     gchar    *new_room;
+    goffset   size;         /* of the transcript, as it was rewritten */
     gboolean  done;
 } RenameMove;
 
 typedef struct {
     ClawtDaemon     *daemon;
     GMainContext    *context;
-    ClawtIpcPending *pending;
+    ClawtIpcPending *pending;      /* NULL in-process: every stage waits */
     JsonNode        *request;
+    JsonNode        *reply;        /* in-process, and not settled into */
     gchar           *from;
     gchar           *to;
     gchar           *workspace;    /* where it is after, for the answer */
@@ -71,8 +84,13 @@ typedef struct {
     gchar           *snapshot;
     gboolean         set_aside;
 
-    gboolean         ok;
-    GError          *error;
+    gboolean         config_renamed;   /* in memory, whatever the file says */
+    guint            references;
+    guint            rooms;
+    guint            tasks;
+    guint            waits;
+    ClawtTranscriptIndex *index;       /* owned: what recall reads */
+    GError          *error;            /* why it is being undone */
 } RenameJob;
 
 static void
@@ -88,13 +106,21 @@ rename_move_free(gpointer data)
 }
 
 static void
-rename_job_free(gpointer data)
+rename_job_clear(gpointer data)
 {
     RenameJob *job = data;
 
     g_clear_object(&job->daemon);
+    g_clear_object(&job->index);
     g_clear_pointer(&job->context, g_main_context_unref);
+    if (job->pending != NULL)
+        clawt_ipc_pending_respond(
+            job->pending,
+            clawt_ipc_error_new(job->request, CLAWT_ERROR_FAILED,
+                                "the daemon stopped before the rename was "
+                                "done"));
     g_clear_pointer(&job->request, json_node_unref);
+    g_clear_pointer(&job->reply, json_node_unref);
     g_free(job->from);
     g_free(job->to);
     g_free(job->workspace);
@@ -104,7 +130,13 @@ rename_job_free(gpointer data)
     g_free(job->backup);
     g_free(job->snapshot);
     g_clear_error(&job->error);
-    g_free(job);
+}
+
+/* Main context only, but for the last stage, whose cleanup is a writer's. */
+static void
+rename_job_release(gpointer data)
+{
+    g_atomic_rc_box_release_full(data, rename_job_clear);
 }
 
 static void
@@ -130,16 +162,19 @@ add_move(RenameJob *job, const gchar *from, const gchar *to,
  * every move has succeeded.
  */
 static gboolean
-rewrite_transcript(const RenameMove *move, const gchar *agent_from,
+rewrite_transcript(RenameMove *move, const gchar *agent_from,
                    const gchar *agent_to, GError **error)
 {
     g_autofree gchar *contents = NULL;
+    gsize length = 0;
     g_auto(GStrv) lines = NULL;
     g_autoptr(GString) out = g_string_new(NULL);
     guint i;
 
-    if (!g_file_get_contents(move->from, &contents, NULL, error))
+    if (!g_file_get_contents(move->from, &contents, &length, error))
         return FALSE;
+
+    move->size = (goffset)length;
 
     lines = g_strsplit(contents, "\n", -1);
 
@@ -412,7 +447,11 @@ container_undo(RenameJob *job)
     g_clear_pointer(&job->snapshot, g_free);
 }
 
-/* Undoes the moves already made, newest first. */
+/*
+ * Undoes the moves already made, newest first.  On the store writer, and
+ * only while the old transcripts are still there: rename_drop_old() is
+ * after the last thing that can fail.
+ */
 static void
 undo_moves(RenameJob *job)
 {
@@ -425,7 +464,7 @@ undo_moves(RenameJob *job)
             continue;
 
         if (move->transcript) {
-            /* The old file is still there: drop the rewritten copy. */
+            /* The conversation is in the old file: drop the copy. */
             g_unlink(move->to);
         } else if (g_rename(move->to, move->from) != 0) {
             g_warning("rename %s: could not move %s back to %s: %s",
@@ -434,21 +473,18 @@ undo_moves(RenameJob *job)
 
         move->done = FALSE;
     }
-
-    container_undo(job);
 }
 
-static void
-rename_run(gpointer data)
+/*
+ * Nothing already at any destination: a rename never merges into, or
+ * replaces, something that is there.  Checked for all of them before the
+ * first move, so a refusal changes nothing.
+ */
+static gboolean
+destinations_free(RenameJob *job)
 {
-    RenameJob *job = data;
     guint i;
 
-    /*
-     * Nothing already at any destination: a rename never merges into,
-     * or replaces, something that is there.  Checked for all of them
-     * before the first move, so a refusal changes nothing.
-     */
     for (i = 0; i < job->moves->len; i++) {
         RenameMove *move = g_ptr_array_index(job->moves, i);
 
@@ -456,9 +492,31 @@ rename_run(gpointer data)
             g_file_test(move->to, G_FILE_TEST_IS_SYMLINK)) {
             g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
                         "%s already exists; move it aside first", move->to);
-            return;
+            return FALSE;
         }
     }
+
+    return TRUE;
+}
+
+/* The container, before any file moves: a podman that refuses changes
+ * nothing.  Waits on podman, on whichever thread it is called from. */
+static void
+rename_stage(RenameJob *job)
+{
+    if (destinations_free(job))
+        container_stage(job);
+}
+
+/* The moves.  On the store writer; job->error is set when undone. */
+static void
+rename_move_files(RenameJob *job)
+{
+    guint i;
+
+    /* Again: a commit may have taken minutes. */
+    if (!destinations_free(job))
+        return;
 
     /*
      * The thread that carries tokens lets go of the agent's own login
@@ -466,10 +524,6 @@ rename_run(gpointer data)
      */
     if (job->daemon->login_sync != NULL)
         clawt_login_sync_unwatch(job->daemon->login_sync, job->from);
-
-    /* Before any file moves: a podman that refuses changes nothing. */
-    if (!container_stage(job))
-        return;
 
     for (i = 0; i < job->moves->len; i++) {
         RenameMove *move = g_ptr_array_index(job->moves, i);
@@ -493,113 +547,258 @@ rename_run(gpointer data)
 
         move->done = TRUE;
     }
+}
 
-    /* Every move made: the old transcripts can go. */
+/*
+ * The old transcripts, once the rename stands.  Queued in the same
+ * breath as the rooms get their new ids, so every line meant for an old
+ * file is in it by now and the new one holds only the copy: a line that
+ * came after the copy was made is carried by making it again.
+ */
+static void
+rename_drop_old(RenameJob *job)
+{
+    g_autoptr(GError) index_error = NULL;
+    guint i;
+
+    /*
+     * What recall searches is keyed on the room too: left under the old
+     * id the agent recalled nothing it had said before, and those rows
+     * went with the next agent to be given that id and purged.
+     */
+    if (job->index != NULL &&
+        !clawt_transcript_index_rename_agent(job->index, job->from, job->to,
+                                             &index_error))
+        g_warning("rename %s: recall keeps its conversations under the old "
+                  "id: %s", job->from, index_error->message);
+
     for (i = 0; i < job->moves->len; i++) {
         RenameMove *move = g_ptr_array_index(job->moves, i);
+        g_autoptr(GError) error = NULL;
+        GStatBuf info;
 
-        if (move->transcript && g_unlink(move->from) != 0 && errno != ENOENT)
+        if (!move->transcript || g_stat(move->from, &info) != 0)
+            continue;
+
+        /*
+         * One listed late was never checked against what is at its
+         * destination, and nothing there is written over.
+         */
+        if (!move->done && g_file_test(move->to, G_FILE_TEST_EXISTS)) {
+            g_warning("rename %s: %s was kept: %s already exists", job->from,
+                      move->from, move->to);
+            continue;
+        }
+
+        if ((goffset)info.st_size != move->size &&
+            !rewrite_transcript(move, job->from, job->to, &error)) {
+            g_warning("rename %s: %s was kept, with lines %s does not have: "
+                      "%s", job->from, move->from, move->to, error->message);
+            continue;
+        }
+
+        if (g_unlink(move->from) != 0 && errno != ENOENT)
             g_warning("rename %s: could not remove %s: %s", job->from,
                       move->from, g_strerror(errno));
     }
-
-    job->ok = TRUE;
 }
 
 /* ── Back on the daemon's context ────────────────────────────────── */
 
-static JsonNode *
+/* Over, whichever way: whoever asked is answered. */
+static void
+rename_answer(RenameJob *job, JsonNode *reply)
+{
+    if (job->daemon->renaming != NULL)
+        g_hash_table_remove(job->daemon->renaming, job->from);
+
+    if (job->pending != NULL)
+        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
+    else if (!clawt_daemon_settle_reply(job->daemon, reply))
+        job->reply = reply;
+}
+
+/* A stage on a thread of its own, @then back on the daemon's context. */
+static void
+stage_thread(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+    (void)source;
+    (void)data;
+    (void)cancellable;
+
+    ((void (*)(RenameJob *))g_object_get_data(G_OBJECT(task), "stage"))(
+        g_task_get_task_data(task));
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_stage_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    void (*then)(RenameJob *) = (void (*)(RenameJob *))user_data;
+
+    (void)source;
+
+    then(g_task_get_task_data(G_TASK(result)));
+}
+
+static void
+stage_run(RenameJob *job, void (*stage)(RenameJob *),
+          void (*then)(RenameJob *))
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (job->pending == NULL) {
+        stage(job);
+        then(job);
+        return;
+    }
+
+    /* The daemon's context named: a task takes the ambient one. */
+    g_main_context_push_thread_default(job->context);
+    task = g_task_new(NULL, NULL, on_stage_done, (gpointer)then);
+    g_main_context_pop_thread_default(job->context);
+
+    g_object_set_data(G_OBJECT(task), "stage", (gpointer)stage);
+    g_task_set_task_data(task, g_atomic_rc_box_acquire(job),
+                         rename_job_release);
+    g_task_run_in_thread(task, stage_thread);
+}
+
+/* A stage on the store writer, behind everything queued before it. */
+typedef struct {
+    RenameJob *job;
+    void     (*stage)(RenameJob *job);
+    void     (*then)(RenameJob *job);
+} WriterStage;
+
+static void
+writer_stage_free(gpointer data)
+{
+    WriterStage *on = data;
+
+    rename_job_release(on->job);
+    g_free(on);
+}
+
+static gboolean
+writer_stage_returned(gpointer data)
+{
+    WriterStage *on = data;
+
+    on->then(on->job);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+writer_stage_run(gpointer data)
+{
+    WriterStage *on = data;
+
+    on->stage(on->job);
+    clawt_store_writer_return(on->job->context, writer_stage_returned, on,
+                              writer_stage_free);
+}
+
+static void
+writer_run(RenameJob *job, void (*stage)(RenameJob *),
+           void (*then)(RenameJob *))
+{
+    WriterStage *on;
+
+    /* In-process there is nobody to serve meanwhile: done here. */
+    if (job->pending == NULL) {
+        clawt_store_writer_flush();
+        stage(job);
+        then(job);
+        return;
+    }
+
+    on = g_new0(WriterStage, 1);
+    on->job = g_atomic_rc_box_acquire(job);
+    on->stage = stage;
+    on->then = then;
+    clawt_store_writer_push(writer_stage_run, on, NULL);
+}
+
+/* ── Undoing it ──────────────────────────────────────────────────── */
+
+/* The files and the container are back: memory follows, and the answer. */
+static void
+rename_unwound(RenameJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+
+    g_hash_table_remove(self->renaming, job->from);
+
+    /*
+     * The file has the old id, or whatever somebody wrote there; memory
+     * had the new one.
+     */
+    if (job->config_renamed) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_daemon_reload(self, &error))
+            g_warning("rename %s: reload after it was undone failed: %s",
+                      job->from, error->message);
+    }
+
+    rename_answer(job, clawt_ipc_error_new(
+        job->request, job->error != NULL ? job->error->code
+                                         : CLAWT_ERROR_FAILED,
+        job->error != NULL ? job->error->message : "the rename failed"));
+}
+
+static void
+rename_unwind_container(RenameJob *job)
+{
+    if (!job->set_aside) {
+        rename_unwound(job);
+        return;
+    }
+
+    stage_run(job, container_undo, rename_unwound);
+}
+
+/* Undone, newest first; job->error says why. */
+static void
+rename_unwind(RenameJob *job)
+{
+    writer_run(job, undo_moves, rename_unwind_container);
+}
+
+/* ── Going through with it ───────────────────────────────────────── */
+
+/* Everything has followed: the fleet is read again, and the answer. */
+static void
 rename_finish(RenameJob *job)
 {
     ClawtDaemon *self = job->daemon;
-    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(GError) error = NULL;
-    guint references = 0;
-    guint rooms = 0;
-    guint tasks = 0;
-    guint waits = 0;
+    guint references = job->references;
+    guint rooms = job->rooms;
+    guint tasks = job->tasks;
+    guint waits = job->waits;
 
-    if (self->renaming != NULL)
-        g_hash_table_remove(self->renaming, job->from);
-
-    if (!job->ok)
-        return clawt_ipc_error_new(job->request,
-                                   job->error != NULL ? job->error->code
-                                                      : CLAWT_ERROR_FAILED,
-                                   job->error != NULL ? job->error->message
-                                                      : "the rename failed");
-
-    /*
-     * The files are under the new id now.  The configuration was checked
-     * before they moved, so this refusing means something changed it in
-     * between: the files are moved back rather than left naming an agent
-     * the configuration does not have.
-     */
-    if (!clawt_config_rename_agent(self->config, job->from, job->to,
-                                   &references, &error)) {
-        /*
-         * The files go back; the container is not touched from here,
-         * since a podman call would hold the daemon's context.  Said
-         * instead, with the command that gives it its name back.
-         */
-        job->set_aside = FALSE;
-        undo_moves(job);
-
-        if (job->backup != NULL && job->snapshot != NULL)
-            g_warning("rename %s: the configuration refused the new id, "
-                      "so its container is still set aside as %s; "
-                      "`podman rename %s %s` gives it its name back",
-                      job->from, job->backup, job->backup, job->container);
-
-        return clawt_ipc_error_new(job->request, error->code, error->message);
-    }
-
-    /*
-     * The container the agent had is the image its next one is made
-     * from (container_stage()).  Its name, when the configuration set
-     * one, is kept: the old container no longer holds it.
-     */
-    if (job->snapshot != NULL)
-        clawt_agent_config_set_string(clawt_config_get_agent(self->config,
-                                                             job->to),
-                                      "computer.container.image",
-                                      job->snapshot);
-
-    if (self->rooms != NULL)
-        rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
-                                                job->to);
-
-    if (self->tasks != NULL)
-        tasks = clawt_task_manager_rename_agent(self->tasks, job->from,
-                                                job->to);
-
-    /*
-     * Its waits too: left under the old id they were dropped at their
-     * next look as an agent that no longer exists, and the agent was
-     * never told (VENTURE #785).
-     */
-    if (self->waits != NULL)
-        waits = clawt_wait_manager_rename_agent(self->waits, job->from,
-                                                job->to);
-
-    if (self->sessions != NULL &&
-        !clawt_session_store_rename_agent(self->sessions, job->from, job->to,
-                                          &error)) {
-        g_warning("rename %s: its named sessions keep the old id: %s",
-                  job->from, error->message);
-        g_clear_error(&error);
-    }
-
-    if (!clawt_config_save(self->config, &error))
-        return clawt_ipc_error_new(job->request, error->code, error->message);
+    /* Renders for both ids are wanted again: the reload makes them. */
+    g_hash_table_remove(self->renaming, job->from);
 
     /*
      * The reload drops the old id -- agent.removed, its notices dismissed
      * -- and builds the agent under the new one from the moved files.
      */
-    if (!clawt_daemon_reload_after_save_emit(self, "agent.created", job->to,
-                                             &error))
-        return clawt_ipc_error_new(job->request, error->code, error->message);
+    if (!(clawt_config_has_unapplied_saves(self->config)
+              ? clawt_daemon_reload(self, &error)
+              : clawt_daemon_reload_from_saved(self, &error))) {
+        rename_answer(job, clawt_ipc_error_new(
+            job->request, error != NULL ? error->code : CLAWT_ERROR_FAILED,
+            error != NULL ? error->message
+                          : "the reload after the rename failed"));
+        return;
+    }
+
+    clawt_event_bus_emit(self->bus, "agent.created", job->to);
 
     g_message("rename: %s is now %s (%u reference%s, %u room%s, %u task%s, "
               "%u wait%s)",
@@ -607,6 +806,7 @@ rename_finish(RenameJob *job)
               rooms, rooms == 1 ? "" : "s", tasks, tasks == 1 ? "" : "s",
               waits, waits == 1 ? "" : "s");
 
+    builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "from");
     json_builder_add_string_value(builder, job->from);
@@ -632,46 +832,208 @@ rename_finish(RenameJob *job)
 
     json_builder_end_object(builder);
 
-    return clawt_ipc_response_new(job->request, json_builder_get_root(builder));
+    rename_answer(job, clawt_ipc_response_new(
+        job->request, json_builder_get_root(builder)));
 }
 
+/* Whether @room_id's transcript is one of the moves already. */
 static gboolean
-rename_returned(gpointer data)
+has_transcript(RenameJob *job, const gchar *room_id)
+{
+    guint i;
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+
+        if (g_strcmp0(move->old_room, room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * The transcripts of the rooms whose id carries the agent.  Listed when
+ * the files move and not when the rename was asked for: a commit takes
+ * minutes, and a conversation may have begun meanwhile.
+ *
+ * @late: again once the save has landed, for a room that began -- or
+ * whose first line was still queued -- while the files moved.  Its file
+ * may not be there yet, so it is not looked for: rename_drop_old() runs
+ * behind that line, and makes the copy.
+ */
+static void
+add_transcripts(RenameJob *job, gboolean late)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint i;
+
+    rooms = self->rooms != NULL ? clawt_room_manager_list(self->rooms) : NULL;
+
+    for (i = 0; rooms != NULL && i < rooms->len; i++) {
+        const gchar *room_id = clawt_room_get_id(g_ptr_array_index(rooms, i));
+        g_autofree gchar *renamed = clawt_room_id_rename_agent(
+            room_id, job->from, job->to);
+        g_autofree gchar *old_path = NULL;
+        g_autofree gchar *new_path = NULL;
+
+        if (renamed == NULL || (late && has_transcript(job, room_id)))
+            continue;
+
+        old_path = clawt_room_manager_get_transcript_path(self->rooms,
+                                                          room_id);
+        new_path = clawt_room_manager_get_transcript_path(self->rooms,
+                                                          renamed);
+
+        if (old_path != NULL && new_path != NULL &&
+            (late || g_file_test(old_path, G_FILE_TEST_EXISTS)))
+            add_move(job, old_path, new_path, room_id, renamed);
+    }
+}
+
+/* The save has landed, or was refused: the rest follows, or is undone. */
+static void
+rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
 {
     RenameJob *job = data;
-    JsonNode *reply = rename_finish(job);
+    g_autoptr(GError) error = NULL;
 
-    if (job->pending != NULL)
-        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
-    else if (reply != NULL)
-        json_node_unref(reply);
+    if (refused != NULL) {
+        job->error = g_error_copy(refused);
+        rename_unwind(job);
+        return;
+    }
 
-    return G_SOURCE_REMOVE;
+    add_transcripts(job, TRUE);
+    if (self->transcripts != NULL)
+        job->index = g_object_ref(self->transcripts);
+
+    if (self->rooms != NULL)
+        job->rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
+                                                     job->to);
+
+    if (self->tasks != NULL)
+        job->tasks = clawt_task_manager_rename_agent(self->tasks, job->from,
+                                                     job->to);
+
+    /*
+     * Its waits too: left under the old id they were dropped at their
+     * next look as an agent that no longer exists, and the agent was
+     * never told (VENTURE #785).
+     */
+    if (self->waits != NULL)
+        job->waits = clawt_wait_manager_rename_agent(self->waits, job->from,
+                                                     job->to);
+
+    if (self->sessions != NULL &&
+        !clawt_session_store_rename_agent(self->sessions, job->from, job->to,
+                                          &error)) {
+        g_warning("rename %s: its named sessions keep the old id: %s",
+                  job->from, error->message);
+        g_clear_error(&error);
+    }
+
+    /*
+     * A hold is a person's no, and it names the agent: under the old id
+     * it held nobody, and the renamed agent came up at the next start
+     * (VENTURE #1001).
+     */
+    if (self->hold != NULL &&
+        clawt_hold_rename_agent(self->hold, job->from, job->to) &&
+        !clawt_hold_save(self->hold, &error)) {
+        g_warning("rename %s: its hold was not saved under the new id: %s",
+                  job->from, error->message);
+        g_clear_error(&error);
+    }
+
+    /* Asleep until a message comes, as it was. */
+    if (self->idle_stopped != NULL &&
+        g_hash_table_remove(self->idle_stopped, job->from))
+        g_hash_table_add(self->idle_stopped, g_strdup(job->to));
+
+    /*
+     * Queued behind every line for the old files and, the rooms having
+     * just been renamed, before any for the new.  The reload waits for
+     * it: it makes a room of every transcript it finds, and an old one
+     * still there brought the old conversation back.
+     */
+    writer_run(job, rename_drop_old, rename_finish);
+}
+
+/* The files are under the new id: the configuration, and its save. */
+static void
+rename_moved(RenameJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+    ClawtDaemonSaving *saving;
+    g_autoptr(GError) error = NULL;
+
+    if (job->error != NULL) {
+        rename_unwind(job);
+        return;
+    }
+
+    /*
+     * The configuration was checked before they moved, so this refusing
+     * means something changed it in between.
+     */
+    if (!clawt_config_rename_agent(self->config, job->from, job->to,
+                                   &job->references, &job->error)) {
+        rename_unwind(job);
+        return;
+    }
+    job->config_renamed = TRUE;
+
+    /*
+     * The container the agent had is the image its next one is made
+     * from (container_stage()).  Its name, when the configuration set
+     * one, is kept: the old container no longer holds it.
+     */
+    if (job->snapshot != NULL)
+        clawt_agent_config_set_string(clawt_config_get_agent(self->config,
+                                                             job->to),
+                                      "computer.container.image",
+                                      job->snapshot);
+
+    saving = clawt_daemon_saving_begin(self);
+
+    if (!clawt_config_save(self->config, &error)) {
+        clawt_daemon_saving_end(self, saving, NULL, NULL, NULL);
+        job->error = g_steal_pointer(&error);
+        rename_unwind(job);
+        return;
+    }
+
+    clawt_daemon_saving_end(self, saving, rename_settled,
+                            g_atomic_rc_box_acquire(job),
+                            rename_job_release);
 }
 
 static void
-rename_on_writer(gpointer data)
+rename_staged(RenameJob *job)
 {
-    RenameJob *job = data;
+    if (job->error != NULL) {
+        rename_unwind(job);
+        return;
+    }
 
-    rename_run(job);
-    clawt_store_writer_return(job->context, rename_returned, job,
-                              rename_job_free);
+    add_transcripts(job, FALSE);
+    writer_run(job, rename_move_files, rename_moved);
 }
 
 /*
  * Every render queued before the rename has landed -- a write of the
  * agent's files to its old workspace -- so the move can go: no render
  * is queued for it from here on (clawt_daemon_render_enqueue() skips an
- * agent being renamed).  The move is the store writer's, after the
- * transcript lines already queued for the old rooms.
+ * agent being renamed).
  */
 static void
 rename_after_renders(ClawtDaemon *self, gpointer data)
 {
     (void)self;
 
-    clawt_store_writer_push(rename_on_writer, data, NULL);
+    stage_run(data, rename_stage, rename_staged);
 }
 
 /* ── The request ─────────────────────────────────────────────────── */
@@ -748,11 +1110,10 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     g_autofree gchar *refusal = NULL;
     g_autofree gchar *agents_root = NULL;
     g_autofree gchar *old_workspace = NULL;
-    g_autoptr(GPtrArray) rooms = NULL;
+    g_autoptr(GError) error = NULL;
     ClawtAgentConfig *config;
     ClawtAgent *agent;
     RenameJob *job;
-    guint i;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
 
@@ -787,7 +1148,11 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     if (refusal != NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE, refusal);
 
-    job = g_new0(RenameJob, 1);
+    if (clawt_daemon_agent_unsettled(self, from, &error) ||
+        clawt_daemon_id_refusal(self, to, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    job = g_atomic_rc_box_new0(RenameJob);
     job->from = g_strdup(from);
     job->to = g_strdup(to);
     job->moves = g_ptr_array_new_with_free_func(rename_move_free);
@@ -876,33 +1241,11 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         }
     }
 
-    /* The transcripts of the rooms whose id carries the agent. */
-    rooms = self->rooms != NULL ? clawt_room_manager_list(self->rooms) : NULL;
-
-    for (i = 0; rooms != NULL && i < rooms->len; i++) {
-        const gchar *room_id = clawt_room_get_id(g_ptr_array_index(rooms, i));
-        g_autofree gchar *renamed = clawt_room_id_rename_agent(room_id, from,
-                                                               to);
-        g_autofree gchar *old_path = NULL;
-        g_autofree gchar *new_path = NULL;
-
-        if (renamed == NULL)
-            continue;
-
-        old_path = clawt_room_manager_get_transcript_path(self->rooms,
-                                                          room_id);
-        new_path = clawt_room_manager_get_transcript_path(self->rooms,
-                                                          renamed);
-
-        if (old_path != NULL && new_path != NULL &&
-            g_file_test(old_path, G_FILE_TEST_EXISTS))
-            add_move(job, old_path, new_path, room_id, renamed);
-    }
-
+    /* The new id beside the old: neither is free until it is over. */
     if (self->renaming == NULL)
         self->renaming = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                               g_free, NULL);
-    g_hash_table_add(self->renaming, g_strdup(from));
+                                               g_free, g_free);
+    g_hash_table_insert(self->renaming, g_strdup(from), g_strdup(to));
 
     job->daemon = g_object_ref(self);
     job->context = g_main_context_ref(self->main_context != NULL
@@ -912,24 +1255,28 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
 
     /*
      * An in-process caller that cannot be answered later gets the work
-     * done here: the writer is flushed first, so the transcripts are
-     * complete, and the rest is the same code.
+     * done here: every stage waits instead of going elsewhere, and the
+     * last is run as the request's saves settle, or has been already.
      */
     if (self->ipc_server == NULL ||
         !clawt_ipc_server_can_defer(self->ipc_server)) {
         JsonNode *reply;
 
         clawt_daemon_render_flush(self);
-        clawt_store_writer_flush();
-        rename_run(job);
-        reply = rename_finish(job);
-        rename_job_free(job);
+        stage_run(job, rename_stage, rename_staged);
+        reply = g_steal_pointer(&job->reply);
+
+        /* Replaced by rename_answer(), or by the refusal of the save. */
+        if (reply == NULL)
+            reply = clawt_ipc_response_new(request, NULL);
+
+        rename_job_release(job);
         return reply;
     }
 
     job->pending = clawt_ipc_server_defer(self->ipc_server, request);
     clawt_daemon_render_after(self, clawt_daemon_render_stamp(self),
-                              rename_after_renders, job, NULL);
+                              rename_after_renders, job, rename_job_release);
 
     return NULL;
 }

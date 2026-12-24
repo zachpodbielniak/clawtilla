@@ -759,7 +759,12 @@ with ~files~, which is ~removed~ or the reason it was not.  ~removed~
 means the workspace, state directory and transcripts are gone: the reply
 is held until the removal has finished.  The paths are snapshotted before
 the config entry is dropped, and the directories are removed after that
-drop so the agent's mailbox is closed first.  A start still in flight is
+drop so the agent's mailbox is closed first.  Nothing is stopped, torn
+down or deleted until the save of the configuration without the agent has
+landed: a refused save is the answer, and the agent is as it was.  Until
+the machine and the files have gone, ~agent.create~, ~agent.import~ and an
+~agent.rename~ to that id are refused with =AGENT_STATE=.  An id the
+configuration does not have is =NOT_FOUND=.  A start still in flight is
 refused to its caller, with nothing launched and nothing written back,
 and that refusal is logged at info.
 
@@ -883,10 +888,12 @@ those two verbs mean "this agent is finished for now", and a container
 left running under a stopped agent is a resource nobody can see.
 ~agent.reset~ and ~agent.remove~ stop only the process: both stop it as a
 step in something larger, and reset in particular needs the sqlite
-connection closed rather than the machine powered off.  Blocking, in the
-same way ~agent.start~ is and for the reason written there --- every
-caller has somebody waiting on the answer, and the wait is bounded by
-podomation's socket timeout.
+connection closed rather than the machine powered off.  Both are answered
+once the machine is down (and, for a restart, the agent up again); over a
+connection that wait is on a worker, so a container's ten seconds or a
+VM's thirty hold up nobody else.  ~agent.stop~ answers ~stopped~: %TRUE
+when the agent was running or a start of it was still on its way, which
+the stop ends.
 
 **** activity.list
 
@@ -1055,14 +1062,17 @@ config restored from a backup leaves everything it did not mention.
 None of that was visible anywhere.
 
 ~agent.forget~ (~id~) is what answers a discovery.  It renames both
-directories to ~<path>.discarded~ and answers with ~moved~, and
+directories to ~<path>.discarded~ (~<path>.2.discarded~ when that is taken)
+and answers with ~moved~; an id that is not one directory's name is
+refused, as are one with nothing on disk (=NOT_FOUND=) and a directory
+that could not be moved, with the reason.  And
 ~agent.discover~ skips a ~.discarded~ suffix so the same question is not
 asked twice.  Moved rather than deleted: this is somebody's agent, and "I
 never created this" is a thing people say about directories they later
 want back.  It refuses an id the configuration still has, naming
 ~agent.remove~ instead.
 
-~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued.  It is refused with =AGENT_STATE= while the agent runs, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
+~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued, and it is answered once the save of the new id has landed -- refused, everything is moved back and the refusal is the answer.  It is refused with =AGENT_STATE= while the agent runs, while a start of it is on its way or a stop is still taking its machine down, while its mailbox holds work, for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use or a destination already on disk.  See [[file:agents.org::#rename][Renaming an agent]].
 
 ~agent.import~ (~id~, ~from~, ~mode~, ~keep_git~) adopts an existing
 workspace and answers with ~id~, ~workspace~, ~files~, ~mode~ and

@@ -103,7 +103,7 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 1. `clawtilla_ephemeral_spawn`: `description` (required, one line), optional `purpose` (its instructions), `name`, `provider`, `model`, `computer`, `container_image`. Returns its id; it is started.
 2. `clawtilla_delegate` to it as to any agent. Its task is a child of the parent's turn task, so cancel cascades and tree budgets count it.
 3. It answers; the task settles back as usual.
-4. `clawtilla_ephemeral_reap` (`agent_id`, optional `force`): stopped, workspace and state removed, removed from rooms, `agent.removed` published.
+4. `clawtilla_ephemeral_reap` (`agent_id`, optional `force`): stopped, its own container destroyed, workspace and state removed, removed from rooms, `agent.removed` published.
 `clawtilla_ephemeral_list`: each helper's purpose, running, open work.
 
 ### Gates and limits
@@ -121,7 +121,7 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 ### What a helper gets
 
 - Copied from the parent: `runtime` (incl. `confine`, `network`), `model`, `tools`, `skills`, limits, `prompt_suffix`, `env`, `credentials`, the `libreclaw` passthrough (minus the parts below), a computer per the table below.
-- Not copied: id, name, description, workspace, team/role, `chief_of_staff`, reviewer, `integrations`, `channels`, routines, face/colour, persona, projects, `computer.use` (a helper never runs on its parent's shared machine), and from `libreclaw:` the parent's startup steps (`hooks.session_start`), `cron`, `heartbeat` and `channels`. Other `libreclaw.hooks` (e.g. `guardian`) are kept: they may be restrictions. It still gets integrations scoped to its team.
+- Not copied: id, name, description, workspace, team/role, `chief_of_staff`, reviewer, `integrations`, `channels`, routines, face/colour, persona, projects, `computer.use` (a helper never runs on its parent's shared machine), `computer.container.name` (its container is its own), and from `libreclaw:` the parent's startup steps (`hooks.session_start`), `cron`, `heartbeat` and `channels`. Other `libreclaw.hooks` (e.g. `guardian`) are kept: they may be restrictions. It still gets integrations scoped to its team.
 - Forced off: `tools.ephemeral` (no helpers of helpers), `tools.manage_fleet` (checked at offer and at call), and `runtime.autostart` (written `false`, so `defaults.autostart` cannot turn it back on). Since 0.94.0 the daemon's start starts a helper with open work (or one the hold says was running) anyway, and a failed helper start is retried 6 times in all before its open tasks are failed; the parent is told the first failure and the outcome (VENTURE #721).
 - The same strip is applied to helpers restored from `<state_dir>/ephemeral.yaml`, so ones saved before 0.82.0 are corrected on the next start.
 

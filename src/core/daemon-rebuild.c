@@ -328,13 +328,11 @@ run_rebuild(
 		return;
 	}
 
-	was_running = clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
-
 	/* 1. Its turns end, unrerun, and it stops working on the machine. */
 	clawt_daemon_turns_abandon(self, job->agent_id,
 		"it was stopped so its computer could be rebuilt, as it asked");
-	if (was_running)
-		clawt_daemon_stop_agent(self, job->agent_id, TRUE);
+	/* asked of the stop: a start on its way is running too, to whoever asked */
+	was_running = clawt_daemon_stop_agent(self, job->agent_id, TRUE);
 
 	/* 2. The rebuild, through the operator's own path. */
 	g_message("rebuild %s: rebuilding %s's computer", job->decision_id,
