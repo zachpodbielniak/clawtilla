@@ -455,6 +455,7 @@ clawt_mcp_app_save(
 	g_autofree gchar *path = record_path(dir, id);
 	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
 	g_autofree gchar *text = NULL;
+	g_autofree gchar *root = NULL;
 
 	g_return_val_if_fail(record != NULL, FALSE);
 
@@ -464,13 +465,17 @@ clawt_mcp_app_save(
 		return FALSE;
 	}
 
-	if (!clawt_ensure_dir(dir, 0700, error))
+	/* below the agent's state directory: @dir is a name it can change */
+	root = g_path_get_dirname(dir);
+
+	if (!clawt_ensure_dir(root, 0700, error) ||
+	    !clawt_beneath_mkdir(root, dir, FALSE, 0700, error))
 		return FALSE;
 
 	json_node_set_object(node, record);
 	text = json_to_string(node, FALSE);
 
-	if (!clawt_write_file_atomic(path, text, -1, 0600, FALSE, error))
+	if (!clawt_beneath_write(root, path, FALSE, text, -1, 0600, error))
 		return FALSE;
 
 	clawt_mcp_app_sweep(dir, g_get_real_time() / G_USEC_PER_SEC,
@@ -486,6 +491,8 @@ clawt_mcp_app_load(
 	GError      **error
 ){
 	g_autofree gchar *path = record_path(dir, id);
+	g_autofree gchar *state = dir != NULL ? g_path_get_dirname(dir) : NULL;
+	g_autofree gchar *text = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
 	JsonNode *root;
 
@@ -493,8 +500,10 @@ clawt_mcp_app_load(
 	 * Not there, malformed and somebody else's are one answer, so an id
 	 * cannot be used to find out what another agent's tools showed.
 	 */
-	if (path == NULL || !g_file_test(path, G_FILE_TEST_IS_REGULAR) ||
-	    !json_parser_load_from_file(parser, path, NULL) ||
+	if (path == NULL ||
+	    !clawt_beneath_read(state, path, FALSE, CLAWT_BENEATH_TEXT_MAX, &text,
+	                        NULL, NULL) ||
+	    !json_parser_load_from_data(parser, text, -1, NULL) ||
 	    (root = json_parser_get_root(parser)) == NULL ||
 	    !JSON_NODE_HOLDS_OBJECT(root)) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -542,11 +551,29 @@ clawt_mcp_app_sweep(
 	g_autoptr(GDir) handle = NULL;
 	g_autoptr(GPtrArray) entries = NULL;
 	const gchar *name;
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *held = NULL;
 	guint removed = 0;
 	guint i;
+	gint fd;
 
-	if (dir == NULL || (handle = g_dir_open(dir, 0, NULL)) == NULL)
+	if (dir == NULL)
 		return 0;
+
+	/* Held by its descriptor, so the names removed are the ones listed. */
+	root = g_path_get_dirname(dir);
+	fd = clawt_beneath_open_dir(root, dir, FALSE, NULL);
+
+	if (fd < 0)
+		return 0;
+
+	held = g_strdup_printf("/proc/self/fd/%d", fd);
+	dir = held;
+
+	if ((handle = g_dir_open(dir, 0, NULL)) == NULL) {
+		close(fd);
+		return 0;
+	}
 
 	entries = g_ptr_array_new_with_free_func(app_entry_free);
 
@@ -586,6 +613,8 @@ clawt_mcp_app_sweep(
 			removed++;
 		}
 	}
+
+	close(fd);
 
 	return removed;
 }

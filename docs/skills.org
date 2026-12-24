@@ -89,6 +89,8 @@ actually take, since it needs a decode somebody else performs.
 The five harnesses genuinely disagree about where a skill lives, and the
 disagreement is not the shape anyone expects.
 
+*A linked directory.*  Links are made in the workspace's own ~.claude~ or ~.agents~.  When one of those, or ~skills~ or ~commands~ in it, is itself a link, a confined agent's start warns and links nothing: the daemon does not write or remove through a link such an agent could have made (since 0.105.0, [[file:security.org::#beneath][security.org]]).  An agent nothing confines may keep it.
+
 *The counterintuitive fact:* ~~/.claude/skills~ is read by *four* of the
 five, and ~~/.agents/skills~ -- the path the agentskills.io branding
 implies is universal -- by *three*, but not the same three.  Neither is

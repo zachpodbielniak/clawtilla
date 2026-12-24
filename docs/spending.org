@@ -235,15 +235,15 @@ agent:chief,9,2,36,2210,0.310000
 
 *** Where the tags live
 
-=<state_dir>/agents/<id>/sessions/clawtilla-ledger.db=, table =turn_origin=, one row per =token_usage= row id: ~origin_kind~, ~origin_id~, ~sender~, ~task_id~, ~room~, ~tags~ (the task's tags, comma-separated, when it had any), ~provider~ (the agent's ~model.provider~ when it ran: libreclaw's own ~provider~ column has recorded the provider only since libreclaw v0.30.0, and rows written before that hold the model name, so the tag is what the ledger groups on), ~model~ (what the delivery asked for, if anything) and ~turn_id~ (the turn provenance stores, from =clawt_agent_get_turn_id_in()=, so a usage row and a provenance step join by equality).  The costs stay in libreclaw's =token_usage= table.  A report reads that table and does not create tables in it.  Only the tags are clawtilla's, joined on the row id when the ledger is read.
+=<state_dir>/stores/<id>/ledger/sessions.db=, table =turn_origin=, one row per =token_usage= row id: ~origin_kind~, ~origin_id~, ~sender~, ~task_id~, ~room~, ~tags~ (the task's tags, comma-separated, when it had any), ~provider~ (the agent's ~model.provider~ when it ran: libreclaw's own ~provider~ column has recorded the provider only since libreclaw v0.30.0, and rows written before that hold the model name, so the tag is what the ledger groups on), ~model~ (what the delivery asked for, if anything) and ~turn_id~ (the turn provenance stores, from =clawt_agent_get_turn_id_in()=, so a usage row and a provenance step join by equality).  The costs stay in libreclaw's =token_usage= table.  A report reads that table and does not create tables in it.  Only the tags are clawtilla's, joined on the row id when the ledger is read.
 
-Beside libreclaw's database, inside ~sessions/~, on purpose: =/reset= moves that directory aside and the new database numbers its rows from 1 again, so tags keyed on the old ids go with the rows they describe.  The table is created on the first tag and later columns are added one =ALTER TABLE= at a time, so an older file is brought up to date rather than refused.
+Named for the directory libreclaw's database is in, on purpose: =/reset= moves ~sessions/~ aside and its ledger with it (~ledger/sessions.reset-<timestamp>.db~), and the new database numbers its rows from 1 again, so tags keyed on the old ids go with the rows they describe.  The table is created on the first tag and later columns are added one =ALTER TABLE= at a time, so an older file is brought up to date rather than refused.
 
 Tags are written by the same drain that charges a task's budget, once per new row, after the baseline set when the agent's watermark is primed.  A tag that cannot be written is a warning and the turn reads as untagged; it never stops the budget being charged.
 
 ** Paid media (Meshy, PixelLab)
 
-Since 0.75.0 an agent can spend on two media services as well as on turns (see [[file:media-generation.org][media-generation.org]]).  Each finished job's cost is recorded in ~<state_dir>/media-spend.ndjson~ when its results are saved -- in dollars from PixelLab, in credits from Meshy -- and:
+Since 0.75.0 an agent can spend on two media services as well as on turns (see [[file:media-generation.org][media-generation.org]]).  Each finished job's cost is recorded in ~<state_dir>/stores/<id>/media-spend.ndjson~ when its results are saved -- in dollars from PixelLab, in credits from Meshy -- and:
 
 - the daily caps (=orchestration.daily_agent_budget_micros=, =orchestration.daily_fleet_budget_micros=) add it to the day's turns, so a cap on model spend cannot be walked past with pictures;
 - a Meshy credit counts in dollars only once =orchestration.meshy_credit_micros= says what one costs you; until then credits are reported as credits and left out of every dollar figure -- unknown, never free;
@@ -501,7 +501,7 @@ itself.
 ** Where the data lives
 
 =<state_dir>/agents/<id>/sessions/libreclaw.db=, in the =token_usage=
-table -- and beside it =clawtilla-ledger.db=, which holds each turn's
+table -- and =<state_dir>/stores/<id>/ledger/sessions.db=, which holds each turn's
 origin ([[#ledger][the ledger]]).
 
 Note the =sessions/= component.  Those are libreclaw's settings rather
@@ -574,8 +574,8 @@ nine.  It is logged at =g_debug= level only, so run the daemon with
 *** The numbers after =/reset=
 
 They stay.  =/reset= moves the sessions directory aside as
-=sessions.reset-<timestamp>=, with its =token_usage= rows and the ledger
-beside them.  Every spend read -- =clawtilla cost= with or without
+=sessions.reset-<timestamp>=, with its =token_usage= rows, and the ledger
+that goes with them to the same name.  Every spend read -- =clawtilla cost= with or without
 ~--by~, ~--chart~ and ~--task~, the Fleet and Spending pages, the daily
 caps, and the task and project budgets -- reads the live database and
 each of these archives, from =clawt_usage_database_paths()=.  A reset

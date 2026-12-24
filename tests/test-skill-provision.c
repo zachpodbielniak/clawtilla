@@ -966,6 +966,80 @@ test_asking_the_paths_reads_nothing(void)
 }
 
 /*
+ * VENTURE #1021: the directories a harness reads are in the workspace, so
+ * a confined agent can have made any of them a link.  Provisioning then
+ * writes nothing where it leads and removes nothing there, and says so;
+ * for an agent with no box, a link the operator made is followed as it
+ * always was.
+ */
+static void
+test_a_linked_directory_is_not_followed(void)
+{
+    static const struct {
+        const gchar *provider;
+        const gchar *link;        /* what is a link */
+        const gchar *landed;      /* what provisioning would leave there */
+    } cases[] = {
+        { "claude-code", ".claude",          "skills" },
+        { "claude-code", ".claude/skills",   "release" },
+        { "claude-code", ".claude/commands", "release.md" },
+        { "antigravity", ".agents",          "skills.json" }
+    };
+    guint c;
+    guint confined;
+
+    for (c = 0; c < G_N_ELEMENTS(cases); c++)
+        for (confined = 0; confined < 2; confined++) {
+            Fixture fixture = { 0 };
+            g_autoptr(GError) error = NULL;
+            g_autofree gchar *workspace = NULL;
+            g_autofree gchar *outside = NULL;
+            g_autofree gchar *link = NULL;
+            g_autofree gchar *landed = NULL;
+            g_autofree gchar *old = NULL;
+            g_autofree gchar *parent = NULL;
+            g_autofree gchar *library = NULL;
+            gboolean ok;
+
+            fixture_setup(&fixture, cases[c].provider);
+            write_skill(&fixture, "release");
+            if (confined)
+                g_assert_true(clawt_agent_config_set_string(
+                    builder(&fixture), "runtime.confine", "bwrap"));
+
+            workspace = clawt_agent_config_get_workspace(builder(&fixture));
+            outside = g_build_filename(fixture.dir, "outside", NULL);
+            link = g_build_filename(workspace, cases[c].link, NULL);
+            landed = g_build_filename(outside, cases[c].landed, NULL);
+            parent = g_path_get_dirname(link);
+            g_assert_true(clawt_ensure_dir(parent, 0700, NULL));
+            g_assert_true(clawt_ensure_dir(outside, 0700, NULL));
+            g_assert_cmpint(symlink(outside, link), ==, 0);
+
+            /* a link into the library that pruning would take away */
+            library = g_build_filename(fixture.skills_dir, "gone", NULL);
+            old = g_build_filename(outside, "gone", NULL);
+            g_assert_cmpint(symlink(library, old), ==, 0);
+
+            ok = clawt_skill_provision(fixture.config, builder(&fixture),
+                                       fixture.library, NULL, &error);
+
+            if (confined) {
+                g_assert_false(ok);
+                g_assert_nonnull(strstr(error->message, cases[c].link));
+                g_assert_false(g_file_test(landed, G_FILE_TEST_EXISTS));
+                g_assert_true(g_file_test(old, G_FILE_TEST_IS_SYMLINK));
+            } else {
+                g_assert_no_error(error);
+                g_assert_true(ok);
+                g_assert_true(g_file_test(landed, G_FILE_TEST_EXISTS));
+            }
+
+            fixture_teardown(&fixture);
+        }
+}
+
+/*
  * VENTURE #436: a prepared job does not read the library again.  A reload
  * rebuilds the library, freeing every skill, while the job runs on a
  * worker -- and the run formatted a freed skill's name into the command
@@ -1176,6 +1250,8 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/skill-provision/a-linked-directory-is-not-followed",
+                    test_a_linked_directory_is_not_followed);
     g_test_add_func("/skill-provision/paths",
                     test_each_provider_gets_its_own_paths);
     g_test_add_func("/skill-provision/paths-read-nothing",

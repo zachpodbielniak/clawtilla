@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <libreclaw.h>
 #include <ai-glib.h>
 
@@ -31,6 +32,218 @@ clawt_agent_confine_tools_wanted(ClawtAgentConfig *config)
     g_return_val_if_fail(config != NULL, FALSE);
 
     return clawt_agent_config_get_boolean(config, "computer.confine_tools");
+}
+
+/* Whether nothing stands between this agent and the machine. */
+static gboolean
+has_no_wall(ClawtAgentConfig *config)
+{
+    const gchar *shared;
+
+    /* Its own process, or its own file tools, behind a wall. */
+    if (clawt_agent_confine_wanted(config) ||
+        clawt_agent_confine_tools_wanted(config))
+        return FALSE;
+
+    /* Somebody else's computer: what that is, is theirs to change. */
+    shared = clawt_agent_config_get_string(config, "computer.use");
+    if (shared != NULL && *shared != '\0')
+        return FALSE;
+
+    /*
+     * And its computer, which writes in the same workspace.  Every value
+     * by name, so a new kind of computer is a decision made here and not
+     * the permissive answer by default.
+     */
+    switch ((ClawtComputerType)clawt_agent_config_get_enum(
+                config, "computer.type")) {
+    case CLAWT_COMPUTER_NONE:
+    case CLAWT_COMPUTER_SSH:
+        return TRUE;
+    case CLAWT_COMPUTER_HOST:
+    case CLAWT_COMPUTER_DISPLAY:
+        return clawt_agent_config_get_enum(config, "computer.host.confine") !=
+               CLAWT_CONFINE_BWRAP;
+    case CLAWT_COMPUTER_CONTAINER:
+    case CLAWT_COMPUTER_VM:
+    case CLAWT_COMPUTER_DISTROBOX:
+        return FALSE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Defined in clawt-config.c, and not a header symbol: a scope warning
+ * belongs to whoever reads the mounts to use them, not to a question.
+ */
+void clawt_config_mount_warnings_push(void);
+void clawt_config_mount_warnings_pop(void);
+
+/* A directory and every one above it, by device and inode. */
+static GArray *
+lineage(const gchar *path)
+{
+    GArray *out = g_array_new(FALSE, TRUE, sizeof(struct stat));
+    g_autofree gchar *at = clawt_canonicalize_missing(path);
+
+    while (at != NULL) {
+        struct stat st = { 0 };
+        gchar *up;
+
+        if (stat(at, &st) == 0)
+            g_array_append_val(out, st);
+        if (g_strcmp0(at, "/") == 0)
+            break;
+
+        up = g_path_get_dirname(at);
+        g_free(at);
+        at = up;
+    }
+
+    return out;
+}
+
+/* Whether @path is one of the directories in @line, however spelled. */
+static gboolean
+is_in_line(GArray *line, const gchar *path)
+{
+    struct stat st;
+    guint i;
+
+    if (path == NULL || stat(path, &st) != 0)
+        return FALSE;
+
+    for (i = 0; i < line->len; i++) {
+        const struct stat *one = &g_array_index(line, struct stat, i);
+
+        if (one->st_dev == st.st_dev && one->st_ino == st.st_ino)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether one of @mounts lets its agent write in the directory.  With
+ * @any_mode a read-only one does as well: a host computer's mounts are its
+ * allowed paths, whatever their mode.
+ */
+static gboolean
+mounts_reach(GPtrArray *mounts, const gchar *id, const gchar *team,
+             gboolean scoped, gboolean any_mode, GArray *line)
+{
+    guint i;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        ClawtMount *mount = g_ptr_array_index(mounts, i);
+        ClawtMountType type = clawt_mount_get_mount_type(mount);
+        g_autofree gchar *source = NULL;
+
+        if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS ||
+            (!any_mode &&
+             clawt_mount_get_mode(mount) != CLAWT_MOUNT_MODE_RW) ||
+            (scoped && !clawt_mount_covers(mount, id, team)))
+            continue;
+
+        source = clawt_expand_path(clawt_mount_get_source(mount));
+        if (is_in_line(line, source))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* The same of the directories a host computer's commands may use. */
+static gboolean
+host_paths_reach(ClawtAgentConfig *other, GArray *line)
+{
+    g_autofree gchar *root = clawt_expand_path(
+        clawt_agent_config_get_string(other, "computer.host.root"));
+    g_auto(GStrv) allow =
+        clawt_agent_config_get_string_list(other, "computer.host.allow_paths");
+    guint i;
+
+    if (is_in_line(line, root))
+        return TRUE;
+
+    for (i = 0; allow != NULL && allow[i] != NULL; i++) {
+        g_autofree gchar *path = clawt_expand_path(allow[i]);
+
+        if (is_in_line(line, path))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Whether an agent behind a wall can write in @config's workspace: it is
+ * its workspace too, or is inside it, or inside a directory mounted
+ * writable for it.  What such an agent leaves there is read for this one,
+ * and written back where both can see it.
+ */
+static gboolean
+is_shared_with_a_walled_one(ClawtAgentConfig *config)
+{
+    ClawtConfig *fleet = clawt_agent_config_get_config(config);
+    g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
+    g_autoptr(GPtrArray) defaults = NULL;
+    g_autoptr(GArray) line = NULL;
+    GPtrArray *agents;
+    gboolean found = FALSE;
+    guint i;
+
+    if (fleet == NULL || workspace == NULL)
+        return FALSE;
+
+    agents = clawt_config_get_agents(fleet);
+    clawt_config_mount_warnings_push();
+
+    for (i = 0; agents != NULL && !found && i < agents->len; i++) {
+        ClawtAgentConfig *other = g_ptr_array_index(agents, i);
+        g_autofree gchar *theirs = NULL;
+        g_autoptr(GPtrArray) mounts = NULL;
+        gint type;
+        gboolean host;
+
+        if (other == config || has_no_wall(other))
+            continue;
+
+        type = clawt_agent_config_get_enum(other, "computer.type");
+        host = type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY;
+
+        if (line == NULL)
+            line = lineage(workspace);
+
+        theirs = clawt_agent_config_get_workspace(other);
+        mounts = clawt_agent_config_get_mounts(other);
+        found = is_in_line(line, theirs) ||
+                mounts_reach(mounts, NULL, NULL, FALSE, host, line) ||
+                (host && host_paths_reach(other, line));
+
+        if (!found && clawt_computer_type_takes_mounts(type) &&
+            clawt_agent_config_get_boolean(other,
+                                           "computer.default_mounts")) {
+            if (defaults == NULL)
+                defaults = clawt_config_get_default_mounts(fleet);
+            found = mounts_reach(defaults, clawt_agent_config_get_id(other),
+                                 clawt_agent_config_get_string(other, "team"),
+                                 TRUE, FALSE, line);
+        }
+    }
+
+    clawt_config_mount_warnings_pop();
+
+    return found;
+}
+
+gboolean
+clawt_agent_config_follows_links(ClawtAgentConfig *config)
+{
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    return has_no_wall(config) && !is_shared_with_a_walled_one(config);
 }
 
 /*
@@ -701,8 +914,9 @@ static gchar *
 script_interpreter(const gchar *path)
 {
     gchar head[256];
-    gsize length;
-    FILE *file;
+    gssize length;
+    gint fd;
+    g_autofree gchar *dir = NULL;
     g_auto(GStrv) words = NULL;
     gchar *newline;
     const gchar *program;
@@ -713,12 +927,16 @@ script_interpreter(const gchar *path)
      * it on every agent start to learn it has no #! is a cost with
      * nothing to show for it.
      */
-    file = fopen(path, "rb");
-    if (file == NULL)
+    /* A program an agent named can be a FIFO: opened without waiting. */
+    dir = g_path_get_dirname(path);
+    fd = clawt_beneath_open(dir, path, TRUE, NULL, NULL);
+    if (fd < 0)
         return NULL;
 
-    length = fread(head, 1, sizeof(head) - 1, file);
-    fclose(file);
+    length = read(fd, head, sizeof(head) - 1);
+    close(fd);
+    if (length < 0)
+        return NULL;
     head[length] = '\0';
 
     if (length < 3 || head[0] != '#' || head[1] != '!')
@@ -954,11 +1172,18 @@ static JsonObject *
 read_mcp_servers(const gchar *workspace)
 {
     g_autofree gchar *path = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autofree gchar *text = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     JsonNode *root;
     JsonNode *servers;
 
-    if (!json_parser_load_from_file(parser, path, NULL))
+    /*
+     * The agent's own file, and links are never followed here: this is
+     * the reading that decides what goes into its box.
+     */
+    if (!clawt_beneath_read(workspace, path, FALSE, CLAWT_BENEATH_TEXT_MAX,
+                            &text, NULL, NULL) ||
+        !json_parser_load_from_data(parser, text, -1, NULL))
         return NULL;
 
     root = json_parser_get_root(parser);

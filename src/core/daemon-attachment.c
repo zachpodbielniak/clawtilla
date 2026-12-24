@@ -82,9 +82,11 @@ save_job_write(SaveJob *job)
     job->host_path = clawt_exchange_resolve(job->exchange, job->agent_id,
                                             relative, TRUE, &job->error);
 
+    /* and written below the exchange, whose directories agents can change */
     if (job->host_path == NULL ||
-        !clawt_write_file_atomic(job->host_path, data, (gssize)length, 0600,
-                                 FALSE, &job->error))
+        !clawt_beneath_write(clawt_exchange_get_root(job->exchange),
+                             job->host_path, FALSE, data, (gssize)length,
+                             0600, &job->error))
         return;
 
     /*

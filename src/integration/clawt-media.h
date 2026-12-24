@@ -100,7 +100,10 @@ clawt_media_request_new(
  * @request: the request
  * @param: the service's parameter the picture is for (`image_url`,
  *   `init_image`, `reference_image`...)
- * @path: a file the caller has already checked the agent may read
+ * @root: the directory @path is in: a workspace, or the exchange
+ * @path: a file below it the caller has already checked the agent may read
+ * @follow: whether links below @root may be followed
+ *   (clawt_agent_config_follows_links())
  * @error: (out) (optional): where a refusal is written
  *
  * Adds a picture in the spelling the service takes: a data URI string
@@ -113,7 +116,9 @@ clawt_media_request_add_image(
 	const gchar     *service,
 	AiMediaRequest  *request,
 	const gchar     *param,
+	const gchar     *root,
 	const gchar     *path,
+	gboolean         follow,
 	GError         **error
 );
 
@@ -123,8 +128,10 @@ clawt_media_request_add_image(
  * @request: the request
  * @param: the service's parameter that takes a list of pictures
  *   (`image_urls`, `reference_image_urls`, `style_images`...)
+ * @roots: (array): the directory each of @paths is in
  * @paths: (array zero-terminated=1): files the caller has already
  *   checked the agent may read, in order
+ * @follow: whether links below a root may be followed
  * @error: (out) (optional): where a refusal is written
  *
  * Sets @param to a list of pictures, each in the spelling
@@ -139,7 +146,9 @@ clawt_media_request_add_images(
 	const gchar         *service,
 	AiMediaRequest      *request,
 	const gchar         *param,
+	const gchar * const *roots,
 	const gchar * const *paths,
+	gboolean             follow,
 	GError             **error
 );
 
@@ -305,7 +314,8 @@ clawt_media_provenance(
  * what it cost in micro-dollars when the service said, and in credits
  * when it priced it that way.
  *
- * Returns: (transfer full): `<state_dir>/media-spend.ndjson`
+ * Returns: (transfer full): `media-spend.ndjson` in the agent's store
+ *   (clawt_agent_store_dir_beside())
  */
 gchar *
 clawt_media_spend_path(

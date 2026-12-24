@@ -9,39 +9,52 @@
 
 #include "clawtilla.h"
 #include "agent/clawt-session-clear.h"
+#include "usage/clawt-agent-db.h"
 
-#include <errno.h>
+#include <string.h>
 #include <glib/gstdio.h>
+#include <sqlite3.h>
 
+/*
+ * The rows libreclaw resumes from are the active ones, and it forgets a
+ * session by making its row inactive (lc_database_remove_session()).
+ * Done here in SQL rather than through libreclaw's API: that opens the
+ * file the ordinary way, and it is the agent's to write
+ * (clawt-agent-db.h).
+ */
 guint
 clawt_session_clear_rows(const gchar *db_path, GError **error)
 {
-	g_autoptr(LcDatabase) db = NULL;
-	GPtrArray *rows;
+	sqlite3_stmt *stmt = NULL;
+	sqlite3 *db;
 	guint cleared = 0;
-	guint i;
+	gint rc;
 
 	g_return_val_if_fail(db_path != NULL, 0);
 
-	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
+	db = clawt_agent_db_open(db_path, TRUE, error);
+	if (db == NULL)
 		return 0;
 
-	db = LC_DATABASE(lc_sqlite_database_new());
+	rc = sqlite3_prepare_v2(db, "UPDATE sessions SET active = 0 "
+	                            "WHERE active = 1", -1, &stmt, NULL);
 
-	if (!lc_database_open(db, db_path, error))
+	/* No such table is a database no session was ever kept in. */
+	if (rc == SQLITE_ERROR &&
+	    strstr(sqlite3_errmsg(db), "no such table") != NULL) {
+		clawt_agent_db_close(db);
 		return 0;
-
-	rows = lc_database_load_sessions(db, NULL);
-
-	for (i = 0; rows != NULL && i < rows->len; i++) {
-		LcDbSession *row = g_ptr_array_index(rows, i);
-
-		if (lc_database_remove_session(db, row->session_key, NULL))
-			cleared++;
 	}
 
-	g_clear_pointer(&rows, g_ptr_array_unref);
-	lc_database_close(db);
+	if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE)
+		cleared = (guint)sqlite3_changes(db);
+	else
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s: its sessions were not forgotten: %s", db_path,
+		            sqlite3_errmsg(db));
+
+	sqlite3_finalize(stmt);
+	clawt_agent_db_close(db);
 
 	return cleared;
 }
@@ -69,21 +82,11 @@ clawt_session_clear(const gchar *state_dir, GError **error)
 	}
 
 	/* The other place libreclaw restores a session from. */
-	if (g_unlink(yaml) != 0 && errno != ENOENT) {
-		int saved = errno;
-
-		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
-		            "could not remove %s: %s", yaml, g_strerror(saved));
+	if (!clawt_beneath_remove(state_dir, yaml, FALSE, error))
 		return cleared;
-	}
 
 	/* And when the dropped session started: the next one has its own. */
-	if (g_unlink(started) != 0 && errno != ENOENT) {
-		int saved = errno;
-
-		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
-		            "could not remove %s: %s", started, g_strerror(saved));
-	}
+	clawt_beneath_remove(state_dir, started, FALSE, error);
 
 	return cleared;
 }
@@ -108,7 +111,7 @@ clawt_session_started_read(const gchar *state_dir)
 
 	path = clawt_session_started_path(state_dir);
 
-	if (!g_file_get_contents(path, &text, NULL, NULL))
+	if (!clawt_beneath_read(state_dir, path, FALSE, 64, &text, NULL, NULL))
 		return 0;
 
 	/* One number and nothing else but the newline; anything else is none. */
@@ -151,19 +154,10 @@ clawt_session_started_keep(const gchar  *state_dir,
 		return 0;
 	}
 
-	if (g_mkdir(dir, 0700) != 0 && errno != EEXIST) {
-		int saved = errno;
-
-		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
-		            "could not create %s: %s", dir, g_strerror(saved));
-		return 0;
-	}
-
 	line = g_strdup_printf("%" G_GINT64_FORMAT "\n", started_at);
 
-	if (!g_file_set_contents_full(path, line, -1,
-	                              G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-	                              error))
+	if (!clawt_beneath_mkdir(state_dir, dir, FALSE, 0700, error) ||
+	    !clawt_beneath_write(state_dir, path, FALSE, line, -1, 0600, error))
 		return 0;
 
 	return started_at;

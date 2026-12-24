@@ -59,8 +59,12 @@ clawt_memory_scopes_path_for(ClawtMemoryScopes *self, ClawtMemoryScope scope,
          * so the fan-out and the manager cannot disagree about where an
          * agent's own memories are.
          */
-        return g_build_filename(self->state_dir, "agents", key,
-                                "memory.db", NULL);
+        {
+            g_autofree gchar *store = clawt_agent_store_dir(self->state_dir,
+                                                            key);
+
+            return g_build_filename(store, "memory.db", NULL);
+        }
 
     case CLAWT_MEMORY_SCOPE_TEAM: {
         g_autofree gchar *name = NULL;

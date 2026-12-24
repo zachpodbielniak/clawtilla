@@ -3302,6 +3302,11 @@ void     clawt_daemon_office_custodial_setup(ClawtDaemon *self);
 gchar   *clawt_daemon_office_custodial_team(ClawtDaemon *self);
 gchar   *clawt_daemon_office_characters_dir(ClawtDaemon *self);
 gchar   *clawt_daemon_office_agent_picture(ClawtAgentConfig *agent);
+gboolean clawt_daemon_office_read_picture(ClawtAgentConfig  *agent,
+                                          gchar            **out_name,
+                                          gchar            **out_data,
+                                          gsize             *out_length,
+                                          GError           **error);
 gboolean clawt_daemon_office_custodians_install(ClawtDaemon  *self,
                                                 const gchar  *team,
                                                 gboolean      start,
@@ -4399,6 +4404,13 @@ void clawt_daemon_avatar_prime(ClawtDaemon *self);
  * thread -- a slow disk (VENTURE #416).  0 for none.
  */
 void clawt_daemon_avatar_set_probe_delay(guint milliseconds);
+
+/*
+ * A test hook: how long each read of an agent's profile files
+ * (agent.file_read, agent.show) sleeps first on its pool thread -- a slow
+ * disk.  0 for none.
+ */
+void clawt_daemon_persona_set_read_delay(guint milliseconds);
 
 /*
  * A test hook: how long a rehearsal copy's clone (cp, VACUUM INTO, the

@@ -8,7 +8,7 @@ client or agent -> `ClawtIpcServer` -> `ClawtMailboxRouter` (loop safety **befor
 
 ## Mailboxes
 
-Durable SQLite queue per agent at `<state_dir>/agents/<id>/mailbox.db` (WAL, 0600, daemon-only writer). You can message a stopped agent; a killed daemon loses at most the turn in flight.
+Durable SQLite queue per agent at `<state_dir>/stores/<id>/mailbox.db` (WAL, 0600, daemon-only writer). You can message a stopped agent; a killed daemon loses at most the turn in flight.
 
 **A running agent's mailbox is almost always empty.** Delivery acknowledges at the socket and arrives as a turn; the queue holds only what piled up while the agent was stopped, paused or backing off. Depth 0 is not "nothing was sent". What was said is in the room transcript (`clawtilla room history`, agent tool `clawtilla_room_history` with a room id *or* a peer agent id) and the event log (`clawtilla event list`). Agents must not look in `clawtilla_mailbox_list` for a peer's reply.
 
@@ -25,7 +25,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Sweep | once a minute: expire, reclaim abandoned leases, reap `acked` rows older than 24 h. |
 | Backpressure | depth = pending + leased vs `max_depth` (1000). `overflow`: `reject` (`mailbox-full`, do not retry), `drop-oldest` (lowest band first, logged), `block-sender` (`mailbox-busy`, retry later; never blocks a thread). Asked before anything is recorded: all recipients full = the send is refused, not in the history and not counted as a repeat (a turn's closing text, a held line and a task's settle notice are kept in the room, marked not delivered); some full = the others get it and the message is marked not delivered to the rest ("their mailbox is full"). |
 | Idempotency | supported by the store, unused by the router: duplicate sends are duplicate items. |
-| Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.96.0). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"), and a message or task for it alone is refused with `agent-state` instead of counting as sent. |
+| Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.96.0). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened: <why>"), and a message or task for it alone is refused with `agent-state` instead of counting as sent. |
 | Paused account | an agent out of session allowance is deliberately not drained (draining would consume the queue unanswered). |
 | Ended task | a pending/leased message to a finished task's assignee is dead-lettered (`the task has ended`) at the drain -- except `clawtilla`'s own notices, and (0.94.0) the operator's (`user`) messages that are not the task's brief, such as a decision answer: those are re-queued without the task, opening with "Task X has already ended". Every drop is logged with the item id. |
 

@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "agent/clawt-embedded-runtime.h"
+#include "usage/clawt-agent-db.h"
 
 struct _ClawtEmbeddedRuntime {
     ClawtAgentRuntime parent_instance;
@@ -17,6 +18,13 @@ struct _ClawtEmbeddedRuntime {
     GMainContext *main_context;
     LcApp        *app;
     gboolean      running;
+
+    /*
+     * The database its libreclaw has open in this process, from the first
+     * start until this object goes (clawt_agent_db_set_in_process()):
+     * something of that libreclaw may still hold it when a stop returns.
+     */
+    gchar        *db_path;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtEmbeddedRuntime, clawt_embedded_runtime,
@@ -66,6 +74,13 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
      * cancel another's, and the daemon has no way to tell them apart
      * afterwards.
      */
+    if (self->db_path == NULL) {
+        g_autofree gchar *state_dir = g_path_get_dirname(self->config_path);
+
+        self->db_path = clawt_usage_database_path(state_dir);
+        clawt_agent_db_set_in_process(self->db_path, TRUE);
+    }
+
     self->app = lc_app_new_embedded(self->config_path, self->main_context,
                                     NULL);
 
@@ -170,6 +185,9 @@ clawt_embedded_runtime_finalize(GObject *object)
 {
     ClawtEmbeddedRuntime *self = CLAWT_EMBEDDED_RUNTIME(object);
 
+    if (self->db_path != NULL)
+        clawt_agent_db_set_in_process(self->db_path, FALSE);
+    g_free(self->db_path);
     g_free(self->config_path);
     g_clear_pointer(&self->main_context, g_main_context_unref);
 

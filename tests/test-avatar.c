@@ -349,7 +349,7 @@ test_read_returns_bytes_and_sniffed_mime(void)
     write_sibling(fixture.dir, "profile-picture.png", PNG_BYTES,
                  sizeof(PNG_BYTES));
 
-    g_assert_true(clawt_avatar_read(NULL, fixture.dir, 0, &bytes, &length,
+    g_assert_true(clawt_avatar_read(NULL, fixture.dir, FALSE, 0, &bytes, &length,
                                     &mime, &etag, &error));
     g_assert_no_error(error);
     g_assert_cmpuint(length, ==, sizeof(PNG_BYTES));
@@ -377,7 +377,7 @@ test_read_over_the_cap_is_refused_naming_it(void)
     write_sibling(fixture.dir, "profile-picture.png", PNG_BYTES,
                  sizeof(PNG_BYTES));
 
-    g_assert_false(clawt_avatar_read(NULL, fixture.dir, 4, &bytes, &length,
+    g_assert_false(clawt_avatar_read(NULL, fixture.dir, FALSE, 4, &bytes, &length,
                                      &mime, &etag, &error));
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
     g_assert_nonnull(strstr(error->message, "avatar_max_bytes"));
@@ -400,7 +400,7 @@ test_read_refuses_a_text_file_named_png(void)
     write_sibling(fixture.dir, "profile-picture.png", TEXT_BYTES,
                  sizeof(TEXT_BYTES) - 1);
 
-    g_assert_false(clawt_avatar_read(NULL, fixture.dir, 0, &bytes, &length,
+    g_assert_false(clawt_avatar_read(NULL, fixture.dir, FALSE, 0, &bytes, &length,
                                      &mime, &etag, &error));
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
 
@@ -419,7 +419,7 @@ test_read_with_no_picture_is_a_clean_not_found(void)
 
     workspace_fixture_setup(&fixture);
 
-    g_assert_false(clawt_avatar_read(NULL, fixture.dir, 0, &bytes, &length,
+    g_assert_false(clawt_avatar_read(NULL, fixture.dir, FALSE, 0, &bytes, &length,
                                      &mime, &etag, &error));
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
 

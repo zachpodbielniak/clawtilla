@@ -32,6 +32,7 @@
 #include "clawt-error.h"
 #include "clawt-util.h"
 #include "clawt-disk.h"
+#include "clawt-beneath.h"
 #include "clawt-git-remote.h"
 #include "clawt-backup.h"
 #include "clawt-qr.h"
@@ -302,5 +303,6 @@
 #include "office/clawt-office-board.h"
 #include "agent/clawt-agent-confine.h"
 #include "agent/clawt-agent-login.h"
+#include "agent/clawt-agent-store.h"
 
 #undef CLAWT_INSIDE

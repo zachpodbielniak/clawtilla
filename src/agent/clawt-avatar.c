@@ -121,10 +121,32 @@ clawt_avatar_compute_etag(const guchar *data, gsize length)
     return g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, length);
 }
 
+/* The most of a picture that is read when nothing smaller is asked for. */
+#define AVATAR_READ_MAX (64 * 1024 * 1024)
+
+gboolean
+clawt_avatar_load(
+    const gchar  *path,
+    const gchar  *workspace,
+    gboolean      follow,
+    gsize         max_bytes,
+    gchar       **out_bytes,
+    gsize        *out_length,
+    GError      **error
+){
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    return clawt_beneath_read_named(workspace, path, follow,
+                                    max_bytes > 0 ? max_bytes
+                                                  : AVATAR_READ_MAX,
+                                    out_bytes, out_length, error);
+}
+
 gboolean
 clawt_avatar_read(
     const gchar   *configured,
     const gchar   *workspace,
+    gboolean       follow,
     gint64         max_bytes,
     guchar       **out_bytes,
     gsize         *out_length,
@@ -172,9 +194,15 @@ clawt_avatar_read(
         return FALSE;
     }
 
-    if (!g_file_get_contents(path, &contents, &length, error)) {
+    /*
+     * The name may be the agent's to choose what is behind (VENTURE
+     * #1021), so the stat above is only for the message: this is the read
+     * that is bounded, refuses a link in the workspace and cannot wait.
+     */
+    if (!clawt_avatar_load(path, workspace, follow,
+                           max_bytes > 0 ? (gsize)max_bytes : 0, &contents,
+                           &length, error))
         return FALSE;
-    }
 
     mime = clawt_avatar_sniff_mime_type((const guchar *)contents, length);
 
@@ -238,8 +266,8 @@ clawt_avatar_write(
     filename = g_strconcat("profile-picture.", ext, NULL);
     target = g_build_filename(workspace, filename, NULL);
 
-    if (!clawt_write_file_atomic(target, (const gchar *)data, (gssize)length,
-                                 0644, FALSE, error))
+    if (!clawt_beneath_write(workspace, target, FALSE, (const gchar *)data,
+                             (gssize)length, 0644, error))
         return FALSE;
 
     if (out_mime != NULL)

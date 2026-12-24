@@ -96,6 +96,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/clawt-error.h \
 	$(SRCDIR)/clawt-util.h \
 	$(SRCDIR)/clawt-disk.h \
+	$(SRCDIR)/clawt-beneath.h \
 	$(SRCDIR)/clawt-backup.h \
 	$(SRCDIR)/clawt-qr.h \
 	$(SRCDIR)/config/clawt-config-schema.h \
@@ -195,6 +196,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/office/clawt-office-board.h \
 	$(SRCDIR)/agent/clawt-agent-confine.h \
 	$(SRCDIR)/agent/clawt-agent-login.h \
+	$(SRCDIR)/agent/clawt-agent-store.h \
 	$(SRCDIR)/computer/clawt-exec-result.h \
 	$(SRCDIR)/computer/clawt-computer-files.h \
 	$(SRCDIR)/computer/clawt-sandbox.h \
@@ -354,6 +356,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-error.c \
 	$(SRCDIR)/clawt-util.c \
 	$(SRCDIR)/clawt-disk.c \
+	$(SRCDIR)/clawt-beneath.c \
 	$(SRCDIR)/clawt-git-remote.c \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
@@ -511,6 +514,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/memory/clawt-operator-profile.c \
 	$(SRCDIR)/memory/clawt-memory-review.c \
 	$(SRCDIR)/usage/clawt-usage.c \
+	$(SRCDIR)/usage/clawt-agent-db.c \
 	$(SRCDIR)/usage/clawt-provider-usage.c \
 	$(SRCDIR)/usage/clawt-usage-ledger.c \
 	$(SRCDIR)/usage/clawt-usage-trace.c \
@@ -548,6 +552,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/office/clawt-office-board.c \
 	$(SRCDIR)/agent/clawt-agent-confine.c \
 	$(SRCDIR)/agent/clawt-agent-login.c \
+	$(SRCDIR)/agent/clawt-agent-store.c \
 	$(SRCDIR)/computer/clawt-exec-result.c \
 	$(SRCDIR)/computer/clawt-computer-files.c \
 	$(SRCDIR)/computer/clawt-sandbox.c \

@@ -45,6 +45,30 @@ G_BEGIN_DECLS
 gboolean clawt_agent_confine_wanted(ClawtAgentConfig *config);
 
 /**
+ * clawt_agent_config_follows_links:
+ * @config: an agent's configuration
+ *
+ * Whether the daemon may follow a link it finds in this agent's
+ * workspace or state directory: the @follow of every clawt_beneath_
+ * call on them.
+ *
+ * Only for an agent with nothing between it and the machine.  It can
+ * read and write whatever the daemon can, so a link it makes gives it
+ * nothing, and one the operator made -- a persona file kept in a
+ * dotfiles repository -- goes on working.  An agent whose process, file
+ * tools or computer is confined can write in the same directories and
+ * can not reach what a link there names, so for it no link is followed,
+ * whoever made it (VENTURE #1021).  Nor is one in a workspace that such
+ * an agent can write as well: the same workspace, one inside its own, or
+ * one inside a directory it is given to write in.
+ *
+ * Returns: %TRUE if links may be followed
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_agent_config_follows_links(ClawtAgentConfig *config);
+
+/**
  * clawt_agent_confine_available:
  *
  * Whether bubblewrap is on this machine's PATH -- the daemon's, since the

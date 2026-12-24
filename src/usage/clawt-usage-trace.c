@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "usage/clawt-usage-ledger.h"
+#include "usage/clawt-agent-db.h"
 
 static gboolean
 one_of(const gchar *name, const gchar *const *set)
@@ -497,6 +498,22 @@ open_ro(const gchar *path, sqlite3 **db, GError **error)
 	return TRUE;
 }
 
+/* The agent's own database, as clawt-agent-db.h opens one. */
+static gboolean
+open_agent_ro(const gchar *path, sqlite3 **db, GError **error)
+{
+	g_autoptr(GError) local = NULL;
+
+	*db = path != NULL ? clawt_agent_db_open(path, FALSE, &local) : NULL;
+
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 gchar *
 clawt_usage_provenance_task(const gchar  *provenance_path,
 			    const gchar  *turn_id,
@@ -670,7 +687,7 @@ clawt_usage_turn_cost(const gchar  *ledger_path,
 	}
 	sqlite3_bind_text(stmt, 1, turn_id, -1, SQLITE_TRANSIENT);
 
-	if (!open_ro(db_path, &usage, error)) {
+	if (!open_agent_ro(db_path, &usage, error)) {
 		sqlite3_finalize(stmt);
 		sqlite3_close(ledger);
 		return FALSE;
@@ -893,7 +910,7 @@ clawt_usage_task_totals(const gchar  *ledger_path,
 		return FALSE;
 	}
 
-	if (!open_ro(db_path, &usage, error)) {
+	if (!open_agent_ro(db_path, &usage, error)) {
 		sqlite3_finalize(stmt);
 		sqlite3_close(ledger);
 		return FALSE;

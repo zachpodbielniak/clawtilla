@@ -1085,6 +1085,7 @@ main(
 
 	/* Files the box must not show. */
 	check_unreadable(results, spec, "daemon_state", "daemon_state");
+	check_unreadable(results, spec, "agent_store", "agent_store");
 	check_unreadable(results, spec, "other_workspace", "other_workspace");
 	check_unreadable(results, spec, "home_ssh", "home_ssh");
 	check_unreadable(results, spec, "home_documents", "home_documents");

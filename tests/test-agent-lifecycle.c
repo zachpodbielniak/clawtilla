@@ -952,6 +952,7 @@ test_forget_names_one_directory(void)
     g_autofree gchar *stray = NULL;
     g_autofree gchar *first = NULL;
     g_autofree gchar *second = NULL;
+    g_autofree gchar *store = NULL;
     static const gchar *const bad[] = { "", ".", "..", "a/b" };
     guint i;
 
@@ -973,7 +974,10 @@ test_forget_names_one_directory(void)
 
     /* Put aside, and again when an agent of that name left another. */
     g_free(put_file(&fixture, "stray"));
+    store = g_build_filename(fixture.dir, "state", "stores", "stray", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(store, 0700), ==, 0);
     ask_ok(&fixture, "agent.forget", "{\"id\":\"stray\"}");
+    g_assert_false(g_file_test(store, G_FILE_TEST_EXISTS));
     g_assert_false(g_file_test(stray, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(first, G_FILE_TEST_IS_DIR));
 
@@ -1784,6 +1788,14 @@ test_a_rename_reaches_every_store(void)
                              hold);
     }
 
+    {
+        g_autoptr(ClawtMemory) memory = clawt_memory_new("the aubergine");
+        g_autofree gchar *id = clawt_memory_store_add(
+            clawt_agent_get_memory(agent_of(&fixture, "kudu")), memory, NULL);
+
+        g_assert_nonnull(id);
+    }
+
     ask_ok(&fixture, "agent.rename", RENAME);
     clawt_store_writer_flush();
 
@@ -1801,6 +1813,21 @@ test_a_rename_reaches_every_store(void)
                         json_object_get_object_member(
                             json_node_get_object(daemon->media_jobs),
                             "service:job-1"), "agent"), ==, "zebra");
+
+    /* what it remembers, in the directory only the daemon writes */
+    {
+        g_autofree gchar *here = clawt_agent_store_dir(daemon->state_dir,
+                                                       "zebra");
+        g_autofree gchar *there = clawt_agent_store_dir(daemon->state_dir,
+                                                        "kudu");
+        g_autoptr(GPtrArray) found = clawt_memory_store_search(
+            clawt_agent_get_memory(agent_of(&fixture, "zebra")),
+            "aubergine", NULL, 5, NULL);
+
+        g_assert_cmpuint(found->len, ==, 1);
+        g_assert_true(g_file_test(here, G_FILE_TEST_IS_DIR));
+        g_assert_false(g_file_test(there, G_FILE_TEST_EXISTS));
+    }
 
     /* the files, once, and where they were made for nobody else */
     moved = g_build_filename(fixture.dir, "state", "agents", "zebra",

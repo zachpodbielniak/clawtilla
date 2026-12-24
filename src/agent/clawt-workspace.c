@@ -1223,6 +1223,31 @@ plan_for(ClawtAgentConfig *agent)
     return clawt_file_plan_new(clawt_agent_config_get_id(agent));
 }
 
+void
+clawt_workspace_plan_roots(ClawtAgentConfig *agent, ClawtFilePlan *plan)
+{
+    ClawtConfig *config;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *state_dir = NULL;
+    gboolean follow;
+
+    g_return_if_fail(agent != NULL);
+    g_return_if_fail(plan != NULL);
+
+    follow = clawt_agent_config_follows_links(agent);
+    workspace = clawt_agent_config_get_workspace(agent);
+    config = clawt_agent_config_get_config(agent);
+
+    if (config != NULL)
+        state_dir = clawt_config_agent_state_dir(
+            config, clawt_agent_config_get_id(agent));
+
+    if (state_dir != NULL)
+        clawt_file_plan_add_root(plan, state_dir, follow);
+    if (workspace != NULL)
+        clawt_file_plan_add_root(plan, workspace, follow);
+}
+
 /*
  * The Claude settings an agent's CLI is started with.  Two parts, each
  * written only for the agent that needs it:
@@ -1770,6 +1795,8 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
     if (workspace == NULL)
         return TRUE;
 
+    clawt_workspace_plan_roots(agent, plan);
+
     envs = g_ptr_array_new_with_free_func(planned_env_free);
 
     server = sibling_binary_path("clawtilla-mcp-server");
@@ -2056,6 +2083,7 @@ by_bytes_descending(gconstpointer a, gconstpointer b)
 
 ClawtIdentitySize *
 clawt_workspace_measure_identity_files(const gchar         *workspace,
+                                       gboolean             follow,
                                        const gchar * const *names)
 {
     ClawtIdentitySize *size;
@@ -2080,8 +2108,13 @@ clawt_workspace_measure_identity_files(const gchar         *workspace,
          * listed.  libreclaw warns and carries on for exactly the same
          * reason, and a breakdown that quietly omitted a name would
          * invite somebody to go looking for a file that is not there.
+         *
+         * Named by the operator, and it need not be in the workspace: a
+         * `../house.org` several agents share is read, as libreclaw does.
          */
-        if (g_file_get_contents(path, &contents, NULL, NULL)) {
+        if (clawt_beneath_read_named(workspace, path, follow,
+                                     CLAWT_BENEATH_TEXT_MAX, &contents, NULL,
+                                     NULL)) {
             /*
              * libreclaw's own arithmetic:
              * g_string_append_printf(prompt, "# %s\n\n%s\n\n", name, text).
@@ -2116,7 +2149,8 @@ clawt_workspace_measure_identity(ClawtAgentConfig *agent)
     names = clawt_workspace_effective_identity_files(agent);
 
     return clawt_workspace_measure_identity_files(
-        workspace, (const gchar * const *)names);
+        workspace, clawt_agent_config_follows_links(agent),
+        (const gchar * const *)names);
 }
 
 gsize
@@ -2241,6 +2275,7 @@ clawt_workspace_plan_scaffold(ClawtAgentConfig  *agent,
         return FALSE;
     }
 
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_ensure_dir(plan, workspace, 0700);
 
     values = build_values(agent);
@@ -2496,14 +2531,16 @@ describe_connector_directory(GString                 *out,
  * channel, where nothing in a session reveals that the person on the
  * other end is in a room with four other people.
  */
-/* Where an agent's VENTURE username is kept: its state directory. */
+/* Where an agent's VENTURE username is kept: with what only we write. */
 static gchar *
 venture_user_path(ClawtConfig *config, const gchar *agent_id)
 {
     g_autofree gchar *dir = clawt_config_agent_state_dir(config, agent_id);
+    g_autofree gchar *store = NULL;
 
-    return (dir != NULL) ? g_build_filename(dir, "venture-user", NULL)
-                         : NULL;
+    store = (dir != NULL) ? clawt_agent_store_dir_beside(dir) : NULL;
+    return (store != NULL) ? g_build_filename(store, "venture-user", NULL)
+                           : NULL;
 }
 
 gchar *
@@ -2551,7 +2588,8 @@ clawt_workspace_set_venture_user(ClawtConfig  *config,
 
     path = venture_user_path(config, agent_id);
     dir = g_path_get_dirname(path);
-    if (!clawt_ensure_dir(dir, 0700, error))
+    if (!clawt_agent_store_ready(path, error) ||
+        !clawt_ensure_dir(dir, 0700, error))
         return FALSE;
 
     line = g_strconcat(username, "\n", NULL);
@@ -3156,6 +3194,7 @@ plan_region(ClawtAgentConfig *agent,
     if (path == NULL)
         return;
 
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_region(plan, path, begin_marker, end_marker, section,
                            CLAWT_FILE_PLAN_REGION_APPEND);
 }
@@ -3216,6 +3255,7 @@ clawt_workspace_plan_tools_org(ClawtConfig      *config,
         user_file = venture_user_path(config,
                                       clawt_agent_config_get_id(agent));
 
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_region(plan, path, TOOLS_BEGIN, TOOLS_END, section,
                            CLAWT_FILE_PLAN_REGION_APPEND);
     clawt_file_plan_region_slot(plan, VENTURE_USER_SLOT, user_file,
@@ -3353,6 +3393,7 @@ clawt_workspace_plan_operator_profile_deferred(
     deferred->data = data;
     deferred->destroy = destroy;
 
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_region_deferred(plan, path, OPERATOR_BEGIN, OPERATOR_END,
                                     operator_deferred_section, deferred,
                                     operator_deferred_free,
@@ -4032,6 +4073,7 @@ clawt_workspace_plan_projects(ClawtAgentConfig *agent,
      * the end like the TOOLS.org regions, and an emptied region takes
      * its blank line with it (CLAWT_FILE_PLAN_REGION_PROJECTS).
      */
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_region(plan, path, PROJECTS_BEGIN, PROJECTS_END, section,
                            CLAWT_FILE_PLAN_REGION_PROJECTS);
 }

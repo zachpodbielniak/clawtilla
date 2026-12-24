@@ -1092,7 +1092,7 @@ static void
 test_deferred_open_new_file(void)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-offloop-dfr-XXXXXX", NULL);
-	g_autofree gchar *path = g_build_filename(dir, "agents", "fresh",
+	g_autofree gchar *path = g_build_filename(dir, "stores", "fresh",
 	                                          "mailbox.db", NULL);
 	g_autoptr(GMainContext) context = g_main_context_new();
 	g_autoptr(ClawtMailbox) mailbox = NULL;
@@ -1359,7 +1359,7 @@ test_added_agent_opens_off_the_loop(void)
 	                 CLAWT_AGENT_STATE_SHADOW);
 
 	/* its memory: no file until it is first used */
-	memory_path = g_build_filename(fixture.dir, "state", "agents", "late",
+	memory_path = g_build_filename(fixture.dir, "state", "stores", "late",
 	                               "memory.db", NULL);
 	g_assert_nonnull(clawt_agent_get_memory(agent));
 	g_assert_false(g_file_test(memory_path, G_FILE_TEST_EXISTS));

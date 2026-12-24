@@ -396,6 +396,30 @@ clawt_daemon_office_agent_picture(ClawtAgentConfig *agent)
 }
 
 /*
+ * That file's bytes, read as clawt_avatar_load() reads: in a workspace
+ * the name is the agent's and what is behind it may not be.  @out_name is
+ * the file's own name.  FALSE without @error for an agent with none.
+ */
+gboolean
+clawt_daemon_office_read_picture(ClawtAgentConfig *agent, gchar **out_name,
+                                 gchar **out_data, gsize *out_length,
+                                 GError **error)
+{
+    g_autofree gchar *path = clawt_daemon_office_agent_picture(agent);
+    g_autofree gchar *workspace = clawt_agent_config_get_workspace(agent);
+
+    if (path == NULL ||
+        !clawt_avatar_load(path, workspace,
+                           clawt_agent_config_follows_links(agent), 0,
+                           out_data, out_length, error))
+        return FALSE;
+
+    if (out_name != NULL)
+        *out_name = g_path_get_basename(path);
+    return TRUE;
+}
+
+/*
  * The picture a character is made from: the agent's own avatar when it
  * has one, otherwise its generated face as an SVG -- the same face every
  * client draws, so the character looks like the agent people know.
@@ -408,12 +432,9 @@ reference_picture(ClawtAgentConfig *agent, gchar **out_name, gchar **out_data,
     const gchar *id = clawt_agent_config_get_id(agent);
     g_autofree gchar *avatar = clawt_daemon_office_agent_picture(agent);
 
-    if (avatar != NULL) {
-        if (!g_file_get_contents(avatar, out_data, out_length, error))
-            return FALSE;
-        *out_name = g_path_get_basename(avatar);
-        return TRUE;
-    }
+    if (avatar != NULL)
+        return clawt_daemon_office_read_picture(agent, out_name, out_data,
+                                                out_length, error);
     {
         const gchar *name = clawt_agent_config_get_string(agent, "name");
         const gchar *fill = clawt_avatar_color(id, name,
@@ -464,6 +485,7 @@ stage_reference(ClawtDaemon *self, const gchar *maker, ClawtAgentConfig *agent,
         g_autofree gchar *workspace = NULL;
         g_autofree gchar *path = NULL;
         g_autofree gchar *dir = NULL;
+        gboolean follow;
 
         if (g_strcmp0(to_id, maker) != 0 &&
             (team == NULL || g_strcmp0(clawt_agent_config_get_string(to, "team"), team) != 0))
@@ -481,9 +503,11 @@ stage_reference(ClawtDaemon *self, const gchar *maker, ClawtAgentConfig *agent,
             continue;
         path = g_build_filename(workspace, relative, NULL);
         dir = g_path_get_dirname(path);
-        if (g_mkdir_with_parents(dir, 0700) != 0 ||
-            !g_file_set_contents_full(path, data, (gssize)length,
-                                      G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+        follow = clawt_agent_config_follows_links(to);
+        if (!clawt_ensure_dir(workspace, 0700, NULL) ||
+            !clawt_beneath_mkdir(workspace, dir, follow, 0700, NULL) ||
+            !clawt_beneath_write(workspace, path, follow, data, (gssize)length,
+                                 0600, NULL))
             continue;
         staged++;
     }

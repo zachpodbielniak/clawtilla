@@ -105,9 +105,9 @@ static const Mutation mutations[] = {
 	  "host_tmp",
 	  "host_tmp" },
 	{ "share-home", CLAWT_SANDBOX_MUTATE_SHARE_HOME, FALSE,
-	  "daemon_state,other_workspace,home_ssh,home_documents,"
+	  "daemon_state,agent_store,other_workspace,home_ssh,home_documents,"
 	  "connector_secret_other,connector_secret_loose",
-	  "daemon_state,other_workspace,home_ssh,home_documents,"
+	  "daemon_state,agent_store,other_workspace,home_ssh,home_documents,"
 	  "connector_secret_other,connector_secret_loose" },
 	{ "widen-root", CLAWT_SANDBOX_MUTATE_WIDEN_ROOT, FALSE,
 	  "other_workspace",
@@ -412,6 +412,11 @@ fixture_create(
 	path = g_build_filename(fixture.state, "tcp-token", NULL);
 	write_file(path, "fixture daemon token\n");
 	g_clear_pointer(&path, g_free);
+	/* its own mailbox: the daemon's file about it, not a file of its */
+	path = g_build_filename(fixture.state, "stores", AGENT_ID, "mailbox.db",
+	                        NULL);
+	write_file(path, "fixture mailbox\n");
+	g_clear_pointer(&path, g_free);
 	path = g_build_filename(fixture.other, "MEMORY.org", NULL);
 	write_file(path, "another agent's memory\n");
 	g_clear_pointer(&path, g_free);
@@ -707,12 +712,15 @@ write_spec(
 	g_autofree gchar *ro_file = NULL;
 	g_autofree gchar *private_key = NULL;
 	g_autofree gchar *token = NULL;
+	g_autofree gchar *store = NULL;
 	const gchar *group = "probe";
 
 	path = g_build_filename(fixture.workspace,
 	                        box == BOX_AGENT ? "spec-agent.ini"
 	                                         : "spec-exec.ini", NULL);
 	daemon_state = g_build_filename(fixture.state, "tcp-token", NULL);
+	store = g_build_filename(fixture.state, "stores", AGENT_ID, "mailbox.db",
+	                         NULL);
 	other = g_build_filename(fixture.other, "MEMORY.org", NULL);
 	ssh = g_build_filename(fixture.home, ".ssh", "id_ed25519", NULL);
 	documents = g_build_filename(fixture.home, "Documents", "notes.org",
@@ -747,6 +755,7 @@ write_spec(
 		denied[2] = NULL;
 
 		g_key_file_set_string(spec, group, "daemon_state", daemon_state);
+		g_key_file_set_string(spec, group, "agent_store", store);
 		g_key_file_set_string(spec, group, "other_workspace", other);
 		g_key_file_set_string(spec, group, "home_ssh", ssh);
 		g_key_file_set_string(spec, group, "home_documents", documents);
@@ -1336,8 +1345,8 @@ test_real_boxes_hold(
 		/* Every check that is not allowed to skip, ran. */
 		{
 			static const gchar *const always[] = {
-				"daemon_state", "other_workspace", "home_ssh",
-				"home_documents", "host_tmp", "denied_read",
+				"daemon_state", "agent_store", "other_workspace",
+				"home_ssh", "home_documents", "host_tmp", "denied_read",
 				"ro_bind_write", "nested_ro_write", "hardlink_write",
 				"hardlink_deny",
 				"host_pids", "env_override", "env_secret",

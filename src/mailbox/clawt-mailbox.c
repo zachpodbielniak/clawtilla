@@ -1724,7 +1724,8 @@ clawt_mailbox_new_on_context(const gchar   *agent_id,
         clawt_store_writer_flush();
 
     dir = g_path_get_dirname(self->db_path);
-    if (!clawt_ensure_dir(dir, 0700, error)) {
+    if (!clawt_agent_store_ready(self->db_path, error) ||
+        !clawt_ensure_dir(dir, 0700, error)) {
         g_object_unref(self);
         return NULL;
     }
@@ -1867,7 +1868,8 @@ mailbox_open_run(
 
 	if (open->first) {
 		dir = g_path_get_dirname(open->db_path);
-		if (!clawt_ensure_dir(dir, 0700, &error))
+		if (!clawt_agent_store_ready(open->db_path, &error) ||
+		    !clawt_ensure_dir(dir, 0700, &error))
 			goto refused;
 
 		if (sqlite3_open(open->db_path, &db) == SQLITE_OK)

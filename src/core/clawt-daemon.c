@@ -768,6 +768,7 @@ static const gchar GIT_BLOCK[] =
     "*.db-wal\n"
     "*.db-shm\n"
     "agents/*/sessions/\n"
+    "stores/\n"
     "agents/*.discarded/\n"
     "sessions.reset-*/\n"
     "\n"
@@ -5311,6 +5312,8 @@ struct _ClawtAgentPurge {
     ClawtTranscriptIndex *index;          /* owned, nullable: what recall reads */
     gchar              *login_dir;        /* its own copy of its CLI's login */
     gchar              *login_root;
+    gchar              *store_dir;        /* its mailbox and memories */
+    gchar              *store_root;
     gchar              *libreclaw;        /* configured, or NULL to find it */
     gchar              *what_workspace;   /* logged when set; else kept */
     gchar              *what_state;
@@ -5351,6 +5354,8 @@ clawt_agent_purge_free(gpointer data)
     g_clear_object(&purge->index);
     g_free(purge->login_dir);
     g_free(purge->login_root);
+    g_free(purge->store_dir);
+    g_free(purge->store_root);
     g_free(purge->libreclaw);
     g_free(purge->what_workspace);
     g_free(purge->what_state);
@@ -5577,6 +5582,10 @@ purge_job(gpointer data)
             !purge->try_all) {
             /* the transcripts stay */
         } else {
+            /* After the state directory: with neither, no label is kept. */
+            if (!purge_one_tree(purge, purge->store_dir, purge->store_root,
+                                purge->what_state))
+                purge->ok = FALSE;
             purge_transcripts(purge);
         }
     }
@@ -5645,6 +5654,12 @@ purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
         purge->login_dir = clawt_login_private_root(self->config,
                                                     purge->agent_id);
         purge->login_root = clawt_login_private_root(self->config, NULL);
+    }
+
+    if (purge->store_dir == NULL && self->state_dir != NULL) {
+        purge->store_root = clawt_agent_store_root(self->state_dir);
+        purge->store_dir = clawt_agent_store_dir(self->state_dir,
+                                                 purge->agent_id);
     }
 
     /*

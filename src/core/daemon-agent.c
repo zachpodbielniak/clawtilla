@@ -404,10 +404,10 @@ reset_files(ResetJob *job)
 
     /*
      * The tags still queued for this agent's ledger are written first,
-     * into the ledger they describe.  The ledger lives in the directory
-     * renamed below, and its writer reopens a ledger by path: a tag
+     * into the ledger they describe.  The ledger is renamed with the
+     * directory below, and its writer reopens a ledger by path: a tag
      * queued before the rename and written after it landed in the new
-     * directory's ledger, whose row ids start again at 1, so the next
+     * sessions' ledger, whose row ids start again at 1, so the next
      * turn inherited the old turn's label and the old row stayed
      * untagged (VENTURE #907).  On this worker, so the wait holds no
      * loop.
@@ -424,8 +424,18 @@ reset_files(ResetJob *job)
                                      job->sessions,
                                      g_get_real_time() / G_USEC_PER_SEC);
 
-        if (g_rename(job->sessions, job->aside) != 0)
+        if (g_rename(job->sessions, job->aside) != 0) {
             g_clear_pointer(&job->aside, g_free);
+        } else {
+            g_autoptr(GError) ledger_error = NULL;
+
+            /* Its rows' labels go with them, wherever the two are kept. */
+            if (!clawt_agent_store_ledger_follow(job->sessions, job->aside,
+                                                 &ledger_error))
+                g_warning("agent %s: its usage labels did not go with its "
+                          "sessions: %s", job->agent_id,
+                          ledger_error->message);
+        }
     }
 
     /*
@@ -949,8 +959,9 @@ typedef struct {
     JsonNode        *reply;      /* agent.show: the rest of the answer */
     gchar           *name;       /* agent.file_read */
     gchar           *path;
-    gchar           *workspace;  /* agent.show */
-    GStrv            names;
+    gchar           *workspace;
+    gboolean         follow;     /* clawt_agent_config_follows_links() */
+    GStrv            names;      /* agent.show */
 } DeferredRead;
 
 static void
@@ -967,6 +978,24 @@ deferred_read_free(gpointer data)
     g_free(read->workspace);
     g_strfreev(read->names);
     g_free(read);
+}
+
+static guint persona_read_delay_ms;      /* atomic */
+
+void
+clawt_daemon_persona_set_read_delay(guint milliseconds)
+{
+    g_atomic_int_set(&persona_read_delay_ms, milliseconds);
+}
+
+/* A test's slow disk, on the thread that reads. */
+static void
+persona_read_wait(void)
+{
+    guint delay = (guint)g_atomic_int_get(&persona_read_delay_ms);
+
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
 }
 
 /* Takes @read; runs @thread and lands @done on the daemon's context. */
@@ -995,9 +1024,11 @@ measure_thread(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
+    persona_read_wait();
     g_task_return_pointer(task,
         clawt_workspace_measure_identity_files(
-            read->workspace, (const gchar * const *)read->names),
+            read->workspace, read->follow,
+            (const gchar * const *)read->names),
         (GDestroyNotify)clawt_identity_size_free);
 }
 
@@ -1041,9 +1072,36 @@ measure_identity_into_reply(ClawtDaemon *self, JsonNode *request,
 
     read->reply = reply;
     read->workspace = clawt_agent_config_get_workspace(config);
+    read->follow = clawt_agent_config_follows_links(config);
     read->names = clawt_workspace_effective_identity_files(config);
     read->pending = clawt_ipc_server_defer(self->ipc_server, request);
     deferred_read_start(self, read, measure_thread, on_measured);
+}
+
+/*
+ * One workspace file for agent.file_read.  Not there yet is empty; one
+ * that is there and is not to be read is an error, or an editor would
+ * open it empty and offer to save that.
+ */
+static gchar *
+read_workspace_file(const gchar *workspace, const gchar *path,
+                    gboolean follow, GError **error)
+{
+    g_autoptr(GError) local = NULL;
+    gchar *content = NULL;
+
+    if (clawt_beneath_read(workspace, path, follow, CLAWT_BENEATH_TEXT_MAX,
+                           &content, NULL, &local))
+        return content;
+
+    if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        return g_strdup("");
+
+    g_set_error_literal(error, CLAWT_ERROR,
+                        local->domain == CLAWT_ERROR ? local->code
+                                                     : CLAWT_ERROR_FAILED,
+                        local->message);
+    return NULL;
 }
 
 static void
@@ -1051,16 +1109,19 @@ file_read_thread(GTask *task, gpointer source, gpointer data,
                  GCancellable *cancellable)
 {
     DeferredRead *read = data;
-    gchar *content = NULL;
+    GError *error = NULL;
+    gchar *content;
 
     (void)source;
     (void)cancellable;
 
-    /* not there yet is empty, as the synchronous form says */
-    if (!g_file_get_contents(read->path, &content, NULL, NULL))
-        content = g_strdup("");
-
-    g_task_return_pointer(task, content, g_free);
+    persona_read_wait();
+    content = read_workspace_file(read->workspace, read->path, read->follow,
+                                  &error);
+    if (content == NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_pointer(task, content, g_free);
 }
 
 static void
@@ -1068,13 +1129,20 @@ on_file_read(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     DeferredRead *read = g_task_get_task_data(G_TASK(result));
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
     g_autofree gchar *content = NULL;
     JsonNode *request = clawt_ipc_pending_get_request(read->pending);
 
     (void)source;
     (void)user_data;
 
-    content = g_task_propagate_pointer(G_TASK(result), NULL);
+    content = g_task_propagate_pointer(G_TASK(result), &error);
+
+    if (error != NULL) {
+        clawt_ipc_pending_respond(g_steal_pointer(&read->pending),
+            clawt_ipc_error_new(request, error->code, error->message));
+        return;
+    }
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "name");
@@ -1091,10 +1159,13 @@ on_file_read(GObject *source, GAsyncResult *result, gpointer user_data)
 
 static void
 read_file_into_reply(ClawtDaemon *self, JsonNode *request,
-                     const gchar *name, const gchar *path)
+                     ClawtAgentConfig *config, const gchar *name,
+                     const gchar *path)
 {
     DeferredRead *read = g_new0(DeferredRead, 1);
 
+    read->workspace = clawt_agent_config_get_workspace(config);
+    read->follow = clawt_agent_config_follows_links(config);
     read->name = g_strdup(name);
     read->path = g_strdup(path);
     read->pending = clawt_ipc_server_defer(self->ipc_server, request);
@@ -1125,6 +1196,7 @@ typedef struct {
     gchar           *agent_id;
     gchar           *configured; /* agents.avatar, for a read */
     gchar           *workspace;
+    gboolean         follow;     /* clawt_agent_config_follows_links() */
     gint64           max_bytes;
     guchar          *bytes;      /* a write's input, a read's output */
     gsize            length;
@@ -1179,7 +1251,7 @@ avatar_run(AvatarJob *job)
     case AVATAR_READ: {
         guchar *bytes = NULL;
 
-        if (clawt_avatar_read(job->configured, job->workspace,
+        if (clawt_avatar_read(job->configured, job->workspace, job->follow,
                               job->max_bytes, &bytes, &job->length,
                               &job->mime, &job->etag, &job->error))
             job->bytes = bytes;
@@ -2625,6 +2697,7 @@ clawt_daemon_handle_agent(
                 clawt_file_plan_begin_group(plan,
                                             CLAWT_FILE_PLAN_REPORT_RETURN,
                                             NULL);
+                clawt_workspace_plan_roots(config, plan);
                 clawt_file_plan_write(plan, path, content, 0600, FALSE, 0);
 
                 answer->request = json_node_ref(request);
@@ -2657,11 +2730,13 @@ clawt_daemon_handle_agent(
 
         if (self->ipc_server != NULL &&
             clawt_ipc_server_can_defer(self->ipc_server)) {
-            read_file_into_reply(self, request, name, path);
+            read_file_into_reply(self, request, config, name, path);
             return NULL;
         }
 
         {
+            g_autofree gchar *workspace =
+                clawt_agent_config_get_workspace(config);
             g_autofree gchar *content = NULL;
 
             /*
@@ -2671,8 +2746,12 @@ clawt_daemon_handle_agent(
              * and an editor that refused to open a file it is about to
              * create would be a strange editor.
              */
-            if (!g_file_get_contents(path, &content, NULL, NULL))
-                content = g_strdup("");
+            content = read_workspace_file(
+                workspace, path, clawt_agent_config_follows_links(config),
+                &error);
+            if (content == NULL)
+                return clawt_ipc_error_new(request, error->code,
+                                           error->message);
 
             json_builder_begin_object(builder);
             json_builder_set_member_name(builder, "name");
@@ -2707,6 +2786,7 @@ clawt_daemon_handle_agent(
         job = g_new0(AvatarJob, 1);
         job->op = AVATAR_READ;
         job->agent_id = g_strdup(agent_id);
+        job->follow = clawt_agent_config_follows_links(config);
         job->workspace = clawt_agent_config_get_workspace(config);
 
         if (job->workspace == NULL) {
@@ -3027,9 +3107,9 @@ clawt_daemon_handle_agent(
         g_autoptr(GHashTable) seen = NULL;
         gsize d;
         static const gchar *interesting[] = {
-            "mailbox.db", "memory.db", "config.yaml", "SOUL.org",
-            "IDENTITY.org", "AGENTS.md", NULL
+            "config.yaml", "SOUL.org", "IDENTITY.org", "AGENTS.md", NULL
         };
+        static const gchar *stored[] = { "mailbox.db", "memory.db", NULL };
 
         /*
          * Directories that look like agents but are not in the config.
@@ -3105,6 +3185,20 @@ clawt_daemon_handle_agent(
                  */
                 json_builder_set_member_name(builder, "holds");
                 json_builder_begin_array(builder);
+
+                /* Kept elsewhere since 0.105.0, or still in here. */
+                for (i = 0; d == 0 && stored[i] != NULL; i++) {
+                    g_autofree gchar *store = clawt_agent_store_dir(
+                        self->state_dir, name);
+                    g_autofree gchar *kept =
+                        g_build_filename(store, stored[i], NULL);
+                    g_autofree gchar *old =
+                        g_build_filename(path, stored[i], NULL);
+
+                    if (g_file_test(kept, G_FILE_TEST_EXISTS) ||
+                        g_file_test(old, G_FILE_TEST_EXISTS))
+                        json_builder_add_string_value(builder, stored[i]);
+                }
 
                 for (i = 0; interesting[i] != NULL; i++) {
                     g_autofree gchar *file =
@@ -3242,8 +3336,10 @@ clawt_daemon_handle_agent(
             g_autoptr(GString) failed = g_string_new(NULL);
             g_autofree gchar *login_path = clawt_login_private_root(
                 self->config, agent_id);
+            g_autofree gchar *store_path = clawt_agent_store_dir(
+                self->state_dir, agent_id);
             const gchar *paths[] = { state_path, workspace_path,
-                                     login_path };
+                                     login_path, store_path };
             gsize i;
 
             for (i = 0; i < G_N_ELEMENTS(paths); i++) {

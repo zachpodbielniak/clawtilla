@@ -125,9 +125,18 @@ Config file: `-c PATH`, else `~/.clawtilla/config.yaml` (called `clawtilla.yaml`
 | `.mcp.json` | yours except the `clawtilla` / `clawtilla-*` keys |
 | `config.yaml` | GENERATED libreclaw config, rewritten every start and reload; never edit |
 | `token` | link token, generated once, 0600 |
-| `mailbox.db`, `memory.db` | durable queue; searchable memory |
 | `credentials/` | GENERATED from secret references, 0600 |
 | `sessions/libreclaw.db` | libreclaw's database (token_usage rows: spend comes from here) |
+
+### `<state_dir>/stores/<id>/` (0.105.0; daemon-only, in no box)
+
+| Path | What |
+|---|---|
+| `mailbox.db`, `memory.db` | durable queue; searchable memory |
+| `ledger/sessions.db` | each turn's origin (one more per `/reset`) |
+| `media-spend.ndjson`, `venture-user` | paid media calls; its name in VENTURE |
+
+Moved from `agents/<id>/` once, when a daemon >= 0.105.0 first opens the mailbox. A link, a file with a second hard link or a non-regular file there is refused: the agent is a shadow whose reason names the file. Fix: put a plain copy in its place or move it away, then restart `clawtillad`. Afterwards such a file in `agents/<id>/` is only warned about, never read.
 
 Outside state_dir: `$XDG_DATA_HOME/clawtilla/vms/<id>/` (overlay, seed, key, `ssh-port`), `.../boxes/<id>/` (distrobox home), `.../images/`, `.../exchange/`; connector credentials under `secrets.dir/connectors/<name>/` (the flat `connector-<name>.json` layout is migrated at start).
 

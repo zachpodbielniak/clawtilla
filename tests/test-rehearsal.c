@@ -1407,6 +1407,7 @@ test_sweep(void)
 	Fixture fixture = { 0 };
 	g_autofree gchar *rdir = NULL;
 	g_autofree gchar *agent_state = NULL;
+	g_autofree gchar *agent_store = NULL;
 	g_autofree gchar *workspace = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
@@ -1424,7 +1425,10 @@ test_sweep(void)
 	agent_state = g_build_filename(fixture.dir, "state", "agents",
 	                               "rh0badf00d-chief", NULL);
 	write_file(workspace, "NOTES.org", "x");
-	write_file(agent_state, "mailbox.db", "x");
+	write_file(agent_state, "config.yaml", "x");
+	agent_store = g_build_filename(fixture.dir, "state", "stores",
+	                               "rh0badf00d-chief", NULL);
+	write_file(agent_store, "mailbox.db", "x");
 	write_file(rdir, "report.json",
 	           "{\"id\":\"rh0badf00d\",\"state\":\"running\",\"created_at\":1,"
 	           "\"copies\":[{\"agent\":\"chief\",\"copy\":\"rh0badf00d-chief\"}]}");
@@ -1437,6 +1441,7 @@ test_sweep(void)
 
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_state, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(agent_store, G_FILE_TEST_EXISTS));
 	report_path = g_build_filename(rdir, "report.json", NULL);
 	g_assert_true(json_parser_load_from_file(parser, report_path, NULL));
 	g_assert_cmpstr(json_object_get_string_member(

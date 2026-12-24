@@ -243,25 +243,39 @@ item_id(YamlNode *item)
 	return yaml_mapping_get_string_member(yaml_node_get_mapping(item), "id");
 }
 
-/* Copies one file, creating its directory; refuses to follow a link. */
+/*
+ * Copies one file, creating its directory.  Either end can be in an
+ * agent's workspace, so both are opened by clawt_beneath_*(): a link is
+ * passed over, and so, with a warning, is anything else that is not an
+ * ordinary file -- one agent's planted FIFO is not the end of an export.
+ */
 static gboolean
 copy_file(const gchar *from, const gchar *to, GError **error)
 {
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *dir = g_path_get_dirname(to);
+	g_autofree gchar *from_dir = g_path_get_dirname(from);
+	g_autoptr(GError) local = NULL;
 	gsize length = 0;
 
 	if (g_file_test(from, G_FILE_TEST_IS_SYMLINK))
 		return TRUE;
 
-	if (!g_file_get_contents(from, &text, &length, error))
+	if (!clawt_beneath_read(from_dir, from, FALSE, CLAWT_BENEATH_TEXT_MAX,
+	                        &text, &length, &local)) {
+		if (g_error_matches(local, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT)) {
+			g_warning("fleet pack: %s", local->message);
+			return TRUE;
+		}
+		g_propagate_error(error, g_steal_pointer(&local));
 		return FALSE;
+	}
 
 	if (!clawt_ensure_dir(dir, 0700, error))
 		return FALSE;
 
-	return clawt_write_file_atomic(to, text, (gssize)length, 0600, FALSE,
-	                               error);
+	return clawt_beneath_write(dir, to, FALSE, text, (gssize)length, 0600,
+	                           error);
 }
 
 /* A skill's tests (tests/<name>.yaml), from one directory to another. */

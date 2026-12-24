@@ -1448,7 +1448,9 @@ typedef struct {
     gchar               *what;
     gchar               *subject;
     gchar               *text;
+    gchar               *root;      /* set for a file an agent can write */
     gchar               *path;
+    gboolean             follow;
     gchar               *author;
     gchar               *note;
 
@@ -1468,6 +1470,7 @@ job_free(Job *job)
     g_free(job->what);
     g_free(job->subject);
     g_free(job->text);
+    g_free(job->root);
     g_free(job->path);
     g_free(job->author);
     g_free(job->note);
@@ -1500,9 +1503,15 @@ run_job(gpointer data, gpointer user_data)
     switch (job->kind) {
     case JOB_RECORD:
         /* A file is read here, as it is now: missing means nothing to keep. */
-        if (job->path != NULL && job->text == NULL &&
-            !g_file_get_contents(job->path, &job->text, NULL, NULL))
+        if (job->root != NULL) {
+            if (!clawt_beneath_read(job->root, job->path, job->follow,
+                                    CLAWT_BENEATH_TEXT_MAX, &job->text, NULL,
+                                    NULL))
+                break;
+        } else if (job->path != NULL && job->text == NULL &&
+                   !g_file_get_contents(job->path, &job->text, NULL, NULL)) {
             break;
+        }
 
         g_mutex_lock(&self->lock);
         if (db_record(self, job->what, job->subject, job->text, job->author,
@@ -1571,6 +1580,34 @@ clawt_revisions_record_later(ClawtRevisions *self,
     job->subject = g_strdup(subject);
     job->text = g_strdup(text);
     job->path = g_strdup(path);
+    job->author = g_strdup(author);
+    job->note = g_strdup(note);
+    queue_job(self, job);
+}
+
+void
+clawt_revisions_record_below_later(ClawtRevisions *self,
+                                   const gchar    *kind,
+                                   const gchar    *subject,
+                                   const gchar    *root,
+                                   const gchar    *path,
+                                   gboolean        follow,
+                                   const gchar    *author,
+                                   const gchar    *note)
+{
+    Job *job;
+
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+    g_return_if_fail(kind != NULL && subject != NULL);
+    g_return_if_fail(root != NULL && path != NULL);
+
+    job = g_new0(Job, 1);
+    job->kind = JOB_RECORD;
+    job->what = g_strdup(kind);
+    job->subject = g_strdup(subject);
+    job->root = g_strdup(root);
+    job->path = g_strdup(path);
+    job->follow = follow;
     job->author = g_strdup(author);
     job->note = g_strdup(note);
     queue_job(self, job);

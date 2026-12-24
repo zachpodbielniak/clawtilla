@@ -324,6 +324,10 @@ clawt_session_dir_make(
 ){
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *room = NULL;
+	g_autofree gchar *real_workspace = NULL;
+	g_autofree gchar *real_root = NULL;
+	g_autofree gchar *real_path = NULL;
+	g_autoptr(GError) local = NULL;
 
 	g_return_val_if_fail(workspace != NULL, FALSE);
 	g_return_val_if_fail(root != NULL, FALSE);
@@ -340,32 +344,34 @@ clawt_session_dir_make(
 	path = g_build_filename(root, key, NULL);
 	io_note("make", path);
 
-	if (g_mkdir_with_parents(root, 0700) != 0) {
-		gint saved = errno;
-
-		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
-		            "could not make %s: %s", root, g_strerror(saved));
+	/*
+	 * Resolved and judged before anything is made, then made below the
+	 * workspace with no link followed: a directory the agent swaps for a
+	 * link in between is refused, not made through (VENTURE #1021).
+	 */
+	real_workspace = clawt_canonicalize_missing(workspace);
+	real_root = clawt_canonicalize_missing(root);
+	if (g_file_test(root, G_FILE_TEST_IS_SYMLINK) ||
+	    !clawt_path_is_within(real_root, real_workspace) ||
+	    g_strcmp0(real_root, real_workspace) == 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "%s is not a directory inside %s", root, workspace);
 		return FALSE;
 	}
 
-	if (!root_is_contained(workspace, root, error))
+	if (!clawt_ensure_dir(real_workspace, 0700, error))
 		return FALSE;
 
-	if (g_mkdir(path, 0700) != 0 && errno != EEXIST) {
-		gint saved = errno;
+	real_path = g_build_filename(real_root, key, NULL);
+	if (clawt_beneath_mkdir(real_workspace, real_path, FALSE, 0700, &local))
+		return TRUE;
 
-		g_set_error(error, G_IO_ERROR, g_io_error_from_errno(saved),
-		            "could not make %s: %s", path, g_strerror(saved));
-		return FALSE;
-	}
-
-	if (!is_real_directory(path)) {
+	if (clawt_beneath_exists(real_workspace, real_path, FALSE))
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
 		            "%s is there and is not a directory", path);
-		return FALSE;
-	}
-
-	return TRUE;
+	else
+		g_propagate_error(error, g_steal_pointer(&local));
+	return FALSE;
 }
 
 /* A repository the walk found: its top, and whether `.git` is a file. */

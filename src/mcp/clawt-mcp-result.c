@@ -333,7 +333,11 @@ clawt_mcp_result_write_meta(
 	json_generator_set_root(generator, root);
 	text = json_generator_to_data(generator, NULL);
 
-	return clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
+	{
+		g_autofree gchar *state = g_path_get_dirname(dir);
+
+		return clawt_beneath_write(state, path, FALSE, text, -1, 0600, error);
+	}
 }
 
 gboolean
@@ -348,6 +352,7 @@ clawt_mcp_result_spill(
 	GError      **error
 ){
 	g_autofree gchar *path = clawt_mcp_result_path(dir, id);
+	g_autofree gchar *root = NULL;
 
 	g_return_val_if_fail(data != NULL || length == 0, FALSE);
 
@@ -359,13 +364,18 @@ clawt_mcp_result_spill(
 
 	/*
 	 * 0700 and 0600: a tool result is whatever the account it came from
-	 * could read, and it is somebody's account.
+	 * could read, and it is somebody's account.  Below the directory
+	 * @dir is in, which is the agent's state directory: @dir itself is a
+	 * name the agent can give to something else (VENTURE #1021).
 	 */
-	if (!clawt_ensure_dir(dir, 0700, error))
+	root = g_path_get_dirname(dir);
+
+	if (!clawt_ensure_dir(root, 0700, error) ||
+	    !clawt_beneath_mkdir(root, dir, FALSE, 0700, error))
 		return FALSE;
 
-	if (!clawt_write_file_atomic(path, data, (gssize)length, 0600, FALSE,
-	                             error))
+	if (!clawt_beneath_write(root, path, FALSE, data, (gssize)length, 0600,
+	                         error))
 		return FALSE;
 
 	if (!clawt_mcp_result_write_meta(dir, id, connector, tool, length, budget,
@@ -427,17 +437,31 @@ clawt_mcp_result_sweep(
 ){
 	g_autoptr(GDir) handle = NULL;
 	g_autoptr(GPtrArray) entries = NULL;
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *held = NULL;
 	const gchar *name;
 	guint removed = 0;
 	guint i;
+	gint fd;
 
 	if (dir == NULL)
 		return 0;
 
+	/* Held by its descriptor, so the names removed are the ones listed. */
+	root = g_path_get_dirname(dir);
+	fd = clawt_beneath_open_dir(root, dir, FALSE, NULL);
+
+	if (fd < 0)
+		return 0;
+
+	held = g_strdup_printf("/proc/self/fd/%d", fd);
+	dir = held;
 	handle = g_dir_open(dir, 0, NULL);
 
-	if (handle == NULL)
+	if (handle == NULL) {
+		close(fd);
 		return 0;
+	}
 
 	entries = g_ptr_array_new_with_free_func(held_entry_free);
 
@@ -481,6 +505,8 @@ clawt_mcp_result_sweep(
 			removed++;
 		}
 	}
+
+	close(fd);
 
 	return removed;
 }
@@ -1903,17 +1929,22 @@ answer_object(GString *out, JsonObject *object, const gchar *where,
 static gint
 open_held(const gchar *path, struct stat *st)
 {
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *root = NULL;
 	gint fd;
 
 	if (path == NULL)
 		return -1;
 
-	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	/* From the state directory down, so the spill directory counts too. */
+	dir = g_path_get_dirname(path);
+	root = g_path_get_dirname(dir);
+	fd = clawt_beneath_open(root, path, FALSE, NULL, NULL);
 
 	if (fd < 0)
 		return -1;
 
-	if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_nlink != 1) {
+	if (fstat(fd, st) != 0 || st->st_nlink != 1) {
 		close(fd);
 		return -1;
 	}
@@ -2456,12 +2487,19 @@ static void
 start_spill(ClawtMcpReader *self)
 {
 	g_autofree gchar *path = NULL;
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *name = NULL;
+	gint dir;
 	gint fd;
 
 	self->over = TRUE;
 
-	if (self->spill_dir == NULL ||
-	    !clawt_ensure_dir(self->spill_dir, 0700, NULL))
+	if (self->spill_dir == NULL)
+		return;
+
+	root = g_path_get_dirname(self->spill_dir);
+	if (!clawt_ensure_dir(root, 0700, NULL) ||
+	    !clawt_beneath_mkdir(root, self->spill_dir, FALSE, 0700, NULL))
 		return;
 
 	self->spill_id = clawt_mcp_result_new_id();
@@ -2472,7 +2510,16 @@ start_spill(ClawtMcpReader *self)
 		return;
 	}
 
-	fd = g_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	name = g_path_get_basename(path);
+	dir = clawt_beneath_open_dir(root, self->spill_dir, FALSE, NULL);
+	fd = dir >= 0 ? openat(dir, name, O_WRONLY | O_CREAT | O_EXCL |
+	                       O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+	if (dir >= 0) {
+		gint saved = errno;
+
+		close(dir);
+		errno = saved;
+	}
 
 	if (fd < 0) {
 		g_printerr("clawtilla: relay: cannot hold a large result at %s: %s\n",

@@ -199,12 +199,17 @@ clawt_daemon_revisions_record_persona(
 	const gchar      *author
 ){
 	const ClawtWorkspaceFile *files;
+	g_autofree gchar *workspace = NULL;
 	guint n = 0;
 	guint i;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	if (self->revisions == NULL || agent == NULL)
+		return;
+
+	workspace = clawt_agent_config_get_workspace(agent);
+	if (workspace == NULL)
 		return;
 
 	files = clawt_workspace_files(&n);
@@ -222,8 +227,10 @@ clawt_daemon_revisions_record_persona(
 		path = clawt_workspace_file_path(agent, files[i].name);
 		subject = g_strdup_printf("%s/%s", clawt_agent_config_get_id(agent),
 		                          files[i].name);
-		clawt_daemon_revisions_record_file(self, "persona", subject, path,
-		                                   author);
+		clawt_revisions_record_below_later(
+			self->revisions, "persona", subject, workspace, path,
+			clawt_agent_config_follows_links(agent), author,
+			self->revision_note);
 	}
 }
 
@@ -247,14 +254,20 @@ clawt_daemon_revisions_teardown(
 /*
  * Where @kind/@subject lives now, for a diff against the present or a
  * restore.  NULL for a subject that no longer has a home: an agent or a
- * skill since removed.
+ * skill since removed.  @root is set for a file in an agent's workspace,
+ * which is read and written below it by clawt_beneath_*().
  */
 static gchar *
 current_path(
 	ClawtDaemon *self,
 	const gchar *kind,
-	const gchar *subject
+	const gchar *subject,
+	gchar      **root,
+	gboolean    *follow
 ){
+	*root = NULL;
+	*follow = FALSE;
+
 	if (g_strcmp0(kind, "config") == 0)
 		return g_strdup(self->config_path);
 
@@ -266,7 +279,13 @@ current_path(
 			return NULL;
 
 		agent = clawt_config_get_agent(self->config, parts[0]);
-		return (agent != NULL) ? clawt_workspace_file_path(agent, parts[1])
+		if (agent == NULL)
+			return NULL;
+
+		*root = clawt_agent_config_get_workspace(agent);
+		*follow = clawt_agent_config_follows_links(agent);
+
+		return (*root != NULL) ? clawt_workspace_file_path(agent, parts[1])
 		                       : NULL;
 	}
 
@@ -298,11 +317,13 @@ restore_text(
 	GError      **error
 ){
 	g_autofree gchar *path = NULL;
+	g_autofree gchar *root = NULL;
+	gboolean follow = FALSE;
 	g_autofree gchar *note = g_strdup_printf("restored from revision %"
 	                                         G_GINT64_FORMAT, id);
 	gboolean done = FALSE;
 
-	path = current_path(self, kind, subject);
+	path = current_path(self, kind, subject, &root, &follow);
 
 	if (path == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -357,9 +378,10 @@ restore_text(
 	self->revision_note = note;
 
 	if (g_strcmp0(kind, "persona") == 0) {
-		if (clawt_write_file_atomic(path, text, -1, 0600, FALSE, error)) {
-			clawt_daemon_revisions_record_file(self, "persona", subject,
-			                                   path, "user");
+		if (clawt_beneath_write(root, path, follow, text, -1, 0600, error)) {
+			clawt_revisions_record_below_later(self->revisions, "persona",
+			                                   subject, root, path, follow,
+			                                   "user", self->revision_note);
 			done = TRUE;
 		}
 	} else {
@@ -441,6 +463,8 @@ typedef struct {
 	gint64  to;       /* diff: 0 for "now" */
 	gchar  *before;   /* READ_DIFF_NOW: the older text */
 	gchar  *path;     /* READ_DIFF_NOW: where it lives now, or NULL */
+	gchar  *root;     /* and the agent-writable directory it is in, or NULL */
+	gboolean follow;
 } RevisionRead;
 
 static void
@@ -452,6 +476,7 @@ revision_read_free(gpointer data)
 	g_free(read->subject);
 	g_free(read->before);
 	g_free(read->path);
+	g_free(read->root);
 	g_free(read);
 }
 
@@ -561,7 +586,11 @@ run_revision_read(
 
 		/* A subject with no home now, or no file: diffed against empty. */
 		if (read->path == NULL ||
-		    !g_file_get_contents(read->path, &after, NULL, NULL))
+		    !(read->root != NULL
+		          ? clawt_beneath_read(read->root, read->path, read->follow,
+		                               CLAWT_BENEATH_TEXT_MAX, &after, NULL,
+		                               NULL)
+		          : g_file_get_contents(read->path, &after, NULL, NULL)))
 			after = g_strdup("");
 
 		label_before = g_strdup_printf("%s (revision %" G_GINT64_FORMAT ")",
@@ -609,7 +638,7 @@ diff_against_now(
 		half, "before", ""));
 	now->path = current_path(reply->daemon,
 		json_object_get_string_member_with_default(half, "kind", NULL),
-		now->subject);
+		now->subject, &now->root, &now->follow);
 
 	clawt_revisions_run_async(reply->daemon->revisions, run_revision_read,
 	                          now, revision_read_free, NULL,
@@ -725,12 +754,14 @@ read_revisions(
 			now.before = g_strdup(json_object_get_string_member(half,
 			                                                    "before"));
 			now.path = current_path(self,
-			    json_object_get_string_member(half, "kind"), now.subject);
+			    json_object_get_string_member(half, "kind"), now.subject,
+			    &now.root, &now.follow);
 			g_clear_pointer(&node, json_node_unref);
 			node = run_revision_read(self->revisions, &now, &error);
 			g_free(now.subject);
 			g_free(now.before);
 			g_free(now.path);
+			g_free(now.root);
 		}
 
 		revision_read_free(read);

@@ -281,6 +281,8 @@ jobs_path(
  * writer, in the order they were pushed.
  */
 typedef struct {
+	gchar *root;      /* nullable: the agent-writable directory it is in */
+	gboolean follow;
 	gchar *path;
 	gchar *text;
 	gchar *what;      /* for the warning: "provenance", "the job list" */
@@ -293,6 +295,7 @@ file_job_free(
 ){
 	FileJob *job = data;
 
+	g_free(job->root);
 	g_free(job->path);
 	g_free(job->text);
 	g_free(job->what);
@@ -307,6 +310,16 @@ file_job_run(
 	FileJob *job = data;
 	g_autofree gchar *dir = g_path_get_dirname(job->path);
 	g_autoptr(GError) error = NULL;
+
+	if (job->root != NULL) {
+		if (!clawt_beneath_write(job->root, job->path, job->follow,
+		                         job->text, -1, 0600, &error))
+			g_warning("media: %s%s%s not written: %s",
+			          job->agent_id != NULL ? job->agent_id : "",
+			          job->agent_id != NULL ? ": " : "", job->what,
+			          error->message);
+		return;
+	}
 
 	if (g_mkdir_with_parents(dir, 0700) != 0) {
 		g_warning("media: %s%s%s not written: cannot make %s: %s",
@@ -324,9 +337,14 @@ file_job_run(
 		          error->message);
 }
 
-/* Queues @text to replace @path, atomically, on the store writer. */
+/*
+ * Queues @text to replace @path, atomically, on the store writer.  With
+ * @root the file is in a directory an agent can write, below @root.
+ */
 static void
 write_file_queued(
+	const gchar *root,
+	gboolean     follow,
 	const gchar *path,
 	gchar       *text,
 	const gchar *what,
@@ -334,6 +352,8 @@ write_file_queued(
 ){
 	FileJob *job = g_new0(FileJob, 1);
 
+	job->root = g_strdup(root);
+	job->follow = follow;
 	job->path = g_strdup(path);
 	job->text = text;
 	job->what = g_strdup(what);
@@ -414,7 +434,7 @@ jobs_save(
 
 	/* serialised now, so a later change is a later write (VENTURE #416) */
 	text = json_to_string(self->media_jobs, TRUE);
-	write_file_queued(path, g_steal_pointer(&text), "the job list", NULL);
+	write_file_queued(NULL, FALSE, path, g_steal_pointer(&text), "the job list", NULL);
 }
 
 static void
@@ -499,7 +519,9 @@ typedef struct {
 
 	/* saving a finished job */
 	AiMediaJob          *job;        /* owned */
-	gchar               *dir;
+	gchar               *root;       /* the agent-writable directory... */
+	gchar               *dir;        /* ...and where in it they go */
+	gboolean             follow;     /* clawt_agent_config_follows_links() */
 	gchar              **names;      /* result names still to fetch */
 	guint                at;
 	GPtrArray           *files;      /* file names written */
@@ -522,6 +544,7 @@ media_call_free(
 	g_free(call->poll_id);
 	g_clear_object(&call->client);
 	g_clear_object(&call->job);
+	g_free(call->root);
 	g_free(call->dir);
 	g_strfreev(call->names);
 	g_clear_pointer(&call->files, g_ptr_array_unref);
@@ -549,13 +572,16 @@ answer(
  * @path made real and checked against the places the agent may read
  * from: its workspace and the exchange.  Canonicalised first, so `..`
  * and a symlink pointing outward fail the same test.  A relative path is
- * the workspace's.
+ * the workspace's.  @root is which of the two it is in, for the read to be
+ * made below it: judging a name and opening it later are two questions of
+ * a directory the agent can change in between (VENTURE #1021).
  */
 static gchar *
 readable_path(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
 	const gchar  *path,
+	gchar       **root_out,
 	GError      **error
 ){
 	ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
@@ -589,8 +615,10 @@ readable_path(
 
 	if (workspace_real != NULL &&
 	    g_str_has_prefix(real, workspace_real) &&
-	    real[strlen(workspace_real)] == '/')
+	    real[strlen(workspace_real)] == '/') {
+		*root_out = g_steal_pointer(&workspace_real);
 		return g_strdup(real);
+	}
 
 	if (self->exchange != NULL) {
 		gchar ex[PATH_MAX];
@@ -602,6 +630,8 @@ readable_path(
 			g_autofree gchar *checked = clawt_exchange_resolve(
 				self->exchange, agent_id, real + strlen(ex) + 1, FALSE, error);
 
+			if (checked != NULL)
+				*root_out = g_strdup(ex);
 			return g_steal_pointer(&checked);
 		}
 	}
@@ -641,11 +671,15 @@ results_dir(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
 	const gchar  *job_id,
+	gchar       **root,
+	gboolean     *follow,
 	GError      **error
 ){
 	g_autofree gchar *segment = job_segment(job_id);
 	g_autofree gchar *base = NULL;
 	gchar *dir;
+
+	*follow = FALSE;
 
 	if (self->exchange != NULL) {
 		ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
@@ -660,6 +694,7 @@ results_dir(
 		ClawtAgentConfig *agent = clawt_config_get_agent(self->config, agent_id);
 
 		base = agent != NULL ? clawt_agent_config_get_workspace(agent) : NULL;
+		*follow = agent != NULL && clawt_agent_config_follows_links(agent);
 	}
 
 	if (base == NULL) {
@@ -669,13 +704,13 @@ results_dir(
 	}
 
 	dir = g_build_filename(base, "media", segment, NULL);
-	if (g_mkdir_with_parents(dir, 0700) != 0) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "cannot make %s: %s", dir, g_strerror(errno));
+	if (!clawt_ensure_dir(base, 0700, error) ||
+	    !clawt_beneath_mkdir(base, dir, *follow, 0700, error)) {
 		g_free(dir);
 		return NULL;
 	}
 
+	*root = g_steal_pointer(&base);
 	return dir;
 }
 
@@ -761,7 +796,8 @@ finish_saving(
 		                                                 "output.json", NULL);
 
 		output_text = json_to_string(output, TRUE);
-		write_file_queued(output_path, g_strdup(output_text), "the output",
+		write_file_queued(call->root, call->follow, output_path,
+		                  g_strdup(output_text), "the output",
 		                  call->agent_id);
 		g_ptr_array_add(call->files, g_strdup("output.json"));
 	}
@@ -770,7 +806,8 @@ finish_saving(
 	                                    call->prompt, call->job_id, cost,
 	                                    call->files);
 	prov_path = g_build_filename(call->dir, "provenance.yaml", NULL);
-	write_file_queued(prov_path, g_steal_pointer(&provenance), "provenance",
+	write_file_queued(call->root, call->follow, prov_path,
+	                  g_steal_pointer(&provenance), "provenance",
 	                  call->agent_id);
 
 	/* What it cost, where the daily caps read it, once per job. */
@@ -922,6 +959,8 @@ finish_saving(
 typedef struct {
 	MediaCall *call;
 	gchar     *file_name;
+	gchar     *root;      /* MediaCall's */
+	gboolean   follow;
 	gchar     *path;
 	GBytes    *bytes;
 } KeepJob;
@@ -932,6 +971,7 @@ keep_job_free(gpointer data)
 	KeepJob *job = data;
 
 	g_free(job->file_name);
+	g_free(job->root);
 	g_free(job->path);
 	g_bytes_unref(job->bytes);
 	g_free(job);
@@ -949,8 +989,8 @@ keep_thread(GTask *task, gpointer source, gpointer data,
 	(void)source;
 	(void)cancellable;
 
-	if (!clawt_write_file_atomic(job->path, bytes, (gssize)size, 0600, FALSE,
-	                             &error))
+	if (!clawt_beneath_write(job->root, job->path, job->follow, bytes,
+	                         (gssize)size, 0600, &error))
 		g_task_return_error(task, error);
 	else
 		g_task_return_boolean(task, TRUE);
@@ -1004,6 +1044,8 @@ keep_result(
 
 	job->call = call;
 	job->file_name = g_strdup(file_name);
+	job->root = g_strdup(call->root);
+	job->follow = call->follow;
 	job->path = g_build_filename(call->dir, file_name, NULL);
 	job->bytes = g_bytes_ref(bytes);
 
@@ -1259,7 +1301,8 @@ save_job(
 	const gchar * const *names = ai_media_job_get_result_names(job);
 
 	call->job = g_object_ref(job);
-	call->dir = results_dir(call->daemon, call->agent_id, call->job_id, &error);
+	call->dir = results_dir(call->daemon, call->agent_id, call->job_id,
+	                        &call->root, &call->follow, &error);
 	if (call->dir == NULL) {
 		answer(call, error->message, TRUE);
 		return;
@@ -1511,12 +1554,17 @@ start_generate(
 	if (images != NULL && JSON_NODE_HOLDS_OBJECT(images)) {
 		JsonObject *object = json_node_get_object(images);
 		GList *members = json_object_get_members(object);
+		ClawtAgentConfig *agent = clawt_config_get_agent(self->config,
+		                                                 call->agent_id);
+		gboolean follow = agent != NULL &&
+		                  clawt_agent_config_follows_links(agent);
 		GList *l;
 
 		for (l = members; l != NULL; l = l->next) {
 			const gchar *param = l->data;
 			JsonNode *value = json_object_get_member(object, param);
 			g_autofree gchar *real = NULL;
+			g_autofree gchar *root = NULL;
 
 			/*
 			 * A list for a field that takes several (image_urls,
@@ -1526,11 +1574,13 @@ start_generate(
 			if (JSON_NODE_HOLDS_ARRAY(value)) {
 				JsonArray *list = json_node_get_array(value);
 				g_autoptr(GPtrArray) reals = g_ptr_array_new_with_free_func(g_free);
+				g_autoptr(GPtrArray) roots = g_ptr_array_new_with_free_func(g_free);
 				guint i;
 
 				for (i = 0; i < json_array_get_length(list); i++) {
 					JsonNode *one = json_array_get_element(list, i);
 					gchar *checked;
+					gchar *in = NULL;
 
 					if (!JSON_NODE_HOLDS_VALUE(one) ||
 					    json_node_get_value_type(one) != G_TYPE_STRING) {
@@ -1540,16 +1590,19 @@ start_generate(
 						break;
 					}
 					checked = readable_path(self, call->agent_id,
-					                        json_node_get_string(one), &error);
+					                        json_node_get_string(one), &in,
+					                        &error);
 					if (checked == NULL)
 						break;
+					g_ptr_array_add(roots, in);
 					g_ptr_array_add(reals, checked);
 				}
 				if (error != NULL)
 					break;
 				g_ptr_array_add(reals, NULL);
 				if (!clawt_media_request_add_images(call->service, request, param,
-				        (const gchar * const *)reals->pdata, &error))
+				        (const gchar * const *)roots->pdata,
+				        (const gchar * const *)reals->pdata, follow, &error))
 					break;
 				continue;
 			}
@@ -1563,10 +1616,10 @@ start_generate(
 			}
 
 			real = readable_path(self, call->agent_id,
-			                     json_node_get_string(value), &error);
+			                     json_node_get_string(value), &root, &error);
 			if (real == NULL ||
 			    !clawt_media_request_add_image(call->service, request, param,
-			                                   real, &error))
+			                                   root, real, follow, &error))
 				break;
 		}
 

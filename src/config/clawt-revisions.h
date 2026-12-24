@@ -271,6 +271,33 @@ void clawt_revisions_record_later(ClawtRevisions *self,
                                   const gchar    *note);
 
 /**
+ * clawt_revisions_record_below_later:
+ * @self: a #ClawtRevisions
+ * @kind: `config`, `persona` or `skill`
+ * @subject: what it is a version of
+ * @root: the directory @path is in, which an agent can write
+ * @path: the file to read on the store's thread
+ * @follow: whether links below @root may be followed
+ *   (clawt_agent_config_follows_links())
+ * @author: (nullable): who saved it
+ * @note: (nullable): why
+ *
+ * clawt_revisions_record_later() for a file that is an agent's to put
+ * there: read by clawt_beneath_read(), so what a link leads to is never
+ * kept as a version of it.
+ *
+ * Since: 0.105.0
+ */
+void clawt_revisions_record_below_later(ClawtRevisions *self,
+                                        const gchar    *kind,
+                                        const gchar    *subject,
+                                        const gchar    *root,
+                                        const gchar    *path,
+                                        gboolean        follow,
+                                        const gchar    *author,
+                                        const gchar    *note);
+
+/**
  * clawt_revisions_prune_later:
  * @self: a #ClawtRevisions
  * @keep: how many versions of each subject to keep
