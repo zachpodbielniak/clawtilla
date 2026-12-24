@@ -1051,7 +1051,7 @@ The next daemon start finishes what is on record, off the loop, and the id is "s
 | Found at the start | What happens |
 |--------------------+--------------|
 | an agent with that id | nothing is removed, the log says so, the record goes.  Creating an agent with the id later does the same |
-| another agent using that machine name or workspace | nothing is removed; a warning names the agent and the record |
+| another agent using that machine name or workspace, or a machine under ~computers:~ with that name (in use or not) | nothing is removed; a warning names it and the record |
 | the state directory has moved, or the record cannot be read | nothing is removed; a warning names the record |
 | a machine that could not be asked about, or would not go | its files go, the record stays, a warning says why, and the next start tries again |
 | a workspace outside =defaults.workspace_root= | refused by the same check as an ordinary removal; a warning names the paths once and the record goes |

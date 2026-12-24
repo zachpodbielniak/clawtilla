@@ -146,7 +146,7 @@ void clawt_browser_configure(ClawtBrowser *self,
  * A session running the other way is stopped by the next call and started
  * again as asked.  Its page is lost and its profile kept.
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 void clawt_browser_set_gate(ClawtBrowser *self,
                             const gchar  *gate_socket,
@@ -159,7 +159,7 @@ void clawt_browser_set_gate(ClawtBrowser *self,
  * Returns: (transfer full) (nullable): the egress gate's socket the
  *   browser goes out through, or %NULL for one that has none
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gchar *clawt_browser_dup_gate_socket(ClawtBrowser *self);
 
@@ -185,7 +185,7 @@ gchar *clawt_browser_dup_gate_socket(ClawtBrowser *self);
  *
  * Returns: (transfer full) (array zero-terminated=1): the command
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 GStrv clawt_browser_gated_argv(const gchar * const *argv,
                                const gchar         *bwrap,
@@ -706,7 +706,7 @@ GPtrArray *clawt_browser_manager_list(ClawtBrowserManager *self);
  *
  * Says how @browser reaches the network, with clawt_browser_set_gate().
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 typedef void (*ClawtBrowserPrepareFunc)(ClawtBrowser *browser,
                                         const gchar  *key,
@@ -722,7 +722,7 @@ typedef void (*ClawtBrowserPrepareFunc)(ClawtBrowser *browser,
  * Every session anybody drives comes from obtain(), so this is the one
  * place the network is decided, whichever door the call came in by.
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 void clawt_browser_manager_set_prepare(ClawtBrowserManager     *self,
                                        ClawtBrowserPrepareFunc  prepare,

@@ -117,7 +117,7 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtEgressRequest, clawt_egress_request_free)
  *   @head goes as it came: an interim answer (1xx), a protocol switched
  *   to, or something that is not HTTP/1.x
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gchar *
 clawt_egress_answer_head(

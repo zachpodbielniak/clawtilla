@@ -658,8 +658,17 @@ test_a_removal_is_not_finished_on_a_guess(void)
     g_autofree gchar *busy = NULL;
     g_autofree gchar *junk = NULL;
     g_autofree gchar *left = NULL;
+    g_autofree gchar *lent = NULL;
+    g_autofree gchar *lent_file = NULL;
+    g_autofree gchar *lent_dir = NULL;
+    g_autofree gchar *lent_disk = g_build_filename(
+        g_get_user_data_dir(), "clawtilla", "vms", "lent", "overlay.qcow2",
+        NULL);
 
-    fixture_setup(&fixture, QEMU_AGENT);
+    /* a machine nobody is on has the name the removed agent's had */
+    fixture_setup(&fixture, QEMU_AGENT
+                  "computers:\n  - id: bench\n    type: vm\n    vm:\n"
+                  "      backend: qemu\n      domain: clawt-lent\n");
     fixture_down(&fixture);
 
     oryx_file = put_file(&fixture, "oryx");
@@ -675,6 +684,10 @@ test_a_removal_is_not_finished_on_a_guess(void)
     outside = put_record(&fixture, "outside", outside_dir, FALSE);
     taken = put_record(&fixture, "taken", oryx_dir, FALSE);
     busy = put_record(&fixture, "busy", busy_dir, TRUE);
+    lent_file = put_file(&fixture, "lent");
+    lent_dir = g_path_get_dirname(lent_file);
+    write_file(lent_disk, "mine\n");
+    lent = put_record(&fixture, "lent", lent_dir, TRUE);
     junk = g_build_filename(fixture.dir, "state", "teardowns", "junk.yaml",
                             NULL);
     write_file(junk, "agent: kudu\nfiles: {}\n");
@@ -694,6 +707,9 @@ test_a_removal_is_not_finished_on_a_guess(void)
     g_assert_true(g_file_test(oryx_file, G_FILE_TEST_EXISTS));
     g_assert_false(g_file_test(oryx, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(taken, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(lent, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(lent_disk, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(lent_file, G_FILE_TEST_EXISTS));
 
     /* outside the roots, reported once; unreadable, left where it is */
     g_assert_true(g_file_test(outside_file, G_FILE_TEST_EXISTS));

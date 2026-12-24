@@ -381,7 +381,7 @@ void clawt_message_set_redelivery(ClawtMessage *self, gboolean redelivery);
  *
  * Returns: %TRUE for one
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gboolean clawt_message_get_hand_over(ClawtMessage *self);
 
@@ -399,7 +399,7 @@ gboolean clawt_message_get_hand_over(ClawtMessage *self);
  * and it is checked against the figure when it is delivered.  Held in
  * memory only.
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 void clawt_message_set_hand_over(ClawtMessage *self, gboolean hand_over);
 

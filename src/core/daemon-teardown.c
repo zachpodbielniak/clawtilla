@@ -387,12 +387,40 @@ real_path(const gchar *path)
     return out;
 }
 
+/* The same for a machine declared under `computers:`, in use or not. */
+static gchar *
+declared_machine_name(ClawtConfig *config, const gchar *computer_id)
+{
+    const gchar *type = clawt_config_get_computer_string(config, computer_id,
+                                                         "type");
+    const gchar *name = NULL;
+    g_autofree gchar *owner = NULL;
+
+    if (g_strcmp0(type, "container") == 0)
+        name = clawt_config_get_computer_string(config, computer_id,
+                                                "container.name");
+    else if (g_strcmp0(type, "distrobox") == 0)
+        name = clawt_config_get_computer_string(config, computer_id,
+                                                "distrobox.name");
+    else if (g_strcmp0(type, "vm") == 0)
+        name = clawt_config_get_computer_string(config, computer_id,
+                                                "vm.domain");
+    else
+        return NULL;
+
+    if (name != NULL && *name != '\0')
+        return g_strdup(name);
+
+    owner = clawt_computer_shared_owner(computer_id);
+    return g_strdup_printf("clawt-%s", owner);
+}
+
 /*
- * The id of an agent the fleet has now whose machine or whose workspace
- * the record names: a name or a directory may have been given to another
- * since.
+ * Who has what the record names now: an agent whose machine or workspace
+ * it is, or a declared machine of that name -- which no agent need be on.
+ * A name or a directory may have been given to another since.
  */
-static const gchar *
+static gchar *
 taken_over_by(ClawtDaemon *self, ClawtAgentConfig *recorded,
               const gchar *workspace)
 {
@@ -409,7 +437,7 @@ taken_over_by(ClawtDaemon *self, ClawtAgentConfig *recorded,
             clawt_agent_config_get_workspace(agent);
 
         if (machine != NULL && g_strcmp0(machine, its_machine) == 0)
-            return clawt_agent_config_get_id(agent);
+            return g_strdup(clawt_agent_config_get_id(agent));
 
         if (dir != NULL && its_workspace != NULL) {
             g_autofree gchar *its_dir = real_path(its_workspace);
@@ -417,7 +445,20 @@ taken_over_by(ClawtDaemon *self, ClawtAgentConfig *recorded,
             if (g_str_has_prefix(its_dir, dir) &&
                 (its_dir[strlen(dir)] == '\0' ||
                  its_dir[strlen(dir)] == G_DIR_SEPARATOR))
-                return clawt_agent_config_get_id(agent);
+                return g_strdup(clawt_agent_config_get_id(agent));
+        }
+    }
+
+    if (machine != NULL) {
+        g_autoptr(GPtrArray) ids = clawt_config_get_computer_ids(self->config);
+
+        for (i = 0; i < ids->len; i++) {
+            const gchar *id = g_ptr_array_index(ids, i);
+            g_autofree gchar *declared = declared_machine_name(self->config,
+                                                               id);
+
+            if (g_strcmp0(machine, declared) == 0)
+                return g_strdup_printf("the shared computer '%s'", id);
         }
     }
 
@@ -543,7 +584,7 @@ resume_one(ClawtDaemon *self, const gchar *agent_id)
     YamlMapping *machine;
     YamlMapping *files;
     const gchar *workspace = NULL;
-    const gchar *other;
+    g_autofree gchar *other = NULL;
     Resume *resume;
 
     /* The save never landed, or the id was used again: it is an agent's. */

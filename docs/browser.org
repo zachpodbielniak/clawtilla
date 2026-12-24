@@ -85,7 +85,7 @@ A shared session's keys -- =home=, =allow_scripts=, =idle_minutes=, =width=, =he
 :CUSTOM_ID: gated
 :END:
 
-Since 0.102.0 (VENTURE #1014).  The browser of an agent on =runtime.network: gated= runs in a network namespace of its own with nothing in it but loopback, and its only way out is the agent's egress gate -- the same gate, the same =egress.allow= and the same count of refusals as the agent's own process has.  So everything a page does is judged: what it loads, each hop of a redirect, =fetch=, a form, a WebSocket (=ws:= and =wss:=), a media stream.
+Since 0.103.0 (VENTURE #1014).  The browser of an agent on =runtime.network: gated= runs in a network namespace of its own with nothing in it but loopback, and its only way out is the agent's egress gate -- the same gate, the same =egress.allow= and the same count of refusals as the agent's own process has.  So everything a page does is judged: what it loads, each hop of a redirect, =fetch=, a form, a WebSocket (=ws:= and =wss:=), a media stream.
 
 - *The namespace is the wall; the proxy setting is only the route.*  bwrap starts gsurf with =--unshare-net=, behind ~clawtilla-relay~, which listens on the namespace's 127.0.0.1:3128 and bridges to the gate's Unix socket.  gsurf is told to use that address as its proxy (~network.proxy~, with nothing exempt, so loopback and private addresses are asked of the gate too).  A request that ignored the setting would have no route rather than a direct one.
 - *Unix sockets are files, and no namespace holds those*, so =/run= and the user's runtime directory are empty inside: no systemd-resolved, no D-Bus system or session bus, no compositor.  The X socket directory holds only the session's own display.
