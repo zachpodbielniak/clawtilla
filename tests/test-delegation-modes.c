@@ -2335,6 +2335,60 @@ mail_mentions(Daemon *fixture, const gchar *agent_id, const gchar *needle)
 }
 
 /*
+ * reversible_hours as a model writes it: 24.0 and 1.5 are hours, and
+ * something that is not a number is refused rather than left out -- a
+ * decision without a deadline never takes its default.
+ */
+static void
+test_daemon_decision_hours_are_numbers(void)
+{
+	static const struct {
+		const gchar *hours;
+		gint64       seconds;   /* or 0: refused */
+	} rows[] = {
+		{ "2",         2 * 3600 },
+		{ "24.0",      24 * 3600 },
+		{ "1.5",       5400 },
+		{ "\"a day\"", 0 }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		Daemon fixture = { 0 };
+		g_autoptr(ClawtMailboxItem) taken = NULL;
+		g_autoptr(ClawtDecision) decision = NULL;
+		g_autoptr(JsonNode) response = NULL;
+		g_autofree gchar *arguments = g_strdup_printf(
+			"{\"question\":\"Which?\",\"options\":\"a\\nb\","
+			"\"default\":\"a\",\"reversible_hours\":%s}",
+			rows[i].hours);
+		gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+		gboolean is_error = FALSE;
+
+		daemon_setup(&fixture);
+		(void)delegate(&fixture,
+			"{\"agent_id\":\"beta\",\"task\":\"pick\"}");
+		taken = beta_takes_its_work(&fixture);
+		response = call_tool_in(clawt_daemon_get_mcp_tools(fixture.daemon),
+			"beta", NULL, "clawtilla_ask_decision", arguments);
+		(void)response_text(response, &is_error);
+
+		if (rows[i].seconds == 0) {
+			g_assert_true(is_error);
+		} else {
+			g_assert_false(is_error);
+			decision = only_open_decision(&fixture);
+			g_assert_false(clawt_decision_default_has_taken_effect(
+				decision, now + rows[i].seconds - 60));
+			g_assert_true(clawt_decision_default_has_taken_effect(
+				decision, now + rows[i].seconds + 60));
+		}
+
+		daemon_teardown(&fixture);
+	}
+}
+
+/*
  * A decision raised in a delegated turn: put to the delegator first in
  * the room it delegated from, shown to the operator with who it went
  * to, answerable by the delegator alone among agents, and the answer
@@ -2701,6 +2755,8 @@ main(int argc, char **argv)
 	                test_daemon_delegation_parent_is_never_borrowed);
 	g_test_add_func("/delegation-modes/daemon-consult-answer-marked",
 		test_daemon_consult_answer_is_marked);
+	g_test_add_func("/delegation-modes/daemon-decision-hours-are-numbers",
+	                test_daemon_decision_hours_are_numbers);
 	g_test_add_func("/delegation-modes/daemon-decision-routed",
 		test_daemon_decision_routes_to_the_delegator);
 	g_test_add_func("/delegation-modes/daemon-decision-notice-membership",

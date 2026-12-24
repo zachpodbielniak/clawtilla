@@ -831,6 +831,27 @@ test_tool_default_target(void)
 	g_assert_false(is_error);
 	g_assert_null(clawt_message_get_reactions(message_in(&fixture, room, asked)));
 
+	/* A conversation named by the agent it is with is that room. */
+	{
+		ClawtRoom *pair = clawt_room_manager_get_direct(
+			fixture.daemon->rooms, "chief", "worker");
+		g_autoptr(ClawtMessage) said = clawt_message_new(
+			clawt_room_get_id(pair), "chief", "All yours.");
+		g_autofree gchar *arguments = g_strdup_printf(
+			"{\"emoji\":\":eyes:\",\"room_id\":\"chief\","
+			"\"message_id\":\"%s\"}", clawt_message_get_id(said));
+		g_autofree gchar *by_agent = NULL;
+
+		g_assert_true(clawt_room_append(pair, said, NULL));
+		by_agent = call_tool(&fixture, room, "clawtilla_react", arguments,
+		                     &is_error);
+		g_test_message("by agent: %s", by_agent);
+		g_assert_false(is_error);
+		g_assert_cmpuint(clawt_message_get_reactions(message_in(&fixture,
+			clawt_room_get_id(pair),
+			clawt_message_get_id(said)))->len, ==, 1);
+	}
+
 	bad = call_tool(&fixture, room, "clawtilla_react",
 	                "{\"emoji\":\"looks good\"}", &is_error);
 	g_assert_true(is_error);

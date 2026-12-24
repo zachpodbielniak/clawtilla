@@ -4612,7 +4612,95 @@ rehearsal_lead_of(ClawtMcpTools *self, const gchar *target)
 }
 
 /*
- * The live agents a copy's routed call would have copied: the one it
+ * The agents a routed call hands work to: a best-of's candidates when it
+ * lists them, the one it names otherwise.  Borrowed from @arguments.
+ */
+static GPtrArray *
+rehearsal_targets(const gchar *tool, JsonObject *arguments)
+{
+    GPtrArray *targets = g_ptr_array_new();
+    JsonNode *node = g_strcmp0(tool, "clawtilla_delegate") == 0 &&
+                     arguments != NULL
+        ? json_object_get_member(arguments, "candidates") : NULL;
+    const gchar *named = argument_string(arguments, "agent_id");
+    guint i;
+
+    if (node != NULL && JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *list = json_node_get_array(node);
+
+        for (i = 0; i < json_array_get_length(list); i++) {
+            JsonNode *one = json_array_get_element(list, i);
+            const gchar *id = JSON_NODE_HOLDS_OBJECT(one)
+                ? argument_string(json_node_get_object(one), "agent_id")
+                : NULL;
+
+            if (id != NULL)
+                g_ptr_array_add(targets, (gpointer)id);
+        }
+    }
+
+    if (named != NULL)
+        g_ptr_array_add(targets, (gpointer)named);
+
+    return targets;
+}
+
+/*
+ * Names each of @rewritten's candidates by its copy.  A new list, since
+ * a copied node shares the caller's.  Returns the first agent there is no
+ * copy of, with the reason in @why, or NULL when all were found.
+ */
+static gchar *
+rehearsal_candidates(ClawtMcpTools *self, const gchar *agent_id,
+                     JsonObject *rewritten, gchar **why)
+{
+    JsonNode *node = json_object_get_member(rewritten, "candidates");
+    g_autoptr(JsonArray) copies = NULL;
+    JsonArray *list;
+    guint i;
+
+    if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+        return NULL;
+
+    list = json_node_get_array(node);
+    copies = json_array_new();
+
+    for (i = 0; i < json_array_get_length(list); i++) {
+        JsonNode *one = json_array_get_element(list, i);
+        const gchar *id = JSON_NODE_HOLDS_OBJECT(one)
+            ? argument_string(json_node_get_object(one), "agent_id") : NULL;
+        g_autofree gchar *copy = NULL;
+        JsonObject *attempt;
+        JsonObject *from;
+
+        /* Not an attempt: the tool says what is wrong with it. */
+        if (id == NULL) {
+            json_array_add_element(copies, json_node_copy(one));
+            continue;
+        }
+
+        copy = self->rehearsal.resolve(agent_id, id, why,
+                                       self->rehearsal_data);
+        if (copy == NULL)
+            return g_strdup(id);
+
+        from = json_node_get_object(one);
+        attempt = json_object_new();
+        json_object_set_string_member(attempt, "agent_id", copy);
+        if (json_object_has_member(from, "model"))
+            json_object_set_member(attempt, "model",
+                json_node_copy(json_object_get_member(from, "model")));
+        json_array_add_object_element(copies, attempt);
+    }
+
+    json_object_set_array_member(rewritten, "candidates",
+                                 g_steal_pointer(&copies));
+
+    return NULL;
+}
+
+/*
+ * The live agents a copy's routed call would have copied: those it
  * names and, for a delegation, the reviewer rehearsal_review() would
  * map -- each only when the daemon says naming it clones a copy.
  * %NULL when there are none, which is the usual case.
@@ -4624,7 +4712,7 @@ rehearsal_copies_wanted(ClawtMcpTools *self,
                         JsonObject    *arguments)
 {
     g_autoptr(GStrvBuilder) wanted = NULL;
-    const gchar *candidates[2] = { NULL, NULL };
+    g_autoptr(GPtrArray) candidates = NULL;
     guint n = 0;
     guint i;
 
@@ -4635,29 +4723,41 @@ rehearsal_copies_wanted(ClawtMcpTools *self,
         self->rehearsal.of_agent(agent_id, self->rehearsal_data) == NULL)
         return NULL;
 
-    candidates[0] = argument_string(arguments, "agent_id");
+    candidates = rehearsal_targets(tool, arguments);
 
     if (g_strcmp0(tool, "clawtilla_delegate") == 0) {
         const gchar *spec = argument_string(arguments, "review");
 
-        if (g_strcmp0(spec, "lead") == 0)
-            candidates[1] = rehearsal_lead_of(self, candidates[0]);
+        if (g_strcmp0(spec, "lead") == 0) {
+            const gchar *lead = candidates->len > 0
+                ? rehearsal_lead_of(self, g_ptr_array_index(candidates, 0))
+                : NULL;
+
+            if (lead != NULL)
+                g_ptr_array_add(candidates, (gpointer)lead);
+        }
         else if (spec != NULL && *spec != '\0' &&
                  g_strcmp0(spec, "none") != 0 &&
                  g_strcmp0(spec, "delegator") != 0 &&
                  g_strcmp0(spec, "operator") != 0 &&
                  g_strcmp0(spec, "user") != 0)
-            candidates[1] = spec;
+            g_ptr_array_add(candidates, (gpointer)spec);
     }
 
     wanted = g_strv_builder_new();
-    for (i = 0; i < G_N_ELEMENTS(candidates); i++) {
-        if (candidates[i] == NULL ||
-            (i == 1 && g_strcmp0(candidates[1], candidates[0]) == 0) ||
-            !self->rehearsal.wants_copy(agent_id, candidates[i],
+    for (i = 0; i < candidates->len; i++) {
+        const gchar *named = g_ptr_array_index(candidates, i);
+        guint before = 0;
+
+        /* Each agent once, however many attempts are its. */
+        while (g_strcmp0(g_ptr_array_index(candidates, before), named) != 0)
+            before++;
+
+        if (before != i ||
+            !self->rehearsal.wants_copy(agent_id, named,
                                         self->rehearsal_data))
             continue;
-        g_strv_builder_add(wanted, candidates[i]);
+        g_strv_builder_add(wanted, named);
         n++;
     }
 
@@ -4744,12 +4844,18 @@ rehearsal_intercept(ClawtMcpTools    *self,
     rid = self->rehearsal.of_agent(agent_id, self->rehearsal_data);
 
     if (rid == NULL) {
-        const gchar *target = in_list(REHEARSAL_ROUTES, tool)
-            ? argument_string(arguments, "agent_id") : NULL;
+        g_autoptr(GPtrArray) targets = in_list(REHEARSAL_ROUTES, tool)
+            ? rehearsal_targets(tool, arguments) : NULL;
+        guint t;
 
-        if (target != NULL &&
-            self->rehearsal.of_agent(target, self->rehearsal_data) != NULL) {
-            g_autofree gchar *refusal = g_strdup_printf(
+        for (t = 0; targets != NULL && t < targets->len; t++) {
+            const gchar *target = g_ptr_array_index(targets, t);
+            g_autofree gchar *refusal = NULL;
+
+            if (self->rehearsal.of_agent(target, self->rehearsal_data) == NULL)
+                continue;
+
+            refusal = g_strdup_printf(
                 "%s is a rehearsal's throwaway copy, not an agent of the "
                 "fleet; it takes no work from outside its rehearsal.",
                 target);
@@ -4815,18 +4921,20 @@ rehearsal_intercept(ClawtMcpTools    *self,
 
     case CLAWT_REHEARSAL_ROUTE: {
         const gchar *target = argument_string(arguments, "agent_id");
+        g_autoptr(GPtrArray) targets = rehearsal_targets(tool, arguments);
         g_autofree gchar *why = NULL;
         g_autofree gchar *copy = NULL;
+        g_autofree gchar *outside = NULL;
+
+        /* A best-of may name its agents in the list alone. */
+        if (target == NULL && targets->len > 0)
+            target = g_ptr_array_index(targets, 0);
 
         if (target != NULL && self->rehearsal.resolve != NULL)
             copy = self->rehearsal.resolve(agent_id, target, &why,
                                            self->rehearsal_data);
 
         if (copy != NULL) {
-            g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
-                                                     target, copy);
-            g_autofree gchar *review = NULL;
-
             *rewritten = json_object_new();
             {
                 GList *members = json_object_get_members(arguments);
@@ -4838,7 +4946,22 @@ rehearsal_intercept(ClawtMcpTools    *self,
                                                               l->data)));
                 g_list_free(members);
             }
-            json_object_set_string_member(*rewritten, "agent_id", copy);
+            if (json_object_has_member(arguments, "agent_id"))
+                json_object_set_string_member(*rewritten, "agent_id", copy);
+
+            /* Every attempt is a copy's, or none is made. */
+            if (g_strcmp0(tool, "clawtilla_delegate") == 0)
+                outside = rehearsal_candidates(self, agent_id, *rewritten,
+                                               &why);
+        }
+
+        if (outside != NULL) {
+            g_clear_pointer(rewritten, json_object_unref);
+            target = outside;
+        } else if (copy != NULL) {
+            g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
+                                                     target, copy);
+            g_autofree gchar *review = NULL;
 
             /* Its reviewer is reached the same way. */
             if (g_strcmp0(tool, "clawtilla_delegate") == 0)
@@ -6799,11 +6922,54 @@ argument_int(JsonObject *arguments, const gchar *name, gint64 fallback)
      * sending "timeout": "soon" silently got a zero timeout instead of
      * the documented 120 seconds.
      */
+    if (json_node_get_value_type(json_object_get_member(arguments, name)) ==
+        G_TYPE_DOUBLE) {
+        gdouble value = json_object_get_double_member(arguments, name);
+
+        /* 24.0 is the integer 24, in JSON Schema and to whoever wrote it. */
+        if (value >= -9007199254740992.0 && value <= 9007199254740992.0 &&
+            value == (gdouble)(gint64)value)
+            return (gint64)value;
+
+        return fallback;
+    }
+
     if (json_node_get_value_type(json_object_get_member(arguments, name)) !=
         G_TYPE_INT64)
         return fallback;
 
     return json_object_get_int_member(arguments, name);
+}
+
+/*
+ * A "number" parameter, whole or not.  FALSE when it is there and is not
+ * one, for the caller to say so; absent or null leaves @out alone.
+ */
+static gboolean
+argument_number(JsonObject *arguments, const gchar *name, gdouble *out)
+{
+    JsonNode *node;
+    GType type;
+
+    if (arguments == NULL || !json_object_has_member(arguments, name))
+        return TRUE;
+
+    node = json_object_get_member(arguments, name);
+
+    if (JSON_NODE_HOLDS_NULL(node))
+        return TRUE;
+
+    type = JSON_NODE_HOLDS_VALUE(node) ? json_node_get_value_type(node)
+                                       : G_TYPE_INVALID;
+
+    if (type == G_TYPE_INT64)
+        *out = (gdouble)json_node_get_int(node);
+    else if (type == G_TYPE_DOUBLE)
+        *out = json_node_get_double(node);
+    else
+        return FALSE;
+
+    return TRUE;
 }
 
 /* ── Tool implementations ────────────────────────────────────────── */
@@ -8725,6 +8891,9 @@ tool_agent_options(ClawtMcpTools *self)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/* A century: past any real deadline, and well inside a timestamp. */
+#define REVERSIBLE_HOURS_MAX (24.0 * 365.0 * 100.0)
+
 /*
  * An agent files a choice for its operator, and keeps working.
  *
@@ -8745,7 +8914,7 @@ tool_ask_decision(ClawtMcpTools *self,
     const gchar *fallback = argument_string(arguments, "default");
     const gchar *reason = argument_string(arguments, "default_reason");
     const gchar *task = argument_string(arguments, "task_id");
-    gint64 hours = argument_int(arguments, "reversible_hours", 0);
+    gdouble hours = 0.0;
     g_autoptr(ClawtDecision) decision = NULL;
     g_autoptr(GError) error = NULL;
     gchar *answer;
@@ -8763,6 +8932,13 @@ tool_ask_decision(ClawtMcpTools *self,
             "a question, and an inbox of stalled work stops being read. "
             "Decide what you would do, say so here, and carry on doing "
             "it.");
+    }
+
+    /* Said rather than dropped: without it the question never settles. */
+    if (!argument_number(arguments, "reversible_hours", &hours)) {
+        *is_error = TRUE;
+        return g_strdup("reversible_hours is a number of hours, such as 0.5 "
+                        "or 24. The decision was not filed.");
     }
 
     /*
@@ -8799,10 +8975,11 @@ tool_ask_decision(ClawtMcpTools *self,
      * one in the wrong year often enough to matter, and "how long until
      * this is hard to undo" is the thing it actually knows.
      */
-    if (hours > 0)
+    if (hours > 0.0)
         clawt_decision_set_reversible_until(
             decision,
-            (g_get_real_time() / G_USEC_PER_SEC) + (hours * 3600));
+            (g_get_real_time() / G_USEC_PER_SEC) +
+                MAX((gint64)(MIN(hours, REVERSIBLE_HOURS_MAX) * 3600.0), 1));
 
     answer = self->ask_decision(agent_id, decision, self->ask_decision_data,
                                 &error);
@@ -15002,6 +15179,7 @@ tool_react(ClawtMcpTools *self, const gchar *agent_id,
     const gchar *room_id = argument_string(arguments, "room_id");
     const gchar *message_id = argument_string(arguments, "message_id");
     ClawtAgent *agent = NULL;
+    ClawtRoom *room;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *key = NULL;
 
@@ -15029,11 +15207,15 @@ tool_react(ClawtMcpTools *self, const gchar *agent_id,
         room_id = turn_room;
     if (room_id == NULL && agent != NULL)
         room_id = clawt_agent_get_last_turn_room(agent);
-    if (room_id == NULL || room_for(self, room_id, agent_id) == NULL) {
+    room = room_id != NULL ? room_for(self, room_id, agent_id) : NULL;
+    if (room == NULL) {
         *is_error = TRUE;
         return g_strdup_printf("There is no room '%s' you are in.",
                                room_id != NULL ? room_id : "(none)");
     }
+
+    /* The room's own id from here on: a peer's id names a room too. */
+    room_id = clawt_room_get_id(room);
 
     /* The message: the one named, else the one that started the turn. */
     if (message_id == NULL && agent != NULL)

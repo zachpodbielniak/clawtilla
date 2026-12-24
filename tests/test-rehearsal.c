@@ -687,6 +687,47 @@ test_nothing_leaves(void)
 	                ==, rid);
 	g_assert_cmpuint(mailbox_items(&fixture, worker_copy), ==, 1);
 
+	/* A best-of listing one outside it: contained, and no task made. */
+	{
+		guint before;
+		guint after;
+
+		{
+			g_autoptr(GPtrArray) all = clawt_task_manager_list(
+				fixture.daemon->tasks, NULL, TRUE);
+
+			before = all->len;
+		}
+		text = call_tool(&fixture, copy, NULL, "clawtilla_delegate",
+		                 "{\"agent_id\":\"worker\",\"task\":\"Draft.\","
+		                 "\"candidates\":[{\"agent_id\":\"worker\"},"
+		                 "{\"agent_id\":\"other\"}]}", &is_error);
+		g_assert_false(is_error);
+		g_assert_nonnull(strstr(text, "reached other, which is outside"));
+		g_clear_pointer(&text, g_free);
+		{
+			g_autoptr(GPtrArray) all = clawt_task_manager_list(
+				fixture.daemon->tasks, NULL, TRUE);
+
+			after = all->len;
+		}
+		g_assert_cmpuint(after, ==, before);
+
+		/* And a live agent may not list a copy as an attempt. */
+		{
+			g_autofree gchar *arguments = g_strdup_printf(
+				"{\"task\":\"Draft.\",\"candidates\":"
+				"[{\"agent_id\":\"worker\"},{\"agent_id\":\"%s\"}]}",
+				worker_copy);
+
+			text = call_tool(&fixture, "chief", NULL, "clawtilla_delegate",
+			                 arguments, &is_error);
+			g_assert_true(is_error);
+			g_assert_nonnull(strstr(text, "throwaway copy"));
+			g_clear_pointer(&text, g_free);
+		}
+	}
+
 	/* One outside the allowed set: contained, not reached. */
 	text = call_tool(&fixture, copy, NULL, "clawtilla_message_agent",
 	                 "{\"agent_id\":\"other\",\"body\":\"hello\"}", &is_error);
