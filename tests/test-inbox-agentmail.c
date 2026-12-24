@@ -96,6 +96,21 @@ fake_add(
 	}
 }
 
+/* Dates the message just added; both are taken, @created may be NULL. */
+static void
+fake_date(
+	gchar *timestamp,
+	gchar *created
+){
+	JsonObject *message = json_array_get_object_element(fake.messages, 0);
+
+	json_object_set_string_member(message, "timestamp", timestamp);
+	if (created != NULL)
+		json_object_set_string_member(message, "created_at", created);
+	g_free(timestamp);
+	g_free(created);
+}
+
 static JsonObject *
 fake_find(
 	const gchar *id
@@ -991,7 +1006,9 @@ test_a_flood_is_read_over_two_polls(
 	backend = clawt_inbox_agentmail_new(session, "http://agentmail.test",
 	                                    NULL, INBOX, KEY);
 
+	/* all in the past, and in order: a cursor never goes past now */
 	fake_add("old", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-400), NULL);
 	poll_once(CLAWT_INBOX_BACKEND(backend), NULL, &wait);
 	g_assert_no_error(wait.error);
 	cursor = g_steal_pointer(&wait.cursor);
@@ -999,12 +1016,9 @@ test_a_flood_is_read_over_two_polls(
 
 	for (i = 0; i < 300; i++) {
 		g_autofree gchar *id = g_strdup_printf("m%03u", i);
-		g_autofree gchar *when = iso_now(10 + i);
 
 		fake_add(id, "jane@x.test", id, "flood");
-		json_object_set_string_member(
-			json_array_get_object_element(fake.messages, 0), "timestamp",
-			when);
+		fake_date(iso_now(-310 + (gint64)i), NULL);
 	}
 
 	for (i = 0; i < 2; i++) {
@@ -1032,6 +1046,98 @@ test_a_flood_is_read_over_two_polls(
 	g_assert_cmpuint(wait.arrivals->len, ==, 0);
 	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
 	g_clear_pointer(&wait.cursor, g_free);
+
+	g_clear_object(&backend);
+	fake_stop();
+}
+
+/* Whether @id is one of the arrivals of @wait. */
+static gboolean
+arrived(
+	PollWait    *wait,
+	const gchar *id
+){
+	guint i;
+
+	for (i = 0; i < wait->arrivals->len; i++)
+		if (g_strcmp0(clawt_inbox_message_get_id(
+		                  g_ptr_array_index(wait->arrivals, i)), id) == 0)
+			return TRUE;
+	return FALSE;
+}
+
+/* Polls on from @cursor, which it replaces. */
+static void
+poll_on(
+	ClawtInboxAgentmail  *backend,
+	gchar               **cursor,
+	PollWait             *wait
+){
+	poll_once(CLAWT_INBOX_BACKEND(backend), *cursor, wait);
+	g_assert_no_error(wait->error);
+	g_free(*cursor);
+	*cursor = g_steal_pointer(&wait->cursor);
+}
+
+/*
+ * A message's date is its sender's to write.  One dated next year moved
+ * the cursor there and no mail after it was ever new; one held up on its
+ * way, dated before the cursor, was never returned (#1002).
+ */
+static void
+test_a_message_date_does_not_hide_mail(
+	void
+){
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(ClawtInboxAgentmail) backend = NULL;
+	g_autofree gchar *cursor = NULL;
+	PollWait wait;
+
+	fake_start();
+	session = fake_session(NULL);
+	backend = clawt_inbox_agentmail_new(session, "http://agentmail.test",
+	                                    NULL, INBOX, KEY);
+
+	fake_add("old", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-400), NULL);
+	poll_on(backend, &cursor, &wait);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	/* dated next year, and the listing says nothing else */
+	fake_add("future", "spam@x.test", "win", "dated ahead");
+	fake_date(iso_now(365 * 24 * 3600), NULL);
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "future"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	fake_add("after", "jane@x.test", "hello", "the one that was hidden");
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "after"));
+	g_assert_false(arrived(&wait, "old"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	/* a cursor an older release left a year ahead starts again from now */
+	g_free(cursor);
+	cursor = iso_now(365 * 24 * 3600);
+	poll_on(backend, &cursor, &wait);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+	g_usleep(2000);
+	fake_add("upgraded", "jane@x.test", "hello", "after the upgrade");
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "upgraded"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	/* written an hour ago, and only now here: it stands below the rest */
+	json_array_unref(fake.messages);
+	fake.messages = json_array_new();
+	fake_add("held-up", "jane@x.test", "late", "greylisted");
+	fake_date(iso_now(-3600), iso_now(0));
+	fake_add("seen", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-300), iso_now(-300));
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "held-up"));
+	g_assert_false(arrived(&wait, "seen"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
 
 	g_clear_object(&backend);
 	fake_stop();
@@ -1129,6 +1235,157 @@ test_a_failed_rebuild_keeps_the_running_account(
 	teardown(&fixture);
 }
 
+/*
+ * A credential that fails the first time is tried again: a password
+ * manager still locked at daemon start left the inbox off until somebody
+ * reloaded, while an account already running was retried every minute.
+ */
+static void
+test_a_first_failure_is_tried_again(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX", NULL);
+	g_autofree gchar *unlocked = g_build_filename(dir, "unlocked", NULL);
+	g_autofree gchar *token = g_strdup_printf(
+		"    token: {command: \"cat %s\"}\n", unlocked);
+	GLogLevelFlags fatal;
+	GSource *retry;
+
+	token_yaml = token;
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	setup(&fixture, "");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+	wait_for_resolutions(&fixture);
+	g_log_set_always_fatal(fatal);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 0);
+
+	/* unlocked now; the minute is not waited for */
+	g_assert_true(g_file_set_contents(unlocked, KEY, -1, NULL));
+	retry = g_object_get_data(G_OBJECT(fixture.daemon), "clawt-inbox-retry");
+	g_assert_nonnull(retry);
+	g_source_set_ready_time(retry, 0);
+	while (g_object_get_data(G_OBJECT(fixture.daemon),
+	                         "clawt-inbox-retry") != NULL)
+		g_main_context_iteration(fixture.context, TRUE);
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
+
+	teardown(&fixture);
+	clawt_test_remove_tree(dir);
+}
+
+#define MAIL_ROUTINES \
+	"    wake: delayed\n    wake_delay_minutes: 60\n" \
+	"routines:\n" \
+	"  - id: looks\n    agent: alpha\n    instructions: go\n" \
+	"    kind: conditional\n    every: 1h\n" \
+	"    when:\n      all:\n        - kind: inbox\n          from: ann@x.test\n" \
+	"        - kind: mailbox\n          depth: 99\n" \
+	"  - id: wakes\n    agent: alpha\n    instructions: go\n" \
+	"    kind: conditional\n    every: 1h\n" \
+	"    when:\n      kind: inbox\n      from: ann@x.test\n"
+
+static ClawtInboxState
+mail_state(
+	Fixture     *fixture,
+	const gchar *id
+){
+	ClawtInboxState state = CLAWT_INBOX_STATE_RECORDED;
+
+	g_assert_true(clawt_inbox_store_get_state(fixture->daemon->inbox_store,
+	                                          "alpha", "mail", id, &state));
+	return state;
+}
+
+/*
+ * An `inbox` leaf leaves the mail its own wake until a check has woken
+ * the agent for it.  It was claimed when it was read, so routine.test,
+ * a false leaf beside it or a cooldown lost the wake and told nobody
+ * (#1001).
+ */
+static void
+test_mail_is_claimed_by_the_wake(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) when = NULL;
+	g_autoptr(JsonNode) tested = NULL;
+	g_autoptr(JsonNode) looked = NULL;
+	g_autoptr(JsonNode) woke = NULL;
+	gint64 deadline;
+
+	setup(&fixture, MAIL_ROUTINES);
+	pass(&fixture);
+	g_usleep(2000);
+	fake_add("n1", "Ann <ann@x.test>", "Lunch on Friday?", "Are you free?");
+	pass(&fixture);
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	/* the checks are made here, on the thread that has the loop */
+	g_assert_true(g_main_context_acquire(fixture.context));
+
+	when = json_from_string(
+		"{\"kind\": \"inbox\", \"from\": \"ann@x.test\"}", &error);
+	tested = clawt_routine_runner_test(fixture.daemon->routines, NULL, when,
+	                                   "alpha", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(tested), "result"), ==, "true");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	looked = clawt_routine_runner_check_now(fixture.daemon->routines, "looks",
+	                                        &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(looked), "result"), ==, "false");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	woke = clawt_routine_runner_check_now(fixture.daemon->routines, "wakes",
+	                                      &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(woke), "result"), ==, "true");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_CLAIMED);
+
+	g_main_context_release(fixture.context);
+
+	/* and a wait that ends on mail is that mail's wake */
+	g_usleep(2000);
+	fake_add("n2", "Bob <bob@x.test>", "The report", "Attached.");
+	pass(&fixture);
+	g_assert_cmpint(mail_state(&fixture, "n2"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+	{
+		g_autoptr(JsonNode) request = tools_call(
+			"clawtilla_wait_until",
+			"{\"label\": \"mail\", \"kind\": \"condition\", "
+			"\"when\": {\"kind\": \"inbox\", \"from\": \"bob@x.test\"}}");
+		g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+			fixture.daemon->mcp_tools, "alpha", NULL, request);
+
+		g_assert_false(json_object_get_boolean_member_with_default(
+			json_object_get_object_member(json_node_get_object(response),
+			                              "result"), "isError", FALSE));
+	}
+	/* the next look, without waiting its minute */
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        g_get_real_time() + 2 * G_TIME_SPAN_MINUTE);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (mail_state(&fixture, "n2") == CLAWT_INBOX_STATE_SCHEDULED &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_cmpint(mail_state(&fixture, "n2"), ==,
+	                CLAWT_INBOX_STATE_CLAIMED);
+
+	teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -1139,10 +1396,16 @@ main(
 
 	g_test_add_func("/inbox-agentmail/flood-over-two-polls",
 	                test_a_flood_is_read_over_two_polls);
+	g_test_add_func("/inbox-agentmail/date-does-not-hide-mail",
+	                test_a_message_date_does_not_hide_mail);
 	g_test_add_func("/inbox-agentmail/command-credential-off-the-loop",
 	                test_a_command_credential_does_not_hold_the_loop);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
+	g_test_add_func("/inbox-agentmail/first-failure-is-tried-again",
+	                test_a_first_failure_is_tried_again);
+	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
+	                test_mail_is_claimed_by_the_wake);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
 	g_test_add_func("/inbox-agentmail/tools", test_tools);
 	g_test_add_func("/inbox-agentmail/delayed-wake", test_delayed_wake);

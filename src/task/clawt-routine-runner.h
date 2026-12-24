@@ -181,6 +181,21 @@ void clawt_routine_runner_start(ClawtRoutineRunner *self,
 void clawt_routine_runner_stop(ClawtRoutineRunner *self);
 
 /**
+ * clawt_routine_runner_forget:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: a routine that has been removed, or is new
+ *
+ * Drops everything kept about the routine: its last run, history and
+ * failed starts, and a conditional routine's edge, counters and log.  A
+ * routine added later under the same id starts as one that has never
+ * run, rather than one that missed a run or has already fired.
+ *
+ * Since: 0.102.0
+ */
+void clawt_routine_runner_forget(ClawtRoutineRunner *self,
+                                 const gchar        *routine_id);
+
+/**
  * clawt_routine_runner_tick:
  * @self: a #ClawtRoutineRunner
  *
@@ -273,6 +288,22 @@ gint64 clawt_routine_runner_last_run(ClawtRoutineRunner  *self,
                                      const gchar         *routine_id,
                                      ClawtRunState       *out_state,
                                      const gchar        **out_detail);
+
+/**
+ * clawt_routine_runner_last_task:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: which routine
+ *
+ * The task the last run became.  clawt_routine_runner_last_run() says
+ * whether that run *started*; how it went is this task's state.
+ *
+ * Returns: (transfer none) (nullable): the task's id, or %NULL when the
+ *   routine has never run or its last run did not start
+ *
+ * Since: 0.102.0
+ */
+const gchar *clawt_routine_runner_last_task(ClawtRoutineRunner *self,
+                                            const gchar        *routine_id);
 
 /**
  * clawt_routine_runner_run_now:
@@ -611,6 +642,41 @@ void clawt_routine_runner_set_incident_func(ClawtRoutineRunner       *self,
 void clawt_routine_runner_set_disable_func(ClawtRoutineRunner      *self,
                                            ClawtRoutineDisableFunc  func,
                                            gpointer                 user_data);
+
+/**
+ * ClawtRoutineFiredFunc:
+ * @self: the #ClawtRoutineRunner
+ * @routine_id: which routine
+ * @agent_id: (nullable): the agent it woke
+ * @eval: (transfer none): the check that woke it, leaves and all
+ * @user_data: data given to clawt_routine_runner_set_fired_func()
+ *
+ * A conditional routine's check has woken its agent.
+ *
+ * Since: 0.102.0
+ */
+typedef void (*ClawtRoutineFiredFunc)(ClawtRoutineRunner *self,
+                                      const gchar        *routine_id,
+                                      const gchar        *agent_id,
+                                      JsonNode           *eval,
+                                      gpointer            user_data);
+
+/**
+ * clawt_routine_runner_set_fired_func:
+ * @self: a #ClawtRoutineRunner
+ * @func: (nullable) (scope forever): told of each wake
+ * @user_data: data for @func
+ *
+ * Called after a true check has started a run, and never for one that
+ * was suppressed, that failed to start, or that clawt_routine_runner_test()
+ * made: what a check only looked at is not dealt with until somebody
+ * has been told.
+ *
+ * Since: 0.102.0
+ */
+void clawt_routine_runner_set_fired_func(ClawtRoutineRunner    *self,
+                                         ClawtRoutineFiredFunc  func,
+                                         gpointer               user_data);
 
 /**
  * clawt_routine_runner_check_now:

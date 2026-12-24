@@ -21,6 +21,8 @@ clawtilla->new("researcher")            one agent
 clawtilla->new("researcher", "scribe")  a group
 ```
 
+Actions run on the daemon's loop, after the change that raised the event is finished, never inside it.
+
 Scope fences **agents in both directions**: a pod scoped to `scribe` neither hears nor acts on `researcher` (refused with a warning). Events with no agent (daemon reload, routine failures) reach every pod; actions naming no agent (`post_room`, `run_routine`, `notify` without `agent:`) are unscoped -- except that `post_room` must name a room (an agent id is refused for every pod: use `message_agent`) and a scoped pod cannot post in another agent's `dm:` room (VENTURE #906).
 
 ## Events

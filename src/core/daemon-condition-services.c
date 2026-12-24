@@ -52,12 +52,6 @@
  * a worker that gave up waiting leaves nothing behind that the late
  * callback could touch: it sees `abandoned` and returns.
  */
-typedef JsonObject *(*OnMainRead)(ClawtDaemon  *self,
-                                  const gchar  *agent_id,
-                                  JsonObject   *fields,
-                                  gint64        now_us,
-                                  GError      **error);
-
 typedef struct {
 	gint         refs;
 	GMutex       lock;
@@ -69,8 +63,9 @@ typedef struct {
 	gchar       *agent_id;
 	JsonObject  *fields;      /* reffed */
 	gint64       now_us;
-	OnMainRead   read;
-	JsonObject  *fact;
+	ClawtConditionRead read;
+	GDestroyNotify     fact_free;
+	gpointer     fact;
 	GError      *error;
 } OnMainCall;
 
@@ -91,7 +86,7 @@ on_main_call_unref(
 		json_object_unref(call->fields);
 
 	if (call->fact != NULL)
-		json_object_unref(call->fact);
+		call->fact_free(call->fact);
 
 	g_clear_error(&call->error);
 	g_free(call);
@@ -102,7 +97,7 @@ on_main_dispatch(
 	gpointer data
 ){
 	OnMainCall *call = data;
-	JsonObject *fact;
+	gpointer fact;
 	GError *error = NULL;
 	gboolean abandoned;
 
@@ -126,7 +121,7 @@ on_main_dispatch(
 	return G_SOURCE_REMOVE;
 }
 
-/* The check was cancelled: wake the worker waiting in on_main(). */
+/* The check was cancelled: wake the worker waiting for the answer. */
 static void
 on_main_cancelled(
 	GCancellable *cancellable,
@@ -142,21 +137,23 @@ on_main_cancelled(
 	g_mutex_unlock(&call->lock);
 }
 
-static JsonObject *
-on_main(
-	ClawtDaemon   *self,
-	const gchar   *agent_id,
-	JsonObject    *fields,
-	gint64         now_us,
-	OnMainRead     read,
-	GCancellable  *cancellable,
-	GError       **error
+gpointer
+clawt_daemon_condition_on_main(
+	ClawtDaemon         *self,
+	const gchar         *agent_id,
+	JsonObject          *fields,
+	gint64               now_us,
+	ClawtConditionRead   read,
+	GDestroyNotify       fact_free,
+	GCancellable        *cancellable,
+	GError             **error
 ){
 	GMainContext *context = self->main_context != NULL
 	                        ? self->main_context
 	                        : g_main_context_default();
 	OnMainCall *call;
-	JsonObject *fact = NULL;
+	GSource *source;
+	gpointer fact = NULL;
 	gint64 deadline;
 	gulong handler = 0;
 
@@ -178,9 +175,18 @@ on_main(
 	call->fields = (fields != NULL) ? json_object_ref(fields) : NULL;
 	call->now_us = now_us;
 	call->read = read;
+	call->fact_free = fact_free;
 
-	g_main_context_invoke_full(context, G_PRIORITY_DEFAULT,
-	                           on_main_dispatch, call, on_main_call_unref);
+	/*
+	 * A source, never g_main_context_invoke(): that runs the read on this
+	 * thread whenever the process default context is the daemon's and
+	 * nobody holds it at that instant.
+	 */
+	source = g_idle_source_new();
+	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(source, on_main_dispatch, call, on_main_call_unref);
+	g_source_attach(source, context);
+	g_source_unref(source);
 
 	/*
 	 * Connected before the lock is taken: g_cancellable_connect() runs
@@ -227,6 +233,22 @@ on_main(
 	return fact;
 }
 
+/* The same, for a read whose answer is a fact. */
+static JsonObject *
+on_main(
+	ClawtDaemon         *self,
+	const gchar         *agent_id,
+	JsonObject          *fields,
+	gint64               now_us,
+	ClawtConditionRead   read,
+	GCancellable        *cancellable,
+	GError             **error
+){
+	return clawt_daemon_condition_on_main(self, agent_id, fields, now_us, read,
+	                                      (GDestroyNotify)json_object_unref,
+	                                      cancellable, error);
+}
+
 /* A leaf's string field, or NULL. */
 static const gchar *
 field_text(
@@ -262,10 +284,13 @@ field_text(
  * A distrobox shares the operator's home directory, credentials and
  * all.  No computer at all is no.
  */
-static JsonObject *
-query_crispy_host(
-	ClawtDaemon *self,
-	const gchar *agent_id
+static gpointer
+read_crispy_host(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
 ){
 	ClawtAgent *agent = NULL;
 	ClawtComputer *computer = NULL;
@@ -273,6 +298,10 @@ query_crispy_host(
 	JsonObject *fact = json_object_new();
 	const gchar *reason = NULL;
 	gboolean isolated = FALSE;
+
+	(void)fields;
+	(void)now_us;
+	(void)error;
 
 	if (self->agents != NULL && agent_id != NULL)
 		agent = clawt_agent_manager_get(self->agents, agent_id);
@@ -324,7 +353,7 @@ query_crispy_host(
  * routine agent's own connector token (clawt_venture_query_account()),
  * returned to the worker in the fact and wiped by it after the request.
  */
-static JsonObject *
+static gpointer
 read_venture_account(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
@@ -424,7 +453,7 @@ query_venture(
  * month.  The leaf compares; the permission check was the leaf's, before
  * it asked.
  */
-static JsonObject *
+static gpointer
 read_usage(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
@@ -663,7 +692,7 @@ binding_named(
  * that, `bound` whether it reaches the subject, `enabled` whether its
  * instance is switched on (an inline block is on by being there).
  */
-static JsonObject *
+static gpointer
 read_integration(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
@@ -704,7 +733,7 @@ read_integration(
  * credential, as connector.list reports it: whether a token is there,
  * when it stops working, whether it can renew itself.
  */
-static JsonObject *
+static gpointer
 read_connector(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
@@ -780,10 +809,11 @@ query_integration(
 /*
  * On the main loop: the store, never the mail service -- a wait ticks
  * every few seconds and the inbox service already keeps the store
- * current from its push stream.  A match is claimed here, so the
- * delayed wake the inbox scheduled for it does not start a second turn.
+ * current from its push stream.  Reading claims nothing: a check that
+ * wakes nobody must leave the mail its own wake.
+ * clawt_daemon_condition_claim_mail() is what claims it.
  */
-static JsonObject *
+static gpointer
 read_inbox(
 	ClawtDaemon  *self,
 	const gchar  *agent_id,
@@ -827,9 +857,6 @@ read_inbox(
 		GList *members = json_object_get_members(match);
 		GList *l;
 
-		clawt_inbox_store_claim(self->inbox_store, agent_id,
-		                        json_object_get_string_member(match, "inbox"),
-		                        json_object_get_string_member(match, "id"), NULL);
 		for (l = members; l != NULL; l = l->next)
 			json_object_set_string_member(fact, l->data,
 				json_object_get_string_member(match, l->data));
@@ -838,6 +865,63 @@ read_inbox(
 	}
 
 	return fact;
+}
+
+void
+clawt_daemon_condition_claim_mail(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	JsonNode    *eval
+){
+	JsonObject *object = eval != NULL && JSON_NODE_HOLDS_OBJECT(eval)
+		? json_node_get_object(eval) : NULL;
+	JsonNode *node = object != NULL
+		? json_object_get_member(object, "leaves") : NULL;
+	JsonArray *leaves;
+	guint i;
+
+	if (self->inbox_store == NULL || agent_id == NULL || node == NULL ||
+	    !JSON_NODE_HOLDS_ARRAY(node))
+		return;
+
+	leaves = json_node_get_array(node);
+
+	for (i = 0; i < json_array_get_length(leaves); i++) {
+		JsonObject *leaf = json_array_get_object_element(leaves, i);
+		JsonNode *value;
+		JsonObject *mail;
+
+		if (leaf == NULL ||
+		    g_strcmp0(field_text(leaf, "kind"), "inbox") != 0 ||
+		    g_strcmp0(field_text(leaf, "result"), "true") != 0)
+			continue;
+
+		value = json_object_get_member(leaf, "value");
+		mail = value != NULL && JSON_NODE_HOLDS_OBJECT(value)
+			? json_node_get_object(value) : NULL;
+
+		if (mail == NULL || field_text(mail, "inbox") == NULL ||
+		    field_text(mail, "id") == NULL)
+			continue;
+
+		clawt_inbox_store_claim(self->inbox_store, agent_id,
+		                        field_text(mail, "inbox"),
+		                        field_text(mail, "id"), NULL);
+	}
+}
+
+void
+clawt_daemon_condition_fired(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	const gchar        *agent_id,
+	JsonNode           *eval,
+	gpointer            user_data
+){
+	(void)runner;
+	(void)routine_id;
+
+	clawt_daemon_condition_claim_mail(user_data, agent_id, eval);
 }
 
 /* ── The way in ──────────────────────────────────────────────────── */
@@ -877,8 +961,9 @@ clawt_daemon_condition_service_query(
 	}
 
 	if (g_strcmp0(fact, "crispy_host") == 0) {
-		*out_fact = query_crispy_host(
-			self, clawt_condition_context_get_agent(ctx));
+		*out_fact = on_main(self, clawt_condition_context_get_agent(ctx),
+		                    fields, clawt_condition_context_get_now(ctx),
+		                    read_crispy_host, ctx->cancellable, error);
 		return TRUE;
 	}
 

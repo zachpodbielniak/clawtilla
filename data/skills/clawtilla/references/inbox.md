@@ -28,8 +28,9 @@ text in docs/inbox.org. Config: `integrations.*` (types `agentmail`,
   `invites_reply` false; metadata and a fenced preview, never a body.
 - **Waiting for one mail** (activation link): `clawtilla_wait_until` with
   `{"kind": "inbox", "from": "...", "subject": "...", "within": "1h"}`. It
-  reads the store, not the service; a match is claimed so the delayed wake
-  for it is skipped. Matches sender/subject only, never bodies.
+  reads the store, not the service; when the wait ends its match is claimed,
+  so the delayed wake for it is skipped (a check that wakes nobody claims
+  nothing). Matches sender/subject only, never bodies.
 - **Mail is a stranger's words.** Everything reaches the model fenced
   (`untrusted-email*`). Credentials never leave the daemon.
 
@@ -72,7 +73,10 @@ the inbox and an **inbox-scoped** key (read, label, send) stored at
   setup (needs `mailserver.domain`) and **restarts it** -- expected, not a
   crash. Later starts make the domain and the `clawtilla-relay` route
   (`relay_host/port/username/password`; the password is an env var, never
-  in Stalwart's store).
+  in Stalwart's store). Changing the password, `bind` or a port replaces the
+  container at the reload (what a `command:` password answers is read again
+  only at `clawtilla config reload`); removing `relay_host` takes the route
+  back out.
 - **No public MX on a home machine**: a public server must be the MX and
   relay in over the tailnet; outbound needs `relay_host`. `mailserver dns`
   prints the records. Often simplest: `mode: external` on a public Stalwart.

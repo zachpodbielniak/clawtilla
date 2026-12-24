@@ -1380,6 +1380,91 @@ test_daemon_rewrite_and_fallback(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A summary not posted yet is posted when the daemon stops: piled up
+ * with others, waiting for the model, or for its Matrix token.  Its
+ * exchange is already marked told, so the next start never told it
+ * (#1002).  Once, too: an answer that comes after changes nothing.
+ */
+static void
+test_stopping_posts_what_waits(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(AiMockProvider) mock = ai_mock_provider_new();
+	g_autoptr(GPtrArray) chief = NULL;
+	gint64 now;
+
+	/* piled up: ended, and not yet quiet for long enough to be posted */
+	fixture_setup(&fixture, FLEET, NULL);
+	g_free(say(&fixture, "w1", "chief", "Backups?", NULL));
+	now = g_get_real_time() + (CLAWT_CROSSTALK_QUIET_SECONDS + 1) * SECOND;
+	clawt_daemon_crosstalk_tick(fixture.daemon, now);
+	chief = summaries_for(&fixture, "chief");
+	g_assert_cmpuint(chief->len, ==, 0);
+	fixture_stop(&fixture);
+
+	fixture_start(&fixture);
+	g_clear_pointer(&chief, g_ptr_array_unref);
+	chief = summaries_for(&fixture, "chief");
+	g_assert_cmpuint(chief->len, ==, 1);
+	g_assert_nonnull(strstr(clawt_message_get_body(
+		g_ptr_array_index(chief, 0)), "\"Backups?\""));
+
+	/* with the model */
+	clawt_daemon_crosstalk_set_provider(fixture.daemon, AI_PROVIDER(mock));
+	ai_mock_provider_push_text(mock, "A paragraph that comes too late.");
+	g_free(say(&fixture, "w2", "chief", "Logs?", NULL));
+	tick_past(&fixture, CLAWT_CROSSTALK_QUIET_SECONDS + 1);
+	g_assert_cmpuint(clawt_daemon_crosstalk_rewrites_pending(fixture.daemon),
+	                 ==, 1);
+	clawt_daemon_stop(fixture.daemon);
+	now = g_get_monotonic_time() + SECOND / 2;
+
+	while (g_get_monotonic_time() < now) {
+		g_main_context_iteration(NULL, FALSE);
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+	fixture_stop(&fixture);
+
+	fixture_start(&fixture);
+	g_clear_pointer(&chief, g_ptr_array_unref);
+	chief = summaries_for(&fixture, "chief");
+	g_assert_cmpuint(chief->len, ==, 2);
+	g_assert_nonnull(strstr(clawt_message_get_body(
+		g_ptr_array_index(chief, 1)), "\"Logs?\""));
+
+	fixture_teardown(&fixture);
+}
+
+/* And one for a Matrix room whose token is not in: the chat says so. */
+static void
+test_stopping_posts_a_matrix_note_in_the_chat(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) chief = NULL;
+
+	fixture_setup(&fixture, MATRIX_FLEET, MATRIX_CHANNEL);
+	g_free(ask_from(&fixture, "chief", "w1", "Is the deploy done?",
+	                "!ops:example.invalid"));
+	g_free(say(&fixture, "w1", "chief", "Yes, at 14:02.", NULL));
+	tick_past(&fixture, CLAWT_CROSSTALK_QUIET_SECONDS + 1);
+	/* the first thing a stop does with it; the rest of one says more */
+	g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+	                      "*the daemon was stopping*");
+	clawt_daemon_crosstalk_teardown(fixture.daemon);
+	g_test_assert_expected_messages();
+	fixture_stop(&fixture);
+
+	fixture_start(&fixture);
+	chief = summaries_for(&fixture, "chief");
+	g_assert_cmpuint(chief->len, ==, 1);
+	g_assert_nonnull(strstr(clawt_message_get_body(
+		g_ptr_array_index(chief, 0)), "!ops:example.invalid"));
+
+	fixture_teardown(&fixture);
+}
+
 /* The mark survives a restart, and room.history carries it. */
 static void
 test_the_mark_round_trips(void)
@@ -1460,6 +1545,10 @@ main(int argc, char **argv)
 	g_test_add_func("/crosstalk/destination-setting",
 	                test_the_destination_setting);
 	g_test_add_func("/crosstalk/daemon/matrix-source", test_daemon_matrix_source);
+	g_test_add_func("/crosstalk/daemon/stop-posts-what-waits",
+	                test_stopping_posts_what_waits);
+	g_test_add_func("/crosstalk/daemon/stop-posts-matrix-in-chat",
+	                test_stopping_posts_a_matrix_note_in_the_chat);
 	g_test_add_func("/crosstalk/daemon/matrix-fallback",
 	                test_daemon_matrix_failure_falls_back);
 	g_test_add_func("/crosstalk/daemon/chat-when-not-the-source",

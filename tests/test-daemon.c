@@ -18160,6 +18160,287 @@ test_a_failed_trigger_add_leaves_no_secret(void)
     fixture_teardown(&fixture);
 }
 
+/* Replaces @from with @to in the config file, and reloads. */
+static void
+reload_with_edit(Fixture *fixture, const gchar *from, const gchar *to)
+{
+    g_autofree gchar *text = NULL;
+    g_autoptr(GString) edited = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_file_get_contents(fixture->config_path, &text, NULL,
+                                      NULL));
+    edited = g_string_new(text);
+    g_assert_cmpuint(g_string_replace(edited, from, to, 0), >, 0);
+    g_assert_true(g_file_set_contents(fixture->config_path, edited->str, -1,
+                                      NULL));
+    g_assert_true(clawt_daemon_reload(fixture->daemon, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * What is kept for a server follows the configuration (#1002): an inbox
+ * that reads the fleet's mail server moves with `mailserver.url`, and a
+ * reload reads a search token again, which is kept under its file's name.
+ * Nothing listens at either address: a connection is refused at once.
+ */
+static void
+test_a_reload_moves_what_is_kept_for_a_server(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtInboxBackend) first = NULL;
+    g_autoptr(AiLibresearchSearch) search = NULL;
+    g_autoptr(AiLibresearchSearch) same = NULL;
+    g_autoptr(AiLibresearchSearch) again = NULL;
+    g_autoptr(AiLibresearchSearch) by_command = NULL;
+    g_autoptr(AiLibresearchSearch) kept = NULL;
+    g_autoptr(AiLibresearchSearch) reread = NULL;
+    ClawtInboxBackend *now;
+
+    g_setenv("CLAWT_TEST_INBOX_TOKEN", "fake", TRUE);
+    fixture_setup(&fixture,
+        "mailserver:\n  mode: external\n  url: http://127.0.0.1:1\n"
+        "agents:\n  - id: scout\n"
+        "integrations:\n"
+        "  - name: search\n    type: libresearch\n    scope: selected\n"
+        "    agents: [scout]\n    url: http://127.0.0.1:1\n"
+        "    token: {env: CLAWT_TEST_INBOX_TOKEN}\n"
+        "  - name: post\n    type: stalwart\n    scope: selected\n"
+        "    agents: [scout]\n    address: scout@agents.test\n"
+        "    username: scout\n"
+        "    token: {env: CLAWT_TEST_INBOX_TOKEN}\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    now = clawt_inbox_service_get_backend(fixture.daemon->inbox_service,
+                                          "scout", "post");
+    g_assert_nonnull(now);
+    first = g_object_ref(now);
+    search = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(search);
+    same = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_true(same == search);
+
+    /* an edit that is about neither leaves the account's stream open */
+    reload_with_edit(&fixture, "username: scout", "username: scout  # x");
+    g_assert_true(clawt_inbox_service_get_backend(
+        fixture.daemon->inbox_service, "scout", "post") == first);
+    again = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(again);
+    g_assert_true(again != search);
+
+    /*
+     * One whose token a command answered stays through the reload after a
+     * saved setting: the command runs on the loop.
+     */
+    reload_with_edit(&fixture, "url: http://127.0.0.1:1\n"
+                               "    token: {env: CLAWT_TEST_INBOX_TOKEN}",
+                     "url: http://127.0.0.1:1\n"
+                     "    token: {command: \"echo fake\"}");
+    by_command = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(by_command);
+    clawt_daemon_search_forget(fixture.daemon, FALSE);
+    kept = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_true(kept == by_command);
+    clawt_daemon_search_forget(fixture.daemon, TRUE);
+    reread = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_nonnull(reread);
+    g_assert_true(reread != by_command);
+
+    reload_with_edit(&fixture, "mode: external\n  url: http://127.0.0.1:1",
+                     "mode: external\n  url: http://127.0.0.1:2");
+    now = clawt_inbox_service_get_backend(fixture.daemon->inbox_service,
+                                          "scout", "post");
+    g_assert_nonnull(now);
+    g_assert_true(now != first);
+
+    fixture_teardown(&fixture);
+    g_unsetenv("CLAWT_TEST_INBOX_TOKEN");
+}
+
+/*
+ * A rotation drops the secret kept from the last delivery.  It is kept
+ * under the trigger and its file, which a rotation does not change, so
+ * deliveries signed with the new one were refused for a minute (#1002).
+ */
+static void
+test_rotating_drops_the_kept_secret(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) rotated = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+
+    /* stands in for the entry a delivery leaves; only its key is read */
+    g_assert_null(fixture.daemon->trigger_secrets);
+    fixture.daemon->trigger_secrets = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, g_free);
+    g_hash_table_insert(fixture.daemon->trigger_secrets, g_strdup("ci"),
+                        g_strdup("kept"));
+
+    rotated = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(rotated));
+    g_assert_false(g_hash_table_contains(fixture.daemon->trigger_secrets,
+                                         "ci"));
+
+    fixture_teardown(&fixture);
+}
+
+/* What a rotation that was not saved must leave as it was. */
+static void
+assert_not_rotated(Fixture *fixture, const gchar *path, const gchar *secret,
+                   const gchar *endpoint)
+{
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *address = NULL;
+    g_autofree gchar *capture = NULL;
+    ClawtTriggerStore *store = fixture->daemon->trigger_store;
+    ClawtTrigger *trigger = clawt_config_get_trigger(fixture->daemon->config,
+                                                     "ci");
+
+    g_assert_true(g_file_get_contents(path, &kept, NULL, NULL));
+    g_assert_cmpstr(kept, ==, secret);
+    address = clawt_trigger_store_endpoint_for(store, "ci", FALSE, NULL);
+    g_assert_cmpstr(address, ==, endpoint);
+    g_assert_false(clawt_trigger_store_is_pending_verification(store, "ci"));
+    capture = clawt_trigger_store_get_capture(store, "ci");
+    g_assert_cmpstr(capture, ==, "{\"first\": true}");
+    g_assert_nonnull(trigger);
+    g_assert_true(clawt_trigger_get_boolean(trigger, "enabled"));
+}
+
+/*
+ * A rotation that cannot be saved changes nothing (#1002).  The secret
+ * file and the address were replaced first, so the request that said it
+ * had failed left a webhook whose old values were gone and whose new
+ * ones nobody had been told.  Both ways a save fails: at once, because
+ * the directory cannot be written, and later, because the file was
+ * edited by hand.
+ */
+static void
+test_a_failed_rotation_changes_nothing(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) enabled = NULL;
+    g_autoptr(JsonNode) unwritable = NULL;
+    g_autoptr(JsonNode) refused = NULL;
+    g_autoptr(ClawtTriggerEvent) event = clawt_trigger_event_new(
+        CLAWT_TRIGGER_PROVIDER_FORGEJO, "push", "d-1");
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *edited = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+    secret = g_strdup(json_object_get_string_member(payload_of(added),
+                                                    "secret"));
+    endpoint = g_strdup(json_object_get_string_member(payload_of(added),
+                                                      "endpoint"));
+    secrets_dir = clawt_config_get_path_value(fixture.daemon->config,
+                                              "secrets.dir");
+    path = clawt_trigger_secret_path(secrets_dir, "ci");
+
+    clawt_trigger_event_set_payload(event, "{\"first\": true}");
+    g_assert_true(clawt_trigger_store_capture(fixture.daemon->trigger_store,
+                                              "ci", event, &error));
+    g_assert_no_error(error);
+    enabled = request(&fixture, "trigger.update",
+                      "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_false(clawt_ipc_frame_is_error(enabled));
+    assert_not_rotated(&fixture, path, secret, endpoint);
+
+    clawt_store_writer_flush();
+    g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
+    unwritable = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_cmpint(g_chmod(fixture.dir, 0700), ==, 0);
+    g_assert_true(clawt_ipc_frame_is_error(unwritable));
+    assert_not_rotated(&fixture, path, secret, endpoint);
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL, NULL));
+    edited = g_strconcat(text, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+    refused = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    assert_not_rotated(&fixture, path, secret, endpoint);
+
+    fixture_teardown(&fixture);
+}
+
+/* How many receipts triggers.db holds; @age_s first backdates them all. */
+static gint
+receipts_kept(Fixture *fixture, gint64 age_s)
+{
+    g_autofree gchar *path = g_build_filename(fixture->daemon->state_dir,
+                                              "triggers.db", NULL);
+    g_autofree gchar *sql = g_strdup_printf(
+        "UPDATE deliveries SET created_at = created_at - %" G_GINT64_FORMAT,
+        age_s);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint count;
+
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_exec(db, sql, NULL, NULL, NULL), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_prepare_v2(db, "SELECT count(*) FROM deliveries",
+                                       -1, &stmt, NULL), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+    count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    sqlite3_close_v2(db);
+
+    return count;
+}
+
+/*
+ * Old receipts go on the hourly tick, not only at the next start: each
+ * holds its delivery's body, and a daemon up for weeks kept them all
+ * (#1002).
+ */
+static void
+test_old_receipts_go_while_the_daemon_runs(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTriggerEvent) event = clawt_trigger_event_new(
+        CLAWT_TRIGGER_PROVIDER_FORGEJO, "push", "d-1");
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    clawt_trigger_store_record(fixture.daemon->trigger_store, "ci", event,
+                               CLAWT_DELIVERY_POSTED, "kept", NULL);
+    g_assert_cmpint(receipts_kept(&fixture, 0), ==, 1);
+
+    /* the first tick runs as the hourly one is armed */
+    clawt_daemon_tasks_stop(fixture.daemon);
+    clawt_daemon_tasks_start_pruning(fixture.daemon);
+    g_assert_cmpint(receipts_kept(&fixture, 8 * 24 * 60 * 60), ==, 1);
+    clawt_daemon_tasks_stop(fixture.daemon);
+    clawt_daemon_tasks_start_pruning(fixture.daemon);
+    g_assert_cmpint(receipts_kept(&fixture, 0), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A trigger cannot be switched on before it has ever been called.
  *
@@ -18260,6 +18541,121 @@ test_rotating_changes_the_secret_and_the_address(void)
     g_assert_cmpstr(json_object_get_string_member(payload_of(rotated),
                                                   "endpoint"),
                     !=, first_endpoint);
+
+    fixture_teardown(&fixture);
+}
+
+/* What the first authenticated delivery does. */
+static void
+pass_the_handshake(Fixture *fixture, const gchar *id)
+{
+    g_autoptr(ClawtTriggerEvent) event = clawt_trigger_event_new(
+        CLAWT_TRIGGER_PROVIDER_FORGEJO, "push", "d-1");
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_trigger_store_capture(fixture->daemon->trigger_store,
+                                              id, event, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * A rotated trigger is off, as well as waiting for its first delivery.
+ * It stayed on, which is the state every other door refuses: the listing
+ * said it was running while the next delivery was only captured, and an
+ * edit of anything else was refused for being enabled (#1002).
+ */
+static void
+test_rotating_switches_the_trigger_off(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) enabled = NULL;
+    g_autoptr(JsonNode) rotated = NULL;
+    g_autoptr(JsonNode) edited = NULL;
+    g_autoptr(JsonNode) too_soon = NULL;
+    ClawtTrigger *trigger;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+    pass_the_handshake(&fixture, "ci");
+    enabled = request(&fixture, "trigger.update",
+                      "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_false(clawt_ipc_frame_is_error(enabled));
+
+    rotated = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(rotated));
+    trigger = clawt_config_get_trigger(fixture.daemon->config, "ci");
+    g_assert_false(clawt_trigger_get_boolean(trigger, "enabled"));
+
+    edited = request(&fixture, "trigger.update",
+                     "{\"id\": \"ci\", \"instructions\": \"go on\"}");
+    g_assert_false(clawt_ipc_frame_is_error(edited));
+    too_soon = request(&fixture, "trigger.update",
+                       "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_true(clawt_ipc_frame_is_error(too_soon));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Removing a trigger removes its address, its handshake and the secret
+ * minted for it.  They stayed, so a new trigger by the same name was
+ * reached at the old address and never had its first delivery captured
+ * (#1002).  A file the operator named is theirs, and is left alone.
+ */
+static void
+test_a_removed_trigger_leaves_nothing_behind(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autoptr(JsonNode) again = NULL;
+    g_autoptr(JsonNode) too_soon = NULL;
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *own = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    secrets_dir = clawt_config_get_path_value(fixture.daemon->config,
+                                              "secrets.dir");
+    secret = clawt_trigger_secret_path(secrets_dir, "ci");
+
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    endpoint = g_strdup(json_object_get_string_member(payload_of(added),
+                                                      "endpoint"));
+    pass_the_handshake(&fixture, "ci");
+    g_assert_true(g_file_test(secret, G_FILE_TEST_EXISTS));
+
+    own = g_build_filename(secrets_dir, "mine", NULL);
+    g_assert_true(g_file_set_contents(own, "s", -1, NULL));
+
+    removed = request(&fixture, "trigger.remove", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(removed));
+    g_assert_false(g_file_test(secret, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(own, G_FILE_TEST_EXISTS));
+
+    again = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(again));
+    g_assert_cmpstr(json_object_get_string_member(payload_of(again),
+                                                  "endpoint"), !=, endpoint);
+    too_soon = request(&fixture, "trigger.update",
+                       "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_true(clawt_ipc_frame_is_error(too_soon));
 
     fixture_teardown(&fixture);
 }
@@ -21417,8 +21813,20 @@ main(int argc, char *argv[])
                     test_enabling_before_the_first_delivery_is_refused);
     g_test_add_func("/daemon/trigger/failed-add-leaves-no-secret",
                     test_a_failed_trigger_add_leaves_no_secret);
+    g_test_add_func("/daemon/reload/moves-what-is-kept-for-a-server",
+                    test_a_reload_moves_what_is_kept_for_a_server);
+    g_test_add_func("/daemon/trigger/rotate-drops-the-kept-secret",
+                    test_rotating_drops_the_kept_secret);
+    g_test_add_func("/daemon/trigger/failed-rotate-changes-nothing",
+                    test_a_failed_rotation_changes_nothing);
+    g_test_add_func("/daemon/trigger/receipts-pruned-hourly",
+                    test_old_receipts_go_while_the_daemon_runs);
     g_test_add_func("/daemon/trigger/rotate",
                     test_rotating_changes_the_secret_and_the_address);
+    g_test_add_func("/daemon/trigger/rotate-switches-off",
+                    test_rotating_switches_the_trigger_off);
+    g_test_add_func("/daemon/trigger/remove-leaves-nothing",
+                    test_a_removed_trigger_leaves_nothing_behind);
     g_test_add_func("/daemon/trigger/test-previews",
                     test_testing_a_trigger_previews_rather_than_runs);
     g_test_add_func("/daemon/trigger/replay", test_replay_is_explicit_filtered_and_durable);

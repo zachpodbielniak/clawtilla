@@ -319,6 +319,7 @@ struct _ClawtDaemon {
 	AiProvider *ack_provider;
 	gchar      *ack_provider_spec;
 	AiProvider *ack_provider_override;
+	GPtrArray  *ack_jobs;    /* AckJob*, unowned: checks in flight */
 
 	/*
 	 * The memory review (memories.review.*, daemon-memory-review.c): its
@@ -2383,6 +2384,9 @@ typedef JsonNode *(*ClawtDaemonFamilyFunc)(
  */
 void clawt_daemon_triggers_start(ClawtDaemon *self);
 
+/* Drops the receipts past their retention; at start and every hour. */
+void clawt_daemon_triggers_prune(ClawtDaemon *self);
+
 /*
  * Arms the update check, when daemon.update_check says to.
  *
@@ -3617,9 +3621,12 @@ clawt_daemon_handle_inbox(
  * The fleet's Stalwart (daemon-mailserver.c).  sync() starts or stops a
  * managed one to match `mailserver.mode`; stop() and release() are the
  * daemon's own stop and dispose; provision makes an account for an
- * agent and answers its address, login and password.
+ * agent and answers its address, login and password.  @reread is whether
+ * a running one's `command:` relay password is run again though the
+ * reference is the same: for a reload somebody asked for, not for the one
+ * every saved setting ends in.
  */
-void clawt_daemon_mailserver_sync(ClawtDaemon *self);
+void clawt_daemon_mailserver_sync(ClawtDaemon *self, gboolean reread);
 void clawt_daemon_mailserver_stop(ClawtDaemon *self);
 void clawt_daemon_mailserver_release(ClawtDaemon *self);
 void clawt_daemon_mailserver_provision_async(ClawtDaemon         *self,
@@ -4819,6 +4826,46 @@ void clawt_daemon_condition_disable(ClawtRoutineRunner *runner,
                                     const gchar        *routine_id,
                                     gpointer            user_data);
 
+void clawt_daemon_condition_fired(ClawtRoutineRunner *runner,
+                                  const gchar        *routine_id,
+                                  const gchar        *agent_id,
+                                  JsonNode           *eval,
+                                  gpointer            user_data);
+
+/*
+ * Claims the mail @eval's `inbox` leaves matched, so the delayed wake
+ * the inbox scheduled for it does not start a second turn.  Called only
+ * once a check has woken the agent: claimed when it was read, a match
+ * under a false sibling, a cooldown or routine.test told nobody and lost
+ * the message its own wake too.
+ */
+void clawt_daemon_condition_claim_mail(ClawtDaemon *self,
+                                       const gchar *agent_id,
+                                       JsonNode    *eval);
+
+/*
+ * Reads daemon state for a condition check on a worker, on the daemon's
+ * main context, and waits for the answer.  Everything a leaf reads that
+ * the main loop changes -- the config, the agents, the computers, the
+ * decisions, the runner -- goes through this; a store with a thread of
+ * its own does not need to.  @read returns what @fact_free frees, or
+ * %NULL with its error set.  Ends early with an error when @cancellable
+ * fires, and after ten seconds without an answer.
+ */
+typedef gpointer (*ClawtConditionRead)(ClawtDaemon  *self,
+                                       const gchar  *agent_id,
+                                       JsonObject   *fields,
+                                       gint64        now_us,
+                                       GError      **error);
+gpointer clawt_daemon_condition_on_main(ClawtDaemon         *self,
+                                        const gchar         *agent_id,
+                                        JsonObject          *fields,
+                                        gint64               now_us,
+                                        ClawtConditionRead   read,
+                                        GDestroyNotify       fact_free,
+                                        GCancellable        *cancellable,
+                                        GError             **error);
+
 /*
  * daemon-condition-services.c: the facts behind the crispy, venture,
  * usage, integration and connector leaves.  %TRUE when @fact is one of
@@ -5500,6 +5547,12 @@ gboolean clawt_daemon_ack_consider(ClawtDaemon  *self,
 gboolean clawt_daemon_route_answer(ClawtDaemon *self, ClawtMessage *message,
                                    GError **error);
 
+/*
+ * Routes every answer still waiting for its verdict, before the daemon
+ * stops: nothing would after.
+ */
+void clawt_daemon_ack_teardown(ClawtDaemon *self);
+
 /* A test's fake model; wins over orchestration.ack_check_model. */
 void clawt_daemon_ack_set_provider(ClawtDaemon *self, AiProvider *provider);
 
@@ -5763,6 +5816,20 @@ void clawt_daemon_publish_decision_asked(ClawtDaemon   *self,
 void clawt_daemon_decision_place(ClawtDaemon   *self,
                                  ClawtDecision *decision);
 void clawt_daemon_search_teardown(ClawtDaemon *self);
+
+/*
+ * Drops the clients kept, whose tokens a reload may have changed; one
+ * whose token a `command:` answered only with @commands.
+ */
+void clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands);
+
+/*
+ * The libresearch client @agent_id's tools use.
+ * Returns: (transfer full) (nullable): NULL with no error when it has none
+ */
+AiLibresearchSearch *clawt_daemon_search_client(ClawtDaemon  *self,
+                                                const gchar  *agent_id,
+                                                GError      **error);
 void clawt_daemon_handoff_teardown(ClawtDaemon *self);
 
 /*

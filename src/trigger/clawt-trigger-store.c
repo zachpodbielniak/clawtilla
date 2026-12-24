@@ -807,6 +807,73 @@ clawt_trigger_store_reset_verification(ClawtTriggerStore *self,
     sqlite3_finalize(stmt);
 }
 
+gboolean
+clawt_trigger_store_restore_endpoint(ClawtTriggerStore *self,
+                                     const gchar       *trigger_id,
+                                     const gchar       *endpoint,
+                                     gboolean           verified,
+                                     const gchar       *capture)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    g_return_val_if_fail(CLAWT_IS_TRIGGER_STORE(self), FALSE);
+    g_return_val_if_fail(trigger_id != NULL, FALSE);
+    g_return_val_if_fail(endpoint != NULL, FALSE);
+
+    if (sqlite3_prepare_v2(self->db,
+                           "INSERT OR REPLACE INTO endpoints"
+                           " (trigger_id, endpoint, verified, capture,"
+                           "  created_at)"
+                           " VALUES (?, ?, ?, ?, ?)",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("trigger %s: its endpoint was not put back: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+        return FALSE;
+    }
+
+    sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, endpoint, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, verified ? 1 : 0);
+    sqlite3_bind_text(stmt, 4, capture, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 5, g_get_real_time() / G_USEC_PER_SEC);
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+
+    if (!ok)
+        g_warning("trigger %s: its endpoint was not put back: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+
+    sqlite3_finalize(stmt);
+
+    return ok;
+}
+
+void
+clawt_trigger_store_forget_endpoint(ClawtTriggerStore *self,
+                                    const gchar       *trigger_id)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_if_fail(CLAWT_IS_TRIGGER_STORE(self));
+    g_return_if_fail(trigger_id != NULL);
+
+    if (sqlite3_prepare_v2(self->db,
+                           "DELETE FROM endpoints WHERE trigger_id = ?",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("trigger %s: its endpoint was not forgotten: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+        return;
+    }
+
+    sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        g_warning("trigger %s: its endpoint was not forgotten: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+
+    sqlite3_finalize(stmt);
+}
+
 /* ── Deliveries ──────────────────────────────────────────────────── */
 
 gboolean

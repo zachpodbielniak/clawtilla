@@ -764,6 +764,39 @@ poll_call_free(
 
 static void poll_page(GTask *task, const gchar *token);
 
+/*
+ * When the service took @id in, from the listing's `created_at`; 0 when
+ * the listing does not say.  `timestamp` is the message's own date, which
+ * its sender writes.
+ */
+static gint64
+created_at_of(
+	JsonNode    *root,
+	const gchar *id
+){
+	JsonArray *array;
+	guint i;
+
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root) ||
+	    !json_object_has_member(json_node_get_object(root), "messages") ||
+	    !JSON_NODE_HOLDS_ARRAY(json_object_get_member(
+	        json_node_get_object(root), "messages")))
+		return 0;
+
+	array = json_object_get_array_member(json_node_get_object(root),
+	                                     "messages");
+	for (i = 0; i < json_array_get_length(array); i++) {
+		JsonNode *element = json_array_get_element(array, i);
+
+		if (JSON_NODE_HOLDS_OBJECT(element) &&
+		    g_strcmp0(string_member(json_node_get_object(element),
+		                            "message_id"), id) == 0)
+			return clawt_inbox_time_from_iso8601(string_member(
+				json_node_get_object(element), "created_at"));
+	}
+	return 0;
+}
+
 /* Finishes a poll: arrivals oldest first, and the new cursor. */
 static void
 poll_return(
@@ -809,7 +842,9 @@ on_poll_page(
 	g_autoptr(JsonNode) root = NULL;
 	g_autoptr(GPtrArray) page = NULL;
 	g_autofree gchar *token = NULL;
+	gint64 now = g_get_real_time();
 	gboolean reached_old = FALSE;
+	gboolean any_new = FALSE;
 	guint status = 0;
 	guint i;
 
@@ -840,24 +875,46 @@ on_poll_page(
 
 	for (i = 0; i < page->len; i++) {
 		ClawtInboxMessage *message = g_ptr_array_index(page, i);
-		gint64 when = clawt_inbox_message_get_received_at(message);
+		gint64 dated = clawt_inbox_message_get_received_at(message);
+		gint64 created = created_at_of(root,
+		                               clawt_inbox_message_get_id(message));
+		gint64 when = created > 0 ? created : dated;
 
-		call->newest = MAX(call->newest, when);
-		if (call->first)
+		/*
+		 * Never past now: a message dated next year moved the cursor
+		 * there, and nothing that came after it was newer.  The first
+		 * poll takes the later of its two times, or one future-dated
+		 * message would put the cursor back at the day it came.
+		 */
+		call->newest = MAX(call->newest, MIN(when, now));
+		if (call->first) {
+			call->newest = MAX(call->newest, MIN(dated, now));
 			continue;
+		}
 
 		/*
 		 * Newest first: the first one at or before the cursor means the
 		 * rest of this page, and every page after it, has been seen.
 		 * Equal counts as seen; the store's dedupe covers a second
 		 * message in the same microsecond.
+		 *
+		 * That holds for the time the listing is sorted by.  Judged by
+		 * when it came, a message that was held up on its way stands
+		 * among older ones, so the page is read to its end, and paging
+		 * stops at one with nothing new in it.
 		 */
 		if (when > 0 && when <= call->since) {
+			if (created > 0)
+				continue;
 			reached_old = TRUE;
 			break;
 		}
+		any_new = TRUE;
 		g_ptr_array_add(call->found, clawt_inbox_message_ref(message));
 	}
+
+	if (!any_new)
+		reached_old = TRUE;
 
 	token = next_token_of(root);
 	if (!call->first && !reached_old && token != NULL) {
@@ -894,6 +951,18 @@ poll_page(
 	                            g_task_get_cancellable(task), on_poll_page, task);
 }
 
+/*
+ * A kept cursor's time, never past now.  Before 0.102.0 one could be the
+ * date a sender wrote, and a stored one still a year ahead went on hiding
+ * every message until then.
+ */
+static gint64
+cursor_time(
+	const gchar *text
+){
+	return MIN(clawt_inbox_time_from_iso8601(text), g_get_real_time());
+}
+
 static void
 agentmail_poll_async(
 	ClawtInboxBackend   *backend,
@@ -920,8 +989,8 @@ agentmail_poll_async(
 		                                 "\t", 3);
 
 		if (g_strv_length(parts) == 3 && *parts[2] != '\0') {
-			call->newest = clawt_inbox_time_from_iso8601(parts[0]);
-			call->since = clawt_inbox_time_from_iso8601(parts[1]);
+			call->newest = cursor_time(parts[0]);
+			call->since = cursor_time(parts[1]);
 			call->resume = g_strdup(parts[2]);
 			call->first = call->since <= 0;
 			poll_page(task, call->first ? NULL : call->resume);
@@ -930,7 +999,7 @@ agentmail_poll_async(
 		cursor = NULL;
 	}
 
-	call->since = clawt_inbox_time_from_iso8601(cursor);
+	call->since = cursor_time(cursor);
 	call->first = cursor == NULL || call->since <= 0;
 
 	poll_page(task, NULL);

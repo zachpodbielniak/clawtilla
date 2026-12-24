@@ -144,8 +144,12 @@ nothing.
 Newer GitLab can also send Standard Webhooks headers
 (~webhook-signature~, ~webhook-id~, ~webhook-timestamp~), which are an
 HMAC over the id, the timestamp and the body -- so a replay carries its
-own age.  Both are accepted, and the signature header is a
+own age, and a delivery stamped more than five minutes from now is
+refused.  Both are accepted, and the signature header is a
 space-separated list because a rotation publishes two secrets at once.
+A secret that starts with ~whsec_~ is a signing token as the standard
+writes one: the key is what follows, decoded from base64.  Any other
+secret is the key as it stands.
 
 *** Why the *order* of the guess matters
 
@@ -473,9 +477,11 @@ Once the capture is done the trigger is disabled *and verified*, and
 from that moment it answers 404 like any other switched-off trigger --
 until you enable it.
 
-~clawtilla trigger rotate~ puts it back to pending, because a rotation
-gives the trigger a new address as well as a new secret, and the next
-delivery comes from a registration nobody has yet seen work.
+~clawtilla trigger rotate~ switches it off and puts it back to pending,
+because a rotation gives the trigger a new address as well as a new
+secret, and the next delivery comes from a registration nobody has yet
+seen work.  A rotation that cannot be saved changes nothing: the old
+secret, address and state are put back.
 
 ** What it acts on
 
@@ -727,8 +733,9 @@ access or an account -- and nothing in a JSON body distinguishes itself
 from an instruction.  So the agent is told which it is holding, in the
 same turn, *before* it reads any of it.
 
-The fence is nine backticks rather than three.  Three are what a body
-would plausibly contain -- a commit message with a code block closes a
+The fence is nine backticks rather than three, and one longer than the
+longest run in a body that has nine or more, so no body can close it.
+Three are what a body would plausibly contain -- a commit message with a code block closes a
 three-backtick fence and everything after it reads as prose the agent
 wrote itself.
 
@@ -909,7 +916,8 @@ cannot tell" as "already done" would drop real work.
 
 *** Retention is also the dedup window
 
-Receipts older than seven days are pruned at daemon start.  Seven days
+Receipts older than seven days are pruned at daemon start and every
+hour after (before 0.102.0, only at start).  Seven days
 is longer than any forge's retry schedule and short enough that a busy
 fleet's database does not grow by one row per push for ever.
 
@@ -1062,7 +1070,16 @@ where to knock, and knocking is free.
 
 The trigger goes back to pending, so the next delivery is captured
 rather than run: the webhook registration has changed and nobody has
-yet seen the new one work.
+yet seen the new one work.  It is switched off as well, as a new one is:
+read the capture and enable it again.
+
+*** Removing
+
+~clawtilla trigger rm~ takes the address, the handshake it passed and the
+secret clawtilla minted with it.  A trigger added later under the same
+name gets an address and a secret of its own and has its first delivery
+captured like any other.  A secret file you named yourself is yours and
+stays; the receipts stay too.
 
 ** From the CLI
 
@@ -1321,7 +1338,7 @@ receipt.
 - =captured= -- *it is still pending verification.*  The first
   authenticated delivery is always held.  ~clawtilla trigger capture
   <id>~ prints it and ~clawtilla trigger set <id> enabled=true~ ends
-  it.  A rotation puts a working trigger back into this state.
+  it.  A rotation puts a working trigger back into this state, off.
 - =ignored= -- *a filter declined it.*  The detail names which filter
   and what the delivery said, e.g. =it names branch 'topic/x', and this
   trigger only acts on 'master'=.  The usual case is =triggers.branch=

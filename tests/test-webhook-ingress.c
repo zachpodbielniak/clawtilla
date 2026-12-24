@@ -1283,6 +1283,62 @@ test_a_trigger_secret_is_resolved_once(void)
     end_to_end_teardown(&fixture);
 }
 
+/*
+ * A delivery still waiting on its trigger's secret when the daemon stops
+ * is refused, not handed to a store that has been closed (#1002).
+ */
+static void
+test_a_stop_refuses_a_waiting_delivery(void)
+{
+    EndToEnd fixture = { 0 };
+    Burst waiting = { 0, 0 };
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *path = NULL;
+    g_autoptr(GHashTable) headers = NULL;
+    g_autoptr(SoupMessage) message = NULL;
+    gint64 until;
+    static const gchar body[] = "{\"ref\": \"refs/heads/master\"}";
+
+    if (!integration_enabled()) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION; opens a loopback socket");
+        return;
+    }
+
+    end_to_end_setup(&fixture, NULL);
+    g_free(add_trigger(&fixture,
+                       "{\"id\": \"slow\", \"agent\": \"builder\","
+                       " \"instructions\": \"go\", \"provider\": \"forgejo\"}"));
+    clawt_trigger_set_secret(
+        clawt_config_get_trigger(fixture.daemon->config, "slow"), "secret",
+        CLAWT_SECRET_BACKEND_COMMAND, "sh -c 'sleep 1; printf s3cret'");
+    endpoint = clawt_trigger_store_endpoint_for(fixture.daemon->trigger_store,
+                                                "slow", TRUE, NULL);
+    path = g_strdup_printf("/hooks/%s", endpoint);
+    headers = signed_headers("s3cret", body, "d-1002");
+    message = burst_post(&fixture, &waiting, path, headers, body);
+
+    /* until the delivery is waiting on the command, then stop under it */
+    until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (fixture.daemon->trigger_secrets == NULL &&
+           g_get_monotonic_time() < until) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_nonnull(fixture.daemon->trigger_secrets);
+    clawt_daemon_stop(fixture.daemon);
+
+    /* the command ends in here; a critical from the closed store is fatal */
+    until = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(waiting.pending, ==, 0);
+    g_assert_cmpuint(waiting.status, !=, SOUP_STATUS_OK);
+
+    end_to_end_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1293,6 +1349,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/webhook/trigger-secret-resolved-once",
                     test_a_trigger_secret_is_resolved_once);
+    g_test_add_func("/webhook/stop-refuses-a-waiting-delivery",
+                    test_a_stop_refuses_a_waiting_delivery);
     g_test_add_func("/webhook/only-two-paths",
                     test_only_health_and_hooks_are_served);
     g_test_add_func("/webhook/health-is-a-get", test_health_is_a_get);

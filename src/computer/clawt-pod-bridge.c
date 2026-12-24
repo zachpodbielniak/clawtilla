@@ -18,7 +18,14 @@ struct _ClawtPodBridge {
     GObject parent_instance;
 
     GStrv         search_path;
-    GHashTable   *modules;   /* "name" or "name@uri" -> PodModule* (owned) */
+
+    /*
+     * "name" or "name@uri" -> PodModule* (owned).  Under @silence_lock:
+     * every computer's lifecycle and exec runs on a worker of its own and
+     * comes through here.  An instance is never replaced, and a caller
+     * holds a reference while it uses one (dup_module()).
+     */
+    GHashTable   *modules;
 
     /* Where ::module-event is emitted: the context the bridge was made on. */
     GMainContext *context;
@@ -433,6 +440,33 @@ clawt_pod_bridge_load_module(ClawtPodBridge  *self,
     return clawt_pod_bridge_load_module_for(self, module_name, NULL, error);
 }
 
+static gboolean
+has_instance(ClawtPodBridge *self, const gchar *key)
+{
+    gboolean found;
+
+    g_mutex_lock(&self->silence_lock);
+    found = g_hash_table_contains(self->modules, key);
+    g_mutex_unlock(&self->silence_lock);
+
+    return found;
+}
+
+/* The instance @key names, referenced, or NULL when nobody has loaded it. */
+static PodModule *
+dup_module(ClawtPodBridge *self, const gchar *key)
+{
+    PodModule *module;
+
+    g_mutex_lock(&self->silence_lock);
+    module = g_hash_table_lookup(self->modules, key);
+    if (module != NULL)
+        g_object_ref(module);
+    g_mutex_unlock(&self->silence_lock);
+
+    return module;
+}
+
 gboolean
 clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
                                  const gchar     *module_name,
@@ -446,13 +480,14 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
     gpointer symbol = NULL;
     PodModule *instance;
     GType module_type;
+    gboolean lost;
 
     g_return_val_if_fail(CLAWT_IS_POD_BRIDGE(self), FALSE);
     g_return_val_if_fail(module_name != NULL, FALSE);
 
     key = instance_key(module_name, connection_uri);
 
-    if (g_hash_table_contains(self->modules, key))
+    if (has_instance(self, key))
         return TRUE;
 
     path = find_module(self, module_name);
@@ -594,12 +629,30 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
      * Inserted under the silence lock and given its bound at once, so an
      * exec that began before the module was loaded -- call_for() loads
      * lazily -- has it raised for its own request too.
+     *
+     * The first instance stays.  Two agents starting together both find
+     * nothing loaded and both get here, and the second insert used to
+     * free the first instance under the call already using it.  The lock
+     * is not held across the load itself: that connects, and a podman on
+     * a machine that is not answering would hold up every other one.
      */
     g_mutex_lock(&self->silence_lock);
-    g_hash_table_insert(self->modules, g_strdup(key), instance);
-    if (has_request_timeout(module_name))
-        silence_refresh_locked(self, key);
+    lost = g_hash_table_contains(self->modules, key);
+    if (!lost) {
+        g_hash_table_insert(self->modules, g_strdup(key), instance);
+        if (has_request_timeout(module_name))
+            silence_refresh_locked(self, key);
+    }
     g_mutex_unlock(&self->silence_lock);
+
+    if (lost) {
+        g_signal_handlers_disconnect_matched(instance, G_SIGNAL_MATCH_FUNC,
+                                             0, 0, NULL,
+                                             (gpointer)on_event_fired, NULL);
+        if (POD_IS_EVENT_SOURCE(instance))
+            pod_event_source_stop(POD_EVENT_SOURCE(instance));
+        g_object_unref(instance);
+    }
 
     return TRUE;
 }
@@ -621,7 +674,7 @@ clawt_pod_bridge_has_module_for(ClawtPodBridge *self,
 
     key = instance_key(module_name, connection_uri);
 
-    return g_hash_table_contains(self->modules, key);
+    return has_instance(self, key);
 }
 
 /*
@@ -1015,7 +1068,7 @@ call_for(ClawtPodBridge  *self,
          gboolean         keep_answer,
          GError         **error)
 {
-    PodModule *module;
+    g_autoptr(PodModule) module = NULL;
     g_autofree gchar *key = NULL;
     g_autoptr(GVariant) variant_params = NULL;
     GVariant *result_variant = NULL;
@@ -1026,7 +1079,7 @@ call_for(ClawtPodBridge  *self,
     g_return_val_if_fail(action != NULL, NULL);
 
     key = instance_key(module_name, connection_uri);
-    module = g_hash_table_lookup(self->modules, key);
+    module = dup_module(self, key);
 
     /*
      * Load it if nobody has.  This used to refuse, and the refusal was
@@ -1058,7 +1111,7 @@ call_for(ClawtPodBridge  *self,
                                               connection_uri, error))
             return NULL;
 
-        module = g_hash_table_lookup(self->modules, key);
+        module = dup_module(self, key);
     }
 
     if (module == NULL) {

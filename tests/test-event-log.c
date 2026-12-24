@@ -471,6 +471,46 @@ test_a_window_survives_a_clock_set_back(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * What is about an agent: its own events, and those naming it in an
+ * `agent` detail.  A routine's or a task's event has its own id for a
+ * subject, so a reader that asked by subject never saw one (#1001).
+ */
+static void
+test_about_an_agent_is_more_than_its_subject(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-evlog13-XXXXXX", NULL);
+    g_autoptr(ClawtEventLog) log = clawt_event_log_new(dir, 30);
+    g_autoptr(ClawtEvent) own = clawt_event_new("agent.state", "chief");
+    g_autoptr(ClawtEvent) named = clawt_event_new("routine.turned_off", "standup");
+    g_autoptr(ClawtEvent) others = clawt_event_new("routine.turned_off", "chief2");
+    g_autoptr(GPtrArray) about = NULL;
+    g_autoptr(GPtrArray) all = NULL;
+    g_autoptr(GPtrArray) subject = NULL;
+
+    clawt_event_set_detail(named, "agent", "chief");
+    clawt_event_set_detail(others, "agent", "chief2");
+    /* the word elsewhere in a line is not the agent */
+    clawt_event_set_detail(others, "detail", "chief");
+    g_assert_true(clawt_event_log_append(log, own, NULL));
+    g_assert_true(clawt_event_log_append(log, named, NULL));
+    g_assert_true(clawt_event_log_append(log, others, NULL));
+
+    about = clawt_event_log_read_about(log, "chief", 0, 0, NULL);
+    g_assert_cmpuint(about->len, ==, 2);
+    g_assert_cmpstr(clawt_event_get_subject(g_ptr_array_index(about, 1)), ==,
+                    "standup");
+
+    all = clawt_event_log_read_about(log, NULL, 0, 0, NULL);
+    g_assert_cmpuint(all->len, ==, 3);
+
+    /* and a read by subject is what it was */
+    subject = clawt_event_log_read_since(log, "chief", 0, 0, NULL);
+    g_assert_cmpuint(subject->len, ==, 1);
+
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -496,6 +536,8 @@ main(int argc, char *argv[])
                     test_a_subject_json_escapes_is_found);
     g_test_add_func("/event-log/window-across-midnight",
                     test_a_window_opens_no_day_that_ended_before_it);
+    g_test_add_func("/event-log/about-an-agent",
+                    test_about_an_agent_is_more_than_its_subject);
     g_test_add_func("/event-log/window-clock-set-back",
                     test_a_window_survives_a_clock_set_back);
     g_test_add_func("/event-log/limited-read-stops-early",

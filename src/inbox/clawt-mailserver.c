@@ -381,6 +381,7 @@ struct _Admin {
 	gint64       relay_port;
 	gchar       *relay_username;
 	gchar       *relay_secret_env;
+	gchar       *relay_id;      /* our route on the server, being removed */
 	gboolean     needs_restart;
 
 	/* create_account */
@@ -410,6 +411,7 @@ admin_free(
 	g_free(admin->relay_host);
 	g_free(admin->relay_username);
 	g_free(admin->relay_secret_env);
+	g_free(admin->relay_id);
 	g_free(admin->name);
 	if (admin->password != NULL)
 		memset(admin->password, 0, strlen(admin->password));
@@ -746,6 +748,40 @@ on_relay_written(
 	admin_done(admin);
 }
 
+/* Where mail that is not for this server goes: @route, by name. */
+static void
+add_outbound_strategy(
+	JsonBuilder *calls,
+	Admin       *admin,
+	const gchar *route
+){
+	g_autofree gchar *quoted = g_strconcat("'", route, "'", NULL);
+
+	begin_call(calls, admin, "x:MtaOutboundStrategy/set");
+	json_builder_set_member_name(calls, "update");
+	json_builder_begin_object(calls);
+	json_builder_set_member_name(calls, "singleton");
+	json_builder_begin_object(calls);
+	json_builder_set_member_name(calls, "route");
+	json_builder_begin_object(calls);
+	json_builder_set_member_name(calls, "match");
+	json_builder_begin_object(calls);
+	json_builder_set_member_name(calls, "0");
+	json_builder_begin_object(calls);
+	json_builder_set_member_name(calls, "if");
+	json_builder_add_string_value(calls, "is_local_domain(rcpt_domain)");
+	json_builder_set_member_name(calls, "then");
+	json_builder_add_string_value(calls, "'local'");
+	json_builder_end_object(calls);
+	json_builder_end_object(calls);
+	json_builder_set_member_name(calls, "else");
+	json_builder_add_string_value(calls, quoted);
+	json_builder_end_object(calls);
+	json_builder_end_object(calls);
+	json_builder_end_object(calls);
+	end_call(calls, "o");
+}
+
 /* The route, made or brought up to date, and outbound mail sent through it. */
 static void
 on_routes(
@@ -819,31 +855,143 @@ on_routes(
 	json_builder_end_object(calls);
 	end_call(calls, "r");
 
-	begin_call(calls, admin, "x:MtaOutboundStrategy/set");
-	json_builder_set_member_name(calls, "update");
-	json_builder_begin_object(calls);
-	json_builder_set_member_name(calls, "singleton");
-	json_builder_begin_object(calls);
-	json_builder_set_member_name(calls, "route");
-	json_builder_begin_object(calls);
-	json_builder_set_member_name(calls, "match");
-	json_builder_begin_object(calls);
-	json_builder_set_member_name(calls, "0");
-	json_builder_begin_object(calls);
-	json_builder_set_member_name(calls, "if");
-	json_builder_add_string_value(calls, "is_local_domain(rcpt_domain)");
-	json_builder_set_member_name(calls, "then");
-	json_builder_add_string_value(calls, "'local'");
-	json_builder_end_object(calls);
-	json_builder_end_object(calls);
-	json_builder_set_member_name(calls, "else");
-	json_builder_add_string_value(calls, "'" CLAWT_MAILSERVER_RELAY_ROUTE "'");
-	json_builder_end_object(calls);
-	json_builder_end_object(calls);
-	json_builder_end_object(calls);
-	end_call(calls, "o");
+	add_outbound_strategy(calls, admin, CLAWT_MAILSERVER_RELAY_ROUTE);
 
 	admin_request(admin, calls, on_relay_written);
+}
+
+static void
+on_relay_removed(
+	Admin    *admin,
+	JsonNode *root
+){
+	GError *error = NULL;
+	JsonObject *route = response_for(root, "r", &error);
+
+	if (route == NULL ||
+	    !check_set(route, "notDestroyed", admin->relay_id,
+	               "remove the relay route", &error)) {
+		admin_fail(admin, error);
+		return;
+	}
+
+	admin_done(admin);
+}
+
+/* Outbound mail no longer names the route, so it can go. */
+static void
+remove_relay_route(
+	Admin    *admin,
+	JsonNode *reply
+){
+	g_autoptr(JsonBuilder) calls = json_builder_new();
+
+	(void)reply;
+
+	json_builder_begin_array(calls);
+	begin_call(calls, admin, "x:MtaRoute/set");
+	json_builder_set_member_name(calls, "destroy");
+	json_builder_begin_array(calls);
+	json_builder_add_string_value(calls, admin->relay_id);
+	json_builder_end_array(calls);
+	end_call(calls, "r");
+
+	admin_request(admin, calls, on_relay_removed);
+}
+
+static void
+on_direct_written(
+	Admin    *admin,
+	JsonNode *root
+){
+	GError *error = NULL;
+	JsonObject *strategy = response_for(root, "o", &error);
+
+	if (strategy == NULL ||
+	    !check_set(strategy, "notUpdated", "singleton",
+	               "send outbound mail directly", &error)) {
+		admin_fail(admin, error);
+		return;
+	}
+
+	remove_relay_route(admin, NULL);
+}
+
+/* Whether the outbound strategy sends what is not local to our route. */
+static gboolean
+strategy_uses_relay(
+	JsonObject *got
+){
+	JsonNode *list_node = json_object_get_member(got, "list");
+	JsonNode *route;
+	JsonObject *strategy;
+
+	if (list_node == NULL || !JSON_NODE_HOLDS_ARRAY(list_node) ||
+	    json_array_get_length(json_node_get_array(list_node)) == 0)
+		return FALSE;
+
+	strategy = json_array_get_object_element(json_node_get_array(list_node), 0);
+	route = strategy != NULL ? json_object_get_member(strategy, "route") : NULL;
+
+	return route != NULL && JSON_NODE_HOLDS_OBJECT(route) &&
+	       g_strcmp0(string_member(json_node_get_object(route), "else"),
+	                 "'" CLAWT_MAILSERVER_RELAY_ROUTE "'") == 0;
+}
+
+/*
+ * No relay is configured.  The route clawtilla wrote when there was one
+ * is taken back: mail went on through a relay the configuration no
+ * longer named, for as long as its password still worked.  Any other
+ * route, and an outbound strategy somebody pointed elsewhere, is the
+ * server's own business.
+ */
+static void
+on_leftover_routes(
+	Admin    *admin,
+	JsonNode *root
+){
+	GError *error = NULL;
+	JsonObject *routes = response_for(root, "g", &error);
+	JsonObject *strategy = routes != NULL ? response_for(root, "s", &error)
+	                                      : NULL;
+	g_autoptr(JsonBuilder) calls = NULL;
+	JsonNode *list_node;
+	guint i;
+
+	if (strategy == NULL) {
+		admin_fail(admin, error);
+		return;
+	}
+
+	list_node = json_object_get_member(routes, "list");
+	if (list_node != NULL && JSON_NODE_HOLDS_ARRAY(list_node)) {
+		JsonArray *list = json_node_get_array(list_node);
+
+		for (i = 0; i < json_array_get_length(list); i++) {
+			JsonObject *route = json_array_get_object_element(list, i);
+
+			if (admin->relay_id == NULL &&
+			    g_strcmp0(string_member(route, "name"),
+			              CLAWT_MAILSERVER_RELAY_ROUTE) == 0)
+				admin->relay_id = g_strdup(string_member(route, "id"));
+		}
+	}
+
+	if (admin->relay_id == NULL) {
+		admin_done(admin);
+		return;
+	}
+
+	if (!strategy_uses_relay(strategy)) {
+		remove_relay_route(admin, NULL);
+		return;
+	}
+
+	/* the strategy first: a route it still names is mail that waits */
+	calls = json_builder_new();
+	json_builder_begin_array(calls);
+	add_outbound_strategy(calls, admin, CLAWT_MAILSERVER_DIRECT_ROUTE);
+	admin_request(admin, calls, on_direct_written);
 }
 
 static void
@@ -852,14 +1000,9 @@ configure_relay(
 	JsonNode *reply
 ){
 	g_autoptr(JsonBuilder) calls = NULL;
+	gboolean wanted = admin->relay_host != NULL && *admin->relay_host != '\0';
 
 	(void)reply;
-
-	/* no relay named: whatever routes the server has are its own business */
-	if (admin->relay_host == NULL || *admin->relay_host == '\0') {
-		admin_done(admin);
-		return;
-	}
 
 	calls = json_builder_new();
 	json_builder_begin_array(calls);
@@ -868,7 +1011,16 @@ configure_relay(
 	json_builder_add_null_value(calls);
 	end_call(calls, "g");
 
-	admin_request(admin, calls, on_routes);
+	if (!wanted) {
+		begin_call(calls, admin, "x:MtaOutboundStrategy/get");
+		json_builder_set_member_name(calls, "ids");
+		json_builder_begin_array(calls);
+		json_builder_add_string_value(calls, "singleton");
+		json_builder_end_array(calls);
+		end_call(calls, "s");
+	}
+
+	admin_request(admin, calls, wanted ? on_routes : on_leftover_routes);
 }
 
 static void

@@ -370,7 +370,8 @@ make_context(ClawtRoutineRunner *self, const gchar *agent, gint64 now_us)
 }
 
 static gboolean
-cron_is_due(ClawtRoutine *routine, gint64 last_check_us, gint64 now_us)
+cron_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine,
+            gint64 last_check_us, gint64 now_us)
 {
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *expression = NULL;
@@ -396,8 +397,11 @@ cron_is_due(ClawtRoutine *routine, gint64 last_check_us, gint64 now_us)
 	 * The same first look a simple routine gets: a daily one added
 	 * this afternoon is not checked for this morning.
 	 */
-	since_s = (last_check_us > 0) ? last_check_us / G_USEC_PER_SEC
-	                              : (now_us / G_USEC_PER_SEC) - 60;
+	since_s = (last_check_us > 0)
+		? last_check_us / G_USEC_PER_SEC
+		: clawt_routine_runner_watched_since(self,
+		                                     clawt_routine_get_id(routine),
+		                                     now_us / G_USEC_PER_SEC);
 	since = g_date_time_new_from_unix_local(since_s);
 	due = clawt_cron_next(cron, since);
 
@@ -431,7 +435,7 @@ check_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 		return now_us >= last + seconds * G_USEC_PER_SEC;
 	}
 
-	return cron_is_due(routine, last, now_us);
+	return cron_is_due(self, routine, last, now_us);
 }
 
 static void
@@ -584,6 +588,11 @@ apply_check(ClawtRoutineRunner *self, ClawtRoutine *routine, JsonNode *eval,
 			fires++;
 			json_object_set_int_member(state, "last_fire_us", now_us);
 
+			if (self->fired_func != NULL)
+				self->fired_func(self, id,
+				                 clawt_routine_get_string(routine, "agent"),
+				                 eval, self->fired_data);
+
 			if (once) {
 				json_object_set_boolean_member(state, "once_fired", TRUE);
 
@@ -731,18 +740,25 @@ cond_done(GObject *source, GAsyncResult *result, gpointer data)
 	g_autoptr(GError) error = NULL;
 	JsonNode *node;
 	ClawtRoutine *routine;
+	gboolean forgotten;
 
 	(void)source;
 
 	node = g_task_propagate_pointer(G_TASK(result), &error);
-	g_hash_table_remove(job->runner->in_flight, job->id);
+	forgotten = g_hash_table_lookup(job->runner->in_flight, job->id) != job;
+
+	if (!forgotten)
+		g_hash_table_remove(job->runner->in_flight, job->id);
+
 	job_finished(job->runner, job->cancel);
 
 	/*
 	 * Started before the last stop: the wake it might ask for would go
 	 * to a daemon that has stopped, or into the next generation of one.
+	 * Or for a routine since removed: one added under its id meanwhile is
+	 * another routine, and this answer is not about it.
 	 */
-	if (job->generation != job->runner->generation) {
+	if (forgotten || job->generation != job->runner->generation) {
 		if (node != NULL)
 			json_node_unref(node);
 
@@ -795,7 +811,7 @@ launch_check(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 	job->cancel = job_started(self);
 	clawt_condition_context_set_cancellable(job->ctx, job->cancel);
 
-	g_hash_table_insert(self->in_flight, g_strdup(id), GINT_TO_POINTER(1));
+	g_hash_table_insert(self->in_flight, g_strdup(id), job);
 
 	task = g_task_new(NULL, NULL, cond_done, job);
 	g_task_set_task_data(task, job, NULL);
@@ -1377,4 +1393,15 @@ clawt_routine_runner_set_disable_func(ClawtRoutineRunner *self,
 
 	self->disable_func = func;
 	self->disable_data = user_data;
+}
+
+void
+clawt_routine_runner_set_fired_func(ClawtRoutineRunner *self,
+                                    ClawtRoutineFiredFunc func,
+                                    gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->fired_func = func;
+	self->fired_data = user_data;
 }

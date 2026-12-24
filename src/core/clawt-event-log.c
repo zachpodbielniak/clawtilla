@@ -259,6 +259,7 @@ event_from_json(JsonNode *node)
 /* What one read is looking for, and what it has found, newest first. */
 typedef struct {
     const gchar  *subject;       /* nullable */
+    gboolean      or_detail;     /* an `agent` detail of @subject too */
     const gchar  *needle;        /* what a matching line must contain */
     gint64        since_us;      /* 0 for no window */
     guint         limit;         /* 0 for all */
@@ -353,7 +354,10 @@ query_take_line(EventQuery *query, const gchar *line, gsize length)
         return;
 
     if ((query->subject != NULL &&
-         g_strcmp0(clawt_event_get_subject(event), query->subject) != 0) ||
+         g_strcmp0(clawt_event_get_subject(event), query->subject) != 0 &&
+         (!query->or_detail ||
+          g_strcmp0(clawt_event_get_detail(event, "agent"),
+                    query->subject) != 0)) ||
         (query->since_us > 0 &&
          clawt_event_get_timestamp(event) <= query->since_us)) {
         clawt_event_free(event);
@@ -549,6 +553,10 @@ read_day_forwards(EventQuery *query, gint fd)
                         g_ptr_array_steal_index(found, found->len - 1));
 }
 
+static GPtrArray *read_matching(ClawtEventLog *self, const gchar *subject,
+                                gboolean or_detail, gint64 since_us,
+                                guint limit, GCancellable *cancellable);
+
 GPtrArray *
 clawt_event_log_read(ClawtEventLog *self, const gchar *subject, guint limit)
 {
@@ -559,6 +567,21 @@ GPtrArray *
 clawt_event_log_read_since(ClawtEventLog *self, const gchar *subject,
                            gint64 since_us, guint limit,
                            GCancellable *cancellable)
+{
+    return read_matching(self, subject, FALSE, since_us, limit, cancellable);
+}
+
+GPtrArray *
+clawt_event_log_read_about(ClawtEventLog *self, const gchar *agent_id,
+                           gint64 since_us, guint limit,
+                           GCancellable *cancellable)
+{
+    return read_matching(self, agent_id, TRUE, since_us, limit, cancellable);
+}
+
+static GPtrArray *
+read_matching(ClawtEventLog *self, const gchar *subject, gboolean or_detail,
+              gint64 since_us, guint limit, GCancellable *cancellable)
 {
     g_autoptr(GPtrArray) files = NULL;
     g_autoptr(GDir) dir = NULL;
@@ -571,6 +594,7 @@ clawt_event_log_read_since(ClawtEventLog *self, const gchar *subject,
     g_return_val_if_fail(CLAWT_IS_EVENT_LOG(self), NULL);
 
     query.subject = subject;
+    query.or_detail = or_detail;
     query.since_us = MAX(since_us, 0);
     query.limit = limit;
     query.cancellable = cancellable;

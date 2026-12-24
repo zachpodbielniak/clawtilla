@@ -111,6 +111,13 @@ typedef struct {
     gint64         jitter_slot;
 
     gboolean       withheld;
+
+    /*
+     * When a routine that has never run was first looked at, less a
+     * minute; 0 while it is off, and after an edit.  Not saved: a start
+     * stamps every routine in catch_up().  See watched_since().
+     */
+    gint64         watched_since;
 } RunRecord;
 
 /*
@@ -829,6 +836,7 @@ sync_edits(
 		record->fingerprint = g_steal_pointer(&fingerprint);
 		record->edited_at_us = g_get_real_time();
 		record->start_failures = 0;
+		record->watched_since = 0;
 
 		if (clawt_routine_get_boolean(routine, "enabled")) {
 			record->off_after = 0;
@@ -1157,6 +1165,20 @@ clawt_routine_runner_last_run(ClawtRoutineRunner  *self,
         *out_detail = record->detail;
 
     return record->last_run;
+}
+
+const gchar *
+clawt_routine_runner_last_task(ClawtRoutineRunner *self,
+                               const gchar        *routine_id)
+{
+    RunRecord *record;
+
+    g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+
+    record = (routine_id != NULL)
+        ? g_hash_table_lookup(self->records, routine_id) : NULL;
+
+    return (record != NULL) ? record->task_id : NULL;
 }
 
 /* ── Running ─────────────────────────────────────────────────────── */
@@ -1579,6 +1601,45 @@ settle_slot(
 	return latest;
 }
 
+/*
+ * Since when a conditional routine that was never checked is looked at.
+ * One added this afternoon must not be checked for this morning, so it
+ * is one minute back -- from when the routine was first seen, not from
+ * now, or a late tick loses the first check.  A simple routine asks
+ * due_since(), which also remembers across a restart.
+ */
+gint64
+clawt_routine_runner_watched_since(ClawtRoutineRunner *self,
+                                   const gchar        *routine_id,
+                                   gint64              now_s)
+{
+    RunRecord *record = record_for(self, routine_id);
+
+    if (record->watched_since == 0 || record->watched_since > now_s - 60)
+        record->watched_since = now_s - 60;
+
+    return record->watched_since;
+}
+
+void
+clawt_routine_runner_forget(ClawtRoutineRunner *self, const gchar *routine_id)
+{
+    g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+    g_return_if_fail(routine_id != NULL);
+
+    /* a check still on a worker finds it is no longer the one awaited */
+    g_hash_table_remove(self->in_flight, routine_id);
+    g_hash_table_remove(self->announced, routine_id);
+    g_hash_table_remove(self->cond_state, routine_id);
+    g_hash_table_remove(self->cond_log, routine_id);
+
+    if (self->condition_store != NULL)
+        clawt_task_store_condition_forget(self->condition_store, routine_id);
+
+    if (g_hash_table_remove(self->records, routine_id))
+        save_state(self);
+}
+
 void
 clawt_routine_runner_tick(ClawtRoutineRunner *self)
 {
@@ -1604,8 +1665,14 @@ clawt_routine_runner_tick(ClawtRoutineRunner *self)
         guint noted = 0;
         const gchar *id = clawt_routine_get_id(routine);
 
-        if (!clawt_routine_get_boolean(routine, "enabled"))
+        if (!clawt_routine_get_boolean(routine, "enabled")) {
+            record = g_hash_table_lookup(self->records, id);
+
+            /* turned on later, it is looked at from then */
+            if (record != NULL)
+                record->watched_since = 0;
             continue;
+        }
 
         /*
          * A conditional routine is checked, not woken, and it does not

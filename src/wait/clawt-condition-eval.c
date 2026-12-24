@@ -317,9 +317,10 @@ op_is_known(const gchar *op)
 
 /*
  * The same path the walker reads: names, dots and [index].  An index
- * is a non-negative integer.  This is not jq, so there is no length,
- * no slice and no filter.  A path the walker would reject as syntax
- * is refused here, when the tree is saved.
+ * is a non-negative integer.  This is not jq: `length` of an array is
+ * the one computed name, and there is no slice and no filter.  A path
+ * the walker would reject as syntax is refused here, when the tree is
+ * saved.
  */
 static gboolean
 probe_path_syntax_ok(const gchar *text)
@@ -535,6 +536,17 @@ compare_nodes(JsonNode *actual, const gchar *op, JsonNode *expect)
 	g_autofree gchar *haystack = NULL;
 	g_autofree gchar *needle = NULL;
 
+	/*
+	 * Both spellings, here rather than at each caller.  Validation takes
+	 * `>=` from every leaf, and only the file and probe leaves turned it
+	 * into `gte` before asking: a task or VENTURE leaf written with a
+	 * symbol saved, ran, and was never true.
+	 */
+	op = file_count_op_canon(op);
+
+	if (op == NULL)
+		return FALSE;
+
 	if (g_strcmp0(op, "eq") == 0)
 		return nodes_equal(actual, expect);
 
@@ -590,9 +602,16 @@ typedef enum {
  * an index past the end, is a miss.  A step that needs an object or an
  * array and finds the other shape is the wrong type.  A bracket that
  * is not an index is bad syntax; validation refuses that before a check.
+ *
+ * `length` on an array is how many elements it has, since "is the list
+ * empty" is what most of these ask.  On an object it is a member like
+ * any other.  The count is no node of the document, so it is written to
+ * @count, which the caller owns; a step after it is the wrong type, as
+ * a step into any number is.
  */
 static JsonNode *
-walk_json_path(JsonNode *current, const gchar *path, WalkStatus *status)
+walk_json_path(JsonNode *current, const gchar *path, JsonNode *count,
+               WalkStatus *status)
 {
 	const gchar *cursor = path;
 
@@ -649,6 +668,14 @@ walk_json_path(JsonNode *current, const gchar *path, WalkStatus *status)
 
 			key = g_strndup(start, (gsize)(cursor - start));
 
+			if (current != NULL && JSON_NODE_HOLDS_ARRAY(current) &&
+			    g_strcmp0(key, "length") == 0) {
+				json_node_set_int(count, (gint64)json_array_get_length(
+					json_node_get_array(current)));
+				current = count;
+				continue;
+			}
+
 			if (current == NULL || !JSON_NODE_HOLDS_OBJECT(current)) {
 				*status = WALK_TYPE;
 				return NULL;
@@ -682,6 +709,7 @@ probe_holds(JsonNode *root, JsonObject *fields, const gchar *key,
 {
 	JsonNode *spec = json_object_get_member(fields, key);
 	g_autoptr(JsonNode) expect = NULL;
+	g_autoptr(JsonNode) count = json_node_new(JSON_NODE_VALUE);
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *op = NULL;
 	const gchar *canon;
@@ -731,7 +759,7 @@ probe_holds(JsonNode *root, JsonObject *fields, const gchar *key,
 		return FALSE;
 	}
 
-	actual = walk_json_path(root, path, &walked);
+	actual = walk_json_path(root, path, count, &walked);
 
 	if (walked == WALK_MISS)
 		return FALSE;
@@ -3389,17 +3417,11 @@ eval_routine_leaf(ClawtConditionContext *ctx, JsonObject *fields,
 	 * "never", decided below, and a context with no config (a unit
 	 * test injecting the fact) keeps that path.
 	 */
-	if (ctx != NULL && ctx->config != NULL) {
-		const gchar *id = json_object_get_string_member(fields, "routine");
-		ClawtRoutine *routine = clawt_config_get_routine(ctx->config, id);
-
-		if (routine != NULL &&
-		    g_strcmp0(clawt_routine_get_string(routine, "agent"),
-		              clawt_condition_context_get_agent(ctx)) != 0 &&
-		    !clawt_condition_context_may_fleet(ctx, &error)) {
-			leaf_set(out_leaf, CLAWT_CONDITION_ERROR, error->message, NULL);
-			return;
-		}
+	if (clawt_condition_context_is_others_routine(
+	        ctx, json_object_get_string_member(fields, "routine")) &&
+	    !clawt_condition_context_may_fleet(ctx, &error)) {
+		leaf_set(out_leaf, CLAWT_CONDITION_ERROR, error->message, NULL);
+		return;
 	}
 
 	fact = ask(ctx, "routine", fields, &error);
@@ -3555,6 +3577,13 @@ eval_git(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 	json_object_set_boolean_member(out_prior, "seen", TRUE);
 	json_object_set_string_member(out_prior, "sha", sha);
 	copy_tags(fact, out_prior);
+
+	if (json_object_has_member(fields, "tag"))
+		json_object_set_string_member(out_prior, "tag",
+			json_object_get_string_member(fields, "tag"));
+	else
+		json_object_set_string_member(out_prior, "tag", "");
+
 	json_object_set_string_member(value, "sha", sha);
 	json_object_set_boolean_member(value, "changed", changed);
 
@@ -3583,7 +3612,17 @@ eval_git(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 
 		tag = json_object_get_string_member(fields, "tag");
 		now = tag_listed(fact, tag);
-		before = tag_listed(prior, tag);
+
+		/*
+		 * The last look holds the one tag it asked about, or every tag
+		 * when it was made before 0.102.0.  A different one is new to
+		 * this look, and being there already is not news.
+		 */
+		if (json_object_has_member(prior, "tag") &&
+		    g_strcmp0(json_object_get_string_member(prior, "tag"), tag) != 0)
+			before = now;
+		else
+			before = tag_listed(prior, tag);
 		json_object_set_boolean_member(value, "tag", now);
 
 		if (!(now && !before))
@@ -3644,6 +3683,27 @@ prior_leaf(JsonObject *prior, const gchar *path)
 		return NULL;
 
 	return json_node_get_object(node);
+}
+
+/* @prior's members in an object of their own; empty for none. */
+static JsonObject *
+copy_prior(JsonObject *prior)
+{
+	JsonObject *copy = json_object_new();
+	g_autoptr(GList) names = NULL;
+	GList *l;
+
+	if (prior == NULL)
+		return copy;
+
+	names = json_object_get_members(prior);
+
+	for (l = names; l != NULL; l = l->next)
+		json_object_set_member(copy, l->data,
+		                       json_node_copy(json_object_get_member(
+			                       prior, l->data)));
+
+	return copy;
 }
 
 static ClawtConditionResult
@@ -3718,6 +3778,19 @@ walk_tree(ClawtCondition *self, const gchar *path, ClawtConditionContext *ctx,
 		} else {
 			consecutive = 0;
 			reported = raw;
+		}
+
+		/*
+		 * A check that could not be made learned nothing, so it keeps
+		 * what the last good one knew.  Without this one failed fetch or
+		 * one unmounted directory dropped the commit, the checksum or the
+		 * event cursor, the next check took a new baseline, and whatever
+		 * changed in between was never reported.  Only the count starts
+		 * again: `for: N` is N good checks in a row.
+		 */
+		if (raw == CLAWT_CONDITION_ERROR) {
+			json_object_unref(out_prior);
+			out_prior = copy_prior(leaf_prior);
 		}
 
 		json_object_set_string_member(out_leaf, "result",

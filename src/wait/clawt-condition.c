@@ -1110,7 +1110,30 @@ clawt_condition_context_may_fleet(ClawtConditionContext *self, GError **error)
 		return FALSE;
 	}
 
-	return clawt_condition_may_read_fleet(self->config, self->agent_id, error);
+	if (self->routine_agents == NULL)
+		return clawt_condition_may_read_fleet(NULL, self->agent_id, error);
+
+	if (self->fleet_refusal != NULL) {
+		if (error != NULL)
+			*error = g_error_copy(self->fleet_refusal);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+gboolean
+clawt_condition_context_is_others_routine(ClawtConditionContext *self,
+                                          const gchar *routine_id)
+{
+	const gchar *agent;
+
+	if (self == NULL || self->routine_agents == NULL || routine_id == NULL)
+		return FALSE;
+
+	agent = g_hash_table_lookup(self->routine_agents, routine_id);
+
+	return agent != NULL && g_strcmp0(agent, self->agent_id) != 0;
 }
 
 /* ── Context ─────────────────────────────────────────────────────── */
@@ -1119,6 +1142,8 @@ static void
 context_free(ClawtConditionContext *self)
 {
 	g_free(self->agent_id);
+	g_clear_error(&self->fleet_refusal);
+	g_clear_pointer(&self->routine_agents, g_hash_table_unref);
 	g_clear_object(&self->cancellable);
 	g_free(self);
 }
@@ -1194,9 +1219,39 @@ void
 clawt_condition_context_set_config(ClawtConditionContext *self,
                                    ClawtConfig *config)
 {
+	GPtrArray *routines;
+	guint i;
+
 	g_return_if_fail(self != NULL);
 
-	self->config = config;
+	g_clear_error(&self->fleet_refusal);
+	g_clear_pointer(&self->routine_agents, g_hash_table_unref);
+
+	if (config == NULL)
+		return;
+
+	/*
+	 * Read here, not when a leaf asks.  The leaf is on a worker, minutes
+	 * later perhaps, and any saved setting replaces the config under it:
+	 * a pointer kept from here was freed memory by then, and even a
+	 * reference would be to a tree the main loop edits in place.
+	 */
+	clawt_condition_may_read_fleet(config, self->agent_id,
+	                               &self->fleet_refusal);
+
+	self->routine_agents = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                             g_free, g_free);
+	routines = clawt_config_get_routines(config);
+
+	for (i = 0; routines != NULL && i < routines->len; i++) {
+		ClawtRoutine *routine = g_ptr_array_index(routines, i);
+		const gchar *id = clawt_routine_get_id(routine);
+		const gchar *agent = clawt_routine_get_string(routine, "agent");
+
+		if (id != NULL)
+			g_hash_table_insert(self->routine_agents, g_strdup(id),
+			                    g_strdup(agent != NULL ? agent : ""));
+	}
 }
 
 void

@@ -2330,9 +2330,9 @@ valid_inbox(
 }
 
 /*
- * TRUE once a matching message is in the inbox; the match is claimed so
- * the inbox's own delayed wake for it does not start a second turn.  The
- * value names the message, so the notice says which id to read.
+ * TRUE once a matching message is in the inbox.  The value names the
+ * message, so the notice says which id to read and the daemon can claim
+ * it -- when the check wakes somebody, never when it only looks.
  */
 static void
 eval_inbox(

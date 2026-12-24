@@ -736,6 +736,11 @@ on_condition_probed(
 	else
 		verdict = CLAWT_WAIT_UNANSWERED;
 
+	/* This wait is the wake for that mail; one that ended is not. */
+	if (verdict == CLAWT_WAIT_MET && probe->wait->state == CLAWT_WAIT_PENDING)
+		clawt_daemon_condition_claim_mail(probe->daemon,
+		                                  probe->wait->agent_id, eval);
+
 	report(probe->daemon, probe->wait, verdict,
 	       nick != NULL ? nick
 	                    : (error != NULL ? error->message

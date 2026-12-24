@@ -2484,6 +2484,9 @@ versions apart.
   one
 - Never write a module handler that reads only one argument marshalling
 - Never sleep uninterruptibly on a thread something has to join
+- Never read the config, an agent, a computer, the decisions or the routine
+  runner from a condition check's worker; ask through
+  `clawt_daemon_condition_on_main()`, which answers with a copy or a reference
 - Never let a client decide whether a name is a team
 - Never accept a value the same daemon can already prove it will refuse
   later. Refuse it where it arrives, and make sure some client can spell the

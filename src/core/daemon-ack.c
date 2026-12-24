@@ -32,6 +32,7 @@ typedef struct {
 	gchar        *replier;
 	gchar        *asker;
 	gchar        *room_id;
+	gboolean      landed;      /* routed as the daemon stopped */
 } AckJob;
 
 static void
@@ -156,6 +157,12 @@ on_ack_checked(
 
 	verdict = clawt_ack_check_run_finish(result, &error);
 
+	/* Too late: clawt_daemon_ack_teardown() has delivered it. */
+	if (job->landed)
+		return;
+
+	g_ptr_array_remove(job->daemon->ack_jobs, job);
+
 	/*
 	 * Three outcomes, logged as three.  Only "it said ACK" skips the
 	 * wake; "it said NEEDS" and "it did not say" both route the answer,
@@ -219,6 +226,30 @@ on_ack_checked(
 	       job->replier, job->asker);
 }
 
+void
+clawt_daemon_ack_teardown(
+	ClawtDaemon *self
+){
+	g_autoptr(GPtrArray) jobs = NULL;
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	/*
+	 * An answer held for its verdict is nowhere else: not in the room,
+	 * not in the asker's mailbox.  "It did not say" is what a daemon that
+	 * stops has been told, and that delivers.
+	 */
+	jobs = g_steal_pointer(&self->ack_jobs);
+
+	for (i = 0; jobs != NULL && i < jobs->len; i++) {
+		AckJob *job = g_ptr_array_index(jobs, i);
+
+		job->landed = TRUE;
+		ack_route(job);
+	}
+}
+
 gboolean
 clawt_daemon_ack_consider(
 	ClawtDaemon  *self,
@@ -240,7 +271,9 @@ clawt_daemon_ack_consider(
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-	if (message == NULL || destination == NULL || self->router == NULL)
+	/* A daemon that is stopping would not be there for the verdict. */
+	if (message == NULL || destination == NULL || self->router == NULL ||
+		!self->running)
 		return FALSE;
 
 	/* Off unless a model is configured, which is the default. */
@@ -309,6 +342,11 @@ clawt_daemon_ack_consider(
 	job->replier = g_strdup(agent_id);
 	job->asker = g_strdup(clawt_agent_get_id(asker));
 	job->room_id = g_strdup(destination);
+
+	if (self->ack_jobs == NULL)
+		self->ack_jobs = g_ptr_array_new();
+
+	g_ptr_array_add(self->ack_jobs, job);
 
 	/*
 	 * Under the daemon's context, so the task and the timer attach to

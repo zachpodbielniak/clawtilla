@@ -1900,6 +1900,84 @@ test_tailnet_publish(
 	g_assert_null(strstr(none, "100."));
 }
 
+#define LOADERS (8)
+
+typedef struct {
+	ClawtPodBridge *bridge;
+	const gchar    *uri;
+	gint           *go;       /* atomic */
+	guint           answered;
+} Loader;
+
+static gpointer
+load_and_list(
+	gpointer data
+){
+	Loader *loader = data;
+	guint i;
+
+	while (!g_atomic_int_get(loader->go))
+		g_thread_yield();
+
+	for (i = 0; i < 5; i++) {
+		g_autoptr(GHashTable) answer = clawt_pod_bridge_call_for(
+			loader->bridge, "container", loader->uri, "list", NULL, NULL);
+
+		if (answer != NULL)
+			loader->answered++;
+	}
+	return NULL;
+}
+
+/*
+ * Every computer's lifecycle and exec is on a worker of its own, and the
+ * first of them to name podman loads its module.  Two at once both did,
+ * and the second replaced the instance the first was already calling
+ * (#1001).  Every call here is answered, over a bridge nobody has used.
+ */
+static void
+test_a_module_is_loaded_once(
+	void
+){
+	g_autofree gchar *module_dir = g_build_filename(
+		CLAWT_TEST_SRCDIR, "deps", "libreclaw", "build", "release",
+		"modules", NULL);
+	g_autoptr(ClawtPodBridge) probe = NULL;
+	FakePodman *fake = fake_podman_start();
+	guint round;
+
+	probe = container_bridge(fake->uri);
+	if (probe == NULL) {
+		fake_podman_stop(fake);
+		return;
+	}
+
+	for (round = 0; round < 10; round++) {
+		g_autoptr(ClawtPodBridge) bridge = clawt_pod_bridge_new(module_dir);
+		GThread *threads[LOADERS];
+		Loader loaders[LOADERS];
+		gint go = FALSE;
+		guint i;
+
+		for (i = 0; i < LOADERS; i++) {
+			loaders[i].bridge = bridge;
+			loaders[i].uri = fake->uri;
+			loaders[i].go = &go;
+			loaders[i].answered = 0;
+			threads[i] = g_thread_new("loader", load_and_list,
+			                          &loaders[i]);
+		}
+		g_atomic_int_set(&go, TRUE);
+		for (i = 0; i < LOADERS; i++) {
+			g_thread_join(threads[i]);
+			g_assert_cmpuint(loaders[i].answered, ==, 5);
+		}
+	}
+
+	g_clear_object(&probe);
+	fake_podman_stop(fake);
+}
+
 int
 main(
 	int   argc,
@@ -1941,6 +2019,7 @@ main(
 	                test_restart_policy_per_exit);
 	g_test_add_func("/broker/watch/restart-without-exit",
 	                test_restart_policy_without_exit);
+	g_test_add_func("/broker/module-loaded-once", test_a_module_is_loaded_once);
 	g_test_add_func("/broker/watch/status/never", test_status_policy_never);
 	g_test_add_func("/broker/watch/status/on-failure",
 	                test_status_policy_on_failure);

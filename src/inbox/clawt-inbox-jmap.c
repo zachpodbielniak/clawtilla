@@ -531,6 +531,9 @@ on_mailboxes(
 	JsonObject *mailboxes;
 	JsonObject *identities;
 	JsonArray *list;
+	g_autofree gchar *inbox = NULL;
+	g_autofree gchar *sent = NULL;
+	g_autofree gchar *sender = NULL;
 	guint i;
 
 	(void)source;
@@ -553,13 +556,13 @@ on_mailboxes(
 			continue;
 		mailbox = json_node_get_object(element);
 		role = string_member(mailbox, "role");
-		if (g_strcmp0(role, "inbox") == 0 && self->inbox_mailbox == NULL)
-			self->inbox_mailbox = g_strdup(string_member(mailbox, "id"));
-		else if (g_strcmp0(role, "sent") == 0 && self->sent_mailbox == NULL)
-			self->sent_mailbox = g_strdup(string_member(mailbox, "id"));
+		if (g_strcmp0(role, "inbox") == 0 && inbox == NULL)
+			inbox = g_strdup(string_member(mailbox, "id"));
+		else if (g_strcmp0(role, "sent") == 0 && sent == NULL)
+			sent = g_strdup(string_member(mailbox, "id"));
 	}
 
-	if (self->inbox_mailbox == NULL) {
+	if (inbox == NULL) {
 		g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 		            "the account %s has no mailbox with the inbox role",
 		            self->address);
@@ -583,13 +586,23 @@ on_mailboxes(
 			continue;
 		identity = json_node_get_object(element);
 		email = string_member(identity, "email");
-		if (self->identity_id == NULL ||
+		if (sender == NULL ||
 		    (email != NULL && g_ascii_strcasecmp(email, self->address) == 0)) {
-			g_free(self->identity_id);
-			self->identity_id = g_strdup(string_member(identity, "id"));
+			g_free(sender);
+			sender = g_strdup(string_member(identity, "id"));
 		}
 	}
 
+	/*
+	 * All three at once, and only now: a call made before this discovery
+	 * began may still be on its way, and reads them when it lands.
+	 */
+	g_free(self->inbox_mailbox);
+	self->inbox_mailbox = g_steal_pointer(&inbox);
+	g_free(self->sent_mailbox);
+	self->sent_mailbox = g_steal_pointer(&sent);
+	g_free(self->identity_id);
+	self->identity_id = g_steal_pointer(&sender);
 	self->ready = TRUE;
 	flush_waiters(self, NULL);
 }
@@ -606,6 +619,8 @@ on_session(
 	g_autoptr(JsonBuilder) calls = NULL;
 	static const gchar *const mailbox_properties[] = { "id", "role", NULL };
 	static const gchar *const identity_properties[] = { "id", "email", NULL };
+	g_autofree gchar *account_id = NULL;
+	g_autofree gchar *api_url = NULL;
 	JsonObject *session;
 	JsonObject *accounts;
 	JsonObject *capabilities;
@@ -626,18 +641,30 @@ on_session(
 
 	session = json_node_get_object(root);
 	accounts = object_member(session, "primaryAccounts");
-	/* a discovery that failed half-way left these; this one replaces them */
-	g_clear_pointer(&self->account_id, g_free);
-	g_clear_pointer(&self->api_url, g_free);
-	g_clear_pointer(&self->ws_url, g_free);
-	g_clear_pointer(&self->inbox_mailbox, g_free);
-	g_clear_pointer(&self->sent_mailbox, g_free);
-	g_clear_pointer(&self->identity_id, g_free);
-	g_clear_pointer(&self->session_state, g_free);
+	account_id = g_strdup(string_member(accounts, JMAP_MAIL));
+	api_url = clawt_inbox_jmap_rebase_url(string_member(session, "apiUrl"),
+	                                      self->base_url);
+
+	if (account_id == NULL || api_url == NULL) {
+		g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "the JMAP session at %s names no mail account (is the "
+		            "credential for %s right?)", self->base_url, self->address);
+		flush_waiters(self, error);
+		g_object_unref(self);
+		return;
+	}
+
+	/*
+	 * Replaced, never cleared: a call from before this discovery may
+	 * still be on its way and goes on with what is here, and the
+	 * mailboxes and the identity stay until on_mailboxes() has new ones.
+	 */
+	g_free(self->account_id);
+	self->account_id = g_steal_pointer(&account_id);
+	g_free(self->api_url);
+	self->api_url = g_steal_pointer(&api_url);
+	g_free(self->session_state);
 	self->session_state = g_strdup(string_member(session, "state"));
-	self->account_id = g_strdup(string_member(accounts, JMAP_MAIL));
-	self->api_url = clawt_inbox_jmap_rebase_url(string_member(session, "apiUrl"),
-	                                            self->base_url);
 
 	capabilities = object_member(session, "capabilities");
 	websocket = object_member(capabilities, JMAP_WEBSOCKET);
@@ -659,17 +686,9 @@ on_session(
 		self->max_objects_in_get = (most > 0 && most < G_MAXUINT)
 			? (guint)most : DEFAULT_MAX_OBJECTS_IN_GET;
 	}
+	g_free(self->ws_url);
 	self->ws_url = clawt_inbox_jmap_rebase_url(string_member(websocket, "url"),
 	                                           self->base_url);
-
-	if (self->account_id == NULL || self->api_url == NULL) {
-		g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "the JMAP session at %s names no mail account (is the "
-		            "credential for %s right?)", self->base_url, self->address);
-		flush_waiters(self, error);
-		g_object_unref(self);
-		return;
-	}
 
 	calls = json_builder_new();
 	json_builder_begin_array(calls);

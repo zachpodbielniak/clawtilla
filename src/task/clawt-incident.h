@@ -209,6 +209,22 @@ gboolean clawt_incident_room_is(const gchar *room_id);
 gchar *clawt_incident_fence(const gchar *label, const gchar *text);
 
 /**
+ * clawt_incident_fence_full:
+ * @label: (nullable): the info string on the opening fence
+ * @text: (nullable): the words
+ * @shortest: the fewest backticks to fence with; under three is three
+ *
+ * clawt_incident_fence() with a fence of at least @shortest backticks,
+ * for a reader told what a fence of that length means.
+ *
+ * Returns: (transfer full): the fenced block, ending in a newline
+ *
+ * Since: 0.102.0
+ */
+gchar *clawt_incident_fence_full(const gchar *label, const gchar *text,
+                                 guint shortest);
+
+/**
  * clawt_incident_resolve_recipient:
  * @config: the fleet configuration
  * @agent_id: the agent whose run broke

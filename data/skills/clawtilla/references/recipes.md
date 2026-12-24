@@ -116,7 +116,7 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 2. `clawtilla trigger add ci builder provider=forgejo repo=zach/clawtilla events=push instructions="A push landed on {{repo}} {{ref}}. Run the tests."`
    -- copy the secret and address now; they are printed once.
 3. Point the forge's webhook at it; `clawtilla trigger capture ci` shows the first delivery.
-4. `clawtilla trigger set ci enabled=true`; `clawtilla trigger deliveries ci` afterwards. Lost secret: `clawtilla trigger rotate ci`.
+4. `clawtilla trigger set ci enabled=true`; `clawtilla trigger deliveries ci` afterwards. Lost secret: `clawtilla trigger rotate ci`, then steps 3 and 4 again: it is off until its next delivery is captured and you enable it.
 
 ## Give a skill to a team
 

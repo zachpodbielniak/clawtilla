@@ -17046,7 +17046,11 @@ cmd_trigger(int argc, char *argv[])
         print_secret_once(json_node_get_object(reply));
         g_print("\nThe old secret and the old address stopped working just "
                 "now, so the webhook\nneeds both of the above before it "
-                "will be accepted again.\n");
+                "will be accepted again.\n"
+                "\nIt is switched off meanwhile: its next delivery is held "
+                "for you to read\n(`clawtilla trigger capture %s`), and "
+                "`clawtilla trigger set %s enabled=true`\nswitches it on.\n",
+                id, id);
 
         return EXIT_SUCCESS;
     }

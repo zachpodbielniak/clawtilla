@@ -1061,6 +1061,19 @@ gboolean clawt_task_store_condition_put(ClawtTaskStore *self,
                                         GError **error);
 
 /**
+ * clawt_task_store_condition_forget:
+ * @self: a #ClawtTaskStore
+ * @owner: the routine id
+ *
+ * Removes @owner's condition state and its log, for a routine that has
+ * been removed.
+ *
+ * Since: 0.102.0
+ */
+void clawt_task_store_condition_forget(ClawtTaskStore *self,
+                                       const gchar *owner);
+
+/**
  * clawt_task_store_condition_log:
  * @self: a #ClawtTaskStore
  * @owner: the routine id

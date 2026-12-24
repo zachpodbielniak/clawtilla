@@ -523,7 +523,8 @@ on_rotated(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     show_secret_once(app, reply,
                      "The old secret and the old address stopped working "
                      "just now. The webhook needs both of these before it "
-                     "will be accepted again.");
+                     "will be accepted again. The trigger is off until its "
+                     "next delivery has been captured and you switch it on.");
     refresh_all(app, CLAWT_LRG_QUIET);
     close_editor(user_data);
 }

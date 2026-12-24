@@ -16,6 +16,7 @@
 
 #include "clawtilla.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -359,6 +360,15 @@ resolve_secret(ClawtDaemon *self, ClawtTrigger *trigger)
         NULL);
 }
 
+static void
+wipe(gchar *secret)
+{
+    if (secret != NULL) {
+        memset(secret, 0, strlen(secret));
+        g_free(secret);
+    }
+}
+
 /*
  * Mints a secret, writes it 0600, and points the trigger at the file.
  *
@@ -401,7 +411,50 @@ mint_secret(ClawtDaemon *self, ClawtTrigger *trigger, GError **error)
     clawt_trigger_set_secret(trigger, "secret", CLAWT_SECRET_BACKEND_FILE,
                              path);
 
+    /*
+     * Same file, another value: the kept copy is dropped, or the secret
+     * this one replaces went on opening the door for the rest of its
+     * minute.
+     */
+    if (self->trigger_secrets != NULL)
+        g_hash_table_remove(self->trigger_secrets,
+                            clawt_trigger_get_id(trigger));
+
     return secret;
+}
+
+/*
+ * What a removed trigger leaves behind goes once its removal is saved:
+ * the secret clawtilla minted, and its address with the handshake it
+ * passed.  Both stayed, so a trigger added later under the same name
+ * answered at the old address and skipped the first-delivery capture.
+ * @data is the trigger's id.  A refused save removed nothing, and a
+ * trigger by that name again means somebody has already added a new one,
+ * whose secret is in the same file.
+ */
+static void
+on_remove_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    const gchar *id = data;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *path = NULL;
+
+    if (refused != NULL || clawt_config_get_trigger(self->config, id) != NULL)
+        return;
+
+    if (self->trigger_store != NULL)
+        clawt_trigger_store_forget_endpoint(self->trigger_store, id);
+
+    if (self->trigger_secrets != NULL)
+        g_hash_table_remove(self->trigger_secrets, id);
+
+    /* only the file mint_secret() writes, never one the config named */
+    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    path = clawt_trigger_secret_path(secrets_dir, id);
+
+    if (g_unlink(path) != 0 && errno != ENOENT)
+        g_warning("trigger %s: its secret file %s was not removed: %s", id,
+                  path, g_strerror(errno));
 }
 
 /*
@@ -415,6 +468,132 @@ on_add_saved(ClawtDaemon *self, const GError *refused, gpointer data)
     (void)self;
     if (refused != NULL)
         g_unlink((const gchar *)data);
+}
+
+/*
+ * What a rotation replaces, kept until its save has landed.
+ *
+ * The secret file and the address are changed before the configuration
+ * is written, and a save that was refused left both changed: the request
+ * said it had failed, the values it made were never shown, and the
+ * webhook answered at neither the old address nor the new one.
+ */
+typedef struct {
+    gchar              *id;
+    gchar              *path;        /* the file mint_secret() writes */
+    gchar              *old_file;    /* what it held; NULL: it was not there */
+    gchar              *minted;      /* what this rotation wrote in it */
+    gboolean            had_ref;
+    ClawtSecretBackend  backend;
+    gchar              *locator;
+    gboolean            enabled;
+    gchar              *endpoint;    /* NULL: it had none */
+    gboolean            verified;
+    gchar              *capture;
+} RotateUndo;
+
+static void
+rotate_undo_free(gpointer data)
+{
+    RotateUndo *undo = data;
+
+    g_free(undo->id);
+    g_free(undo->path);
+    wipe(undo->old_file);
+    wipe(undo->minted);
+    g_free(undo->locator);
+    g_free(undo->endpoint);
+    g_free(undo->capture);
+    g_free(undo);
+}
+
+/* Everything about @trigger a rotation is about to replace. */
+static RotateUndo *
+rotate_undo_new(ClawtDaemon *self, ClawtTrigger *trigger)
+{
+    RotateUndo *undo = g_new0(RotateUndo, 1);
+    g_autofree gchar *secrets_dir =
+        clawt_config_get_path_value(self->config, "secrets.dir");
+    g_autoptr(ClawtSecretRef) ref = clawt_trigger_get_secret(trigger,
+                                                             "secret");
+
+    undo->id = g_strdup(clawt_trigger_get_id(trigger));
+    undo->path = clawt_trigger_secret_path(secrets_dir, undo->id);
+    g_file_get_contents(undo->path, &undo->old_file, NULL, NULL);
+    undo->enabled = clawt_trigger_get_boolean(trigger, "enabled");
+
+    if (ref != NULL) {
+        undo->had_ref = TRUE;
+        undo->backend = clawt_secret_ref_get_backend(ref);
+        undo->locator = g_strdup(clawt_secret_ref_get_locator(ref));
+    }
+
+    if (self->trigger_store != NULL) {
+        undo->endpoint = clawt_trigger_store_endpoint_for(
+            self->trigger_store, undo->id, FALSE, NULL);
+        undo->verified = !clawt_trigger_store_is_pending_verification(
+            self->trigger_store, undo->id);
+        undo->capture = clawt_trigger_store_get_capture(self->trigger_store,
+                                                        undo->id);
+    }
+
+    return undo;
+}
+
+/*
+ * Puts it all back when the save was refused, unless a later rotation
+ * has written the file since: that one's values are the live ones.
+ */
+static void
+on_rotate_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    RotateUndo *undo = data;
+    ClawtTrigger *trigger;
+    gchar *now = NULL;
+    gboolean ours;
+
+    if (refused == NULL)
+        return;
+
+    ours = g_file_get_contents(undo->path, &now, NULL, NULL) &&
+           g_strcmp0(now, undo->minted) == 0;
+    wipe(now);
+
+    if (!ours)
+        return;
+
+    if (undo->old_file != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_write_file_atomic(undo->path, undo->old_file, -1, 0600,
+                                     FALSE, &error))
+            g_warning("trigger %s: its secret was not put back after a "
+                      "rotation that could not be saved: %s", undo->id,
+                      error->message);
+    } else {
+        g_unlink(undo->path);
+    }
+
+    if (self->trigger_secrets != NULL)
+        g_hash_table_remove(self->trigger_secrets, undo->id);
+
+    if (self->trigger_store != NULL) {
+        if (undo->endpoint != NULL)
+            clawt_trigger_store_restore_endpoint(self->trigger_store, undo->id,
+                                                 undo->endpoint,
+                                                 undo->verified,
+                                                 undo->capture);
+        else
+            clawt_trigger_store_forget_endpoint(self->trigger_store, undo->id);
+    }
+
+    trigger = clawt_config_get_trigger(self->config, undo->id);
+
+    if (trigger != NULL) {
+        clawt_trigger_set_secret(trigger, "secret", undo->backend,
+                                 undo->had_ref ? undo->locator : NULL);
+        clawt_trigger_set_boolean(trigger, "enabled", undo->enabled);
+    }
 }
 
 /* ── Delivery ────────────────────────────────────────────────────── */
@@ -697,15 +876,6 @@ struct _SecretResolve {
 };
 
 static void
-wipe(gchar *secret)
-{
-    if (secret != NULL) {
-        memset(secret, 0, strlen(secret));
-        g_free(secret);
-    }
-}
-
-static void
 trigger_secret_free(gpointer data)
 {
     TriggerSecret *slot = data;
@@ -752,7 +922,15 @@ answer_waiter(ClawtDaemon  *self,
     /* Read again: the configuration may have moved on while it waited. */
     trigger = self->config != NULL
         ? clawt_config_get_trigger(self->config, trigger_id) : NULL;
-    if (trigger == NULL)
+    if (self->trigger_store == NULL) {
+        /*
+         * The daemon stopped while the secret resolved.  Nothing can
+         * record this delivery any more, so nothing may act on it, and
+         * the forge shows it as one that failed and can be sent again.
+         */
+        status = 503;
+        text = g_strdup("stopping; try again\n");
+    } else if (trigger == NULL)
         text = g_strdup("no such endpoint\n");
     else
         text = delivery_with_secret(self, trigger, trigger_id, wait->headers,
@@ -1148,6 +1326,16 @@ clawt_daemon_trigger_deliver(ClawtDaemon        *self,
 /* ── Lifecycle ───────────────────────────────────────────────────── */
 
 void
+clawt_daemon_triggers_prune(ClawtDaemon *self)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->trigger_store != NULL)
+        clawt_trigger_store_prune(self->trigger_store,
+                                  DELIVERY_RETENTION_SECONDS);
+}
+
+void
 clawt_daemon_triggers_start(ClawtDaemon *self)
 {
     g_autofree gchar *path = NULL;
@@ -1169,8 +1357,7 @@ clawt_daemon_triggers_start(ClawtDaemon *self)
         return;
     }
 
-    clawt_trigger_store_prune(self->trigger_store,
-                              DELIVERY_RETENTION_SECONDS);
+    clawt_daemon_triggers_prune(self);
 
     /*
      * A run that ended while no store was open -- before this start, or
@@ -1785,10 +1972,14 @@ clawt_daemon_handle_trigger(
          * other changes in memory, saved by whatever saved next
          * (VENTURE #828).
          */
+        /*
+         * Only switching on is refused.  A trigger written by hand is on
+         * and unverified from the start, and refusing every edit to it
+         * for a field nobody sent left it impossible to change.
+         */
         if (!adding &&
-            clawt_ipc_payload_boolean(payload, "enabled",
-                                      clawt_trigger_get_boolean(trigger,
-                                                                "enabled")) &&
+            clawt_ipc_payload_boolean(payload, "enabled", FALSE) &&
+            !clawt_trigger_get_boolean(trigger, "enabled") &&
             self->trigger_store != NULL &&
             clawt_trigger_store_is_pending_verification(self->trigger_store,
                                                         id)) {
@@ -1813,6 +2004,10 @@ clawt_daemon_handle_trigger(
              * what the handshake exists to prevent.
              */
             clawt_trigger_set_boolean(trigger, "enabled", FALSE);
+
+            /* one deleted from the file by hand left its address behind */
+            if (self->trigger_store != NULL)
+                clawt_trigger_store_forget_endpoint(self->trigger_store, id);
 
             secret = mint_secret(self, trigger, &error);
 
@@ -1902,6 +2097,8 @@ clawt_daemon_handle_trigger(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
+        clawt_daemon_after_save(self, on_remove_saved, g_strdup(id), g_free);
+
         if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
                                                  &error))
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -1915,15 +2112,21 @@ clawt_daemon_handle_trigger(
             ? clawt_config_get_trigger(self->config, id) : NULL;
         g_autofree gchar *secret = NULL;
         g_autofree gchar *endpoint = NULL;
+        RotateUndo *undo;
 
         if (trigger == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no trigger called that");
 
+        undo = rotate_undo_new(self, trigger);
         secret = mint_secret(self, trigger, &error);
 
-        if (secret == NULL)
+        if (secret == NULL) {
+            rotate_undo_free(undo);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        undo->minted = g_strdup(secret);
 
         /*
          * The address changes with the secret, and the trigger goes back
@@ -1931,13 +2134,25 @@ clawt_daemon_handle_trigger(
          * endpoint in place would mean whoever had it still knows where
          * to knock; and the next delivery is from a registration nobody
          * has yet seen work, which is what the handshake is for.
+         *
+         * And it goes off, as a new one is: on and pending together is a
+         * state every other door refuses, and it read as a trigger that
+         * was running while its next delivery was only captured.
          */
+        clawt_trigger_set_boolean(trigger, "enabled", FALSE);
+
         if (self->trigger_store != NULL)
             endpoint = clawt_trigger_store_rotate_endpoint(self->trigger_store,
-                                                           id, NULL);
+                                                           id, &error);
 
-        if (!clawt_config_save(self->config, &error))
+        if (error != NULL || !clawt_config_save(self->config, &error)) {
+            on_rotate_saved(self, error, undo);
+            rotate_undo_free(undo);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        /* before the reload, so a refusal is undone before the re-read */
+        clawt_daemon_after_save(self, on_rotate_saved, undo, rotate_undo_free);
 
         if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
                                                  &error))

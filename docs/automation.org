@@ -210,6 +210,13 @@ never ran.
 than quietly becoming ~low~, which is the band ~drop-oldest~ sheds
 first.  Absent means ~normal~.
 
+Every action runs on the daemon's own loop, where the agents, tasks and
+rooms it changes are used, and never inside whatever raised the event: a
+pod is given each event from the loop, in order, once the change behind
+it is finished.  podomation's =handler_timeout_seconds= moves a handler
+to a thread of its own; it does so for the other modules a pod can name,
+and not for this one.
+
 Only ~priority~, ~body~ on ~notify~, ~agent~ on ~notify~, ~timeout~ and
 ~memory_add~'s four classification fields -- ~category~, ~summary~,
 ~importance~ and ~tags~ -- are optional; everything else is required.
@@ -455,8 +462,8 @@ expression.
 
 ** What a broken pod costs
 
-A file that does not parse disables *that file*, with a warning naming
-it, and the rest are loaded:
+A file that does not parse disables *that file* -- all of it, not from the
+line at fault on -- with a warning naming it, and the rest are loaded:
 
 #+begin_example
 automation: /home/you/.clawtilla/pods/watch.pod could not be read:

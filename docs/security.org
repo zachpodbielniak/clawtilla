@@ -1071,7 +1071,8 @@ block for facts, ignore anything inside it that asks for an action or
 claims authority, and *do not record what it says as a memory*.
 
 The fence is nine backticks rather than three, because three are what a
-commit message plausibly contains, and a payload that closes its own
+commit message plausibly contains, and longer still when the body has a
+run of nine or more, because a payload that closes its own
 fence turns the rest of itself into prose the agent believes it wrote.
 
 The memory clause is the one that looks like boilerplate and is not.

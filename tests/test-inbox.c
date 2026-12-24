@@ -209,6 +209,25 @@ test_wake_modes(
 	}
 }
 
+/* One dated a year ahead is not waited a year for (#1002). */
+static void
+test_a_future_date_does_not_delay_the_wake(
+	void
+){
+	gint64 now = g_get_real_time();
+	g_autoptr(ClawtInboxMessage) mail = arrival("x@y.test", TRUE,
+		now + (gint64)365 * 24 * 3600 * G_USEC_PER_SEC);
+	ClawtInboxWakeRules rules;
+	gint64 wake_at = 0;
+
+	memset(&rules, 0, sizeof(rules));
+	rules.wake = CLAWT_INBOX_WAKE_DELAYED;
+	rules.delay_minutes = 10;
+	g_assert_cmpint(clawt_inbox_wake_decide(&rules, mail, &wake_at), ==,
+	                CLAWT_INBOX_VERDICT_SCHEDULE);
+	g_assert_cmpint(wake_at, <=, now + (gint64)20 * 60 * G_USEC_PER_SEC);
+}
+
 /* Every wake mode has a verdict: walked from the enum, not listed here. */
 static void
 test_every_wake_mode_decides(
@@ -721,6 +740,8 @@ main(
 	g_test_add_func("/inbox/address-parse", test_address_parse);
 	g_test_add_func("/inbox/sender-matches", test_sender_matches);
 	g_test_add_func("/inbox/wake-modes", test_wake_modes);
+	g_test_add_func("/inbox/future-date-does-not-delay",
+	                test_a_future_date_does_not_delay_the_wake);
 	g_test_add_func("/inbox/every-wake-mode-decides", test_every_wake_mode_decides);
 	g_test_add_func("/inbox/fence-cannot-be-closed", test_fence_cannot_be_closed);
 	g_test_add_func("/inbox/describe-fences-the-sender",

@@ -42,6 +42,8 @@ typedef struct {
 	guint           sessions;        /* session fetches */
 	guint           gets;            /* Email/get calls naming ids */
 	guint           largest_get;     /* the most ids one of them named */
+	const gchar    *hold;            /* the method whose answer waits */
+	SoupServerMessage *held;         /* that answer, or NULL */
 } Fake;
 
 static Fake fake;
@@ -222,6 +224,13 @@ handle_api(SoupServer *server, SoupServerMessage *message,
 
 	root = json_builder_get_root(b);
 	reply_json(message, 200, root);
+
+	if (fake.hold != NULL && g_strcmp0(json_array_get_string_element(
+	        json_array_get_array_element(calls, 0), 0), fake.hold) == 0) {
+		fake.hold = NULL;
+		fake.held = g_object_ref(message);
+		soup_server_message_pause(message);
+	}
 }
 
 static void
@@ -408,6 +417,94 @@ test_a_changed_session_is_discovered_again(void)
 	fake_stop();
 }
 
+/* Iterates until @flag, or fails after twenty seconds. */
+static void
+wait_until(gboolean (*flag)(gpointer), gpointer data)
+{
+	gboolean fired = FALSE;
+	GSource *watchdog = g_timeout_source_new_seconds(20);
+
+	g_source_set_callback(watchdog, on_watchdog, &fired, NULL);
+	g_source_attach(watchdog, NULL);
+	while (!flag(data) && !fired)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+	g_assert_false(fired);
+}
+
+static gboolean
+an_answer_is_held(gpointer data)
+{
+	(void)data;
+	return fake.held != NULL;
+}
+
+static gboolean
+poll_is_done(gpointer data)
+{
+	return ((PollWait *)data)->done;
+}
+
+/*
+ * A call still on its way when the session is discovered again finishes
+ * with what it started with (#1002).  Discovery cleared the mailboxes
+ * first and learned them last, and a poll that landed in between compared
+ * against nothing: its mail was not in the inbox, and was lost.
+ */
+static void
+test_a_poll_survives_a_rediscovery(void)
+{
+	g_autoptr(ClawtInboxJmap) backend = NULL;
+	SoupServerMessage *mail;
+	PollWait first;
+	PollWait second;
+
+	fake_start(500);
+	fake.created = 3;
+	backend = fake_backend();
+	poll_once(backend, "s0", &first);
+	g_assert_no_error(first.error);
+	poll_wait_clear(&first);
+
+	/* the session has moved on, and this poll's mail is on its way */
+	g_free(fake.response_state);
+	fake.response_state = g_strdup("S2");
+	g_free(fake.session_state);
+	fake.session_state = g_strdup("S2");
+	fake.hold = "Email/get";
+	memset(&first, 0, sizeof first);
+	clawt_inbox_backend_poll_async(CLAWT_INBOX_BACKEND(backend), "s1", NULL,
+	                               on_polled, &first);
+	wait_until(an_answer_is_held, NULL);
+	mail = g_steal_pointer(&fake.held);
+
+	/* another call discovers it, as far as asking for the mailboxes */
+	fake.hold = "Mailbox/get";
+	memset(&second, 0, sizeof second);
+	clawt_inbox_backend_poll_async(CLAWT_INBOX_BACKEND(backend), "s1", NULL,
+	                               on_polled, &second);
+	wait_until(an_answer_is_held, NULL);
+	g_assert_cmpuint(fake.sessions, ==, 2);
+
+	soup_server_message_unpause(mail);
+	g_object_unref(mail);
+	wait_until(poll_is_done, &first);
+	g_assert_no_error(first.error);
+	g_assert_cmpuint(first.arrivals->len, ==, 3);
+
+	soup_server_message_unpause(fake.held);
+	g_clear_object(&fake.held);
+	wait_until(poll_is_done, &second);
+	g_assert_no_error(second.error);
+	g_assert_cmpuint(second.arrivals->len, ==, 3);
+
+	poll_wait_clear(&first);
+	poll_wait_clear(&second);
+	g_clear_object(&backend);
+	fake_stop();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -417,6 +514,9 @@ main(int argc, char *argv[])
 	                test_email_get_is_batched_to_the_session_limit);
 	g_test_add_func("/inbox-jmap/changed-session-rediscovered",
 	                test_a_changed_session_is_discovered_again);
+
+	g_test_add_func("/inbox-jmap/poll-survives-rediscovery",
+	                test_a_poll_survives_a_rediscovery);
 
 	return g_test_run();
 }
