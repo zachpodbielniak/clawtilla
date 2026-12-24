@@ -581,6 +581,14 @@ rule_change_free(gpointer data)
     g_free(change);
 }
 
+/* The change is on the daemon's disk, or refused: another may begin. */
+static void
+rules_settled(gpointer data)
+{
+    (void)data;
+    fed.changing--;
+}
+
 /* The rules' strings out of a federation.rules reply, or NULL when it has none. */
 static JsonArray *
 rules_in(JsonNode *reply)
@@ -637,8 +645,10 @@ on_rules_to_change(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpoin
         return;
     }
 
+    fed.changing++;
     clawt_lrg_request(app, "federation.rules", json_builder_get_root(b), CLAWT_LRG_REQUEST_NONE,
-                      on_rules_saved, GINT_TO_POINTER(change->added != NULL), NULL);
+                      on_rules_saved, GINT_TO_POINTER(change->added != NULL),
+                      rules_settled);
 }
 
 /* Takes @drop out of the rules or puts @added in; the daemon checks each. */

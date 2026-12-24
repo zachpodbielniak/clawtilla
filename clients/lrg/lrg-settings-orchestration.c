@@ -359,6 +359,10 @@ build(
 
 	(void)app;
 
+	/* entries of the page built for another window went with it */
+	if (orchestration.chains != NULL)
+		g_hash_table_remove_all(orchestration.chains);
+
 	clawt_lrg_take(box, clawt_lrg_paragraph(
 		"When one agent answers another with only an acknowledgement -- "
 		"\"thanks, noted\" -- waking the agent that asked costs it a whole "

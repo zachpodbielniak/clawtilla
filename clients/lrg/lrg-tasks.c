@@ -1789,6 +1789,8 @@ build(ClawtLrgApp *app)
     LrgWidget *host;
 
     tasks.app = app;
+    tasks.incidents_enabled = NULL;
+    tasks.incidents_to = NULL;
     host = clawt_lrg_board_install(app, clawt_lrg_page_body(page));
     tasks.since = clawt_lrg_paragraph("", "muted");
     lrg_widget_set_visible(tasks.since, FALSE);

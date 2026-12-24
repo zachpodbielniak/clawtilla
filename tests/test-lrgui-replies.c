@@ -979,6 +979,52 @@ test_a_project_is_created_once(void)
     g_assert_nonnull(find_in(front(), holds_text, "books"));
 }
 
+/* Add pressed again before the first one is answered. */
+static void
+test_a_rule_is_added_once(void)
+{
+    guint writes = 0;
+    guint i;
+
+    set_up();
+    answers("federation.status", "{\"enabled\":true,\"fleets\":[]}");
+    answers("federation.rules", "{\"rules\":[]}");
+    open_settings("federation");
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(front(), is_input,
+                               "SELECTOR: field=value; field=value")),
+        "*: reach=none");
+    g_ptr_array_set_size(daemon_.asked, 0);
+    press(front(), "Add rule");
+
+    while (rules_written() == NULL)
+        g_main_context_iteration(NULL, TRUE);
+
+    press(front(), "Add rule");
+    settle();
+
+    for (i = 0; i < daemon_.asked->len; i++) {
+        Asked *asked = g_ptr_array_index(daemon_.asked, i);
+
+        if (asked->payload != NULL &&
+            json_object_has_member(json_node_get_object(asked->payload),
+                                   "rules"))
+            writes++;
+    }
+
+    g_assert_cmpuint(writes, ==, 1);
+
+    /* and the page is not left refusing the next one */
+    g_ptr_array_set_size(daemon_.asked, 0);
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(front(), is_input,
+                               "SELECTOR: field=value; field=value")),
+        "*: reach=listed");
+    press(front(), "Add rule");
+    settle();
+    g_assert_nonnull(rules_written());
+}
+
 /*
  * The refusal to write over a broken file says to correct it and try
  * again.  Trying again must not write the list the page read while the
@@ -1657,6 +1703,8 @@ main(int argc, char *argv[])
                     test_an_unsaved_threshold_survives_an_event);
     g_test_add_func("/lrgui/replies/a-rule-is-added-to-the-rules-there-are",
                     test_a_rule_is_added_to_the_rules_there_are);
+    g_test_add_func("/lrgui/replies/a-rule-is-added-once",
+                    test_a_rule_is_added_once);
     g_test_add_func("/lrgui/replies/a-project-is-created-once",
                     test_a_project_is_created_once);
     g_test_add_func("/lrgui/replies/a-corrected-connections-file-is-kept",

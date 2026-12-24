@@ -769,6 +769,10 @@ build(ClawtLrgApp *app)
     LrgWidget *page = clawt_lrg_page_new(
         "Decisions", "Choices agents are waiting on you for");
 
+    /* a second window in one process: the first one's boxes went with it */
+    if (decisions.boxes != NULL)
+        g_hash_table_remove_all(decisions.boxes);
+
     decisions.app = app;
     decisions.list = clawt_lrg_vbox(12.0f);
     lrg_widget_set_halign(decisions.list, LRG_ALIGN_CENTER);
