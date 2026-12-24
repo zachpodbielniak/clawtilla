@@ -1129,6 +1129,117 @@ test_a_failed_rebuild_keeps_the_running_account(
 	teardown(&fixture);
 }
 
+#define MAIL_ROUTINES \
+	"    wake: delayed\n    wake_delay_minutes: 60\n" \
+	"routines:\n" \
+	"  - id: looks\n    agent: alpha\n    instructions: go\n" \
+	"    kind: conditional\n    every: 1h\n" \
+	"    when:\n      all:\n        - kind: inbox\n          from: ann@x.test\n" \
+	"        - kind: mailbox\n          depth: 99\n" \
+	"  - id: wakes\n    agent: alpha\n    instructions: go\n" \
+	"    kind: conditional\n    every: 1h\n" \
+	"    when:\n      kind: inbox\n      from: ann@x.test\n"
+
+static ClawtInboxState
+mail_state(
+	Fixture     *fixture,
+	const gchar *id
+){
+	ClawtInboxState state = CLAWT_INBOX_STATE_RECORDED;
+
+	g_assert_true(clawt_inbox_store_get_state(fixture->daemon->inbox_store,
+	                                          "alpha", "mail", id, &state));
+	return state;
+}
+
+/*
+ * An `inbox` leaf leaves the mail its own wake until a check has woken
+ * the agent for it.  It was claimed when it was read, so routine.test,
+ * a false leaf beside it or a cooldown lost the wake and told nobody
+ * (#1001).
+ */
+static void
+test_mail_is_claimed_by_the_wake(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) when = NULL;
+	g_autoptr(JsonNode) tested = NULL;
+	g_autoptr(JsonNode) looked = NULL;
+	g_autoptr(JsonNode) woke = NULL;
+	gint64 deadline;
+
+	setup(&fixture, MAIL_ROUTINES);
+	pass(&fixture);
+	g_usleep(2000);
+	fake_add("n1", "Ann <ann@x.test>", "Lunch on Friday?", "Are you free?");
+	pass(&fixture);
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	/* the checks are made here, on the thread that has the loop */
+	g_assert_true(g_main_context_acquire(fixture.context));
+
+	when = json_from_string(
+		"{\"kind\": \"inbox\", \"from\": \"ann@x.test\"}", &error);
+	tested = clawt_routine_runner_test(fixture.daemon->routines, NULL, when,
+	                                   "alpha", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(tested), "result"), ==, "true");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	looked = clawt_routine_runner_check_now(fixture.daemon->routines, "looks",
+	                                        &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(looked), "result"), ==, "false");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+
+	woke = clawt_routine_runner_check_now(fixture.daemon->routines, "wakes",
+	                                      &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(woke), "result"), ==, "true");
+	g_assert_cmpint(mail_state(&fixture, "n1"), ==,
+	                CLAWT_INBOX_STATE_CLAIMED);
+
+	g_main_context_release(fixture.context);
+
+	/* and a wait that ends on mail is that mail's wake */
+	g_usleep(2000);
+	fake_add("n2", "Bob <bob@x.test>", "The report", "Attached.");
+	pass(&fixture);
+	g_assert_cmpint(mail_state(&fixture, "n2"), ==,
+	                CLAWT_INBOX_STATE_SCHEDULED);
+	{
+		g_autoptr(JsonNode) request = tools_call(
+			"clawtilla_wait_until",
+			"{\"label\": \"mail\", \"kind\": \"condition\", "
+			"\"when\": {\"kind\": \"inbox\", \"from\": \"bob@x.test\"}}");
+		g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+			fixture.daemon->mcp_tools, "alpha", NULL, request);
+
+		g_assert_false(json_object_get_boolean_member_with_default(
+			json_object_get_object_member(json_node_get_object(response),
+			                              "result"), "isError", FALSE));
+	}
+	/* the next look, without waiting its minute */
+	clawt_wait_manager_tick(fixture.daemon->waits,
+	                        g_get_real_time() + 2 * G_TIME_SPAN_MINUTE);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (mail_state(&fixture, "n2") == CLAWT_INBOX_STATE_SCHEDULED &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_cmpint(mail_state(&fixture, "n2"), ==,
+	                CLAWT_INBOX_STATE_CLAIMED);
+
+	teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -1143,6 +1254,8 @@ main(
 	                test_a_command_credential_does_not_hold_the_loop);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
+	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
+	                test_mail_is_claimed_by_the_wake);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);
 	g_test_add_func("/inbox-agentmail/tools", test_tools);
 	g_test_add_func("/inbox-agentmail/delayed-wake", test_delayed_wake);

@@ -12429,6 +12429,8 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
             self->routines, clawt_daemon_condition_incident, self);
         clawt_routine_runner_set_disable_func(
             self->routines, clawt_daemon_condition_disable, self);
+        clawt_routine_runner_set_fired_func(
+            self->routines, clawt_daemon_condition_fired, self);
 
         /*
          * Before the tick starts, so a routine whose time passed while

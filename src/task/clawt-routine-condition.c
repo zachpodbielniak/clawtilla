@@ -584,6 +584,11 @@ apply_check(ClawtRoutineRunner *self, ClawtRoutine *routine, JsonNode *eval,
 			fires++;
 			json_object_set_int_member(state, "last_fire_us", now_us);
 
+			if (self->fired_func != NULL)
+				self->fired_func(self, id,
+				                 clawt_routine_get_string(routine, "agent"),
+				                 eval, self->fired_data);
+
 			if (once) {
 				json_object_set_boolean_member(state, "once_fired", TRUE);
 
@@ -1377,4 +1382,15 @@ clawt_routine_runner_set_disable_func(ClawtRoutineRunner *self,
 
 	self->disable_func = func;
 	self->disable_data = user_data;
+}
+
+void
+clawt_routine_runner_set_fired_func(ClawtRoutineRunner *self,
+                                    ClawtRoutineFiredFunc func,
+                                    gpointer user_data)
+{
+	g_return_if_fail(CLAWT_IS_ROUTINE_RUNNER(self));
+
+	self->fired_func = func;
+	self->fired_data = user_data;
 }

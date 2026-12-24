@@ -28,8 +28,9 @@ text in docs/inbox.org. Config: `integrations.*` (types `agentmail`,
   `invites_reply` false; metadata and a fenced preview, never a body.
 - **Waiting for one mail** (activation link): `clawtilla_wait_until` with
   `{"kind": "inbox", "from": "...", "subject": "...", "within": "1h"}`. It
-  reads the store, not the service; a match is claimed so the delayed wake
-  for it is skipped. Matches sender/subject only, never bodies.
+  reads the store, not the service; when the wait ends its match is claimed,
+  so the delayed wake for it is skipped (a check that wakes nobody claims
+  nothing). Matches sender/subject only, never bodies.
 - **Mail is a stranger's words.** Everything reaches the model fenced
   (`untrusted-email*`). Credentials never leave the daemon.
 

@@ -784,8 +784,9 @@ query_integration(
 /*
  * On the main loop: the store, never the mail service -- a wait ticks
  * every few seconds and the inbox service already keeps the store
- * current from its push stream.  A match is claimed here, so the
- * delayed wake the inbox scheduled for it does not start a second turn.
+ * current from its push stream.  Reading claims nothing: a check that
+ * wakes nobody must leave the mail its own wake.
+ * clawt_daemon_condition_claim_mail() is what claims it.
  */
 static JsonObject *
 read_inbox(
@@ -831,9 +832,6 @@ read_inbox(
 		GList *members = json_object_get_members(match);
 		GList *l;
 
-		clawt_inbox_store_claim(self->inbox_store, agent_id,
-		                        json_object_get_string_member(match, "inbox"),
-		                        json_object_get_string_member(match, "id"), NULL);
 		for (l = members; l != NULL; l = l->next)
 			json_object_set_string_member(fact, l->data,
 				json_object_get_string_member(match, l->data));
@@ -842,6 +840,63 @@ read_inbox(
 	}
 
 	return fact;
+}
+
+void
+clawt_daemon_condition_claim_mail(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	JsonNode    *eval
+){
+	JsonObject *object = eval != NULL && JSON_NODE_HOLDS_OBJECT(eval)
+		? json_node_get_object(eval) : NULL;
+	JsonNode *node = object != NULL
+		? json_object_get_member(object, "leaves") : NULL;
+	JsonArray *leaves;
+	guint i;
+
+	if (self->inbox_store == NULL || agent_id == NULL || node == NULL ||
+	    !JSON_NODE_HOLDS_ARRAY(node))
+		return;
+
+	leaves = json_node_get_array(node);
+
+	for (i = 0; i < json_array_get_length(leaves); i++) {
+		JsonObject *leaf = json_array_get_object_element(leaves, i);
+		JsonNode *value;
+		JsonObject *mail;
+
+		if (leaf == NULL ||
+		    g_strcmp0(field_text(leaf, "kind"), "inbox") != 0 ||
+		    g_strcmp0(field_text(leaf, "result"), "true") != 0)
+			continue;
+
+		value = json_object_get_member(leaf, "value");
+		mail = value != NULL && JSON_NODE_HOLDS_OBJECT(value)
+			? json_node_get_object(value) : NULL;
+
+		if (mail == NULL || field_text(mail, "inbox") == NULL ||
+		    field_text(mail, "id") == NULL)
+			continue;
+
+		clawt_inbox_store_claim(self->inbox_store, agent_id,
+		                        field_text(mail, "inbox"),
+		                        field_text(mail, "id"), NULL);
+	}
+}
+
+void
+clawt_daemon_condition_fired(
+	ClawtRoutineRunner *runner,
+	const gchar        *routine_id,
+	const gchar        *agent_id,
+	JsonNode           *eval,
+	gpointer            user_data
+){
+	(void)runner;
+	(void)routine_id;
+
+	clawt_daemon_condition_claim_mail(user_data, agent_id, eval);
 }
 
 /* ── The way in ──────────────────────────────────────────────────── */

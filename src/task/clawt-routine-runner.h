@@ -613,6 +613,41 @@ void clawt_routine_runner_set_disable_func(ClawtRoutineRunner      *self,
                                            gpointer                 user_data);
 
 /**
+ * ClawtRoutineFiredFunc:
+ * @self: the #ClawtRoutineRunner
+ * @routine_id: which routine
+ * @agent_id: (nullable): the agent it woke
+ * @eval: (transfer none): the check that woke it, leaves and all
+ * @user_data: data given to clawt_routine_runner_set_fired_func()
+ *
+ * A conditional routine's check has woken its agent.
+ *
+ * Since: 0.102.0
+ */
+typedef void (*ClawtRoutineFiredFunc)(ClawtRoutineRunner *self,
+                                      const gchar        *routine_id,
+                                      const gchar        *agent_id,
+                                      JsonNode           *eval,
+                                      gpointer            user_data);
+
+/**
+ * clawt_routine_runner_set_fired_func:
+ * @self: a #ClawtRoutineRunner
+ * @func: (nullable) (scope forever): told of each wake
+ * @user_data: data for @func
+ *
+ * Called after a true check has started a run, and never for one that
+ * was suppressed, that failed to start, or that clawt_routine_runner_test()
+ * made: what a check only looked at is not dealt with until somebody
+ * has been told.
+ *
+ * Since: 0.102.0
+ */
+void clawt_routine_runner_set_fired_func(ClawtRoutineRunner    *self,
+                                         ClawtRoutineFiredFunc  func,
+                                         gpointer               user_data);
+
+/**
  * clawt_routine_runner_check_now:
  * @self: a #ClawtRoutineRunner
  * @routine_id: which routine

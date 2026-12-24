@@ -54,6 +54,8 @@ struct _ClawtRoutineRunner {
 	gpointer                    incident_data;
 	ClawtRoutineDisableFunc     disable_func;
 	gpointer                    disable_data;
+	ClawtRoutineFiredFunc       fired_func;
+	gpointer                    fired_data;
 	GHashTable                 *cond_state; /* id -> JsonObject */
 	GHashTable                 *cond_log;   /* id -> GPtrArray of JsonObject */
 	GHashTable                 *in_flight;  /* id set */

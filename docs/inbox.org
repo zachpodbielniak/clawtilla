@@ -81,7 +81,7 @@ The activation-mail case is better as a wait than a loop of checks:
 {"kind": "inbox", "from": "noreply@service.example", "subject": "confirm", "within": "1h"}
 #+end_src
 
-with ~clawtilla_wait_until~.  The =inbox= condition holds once a message the agent received matches -- =from= and/or =subject=, text each contains, case-insensitive; optionally one =inbox= by label; received in the last =within= (default =1h=, so mail that beat the wait being set still counts).  It reads the store, never the mail service, so a wait ticking every few seconds costs nothing.  The match is *claimed*: the delayed wake the inbox scheduled for it is skipped, so the wait's own notice is the only turn.  The notice carries the message's id; reading it is still the agent's call.
+with ~clawtilla_wait_until~.  The =inbox= condition holds once a message the agent received matches -- =from= and/or =subject=, text each contains, case-insensitive; optionally one =inbox= by label; received in the last =within= (default =1h=, so mail that beat the wait being set still counts).  It reads the store, never the mail service, so a wait ticking every few seconds costs nothing.  When the wait ends, or a conditional routine wakes the agent, the match is *claimed*: the delayed wake the inbox scheduled for it is skipped, so that notice is the only turn.  A check that wakes nobody -- ~routine.test~, a false leaf beside it, a cooldown -- claims nothing, and the mail keeps its own wake.  The notice carries the message's id; reading it is still the agent's call.
 
 Bodies are not matched: the store keeps the sender and the subject, never a message's text.
 

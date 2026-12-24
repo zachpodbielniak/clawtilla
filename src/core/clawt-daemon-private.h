@@ -4609,6 +4609,24 @@ void clawt_daemon_condition_disable(ClawtRoutineRunner *runner,
                                     const gchar        *routine_id,
                                     gpointer            user_data);
 
+void clawt_daemon_condition_fired(ClawtRoutineRunner *runner,
+                                  const gchar        *routine_id,
+                                  const gchar        *agent_id,
+                                  JsonNode           *eval,
+                                  gpointer            user_data);
+
+/*
+ * Claims the mail @eval's `inbox` leaves matched, so the delayed wake
+ * the inbox scheduled for it does not start a second turn.  Called only
+ * once a check has woken the agent: claimed when it was read, a match
+ * under a false sibling, a cooldown or routine.test told nobody and lost
+ * the message its own wake too.
+ */
+void clawt_daemon_condition_claim_mail(ClawtDaemon *self,
+                                       const gchar *agent_id,
+                                       JsonNode    *eval);
+
+
 /*
  * daemon-condition-services.c: the facts behind the crispy, venture,
  * usage, integration and connector leaves.  %TRUE when @fact is one of
