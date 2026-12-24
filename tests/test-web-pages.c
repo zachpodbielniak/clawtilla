@@ -594,6 +594,117 @@ test_a_cross_site_post_is_refused(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A write from an origin that names nobody is refused wherever it is
+ * sent, before the daemon hears of it; the same write from our own page
+ * and from a client that is no browser goes through.
+ */
+static void
+test_an_unnamed_origin_writes_nothing(void)
+{
+	Fixture fixture = { 0 };
+	static const struct {
+		const gchar *path;
+		const gchar *form;
+		const gchar *kind;
+	} writes[] = {
+		{ "/new-room", "id=war&name=War", "room.create" },
+		{ "/a/beta/start", "", "agent.start" },
+		{ "/a/beta/exec", "command=id", "computer.exec" },
+		{ "/settings/connectors/forge/authorize", "", "connector.begin" },
+		{ "/tasks/t1/cancel", "", "task.cancel" },
+	};
+	static const gchar *const unnamed[] = {
+		"Origin: null\r\n",
+		"Origin: null\r\nSec-Fetch-Site: none\r\n",
+		"Origin: null\r\nSec-Fetch-Site: cross-site\r\n",
+		"Origin: null\r\nReferer: http://127.0.0.1:8790/a/beta/chat\r\n",
+		"Origin: null\r\nHX-Request: true\r\n",
+	};
+	g_autofree gchar *htmx = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *curl = NULL;
+	g_autoptr(JsonNode) now = NULL;
+	guint i;
+	guint k;
+
+	fixture_setup(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(writes); i++) {
+		g_autoptr(JsonNode) sent = NULL;
+
+		for (k = 0; k < G_N_ELEMENTS(unnamed); k++) {
+			g_autofree gchar *reply =
+				fetch(&fixture, "POST", writes[i].path,
+				      "127.0.0.1:8790", unnamed[k], writes[i].form);
+
+			if (!status_is(reply, 403))
+				g_error("%s took a write with %s", writes[i].path,
+				        unnamed[k]);
+		}
+
+		sent = asked(fixture.daemon, writes[i].kind);
+		g_assert_null(sent);
+	}
+
+	/* htmx in our page, on plain http: an Origin and no Sec-Fetch-Site */
+	htmx = fetch(&fixture, "POST", "/new-room", "127.0.0.1:8790",
+	             "Origin: http://127.0.0.1:8790\r\nHX-Request: true\r\n",
+	             a_room);
+	g_assert_false(status_is(htmx, 403));
+	form = post(&fixture, "/new-room", a_room);
+	g_assert_false(status_is(form, 403));
+	curl = fetch(&fixture, "POST", "/new-room", "127.0.0.1:8790", NULL,
+	             a_room);
+	g_assert_false(status_is(curl, 403));
+	now = asked(fixture.daemon, "room.create");
+	g_assert_nonnull(now);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What keeps the rule above from refusing our own forms: a page that
+ * sent no referrer would have its browser send "Origin: null" with them.
+ */
+static void
+test_our_pages_say_whose_they_are(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *policy = NULL;
+
+	fixture_setup(&fixture);
+	reply = get(&fixture, "/a/beta/chat");
+	policy = header(reply, "Referrer-Policy");
+	g_assert_cmpstr(policy, ==, "same-origin");
+	g_assert_null(strstr(reply, "no-referrer"));
+	fixture_teardown(&fixture);
+}
+
+/* Starting a sign-in is a write, so following a link never starts one. */
+static void
+test_a_link_starts_no_sign_in(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *followed = NULL;
+	g_autofree gchar *pressed = NULL;
+	g_autoptr(JsonNode) before = NULL;
+	g_autoptr(JsonNode) after = NULL;
+
+	fixture_setup(&fixture);
+	followed = get(&fixture, "/settings/connectors/forge/authorize");
+	g_assert_false(status_is(followed, 200));
+	before = asked(fixture.daemon, "connector.begin");
+	g_assert_null(before);
+
+	pressed = post(&fixture, "/settings/connectors/forge/authorize", "");
+	g_assert_true(status_is(pressed, 200));
+	after = asked(fixture.daemon, "connector.begin");
+	g_assert_nonnull(after);
+	fixture_teardown(&fixture);
+}
+
 /* Nobody else's page may draw one of ours inside it. */
 static void
 test_no_page_can_be_framed(void)
@@ -1502,6 +1613,12 @@ main(int argc, char *argv[])
 	                test_a_foreign_name_reaches_nothing);
 	g_test_add_func("/web-pages/gate/cross-site",
 	                test_a_cross_site_post_is_refused);
+	g_test_add_func("/web-pages/gate/unnamed-origin",
+	                test_an_unnamed_origin_writes_nothing);
+	g_test_add_func("/web-pages/gate/referrer-policy",
+	                test_our_pages_say_whose_they_are);
+	g_test_add_func("/web-pages/gate/sign-in-is-a-write",
+	                test_a_link_starts_no_sign_in);
 	g_test_add_func("/web-pages/gate/not-framed",
 	                test_no_page_can_be_framed);
 	g_test_add_func("/web-pages/integration/empty-number",

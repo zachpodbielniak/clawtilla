@@ -57,6 +57,23 @@ authority_of(const gchar *value, gboolean is_url)
     }
 }
 
+/*
+ * Whether @source, an `Origin` or a `Referer` the request did carry, is a
+ * page of ours.
+ *
+ * One that names no host is not.  "null" is what a browser sends for a
+ * page whose origin it will not say -- a sandboxed frame, a document that
+ * asked for no referrer -- and that is an answer, not a missing header.
+ * Only something that is no browser sends nothing at all.
+ */
+static gboolean
+source_is_ours(const gchar *source, const gchar *mine)
+{
+    g_autofree gchar *theirs = authority_of(source, TRUE);
+
+    return theirs != NULL && g_strcmp0(mine, theirs) == 0;
+}
+
 gboolean
 clawt_web_write_is_cross_site(HtmxMethod   method,
                               const gchar *sec_fetch_site,
@@ -65,7 +82,6 @@ clawt_web_write_is_cross_site(HtmxMethod   method,
                               const gchar *host)
 {
     g_autofree gchar *mine = NULL;
-    g_autofree gchar *theirs = NULL;
 
     /*
      * A read changes nothing, and refusing one would break every link
@@ -75,13 +91,18 @@ clawt_web_write_is_cross_site(HtmxMethod   method,
         return FALSE;
 
     /*
-     * The browser's own answer, when it gives one.  "none" is a request
-     * the person started themselves -- a typed address or a bookmark --
-     * which no page can cause.
+     * The browser's own answer, when it gives one, which it does only
+     * for https and loopback: a page on the tailnet address over plain
+     * http is judged by the two headers below.  "none" is a request the
+     * person started themselves.  They can start one again that a page
+     * started first, so it is still asked where it came from.
      */
-    if (sec_fetch_site != NULL && *sec_fetch_site != '\0')
-        return g_ascii_strcasecmp(sec_fetch_site, "same-origin") != 0 &&
-               g_ascii_strcasecmp(sec_fetch_site, "none") != 0;
+    if (sec_fetch_site != NULL && *sec_fetch_site != '\0') {
+        if (g_ascii_strcasecmp(sec_fetch_site, "same-origin") == 0)
+            return FALSE;
+        if (g_ascii_strcasecmp(sec_fetch_site, "none") != 0)
+            return TRUE;
+    }
 
     mine = authority_of(host, FALSE);
 
@@ -96,17 +117,18 @@ clawt_web_write_is_cross_site(HtmxMethod   method,
     /*
      * Origin is sent on every cross-origin write, including the form
      * post that has no preflight; Referer is the fallback for the older
-     * browser that sends neither of the other two.
+     * browser that sends neither of the other two.  A header that is
+     * there decides, whether or not it can be read: falling through to
+     * the next one, or to "not a browser", is how an unreadable answer
+     * becomes a yes.
      */
-    theirs = authority_of(origin, TRUE);
+    if (origin != NULL)
+        return !source_is_ours(origin, mine);
 
-    if (theirs == NULL)
-        theirs = authority_of(referer, TRUE);
+    if (referer != NULL)
+        return !source_is_ours(referer, mine);
 
-    if (theirs == NULL)
-        return FALSE;
-
-    return g_strcmp0(mine, theirs) != 0;
+    return FALSE;
 }
 
 /* ── Whose name a request was sent to ────────────────────────────── */
@@ -230,6 +252,15 @@ guard_request(HtmxContext *context, HtmxMiddlewareNext next,
     soup_message_headers_replace(answer, "X-Frame-Options", "DENY");
     soup_message_headers_replace(answer, "Content-Security-Policy",
                                  "frame-ancestors 'none'");
+
+    /*
+     * Our own pages must say where they are when they post back here: a
+     * page that sends no referrer posts with `Origin: null`, which the
+     * rule below refuses.  Said rather than left to the browser's
+     * default, which the person can change.  Nobody else is told which
+     * agent or room a link was followed from.
+     */
+    soup_message_headers_replace(answer, "Referrer-Policy", "same-origin");
 
     /* Reads as well as writes: a page that can read this one has it all. */
     if (!clawt_web_host_is_ours(host, guard->machine,

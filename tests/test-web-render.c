@@ -1876,6 +1876,49 @@ test_the_origin_is_compared_with_the_host(void)
 }
 
 /*
+ * An origin that names no site is not ours: an opaque one is what a page
+ * that wants to stay unnamed sends.  It is judged before the Referer, and
+ * whatever the browser says about where the request came from.
+ */
+static void
+test_an_origin_that_names_nobody_is_refused(void)
+{
+    static const gchar *const origins[] = {
+        "null", "", "about:blank", "file://", "127.0.0.1:8790",
+        "http://", "not an origin"
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(origins); i++) {
+        if (!clawt_web_write_is_cross_site(HTMX_METHOD_POST, NULL,
+                                           origins[i], NULL,
+                                           "127.0.0.1:8790") ||
+            !clawt_web_write_is_cross_site(HTMX_METHOD_POST, "none",
+                                           origins[i], NULL,
+                                           "127.0.0.1:8790") ||
+            !clawt_web_write_is_cross_site(HTMX_METHOD_DELETE, NULL,
+                                           origins[i],
+                                           "http://127.0.0.1:8790/a/x",
+                                           "127.0.0.1:8790"))
+            g_error("a write from the origin '%s' was let in", origins[i]);
+    }
+
+    /* "none" is a claim about the person, not about the page named here */
+    g_assert_true(clawt_web_write_is_cross_site(
+        HTMX_METHOD_POST, "none", "https://evil.example", NULL,
+        "127.0.0.1:8790"));
+
+    /* the same of a Referer, when it is all there is */
+    g_assert_true(clawt_web_write_is_cross_site(
+        HTMX_METHOD_POST, NULL, NULL, "about:blank", "127.0.0.1:8790"));
+
+    /* and our own page, whose browser said so, is let in as before */
+    g_assert_false(clawt_web_write_is_cross_site(
+        HTMX_METHOD_POST, "same-origin", "http://127.0.0.1:8790", NULL,
+        "127.0.0.1:8790"));
+}
+
+/*
  * A read is never refused, and neither is a client that is not a
  * browser.  Every link anybody has sent anybody else is a GET, and curl
  * cannot be talked into forging the three headers a browser attaches on
@@ -3698,6 +3741,8 @@ main(int argc, char *argv[])
                     test_a_cross_site_write_is_refused);
     g_test_add_func("/web/cross-site-origin",
                     test_the_origin_is_compared_with_the_host);
+    g_test_add_func("/web/guard/an-origin-that-names-nobody",
+                    test_an_origin_that_names_nobody_is_refused);
     g_test_add_func("/web/cross-site-reads",
                     test_reads_and_non_browsers_are_left_alone);
     g_test_add_func("/web/cross-site-no-host",

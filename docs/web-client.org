@@ -101,6 +101,24 @@ The port is not compared, since a proxy or a tunnel changes it. The flag repeats
 
 No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. The gate is ~clients/web/web-guard.c~, installed before every route.
 
+*** Which writes it takes
+:PROPERTIES:
+:CUSTOM_ID: writes
+:END:
+
+Anything that is not a GET changes something, so it is taken only from this client's own pages, or from a program that is no browser. The browser says which it is, and the first of these it sends decides:
+
+| The request carries | Taken when |
+|---+---|
+| ~Sec-Fetch-Site~ | it is =same-origin=; =none= goes on to the next rows, and anything else is refused |
+| ~Origin~ | it names the ~Host~ the request was sent to, port included. An opaque origin (=null=), an empty one and one that cannot be read name nobody, and are refused |
+| ~Referer~ | likewise |
+| none of them | always: that is curl, a script, or a monitor |
+
+Every answer carries ~Referrer-Policy: same-origin~, so a form or an htmx request from one of these pages always names its origin. A proxy that replaces that header with ~no-referrer~ makes the browser send =null=, and every button is then refused with a 403.
+
+A GET is never refused by this rule, so nothing that acts may be one: starting a connector's sign-in is a button and a POST. =tests/test-web-pages.c= sends each kind of request through the whole client.
+
 *** What it reports is what it bound
 
 The startup banner is built from the addresses the server is actually
@@ -191,13 +209,13 @@ The panel carries =hx-trigger="sse:spend delay:1500ms"=.  =web-app.c= sends the 
 
 *** Connectors
 
-=/settings/connectors= draws one card per ~connector.list~ entry, titled with its name and subtitled ~provider -- account~ (~clawt_connector_row_subtitle()~, the same text the other clients draw), so two accounts on one service are told apart on sight.  A card whose server refused the agent's last call has a *Server* row saying so; one whose discovery found an authorization server has a *Signs in at* row, and its primary button reads *Sign in at <host>* (~clawt_connector_sign_in_label()~) instead of *Authorize* -- both lead to =/settings/connectors/<name>/authorize=, which is ~connector.begin~.
+=/settings/connectors= draws one card per ~connector.list~ entry, titled with its name and subtitled ~provider -- account~ (~clawt_connector_row_subtitle()~, the same text the other clients draw), so two accounts on one service are told apart on sight.  A card whose server refused the agent's last call has a *Server* row saying so; one whose discovery found an authorization server has a *Signs in at* row, and its primary button reads *Sign in at <host>* (~clawt_connector_sign_in_label()~) instead of *Authorize* -- both post to =/settings/connectors/<name>/authorize=, which is ~connector.begin~.
 
 The first card is the integration broker: its name and state in =clawt_broker_state_label()='s word, what it is doing or why it was refused, its image, an *Open the dashboard* link (a new tab) while it runs, and Start, Stop and Restart posting to =/settings/connectors/broker/start=, =/stop= and =/restart= (~broker.start~, ~broker.stop~, ~broker.restart~) wherever each can do something.  Those three routes are registered before every =/settings/connectors/:connector= route, so "broker" is never read as a connector's name.  The broker's own connectors are cards below like any other.
 
 The add form opens on "Remote MCP server" (the catalogue sorts it first) and takes a *Server URL*, a *Name* (from the URL's host when empty, ~clawt_connector_name_for_url()~), an *Account label* the form says is required for a second account, and a client id.  An add with a URL asks ~connector.discover~ at once and says where it signs in, or that it publishes no sign-in.
 
-The authorize page reads the members ~connector.begin~ sends -- ~authorize_url~, else ~verification_uri_complete~ or ~verification_uri~ -- and names ~auth_server~ above the link.  It read a member called ~url~ before, which the daemon has never sent, so neither flow ever showed the page to open.
+The page that answers it reads the members ~connector.begin~ sends -- ~authorize_url~, else ~verification_uri_complete~ or ~verification_uri~ -- and names ~auth_server~ above the link.  It read a member called ~url~ before, which the daemon has never sent, so neither flow ever showed the page to open.
 
 *** Orchestration
 
