@@ -1338,6 +1338,7 @@ typedef struct {
     ClawtIpcPending        *pending;
     ClawtComputer          *computer;   /* reffed: the agent may stop */
     gchar                  *agent_id;
+    gchar                  *owner;      /* the machine, in machines_busy */
     ClawtComputerLifecycle  op;
     gboolean                removes;
 } LifecycleJob;
@@ -1462,6 +1463,8 @@ typedef void (*ClawtAgentPurgeDone)(gboolean      ok,
 /* What is being done to a machine while nothing else may be. */
 typedef enum {
     CLAWT_MACHINE_REBUILD,
+    CLAWT_MACHINE_START,      /* computer.start; an agent's own start is not */
+    CLAWT_MACHINE_RESTART,
     CLAWT_MACHINE_STOP,
     CLAWT_MACHINE_TEARDOWN
 } ClawtMachineWork;
@@ -1481,6 +1484,14 @@ gchar *clawt_daemon_machine_owner(ClawtDaemon *self, const gchar *agent_id);
 gboolean clawt_daemon_machine_check_free(ClawtDaemon *self,
                                          const gchar *agent_id,
                                          GError     **error);
+
+/*
+ * The same for a start of the agent, which may join a machine that
+ * computer.start is bringing up.
+ */
+gboolean clawt_daemon_machine_check_startable(ClawtDaemon *self,
+                                              const gchar *agent_id,
+                                              GError     **error);
 
 /* The machine is @work's from here to clawt_daemon_machine_release(). */
 void clawt_daemon_machine_take(ClawtDaemon *self, const gchar *owner,

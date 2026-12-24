@@ -7712,7 +7712,7 @@ start_agent_prepare(ClawtDaemon    *self,
         return FALSE;
 
     /* Nor on a machine being rebuilt or taken down. */
-    if (!clawt_daemon_machine_check_free(self, agent_id, error))
+    if (!clawt_daemon_machine_check_startable(self, agent_id, error))
         return FALSE;
 
     config = clawt_agent_get_config(agent);
@@ -9438,7 +9438,7 @@ clawt_daemon_start_agent_background(
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 	g_return_if_fail(agent_id != NULL);
 
-	if (!clawt_daemon_machine_check_free(self, agent_id, NULL)) {
+	if (!clawt_daemon_machine_check_startable(self, agent_id, NULL)) {
 		if (self->starts_waiting == NULL)
 			self->starts_waiting = g_hash_table_new_full(
 				g_str_hash, g_str_equal, g_free, NULL);
@@ -17377,6 +17377,7 @@ clawt_daemon_lifecycle_job_free(LifecycleJob *job)
     g_clear_object(&job->daemon);
     g_clear_object(&job->computer);
     g_free(job->agent_id);
+    g_free(job->owner);
     g_free(job);
 }
 
@@ -17409,6 +17410,8 @@ clawt_daemon_on_ipc_lifecycle_finished(GObject *source, GAsyncResult *result,
 
     ok = clawt_computer_lifecycle_finish(CLAWT_COMPUTER(source), result,
                                          &error);
+    clawt_daemon_machine_release(job->daemon, job->owner);
+    clawt_daemon_start_the_waiting(job->daemon);
 
     /*
      * Recorded whichever way it went, and beside the exec trail rather

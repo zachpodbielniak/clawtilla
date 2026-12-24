@@ -171,8 +171,8 @@ on_wake(gpointer user_data)
      * Its machine is still going down from the idle stop, or is being
      * rebuilt: this start is kept until that is over.
      */
-    if (!clawt_daemon_machine_check_free(wake->daemon, wake->agent_id,
-                                         NULL)) {
+    if (!clawt_daemon_machine_check_startable(wake->daemon, wake->agent_id,
+                                              NULL)) {
         clawt_daemon_start_agent_background(wake->daemon, wake->agent_id);
         return G_SOURCE_REMOVE;
     }

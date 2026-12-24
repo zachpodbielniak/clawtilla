@@ -672,6 +672,10 @@ machine_work_text(ClawtMachineWork work)
     switch (work) {
     case CLAWT_MACHINE_REBUILD:
         return "rebuilt";
+    case CLAWT_MACHINE_START:
+        return "started";
+    case CLAWT_MACHINE_RESTART:
+        return "restarted";
     case CLAWT_MACHINE_STOP:
         return "stopped";
     case CLAWT_MACHINE_TEARDOWN:
@@ -700,6 +704,22 @@ clawt_daemon_machine_check_free(ClawtDaemon *self, const gchar *agent_id,
 
     busy = machine_busy(self, agent_id);
     return busy == NULL || machine_refuse(agent_id, busy->work, error);
+}
+
+gboolean
+clawt_daemon_machine_check_startable(ClawtDaemon *self,
+                                     const gchar *agent_id, GError **error)
+{
+    MachineBusy *busy;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* Not with a stop next in line: it would take the agent's machine. */
+    busy = machine_busy(self, agent_id);
+    return busy == NULL ||
+           (busy->work == CLAWT_MACHINE_START &&
+            g_queue_is_empty(&busy->waiting)) ||
+           machine_refuse(agent_id, busy->work, error);
 }
 
 gboolean
@@ -1380,6 +1400,18 @@ clawt_daemon_handle_computer(
         job->computer = g_object_ref(computer);
         job->agent_id = g_strdup(agent_id);
         job->op = op;
+
+        /*
+         * The machine is this verb's until it is done: a rebuild begun
+         * meanwhile destroyed it under the start (VENTURE #1014).
+         */
+        job->owner = clawt_daemon_machine_owner(self, agent_id);
+        clawt_daemon_machine_take(self, job->owner,
+                                  op == CLAWT_COMPUTER_LIFECYCLE_START
+                                      ? CLAWT_MACHINE_START
+                                  : op == CLAWT_COMPUTER_LIFECYCLE_STOP
+                                      ? CLAWT_MACHINE_STOP
+                                      : CLAWT_MACHINE_RESTART);
         job->removes = clawt_daemon_computer_stop_removes(agent_config);
 
         clawt_computer_lifecycle_async(

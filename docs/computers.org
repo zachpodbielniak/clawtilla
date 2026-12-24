@@ -1450,6 +1450,8 @@ the agent.  A start the daemon makes by itself, such as a message waking an
 agent that was stopped for being idle, is kept and made when the rebuild is
 over.
 
+It is refused just as firmly while the machine is coming /up/ (VENTURE #1014): while the agent's own start is on its way, while another agent on the same shared machine is running "or on the way up on it", and while ~computer.start~ or ~computer.restart~ is still at work ("is being started").  Stop what is named, or ask again when it is up.  A ~computer.start~ keeps out only the other ~computer~ verbs: an agent may start on the machine meanwhile, and joins it.
+
 *** A machine going down
 
 Podman gives a container ten seconds and a guest is given thirty, so every stop the daemon makes on its loop runs on a worker: ~agent stop~ and ~agent restart~, an idle stop (=agents.runtime.idle_stop_hours=), a pod's ~stop_agent~ and ~restart_agent~, the stop inside an approved rebuild, and the last agent leaving a shared machine (VENTURE #1001, #1014).  All of them go through =clawt_daemon_computer_down_then()=, which uses =clawt_computer_lifecycle_async()=.  One thing at a time is done to a machine meanwhile:

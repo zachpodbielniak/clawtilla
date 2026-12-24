@@ -1509,6 +1509,50 @@ test_a_removal_waits_for_the_stop(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A rebuild is refused while somebody is bringing the machine up: another
+ * agent on a shared one, whose state says `stopped` until its launch and
+ * `starting` until it links, or `computer start` itself.
+ */
+static void
+test_no_rebuild_under_a_start(void)
+{
+    static const gchar *const rebuild = "{\"agent\":\"kudu\"}";
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Ask up;
+
+    fixture_setup(&fixture, SHARED_FLEET);
+    box = give_box(&fixture, "kudu", HELD_MS);
+    clawt_agent_set_computer(agent_of(&fixture, "oryx"), CLAWT_COMPUTER(box));
+
+    clawt_daemon_start_agent_background(fixture.daemon, "oryx");
+    g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, "oryx")), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+    ask_refused(&fixture, "computer.rebuild", rebuild,
+                "oryx is running or on the way up on it; stop oryx");
+    ask_refused(&fixture, "computer.stop", rebuild, "stop oryx");
+    wait_for_state(&fixture, "oryx", CLAWT_AGENT_STATE_STARTING);
+    ask_refused(&fixture, "computer.rebuild", rebuild, "stop oryx");
+    ask_ok(&fixture, "agent.stop", "{\"agent\":\"oryx\"}");
+
+    /* the machine alone, with no agent of it up or coming up */
+    ask_begin(&fixture, &up, "computer.start", rebuild);
+    ask_refused(&fixture, "computer.rebuild", rebuild, "is being started");
+    g_assert_false(up.done);
+
+    /* which an agent may join, as it always could */
+    clawt_daemon_start_agent_background(fixture.daemon, "kudu");
+    g_assert_true(clawt_daemon_start_pending(fixture.daemon, "kudu"));
+    ask_wait(&fixture, &up);
+    g_assert_no_error(up.error);
+    ask_clear(&up);
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+    g_assert_cmpint(g_atomic_int_get(&box->teardowns), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
 /* A daemon that stops waits for it, and starts nothing afterwards. */
 static void
 test_a_stopping_daemon_waits_for_the_machine(void)
@@ -1758,6 +1802,8 @@ main(int argc, char **argv)
                     test_a_rebuilds_stop_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/machine/removal-waits-for-the-stop",
                     test_a_removal_waits_for_the_stop);
+    g_test_add_func("/agent-lifecycle/machine/no-rebuild-under-a-start",
+                    test_no_rebuild_under_a_start);
     g_test_add_func("/agent-lifecycle/machine/a-stopping-daemon-waits",
                     test_a_stopping_daemon_waits_for_the_machine);
     g_test_add_func("/agent-lifecycle/reap/takes-its-container",
