@@ -361,7 +361,8 @@ gchar *clawt_room_manager_task_room_id(const gchar *task_id);
  * @assignee: who does it
  *
  * The room a task delegated with `thread: new` runs in, making it if it
- * is not there.
+ * is not there.  Its members are these two afterwards, whoever they were:
+ * a task handed on takes its room along.
  *
  * libreclaw keys a session on channel, room and sender, so a room of
  * its own is a session of its own: the work does not inherit whatever

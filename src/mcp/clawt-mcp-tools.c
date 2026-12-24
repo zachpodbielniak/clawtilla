@@ -11576,6 +11576,27 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
 }
 
 /*
+ * The room something @agent_id sends to @target -- a room or an agent --
+ * would land in, or NULL while there is none.
+ */
+static ClawtRoom *
+room_towards(ClawtMcpTools *self, const gchar *agent_id, const gchar *target)
+{
+    g_autofree gchar *direct = NULL;
+    ClawtRoom *room;
+
+    if (self->room_manager == NULL || target == NULL)
+        return NULL;
+
+    room = clawt_room_manager_get(self->room_manager, target);
+    if (room != NULL)
+        return room;
+
+    direct = clawt_room_manager_direct_id(agent_id, target);
+    return clawt_room_manager_get(self->room_manager, direct);
+}
+
+/*
  * Why a held delegation would be refused on the hop limit when it is
  * released, or %NULL when it would not.
  *
@@ -11593,26 +11614,11 @@ static gchar *
 held_hop_refusal(ClawtMcpTools *self, const gchar *agent_id,
                  const gchar *target, gint depth)
 {
-    g_autofree gchar *direct = NULL;
-    ClawtRoom *room = NULL;
     guint limit = 0;
 
-    if (self->room_manager != NULL && target != NULL) {
-        room = clawt_room_manager_get(self->room_manager, target);
-
-        if (room == NULL) {
-            direct = clawt_room_manager_direct_id(agent_id, target);
-            room = clawt_room_manager_get(self->room_manager, direct);
-        }
-    }
-
-    if (room != NULL)
-        limit = clawt_room_get_max_hops(room);
-
-    if (limit == 0 && self->guard != NULL)
-        limit = clawt_loop_guard_get_max_hops(self->guard);
-
-    if (limit == 0 || depth < (gint)limit)
+    if (!clawt_loop_guard_depth_refused(self->guard,
+                                        room_towards(self, agent_id, target),
+                                        depth, &limit))
         return NULL;
 
     return g_strdup_printf(
@@ -12480,6 +12486,20 @@ tool_handoff(ClawtMcpTools *self,
             clawt_task_is_best_of_group(task) ? "group" : "candidate");
     }
 
+    /*
+     * Its result is with that agent for a verdict, and nobody judges their
+     * own work: owning it, they could neither pass it nor send it back.
+     */
+    if (clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+        g_strcmp0(clawt_task_get_reviewer(task), target) == 0) {
+        *is_error = TRUE;
+        return g_strdup_printf(
+            "Task %s is finished and %s is reviewing the result, so it "
+            "cannot also be theirs to do. Nothing was changed. If they ask "
+            "for changes it can be handed on then.",
+            task_id, target);
+    }
+
     if (clawt_agent_manager_get(self->agents, target) == NULL) {
         *is_error = TRUE;
         return g_strdup_printf("There is no agent called '%s'. Use "
@@ -12513,11 +12533,21 @@ tool_handoff(ClawtMcpTools *self,
      * an allow list, a session that outlived the gate, or a plugin.  A
      * limit that is only enforced where it is convenient is not a limit.
      */
-    if (self->guard != NULL) {
-        guint limit = clawt_loop_guard_get_max_hops(self->guard);
+    {
+        const gchar *thread = clawt_task_get_thread_room(task);
+        guint limit = 0;
         gint depth = outbound_depth(self, agent_id, turn_room);
 
-        if (limit > 0 && depth > (gint)limit) {
+        /*
+         * By the same rule the delivery is judged by, so what is refused
+         * at the end of the turn is refused here, while this agent can
+         * still do the work (#1023).
+         */
+        if (clawt_loop_guard_depth_refused(
+                self->guard,
+                room_towards(self, agent_id, thread != NULL ? thread
+                                                            : target),
+                depth, &limit)) {
             *is_error = TRUE;
             return g_strdup_printf(
                 "This work is already %d hands from whoever asked for it, "

@@ -648,8 +648,32 @@ clawt_room_manager_get_task(ClawtRoomManager *self,
     room_id = clawt_room_manager_task_room_id(task_id);
     room = g_hash_table_lookup(self->rooms, room_id);
 
-    if (room != NULL)
+    if (room != NULL) {
+        g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func(g_free);
+        GPtrArray *members = clawt_room_get_members(room);
+        guint i;
+
+        /*
+         * Whoever has the task now, and nobody who had it before: a task
+         * handed on kept the room of the agent that gave it away, which
+         * then got the corrections and the retries (VENTURE #1023).  The
+         * old one leaves before the new one joins, so the room is never
+         * three, which would be a group.
+         */
+        for (i = 0; i < members->len; i++) {
+            const gchar *member = g_ptr_array_index(members, i);
+
+            if (g_strcmp0(member, delegator) != 0 &&
+                g_strcmp0(member, assignee) != 0)
+                g_ptr_array_add(gone, g_strdup(member));
+        }
+        for (i = 0; i < gone->len; i++)
+            clawt_room_remove_member(room, g_ptr_array_index(gone, i));
+
+        clawt_room_add_member(room, delegator);
+        clawt_room_add_member(room, assignee);
         return room;
+    }
 
     /*
      * Not get_owned_room(): that makes the *kind* a member and the

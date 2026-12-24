@@ -615,6 +615,18 @@ JsonNode *clawt_task_store_take_delivery(ClawtTaskStore *self,
                                          const gchar    *task_id);
 
 /**
+ * clawt_task_store_peek_delivery:
+ * @self: a #ClawtTaskStore
+ * @task_id: which task
+ *
+ * What is held for @task_id, which stays held.
+ *
+ * Returns: (transfer full) (nullable): a copy of the delivery, or %NULL
+ */
+JsonNode *clawt_task_store_peek_delivery(ClawtTaskStore *self,
+                                         const gchar    *task_id);
+
+/**
  * clawt_task_store_has_delivery:
  * @self: a #ClawtTaskStore
  * @task_id: a task

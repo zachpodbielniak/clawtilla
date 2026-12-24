@@ -327,6 +327,23 @@ clawt_loop_guard_set_task_budget(ClawtLoopGuard *self, gdouble budget_usd)
     self->task_budget_usd = budget_usd;
 }
 
+gboolean
+clawt_loop_guard_depth_refused(ClawtLoopGuard *self, ClawtRoom *room,
+                               gint depth, guint *out_limit)
+{
+    guint limit = (room != NULL) ? clawt_room_get_max_hops(room) : 0;
+
+    g_return_val_if_fail(self == NULL || CLAWT_IS_LOOP_GUARD(self), FALSE);
+
+    if (limit == 0 && self != NULL)
+        limit = self->max_hops;
+
+    if (out_limit != NULL)
+        *out_limit = limit;
+
+    return limit > 0 && depth >= (gint)limit;
+}
+
 static gboolean
 check_hops(ClawtLoopGuard *self, ClawtMessage *message, guint limit,
            GError **error)

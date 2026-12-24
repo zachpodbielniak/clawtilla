@@ -4366,6 +4366,26 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
     }
 
     /*
+     * The room of a task this agent has handed on, whose members are the
+     * task's delegator and its new owner now.  What the giver closes with
+     * is for the delegator, whom it still has a room with.
+     */
+    if (destination != NULL && g_str_has_prefix(destination, "task:")) {
+        ClawtRoom *left = clawt_room_manager_get(self->rooms, destination);
+        ClawtTask *moved = clawt_task_manager_get(self->tasks,
+                                                  destination +
+                                                      strlen("task:"));
+        const gchar *origin = moved != NULL ? clawt_task_get_origin(moved)
+                                            : NULL;
+
+        if (left != NULL && !clawt_room_has_member(left, agent_id) &&
+            origin != NULL &&
+            clawt_agent_manager_get(self->agents, origin) != NULL)
+            destination = clawt_room_get_id(
+                clawt_room_manager_get_direct(self->rooms, agent_id, origin));
+    }
+
+    /*
      * No turn on record either -- a reply across a daemon restart, or
      * an agent whose first frame is roomless.  The operator's room with
      * this agent is the one destination that always exists and is

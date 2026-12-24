@@ -6089,6 +6089,19 @@ void clawt_daemon_handoff_teardown(ClawtDaemon *self);
 void clawt_daemon_handoff_pump(ClawtDaemon *self);
 
 /*
+ * Where the notice that gives @task to @owner goes and who it is from:
+ * the task's own room, from its delegator, when it has one @owner is in;
+ * otherwise straight to @owner from @giver.  From clawtilla when that
+ * agent is gone.  The strings are the room's, the task's or the caller's.
+ */
+void clawt_daemon_task_notice_route(ClawtDaemon  *self,
+                                    ClawtTask    *task,
+                                    const gchar  *giver,
+                                    const gchar  *owner,
+                                    const gchar **out_target,
+                                    const gchar **out_sender);
+
+/*
  * Ends every handoff an agent had queued, with a receipt each.
  *
  * Called from the interrupt path, before the turn settles.  A turn

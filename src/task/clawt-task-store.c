@@ -3396,6 +3396,19 @@ clawt_task_store_take_delivery(ClawtTaskStore *self, const gchar *task_id)
     return node;
 }
 
+JsonNode *
+clawt_task_store_peek_delivery(ClawtTaskStore *self, const gchar *task_id)
+{
+    const gchar *text;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
+
+    text = (task_id != NULL) ? g_hash_table_lookup(self->deliveries, task_id)
+                             : NULL;
+
+    return text != NULL ? json_from_string(text, NULL) : NULL;
+}
+
 gboolean
 clawt_task_store_has_delivery(ClawtTaskStore *self, const gchar *task_id)
 {
