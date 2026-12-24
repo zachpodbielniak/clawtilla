@@ -3466,6 +3466,9 @@ test_reaction_chips_and_picker(void)
     g_assert_nonnull(strstr(html, "hx-swap=\"none\""));
     g_assert_nonnull(strstr(html, "value=\"dm:kudu:user\""));
     g_assert_nonnull(strstr(html, "value=\"m-1\""));
+    /* Kept by htmx when the transcript around it is swapped. */
+    g_assert_nonnull(strstr(html, "id=\"react-m-1\""));
+    g_assert_nonnull(strstr(html, "hx-preserve=\"true\""));
     /* The picker: quick emoji and the :shortcode: field. */
     g_assert_nonnull(strstr(html, "react-picker"));
     g_assert_nonnull(strstr(html, "name=\"emoji_text\""));

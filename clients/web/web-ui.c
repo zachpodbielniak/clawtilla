@@ -2484,6 +2484,11 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "r.className='unread-rule';r.id='unread-rule';"
         "r.appendChild(document.createTextNode('New messages'));"
         "msgs[seen].parentNode.insertBefore(r,msgs[seen]);mark=true;});"
+        /* A reaction sent from the picker, which outlives the swap. */
+        "document.addEventListener('htmx:afterRequest',function(e){"
+        "var f=e.detail.elt;var d=f&&f.closest&&f.closest('.react-picker');"
+        "if(d&&e.detail.successful){d.removeAttribute('open');"
+        "var i=d.querySelector('.emoji-field');if(i){i.value='';}}});"
         /* Opening a conversation starts at the newest message. */
         "document.addEventListener('DOMContentLoaded',function(){"
         "var b=box();if(b){b.scrollTop=b.scrollHeight;}});"
@@ -4504,7 +4509,18 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
         g_autoptr(HtmxElement) summary = HTMX_ELEMENT(htmx_summary_new());
         g_autoptr(HtmxForm) form = react_form(room, message_id);
         g_autoptr(HtmxInput) field = htmx_input_new_text("emoji_text");
+        g_autofree gchar *keep_id = NULL;
 
+        /*
+         * Kept across a refresh.  The transcript is swapped whole on
+         * every fleet event, and an open picker was swapped for a closed
+         * one before anybody could choose (VENTURE #1002).  htmx keeps
+         * the element with this id instead of taking the new one; the
+         * page script closes it once a reaction has been sent.
+         */
+        keep_id = g_strdup_printf("react-%s", message_id);
+        htmx_element_set_id(details, keep_id);
+        htmx_element_set_attribute(details, "hx-preserve", "true");
         htmx_element_add_class(details, "react-picker");
         htmx_node_set_text_content(HTMX_NODE(summary), "+\360\237\231\202");
         htmx_element_set_attribute(summary, "title", "Add a reaction");
