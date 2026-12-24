@@ -181,6 +181,21 @@ void clawt_routine_runner_start(ClawtRoutineRunner *self,
 void clawt_routine_runner_stop(ClawtRoutineRunner *self);
 
 /**
+ * clawt_routine_runner_forget:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: a routine that has been removed, or is new
+ *
+ * Drops everything kept about the routine: its last run, history and
+ * failed starts, and a conditional routine's edge, counters and log.  A
+ * routine added later under the same id starts as one that has never
+ * run, rather than one that missed a run or has already fired.
+ *
+ * Since: 0.102.0
+ */
+void clawt_routine_runner_forget(ClawtRoutineRunner *self,
+                                 const gchar        *routine_id);
+
+/**
  * clawt_routine_runner_tick:
  * @self: a #ClawtRoutineRunner
  *

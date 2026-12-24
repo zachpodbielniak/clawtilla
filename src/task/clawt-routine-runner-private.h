@@ -58,7 +58,7 @@ struct _ClawtRoutineRunner {
 	gpointer                    fired_data;
 	GHashTable                 *cond_state; /* id -> JsonObject */
 	GHashTable                 *cond_log;   /* id -> GPtrArray of JsonObject */
-	GHashTable                 *in_flight;  /* id set */
+	GHashTable                 *in_flight;  /* id -> its CondJob, or 1 */
 	gchar                      *prompt_extra;
 
 	/*
@@ -86,6 +86,15 @@ struct _ClawtRoutineRunner {
 void clawt_routine_runner_drain(ClawtRoutineRunner *self);
 
 gint64 clawt_routine_runner_now_us(ClawtRoutineRunner *self);
+
+/*
+ * Where a routine with no recorded run or check starts looking for its
+ * first time, in Unix seconds: a minute before the runner first saw it
+ * switched on in its present shape, which this call notes.
+ */
+gint64 clawt_routine_runner_watched_since(ClawtRoutineRunner *self,
+                                          const gchar        *routine_id,
+                                          gint64              now_s);
 
 /* The schedule's start, with the fence text consumed and cleared. */
 const gchar *clawt_routine_runner_wake(ClawtRoutineRunner *self,

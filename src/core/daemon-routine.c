@@ -176,6 +176,20 @@ exec_leaves_allowed(ClawtDaemon *self, ClawtRoutine *routine,
 }
 
 /*
+ * A routine removed, or a new one under an id that may have been used
+ * before: nothing the runner kept is about it.  Kept, a routine added
+ * under a removed one's id ran at once as one that had missed its time,
+ * or never, because `once` was spent.  @data is the id; a refused save
+ * changed nothing.
+ */
+static void
+on_routine_replaced(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    if (refused == NULL && self->routines != NULL)
+        clawt_routine_runner_forget(self->routines, data);
+}
+
+/*
  * Adds or changes a routine from a payload of its schema fields, saves
  * the config and reloads, so the scheduler sees it at once.
  *
@@ -370,6 +384,11 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
+    /* one deleted from the file by hand left its record behind */
+    if (adding)
+        clawt_daemon_after_save(self, on_routine_replaced, g_strdup(id),
+                                g_free);
+
     /* Reloaded once the save lands (VENTURE #249), then announced. */
     return clawt_daemon_reload_after_save_emit(self, "routine.changed", id,
                                                error);
@@ -390,6 +409,8 @@ clawt_daemon_routine_delete(ClawtDaemon *self, const gchar *id,
 
     if (!clawt_config_save(self->config, error))
         return FALSE;
+
+    clawt_daemon_after_save(self, on_routine_replaced, g_strdup(id), g_free);
 
     /* Reloaded once the save lands (VENTURE #249), then announced. */
     return clawt_daemon_reload_after_save_emit(self, "routine.changed", id,

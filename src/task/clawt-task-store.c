@@ -4141,6 +4141,54 @@ clawt_task_store_condition_put(ClawtTaskStore *self, const gchar *owner,
     return TRUE;
 }
 
+static gpointer
+run_condition_forget(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    static const gchar *const statements[] = {
+        "DELETE FROM condition_state WHERE owner = ?",
+        "DELETE FROM condition_log WHERE owner = ?",
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(statements); i++) {
+        sqlite3_stmt *stmt = NULL;
+        gboolean ok = sqlite3_prepare_v2(self->db, statements[i], -1, &stmt,
+                                         NULL) == SQLITE_OK;
+
+        if (ok) {
+            sqlite3_bind_text(stmt, 1, args, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(stmt) == SQLITE_DONE;
+        }
+
+        if (!ok)
+            set_sqlite_error(error, self->db, "forgetting a condition");
+
+        sqlite3_finalize(stmt);
+
+        if (!ok)
+            break;
+    }
+
+    return NULL;
+}
+
+void
+clawt_task_store_condition_forget(ClawtTaskStore *self, const gchar *owner)
+{
+    gboolean known;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(owner != NULL);
+
+    /* the memory holds every owner the tables do */
+    known = g_hash_table_remove(self->conditions, owner);
+    known = g_hash_table_remove(self->condition_logs, owner) || known;
+
+    if (known)
+        store_queue(self, "forgetting a condition", run_condition_forget,
+                    g_strdup(owner), g_free);
+}
+
 typedef struct {
     gchar   *owner;
     gint64   at_us;

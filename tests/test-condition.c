@@ -2056,6 +2056,125 @@ test_routine_test_refuses_in_words(void)
 	fix_teardown(&fix);
 }
 
+typedef struct {
+	Fix  *fix;
+	gint  entered;
+	gint  release;
+} SlowCommand;
+
+/* Holds a check on its worker until the test lets it answer. */
+static gboolean
+slow_command(
+	const gchar         *agent_id,
+	const gchar *const  *argv,
+	guint                timeout_seconds,
+	gboolean             already_wrapped,
+	GCancellable        *cancellable,
+	gint                *out_exit,
+	gchar              **out_stdout,
+	gpointer             user_data,
+	GError             **error
+){
+	SlowCommand *slow = user_data;
+	guint i;
+
+	(void)agent_id;
+	(void)argv;
+	(void)timeout_seconds;
+	(void)already_wrapped;
+	(void)cancellable;
+	(void)error;
+
+	g_atomic_int_set(&slow->entered, 1);
+
+	for (i = 0; i < 2000 && !g_atomic_int_get(&slow->release); i++)
+		g_usleep(5000);
+
+	*out_exit = 0;
+	*out_stdout = g_strdup("");
+
+	return TRUE;
+}
+
+/*
+ * Forgetting a routine takes its edge, its counters and its log, in
+ * memory and in the store, and an answer still on its way is dropped: a
+ * routine added under the id is another one (#1002).
+ */
+static void
+test_a_forgotten_routine_leaves_nothing(void)
+{
+	Fix fix;
+	SlowCommand slow = { 0 };
+	JsonNode *node;
+	JsonObject *state;
+	GPtrArray *log;
+	guint i;
+
+	fix_setup(&fix, GATE, TRUE);
+	fix.exit_code = 0;
+
+	json_node_unref(fix_check(&fix, "gate"));
+	g_assert_cmpuint(fix.started->len, ==, 1);
+
+	clawt_routine_runner_forget(fix.runner, "gate");
+	state = clawt_task_store_condition_get(fix.store, "gate");
+	g_assert_cmpuint(json_object_get_size(state), ==, 0);
+	json_object_unref(state);
+
+	/* reopened, so the tables are read and not the memory */
+	clawt_routine_runner_set_store(fix.runner, NULL);
+	g_clear_object(&fix.store);
+	{
+		gchar *db = g_build_filename(fix.dir, "tasks.db", NULL);
+
+		fix.store = clawt_task_store_new(db, NULL);
+		g_free(db);
+	}
+	g_assert_nonnull(fix.store);
+	state = clawt_task_store_condition_get(fix.store, "gate");
+	g_assert_cmpuint(json_object_get_size(state), ==, 0);
+	json_object_unref(state);
+	log = clawt_task_store_condition_history(fix.store, "gate", 0);
+	g_assert_cmpuint(log->len, ==, 0);
+	g_ptr_array_unref(log);
+	clawt_routine_runner_set_store(fix.runner, fix.store);
+
+	/* still true, and it wakes: no earlier look is remembered */
+	node = fix_check(&fix, "gate");
+	g_assert_true(json_object_get_boolean_member(json_node_get_object(node),
+	                                             "fired"));
+	json_node_unref(node);
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	clawt_routine_runner_forget(fix.runner, "gate");
+
+	/* the answer to a check begun before the routine was forgotten */
+	slow.fix = &fix;
+	clawt_routine_runner_set_clock(fix.runner, NULL, NULL);
+	clawt_routine_runner_set_command(fix.runner, slow_command, &slow);
+	clawt_routine_runner_tick(fix.runner);
+
+	for (i = 0; i < 2000 && !g_atomic_int_get(&slow.entered); i++)
+		g_usleep(5000);
+
+	g_assert_true(g_atomic_int_get(&slow.entered));
+	clawt_routine_runner_forget(fix.runner, "gate");
+	g_atomic_int_set(&slow.release, 1);
+
+	for (i = 0; i < 100; i++) {
+		while (g_main_context_iteration(NULL, FALSE))
+			;
+		g_usleep(5000);
+	}
+
+	g_assert_cmpuint(fix.started->len, ==, 2);
+	state = clawt_task_store_condition_get(fix.store, "gate");
+	g_assert_cmpuint(json_object_get_size(state), ==, 0);
+	json_object_unref(state);
+
+	fix_teardown(&fix);
+}
+
 static void
 test_once_and_the_daily_cap(void)
 {
@@ -2489,6 +2608,8 @@ main(
 	                test_an_error_keeps_the_baseline);
 	g_test_add_func("/condition/error-restarts-the-count",
 	                test_an_error_restarts_the_count);
+	g_test_add_func("/condition/forgotten-leaves-nothing",
+	                test_a_forgotten_routine_leaves_nothing);
 	g_test_add_func("/condition/once-and-cap", test_once_and_the_daily_cap);
 
 	return g_test_run();

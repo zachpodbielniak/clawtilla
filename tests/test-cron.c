@@ -190,6 +190,20 @@ test_a_date_that_cannot_happen(void)
  * A range that wraps means what it looks like.  Vixie cron refuses
  * these; refusing something whose meaning is obvious helps nobody.
  */
+/* `N/step` runs from N to the end of the field, not once at N (#1002). */
+static void
+test_a_step_from_one_value(void)
+{
+    g_autoptr(GDateTime) monday = at(2026, 8, 24, 8, 31);
+
+    check_next("0/15 * * * *", monday, "2026-08-24 08:45");
+    check_next("5/20 * * * *", monday, "2026-08-24 08:45");
+    check_next("0 9/4 * * *", monday, "2026-08-24 09:00");
+    check_next("30 1/3 * * *", monday, "2026-08-24 10:30");
+    /* with no step it is the one value it always was */
+    check_next("5 * * * *", monday, "2026-08-24 09:05");
+}
+
 static void
 test_a_wrapping_range(void)
 {
@@ -423,6 +437,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/cron/wildcard-day-steps", test_wildcard_day_steps);
     g_test_add_func("/cron/leap-day", test_the_twenty_ninth_of_february);
     g_test_add_func("/cron/impossible", test_a_date_that_cannot_happen);
+    g_test_add_func("/cron/step-from-one-value", test_a_step_from_one_value);
     g_test_add_func("/cron/wrapping-range", test_a_wrapping_range);
     g_test_add_func("/cron/strictly-after",
                     test_the_next_one_is_never_this_one);

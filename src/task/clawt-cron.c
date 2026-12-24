@@ -208,7 +208,13 @@ parse_field(const gchar *text, gint min, gint max, gboolean months,
             }
 
             if (range_parts[1] == NULL) {
-                last = first;
+                /*
+                 * `N/step` counts from N to the end of the field, as
+                 * cronie and most other dialects have it.  Read as the
+                 * single value N, `0/15` was once an hour and said
+                 * nothing about it.
+                 */
+                last = (step_parts[1] != NULL) ? MAX(first, max) : first;
             } else if (!parse_number(range_parts[1], min, weekdays ? 7 : max, months,
                                      weekdays, &last)) {
                 g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,

@@ -237,6 +237,80 @@ test_not_held_runs_every_slot(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A tick that comes late still finds the first run.  The look back for a
+ * routine added while the daemon runs was a minute before the tick, so a
+ * machine asleep over 09:00 lost it (#1002).  One added after its time is
+ * still not run for it.
+ */
+static void
+test_a_late_tick_finds_the_first_run(void)
+{
+	Fixture fixture = { 0 };
+	ClawtMailbox *mailbox;
+
+	fixture_setup(&fixture);
+	mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "bystander"));
+
+	fixture.now_us = (fixture.first_slot - 600) * G_USEC_PER_SEC;
+	request(&fixture, "routine.add",
+	        "{\"id\":\"fresh\",\"agent\":\"bystander\","
+	        "\"instructions\":\"Look.\",\"schedule\":\"custom\","
+	        "\"cron\":\"0 * * * *\"}");
+	clawt_routine_runner_tick(fixture.daemon->routines);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+	fixture.now_us = (fixture.first_slot + 600) * G_USEC_PER_SEC;
+	clawt_routine_runner_tick(fixture.daemon->routines);
+	drain(&fixture);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+
+	request(&fixture, "routine.add",
+	        "{\"id\":\"late\",\"agent\":\"bystander\","
+	        "\"instructions\":\"Look.\",\"schedule\":\"custom\","
+	        "\"cron\":\"0 * * * *\"}");
+	clawt_routine_runner_tick(fixture.daemon->routines);
+	drain(&fixture);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A routine added under a removed one's id has never run.  The removed
+ * one's last run was kept, so the new one ran at once as if it had missed
+ * its time, and showed runs it never made (#1002).
+ */
+static void
+test_a_reused_id_starts_afresh(void)
+{
+	Fixture fixture = { 0 };
+
+	fixture_setup(&fixture);
+
+	tick_at_slot(&fixture, 0);
+	g_assert_cmpuint(queued(&fixture), ==, 1);
+
+	request(&fixture, "routine.remove", "{\"id\":\"hourly\"}");
+	g_assert_cmpuint(history_count(&fixture, CLAWT_RUN_OUTCOME_STARTED), ==,
+	                 0);
+	request(&fixture, "routine.add",
+	        "{\"id\":\"hourly\",\"agent\":\"worker\","
+	        "\"instructions\":\"Another.\",\"schedule\":\"custom\","
+	        "\"cron\":\"0 * * * *\"}");
+
+	fixture.now_us = (fixture.first_slot + 2 * 3600 + 1800) *
+	                 G_USEC_PER_SEC;
+	clawt_routine_runner_tick(fixture.daemon->routines);
+	drain(&fixture);
+	g_assert_cmpuint(queued(&fixture), ==, 1);
+
+	tick_at_slot(&fixture, 3);
+	g_assert_cmpuint(queued(&fixture), ==, 2);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -248,6 +322,11 @@ main(int argc, char *argv[])
 	                test_the_fleet_held);
 	g_test_add_func("/routine-hold/not-held-runs-every-slot",
 	                test_not_held_runs_every_slot);
+
+	g_test_add_func("/routine-hold/late-tick-finds-the-first-run",
+	                test_a_late_tick_finds_the_first_run);
+	g_test_add_func("/routine-hold/reused-id-starts-afresh",
+	                test_a_reused_id_starts_afresh);
 
 	return g_test_run();
 }

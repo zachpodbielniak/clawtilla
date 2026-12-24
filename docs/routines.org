@@ -989,6 +989,8 @@ clawtilla routine add sweep researcher schedule=custom \
 Five fields: minute, hour, day-of-month, month, day-of-week.  Ranges,
 lists and steps all work (=15,45=, =1-5=, =*/15=, =9-17/2=), months and
 weekdays may be named (=jan=, =mon=), and Sunday is both =0= and =7=.
+A single value with a step counts from there to the end of the field:
+=0/15= is =0,15,30,45= (before 0.102.0 it was read as =0= alone).
 
 Weekday range endpoints retain their numeric position until the range and its step are expanded: =0-7= and =1-7= cover every weekday, while =0-7/2= selects Sunday, Tuesday, Thursday and Saturday. Only then is =7= treated as Sunday.
 
@@ -1150,7 +1152,12 @@ right now.  A routine added while the daemon is already running never
 passes through it; its first missed run is the ordinary kind.
 
 A routine that has *never* run has not missed anything, so adding one at
-four in the afternoon does not immediately fire its 09:00 slot.
+four in the afternoon does not immediately fire its 09:00 slot.  Its
+first run after that is found even when the tick comes late: a machine
+asleep from 08:50 to 09:10 runs it at 09:10.
+
+Removing a routine forgets its runs and its condition state, so a new
+routine under the same id has never run.
 
 With =catch_up= off, a missed run still advances the last-run time.  The
 "missed" note is shown once and then cleared, which is why =routine
