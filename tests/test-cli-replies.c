@@ -36,7 +36,9 @@ typedef struct {
     GString  *log;         /* every request: "KIND PAYLOAD\n" */
     gboolean  images;      /* the download script: see fake_image_event() */
     gboolean  hang_up;     /* close after the download, or without
-                            * @images after the subscription */
+                            * @images after the first request */
+    ClawtEvent *ring;      /* what a subscription from cursor 0 replays */
+    ClawtEvent *live;      /* happens before the first request's answer */
     GSocket  *listener;
     GThread  *thread;
     GMutex    lock;
@@ -51,20 +53,26 @@ fake_send(GOutputStream *out, JsonNode *frame)
     g_output_stream_write_all(out, line, strlen(line), NULL, NULL, NULL);
 }
 
+static void
+fake_send_event(GOutputStream *out, ClawtEvent *event, guint64 cursor)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_event_new(event);
+
+    json_object_set_int_member(json_node_get_object(frame), "cursor",
+                               (gint64)cursor);
+    fake_send(out, frame);
+}
+
 /* The end of a download called img: @failure, or ready at /new/img. */
 static void
 fake_image_event(GOutputStream *out, guint64 cursor, const gchar *failure)
 {
     g_autoptr(ClawtEvent) event = clawt_event_new("image.finished", "img");
-    g_autoptr(JsonNode) frame = NULL;
 
     clawt_event_set_detail(event, "path", "/new/img");
     if (failure != NULL)
         clawt_event_set_detail(event, "error", failure);
-    frame = clawt_ipc_event_new(event);
-    json_object_set_int_member(json_node_get_object(frame), "cursor",
-                               (gint64)cursor);
-    fake_send(out, frame);
+    fake_send_event(out, event, cursor);
 }
 
 /* Polls, so a CLI that never connects leaves a thread the test can join. */
@@ -121,6 +129,7 @@ fake_thread(gpointer data)
         g_autoptr(JsonNode) reply = NULL;
         g_autofree gchar *payload = NULL;
         const gchar *kind;
+        gboolean subscribing;
 
         if (line == NULL)
             break;
@@ -128,6 +137,12 @@ fake_thread(gpointer data)
         if (frame == NULL)
             break;
         kind = clawt_ipc_frame_get_kind(frame);
+        subscribing = g_strcmp0(kind, "control.subscribe") == 0;
+
+        if (n > 0 && !subscribing && fake->live != NULL) {
+            fake_send_event(out, fake->live, 9);
+            g_clear_pointer(&fake->live, clawt_event_free);
+        }
 
         if (n == 0) {
             reply = clawt_ipc_response_new(frame,
@@ -156,13 +171,16 @@ fake_thread(gpointer data)
          * What the daemon's event ring does: a subscription from cursor 0
          * is sent the end of an earlier download first.
          */
-        if (fake->images && g_strcmp0(kind, "control.subscribe") == 0 &&
+        if (subscribing &&
             clawt_ipc_payload_int(clawt_ipc_frame_get_payload(frame),
-                                  "cursor", 0) == 0)
-            fake_image_event(out, 1, "the old download failed");
+                                  "cursor", 0) == 0) {
+            if (fake->images)
+                fake_image_event(out, 1, "the old download failed");
+            if (fake->ring != NULL)
+                fake_send_event(out, fake->ring, 1);
+        }
 
-        if (fake->hang_up && g_strcmp0(kind, "control.subscribe") == 0 &&
-            !fake->images)
+        if (fake->hang_up && n > 0 && !subscribing && !fake->images)
             break;
 
         if (g_strcmp0(kind, "image.vm_download") == 0) {
@@ -220,6 +238,8 @@ fake_stop(FakeDaemon *fake)
     g_free(fake->sent);
     g_free(fake->payload);
     g_string_free(fake->log, TRUE);
+    g_clear_pointer(&fake->ring, clawt_event_free);
+    g_clear_pointer(&fake->live, clawt_event_free);
     g_free(fake->path);
     g_free(fake->dir);
     g_free(fake);
@@ -840,6 +860,214 @@ test_settings_are_read_or_refused(void)
     fake_stop(fake);
 }
 
+/* An audit line at @seconds, as the daemon publishes it. */
+static ClawtEvent *
+audit_event(const gchar *kind, gint64 seconds)
+{
+    ClawtEvent *event = clawt_event_new("federation.audit", "lab");
+
+    clawt_event_set_timestamp(event, seconds * G_USEC_PER_SEC + 5);
+    clawt_event_set_detail(event, "direction", "in");
+    clawt_event_set_detail(event, "kind", kind);
+    clawt_event_set_detail(event, "outcome", "ok");
+    return event;
+}
+
+static guint
+times_in(const gchar *text, const gchar *what)
+{
+    guint n = 0;
+
+    while ((text = strstr(text, what)) != NULL) {
+        text += strlen(what);
+        n++;
+    }
+    return n;
+}
+
+/*
+ * Following prints what happens from now on, once: not what the daemon
+ * still held, which the listing has shown, and stamped with when it
+ * happened (VENTURE #1002).
+ */
+static void
+test_following_replays_nothing(void)
+{
+    static const gchar rows[] =
+        "{\"entries\":[{\"time\":1000000,\"direction\":\"in\","
+        "\"peer\":\"lab\",\"kind\":\"old.row\",\"outcome\":\"ok\","
+        "\"detail\":\"\"}],\"leases\":[]}";
+    FakeDaemon *fake = fake_start(rows);
+    g_autoptr(GDateTime) then = g_date_time_new_from_unix_local(2000000);
+    g_autofree gchar *stamp = g_date_time_format(then, "%F %T  in");
+    g_autofree gchar *out = NULL;
+    ClawtEvent *view;
+
+    fake->hang_up = TRUE;
+    fake->ring = audit_event("old.row", 1000000);
+    fake->live = audit_event("new.row", 2000000);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log",
+                            "--follow", NULL), ==, 1);
+    g_assert_cmpuint(times_in(out, "old.row"), ==, 1);
+    g_assert_cmpuint(times_in(out, "new.row"), ==, 1);
+    /* After the listing, and at its own time. */
+    g_assert_nonnull(strstr(strstr(out, "old.row"), "new.row"));
+    g_assert_nonnull(strstr(out, stamp));
+    fake_stop(fake);
+
+    /* One that is in the listing as well is one line. */
+    fake = fake_start(rows);
+    fake->hang_up = TRUE;
+    fake->live = audit_event("old.row", 1000000);
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            NULL), ==, 1);
+    g_assert_cmpuint(times_in(out, "old.row"), ==, 1);
+    fake_stop(fake);
+
+    fake = fake_start(rows);
+    fake->hang_up = TRUE;
+    view = clawt_event_new("view.offered", "dm:old");
+    clawt_event_set_detail(view, "room", "dm:old");
+    clawt_event_set_detail(view, "agent", "old-agent");
+    fake->ring = view;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "view", "status",
+                            "--watch", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "Remote view is off everywhere."));
+    g_assert_null(strstr(out, "old"));
+    fake_stop(fake);
+}
+
+/* An option's value is not the fleet's alias, nor one of its settings. */
+static void
+test_federation_reads_option_values(void)
+{
+    static const gchar *const options[] = {
+        "--task", "--agent", "--candidate", NULL
+    };
+    FakeDaemon *fake;
+    g_autofree gchar *out = NULL;
+    gsize i;
+
+    for (i = 0; options[i] != NULL; i++) {
+        g_autofree gchar *said = NULL;
+        g_autofree gchar *alias = NULL;
+
+        fake = fake_start("{\"rooms\":[]}");
+        g_assert_cmpint(run_cli(fake, fake->dir, &said, "federation",
+                                "transcript", options[i], "x1", "lab", NULL),
+                        ==, 0);
+        alias = sent_string(fake, "alias");
+        g_assert_cmpstr(alias, ==, "lab");
+        fake_stop(fake);
+    }
+
+    fake = fake_start("{}");
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "set", "lab",
+                            "--label", "x=y", "--endpoint", "https://h/?a=b",
+                            "cap.exec=deny", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"grant\":{\"cap.exec\":\"deny\"}"));
+    g_assert_nonnull(strstr(fake->sent, "\"label\":\"x=y\""));
+    fake_stop(fake);
+}
+
+/*
+ * A word a verb does not read is refused before anything is asked for.
+ * `agent rm foo --prge` removed foo, `computer rebuild foo --dry-run`
+ * rebuilt it, and `cost --days l0` printed the whole ledger.
+ */
+static void
+test_unread_words_are_refused(void)
+{
+    static const struct {
+        const gchar *argv[7];
+        const gchar *said;
+    } refused[] = {
+        { { "agent", "rm", "foo", "--prge" }, "'--prge'" },
+        { { "agent", "reap", "foo", "--froce" }, "'--froce'" },
+        { { "agent", "stop", "foo", "--remove" }, "'--remove'" },
+        { { "agent", "reset", "foo", "bar" }, "'bar'" },
+        { { "agent", "interrupt", "foo", "--now" }, "'--now'" },
+        { { "agent", "mount", "add", "foo", "/a", "/b", "--r0" }, "'--r0'" },
+        { { "computer", "stop", "foo", "--rmove" }, "'--rmove'" },
+        { { "computer", "start", "foo", "bar" }, "'bar'" },
+        { { "computer", "restart", "foo", "-r" }, "'-r'" },
+        { { "computer", "rebuild", "foo", "--dry-run" }, "'--dry-run'" },
+        { { "session", "new", "foo", "--name" }, "'--name'" },
+        { { "session", "rename", "foo", "s1", "--name" }, "'--name'" },
+        { { "session", "rm", "foo", "--yse" }, "'--yse'" },
+        { { "session", "fork", "room", "m1", "--nmae" }, "'--nmae'" },
+        { { "folders", "add", "/a", "--r0" }, "'--r0'" },
+        { { "memory", "undo", "foo", "3", "--scop", "team" }, "'--scop'" },
+        { { "memory", "undo", "foo", "l3" }, "'l3'" },
+        { { "memory", "list", "foo", "--categry", "x" }, "'--categry'" },
+        { { "federation", "invite", "--teir", "owned" }, "'--teir'" },
+        { { "federation", "invite", "--expires", "soon" }, "'soon'" },
+        { { "federation", "log", "--limit", "x" }, "'x'" },
+        { { "federation", "log", "--limit" }, "--limit needs a value" },
+        { { "office", "character", "foo", "--driect" }, "'--driect'" },
+        { { "rehearsal", "rm", "r1", "--jsn" }, "'--jsn'" },
+        { { "skill", "test", "s", "--agnt", "a" }, "'--agnt'" },
+        { { "trigger", "test", "t", "--rnu" }, "'--rnu'" },
+        { { "integration", "matrix-flows", "m", "--agnt" }, "'--agnt'" },
+        { { "view", "status", "--wach" }, "'--wach'" },
+        { { "browser", "click", "foo", "1o", "20" }, "'1o'" },
+        { { "cost", "--days", "foo" }, "'foo'" },
+        { { "cost", "--days", "-1" }, "'-1'" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        const gchar *const *a = refused[i].argv;
+        FakeDaemon *fake = fake_start("{}");
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, a[0], a[1], a[2],
+                                a[3], a[4], a[5], a[6], NULL), ==, 1);
+        g_assert_nonnull(strstr(out, refused[i].said));
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
+/* And the options they do take still arrive. */
+static void
+test_known_words_are_sent(void)
+{
+    static const struct {
+        const gchar *argv[7];
+        const gchar *sent;
+    } taken[] = {
+        { { "agent", "rm", "foo", "--purge", "--with-computer" },
+          "\"remove_files\":\"true\"" },
+        { { "agent", "reap", "foo", "--force" }, "\"force\":\"true\"" },
+        { { "computer", "stop", "foo", "--remove" }, "\"remove\":true" },
+        { { "computer", "restart", "foo", "--remove" }, "\"remove\":true" },
+        { { "session", "new", "foo", "My", "plan", "--", "two" },
+          "\"name\":\"My plan -- two\"" },
+        { { "folders", "add", "/a", "/b", "--ro" }, "\"mode\":\"ro\"" },
+        { { "memory", "undo", "foo", "3", "--scope", "team" },
+          "\"scope\":\"team\",\"id\":3" },
+        { { "skill", "test", "s", "t1", "--agent", "a" },
+          "\"agent\":\"a\"" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(taken); i++) {
+        const gchar *const *a = taken[i].argv;
+        FakeDaemon *fake = fake_start("{\"runs\":[]}");
+        g_autofree gchar *out = NULL;
+
+        run_cli(fake, fake->dir, &out, a[0], a[1], a[2], a[3], a[4], a[5],
+                a[6], NULL);
+        g_assert_nonnull(fake->sent);
+        g_assert_nonnull(strstr(fake->sent, taken[i].sent));
+        fake_stop(fake);
+    }
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -878,6 +1106,14 @@ main(gint argc, gchar *argv[])
                     test_free_text_is_sent_whole);
     g_test_add_func("/cli-replies/settings-read-or-refused",
                     test_settings_are_read_or_refused);
+    g_test_add_func("/cli-replies/following-replays-nothing",
+                    test_following_replays_nothing);
+    g_test_add_func("/cli-replies/federation-option-values",
+                    test_federation_reads_option_values);
+    g_test_add_func("/cli-replies/unread-words-refused",
+                    test_unread_words_are_refused);
+    g_test_add_func("/cli-replies/known-words-sent",
+                    test_known_words_are_sent);
 
     return g_test_run();
 }

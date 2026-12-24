@@ -193,6 +193,64 @@ done
 check_raw 1 "run it there" "-H 192.0.2.1 account login work"
 check_raw 1 "run it there" "-H 192.0.2.1 skill edit review"
 
+# A port is whole and in range; 70000 was cast to 4464 and dialled.
+for port in 70000 0 -1 65536
+do
+    check_raw 1 "--port is a whole number from 1 to 65535" \
+        "-H 192.0.2.1 --port ${port} status"
+done
+
+for client in "clawtilla-web --daemon-port" "clawtilla-gtk --port"
+do
+    program="${cli%/*}/${client% *}"
+    # The GTK client is not built without libadwaita.
+    [[ -x "${program}" ]] || continue
+    output="$(timeout 20 "${program}" --host 192.0.2.1 "${client#* }" 70000 2>&1)"
+    if [[ $? -ne 1 || "${output}" != *"must be between 1 and 65535"* ]]
+    then
+        echo "test-cli-args: ${client} 70000 should be refused: ${output}"
+        failures=$((failures + 1))
+    fi
+done
+
+# A number that is not one was 0, and sentinel wrote a report by it.
+check_raw 1 "--days is a whole number" "sentinel --days l0 --output -"
+check_raw 1 "--daily-spend is a whole number" "sentinel --daily-spend 5usd --output -"
+check_raw 1 "--size is a whole number" "agent face --svg cloud --size big"
+
+# The unit runs the file its times were read from, by its whole path and
+# spelled for systemd, where %, $, a quote and a backslash mean something.
+fixture="$(mktemp -d "${TMPDIR:-/tmp}/clawt-cli-args-XXXXXX")"
+trap 'rm -rf -- "${fixture}"' EXIT
+cli_path="$(realpath "${cli}")"
+mkdir "${fixture}/a b%\$c\"d"
+unit_config="${fixture}/a b%\$c\"d/fleet.yaml"
+printf 'daemon:\n  watchdog_seconds: 77\n' > "${unit_config}"
+check_unit () {
+    if [[ $# -ne 2 ]]
+    then
+        echo "\`check_unit()\` requires 2 positional arguments"
+        echo 'check_unit <expected --config word> <unit text>'
+        exit 1
+    fi
+
+    if [[ "${2}" != *"clawtillad --foreground --config ${1}"$'\n'* ]]
+    then
+        echo "test-cli-args: the unit should run --config ${1}: ${2}"
+        failures=$((failures + 1))
+    fi
+}
+
+# shellcheck disable=SC2016 # the dollar is part of the name
+unit="$(cd "${fixture}" && "${cli_path}" -c './a b%$c"d/fleet.yaml' --generate-systemd-service)"
+check_unit "\"$(realpath "${fixture}")/a b%%\$\$c\\\"d/fleet.yaml\"" "${unit}"
+if [[ "${unit}" != *$'\nWatchdogSec=77\n'* ]]
+then
+    echo "test-cli-args: the unit's times are not from the file named: ${unit}"
+    failures=$((failures + 1))
+fi
+check_unit '%h/.clawtilla/config.yaml' "$("${cli}" --generate-systemd-service)"
+
 if [[ ${failures} -ne 0 ]]
 then
     exit 1

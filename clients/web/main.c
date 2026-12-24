@@ -365,6 +365,13 @@ main(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /* 0 is not given; anything else out of range was cut to 16 bits. */
+    if (opt_daemon_port < 0 || opt_daemon_port > G_MAXUINT16) {
+        g_printerr("clawtilla-web: --daemon-port must be between 1 and "
+                   "65535\n");
+        return EXIT_FAILURE;
+    }
+
     if (opt_port <= 0 || opt_port > 65535) {
         g_printerr("clawtilla-web: --port must be between 1 and 65535\n");
         return EXIT_FAILURE;

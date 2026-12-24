@@ -17,6 +17,10 @@ Global flags are parsed only from words *before* the verb, so a message body
 can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 `clawtilla -s SOCK agent list` does.
 
+An option a command does not take, a missing value or a number that is not one
+is refused with exit 1 and nothing is sent. A session's name is words, never an
+option: `session new scout --name x` is refused.
+
 | Option | Meaning |
 |---|---|
 | `-c, --config FILE` | fleet config (default `~/.clawtilla/config.yaml`) |
@@ -29,7 +33,7 @@ can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 | `-V, --version` | clawtilla and libreclaw versions |
 | `--license` | AGPL-3.0-or-later notice |
 | `--generate-config` | print a starter config YAML (data/default-config.yaml) |
-| `--generate-systemd-service` | print a `systemd --user` unit (`clawtilla.service`; `ExecReload` sends SIGHUP) |
+| `--generate-systemd-service` | print a `systemd --user` unit (`clawtilla.service`; `ExecReload` sends SIGHUP); it runs the file named with `-c` |
 
 No arguments prints the command list and exits non-zero.
 

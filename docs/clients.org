@@ -63,6 +63,11 @@ removes what it recognises wherever it appears, so
 ~clawtilla send bot read --license and summarize~ used to print the
 licence, send nothing, and exit 0.
 
+An option a command does not take, an option with its value missing and a
+number that is not one are refused with exit 1, naming the word, and
+nothing is sent: ~clawtilla agent rm foo --prge~ removes nothing, and
+~clawtilla cost --days l0~ prints no total (since 0.102.0, VENTURE #1002).
+
 *** Commands
 
 | Command | What it does |
