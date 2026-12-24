@@ -218,6 +218,8 @@ gchar *clawt_incident_fence(const gchar *label, const gchar *text);
  * for a reader told what a fence of that length means.
  *
  * Returns: (transfer full): the fenced block, ending in a newline
+ *
+ * Since: 0.102.0
  */
 gchar *clawt_incident_fence_full(const gchar *label, const gchar *text,
                                  guint shortest);
