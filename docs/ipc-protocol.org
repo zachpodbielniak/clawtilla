@@ -2462,7 +2462,10 @@ A secret is written by naming its *reference*: ~secret_key~,
 ~secret_backend~ (~file~, ~env~ or ~command~) and ~secret_locator~.  A
 form with more than one secret sends the others in ~secrets~, a list of
 objects with ~key~, ~backend~ and ~locator~ (since 0.102.0).  A number
-sent as null goes back to its default.  A refused ~integration.update~
+sent as null goes back to its default.  A field with a fixed set of values
+takes one its type has, and ~quiet_hours~ a time range (since 0.104.1); the
+refusal lists the values.  A blank choice is not set, and a value the entry
+already holds may be sent back.  A refused ~integration.update~
 changes nothing: what was applied before the refusal is undone.  A
 reply carries the reference back, never the value.
 
@@ -2526,6 +2529,10 @@ Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answe
 ~routine.list~ returns every routine with its own fields plus three the
 daemon works out: ~expression~ (what the schedule *means* as cron),
 ~next_run~ (ISO 8601) and ~last_run~ / ~last_state~ / ~last_detail~.  A
+conditional routine checked by its ~every~ has no ~expression~ (since
+0.104.1), and its ~next_run~ is its last check plus that interval.  One
+whose ~when~ or ~every~ cannot be read is never checked: it has a
+~problem~ and no ~next_run~.  A
 client that had to turn "weekdays at 09:00" into an expression itself
 would be a second implementation of the schedule.  On an agent socket
 the reply omits every other agent's ~when~ tree; the operator socket
@@ -2621,7 +2628,7 @@ Reply:
 | ~time_zone~   | the daemon's zone name |
 | ~count~       | every occurrence in the window, folded or not |
 | ~routines~    | an index of every routine and scheduled libreclaw cron that passed the filters, with or without occurrences: ~source~, ~id~, ~agent~, ~title~, ~enabled~, ~schedule~ (the preset, =custom= for a cron), ~expression~, ~jitter_seconds~, ~every_seconds~ (the shortest gap between runs -- 3600 for hourly; absent for a manual routine), ~problem~ when the schedule cannot be read |
-| ~unscheduled~ | libreclaw crons that cannot go on a calendar: an =interval_seconds= job (counted from when the agent's process started) with ~interval_seconds~, or a schedule clawtilla cannot parse with ~problem~.  Same fields as ~routines~ |
+| ~unscheduled~ | libreclaw crons that cannot go on a calendar: an =interval_seconds= job (counted from when the agent's process started) with ~interval_seconds~, or a schedule clawtilla cannot parse with ~problem~.  Since 0.104.1 also a routine checked by its ~every~, with ~source~ =routine= and ~interval_seconds~ and no ~schedule~.  Same fields as ~routines~ |
 | ~occurrences~ | the occurrences, soonest first; with ~collapse~, only those not in a group |
 | ~groups~      | with ~collapse~ only: one per routine per local day with three or more runs |
 

@@ -145,7 +145,10 @@ static const gchar *CANNED =
     " \"unscheduled\": ["
     "  {\"source\": \"libreclaw-cron\", \"id\": \"tick\","
     "   \"agent\": \"hornbill\", \"title\": \"Tick\","
-    "   \"interval_seconds\": 30}"
+    "   \"interval_seconds\": 30},"
+    "  {\"source\": \"routine\", \"id\": \"gate\","
+    "   \"agent\": \"hornbill\", \"title\": \"Gate\","
+    "   \"interval_seconds\": 300}"
     " ]"
     "}";
 
@@ -240,11 +243,21 @@ test_every_status_and_the_group(void)
     g_assert_cmpstr(((ClawtLrgSchedRow *)g_ptr_array_index(rows, 0))->title,
                     ==, "Held");
 
-    g_assert_cmpuint(aside->len, ==, 1);
+    g_assert_cmpuint(aside->len, ==, 2);
     g_assert_cmpstr(((ClawtLrgSchedRow *)g_ptr_array_index(aside, 0))->title,
                     ==, "Tick");
     g_assert_nonnull(strstr(
         ((ClawtLrgSchedRow *)g_ptr_array_index(aside, 0))->tooltip, "30"));
+
+    /* a conditional routine is clawtilla's own, and says what checks it */
+    g_assert_cmpstr(((ClawtLrgSchedRow *)g_ptr_array_index(aside, 1))->title,
+                    ==, "Gate");
+    g_assert_cmpstr(
+        ((ClawtLrgSchedRow *)g_ptr_array_index(aside, 1))->source_note, ==,
+        "checked by its interval");
+    g_assert_nonnull(strstr(
+        ((ClawtLrgSchedRow *)g_ptr_array_index(aside, 1))->tooltip,
+        "its last check"));
 }
 
 static void

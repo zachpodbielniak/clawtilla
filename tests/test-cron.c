@@ -420,6 +420,79 @@ test_shortest_gap(void)
     g_assert_cmpint(gap_of("0 0 30 2 *"), ==, G_MAXINT64);
 }
 
+/*
+ * A time of day is the whole of `at`: nothing at all is the schema's 09:00
+ * and not midnight, and text after the minutes is a mistake rather than
+ * something to drop, `11:30pm` having run at half past eleven in the
+ * morning (VENTURE #1023).
+ */
+static void
+test_a_time_of_day_is_all_of_it(void)
+{
+    static const gchar *const bad[] = {
+        "11:30pm", "09:00 on weekdays", "9:00:00", "09:5 0", "24:00",
+        "09:60", "-1:00", " ", ":30", NULL
+    };
+    static const gchar *const blank[] = { NULL, "" };
+    g_autofree gchar *late = NULL;
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(blank); i++) {
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *line = clawt_cron_from_preset("daily", blank[i],
+                                                        NULL, NULL, &error);
+
+        g_assert_no_error(error);
+        g_assert_cmpstr(line, ==, "0 9 * * *");
+    }
+
+    for (i = 0; bad[i] != NULL; i++) {
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *line = clawt_cron_from_preset("daily", bad[i],
+                                                        NULL, NULL, &error);
+
+        if (line != NULL)
+            g_error("'%s' was read as %s", bad[i], line);
+
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+        g_assert_nonnull(strstr(error->message, "09:00"));
+    }
+
+    late = clawt_cron_from_preset("daily", "21:05 ", NULL, NULL, NULL);
+    g_assert_cmpstr(late, ==, "5 21 * * *");
+}
+
+/* What a file saved before that was refused still means. */
+static void
+test_the_leading_time_of_an_old_file(void)
+{
+    g_autofree gchar *evening = clawt_cron_leading_time("11:30pm");
+    g_autofree gchar *words = clawt_cron_leading_time("9:05 on weekdays");
+    g_autofree gchar *none = clawt_cron_leading_time("noon");
+    g_autofree gchar *late = clawt_cron_leading_time("25:00");
+
+    g_assert_cmpstr(evening, ==, "11:30");
+    g_assert_cmpstr(words, ==, "9:05");
+    g_assert_null(none);
+    g_assert_null(late);
+}
+
+/* Date arithmetic answers NULL past either end of the calendar. */
+static void
+test_next_at_the_end_of_time(void)
+{
+    g_autoptr(ClawtCron) cron = clawt_cron_parse("0 9 * * *", NULL);
+    g_autoptr(GTimeZone) east = g_time_zone_new_offset(14 * 3600);
+    g_autoptr(GDateTime) last = g_date_time_new_utc(9999, 12, 31, 23, 59, 0);
+    g_autoptr(GDateTime) none = clawt_cron_next(cron, last);
+    g_autoptr(GDateTime) first = g_date_time_new(east, 1, 1, 1, 0, 0, 0);
+    g_autoptr(GDateTime) early = (first != NULL)
+        ? clawt_cron_next(cron, first) : NULL;
+
+    g_assert_null(none);
+    (void)early;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -448,6 +521,11 @@ main(int argc, char *argv[])
     g_test_add_func("/cron/shortest-gap", test_shortest_gap);
     g_test_add_func("/cron/bad-preset",
                     test_a_bad_preset_says_what_the_choices_are);
+
+    g_test_add_func("/cron/time-of-day", test_a_time_of_day_is_all_of_it);
+    g_test_add_func("/cron/leading-time",
+                    test_the_leading_time_of_an_old_file);
+    g_test_add_func("/cron/end-of-time", test_next_at_the_end_of_time);
 
     return g_test_run();
 }

@@ -20,6 +20,7 @@
 #include "yaml-generator.h"
 #include "yaml-node.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -981,7 +982,8 @@ clawt_condition_parse_duration(const gchar *text, gint64 *out_seconds,
 
 	number = g_ascii_strtod(text, &end);
 
-	if (end == text || number < 0) {
+	/* strtod reads `nan` and `inf` too, and neither is a length. */
+	if (end == text || !isfinite(number) || number < 0) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 		            "'%s' is not a duration", text);
 		return FALSE;
@@ -1000,6 +1002,16 @@ clawt_condition_parse_duration(const gchar *text, gint64 *out_seconds,
 	else {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 		            "'%s' is not a duration (30s, 5m, 1h, 2d)", text);
+		return FALSE;
+	}
+
+	/*
+	 * Callers multiply this into microseconds and add it to the time, so
+	 * the bound is one that sum can hold.
+	 */
+	if (number * (gdouble)scale > (gdouble)CLAWT_CONDITION_DURATION_MAX) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		            "'%s' is longer than a duration may be", text);
 		return FALSE;
 	}
 
@@ -1071,8 +1083,8 @@ clawt_condition_decide_fire(ClawtConditionResult result,
 	else if (max_per_day > 0 && fires_today >= max_per_day)
 		why = "cap";
 	else if (cooldown_us > 0 && last_fire_us > 0 &&
-	         !clawt_clock_is_due(now_us, last_fire_us + cooldown_us,
-	                             cooldown_us))
+	         !clawt_clock_is_due(now_us + CLAWT_ROUTINE_TICK_SLACK_US,
+	                             last_fire_us + cooldown_us, cooldown_us))
 		why = "cooldown";
 	else if (fire == CLAWT_ROUTINE_FIRE_ON_CHANGE && was_true)
 		why = "edge";

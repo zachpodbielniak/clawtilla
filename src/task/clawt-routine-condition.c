@@ -411,6 +411,37 @@ cron_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine,
 	return g_date_time_compare(due, now) <= 0;
 }
 
+GDateTime *
+clawt_routine_runner_next_check(ClawtRoutineRunner *self, ClawtRoutine *routine,
+                                GDateTime *after)
+{
+	g_autoptr(JsonObject) state = NULL;
+	gint64 seconds = clawt_routine_get_interval(routine);
+	gint64 last;
+	gint64 due;
+
+	if (seconds <= 0)
+		return NULL;
+
+	state = state_load(self, clawt_routine_get_id(routine));
+	last = state_int(state, "last_check_us") / G_USEC_PER_SEC;
+
+	/*
+	 * Never checked, or checked at a time still to come, which the tick
+	 * takes for a clock set back: the next tick, which is now.  So is an
+	 * overdue one.
+	 */
+	due = (last > 0 &&
+	       last <= g_date_time_to_unix(after) +
+	               CLAWT_CLOCK_SLACK_USEC / G_USEC_PER_SEC)
+		? last + seconds : 0;
+
+	if (due <= g_date_time_to_unix(after))
+		return g_date_time_ref(after);
+
+	return g_date_time_new_from_unix_local(due);
+}
+
 static gboolean
 check_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 {
@@ -452,7 +483,8 @@ check_is_due(ClawtRoutineRunner *self, ClawtRoutine *routine, gint64 now_us)
 		if (last <= 0)
 			return TRUE;
 
-		return now_us >= last + seconds * G_USEC_PER_SEC;
+		return now_us + CLAWT_ROUTINE_TICK_SLACK_US >=
+		       last + seconds * G_USEC_PER_SEC;
 	}
 
 	return cron_is_due(self, routine, last, now_us);

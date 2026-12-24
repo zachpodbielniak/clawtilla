@@ -669,8 +669,13 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
     clawt_agent_config_set_from_string(created, "description", description);
     clawt_agent_config_set_from_string(created, "team", team);
     clawt_agent_config_set_from_string(created, "team_role", "member");
-    if (provider != NULL && *provider != '\0')
-        clawt_agent_config_set_from_string(created, "model.provider", provider);
+    if (provider != NULL && *provider != '\0' &&
+        !clawt_agent_config_set_from_string(created, "model.provider",
+                                            provider)) {
+        clawt_config_remove_ephemeral_agent(self->config, id);
+        clawt_agent_config_check_text("model.provider", provider, error);
+        return NULL;
+    }
     if (model != NULL && *model != '\0')
         clawt_agent_config_set_from_string(created, "model.model", model);
     if (computer != NULL)

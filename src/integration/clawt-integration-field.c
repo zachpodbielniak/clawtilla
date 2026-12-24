@@ -24,6 +24,7 @@
 #include "clawt-error.h"
 #include "clawt-util.h"
 #include "config/clawt-config-schema.h"
+#include "integration/clawt-notify.h"
 
 #include <string.h>
 
@@ -864,6 +865,117 @@ clawt_integration_field_applies(const ClawtIntegrationField *field,
     }
 
     return FALSE;
+}
+
+/* Whether @value is one of @field's choices, as its readers spell them. */
+static gboolean
+is_choice_of(const ClawtIntegrationField *field, const gchar *value)
+{
+    g_autofree gchar *schema_key = NULL;
+    const ClawtSchemaEntry *entry;
+    gint parsed = 0;
+
+    if (g_strv_contains(field->choices, value))
+        return TRUE;
+
+    /* The one list of flags, which its reader takes in any case too. */
+    if (field->kind == CLAWT_FIELD_FLAGS && g_str_equal(field->key, "events")) {
+        guint flag = 0;
+
+        return clawt_flags_from_nick(CLAWT_TYPE_NOTIFY_EVENTS, value, &flag);
+    }
+
+    /* A key read as an enum is read in any case, `Low_Risk` as low_risk. */
+    schema_key = g_strdup_printf("integrations.%s", field->key);
+    entry = clawt_config_schema_lookup(schema_key);
+
+    return entry != NULL && entry->type == CLAWT_SCHEMA_ENUM &&
+           entry->enum_type != NULL &&
+           clawt_enum_from_nick(entry->enum_type(), value, &parsed) &&
+           g_strv_contains(field->choices,
+                           clawt_enum_to_nick(entry->enum_type(), parsed));
+}
+
+gboolean
+clawt_integration_check_value(const gchar  *type,
+                              const gchar  *key,
+                              const gchar  *value,
+                              GError      **error)
+{
+    const ClawtIntegrationField *list;
+    gboolean elsewhere = FALSE;
+    gsize n = 0;
+    gsize i;
+
+    g_return_val_if_fail(key != NULL, FALSE);
+
+    if (value == NULL || *value == '\0')
+        return TRUE;
+
+    if (g_strcmp0(type, "notify") == 0 && g_str_equal(key, "quiet_hours")) {
+        gint start;
+        gint end;
+
+        if (clawt_notify_parse_quiet_hours(value, &start, &end))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "quiet_hours: '%s' is not a time range such as "
+                    "23:00-07:00", value);
+        return FALSE;
+    }
+
+    list = clawt_integration_fields(type, &n);
+
+    for (i = 0; type != NULL && i < n; i++) {
+        g_auto(GStrv) words = NULL;
+        guint w;
+
+        if (list[i].choices == NULL || !g_str_equal(list[i].key, key))
+            continue;
+
+        words = (list[i].kind == CLAWT_FIELD_FLAGS)
+            ? g_strsplit(value, ",", -1) : g_strsplit(value, "\n", 1);
+
+        for (w = 0; words[w] != NULL; w++) {
+            g_autofree gchar *allowed = NULL;
+
+            if (list[i].kind == CLAWT_FIELD_FLAGS &&
+                *g_strstrip(words[w]) == '\0')
+                continue;
+
+            if (is_choice_of(&list[i], words[w]))
+                continue;
+
+            allowed = g_strjoinv(", ", (gchar **)list[i].choices);
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "'%s' is not a value of %s for %s: it is one of %s",
+                        words[w], key, type, allowed);
+            return FALSE;
+        }
+
+        return TRUE;
+    }
+
+    /*
+     * `backend` is one key with each type's own values, so on a type that
+     * lists none the schema's -- notify's -- say nothing about it.
+     */
+    for (i = 0; i < G_N_ELEMENTS(fields); i++)
+        elsewhere = elsewhere || (fields[i].choices != NULL &&
+                                  g_str_equal(fields[i].key, key));
+
+    if (!elsewhere) {
+        g_autofree gchar *schema_key = g_strdup_printf("integrations.%s",
+                                                       key);
+        const ClawtSchemaEntry *entry = clawt_config_schema_lookup(
+            schema_key);
+
+        if (entry != NULL && entry->type == CLAWT_SCHEMA_ENUM)
+            return clawt_config_schema_check_text(entry, key, value, error);
+    }
+
+    return TRUE;
 }
 
 const gchar *

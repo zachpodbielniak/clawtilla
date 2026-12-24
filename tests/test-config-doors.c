@@ -25,6 +25,9 @@
  *     record's;
  *   - a config version put back keeps the secrets the history left out;
  *   - a message nobody's mailbox has room for is refused and not recorded;
+ *   - a provider no agent can run on, a setting inside a list and a choice
+ *     an integration or a trigger does not have are refused, and said at
+ *     load when the file already holds one;
  *   - work for an agent whose mailbox takes nothing fails, saying why.
  *
  * Hermetic: a scratch daemon, no agent process, no network.
@@ -665,6 +668,220 @@ test_a_name_already_there_may_stay(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Values with nobody to read them ─────────────────────────────── */
+
+/* Whether the loaded file complains of @needle. */
+static gboolean
+load_says(Fixture *fixture, const gchar *needle)
+{
+	GPtrArray *said_at_load = clawt_config_get_warnings(
+		clawt_daemon_get_config(fixture->daemon));
+	guint i;
+
+	for (i = 0; i < said_at_load->len; i++)
+		if (strstr(g_ptr_array_index(said_at_load, i), needle) != NULL)
+			return TRUE;
+
+	return FALSE;
+}
+
+/* The daemon prints its load warnings too; load_says() is the test. */
+static void
+drop_message(const gchar *domain, GLogLevelFlags level, const gchar *message,
+             gpointer data)
+{
+	(void)data;
+
+	if ((level & G_LOG_LEVEL_MASK) <= G_LOG_LEVEL_CRITICAL)
+		g_log_default_handler(domain, level, message, NULL);
+}
+
+/*
+ * A provider nothing can run was saved and refused at every turn instead,
+ * and a setting inside a list was saved where nothing reads it
+ * (VENTURE #1023, #1024).
+ */
+static void
+test_a_setting_nothing_can_use_is_refused(void)
+{
+	Fixture fixture = { 0 };
+	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	GLogFunc handler = g_log_set_default_handler(drop_message, NULL);
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n"
+		"    model:\n      provider: opencode\n"
+		"    runtime:\n      cli_path: /bin/true\n"
+		"    computer:\n      type: none\n"
+		"  - id: bob\n"
+		"    model:\n      provider: openai\n"
+		"    computer:\n      type: none\n"
+		"      mounts:\n        mode: ro\n");
+
+	/* what the old spelling left behind is named, not just "could not" */
+	{
+		g_autofree gchar *mount = g_strdup_printf(
+			"{\"agent\":\"bob\",\"source\":\"%s/share\",\"target\":\"/w\",\"create\":true}",
+			fixture.dir);
+
+		assert_refused(&fixture, "agent.mount.add", mount, "is not a list");
+	}
+
+	/* the file loads, and says so */
+	g_assert_nonnull(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "bob"));
+	g_assert_true(load_says(&fixture, "openai"));
+
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	               "\"value\":\"openai\"}", "openai");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	               "\"value\":\"no-such\"}", "opencode");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"computer.mounts.mode\","
+	               "\"value\":\"ro\"}", "computer.mounts");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\","
+	               "\"key\":\"model.fallbacks.provider\","
+	               "\"value\":\"opencode\"}", "model.fallbacks");
+
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"codex-cli\"}");
+	/* another name of one libreclaw knows */
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"claude\"}");
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"\"}");
+
+	fixture_teardown(&fixture);
+	g_log_set_default_handler(handler, NULL);
+	g_log_set_always_fatal(fatal);
+}
+
+/*
+ * A choice the integration does not have: an unknown `events` word
+ * silenced the notifier and an unknown `priority` was sent as normal,
+ * both reported as saved (VENTURE #1023).
+ */
+static void
+test_an_integration_choice_is_one_of_its_own(void)
+{
+	static const struct {
+		const gchar *payload;
+		const gchar *needle;
+	} bad[] = {
+		{ "{\"name\":\"pager\",\"events\":[\"question\",\"eror\"]}",
+		  "eror" },
+		{ "{\"name\":\"pager\",\"priority\":\"hihg\"}", "urgent" },
+		{ "{\"name\":\"pager\",\"backend\":\"libsoup\"}", "desktop" },
+		{ "{\"name\":\"pager\",\"quiet_hours\":\"at night\"}",
+		  "23:00-07:00" },
+		{ "{\"name\":\"mx\",\"backend\":\"ntfy\"}", "matrix-glib" },
+		{ "{\"name\":\"mx\",\"encryption_share\":\"everyone\"}",
+		  "cross_signed" }
+	};
+	Fixture fixture = { 0 };
+	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	GLogFunc handler = g_log_set_default_handler(drop_message, NULL);
+	ClawtIntegrationConfig *pager;
+	gsize i;
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n    computer:\n      type: none\n"
+		"integrations:\n"
+		"  - name: pager\n    type: notify\n    backend: desktop\n"
+		"    enabled: false\n"
+		"  - name: old\n    type: notify\n    backend: desktop\n"
+		"    enabled: false\n    priority: loud\n"
+		"    events: [question, eror]\n    quiet_hours: late\n"
+		"  - name: mx\n    type: matrix\n    enabled: false\n");
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+		assert_refused(&fixture, "integration.update", bad[i].payload,
+		               bad[i].needle);
+
+	assert_refused(&fixture, "integration.add",
+	               "{\"name\":\"p2\",\"type\":\"notify\","
+	               "\"backend\":\"desktop\",\"priority\":\"loud\"}",
+	               "urgent");
+	g_assert_null(clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "p2"));
+
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"pager\",\"events\":[\"question\",\"done\"],"
+	            "\"priority\":\"high\",\"quiet_hours\":\"23:00-07:00\"}");
+	/* the notifier reads them in any case, so they are taken in any */
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"pager\",\"events\":[\"Question\",\"ERROR\"]}");
+	g_assert_false(load_says(&fixture, "Question"));
+	/* the block inside an agent is the same integration */
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\","
+	               "\"key\":\"integrations.matrix.encryption_share\","
+	               "\"value\":\"everyone\"}", "cross_signed");
+	/* blank is not set, not a value called nothing */
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"mx\",\"backend\":\"\"}");
+	pager = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "pager");
+	g_assert_cmpstr(clawt_integration_config_get_string(pager, NULL,
+	                                                    "priority"),
+	                ==, "high");
+
+	/* What the file already held is said, and may be sent back. */
+	g_assert_true(load_says(&fixture, "loud"));
+	g_assert_true(load_says(&fixture, "eror"));
+	g_assert_true(load_says(&fixture, "late"));
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"old\",\"priority\":\"loud\","
+	            "\"events\":[\"question\",\"eror\"],\"title\":\"x\"}");
+
+	fixture_teardown(&fixture);
+	g_log_set_default_handler(handler, NULL);
+	g_log_set_always_fatal(fatal);
+}
+
+/* Who is calling decides how a delivery is authenticated (#1023). */
+static void
+test_a_trigger_provider_is_a_known_one(void)
+{
+	Fixture fixture = { 0 };
+	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	GLogFunc handler = g_log_set_default_handler(drop_message, NULL);
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n    computer:\n      type: none\n"
+		"triggers:\n"
+		"  - id: t1\n    agent: chief\n    instructions: look\n"
+		"    provider: github\n"
+		"  - id: t2\n    agent: chief\n    instructions: look\n"
+		"    provider: githup\n");
+
+	g_assert_true(load_says(&fixture, "githup"));
+	assert_refused(&fixture, "trigger.update",
+	               "{\"id\":\"t1\",\"provider\":\"githup\"}", "gitlab");
+	assert_refused(&fixture, "trigger.add",
+	               "{\"id\":\"t3\",\"agent\":\"chief\","
+	               "\"instructions\":\"look\",\"provider\":\"bitbucket\"}",
+	               "gitlab");
+	assert_done(&fixture, "trigger.update",
+	            "{\"id\":\"t1\",\"provider\":\"gitlab\"}");
+	assert_done(&fixture, "trigger.update",
+	            "{\"id\":\"t2\",\"provider\":\"githup\","
+	            "\"instructions\":\"look again\"}");
+
+	fixture_teardown(&fixture);
+	g_log_set_default_handler(handler, NULL);
+	g_log_set_always_fatal(fatal);
+}
+
 /* ── What an integration reports ─────────────────────────────────── */
 
 /*
@@ -1256,6 +1473,13 @@ main(
 	                test_an_unknown_name_is_refused);
 	g_test_add_func("/config-doors/a-name-already-there-may-stay",
 	                test_a_name_already_there_may_stay);
+
+	g_test_add_func("/config-doors/a-setting-nothing-can-use",
+	                test_a_setting_nothing_can_use_is_refused);
+	g_test_add_func("/config-doors/an-integration-choice",
+	                test_an_integration_choice_is_one_of_its_own);
+	g_test_add_func("/config-doors/a-trigger-provider",
+	                test_a_trigger_provider_is_a_known_one);
 
 	g_test_add_func("/config-doors/an-unwritten-choice-is-not-reported",
 	                test_an_unwritten_choice_is_not_reported);

@@ -75,6 +75,8 @@ libreclaw drives CLIs only. `lc_provider_type_normalize()` accepts eight; anythi
 | `codex-cli` | `codex`, `codex_cli` | `codex exec`; never given an MCP server's `env` |
 | `acp` | `acp-agent`, `acp_agent` | any Agent Client Protocol program from `model.command` (or `$AI_ACP_COMMAND`); model is always `default`; cannot steer |
 
+A provider that is none of these is refused by `agent set` (0.104.1+), naming the list; one already in the file loads with a warning and every turn is refused.
+
 Trap: `claude`/`grok` in `model.provider` mean the CLI, not the HTTP API (HTTP providers only drive the agent *designer*). `clawtilla model` lists providers and models (refreshing from the CLIs) and marks which can run an agent. `model.effort`: low/medium/high/xhigh/max. `model.routing_profile` is reserved and read by nothing.
 
 ## Drafts a Stop hook refused (model.refused_drafts)

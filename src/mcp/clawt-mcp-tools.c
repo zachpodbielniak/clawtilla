@@ -15,6 +15,7 @@
 #include "interfaces/clawt-tool-provider.h"
 #include "plugin/clawt-param-info.h"
 #include "wait/clawt-wait-manager.h"
+#include "config/clawt-config-private.h"
 #include "wait/clawt-condition-private.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-net.h"
@@ -7326,10 +7327,21 @@ routine_expression(ClawtRoutine *routine, JsonObject *override)
 static gchar *
 routine_next_text(ClawtRoutine *routine)
 {
-    g_autofree gchar *expression = routine_expression(routine, NULL);
+    g_autofree gchar *expression = NULL;
     g_autoptr(ClawtCron) cron = NULL;
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     g_autoptr(GDateTime) next = NULL;
+    g_autoptr(GError) why = NULL;
+
+    if (!clawt_routine_check_wakes(routine, &why))
+        return g_strdup_printf("never: %s", why->message);
+
+    /* `every` decides for a conditional one, and its schedule does not. */
+    if (clawt_routine_get_interval(routine) > 0)
+        return g_strdup_printf("checked every %s",
+                               clawt_routine_get_string(routine, "every"));
+
+    expression = clawt_routine_get_cron(routine, NULL);
 
     if (expression == NULL)
         return g_strdup("only when started by hand");

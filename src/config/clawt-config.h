@@ -2590,6 +2590,17 @@ gboolean clawt_routine_set_json(ClawtRoutine *self, const gchar *key,
                                 JsonNode *value);
 
 /**
+ * clawt_routine_get_interval:
+ * @self: a #ClawtRoutine
+ *
+ * How often its condition is checked, when that is what `every` says and
+ * not the schedule: a conditional routine with a readable `every`.
+ *
+ * Returns: seconds, or 0 when its schedule decides
+ */
+gint64 clawt_routine_get_interval(ClawtRoutine *self);
+
+/**
  * clawt_routine_get_cron:
  * @self: a #ClawtRoutine
  * @error: (out) (optional): return location for a #GError

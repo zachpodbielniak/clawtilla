@@ -121,6 +121,25 @@ const ClawtIntegrationField *clawt_integration_fields(const gchar *type,
                                                       gsize       *n_fields);
 
 /**
+ * clawt_integration_check_value:
+ * @type: (nullable): an integration type id
+ * @key: a key of it, such as `priority`
+ * @value: (nullable): the value as text; a list's comma separated
+ * @error: (out) (optional): why it was refused, with what is allowed
+ *
+ * Whether @value is one the integration would read as what it says.  A
+ * key with a fixed set of values takes one of them, the ones this type
+ * has; `quiet_hours` takes a range.  Every other key takes anything, and
+ * blank is always taken: it means not set.
+ *
+ * Returns: %TRUE when it is one
+ */
+gboolean clawt_integration_check_value(const gchar  *type,
+                                       const gchar  *key,
+                                       const gchar  *value,
+                                       GError      **error);
+
+/**
  * clawt_integration_field_applies:
  * @field: a #ClawtIntegrationField
  * @when_value: (nullable): the current value of @field's `when_key`

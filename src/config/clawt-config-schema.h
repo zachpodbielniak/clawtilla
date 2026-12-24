@@ -250,12 +250,25 @@ typedef enum {
  *
  * What @path names inside an agent block.  `model.fallbacks` is a
  * setting: agent.set takes its one-line spelling.  `computer.mounts`
- * is a section: it has no such spelling.
+ * is a section: it has no such spelling, and nothing is under it.
  *
  * Returns: what @path is
  */
 ClawtSchemaAgentPath
 clawt_config_schema_agent_path(const gchar *path);
+
+/**
+ * clawt_config_schema_agent_list_at:
+ * @path: a dotted key inside an agent block
+ *
+ * The list of mappings @path is, or names something inside of, such as
+ * `computer.mounts` for `computer.mounts.mode`.  A list has entries and no
+ * members, so nothing can be set there by a dotted key.
+ *
+ * Returns: (transfer none) (nullable): the list's agent-relative key
+ */
+const gchar *
+clawt_config_schema_agent_list_at(const gchar *path);
 
 /**
  * clawt_config_schema_agent_path_candidates:

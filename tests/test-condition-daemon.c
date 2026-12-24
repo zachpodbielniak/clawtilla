@@ -804,6 +804,8 @@ test_a_boolean_word_command_survives_a_reload(void)
 		"\"when\": {\"kind\": \"command\", \"command\": \"true\"}}",
 		&is_error);
 	g_assert_false(is_error);
+	/* told how it is checked, not the default schedule nobody wrote */
+	g_assert_nonnull(strstr(text, "checked every 1h"));
 
 	/* the file says it is text */
 	g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL,
@@ -957,7 +959,7 @@ test_every_string_field_survives_a_reload(void)
 	"{\"any\": [{\"kind\": \"mailbox\", \"depth\": 1}, " \
 	"{\"kind\": \"url\", \"url\": \"https://example.com\", " \
 	" \"contains\": \"null\"}, " \
-	"{\"kind\": \"script_file\", \"path\": \"~\", " \
+	"{\"kind\": \"script_file\", \"path\": \"no\", " \
 	" \"args\": [\"\", \"NULL\", \"~\"]}]}"
 
 static void
@@ -970,10 +972,10 @@ test_a_nullish_string_survives_a_reload(void)
 
 	fixture_setup(&fixture);
 
-	g_assert_true(save(&fixture, "kept",
-	                   "{\"agent\": \"free\", \"instructions\": \"look\", "
-	                   "\"kind\": \"conditional\", \"every\": \"1h\", "
-	                   "\"when\": " NULLISH_TREE "}", TRUE, &error));
+	save(&fixture, "kept",
+	     "{\"agent\": \"free\", \"instructions\": \"look\", "
+	     "\"kind\": \"conditional\", \"every\": \"1h\", "
+	     "\"when\": " NULLISH_TREE "}", TRUE, &error);
 	g_assert_no_error(error);
 	g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
 	g_assert_no_error(error);

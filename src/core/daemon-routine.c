@@ -16,6 +16,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "wait/clawt-condition-private.h"
+#include "config/clawt-config-private.h"
 #include "config/clawt-yaml-json.h"
 
 /* Read the proposed effective value without changing the live YAML mapping.
@@ -190,6 +191,272 @@ on_routine_replaced(ClawtDaemon *self, const GError *refused, gpointer data)
 }
 
 /*
+ * Whether each member of @payload is of its key's kind.  A string sent as
+ * a number was read as nothing and took the key away; a `when` that is no
+ * object was dropped and the save reported as done (VENTURE #1023).  Null
+ * and blank clear a key, except one a routine cannot be without.
+ */
+static gboolean
+fields_shaped(const gchar *id, JsonObject *payload, GError **error)
+{
+    const ClawtSchemaEntry *entries;
+    gsize n_entries = 0;
+    gsize i;
+
+    entries = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        const gchar *leaf;
+        JsonNode *node;
+
+        if (!g_str_has_prefix(entries[i].key, "routines."))
+            continue;
+
+        leaf = entries[i].key + strlen("routines.");
+
+        if (strchr(leaf, '.') != NULL || g_strcmp0(leaf, "id") == 0 ||
+            entries[i].type == CLAWT_SCHEMA_BOOLEAN ||
+            entries[i].type == CLAWT_SCHEMA_INT ||
+            !json_object_has_member(payload, leaf))
+            continue;
+
+        if (clawt_daemon_field_cleared(payload, leaf)) {
+            if ((entries[i].flags & CLAWT_SCHEMA_FLAG_REQUIRED) == 0)
+                continue;
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "routine %s: %s cannot be empty",
+                        id != NULL ? id : "(new)", leaf);
+            return FALSE;
+        }
+
+        node = json_object_get_member(payload, leaf);
+
+        if (entries[i].type == CLAWT_SCHEMA_MAPPING
+                ? JSON_NODE_HOLDS_OBJECT(node)
+                : (JSON_NODE_HOLDS_VALUE(node) &&
+                   json_node_get_value_type(node) == G_TYPE_STRING))
+            continue;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "routine %s: %s must be %s", id != NULL ? id : "(new)",
+                    leaf, entries[i].type == CLAWT_SCHEMA_MAPPING
+                              ? "a condition: an object" : "text");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * Writes a payload's fields into @routine: the real one, or the draft the
+ * edit is judged on first, so what is judged is what is saved.
+ */
+static void
+apply_fields(ClawtRoutine *routine, JsonObject *payload)
+{
+    const ClawtSchemaEntry *entries;
+    gsize n_entries = 0;
+    gsize i;
+
+    entries = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        const gchar *leaf;
+
+        if (!g_str_has_prefix(entries[i].key, "routines."))
+            continue;
+
+        leaf = entries[i].key + strlen("routines.");
+
+        if (strchr(leaf, '.') != NULL || g_strcmp0(leaf, "id") == 0 ||
+            !json_object_has_member(payload, leaf))
+            continue;
+
+        /* Not set: the key goes, and its default is what is read again. */
+        if (clawt_daemon_field_cleared(payload, leaf)) {
+            clawt_routine_set_string(routine, leaf, NULL);
+            continue;
+        }
+
+        switch (entries[i].type) {
+        case CLAWT_SCHEMA_BOOLEAN:
+            clawt_routine_set_boolean(
+                routine, leaf, clawt_ipc_payload_boolean(payload, leaf, FALSE));
+            break;
+
+        case CLAWT_SCHEMA_INT:
+            clawt_routine_set_int(routine, leaf,
+                                  clawt_ipc_payload_int(payload, leaf, 0));
+            break;
+
+        case CLAWT_SCHEMA_MAPPING:
+            /*
+             * `when` is a tree.  The string path would drop a mapping,
+             * and the clients (YAML config, JSON IPC, the GTK builder)
+             * all round-trip it as an object.
+             */
+            if (g_strcmp0(leaf, "when") == 0) {
+                JsonNode *node = json_object_get_member(payload, leaf);
+
+                if (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
+                    clawt_routine_set_json(routine, leaf, node);
+            }
+            break;
+
+        default:
+            clawt_routine_set_string(routine, leaf,
+                                     clawt_ipc_payload_string(payload, leaf));
+            break;
+        }
+    }
+
+    /*
+     * A routine made simple has no use for its condition, and a simple
+     * one that keeps `when` is one `config validate` calls broken.
+     */
+    if (g_strcmp0(clawt_ipc_payload_string(payload, "kind"), "simple") == 0 &&
+        !json_object_has_member(payload, "when"))
+        clawt_routine_set_json(routine, "when", NULL);
+}
+
+/*
+ * A value that must be one of a fixed set is refused before anything
+ * is set, naming the set, rather than saved and found wrong on the
+ * next load (VENTURE #246).
+ */
+static gboolean
+enums_known(const gchar *id, JsonObject *payload, GError **error)
+{
+    const ClawtSchemaEntry *entries;
+    gsize n_entries = 0;
+    gsize i;
+
+    entries = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        const gchar *leaf;
+        const gchar *value;
+        gint parsed;
+
+        if (!g_str_has_prefix(entries[i].key, "routines.") ||
+            entries[i].type != CLAWT_SCHEMA_ENUM ||
+            entries[i].enum_type == NULL)
+            continue;
+
+        leaf = entries[i].key + strlen("routines.");
+        value = clawt_ipc_payload_string(payload, leaf);
+
+        if (strchr(leaf, '.') != NULL || value == NULL ||
+            clawt_enum_from_nick(entries[i].enum_type(), value, &parsed))
+            continue;
+
+        {
+            g_autofree gchar *allowed = clawt_enum_nick_list(
+                entries[i].enum_type());
+
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "routine %s: %s must be one of %s",
+                        id != NULL ? id : "(new)", leaf, allowed);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+/* The keys clawt_routine_check() and the schedule check read. */
+static const gchar *const judged_keys[] = {
+    "kind", "schedule", "at", "weekday", "cron", "every", "cooldown",
+    "expires", "fire", "notify_result", "max_runs_per_day", "error_limit",
+    NULL
+};
+
+/* A judged value, where blank is not set and not set is the default. */
+static const gchar *
+judged_value(ClawtRoutine *routine, const gchar *key)
+{
+    const gchar *value = clawt_routine_get_string(routine, key);
+    g_autofree gchar *schema_key = NULL;
+    const ClawtSchemaEntry *entry;
+
+    if (value != NULL && *value != '\0')
+        return value;
+
+    schema_key = g_strconcat("routines.", key, NULL);
+    entry = clawt_config_schema_lookup(schema_key);
+
+    return (entry != NULL && entry->default_value != NULL)
+        ? entry->default_value : "";
+}
+
+/* Whether an edit from @before to @after touches nothing that is judged. */
+static gboolean
+judged_the_same(ClawtRoutine *before, ClawtRoutine *after)
+{
+    g_autoptr(JsonNode) old_when = clawt_routine_get_json(before, "when");
+    g_autoptr(JsonNode) new_when = clawt_routine_get_json(after, "when");
+    gsize i;
+
+    for (i = 0; judged_keys[i] != NULL; i++)
+        if (g_strcmp0(judged_value(before, judged_keys[i]),
+                      judged_value(after, judged_keys[i])) != 0)
+            return FALSE;
+
+    if (old_when == NULL || new_when == NULL)
+        return old_when == new_when;
+
+    return json_node_equal(old_when, new_when);
+}
+
+/*
+ * Whether the routine this edit would leave is one that can run.
+ *
+ * One that was already broken may still be switched off, renamed or given
+ * other instructions: the edit does not make it worse, and refusing it
+ * would leave the start-failure guard unable to turn it off.  Switching it
+ * back on is refused.
+ */
+static gboolean
+edit_allowed(ClawtRoutine *routine, ClawtRoutine *draft, gboolean adding,
+             GError **error)
+{
+    g_autoptr(ClawtRoutine) before = clawt_routine_draft(routine);
+    g_autoptr(JsonNode) old_when = clawt_routine_get_json(before, "when");
+    g_autoptr(JsonNode) new_when = clawt_routine_get_json(draft, "when");
+    g_autoptr(GError) why = NULL;
+
+    /*
+     * A simple routine that already holds a `when` runs on its schedule:
+     * one was left behind whenever a conditional routine was made simple.
+     * It is not this edit's to be refused for, and it is not removed
+     * either -- a file that only forgot `kind` would lose its condition.
+     */
+    if (old_when != NULL && new_when != NULL &&
+        json_node_equal(old_when, new_when) &&
+        g_strcmp0(judged_value(before, "kind"), "simple") == 0 &&
+        g_strcmp0(judged_value(draft, "kind"), "simple") == 0) {
+        /* judged without it; both of these are copies */
+        clawt_routine_set_json(before, "when", NULL);
+        clawt_routine_set_json(draft, "when", NULL);
+    }
+
+    if ((clawt_routine_get_interval(draft) > 0 ||
+         clawt_routine_check_schedule(draft, &why)) &&
+        clawt_routine_check(draft, &why))
+        return TRUE;
+
+    if (!adding && judged_the_same(before, draft) &&
+        (clawt_routine_get_boolean(before, "enabled") ||
+         !clawt_routine_get_boolean(draft, "enabled")))
+        return TRUE;
+
+    g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        why->message);
+    return FALSE;
+}
+
+/*
  * Adds or changes a routine from a payload of its schema fields, saves
  * the config and reloads, so the scheduler sees it at once.
  *
@@ -206,9 +473,7 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
                           GError **error)
 {
     ClawtRoutine *routine;
-    const ClawtSchemaEntry *entries;
-    gsize n_entries = 0;
-    gsize i;
+    g_autoptr(ClawtRoutine) draft = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
@@ -226,7 +491,8 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
     }
 
     if (!clawt_daemon_text_ok(payload, error) ||
-        !clawt_daemon_fields_typed(payload, "routines.", error))
+        !clawt_daemon_fields_typed(payload, "routines.", error) ||
+        !fields_shaped(id, payload, error))
         return FALSE;
 
     /*
@@ -265,25 +531,16 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         }
     }
 
-    {
-        g_autoptr(GError) invalid = NULL;
-        g_autofree gchar *expression = clawt_cron_from_preset(
-            requested_routine_string(routine, payload, "schedule"),
-            requested_routine_string(routine, payload, "at"),
-            requested_routine_string(routine, payload, "weekday"),
-            requested_routine_string(routine, payload, "cron"), &invalid);
+    draft = clawt_routine_draft(routine);
+    apply_fields(draft, payload);
 
-        if (expression == NULL && invalid != NULL) {
-            if (adding)
-                clawt_config_remove_routine(self->config, id);
-
-            g_set_error_literal(error, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT, invalid->message);
-            return FALSE;
-        }
-    }
-
-    if (!exec_leaves_allowed(self, routine, id, payload, adding, error)) {
+    /*
+     * The draft is judged: the whole routine the edit would leave, and not
+     * only the fields it names.
+     */
+    if (!enums_known(id, payload, error) ||
+        !edit_allowed(routine, draft, adding, error) ||
+        !exec_leaves_allowed(self, routine, id, payload, adding, error)) {
         if (adding)
             clawt_config_remove_routine(self->config, id);
 
@@ -299,95 +556,7 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
      * making true (VENTURE #906 item 13).
      */
 
-    entries = clawt_config_schema_get(&n_entries);
-
-    /*
-     * A value that must be one of a fixed set is refused before anything
-     * is set, naming the set, rather than saved and found wrong on the
-     * next load (VENTURE #246).
-     */
-    for (i = 0; i < n_entries; i++) {
-        const gchar *leaf;
-        const gchar *value;
-        gint parsed;
-
-        if (!g_str_has_prefix(entries[i].key, "routines.") ||
-            entries[i].type != CLAWT_SCHEMA_ENUM ||
-            entries[i].enum_type == NULL)
-            continue;
-
-        leaf = entries[i].key + strlen("routines.");
-        value = clawt_ipc_payload_string(payload, leaf);
-
-        if (strchr(leaf, '.') != NULL || value == NULL ||
-            clawt_enum_from_nick(entries[i].enum_type(), value, &parsed))
-            continue;
-
-        {
-            g_autofree gchar *allowed = clawt_enum_nick_list(
-                entries[i].enum_type());
-
-            if (adding)
-                clawt_config_remove_routine(self->config, id);
-
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "routine %s: %s must be one of %s", id, leaf,
-                        allowed);
-            return FALSE;
-        }
-    }
-
-    for (i = 0; i < n_entries; i++) {
-        const gchar *leaf;
-
-        if (!g_str_has_prefix(entries[i].key, "routines."))
-            continue;
-
-        leaf = entries[i].key + strlen("routines.");
-
-        if (strchr(leaf, '.') != NULL || g_strcmp0(leaf, "id") == 0 ||
-            !json_object_has_member(payload, leaf))
-            continue;
-
-        /* Not set: the key goes, and its default is what is read again. */
-        if ((entries[i].type == CLAWT_SCHEMA_BOOLEAN ||
-             entries[i].type == CLAWT_SCHEMA_INT) &&
-            clawt_daemon_field_cleared(payload, leaf)) {
-            clawt_routine_set_string(routine, leaf, NULL);
-            continue;
-        }
-
-        switch (entries[i].type) {
-        case CLAWT_SCHEMA_BOOLEAN:
-            clawt_routine_set_boolean(
-                routine, leaf, clawt_ipc_payload_boolean(payload, leaf, FALSE));
-            break;
-
-        case CLAWT_SCHEMA_INT:
-            clawt_routine_set_int(routine, leaf,
-                                  clawt_ipc_payload_int(payload, leaf, 0));
-            break;
-
-        case CLAWT_SCHEMA_MAPPING:
-            /*
-             * `when` is a tree.  The string path would drop a mapping,
-             * and the clients (YAML config, JSON IPC, the GTK builder)
-             * all round-trip it as an object.
-             */
-            if (g_strcmp0(leaf, "when") == 0) {
-                JsonNode *node = json_object_get_member(payload, leaf);
-
-                if (node != NULL && JSON_NODE_HOLDS_OBJECT(node))
-                    clawt_routine_set_json(routine, leaf, node);
-            }
-            break;
-
-        default:
-            clawt_routine_set_string(routine, leaf,
-                                     clawt_ipc_payload_string(payload, leaf));
-            break;
-        }
-    }
+    apply_fields(routine, payload);
 
     if (!clawt_config_save(self->config, error)) {
         if (adding)
@@ -903,7 +1072,8 @@ handle_occurrences(
 		                             g_date_time_get_day_of_month(now),
 		                             0, 0, 0.0);
 
-	if (to == NULL)
+	/* NULL past year 9999, which the calendar refuses in words. */
+	if (to == NULL && from != NULL)
 		to = g_date_time_add_days(from, 7);
 
 	calendar = daemon_calendar(self);
@@ -915,7 +1085,10 @@ handle_occurrences(
 		clawt_ipc_payload_boolean(payload, "collapse", FALSE), &error);
 
 	if (reply == NULL)
-		return clawt_ipc_error_new(request, error->code, error->message);
+		return clawt_ipc_error_new(
+			request, error != NULL ? error->code : CLAWT_ERROR_FAILED,
+			error != NULL ? error->message
+			              : "the schedule could not be worked out");
 
 	return clawt_ipc_response_new(request, reply);
 }
@@ -944,7 +1117,10 @@ handle_upcoming(
 		clawt_ipc_payload_string(payload, "team"), &error);
 
 	if (reply == NULL)
-		return clawt_ipc_error_new(request, error->code, error->message);
+		return clawt_ipc_error_new(
+			request, error != NULL ? error->code : CLAWT_ERROR_FAILED,
+			error != NULL ? error->message
+			              : "the schedule could not be worked out");
 
 	return clawt_ipc_response_new(request, reply);
 }
@@ -1107,12 +1283,24 @@ clawt_daemon_handle_routine(
              * had to turn "weekdays at 09:00" into an expression itself
              * would be a second implementation of the schedule.
              */
-            expression = clawt_routine_get_cron(routine, &cron_error);
+            if (g_strcmp0(clawt_routine_get_string(routine, "kind"),
+                          "conditional") == 0)
+                clawt_routine_check(routine, &cron_error);
+
+            /*
+             * One checked by `every` has no expression: it is not cron's.
+             * One with a problem the runner reads past keeps its own.
+             */
+            if (clawt_routine_get_interval(routine) == 0)
+                expression = clawt_routine_get_cron(
+                    routine, cron_error == NULL ? &cron_error : NULL);
 
             if (expression != NULL) {
                 json_builder_set_member_name(builder, "expression");
                 json_builder_add_string_value(builder, expression);
-            } else if (cron_error != NULL) {
+            }
+
+            if (cron_error != NULL) {
                 json_builder_set_member_name(builder, "problem");
                 json_builder_add_string_value(builder, cron_error->message);
             }

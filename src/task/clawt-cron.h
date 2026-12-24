@@ -143,9 +143,23 @@ gboolean clawt_cron_matches(ClawtCron *self, GDateTime *when);
 const gchar *clawt_cron_describe(ClawtCron *self);
 
 /**
+ * clawt_cron_leading_time:
+ * @at: (nullable): a time of day as somebody wrote it
+ *
+ * The `H:MM` @at begins with, whatever follows it.  Only for a file that
+ * was saved before clawt_cron_from_preset() refused text after the time:
+ * its routine keeps running when it always has, and is warned about.
+ *
+ * Returns: (transfer full) (nullable): the time, or %NULL when @at does
+ *   not begin with one
+ */
+gchar *clawt_cron_leading_time(const gchar *at);
+
+/**
  * clawt_cron_from_preset:
  * @preset: manual, hourly, daily, weekdays, weekly or custom
- * @at: (nullable): a time of day such as `09:00`
+ * @at: (nullable): a time of day such as `09:00`, 24-hour and nothing
+ *   after it; blank is the default of `routines.at`
  * @weekday: (nullable): for `weekly`, a day such as `monday` or `mon`
  * @custom: (nullable): for `custom`, the expression itself
  * @error: (out) (optional): return location for a #GError

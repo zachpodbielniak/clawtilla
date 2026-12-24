@@ -16512,19 +16512,24 @@ cmd_routine_calendar(int argc, char *argv[])
 
     for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
         JsonObject *job = json_array_get_object_element(list, i);
+        gboolean ours = g_strcmp0(member_or(job, "source", ""),
+                                  CLAWT_CALENDAR_SOURCE_ROUTINE) == 0;
 
         if (i == 0)
             g_print("\nNot on the calendar:\n");
 
         if (json_object_has_member(job, "interval_seconds"))
             g_print("  %-14s  %-18s  every %" G_GINT64_FORMAT
-                    " seconds from when the agent started [libreclaw]\n",
+                    " seconds from %s\n",
                     member_or(job, "agent", "?"), member_or(job, "id", "?"),
-                    json_object_get_int_member(job, "interval_seconds"));
+                    json_object_get_int_member(job, "interval_seconds"),
+                    ours ? "its last check"
+                         : "when the agent started [libreclaw]");
         else
-            g_print("  %-14s  %-18s  %s [libreclaw]\n",
+            g_print("  %-14s  %-18s  %s%s\n",
                     member_or(job, "agent", "?"), member_or(job, "id", "?"),
-                    member_or(job, "problem", "no schedule"));
+                    member_or(job, "problem", "no schedule"),
+                    ours ? "" : " [libreclaw]");
     }
 
     return EXIT_SUCCESS;
@@ -16699,9 +16704,19 @@ cmd_routine(int argc, char *argv[])
             const gchar *kind = member_or(routine, "kind", "simple");
             g_autofree gchar *when = NULL;
             g_autofree gchar *schedule = NULL;
+            const gchar *every = member_or(routine, "every", "");
+
+            /*
+             * `every` is what checks a conditional routine that has one;
+             * its schedule is then only the default, and saying "daily"
+             * for one checked each minute was wrong.
+             */
+            gboolean by_every = g_strcmp0(kind, "conditional") == 0 &&
+                                *every != '\0';
 
             schedule = g_strdup_printf(
-                "%s%s", member_or(routine, "schedule", "?"),
+                "%s%s%s", by_every ? "every " : "",
+                by_every ? every : member_or(routine, "schedule", "?"),
                 json_object_get_boolean_member(routine, "enabled")
                     ? "" : " (off)");
 

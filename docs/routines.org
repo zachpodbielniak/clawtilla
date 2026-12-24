@@ -122,9 +122,18 @@ schedule is not also a wake. When it is absent, the existing schedule
 keys are the check clock, with the same "not this morning's slot" rule a
 simple routine already has.
 
+A routine checked by =routines.every= is listed as that (since 0.104.1): "every 5m" in the lists, a =next_run= that is its last check plus the interval, and under =unscheduled= in the calendar with its =interval_seconds=.  Its =schedule= is the default nobody wrote, so "daily, next at 09:00" was an answer about something else.
+
 An agent-made =routines.every= is refused below =agents.tools.schedule_min_minutes=.
 The operator's own config is not capped. The runner's tick is one minute,
 so a shorter duration is checked on the next tick rather than sooner.
+A tick that lands up to a second early counts as on time
+(=CLAWT_ROUTINE_TICK_SLACK_US=), for =routines.every= and
+=routines.cooldown= alike: a timer is never exact, and =every: 1m= was
+sometimes checked every other minute.
+
+A duration is finite and at most 1000000000000 seconds.  =nan=, =inf=
+and anything longer is refused rather than read as a number.
 
 Catch-up does not apply. A conditional routine the daemon missed while it
 was down is not replayed as a stack of model turns; the next check is the
@@ -1038,6 +1047,14 @@ accepting both would make a five-field expression ambiguous -- =0 9 * * *=
 would be either nine in the morning or every ninth minute depending on
 which we guessed.
 
+*The whole routine is judged* (since 0.104.1), as the edit would leave it and not only the fields it names, by the same rules =clawtilla config validate= uses: a =conditional= routine has a =when= that is a condition, =every= and =cooldown= are durations, =expires= is a date, and the schedule can be read.  Each of those used to be saved, reported as saved, and never run.  Three things follow:
+
+- *Blank means not set*, for every key: a form sends each field it draws, so an empty =expires= or =at= takes the key out and its default is read again.  =agent= and =instructions= cannot be blank.
+- *A routine that was already broken can still be edited* -- renamed, given other instructions, switched off -- as long as the edit does not touch what is broken.  It cannot be switched on until it is mended.
+- *Making a routine =simple= takes its =when= out*, unless the same edit sends one.  One made simple before that still has its =when= in the file.  It runs on its schedule, so it can be edited and switched on like any other; the =when= is left alone, because a file that only forgot =kind: conditional= looks the same.
+
+=at= is the whole of a time: =11:30pm= and =09:00 on weekdays= are refused.  An =at= that is empty is the default, 09:00; it used to be midnight.
+
 **** A hand-edited config is the way in
 :PROPERTIES:
 :CUSTOM_ID: broken-schedule-said-once
@@ -1067,6 +1084,13 @@ happen and one thing deliberately does not:
   now draw it.  ~clawtilla routine list~ shows ~never~ under NEXT and
   prints the reason; the GTK row says "will never run — ..."; the web
   client draws a red badge, which it already did.
+- The same goes for a =conditional= routine with no =when=, or one that
+  cannot be read (since 0.104.1): it was listed with the next time of a
+  schedule nothing looks at.  It has a ~problem~, no ~next_run~, and no
+  runs in the calendar.
+- An =at= with text after the time, such as =11:30pm=, was accepted
+  before 0.104.1 and ran at the time it starts with.  In a file it still
+  does, 11:30 in the morning, and the load says so.
 - It is *not* refused, and the routine is not deleted.  A fleet is
   edited by hand and half-built states are ordinary; losing somebody's
   routine because a colon was in the wrong place is worse than the
@@ -1629,7 +1653,9 @@ but they are part of "what happens when", so the calendar lays them out
 from the config, labelled =source: libreclaw-cron=, with every past one
 =unknown= / =not_tracked=.  An =interval_seconds= job counts from whenever
 the agent's process started, which has no place on a calendar; it is
-listed under =unscheduled= instead.  Only what the file says is shown: a
+listed under =unscheduled= instead.  A conditional routine checked by
+=routines.every= is there too, as =source: routine=; what it did is in the
+history as usual.  Only what the file says is shown: a
 job added at runtime through libreclaw's own command is not in it.
 Triggers are not on the calendar at all: they fire on events, not times.
 
@@ -1640,7 +1666,8 @@ grid with a week either side) and return at most
 =daemon.calendar_max_occurrences= (5000) occurrences.  Past either it is
 refused with a message naming the bound, and for the second the routine
 that holds most, rather than answered with a week that stops on
-Wednesday.  Narrow the window or filter by =agent= or =team=.
+Wednesday.  Narrow the window or filter by =agent= or =team=.  A window
+that ends past 9999-12-31, the last date there is, is refused as well.
 
 *** Upcoming runs
 
@@ -1648,7 +1675,8 @@ Wednesday.  Narrow the window or filter by =agent= or =team=.
 of every enabled routine and scheduled libreclaw cron, soonest first.
 Each routine's first is =clawt_routine_runner_next_run_after()= -- the
 function ~routine.list~'s =next_run= comes from -- so the panel and the
-list cannot disagree.
+list cannot disagree.  A routine checked by =routines.every= is left out:
+every five minutes is not a list of runs.
 
 *** From the CLI
 

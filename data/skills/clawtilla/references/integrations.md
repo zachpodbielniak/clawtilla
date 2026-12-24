@@ -196,7 +196,7 @@ clawtilla integration add desk notify scope=all backend=command command=receipt-
 | `command` | `command`, optional `args` with `{{title}}`, `{{body}}`, `{{agent}}` (none = title and body as two args) |
 | `apprise` | `apprise_url` (a **secret ref**: the URL is the credential), optional `command` |
 
-- `quiet_hours: "23:00-07:00"` (local, wraps midnight) silences that instance fully; an unparseable range silences nothing. Two instances with different `events`/quiet hours = buzz for errors at night but not questions.
+- `quiet_hours: "23:00-07:00"` (local, wraps midnight) silences that instance fully; an unparseable range is refused when set (0.104.1+, as is any `events`, `priority`, `backend` or other choice the type does not have); one already in the file silences nothing. Two instances with different `events`/quiet hours = buzz for errors at night but not questions.
 - Muted agents (`clawtilla mute <agent> [--for 2h]`) are skipped by every notifier.
 - Credentials resolve at config load; an unresolvable one disables that notifier with a warning.
 - `integration health` says nothing useful about a notifier (always "ok"); `integration test` is the check.

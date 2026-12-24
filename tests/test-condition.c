@@ -1976,6 +1976,74 @@ test_a_clock_set_back_is_checked_at_once(void)
 	clock_set_back_check("    schedule: custom\n    cron: \"* * * * *\"\n");
 }
 
+/*
+ * The daemon looks once a minute and a timer lands a little either side of
+ * it, so a check due in this tick must not wait for the next because the
+ * tick came a few milliseconds early (VENTURE #1024).  A cooldown is
+ * measured by the same clock.
+ */
+static void
+test_a_tick_a_little_early_is_on_time(void)
+{
+	Fix fix;
+	gint64 start;
+
+	fix_setup(&fix,
+		"routines:\n"
+		"  - id: gate\n"
+		"    agent: researcher\n"
+		"    instructions: \"Still up.\"\n"
+		"    kind: conditional\n"
+		"    every: 1m\n"
+		"    fire: while_true\n"
+		"    cooldown: 1m\n"
+		"    error_limit: 0\n"
+		"    when:\n"
+		"      kind: command\n"
+		"      command: \"echo\"\n"
+		"      expect_exit: 0\n",
+		FALSE);
+	start = fix.now_us;
+
+	clawt_routine_runner_tick(fix.runner);
+	g_assert_cmpuint(fix.started->len, ==, 1);
+
+	fix.now_us = start + 58 * G_USEC_PER_SEC;
+	clawt_routine_runner_tick(fix.runner);
+	g_assert_cmpuint(fix.started->len, ==, 1);
+
+	fix.now_us = start + G_TIME_SPAN_MINUTE - 5000;
+	clawt_routine_runner_tick(fix.runner);
+	g_assert_cmpuint(fix.started->len, ==, 2);
+
+	fix_teardown(&fix);
+}
+
+/* A length of time is a number of seconds there can be. */
+static void
+test_a_duration_is_finite(void)
+{
+	static const gchar *const bad[] = {
+		"nan", "inf", "infinity", "-inf", "1e300d", "1e19", "nand", NULL
+	};
+	gint64 seconds = -1;
+	gsize i;
+
+	for (i = 0; bad[i] != NULL; i++) {
+		g_autoptr(GError) error = NULL;
+
+		if (clawt_condition_parse_duration(bad[i], &seconds, &error))
+			g_error("'%s' was read as %" G_GINT64_FORMAT, bad[i], seconds);
+
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+	}
+
+	g_assert_true(clawt_condition_parse_duration("100000d", &seconds, NULL));
+	g_assert_cmpint(seconds, ==, G_GINT64_CONSTANT(8640000000));
+	g_assert_true(clawt_condition_parse_duration("1.5h", &seconds, NULL));
+	g_assert_cmpint(seconds, ==, 5400);
+}
+
 static void
 test_errors_raise_an_incident_and_do_not_wake(void)
 {
@@ -2759,6 +2827,10 @@ main(
 	g_test_add_func("/condition/clock-set-back",
 	                test_a_clock_set_back_is_checked_at_once);
 	g_test_add_func("/condition/cooldown", test_while_true_honours_the_cooldown);
+	g_test_add_func("/condition/early-tick",
+	                test_a_tick_a_little_early_is_on_time);
+	g_test_add_func("/condition/duration-is-finite",
+	                test_a_duration_is_finite);
 	g_test_add_func("/condition/errors",
 	                test_errors_raise_an_incident_and_do_not_wake);
 	g_test_add_func("/condition/persists", test_state_survives_a_new_runner);

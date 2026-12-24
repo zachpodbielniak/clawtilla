@@ -7429,10 +7429,14 @@ clawt_config_schema_agent_path(const gchar *path)
                 /*
                  * The container itself (env, computer.mounts) is a
                  * section.  agent.set replaces a node with a string,
-                 * which is only a member under it (env.TOKEN).
+                 * which is only a member under it (env.TOKEN).  A list's
+                 * members are its entries: `computer.mounts.mode` names
+                 * nothing, and writing it made the list a mapping.
                  */
                 if (strcmp(path, name) != 0)
-                    return CLAWT_SCHEMA_AGENT_PATH_FREE;
+                    return entry->type == CLAWT_SCHEMA_MAPPING
+                           ? CLAWT_SCHEMA_AGENT_PATH_FREE
+                           : CLAWT_SCHEMA_AGENT_PATH_UNKNOWN;
 
                 /*
                  * model.fallbacks is a list of mappings in the file,
@@ -7456,6 +7460,25 @@ clawt_config_schema_agent_path(const gchar *path)
 
     return section ? CLAWT_SCHEMA_AGENT_PATH_SECTION
                    : CLAWT_SCHEMA_AGENT_PATH_UNKNOWN;
+}
+
+const gchar *
+clawt_config_schema_agent_list_at(const gchar *path)
+{
+    gsize i;
+
+    g_return_val_if_fail(path != NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(schema); i++) {
+        const ClawtSchemaEntry *entry = &schema[i];
+
+        if (entry->key != NULL && entry->type == CLAWT_SCHEMA_LIST_OF &&
+            g_str_has_prefix(entry->key, "agents.") &&
+            path_at_or_under(path, entry->key + strlen("agents.")))
+            return entry->key + strlen("agents.");
+    }
+
+    return NULL;
 }
 
 GStrv
