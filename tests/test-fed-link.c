@@ -4344,6 +4344,57 @@ out:
 }
 
 /*
+ * VENTURE #1014.  A plain conversation with another fleet carries no
+ * task, so its cap is known only by its room -- and a call over the
+ * agent's link names none, as one may that names a room it is not in.
+ * Either is held to the strictest turn running; a call that names a turn
+ * of the agent's own is judged by that one.
+ */
+static void
+test_the_cap_holds_without_a_room(void)
+{
+    const gchar *fed = "fed:alpha:b-chief:a-chief";
+    const gchar *own = "dm:b-chief:user";
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    ClawtAgent *chief;
+
+#define EXEC_CAP(room) clawt_daemon_federation_cap(p.b, "b-chief", (room), "Bash", CLAWT_ACTION_EXEC)
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"cap.exec\":\"deny\"}}");
+    chief = clawt_agent_manager_get(p.b->agents, "b-chief");
+
+    /* nothing running: nothing is being done for them */
+    g_assert_cmpint(EXEC_CAP(NULL), ==, CLAWT_POLICY_ALLOW);
+
+    clawt_agent_deliver_turn(chief, fed, 1, TRUE, "fleet:alpha:a-chief", NULL);
+    clawt_agent_note_typing(chief, fed, TRUE);
+    g_assert_null(clawt_agent_get_turn_task_id_in(chief, fed));
+    g_assert_cmpint(EXEC_CAP(fed), ==, CLAWT_POLICY_DENY);
+    g_assert_cmpint(EXEC_CAP(NULL), ==, CLAWT_POLICY_DENY);
+    g_assert_cmpint(EXEC_CAP(""), ==, CLAWT_POLICY_DENY);
+    g_assert_cmpint(EXEC_CAP(own), ==, CLAWT_POLICY_DENY);
+    g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-chief", NULL, "Read", CLAWT_ACTION_READ),
+                    ==, CLAWT_POLICY_ALLOW);
+    /* another agent's turn is not this one's */
+    g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-worker", NULL, "Bash", CLAWT_ACTION_EXEC),
+                    ==, CLAWT_POLICY_ALLOW);
+
+    clawt_agent_note_typing(chief, own, TRUE);
+    g_assert_cmpint(EXEC_CAP(own), ==, CLAWT_POLICY_ALLOW);
+    g_assert_cmpint(EXEC_CAP(NULL), ==, CLAWT_POLICY_DENY);
+
+    clawt_agent_note_typing(chief, fed, FALSE);
+    g_assert_cmpint(EXEC_CAP(NULL), ==, CLAWT_POLICY_ALLOW);
+    clawt_agent_note_typing(chief, own, FALSE);
+#undef EXEC_CAP
+    pair_down(&p);
+}
+
+/*
  * VENTURE #1001.  A task called off before the other operator had said
  * yes to it stayed a question there, and yes still started it.  And one
  * that never left is taken back rather than sent.
@@ -5012,6 +5063,7 @@ main(int argc, char *argv[])
                          test_revoke_ends_open_work);
     g_test_add_data_func("/fed-link/revoke-lets-work-finish", GINT_TO_POINTER(TRUE),
                          test_revoke_ends_open_work);
+    g_test_add_func("/fed-link/cap-holds-without-a-room", test_the_cap_holds_without_a_room);
     g_test_add_func("/fed-link/cancel-withdraws-the-question", test_cancel_withdraws_the_question);
     g_test_add_func("/fed-link/cancel-of-an-unanswered-task", test_cancel_of_an_unanswered_task);
     g_test_add_func("/fed-link/a-silent-connection-is-no-way", test_a_silent_connection_is_no_way);

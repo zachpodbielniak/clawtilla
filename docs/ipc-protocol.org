@@ -1227,6 +1227,8 @@ machine calling tools as another.  On an agent socket (see
 [[*Agent sockets][Agent sockets]]) ~agent~ may be left out: the connection supplies it,
 and the token must then be that agent's.
 
+A ~room~ beside them says which of the agent's running turns the call is part of; left out, or naming a room with none, the call is held to the strictest of them.  An ~mcp.request~ frame on the agent's link is the same call by the older route, and takes the same ~room~ (a string, beside the JSON-RPC members of its payload) since 0.102.0 (VENTURE #1014).  There it is believed only for a room the agent may type in ([[file:security.org][security.org]]); any other counts as none.  libreclaw sends no ~mcp.request~ itself.
+
 *** view.* (since 0.93.0)
 
 Remote view: the agent in one conversation sees, and with Drive acts on, the operator's own machine through tools the client serves ([[file:remote-view.org][remote-view.org]]).

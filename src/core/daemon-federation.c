@@ -7594,14 +7594,9 @@ work_from_afar(
     return NULL;
 }
 
-/*
- * The cap a linked fleet's grant puts on what an agent does for it
- * (0.69.0).  Work is for a fleet when the turn is in a conversation with
- * it, or the task the turn carries -- or one above it -- came from it.
- * The policy path takes the stricter of this and the agent's own rule.
- */
-ClawtPolicyMode
-clawt_daemon_federation_cap(
+/* The cap on @agent_id's turn in @room_id, and on no other turn of its. */
+static ClawtPolicyMode
+cap_in_room(
     ClawtDaemon      *self,
     const gchar      *agent_id,
     const gchar      *room_id,
@@ -7614,8 +7609,6 @@ clawt_daemon_federation_cap(
     ClawtPolicyMode mode;
     ClawtTask *work;
 
-    if (!fed_on(self) || (guint)action >= CLAWT_FED_ACTION_CLASSES)
-        return CLAWT_POLICY_ALLOW;
     work = work_from_afar(self, agent_id, room_id);
     if (!clawt_fed_room_parse(room_id, &alias, NULL, NULL) && work != NULL)
         alias = g_strdup(clawt_task_get_remote_peer(work));
@@ -7641,6 +7634,48 @@ clawt_daemon_federation_cap(
         mode = CLAWT_POLICY_DENY;
     if (!grant->subdelegate && g_strcmp0(tool, "clawtilla_delegate") == 0)
         mode = CLAWT_POLICY_DENY;
+    return mode;
+}
+
+/*
+ * The cap a linked fleet's grant puts on what an agent does for it
+ * (0.69.0).  Work is for a fleet when the turn is in a conversation with
+ * it, or the task the turn carries -- or one above it -- came from it.
+ * The policy path takes the stricter of this and the agent's own rule.
+ *
+ * A call that names no room, or one with no turn of the agent's running
+ * in it, cannot be pinned to a turn, so it is held to the strictest one
+ * running, as clawt_mcp_tools_turn_is_read_only() holds it to a read-only
+ * one.  The cap was looked up on the named room alone, and a call over
+ * the agent's link names none: a plain conversation with a linked fleet,
+ * which carries no task, was not capped there at all (VENTURE #1014).
+ */
+ClawtPolicyMode
+clawt_daemon_federation_cap(
+    ClawtDaemon      *self,
+    const gchar      *agent_id,
+    const gchar      *room_id,
+    const gchar      *tool,
+    ClawtActionClass  action
+){
+    g_autoptr(GPtrArray) running = NULL;
+    ClawtPolicyMode mode;
+    ClawtAgent *agent;
+    guint i;
+
+    if (!fed_on(self) || (guint)action >= CLAWT_FED_ACTION_CLASSES)
+        return CLAWT_POLICY_ALLOW;
+
+    mode = cap_in_room(self, agent_id, room_id, tool, action);
+    agent = agent_id != NULL ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    if (agent == NULL
+        || (room_id != NULL && *room_id != '\0' && clawt_agent_is_typing_in(agent, room_id)))
+        return mode;
+
+    running = clawt_agent_dup_running_rooms(agent);
+    for (i = 0; i < running->len; i++)
+        mode = clawt_fed_policy_stricter(mode,
+            cap_in_room(self, agent_id, g_ptr_array_index(running, i), tool, action));
     return mode;
 }
 
