@@ -3761,16 +3761,19 @@ test_a_pod_posts_in_rooms_not_to_agents(void)
            g_get_monotonic_time() < deadline)
         g_main_context_iteration(fixture.context, FALSE);
 
-    g_log_remove_handler("Clawtilla", handler);
-    g_log_set_always_fatal(was_fatal);
-
     g_assert_cmpuint(clawt_mailbox_depth(scribe_box), ==, 1);
     g_assert_cmpuint(warned, >=, 1);
     researcher_items = clawt_mailbox_list(clawt_agent_get_mailbox(
         clawt_agent_manager_get(agents, "researcher")), NULL);
     g_assert_true(researcher_items == NULL || researcher_items->len == 0);
 
+    /*
+     * The pods run on a thread, which says for itself that the action
+     * did not work, a moment after it was refused here.  Stopped first.
+     */
     fixture_teardown(&fixture);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(was_fatal);
 }
 
 /*
@@ -3953,10 +3956,13 @@ test_a_pod_naming_a_level_that_is_not_one_writes_nothing(void)
     g_assert_cmpstr(((ClawtMemory *)g_ptr_array_index(found, 0))->content,
                     ==, "this one is fine");
 
+    /*
+     * The pods run on a thread, which says for itself that the action
+     * did not work, a moment after it was refused here.  Stopped first.
+     */
+    fixture_teardown(&fixture);
     g_log_remove_handler("Clawtilla", handler);
     g_log_set_always_fatal(was_fatal);
-
-    fixture_teardown(&fixture);
 }
 
 /*
@@ -20348,6 +20354,12 @@ test_first_turn_usage_is_charged(gconstpointer data)
 		clawt_usage_forget(fixture.daemon->usage, "worker");
 		g_signal_emit_by_name(links, "link-added", "worker");
 	}
+	/*
+	 * The baseline is read on the store writer.  A turn takes longer than
+	 * that; the row written below does not, and a baseline that already
+	 * held it would charge nothing.
+	 */
+	clawt_store_writer_flush();
 	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
 		"budgeted task", NULL, &error);
 	g_assert_no_error(error);
