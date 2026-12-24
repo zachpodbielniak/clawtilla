@@ -10575,6 +10575,13 @@ release_components(ClawtDaemon *self)
      * daemon, and the ingress holds a pointer to this one.
      */
     clawt_daemon_grok_stop(self);
+    /*
+     * A start that failed had connected these already and never ran, so no
+     * stop took them down: kept, the retry took the old bus's ids for its
+     * own, heard no answer to a wait, and its stop disconnected handlers
+     * the new bus never had (VENTURE #1002).
+     */
+    clawt_daemon_tasks_unwatch_waits(self);
     clawt_daemon_triggers_stop(self);
     clawt_daemon_venture_stop(self);
     /* allowance reads in flight answer into nothing once this is gone */
