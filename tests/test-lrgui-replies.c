@@ -1084,6 +1084,9 @@ test_a_refused_board_replaces_the_last(void)
     clawt_lrg_tasks_show_board(app, NULL);
     settle();
     combo = find_in(front(), offers_bob, NULL);
+    /* the filter is kept, and another test may have left it on Bob */
+    lrg_combo_box_set_selected(LRG_COMBO_BOX(combo), 0);
+    settle();
     press(front(), "Timeline");
     settle();
     answers("task.board", "!the board is shut");
