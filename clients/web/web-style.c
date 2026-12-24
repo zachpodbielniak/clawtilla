@@ -1646,6 +1646,7 @@ clawt_web_stylesheet(void)
     ".toast{position:fixed;right:20px;bottom:20px;z-index:50;"
       "background:var(--ink);color:var(--canvas);padding:11px 16px;"
       "border-radius:var(--radius-sm);font-size:13px;max-width:24rem;"
+      "white-space:pre-line;"
       "animation:rise 300ms cubic-bezier(.16,1,.3,1)}"
 
     /* ── Detail/summary ── */

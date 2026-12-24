@@ -226,6 +226,10 @@ add_routine_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
     }
 
+    /* Not a new one: what it shows is what it is to be made with. */
+    if (id != NULL)
+        clawt_web_form_track(form);
+
     htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
     htmx_node_add_child(HTMX_NODE(parent), HTMX_NODE(card));
 }
@@ -410,6 +414,7 @@ add_incidents_section(ClawtWebApp *app, HtmxDiv *pad)
         htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
         htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+        clawt_web_form_track(form);
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
     }
 
@@ -1075,7 +1080,8 @@ clawt_web_flow_body(ClawtWebApp *app, const gchar *agent_id)
  * Builds a routine payload from the form, from the schema.
  */
 static JsonNode *
-routine_payload(HtmxRequest *request, const gchar *id, GError **error)
+routine_payload(HtmxRequest *request, const gchar *id, gboolean editing,
+                GError **error)
 {
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     const ClawtSchemaEntry *schema;
@@ -1112,8 +1118,12 @@ routine_payload(HtmxRequest *request, const gchar *id, GError **error)
             continue;
 
         /* An empty number is no answer, not zero. */
-        if (entry->type == CLAWT_SCHEMA_INT && *value == '\0')
+        if (entry->type == CLAWT_SCHEMA_INT && *value == '\0') {
+            /* emptied on a page that showed one: back to the default */
+            if (editing)
+                clawt_web_payload_set(payload, leaf, "");
             continue;
+        }
 
         if (entry->type == CLAWT_SCHEMA_INT) {
             gchar *end = NULL;
@@ -1161,8 +1171,8 @@ routines_page(ClawtWebApp *app, HtmxRequest *request, const gchar *toast,
     if (refused != NULL) {
         g_autofree gchar *both = g_strdup_printf("%s\n%s", refused, said);
 
-        return clawt_web_error_page(app, request, first,
-                                    CLAWT_PAGE_ROUTINES, both);
+        return clawt_web_warning_page(app, request, first,
+                                      CLAWT_PAGE_ROUTINES, both);
     }
 
     return clawt_web_after_action(app, request, first,
@@ -1183,7 +1193,7 @@ on_routine_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
     if (id == NULL || *id == '\0')
         return routines_page(app, request, "A routine needs an id.", TRUE);
 
-    body = routine_payload(request, id, &error);
+    body = routine_payload(request, id, FALSE, &error);
 
     if (body == NULL)
         return routines_page(app, request, error->message, TRUE);
@@ -1204,12 +1214,23 @@ on_routine_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *id = clawt_web_param(params, "routine");
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
+    g_autofree gchar *stale = clawt_web_form_stale(
+        request, clawt_web_routines_body(app, NULL));
     JsonNode *body;
 
-    body = routine_payload(request, id, &error);
+    if (stale != NULL)
+        return routines_page(app, request, stale, TRUE);
+
+    body = routine_payload(request, id, TRUE, &error);
 
     if (body == NULL)
         return routines_page(app, request, error->message, TRUE);
+
+    /* The id alone: nothing on the form was touched. */
+    if (json_object_get_size(json_node_get_object(body)) <= 1) {
+        json_node_unref(body);
+        return routines_page(app, request, "Nothing changed.", FALSE);
+    }
 
     reply = clawt_web_app_call(app, "routine.update", body);
 
@@ -1824,6 +1845,15 @@ task_page(ClawtWebApp *app, HtmxRequest *request, const gchar *id,
     return clawt_web_html_response(html);
 }
 
+/* The same page after a refusal, with what was typed still in its box. */
+static HtmxResponse *
+task_refused(ClawtWebApp *app, HtmxRequest *request, const gchar *id)
+{
+    clawt_web_form_refuse(request);
+
+    return task_page(app, request, id, clawt_web_app_last_error(app));
+}
+
 static HtmxResponse *
 on_task_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -1851,7 +1881,7 @@ task_link_from(ClawtWebApp *app, HtmxRequest *request, GHashTable *params,
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     return task_page(app, request, id,
                      g_strcmp0(kind, "task.link") == 0
@@ -1882,7 +1912,7 @@ on_task_changes(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     root = clawt_web_root(reply);
     g_string_append(text, clawt_web_member(root, "diff", ""));
@@ -2036,7 +2066,7 @@ on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     htmx_element_add_class(view, "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
@@ -2263,7 +2293,7 @@ on_task_rank(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                    g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     return task_page(app, request, id,
                      clawt_web_member(clawt_web_root(reply), "said", "Done."));
@@ -2290,7 +2320,7 @@ on_task_review(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     return task_page(app, request, id,
                      clawt_web_member(clawt_web_root(reply), "said", "Done."));
@@ -2326,7 +2356,7 @@ on_task_comment(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return task_page(app, request, id, clawt_web_app_last_error(app));
+        return task_refused(app, request, id);
 
     return task_page(app, request, id,
                      clawt_web_schema_flag(clawt_web_root(reply), "delivered")
@@ -2388,16 +2418,24 @@ on_incidents_configure(HtmxRequest *request, GHashTable *params,
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *first = clawt_web_first_agent(app);
     const gchar *to = clawt_web_form_value(request, "to");
+    gboolean had = clawt_web_form_had(request, "enabled");
+    g_autofree gchar *stale = NULL;
 
     (void)params;
 
-    /*
-     * A checkbox that is off sends nothing, so the flag is read as
-     * "present" and always sent -- otherwise turning it off could never
-     * be saved.
-     */
-    clawt_web_payload_set_bool(payload, "enabled",
-                               clawt_web_form_flag(request, "enabled"));
+    if (!had && to == NULL)
+        return clawt_web_after_action(app, request, first, CLAWT_PAGE_TASKS,
+                                      "Nothing changed.");
+
+    stale = clawt_web_form_stale(request, clawt_web_tasks_body(app, first));
+
+    if (stale != NULL)
+        return clawt_web_error_page(app, request, first, CLAWT_PAGE_TASKS,
+                                    stale);
+
+    if (had)
+        clawt_web_payload_set_bool(payload, "enabled",
+                                   clawt_web_form_flag(request, "enabled"));
 
     if (to != NULL && *to != '\0')
         clawt_web_payload_set(payload, "to", to);

@@ -220,6 +220,7 @@ add_operator_card(ClawtWebApp *app, HtmxElement *parent)
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
     }
 
+    clawt_web_form_track(form);
     htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
 
     clawt_web_add(body, clawt_web_text(
@@ -347,6 +348,14 @@ on_operator_set(HtmxRequest *request, GHashTable *params, gpointer user_data)
     if (text != NULL) {
         ClawtWebPayload *payload = clawt_web_payload_new();
         g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *stale = clawt_web_form_stale(
+            request, clawt_web_memory_body(app, NULL));
+
+        if (stale != NULL) {
+            clawt_web_payload_free(payload);
+            return clawt_web_error_page(app, request, NULL,
+                                        CLAWT_PAGE_MEMORY, stale);
+        }
 
         clawt_web_payload_set(payload, "text", text);
         reply = clawt_web_app_call(app, "operator.set",

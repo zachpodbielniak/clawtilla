@@ -477,6 +477,21 @@ HtmxDiv *clawt_web_field(const gchar *label,
                          const gchar *placeholder);
 
 /**
+ * clawt_web_secret_field:
+ * @label: what it is
+ * @name: the field name
+ * @placeholder: (nullable): shown while it is empty
+ *
+ * A text box for a secret: never drawn with the value, and left empty
+ * when a refused form is drawn again.
+ *
+ * Returns: (transfer full): the field
+ */
+HtmxDiv *clawt_web_secret_field(const gchar *label,
+                                const gchar *name,
+                                const gchar *placeholder);
+
+/**
  * clawt_web_textarea_field:
  * @label: what to call it
  * @name: the form field name
@@ -645,6 +660,89 @@ HtmxInput *clawt_web_hidden(const gchar *name, const gchar *value);
  * Returns: (transfer full): the form
  */
 HtmxForm *clawt_web_form(const gchar *action);
+
+/**
+ * clawt_web_form_track:
+ * @form: a form about something that already exists, with every control
+ *   on it
+ *
+ * Remembers what each control of @form shows, so that saving one nobody
+ * touched changes nothing: clawt_web_form_value() answers %NULL, and
+ * clawt_web_form_had() %FALSE, for a control posted back as it was drawn.
+ *
+ * For a form that makes something new, leave it out: there what the page
+ * offered is the answer when nobody changes it.
+ */
+void clawt_web_form_track(HtmxForm *form);
+
+/**
+ * clawt_web_form_shown:
+ * @name: a control's name
+ * @value: what the browser posts for it untouched
+ *
+ * The marker clawt_web_form_track() puts beside one control, for a form
+ * that tracks only some of its own.
+ *
+ * Returns: (transfer full): a hidden input
+ */
+HtmxInput *clawt_web_form_shown(const gchar *name, const gchar *value);
+
+/**
+ * clawt_web_form_moved:
+ * @request: the request
+ * @name: a control's name
+ *
+ * Returns: %FALSE when @name was tracked and came back as it was shown
+ */
+gboolean clawt_web_form_moved(HtmxRequest *request, const gchar *name);
+
+/**
+ * clawt_web_form_stale:
+ * @request: the request that posted a tracked form
+ * @fresh: (transfer full): the same page or form drawn now
+ *
+ * Whether saving would replace something changed since the page was
+ * drawn: a control the person moved, whose value now is neither what
+ * they were shown nor what they typed.
+ *
+ * Returns: (transfer full) (nullable): the refusal, naming each and its
+ *   value now, or %NULL when nothing would be lost
+ */
+gchar *clawt_web_form_stale(HtmxRequest *request, HtmxElement *fresh);
+
+/**
+ * clawt_web_form_refuse:
+ * @request: the request being refused
+ *
+ * Marks what @request posted as not saved, so that the page drawn in
+ * answer has the same form filled in as it was sent.  For a refusal that
+ * saved nothing; a page saying what happened after a save is not one.
+ */
+void clawt_web_form_refuse(HtmxRequest *request);
+
+/**
+ * clawt_web_partly_saved:
+ * @refusal: why a field was refused
+ * @saved: (element-type utf8): the fields saved before it
+ *
+ * A form sent a field at a time stops at the first refusal, and what went
+ * before that is saved.  This says so.
+ *
+ * Returns: (transfer full): the refusal, and what was saved
+ */
+gchar *clawt_web_partly_saved(const gchar *refusal, GPtrArray *saved);
+
+/**
+ * clawt_web_area_text:
+ * @text: what a text box should hold
+ *
+ * @text as a <textarea>'s content.  A browser takes the first line break
+ * after the tag as the tag's own, so a text that begins with one is given
+ * a second.
+ *
+ * Returns: (transfer full): the content
+ */
+gchar *clawt_web_area_text(const gchar *text);
 
 /**
  * clawt_web_section_title:

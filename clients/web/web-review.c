@@ -227,6 +227,7 @@ clawt_web_add_memory_proposals_card(
 			(const gchar *const *)labels->pdata, current));
 		htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
 		clawt_web_add(form, g_steal_pointer(&button));
+		clawt_web_form_track(form);
 		clawt_web_add(body, g_steal_pointer(&form));
 	}
 
@@ -388,8 +389,19 @@ on_memory_review_model(
 	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
 	g_autoptr(JsonNode) reply = NULL;
 	const gchar *model = clawt_web_form_value(request, "model");
+	g_autofree gchar *stale = NULL;
 
-	clawt_web_payload_set(payload, "model", model != NULL ? model : "");
+	if (model == NULL)
+		return clawt_web_after_action(app, request, agent_id,
+			CLAWT_PAGE_AGENT, "Nothing changed.");
+
+	stale = clawt_web_form_stale(request, clawt_web_agent_body(app, agent_id));
+
+	if (stale != NULL)
+		return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_AGENT,
+			stale);
+
+	clawt_web_payload_set(payload, "model", model);
 	reply = clawt_web_app_call(app, "memory.review_set",
 		clawt_web_payload_take(g_steal_pointer(&payload)));
 

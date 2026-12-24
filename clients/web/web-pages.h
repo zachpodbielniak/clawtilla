@@ -638,7 +638,9 @@ gchar *clawt_web_param(GHashTable *params, const gchar *name);
  * @request: the request
  * @name: the field
  *
- * A posted field, or %NULL when it was not sent.
+ * A posted field, or %NULL when it was not sent -- which is also the
+ * answer for one that came back as a tracked form drew it
+ * (clawt_web_form_track()), since the person said nothing about it.
  *
  * Returns: (nullable): the value, borrowed from @request
  */
@@ -664,9 +666,10 @@ gboolean clawt_web_form_flag(HtmxRequest *request, const gchar *name);
  * @request: the request
  * @name: the field
  *
- * Whether the form carried @name at all, ticked or not.
+ * Whether the form says anything about @name, ticked or not: it was on
+ * the page, and not left as a tracked form drew it.
  *
- * Returns: %TRUE if the field was present on the page that posted
+ * Returns: %TRUE if @name is to be read
  */
 gboolean clawt_web_form_had(HtmxRequest *request, const gchar *name);
 
@@ -756,6 +759,23 @@ HtmxResponse *clawt_web_error_page(ClawtWebApp  *app,
                                    const gchar  *agent_id,
                                    ClawtPage  view,
                                    const gchar  *message);
+
+/**
+ * clawt_web_warning_page:
+ * @app: the app
+ * @request: the request
+ * @agent_id: (nullable): the agent whose page it is
+ * @view: the page
+ * @message: what to say
+ *
+ * clawt_web_error_page() for something that was done and came with a
+ * refusal: the form is drawn as it now is, not as it was sent.
+ *
+ * Returns: (transfer full): the response
+ */
+HtmxResponse *clawt_web_warning_page(ClawtWebApp *app, HtmxRequest *request,
+                                     const gchar *agent_id, ClawtPage view,
+                                     const gchar *message);
 
 /**
  * clawt_web_notice:

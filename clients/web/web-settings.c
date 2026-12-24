@@ -145,6 +145,9 @@ settings_response(ClawtWebApp *app, HtmxRequest *request, const gchar *slug,
      */
     g_autofree gchar *said = g_strdup(toast);
 
+    if (bad)
+        clawt_web_form_refuse(request);
+
     if (said != NULL) {
         g_autoptr(HtmxDiv) note = htmx_div_new();
 
@@ -168,6 +171,40 @@ settings_response(ClawtWebApp *app, HtmxRequest *request, const gchar *slug,
     html = clawt_web_shell_page(app, title, HTMX_ELEMENT(wrap), request);
 
     return clawt_web_html_response(html);
+}
+
+/* What draws one of these pages, for a handler that draws it twice. */
+typedef HtmxElement *(*SettingsContent)(ClawtWebApp *app);
+
+/*
+ * The refusal of a save that would replace something changed since the
+ * page was drawn, or NULL when it would not.  Asked by every form here
+ * about something that already exists, before the first thing is sent.
+ */
+static HtmxResponse *
+settings_stale(ClawtWebApp *app, HtmxRequest *request, const gchar *slug,
+               SettingsContent draw)
+{
+    g_autofree gchar *stale = clawt_web_form_stale(request, draw(app));
+    g_autoptr(HtmxElement) content = NULL;
+
+    if (stale == NULL)
+        return NULL;
+
+    content = draw(app);
+
+    return settings_response(app, request, slug, content, stale, TRUE);
+}
+
+/* A form sent as it was drawn: nothing asked of the daemon. */
+static HtmxResponse *
+settings_unchanged(ClawtWebApp *app, HtmxRequest *request, const gchar *slug,
+                   SettingsContent draw)
+{
+    g_autoptr(HtmxElement) content = draw(app);
+
+    return settings_response(app, request, slug, content, "Nothing changed.",
+                             FALSE);
 }
 
 /* ── VM images ───────────────────────────────────────────────────── */
@@ -707,6 +744,16 @@ projects_content(ClawtWebApp *app)
                 continue;
             }
 
+            /* Paragraphs, usually: a line of its own would join them. */
+            if (g_strcmp0(project_fields[f].key, "goal") == 0) {
+                clawt_web_add(form, clawt_web_textarea_field(
+                    project_fields[f].label, project_fields[f].key, value,
+                    3));
+                clawt_web_add(form, clawt_web_text(project_fields[f].hint,
+                                                   "small muted"));
+                continue;
+            }
+
             clawt_web_add(form, clawt_web_field(project_fields[f].label,
                                                 project_fields[f].key, value,
                                                 project_fields[f].hint));
@@ -730,6 +777,7 @@ projects_content(ClawtWebApp *app)
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
         }
 
+        clawt_web_form_track(form);
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
     }
@@ -742,7 +790,8 @@ projects_content(ClawtWebApp *app)
         g_autoptr(HtmxButton) add = clawt_web_button("Create", "primary");
 
         clawt_web_add(form, clawt_web_field("Id", "project", NULL, "website"));
-        clawt_web_add(form, clawt_web_field("Goal", "goal", NULL, NULL));
+        clawt_web_add(form, clawt_web_textarea_field("Goal", "goal", NULL,
+                                                     3));
         clawt_web_add(form, clawt_web_field("Directory", "directory", NULL,
                                             "/home/you/src/website"));
         htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
@@ -799,12 +848,15 @@ on_project_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
     ClawtWebApp *app = user_data;
     g_autofree gchar *id = clawt_web_param(params, "project");
     g_autoptr(HtmxElement) content = NULL;
+    g_autoptr(GPtrArray) saved = g_ptr_array_new();
+    HtmxResponse *stale = settings_stale(app, request, "projects",
+                                         projects_content);
     guint i;
 
-    /*
-     * Every field, then the switch: a checkbox that is off is simply
-     * absent from the form, so absent means false here.
-     */
+    if (stale != NULL)
+        return stale;
+
+    /* Every field that was changed, then the switch. */
     for (i = 0; i <= G_N_ELEMENTS(project_fields); i++) {
         const gchar *key = (i < G_N_ELEMENTS(project_fields))
             ? project_fields[i].key : "budget_hard_stop";
@@ -813,8 +865,10 @@ on_project_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
         g_autoptr(JsonNode) reply = NULL;
 
         if (i == G_N_ELEMENTS(project_fields))
-            value = (value != NULL) ? "true" : "false";
-        else if (value == NULL)
+            value = !clawt_web_form_had(request, key) ? NULL
+                    : clawt_web_form_flag(request, key) ? "true" : "false";
+
+        if (value == NULL)
             continue;
 
         clawt_web_payload_set(payload, "project", id);
@@ -825,14 +879,20 @@ on_project_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                        g_steal_pointer(&payload)));
 
         if (reply == NULL) {
-            g_autofree gchar *failure =
-                g_strdup(clawt_web_app_last_error(app));
+            g_autofree gchar *failure = clawt_web_partly_saved(
+                clawt_web_app_last_error(app), saved);
 
             content = projects_content(app);
             return settings_response(app, request, "projects", content,
                                      failure, TRUE);
         }
+
+        g_ptr_array_add(saved, (gpointer)(i < G_N_ELEMENTS(project_fields)
+            ? project_fields[i].label : "Stop at the budget"));
     }
+
+    if (saved->len == 0)
+        return settings_unchanged(app, request, "projects", projects_content);
 
     content = projects_content(app);
 
@@ -903,10 +963,11 @@ teams_content(ClawtWebApp *app)
 
         clawt_web_add(form, clawt_web_field(
             "Name", "name", clawt_web_member(team, "name", ""), NULL));
-        clawt_web_add(form, clawt_web_field(
+        clawt_web_add(form, clawt_web_textarea_field(
             "Description", "description",
-            clawt_web_member(team, "description", ""),
-            "What this team is for. The agents read it."));
+            clawt_web_member(team, "description", ""), 2));
+        clawt_web_add(form, clawt_web_text(
+            "What this team is for. The agents read it.", "small muted"));
         clawt_web_add(form, clawt_web_field(
             "Colour", "color", clawt_web_member(team, "color", ""), NULL));
         /* comma separated; the daemon splits and checks (docs/team-tags.org) */
@@ -931,6 +992,7 @@ teams_content(ClawtWebApp *app)
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
         }
 
+        clawt_web_form_track(form);
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
     }
@@ -1450,6 +1512,8 @@ directory_form(const gchar *escaped, const gchar *current)
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(buttons));
     }
 
+    clawt_web_form_track(form);
+
     return HTMX_ELEMENT(g_steal_pointer(&form));
 }
 
@@ -1823,7 +1887,8 @@ connectors_content(ClawtWebApp *app)
             "calls their revocation endpoint; where it does not, only our "
             "copy goes."));
         clawt_web_add(row, clawt_web_post_button(
-            "Remove", remove, "danger", "Remove this connector?"));
+            "Remove", remove, "danger",
+            "Remove this connector? Its credential is given up first."));
 
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(row));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
@@ -1864,6 +1929,7 @@ connectors_content(ClawtWebApp *app)
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(buttons));
         }
 
+        clawt_web_form_track(form);
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
     }
@@ -2909,6 +2975,7 @@ fed_peer_item(ClawtWebApp *app, JsonObject *peer)
             htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
             clawt_web_add(tier_form, g_steal_pointer(&save));
         }
+        clawt_web_form_track(tier_form);
         htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(tier_form));
 
         {
@@ -3259,8 +3326,24 @@ on_federation_peer(HtmxRequest *request, GHashTable *params, gpointer user_data)
     } else if (g_strcmp0(verb, "forget") == 0) {
         kind = "federation.peer.forget";
     } else if (g_strcmp0(verb, "tier") == 0) {
+        const gchar *tier = clawt_web_form_value(request, "tier");
+        g_autofree gchar *stale = NULL;
+
+        if (tier == NULL)
+            said = g_strdup("Nothing changed.");
+        else
+            stale = clawt_web_form_stale(
+                request, federation_content(app, NULL, NULL, NULL));
+
+        if (said != NULL || stale != NULL) {
+            clawt_web_payload_free(g_steal_pointer(&payload));
+            content = federation_content(app, NULL, NULL, NULL);
+            return settings_response(app, request, "federation", content,
+                                     said != NULL ? said : stale,
+                                     said == NULL);
+        }
         kind = "federation.peer.set";
-        clawt_web_payload_set(payload, "tier", clawt_web_form_value(request, "tier"));
+        clawt_web_payload_set(payload, "tier", tier);
     }
     if (g_strcmp0(verb, "grant") == 0) {
         const gchar *change = clawt_web_form_value(request, "change");
@@ -4279,6 +4362,7 @@ orchestration_content(ClawtWebApp *app)
             current));
         htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
         clawt_web_add(form, g_steal_pointer(&button));
+        clawt_web_form_track(form);
         clawt_web_add(body, g_steal_pointer(&form));
     }
 
@@ -4315,6 +4399,7 @@ orchestration_content(ClawtWebApp *app)
             "60"));
         htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
         clawt_web_add(form, g_steal_pointer(&button));
+        clawt_web_form_track(form);
         clawt_web_add(tree_body, g_steal_pointer(&form));
         clawt_web_add(box, g_steal_pointer(&tree));
     }
@@ -4367,6 +4452,7 @@ orchestration_content(ClawtWebApp *app)
             htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
                                        "submit");
             clawt_web_add(form, g_steal_pointer(&button));
+            clawt_web_form_track(form);
             clawt_web_add(rounds_body, g_steal_pointer(&form));
         }
 
@@ -4411,8 +4497,19 @@ on_orchestration_room_save(HtmxRequest *request, GHashTable *params,
     g_autoptr(HtmxElement) content = NULL;
     g_autofree gchar *failure = NULL;
     g_autofree gchar *said = NULL;
+    HtmxResponse *stale;
 
     (void)params;
+
+    if (!clawt_web_form_moved(request, "max_chain"))
+        return settings_unchanged(app, request, "orchestration",
+                                  orchestration_content);
+
+    stale = settings_stale(app, request, "orchestration",
+                           orchestration_content);
+
+    if (stale != NULL)
+        return stale;
 
     if (room == NULL || chain < 0 || chain > 100) {
         content = orchestration_content(app);
@@ -4455,8 +4552,20 @@ on_orchestration_save(HtmxRequest *request, GHashTable *params,
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(HtmxElement) content = NULL;
     g_autofree gchar *failure = NULL;
+    HtmxResponse *stale;
 
     (void)params;
+
+    if (value == NULL &&
+        clawt_web_form_value(request, "tree_message_budget") == NULL)
+        return settings_unchanged(app, request, "orchestration",
+                                  orchestration_content);
+
+    stale = settings_stale(app, request, "orchestration",
+                           orchestration_content);
+
+    if (stale != NULL)
+        return stale;
 
     /*
      * Two forms post here: the model's and the tree budget's.  Each
@@ -4495,8 +4604,7 @@ on_orchestration_save(HtmxRequest *request, GHashTable *params,
                                  said, FALSE);
     }
 
-    clawt_web_payload_set(payload, "ack_check_model",
-                          value != NULL ? value : "");
+    clawt_web_payload_set(payload, "ack_check_model", value);
     reply = clawt_web_app_call(app, "orchestration.set",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
@@ -4510,7 +4618,7 @@ on_orchestration_save(HtmxRequest *request, GHashTable *params,
                                  failure, TRUE);
 
     return settings_response(app, request, "orchestration", content,
-                             (value == NULL || *value == '\0')
+                             (*value == '\0')
                                  ? "Acknowledgement check off."
                                  : "Acknowledgement check saved.", FALSE);
 }
@@ -4670,6 +4778,172 @@ on_inbox_check(HtmxRequest *request, GHashTable *params, gpointer user_data)
                              failure != NULL);
 }
 
+/*
+ * What a revocation did, in the daemon's own words where it has some:
+ * told the provider, or only forgotten here -- somebody who believes a
+ * token is dead and finds it working months later was misled by this.
+ */
+static gchar *
+revoked_text(JsonNode *reply)
+{
+    JsonObject *root = clawt_web_root(reply);
+    const gchar *note = clawt_web_member(root, "note", NULL);
+
+    if (clawt_web_member_bool(root, "told_provider", FALSE))
+        return g_strdup("Revoked, and the provider was told.");
+
+    if (note != NULL)
+        return g_strdup_printf("Forgotten here: %s.", note);
+
+    return g_strdup("Forgotten here. The provider was not told.");
+}
+
+static JsonNode *
+revoke_connector(ClawtWebApp *app, const gchar *name)
+{
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+
+    clawt_web_payload_set(payload, "name", name);
+
+    return clawt_web_app_call(app, "connector.revoke",
+                              clawt_web_payload_take(
+                                  g_steal_pointer(&payload)));
+}
+
+static HtmxResponse *
+on_connector_revoke(HtmxRequest *request, GHashTable *params,
+                    gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *name = clawt_web_param(params, "connector");
+    g_autoptr(JsonNode) reply = revoke_connector(app, name);
+    g_autofree gchar *said = (reply != NULL)
+        ? revoked_text(reply) : g_strdup(clawt_web_app_last_error(app));
+    g_autoptr(HtmxElement) content = connectors_content(app);
+
+    return settings_response(app, request, "connectors", content, said,
+                             reply == NULL);
+}
+
+/*
+ * The credential first, as every other client does it.  Removing the
+ * integration alone would strand a live credential under a name nothing
+ * refers to any more; and the removal goes ahead whichever way the
+ * revocation went, saying so when it failed.
+ */
+static HtmxResponse *
+on_connector_remove(HtmxRequest *request, GHashTable *params,
+                    gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *name = clawt_web_param(params, "connector");
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) revoked = revoke_connector(app, name);
+    g_autofree gchar *credential = (revoked != NULL)
+        ? revoked_text(revoked)
+        : g_strdup_printf("Its credential could not be revoked: %s",
+                          clawt_web_app_last_error(app));
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxElement) content = NULL;
+    g_autofree gchar *said = NULL;
+
+    clawt_web_payload_set(payload, "name", name);
+    reply = clawt_web_app_call(app, "integration.remove",
+                               clawt_web_payload_take(g_steal_pointer(&payload)));
+    said = g_strdup_printf("%s %s", reply != NULL
+                           ? "Removed." : clawt_web_app_last_error(app),
+                           credential);
+    content = connectors_content(app);
+
+    return settings_response(app, request, "connectors", content, said,
+                             reply == NULL || revoked == NULL);
+}
+
+/* The checks came back, or did not: @data is the integration's name. */
+static HtmxResponse *
+integration_checked(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                    const GError *error, gpointer data)
+{
+    JsonArray *checks = clawt_web_member_array(clawt_web_root(reply),
+                                               "checks");
+    g_autoptr(GString) said = g_string_new(NULL);
+    g_autoptr(HtmxElement) content = NULL;
+    gboolean bad = FALSE;
+    guint i;
+
+    for (i = 0; checks != NULL && i < json_array_get_length(checks); i++) {
+        JsonObject *check = json_array_get_object_element(checks, i);
+        gboolean ok = clawt_web_member_bool(check, "ok", FALSE);
+
+        g_string_append_printf(said, "%s%s: %s", i > 0 ? "\n" : "",
+                               clawt_web_member(check, "id", data),
+                               ok ? "it answered."
+                                  : clawt_web_member(check, "error",
+                                                     "it did not answer."));
+        bad = bad || !ok;
+    }
+
+    if (error != NULL)
+        g_string_assign(said, error->message);
+    else if (said->len == 0)
+        g_string_assign(said, "Nothing was checked: no agent uses it.");
+
+    bad = bad || error != NULL || checks == NULL ||
+          json_array_get_length(checks) == 0;
+    content = integrations_content(app);
+
+    return settings_response(app, request, "integrations", content,
+                             said->str, bad);
+}
+
+/*
+ * A check belongs to a binding, not to an instance: one shared by four
+ * agents may be reachable for one and not another.  So it is asked as the
+ * first agent that has it, which is the one that will notice first.
+ */
+static HtmxResponse *
+on_integration_health(HtmxRequest *request, GHashTable *params,
+                      gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *name = clawt_web_param(params, "integration");
+    g_autoptr(JsonNode) list = clawt_web_app_call(app, "integration.list",
+                                                  NULL);
+    JsonArray *entries = clawt_web_member_array(clawt_web_root(list),
+                                                "integrations");
+    JsonArray *agents = NULL;
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    guint i;
+
+    for (i = 0; entries != NULL && i < json_array_get_length(entries); i++) {
+        JsonObject *entry = json_array_get_object_element(entries, i);
+
+        if (g_strcmp0(clawt_web_member(entry, "name", ""), name) == 0)
+            agents = clawt_web_member_array(entry, "effective_agents");
+    }
+
+    if (agents == NULL || json_array_get_length(agents) == 0) {
+        g_autofree gchar *failure = (list == NULL)
+            ? g_strdup(clawt_web_app_last_error(app))
+            : g_strdup("No agent has this yet, so there is nothing to check "
+                       "it as.");
+        g_autoptr(HtmxElement) content = integrations_content(app);
+
+        return settings_response(app, request, "integrations", content,
+                                 failure, TRUE);
+    }
+
+    clawt_web_payload_set(payload, "agent",
+                          json_array_get_string_element(agents, 0));
+    clawt_web_payload_set(payload, "integration", name);
+
+    /* It leaves the machine, for up to ten seconds a check. */
+    return clawt_web_app_call_deferred(
+        app, request, "integration.health",
+        clawt_web_payload_take(g_steal_pointer(&payload)), 60,
+        integration_checked, g_strdup(name), g_free);
+}
+
 static SettingsAction *
 settings_action_new(ClawtWebApp *app, const gchar *kind, const gchar *param,
                     const gchar *member, const gchar *page,
@@ -4768,7 +5042,15 @@ on_team_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *id = clawt_web_param(params, "team");
     g_autoptr(HtmxElement) content = NULL;
     static const gchar *const keys[] = { "name", "description", "color", "tags" };
+    static const gchar *const labels[] = { "Name", "Description", "Colour",
+                                           "Tags" };
+    g_autoptr(GPtrArray) saved = g_ptr_array_new();
+    HtmxResponse *stale = settings_stale(app, request, "teams",
+                                         teams_content);
     guint i;
+
+    if (stale != NULL)
+        return stale;
 
     for (i = 0; i < G_N_ELEMENTS(keys); i++) {
         const gchar *value = clawt_web_form_value(request, keys[i]);
@@ -4788,15 +5070,20 @@ on_team_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                        g_steal_pointer(&payload)));
 
         if (reply == NULL) {
-            g_autofree gchar *failure =
-                g_strdup(clawt_web_app_last_error(app));
+            g_autofree gchar *failure = clawt_web_partly_saved(
+                clawt_web_app_last_error(app), saved);
 
             content = teams_content(app);
 
             return settings_response(app, request, "teams", content, failure,
                                      TRUE);
         }
+
+        g_ptr_array_add(saved, (gpointer)labels[i]);
     }
+
+    if (saved->len == 0)
+        return settings_unchanged(app, request, "teams", teams_content);
 
     content = teams_content(app);
 
@@ -4852,10 +5139,20 @@ on_connector_directory(HtmxRequest *request, GHashTable *params,
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(HtmxElement) content = NULL;
+    const gchar *mode = clawt_web_form_value(request, "directory");
+    HtmxResponse *stale;
+
+    if (mode == NULL)
+        return settings_unchanged(app, request, "connectors",
+                                  connectors_content);
+
+    stale = settings_stale(app, request, "connectors", connectors_content);
+
+    if (stale != NULL)
+        return stale;
 
     clawt_web_payload_set(payload, "name", name);
-    clawt_web_payload_set(payload, "directory",
-                          clawt_web_form_value(request, "directory"));
+    clawt_web_payload_set(payload, "directory", mode);
 
     reply = clawt_web_app_call(app, "integration.update",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
@@ -4890,9 +5187,15 @@ on_connector_directory_thresholds(HtmxRequest *request, GHashTable *params,
     g_autoptr(HtmxElement) content = NULL;
     const gchar *keys[] = { "directory_min_tools", "directory_min_chars",
                             "max_result_bytes", NULL };
+    HtmxResponse *stale = settings_stale(app, request, "connectors",
+                                         connectors_content);
+    gboolean any = FALSE;
     gsize k;
 
     (void)params;
+
+    if (stale != NULL)
+        return stale;
 
     for (k = 0; keys[k] != NULL; k++) {
         const gchar *text = clawt_web_form_value(request, keys[k]);
@@ -4910,7 +5213,12 @@ on_connector_directory_thresholds(HtmxRequest *request, GHashTable *params,
         }
 
         clawt_web_payload_set_int(payload, keys[k], value);
+        any = TRUE;
     }
+
+    if (!any)
+        return settings_unchanged(app, request, "connectors",
+                                  connectors_content);
 
     reply = clawt_web_app_call(app, "connector.settings",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
@@ -4944,9 +5252,19 @@ on_connector_budget(HtmxRequest *request, GHashTable *params,
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(HtmxElement) content = NULL;
     const gchar *text = clawt_web_form_value(request, "max_result_bytes");
+    HtmxResponse *stale;
     gint64 value = -1;
 
-    if (text != NULL && *text != '\0' &&
+    if (text == NULL)
+        return settings_unchanged(app, request, "connectors",
+                                  connectors_content);
+
+    stale = settings_stale(app, request, "connectors", connectors_content);
+
+    if (stale != NULL)
+        return stale;
+
+    if (*text != '\0' &&
         !g_ascii_string_to_signed(text, 10, -1, G_MAXINT64, &value, NULL)) {
         content = connectors_content(app);
         return settings_response(app, request, "connectors", content,
@@ -4974,7 +5292,7 @@ on_connector_budget(HtmxRequest *request, GHashTable *params,
                              "session starts.", FALSE);
 }
 
-/* "Show its apps in chat": an unticked box is not sent, so absent is off. */
+/* "Show its apps in chat", when the switch was moved. */
 static HtmxResponse *
 on_connector_apps(HtmxRequest *request, GHashTable *params,
                   gpointer user_data)
@@ -4986,10 +5304,14 @@ on_connector_apps(HtmxRequest *request, GHashTable *params,
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(HtmxElement) content = NULL;
 
+    /* A switch moved by hand is one answer or the other: never stale. */
+    if (!clawt_web_form_had(request, "show_apps"))
+        return settings_unchanged(app, request, "connectors",
+                                  connectors_content);
+
     clawt_web_payload_set(payload, "name", name);
-    clawt_web_payload_set_bool(
-        payload, "show_apps",
-        clawt_web_form_value(request, "show_apps") != NULL);
+    clawt_web_payload_set_bool(payload, "show_apps",
+                               clawt_web_form_flag(request, "show_apps"));
 
     reply = clawt_web_app_call(app, "integration.update",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
@@ -5595,10 +5917,7 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/settings/integrations/add", on_integration_add,
                      app);
     htmx_router_post(router, "/settings/integrations/:integration/health",
-                     on_settings_action,
-                     settings_action_new(app, "integration.health",
-                                         "integration", "integration",
-                                         "integrations", "Healthy."));
+                     on_integration_health, app);
     htmx_router_post(router, "/settings/integrations/:integration/test",
                      on_settings_action,
                      settings_action_new(app, "integration.notify_test",
@@ -5608,7 +5927,9 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
                      on_settings_action,
                      settings_action_new(app, "integration.remove",
                                          "integration", "name",
-                                         "integrations", "Removed."));
+                                         "integrations",
+                                         "Removed. Any credential file it "
+                                         "wrote is still on disk."));
 
     /*
      * Before every /settings/connectors/:connector route, so "broker" is
@@ -5668,14 +5989,9 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
                                          "connector", "name", "connectors",
                                          "Refreshed."));
     htmx_router_post(router, "/settings/connectors/:connector/revoke",
-                     on_settings_action,
-                     settings_action_new(app, "connector.revoke", "connector",
-                                         "name", "connectors", "Revoked."));
+                     on_connector_revoke, app);
     htmx_router_post(router, "/settings/connectors/:connector/remove",
-                     on_settings_action,
-                     settings_action_new(app, "integration.remove",
-                                         "connector", "name", "connectors",
-                                         "Removed."));
+                     on_connector_remove, app);
 
     htmx_router_post(router, "/settings/appearance", on_appearance, app);
     htmx_router_post(router, "/settings/appearance/reset",

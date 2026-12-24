@@ -124,6 +124,7 @@ settings_card(ClawtWebApp *app)
         htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
     }
+    clawt_web_form_track(form);
     htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
     return HTMX_ELEMENT(g_steal_pointer(&card));
 }
@@ -187,9 +188,17 @@ on_set(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
     const gchar *world = clawt_web_form_value(request, "world");
+    g_autofree gchar *stale = NULL;
 
     (void)params;
-    clawt_web_payload_set_bool(payload, "enabled", clawt_web_form_flag(request, "enabled"));
+    if (world == NULL && !clawt_web_form_had(request, "enabled"))
+        return clawt_web_after_action(app, request, NULL, CLAWT_PAGE_OFFICE,
+                                      "Nothing changed.");
+    stale = clawt_web_form_stale(request, settings_card(app));
+    if (stale != NULL)
+        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_OFFICE, stale);
+    if (clawt_web_form_had(request, "enabled"))
+        clawt_web_payload_set_bool(payload, "enabled", clawt_web_form_flag(request, "enabled"));
     if (world != NULL && *world != '\0')
         clawt_web_payload_set(payload, "world", world);
     reply = clawt_web_app_call(app, "office.set",

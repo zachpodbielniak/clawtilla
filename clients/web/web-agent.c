@@ -835,8 +835,8 @@ control_for(ClawtWebApp *app, const gchar *agent_id, const ClawtSchemaEntry *ent
          * set, and putting a placeholder in the field would mean an
          * untouched form posting that placeholder back as the value.
          */
-        return HTMX_ELEMENT(clawt_web_field(
-            label, field_name, NULL,
+        return HTMX_ELEMENT(clawt_web_secret_field(
+            label, field_name,
             (g_strcmp0(value, "(set)") == 0)
             ? "set; type to replace" : "a secret reference"));
 
@@ -851,9 +851,13 @@ control_for(ClawtWebApp *app, const gchar *agent_id, const ClawtSchemaEntry *ent
 
     /*
      * A prompt is a paragraph, so it gets a box rather than a line. The
-     * schema does not distinguish them -- both are strings -- so the two
+     * schema does not distinguish them -- both are strings -- so the
      * keys that are genuinely prose are named here.
      */
+    if (g_strcmp0(key, "description") == 0)
+        return HTMX_ELEMENT(clawt_web_textarea_field(label, field_name,
+                                                     value, 2));
+
     if (g_str_has_suffix(key, "system_prompt") ||
         g_str_has_suffix(key, "prompt_suffix"))
         return HTMX_ELEMENT(clawt_web_textarea_field(label, field_name,
@@ -1759,6 +1763,7 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
     }
 
+    clawt_web_form_track(form);
     htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
 
     /*
@@ -1798,14 +1803,16 @@ clawt_web_agent_body(ClawtWebApp *app, const gchar *agent_id)
  *
  * `agent.set` rewrites every agent's files on each call, so posting a
  * hundred unchanged keys would do that a hundred times for a form
- * somebody opened and closed. Comparing against what the daemon reported
- * also means an option this page does not know how to render is left
- * alone rather than blanked.
+ * somebody opened and closed.  What changed is what the person moved
+ * (clawt_web_form_track()), not what differs from the daemon now: a page
+ * left open would put back every setting changed since it was drawn.
+ *
+ * Each key sent is named in @saved, for a refusal part way to say.
  */
 static guint
 apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
            JsonObject *agent, JsonObject *settings, gboolean *out_restart,
-           gboolean *out_reset,
+           gboolean *out_reset, GPtrArray *saved,
            GError **error)
 {
     const ClawtSchemaEntry *schema;
@@ -1880,6 +1887,8 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
                                           error);
             if (reply == NULL)
                 return 0;
+            g_ptr_array_add(saved,
+                            g_strdup("computer.container.memory_swap"));
             changed++;
         }
     }
@@ -1912,6 +1921,8 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
                 return 0;
 
             *out_restart = TRUE;
+            g_ptr_array_add(saved, g_strdup("runtime.network"));
+            changed++;
             json_object_set_string_member(settings, "runtime.network", "open");
         }
     }
@@ -1997,6 +2008,7 @@ apply_form(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
                 *out_reset = TRUE;
         }
 
+        g_ptr_array_add(saved, g_strdup(key));
         changed++;
     }
 
@@ -2008,23 +2020,34 @@ on_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
-    g_autoptr(JsonNode) current = clawt_web_find_agent(app, agent_id);
+    g_autoptr(JsonNode) current = NULL;
+    g_autoptr(GPtrArray) saved = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(GError) error = NULL;
     gboolean restart = FALSE;
     gboolean reset = FALSE;
     guint changed;
     g_autofree gchar *said = NULL;
+    g_autofree gchar *stale = clawt_web_form_stale(
+        request, clawt_web_agent_body(app, agent_id));
 
+    if (stale != NULL)
+        return clawt_web_error_page(app, request, agent_id,
+                                    CLAWT_PAGE_AGENT, stale);
+
+    current = clawt_web_find_agent(app, agent_id);
     changed = apply_form(app, request, agent_id,
                          clawt_web_member_object(clawt_web_root(current),
                                                  "agent"),
                          clawt_web_member_object(clawt_web_root(current),
                                                  "settings"),
-                         &restart, &reset, &error);
+                         &restart, &reset, saved, &error);
 
-    if (error != NULL)
+    if (error != NULL) {
+        g_autofree gchar *why = clawt_web_partly_saved(error->message, saved);
+
         return clawt_web_error_page(app, request, agent_id,
-                                    CLAWT_PAGE_AGENT, error->message);
+                                    CLAWT_PAGE_AGENT, why);
+    }
 
     if (changed == 0)
         said = g_strdup("Nothing changed.");
@@ -2069,6 +2092,7 @@ on_fallbacks(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     const gchar *op = clawt_web_form_value(request, "op");
     const gchar *count_text = clawt_web_form_value(request, "fb_count");
+    const gchar *shown = clawt_web_form_value(request, "fallbacks__shown");
     g_autoptr(GPtrArray) list = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_model_fallback_free);
     g_autoptr(JsonNode) current = NULL;
@@ -2162,6 +2186,17 @@ on_fallbacks(HtmxRequest *request, GHashTable *params, gpointer user_data)
     if (g_strcmp0(was, spelled) == 0)
         return clawt_web_after_action(app, request, agent_id,
                                       CLAWT_PAGE_AGENT, "Nothing changed.");
+
+    /*
+     * The whole list is written, so an entry added elsewhere since the
+     * page was drawn would go with it.
+     */
+    if (shown != NULL && g_strcmp0(shown, was != NULL ? was : "") != 0)
+        return clawt_web_error_page(
+            app, request, agent_id, CLAWT_PAGE_AGENT,
+            "Not saved: the fallback list was changed somewhere else after "
+            "you opened the page. It is shown below as it is now; make your "
+            "change again.");
 
     {
         g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
@@ -2454,6 +2489,7 @@ on_face_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
         clawt_web_form_value(request, "face"),
         clawt_web_form_value(request, "saved_color"),
         clawt_web_form_value(request, "color"));
+    g_autoptr(GPtrArray) saved = g_ptr_array_new();
     guint i;
 
     for (i = 0; i < keys->len; i++) {
@@ -2469,10 +2505,15 @@ on_face_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
             app, "agent.set",
             clawt_web_payload_take(g_steal_pointer(&payload)));
 
-        if (reply == NULL)
+        if (reply == NULL) {
+            g_autofree gchar *why = clawt_web_partly_saved(
+                clawt_web_app_last_error(app), saved);
+
             return clawt_web_error_page(app, request, agent_id,
-                                        CLAWT_PAGE_AGENT,
-                                        clawt_web_app_last_error(app));
+                                        CLAWT_PAGE_AGENT, why);
+        }
+
+        g_ptr_array_add(saved, (gpointer)key);
     }
 
     return clawt_web_after_action(app, request, agent_id, CLAWT_PAGE_AGENT,

@@ -40,6 +40,7 @@ typedef struct {
 	GHashTable        *refusals;    /* kind -> message */
 	GHashTable        *asked;       /* kind -> its last payload JSON */
 	GHashTable        *held;        /* kind -> its frame; "" until asked */
+	GPtrArray         *log;         /* every kind asked, in order */
 	gchar             *freed_by;    /* asking this ... */
 	gchar             *frees;       /* ... answers that one */
 	GSocketConnection *connection;  /* the client talking now */
@@ -105,6 +106,7 @@ answer(FakeDaemon *daemon, GSocketConnection *connection, const gchar *line)
 	asked = clawt_ipc_frame_get_payload(frame);
 
 	g_mutex_lock(&daemon->lock);
+	g_ptr_array_add(daemon->log, g_strdup(kind));
 
 	if (asked != NULL) {
 		g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
@@ -176,6 +178,7 @@ fake_daemon_new(const gchar *path)
 	                                      g_free);
 	daemon->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                     g_free);
+	daemon->log = g_ptr_array_new_with_free_func(g_free);
 	daemon->stop = g_cancellable_new();
 	daemon->listener = g_socket_listener_new();
 	g_socket_listener_add_address(daemon->listener, address,
@@ -215,6 +218,7 @@ fake_daemon_free(FakeDaemon *daemon)
 	g_hash_table_unref(daemon->refusals);
 	g_hash_table_unref(daemon->asked);
 	g_hash_table_unref(daemon->held);
+	g_ptr_array_unref(daemon->log);
 	g_free(daemon->freed_by);
 	g_free(daemon->frees);
 	g_mutex_clear(&daemon->lock);
@@ -318,11 +322,18 @@ fixture_setup(Fixture *fixture)
 	clawt_web_guard_install(fixture->server, "workstation.lan", names);
 	clawt_web_register_fleet(router, fixture->app);
 	clawt_web_register_chat(router, fixture->app);
+	clawt_web_register_agent(router, fixture->app);
+	clawt_web_register_mailbox(router, fixture->app);
 	clawt_web_register_browser(router, fixture->app);
+	clawt_web_register_work(router, fixture->app);
+	clawt_web_register_routine_builder(router, fixture->app);
+	clawt_web_register_office(router, fixture->app);
+	clawt_web_register_triggers(router, fixture->app);
 	clawt_web_register_settings(router, fixture->app);
 	clawt_web_register_events(router, fixture->app);
 	clawt_web_register_memory(router, fixture->app);
 	clawt_web_register_creation(router, fixture->app);
+	clawt_web_register_review(router, fixture->app);
 	clawt_web_register_extras(router, fixture->app);
 	clawt_web_register_decisions(router, fixture->app);
 	clawt_web_register_views(router, fixture->app);
@@ -743,7 +754,6 @@ test_an_empty_number_is_not_zero(void)
 	Fixture fixture = { 0 };
 	g_autofree gchar *saved = NULL;
 	g_autofree gchar *refused = NULL;
-	g_autofree gchar *where = NULL;
 	g_autoptr(JsonNode) sent = NULL;
 	g_autoptr(JsonNode) after = NULL;
 	JsonObject *object;
@@ -763,9 +773,8 @@ test_an_empty_number_is_not_zero(void)
 
 	refused = post(&fixture, "/settings/integrations/mail/save",
 	               "imap_host=other.example.org&imap_port=99x");
-	where = header(refused, "Location");
-	g_assert_nonnull(where);
-	g_assert_nonnull(strstr(where, "problem="));
+	g_assert_true(status_is(refused, 200));
+	g_assert_nonnull(strstr(refused, "whole number"));
 	after = asked(fixture.daemon, "integration.update");
 	g_assert_cmpstr(json_object_get_string_member(
 	                        json_node_get_object(after), "imap_host"),
@@ -1742,6 +1751,918 @@ test_a_switched_daemon_is_watched(void)
 	fake_daemon_free(second);
 }
 
+/* ── What a form sends back ──────────────────────────────────────── */
+
+/*
+ * A page's forms, posted the way a browser posts them.
+ *
+ * The rule: saving a form nobody touched changes nothing, whatever its
+ * values contain.  Every form had to be read to know whether it held, and
+ * a dozen did not -- each in the difference between what the page was
+ * given and what a browser sends back for it.  So this reads the HTML and
+ * applies the browser's half: an unticked box is not sent, a one-line box
+ * has no line breaks, a text box loses its first one and sends the rest as
+ * CRLF.
+ */
+typedef struct {
+	gchar     *action;
+	GPtrArray *names;
+	GPtrArray *values;
+} PageForm;
+
+static void
+page_form_free(gpointer data)
+{
+	PageForm *form = data;
+
+	g_free(form->action);
+	g_ptr_array_unref(form->names);
+	g_ptr_array_unref(form->values);
+	g_free(form);
+}
+
+static gchar *
+unescaped(const gchar *text, gsize length)
+{
+	static const struct { const gchar *entity; const gchar *is; } all[] = {
+		{ "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" },
+		{ "&quot;", "\"" }, { "&#39;", "'" }, { "&#x27;", "'" },
+		{ "&apos;", "'" }, { "&#10;", "\n" }, { "&#13;", "\r" }
+	};
+	GString *out = g_string_new(NULL);
+	gsize i = 0;
+
+	while (i < length) {
+		guint e;
+
+		for (e = 0; e < G_N_ELEMENTS(all); e++)
+			if (g_str_has_prefix(text + i, all[e].entity))
+				break;
+
+		if (e < G_N_ELEMENTS(all)) {
+			g_string_append(out, all[e].is);
+			i += strlen(all[e].entity);
+		} else {
+			g_string_append_c(out, text[i++]);
+		}
+	}
+
+	return g_string_free(out, FALSE);
+}
+
+/* An attribute of the tag that starts at @tag, or NULL. */
+static gchar *
+attribute(const gchar *tag, const gchar *name)
+{
+	const gchar *at = tag + 1 + strcspn(tag + 1, " \t\r\n>");
+
+	while (*at != '\0' && *at != '>') {
+		const gchar *start;
+		gsize length;
+
+		at += strspn(at, " \t\r\n/");
+		start = at;
+		length = strcspn(at, " \t\r\n=>/");
+		at += length;
+
+		if (length == 0) {
+			if (*at != '\0' && *at != '>')
+				at++;
+			continue;
+		}
+
+		if (at[0] == '=' && at[1] == '"') {
+			gsize value = strcspn(at + 2, "\"");
+
+			if (length == strlen(name) &&
+			    strncmp(start, name, length) == 0)
+				return unescaped(at + 2, value);
+			at += 2 + value + 1;
+		} else if (length == strlen(name) &&
+		           strncmp(start, name, length) == 0) {
+			return g_strdup("");
+		}
+	}
+
+	return NULL;
+}
+
+static const gchar *
+tag_end(const gchar *tag)
+{
+	gboolean quoted = FALSE;
+
+	for (; *tag != '\0'; tag++) {
+		if (*tag == '"')
+			quoted = !quoted;
+		else if (*tag == '>' && !quoted)
+			return tag + 1;
+	}
+
+	return tag;
+}
+
+static gboolean
+is_tag(const gchar *at, const gchar *name)
+{
+	gsize length = strlen(name);
+
+	return strncmp(at, name, length) == 0 &&
+	       strchr(" \t\r\n>/", at[length]) != NULL;
+}
+
+static const gchar *
+form_value(const PageForm *form, const gchar *name)
+{
+	guint i;
+
+	for (i = 0; i < form->names->len; i++)
+		if (g_strcmp0(g_ptr_array_index(form->names, i), name) == 0)
+			return g_ptr_array_index(form->values, i);
+
+	return NULL;
+}
+
+/* Types @value into the control called @name, ticking it if it was off. */
+static void
+form_type(PageForm *form, const gchar *name, const gchar *value)
+{
+	guint i;
+
+	for (i = 0; i < form->names->len; i++) {
+		if (g_strcmp0(g_ptr_array_index(form->names, i), name) == 0) {
+			g_free(form->values->pdata[i]);
+			form->values->pdata[i] = g_strdup(value);
+			return;
+		}
+	}
+
+	g_ptr_array_add(form->names, g_strdup(name));
+	g_ptr_array_add(form->values, g_strdup(value));
+}
+
+static GPtrArray *
+page_forms(const gchar *html)
+{
+	GPtrArray *forms = g_ptr_array_new_with_free_func(page_form_free);
+	PageForm *form = NULL;
+	const gchar *at = html;
+
+	while ((at = strchr(at, '<')) != NULL) {
+		const gchar *after;
+
+		if (g_str_has_prefix(at, "<!--")) {
+			at = strstr(at, "-->");
+			if (at == NULL)
+				break;
+			continue;
+		}
+
+		after = tag_end(at);
+
+		if (is_tag(at, "<script")) {
+			at = strstr(at, "</script");
+			if (at == NULL)
+				break;
+			at++;
+			continue;
+		}
+
+		/* a form inside a form is not one: the tag is dropped */
+		if (is_tag(at, "<form") && form == NULL) {
+			form = g_new0(PageForm, 1);
+			form->action = attribute(at, "action");
+			form->names = g_ptr_array_new_with_free_func(g_free);
+			form->values = g_ptr_array_new_with_free_func(g_free);
+		} else if (is_tag(at, "</form") && form != NULL) {
+			g_ptr_array_add(forms, form);
+			form = NULL;
+		} else if (form != NULL && is_tag(at, "<input")) {
+			g_autofree gchar *name = attribute(at, "name");
+			g_autofree gchar *type = attribute(at, "type");
+			g_autofree gchar *value = attribute(at, "value");
+			g_autofree gchar *ticked = attribute(at, "checked");
+			g_autofree gchar *off = attribute(at, "disabled");
+			gboolean box = g_strcmp0(type, "checkbox") == 0 ||
+			               g_strcmp0(type, "radio") == 0;
+
+			if (name != NULL && off == NULL &&
+			    g_strcmp0(type, "submit") != 0 &&
+			    g_strcmp0(type, "file") != 0 &&
+			    (!box || ticked != NULL)) {
+				if (value == NULL)
+					value = g_strdup(box ? "on" : "");
+
+				/* one line, whatever it was given */
+				if (!box && g_strcmp0(type, "hidden") != 0) {
+					g_auto(GStrv) parts =
+						g_strsplit_set(value, "\r\n", -1);
+
+					g_free(value);
+					value = g_strjoinv("", parts);
+				}
+
+				g_ptr_array_add(form->names, g_steal_pointer(&name));
+				g_ptr_array_add(form->values,
+				                g_steal_pointer(&value));
+			}
+		} else if (form != NULL && is_tag(at, "<textarea")) {
+			g_autofree gchar *name = attribute(at, "name");
+			const gchar *end = strstr(after, "</textarea");
+			const gchar *start = after;
+
+			g_assert_nonnull(end);
+			if (*start == '\n')
+				start++;
+			if (name != NULL) {
+				g_ptr_array_add(form->names, g_steal_pointer(&name));
+				g_ptr_array_add(form->values, unescaped(
+					start, end > start ? (gsize)(end - start) : 0));
+			}
+			after = end + 1;
+		} else if (form != NULL && is_tag(at, "<select")) {
+			g_autofree gchar *name = attribute(at, "name");
+			const gchar *end = strstr(after, "</select");
+			const gchar *option = after;
+			g_autofree gchar *chosen = NULL;
+			gboolean marked = FALSE;
+
+			g_assert_nonnull(end);
+			while ((option = strstr(option, "<option")) != NULL &&
+			       option < end) {
+				g_autofree gchar *is = attribute(option, "selected");
+
+				if (chosen == NULL || (is != NULL && !marked)) {
+					g_free(chosen);
+					chosen = attribute(option, "value");
+					marked = is != NULL;
+				}
+				option++;
+			}
+			if (name != NULL && chosen != NULL) {
+				g_ptr_array_add(form->names, g_steal_pointer(&name));
+				g_ptr_array_add(form->values,
+				                g_steal_pointer(&chosen));
+			}
+			after = end + 1;
+		}
+
+		at = after;
+	}
+
+	g_assert_null(form);
+
+	return forms;
+}
+
+/* The form on @html that goes to @action, and has @control when given. */
+static PageForm *
+form_on(const gchar *html, const gchar *action, const gchar *control)
+{
+	g_autoptr(GPtrArray) forms = page_forms(html);
+	guint i;
+
+	for (i = 0; i < forms->len; i++) {
+		PageForm *form = g_ptr_array_index(forms, i);
+
+		if (g_strcmp0(form->action, action) == 0 &&
+		    (control == NULL || form_value(form, control) != NULL))
+			return g_ptr_array_steal_index(forms, i);
+	}
+
+	g_error("no form goes to %s", action);
+	return NULL;
+}
+
+static gchar *
+form_body(const PageForm *form)
+{
+	GString *body = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; i < form->names->len; i++) {
+		g_auto(GStrv) lines = g_strsplit(
+			g_ptr_array_index(form->values, i), "\n", -1);
+		g_autofree gchar *crlf = g_strjoinv("\r\n", lines);
+		g_autofree gchar *name = g_uri_escape_string(
+			g_ptr_array_index(form->names, i), NULL, FALSE);
+		g_autofree gchar *value = g_uri_escape_string(crlf, NULL, FALSE);
+
+		g_string_append_printf(body, "%s%s=%s", i > 0 ? "&" : "", name,
+		                       value);
+	}
+
+	return g_string_free(body, FALSE);
+}
+
+static gchar *
+submit(Fixture *fixture, const PageForm *form)
+{
+	g_autofree gchar *body = form_body(form);
+
+	return post(fixture, form->action, body);
+}
+
+/* The kinds asked since the last call that @reads does not hold. */
+static gchar *
+asked_beside(FakeDaemon *daemon, GHashTable *reads)
+{
+	GString *out = g_string_new(NULL);
+	guint i;
+
+	g_mutex_lock(&daemon->lock);
+	for (i = 0; i < daemon->log->len; i++) {
+		const gchar *kind = g_ptr_array_index(daemon->log, i);
+
+		if (!g_hash_table_contains(reads, kind))
+			g_string_append_printf(out, "%s ", kind);
+	}
+	g_ptr_array_set_size(daemon->log, 0);
+	g_mutex_unlock(&daemon->lock);
+
+	return g_string_free(out, FALSE);
+}
+
+/* Notes what was asked so far as what drawing a page asks. */
+static void
+note_reads(FakeDaemon *daemon, GHashTable *reads)
+{
+	guint i;
+
+	g_mutex_lock(&daemon->lock);
+	for (i = 0; i < daemon->log->len; i++)
+		g_hash_table_add(reads, g_strdup(
+			g_ptr_array_index(daemon->log, i)));
+	g_ptr_array_set_size(daemon->log, 0);
+	g_mutex_unlock(&daemon->lock);
+}
+
+/*
+ * A fleet whose every value is one a form could spoil: line breaks at
+ * both ends and in the middle, spaces at the ends, markup, quotes, empty
+ * lists, blanks beside answers, and settings the daemon left out because
+ * they are at their defaults.
+ */
+#define NASTY "\\nfirst \\\"line\\\" & <b>\\n\\nlast line \\n"
+
+static void
+an_awkward_fleet(FakeDaemon *daemon)
+{
+	says(daemon, "agent.show",
+	     "{\"agent\":{\"id\":\"beta\",\"name\":\"Beta\","
+	     "\"description\":\"" NASTY "\",\"face_configured\":\"\","
+	     "\"color\":\"\",\"state\":\"stopped\"},"
+	     "\"settings\":{\"description\":\"" NASTY "\","
+	     "\"name\":\" Beta \",\"model.provider\":\"claude-code\","
+	     "\"model.model\":\"a-model-nobody-lists\","
+	     "\"model.fallbacks\":\"\",\"policy.rules\":\"\","
+	     "\"runtime.autostart\":\"true\",\"steer\":\"\","
+	     "\"computer.type\":\"host\"}}");
+	says(daemon, "agent.file_read",
+	     "{\"name\":\"SOUL.org\",\"content\":\"" NASTY "\"}");
+	says(daemon, "agent.files",
+	     "{\"files\":[{\"name\":\"SOUL.org\",\"exists\":true}]}");
+	says(daemon, "project.list",
+	     "{\"projects\":[{\"id\":\"site\",\"name\":\"Site \","
+	     "\"goal\":\"" NASTY "\",\"directory\":\"/srv/site\","
+	     "\"agents\":[\"beta\",\"gamma\"],\"review_by\":\"beta\","
+	     "\"monthly_budget_usd\":12.5,\"budget_warn_percent\":80,"
+	     "\"budget_hard_stop\":true}]}");
+	says(daemon, "team.list",
+	     "{\"teams\":[{\"id\":\"crew\",\"name\":\"Crew\","
+	     "\"description\":\"" NASTY "\",\"color\":\"\","
+	     "\"tags\":[\"ephemeral\",\"acme:night\"],"
+	     "\"members\":[\"beta\"],\"running\":0,\"total\":1}]}");
+	says(daemon, "integration.list",
+	     "{\"integrations\":["
+	     "{\"name\":\"tools\",\"type\":\"mcp\",\"enabled\":true,"
+	     "\"command\":\"npx\",\"args\":[\"-y\",\"\",\"a b\"],"
+	     "\"effective_agents\":[\"beta\"]},"
+	     "{\"name\":\"bell\",\"type\":\"notify\",\"enabled\":true,"
+	     "\"backend\":\"desktop\",\"effective_agents\":[\"beta\"]},"
+	     "{\"name\":\"quiet\",\"type\":\"notify\",\"enabled\":false,"
+	     "\"backend\":\"desktop\",\"events\":[],"
+	     "\"effective_agents\":[]}]}");
+	says(daemon, "orchestration.get",
+	     "{\"ack_check_model\":\"a-model-nobody-lists\","
+	     "\"tree_message_budget\":60,\"rooms\":[{\"id\":\"ops\","
+	     "\"name\":\"Ops\",\"max_chain\":3,\"round\":1}]}");
+	says(daemon, "connector.list",
+	     "{\"directory_min_tools\":40,\"directory_min_chars\":9000,"
+	     "\"max_result_bytes\":-1,"
+	     "\"connectors\":[{\"id\":\"forge\",\"name\":\"forge\","
+	     "\"connected\":true,\"directory\":\"always\","
+	     "\"max_result_bytes\":-1,\"show_apps\":true}]}");
+	says(daemon, "operator.get", "{\"name\":\"Zed \","
+	     "\"about\":\"" NASTY "\",\"profile\":\"" NASTY "\","
+	     "\"content\":\"" NASTY "\",\"text\":\"" NASTY "\"}");
+	says(daemon, "incident.list",
+	     "{\"enabled\":true,\"to\":\"\",\"incidents\":[]}");
+	says(daemon, "routine.list",
+	     "{\"routines\":["
+	     "{\"id\":\"daily\",\"agent\":\"beta\",\"enabled\":true,"
+	     "\"kind\":\"simple\",\"schedule\":\"daily\",\"at\":\"09:00\","
+	     "\"description\":\"" NASTY "\","
+	     "\"instructions\":\"" NASTY "\",\"max_start_failures\":3},"
+	     "{\"id\":\"gate\",\"agent\":\"beta\",\"enabled\":true,"
+	     "\"kind\":\"conditional\",\"every\":\"5m\",\"fire\":\"on_change\","
+	     "\"schedule\":\"daily\",\"at\":\"09:00\",\"weekday\":\"monday\","
+	     "\"once\":false,\"error_limit\":3,\"max_runs_per_day\":0,"
+	     "\"instructions\":\"" NASTY "\",\"when\":{\"all\":["
+	     "{\"kind\":\"url\",\"url\":\"http://127.0.0.1/x\",\"json\":"
+	     "{\"path\":\"ok\",\"op\":\"eq\",\"value\":true}},"
+	     "{\"kind\":\"file\",\"path\":\"a.json\",\"json_path\":"
+	     "{\"path\":\"state\",\"op\":\"eq\",\"value\":\"\"}},"
+	     "{\"kind\":\"file\",\"path\":\"a.txt\","
+	     "\"contains\":\"one\\ntwo \"},"
+	     "{\"not\":{\"kind\":\"script_file\",\"path\":\"bin/x\","
+	     "\"expect_exit\":1,\"args\":[\"-m\",\"\",\" a \",\"b\\nc\"],"
+	     "\"for\":2}}]}}]}");
+	says(daemon, "trigger.list",
+	     "{\"triggers\":[{\"id\":\"push\",\"agent\":\"beta\","
+	     "\"kind\":\"webhook\",\"enabled\":true,\"mode\":\"\","
+	     "\"instructions\":\"" NASTY "\","
+	     "\"match\":[{\"path\":\"a.b\",\"value\":\" x y \"},"
+	     "{\"path\":\"c\",\"value\":\"\"}]}]}");
+	says(daemon, "federation.status",
+	     "{\"enabled\":true,\"fleet_id\":\"f1\",\"name\":\"Home\","
+	     "\"endpoint\":\"https://a.example\"}");
+	says(daemon, "federation.peer.list",
+	     "{\"peers\":[{\"alias\":\"cave\",\"name\":\"Cave\","
+	     "\"tier\":\"talk\",\"status\":\"active\"}]}");
+	says(daemon, "office.layout", "{\"enabled\":true}");
+	says(daemon, "office.worlds",
+	     "{\"enabled\":true,\"current\":\"gone\","
+	     "\"worlds\":[{\"id\":\"attic\",\"name\":\"Attic\"}]}");
+	says(daemon, "mailbox.list",
+	     "{\"items\":[{\"id\":\"m1\",\"from\":\"user\",\"body\":\"hi\","
+	     "\"state\":\"pending\"}]}");
+}
+
+/*
+ * Every page with something on it to edit.  A page is listed even when it
+ * has only buttons, so that an edit form added to one is tested the day it
+ * is added.
+ */
+static const gchar *const edit_pages[] = {
+	"/a/beta/agent", "/a/beta/routines", "/a/beta/triggers",
+	"/a/beta/tasks", "/a/beta/mailbox", "/a/beta/office",
+	"/a/beta/file?name=SOUL.org", "/r/ops", "/memory",
+	"/routines/gate/condition",
+	"/settings/projects", "/settings/teams", "/settings/integrations",
+	"/settings/integrations/tools", "/settings/integrations/bell",
+	"/settings/integrations/quiet", "/settings/connectors",
+	"/settings/orchestration", "/settings/federation",
+	"/settings/fleet", "/settings/folders", "/settings/devices",
+	"/settings/images", "/settings/pack", NULL
+};
+
+/*
+ * The forms that do something rather than save something: pressing one is
+ * the change.  Everything not named here is held to the rule, so a new
+ * form is too.
+ */
+static gboolean
+form_is_a_verb(const PageForm *form)
+{
+	static const gchar *const verbs[] = {
+		"/add", "/new", "/remove", "/start", "/avatar/set", "/pause",
+		"/resume", "/invite", "/inspect", "/install", "/import",
+		"/export", "/pair", "/purge", "/send", "/exec",
+		"/custodians", "/download", "/preview", NULL
+	};
+	guint i;
+
+	for (i = 0; verbs[i] != NULL; i++)
+		if (g_str_has_suffix(form->action, verbs[i]))
+			return TRUE;
+
+	return FALSE;
+}
+
+static void
+test_an_untouched_form_changes_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GHashTable) reads = g_hash_table_new_full(
+		g_str_hash, g_str_equal, g_free, NULL);
+	g_autoptr(GPtrArray) all = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(GString) wrong = g_string_new(NULL);
+	guint held = 0;
+	guint i;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+
+	/* some saves land on the chat, whose reads are not a write */
+	{
+		g_autofree gchar *chat = get(&fixture, "/a/beta/chat");
+
+		g_assert_true(status_is(chat, 200));
+	}
+
+	for (i = 0; edit_pages[i] != NULL; i++) {
+		g_autofree gchar *page = get(&fixture, edit_pages[i]);
+		g_autoptr(GPtrArray) forms = page_forms(page);
+
+		if (!status_is(page, 200))
+			g_error("%s: %.200s", edit_pages[i], page);
+
+		while (forms->len > 0)
+			g_ptr_array_add(all, g_ptr_array_steal_index(forms, 0));
+	}
+
+	note_reads(fixture.daemon, reads);
+
+	for (i = 0; i < all->len; i++) {
+		PageForm *form = g_ptr_array_index(all, i);
+		g_autofree gchar *said = NULL;
+		g_autofree gchar *wrote = NULL;
+
+		if (form_is_a_verb(form))
+			continue;
+
+		held++;
+
+		/* the builder has several buttons, and this one saves */
+		if (g_str_has_suffix(form->action, "/conditional/build"))
+			form_type(form, "action", "save");
+
+		said = submit(&fixture, form);
+		wrote = asked_beside(fixture.daemon, reads);
+
+		if (*wrote != '\0' || strstr(said, "changed elsewhere") != NULL ||
+		    strstr(said, "Changed elsewhere") != NULL ||
+		    !(status_is(said, 200) || status_is(said, 303)))
+			g_string_append_printf(wrong, "\n%s: %s(%.60s)",
+			                       form->action, wrote, said);
+	}
+
+	if (wrong->len > 0)
+		g_error("saved untouched, these changed something:%s",
+		        wrong->str);
+
+	/* an empty page passes everything above */
+	g_assert_cmpuint(held, >=, 30);
+
+	fixture_teardown(&fixture);
+}
+
+static PageForm *
+form_at(Fixture *fixture, const gchar *path, const gchar *action,
+        const gchar *control)
+{
+	g_autofree gchar *page = get(fixture, path);
+
+	return form_on(page, action, control);
+}
+
+static JsonObject *
+asked_object(FakeDaemon *daemon, const gchar *kind, JsonNode **holder)
+{
+	*holder = asked(daemon, kind);
+	g_assert_nonnull(*holder);
+
+	return json_node_get_object(*holder);
+}
+
+/* One edit sends that and nothing else, spelled as it was typed. */
+static void
+test_an_edit_sends_only_itself(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) kept = NULL;
+	JsonObject *root;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "team.set", "{}");
+	says(fixture.daemon, "integration.update", "{}");
+
+	{
+		g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+			page_form_free);
+		PageForm *form = form_at(&fixture, "/settings/teams",
+		                         "/settings/teams/crew/save", NULL);
+		g_autofree gchar *said = NULL;
+
+		g_ptr_array_add(hold, form);
+		form_type(form, "description", "one\n\ntwo\n");
+		said = submit(&fixture, form);
+
+		root = asked_object(fixture.daemon, "team.set", &sent);
+		g_assert_cmpstr(json_object_get_string_member(root, "key"), ==,
+		                "description");
+		g_assert_cmpstr(json_object_get_string_member(root, "value"), ==,
+		                "one\n\ntwo\n");
+	}
+
+	/* every switch of a list off is an answer: an empty list, sent */
+	{
+		g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+			page_form_free);
+		PageForm *form = form_at(&fixture, "/settings/integrations/bell",
+		                         "/settings/integrations/bell/save", NULL);
+		g_autofree gchar *said = NULL;
+		guint i;
+
+		g_ptr_array_add(hold, form);
+
+		/* drawn as what is sent while nothing is written */
+		g_assert_nonnull(form_value(form, "events.question"));
+
+		for (i = form->names->len; i-- > 0;) {
+			const gchar *name = g_ptr_array_index(form->names, i);
+
+			if (g_str_has_prefix(name, "events.") &&
+			    strstr(name, "__") == NULL) {
+				g_ptr_array_remove_index(form->names, i);
+				g_ptr_array_remove_index(form->values, i);
+			}
+		}
+
+		said = submit(&fixture, form);
+		root = asked_object(fixture.daemon, "integration.update", &kept);
+		g_assert_true(json_object_has_member(root, "events"));
+		g_assert_cmpuint(json_array_get_length(
+			json_object_get_array_member(root, "events")), ==, 0);
+		g_assert_false(json_object_has_member(root, "title"));
+	}
+
+	/* and an empty list is drawn as one */
+	{
+		g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+			page_form_free);
+		PageForm *form = form_at(&fixture, "/settings/integrations/quiet",
+		                         "/settings/integrations/quiet/save", NULL);
+
+		g_ptr_array_add(hold, form);
+		g_assert_null(form_value(form, "events.question"));
+	}
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The condition builder edits one leaf of a tree.  Every other leaf keeps
+ * the value it had, of the type it had: a probe for `true` is not one for
+ * the word, and an empty argument or one with a line break in it is one a
+ * script is given.
+ */
+static void
+test_the_builder_changes_one_leaf(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(JsonNode) sent = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *when = NULL;
+	PageForm *form;
+	JsonObject *root;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "routine.update", "{}");
+
+	form = form_at(&fixture, "/routines/gate/condition",
+	               "/routines/conditional/build", NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "w.0.f.url", "http://127.0.0.1/y");
+	form_type(form, "action", "save");
+	said = submit(&fixture, form);
+	g_assert_true(status_is(said, 303));
+
+	root = asked_object(fixture.daemon, "routine.update", &sent);
+	g_assert_cmpuint(json_object_get_size(root), ==, 2);
+	when = json_to_string(json_object_get_member(root, "when"), FALSE);
+
+	g_assert_nonnull(strstr(when, "http://127.0.0.1/y"));
+	g_assert_nonnull(strstr(when, "\"value\":true"));
+	g_assert_nonnull(strstr(when, "\"value\":\"\""));
+	g_assert_nonnull(strstr(when, "\"one\\ntwo \""));
+	g_assert_nonnull(strstr(when, "[\"-m\",\"\",\" a \",\"b\\nc\"]"));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A refusal keeps what was typed, and says what was saved before it: a
+ * project is saved a field at a time.
+ */
+static void
+test_a_refused_save_keeps_the_text(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	PageForm *form;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *number = NULL;
+	g_autofree gchar *again = NULL;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	refuses(fixture.daemon, "project.set", "No such directory.");
+	refuses(fixture.daemon, "agent.set", "Not a number.");
+	refuses(fixture.daemon, "routine.update", "No such agent.");
+
+	form = form_at(&fixture, "/settings/projects",
+	               "/settings/projects/site/save", NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "goal", "typed\n<for> ten minutes");
+	said = submit(&fixture, form);
+	g_assert_nonnull(strstr(said, "No such directory."));
+
+	{
+		PageForm *back = form_on(said, "/settings/projects/site/save",
+		                         NULL);
+
+		g_ptr_array_add(hold, back);
+		g_assert_cmpstr(form_value(back, "goal"), ==,
+		                "typed\n<for> ten minutes");
+
+		/* what the page first showed, so pressing Save again tries again */
+		g_assert_cmpstr(form_value(back, "goal__shown"), ==,
+		                form_value(form, "goal__shown"));
+	}
+
+	/* one refused by the page itself, before anything is asked */
+	says(fixture.daemon, "integration.list", an_inbox);
+	form = form_at(&fixture, "/settings/integrations/mail",
+	               "/settings/integrations/mail/save", NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "imap_port", "99x");
+	form_type(form, "imap_host", "other.example.org");
+	number = submit(&fixture, form);
+	{
+		PageForm *back = form_on(number,
+		                         "/settings/integrations/mail/save", NULL);
+
+		g_ptr_array_add(hold, back);
+		g_assert_cmpstr(form_value(back, "imap_port"), ==, "99x");
+		g_assert_cmpstr(form_value(back, "imap_host"), ==,
+		                "other.example.org");
+	}
+
+	form = form_at(&fixture, "/a/beta/routines", "/routines/daily/save",
+	               NULL);
+	g_ptr_array_add(hold, form);
+	form_type(form, "instructions", "a long new text");
+	again = submit(&fixture, form);
+	g_assert_nonnull(strstr(again, "No such agent."));
+	{
+		PageForm *back = form_on(again, "/routines/daily/save", NULL);
+
+		g_ptr_array_add(hold, back);
+		g_assert_cmpstr(form_value(back, "instructions"), ==,
+		                "a long new text");
+	}
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A page left open does not undo what was changed elsewhere: the control
+ * nobody touched is not sent, and one changed in both places is refused
+ * once, with the choice left to whoever is typing.
+ */
+static void
+test_a_stale_form_undoes_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) none = NULL;
+	g_autoptr(JsonNode) finally = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *third = NULL;
+	PageForm *form;
+	JsonObject *root;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "team.set", "{}");
+	form = form_at(&fixture, "/settings/teams", "/settings/teams/crew/save",
+	               NULL);
+	g_ptr_array_add(hold, form);
+
+	/* somebody else renames it meanwhile */
+	says(fixture.daemon, "team.list",
+	     "{\"teams\":[{\"id\":\"crew\",\"name\":\"Renamed\","
+	     "\"description\":\"" NASTY "\",\"color\":\"\","
+	     "\"tags\":[\"ephemeral\",\"acme:night\"],"
+	     "\"members\":[\"beta\"],\"running\":0,\"total\":1}]}");
+
+	form_type(form, "color", "blue");
+	said = submit(&fixture, form);
+	root = asked_object(fixture.daemon, "team.set", &sent);
+	g_assert_cmpstr(json_object_get_string_member(root, "key"), ==, "color");
+
+	/* the same field, changed in both places */
+	form_type(form, "color", "");
+	form_type(form, "name", "Mine");
+	says(fixture.daemon, "team.set", "{}");
+	refused = submit(&fixture, form);
+	none = asked(fixture.daemon, "team.set");
+	if (none != NULL)
+		g_assert_cmpstr(json_object_get_string_member(
+			json_node_get_object(none), "key"), !=, "name");
+
+	{
+		PageForm *back = form_on(refused, "/settings/teams/crew/save",
+		                         NULL);
+
+		g_ptr_array_add(hold, back);
+		g_assert_cmpstr(form_value(back, "name"), ==, "Mine");
+
+		/* said once: saving again is the answer to it */
+		third = submit(&fixture, back);
+	}
+
+	root = asked_object(fixture.daemon, "team.set", &finally);
+	g_assert_cmpstr(json_object_get_string_member(root, "key"), ==, "name");
+	g_assert_cmpstr(json_object_get_string_member(root, "value"), ==, "Mine");
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Removing a connector gives its credential up first, as the other clients
+ * do, and Revoke reports what the daemon said rather than its own hope.
+ */
+static void
+test_a_connector_gives_its_token_up(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) revoked = NULL;
+	g_autoptr(JsonNode) removed = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *gone = NULL;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "connector.revoke",
+	     "{\"forgotten\":true,\"told_provider\":false,"
+	     "\"note\":\"the provider has no revocation endpoint\"}");
+	says(fixture.daemon, "integration.remove", "{}");
+
+	said = post(&fixture, "/settings/connectors/forge/revoke", "");
+	g_assert_null(strstr(said, "Revoked."));
+	g_assert_nonnull(strstr(said, "no revocation endpoint"));
+
+	/* asked() keeps the last one: a fresh fake tells the two apart */
+	fixture_teardown(&fixture);
+	memset(&fixture, 0, sizeof fixture);
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "connector.revoke",
+	     "{\"forgotten\":true,\"told_provider\":true}");
+	says(fixture.daemon, "integration.remove", "{}");
+
+	gone = post(&fixture, "/settings/connectors/forge/remove", "");
+	revoked = asked(fixture.daemon, "connector.revoke");
+	removed = asked(fixture.daemon, "integration.remove");
+	g_assert_nonnull(revoked);
+	g_assert_nonnull(removed);
+	g_assert_nonnull(strstr(gone, "the provider was told"));
+
+	fixture_teardown(&fixture);
+}
+
+/* A check names the agent it is asked as, and its answers are drawn. */
+static void
+test_a_health_check_is_asked_and_told(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) sent = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *nobody = NULL;
+	JsonObject *root;
+
+	fixture_setup(&fixture);
+	an_awkward_fleet(fixture.daemon);
+	says(fixture.daemon, "integration.health",
+	     "{\"checks\":[{\"id\":\"tools\",\"ok\":false,"
+	     "\"error\":\"npx is not installed\"}]}");
+
+	said = post(&fixture, "/settings/integrations/tools/health", "");
+	root = asked_object(fixture.daemon, "integration.health", &sent);
+	g_assert_cmpstr(json_object_get_string_member(root, "agent"), ==,
+	                "beta");
+	g_assert_nonnull(strstr(said, "npx is not installed"));
+	g_assert_null(strstr(said, "Healthy."));
+
+	nobody = post(&fixture, "/settings/integrations/quiet/health", "");
+	g_assert_nonnull(strstr(nobody, "No agent has this yet"));
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1807,6 +2728,20 @@ main(int argc, char *argv[])
 	                test_a_long_wait_holds_no_other_page);
 	g_test_add_func("/web-pages/wait/check",
 	                test_a_check_holds_no_other_page);
+	g_test_add_func("/web-pages/forms/untouched",
+	                test_an_untouched_form_changes_nothing);
+	g_test_add_func("/web-pages/forms/one-edit",
+	                test_an_edit_sends_only_itself);
+	g_test_add_func("/web-pages/forms/builder",
+	                test_the_builder_changes_one_leaf);
+	g_test_add_func("/web-pages/forms/refused",
+	                test_a_refused_save_keeps_the_text);
+	g_test_add_func("/web-pages/forms/stale",
+	                test_a_stale_form_undoes_nothing);
+	g_test_add_func("/web-pages/connectors/token",
+	                test_a_connector_gives_its_token_up);
+	g_test_add_func("/web-pages/integrations/health",
+	                test_a_health_check_is_asked_and_told);
 	g_test_add_func("/web-pages/connection/switched",
 	                test_a_switched_daemon_is_watched);
 
