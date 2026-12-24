@@ -396,6 +396,26 @@ GStrv clawt_sandbox_wrap_argv(ClawtSandbox        *self,
                               const gchar * const *argv);
 
 /**
+ * clawt_sandbox_wrap_argv_in:
+ * @self: a #ClawtSandbox
+ * @argv: (array zero-terminated=1): the command
+ * @working_dir: (nullable): the directory the command starts in, as an
+ *   absolute path of the host's, or %NULL for the sandbox's root
+ *
+ * clawt_sandbox_wrap_argv() for a command that starts somewhere other than
+ * the root.  bwrap changes into the directory it is told to and not the
+ * one it was spawned in, so the box has to be given it.  Whether the agent
+ * may be there is the caller's to ask first
+ * (clawt_sandbox_path_is_allowed()); a directory the box does not hold
+ * makes bwrap refuse to run.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the command to run
+ */
+GStrv clawt_sandbox_wrap_argv_in(ClawtSandbox        *self,
+                                 const gchar * const *argv,
+                                 const gchar         *working_dir);
+
+/**
  * clawt_sandbox_path_is_allowed:
  * @self: a #ClawtSandbox
  * @path: a path to test

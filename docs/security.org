@@ -1141,7 +1141,11 @@ the binds: an empty ~--tmpfs~ over a denied directory, ~/dev/null~ over a
 denied file.  They used to be emitted nowhere, so the mode with the
 strongest column in that table was the one where denials did nothing --
 and the identical config under ~allowlist~ refused the same path, which
-is what kept it hidden.
+is what kept it hidden.  A denial holds wherever a bind shows the
+denied path, at whatever name.  A denied path that does not exist when the
+box is built is not covered in that box: for ~clawtilla_computer_exec~ that
+is one command, and for ~runtime.confine: bwrap~ it is until the agent's
+next start, so make the path before starting the agent if it matters.
 
 If ~bwrap~ is requested and missing, the agent starts in ~SHADOW~ with
 the reason.  It never silently downgrades -- a confinement that quietly
@@ -1202,7 +1206,7 @@ Now each confined agent has its own directory per login path, =<daemon.state_dir
 *Tokens.* Providers rotate refresh tokens, so a copy that kept a new one to itself would sign the operator out. One thread (=ClawtLoginSync=) watches both files of every confined agent that has been started, with a look every 30 seconds for a change the file monitor missed. A change in the live login is given to the agents on it. A change in an agent's copy is untrusted: only the members that are tokens and their expiry are taken, only where the live file already has one of the same type, and none when the copy names another account or another issuer -- then it is refused with a warning and the copy is put back. A new token then goes to the other agents on that login.
 
 *What this does not stop.*
-- An agent can use its own credential, and read it: it has to sign in. It can also write a wrong token, which the live login then has. That signs the login out; it does not run anything. Give a confined agent an account of its own (=accounts:= and ~model.account~) when that matters.
+- An agent can use its own credential, and read it: it has to sign in. It can also put another token in its copy, and the live login then has that one: the check on the account compares what the copy *says*, and the agent writes the copy. A token that does not work signs the login out. One that works, for another account, is used in silence by your own CLI and by every agent on that login, so what they send goes to that account. It does not run anything here. The remedy is to give a confined agent you do not trust an account of its own (=accounts:= and ~model.account~): nothing is shared with it then.
 - Two CLIs that refresh the same token in the same second can still race, as two on one directory do when the CLI's own lock is not shared between them.
 - antigravity's credential file is not known by name. Every regular file at the top of its login is copied at each start and nothing is carried back, so it may need a new sign-in if it rotates its token.
 - User-scope MCP servers in the operator's =~/.claude.json= are no longer seen by a confined agent. Give them as an ~mcp~ integration.
@@ -1321,6 +1325,13 @@ allowing ~sh -c 'sudo id'~ would be security theatre, so the ~-c~
 argument of ~sh~, ~bash~, ~dash~, ~zsh~, ~ksh~, ~fish~, ~csh~ and ~tcsh~
 gets the same checks.
 
+Every word of a command is looked at, not only the first, because
+~env sudo id~ runs it as well.  The computer's own file tools are the
+exception: what ~clawtilla_computer_read~, ~_write~, ~_edit~, ~_glob~ and
+~_grep~ are given is data to a script of clawtilla's, recognised by its
+whole text, so searching for the word =sudo= is not an attempt to run it.
+Their paths are still checked.
+
 The agent is told it was refused and why, rather than left guessing at a
 command that failed.
 
@@ -1367,12 +1378,12 @@ An integration broker's connector is not given to a gated or closed agent at all
 
 *** The egress gate
 
-An HTTP proxy in the daemon: ~CONNECT host:port~ for TLS, and a request with an absolute ~http://~ URL for plain HTTP, forwarded in origin form with ~Connection: close~ so a second request on the same connection cannot ride the first one's checked address to another host. It resolves names itself, and judges *addresses*, after resolution, with ~clawt_egress_decide()~ (=src/net/clawt-net-policy.c=). Its table, ~clawt_net_address_classify()~, is the same one the wait probes ask through ~clawt_net_address_is_public()~ (=src/clawt-net.c=), so the two cannot disagree about what is private:
+An HTTP proxy in the daemon: ~CONNECT host:port~ for TLS, and a request with an absolute ~http://~ URL for plain HTTP, forwarded in origin form with ~Connection: close~ so a second request on the same connection cannot ride the first one's checked address to another host. It resolves names itself, and judges *addresses*, after resolution, with ~clawt_egress_decide()~ (=src/net/clawt-net-policy.c=). Its table, ~clawt_net_address_classify_here()~ -- ~clawt_net_address_classify()~ by range, then this machine's own interfaces, read at each question, because a public address can be this machine's or a neighbour's and usually is on IPv6 -- is the same one the wait probes ask through ~clawt_net_address_is_public()~ (=src/clawt-net.c=), so the two cannot disagree about what is private:
 
 | Refused | Ranges |
 |---------+--------|
-| this machine | 127.0.0.0/8, ::1, 0.0.0.0, :: |
-| the LAN | 10/8, 172.16/12, 192.168/16, fec0::/10 |
+| this machine | 127.0.0.0/8, ::1, 0.0.0.0, ::, and any address one of its interfaces has |
+| the LAN | 10/8, 172.16/12, 192.168/16, fec0::/10, and any address on the same network as one of this machine's interfaces |
 | link-local | 169.254/16, fe80::/10 |
 | CGNAT and tailnets | 100.64.0.0/10 -- not an octet boundary: 100.63.255.255 and 100.128.0.0 are public |
 | cloud metadata | 169.254.169.254, 169.254.170.2, 100.100.100.200, fd00:ec2::254 |
@@ -1384,14 +1395,14 @@ An IPv6 address carrying an IPv4 one -- v4-mapped, v4-compatible, NAT64 64:ff9b:
 
 A refusal answers 403 with the reason in the body and an ~X-Clawtilla-Egress~ header, because the client is a CLI that prints one of them and a bare 403 reads as the site refusing. Each is counted against the agent whose socket it came from and kept (the last 20), which is what the agent view shows: "egress: gated (3 refused today)" and, per refusal, the host, the address and why. A request head is bounded while it is read (16 KiB) and an agent may hold 256 connections through the gate at once. A connection that does nothing gives its slot back: from accept to a joined tunnel (the head, the resolve, the connect) it has 30 seconds (~CLAWT_EGRESS_HEAD_DEADLINE_SECONDS~), and a joined tunnel no byte crosses for ten minutes is cut (~CLAWT_EGRESS_TUNNEL_IDLE_SECONDS~). Without either, a looping tool could fill all 256 and the agent's own provider traffic was answered 503 until it restarted (VENTURE #906).
 
-*=egress.allow=* opens private addresses anyway: an address, a network (~address/prefix~) or a host name, each with an optional ~:port~ (~[fd00::1]:443~ for IPv6). A name matches the name the agent asked for and never opens loopback -- a name is the agent's input, and a name pointed at 127.0.0.1 is the attack. Metadata, multicast, the unspecified address and reserved space cannot be opened; an entry naming one is refused where it is added (~egress.allow.add~) and, hand-edited into the file, makes the whole list open nothing, with a config warning saying why. The clients edit it beside the fleet's shared folders. It applies to the next connection; nothing needs restarting.
+*=egress.allow=* opens private and local addresses anyway: an address, a network (~address/prefix~) or a host name, each with an optional ~:port~ (~[fd00::1]:443~ for IPv6). A name matches the name the agent asked for and never opens this machine, by loopback or by a public address of its own -- a name is the agent's input, and a name pointed at 127.0.0.1 is the attack. Metadata, multicast, the unspecified address and reserved space cannot be opened; an entry naming one is refused where it is added (~egress.allow.add~) and, hand-edited into the file, makes the whole list open nothing, with a config warning saying why. The clients edit it beside the fleet's shared folders. It applies to the next connection; nothing needs restarting.
 
 *** The provider-key broker
 
 A gated agent can still send whatever it holds to any public host -- that is what the gate lets through -- so an API key in its environment is a key it can give away. Where the CLI lets its endpoint be moved, the broker keeps the key in the daemon:
 
 - the agent's environment gets a token (~clawt-broker-~ and 32 bytes from ~/dev/urandom~) in place of the key, minted for that one process, and the CLI's base URL pointed at ~http://127.0.0.1:3129/<provider>~;
-- the broker finds the token in ~X-Api-Key~ or ~Authorization: Bearer~, compares it by its SHA-256 (the daemon holds no token it could print), drops every header that can carry a credential (~Authorization~, ~X-Api-Key~, ~X-Goog-Api-Key~, ~Proxy-Authorization~, ~Cookie~), adds the real one, and forwards to an upstream the agent cannot choose -- streamed chunk by chunk, so a model's answer arrives as it is written;
+- the broker finds the token in ~X-Api-Key~ or ~Authorization: Bearer~, compares it by its SHA-256 (the daemon holds no token it could print), drops every header that can carry a credential (~Authorization~, ~X-Api-Key~, ~X-Goog-Api-Key~, ~Proxy-Authorization~, ~Cookie~), adds the real one, and forwards to an upstream the agent cannot choose -- streamed chunk by chunk, so a model's answer arrives as it is written, and read from the provider no faster than the agent takes it, so an agent that stops reading costs the daemon one chunk and a connection rather than the whole answer;
 - the token and the grant are judged on the request's headers, before any of its body is read, so a request without a token costs the daemon nothing however large it says it is; an accepted body is held to ~CLAWT_EGRESS_BROKER_MAX_BODY_BYTES~ (32 MiB, the providers' own ceiling) and refused 413 past it (VENTURE #848);
 - a path whose rest climbs above the pin -- ~..~, or ~%2e%2e~ once decoded -- is refused, since a pinned upstream with a prefix (a LiteLLM at ~https://host/team-a~) would otherwise be climbed out of with the real key attached;
 - the request is built by ~clawt_http_message_new(..., CLAWT_HTTP_CARRIES_CREDENTIALS)~, so the real key never follows a redirect; a 3xx from the pinned upstream becomes a 502 naming where it pointed;
@@ -1482,8 +1493,11 @@ What it opens, and to whom:
 - *The agent's grants* are ~computer.display.allow_input~ and
   ~allow_spawn~, both on by default because the screen is private;
   ~computer.desktop.allow_input~ still guards your own desktop and
-  defaults off.  A takeover refuses the agent's acting tools, its own
-  and gowl's, until you release it.
+  defaults off.  ~allow_spawn~ there is ~clawtilla_display_launch~, which
+  starts an app under the agent's confinement; gowl's own ~spawn~ would
+  start it outside the box, so the relay never offers it.  A takeover
+  refuses the agent's acting tools, its own and gowl's, until you release
+  it.
 
 ** Desktop control
 

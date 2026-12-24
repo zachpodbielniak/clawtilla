@@ -2055,7 +2055,7 @@ A grant is changed with ~agent.set~ ~browser.secrets~, the whole list comma-sepa
 *** computer.*
 
 ~computer.exec~ (~agent~, ~command~, ~cwd~, ~timeout~ -- 120 seconds by
-default) → ~exit~, ~stdout~, ~stderr~, and ~wake_ms~: how long this
+default, 0 for no deadline, a negative one is =INVALID_ARGUMENT=) → ~exit~, ~stdout~, ~stderr~, and ~wake_ms~: how long this
 command waited for an ~ssh~ machine's [[file:computers.org::#ssh-wake][wake
 command]] before it ran, outside its timeout (0 when it did not).  A
 computer with ~computer.start: on_first_use~ is started by the command,
@@ -2142,8 +2142,8 @@ told, naming a key that was already set.
 For a ~display~ computer on gowl (since 0.51.0) it answers ~backend:
 gowl~ and an ~argv~ of ~gowl-mcp --socket <the display's run
 directory>/gowl-mcp.sock~ -- gowl's own stdio bridge to the private
-compositor -- with ~tools~ filtered by ~computer.display.allow_input~ and
-~allow_spawn~ (recording tools never).  It starts the display first when
+compositor -- with ~tools~ filtered by ~computer.display.allow_input~
+(recording, ~spawn~ and ~signal_client~ never).  It starts the display first when
 it is not running.  A display on an X server is =NOT_SUPPORTED= with a
 sentence saying the ~clawtilla_display_*~ tools cover it; no ~gowl-mcp~
 installed is =NOT_FOUND=.
@@ -2269,7 +2269,8 @@ Three events go with these.  ~computer.frame~ carries ~stamp~ and names
 the agent, never the path -- a client fetches the bytes.
 ~computer.frame_failed~ carries the backend's own ~error~, because a
 preview that stops updating in silence reads as a machine doing nothing.
-~computer.takeover~ carries ~held~, ~holder~ and ~request~.
+~computer.takeover~ carries ~held~, ~holder~ and ~request~; it is sent when
+a hold is taken, released or runs out its lease, and when the agent asks.
 
 *** image.* and state.*
 

@@ -9,8 +9,10 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-sandbox.h"
+#include "computer/clawt-computer-files-private.h"
 #include "computer/clawt-sandbox-private.h"
 
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -669,7 +671,8 @@ refuse_linked_tree(const gchar *root, guint *budget, GError **error)
     return TRUE;
 }
 
-static gboolean bwrap_path_is_visible(ClawtSandbox *self, const gchar *path);
+static GPtrArray *sandbox_denied_places(ClawtSandbox *self,
+                                        const gchar  *path);
 
 gboolean
 clawt_sandbox_check_links(ClawtSandbox *self, GError **error)
@@ -712,9 +715,10 @@ clawt_sandbox_check_links(ClawtSandbox *self, GError **error)
      */
     for (i = 0; i < self->deny_paths->len; i++) {
         const gchar *path = g_ptr_array_index(self->deny_paths, i);
+        g_autoptr(GPtrArray) places = sandbox_denied_places(self, path);
         guint budget = LINK_WALK_LIMIT;
 
-        if (!bwrap_path_is_visible(self, path))
+        if (places->len == 0)
             continue;
 
         if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
@@ -1122,6 +1126,10 @@ check_escalation(ClawtSandbox        *self,
     for (i = 0; argv[i] != NULL; i++) {
         g_autofree gchar *resolved = NULL;
 
+        /* A file tool's data is not a command (VENTURE #1002). */
+        if (clawt_computer_files_classify(argv, i) != CLAWT_FILE_WORD_COMMAND)
+            continue;
+
         /*
          * The name as written and the name it really resolves to are both
          * checked.  A symlink called "notsudo" pointing at /usr/bin/sudo
@@ -1209,7 +1217,8 @@ clawt_sandbox_check_argv(ClawtSandbox        *self,
         g_autoptr(GPtrArray) candidates = NULL;
         guint c;
 
-        if (!argument_looks_like_a_path(argv[i]))
+        if (clawt_computer_files_classify(argv, i) == CLAWT_FILE_WORD_TEXT ||
+            !argument_looks_like_a_path(argv[i]))
             continue;
 
         candidates = path_candidates(argv[i]);
@@ -1378,8 +1387,150 @@ sandbox_binds_sort(GPtrArray *binds)
     g_ptr_array_sort(binds, sandbox_bind_compare);
 }
 
+/*
+ * Every path this box binds besides /usr and /etc, in the order they are
+ * applied: the last one holding a place is the one that shows there.
+ */
+static GPtrArray *
+sandbox_binds(ClawtSandbox *self)
+{
+    g_autoptr(GPtrArray) binds =
+        g_ptr_array_new_with_free_func(sandbox_bind_free);
+    guint i;
+
+    if (self->root != NULL) {
+        g_autofree gchar *bound = mutated(self,
+                                          CLAWT_SANDBOX_MUTATE_WIDEN_ROOT)
+            ? g_path_get_dirname(self->root) : g_strdup(self->root);
+
+        g_ptr_array_add(binds, sandbox_bind_new(bound, bound, TRUE));
+    }
+
+    for (i = 0; i < self->allow_paths->len; i++) {
+        const gchar *path = g_ptr_array_index(self->allow_paths, i);
+
+        g_ptr_array_add(binds, sandbox_bind_new(path, path, TRUE));
+    }
+
+    /*
+     * Each path bound somewhere else: a mount of a path beneath one
+     * of these (the CLI's own program, installed under its login
+     * directory) is deeper, so it is bound over it rather than
+     * hidden by it.
+     */
+    for (i = 0; i < self->bind_sources->len; i++)
+        g_ptr_array_add(binds, sandbox_bind_new(
+            g_ptr_array_index(self->bind_sources, i),
+            g_ptr_array_index(self->bind_dests, i),
+            g_array_index(self->bind_writable, gboolean, i)));
+
+    /*
+     * And the mounts, which used to be bound nowhere.
+     *
+     * clawt_sandbox_path_is_allowed() honours a mount in every mode
+     * -- "declaring one is an explicit grant" -- and this wall was
+     * built without a door for it, so under `confine: bwrap` the
+     * argument check passed the path, clawt_computer_describe_mounts()
+     * told the agent it was there, and the sandbox did not contain it
+     * at all.  `computer.exchange` is on by default, so that was
+     * every bwrap agent ever handed a file: "No such file or
+     * directory", which reads as the exchange being broken rather
+     * than as a mount that was never applied.  The identical shape as
+     * the deny_paths gap below, one list along.
+     *
+     * Read-only when the operator wrote `mode: ro`, because a grant
+     * bound wider than it was declared is the one direction that
+     * costs something.
+     */
+    for (i = 0; i < self->mount_paths->len; i++) {
+        const gchar *path = g_ptr_array_index(self->mount_paths, i);
+        gboolean writable = (i < self->mount_writable->len)
+            ? g_array_index(self->mount_writable, gboolean, i) : FALSE;
+
+        if (mutated(self, CLAWT_SANDBOX_MUTATE_RO_WRITABLE))
+            writable = TRUE;
+
+        g_ptr_array_add(binds, sandbox_bind_new(path, path, writable));
+    }
+
+    if (!mutated(self, CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS))
+        sandbox_binds_sort(binds);
+
+    return g_steal_pointer(&binds);
+}
+
+/*
+ * The places in the box where the host's @path shows and has to be
+ * covered, as an array of box paths.
+ *
+ * A denial names a path on the host, and a bind may show it somewhere
+ * else, so each bind is followed from what it brings in to where it puts
+ * it.  Asking only whether the box has something at the same name let a
+ * path bound by clawt_sandbox_add_bind_to() through: the one kind of bind
+ * bwrap_path_is_visible() does not list.
+ *
+ * Empty for a path that is not there.  There is nothing to hide, and
+ * bwrap makes the mount point it is given: in a writable bind that was a
+ * file left on the host, and in a read-only one a box that would not
+ * start.  Any other failure to look still covers it.
+ */
+static GPtrArray *
+sandbox_denied_places(ClawtSandbox *self, const gchar *path)
+{
+    GPtrArray *places = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) binds = NULL;
+    struct stat st;
+    guint i;
+
+    if (path == NULL || *path == '\0' ||
+        (lstat(path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)))
+        return places;
+
+    if (bwrap_path_is_visible(self, path))
+        g_ptr_array_add(places, g_strdup(path));
+
+    binds = sandbox_binds(self);
+
+    for (i = 0; i < binds->len; i++) {
+        const SandboxBind *bind = g_ptr_array_index(binds, i);
+        const SandboxBind *top = NULL;
+        g_autofree gchar *place = NULL;
+        guint j;
+
+        if (!clawt_path_is_within(path, bind->source))
+            continue;
+
+        place = g_strconcat(bind->dest, path + strlen(bind->source), NULL);
+
+        for (j = 0; j < binds->len; j++) {
+            const SandboxBind *other = g_ptr_array_index(binds, j);
+
+            if (clawt_path_is_within(place, other->dest))
+                top = other;
+        }
+
+        /* Hidden by a deeper bind of something else, or listed already. */
+        if (top != bind ||
+            g_ptr_array_find_with_equal_func(places, place, g_str_equal,
+                                             NULL))
+            continue;
+
+        g_ptr_array_add(places, g_steal_pointer(&place));
+    }
+
+    return places;
+}
+
 GStrv
 clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
+{
+    return clawt_sandbox_wrap_argv_in(self, argv, NULL);
+}
+
+GStrv
+clawt_sandbox_wrap_argv_in(ClawtSandbox        *self,
+                           const gchar * const *argv,
+                           const gchar         *working_dir)
 {
     GPtrArray *out;
     guint i;
@@ -1538,66 +1689,7 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
      * read-only bind comes last, so it is the one that stands.
      */
     {
-        g_autoptr(GPtrArray) binds =
-            g_ptr_array_new_with_free_func(sandbox_bind_free);
-
-        if (self->root != NULL) {
-            g_autofree gchar *bound = mutated(self,
-                                              CLAWT_SANDBOX_MUTATE_WIDEN_ROOT)
-                ? g_path_get_dirname(self->root) : g_strdup(self->root);
-
-            g_ptr_array_add(binds, sandbox_bind_new(bound, bound, TRUE));
-        }
-
-        for (i = 0; i < self->allow_paths->len; i++) {
-            const gchar *path = g_ptr_array_index(self->allow_paths, i);
-
-            g_ptr_array_add(binds, sandbox_bind_new(path, path, TRUE));
-        }
-
-        /*
-         * Each path bound somewhere else: a mount of a path beneath one
-         * of these (the CLI's own program, installed under its login
-         * directory) is deeper, so it is bound over it rather than
-         * hidden by it.
-         */
-        for (i = 0; i < self->bind_sources->len; i++)
-            g_ptr_array_add(binds, sandbox_bind_new(
-                g_ptr_array_index(self->bind_sources, i),
-                g_ptr_array_index(self->bind_dests, i),
-                g_array_index(self->bind_writable, gboolean, i)));
-
-        /*
-         * And the mounts, which used to be bound nowhere.
-         *
-         * clawt_sandbox_path_is_allowed() honours a mount in every mode
-         * -- "declaring one is an explicit grant" -- and this wall was
-         * built without a door for it, so under `confine: bwrap` the
-         * argument check passed the path, clawt_computer_describe_mounts()
-         * told the agent it was there, and the sandbox did not contain it
-         * at all.  `computer.exchange` is on by default, so that was
-         * every bwrap agent ever handed a file: "No such file or
-         * directory", which reads as the exchange being broken rather
-         * than as a mount that was never applied.  The identical shape as
-         * the deny_paths gap below, one list along.
-         *
-         * Read-only when the operator wrote `mode: ro`, because a grant
-         * bound wider than it was declared is the one direction that
-         * costs something.
-         */
-        for (i = 0; i < self->mount_paths->len; i++) {
-            const gchar *path = g_ptr_array_index(self->mount_paths, i);
-            gboolean writable = (i < self->mount_writable->len)
-                ? g_array_index(self->mount_writable, gboolean, i) : FALSE;
-
-            if (mutated(self, CLAWT_SANDBOX_MUTATE_RO_WRITABLE))
-                writable = TRUE;
-
-            g_ptr_array_add(binds, sandbox_bind_new(path, path, writable));
-        }
-
-        if (!mutated(self, CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS))
-            sandbox_binds_sort(binds);
+        g_autoptr(GPtrArray) binds = sandbox_binds(self);
 
         for (i = 0; i < binds->len; i++) {
             SandboxBind *bind = g_ptr_array_index(binds, i);
@@ -1609,7 +1701,11 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
         }
     }
 
-    if (self->root != NULL) {
+    /* Canonical, as the binds are: a link to it may not be in the box. */
+    if (working_dir != NULL) {
+        g_ptr_array_add(out, g_strdup("--chdir"));
+        g_ptr_array_add(out, clawt_canonicalize_missing(working_dir));
+    } else if (self->root != NULL) {
         g_ptr_array_add(out, g_strdup("--chdir"));
         g_ptr_array_add(out, g_strdup(self->root));
     }
@@ -1654,22 +1750,32 @@ clawt_sandbox_wrap_argv(ClawtSandbox *self, const gchar * const *argv)
      * /dev/null, because the mount has to be something: bwrap cannot
      * unmount a subtree of a bind.  A denial naming a path that is not
      * in the sandbox at all needs no operation -- it is already absent,
-     * which is the whole of what the denial asked for.
+     * which is the whole of what the denial asked for.  It is covered at
+     * every place a bind shows it; see sandbox_denied_places().
      */
     for (i = 0; i < self->deny_paths->len; i++) {
         const gchar *path = g_ptr_array_index(self->deny_paths, i);
+        g_autoptr(GPtrArray) places = NULL;
+        gboolean is_dir;
+        guint k;
 
-        if (!bwrap_path_is_visible(self, path) ||
-            mutated(self, CLAWT_SANDBOX_MUTATE_SKIP_DENIALS))
-            continue;
+        if (mutated(self, CLAWT_SANDBOX_MUTATE_SKIP_DENIALS))
+            break;
 
-        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-            g_ptr_array_add(out, g_strdup("--tmpfs"));
-            g_ptr_array_add(out, g_strdup(path));
-        } else {
-            g_ptr_array_add(out, g_strdup("--ro-bind"));
-            g_ptr_array_add(out, g_strdup("/dev/null"));
-            g_ptr_array_add(out, g_strdup(path));
+        places = sandbox_denied_places(self, path);
+        is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+
+        for (k = 0; k < places->len; k++) {
+            const gchar *place = g_ptr_array_index(places, k);
+
+            if (is_dir) {
+                g_ptr_array_add(out, g_strdup("--tmpfs"));
+                g_ptr_array_add(out, g_strdup(place));
+            } else {
+                g_ptr_array_add(out, g_strdup("--ro-bind"));
+                g_ptr_array_add(out, g_strdup("/dev/null"));
+                g_ptr_array_add(out, g_strdup(place));
+            }
         }
     }
 

@@ -42,6 +42,19 @@ struct _ClawtPodBridge {
     GMutex        silence_lock;
     guint         request_timeout;
     GHashTable   *execs;
+
+    /*
+     * Held from looking for a module to having it in @modules, so two
+     * calls that both find it missing do not both load it.  Computers
+     * call in from their own workers, and the loser's instance -- an
+     * event source already started -- was replaced in the table with its
+     * connection open and a reader still using it.  @modules itself is
+     * read and changed under @silence_lock, which is never held across a
+     * load: a module that is slow to reach its backend holds up only
+     * other loads, not calls to what is loaded.  Recursive, because
+     * starting an event source may emit ::module-event on this thread.
+     */
+    GRecMutex     load_lock;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtPodBridge, clawt_pod_bridge, G_TYPE_OBJECT)
@@ -432,27 +445,7 @@ silence_exec_end(ClawtPodBridge *self,
     g_mutex_unlock(&self->silence_lock);
 }
 
-gboolean
-clawt_pod_bridge_load_module(ClawtPodBridge  *self,
-                             const gchar     *module_name,
-                             GError         **error)
-{
-    return clawt_pod_bridge_load_module_for(self, module_name, NULL, error);
-}
-
-static gboolean
-has_instance(ClawtPodBridge *self, const gchar *key)
-{
-    gboolean found;
-
-    g_mutex_lock(&self->silence_lock);
-    found = g_hash_table_contains(self->modules, key);
-    g_mutex_unlock(&self->silence_lock);
-
-    return found;
-}
-
-/* The instance @key names, referenced, or NULL when nobody has loaded it. */
+/* The loaded instance with a reference for the caller, or %NULL. */
 static PodModule *
 dup_module(ClawtPodBridge *self, const gchar *key)
 {
@@ -468,6 +461,14 @@ dup_module(ClawtPodBridge *self, const gchar *key)
 }
 
 gboolean
+clawt_pod_bridge_load_module(ClawtPodBridge  *self,
+                             const gchar     *module_name,
+                             GError         **error)
+{
+    return clawt_pod_bridge_load_module_for(self, module_name, NULL, error);
+}
+
+gboolean
 clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
                                  const gchar     *module_name,
                                  const gchar     *connection_uri,
@@ -475,19 +476,28 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
 {
     g_autofree gchar *path = NULL;
     g_autofree gchar *key = NULL;
+    g_autoptr(GRecMutexLocker) loading = NULL;
     GModule *module;
     GType (*register_func)(void);
     gpointer symbol = NULL;
     PodModule *instance;
     GType module_type;
-    gboolean lost;
 
     g_return_val_if_fail(CLAWT_IS_POD_BRIDGE(self), FALSE);
     g_return_val_if_fail(module_name != NULL, FALSE);
 
     key = instance_key(module_name, connection_uri);
 
-    if (has_instance(self, key))
+    /*
+     * Asked before the lock as well as under it, so that a module which is
+     * loaded never waits for another that is slow to reach its backend.
+     */
+    if (clawt_pod_bridge_has_module_for(self, module_name, connection_uri))
+        return TRUE;
+
+    loading = g_rec_mutex_locker_new(&self->load_lock);
+
+    if (clawt_pod_bridge_has_module_for(self, module_name, connection_uri))
         return TRUE;
 
     path = find_module(self, module_name);
@@ -630,29 +640,15 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
      * exec that began before the module was loaded -- call_for() loads
      * lazily -- has it raised for its own request too.
      *
-     * The first instance stays.  Two agents starting together both find
-     * nothing loaded and both get here, and the second insert used to
-     * free the first instance under the call already using it.  The lock
-     * is not held across the load itself: that connects, and a podman on
-     * a machine that is not answering would hold up every other one.
+     * Only one load happens at a time (load_lock), so nothing has taken
+     * the key meanwhile.  The silence lock is not held across the load:
+     * that connects, and every call already running needs it.
      */
     g_mutex_lock(&self->silence_lock);
-    lost = g_hash_table_contains(self->modules, key);
-    if (!lost) {
-        g_hash_table_insert(self->modules, g_strdup(key), instance);
-        if (has_request_timeout(module_name))
-            silence_refresh_locked(self, key);
-    }
+    g_hash_table_insert(self->modules, g_strdup(key), instance);
+    if (has_request_timeout(module_name))
+        silence_refresh_locked(self, key);
     g_mutex_unlock(&self->silence_lock);
-
-    if (lost) {
-        g_signal_handlers_disconnect_matched(instance, G_SIGNAL_MATCH_FUNC,
-                                             0, 0, NULL,
-                                             (gpointer)on_event_fired, NULL);
-        if (POD_IS_EVENT_SOURCE(instance))
-            pod_event_source_stop(POD_EVENT_SOURCE(instance));
-        g_object_unref(instance);
-    }
 
     return TRUE;
 }
@@ -669,12 +665,14 @@ clawt_pod_bridge_has_module_for(ClawtPodBridge *self,
                                 const gchar    *connection_uri)
 {
     g_autofree gchar *key = NULL;
+    g_autoptr(PodModule) module = NULL;
 
     g_return_val_if_fail(CLAWT_IS_POD_BRIDGE(self), FALSE);
 
     key = instance_key(module_name, connection_uri);
+    module = dup_module(self, key);
 
-    return has_instance(self, key);
+    return module != NULL;
 }
 
 /*
@@ -1184,6 +1182,7 @@ clawt_pod_bridge_finalize(GObject *object)
     g_clear_pointer(&self->modules, g_hash_table_unref);
     g_clear_pointer(&self->execs, g_hash_table_unref);
     g_mutex_clear(&self->silence_lock);
+    g_rec_mutex_clear(&self->load_lock);
     g_clear_pointer(&self->search_path, g_strfreev);
     g_clear_pointer(&self->context, g_main_context_unref);
 
@@ -1225,5 +1224,6 @@ clawt_pod_bridge_init(ClawtPodBridge *self)
     self->execs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)g_array_unref);
     g_mutex_init(&self->silence_lock);
+    g_rec_mutex_init(&self->load_lock);
     self->request_timeout = CLAWT_POD_REQUEST_TIMEOUT_DEFAULT;
 }

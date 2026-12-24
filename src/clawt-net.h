@@ -38,7 +38,10 @@ G_BEGIN_DECLS
  * not a network this machine is on, not a cloud metadata service, not a
  * range reserved for documentation, benchmarking or multicast.
  *
- * The answer is clawt_net_address_classify() == %CLAWT_NET_ADDRESS_PUBLIC.
+ * The answer is clawt_net_address_classify_here() ==
+ * %CLAWT_NET_ADDRESS_PUBLIC, so a public address one of this machine's own
+ * interfaces holds, or one on the network an interface is on, is refused
+ * as well as the ranges below.
  *
  * Refused for IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (carrier-grade
  * NAT, which is also the tailnet -- and not an octet boundary, so

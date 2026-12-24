@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
 
 /* ── A container as `podman container inspect` prints it ──────────── */
 
@@ -368,6 +369,12 @@ typedef struct {
 	guint            starts;
 	guint            inspects;
 
+	/* The last create's body, how long a create takes, a refused remove. */
+	gchar           *created;
+	guint            create_delay_ms;
+	guint            streams;    /* event streams asked for */
+	gboolean         remove_fails;
+
 	/* An exec's start writes nothing for this long, then "done". */
 	guint            exec_quiet_ms;
 	guint            execs;
@@ -442,7 +449,10 @@ podman_answer(
 		}
 	} else if (g_strcmp0(method, "DELETE") == 0 &&
 	           strstr(path, "/libpod/containers/") != NULL) {
-		if (podman->exists) {
+		if (podman->remove_fails) {
+			reply = http_reply(500, "{\"cause\":\"storage is busy\","
+			                        "\"message\":\"storage is busy\"}");
+		} else if (podman->exists) {
 			podman->exists = FALSE;
 			podman->removes++;
 			reply = http_reply(200, "[{\"Id\":\"abc123\"}]");
@@ -460,6 +470,8 @@ podman_answer(
 		                       : http_reply(404, missing);
 	} else {
 		/* The module's event stream, and anything else: nothing here. */
+		if (strstr(path, "/libpod/events") != NULL)
+			podman->streams++;
 		reply = http_reply(404, missing);
 	}
 
@@ -512,18 +524,27 @@ podman_serve(
 		}
 
 		/*
-		 * And the body, read and dropped: a create carries one, and
+		 * And the body, kept for a create and dropped otherwise:
 		 * closing with it unread resets the connection under the reply.
 		 */
+		words = g_strsplit(request != NULL ? request : "", " ", 3);
+
 		if (length > 0) {
-			g_autofree gchar *body = g_malloc(length);
+			g_autofree gchar *body = g_malloc0(length + 1);
 			gsize got = 0;
 
 			g_input_stream_read_all(G_INPUT_STREAM(in), body, length, &got,
 			                        NULL, NULL);
-		}
 
-		words = g_strsplit(request != NULL ? request : "", " ", 3);
+			if (words[0] != NULL && words[1] != NULL &&
+			    g_str_has_suffix(words[1], "/libpod/containers/create")) {
+				g_usleep(podman->create_delay_ms * 1000);
+				g_mutex_lock(&podman->lock);
+				g_free(podman->created);
+				podman->created = g_steal_pointer(&body);
+				g_mutex_unlock(&podman->lock);
+			}
+		}
 
 		/*
 		 * An exec's start: podman hijacks the connection and streams the
@@ -654,6 +675,7 @@ podman_stop(
 	g_mutex_clear(&podman->lock);
 	g_free(podman->cli_json);
 	g_free(podman->cli_fail);
+	g_free(podman->created);
 	g_free(podman->dir);
 	g_free(podman->socket);
 	g_free(podman->uri);
@@ -1489,6 +1511,516 @@ test_tmp_mount_at_create_only(
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * A remove podman refuses is a failed teardown: the container is still
+ * there, so the object still knows it.  One that is already gone is torn
+ * down.
+ */
+static void
+test_teardown_refused_keeps_the_container(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
+	Podman *podman = podman_start();
+
+	computer = fresh_keeper(podman, &bridge, dir);
+	if (computer == NULL)
+		goto out;
+
+	g_assert_true(clawt_computer_start(computer, &error));
+	g_assert_no_error(error);
+
+	podman->remove_fails = TRUE;
+	g_assert_false(clawt_computer_teardown(computer, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION);
+	g_clear_error(&error);
+	g_assert_true(podman->exists);
+	g_assert_cmpint(clawt_computer_get_state(computer), ==,
+	                CLAWT_COMPUTER_STATE_ERROR);
+	g_assert_cmpstr(clawt_container_computer_get_container_id(
+	                    CLAWT_CONTAINER_COMPUTER(computer)), ==, "fresh0001");
+
+	podman->remove_fails = FALSE;
+	podman->exists = FALSE;
+	g_assert_true(clawt_computer_teardown(computer, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_computer_get_state(computer), ==,
+	                CLAWT_COMPUTER_STATE_ABSENT);
+
+out:
+	podman_stop(podman);
+	clawt_test_remove_tree(dir);
+}
+
+/* ── The daemon's own verbs ────────────────────────────────────────── */
+
+typedef struct {
+	gchar        *dir;
+	gchar        *socket;
+	GMainContext *context;
+	ClawtDaemon  *daemon;
+	ClawtClient  *client;
+	Podman       *podman;
+} Fleet;
+
+/*
+ * A daemon on the fake podman with `keeper` and `lazy`, whose containers
+ * are their own (`lazy`'s starts with its first command, not with it),
+ * and `one` and `two` on the shared machine `box`.  FALSE with the test
+ * skipped when the container module has not been built.
+ */
+static gboolean
+fleet_setup(
+	Fleet *fleet
+){
+	g_autoptr(ClawtPodBridge) probe =
+		clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+
+	fleet->podman = podman_start();
+	if (!clawt_pod_bridge_load_module_for(probe, "container",
+	                                      fleet->podman->uri, NULL)) {
+		g_test_skip("podomation's container module has not been built");
+		podman_stop(fleet->podman);
+		return FALSE;
+	}
+
+	fleet->dir = g_dir_make_tmp("clawt-keep-fleet-XXXXXX", NULL);
+	fleet->socket = g_build_filename(fleet->dir, "d.sock", NULL);
+	path = g_build_filename(fleet->dir, "config.yaml", NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+		"  socket: \"%s\"\n  automation_dir: \"%s/pods\"\n"
+		"  pod_module_dir: \"%s\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"  exchange_dir: \"%s/exchange\"\n"
+		"computers:\n  - id: box\n    type: container\n"
+		"    container:\n      image: fedora:44\n      connection: \"%s\"\n"
+		"agents:\n"
+		"  - id: keeper\n    runtime:\n      autostart: false\n"
+		"    computer:\n      type: container\n"
+		"      container:\n        image: fedora:44\n"
+		"        connection: \"%s\"\n"
+		"  - id: lazy\n    runtime:\n      autostart: false\n"
+		"    computer:\n      type: container\n      start: on_first_use\n"
+		"      container:\n        image: fedora:44\n"
+		"        connection: \"%s\"\n"
+		"  - id: one\n    runtime:\n      autostart: false\n"
+		"    computer:\n      use: box\n"
+		"  - id: two\n    runtime:\n      autostart: false\n"
+		"    computer:\n      use: box\n",
+		fleet->dir, fleet->socket, fleet->dir, CLAWT_TEST_POD_MODULE_DIR,
+		fleet->dir, fleet->dir, fleet->podman->uri, fleet->podman->uri,
+		fleet->podman->uri);
+	g_assert_true(g_file_set_contents(path, yaml, -1, &error));
+	g_assert_no_error(error);
+
+	/* The client's own too: its hello is answered from inside connect(). */
+	fleet->context = g_main_context_ref(g_main_context_default());
+	fleet->daemon = clawt_daemon_new(path, fleet->context);
+	g_assert_true(clawt_daemon_start(fleet->daemon, &error));
+	g_assert_no_error(error);
+	fleet->client = clawt_client_new(fleet->socket);
+	g_assert_true(clawt_client_connect(fleet->client, &error));
+	g_assert_no_error(error);
+
+	return TRUE;
+}
+
+static void
+fleet_teardown(
+	Fleet *fleet
+){
+	clawt_client_disconnect(fleet->client);
+	g_clear_object(&fleet->client);
+	clawt_daemon_stop(fleet->daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&fleet->daemon);
+	while (g_main_context_iteration(fleet->context, FALSE))
+		;
+	g_clear_pointer(&fleet->context, g_main_context_unref);
+	podman_stop(fleet->podman);
+	clawt_test_remove_tree(fleet->dir);
+	g_free(fleet->dir);
+	g_free(fleet->socket);
+}
+
+static JsonNode *
+agent_payload(
+	const gchar *agent
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "agent");
+	json_builder_add_string_value(builder, agent);
+	json_builder_end_object(builder);
+
+	return json_builder_get_root(builder);
+}
+
+typedef struct {
+	gboolean  done;
+	JsonNode *reply;
+	GError   *error;
+} Answer;
+
+static void
+on_answer(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Answer *answer = user_data;
+
+	answer->reply = clawt_client_request_finish(CLAWT_CLIENT(source), result,
+	                                            &answer->error);
+	answer->done = TRUE;
+}
+
+static gboolean
+on_tick(
+	gpointer user_data
+){
+	(*(guint *)user_data)++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+fleet_wait(
+	Fleet    *fleet,
+	gboolean *done
+){
+	gint64 deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+
+	while (!*done) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		if (!g_main_context_iteration(fleet->context, FALSE))
+			g_usleep(1000);
+	}
+}
+
+/* The verb over the fleet's own socket; the refusal's text, or NULL for a yes. */
+static gchar *
+fleet_ask(
+	Fleet       *fleet,
+	const gchar *kind,
+	const gchar *agent
+){
+	Answer answer = { 0 };
+	gchar *refused = NULL;
+
+	clawt_client_request_async(fleet->client, kind, agent_payload(agent),
+	                           NULL, on_answer, &answer);
+	fleet_wait(fleet, &answer.done);
+	if (answer.error != NULL)
+		refused = g_strdup(answer.error->message);
+	g_clear_error(&answer.error);
+	g_clear_pointer(&answer.reply, json_node_unref);
+
+	return refused;
+}
+
+/*
+ * `computer start` on an agent that is stopped and has no computer object
+ * builds the machine its own start would: with the exchange (VENTURE
+ * #998).  One without it was a different container to the comparison
+ * that decides whether a kept one is adopted or replaced.
+ */
+static void
+test_computer_start_mounts_the_exchange(
+	void
+){
+	Fleet fleet = { 0 };
+	g_autofree gchar *refused = NULL;
+
+	if (!fleet_setup(&fleet))
+		return;
+
+	refused = fleet_ask(&fleet, "computer.start", "keeper");
+	g_assert_null(refused);
+	g_assert_cmpuint(fleet.podman->creates, ==, 1);
+	g_assert_nonnull(strstr(fleet.podman->created, "clawt-keeper"));
+	g_assert_nonnull(strstr(fleet.podman->created,
+	                        CLAWT_EXCHANGE_MOUNT_POINT));
+
+	fleet_teardown(&fleet);
+}
+
+/*
+ * On a shared machine the verb acts on that machine, under its name and
+ * with everybody's workspace, not on one made up for the agent.
+ */
+static void
+test_computer_start_is_the_shared_machine(
+	void
+){
+	Fleet fleet = { 0 };
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *other = clawt_computer_shared_workspace_path("two");
+
+	if (!fleet_setup(&fleet))
+		return;
+
+	refused = fleet_ask(&fleet, "computer.start", "one");
+	g_assert_null(refused);
+	g_assert_cmpuint(fleet.podman->creates, ==, 1);
+	g_assert_nonnull(strstr(fleet.podman->created, "clawt-c.box"));
+	g_assert_null(strstr(fleet.podman->created, "clawt-one"));
+	g_assert_nonnull(strstr(fleet.podman->created, other));
+
+	fleet_teardown(&fleet);
+}
+
+/*
+ * A rebuild answers when it is done and the daemon keeps serving
+ * meanwhile: an unrelated timer on its context goes on firing through a
+ * create that takes two seconds, and the machine being rebuilt is refused
+ * to everybody else until then.
+ */
+static void
+test_rebuild_leaves_the_loop_running(
+	void
+){
+	Fleet fleet = { 0 };
+	g_autofree gchar *during = NULL;
+	g_autofree gchar *after = NULL;
+	Answer answer = { 0 };
+	Answer second = { 0 };
+	GSource *tick;
+	gint64 until;
+	guint ticks = 0;
+
+	if (!fleet_setup(&fleet))
+		return;
+
+	fleet.podman->create_delay_ms = 2000;
+
+	tick = g_timeout_source_new(100);
+	g_source_set_callback(tick, on_tick, &ticks, NULL);
+	g_source_attach(tick, fleet.context);
+
+	clawt_client_request_async(fleet.client, "computer.rebuild",
+	                           agent_payload("keeper"), NULL, on_answer,
+	                           &answer);
+
+	/* Into the middle of it: the request read, the create not answered. */
+	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (fleet.daemon->rebuilding == NULL ||
+	       g_hash_table_size(fleet.daemon->rebuilding) == 0) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		if (!g_main_context_iteration(fleet.context, FALSE))
+			g_usleep(1000);
+	}
+	g_assert_false(answer.done);
+
+	during = fleet_ask(&fleet, "computer.start", "keeper");
+	g_assert_nonnull(during);
+	g_assert_nonnull(strstr(during, "being rebuilt"));
+	clawt_client_request_async(fleet.client, "computer.rebuild",
+	                           agent_payload("keeper"), NULL, on_answer,
+	                           &second);
+	ticks = 0;
+
+	fleet_wait(&fleet, &answer.done);
+	fleet_wait(&fleet, &second.done);
+	g_assert_no_error(answer.error);
+	g_assert_cmpuint(ticks, >=, 8);
+	g_assert_nonnull(second.error);
+	g_assert_nonnull(strstr(second.error->message, "being rebuilt"));
+	g_assert_cmpuint(fleet.podman->creates, ==, 1);
+
+	/* Over: the machine is anybody's again, gone from podman or not. */
+	fleet.podman->exists = FALSE;
+	after = fleet_ask(&fleet, "computer.start", "keeper");
+	g_assert_null(after);
+
+	g_source_destroy(tick);
+	g_source_unref(tick);
+	g_clear_pointer(&answer.reply, json_node_unref);
+	g_clear_pointer(&second.reply, json_node_unref);
+	g_clear_error(&second.error);
+	fleet_teardown(&fleet);
+}
+
+/*
+ * A start nobody is waiting on -- a message waking an agent stopped for
+ * being idle -- is kept while the machine is rebuilt and made afterwards.
+ * Refused like a person's, it left the message to an agent nothing would
+ * wake again.  A rename is refused meanwhile.
+ */
+static void
+test_a_start_waits_for_the_rebuild(
+	void
+){
+	Fleet fleet = { 0 };
+	g_autofree gchar *stub = NULL;
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	Answer answer = { 0 };
+	Answer renamed = { 0 };
+	ClawtAgent *agent;
+	gint64 until;
+
+	if (!fleet_setup(&fleet))
+		return;
+
+	stub = g_build_filename(fleet.dir, "libreclaw", NULL);
+	g_assert_true(g_file_set_contents(stub, "#!/bin/sh\nexec sleep 600\n",
+	                                  -1, NULL));
+	g_assert_cmpint(g_chmod(stub, 0755), ==, 0);
+	clawt_daemon_set_libreclaw_binary(fleet.daemon, stub);
+
+	agent = clawt_agent_manager_get(fleet.daemon->agents, "lazy");
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+	                CLAWT_AGENT_STATE_STOPPED);
+
+	fleet.podman->create_delay_ms = 1000;
+	clawt_client_request_async(fleet.client, "computer.rebuild",
+	                           agent_payload("lazy"), NULL, on_answer,
+	                           &answer);
+	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (fleet.daemon->rebuilding == NULL ||
+	       g_hash_table_size(fleet.daemon->rebuilding) == 0) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		if (!g_main_context_iteration(fleet.context, FALSE))
+			g_usleep(1000);
+	}
+
+	clawt_daemon_start_agent_background(fleet.daemon, "lazy");
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "from");
+	json_builder_add_string_value(builder, "lazy");
+	json_builder_set_member_name(builder, "to");
+	json_builder_add_string_value(builder, "holder");
+	json_builder_end_object(builder);
+	clawt_client_request_async(fleet.client, "agent.rename",
+	                           json_builder_get_root(builder), NULL,
+	                           on_answer, &renamed);
+	fleet_wait(&fleet, &renamed.done);
+	g_assert_nonnull(renamed.error);
+	g_assert_nonnull(strstr(renamed.error->message, "being rebuilt"));
+	g_assert_false(answer.done);
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+	                CLAWT_AGENT_STATE_STOPPED);
+
+	fleet_wait(&fleet, &answer.done);
+	g_assert_no_error(answer.error);
+
+	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		if (!g_main_context_iteration(fleet.context, FALSE))
+			g_usleep(1000);
+	}
+	g_assert_cmpuint(g_hash_table_size(fleet.daemon->rebuild_waiting), ==, 0);
+
+	clawt_daemon_stop_agent(fleet.daemon, "lazy", FALSE);
+	g_clear_pointer(&answer.reply, json_node_unref);
+	g_clear_pointer(&renamed.reply, json_node_unref);
+	g_clear_error(&renamed.error);
+	fleet_teardown(&fleet);
+}
+
+/* ── Loading a module once ─────────────────────────────────────────── */
+
+typedef struct {
+	ClawtPodBridge *bridge;
+	const gchar    *uri;
+	gint           *go;
+} Loader;
+
+static gpointer
+load_together(
+	gpointer data
+){
+	Loader *loader = data;
+
+	while (g_atomic_int_get(loader->go) == 0)
+		;
+
+	g_assert_true(clawt_pod_bridge_load_module_for(
+		loader->bridge, "container", loader->uri, NULL));
+
+	return NULL;
+}
+
+static guint
+podman_streams(
+	Podman *podman
+){
+	guint streams;
+
+	g_mutex_lock(&podman->lock);
+	streams = podman->streams;
+	g_mutex_unlock(&podman->lock);
+
+	return streams;
+}
+
+/*
+ * Several workers finding the module missing at once load it once.  Each
+ * extra load was an event source started, and then replaced in the table
+ * while it ran.
+ */
+static void
+test_module_loads_once(
+	void
+){
+	Podman *podman = podman_start();
+	guint before;
+	guint round;
+
+	{
+		g_autoptr(ClawtPodBridge) first =
+			clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+
+		if (!clawt_pod_bridge_load_module_for(first, "container",
+		                                      podman->uri, NULL)) {
+			g_test_skip("podomation's container module has not been built");
+			podman_stop(podman);
+			return;
+		}
+	}
+
+	for (round = 0; round < 20; round++) {
+		g_autoptr(ClawtPodBridge) bridge =
+			clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+		Loader loader = { bridge, podman->uri, NULL };
+		GThread *threads[4];
+		gint64 until;
+		gint go = 0;
+		guint i;
+
+		/* The last round's connection, if it was still on its way. */
+		g_usleep(20 * 1000);
+		before = podman_streams(podman);
+
+		loader.go = &go;
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			threads[i] = g_thread_new("loader", load_together, &loader);
+		g_atomic_int_set(&go, 1);
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			g_thread_join(threads[i]);
+
+		/* Its one event stream connects, and no second one does. */
+		until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+		while (podman_streams(podman) == before &&
+		       g_get_monotonic_time() < until)
+			g_usleep(1000);
+		g_usleep(50 * 1000);
+		g_assert_cmpuint(podman_streams(podman), ==, before + 1);
+	}
+
+	podman_stop(podman);
+}
+
 gint
 main(
 	gint    argc,
@@ -1497,7 +2029,7 @@ main(
 	g_autofree gchar *path = NULL;
 	gint status;
 
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	/* Ours first, so the adoption finds the fake and not a real one. */
 	cli_dir = g_dir_make_tmp("clawt-keep-cli-XXXXXX", NULL);
@@ -1540,6 +2072,18 @@ main(
 	                test_nothing_there_is_created);
 	g_test_add_func("/container-keep/exec/quiet-within-deadline",
 	                test_quiet_exec_within_deadline);
+	g_test_add_func("/container-keep/teardown-refused",
+	                test_teardown_refused_keeps_the_container);
+	g_test_add_func("/container-keep/daemon/start-mounts-the-exchange",
+	                test_computer_start_mounts_the_exchange);
+	g_test_add_func("/container-keep/daemon/start-is-the-shared-machine",
+	                test_computer_start_is_the_shared_machine);
+	g_test_add_func("/container-keep/daemon/rebuild-leaves-the-loop",
+	                test_rebuild_leaves_the_loop_running);
+	g_test_add_func("/container-keep/daemon/start-waits-for-the-rebuild",
+	                test_a_start_waits_for_the_rebuild);
+	g_test_add_func("/container-keep/module-loads-once",
+	                test_module_loads_once);
 
 	status = g_test_run();
 

@@ -1280,7 +1280,7 @@ runtime:
 Inside the sandbox, ~runtime.network~ decides the network:
 
 - *open* (the default) shares the machine's network: the LAN, the tailnet and this machine's loopback services included.
-- *gated* gives the box a network namespace with nothing in it but loopback. The only route out is clawtilla's egress gate, an HTTP proxy in the daemon that reaches *public addresses only* -- it refuses this machine, the LAN, link-local, CGNAT and tailnets (100.64.0.0/10), IPv6 local networks and cloud metadata, judged by the address a name resolves to, so a public name pointed at 127.0.0.1 is refused too. The CLI is handed ~HTTPS_PROXY~ and ~HTTP_PROXY~; the namespace being empty is what enforces it.
+- *gated* gives the box a network namespace with nothing in it but loopback. The only route out is clawtilla's egress gate, an HTTP proxy in the daemon that reaches *public addresses only* -- it refuses this machine, the LAN (public addresses of this machine and of neighbours on its networks included), link-local, CGNAT and tailnets (100.64.0.0/10), IPv6 local networks and cloud metadata, judged by the address a name resolves to, so a public name pointed at 127.0.0.1 is refused too. The CLI is handed ~HTTPS_PROXY~ and ~HTTP_PROXY~; the namespace being empty is what enforces it.
 - *none* gives it no route at all -- except, deliberately, to its model: a brokered provider key still reaches its pinned provider through the daemon (below), so an API-key agent can think and do nothing else on the network. On an OAuth login there is nothing to broker, so ~none~ means no network.
 - Either way it gets no URL waits (~clawtilla_wait_until~ with kind ~url~): the daemon would fetch on its behalf around the gate.
 

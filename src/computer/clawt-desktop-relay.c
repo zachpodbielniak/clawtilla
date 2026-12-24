@@ -44,7 +44,9 @@
     "Seeing the screen, acting on it, launching programs and recording " \
     "what a person does are four separate grants: turn on " \
     "computer.desktop.allow_input, allow_spawn or allow_recording -- " \
-    "whichever this call needed -- if this agent should have it."
+    "whichever this call needed -- if this agent should have it. On a " \
+    "virtual display the grant is computer.display.allow_input, and a " \
+    "program is started with clawtilla_display_launch instead."
 
 gboolean
 clawt_desktop_relay_filter_outbound(const gchar  *line,

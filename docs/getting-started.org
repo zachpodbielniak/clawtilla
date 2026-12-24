@@ -135,7 +135,6 @@ Only for the features that use them:
 | ~bubblewrap~ | ~bubblewrap~ | ~bubblewrap~ | ~computer.host.confine: bwrap~ |
 | ~libvirt-daemon-kvm~ ~libvirt-client~ | ~libvirt-daemon-system~ ~libvirt-clients~ | ~libvirt~ | ~computer.vm.backend: libvirt~ |
 | ~qemu-system-x86-core~ | ~qemu-system-x86~ | ~qemu-system-x86~ | either VM backend, on x86_64 |
-| ~qemu-system-aarch64-core~ | ~qemu-system-arm~ | ~qemu-system-aarch64~ | either VM backend, on aarch64 (Asahi) |
 | ~qemu-img~ | ~qemu-utils~ | ~qemu-img~ | VM disk creation |
 | ~virtiofsd~ | ~virtiofsd~ | ~virtiofsd~ | mount paths into VMs |
 | ~passt~ | ~passt~ | ~passt~ | reaching a libvirt VM's SSH |

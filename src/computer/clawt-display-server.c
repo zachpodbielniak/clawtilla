@@ -1077,10 +1077,20 @@ struct _ClawtDisplayServer {
     guint                vnc_port_asked;
     gchar               *gowl_binary;
 
-    GMutex               lock;        /* the fields below */
+    /*
+     * Two locks (VENTURE #1001).  @op is held for the whole of a start, a
+     * stop, a picture, an input, a launch or a window listing, each of
+     * which can wait on the server for seconds; taken first, it is what
+     * keeps them one at a time.  @lock guards the fields below and is held
+     * only to read or write them, never across a wait: the daemon's main
+     * loop reads them for every screen status.  A field is written with
+     * both held, so whoever holds @op may read without @lock.
+     */
+    GMutex               op;
+    GMutex               lock;
     ClawtDisplayBackend  backend;
     GSubprocess         *server;
-    GPtrArray           *apps;        /* GSubprocess*, started by launch */
+    GPtrArray           *apps;        /* GSubprocess*, started by launch; @op */
     gchar               *display;     /* ":N" for X */
     gchar               *wayland;     /* absolute socket path for gowl */
     gchar               *run_dir;     /* gowl's XDG_RUNTIME_DIR */
@@ -1103,9 +1113,9 @@ clawt_display_server_finalize(GObject *object)
 {
     ClawtDisplayServer *self = CLAWT_DISPLAY_SERVER(object);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     stop_locked(self);
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
 
     g_clear_pointer(&self->apps, g_ptr_array_unref);
     g_free(self->dir);
@@ -1113,6 +1123,7 @@ clawt_display_server_finalize(GObject *object)
     g_free(self->notes);
     g_free(self->log);
     g_mutex_clear(&self->lock);
+    g_mutex_clear(&self->op);
 
     G_OBJECT_CLASS(clawt_display_server_parent_class)->finalize(object);
 }
@@ -1126,6 +1137,7 @@ clawt_display_server_class_init(ClawtDisplayServerClass *klass)
 static void
 clawt_display_server_init(ClawtDisplayServer *self)
 {
+    g_mutex_init(&self->op);
     g_mutex_init(&self->lock);
     self->apps = g_ptr_array_new_with_free_func(g_object_unref);
     self->depth = 24;
@@ -1319,9 +1331,11 @@ start_x(ClawtDisplayServer *self, const gchar *binary, GError **error)
             return FALSE;
         }
     } else {
-        self->vnc_port = self->vnc_port_asked > 0 ? self->vnc_port_asked
-                                                  : free_loopback_port(error);
-        if (self->vnc_port == 0)
+        g_autofree gchar *password = NULL;
+        guint port = self->vnc_port_asked > 0 ? self->vnc_port_asked
+                                              : free_loopback_port(error);
+
+        if (port == 0)
             return FALSE;
 
         /*
@@ -1331,11 +1345,16 @@ start_x(ClawtDisplayServer *self, const gchar *binary, GError **error)
          * restart makes a new one, so a password once seen stops
          * working with the screen it opened.
          */
-        self->vnc_password = clawt_vnc_password_new(error);
-        if (self->vnc_password == NULL)
+        password = clawt_vnc_password_new(error);
+        if (password == NULL)
             return FALSE;
+
+        g_mutex_lock(&self->lock);
+        self->vnc_port = port;
+        self->vnc_password = g_steal_pointer(&password);
         self->vnc_password_file = g_build_filename(self->dir, "vncpasswd",
                                                    NULL);
+        g_mutex_unlock(&self->lock);
         if (!clawt_vnc_password_write(self->vnc_password_file,
                                       self->vnc_password, error))
             return FALSE;
@@ -1369,10 +1388,12 @@ start_x(ClawtDisplayServer *self, const gchar *binary, GError **error)
         return FALSE;
     }
 
+    g_mutex_lock(&self->lock);
     self->display = g_strdup_printf(":%d", number);
     if (fbdir != NULL)
         self->fb_file = g_build_filename(fbdir, "Xvfb_screen0", NULL);
     self->server = g_steal_pointer(&server);
+    g_mutex_unlock(&self->lock);
     return TRUE;
 }
 
@@ -1387,9 +1408,15 @@ start_gowl(ClawtDisplayServer *self, const gchar *binary, GError **error)
     g_auto(GStrv) argv = NULL;
     g_autofree gchar *config = g_build_filename(self->dir, "gowl.yaml", NULL);
     g_autofree gchar *yaml = clawt_display_gowl_config();
+    g_autofree gchar *wayland = NULL;
     const gchar *sockets[3];
 
+    g_mutex_lock(&self->lock);
     self->run_dir = g_build_filename(self->dir, "run", NULL);
+    self->mcp_socket = g_build_filename(self->run_dir, "gowl-mcp.sock", NULL);
+    self->ipc_socket = g_build_filename(self->run_dir, "gowl.sock", NULL);
+    g_mutex_unlock(&self->lock);
+
     if (g_mkdir_with_parents(self->run_dir, 0700) != 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
                     "could not create %s: %s", self->run_dir,
@@ -1399,8 +1426,6 @@ start_gowl(ClawtDisplayServer *self, const gchar *binary, GError **error)
     if (!g_file_set_contents(config, yaml, -1, error))
         return FALSE;
 
-    self->mcp_socket = g_build_filename(self->run_dir, "gowl-mcp.sock", NULL);
-    self->ipc_socket = g_build_filename(self->run_dir, "gowl.sock", NULL);
     if (!clawt_check_socket_path(self->mcp_socket, error))
         return FALSE;
 
@@ -1437,55 +1462,69 @@ start_gowl(ClawtDisplayServer *self, const gchar *binary, GError **error)
         return FALSE;
     }
 
-    self->wayland = find_wayland_socket(self->run_dir);
-    if (self->wayland == NULL) {
+    wayland = find_wayland_socket(self->run_dir);
+    if (wayland == NULL) {
         clawt_display_end_child(server);
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
                             "gowl started but made no wayland socket");
         return FALSE;
     }
 
+    g_mutex_lock(&self->lock);
+    self->wayland = g_steal_pointer(&wayland);
     self->server = g_steal_pointer(&server);
+    g_mutex_unlock(&self->lock);
     return TRUE;
+}
+
+/* What the last resolution passed over, and what it settled on. */
+static void
+note_backend(ClawtDisplayServer *self, ClawtDisplayBackend backend,
+             gchar *notes)
+{
+    g_mutex_lock(&self->lock);
+    g_free(self->notes);
+    self->notes = notes;
+    self->backend = backend;
+    g_mutex_unlock(&self->lock);
 }
 
 gboolean
 clawt_display_server_start(ClawtDisplayServer *self, GError **error)
 {
     g_autofree gchar *binary = NULL;
-    g_autofree gchar *notes = NULL;
+    gchar *notes = NULL;
     ClawtDisplayBackend chosen = CLAWT_DISPLAY_BACKEND_AUTO;
     gboolean ok;
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), FALSE);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
 
     if (clawt_display_child_alive(self->server)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return TRUE;
     }
     stop_locked(self);
 
     if (!clawt_display_resolve(self->asked, self->gowl_binary, &chosen,
                                &binary, &notes, error)) {
-        g_free(self->notes);
-        self->notes = g_steal_pointer(&notes);
-        g_mutex_unlock(&self->lock);
+        note_backend(self, self->backend, notes);
+        g_mutex_unlock(&self->op);
         return FALSE;
     }
-    g_free(self->notes);
-    self->notes = g_steal_pointer(&notes);
-    self->backend = chosen;
+    note_backend(self, chosen, notes);
 
     if (g_mkdir_with_parents(self->dir, 0700) != 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
                     "could not create %s: %s", self->dir, g_strerror(errno));
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return FALSE;
     }
+    g_mutex_lock(&self->lock);
     g_free(self->log);
     self->log = g_build_filename(self->dir, "server.log", NULL);
+    g_mutex_unlock(&self->lock);
 
     ok = (chosen == CLAWT_DISPLAY_BACKEND_GOWL)
         ? start_gowl(self, binary, error)
@@ -1493,11 +1532,11 @@ clawt_display_server_start(ClawtDisplayServer *self, GError **error)
 
     if (!ok)
         stop_locked(self);
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     return ok;
 }
 
-/* Called with lock held. */
+/* Called with @op held, and never with @lock: ending a child waits. */
 static void
 stop_locked(ClawtDisplayServer *self)
 {
@@ -1510,7 +1549,6 @@ stop_locked(ClawtDisplayServer *self)
         g_ptr_array_set_size(self->apps, 0);
 
     clawt_display_end_child(self->server);
-    g_clear_object(&self->server);
 
     /* What it left: sockets, the framebuffer file, the generated config. */
     if (self->dir != NULL && g_file_test(self->dir, G_FILE_TEST_IS_DIR)) {
@@ -1521,6 +1559,8 @@ stop_locked(ClawtDisplayServer *self)
         clawt_remove_tree(fb, self->dir, NULL);
     }
 
+    g_mutex_lock(&self->lock);
+    g_clear_object(&self->server);
     g_clear_pointer(&self->display, g_free);
     g_clear_pointer(&self->wayland, g_free);
     g_clear_pointer(&self->run_dir, g_free);
@@ -1538,6 +1578,7 @@ stop_locked(ClawtDisplayServer *self)
         memset(self->vnc_password, 0, strlen(self->vnc_password));
         g_clear_pointer(&self->vnc_password, g_free);
     }
+    g_mutex_unlock(&self->lock);
 }
 
 void
@@ -1545,9 +1586,9 @@ clawt_display_server_stop(ClawtDisplayServer *self)
 {
     g_return_if_fail(CLAWT_IS_DISPLAY_SERVER(self));
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     stop_locked(self);
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
 }
 
 gboolean
@@ -1662,15 +1703,16 @@ clawt_display_server_dup_notes(ClawtDisplayServer *self)
 gchar *
 clawt_display_server_dup_failure(ClawtDisplayServer *self)
 {
-    gchar *tail = NULL;
+    g_autofree gchar *log = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
 
     g_mutex_lock(&self->lock);
     if (self->server != NULL && !clawt_display_child_alive(self->server))
-        tail = log_tail(self->log);
+        log = g_strdup(self->log);
     g_mutex_unlock(&self->lock);
-    return tail;
+
+    return log_tail(log);
 }
 
 const gchar *
@@ -1782,9 +1824,9 @@ clawt_display_server_capture(ClawtDisplayServer *self, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     if (!check_running(self, error)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return NULL;
     }
 
@@ -1837,7 +1879,7 @@ clawt_display_server_capture(ClawtDisplayServer *self, GError **error)
         break;
     }
 
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     return png;
 }
 
@@ -1851,50 +1893,15 @@ clawt_display_server_send_input(ClawtDisplayServer *self,
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), FALSE);
     g_return_val_if_fail(event != NULL, FALSE);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     if (!check_running(self, error)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return FALSE;
     }
 
     if (self->backend == CLAWT_DISPLAY_BACKEND_GOWL) {
-        g_autoptr(JsonNode) arguments = NULL;
-        g_autoptr(JsonNode) result = NULL;
-        const gchar *tool;
-
-        /*
-         * A click is a move then a press: gowl's send_mouse acts where
-         * the pointer already is, and that is wherever it was left.
-         */
-        if (event->kind == CLAWT_INPUT_CLICK) {
-            g_autoptr(ClawtInputEvent) move =
-                clawt_input_event_new(CLAWT_INPUT_MOVE);
-            g_autoptr(JsonNode) move_arguments = NULL;
-            g_autoptr(JsonNode) moved = NULL;
-
-            move->x = event->x;
-            move->y = event->y;
-            moved = clawt_mcp_socket_call(
-                self->mcp_socket,
-                clawt_screen_gowl_input_tool(move, &move_arguments),
-                move_arguments, CALL_TIMEOUT_S, error);
-            if (moved == NULL) {
-                g_mutex_unlock(&self->lock);
-                return FALSE;
-            }
-        }
-
-        tool = clawt_screen_gowl_input_tool(event, &arguments);
-        if (tool == NULL) {
-            g_set_error_literal(error, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT,
-                                "there is nothing to send: a key or a "
-                                "string was asked for and none was given");
-        } else {
-            result = clawt_mcp_socket_call(self->mcp_socket, tool, arguments,
-                                           CALL_TIMEOUT_S, error);
-            ok = result != NULL;
-        }
+        ok = clawt_screen_gowl_send_input(self->mcp_socket, event,
+                                          CALL_TIMEOUT_S, error);
     } else {
         g_autofree gchar *xdotool = need_tool("xdotool", "xdotool",
                                               "typing and clicking on an X "
@@ -1918,7 +1925,7 @@ clawt_display_server_send_input(ClawtDisplayServer *self,
         }
     }
 
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     return ok;
 }
 
@@ -2017,7 +2024,7 @@ sandbox_child_setup(gpointer user_data)
 /*
  * An app started here, not through a compositor: the shell with the
  * screen's variables, inside @sandbox when there is one, kept so it
- * stops with the server.  Called with lock held.
+ * stops with the server.  Called with @op held.
  */
 static gboolean
 spawn_app(ClawtDisplayServer *self, const gchar *command,
@@ -2138,9 +2145,9 @@ clawt_display_server_launch(ClawtDisplayServer *self, const gchar *command,
     boxed = sandbox != NULL &&
             clawt_sandbox_get_mode(sandbox) == CLAWT_CONFINE_BWRAP;
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     if (!check_running(self, error)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return FALSE;
     }
 
@@ -2159,7 +2166,7 @@ clawt_display_server_launch(ClawtDisplayServer *self, const gchar *command,
 
         if (sandbox != NULL &&
             !clawt_sandbox_check_argv(sandbox, shell, error)) {
-            g_mutex_unlock(&self->lock);
+            g_mutex_unlock(&self->op);
             return FALSE;
         }
 
@@ -2219,7 +2226,7 @@ clawt_display_server_launch(ClawtDisplayServer *self, const gchar *command,
         ok = spawn_app(self, command, environment, sandbox, &pid, error);
     }
 
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     if (ok && pid_out != NULL)
         *pid_out = pid;
     return ok;
@@ -2256,9 +2263,9 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     if (!check_running(self, error)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return NULL;
     }
 
@@ -2310,7 +2317,7 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
         }
     }
 
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     return out;
 }
 
@@ -2321,9 +2328,9 @@ clawt_display_server_dup_focused_title(ClawtDisplayServer *self)
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
 
-    g_mutex_lock(&self->lock);
+    g_mutex_lock(&self->op);
     if (!clawt_display_child_alive(self->server)) {
-        g_mutex_unlock(&self->lock);
+        g_mutex_unlock(&self->op);
         return NULL;
     }
 
@@ -2350,6 +2357,6 @@ clawt_display_server_dup_focused_title(ClawtDisplayServer *self)
         }
     }
 
-    g_mutex_unlock(&self->lock);
+    g_mutex_unlock(&self->op);
     return title;
 }

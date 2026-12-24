@@ -303,6 +303,11 @@ typedef enum {
  * @CLAWT_NET_ADDRESS_MULTICAST: multicast or broadcast
  * @CLAWT_NET_ADDRESS_UNSPECIFIED: 0.0.0.0 or ::, which connect() takes to
  *   mean this machine
+ * @CLAWT_NET_ADDRESS_THIS_MACHINE: a public address one of this machine's
+ *   interfaces holds; only clawt_net_address_classify_here() says it
+ * @CLAWT_NET_ADDRESS_ON_LINK: a public address inside the network one of
+ *   this machine's interfaces is on; only clawt_net_address_classify_here()
+ *   says it
  * @CLAWT_NET_ADDRESS_RESERVED: reserved, documentation or benchmarking
  *   space that nothing public should resolve to
  *
@@ -320,7 +325,9 @@ typedef enum {
     CLAWT_NET_ADDRESS_UNIQUE_LOCAL,
     CLAWT_NET_ADDRESS_MULTICAST,
     CLAWT_NET_ADDRESS_UNSPECIFIED,
-    CLAWT_NET_ADDRESS_RESERVED
+    CLAWT_NET_ADDRESS_RESERVED,
+    CLAWT_NET_ADDRESS_THIS_MACHINE,
+    CLAWT_NET_ADDRESS_ON_LINK
 } ClawtNetAddressClass;
 
 /**

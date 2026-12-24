@@ -201,6 +201,10 @@ struct _ClawtDaemon {
      * their files away: the id is not free until it has.
      */
     GHashTable         *removing;
+    /* machines a rebuild is destroying and making again now, by owner name */
+    GHashTable         *rebuilding;
+    /* agents the daemon was to start meanwhile, started when it is over */
+    GHashTable         *rebuild_waiting;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
@@ -904,6 +908,8 @@ struct _ClawtDaemon {
     gpointer               rebuild_func_data;
     /* Approvals waiting for their idle, so a stop cancels none twice. */
     GPtrArray             *rebuild_pending;
+    /* Approvals whose machine is on the worker now; owned by its callback. */
+    GPtrArray             *rebuild_running;
     GSource               *rebuild_idle;
 
     /* Calls waiting on an `ask`, keyed by decision id (daemon-policy.c). */
@@ -5776,6 +5782,35 @@ gboolean clawt_daemon_computer_rebuild(ClawtDaemon  *self,
                                        const gchar  *agent_id,
                                        gchar       **out_note,
                                        GError      **error);
+/* A rebuild's end: @error is NULL when it worked, @note what was odd. */
+typedef void (*ClawtDaemonRebuiltFunc)(ClawtDaemon  *self,
+                                       const gchar  *agent_id,
+                                       const gchar  *note,
+                                       const GError *error,
+                                       gpointer      user_data);
+/*
+ * The same with the waiting on a worker; @func runs on the daemon's
+ * context.  %FALSE with @error when it is refused, and then @func is
+ * never called.
+ */
+gboolean clawt_daemon_computer_rebuild_async(ClawtDaemon             *self,
+                                             const gchar             *agent_id,
+                                             ClawtDaemonRebuiltFunc   func,
+                                             gpointer                 func_data,
+                                             GError                 **error);
+/* %FALSE with @error while the machine @agent_id is on is being rebuilt. */
+gboolean clawt_daemon_computer_check_not_rebuilding(ClawtDaemon  *self,
+                                                    const gchar  *agent_id,
+                                                    GError      **error);
+/*
+ * Adds the exchange's mounts to an agent's own @computer, when it can hold
+ * them and the agent has it on.  Whether it did.  Every path that builds
+ * a computer for an agent has to call it: the mounts are part of what a
+ * kept container is compared with.
+ */
+gboolean clawt_daemon_computer_share_exchange(ClawtDaemon      *self,
+                                              ClawtAgentConfig *config,
+                                              ClawtComputer    *computer);
 /* Wires clawtilla_request_rebuild to the decision inbox. */
 void     clawt_daemon_rebuild_setup(ClawtDaemon *self);
 void     clawt_daemon_rebuild_teardown(ClawtDaemon *self);

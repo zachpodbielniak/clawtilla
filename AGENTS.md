@@ -103,7 +103,7 @@ the second is what clawtilla adds:
 | `libsecret-1` | `libsecret-devel` | `MATRIX_GLIB=1` (default; `=0` skips): matrix-glib links its desktop secret store |
 | `libcrypto` | `openssl-devel` | `MATRIX_GLIB=1` (default; `=0` skips): matrix-glib's and libreclaw's crypto |
 | `virsh`, `libvirtd` | `libvirt-daemon-kvm`, `libvirt-client` | VM computers (runtime) |
-| `qemu-system-x86_64` | `qemu-system-x86-core` (+ `qemu-system-aarch64-core` on Asahi) | VM computers (runtime) |
+| `qemu-system-x86_64` | `qemu-system-x86-core` | VM computers, on an x86_64 host only (runtime) |
 | `qemu-img` | `qemu-img` | VM disk creation (runtime) |
 | `virtiofsd` | `virtiofsd` | mount paths into VMs (runtime) |
 | `passt` | `passt` | forwarding a port to a libvirt VM's SSH (runtime) |

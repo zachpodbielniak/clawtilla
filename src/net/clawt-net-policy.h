@@ -52,6 +52,27 @@ clawt_net_address_classify(
 );
 
 /**
+ * clawt_net_address_classify_here:
+ * @address: an address
+ *
+ * clawt_net_address_classify(), and then which of the public addresses are
+ * not the internet *from this machine*: one an interface here holds is
+ * %CLAWT_NET_ADDRESS_THIS_MACHINE, and one inside the network an interface
+ * is on is %CLAWT_NET_ADDRESS_ON_LINK.  On an IPv6 network that is every
+ * machine of it, and no table of ranges can know.
+ *
+ * The interfaces are read on every call, because a laptop's change.  When
+ * they cannot be read a public address is %CLAWT_NET_ADDRESS_RESERVED, so
+ * that a check nobody could make refuses.
+ *
+ * Returns: the class
+ */
+ClawtNetAddressClass
+clawt_net_address_classify_here(
+	GInetAddress *address
+);
+
+/**
  * clawt_net_address_classify_string:
  * @text: an IPv4 or IPv6 address literal, without brackets
  * @out_class: (out) (optional): where to store the class

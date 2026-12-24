@@ -695,6 +695,124 @@ test_remove_mount_path(void)
     g_assert_true(saw_kept);
 }
 
+/* What covers @place in @argv: "tmpfs", "null", or %NULL for nothing. */
+static const gchar *
+covered_by(GStrv argv, const gchar *place)
+{
+    guint i;
+
+    for (i = 0; argv[i] != NULL && argv[i + 1] != NULL; i++) {
+        if (g_strcmp0(argv[i], "--tmpfs") == 0 &&
+            g_strcmp0(argv[i + 1], place) == 0)
+            return "tmpfs";
+        if (g_strcmp0(argv[i], "--ro-bind") == 0 &&
+            g_strcmp0(argv[i + 1], "/dev/null") == 0 &&
+            g_strcmp0(argv[i + 2], place) == 0)
+            return "null";
+    }
+
+    return NULL;
+}
+
+/*
+ * A denial names the host's path, and it holds wherever a bind shows it:
+ * under a directory the daemon binds for the CLI, at the bind's own
+ * place, a directory and a file alike -- and not over what a deeper bind
+ * of something else put there.
+ */
+static void
+test_denials_follow_the_binds(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_auto(GStrv) wrapped = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *shared = NULL;
+    g_autofree gchar *other = NULL;
+    g_autofree gchar *keys = NULL;
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *under = NULL;
+    g_autofree gchar *second_name = NULL;
+    const gchar *argv[] = { "true", NULL };
+
+    paths_setup(&paths);
+    base = clawt_canonicalize_missing(paths.outside);
+    shared = g_build_filename(base, "skills", NULL);
+    other = g_build_filename(base, "other", NULL);
+    keys = g_build_filename(shared, "keys", NULL);
+    under = g_build_filename(shared, "under", NULL);
+    note = g_build_filename(shared, "note.txt", NULL);
+    second_name = g_build_filename(base, "again.txt", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(keys, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(under, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(other, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(note, "x", -1, NULL));
+
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_BWRAP, paths.root);
+    clawt_sandbox_add_bind(sandbox, shared, "/box/skills", FALSE);
+    clawt_sandbox_add_bind(sandbox, shared, shared, FALSE);
+    clawt_sandbox_add_bind(sandbox, other, "/box/skills/under", FALSE);
+    clawt_sandbox_add_deny_path(sandbox, keys);
+    clawt_sandbox_add_deny_path(sandbox, note);
+    clawt_sandbox_add_deny_path(sandbox, under);
+
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+    g_assert_cmpstr(covered_by(wrapped, keys), ==, "tmpfs");
+    g_assert_cmpstr(covered_by(wrapped, note), ==, "null");
+    g_assert_cmpstr(covered_by(wrapped, "/box/skills/keys"), ==, "tmpfs");
+    g_assert_cmpstr(covered_by(wrapped, "/box/skills/note.txt"), ==, "null");
+    g_assert_cmpstr(covered_by(wrapped, under), ==, "tmpfs");
+    g_assert_null(covered_by(wrapped, "/box/skills/under"));
+
+    /* And the check for a second name is made there as well. */
+    g_assert_true(clawt_sandbox_check_links(sandbox, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(link(note, second_name), ==, 0);
+    g_assert_false(clawt_sandbox_check_links(sandbox, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+
+    clawt_test_remove_tree(base);
+    paths_teardown(&paths);
+}
+
+/*
+ * A denied path that is not there is left alone.  bwrap makes the mount
+ * point it is asked for: an empty file on the host where the workspace is
+ * writable, and a box that never starts where it is not.
+ */
+static void
+test_a_missing_denial_is_not_made(void)
+{
+    Paths paths = { 0 };
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_auto(GStrv) wrapped = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *missing = NULL;
+    const gchar *argv[] = { "true", NULL };
+
+    paths_setup(&paths);
+    root = clawt_canonicalize_missing(paths.root);
+    missing = g_build_filename(root, "secret.env", NULL);
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_BWRAP, paths.root);
+    clawt_sandbox_add_deny_path(sandbox, missing);
+    clawt_sandbox_add_deny_path(sandbox, "/etc/no-such-clawtilla-secret");
+
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+    g_assert_null(covered_by(wrapped, missing));
+    g_assert_null(covered_by(wrapped, "/etc/no-such-clawtilla-secret"));
+
+    /* Denied all the same, and covered once it is there. */
+    g_assert_false(clawt_sandbox_path_is_allowed(sandbox, missing));
+    g_assert_true(g_file_set_contents(missing, "x", -1, NULL));
+    g_clear_pointer(&wrapped, g_strfreev);
+    wrapped = clawt_sandbox_wrap_argv(sandbox, argv);
+    g_assert_cmpstr(covered_by(wrapped, missing), ==, "null");
+
+    g_unlink(missing);
+    paths_teardown(&paths);
+}
+
 /* Weaker modes must not wrap anything. */
 static void
 test_non_bwrap_modes_do_not_wrap(void)
@@ -1312,6 +1430,10 @@ main(int argc, char *argv[])
     g_test_add_func("/sandbox/bwrap-availability", test_bwrap_availability_is_checked);
     g_test_add_func("/sandbox/bwrap-wrapping", test_bwrap_wrapping);
     g_test_add_func("/sandbox/remove-mount-path", test_remove_mount_path);
+    g_test_add_func("/sandbox/denials-follow-the-binds",
+                    test_denials_follow_the_binds);
+    g_test_add_func("/sandbox/missing-denial-is-not-made",
+                    test_a_missing_denial_is_not_made);
     g_test_add_func("/sandbox/no-wrap-otherwise", test_non_bwrap_modes_do_not_wrap);
     g_test_add_func("/sandbox/bwrap-denies", test_bwrap_denies_reach_the_sandbox);
     g_test_add_func("/sandbox/bwrap-deny-unbound",

@@ -390,6 +390,15 @@ clawt_desktop_get_tool_names(ClawtDesktop *self)
     }
 
     /*
+     * This list is what the relay enforces, so a grant missing from it is
+     * a grant that does nothing.  Its own gate, like recording below.
+     */
+    if (self->allow_spawn) {
+        for (i = 0; spawning_tools[i] != NULL; i++)
+            g_ptr_array_add(out, g_strdup(spawning_tools[i]));
+    }
+
+    /*
      * Independent of allow_input, not nested inside it.  Watching a
      * demonstration and clicking are two different grants and either
      * can be given without the other -- an operator who wants to teach
@@ -433,21 +442,22 @@ clawt_desktop_tool_is_permitted(ClawtDesktop *self, const gchar *tool_name)
             return self->allow_recording;
     }
 
+    /*
+     * Launching or signalling a process needs its own grant, because it
+     * is not confined by anything else clawtilla has.  Before the
+     * allow_input gate for the reason recording is.
+     */
+    for (i = 0; spawning_tools[i] != NULL; i++) {
+        if (g_strcmp0(tool_name, spawning_tools[i]) == 0)
+            return self->allow_spawn;
+    }
+
     if (!self->allow_input)
         return FALSE;
 
     for (i = 0; acting_tools[i] != NULL; i++) {
         if (g_strcmp0(tool_name, acting_tools[i]) == 0)
             return TRUE;
-    }
-
-    /*
-     * Launching or signalling a process needs its own grant, because it
-     * is not confined by anything else clawtilla has.
-     */
-    for (i = 0; spawning_tools[i] != NULL; i++) {
-        if (g_strcmp0(tool_name, spawning_tools[i]) == 0)
-            return self->allow_spawn;
     }
 
     /*

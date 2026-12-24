@@ -728,6 +728,55 @@ test_server_lifecycle(void)
     fake_x_teardown(&fake);
 }
 
+static gpointer
+start_in_thread(gpointer data)
+{
+    return GINT_TO_POINTER(clawt_display_server_start(data, NULL));
+}
+
+/*
+ * The daemon's loop reads a display's status while a worker is starting
+ * it.  One lock over both had every screen on the Fleet page waiting for
+ * the slowest server.  clawt-test: serial /display/server/status-meanwhile
+ */
+static void
+test_status_during_a_start(void)
+{
+    FakeX fake = { 0 };
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *slow = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *failure = NULL;
+    g_autofree gchar *viewer = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+    GThread *thread;
+    gint64 began;
+
+    fake_x_setup(&fake);
+    body = fake_xvfb_script(fake.frame, FALSE);
+    slow = g_strconcat("sleep 2\n", body, NULL);
+    script = write_script(fake.bin, "Xvfb", slow);
+    dir = g_build_filename(fake.root, "display", NULL);
+    server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVFB, dir, 640,
+                                      480);
+
+    thread = g_thread_new("slow-start", start_in_thread, server);
+    g_usleep(400 * 1000);
+
+    began = g_get_monotonic_time();
+    (void)clawt_display_server_is_running(server);
+    (void)clawt_display_server_get_backend(server);
+    failure = clawt_display_server_dup_failure(server);
+    viewer = clawt_display_server_dup_viewer_uri(server);
+    g_assert_cmpint(g_get_monotonic_time() - began, <, 500 * 1000);
+
+    g_assert_true(GPOINTER_TO_INT(g_thread_join(thread)));
+    g_assert_true(clawt_display_server_is_running(server));
+    clawt_display_server_stop(server);
+    fake_x_teardown(&fake);
+}
+
 /*
  * A server that dies says why: the last thing it wrote reaches the
  * person, rather than "the display is not running" and nothing else.
@@ -1581,6 +1630,40 @@ error_code(JsonNode *reply)
     g_assert_true(clawt_ipc_frame_is_error(reply));
     return (gint)json_object_get_int_member(json_node_get_object(reply),
                                             "code");
+}
+
+/*
+ * A timeout that is not a number of seconds is refused where it arrives.
+ * As a guint, -1 was a hundred and thirty-six years and 2^32 + 1 a second.
+ */
+static void
+test_exec_refuses_an_impossible_timeout(void)
+{
+    static const gchar *const payloads[] = {
+        "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":-1}",
+        "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":4294967297}"
+    };
+    DaemonFixture fixture = { 0 };
+    guint i;
+
+    daemon_setup(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(payloads); i++) {
+        g_autoptr(JsonNode) reply = ipc(&fixture, "computer.exec",
+                                        payloads[i]);
+
+        g_assert_cmpint(error_code(reply), ==, CLAWT_ERROR_INVALID_ARGUMENT);
+    }
+
+    /* 0 is "no deadline", and gets as far as looking for the agent. */
+    {
+        g_autoptr(JsonNode) reply = ipc(&fixture, "computer.exec",
+            "{\"agent\":\"x\",\"command\":\"true\",\"timeout\":0}");
+
+        g_assert_cmpint(error_code(reply), ==, CLAWT_ERROR_NOT_FOUND);
+    }
+
+    daemon_teardown(&fixture);
 }
 
 /*
@@ -2438,6 +2521,8 @@ main(int argc, char *argv[])
     g_test_add_func("/display/server/lifecycle", test_server_lifecycle);
     g_test_add_func("/display/server/death-is-explained",
                     test_server_death_is_explained);
+    g_test_add_func("/display/server/status-meanwhile",
+                    test_status_during_a_start);
     g_test_add_func("/display/server/launch", test_server_launch);
     g_test_add_func("/display/server/logs-refuse-symlinks",
                     test_logs_refuse_symlinks);
@@ -2461,6 +2546,8 @@ main(int argc, char *argv[])
     g_test_add_func("/display/tools/refused-while-held",
                     test_tools_refused_while_a_person_holds_the_screen);
     g_test_add_func("/display/ipc/act-refusals", test_act_refusals);
+    g_test_add_func("/display/daemon/exec-timeout-is-seconds",
+                    test_exec_refuses_an_impossible_timeout);
     g_test_add_func("/display/ipc/screen-status-names-the-backend",
                     test_screen_status_names_the_backend);
     g_test_add_func("/display/ipc/viewer-password-only-on-computer-viewer",

@@ -62,6 +62,23 @@ G_DECLARE_FINAL_TYPE(ClawtTakeover, clawt_takeover, CLAWT, TAKEOVER, GObject)
 ClawtTakeover *clawt_takeover_new(void);
 
 /**
+ * clawt_takeover_set_context:
+ * @self: a #ClawtTakeover
+ * @context: (nullable): the context a lapse is announced on, %NULL for the
+ *   default one
+ *
+ * Where the timer behind a lapsed hold's #ClawtTakeover::changed runs.
+ * Without this it is whatever was thread-default when @self was made.  It
+ * applies to holds taken afterwards.
+ *
+ * Whether a screen is held never depends on that timer: every read checks
+ * the lease itself.
+ *
+ * Since: 0.102.0
+ */
+void clawt_takeover_set_context(ClawtTakeover *self, GMainContext *context);
+
+/**
  * clawt_takeover_take:
  * @self: a #ClawtTakeover
  * @agent_id: whose screen

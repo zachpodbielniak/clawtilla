@@ -308,17 +308,14 @@ display_observe_start(ClawtObservable *observable, guint fps, GError **error)
     (void)fps;
 
     /*
-     * Watching a display that is not up starts it, the way a first
-     * command would: the person opened the tab to see the screen.
+     * Watching never starts a display, which starts with its agent or by
+     * somebody pressing Start: this runs on the daemon's main loop, and a
+     * start waits up to twenty seconds for the server.  One that is not up
+     * was stopped, or is still coming up on a worker.
      */
     if (clawt_display_server_is_running(self->server))
         return TRUE;
-    if (!clawt_computer_ensure_started(CLAWT_COMPUTER(self), error))
-        return FALSE;
-    if (clawt_display_server_is_running(self->server))
-        return TRUE;
 
-    /* Started with the agent and then stopped: a person pressed Stop. */
     g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
                         "the virtual display is not running; start the "
                         "computer");

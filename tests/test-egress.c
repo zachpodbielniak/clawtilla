@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 
 #include "clawt-test-util.h"
+#include "net/clawt-net-policy-private.h"
 #include "clawt-net.h"
 
 /* ── The address table ───────────────────────────────────────────── */
@@ -356,6 +357,80 @@ test_decide(void)
 
 	reason = clawt_egress_decide("example.com", 0, public, NULL);
 	g_assert_nonnull(reason);
+}
+
+/*
+ * A public address is not the internet when it is this machine's, or a
+ * neighbour's on the same link -- which on an IPv6 network every machine
+ * is -- and it is opened as the private ones are, this machine by its
+ * address and never by a name.
+ */
+static void
+test_decide_own_and_on_link(void)
+{
+	static const gchar *const interfaces[] = {
+		"127.0.0.1/8",
+		"93.184.216.34/28",
+		"2606:2800:220:1::10/64",
+		"52.0.0.1/0",
+		NULL
+	};
+	static const struct {
+		const gchar *address;
+		const gchar *says;      /* NULL: allowed */
+	} cases[] = {
+		{ "93.184.216.34", "this machine" },
+		{ "::ffff:93.184.216.34", "this machine" },
+		{ "64:ff9b::5db8:d822", "this machine" },
+		{ "2002:5db8:d822::1", "this machine" },
+		{ "93.184.216.40", "local network" },
+		{ "93.184.216.60", NULL },
+		{ "2606:2800:220:1::10", "this machine" },
+		{ "2606:2800:220:1:abcd::7", "local network" },
+		{ "2606:2800:220:2::10", NULL },
+		{ "52.0.0.1", "this machine" },
+		{ "52.0.0.2", NULL },
+		{ "1.1.1.1", NULL },
+	};
+	const gchar *entries[] = { "93.184.216.34:443", "nas.example",
+	                           "2606:2800:220:1::/64", NULL };
+	g_autoptr(ClawtEgressAllowlist) allow =
+		clawt_egress_allowlist_new(entries, NULL);
+	g_autoptr(GPtrArray) own = addresses("93.184.216.34", NULL);
+	g_autoptr(GPtrArray) near4 = addresses("93.184.216.40", NULL);
+	g_autoptr(GPtrArray) near6 = addresses("2606:2800:220:1:abcd::7", NULL);
+	g_autofree gchar *reason = NULL;
+	guint i;
+
+	g_assert_nonnull(allow);
+	clawt_net_policy_set_interfaces(interfaces);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GPtrArray) one = addresses(cases[i].address, NULL);
+		g_autofree gchar *why = clawt_egress_decide("site.example", 443,
+		                                            one, NULL);
+
+		g_test_message("%s: %s", cases[i].address,
+		               why != NULL ? why : "allowed");
+		if (cases[i].says == NULL) {
+			g_assert_null(why);
+			g_assert_true(clawt_net_address_is_public(
+				g_ptr_array_index(one, 0)));
+		} else {
+			g_assert_nonnull(why);
+			g_assert_nonnull(strstr(why, cases[i].says));
+			g_assert_false(clawt_net_address_is_public(
+				g_ptr_array_index(one, 0)));
+		}
+	}
+
+	g_assert_null(clawt_egress_decide("nas.example", 443, own, allow));
+	reason = clawt_egress_decide("nas.example", 80, own, allow);
+	g_assert_nonnull(reason);
+	g_assert_null(clawt_egress_decide("nas.example", 80, near4, allow));
+	g_assert_null(clawt_egress_decide("other.example", 80, near6, allow));
+
+	clawt_net_policy_set_interfaces(NULL);
 }
 
 /* ── Requests ────────────────────────────────────────────────────── */
@@ -1332,6 +1407,203 @@ test_broker_passes_on_a_broken_answer(void)
 	clawt_egress_broker_stop(broker);
 	g_socket_service_stop(service);
 	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	clawt_test_remove_tree(dir);
+}
+
+/* ── The broker reads an answer no faster than the agent does ────── */
+
+#define SLOW_CHUNK  (64 * 1024)
+#define SLOW_CHUNKS (512)               /* 32 MiB in all */
+
+typedef struct {
+	guint    written;       /* chunks the broker has taken */
+	gboolean gone;
+} SlowAnswer;
+
+static void
+slow_wrote_chunk(
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	SlowAnswer *answer = user_data;
+	SoupMessageBody *body = soup_server_message_get_response_body(message);
+
+	answer->written++;
+
+	if (answer->written < SLOW_CHUNKS)
+		soup_message_body_append_take(body, g_malloc0(SLOW_CHUNK),
+		                              SLOW_CHUNK);
+	else
+		soup_message_body_complete(body);
+
+	soup_server_message_unpause(message);
+}
+
+static void
+slow_gone(
+	SoupServerMessage *message,
+	gpointer           user_data
+){
+	((SlowAnswer *)user_data)->gone = TRUE;
+}
+
+/* Sends the next chunk only once the last has been taken. */
+static void
+slow_handler(
+	SoupServer        *server,
+	SoupServerMessage *message,
+	const char        *path,
+	GHashTable        *query,
+	gpointer           user_data
+){
+	SlowAnswer *answer = user_data;
+	SoupMessageBody *body = soup_server_message_get_response_body(message);
+
+	answer->written = 0;
+	answer->gone = FALSE;
+	soup_server_message_set_status(message, 200, NULL);
+	soup_message_headers_set_encoding(
+		soup_server_message_get_response_headers(message),
+		SOUP_ENCODING_CHUNKED);
+	soup_message_body_set_accumulate(body, FALSE);
+	g_signal_connect(message, "wrote-chunk", G_CALLBACK(slow_wrote_chunk),
+	                 answer);
+	g_signal_connect(message, "disconnected", G_CALLBACK(slow_gone), answer);
+	g_signal_connect(message, "finished", G_CALLBACK(slow_gone), answer);
+	soup_message_body_append_take(body, g_malloc0(SLOW_CHUNK), SLOW_CHUNK);
+}
+
+/* Runs the loop until nothing more is taken for a quarter of a second. */
+static void
+slow_settle(
+	SlowAnswer *answer
+){
+	gint64 give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	gint64 since = g_get_monotonic_time();
+	guint last = answer->written;
+
+	while (g_get_monotonic_time() - since < G_USEC_PER_SEC / 4 ||
+	       answer->written == 0) {
+		g_assert_cmpint(g_get_monotonic_time(), <, give_up);
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(1000);
+		if (answer->written != last) {
+			last = answer->written;
+			since = g_get_monotonic_time();
+		}
+	}
+}
+
+/*
+ * An agent that asks and then does not read.  The broker took the whole
+ * answer from the provider and held it; now it holds what fits in the
+ * sockets, and an agent that goes away then takes the request with it,
+ * as does a broker that is stopped.  One that does read gets every byte.
+ */
+static void
+test_broker_waits_for_a_slow_reader(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autofree gchar *upstream_path = g_build_filename(dir, "up.sock", NULL);
+	g_autofree gchar *broker_path = g_build_filename(dir, "broker.sock",
+	                                                 NULL);
+	g_autoptr(ClawtEgressBroker) broker = clawt_egress_broker_new(NULL);
+	g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+	g_autoptr(GSocketAddress) up_address = NULL;
+	g_autoptr(GSocketAddress) broker_address = NULL;
+	g_autoptr(SoupSession) outbound = NULL;
+	g_autoptr(SoupSession) agent = NULL;
+	g_autoptr(SoupMessage) get = NULL;
+	g_autoptr(GPtrArray) grants = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *head = NULL;
+	ClawtEgressGrant *grant;
+	SlowAnswer answer = { 0 };
+	Sent sent = { 0 };
+	guint watchdog;
+	guint round;
+
+	up_address = g_unix_socket_address_new(upstream_path);
+	soup_server_add_handler(server, NULL, slow_handler, &answer, NULL);
+	g_assert_true(soup_server_listen(server, up_address, 0, &error));
+	g_assert_no_error(error);
+
+	grant = g_new0(ClawtEgressGrant, 1);
+	grant->name = g_strdup("anthropic");
+	grant->upstream = g_strdup("http://upstream.test");
+	grant->headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                       g_free);
+	grants = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_egress_grant_free);
+	g_ptr_array_add(grants, grant);
+	token = clawt_egress_broker_mint_token(&error);
+	g_assert_no_error(error);
+	clawt_egress_broker_register(broker, "kudu", token, grants);
+
+	outbound = soup_session_new_with_options("remote-connectable",
+	                                         up_address, NULL);
+	clawt_egress_broker_set_session(broker, outbound);
+	g_assert_true(clawt_egress_broker_listen(broker, broker_path, &error));
+	g_assert_no_error(error);
+	broker_address = g_unix_socket_address_new(broker_path);
+
+	/* One that reads. */
+	agent = soup_session_new_with_options("remote-connectable",
+	                                      broker_address, NULL);
+	get = soup_message_new("GET", "http://127.0.0.1:3129/anthropic/v1/long");
+	soup_message_headers_append(soup_message_get_request_headers(get),
+	                            "X-Api-Key", token);
+	soup_session_send_and_read_async(agent, get, G_PRIORITY_DEFAULT, NULL,
+	                                 on_broker_answered, &sent);
+	watchdog = g_timeout_add_seconds(60, gate_watchdog, NULL);
+	while (!sent.done)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_remove(watchdog);
+	g_assert_nonnull(sent.body);
+	g_assert_cmpuint(g_bytes_get_size(sent.body), ==,
+	                 (gsize)SLOW_CHUNK * SLOW_CHUNKS);
+	g_clear_pointer(&sent.body, g_bytes_unref);
+
+	head = g_strdup_printf("GET /anthropic/v1/long HTTP/1.1\r\n"
+	                       "Host: x\r\nX-Api-Key: %s\r\n\r\n", token);
+
+	/* Two that do not: one hangs up, one is there when the broker stops. */
+	for (round = 0; round < 2; round++) {
+		g_autoptr(GSocketClient) client = g_socket_client_new();
+		g_autoptr(GSocketConnection) connection = NULL;
+		gint64 give_up;
+
+		answer.written = 0;
+		answer.gone = FALSE;
+		connection = g_socket_client_connect(
+			client, G_SOCKET_CONNECTABLE(broker_address), NULL, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_output_stream_write_all(
+			g_io_stream_get_output_stream(G_IO_STREAM(connection)), head,
+			strlen(head), NULL, NULL, &error));
+		slow_settle(&answer);
+
+		/* A few megabytes of socket buffers, never the 32. */
+		g_assert_cmpuint(answer.written, <, SLOW_CHUNKS / 4);
+		g_assert_false(answer.gone);
+
+		if (round == 0)
+			g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+		else
+			clawt_egress_broker_stop(broker);
+
+		give_up = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+		while (!answer.gone) {
+			g_assert_cmpint(g_get_monotonic_time(), <, give_up);
+			if (!g_main_context_iteration(NULL, FALSE))
+				g_usleep(1000);
+		}
+	}
+
+	soup_server_disconnect(server);
 	while (g_main_context_iteration(NULL, FALSE))
 		;
 	clawt_test_remove_tree(dir);
@@ -2532,6 +2804,8 @@ main(
 	g_test_add_func("/egress/allowlist/refuses",
 	                test_allowlist_refuses_bad_entries);
 	g_test_add_func("/egress/decide", test_decide);
+	g_test_add_func("/egress/decide-own-and-on-link",
+	                test_decide_own_and_on_link);
 	g_test_add_func("/egress/request/connect", test_parse_connect);
 	g_test_add_func("/egress/request/plain-http", test_parse_plain_http);
 	g_test_add_func("/egress/request/head-end", test_find_head_end);
@@ -2552,6 +2826,8 @@ main(
 	                test_broker_bounds_bodies);
 	g_test_add_func("/egress/broker/passes-on-a-broken-answer",
 	                test_broker_passes_on_a_broken_answer);
+	g_test_add_func("/egress/broker/waits-for-a-slow-reader",
+	                test_broker_waits_for_a_slow_reader);
 	g_test_add_func("/egress/broker/refuses-a-redirect",
 	                test_broker_refuses_a_redirect);
 	g_test_add_func("/egress/config/gated-needs-bwrap",

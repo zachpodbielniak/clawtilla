@@ -3373,6 +3373,11 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which agent?");
 
+        /* The rebuild would make its machine again after it had gone. */
+        if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id,
+                                                        &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         /*
          * An ephemeral agent is not in the file, so removing it is
          * reaping it -- by the operator, who may reap anybody's, with

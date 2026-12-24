@@ -180,7 +180,7 @@ One brief, N attempts, one reasoned pick. `clawtilla_delegate` takes `candidates
 
 | `kind` | Condition | Polled |
 |---|---|---|
-| `url` | `url` answers `status` (2xx default), optional `contains`; public addresses only, no credentials; not offered to `runtime.network` gated/none agents | 60 s, backing off to 15 min |
+| `url` | `url` answers `status` (2xx default), optional `contains`; public addresses only (not one this machine or a neighbour on its network has), no credentials; not offered to `runtime.network` gated/none agents | 60 s, backing off to 15 min |
 | `file` | `path` in workspace exists, or `changed: true` | 15 s |
 | `task` | `task_id` settles | 15 s |
 | `computer` | the agent's computer runs `true` | 60 s |

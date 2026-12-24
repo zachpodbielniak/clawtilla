@@ -570,6 +570,93 @@ grab_within(ObserverFixture *fixture, gint64 window_us)
 }
 
 /*
+ * A rebuild gives the agent a new computer object, and the clients renew
+ * their leases right through it.  The watch has to move to the new one:
+ * it kept grabbing from the machine that was gone, and nothing but
+ * closing every client for the length of a lease cured it.
+ */
+static void
+test_a_replaced_computer_is_the_one_watched(void)
+{
+    ObserverFixture fixture;
+    g_autoptr(GError) error = NULL;
+    TestScreen *old;
+    guint before;
+
+    observer_setup(&fixture);
+    old = g_object_ref(TEST_SCREEN(fixture.computer));
+
+    g_assert_true(clawt_observer_subscribe(fixture.observer, "chief",
+                                           fixture.computer, "window", 5,
+                                           &error));
+    g_assert_true(pump_until(&fixture, have_a_frame, 5 * G_USEC_PER_SEC));
+
+    g_object_unref(fixture.computer);
+    fixture.computer = g_object_new(TEST_TYPE_SCREEN, NULL);
+
+    /* One with no screen to give is an error, and changes nothing. */
+    TEST_SCREEN(fixture.computer)->refuse_start = TRUE;
+    g_assert_false(clawt_observer_subscribe(fixture.observer, "chief",
+                                            fixture.computer, "window", 5,
+                                            &error));
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+    g_assert_cmpuint(old->stops, ==, 0);
+
+    TEST_SCREEN(fixture.computer)->refuse_start = FALSE;
+    g_assert_true(clawt_observer_subscribe(fixture.observer, "chief",
+                                           fixture.computer, "window", 5,
+                                           &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(old->stops, ==, 1);
+
+    /* Two, so the second is the timer's and not the swap's own. */
+    g_assert_true(grab_within(&fixture, 5 * G_USEC_PER_SEC));
+    before = old->grabs;
+    g_assert_true(grab_within(&fixture, 5 * G_USEC_PER_SEC));
+    g_assert_cmpuint(old->grabs, ==, before);
+
+    clawt_observer_unsubscribe(fixture.observer, "chief", "window");
+    g_assert_cmpuint(TEST_SCREEN(fixture.computer)->stops, ==, 1);
+
+    observer_teardown(&fixture);
+    g_object_unref(old);
+}
+
+/*
+ * The rate is the fastest anybody watching asked for, now: the first
+ * subscriber's was kept for as long as anybody watched at all.
+ */
+static void
+test_the_rate_follows_who_is_watching(void)
+{
+    ObserverFixture fixture;
+    g_autoptr(GError) error = NULL;
+
+    observer_setup(&fixture);
+
+    g_assert_true(clawt_observer_subscribe(fixture.observer, "chief",
+                                           fixture.computer, "slow", 1,
+                                           &error));
+    g_assert_cmpuint(clawt_observer_get_fps(fixture.observer, "chief"), ==, 1);
+
+    g_assert_true(clawt_observer_subscribe(fixture.observer, "chief",
+                                           fixture.computer, "fast", 4,
+                                           &error));
+    g_assert_cmpuint(clawt_observer_get_fps(fixture.observer, "chief"), ==, 4);
+
+    /* The same one asking for less, then the faster one leaving. */
+    g_assert_true(clawt_observer_subscribe(fixture.observer, "chief",
+                                           fixture.computer, "fast", 2,
+                                           &error));
+    g_assert_cmpuint(clawt_observer_get_fps(fixture.observer, "chief"), ==, 2);
+    clawt_observer_unsubscribe(fixture.observer, "chief", "fast");
+    g_assert_cmpuint(clawt_observer_get_fps(fixture.observer, "chief"), ==, 1);
+
+    observer_teardown(&fixture);
+}
+
+/*
  * Nothing is grabbed until somebody subscribes, and the first
  * subscriber gets a frame without waiting for the interval.
  */
@@ -1074,6 +1161,80 @@ test_a_lease_lapses_on_its_own(void)
     g_assert_cmpint(clawt_takeover_get_expires_at(takeover, "chief"), ==, 0);
 }
 
+static void
+count_changed(ClawtTakeover *takeover, const gchar *agent_id,
+              gpointer user_data)
+{
+    guint *count = user_data;
+
+    (void)takeover;
+
+    g_assert_cmpstr(agent_id, ==, "chief");
+    (*count)++;
+}
+
+/* Runs @context for @milliseconds, whatever happens in it. */
+static void
+run_for(GMainContext *context, guint milliseconds)
+{
+    gint64 until = g_get_monotonic_time() + (gint64)milliseconds * 1000;
+
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(context, FALSE);
+        g_usleep(2000);
+    }
+
+    /* What came due while a busy machine kept this thread waiting. */
+    while (g_main_context_iteration(context, FALSE))
+        ;
+}
+
+/*
+ * A lapse is announced once, on the context the daemon named -- also when
+ * a read got there first and dropped the hold -- because the clients draw
+ * the hold from the signal.  A hold let go of announces its release and
+ * no lapse, and one renewed does not lapse at its first lease's end.
+ */
+static void
+test_a_lapse_is_announced_once(void)
+{
+    g_autoptr(ClawtTakeover) takeover = clawt_takeover_new();
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(GError) error = NULL;
+    guint changed = 0;
+
+    clawt_takeover_set_context(takeover, context);
+    g_signal_connect(takeover, "changed", G_CALLBACK(count_changed),
+                     &changed);
+
+    /* Nobody asks. */
+    g_assert_true(clawt_takeover_take(takeover, "chief", "zach", 1, &error));
+    g_assert_cmpuint(changed, ==, 1);
+    run_for(context, 1500);
+    g_assert_cmpuint(changed, ==, 2);
+    g_assert_false(clawt_takeover_is_held(takeover, "chief"));
+
+    /* A read notices before the loop does. */
+    g_assert_true(clawt_takeover_take(takeover, "chief", "zach", 1, &error));
+    g_usleep(1100 * 1000);
+    g_assert_false(clawt_takeover_is_held(takeover, "chief"));
+    g_assert_cmpuint(changed, ==, 3);
+    run_for(context, 300);
+    g_assert_cmpuint(changed, ==, 4);
+
+    /* Renewed, then released: no lapse from either lease. */
+    g_assert_true(clawt_takeover_take(takeover, "chief", "zach", 1, &error));
+    g_assert_true(clawt_takeover_take(takeover, "chief", "zach", 60, &error));
+    changed = 0;
+    run_for(context, 1300);
+    g_assert_cmpuint(changed, ==, 0);
+    g_assert_true(clawt_takeover_is_held(takeover, "chief"));
+    clawt_takeover_release(takeover, "chief");
+    g_assert_cmpuint(changed, ==, 1);
+    run_for(context, 100);
+    g_assert_cmpuint(changed, ==, 1);
+}
+
 /*
  * Taking a screen somebody else holds is refused and names them, rather
  * than stolen. Taking one you already hold extends it.
@@ -1450,6 +1611,10 @@ main(int argc, char *argv[])
 
     g_test_add_func("/observer/nothing-until-subscribed",
                     test_nothing_is_grabbed_until_somebody_subscribes);
+    g_test_add_func("/observer/replaced-computer",
+                    test_a_replaced_computer_is_the_one_watched);
+    g_test_add_func("/observer/rate-follows-the-watchers",
+                    test_the_rate_follows_who_is_watching);
     g_test_add_func("/observer/two-watchers-one-grab",
                     test_two_watchers_share_one_grab);
     g_test_add_func("/observer/same-watcher-twice-is-one",
@@ -1479,6 +1644,8 @@ main(int argc, char *argv[])
                     test_a_hold_blocks_the_agent_and_releasing_settles_the_request);
     g_test_add_func("/takeover/lease-lapses",
                     test_a_lease_lapses_on_its_own);
+    g_test_add_func("/takeover/lapse-is-announced-once",
+                    test_a_lapse_is_announced_once);
     g_test_add_func("/takeover/second-person-refused",
                     test_a_second_person_is_refused_and_the_holder_may_extend);
     g_test_add_func("/takeover/only-acting-tools-are-gated",

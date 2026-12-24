@@ -114,7 +114,7 @@ see security.md).
 | Key | Type | Default | Agent | Summary |
 |---|---|---|---|---|
 | `egress` | section |  |  | Where an agent with runtime.network: gated may connect. |
-| `egress.allow` | list of strings |  |  | Private addresses gated agents may reach anyway. |
+| `egress.allow` | list of strings |  |  | Private and local addresses gated agents may reach anyway. |
 
 ## `plugins` ([config/plugins.md](config/plugins.md))
 

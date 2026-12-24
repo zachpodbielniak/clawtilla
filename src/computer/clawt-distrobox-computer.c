@@ -561,7 +561,7 @@ distrobox_stop(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);
 
     if (!self->keep)
-        return clawt_computer_teardown(computer, NULL);
+        return clawt_computer_teardown(computer, error);
 
     return TRUE;
 }
@@ -572,6 +572,7 @@ distrobox_teardown(ClawtComputer *computer, GError **error)
     ClawtDistroboxComputer *self = CLAWT_DISTROBOX_COMPUTER(computer);
     g_autoptr(GHashTable) params = NULL;
     g_autoptr(GHashTable) result = NULL;
+    g_autoptr(GError) local = NULL;
 
     if (!clawt_pod_bridge_load_module_for(self->bridge, "distrobox", NULL,
                                           error))
@@ -581,11 +582,20 @@ distrobox_teardown(ClawtComputer *computer, GError **error)
     g_hash_table_insert(params, g_strdup("name"), g_strdup(self->name));
 
     result = clawt_pod_bridge_call(self->bridge, "distrobox", "remove",
-                                   params, error);
+                                   params, &local);
+
+    /* A box that was not removed is still there, so it is not ABSENT. */
+    if (result == NULL) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 local != NULL ? local->message : NULL);
+        if (local != NULL)
+            g_propagate_error(error, g_steal_pointer(&local));
+        return FALSE;
+    }
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ABSENT, NULL);
 
-    return result != NULL;
+    return TRUE;
 }
 
 static ClawtExecResult *

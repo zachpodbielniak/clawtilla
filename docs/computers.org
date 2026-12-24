@@ -65,7 +65,9 @@ that keeps the first 256 KiB of each stream and counts the rest.  All
 three used to read a command's whole output and cut it afterwards, so
 ~yes~ or ~cat /dev/zero~ grew the daemon until it ran out of memory.
 ~ssh~ and ~vm~ share its spawn-and-wait too, ~clawt_exec_run()~; a cut
-never splits a UTF-8 character.  So does a container's input path (the
+never splits a UTF-8 character, and a byte that is not UTF-8 comes back
+as U+FFFD: the command ran, so its exit status and the rest of its output
+are still the answer.  So does a container's input path (the
 ~podman exec -i~ behind ~clawtilla_computer_write~ and ~_edit~, VENTURE
 #906), which read its output whole before cutting it and, once started,
 ignored a cancel until its deadline.
@@ -454,6 +456,27 @@ bind brought in.  A denied *directory* is covered with an empty
 naming a path no bind brings in needs no operation, since the namespace
 starts from nothing and the path is already absent.
 
+A denial names the host's path and covers it wherever a bind shows it,
+which may be at another name inside the box.  Three limits:
+
+- *A denied path that does not exist yet is not covered.*  bwrap would
+  have to make it: an empty file left on the host under a writable bind,
+  and a box that never starts under a read-only one.  It is covered from
+  the next box built after it appears -- the next command for
+  ~clawtilla_computer_exec~, the next *agent start* for
+  ~runtime.confine: bwrap~, whose one box lasts as long as the agent.
+- *Denying a directory above a bind does not take the bind away.*  The
+  narrower grant is what somebody asked for.  Deny the path itself.
+- *An agent's copy of the CLI login is a copy.*  Under
+  ~runtime.confine: bwrap~ the box has clawtilla's own copy at
+  =~/.claude= and its like, and denying a file of the live login does not
+  hide the copy of it.  Give the agent an account of its own instead.
+
+A command's working directory is resolved and checked first, and the box
+is started in it (~--chdir~); a relative one is relative to ~root~, as it
+is in every other mode.  So is a relative path given to a copy in or out
+of the computer.
+
 Until 0.1.0 they were emitted nowhere at all.  The argument scan returns
 early for this mode -- rightly, since scanning arguments is a guess and a
 namespace is a wall -- and the wall was built without the denials in it,
@@ -514,7 +537,11 @@ agent's ~describe~ text so it does not spend turns trying.
 
 Matched on the *basename*, so ~/usr/bin/sudo~ and a bare ~sudo~ are both
 caught, and checked inside shell one-liners too -- refusing ~sudo id~
-while allowing ~sh -c 'sudo id'~ would be security theatre.
+while allowing ~sh -c 'sudo id'~ would be security theatre.  Every word
+of the command is looked at, since ~env sudo id~ runs it too, so
+~grep sudo notes.txt~ is refused as well.  To look for the word, use
+~clawtilla_computer_grep~: what the file tools are given is data, and only
+its paths are checked.
 
 *** The audit trail
 
@@ -594,7 +621,7 @@ what they are told instead is that this is somebody's real machine.
 What changes for the agent:
 
 - *Its CLI is started without its shell and file tools.* libreclaw's ~ai.confine_tools~ sets ai-glib's =confine-tools= on every client it builds (primary, fallbacks, per-room overrides, prompt jobs). For claude-code and claude-tmux that is =--tools ToolSearch,TodoWrite=, a long =--disallowedTools= and deny rules merged into its settings, plus =--strict-mcp-config= naming the workspace's =.mcp.json= so only clawtilla's MCP (and relayed connectors) load. For grok-build it is =--tools todo_write=, path-scoped =--deny= rules and =--no-subagents=; for opencode a confined agent of ai-glib's own. Measured on claude 2.1.346 and grok 1.0.106: the shell and file tools are *hidden* from the model's tool list, not merely refused per call. ai-glib's =docs/confine-tools.org= has the flags.
-- *It gets the computer's file tools.* ~clawtilla_computer_read~ (line numbers, paged), ~clawtilla_computer_write~ (the content on the command's stdin, never in argv), ~clawtilla_computer_edit~ (exact text, unique or ~replace_all~), ~clawtilla_computer_glob~ (bash globstar, or =find=) and ~clawtilla_computer_grep~ (ripgrep when the computer has it, =grep -r= otherwise). They are commands the backend runs, so they go through the same confinement, mounts and =deny_paths= as ~clawtilla_computer_exec~ by the same code, and the same action rules: read for read, glob and grep, write for write and edit. Each runs on a worker; the daemon's loop never waits on one. Offered only to a confined agent.
+- *It gets the computer's file tools.* ~clawtilla_computer_read~ (line numbers, paged), ~clawtilla_computer_write~ (the content on the command's stdin, never in argv), ~clawtilla_computer_edit~ (exact text, unique or ~replace_all~), ~clawtilla_computer_glob~ (bash globstar, or =find=) and ~clawtilla_computer_grep~ (ripgrep when the computer has it, =grep -r= otherwise; when some files cannot be read it returns the matches it did find and says that the search was not complete, and it fails only when it found nothing). They are commands the backend runs, so they go through the same confinement, mounts and =deny_paths= as ~clawtilla_computer_exec~ by the same code, and the same action rules: read for read, glob and grep, write for write and edit. Each runs on a worker; the daemon's loop never waits on one. Offered only to a confined agent.
 - *Its prompt says so.* The prompt suffix and the computer region of =TOOLS.org= (rewritten on every start) replace "your own tools run on the host" with which tools to use and where its workspace, a task's checkout (=<workspace>/tasks/<id>=) and its conversation's directory are *inside* the computer. =$CLAWT_SESSION_DIR= still holds the host spelling.
 
 What a confined agent can reach is exactly what its computer can: for a container or VM, the workspace mount -- which holds its task checkouts and conversation directories, mounted read-write at =/mnt/clawtilla/workspace= (or =/mnt/clawtilla/workspaces/<id>= on a shared machine) -- and its declared mounts. Nothing new is mounted for it.
@@ -1293,6 +1320,9 @@ That is the whole configuration for a working VM.  ~ssh_key~,
 ~ssh_host~ and ~ssh_port~ are all optional: clawtilla generates the key,
 forwards the port and fills the address in itself.
 
+A VM computer is an x86_64 guest, on both backends, so it needs an x86_64
+host.  On an aarch64 one use a container.
+
 *** How big the VM is
 
 #+begin_src yaml
@@ -1411,6 +1441,15 @@ refused only for ~type: none~ -- and, for every backend, while the agent
 is running.  For a distrobox it is the only way to change the image, the
 packages or ~share_home~, which are fixed when the box is created.
 
+The rebuild runs on a worker and the answer comes when it is done, so a
+client waits and the rest of the fleet does not.  Until then the machine
+belongs to the rebuild: starting the agent, removing it, and
+~computer.start~, ~stop~, ~restart~ or a second ~rebuild~ -- for any agent
+on that machine -- are refused with "is being rebuilt", and so is renaming
+the agent.  A start the daemon makes by itself, such as a message waking an
+agent that was stopped for being idle, is kept and made when the rebuild is
+over.
+
 *** An agent asking for a rebuild
 
 An agent whose machine is past repair -- a package database it broke, a
@@ -1452,9 +1491,9 @@ rule blocking it would block the way out.
 1. the agent's turns end -- recorded as interrupted and never rerun
    ([[file:mailboxes.org][mailboxes.org]], "A turn a restart cut short")
    -- and a running agent is stopped with its machine;
-2. ~clawt_daemon_computer_rebuild()~ -- the same function
+2. ~clawt_daemon_computer_rebuild_async()~ -- the same function
    ~computer.rebuild~ calls, with the same refusals (a shared machine
-   with another user running is refused);
+   with another user running is refused), on a worker;
 3. the agent is told, in a notice queued in its mailbox, what went and
    that anything it installed must be set up again (or that the rebuild
    failed, and not to ask again straight away); then a running agent is
@@ -1586,7 +1625,10 @@ a free port on 127.0.0.1, forwards it to the guest's port 22, and
 records the choice in ~$XDG_DATA_HOME/clawtilla/vms/<agent>/ssh-port~.
 It has to be recorded -- a libvirt domain is defined with the port
 written into its XML, so choosing a new one on the next start would
-leave the daemon dialling a port nothing is listening on.
+leave the daemon dialling a port nothing is listening on.  Nothing holds
+the port while the guest is off, though, so when another program has it by
+the next start the forward moves to a free one -- in the file, and in the
+one line of the domain's definition that names it -- and the log says so.
 
 That file is the record, and it is re-read before every dial.
 ~computer.rebuild~ destroys the guest, deletes the file, and records a
@@ -1882,6 +1924,12 @@ clawtilla computer restart oxpecker
 clawtilla computer stop oxpecker
 #+end_src
 
+They act on the machine the agent itself would start: with the same
+mounts, the exchange's included, and for an agent with ~computer.use~ the
+shared machine rather than one of its own.  Starting a kept container this
+way before the agent has started therefore adopts it, instead of finding
+a mount "removed" and replacing it.
+
 In the GTK client they are on the agent's right-click menu, under a
 =Computer (container)= submenu --- named, so the bare verbs underneath
 are unambiguous next to the agent's own Start and Stop.  The web client
@@ -2097,6 +2145,12 @@ Spawns ~qemu-system-*~ directly and drives QMP over a unix socket.  A
 base image plus a qcow2 overlay; guest commands over SSH.  No libvirtd
 required, which matters on a machine where you do not want one.
 
+A stop asks the guest to go and waits: up to 30 seconds, then it is
+killed.  Only then is the stop done, so a start straight after it finds
+the disk free.  A guest that shut itself down is started again by the next
+start, and the control socket the last run left behind is removed first,
+so it cannot be taken for the new one being up.
+
 *** What ends up in the VM's state directory
 
 Everything for one guest, under
@@ -2109,7 +2163,7 @@ Everything for one guest, under
 | ~seed.iso.built~ | what ~seed.iso~ was built from, written only once the ISO writer succeeded and the ISO was renamed into place; a start whose seed differs, or finds no stamp, rebuilds |
 | ~cloud-init/~ | the ~user-data~ and ~meta-data~ inside it |
 | ~id_ed25519~ | the generated key, when ~ssh_key~ is unset |
-| ~ssh-port~ | the forwarded port: kept across restarts, re-read before every dial |
+| ~ssh-port~ | the forwarded port: kept across restarts unless another program has it when the guest starts, re-read before every dial |
 | ~known_hosts~ | this agent's guests, kept out of yours |
 | ~overlay.session-<id>~ | only on a guest started with ~snapshot_on_start~ before 0.97.0: an external snapshot layer per boot (see [[*Overlays left by an older clawtilla][above]]); never made now, and never removed for you |
 
@@ -2502,7 +2556,7 @@ The display is the cheap middle: no VM to build, apps you already have installed
 
 | ~computer.display.backend~ | What draws the screen | Pictures | Keys and clicks | A person's live view |
 |------+------+------+------+------|
-| ~gowl~ | gowl, headless, in a runtime directory of its own | gowl's MCP ~screenshot_monitor~ | gowl's MCP ~send_key~, ~send_text~, ~send_mouse_move~ + ~send_mouse~, ~send_scroll~ | the Screen tab |
+| ~gowl~ | gowl, headless, in a runtime directory of its own | gowl's MCP ~screenshot_monitor~ | gowl's MCP ~send_key~, ~send_text~, ~send_mouse_move~ + ~send_mouse~, ~send_mouse_move~ + ~send_scroll~ | the Screen tab |
 | ~xvnc~ | TigerVNC's X server | ImageMagick ~import -window root~ | ~xdotool~ | the Screen tab, and a VNC viewer |
 | ~xvfb~ | an X server drawing into memory | its framebuffer file, read and encoded here | ~xdotool~ | the Screen tab |
 
@@ -2597,7 +2651,7 @@ agent: clawtilla_display_type {"text": "hello from the agent\n"}
 agent: clawtilla_display_key {"key": "ctrl+s"}
 #+end_example
 
-On gowl the agent also has gowl's own tools under ~clawtilla-desktop~, filtered the same way: looking always, acting with ~allow_input~, ~spawn~ with ~allow_spawn~, recording never.  On an X server that relay answers that there is nothing to relay, and the ~clawtilla_display_*~ tools cover it.
+On gowl the agent also has gowl's own tools under ~clawtilla-desktop~, filtered the same way: looking always, acting with ~allow_input~, recording never.  gowl's ~spawn~ and ~signal_client~ are not offered there whatever ~allow_spawn~ says: gowl runs outside the agent's box, so what it starts would too.  Apps are started with ~clawtilla_display_launch~, which keeps the agent's confinement.  On an X server that relay answers that there is nothing to relay, and the ~clawtilla_display_*~ tools cover it.
 
 *The agent's own shell reaches the screen too.*  Its process is started with the display's ~DISPLAY~ or ~WAYLAND_DISPLAY~, retaken at every start because an X display number is chosen when the server starts.  So ~xterm &~ from the agent's own Bash appears on the virtual display, not on yours.
 
@@ -4201,7 +4255,10 @@ Three decisions, each arrived at by imagining the alternative:
   something that already happened.
 - *The lease expires.*  ~computer.desktop.takeover_lease_seconds~,
   default 900.  A browser tab closed mid-takeover would otherwise lock
-  an agent out for ever with nothing on any screen to say why.
+  an agent out for ever with nothing on any screen to say why.  A lapse
+  is announced like a release (~computer.takeover~, ~held~ false), so
+  every client stops drawing the screen as taken.  Unlike a release it
+  leaves the agent's request for hands standing: nobody said it was done.
 
 Only the *acting* tools are gated.  An agent that can still take
 screenshots can wait usefully; one that has been blinded as well simply
@@ -4346,10 +4403,11 @@ spellings alike:
 | typed text | ~send_text~ (~text~) | ~type_text~ (~text~) |
 | a pointer move | ~send_mouse_move~ (~x~, ~y~) | ~mouse_move~ (~x~, ~y~) |
 | a click | ~send_mouse~ ~click~ where the last recorded move put the pointer | ~mouse_click~ (~x~, ~y~, ~button~) |
-| a scroll | ~send_scroll~ (~direction~) | ~mouse_scroll~ (~direction~) |
+| a scroll | ~send_scroll~ (~direction~, ~amount~) where the last recorded move put the pointer | ~mouse_scroll~ (~x~, ~y~, ~dx~, ~dy~) |
 
 Any other acting call -- focusing a window by id, launching an
-application, a drag, a gowl click with no recorded move before it --
+application, a drag, a gowl click or scroll with no recorded move before
+it, a scroll of part of a notch --
 makes the *whole* turn unsaveable, with the reason.  Half a task
 replayed is worse than none.
 

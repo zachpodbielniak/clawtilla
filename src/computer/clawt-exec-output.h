@@ -72,23 +72,18 @@ guint64 clawt_exec_output_get_produced(ClawtExecOutput *self);
 /*
  * clawt_exec_output_finish:
  * @self: (transfer full): the accumulator, freed
- * @which: (nullable): the stream's name, for an error; %NULL accepts any
- *   bytes, for text that was valid before it was appended
  * @out_truncated: (out) (optional): whether anything was dropped
- * @error: return location for a #GError
  *
  * The kept text, with the truncation marker when anything was dropped.
- * A cut never splits a UTF-8 sequence.
+ * A cut never splits a UTF-8 sequence, and a byte that is not UTF-8 is
+ * U+FFFD in the text.
  *
- * Returns: (transfer full) (nullable): the text, or %NULL when what was
- *   kept is not valid UTF-8 (and @which was given)
+ * Returns: (transfer full): the text, always valid UTF-8
  *
  * Since: 0.96.0
  */
-gchar *clawt_exec_output_finish(ClawtExecOutput  *self,
-                                const gchar      *which,
-                                gboolean         *out_truncated,
-                                GError          **error);
+gchar *clawt_exec_output_finish(ClawtExecOutput *self,
+                                gboolean        *out_truncated);
 
 /*
  * clawt_exec_run:
@@ -116,7 +111,7 @@ gchar *clawt_exec_output_finish(ClawtExecOutput  *self,
  *
  * Returns: %TRUE if it ran and exited; %FALSE with %CLAWT_ERROR_TIMEOUT
  *   at the deadline, %G_IO_ERROR_CANCELLED when cancelled, or another
- *   error if it could not be started or wrote invalid UTF-8
+ *   error if it could not be started
  *
  * Since: 0.96.0
  */
@@ -131,6 +126,32 @@ gboolean clawt_exec_run(const gchar * const  *argv,
                         gchar               **stderr_text,
                         gboolean             *out_truncated,
                         GError              **error);
+
+/*
+ * clawt_exec_run_limited:
+ * @stdout_limit: the bytes of stdout kept, in place of
+ *   %CLAWT_COMPUTER_MAX_OUTPUT_BYTES
+ *
+ * clawt_exec_run() for output an agent never reads, which may be larger
+ * than what one is shown: a picture in base64.  stderr keeps the usual
+ * limit.
+ *
+ * Returns: as clawt_exec_run()
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_exec_run_limited(const gchar * const  *argv,
+                                const gchar * const  *envp,
+                                const gchar          *input,
+                                gsize                 stdout_limit,
+                                guint                 timeout_seconds,
+                                guint                 grace_seconds,
+                                GCancellable         *cancellable,
+                                gint                 *exit_status,
+                                gchar               **stdout_text,
+                                gchar               **stderr_text,
+                                gboolean             *out_truncated,
+                                GError              **error);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtExecOutput, clawt_exec_output_free)
 

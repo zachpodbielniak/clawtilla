@@ -29,7 +29,9 @@ typedef struct {
      * client that stops asking stops being watched -- and a client that
      * subscribes twice is still one watcher rather than two.
      */
-    GHashTable     *watchers;      /* watcher id -> gint64 expiry */
+    GHashTable     *watchers;      /* watcher id -> Watcher */
+
+    /* The fastest any of them asked for; what the timer runs at. */
     guint           fps;
 
     GSource        *timer;
@@ -81,6 +83,11 @@ typedef struct {
      */
     gboolean        touched;
 } Watch;
+
+typedef struct {
+    gint64 expiry;                 /* monotonic, microseconds */
+    guint  fps;
+} Watcher;
 
 struct _ClawtObserver {
     GObject       parent_instance;
@@ -158,7 +165,7 @@ watch_prune(Watch *watch)
     g_hash_table_iter_init(&iter, watch->watchers);
 
     while (g_hash_table_iter_next(&iter, &key, &value)) {
-        if (*(gint64 *)value <= now)
+        if (((Watcher *)value)->expiry <= now)
             g_hash_table_iter_remove(&iter);
     }
 
@@ -279,6 +286,14 @@ capture_finished(GObject *source, GAsyncResult *result, gpointer user_data)
      * is right, and the flag it would have cleared went with it.
      */
     if (watch == NULL)
+        return;
+
+    /*
+     * A grab of the machine that was watched before this one.  The swap
+     * already cleared the flag, and a capture of the new machine may own
+     * it by now.
+     */
+    if (watch->computer != job->computer)
         return;
 
     watch->capturing = FALSE;
@@ -423,6 +438,32 @@ capture_start(ClawtObserver *self, Watch *watch)
         g_main_context_pop_thread_default(self->context);
 }
 
+static void watch_start_timer(ClawtObserver *self, Watch *watch);
+
+/*
+ * Runs the timer at the fastest rate a live watcher asked for.  Touched
+ * only when that changes: a client renews its lease on every poll, and a
+ * timer started afresh each time would never come due.
+ */
+static void
+watch_apply_rate(ClawtObserver *self, Watch *watch)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint fastest = 0;
+
+    g_hash_table_iter_init(&iter, watch->watchers);
+
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        fastest = MAX(fastest, ((Watcher *)value)->fps);
+
+    if (fastest == 0 || (fastest == watch->fps && watch->timer != NULL))
+        return;
+
+    watch->fps = fastest;
+    watch_start_timer(self, watch);
+}
+
 static gboolean
 on_tick(gpointer user_data)
 {
@@ -441,6 +482,12 @@ on_tick(gpointer user_data)
     }
 
     capture_start(observer, watch);
+
+    /*
+     * A watcher that lapsed may have been the one that wanted it faster.
+     * This source is destroyed if so, and the answer below is then moot.
+     */
+    watch_apply_rate(observer, watch);
 
     return G_SOURCE_CONTINUE;
 }
@@ -487,17 +534,57 @@ clawt_observer_new(const gchar *frame_dir, GMainContext *context)
  * Records a watcher, or pushes its lease forward.
  */
 static void
-watch_add_watcher(Watch *watch, const gchar *watcher)
+watch_add_watcher(Watch *watch, const gchar *watcher, guint fps)
 {
-    gint64 *expiry = g_new0(gint64, 1);
+    Watcher *entry = g_new0(Watcher, 1);
 
-    *expiry = g_get_monotonic_time() +
-              ((gint64)CLAWT_OBSERVE_LEASE_SECONDS * G_USEC_PER_SEC);
+    entry->expiry = g_get_monotonic_time() +
+                    ((gint64)CLAWT_OBSERVE_LEASE_SECONDS * G_USEC_PER_SEC);
+    entry->fps = fps;
 
     g_hash_table_insert(watch->watchers,
                         g_strdup((watcher != NULL && *watcher != '\0')
                                  ? watcher : "a client"),
-                        expiry);
+                        entry);
+}
+
+/*
+ * Points a watch at the computer the agent has now.
+ *
+ * A rebuild, and a start after the configuration changed, give the agent
+ * a new computer object.  The clients renew their leases straight through
+ * that, so the watch survives it and went on grabbing from a machine that
+ * is gone.  Everything read off the old one goes: its hash would let the
+ * new screen answer "unchanged" about a picture it never drew.
+ */
+static gboolean
+watch_set_computer(ClawtObserver  *self,
+                   Watch          *watch,
+                   ClawtComputer  *computer,
+                   GError        **error)
+{
+    if (!clawt_observable_start(CLAWT_OBSERVABLE(computer), watch->fps,
+                                error))
+        return FALSE;
+
+    clawt_observable_stop(CLAWT_OBSERVABLE(watch->computer));
+    g_set_object(&watch->computer, computer);
+
+    watch->capturing = FALSE;
+    watch->last_started = 0;
+    watch->frame_stamp = 0;
+    watch->frame_width = 0;
+    watch->frame_height = 0;
+    watch->screen_width = 0;
+    watch->screen_height = 0;
+    g_clear_pointer(&watch->frame_path, g_free);
+    g_clear_pointer(&watch->frame_hash, g_free);
+    g_clear_pointer(&watch->last_error, g_free);
+    g_clear_pointer(&watch->viewer, g_free);
+
+    capture_start(self, watch);
+
+    return TRUE;
 }
 
 gboolean
@@ -540,7 +627,12 @@ clawt_observer_subscribe(ClawtObserver  *self,
     watch = watch_for(self, agent_id);
 
     if (watch != NULL) {
-        watch_add_watcher(watch, watcher);
+        if (watch->computer != computer &&
+            !watch_set_computer(self, watch, computer, error))
+            return FALSE;
+
+        watch_add_watcher(watch, watcher, clamped);
+        watch_apply_rate(self, watch);
         return TRUE;
     }
 
@@ -553,13 +645,11 @@ clawt_observer_subscribe(ClawtObserver  *self,
     watch->computer = g_object_ref(computer);
     watch->watchers = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, g_free);
-    watch->fps = clamped;
-
-    watch_add_watcher(watch, watcher);
+    watch_add_watcher(watch, watcher, clamped);
 
     g_hash_table_insert(self->watches, g_strdup(agent_id), watch);
 
-    watch_start_timer(self, watch);
+    watch_apply_rate(self, watch);
 
     /*
      * A frame straight away rather than at the first tick. Somebody who
@@ -590,8 +680,10 @@ clawt_observer_unsubscribe(ClawtObserver *self,
                         (watcher != NULL && *watcher != '\0')
                         ? watcher : "a client");
 
-    if (watch_prune(watch) > 0)
+    if (watch_prune(watch) > 0) {
+        watch_apply_rate(self, watch);
         return g_hash_table_size(watch->watchers);
+    }
 
     /*
      * The last watcher stops it. Everything the watch remembered goes

@@ -26,12 +26,25 @@
  */
 #define SHUTDOWN_GRACE_SECONDS (30)
 
+/* How long a killed qemu gets to be gone. */
+#define QEMU_KILL_SECONDS (5)
+
 /*
  * Between the SIGTERM a command's deadline sends its ssh and the SIGKILL
  * after it: the ssh backend's figure, for the same reason -- a killed ssh
  * never closes its channel.
  */
 #define VM_EXEC_TERM_GRACE_SECONDS (5)
+
+/*
+ * How long one command in the guest's graphical session may take: a
+ * frame, a click, a file made ready.  Each is over in a second on a guest
+ * that answers at all.
+ */
+#define VM_SESSION_TIMEOUT_SECONDS (30)
+
+/* A frame comes back in base64, so more than an agent is ever shown. */
+#define VM_SESSION_OUTPUT_BYTES (64 * 1024 * 1024)
 
 /*
  * The emulator, matching the arch='x86_64' the domain asks for.  Both
@@ -113,6 +126,9 @@ struct _ClawtVmComputer {
      * it, re-read before every dial by refresh_forwarded_port().
      */
     gboolean route_pinned;
+
+    /* Seconds one command in the guest's session may take. */
+    guint    session_timeout;
 
     gboolean snapshot_on_start;
     guint    snapshot_keep;
@@ -948,6 +964,15 @@ clawt_vm_computer_dup_viewer_uri(ClawtVmComputer *self)
     locker = g_mutex_locker_new(&self->vnc_lock);
 
     return g_strdup(self->vnc_uri);
+}
+
+void
+clawt_vm_computer_test_set_session_timeout(ClawtVmComputer *self,
+                                           guint            seconds)
+{
+    g_return_if_fail(CLAWT_IS_VM_COMPUTER(self));
+
+    self->session_timeout = seconds;
 }
 
 void
@@ -2068,6 +2093,102 @@ ensure_overlay(ClawtVmComputer *self, GError **error)
     return TRUE;
 }
 
+/* Whether nothing listens on @port of the loopback; -1 cannot be said. */
+static gint
+loopback_port_is_free(guint port)
+{
+    g_autoptr(GSocket) probe = NULL;
+    g_autoptr(GInetAddress) loopback = NULL;
+    g_autoptr(GSocketAddress) wanted = NULL;
+    g_autoptr(GError) error = NULL;
+
+    probe = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+                         G_SOCKET_PROTOCOL_TCP, NULL);
+
+    if (probe == NULL)
+        return -1;
+
+    loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+    wanted = g_inet_socket_address_new(loopback, (guint16)port);
+
+    if (g_socket_bind(probe, wanted, TRUE, &error))
+        return 1;
+
+    return g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ADDRESS_IN_USE)
+           ? 0 : -1;
+}
+
+/*
+ * Bind port 0, read back what the kernel handed out, then let go.
+ * qemu's own hostfwd accepts port 0 and will do the same thing, but
+ * nothing then reports which port it chose -- which is precisely how
+ * this went unreachable in the first place.
+ *
+ * Something else can take the port in the window before the VM binds it.
+ * Losing that race is loud: the VM refuses to start.
+ */
+static guint
+pick_loopback_port(GError **error)
+{
+    g_autoptr(GSocket) probe = NULL;
+    g_autoptr(GInetAddress) loopback = NULL;
+    g_autoptr(GSocketAddress) wanted = NULL;
+    g_autoptr(GSocketAddress) bound = NULL;
+
+    probe = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+                         G_SOCKET_PROTOCOL_TCP, error);
+
+    if (probe == NULL)
+        return 0;
+
+    loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+    wanted = g_inet_socket_address_new(loopback, 0);
+
+    if (!g_socket_bind(probe, wanted, TRUE, error))
+        return 0;
+
+    bound = g_socket_get_local_address(probe, error);
+
+    if (bound == NULL)
+        return 0;
+
+    return g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+}
+
+/* The recorded port, or 0 when there is none. */
+static guint
+read_ssh_port(ClawtVmComputer *self)
+{
+    g_autofree gchar *state_dir = vm_state_dir(self);
+    g_autofree gchar *path = g_build_filename(state_dir, "ssh-port", NULL);
+    g_autofree gchar *recorded = NULL;
+    guint64 parsed;
+
+    if (!g_file_get_contents(path, &recorded, NULL, NULL) ||
+        !g_ascii_string_to_unsigned(g_strstrip(recorded), 10, 1, 65535,
+                                    &parsed, NULL))
+        return 0;
+
+    return (guint)parsed;
+}
+
+/* Records @port and makes it the one this object dials. */
+static gboolean
+record_ssh_port(ClawtVmComputer *self, guint port, GError **error)
+{
+    g_autofree gchar *state_dir = vm_state_dir(self);
+    g_autofree gchar *path = g_build_filename(state_dir, "ssh-port", NULL);
+    g_autofree gchar *text = g_strdup_printf("%u\n", port);
+
+    if (!clawt_write_file_atomic(path, text, -1, 0600, FALSE, error))
+        return FALSE;
+
+    self->forward_port = port;
+    self->ssh_port = port;
+
+    return TRUE;
+}
+
 /*
  * Picks the host port that reaches the guest's SSH, once, and records it.
  *
@@ -2085,70 +2206,83 @@ ensure_overlay(ClawtVmComputer *self, GError **error)
 static gboolean
 ensure_ssh_forward(ClawtVmComputer *self, GError **error)
 {
-    g_autofree gchar *state_dir = NULL;
-    g_autofree gchar *port_path = NULL;
-    g_autofree gchar *recorded = NULL;
-    g_autofree gchar *text = NULL;
-    g_autoptr(GSocket) probe = NULL;
-    g_autoptr(GInetAddress) loopback = NULL;
-    g_autoptr(GSocketAddress) wanted = NULL;
-    g_autoptr(GSocketAddress) bound = NULL;
-    guint64 parsed;
+    g_autofree gchar *state_dir = vm_state_dir(self);
     guint port;
-
-    state_dir = vm_state_dir(self);
 
     if (!clawt_ensure_dir(state_dir, 0700, error))
         return FALSE;
 
-    port_path = g_build_filename(state_dir, "ssh-port", NULL);
+    port = read_ssh_port(self);
 
-    if (g_file_get_contents(port_path, &recorded, NULL, NULL) &&
-        g_ascii_string_to_unsigned(g_strstrip(recorded), 10, 1, 65535,
-                                   &parsed, NULL)) {
-        self->forward_port = (guint)parsed;
-        self->ssh_port = (guint)parsed;
+    if (port > 0) {
+        self->forward_port = port;
+        self->ssh_port = port;
         return TRUE;
     }
 
-    /*
-     * Bind port 0, read back what the kernel handed out, then let go.
-     * qemu's own hostfwd accepts port 0 and will do the same thing, but
-     * nothing then reports which port it chose -- which is precisely how
-     * this went unreachable in the first place.
-     *
-     * Something else can take the port in the window before the VM binds
-     * it.  Losing that race is loud: the VM refuses to start.
-     */
-    probe = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
-                         G_SOCKET_PROTOCOL_TCP, error);
+    port = pick_loopback_port(error);
 
-    if (probe == NULL)
-        return FALSE;
+    return port > 0 && record_ssh_port(self, port, error);
+}
 
-    loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
-    wanted = g_inet_socket_address_new(loopback, 0);
+/*
+ * Moves the forward of a guest that is off to another port when something
+ * else has taken the recorded one since the last boot.
+ *
+ * The record is kept for the life of the machine and nothing holds the
+ * port while the guest is down, so another program could be handed it --
+ * and then every start failed, for ever, on an address in use.  Only ever
+ * asked about a guest known to be off: a running one holds the port
+ * itself.  Anything but a plain "in use" leaves the port alone.
+ *
+ * Returns the port it moved from, 0 when there was nothing to move or
+ * @error is set.
+ */
+static guint
+move_taken_forward(ClawtVmComputer *self, GError **error)
+{
+    guint port;
+    guint fresh;
 
-    if (!g_socket_bind(probe, wanted, TRUE, error))
-        return FALSE;
+    /* The config named the route; there is no forward of ours. */
+    if (self->route_pinned)
+        return 0;
 
-    bound = g_socket_get_local_address(probe, error);
+    port = read_ssh_port(self);
 
-    if (bound == NULL)
-        return FALSE;
+    if (port == 0 || loopback_port_is_free(port) != 0)
+        return 0;
 
-    port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
-    g_socket_close(probe, NULL);
+    fresh = pick_loopback_port(error);
 
-    text = g_strdup_printf("%u\n", port);
+    if (fresh == 0 || !record_ssh_port(self, fresh, error))
+        return 0;
 
-    if (!clawt_write_file_atomic(port_path, text, -1, 0600, FALSE, error))
-        return FALSE;
+    g_message("vm %s: something else on this machine is using port %u, so "
+              "the guest's ssh is forwarded from %u now", self->domain, port,
+              fresh);
 
-    self->forward_port = port;
-    self->ssh_port = port;
+    return port;
+}
 
-    return TRUE;
+/*
+ * @xml with its ssh forward moved to the recorded port, as libvirt dumps
+ * the element: attributes in either quote.  %NULL when it has no such
+ * forward -- a guest defined without passt has none.
+ */
+static gchar *
+xml_with_forward(ClawtVmComputer *self, const gchar *xml, guint from)
+{
+    g_autofree gchar *pattern = g_strdup_printf(
+        "(<range\\s+start=['\"])%u(['\"]\\s+to=['\"]22['\"])", from);
+    g_autofree gchar *with = g_strdup_printf("\\g<1>%u\\g<2>",
+                                             self->forward_port);
+    g_autoptr(GRegex) regex = g_regex_new(pattern, 0, 0, NULL);
+
+    if (regex == NULL || !g_regex_match(regex, xml, 0, NULL))
+        return NULL;
+
+    return g_regex_replace(regex, xml, -1, 0, with, 0, NULL);
 }
 
 /*
@@ -2296,6 +2430,66 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
 }
 
 /*
+ * Whether the qemu this computer started has gone.
+ *
+ * GLib reaps the child on its own thread, and a reaped GSubprocess has no
+ * identifier; g_subprocess_get_if_exited() may not be asked before a wait.
+ */
+static gboolean
+qemu_has_exited(ClawtVmComputer *self)
+{
+    return self->qemu != NULL &&
+           g_subprocess_get_identifier(self->qemu) == NULL;
+}
+
+/* Waits up to @seconds for qemu to be gone. */
+static gboolean
+qemu_wait_gone(ClawtVmComputer *self, guint seconds)
+{
+    gint64 deadline = g_get_monotonic_time() +
+                      (gint64)seconds * G_USEC_PER_SEC;
+
+    while (!qemu_has_exited(self)) {
+        if (g_get_monotonic_time() >= deadline)
+            return FALSE;
+
+        g_usleep(50 * 1000);
+    }
+
+    return TRUE;
+}
+
+/*
+ * Ends qemu and waits until it has gone, because a stop that only sends
+ * the signal is not a stop: the next start then runs a second qemu
+ * against a disk and a forwarded port the first one still holds.
+ */
+static gboolean
+qemu_stop(ClawtVmComputer *self, GError **error)
+{
+    g_subprocess_send_signal(self->qemu, SIGTERM);
+
+    if (!qemu_wait_gone(self, SHUTDOWN_GRACE_SECONDS)) {
+        g_warning("vm %s: qemu ignored a shutdown for %d seconds, so it is "
+                  "being killed", self->domain, SHUTDOWN_GRACE_SECONDS);
+        g_subprocess_force_exit(self->qemu);
+
+        if (!qemu_wait_gone(self, QEMU_KILL_SECONDS)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                        "qemu (pid %s) for %s could not be killed, so it "
+                        "still holds the VM's disk",
+                        g_subprocess_get_identifier(self->qemu),
+                        self->domain);
+            return FALSE;
+        }
+    }
+
+    g_clear_object(&self->qemu);
+
+    return TRUE;
+}
+
+/*
  * Waits for evidence that qemu is actually running.
  *
  * g_subprocess_newv() reports only that the exec happened, and qemu
@@ -2305,7 +2499,9 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
  * refusing a connection to a port qemu had never bound.
  *
  * The QMP socket is the evidence, because qemu creates it as it starts
- * and it is there whether or not a port is being forwarded.
+ * and it is there whether or not a port is being forwarded.  vm_start()
+ * unlinks the last run's socket first, or that one would be the evidence;
+ * and a qemu that has exited is not up whatever it left behind.
  */
 static gboolean
 qemu_came_up(ClawtVmComputer *self, GError **error)
@@ -2314,6 +2510,9 @@ qemu_came_up(ClawtVmComputer *self, GError **error)
     guint attempt;
 
     for (attempt = 0; attempt < 20; attempt++) {
+        if (qemu_has_exited(self))
+            break;
+
         if (g_file_test(self->qmp_socket, G_FILE_TEST_EXISTS))
             return TRUE;
 
@@ -2806,6 +3005,22 @@ vm_take_start_snapshot(ClawtVmComputer *self)
 }
 
 /*
+ * Undoes move_taken_forward() for a start that got no further than the
+ * definition, which still has @old_port in it.  Always FALSE, for the
+ * return it is called from.
+ */
+static gboolean
+forward_put_back(ClawtVmComputer *self, guint old_port)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (old_port > 0 && !record_ssh_port(self, old_port, &error))
+        g_warning("vm %s: %s", self->domain, error->message);
+
+    return FALSE;
+}
+
+/*
  * Starts the libvirt guest, whatever state it is in -- and only a guest
  * that is really off is created, with a fresh VNC password.
  *
@@ -2843,7 +3058,10 @@ vm_libvirt_start(ClawtVmComputer  *self,
     g_autofree gchar *state = libvirt_domain_state(self);
     g_autofree gchar *inactive = NULL;
     g_autofree gchar *password = NULL;
+    g_autofree gchar *moved = NULL;
+    g_autoptr(GError) port_error = NULL;
     gchar *passworded;
+    guint old_port;
 
     if (libvirt_state_is_running(state)) {
         vnc_adopt(self);
@@ -2898,28 +3116,49 @@ vm_libvirt_start(ClawtVmComputer  *self,
         return FALSE;
     }
 
+    /*
+     * The same definition with the forward moved, when the port in it is
+     * taken; what is put back after a failed create then has it too.
+     */
+    old_port = move_taken_forward(self, &port_error);
+
+    if (port_error != NULL) {
+        g_propagate_prefixed_error(error, g_steal_pointer(&port_error),
+                                   "moving the guest's ssh port: ");
+        return FALSE;
+    }
+
+    if (old_port > 0) {
+        moved = xml_with_forward(self, inactive, old_port);
+
+        if (moved != NULL) {
+            g_free(inactive);
+            inactive = g_strdup(moved);
+        }
+    }
+
     passworded = clawt_vm_computer_prepare_vnc(self, inactive, &password,
                                                error);
 
     if (passworded == NULL)
-        return FALSE;
+        return forward_put_back(self, old_port);
 
-    if (password != NULL) {
-        gboolean defined;
+    if (password != NULL && !vnc_stage(self, password, error)) {
+        wipe_secret(&passworded);
+        wipe_secret(&password);
+        return forward_put_back(self, old_port);
+    }
 
-        if (!vnc_stage(self, password, error)) {
-            wipe_secret(&passworded);
-            wipe_secret(&password);
-            return FALSE;
-        }
+    if (password != NULL || moved != NULL) {
+        gboolean defined = libvirt_define(self, passworded, error);
 
-        defined = libvirt_define(self, passworded, error);
         wipe_secret(&passworded);
 
         if (!defined) {
-            vnc_unstage(self);
+            if (password != NULL)
+                vnc_unstage(self);
             wipe_secret(&password);
-            return FALSE;
+            return forward_put_back(self, old_port);
         }
     } else {
         wipe_secret(&passworded);
@@ -2951,6 +3190,19 @@ static gboolean
 vm_start(ClawtComputer *computer, GError **error)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
+
+    /*
+     * A guest that shut itself down, or a qemu that crashed, leaves the
+     * state saying RUNNING and a child that is no longer there; believing
+     * either made every later start a success that started nothing.
+     */
+    if (qemu_has_exited(self)) {
+        g_message("vm %s: its qemu has exited; starting it again",
+                  self->domain);
+        g_clear_object(&self->qemu);
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED,
+                                 NULL);
+    }
 
     if (clawt_computer_get_state(computer) == CLAWT_COMPUTER_STATE_RUNNING)
         return TRUE;
@@ -2984,6 +3236,7 @@ vm_start(ClawtComputer *computer, GError **error)
     } else {
         g_auto(GStrv) argv = NULL;
         g_autofree gchar *socket_path = NULL;
+        g_autoptr(GError) port_error = NULL;
 
         /*
          * Two qemus writing one qcow2 corrupts it, so an existing child
@@ -3017,7 +3270,22 @@ vm_start(ClawtComputer *computer, GError **error)
             return FALSE;
         }
 
+        /* No guest of ours is running here, so the port can be asked for. */
+        move_taken_forward(self, &port_error);
+
+        if (port_error != NULL) {
+            g_propagate_prefixed_error(error, g_steal_pointer(&port_error),
+                                       "moving the guest's ssh port: ");
+            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                     (error != NULL && *error != NULL)
+                                     ? (*error)->message : NULL);
+            return FALSE;
+        }
+
         argv = clawt_vm_computer_build_qemu_argv(self, self->qmp_socket);
+
+        /* The last run's; qemu makes its own, and only that one counts. */
+        g_unlink(self->qmp_socket);
 
         self->qemu = g_subprocess_newv((const gchar * const *)argv,
                                        G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
@@ -3181,9 +3449,11 @@ vm_stop(ClawtComputer *computer, GError **error)
                                      NULL);
             return FALSE;
         }
-    } else if (self->qemu != NULL) {
-        g_subprocess_send_signal(self->qemu, SIGTERM);
-        g_clear_object(&self->qemu);
+    } else if (self->qemu != NULL && !qemu_stop(self, error)) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 (error != NULL && *error != NULL)
+                                 ? (*error)->message : NULL);
+        return FALSE;
     }
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);
@@ -3317,9 +3587,10 @@ static gchar *
 vm_session_run(ClawtVmComputer *self, GStrv tail, GError **error)
 {
     g_auto(GStrv) argv = vm_session_ssh_argv(self, tail, 10);
-    g_autoptr(GSubprocess) process = NULL;
     g_autofree gchar *out = NULL;
     g_autofree gchar *err = NULL;
+    gboolean truncated = FALSE;
+    gint status = 0;
 
     if (argv == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
@@ -3328,18 +3599,30 @@ vm_session_run(ClawtVmComputer *self, GStrv tail, GError **error)
         return NULL;
     }
 
-    process = g_subprocess_newv((const gchar * const *)argv,
-                                G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE, error);
-
-    if (process == NULL)
+    /*
+     * A deadline for the whole command.  ssh's ConnectTimeout ends when
+     * the connection is up, so a guest that hung after that held the
+     * capture thread, and the agent's input behind it, for as long as it
+     * stayed hung.
+     */
+    if (!clawt_exec_run_limited((const gchar * const *)argv, NULL, NULL,
+                                VM_SESSION_OUTPUT_BYTES,
+                                self->session_timeout, VM_EXEC_TERM_GRACE_SECONDS,
+                                NULL, &status, &out, &err, &truncated,
+                                error)) {
+        g_prefix_error(error, "the guest's desktop did not answer: ");
         return NULL;
+    }
 
-    if (!g_subprocess_communicate_utf8(process, NULL, NULL, &out, &err,
-                                       error))
+    if (truncated && status == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_EXEC,
+                    "the guest's desktop sent more than %d MiB, which is "
+                    "not a picture of a screen",
+                    VM_SESSION_OUTPUT_BYTES / (1024 * 1024));
         return NULL;
+    }
 
-    if (g_subprocess_get_exit_status(process) != 0) {
+    if (status != 0) {
         /*
          * The guest's own words, not a summary.  A refusal from the
          * extension ("Automation is disabled") and a missing extension
@@ -3399,9 +3682,9 @@ vm_run_root_script(ClawtVmComputer *self,
 {
     g_auto(GStrv) argv = clawt_vm_root_script_argv(self->ssh_user, script);
     g_auto(GStrv) ssh_argv = NULL;
-    g_autoptr(GSubprocess) process = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *errors = NULL;
+    gint status = 0;
 
     ssh_argv = clawt_vm_computer_build_ssh_argv(
         self, (const gchar * const *)argv, NULL, timeout_seconds);
@@ -3409,23 +3692,19 @@ vm_run_root_script(ClawtVmComputer *self,
     if (ssh_argv == NULL)
         return;
 
-    process = g_subprocess_newv((const gchar * const *)ssh_argv,
-                                G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-
-    if (process == NULL ||
-        !g_subprocess_communicate_utf8(process, NULL, NULL, NULL, &errors,
-                                       &error)) {
+    /* The connect timeout above is not a deadline; see vm_session_run(). */
+    if (!clawt_exec_run((const gchar * const *)ssh_argv, NULL, NULL,
+                        MAX(timeout_seconds, self->session_timeout),
+                        VM_EXEC_TERM_GRACE_SECONDS, NULL, &status, NULL, &errors,
+                        NULL, &error)) {
         g_warning("clawtilla: could not %s in %s: %s", what, self->domain,
                   error->message);
         return;
     }
 
-    if (!g_subprocess_get_successful(process))
+    if (status != 0)
         g_warning("clawtilla: could not %s in %s (exit %d): %s", what,
-                  self->domain,
-                  g_subprocess_get_if_exited(process)
-                      ? g_subprocess_get_exit_status(process) : -1,
+                  self->domain, status,
                   (errors != NULL && *g_strstrip(errors) != '\0')
                       ? errors : "it said nothing");
 }
@@ -3802,34 +4081,25 @@ vm_observable_init(ClawtObservableInterface *iface)
 static void
 refresh_forwarded_port(ClawtVmComputer *self)
 {
-    g_autofree gchar *state_dir = NULL;
-    g_autofree gchar *port_path = NULL;
-    g_autofree gchar *recorded = NULL;
-    guint64 parsed;
+    guint recorded;
 
     /* The config named the route; the file is not the record here. */
     if (self->route_pinned)
         return;
 
-    state_dir = vm_state_dir(self);
-    port_path = g_build_filename(state_dir, "ssh-port", NULL);
+    recorded = read_ssh_port(self);
 
-    if (!g_file_get_contents(port_path, &recorded, NULL, NULL) ||
-        !g_ascii_string_to_unsigned(g_strstrip(recorded), 10, 1, 65535,
-                                    &parsed, NULL))
-        return;
-
-    if ((guint)parsed == self->ssh_port)
+    if (recorded == 0 || recorded == self->ssh_port)
         return;
 
     if (self->forward_port > 0)
         g_message("vm %s: the recorded ssh port moved from %u to %u -- the "
                   "machine was rebuilt underneath this daemon -- so that is "
                   "the one dialled", self->domain, self->ssh_port,
-                  (guint)parsed);
+                  recorded);
 
-    self->ssh_port = (guint)parsed;
-    self->forward_port = (guint)parsed;
+    self->ssh_port = recorded;
+    self->forward_port = recorded;
 }
 
 /*
@@ -3945,7 +4215,9 @@ vm_teardown(ClawtComputer *computer, GError **error)
     g_autoptr(GError) local = NULL;
     static const gchar *const leftovers[] = {
         "overlay.qcow2", "overlay-superseded.qcow2", "seed.iso",
-        "seed.iso.built", "seed.iso.part", "known_hosts", "ssh-port", "id_ed25519", "id_ed25519.pub", NULL
+        "seed.iso.built", "seed.iso.part", "known_hosts", "ssh-port",
+        "id_ed25519", "id_ed25519.pub", "vnc-password", "vnc-password.new",
+        NULL
     };
     gsize i;
 
@@ -4264,5 +4536,6 @@ clawt_vm_computer_init(ClawtVmComputer *self)
     self->ssh_port = 22;
     self->cloud_init = TRUE;
     self->uri = g_strdup("qemu:///session");
+    self->session_timeout = VM_SESSION_TIMEOUT_SECONDS;
     g_mutex_init(&self->vnc_lock);
 }

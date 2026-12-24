@@ -947,7 +947,7 @@ clawt_computer_truncate_output(const gchar *text,
     output = clawt_exec_output_new(limit);
     clawt_exec_output_append(output, text, strlen(text));
 
-    return clawt_exec_output_finish(output, NULL, out_truncated, NULL);
+    return clawt_exec_output_finish(output, out_truncated);
 }
 
 static void

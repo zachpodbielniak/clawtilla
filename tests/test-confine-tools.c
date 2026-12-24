@@ -802,6 +802,8 @@ test_glob_and_grep(void)
     g_autofree gchar *c = NULL;
     g_autofree gchar *globbed = NULL;
     g_autofree gchar *paged = NULL;
+    g_autofree gchar *missing = NULL;
+    g_autofree gchar *plain = NULL;
     g_autofree gchar *grepped = NULL;
     g_autofree gchar *files = NULL;
     g_autofree gchar *none = NULL;
@@ -824,6 +826,16 @@ test_glob_and_grep(void)
     g_assert_no_error(error);
     g_assert_nonnull(strstr(paged, "Pass offset=1"));
 
+    /* A plain name is looked for, not repeated back as found. */
+    missing = clawt_computer_file_glob(h.computer, "nope/config.yaml", h.dir,
+                                       0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_true(g_str_has_prefix(missing, "Nothing under "));
+    plain = clawt_computer_file_glob(h.computer, "src/c.h", h.dir, 0, 0, NULL,
+                                     &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(plain, c));
+
     grepped = clawt_computer_file_grep(h.computer, "needle", h.dir, "*.c",
                                        TRUE, FALSE, 0, 0, 0, NULL, &error);
     g_assert_no_error(error);
@@ -842,6 +854,162 @@ test_glob_and_grep(void)
                                     FALSE, 0, 0, 0, NULL, &error);
     g_assert_no_error(error);
     g_assert_true(g_str_has_prefix(none, "No matches"));
+
+    host_teardown(&h);
+}
+
+/*
+ * What a file tool is given is data.  Searching for the word `sudo` was
+ * refused as running it, and for `/etc/passwd` as opening it; a file or a
+ * directory of that name could not be read or listed.  The command line
+ * an agent writes is still judged word by word, and the tools' own paths
+ * still have to be inside.
+ */
+static void
+test_the_tools_arguments_are_data(void)
+{
+    Host h = { 0 };
+    const gchar *plain[] = { "sudo", "id", NULL };
+    const gchar *through_env[] = { "env", "sudo", "id", NULL };
+    const gchar *through_sh[] = { "sh", "-c", "sudo id", NULL };
+    const gchar *const *refused[] = { plain, through_env, through_sh };
+    g_autofree gchar *notes = NULL;
+    g_autofree gchar *named = NULL;
+    g_autofree gchar *word = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *flag = NULL;
+    g_autofree gchar *by_glob = NULL;
+    g_autofree gchar *read = NULL;
+    g_autofree gchar *globbed = NULL;
+    g_autofree gchar *outside = NULL;
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    host_setup(&h);
+    notes = host_file(&h, "notes.txt",
+                      "run sudo here\nsee /etc/passwd\nuse --pre=x\n");
+    named = host_file(&h, "bin/sudo", "a file called sudo\n");
+
+    word = clawt_computer_file_grep(h.computer, "sudo", h.dir, NULL, FALSE,
+                                    FALSE, 0, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(word, "run sudo here"));
+
+    path = clawt_computer_file_grep(h.computer, "/etc/passwd", h.dir, NULL,
+                                    FALSE, FALSE, 0, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(path, "see /etc/passwd"));
+
+    /* An option's spelling is a pattern too, and never an option. */
+    flag = clawt_computer_file_grep(h.computer, "--pre=x", h.dir, NULL, TRUE,
+                                    FALSE, 1, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(flag, "use --pre=x"));
+
+    by_glob = clawt_computer_file_grep(h.computer, "called", h.dir, "sudo",
+                                       FALSE, TRUE, 0, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(by_glob, named));
+
+    read = clawt_computer_file_read(h.computer, named, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(read, "a file called sudo"));
+
+    globbed = clawt_computer_file_glob(h.computer, "bin/sudo", h.dir, 0, 0,
+                                       NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(globbed, named));
+
+    outside = clawt_computer_file_grep(h.computer, "root", "/etc/passwd",
+                                       NULL, FALSE, FALSE, 0, 0, 0, NULL,
+                                       &error);
+    g_assert_null(outside);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+    g_clear_error(&error);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        g_assert_null(clawt_computer_exec(h.computer, refused[i], NULL, 10,
+                                          NULL, &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_clear_error(&error);
+    }
+
+    host_teardown(&h);
+}
+
+/*
+ * A byte that is not UTF-8 reaches the reader as U+FFFD, which an edit
+ * must not write back: the file is refused and left as it was.
+ */
+static void
+test_edit_leaves_other_encodings_alone(void)
+{
+    static const gchar latin1[] = "caf\xe9 one\n";
+    Host h = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *read = NULL;
+    g_autofree gchar *after = NULL;
+    gsize length = 0;
+    g_autoptr(GError) error = NULL;
+
+    host_setup(&h);
+    path = host_file(&h, "old.txt", latin1);
+
+    read = clawt_computer_file_read(h.computer, path, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(read, "caf\xef\xbf\xbd one"));
+
+    said = clawt_computer_file_edit(h.computer, path, "one", "two", FALSE,
+                                    NULL, &error);
+    g_assert_null(said);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_assert_nonnull(strstr(error->message, "not UTF-8"));
+
+    g_assert_true(g_file_get_contents(path, &after, &length, NULL));
+    g_assert_cmpmem(after, length, latin1, sizeof latin1 - 1);
+
+    host_teardown(&h);
+}
+
+/*
+ * One unreadable file does not cost the matches in all the others: both
+ * search tools exit 2 for it with everything they found already printed.
+ * What was not searched is said, and nothing found at all with something
+ * unreadable is still a failure.
+ */
+static void
+test_grep_past_an_unreadable_file(void)
+{
+    Host h = { 0 };
+    g_autofree gchar *a = NULL;
+    g_autofree gchar *shut = NULL;
+    g_autofree gchar *found = NULL;
+    g_autofree gchar *none = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (getuid() == 0) {
+        g_test_skip("root can read every file");
+        return;
+    }
+
+    host_setup(&h);
+    a = host_file(&h, "src/a.c", "int needle = 1;\n");
+    shut = host_file(&h, "src/shut.c", "int needle = 2;\n");
+    g_assert_cmpint(g_chmod(shut, 0), ==, 0);
+
+    found = clawt_computer_file_grep(h.computer, "needle", h.dir, NULL, FALSE,
+                                     FALSE, 0, 0, 0, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(found, "int needle = 1;"));
+    g_assert_nonnull(strstr(found, "Not everything could be searched"));
+    g_assert_nonnull(strstr(found, "shut.c"));
+
+    none = clawt_computer_file_grep(h.computer, "haystack", h.dir, NULL, FALSE,
+                                    FALSE, 0, 0, 0, NULL, &error);
+    g_assert_null(none);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_EXEC);
+    g_assert_nonnull(strstr(error->message, "shut.c"));
 
     host_teardown(&h);
 }
@@ -1043,6 +1211,12 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/confine-tools/write-and-edit", test_write_and_edit);
     g_test_add_func("/confine-tools/replace-rules", test_replace_rules);
     g_test_add_func("/confine-tools/glob-and-grep", test_glob_and_grep);
+    g_test_add_func("/confine-tools/arguments-are-data",
+                    test_the_tools_arguments_are_data);
+    g_test_add_func("/confine-tools/edit-leaves-other-encodings",
+                    test_edit_leaves_other_encodings_alone);
+    g_test_add_func("/confine-tools/grep-past-unreadable",
+                    test_grep_past_an_unreadable_file);
     g_test_add_func("/confine-tools/deny-paths-and-the-boundary",
                     test_deny_paths_and_the_boundary);
     g_test_add_func("/confine-tools/read-only-mount", test_read_only_mount);

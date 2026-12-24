@@ -56,13 +56,13 @@ computer:
     allow_paths: ["~/src"]         # under bwrap these are bound READ-WRITE
     deny_paths: ["~/.ssh", "~/.gnupg"]
     allow_network: true
-    allow_sudo: false              # blocks sudo, pkexec, doas, run0, machinectl, su, setpriv (also inside sh -c)
+    allow_sudo: false              # blocks sudo, pkexec, doas, run0, machinectl, su, setpriv (also inside sh -c; any word of the command, so `grep sudo f` too -- use clawtilla_computer_grep)
     nice: 5
 ```
 
 - `none`: nothing; also requires fleet `daemon.allow_unconfined_host: true`, else shadow.
 - `workspace` / `allowlist`: argument inspection (realpath, deny first). A guard rail: `python3 -c "open(...)"` gets past it. A command runs in `root` unless given a working dir, and relative paths are judged against `root` (VENTURE #751); a path glued to an option (`-C~/x`, `-o/etc/x`, `-C..`) is checked as a path (#787).
-- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid; `allow_network: false` = `--unshare-net`). Binds are emitted general to specific whatever the declaration order, so a nested `ro` mount inside an `rw` one stays read-only and vice versa (#753, #788). Only a declared mount narrows: a program, an `.mcp.json` target or a connector directory inside the rw workspace is already readable and gets no read-only bind of its own (#859). Missing bwrap = shadow.
+- `bwrap`: real namespace built from nothing (`/usr`, `/etc` ro; root+allow_paths rw; mounts at their mode; deny_paths overlaid wherever a bind shows them, but only paths that exist when the box is built; the working directory is honoured, relative to root; `allow_network: false` = `--unshare-net`). Binds are emitted general to specific whatever the declaration order, so a nested `ro` mount inside an `rw` one stays read-only and vice versa (#753, #788). Only a declared mount narrows: a program, an `.mcp.json` target or a connector directory inside the rw workspace is already readable and gets no read-only bind of its own (#859). Missing bwrap = shadow.
 - All of it constrains `clawtilla_computer_exec` only, never the agent's own tools. `computer.host.shell` is read by nothing.
 - Mounts on a host are path translation + allowlist grants, not kernel mounts; fleet `defaults.mounts` do not apply to host agents.
 - Audit: a person's host exec is in the event log; an agent's own exec is not.
@@ -105,6 +105,8 @@ Limits have three levels, most specific wins key by key: the agent's `computer.c
 
 ## vm
 
+An x86_64 guest on both backends, so the host must be x86_64; on aarch64 use a container.
+
 ```yaml
 computer:
   type: vm
@@ -139,7 +141,7 @@ What a reachable guest needs (each missing one looks like "did not boot"): a dis
 | `disk_gb` | next provision (grow only) |
 | `image` | rebuilds the overlay loudly (old one moved aside) |
 
-`computer rebuild` destroys domain, overlay, seed and key (contents gone). Refused while the agent runs and for `type: none`; also works for container/distrobox. A VM deleted in virt-manager is rebuilt at next start (clawtilla asks the hypervisor, never trusts memory). A share added after first boot arrives as a virtiofs device nothing mounts: rebuild, or `clawtilla computer exec A -- mount -t virtiofs <tag> /target`. Only `virtiofs` mounts reach a VM (the default `bind` is rewritten to it; explicit `9p`/`volume`/`tmpfs` get nothing, warned).
+`computer rebuild` destroys domain, overlay, seed and key (contents gone). Refused while the agent runs and for `type: none`; answers when it is done, and until then starting or removing the agent and `computer start/stop/restart/rebuild` are refused ("is being rebuilt"), as is renaming it; a start the daemon wants itself (a message for an idle-stopped agent) waits for the end; also works for container/distrobox. A VM deleted in virt-manager is rebuilt at next start (clawtilla asks the hypervisor, never trusts memory). A share added after first boot arrives as a virtiofs device nothing mounts: rebuild, or `clawtilla computer exec A -- mount -t virtiofs <tag> /target`. Only `virtiofs` mounts reach a VM (the default `bind` is rewritten to it; explicit `9p`/`volume`/`tmpfs` get nothing, warned).
 
 An agent cannot rebuild; it can ask with `clawtilla_request_rebuild` (decision `rebuild-<uuid>`, default decline, no deadline; only the exact answer `approve` rebuilds).
 
@@ -156,7 +158,7 @@ computer:
   display: { backend: auto, resolution: 1280x800, startup: [firefox] }   # auto = gowl, then xvnc, then xvfb
 ```
 
-Tools: `clawtilla_display_screenshot`, `_windows`, `_launch` (needs `display.allow_spawn`), `_click`, `_move`, `_type`, `_key`, `_scroll` (need `display.allow_input`); both grants default **on** here. gowl also exposes its own tools via the `clawtilla-desktop` relay. `display.vnc_port` pins Xvnc's 127.0.0.1-only port; `display.gowl_binary` pins a gowl (must answer `--version`). The agent's own shell gets the display's `DISPLAY`/`WAYLAND_DISPLAY`. Files: `<state_dir>/displays/<id>/`.
+Tools: `clawtilla_display_screenshot`, `_windows`, `_launch` (needs `display.allow_spawn`), `_click`, `_move`, `_type`, `_key`, `_scroll` (need `display.allow_input`); both grants default **on** here. gowl also exposes its own tools via the `clawtilla-desktop` relay, except `spawn`, `signal_client` and recording: start apps with `clawtilla_display_launch`. `display.vnc_port` pins Xvnc's 127.0.0.1-only port; `display.gowl_binary` pins a gowl (must answer `--version`). The agent's own shell gets the display's `DISPLAY`/`WAYLAND_DISPLAY`. Files: `<state_dir>/displays/<id>/`.
 
 ## Desktop add-on (`computer.desktop.*`)
 

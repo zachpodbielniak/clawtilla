@@ -70,12 +70,12 @@ expect missing-keys  ''     'NAME=nothing'
 # ── machine-specific qemu ─────────────────────────────────────────────
 bash "${script}" --print --distro fedora --arch x86_64 | grep -qx qemu-system-x86-core ||
 	fail 'x86_64 did not get qemu-system-x86-core'
-if bash "${script}" --print --distro fedora --arch x86_64 | grep -qx qemu-system-aarch64-core
+# A VM computer is an x86_64 guest whatever the host, so an aarch64 one was
+# given an emulator nothing here starts.
+if bash "${script}" --print --distro debian --arch aarch64 | grep -q '^qemu-system-'
 then
-	fail 'x86_64 was given the aarch64 qemu'
+	fail 'aarch64 was given an emulator no VM computer uses'
 fi
-bash "${script}" --print --distro debian --arch aarch64 | grep -qx qemu-system-arm ||
-	fail 'aarch64 Debian did not get qemu-system-arm'
 
 # --build-only installs nothing that only runs things.
 if bash "${script}" --print --distro arch --build-only | grep -qx podman
