@@ -144,8 +144,12 @@ nothing.
 Newer GitLab can also send Standard Webhooks headers
 (~webhook-signature~, ~webhook-id~, ~webhook-timestamp~), which are an
 HMAC over the id, the timestamp and the body -- so a replay carries its
-own age.  Both are accepted, and the signature header is a
+own age, and a delivery stamped more than five minutes from now is
+refused.  Both are accepted, and the signature header is a
 space-separated list because a rotation publishes two secrets at once.
+A secret that starts with ~whsec_~ is a signing token as the standard
+writes one: the key is what follows, decoded from base64.  Any other
+secret is the key as it stands.
 
 *** Why the *order* of the guess matters
 

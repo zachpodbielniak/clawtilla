@@ -1762,6 +1762,77 @@ test_more_agents_than_max_pending_is_refused(void)
     g_assert_no_error(error);
 }
 
+/* The `v1,` signature Standard Webhooks puts on @body, under @key. */
+static gchar *
+standard_signature(const guchar *key, gsize key_length, const gchar *id,
+                   const gchar *stamp, const gchar *body)
+{
+    g_autofree gchar *signed_text = g_strdup_printf("%s.%s.%s", id, stamp, body);
+    g_autoptr(GHmac) hmac = g_hmac_new(G_CHECKSUM_SHA256, key, key_length);
+    g_autofree gchar *digest = NULL;
+    guint8 raw[32];
+    gsize length = sizeof(raw);
+
+    g_hmac_update(hmac, (const guchar *)signed_text, -1);
+    g_hmac_get_digest(hmac, raw, &length);
+    digest = g_base64_encode(raw, length);
+
+    return g_strconcat("v1,", digest, NULL);
+}
+
+static gboolean
+verify_standard(const gchar *secret, const gchar *stamp, const gchar *signature)
+{
+    g_autoptr(GHashTable) headers =
+        headers_of("webhook-id", "msg_1", "webhook-timestamp", stamp,
+                   "webhook-signature", signature, NULL);
+
+    return clawt_trigger_handler_verify(
+        clawt_trigger_handler_for(CLAWT_TRIGGER_PROVIDER_GITLAB), secret,
+        headers, (const guchar *)PUSH_BODY, strlen(PUSH_BODY), NULL);
+}
+
+/*
+ * GitLab's signing token is Standard Webhooks: `whsec_` and the key in
+ * base64, and a signed time that has to be about now.  The key was taken
+ * to be the text of the token, so no such delivery verified, and one
+ * with any time at all did (#1002).
+ */
+static void
+test_a_gitlab_signature_is_a_standard_webhook(void)
+{
+    static const guchar key[] = "0123456789abcdef01234567";
+    g_autofree gchar *encoded = g_base64_encode(key, sizeof(key) - 1);
+    g_autofree gchar *token = g_strconcat("whsec_", encoded, NULL);
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    g_autofree gchar *stamp = g_strdup_printf("%" G_GINT64_FORMAT, now);
+    g_autofree gchar *early = g_strdup_printf("%" G_GINT64_FORMAT, now - 3600);
+    g_autofree gchar *late = g_strdup_printf("%" G_GINT64_FORMAT, now + 3600);
+    g_autofree gchar *good = standard_signature(key, sizeof(key) - 1, "msg_1",
+                                                stamp, PUSH_BODY);
+    g_autofree gchar *old = standard_signature(key, sizeof(key) - 1, "msg_1",
+                                               early, PUSH_BODY);
+    g_autofree gchar *ahead = standard_signature(key, sizeof(key) - 1, "msg_1",
+                                                 late, PUSH_BODY);
+    g_autofree gchar *words = standard_signature(key, sizeof(key) - 1, "msg_1",
+                                                 "today", PUSH_BODY);
+    g_autofree gchar *plain = standard_signature((const guchar *)SECRET,
+                                                 strlen(SECRET), "msg_1", stamp,
+                                                 PUSH_BODY);
+
+    g_assert_true(verify_standard(token, stamp, good));
+    g_assert_false(verify_standard(token, early, old));
+    g_assert_false(verify_standard(token, late, ahead));
+    g_assert_false(verify_standard(token, "today", words));
+
+    /* the time is signed: an old delivery cannot be given a new one */
+    g_assert_false(verify_standard(token, stamp, old));
+
+    /* a secret clawtilla minted has no prefix, and is its own key */
+    g_assert_true(verify_standard(SECRET, stamp, plain));
+    g_assert_false(verify_standard(SECRET, stamp, good));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1793,6 +1864,8 @@ main(int argc, char *argv[])
                     test_no_configured_secret_authenticates_nothing);
     g_test_add_func("/trigger/body-changed-after-signing",
                     test_a_body_changed_after_signing_is_refused);
+    g_test_add_func("/trigger/gitlab-standard-webhook",
+                    test_a_gitlab_signature_is_a_standard_webhook);
     g_test_add_func("/trigger/gitlab-verbatim",
                     test_gitlab_compares_the_token_verbatim);
     g_test_add_func("/trigger/forgejo-not-github",

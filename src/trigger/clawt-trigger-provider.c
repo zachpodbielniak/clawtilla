@@ -574,6 +574,44 @@ G_DECLARE_FINAL_TYPE(ClawtGitlabHandler, clawt_gitlab_handler,
 
 struct _ClawtGitlabHandler { GObject parent_instance; };
 
+/*
+ * How far from now a Standard Webhooks delivery may be stamped, the
+ * specification's own suggestion.  The stamp is signed, so an old
+ * delivery cannot be given a new one.
+ */
+#define STANDARD_WEBHOOK_TOLERANCE_SECONDS (5 * 60)
+
+static gboolean
+standard_stamp_is_current(const gchar *stamp)
+{
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 at = 0;
+
+    return g_ascii_string_to_signed(stamp, 10, 0, G_MAXINT64, &at, NULL) &&
+           ABS(now - at) <= STANDARD_WEBHOOK_TOLERANCE_SECONDS;
+}
+
+/*
+ * The HMAC key a Standard Webhooks secret stands for: `whsec_` and the
+ * key in base64, which is how such a secret is handed out.  Anything
+ * else is a key as it is, which is what a secret clawtilla minted is.
+ */
+static GBytes *
+standard_webhook_key(const gchar *secret)
+{
+    if (g_str_has_prefix(secret, "whsec_")) {
+        gsize length = 0;
+        guchar *key = g_base64_decode(secret + strlen("whsec_"), &length);
+
+        if (length > 0)
+            return g_bytes_new_take(key, length);
+
+        g_free(key);
+    }
+
+    return g_bytes_new(secret, strlen(secret));
+}
+
 static gboolean
 gitlab_verify(ClawtTriggerHandler  *self,
               const gchar          *secret,
@@ -608,14 +646,19 @@ gitlab_verify(ClawtTriggerHandler  *self,
     /*
      * Standard Webhooks, which newer GitLab can send instead. The same
      * secret, this time as an HMAC over the id, the timestamp and the
-     * body -- so a replay carries its own age.
+     * body -- so a replay carries its own age, and one older than the
+     * tolerance is refused.
      */
     {
         const gchar *signature = header(headers, "webhook-signature");
         const gchar *id = header(headers, "webhook-id");
         const gchar *stamp = header(headers, "webhook-timestamp");
 
-        if (signature != NULL && id != NULL && stamp != NULL) {
+        if (signature != NULL && id != NULL && stamp != NULL &&
+            standard_stamp_is_current(stamp)) {
+            g_autoptr(GBytes) key = standard_webhook_key(secret);
+            gsize key_length = 0;
+            const guchar *key_data = g_bytes_get_data(key, &key_length);
             g_autofree gchar *signed_payload = NULL;
             g_autofree gchar *expected = NULL;
             g_auto(GStrv) offered = NULL;
@@ -626,7 +669,7 @@ gitlab_verify(ClawtTriggerHandler  *self,
                 body != NULL ? (const gchar *)body : "");
 
             expected = g_compute_hmac_for_data(
-                G_CHECKSUM_SHA256, (const guchar *)secret, strlen(secret),
+                G_CHECKSUM_SHA256, key_data, key_length,
                 (const guchar *)signed_payload, strlen(signed_payload));
 
             /*

@@ -195,7 +195,7 @@ clawtilla trigger replay <id> [receipt] [--run]  # explain; --run needs explicit
 | `forgejo` | `X-Forgejo-Signature` HMAC-SHA256 hex, no prefix (also accepts Gitea/GitHub headers) |
 | `gitea` | `X-Gitea-Signature` |
 | `github` | `X-Hub-Signature-256: sha256=<hex>` |
-| `gitlab` | `X-Gitlab-Token` verbatim (or Standard Webhooks headers) |
+| `gitlab` | `X-Gitlab-Token` verbatim, or Standard Webhooks headers (a `whsec_` secret is base64 of the key; stamped within 5 minutes) |
 | `venture` | `X-Venture-Signature: sha256=<hex>`; unsigned refused |
 | `generic` | `Authorization: Bearer`, `X-Clawtilla-Token`, `X-Clawtilla-Signature`, or `?token=<secret>` (generic only) |
 
