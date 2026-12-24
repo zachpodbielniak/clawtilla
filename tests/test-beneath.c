@@ -663,6 +663,74 @@ test_a_shared_persona_file(Fixture *f, gconstpointer data)
 	clawt_identity_size_free(size);
 }
 
+/*
+ * An agent nothing confines, in a workspace one that is can write: what
+ * is there may be the other's.
+ */
+static void
+test_a_workspace_shared_with_a_walled_one(Fixture *f, gconstpointer data)
+{
+	static const struct {
+		const gchar *other;      /* %s is the fixture's directory */
+		gboolean     follows;
+	} cases[] = {
+		{ "    workspace: \"%s/agents/scribe\"\n", TRUE },
+		{ "    workspace: \"%s/agents/scribe/\"\n"
+		  "    runtime:\n      confine: bwrap\n", FALSE },
+		{ "    workspace: \"%s/alias/scribe\"\n"
+		  "    runtime:\n      confine: bwrap\n", FALSE },
+		{ "    workspace: \"%s/agents\"\n"
+		  "    runtime:\n      confine: bwrap\n", FALSE },
+		{ "    workspace: \"%s/outside\"\n"
+		  "    runtime:\n      confine: bwrap\n", TRUE },
+		{ "    computer:\n      type: container\n      mounts:\n"
+		  "        - source: \"%s/agents\"\n          target: /work\n"
+		  "          mode: rw\n", FALSE },
+		{ "    computer:\n      type: container\n      mounts:\n"
+		  "        - source: \"%s/agents\"\n          target: /work\n"
+		  "          mode: ro\n", TRUE },
+		{ "    computer:\n      type: host\n      host:\n"
+		  "        confine: bwrap\n"
+		  "        allow_paths: [\"%s/agents\"]\n", FALSE },
+	};
+	g_autofree gchar *agents = g_path_get_dirname(f->root);
+	g_autofree gchar *alias = g_build_filename(f->dir, "alias", NULL);
+	guint i;
+
+	(void)data;
+
+	g_assert_cmpint(symlink(agents, alias), ==, 0);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_auto(GStrv) halves = g_strsplit(cases[i].other, "%s", 2);
+		g_autofree gchar *yaml = g_strconcat(
+			"  - id: other\n", halves[0], f->dir, halves[1], NULL);
+		g_autoptr(ClawtConfig) config = load(f, yaml);
+
+		if (clawt_agent_config_follows_links(
+			clawt_config_get_agent(config, "scribe")) != cases[i].follows)
+			g_error("wrong for:\n%s", yaml);
+	}
+
+	/* and a folder the whole fleet is given */
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *yaml = g_strdup_printf(
+			"daemon:\n  state_dir: \"%s\"\n"
+			"defaults:\n  workspace_root: \"%s/agents\"\n"
+			"  mounts:\n    - source: \"%s/agents\"\n"
+			"      target: /all\n      mode: %s\n      scope: all\n"
+			"agents:\n  - id: scribe\n  - id: other\n"
+			"    computer:\n      type: container\n",
+			f->dir, f->dir, f->dir, i == 0 ? "rw" : "ro");
+		g_autoptr(ClawtConfig) config =
+			clawt_config_load_from_string(yaml, NULL);
+
+		g_assert_nonnull(config);
+		g_assert_cmpint(clawt_agent_config_follows_links(
+			clawt_config_get_agent(config, "scribe")), ==, i == 1);
+	}
+}
+
 /* Who has a wall: every way an agent can write there and be held in. */
 static void
 test_who_is_confined(Fixture *f, gconstpointer data)
@@ -981,6 +1049,8 @@ main(gint argc, gchar **argv)
 	    test_a_removal_through_a_link);
 	ADD("/beneath/a-shared-persona-file", test_a_shared_persona_file);
 	ADD("/beneath/who-is-confined", test_who_is_confined);
+	ADD("/beneath/a-workspace-shared-with-a-walled-one",
+	    test_a_workspace_shared_with_a_walled_one);
 	ADD("/beneath/read-named", test_read_named);
 	ADD("/beneath/avatar", test_avatar);
 	ADD("/beneath/media-image", test_media_image);

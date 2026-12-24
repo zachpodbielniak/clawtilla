@@ -58,7 +58,9 @@ gboolean clawt_agent_confine_wanted(ClawtAgentConfig *config);
  * dotfiles repository -- goes on working.  An agent whose process, file
  * tools or computer is confined can write in the same directories and
  * can not reach what a link there names, so for it no link is followed,
- * whoever made it (VENTURE #1021).
+ * whoever made it (VENTURE #1021).  Nor is one in a workspace that such
+ * an agent can write as well: the same workspace, one inside its own, or
+ * one inside a directory it is given to write in.
  *
  * Returns: %TRUE if links may be followed
  *
