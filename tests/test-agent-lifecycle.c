@@ -31,6 +31,7 @@
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 #define HELD_MS   (600)
 #define MIN_TICKS (8)
@@ -3039,6 +3040,121 @@ test_a_reaped_helper_takes_its_container(void)
     fixture_teardown(&fixture);
 }
 
+static gint64
+figure(JsonNode *reply, const gchar *part, const gchar *name)
+{
+    return json_object_get_int_member(
+        json_object_get_object_member(
+            clawt_ipc_frame_get_payload(reply), part), name);
+}
+
+/*
+ * What a removed helper spent stays spent (VENTURE #1023): the fleet's
+ * total, the task it was for, the ledger's line, and the day's cap as the
+ * running daemon holds it.  What it was told does not.
+ */
+static void
+test_a_reaped_helper_has_spent(void)
+{
+    static const gchar *const kinds[] = { "agent.reap", "agent.remove" };
+    Fixture fixture = { 0 };
+    guint i;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  daily_fleet_budget_micros: 100\n"
+                  "agents:\n  - id: kudu\n    tools:\n"
+                  "      ephemeral: true\n");
+    fixture.daemon->ephemeral_no_start = TRUE;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        g_autoptr(JsonNode) args = json_from_string(
+            "{\"description\":\"reads the logs\"}", NULL);
+        g_autoptr(GHashTable) ids = g_hash_table_new(g_str_hash, g_str_equal);
+        g_autoptr(GHashTable) spend = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, NULL);
+        g_autoptr(GPtrArray) dirs = NULL;
+        g_autoptr(ClawtUsageOrigin) origin = NULL;
+        g_autoptr(LcDatabase) db = NULL;
+        g_autoptr(JsonNode) before = NULL;
+        g_autoptr(JsonNode) after = NULL;
+        g_autoptr(JsonNode) ledger = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *child = NULL;
+        g_autofree gchar *json = NULL;
+        g_autofree gchar *state = NULL;
+        g_autofree gchar *sessions = NULL;
+        g_autofree gchar *path = NULL;
+        g_autofree gchar *text = NULL;
+        g_autofree gchar *line = NULL;
+        g_autofree gchar *tags = NULL;
+        gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+        child = clawt_daemon_ephemeral_spawn(fixture.daemon, "kudu",
+                                             json_node_get_object(args),
+                                             &error);
+        g_assert_no_error(error);
+        state = clawt_config_agent_state_dir(fixture.daemon->config, child);
+        path = clawt_usage_database_path(state);
+        sessions = g_path_get_dirname(path);
+        g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+        db = LC_DATABASE(lc_sqlite_database_new());
+        g_assert_true(lc_database_open(db, path, &error));
+        g_assert_true(lc_database_add_token_usage(
+            db, "s", "clawtilla", "r", "test", "test", 5, 7, 60,
+            g_get_real_time() / G_USEC_PER_SEC, &error));
+        lc_database_close(db);
+        origin = clawt_usage_origin_new(CLAWT_USAGE_ORIGIN_AGENT, "kudu");
+        origin->task_id = g_strdup("t-1");
+        tags = clawt_usage_ledger_path_beside(path);
+        g_assert_true(clawt_usage_ledger_record(tags, 1, 1, "r", origin,
+                                                &error));
+        g_assert_no_error(error);
+
+        before = handle(&fixture, "usage.summary", "{\"days\":2}");
+        g_assert_cmpint(figure(before, "total", "cost_micros"), ==,
+                        60 * (i + 1));
+
+        json = g_strdup_printf("{\"agent\":\"%s\",\"force\":true%s}", child,
+                               i == 0 ? "" : ",\"remove_files\":true");
+        ask_ok(&fixture, kinds[i], json);
+        clawt_store_writer_flush();
+        g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+
+        after = handle(&fixture, "usage.summary", "{\"days\":2}");
+        g_assert_cmpint(figure(after, "total", "cost_micros"), ==,
+                        60 * (i + 1));
+        g_assert_cmpint(figure(after, "removed", "cost_micros"), ==,
+                        60 * (i + 1));
+        line = clawt_usage_fleet_summary(clawt_ipc_frame_get_payload(after));
+        g_assert_nonnull(strstr(line, "by agents since removed"));
+
+        ledger = handle(&fixture, "usage.ledger", "{\"by\":\"agent\"}");
+        text = json_to_string(ledger, FALSE);
+        g_assert_nonnull(strstr(text, child));
+
+        dirs = clawt_daemon_agent_state_dirs(fixture.daemon);
+        clawt_usage_spent_append(fixture.daemon->state_dir, dirs, 0);
+        g_hash_table_add(ids, (gpointer)"t-1");
+        g_assert_true(clawt_usage_agents_task_spend(dirs, ids, spend,
+                                                    &error));
+        g_assert_cmpint(GPOINTER_TO_SIZE(g_hash_table_lookup(spend, "t-1")),
+                        ==, 60 * (i + 1));
+
+        /* the figure the daemon keeps, once its read has landed */
+        while (i == 1 &&
+               clawt_mailbox_router_send_to(fixture.daemon->router, "user",
+                                            "kudu", "go on", NULL, 0,
+                                            &error) >= 0) {
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+            g_main_context_iteration(fixture.context, TRUE);
+        }
+        if (i == 1)
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT);
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* A helper stopped as it came up is not tried again behind the stop. */
 static void
 test_a_stopped_helper_is_not_retried(void)
@@ -3309,6 +3425,8 @@ main(int argc, char **argv)
                     test_no_rebuild_under_a_start);
     g_test_add_func("/agent-lifecycle/machine/a-stopping-daemon-waits",
                     test_a_stopping_daemon_waits_for_the_machine);
+    g_test_add_func("/agent-lifecycle/reap/has-spent",
+                    test_a_reaped_helper_has_spent);
     g_test_add_func("/agent-lifecycle/reap/takes-its-container",
                     test_a_reaped_helper_takes_its_container);
     g_test_add_func("/agent-lifecycle/helper/has-its-own-container-name",

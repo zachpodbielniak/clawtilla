@@ -771,6 +771,7 @@ static const gchar GIT_BLOCK[] =
     "agents/*/sessions/\n"
     "agents/*.discarded/\n"
     "sessions.reset-*/\n"
+    "spent/\n"
     "\n"
     "*.sock\n"
     "daemon.lock\n"
@@ -5377,6 +5378,10 @@ purge_unskip_idle(gpointer data)
     PurgeUnskip *later = data;
 
     clawt_daemon_render_unskip_agent(later->daemon, later->agent_id);
+
+    /* What it spent is somewhere else now. */
+    if (later->daemon->router != NULL)
+        clawt_mailbox_router_note_removed(later->daemon->router);
     return G_SOURCE_REMOVE;
 }
 
@@ -5536,6 +5541,26 @@ purge_matrix_forget(ClawtAgentPurge *purge)
                purge->agent_id);
 }
 
+/*
+ * What it spent, kept before anything of its goes: the workspace may be
+ * the state directory.  Failing that the removal goes on, since it was
+ * asked for, and says what the totals will be short of.
+ */
+static void
+purge_keep_spent(ClawtAgentPurge *purge)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (purge->state_dir == NULL || purge->daemon->state_dir == NULL)
+        return;
+
+    if (!clawt_usage_spent_keep(purge->daemon->state_dir, purge->agent_id,
+                                purge->state_dir, &error))
+        g_warning("%s is removed, and what it spent is not in the totals or "
+                  "under the daily fleet cap any more: %s", purge->agent_id,
+                  error->message);
+}
+
 /* On the store writer.  The mailbox close was queued before this job. */
 static void
 purge_job(gpointer data)
@@ -5547,6 +5572,7 @@ purge_job(gpointer data)
 
     purge->ok = TRUE;
 
+    purge_keep_spent(purge);
     purge_matrix_forget(purge);
 
     /*

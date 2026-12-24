@@ -16,6 +16,7 @@
 #include "core/clawt-daemon-private.h"
 #include "mcp/clawt-mcp-tools-private.h"
 #include "task/clawt-task-manager-private.h"
+#include "usage/clawt-usage-private.h"
 
 /*
  * Whether the operator's Retry can do anything for @incident right now.
@@ -3673,6 +3674,7 @@ task_is_carried(
  */
 typedef struct {
 	GPtrArray  *state_dirs;  /* gchar *, owned */
+	gchar      *daemon_dir;  /* and where those of agents gone are */
 	GHashTable *ids;         /* task id set, owned */
 	GHashTable *spend;       /* task id -> micros, filled by the worker */
 	gchar      *error;       /* the first agent that could not be read */
@@ -3683,6 +3685,7 @@ static void
 seed_read_free(SeedRead *read)
 {
 	g_ptr_array_unref(read->state_dirs);
+	g_free(read->daemon_dir);
 	g_hash_table_unref(read->ids);
 	g_hash_table_unref(read->spend);
 	g_free(read->error);
@@ -3703,6 +3706,7 @@ seed_read_thread(
 	(void)source;
 	(void)cancellable;
 
+	clawt_usage_spent_append(read->daemon_dir, read->state_dirs, 0);
 	if (!clawt_usage_agents_task_spend(read->state_dirs, read->ids,
 	                                   read->spend, &error))
 		read->error = g_strdup(error->message);
@@ -3787,6 +3791,7 @@ seed_task_spend(
 
 	/* Which agents, from the config on this thread: no file is touched. */
 	read->state_dirs = clawt_daemon_agent_state_dirs(self);
+	read->daemon_dir = g_strdup(self->state_dir);
 	read->serial = ++self->spend_seed_serial;
 	self->spend_seed_pending = TRUE;
 	clawt_loop_guard_set_spend_pending(self->guard, read->ids);

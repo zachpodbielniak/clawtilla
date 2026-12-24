@@ -39,6 +39,7 @@
   ephemeral.yaml                  ephemeral agents, never in config.yaml
   teardowns/<id>.yaml             a removal under way or not finished; see Removing an agent
   renames/<old-id>.yaml           a rename under way or not finished; see agents.org, Renaming an agent
+  spent/<id>.<time>/              what an agent that was removed had spent; see spending.org
   sentinel.yaml                   the last sentinel report
   OPERATOR.org  memories/         the operator profile; fleet-scope memories
   bundled-skills/                 skills clawtilla ships, rewritten when they change

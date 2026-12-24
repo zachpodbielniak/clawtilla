@@ -51,6 +51,7 @@ usage_row_by_cost(gconstpointer a, gconstpointer b)
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "core/daemon-matrix-verify.h"
+#include "usage/clawt-usage-private.h"
 
 /*
  * Says that a decision is no longer waiting.
@@ -217,6 +218,8 @@ typedef struct {
     gint64          *day_starts;
     gboolean         by_cost;
     GArray          *rows;      /* UsageRow */
+    ClawtUsageTotals removed;   /* by agents no longer in the fleet, */
+    gint64          *removed_daily;  /* and per day, with @days */
 } SummaryJob;
 
 static void
@@ -228,7 +231,56 @@ summary_job_free(gpointer data)
     g_clear_pointer(&job->request, json_node_unref);
     g_clear_pointer(&job->day_starts, g_free);
     g_clear_pointer(&job->rows, g_array_unref);
+    g_free(job->removed_daily);
     g_free(job);
+}
+
+static void
+add_removed(SummaryJob *job, const ClawtUsageTotals *totals,
+            const gint64 *daily)
+{
+    guint d;
+
+    clawt_usage_totals_add(&job->removed, totals);
+    for (d = 0; d < job->days; d++)
+        job->removed_daily[d] += daily[d];
+}
+
+/* What agents that are gone spent: no rows, but the fleet's money. */
+static void
+summary_job_read_removed(SummaryJob *job)
+{
+    g_autoptr(GPtrArray) present = g_ptr_array_new();
+    g_autoptr(GPtrArray) spent = NULL;
+    g_autofree gint64 *daily = g_new0(gint64, job->days + 1);
+    guint i;
+
+    for (i = 0; i < job->rows->len; i++)
+        g_ptr_array_add(present,
+                        g_array_index(job->rows, UsageRow, i).state_dir);
+
+    /* The days may begin before the period does. */
+    spent = clawt_usage_spent_list(job->daemon->state_dir, present,
+                                   job->days > 0
+                                       ? MIN(job->since, job->day_starts[0])
+                                       : job->since);
+
+    for (i = 0; i < spent->len; i++) {
+        ClawtUsageSpent *one = g_ptr_array_index(spent, i);
+        ClawtUsageTotals totals = { 0, 0, 0, 0 };
+        gint64 last = 0;
+        g_autoptr(GError) error = NULL;
+
+        if (clawt_usage_read_agent_report(one->dir, job->since,
+                                          job->day_starts, job->days,
+                                          &totals, &last,
+                                          job->days > 0 ? daily : NULL,
+                                          &error))
+            add_removed(job, &totals, daily);
+        else
+            g_debug("usage: %s: %s", one->agent_id,
+                    error != NULL ? error->message : "unknown");
+    }
 }
 
 /* Disk only: every agent's report, into its row. */
@@ -253,6 +305,8 @@ summary_job_read(SummaryJob *job)
             g_debug("usage: %s: %s", row->agent_id,
                     read_error != NULL ? read_error->message : "unknown");
     }
+
+    summary_job_read_removed(job);
 
     if (job->by_cost)
         g_array_sort(job->rows, usage_row_by_cost);
@@ -284,8 +338,10 @@ summary_job_reply(SummaryJob *job)
         guint d;
 
         /* removed while its ledgers were being read: no line */
-        if (agent == NULL)
+        if (agent == NULL) {
+            add_removed(job, &row->totals, row->daily);
             continue;
+        }
 
         clawt_usage_totals_add(&fleet, &row->totals);
         idle = clawt_usage_idle_state(row->last_turn_at, job->now,
@@ -342,6 +398,10 @@ summary_job_reply(SummaryJob *job)
 
     json_builder_end_array(builder);
 
+    clawt_usage_totals_add(&fleet, &job->removed);
+    for (i = 0; i < days; i++)
+        fleet_daily[i] += job->removed_daily[i];
+
     if (days > 0) {
         guint d;
 
@@ -378,6 +438,19 @@ summary_job_reply(SummaryJob *job)
     json_builder_add_int_value(builder, fleet.output_tokens);
     json_builder_set_member_name(builder, "cost_micros");
     json_builder_add_int_value(builder, fleet.cost_micros);
+    json_builder_end_object(builder);
+
+    /* the part of it no line above accounts for */
+    json_builder_set_member_name(builder, "removed");
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "turns");
+    json_builder_add_int_value(builder, job->removed.turns);
+    json_builder_set_member_name(builder, "input_tokens");
+    json_builder_add_int_value(builder, job->removed.input_tokens);
+    json_builder_set_member_name(builder, "output_tokens");
+    json_builder_add_int_value(builder, job->removed.output_tokens);
+    json_builder_set_member_name(builder, "cost_micros");
+    json_builder_add_int_value(builder, job->removed.cost_micros);
     json_builder_end_object(builder);
 
     json_builder_set_member_name(builder, "since");
@@ -474,6 +547,7 @@ usage_summary_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
      */
     if (job->days > 0)
         job->day_starts = clawt_usage_day_starts(job->now, job->days);
+    job->removed_daily = g_new0(gint64, job->days + 1);
 
     /*
      * Which agents, and where: from the config, on this thread.  Read
@@ -598,6 +672,26 @@ ledger_job_read(LedgerJob *job)
 
         clawt_usage_ledger_add_tag_rule(ledger, rule->origin,
                                         (const gchar *const *)rule->tags);
+    }
+
+    /* Under the ids they had; a report on one agent is about that one. */
+    if (job->only == NULL) {
+        g_autoptr(GPtrArray) present = g_ptr_array_new();
+        g_autoptr(GPtrArray) spent = NULL;
+
+        for (i = 0; i < job->agents->len; i++)
+            g_ptr_array_add(present, ((LedgerAgent *)g_ptr_array_index(
+                                          job->agents, i))->state_dir);
+        spent = clawt_usage_spent_list(job->daemon->state_dir, present,
+                                       job->since);
+        for (i = 0; i < spent->len; i++) {
+            ClawtUsageSpent *one = g_ptr_array_index(spent, i);
+            LedgerAgent *agent = g_new0(LedgerAgent, 1);
+
+            agent->agent_id = g_steal_pointer(&one->agent_id);
+            agent->state_dir = g_steal_pointer(&one->dir);
+            g_ptr_array_add(job->agents, agent);
+        }
     }
 
     for (i = 0; i < job->agents->len; i++) {

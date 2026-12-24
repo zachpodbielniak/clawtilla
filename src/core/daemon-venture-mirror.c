@@ -17,6 +17,7 @@
 #include "core/clawt-daemon-private.h"
 #include "integration/clawt-connector.h"
 #include "clawt-git-remote.h"
+#include "usage/clawt-usage-private.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -527,6 +528,7 @@ static const ClawtVentureMirrorInbound inbound = {
  */
 typedef struct {
     GPtrArray                  *state_dirs;  /* gchar *, owned */
+    gchar                      *daemon_dir;  /* where those of agents gone are */
     gchar                      *task_id;
     gint64                      micros;
     ClawtVentureMirrorCostReply reply;
@@ -537,6 +539,7 @@ static void
 cost_read_free(CostRead *read)
 {
     g_ptr_array_unref(read->state_dirs);
+    g_free(read->daemon_dir);
     g_free(read->task_id);
     g_free(read);
 }
@@ -557,6 +560,7 @@ cost_read_thread(GTask *task, gpointer source, gpointer data,
     (void)cancellable;
 
     g_hash_table_add(ids, g_strdup(read->task_id));
+    clawt_usage_spent_append(read->daemon_dir, read->state_dirs, 0);
     clawt_usage_agents_task_spend(read->state_dirs, ids, spend, NULL);
     read->micros = (gint64)GPOINTER_TO_SIZE(g_hash_table_lookup(
         spend, read->task_id));
@@ -592,6 +596,7 @@ clawt_daemon_venture_mirror_cost(
     /* Which agents, from the config on this thread: no file is touched. */
     read = g_new0(CostRead, 1);
     read->state_dirs = clawt_daemon_agent_state_dirs(self);
+    read->daemon_dir = g_strdup(self->state_dir);
     read->task_id = g_strdup(task_id);
     read->reply = reply;
     read->reply_data = reply_data;

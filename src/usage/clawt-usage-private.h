@@ -93,6 +93,51 @@ void clawt_usage_land_pending(ClawtUsage *self);
 gboolean clawt_usage_is_primed(ClawtUsage  *self,
                                const gchar *agent_id);
 
+/*
+ * What an agent no longer in the fleet spent, and where it is read from: a
+ * directory laid out as an agent's state directory is (clawt-usage-spent.c).
+ */
+typedef struct {
+    gchar  *agent_id;
+    gchar  *dir;
+    gint64  last;      /* unix seconds of the last thing it paid for */
+} ClawtUsageSpent;
+
+void clawt_usage_spent_free(gpointer data);
+
+/*
+ * clawt_usage_spent_keep:
+ * @daemon_dir: daemon.state_dir
+ * @state_dir: the state directory of @agent_id, about to be removed
+ *
+ * Copies what @agent_id spent to where it outlives @state_dir; done
+ * already, or nothing spent, is success.  Disk: never on the daemon's
+ * context.
+ */
+gboolean clawt_usage_spent_keep(const gchar  *daemon_dir,
+                                const gchar  *agent_id,
+                                const gchar  *state_dir,
+                                GError      **error);
+
+/*
+ * clawt_usage_spent_list:
+ * @present: the state directories of the agents in the fleet, which the
+ *   caller reads itself
+ * @since: unix seconds; those that paid for nothing since are left out
+ *
+ * Every agent that is gone.  Disk: never on the daemon's context.
+ *
+ * Returns: (transfer full): #ClawtUsageSpent
+ */
+GPtrArray *clawt_usage_spent_list(const gchar *daemon_dir,
+                                  GPtrArray   *present,
+                                  gint64       since);
+
+/* The same, each directory added to @state_dirs, which are the present. */
+void clawt_usage_spent_append(const gchar *daemon_dir,
+                              GPtrArray   *state_dirs,
+                              gint64       since);
+
 G_END_DECLS
 
 /*

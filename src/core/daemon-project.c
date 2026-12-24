@@ -23,6 +23,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 /* How long a project's month of spend is trusted before it is re-read. */
 #define PROJECT_SPEND_TTL_SECONDS (60)
@@ -63,7 +64,9 @@ clawt_daemon_project_remember_spend(
  * the configuration is consulted -- no file is touched -- so this is
  * the part of a spend read that belongs on the main thread; turning the
  * directories into database paths (clawt_usage_database_paths() lists
- * each one, reset archives and all) is the worker's.
+ * each one, reset archives and all) is the worker's, and so is finding
+ * those of agents no longer in the fleet (clawt_usage_spent_append()),
+ * without which their part of the total is missing.
  */
 GPtrArray *
 clawt_daemon_agent_state_dirs(ClawtDaemon *self)
@@ -101,6 +104,7 @@ typedef struct {
 	gint64          month;
 	gint64          now;
 	GPtrArray      *state_dirs; /* gchar *, owned */
+	gchar          *daemon_dir; /* and where those of agents gone are */
 	gint64          total;
 	gchar          *error;      /* why the read is not the whole month */
 } SpendRead;
@@ -111,6 +115,7 @@ spend_read_free(SpendRead *read)
 	g_object_unref(read->store);
 	g_free(read->project_id);
 	g_ptr_array_unref(read->state_dirs);
+	g_free(read->daemon_dir);
 	g_free(read->error);
 	g_free(read);
 }
@@ -125,6 +130,7 @@ spend_read_new(ClawtDaemon *self, const gchar *project_id, gint64 now)
 	read->month = clawt_project_month_start(now);
 	read->now = now;
 	read->state_dirs = clawt_daemon_agent_state_dirs(self);
+	read->daemon_dir = g_strdup(self->state_dir);
 
 	return read;
 }
@@ -159,6 +165,11 @@ spend_read_run(SpendRead *read)
 	for (i = 0; tasks != NULL && i < tasks->len; i++)
 		g_hash_table_add(ids, g_strdup(clawt_task_get_id(
 			g_ptr_array_index(tasks, i))));
+
+	/* A turn on a task of this month was not taken before it. */
+	if (error == NULL)
+		clawt_usage_spent_append(read->daemon_dir, read->state_dirs,
+		                         read->month);
 
 	if (error == NULL)
 		clawt_usage_agents_task_spend(read->state_dirs, ids, spend, &error);

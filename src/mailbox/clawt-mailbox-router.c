@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "mailbox/clawt-mailbox-router.h"
 #include "mailbox/clawt-mailbox-private.h"
+#include "usage/clawt-usage-private.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -281,7 +282,14 @@ typedef struct {
 	guint     serial;   /* the newest read asked for */
 	gboolean  known;    /* micros is today's, from a read that landed */
 	gboolean  reading;  /* a read is out; micros may be behind the disk */
+	gboolean  gone;     /* out of the fleet; the next REMOVED figure has it */
 } DaySpend;
+
+/*
+ * The figure for every agent no longer in the fleet, in one, beside those
+ * of the agents: not an id anything can have.
+ */
+#define REMOVED ""
 
 static void
 day_spend_free(gpointer data)
@@ -296,6 +304,8 @@ day_spend_free(gpointer data)
 typedef struct {
 	gchar  *agent_id;
 	gchar  *state_dir;
+	gchar     *daemon_dir;  /* for REMOVED: where to look for them, */
+	GPtrArray *present;     /* and which are not they */
 	guint   serial;
 	gint64  micros;
 	GError *error;
@@ -308,6 +318,8 @@ spend_job_free(gpointer data)
 
 	g_free(job->agent_id);
 	g_free(job->state_dir);
+	g_free(job->daemon_dir);
+	g_clear_pointer(&job->present, g_ptr_array_unref);
 	g_clear_error(&job->error);
 	g_free(job);
 }
@@ -327,6 +339,56 @@ spend_read_free(gpointer data)
 	g_free(read);
 }
 
+/* Every configured agent's state directory, from the config alone. */
+static GPtrArray *
+present_dirs(ClawtConfig *config)
+{
+	GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+	GPtrArray *agents = clawt_config_get_agents(config);
+	guint i;
+
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		gchar *dir = clawt_config_agent_state_dir(config,
+			clawt_agent_config_get_id(g_ptr_array_index(agents, i)));
+
+		if (dir != NULL)
+			g_ptr_array_add(dirs, dir);
+	}
+
+	return dirs;
+}
+
+/*
+ * What the agents that are gone spent since @since.  One that cannot be
+ * read is left out and said: refusing for it, as for an agent in the
+ * fleet, would stop everybody over a file nobody will mend.
+ */
+static gint64
+removed_cost(const gchar *daemon_dir, GPtrArray *present, gint64 since,
+             gint64 credit_micros)
+{
+	g_autoptr(GPtrArray) spent = clawt_usage_spent_list(daemon_dir, present,
+	                                                    since);
+	gint64 total = 0;
+	guint i;
+
+	for (i = 0; i < spent->len; i++) {
+		ClawtUsageSpent *one = g_ptr_array_index(spent, i);
+		g_autoptr(GError) error = NULL;
+		gint64 cost = 0;
+
+		if (!daily_cost_at(one->dir, since, credit_micros, &cost, &error)) {
+			g_message("what %s spent before it was removed is not under "
+			          "the daily cap: %s", one->agent_id,
+			          error != NULL ? error->message : "it cannot be read");
+			continue;
+		}
+		total = (cost > G_MAXINT64 - total) ? G_MAXINT64 : total + cost;
+	}
+
+	return total;
+}
+
 /* On the worker: disk only, nothing of the router's. */
 static void
 spend_read_thread(GTask *task, gpointer source, gpointer data,
@@ -340,6 +402,12 @@ spend_read_thread(GTask *task, gpointer source, gpointer data,
 
 	for (i = 0; i < read->jobs->len; i++) {
 		SpendJob *job = g_ptr_array_index(read->jobs, i);
+
+		if (job->present != NULL) {
+			job->micros = removed_cost(job->daemon_dir, job->present,
+			                           read->since, read->credit_micros);
+			continue;
+		}
 		if (!daily_cost_at(job->state_dir, read->since, read->credit_micros,
 		                   &job->micros, &job->error) && job->error == NULL)
 			job->error = g_error_new_literal(CLAWT_ERROR, CLAWT_ERROR_FAILED,
@@ -347,6 +415,19 @@ spend_read_thread(GTask *task, gpointer source, gpointer data,
 	}
 
 	g_task_return_boolean(task, TRUE);
+}
+
+/* A REMOVED figure has landed: it has those known to be gone before it. */
+static void
+drop_gone(ClawtMailboxRouter *self)
+{
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, self->day_spend);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (((DaySpend *)value)->gone)
+			g_hash_table_iter_remove(&iter);
 }
 
 /* Every agent a daily cap held back, given another go. */
@@ -405,14 +486,32 @@ on_spend_read(GObject *source, GAsyncResult *result, gpointer data)
 
 		spend->known = TRUE;
 		spend->micros = job->micros;
+		if (job->present != NULL)
+			drop_gone(self);
 	}
 
 	release_budget_waiting(self);
 }
 
+/* The figure of @id, marked as being read again. */
+static DaySpend *
+spend_being_read(ClawtMailboxRouter *self, const gchar *id)
+{
+	DaySpend *spend = g_hash_table_lookup(self->day_spend, id);
+
+	if (spend == NULL) {
+		spend = g_new0(DaySpend, 1);
+		g_hash_table_insert(self->day_spend, g_strdup(id), spend);
+	}
+	spend->serial = ++self->spend_serial;
+	spend->reading = TRUE;
+
+	return spend;
+}
+
 /*
- * Reads @agent_id's spend today again (every agent's when %NULL), on a
- * worker.  Its figure counts as unsettled -- a delivery waits for it --
+ * Reads @agent_id's spend today again (every agent's when %NULL, that of
+ * those gone when REMOVED), on a worker.  Its figure counts as unsettled -- a delivery waits for it --
  * until the read lands; a read already out for it is overtaken.
  */
 static void
@@ -444,13 +543,8 @@ spend_refresh(ClawtMailboxRouter *self, const gchar *agent_id)
 		if (agent_id != NULL && g_strcmp0(id, agent_id) != 0)
 			continue;
 
-		spend = g_hash_table_lookup(self->day_spend, id);
-		if (spend == NULL) {
-			spend = g_new0(DaySpend, 1);
-			g_hash_table_insert(self->day_spend, g_strdup(id), spend);
-		}
-		spend->serial = ++self->spend_serial;
-		spend->reading = TRUE;
+		spend = spend_being_read(self, id);
+		spend->gone = FALSE;
 
 		job = g_new0(SpendJob, 1);
 		job->agent_id = g_strdup(id);
@@ -459,9 +553,16 @@ spend_refresh(ClawtMailboxRouter *self, const gchar *agent_id)
 		g_ptr_array_add(read->jobs, job);
 	}
 
-	if (read->jobs->len == 0) {
-		spend_read_free(read);
-		return;
+	/* Nobody of that id in the fleet: it is one of those gone. */
+	if (agent_id == NULL || read->jobs->len == 0) {
+		SpendJob *job = g_new0(SpendJob, 1);
+
+		job->agent_id = g_strdup(REMOVED);
+		job->daemon_dir = clawt_config_get_path_value(config,
+			"daemon.state_dir");
+		job->present = present_dirs(config);
+		job->serial = spend_being_read(self, REMOVED)->serial;
+		g_ptr_array_add(read->jobs, job);
 	}
 
 	/*
@@ -576,6 +677,14 @@ clawt_mailbox_router_note_spend(ClawtMailboxRouter *self,
 		spend->known = FALSE;
 }
 
+void
+clawt_mailbox_router_note_removed(ClawtMailboxRouter *self)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	clawt_mailbox_router_note_spend(self, REMOVED);
+}
+
 gboolean
 clawt_mailbox_router_get_daily_spend(ClawtMailboxRouter *self,
                                      const gchar        *agent_id,
@@ -665,6 +774,17 @@ spend_seed_sync(ClawtMailboxRouter *self, ClawtConfig *config,
 	spend->reading = FALSE;
 	g_clear_error(&spend->error);
 
+	if (strcmp(id, REMOVED) == 0) {
+		g_autofree gchar *daemon_dir = clawt_config_get_path_value(config,
+			"daemon.state_dir");
+		g_autoptr(GPtrArray) present = present_dirs(config);
+
+		spend->known = TRUE;
+		spend->micros = removed_cost(daemon_dir, present, self->spend_day,
+			clawt_config_get_int(config, "orchestration.meshy_credit_micros"));
+		return;
+	}
+
 	if (!daily_cost(config, id, self->spend_day, &cost, &read_error)) {
 		spend->known = FALSE;
 		spend->error = (read_error != NULL) ? read_error
@@ -675,6 +795,51 @@ spend_seed_sync(ClawtMailboxRouter *self, ClawtConfig *config,
 
 	spend->known = TRUE;
 	spend->micros = cost;
+}
+
+/*
+ * What the agents that are gone spent today, for the fleet's cap alone.
+ * One that has only just gone is held at its last figure until a read has
+ * found it among them, so the sum never dips while its files are moved.
+ */
+static DailyVerdict
+gone_cost(ClawtMailboxRouter *self, ClawtConfig *config, gboolean memory,
+          gint64 *cost)
+{
+	DailyVerdict verdict;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gboolean news = FALSE;
+	gint64 just_gone = 0;
+
+	g_hash_table_iter_init(&iter, self->day_spend);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		DaySpend *spend = value;
+
+		if (strcmp(key, REMOVED) == 0 ||
+		    clawt_config_get_agent(config, key) != NULL)
+			continue;
+		if (!memory) {
+			g_hash_table_iter_remove(&iter);
+			continue;
+		}
+
+		news = news || !spend->gone;
+		spend->gone = TRUE;
+		if (spend->known)
+			just_gone = (spend->micros > G_MAXINT64 - just_gone)
+				? G_MAXINT64 : just_gone + spend->micros;
+	}
+
+	if (!memory)
+		spend_seed_sync(self, config, REMOVED);
+	else if (news)
+		spend_refresh(self, REMOVED);
+
+	verdict = remembered_cost(self, REMOVED, cost, NULL);
+	*cost = (just_gone > G_MAXINT64 - *cost) ? G_MAXINT64 : *cost + just_gone;
+	return verdict;
 }
 
 /*
@@ -755,6 +920,14 @@ daily_verdict(ClawtMailboxRouter *self, const gchar *agent_id, gint64 now,
 		fleet_cost = cost > G_MAXINT64 - fleet_cost ? G_MAXINT64 : fleet_cost + cost;
 		if (g_strcmp0(id, agent_id) == 0)
 			agent_cost = cost;
+	}
+
+	if (fleet_cap > 0) {
+		gint64 cost = 0;
+
+		if (gone_cost(self, config, memory, &cost) == DAILY_UNKNOWN)
+			unknown = TRUE;
+		fleet_cost = cost > G_MAXINT64 - fleet_cost ? G_MAXINT64 : fleet_cost + cost;
 	}
 
 	/*

@@ -1964,7 +1964,9 @@ Between fleets, on this same port: ~fed.hello~, ~fed.envelope~,
 object per agent with ~id~, ~name~, ~turns~, ~input_tokens~,
 ~output_tokens~ and ~cost_micros~; plus a ~total~ of the same shape,
 the ~since~ it was answered for, and ~task_budget_usd~ so a client can
-show the cap beside the spend.
+show the cap beside the spend.  ~removed~, of the same shape as ~total~,
+is the part of the total spent by agents no longer in the fleet, which
+no line of ~agents~ has (VENTURE #1023); ~days~ has it too.
 
 Since 0.86.0 (VENTURE #311) ~usage.summary~ and ~usage.ledger~ are
 answered later, from a worker: the handler defers the reply
