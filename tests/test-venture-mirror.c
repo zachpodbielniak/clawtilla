@@ -64,6 +64,7 @@ typedef struct {
     gint64          create_org;         /* organization_id in a created ticket */
     gchar          *intake_url;         /* the url intake was handed */
     gchar          *intake_task;        /* and the task it made */
+    gboolean        inferred;           /* the task's result was inferred */
     gboolean        name_intake;        /* intake names its task "#N title" */
 
     /*
@@ -1143,6 +1144,54 @@ test_notes_become_comments(Fixture *fixture, gconstpointer data)
 }
 
 /*
+ * A progress note whose first send fails is sent later.  The ten-minute
+ * gap used to start with the attempt, so the retry met its own mark and
+ * dropped the note.
+ */
+static void
+test_a_progress_note_survives_a_failed_send(Fixture *fixture,
+                                            gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autoptr(GPtrArray) waiting = NULL;
+    const gchar *id = clawt_task_get_id(task);
+    gint64 note;
+    guint i;
+
+    (void)data;
+    drain(fixture);
+
+    note = clawt_task_store_add_note(fixture->store, id, "scout", "progress",
+                                     "looking", NULL);
+    fixture->unavailable = 1;
+    drain(fixture);
+    g_assert_cmpint(clawt_task_store_venture_comment(fixture->store, note),
+                    ==, 0);
+
+    /* its backoff has passed */
+    waiting = clawt_task_store_outbox_due(
+        fixture->store, g_get_real_time() / G_USEC_PER_SEC + 3600, 10, NULL);
+    g_assert_cmpuint(waiting->len, >, 0);
+    for (i = 0; i < waiting->len; i++) {
+        ClawtVentureOutboxRow *row = g_ptr_array_index(waiting, i);
+
+        clawt_task_store_outbox_retry(fixture->store, row->id, row->attempts,
+                                      0, "due");
+    }
+    drain(fixture);
+    g_assert_cmpint(clawt_task_store_venture_comment(fixture->store, note),
+                    >, 0);
+
+    /* and once it is there the gap holds */
+    note = clawt_task_store_add_note(fixture->store, id, "scout", "progress",
+                                     "still looking", NULL);
+    drain(fixture);
+    g_assert_cmpint(clawt_task_store_venture_comment(fixture->store, note),
+                    ==, 0);
+}
+
+/*
  * VENTURE down: the row waits, with the error, and is not due again
  * until its backoff passes.
  */
@@ -1645,6 +1694,131 @@ test_comments_come_back(Fixture *fixture, gconstpointer data)
         "/api/v1/ticket_comment?ticket_id__in=1&id__gt=5"));
 }
 
+/* How often a comment saying @text reached anybody. */
+static guint
+count_comments(Fixture *fixture, const gchar *text)
+{
+    guint i;
+    guint n = 0;
+
+    for (i = 0; i < fixture->inbound->len; i++) {
+        const gchar *line = g_ptr_array_index(fixture->inbound, i);
+
+        if (g_str_has_prefix(line, "comment ") && g_str_has_suffix(line, text))
+            n++;
+    }
+
+    return n;
+}
+
+/*
+ * A comment is said once, whichever accounts read it and whenever: one
+ * whose reads failed for a pass comes to it later, with a cursor of its
+ * own that says it is new.  And one the later account alone still has to
+ * read is not lost for it.
+ */
+static void
+test_a_comment_is_said_once(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    static const gchar *late[] = {
+        "http://v.test|lead|comments", "http://v.test|scout|comments", NULL
+    };
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    drain(fixture);
+    poll(fixture);
+
+    fixture->comments = g_strdup(
+        "[{\"id\":7,\"ticket_id\":1,\"author\":\"alice\",\"body\":\"why?\"}]");
+    poll(fixture);
+    g_assert_cmpuint(count_comments(fixture, "why?"), ==, 1);
+
+    /* an account that is behind, whichever it is, reads it again */
+    for (i = 0; late[i] != NULL; i++) {
+        clawt_task_store_put_venture_cursor(fixture->store, late[i], "5");
+        poll(fixture);
+        g_assert_cmpuint(count_comments(fixture, "why?"), ==, 1);
+    }
+
+    g_free(fixture->comments);
+    fixture->comments = g_strdup(
+        "[{\"id\":6,\"ticket_id\":1,\"author\":\"alice\",\"body\":\"missed\"},"
+        " {\"id\":7,\"ticket_id\":1,\"author\":\"alice\",\"body\":\"why?\"}]");
+    poll(fixture);
+    g_assert_cmpuint(count_comments(fixture, "missed"), ==, 1);
+    g_assert_cmpuint(count_comments(fixture, "why?"), ==, 1);
+}
+
+#define TWO_ORGANIZATIONS \
+    "[{\"organization_id\":1,\"organization\":\"Anyware\",\"role\":\"editor\"}," \
+    " {\"organization_id\":2,\"organization\":\"Personal\",\"role\":\"editor\"}]"
+
+/* The time the last comment baseline sent with @token counts from. */
+static const gchar *
+baseline_of(Fixture *fixture, const gchar *token, gboolean second)
+{
+    const gchar *head = "/api/v1/ticket_comment?created_at__lt=";
+    const gchar *found = NULL;
+    guint i;
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (g_str_has_prefix(sent->url, head) &&
+            g_strcmp0(sent->token, token) == 0 &&
+            (strstr(sent->url, "organization_id=2") != NULL) == second)
+            found = sent->url + strlen(head);
+    }
+
+    return found;
+}
+
+/*
+ * An account added while the daemon runs, and an organization an account
+ * comes to reach, start from when they came: counted from the mirror's
+ * own start, every comment made since was delivered again.
+ */
+static void
+test_a_later_account_starts_from_when_it_came(Fixture *fixture,
+                                              gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autofree gchar *first = NULL;
+
+    (void)data;
+    fixture->memberships = g_strdup("[{\"organization_id\":1}]");
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    drain(fixture);
+    poll(fixture);
+    first = g_strndup(baseline_of(fixture, "t-lead", FALSE), 24);
+
+    g_usleep(1100 * G_TIME_SPAN_MILLISECOND);
+
+    /* a new account; and lead's rotated token reaches a second one */
+    clawt_venture_mirror_set_account(fixture->mirror, "helper",
+                                     "books-helper", "http://v.test",
+                                     "t-helper");
+    g_free(fixture->memberships);
+    fixture->memberships = g_strdup(TWO_ORGANIZATIONS);
+    clawt_venture_mirror_set_account(fixture->mirror, "lead", "books-lead",
+                                     "http://v.test", "t-lead-2");
+    poll(fixture);
+
+    g_assert_nonnull(baseline_of(fixture, "t-helper", FALSE));
+    g_assert_cmpint(strncmp(baseline_of(fixture, "t-helper", FALSE), first,
+                            24), >, 0);
+    g_assert_nonnull(baseline_of(fixture, "t-lead-2", TRUE));
+    g_assert_cmpint(strncmp(baseline_of(fixture, "t-lead-2", TRUE), first,
+                            24), >, 0);
+}
+
 /*
  * A todo ticket assigned to an agent's VENTURE user, from no other
  * system, becomes a task once; the outbox then writes its reference.
@@ -1765,6 +1939,7 @@ intakes_of_ticket_put_back(Fixture        *fixture,
     task = clawt_task_store_get(fixture->store, fixture->intake_task);
     g_assert_nonnull(task);
     clawt_task_set_state(task, state);
+    clawt_task_set_result_inferred(task, fixture->inferred);
     g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
     drain(fixture);
 
@@ -1791,6 +1966,21 @@ test_intake_retakes_ticket_put_back_after_its_task_completed(
     Fixture *fixture, gconstpointer data)
 {
     (void)data;
+    g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
+                         fixture, CLAWT_TASK_COMPLETED), ==, 2);
+}
+
+/*
+ * An inferred result nobody reviewed is written `review`, and that is its
+ * ending: a ticket put back to todo after it is work again.  Compared
+ * with `done`, the ending never counted as written.
+ */
+static void
+test_intake_retakes_ticket_after_an_inferred_result(Fixture *fixture,
+                                                    gconstpointer data)
+{
+    (void)data;
+    fixture->inferred = TRUE;
     g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
                          fixture, CLAWT_TASK_COMPLETED), ==, 2);
 }
@@ -2701,9 +2891,6 @@ test_old_intake_ref_is_recognised(Fixture *fixture, gconstpointer data)
  * default organization only, so whoami's memberships are what the
  * reverse poll and adoption have to name.  The fake answers the same way.
  */
-#define TWO_ORGANIZATIONS \
-    "[{\"organization_id\":1,\"organization\":\"Anyware\",\"role\":\"editor\"}," \
-    " {\"organization_id\":2,\"organization\":\"Personal\",\"role\":\"editor\"}]"
 
 /* A todo ticket in each organization the account is in becomes a task. */
 static void
@@ -4036,6 +4223,8 @@ main(int argc, char *argv[])
     ADD("conflict-adopts-the-ticket", test_conflict_adopts_the_ticket);
     ADD("stale-version-is-reread", test_stale_version_is_reread);
     ADD("notes-become-comments", test_notes_become_comments);
+    ADD("a-progress-note-survives-a-failed-send",
+        test_a_progress_note_survives_a_failed_send);
     ADD("unavailable-backs-off", test_unavailable_backs_off);
     ADD("health-changes-once-each-way", test_health_changes_once_each_way);
     ADD("first-answer-after-start-is-up", test_first_answer_after_start_is_up);
@@ -4049,6 +4238,9 @@ main(int argc, char *argv[])
         test_cancel_in_venture_reaches_a_stalled_task);
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
     ADD("comments-come-back", test_comments_come_back);
+    ADD("a-comment-is-said-once", test_a_comment_is_said_once);
+    ADD("a-later-account-starts-from-when-it-came",
+        test_a_later_account_starts_from_when_it_came);
     ADD("named-ticket-is-taken-over", test_named_ticket_is_taken_over);
     ADD("named-ticket-of-another-files-nothing",
         test_named_ticket_of_another_files_nothing);
@@ -4056,6 +4248,8 @@ main(int argc, char *argv[])
         test_named_ticket_of_a_cancelled_task_is_left);
     ADD("inferred-completion-leaves-ticket-in-review",
         test_inferred_completion_leaves_ticket_in_review);
+    ADD("intake-retakes-ticket-after-an-inferred-result",
+        test_intake_retakes_ticket_after_an_inferred_result);
     ADD("intake-once-then-referenced", test_intake_once_then_referenced);
     ADD("intake-retakes-ticket-put-back-after-its-task-completed",
         test_intake_retakes_ticket_put_back_after_its_task_completed);

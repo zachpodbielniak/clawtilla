@@ -426,7 +426,12 @@ clawt_daemon_venture_mirror_intake(ClawtDaemon *self, const gchar *agent_id,
     } else if (!clawt_daemon_deliver_operator_task(self, task, &error)) {
         g_message("venture mirror: ticket #%" G_GINT64_FORMAT " could not be "
                   "handed to %s: %s", ticket, agent_id, error->message);
-        return NULL;
+        /*
+         * The task says why and is linked, as above: left unlinked, the
+         * ticket read as new work on every pass, and each made another
+         * failed task and incident until the hour's intake was spent.
+         */
+        return g_strdup(clawt_task_get_id(task));
     }
 
     g_message("venture mirror: ticket #%" G_GINT64_FORMAT " became task %s "
