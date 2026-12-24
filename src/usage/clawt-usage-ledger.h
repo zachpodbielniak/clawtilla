@@ -240,12 +240,15 @@ gboolean clawt_usage_turn_is_priced(gint64 cost_micros, gint64 input_tokens,
  * clawt_usage_ledger_path:
  * @state_dir: an agent's state directory
  *
- * The file clawtilla keeps each turn's origin in, beside libreclaw's
- * database inside `sessions/`.  Beside it on purpose: `/reset` moves that
- * directory aside and the next database numbers its rows from 1 again,
- * so tags keyed on the old row ids must go with the rows they describe.
+ * The file clawtilla keeps each turn's origin in: in the agent's store,
+ * named for the directory libreclaw's database is in
+ * (clawt_agent_store_ledger_path()).  Named for it on purpose: `/reset`
+ * moves that directory aside and the next database numbers its rows from
+ * 1 again, so tags keyed on the old row ids must go with the rows they
+ * describe.
  *
- * Returns: (transfer full): `<state_dir>/sessions/clawtilla-ledger.db`
+ * Returns: (transfer full): `<X>/stores/<id>/ledger/sessions.db` for
+ *   `<X>/agents/<id>`
  */
 gchar *clawt_usage_ledger_path(const gchar *state_dir);
 
@@ -253,7 +256,7 @@ gchar *clawt_usage_ledger_path(const gchar *state_dir);
  * clawt_usage_ledger_path_beside:
  * @db_path: an agent's libreclaw database, from clawt_usage_database_path()
  *
- * Returns: (transfer full): the ledger file in the same directory
+ * Returns: (transfer full): the ledger that goes with that database
  */
 gchar *clawt_usage_ledger_path_beside(const gchar *db_path);
 

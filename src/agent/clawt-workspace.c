@@ -2528,14 +2528,16 @@ describe_connector_directory(GString                 *out,
  * channel, where nothing in a session reveals that the person on the
  * other end is in a room with four other people.
  */
-/* Where an agent's VENTURE username is kept: its state directory. */
+/* Where an agent's VENTURE username is kept: with what only we write. */
 static gchar *
 venture_user_path(ClawtConfig *config, const gchar *agent_id)
 {
     g_autofree gchar *dir = clawt_config_agent_state_dir(config, agent_id);
+    g_autofree gchar *store = NULL;
 
-    return (dir != NULL) ? g_build_filename(dir, "venture-user", NULL)
-                         : NULL;
+    store = (dir != NULL) ? clawt_agent_store_dir_beside(dir) : NULL;
+    return (store != NULL) ? g_build_filename(store, "venture-user", NULL)
+                           : NULL;
 }
 
 gchar *
@@ -2583,7 +2585,8 @@ clawt_workspace_set_venture_user(ClawtConfig  *config,
 
     path = venture_user_path(config, agent_id);
     dir = g_path_get_dirname(path);
-    if (!clawt_ensure_dir(dir, 0700, error))
+    if (!clawt_agent_store_ready(path, error) ||
+        !clawt_ensure_dir(dir, 0700, error))
         return FALSE;
 
     line = g_strconcat(username, "\n", NULL);

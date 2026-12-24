@@ -1062,7 +1062,8 @@ agent's files and not its prompt.  Restarting is not enough.
 under the state root and the workspace root that look like an agent and
 are not in the configuration, each with ~id~, ~path~, ~kind~ (~state~ or
 ~workspace~), ~holds~ (which of ~mailbox.db~, ~memory.db~,
-~config.yaml~, ~SOUL.org~, ~IDENTITY.org~ and ~AGENTS.md~ are in there)
+~config.yaml~, ~SOUL.org~, ~IDENTITY.org~ and ~AGENTS.md~ are in there;
+for a state directory the first two are the ones in its ~stores/<id>~)
 and ~modified~.  They accumulate: an agent removed from the config keeps
 its state, a design that was never committed leaves a workspace, and a
 config restored from a backup leaves everything it did not mention.

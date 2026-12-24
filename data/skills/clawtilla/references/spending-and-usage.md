@@ -8,7 +8,7 @@ Source docs: docs/spending.org, docs/spend-trace.org (the phrase rules used when
 - Cost is the provider's own per-turn figure (`total_cost_usd` from Claude Code, claude-tmux, Grok build), stored as integer micro-dollars. Only a value >= 0 is believed.
 - `-1` = unknown, never free. A turn that moved tokens and recorded `0` (libreclaw had no price table) is *unpriced*: counted in TURNS and UNPRICED, kept out of every cost sum, shown as `unpriced` (empty cell in CSV).
 - IN counts only NEW input tokens; cached context is billed but not reported as tokens. Trust the cost column, not the token columns.
-- Origin tags live beside it in `sessions/clawtilla-ledger.db` (`turn_origin`). `/reset` in the main room (`clawtilla agent reset`) moves `sessions/` aside as `sessions.reset-<timestamp>`, so per-agent history appears to reset (rows still on disk). `session.reset` (`clawtilla session reset`) drops one named libreclaw conversation and does not move that directory.
+- Origin tags live in `<state_dir>/stores/<id>/ledger/sessions.db` (`turn_origin`). `/reset` in the main room (`clawtilla agent reset`) moves `sessions/` aside as `sessions.reset-<timestamp>`, so per-agent history appears to reset (rows still on disk). `session.reset` (`clawtilla session reset`) drops one named libreclaw conversation and does not move that directory.
 - A never-run agent costs nothing and no database is created to say so.
 
 ## `clawtilla cost`
@@ -115,4 +115,4 @@ Never re-derive these in a client: `clawt_usage_window_level()` / `clawt_allowan
 
 ## Paid media (Meshy, PixelLab)
 
-Media calls are not turns but are spend: recorded per agent in `<state_dir>/media-spend.ndjson`, **counted by the daily caps**, and shown under every Spending table as "Paid media: $X over N calls, on top of the total". Meshy prices in credits: set `orchestration.meshy_credit_micros` (micro-dollars per credit) for them to count in dollars and caps; until then they are listed as unpriced credits. See [media-generation.md](media-generation.md).
+Media calls are not turns but are spend: recorded per agent in `<state_dir>/stores/<id>/media-spend.ndjson`, **counted by the daily caps**, and shown under every Spending table as "Paid media: $X over N calls, on top of the total". Meshy prices in credits: set `orchestration.meshy_credit_micros` (micro-dollars per credit) for them to count in dollars and caps; until then they are listed as unpriced credits. See [media-generation.md](media-generation.md).

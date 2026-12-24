@@ -305,7 +305,8 @@ clawt_media_provenance(
  * what it cost in micro-dollars when the service said, and in credits
  * when it priced it that way.
  *
- * Returns: (transfer full): `<state_dir>/media-spend.ndjson`
+ * Returns: (transfer full): `media-spend.ndjson` in the agent's store
+ *   (clawt_agent_store_dir_beside())
  */
 gchar *
 clawt_media_spend_path(

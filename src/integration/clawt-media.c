@@ -572,9 +572,12 @@ gchar *
 clawt_media_spend_path(
 	const gchar *state_dir
 ){
+	g_autofree gchar *store = NULL;
+
 	g_return_val_if_fail(state_dir != NULL, NULL);
 
-	return g_build_filename(state_dir, "media-spend.ndjson", NULL);
+	store = clawt_agent_store_dir_beside(state_dir);
+	return g_build_filename(store, "media-spend.ndjson", NULL);
 }
 
 gboolean
@@ -612,6 +615,9 @@ clawt_media_spend_record(
 	json_builder_end_object(builder);
 	root = json_builder_get_root(builder);
 	line = json_to_string(root, FALSE);
+
+	if (!clawt_agent_store_ready(path, error))
+		return FALSE;
 
 	dir = g_path_get_dirname(path);
 	if (g_mkdir_with_parents(dir, 0700) != 0) {

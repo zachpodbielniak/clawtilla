@@ -541,7 +541,7 @@ budget above.
 
 ** One database per agent
 
-~<state_dir>/agents/<id>/memory.db~, beside that agent's mailbox. Not
+~<state_dir>/stores/<id>/memory.db~, beside that agent's mailbox. Not
 one table with an agent column.
 
 That is the isolation, and it is deliberate: a query that forgets to
@@ -612,7 +612,7 @@ Each scope is a separate database:
 
 | Scope | File |
 |-------+------|
-| ~agent~ | ~<state_dir>/agents/<id>/memory.db~ |
+| ~agent~ | ~<state_dir>/stores/<id>/memory.db~ |
 | ~team~  | ~<state_dir>/memories/team-<id>.db~ |
 | ~fleet~ | ~<state_dir>/memories/fleet.db~ |
 
@@ -1782,8 +1782,9 @@ Opt-in and not undoable.  It removes three things, which are three
 because they are configured apart and can be anywhere:
 
 - the *workspace* -- persona, skills, ~.mcp.json~, anything else in there
-- ~<state_dir>/agents/<id>~ -- the mailbox, ~memory.db~, the link token,
-  the rendered ~config.yaml~, the sessions and the usage history
+- ~<state_dir>/agents/<id>~ -- the link token, the rendered
+  ~config.yaml~ and the sessions -- and ~<state_dir>/stores/<id>~ beside
+  it: the mailbox, ~memory.db~ and what its turns were for
 - its *conversations* -- every direct room it is either side of, its named
   sessions and inboxes, and what it said with other fleets' agents -- from
   the transcripts on disk, from the running daemon, from its list of named

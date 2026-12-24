@@ -325,7 +325,8 @@ store_open(ClawtMemoryStore *self, GError **error)
     g_autofree gchar *dir = g_path_get_dirname(self->path);
     gchar *message = NULL;
 
-    if (!clawt_ensure_dir(dir, 0700, error))
+    if (!clawt_agent_store_ready(self->path, error) ||
+        !clawt_ensure_dir(dir, 0700, error))
         return FALSE;
 
     if (sqlite3_open(self->path, &self->db) != SQLITE_OK) {
@@ -392,6 +393,10 @@ store_ready(ClawtMemoryStore *self, gboolean write, gboolean *absent,
 
     if (self->db != NULL)
         return TRUE;
+
+    /* What an older clawtilla kept elsewhere is there once it is moved. */
+    if (!clawt_agent_store_ready(self->path, error))
+        return FALSE;
 
     if (!write && !g_file_test(self->path, G_FILE_TEST_EXISTS)) {
         if (absent != NULL)

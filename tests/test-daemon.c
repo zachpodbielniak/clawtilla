@@ -6339,6 +6339,7 @@ test_a_start_that_loses_to_removal_is_refused(void)
     g_autoptr(JsonNode) removed = NULL;
     g_autofree gchar *workspace = NULL;
     g_autofree gchar *state = NULL;
+    g_autofree gchar *store = NULL;
     StartRace race = { 0 };
     guint handler;
     gint spins;
@@ -6353,6 +6354,9 @@ test_a_start_that_loses_to_removal_is_refused(void)
     workspace = g_build_filename(fixture.dir, "agents", "racer", NULL);
     state = g_build_filename(fixture.dir, "state", "agents", "racer", NULL);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
+    store = g_build_filename(fixture.dir, "state", "stores", "racer", NULL);
+    clawt_store_writer_flush();
+    g_assert_true(g_file_test(store, G_FILE_TEST_IS_DIR));
 
     handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_INFO,
                                 note_start_refusal, &race);
@@ -6386,6 +6390,7 @@ test_a_start_that_loses_to_removal_is_refused(void)
     g_assert_true(race.info);
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
     g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(store, G_FILE_TEST_EXISTS));
     g_assert_null(clawt_agent_manager_get(fixture.daemon->agents, "racer"));
 
     g_free(race.error);
@@ -11233,33 +11238,13 @@ test_the_loop_runs_while_an_exec_is_outstanding(void)
 
 /*
  * VENTURE #416: agent.file_read and agent.show read the agent's persona
- * files on the daemon's context.  Both read on a pool thread now.  The
- * file is a FIFO, so a read blocks until something writes the other end:
- * over the real socket, a 50 ms tick keeps firing while each request is
- * blocked, and the answers carry what was fed.  A backstop thread feeds
- * the FIFO after three seconds, so a synchronous read fails the tick
- * count rather than hanging the suite.
+ * files on the daemon's context.  Both read on a pool thread now.  With
+ * each read held for 1.5 s, over the real socket, a 50 ms tick keeps
+ * firing and the answers carry what is in the file.
+ *
+ * And a file nobody would ever finish reading is refused, not waited for
+ * (VENTURE #1022).
  */
-typedef struct {
-    gchar   *path;
-    gchar   *text;
-    guint    after_ms;
-} FifoFeed;
-
-static gpointer
-feed_fifo_later(gpointer data)
-{
-    FifoFeed *feed = data;
-    gint fd;
-
-    g_usleep((gulong)feed->after_ms * 1000);
-    fd = open(feed->path, O_WRONLY);
-    if (fd >= 0) {
-        (void)write(fd, feed->text, strlen(feed->text));
-        close(fd);
-    }
-    return NULL;
-}
 
 /* One request over @connection; the reply line, the loop iterated. */
 static gchar *
@@ -11323,8 +11308,7 @@ test_persona_reads_keep_the_loop(void)
     g_autofree gchar *soul = NULL;
     g_autofree gchar *read_reply = NULL;
     g_autofree gchar *show_reply = NULL;
-    FifoFeed feed = { NULL, NULL, 3000 };
-    GThread *feeder;
+    g_autofree gchar *pipe_reply = NULL;
     GSource *ticker;
     guint ticks = 0;
 
@@ -11342,11 +11326,10 @@ test_persona_reads_keep_the_loop(void)
 
         g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
     }
-    /* let the start's render land first, or it would trip over the FIFO */
     while (g_main_context_iteration(fixture.context, FALSE))
         ;
-    g_unlink(soul);
-    g_assert_cmpint(mkfifo(soul, 0600), ==, 0);
+    g_assert_true(g_file_set_contents(soul, "#+title: SOUL\nRead slowly.\n",
+                                      -1, NULL));
 
     socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
     raw = g_socket_client_new();
@@ -11359,24 +11342,27 @@ test_persona_reads_keep_the_loop(void)
     g_source_set_callback(ticker, note_a_tick, &ticks, NULL);
     g_source_attach(ticker, fixture.context);
 
-    feed.path = soul;
-    feed.text = (gchar *)"#+title: SOUL\nFed through a pipe.\n";
-    feeder = g_thread_new("fifo-feed", feed_fifo_later, &feed);
+    clawt_daemon_persona_set_read_delay(1500);
     read_reply = socket_ask(&fixture, connection, "agent.file_read",
                             "{\"agent\":\"worker\",\"name\":\"PIPE.org\"}",
                             &ticks);
-    g_thread_join(feeder);
-    if (strstr(read_reply, "Fed through a pipe.") == NULL)
+    if (strstr(read_reply, "Read slowly.") == NULL)
         g_printerr("reply: %s\n", read_reply);
-    g_assert_nonnull(strstr(read_reply, "Fed through a pipe."));
+    g_assert_nonnull(strstr(read_reply, "Read slowly."));
 
-    feeder = g_thread_new("fifo-feed", feed_fifo_later, &feed);
     show_reply = socket_ask(&fixture, connection, "agent.show",
                             "{\"agent\":\"worker\"}", &ticks);
-    g_thread_join(feeder);
     g_assert_nonnull(strstr(show_reply, "\"identity\""));
-    /* measured from what was fed: 36 bytes plus libreclaw's header */
     g_assert_nonnull(strstr(show_reply, "\"name\":\"PIPE.org\""));
+
+    clawt_daemon_persona_set_read_delay(0);
+    g_unlink(soul);
+    g_assert_cmpint(mkfifo(soul, 0600), ==, 0);
+    pipe_reply = socket_ask(&fixture, connection, "agent.file_read",
+                            "{\"agent\":\"worker\",\"name\":\"PIPE.org\"}",
+                            &ticks);
+    g_assert_nonnull(strstr(pipe_reply, "PIPE.org"));
+    g_assert_nonnull(strstr(pipe_reply, "not a regular file"));
 
     g_source_destroy(ticker);
     g_source_unref(ticker);
@@ -21547,8 +21533,8 @@ test_reset_writes_the_queued_tags_where_they_belong(void)
 	clawt_usage_ledger_set_write_delay(0);
 
 	/* the tag is in the ledger it was queued for, now set aside */
-	base = g_path_get_basename(ledger_path);
-	moved_ledger = g_build_filename(moved, base, NULL);
+	base = g_build_filename(moved, "libreclaw.db", NULL);
+	moved_ledger = clawt_usage_ledger_path_beside(base);
 	g_assert_true(g_file_test(moved_ledger, G_FILE_TEST_EXISTS));
 	g_assert_cmpint(count_ledger_tags(moved_ledger), ==, 1);
 	/* and not in the fresh one, where row 1 is somebody else's turn */

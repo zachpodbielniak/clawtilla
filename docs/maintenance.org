@@ -54,10 +54,14 @@
     .mcp.json                     yours, except `clawtilla` and `clawtilla-*`
     config.yaml                   GENERATED; rendered on every start (written when it changed)
     token                         GENERATED once; 0600
-    mailbox.db                    the durable queue
-    memory.db                     the searchable memory store
     credentials/                  GENERATED from secret references; 0600
     sessions/libreclaw.db         libreclaw's own database
+  stores/<id>/                    what only the daemon writes for an agent (0.105.0); 0700
+    mailbox.db                    the durable queue
+    memory.db                     the searchable memory store
+    ledger/sessions.db            what each turn in sessions/ was for
+    media-spend.ndjson            what its paid media calls cost
+    venture-user                  who it is in VENTURE
   secrets/                        (secrets.dir) 0700
     connectors/<name>/token.json  a connected account's credential; 0600
     connector-auth/<name>.json    the client registration a sign-in reuses
@@ -83,6 +87,26 @@ it: libreclaw builds that filename from ~session.persist_dir~ and ignores
 never existed on any machine.  And a VM's disk is not under the state
 directory at all -- it is in ~$XDG_DATA_HOME~, which is why a backup of
 ~~/.clawtilla~ contains no guests.
+
+*** An agent's store is not in the directory it can write
+:PROPERTIES:
+:CUSTOM_ID: agent-stores
+:END:
+
+A box binds ~agents/<id>~ writable, because libreclaw keeps its sessions there.  Until 0.105.0 the mailbox, the memory store, the usage ledgers, the media spend and the VENTURE name were in there too, so an agent could put anything in their place.  They are in ~stores/<id>~ now, which no box holds (VENTURE #1021, #1022).
+
+*The move.*  It happens once for each agent, the first time a newer daemon opens its mailbox, and needs nothing from you:
+
+- the files are copied into ~stores/<id>.incoming~, with the ~-wal~ of a database that was not closed, and that directory is renamed to ~stores/<id>~ when all of it is on disk; only then are the old ones removed.  A daemon that dies on the way starts the copy again, or finishes the removal, at its next start;
+- the daemon says how many files it moved, in its log;
+- from then on the old place is not read.  One of those files turning up there again is a warning that names it: the agent wrote it, or an older clawtilla ran since;
+- databases put aside as damaged (~mailbox.db.corrupt-<time>~) stay where they are.
+
+*When it refuses.*  A file there that is a link, that has a second hard link, or that is not a plain file is not taken, and none of that agent's files is: the agent is a shadow, and its reason names the file.  Put a plain copy in its place (~cp --remove-destination "$(realpath FILE)" FILE~ for a link you made yourself), or move it away if you did not, and restart ~clawtillad~.
+
+*Going back* to a release before 0.105.0 is not a move back: it would start every agent with an empty mailbox and memory in the old place.  Stop the daemon and move ~stores/<id>/mailbox.db~ and ~memory.db~ into ~agents/<id>/~ by hand first, or restore the backup made before the upgrade.
+
+*By hand.*  Deleting ~agents/<id>~ alone no longer makes an agent forget: ~agent rm --purge~ removes both directories, and ~agent forget~ puts both aside.
 
 *** The event log is the record; the transcript is a projection
 
@@ -207,8 +231,8 @@ Worth keeping:
 - ~config.yaml~ -- the only irreplaceable file
 - the workspaces -- ~SOUL.org~ and its siblings are who each agent *is*,
   and are as irreplaceable as the config
-- ~agents/*/mailbox.db~ -- undelivered messages
-- ~agents/*/memory.db~ -- what each agent has remembered
+- ~stores/*/mailbox.db~ -- undelivered messages
+- ~stores/*/memory.db~ -- what each agent has remembered
 - ~tasks.db~ -- every task and what happened to it, and the problem
   reports about them; kept across restarts for
   ~orchestration.task_retention_days~.  With the VENTURE mirror on

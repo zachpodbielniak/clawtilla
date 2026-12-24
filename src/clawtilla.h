@@ -303,5 +303,6 @@
 #include "office/clawt-office-board.h"
 #include "agent/clawt-agent-confine.h"
 #include "agent/clawt-agent-login.h"
+#include "agent/clawt-agent-store.h"
 
 #undef CLAWT_INSIDE

@@ -4401,6 +4401,13 @@ void clawt_daemon_avatar_prime(ClawtDaemon *self);
 void clawt_daemon_avatar_set_probe_delay(guint milliseconds);
 
 /*
+ * A test hook: how long each read of an agent's profile files
+ * (agent.file_read, agent.show) sleeps first on its pool thread -- a slow
+ * disk.  0 for none.
+ */
+void clawt_daemon_persona_set_read_delay(guint milliseconds);
+
+/*
  * A test hook: how long a rehearsal copy's clone (cp, VACUUM INTO, the
  * login) sleeps first, on whichever thread does it -- a slow disk, so a
  * test can show the daemon's context keeps running while a copy is made

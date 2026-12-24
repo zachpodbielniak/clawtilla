@@ -299,18 +299,13 @@ clawt_usage_turn_is_priced(
 
 /* ── The ledger file ─────────────────────────────────────────────── */
 
-#define LEDGER_FILE "clawtilla-ledger.db"
-
 gchar *
 clawt_usage_ledger_path_beside(
 	const gchar *db_path
 ){
-	g_autofree gchar *dir = NULL;
-
 	g_return_val_if_fail(db_path != NULL, NULL);
 
-	dir = g_path_get_dirname(db_path);
-	return g_build_filename(dir, LEDGER_FILE, NULL);
+	return clawt_agent_store_ledger_path(db_path);
 }
 
 gchar *
@@ -338,6 +333,9 @@ set_sqlite_error(
 static gboolean
 open_ledger_write(const gchar *path, sqlite3 **db, GError **error)
 {
+	if (!clawt_agent_store_ledger_ready(path, error))
+		return FALSE;
+
 	if (sqlite3_open(path, db) != SQLITE_OK) {
 		set_sqlite_error(error, *db, "opening");
 		return FALSE;
@@ -573,8 +571,8 @@ writer_db_free(
 
 /*
  * The writer's connection to @path, opened once and kept -- unless the
- * file is no longer the one it was opened on: /reset moves the sessions
- * directory aside, and a connection kept to the old inode would write
+ * file is no longer the one it was opened on: /reset moves the ledger
+ * aside with its sessions, and a connection kept to the old inode would write
  * the new database's tags into the old one.
  */
 static sqlite3 *

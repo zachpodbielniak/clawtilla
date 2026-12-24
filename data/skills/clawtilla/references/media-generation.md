@@ -56,7 +56,7 @@ One table decides, `clawt_media_operation_effect()` (src/integration/clawt-media
 
 ## Spend
 
-- Recorded per agent in `<state_dir>/media-spend.ndjson` when saved; the **daily caps count it** (`daily_agent_budget_micros`, `daily_fleet_budget_micros`).
+- Recorded per agent in `<state_dir>/stores/<id>/media-spend.ndjson` when saved; the **daily caps count it** (`daily_agent_budget_micros`, `daily_fleet_budget_micros`).
 - Meshy credits count only with `orchestration.meshy_credit_micros` set (micro-dollars per credit); otherwise they are shown as credits and are in no dollar figure -- unknown, not free.
 - Spending pages and `clawtilla cost` add "Paid media: $X over N calls, on top of the total" under the table.
 

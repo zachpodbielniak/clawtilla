@@ -1544,7 +1544,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     job->to = g_strdup(to);
     job->moves = g_ptr_array_new_with_free_func(rename_move_free);
 
-    /* Its state: mailbox, sessions, memories, its rendered config. */
+    /* Its state: sessions, its rendered config, its link token. */
     agents_root = g_build_filename(self->state_dir, "agents", NULL);
     {
         g_autofree gchar *old_state = g_build_filename(agents_root, from, NULL);
@@ -1607,6 +1607,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
      * browser's profile (clawt_browser_manager_obtain()), its box's own
      * CLI login (clawt_login_private_root()) -- left behind, the next
      * agent given the old id would have started signed in with it -- its
+     * mailbox and memories (clawt_agent_store_dir()), its
      * virtual display's directory (clawt_config_display_dir()), the memory
      * changes proposed to it, the desktop steps it saved and the look it
      * was given in the office.
@@ -1618,6 +1619,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         } kept[] = {
             { "browsers", "agent.%s" },
             { "logins", "%s" },
+            { "stores", "%s" },
             { "displays", "%s" },
             { "memory-review", "%s.json" },
             { "saved-steps", "%s.yaml" },

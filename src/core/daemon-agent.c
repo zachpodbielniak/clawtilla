@@ -404,10 +404,10 @@ reset_files(ResetJob *job)
 
     /*
      * The tags still queued for this agent's ledger are written first,
-     * into the ledger they describe.  The ledger lives in the directory
-     * renamed below, and its writer reopens a ledger by path: a tag
+     * into the ledger they describe.  The ledger is renamed with the
+     * directory below, and its writer reopens a ledger by path: a tag
      * queued before the rename and written after it landed in the new
-     * directory's ledger, whose row ids start again at 1, so the next
+     * sessions' ledger, whose row ids start again at 1, so the next
      * turn inherited the old turn's label and the old row stayed
      * untagged (VENTURE #907).  On this worker, so the wait holds no
      * loop.
@@ -424,8 +424,18 @@ reset_files(ResetJob *job)
                                      job->sessions,
                                      g_get_real_time() / G_USEC_PER_SEC);
 
-        if (g_rename(job->sessions, job->aside) != 0)
+        if (g_rename(job->sessions, job->aside) != 0) {
             g_clear_pointer(&job->aside, g_free);
+        } else {
+            g_autoptr(GError) ledger_error = NULL;
+
+            /* Its rows' labels go with them, wherever the two are kept. */
+            if (!clawt_agent_store_ledger_follow(job->sessions, job->aside,
+                                                 &ledger_error))
+                g_warning("agent %s: its usage labels did not go with its "
+                          "sessions: %s", job->agent_id,
+                          ledger_error->message);
+        }
     }
 
     /*
@@ -970,6 +980,24 @@ deferred_read_free(gpointer data)
     g_free(read);
 }
 
+static guint persona_read_delay_ms;      /* atomic */
+
+void
+clawt_daemon_persona_set_read_delay(guint milliseconds)
+{
+    g_atomic_int_set(&persona_read_delay_ms, milliseconds);
+}
+
+/* A test's slow disk, on the thread that reads. */
+static void
+persona_read_wait(void)
+{
+    guint delay = (guint)g_atomic_int_get(&persona_read_delay_ms);
+
+    if (delay > 0)
+        g_usleep((gulong)delay * 1000);
+}
+
 /* Takes @read; runs @thread and lands @done on the daemon's context. */
 static void
 deferred_read_start(ClawtDaemon *self, DeferredRead *read,
@@ -996,6 +1024,7 @@ measure_thread(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
+    persona_read_wait();
     g_task_return_pointer(task,
         clawt_workspace_measure_identity_files(
             read->workspace, read->follow,
@@ -1086,6 +1115,7 @@ file_read_thread(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
+    persona_read_wait();
     content = read_workspace_file(read->workspace, read->path, read->follow,
                                   &error);
     if (content == NULL)
@@ -3075,9 +3105,9 @@ clawt_daemon_handle_agent(
         g_autoptr(GHashTable) seen = NULL;
         gsize d;
         static const gchar *interesting[] = {
-            "mailbox.db", "memory.db", "config.yaml", "SOUL.org",
-            "IDENTITY.org", "AGENTS.md", NULL
+            "config.yaml", "SOUL.org", "IDENTITY.org", "AGENTS.md", NULL
         };
+        static const gchar *stored[] = { "mailbox.db", "memory.db", NULL };
 
         /*
          * Directories that look like agents but are not in the config.
@@ -3153,6 +3183,20 @@ clawt_daemon_handle_agent(
                  */
                 json_builder_set_member_name(builder, "holds");
                 json_builder_begin_array(builder);
+
+                /* Kept elsewhere since 0.105.0, or still in here. */
+                for (i = 0; d == 0 && stored[i] != NULL; i++) {
+                    g_autofree gchar *store = clawt_agent_store_dir(
+                        self->state_dir, name);
+                    g_autofree gchar *kept =
+                        g_build_filename(store, stored[i], NULL);
+                    g_autofree gchar *old =
+                        g_build_filename(path, stored[i], NULL);
+
+                    if (g_file_test(kept, G_FILE_TEST_EXISTS) ||
+                        g_file_test(old, G_FILE_TEST_EXISTS))
+                        json_builder_add_string_value(builder, stored[i]);
+                }
 
                 for (i = 0; interesting[i] != NULL; i++) {
                     g_autofree gchar *file =
@@ -3290,8 +3334,10 @@ clawt_daemon_handle_agent(
             g_autoptr(GString) failed = g_string_new(NULL);
             g_autofree gchar *login_path = clawt_login_private_root(
                 self->config, agent_id);
+            g_autofree gchar *store_path = clawt_agent_store_dir(
+                self->state_dir, agent_id);
             const gchar *paths[] = { state_path, workspace_path,
-                                     login_path };
+                                     login_path, store_path };
             gsize i;
 
             for (i = 0; i < G_N_ELEMENTS(paths); i++) {

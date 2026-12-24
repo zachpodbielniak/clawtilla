@@ -150,7 +150,7 @@ fixture_setup_with(
 
 	fixture->dir = g_dir_make_tmp("clawt-post-durable-XXXXXX", NULL);
 	fixture->config_path = g_build_filename(fixture->dir, "config.yaml", NULL);
-	fixture->mailbox_path = g_build_filename(fixture->dir, "state", "agents",
+	fixture->mailbox_path = g_build_filename(fixture->dir, "state", "stores",
 	                                         "worker", "mailbox.db", NULL);
 
 	/* hermetic, as test-daemon.c's fixture: nothing outside the temp dir */

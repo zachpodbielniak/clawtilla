@@ -347,6 +347,14 @@ configure_mailbox(ClawtAgentManager *self,
                                "orchestration.mailbox.default_ttl_seconds"));
 }
 
+/* Why an agent is a shadow, with what there is to do about it. */
+static gchar *
+mailbox_reason(const gchar *error)
+{
+    return g_strconcat("its mailbox could not be opened",
+                       error != NULL ? ": " : NULL, error, NULL);
+}
+
 /* A deferred mailbox's file would not open: the agent is a shadow. */
 static void
 on_mailbox_opened(ClawtMailbox *mailbox,
@@ -355,6 +363,7 @@ on_mailbox_opened(ClawtMailbox *mailbox,
                   gpointer      data)
 {
     ClawtAgent *agent = data;
+    g_autofree gchar *reason = NULL;
 
     (void)mailbox;
 
@@ -363,7 +372,8 @@ on_mailbox_opened(ClawtMailbox *mailbox,
 
     g_warning("agent %s: its mailbox could not be opened: %s",
               clawt_agent_get_id(agent), error != NULL ? error : "unknown");
-    clawt_agent_mark_shadow(agent, "its mailbox could not be opened");
+    reason = mailbox_reason(error);
+    clawt_agent_mark_shadow(agent, reason);
 }
 
 /*
@@ -516,11 +526,12 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config,
     const gchar *agent_id = clawt_agent_config_get_id(agent_config);
     g_autoptr(ClawtMailbox) mailbox = NULL;
     g_autoptr(GError) mailbox_error = NULL;
+    g_autofree gchar *store_dir = NULL;
     g_autofree gchar *db_path = NULL;
     ClawtAgent *agent;
 
-    db_path = g_build_filename(self->state_dir, "agents", agent_id,
-                               "mailbox.db", NULL);
+    store_dir = clawt_agent_store_dir(self->state_dir, agent_id);
+    db_path = g_build_filename(store_dir, "mailbox.db", NULL);
 
     /*
      * Off the calling thread once the daemon serves (VENTURE #416): the
@@ -554,9 +565,11 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config,
 
     agent = clawt_agent_new(agent_config, mailbox);
 
-    if (mailbox == NULL)
-        clawt_agent_mark_shadow(agent, "its mailbox could not be opened");
-    else if (clawt_mailbox_is_loading(mailbox))
+    if (mailbox == NULL) {
+        g_autofree gchar *reason = mailbox_reason(mailbox_error->message);
+
+        clawt_agent_mark_shadow(agent, reason);
+    } else if (clawt_mailbox_is_loading(mailbox))
         g_signal_connect_object(mailbox, "opened",
                                 G_CALLBACK(on_mailbox_opened), agent, 0);
 
@@ -575,8 +588,7 @@ build_agent(ClawtAgentManager *self, ClawtAgentConfig *agent_config,
         g_autoptr(ClawtMemoryStore) memory = NULL;
         g_autoptr(GError) memory_error = NULL;
 
-        memory_path = g_build_filename(self->state_dir, "agents", agent_id,
-                                       "memory.db", NULL);
+        memory_path = g_build_filename(store_dir, "memory.db", NULL);
         /* opened where it is first used, once the daemon serves */
         if (opened != NULL && opened->memory_path != NULL) {
             memory = g_steal_pointer(&opened->memory);
@@ -655,6 +667,8 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
             ClawtAgentConfig *agent_config =
                 g_ptr_array_index(agent_configs, i);
             const gchar *agent_id = clawt_agent_config_get_id(agent_config);
+            g_autofree gchar *store_dir = clawt_agent_store_dir(
+                self->state_dir, agent_id);
             AgentOpen *open;
 
             if (g_hash_table_contains(self->by_id, agent_id) ||
@@ -663,12 +677,12 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
 
             open = g_new0(AgentOpen, 1);
             open->agent_id = g_strdup(agent_id);
-            open->mailbox_path = g_build_filename(
-                self->state_dir, "agents", agent_id, "mailbox.db", NULL);
+            open->mailbox_path = g_build_filename(store_dir, "mailbox.db",
+                                                  NULL);
             if (clawt_agent_config_get_boolean(agent_config,
                                                "memories.enabled"))
-                open->memory_path = g_build_filename(
-                    self->state_dir, "agents", agent_id, "memory.db", NULL);
+                open->memory_path = g_build_filename(store_dir, "memory.db",
+                                                     NULL);
             open->context = g_main_context_ref_thread_default();
 
             g_hash_table_insert(opened, open->agent_id, open);

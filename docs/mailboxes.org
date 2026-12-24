@@ -14,7 +14,8 @@ chief-of-staff can fan work out faster than the workers drain it, and a
 daemon killed mid-turn does not lose anything.
 
 The store is SQLite in WAL mode at
-~<state_dir>/agents/<id>/mailbox.db~, written only by the daemon.  The
+~<state_dir>/stores/<id>/mailbox.db~, written only by the daemon and out
+of every box ([[file:maintenance.org::#agent-stores][An agent's store]]).  The
 daemon's main context never touches the file after the mailbox opens
 (since 0.86.0, VENTURE #361): it works on an in-memory copy, and the
 file is written behind it on the store writer thread -- see
@@ -306,7 +307,7 @@ marked as not delivered to the fifth, "their mailbox is full", the way a
 mention held back by a round is.
 
 The same goes for an agent whose ~mailbox.db~ could not be opened (it is a
-shadow, "its mailbox could not be opened").  A message for it alone is
+shadow, "its mailbox could not be opened" and why).  A message for it alone is
 refused with ~agent-state~, naming the agent, so an operator's task or a
 ticket taken in from VENTURE fails and says so.  Before, such a send
 counted as delivered and the task stayed ~pending~ (VENTURE #1014).  A

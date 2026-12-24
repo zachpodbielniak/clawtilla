@@ -33,7 +33,7 @@ G_DECLARE_FINAL_TYPE(ClawtMemoryScopes, clawt_memory_scopes, CLAWT,
  *
  * Each scope is a separate file -- `<state_dir>/memories/fleet.db` and
  * `<state_dir>/memories/team-<id>.db`, beside the per-agent
- * `<state_dir>/agents/<id>/memory.db` that already existed.  Which
+ * `<state_dir>/stores/<id>/memory.db` that already existed.  Which
  * database is opened *is* the permission check: an agent on no team
  * cannot read a team's memories because the reader never opens that
  * file, not because a query remembered to say so.  A missing WHERE

@@ -86,7 +86,7 @@ test_each_scope_is_its_own_file(void)
     fleet = clawt_memory_scopes_path_for(fixture.scopes,
                                          CLAWT_MEMORY_SCOPE_FLEET, NULL);
 
-    expected_agent = g_build_filename(fixture.dir, "agents", "alpha",
+    expected_agent = g_build_filename(fixture.dir, "stores", "alpha",
                                       "memory.db", NULL);
     expected_team = g_build_filename(fixture.dir, "memories", "team-build.db",
                                      NULL);

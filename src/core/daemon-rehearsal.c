@@ -898,8 +898,11 @@ static void
 copy_memories(GPtrArray *notes, const gchar *live_state,
               const gchar *copy_state)
 {
-	g_autofree gchar *from = g_build_filename(live_state, "memory.db", NULL);
-	g_autofree gchar *into = g_build_filename(copy_state, "memory.db", NULL);
+	g_autofree gchar *live_store = clawt_agent_store_dir_beside(live_state);
+	g_autofree gchar *copy_store = clawt_agent_store_dir_beside(copy_state);
+	g_autofree gchar *from = g_build_filename(live_store, "memory.db", NULL);
+	g_autofree gchar *into = g_build_filename(copy_store, "memory.db", NULL);
+	g_autoptr(GError) store_error = NULL;
 	g_autofree gchar *uri = NULL;
 	gchar *sql;                 /* sqlite3_mprintf()'s: sqlite3_free() */
 	sqlite3 *db = NULL;
@@ -907,6 +910,12 @@ copy_memories(GPtrArray *notes, const gchar *live_state,
 
 	if (!g_file_test(from, G_FILE_TEST_IS_REGULAR))
 		return;
+
+	if (!clawt_agent_store_ready(into, &store_error)) {
+		g_ptr_array_add(notes, g_strdup_printf(
+			"its memories were not copied: %s", store_error->message));
+		return;
+	}
 
 	uri = g_strdup_printf("file:%s?mode=ro", from);
 	if (sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
@@ -1261,6 +1270,14 @@ copy_clone_discard(ClawtDaemon *self, CopyMaking *making)
 
 	clawt_store_writer_remove_tree(making->copy->workspace, parent,
 	                               "a rehearsal copy's clone");
+	{
+		g_autofree gchar *stores = clawt_agent_store_root(self->state_dir);
+		g_autofree gchar *store = clawt_agent_store_dir(self->state_dir,
+		                                                making->copy->copy);
+
+		clawt_store_writer_remove_tree(store, stores,
+		                               "a rehearsal copy's store");
+	}
 	if (making->copy_state != NULL)
 		clawt_store_writer_remove_tree(making->copy_state, agents_root,
 		                               "a rehearsal copy's state");
@@ -4103,6 +4120,7 @@ sweep(ClawtDaemon *self)
 	                                                 NULL);
 	g_autofree gchar *logins_root = (self->config != NULL)
 		? clawt_login_private_root(self->config, NULL) : NULL;
+	g_autofree gchar *stores_root = clawt_agent_store_root(self->state_dir);
 	g_autoptr(GDir) dir = g_dir_open(root, 0, NULL);
 	const gchar *entry;
 
@@ -4138,7 +4156,11 @@ sweep(ClawtDaemon *self)
 				g_autofree gchar *state = g_build_filename(agents_root, copy_id,
 				                                           NULL);
 
+				g_autofree gchar *store = clawt_agent_store_dir(
+					self->state_dir, copy_id);
+
 				clawt_remove_tree(state, agents_root, NULL);
+				clawt_remove_tree(store, stores_root, NULL);
 				if (logins_root != NULL) {
 					g_autofree gchar *login = g_build_filename(logins_root,
 					                                           copy_id, NULL);
