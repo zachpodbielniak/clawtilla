@@ -417,6 +417,22 @@ clawt_ipc_payload_int(JsonObject *payload, const gchar *key, gint64 fallback)
         !json_object_has_member(payload, key))
         return fallback;
 
+    /*
+     * clawt_ipc_payload_new() writes every member as a string, so a client
+     * that asks for "limit", "5000" with it sends "5000".  Read as absent,
+     * that was an export of the newest fifty messages that said it was the
+     * conversation.  Only a whole decimal number counts: "50x" is not 50.
+     */
+    if (json_node_get_value_type(json_object_get_member(payload, key)) ==
+        G_TYPE_STRING) {
+        gint64 value = 0;
+
+        return g_ascii_string_to_signed(
+                   json_object_get_string_member(payload, key), 10,
+                   G_MININT64, G_MAXINT64, &value, NULL)
+               ? value : fallback;
+    }
+
     if (json_node_get_value_type(json_object_get_member(payload, key)) !=
         G_TYPE_INT64)
         return fallback;

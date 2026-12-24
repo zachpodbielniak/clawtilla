@@ -1233,7 +1233,8 @@ test_history_payload(void)
 
     o = json_node_get_object(own);
     g_assert_cmpstr(clawt_ipc_payload_string(o, "room"), ==, "ann");
-    g_assert_cmpstr(clawt_ipc_payload_string(o, "limit"), ==, "5000");
+    /* as the daemon reads it: a string it ignored was a limit of fifty */
+    g_assert_cmpint(clawt_ipc_payload_int(o, "limit", 50), ==, 5000);
 
     /* a peer chat is read as the agent, from the peer's name */
     o = json_node_get_object(peer);
@@ -1263,7 +1264,7 @@ test_exchange_payload(void)
     /* the direct room, read as the agent, from further back */
     g_assert_cmpstr(clawt_ipc_payload_string(o, "room"), ==, "chief");
     g_assert_cmpstr(clawt_ipc_payload_string(o, "as"), ==, "ann");
-    g_assert_cmpstr(clawt_ipc_payload_string(o, "limit"), ==, "500");
+    g_assert_cmpint(clawt_ipc_payload_int(o, "limit", 50), ==, 500);
 }
 
 /* --open, against the two replies this client keeps. */
