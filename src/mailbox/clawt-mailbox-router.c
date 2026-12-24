@@ -1808,6 +1808,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
     }
 
     sender = clawt_message_get_sender_id(message);
+    /* An earlier, refused try says nothing about this one. */
+    clawt_message_set_skipped(message, NULL, NULL);
 
     room = resolve_room(self, message, error);
 
@@ -1917,6 +1919,15 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
      * words, so the sender knows to wait rather than that it went.
      */
     if (full > 0 && recipients->len == 0) {
+        g_autofree gchar *reason = skip_reason(in_chain, at_cap,
+            chain_length, cap, clawt_message_get_round(message), full);
+        g_autofree gchar *list = NULL;
+
+        /* Said on it for a caller that records it all the same. */
+        g_ptr_array_add(withheld, NULL);
+        list = g_strjoinv(",", (gchar **)withheld->pdata);
+        clawt_message_set_skipped(message, list, reason);
+
         if (self->bus != NULL) {
             g_autoptr(ClawtEvent) event =
                 clawt_event_new("message.refused", clawt_room_get_id(room));

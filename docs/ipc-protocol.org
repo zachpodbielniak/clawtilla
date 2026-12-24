@@ -3310,8 +3310,8 @@ message it already has: a client that has just connected loads history
 *and* is replayed the recent events that history already contains.
 Deduplicate on ~id~.
 
-~message.refused~ is published when a loop limit rejects a message,
-subject the room, with ~from~, ~to~ and ~reason~.  A refusal on the link
+~message.refused~ is published when a loop limit rejects a message, or
+nobody it was for has room in their mailbox (VENTURE #1001), subject the room, with ~from~, ~to~ and ~reason~.  A refusal on the link
 path went only to the log before this, so from outside the two agents
 just stopped talking and nothing said why.
 

@@ -650,7 +650,8 @@ team_saved:
 
     /* ── accounts ── */
     if (g_strcmp0(kind, "account.add") == 0) {
-        if (!clawt_config_add_account(self->config,
+        if (!clawt_daemon_text_ok(payload, &error) ||
+            !clawt_config_add_account(self->config,
                                       clawt_ipc_payload_string(payload, "id"),
                                       clawt_ipc_payload_string(payload, "provider"),
                                       clawt_ipc_payload_string(payload, "config_dir"),

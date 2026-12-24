@@ -296,7 +296,9 @@ The router asks before it records or counts anything (VENTURE #1001).  A
 message every one of whose recipients is full is refused whole with the
 mailbox's own error: it is not in the room's history, a ~message.refused~
 event names the reason, and sending the same words again is not taken for
-a loop.
+a loop.  What nobody is left to send again -- a turn's closing text, a line
+typed at a busy agent and held, a post from another fleet, a finished
+task's notice -- is recorded in the room instead, marked as not delivered.
 
 A full mailbox does not fail a whole room post: a room of five where one
 member is backed up still reaches the other four, and the message is

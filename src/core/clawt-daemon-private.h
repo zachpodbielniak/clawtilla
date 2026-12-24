@@ -3935,6 +3935,17 @@ gboolean clawt_daemon_value_ok(const gchar *key, const gchar *value,
                                GError **error);
 
 /*
+ * Sends @message for a sender with nobody left to be told of a refusal: a
+ * turn's closing text, words typed at a busy agent, a post from another
+ * fleet.  As clawt_mailbox_router_send(), except that a message refused
+ * because the mailbox is full is put on the room's record, marked as not
+ * delivered, so what was written is not lost.  Still -1 with @error set:
+ * it woke nobody.
+ */
+gint clawt_daemon_send_or_record(ClawtDaemon *self, ClawtMessage *message,
+                                 GError **error);
+
+/*
  * Whether @member may be put in a room: a valid id naming an agent this
  * fleet has (daemon-room.c, VENTURE #451).  The one check room.create,
  * room.add and an agent's clawtilla_create_room all make.

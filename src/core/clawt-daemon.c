@@ -2724,7 +2724,7 @@ best_of_settled:
     if (person_may_wait)
         clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 
-    if (clawt_mailbox_router_send(self->router, message, &error) < 0) {
+    if (clawt_daemon_send_or_record(self, message, &error) < 0) {
         g_warning("daemon: task %s settled and its delegator %s could not "
                   "be told: %s", task_id, clawt_task_get_origin(task),
                   error->message);
@@ -4081,6 +4081,39 @@ direct_peer_of(const gchar *room_id, const gchar *agent_id)
     return NULL;
 }
 
+gint
+clawt_daemon_send_or_record(ClawtDaemon *self, ClawtMessage *message,
+                            GError **error)
+{
+    g_autoptr(GError) refusal = NULL;
+    gint sent = clawt_mailbox_router_send(self->router, message, &refusal);
+
+    /*
+     * The router keeps nothing of a message no mailbox had room for,
+     * because its sender is told and can send it again.  A model turn
+     * that has ended cannot, and neither can a person whose held line
+     * goes out minutes later: their words were lost with a log line.
+     */
+    if (sent < 0 &&
+        (g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_FULL) ||
+         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY))) {
+        g_autoptr(GError) record_error = NULL;
+
+        /* The router has said on it who had no room. */
+        if (!clawt_mailbox_router_record(self->router, message,
+                                         &record_error))
+            g_warning("daemon: %s's message to %s was not delivered and not "
+                      "recorded: %s", clawt_message_get_sender_id(message),
+                      clawt_message_get_room_id(message),
+                      record_error->message);
+    }
+
+    if (refusal != NULL)
+        g_propagate_error(error, g_steal_pointer(&refusal));
+
+    return sent;
+}
+
 gboolean
 clawt_daemon_route_answer(ClawtDaemon *self, ClawtMessage *message,
                           GError **error)
@@ -4105,7 +4138,7 @@ clawt_daemon_route_answer(ClawtDaemon *self, ClawtMessage *message,
             return TRUE;
     }
 
-    return clawt_mailbox_router_send(self->router, message, error) >= 0;
+    return clawt_daemon_send_or_record(self, message, error) >= 0;
 }
 
 /*
@@ -4786,7 +4819,7 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
 			return;
 	}
 
-    if (clawt_mailbox_router_send(self->router, message, &error) < 0) {
+    if (clawt_daemon_send_or_record(self, message, &error) < 0) {
         g_info("daemon: %s's message was not routed: %s", agent_id,
                error->message);
         return;
@@ -5036,6 +5069,11 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
     const gchar *size = clawt_ipc_payload_string(payload, "size");
     g_autoptr(ClawtMount) mount = clawt_mount_new(source, target);
     gint parsed = 0;
+
+    if (!clawt_check_line("the folder's source", source, error) ||
+        !clawt_check_line("the folder's target", target, error) ||
+        !clawt_check_line("the folder's size", size, error))
+        return NULL;
 
     if (mode != NULL) {
         if (!clawt_enum_from_nick(CLAWT_TYPE_MOUNT_MODE, mode, &parsed)) {

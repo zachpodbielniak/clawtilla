@@ -199,7 +199,16 @@ test_text_is_judged_where_it_arrives(void)
 		{ "agent.create", "{\"id\":\"a%u\",\"description\":\"%s\"}" },
 		{ "agent.set",
 		  "{\"agent\":\"chief\",\"x\":\"%u\",\"key\":\"description\","
-		  "\"value\":\"%s\"}" }
+		  "\"value\":\"%s\"}" },
+		{ "integration.add",
+		  "{\"name\":\"i%u\",\"type\":\"libresearch\","
+		  "\"description\":\"%s\"}" },
+		{ "agent.mount.add",
+		  "{\"agent\":\"chief\",\"x\":\"%u\",\"source\":\"/usr/share\",\"relabel\":\"none\","
+		  "\"target\":\"/mnt/%s\"}" },
+		{ "account.add",
+		  "{\"id\":\"w%u\",\"provider\":\"claude-code\","
+		  "\"config_dir\":\"/tmp/none\",\"description\":\"%s\"}" }
 	};
 	static const struct {
 		const gchar *text;
@@ -492,6 +501,28 @@ test_a_full_mailbox_refuses_the_message(void)
 		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY);
 	}
 	g_assert_cmpuint(said(&fixture, "dm:bob:chief", "two"), ==, 0);
+
+	/*
+	 * An answer's writer has ended its turn and cannot send it again, so
+	 * it is kept where it was said, marked as not delivered.
+	 */
+	{
+		g_autoptr(ClawtMessage) answer = clawt_message_new("dm:bob:chief",
+		                                                   "chief", "42");
+		g_autoptr(GPtrArray) history = NULL;
+		g_autoptr(GError) error = NULL;
+		ClawtMessage *last;
+
+		clawt_message_set_invites_reply(answer, FALSE);
+		g_assert_false(clawt_daemon_route_answer(fixture.daemon, answer,
+		                                         &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY);
+		g_assert_cmpuint(said(&fixture, "dm:bob:chief", "42"), ==, 1);
+		history = clawt_room_get_history(clawt_room_manager_get(
+			clawt_daemon_get_rooms(fixture.daemon), "dm:bob:chief"), 0);
+		last = g_ptr_array_index(history, history->len - 1);
+		g_assert_cmpstr(clawt_message_get_skipped(last), ==, "bob");
+	}
 
 	/* A room where only one is full reaches the rest and says so. */
 	assert_done(&fixture, "room.create",
