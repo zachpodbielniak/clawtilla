@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 #include "clawt-test-util.h"
 
@@ -859,6 +860,76 @@ test_a_room_of_one_agent_has_one_for_its_files(void)
     g_assert_null(clawt_attachment_room_agent(NULL));
 }
 
+/* A file of @text at @dir/@name, last written @age seconds ago. */
+static void
+put_aged(const gchar *dir, const gchar *name, const gchar *text, gint64 age)
+{
+    g_autofree gchar *path = g_build_filename(dir, name, NULL);
+    struct utimbuf when;
+
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+    when.actime = when.modtime =
+        (time_t)(g_get_real_time() / G_USEC_PER_SEC - age);
+    g_assert_cmpint(g_utime(path, &when), ==, 0);
+}
+
+static gboolean
+is_there(const gchar *dir, const gchar *name)
+{
+    g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+    return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * What no conversation names goes, once it is old, with its thumbnails;
+ * and when it cannot be known what they name, nothing does.
+ */
+static void
+test_the_sweep_keeps_what_is_named(void)
+{
+    g_autofree gchar *root = g_dir_make_tmp("clawt-sweep-XXXXXX", NULL);
+    g_autofree gchar *dir = g_build_filename(root, "attachments", NULL);
+    g_autofree gchar *thumbs = g_build_filename(dir, ".thumbs", NULL);
+    g_autofree gchar *said = g_build_filename(root, "transcripts", NULL);
+    gint64 before = g_get_real_time() / G_USEC_PER_SEC -
+                    CLAWT_ATTACHMENT_ORPHAN_SECONDS;
+    gint64 old = CLAWT_ATTACHMENT_ORPHAN_SECONDS + 100;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_cmpint(g_mkdir_with_parents(thumbs, 0700), ==, 0);
+    put_aged(dir, "aa-named.pdf", "x", old);
+    put_aged(dir, "ab-stray.pdf", "x", old);
+    put_aged(dir, "ac-fresh.pdf", "x", 10);
+    put_aged(thumbs, "aa-named.pdf.256.png", "x", old);
+    put_aged(thumbs, "ab-stray.pdf.256.png", "x", old);
+    put_aged(thumbs, "ab-stray.pdf.png.256.png", "x", old);
+
+    /* no transcripts to ask: not the same as nobody naming it */
+    g_assert_cmpuint(clawt_attachment_sweep(dir, said, before, &error), ==,
+                     0);
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+    g_assert_true(is_there(dir, "ab-stray.pdf"));
+
+    g_assert_cmpint(g_mkdir_with_parents(said, 0700), ==, 0);
+    put_aged(said, "dm:a:user.ndjson",
+             "{\"body\":\"[files]\\n- named.pdf\\n"
+             "  clawt:aa-named.pdf\\n\"}\n", 0);
+    g_assert_cmpuint(clawt_attachment_sweep(dir, said, before, &error), ==,
+                     1);
+    g_assert_no_error(error);
+    g_assert_true(is_there(dir, "aa-named.pdf"));
+    g_assert_false(is_there(dir, "ab-stray.pdf"));
+    g_assert_true(is_there(dir, "ac-fresh.pdf"));
+    g_assert_true(is_there(thumbs, "aa-named.pdf.256.png"));
+    g_assert_false(is_there(thumbs, "ab-stray.pdf.256.png"));
+    /* another id's, whose name only starts the same */
+    g_assert_true(is_there(thumbs, "ab-stray.pdf.png.256.png"));
+
+    clawt_test_remove_tree(root);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -897,6 +968,8 @@ main(int argc, char *argv[])
                     test_a_text_thumbnail_is_its_first_lines);
     g_test_add_func("/attachment/thumbnail/id-checked",
                     test_a_thumbnail_id_is_checked);
+    g_test_add_func("/attachment/sweep-keeps-what-is-named",
+                    test_the_sweep_keeps_what_is_named);
     g_test_add_func("/attachment/room-agent",
                     test_a_room_of_one_agent_has_one_for_its_files);
 

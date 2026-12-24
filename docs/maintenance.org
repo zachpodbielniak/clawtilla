@@ -923,7 +923,13 @@ Since 0.41.0 ~revisions.db~ keeps every version of what shapes the fleet, so a c
 
 ** Pruning what accumulates
 
-Four things grow on their own.
+Five things grow on their own.
+
+*** Files sent in conversations
+
+The daemon keeps a copy of every file sent with a message, in either direction, in ~<state_dir>/attachments/~: that copy is what every client previews and opens, so it lasts as long as the message does.  Once a day the daemon removes the copies that no transcript names and that are more than a week old, with their thumbnails (since 0.105.0, VENTURE #1024).  If a transcript cannot be read, nothing is removed that day and the log says so.  Deleting a file in a client removes its copy at once.  Before 0.105.0 nothing removed one, and that directory held every file ever sent.
+
+The agent's own file, in its exchange directory, is a different copy and is under ~defaults.exchange_max_bytes~.
 
 *** Cloud images
 

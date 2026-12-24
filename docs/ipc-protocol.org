@@ -315,7 +315,12 @@ drop-box and answers with ~removed~, the host path it unlinked.  The name
 is rebuilt from its own basename and resolved through the exchange, the
 same way ~attachment.put~ does, so a client asking to delete
 ~../../../etc/passwd~ gets a refusal about a file in its own drop-box
-that does not exist.
+that does not exist.  The daemon's own copies of that file -- kept under
+its name, with the same bytes -- go with it, and ~copies~ says how many
+(since 0.105.0, VENTURE #1024).  ~name~ may be an attachment's id instead,
+which is what a client that fetched the file has: then that copy goes,
+and the agent's file with the same name and bytes if it is still there.
+~NOT_FOUND~ when there was neither.
 
 **** A file larger than one frame
 

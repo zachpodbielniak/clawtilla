@@ -1109,6 +1109,7 @@ struct _ClawtDaemon {
      * can serve the bytes to a client that may be on another machine.
      */
     gchar   *attachment_dir;
+    gint64   attachments_swept_at;  /* when unnamed copies were last removed */
 
     /*
      * Files a client has begun and not finished sending: upload id to
@@ -2714,6 +2715,9 @@ clawt_daemon_handle_attachment(ClawtDaemon  *self,
                                gboolean     *handled);
 /* Forgets every file half sent; before the IPC server goes. */
 void clawt_daemon_attachments_stop(ClawtDaemon *self);
+
+/* The kept copies no transcript names any more, once a day, on a worker. */
+void clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now);
 void clawt_daemon_devices_configure(ClawtDaemon *self);
 void clawt_daemon_devices_sweep(ClawtDaemon *self);
 

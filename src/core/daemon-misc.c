@@ -1711,47 +1711,6 @@ clawt_daemon_handle_misc(
         return event_list_start(self, request, payload);
     }
 
-    if (g_strcmp0(kind, "attachment.remove") == 0) {
-        const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
-        const gchar *name = clawt_ipc_payload_string(payload, "name");
-        g_autofree gchar *safe = NULL;
-        g_autofree gchar *relative = NULL;
-        g_autofree gchar *host_path = NULL;
-
-        if (agent_id == NULL || name == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                       "agent and name are both required");
-
-        if (self->exchange == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
-                                       "there is no exchange directory");
-
-        /*
-         * Rebuilt from its basename and resolved through the exchange,
-         * exactly as attachment.put does. A client asking to delete
-         * "../../../etc/passwd" gets a refusal about a file in its own
-         * drop-box that does not exist.
-         */
-        safe = g_path_get_basename(name);
-        relative = g_build_filename(agent_id, safe, NULL);
-        host_path = clawt_exchange_resolve(self->exchange, agent_id, relative,
-                                           TRUE, &error);
-
-        if (host_path == NULL)
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        if (g_unlink(host_path) != 0)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                       g_strerror(errno));
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "removed");
-        json_builder_add_string_value(builder, host_path);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
-    }
-
     /* ── usage ── */
     if (g_strcmp0(kind, "usage.summary") == 0)
         return usage_summary_start(self, request, payload);

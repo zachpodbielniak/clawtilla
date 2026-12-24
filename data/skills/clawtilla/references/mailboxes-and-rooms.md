@@ -116,6 +116,7 @@ clawtilla chat AGENT                              # interactive; Ctrl-D leaves
 - Agent -> agent: **no attachments argument**. Put the file in the exchange (`/mnt/clawtilla/exchange/shared/` or the sender's own dir) and name the path. See [computers.md](computers.md).
 - Person -> agent: every client refuses a file over 32 MiB when it is picked; put a larger one in a shared folder. A file listed `(could not be saved)` in a message did not arrive.
 - One IPC frame holds about 5.95 MiB of file. Larger ones go in pieces since 0.101.0: `attachment.begin` {agent, name, bytes} -> `upload`; `attachment.piece` {upload, offset, data} until whole (the last answers like `attachment.put`); `attachment.abort`. To read one, `attachment.get` {id, offset} repeatedly until `bytes` are read; without `offset` a file over a frame is refused. At most 4 unfinished uploads and 64 MiB per connection, dropped when it closes. A daemon older than 0.101.0 has none of this, and the client says so: upgrade the daemon.
+- The daemon's copy lasts as long as a transcript names it: a day's sweep removes unnamed ones over a week old, and a person's "Delete permanently" removes copy and exchange file together.
 - Clients fetch with IPC `attachment.get`; the CLI (any size up to the limit):
 
 ```bash

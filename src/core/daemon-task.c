@@ -5462,6 +5462,9 @@ on_task_prune_tick(
 			          G_GINT64_FORMAT " days ago", gone, days);
 	}
 
+	/* Files whose conversation is gone, once a day. */
+	clawt_daemon_attachments_sweep(self, now);
+
 	/* Webhook receipts too: each keeps its body, up to a megabyte. */
 	clawt_daemon_triggers_prune(self);
 

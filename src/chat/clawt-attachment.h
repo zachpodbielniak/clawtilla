@@ -190,6 +190,89 @@ gchar *clawt_attachment_path(const gchar *dir, const gchar *id);
 gchar *clawt_attachment_name(const gchar *id);
 
 /**
+ * CLAWT_ATTACHMENT_ORPHAN_SECONDS:
+ *
+ * How old a kept copy that no conversation names has to be before
+ * clawt_attachment_sweep() removes it.  A copy is made before the message
+ * that names it is sent, and a message may wait in a composer.
+ */
+#define CLAWT_ATTACHMENT_ORPHAN_SECONDS ((gint64)7 * 24 * 60 * 60)
+
+/**
+ * clawt_attachment_is_stored: (skip)
+ * @dir: the directory attachments are kept in
+ * @id: (nullable): what may be an id
+ *
+ * Returns: whether @id names a copy that is there
+ */
+gboolean clawt_attachment_is_stored(const gchar *dir, const gchar *id);
+
+/**
+ * clawt_attachment_delete: (skip)
+ * @dir: the directory attachments are kept in
+ * @id: an id from clawt_attachment_store()
+ *
+ * Removes one kept copy, and the thumbnails drawn of it.  Any message
+ * that names it says so still, and shows the file as gone.
+ *
+ * Returns: whether there was one to remove
+ */
+gboolean clawt_attachment_delete(const gchar *dir, const gchar *id);
+
+/**
+ * clawt_attachment_same_file: (skip)
+ * @stored: a file of the daemon's own
+ * @other: a file somebody else may have written; not followed when it is
+ *   a link
+ *
+ * Returns: whether both are ordinary files of the same bytes
+ */
+gboolean clawt_attachment_same_file(const gchar *stored, const gchar *other);
+
+/**
+ * clawt_attachment_names_match: (skip)
+ * @id: an id from clawt_attachment_store()
+ * @name: a file's name
+ *
+ * Returns: whether a file called @name would be stored under the name
+ *   @id carries
+ */
+gboolean clawt_attachment_names_match(const gchar *id, const gchar *name);
+
+/**
+ * clawt_attachment_ids_of: (skip)
+ * @dir: the directory attachments are kept in
+ * @path: a file
+ *
+ * The kept copies of the file at @path: those stored under its name and
+ * holding the same bytes.  A name alone is not enough, because two files
+ * of one name are two files.
+ *
+ * Returns: (transfer full) (element-type utf8): their ids
+ */
+GPtrArray *clawt_attachment_ids_of(const gchar *dir, const gchar *path);
+
+/**
+ * clawt_attachment_sweep: (skip)
+ * @dir: the directory attachments are kept in
+ * @transcripts: the directory every conversation's transcript is in
+ * @before: remove only copies last written before this Unix time
+ * @error: return location for an error
+ *
+ * Removes the kept copies no transcript names, with their thumbnails.
+ * Every transcript is read first, and one that cannot be read ends the
+ * sweep with nothing removed: not knowing whether a file is still wanted
+ * is not the same as nobody wanting it.  For a worker: it reads the
+ * whole directory.
+ *
+ * Returns: how many copies were removed
+ */
+guint clawt_attachment_sweep(const gchar  *dir,
+                             const gchar  *transcripts,
+                             gint64        before,
+                             GError      **error);
+
+/**
  * clawt_attachment_block_new:
  * @body: (nullable): what the operator typed
  *

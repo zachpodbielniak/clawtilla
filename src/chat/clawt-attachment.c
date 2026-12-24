@@ -404,6 +404,251 @@ clawt_attachment_name(const gchar *id)
     return g_strdup(dash + 1);
 }
 
+/* ── Letting go of the kept copies ─────────────────────────────────── */
+
+/* A thumbnail is <id>.<size>.png; TRUE when @leaf is one of @id's. */
+static gboolean
+is_thumbnail_of(const gchar *leaf, const gchar *id)
+{
+    gsize length = strlen(id);
+
+    return strncmp(leaf, id, length) == 0 && leaf[length] == '.' &&
+           g_ascii_isdigit(leaf[length + 1]);
+}
+
+gboolean
+clawt_attachment_is_stored(const gchar *dir, const gchar *id)
+{
+    g_autofree gchar *path = NULL;
+    struct stat info;
+
+    g_return_val_if_fail(dir != NULL, FALSE);
+
+    path = clawt_attachment_path(dir, id);
+
+    return path != NULL && lstat(path, &info) == 0 && S_ISREG(info.st_mode);
+}
+
+gboolean
+clawt_attachment_delete(const gchar *dir, const gchar *id)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *thumbs = NULL;
+    g_autoptr(GDir) drawn = NULL;
+    const gchar *leaf;
+
+    g_return_val_if_fail(dir != NULL, FALSE);
+
+    path = clawt_attachment_path(dir, id);
+
+    if (path == NULL || g_unlink(path) != 0)
+        return FALSE;
+
+    thumbs = g_build_filename(dir, ".thumbs", NULL);
+    drawn = g_dir_open(thumbs, 0, NULL);
+
+    while (drawn != NULL && (leaf = g_dir_read_name(drawn)) != NULL) {
+        if (is_thumbnail_of(leaf, id)) {
+            g_autofree gchar *png = g_build_filename(thumbs, leaf, NULL);
+
+            g_unlink(png);
+        }
+    }
+
+    return TRUE;
+}
+
+/* An ordinary file, opened as itself: never a link, and never a wait. */
+static gint
+open_plain(const gchar *path, goffset *size)
+{
+    struct stat info;
+    gint fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+
+    if (fd >= 0 && (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))) {
+        close(fd);
+        return -1;
+    }
+
+    if (fd >= 0)
+        *size = info.st_size;
+
+    return fd;
+}
+
+/* Reads until @length or the end, whatever the kernel hands over at once. */
+static gssize
+read_whole(gint fd, gchar *into, gsize length)
+{
+    gsize got = 0;
+
+    while (got < length) {
+        gssize n = read(fd, into + got, length - got);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            break;
+        got += (gsize)n;
+    }
+
+    return (gssize)got;
+}
+
+gboolean
+clawt_attachment_same_file(const gchar *stored, const gchar *other)
+{
+    const gsize chunk = 64 * 1024;
+    g_autofree gchar *left = NULL;
+    g_autofree gchar *right = NULL;
+    goffset left_size = 0;
+    goffset right_size = 0;
+    gboolean same;
+    gint a;
+    gint b;
+
+    g_return_val_if_fail(stored != NULL && other != NULL, FALSE);
+
+    a = open_plain(stored, &left_size);
+    b = open_plain(other, &right_size);
+    same = a >= 0 && b >= 0 && left_size == right_size;
+    left = g_malloc(chunk);
+    right = g_malloc(chunk);
+
+    while (same) {
+        gssize n = read_whole(a, left, chunk);
+        gssize m = read_whole(b, right, chunk);
+
+        same = n >= 0 && n == m && memcmp(left, right, (gsize)n) == 0;
+        if (n <= 0)
+            break;
+    }
+
+    if (a >= 0)
+        close(a);
+    if (b >= 0)
+        close(b);
+
+    return same;
+}
+
+gboolean
+clawt_attachment_names_match(const gchar *id, const gchar *name)
+{
+    g_autofree gchar *carried = clawt_attachment_name(id);
+    g_autofree gchar *stored = NULL;
+
+    g_return_val_if_fail(name != NULL, FALSE);
+
+    stored = safe_name(name);
+
+    return g_strcmp0(carried, stored) == 0;
+}
+
+GPtrArray *
+clawt_attachment_ids_of(const gchar *dir, const gchar *path)
+{
+    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GDir) kept = NULL;
+    const gchar *id;
+
+    g_return_val_if_fail(dir != NULL && path != NULL, out);
+
+    kept = g_dir_open(dir, 0, NULL);
+
+    while (kept != NULL && (id = g_dir_read_name(kept)) != NULL) {
+        g_autofree gchar *copy = NULL;
+
+        if (!clawt_attachment_names_match(id, path))
+            continue;
+
+        copy = g_build_filename(dir, id, NULL);
+        if (clawt_attachment_same_file(copy, path))
+            g_ptr_array_add(out, g_strdup(id));
+    }
+
+    return out;
+}
+
+/* Adds every id @text names -- `clawt:<id>` -- to @wanted. */
+static void
+collect_wanted(const gchar *text, GHashTable *wanted)
+{
+    static const gchar mark[] = "clawt:";
+    const gchar *at = text;
+
+    while ((at = strstr(at, mark)) != NULL) {
+        const gchar *end;
+
+        at += strlen(mark);
+        for (end = at; g_ascii_isalnum(*end) || *end == '.' || *end == '_' ||
+                       *end == '-'; end++)
+            ;
+        if (end > at)
+            g_hash_table_add(wanted, g_strndup(at, (gsize)(end - at)));
+        at = end;
+    }
+}
+
+guint
+clawt_attachment_sweep(const gchar  *dir,
+                       const gchar  *transcripts,
+                       gint64        before,
+                       GError      **error)
+{
+    g_autoptr(GHashTable) wanted = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
+    g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GDir) said = NULL;
+    g_autoptr(GDir) kept = NULL;
+    const gchar *leaf;
+    guint removed = 0;
+    guint i;
+
+    g_return_val_if_fail(dir != NULL && transcripts != NULL, 0);
+
+    /* Nothing kept is nothing to sweep, and not a failure. */
+    kept = g_dir_open(dir, 0, NULL);
+    if (kept == NULL)
+        return 0;
+
+    said = g_dir_open(transcripts, 0, error);
+    if (said == NULL)
+        return 0;
+
+    while ((leaf = g_dir_read_name(said)) != NULL) {
+        g_autofree gchar *path = g_build_filename(transcripts, leaf, NULL);
+        g_autofree gchar *text = NULL;
+
+        if (g_file_test(path, G_FILE_TEST_IS_DIR))
+            continue;
+        if (!g_file_get_contents(path, &text, NULL, error))
+            return 0;
+        collect_wanted(text, wanted);
+    }
+
+    while ((leaf = g_dir_read_name(kept)) != NULL) {
+        g_autofree gchar *path = clawt_attachment_path(dir, leaf);
+        struct stat info;
+
+        if (path == NULL || g_hash_table_contains(wanted, leaf) ||
+            lstat(path, &info) != 0 || !S_ISREG(info.st_mode) ||
+            (gint64)info.st_mtime >= before)
+            continue;
+
+        /* Not while the directory is being read. */
+        g_ptr_array_add(gone, g_strdup(leaf));
+    }
+
+    for (i = 0; i < gone->len; i++)
+        if (clawt_attachment_delete(dir, g_ptr_array_index(gone, i)))
+            removed++;
+
+    return removed;
+}
+
 /* ── The block an operator's message carries ─────────────────────── */
 
 GString *

@@ -1586,6 +1586,16 @@ on_attachment_delete_confirmed(AdwAlertDialog *dialog, const gchar *response,
     if (reply == NULL)
         return;
 
+    /* And this machine's own copy, or the chat goes on showing it. */
+    {
+        g_autofree gchar *cache = g_build_filename(
+            g_get_user_cache_dir(), "clawtilla", "attachments", NULL);
+        g_autofree gchar *dir = g_path_get_dirname(path);
+
+        if (g_strcmp0(dir, cache) == 0)
+            g_unlink(path);
+    }
+
     clawt_window_toast(self, "Deleted. The message still names it.");
     clawt_gtk_load_history(self);
 }
@@ -1635,7 +1645,7 @@ on_attachment_action(ClawtWindow *self, const gchar *action, gpointer target)
 
         body = g_strdup_printf(
             "\xe2\x80\x9c%s\xe2\x80\x9d will be deleted from %s's exchange "
-            "directory. This cannot be undone, and the message will still "
+            "directory, with the daemon's own copy. This cannot be undone, and the message will still "
             "name the file.", name, agent);
 
         dialog = ADW_ALERT_DIALOG(
