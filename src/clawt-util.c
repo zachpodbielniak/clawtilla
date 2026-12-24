@@ -153,6 +153,85 @@ write_fd_all(gint fd, const gchar *contents, gsize to_write, const gchar *path,
     return TRUE;
 }
 
+/*
+ * Copies the regular file @from to @to, whole or not at all, with its
+ * mode: the backup of a file about to be replaced.  @from is opened
+ * without following a link, so what is copied is the file that was asked
+ * about and not one somebody put a link to in its place.
+ */
+static gboolean
+copy_backup(const gchar *from, const gchar *to, GError **error)
+{
+    g_autofree gchar *tmp_path = g_strdup_printf("%s.tmp-XXXXXX", to);
+    gchar buffer[16384];
+    struct stat st;
+    gboolean copied = FALSE;
+    gint in;
+    gint out;
+    gint saved;
+
+    in = open(from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (in < 0 || fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) {
+        saved = in < 0 ? errno : EINVAL;
+        if (in >= 0)
+            close(in);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not back up %s: %s", from, g_strerror(saved));
+        return FALSE;
+    }
+
+    out = g_mkstemp(tmp_path);
+    if (out < 0) {
+        saved = errno;
+        close(in);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not back up %s: %s", from, g_strerror(saved));
+        return FALSE;
+    }
+
+    if (fchmod(out, st.st_mode & 07777) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not back up %s: %s", from, g_strerror(errno));
+    } else {
+        for (;;) {
+            gssize n = read(in, buffer, sizeof buffer);
+
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "could not back up %s: %s", from,
+                            g_strerror(errno));
+                break;
+            }
+            if (n == 0) {
+                copied = TRUE;
+                break;
+            }
+            if (!write_fd_all(out, buffer, (gsize)n, tmp_path, error))
+                break;
+        }
+    }
+
+    close(in);
+    if (close(out) != 0 && copied) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not back up %s: %s", from, g_strerror(errno));
+        copied = FALSE;
+    }
+
+    if (copied && g_rename(tmp_path, to) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not back up %s: %s", from, g_strerror(errno));
+        copied = FALSE;
+    }
+
+    if (!copied)
+        g_unlink(tmp_path);
+
+    return copied;
+}
+
 gboolean
 clawt_write_file_atomic(const gchar  *path,
                         const gchar  *contents,
@@ -225,15 +304,28 @@ clawt_write_file_atomic(const gchar  *path,
     }
 
     /*
-     * The backup is taken before the rename, so an interrupted write leaves
-     * both the original (still in place) and its copy.  Keeping only one
-     * generation is deliberate: this is a safety net for "the daemon
-     * rewrote my config and I want the old one", not a version history.
+     * The backup is a copy, so the original is never away from its name:
+     * it used to be renamed to the backup's, and a daemon killed before
+     * the next line left no config at all, which the next start reads as
+     * a fresh, empty fleet.  Keeping only one generation is deliberate:
+     * this is a safety net for "the daemon rewrote my config and I want
+     * the old one", not a version history.
+     *
+     * Something that is not a regular file -- a link, above all -- is
+     * moved aside as it is rather than read through.
      */
     if (keep_backup && g_file_test(expanded, G_FILE_TEST_EXISTS)) {
-        backup_path = g_strdup_printf("%s.bak", expanded);
+        g_autofree gchar *kept = g_strdup_printf("%s.bak", expanded);
+        struct stat st;
 
-        if (g_rename(expanded, backup_path) != 0) {
+        if (lstat(expanded, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (!copy_backup(expanded, kept, error)) {
+                g_unlink(tmp_path);
+                return FALSE;
+            }
+        } else if (g_rename(expanded, kept) == 0) {
+            backup_path = g_steal_pointer(&kept);
+        } else {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                         "could not back up %s: %s",
                         expanded, g_strerror(errno));
@@ -554,20 +646,17 @@ remainder_has_dots(const gchar *remainder)
     return FALSE;
 }
 
-gchar *
-clawt_canonicalize_missing(const gchar *path)
+/*
+ * clawt_canonicalize_missing() on a path taken exactly as it is spelled.
+ *
+ * A name read from a directory is a name, not something somebody wrote
+ * in a configuration: an entry called "$HOME" is that entry, and
+ * expanding it names a different file altogether.
+ */
+static gchar *
+canonicalize_literal(const gchar *path)
 {
-    g_autofree gchar *expanded = NULL;
-
-    /*
-     * NULL in, NULL out.  A sandbox with no root is legitimate --
-     * confine: none has nothing to pin -- and callers pass the root
-     * straight through.
-     */
-    if (path == NULL)
-        return NULL;
-
-    expanded = clawt_expand_path(path);
+    g_autofree gchar *expanded = g_strdup(path);
 
     /*
      * A trailing separator names the same directory.  Left on, a missing
@@ -614,7 +703,7 @@ clawt_canonicalize_missing(const gchar *path)
                     clawt_normalize_path_lexically(joined);
 
                 g_free(joined);
-                return clawt_canonicalize_missing(lexical);
+                return canonicalize_literal(lexical);
             }
 
             return joined;
@@ -643,6 +732,24 @@ clawt_canonicalize_missing(const gchar *path)
         g_free(current);
         current = g_strdup(parent);
     }
+}
+
+gchar *
+clawt_canonicalize_missing(const gchar *path)
+{
+    g_autofree gchar *expanded = NULL;
+
+    /*
+     * NULL in, NULL out.  A sandbox with no root is legitimate --
+     * confine: none has nothing to pin -- and callers pass the root
+     * straight through.
+     */
+    if (path == NULL)
+        return NULL;
+
+    expanded = clawt_expand_path(path);
+
+    return canonicalize_literal(expanded);
 }
 
 gchar *
@@ -1226,6 +1333,76 @@ clawt_utf8_truncate(const gchar *text, gsize max_bytes, gboolean from_end)
 #define REDACT_SCHEMES \
     "bearer|basic|digest|token|negotiate|api-?key|bot"
 
+/*
+ * The first character of @text that has no place in it, or 0: a control
+ * character (C0, DEL, C1) or a Unicode line or paragraph separator.  Tabs
+ * and line breaks are @prose's to have, and a carriage return only as
+ * half of a CRLF, which is what a browser's text area sends.
+ */
+static gunichar
+stray_character(const gchar *text, gboolean prose)
+{
+    const gchar *at;
+
+    for (at = text; *at != '\0'; at = g_utf8_next_char(at)) {
+        gunichar c = g_utf8_get_char(at);
+
+        if (prose && (c == '\t' || c == '\n' ||
+                      (c == '\r' && at[1] == '\n')))
+            continue;
+
+        if (c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029)
+            return c;
+    }
+
+    return 0;
+}
+
+static gboolean
+check_text(const gchar *what, const gchar *text, gboolean prose,
+           GError **error)
+{
+    gunichar c;
+
+    if (text == NULL)
+        return TRUE;
+
+    if (!g_utf8_validate(text, -1, NULL)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is not valid UTF-8 text", what);
+        return FALSE;
+    }
+
+    c = stray_character(text, prose);
+    if (c == 0)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                (c == '\n' || c == '\r') && !prose
+                    ? "%s must be one line: it has a line break (U+%04X) in it"
+                    : "%s has a character with no place in it (U+%04X, a "
+                      "control character or line separator); take it out and "
+                      "try again",
+                what, (guint)c);
+    return FALSE;
+}
+
+gboolean
+clawt_check_line(const gchar *what, const gchar *text, GError **error)
+{
+    g_return_val_if_fail(what != NULL, FALSE);
+
+    return check_text(what, text, FALSE, error);
+}
+
+gboolean
+clawt_check_prose(const gchar *what, const gchar *text, GError **error)
+{
+    g_return_val_if_fail(what != NULL, FALSE);
+
+    return check_text(what, text, TRUE, error);
+}
+
 gchar *
 clawt_redact_secrets(const gchar *text)
 {
@@ -1594,15 +1771,19 @@ clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
 
 /* ── Removing what an agent owns ─────────────────────────────────── */
 
-gboolean
-clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
+/*
+ * The walk behind clawt_remove_tree(), with @path already expanded: every
+ * path below the first is made of names read from a directory, and those
+ * are never expanded.  A child called "$HOME" used to be looked for at
+ * the home directory, found missing or refused as outside, and left the
+ * directory above it not empty.
+ */
+static gboolean
+remove_tree_literal(const gchar *path, const gchar *root, GError **error)
 {
     g_autoptr(GDir) dir = NULL;
     g_autofree gchar *resolved = NULL;
     const gchar *name;
-
-    g_return_val_if_fail(path != NULL, FALSE);
-    g_return_val_if_fail(root != NULL, FALSE);
 
     /*
      * A symlink is unlinked, never followed.
@@ -1621,8 +1802,7 @@ clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
      */
     if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
         g_autofree gchar *parent = g_path_get_dirname(path);
-        g_autofree gchar *parent_resolved =
-            clawt_canonicalize_missing(parent);
+        g_autofree gchar *parent_resolved = canonicalize_literal(parent);
         g_autofree gchar *base = g_path_get_basename(path);
         g_autofree gchar *link_in_place = NULL;
 
@@ -1651,7 +1831,7 @@ clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
      * *canonical* path -- a symlink or a `..` inside a configured
      * workspace root would otherwise carry this somewhere nobody meant.
      */
-    resolved = clawt_canonicalize_missing(path);
+    resolved = canonicalize_literal(path);
 
     if (resolved == NULL || !clawt_path_is_within(resolved, root)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -1688,7 +1868,7 @@ clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
          * its parent: a symlink pointing out of the tree is the case
          * this exists for, and it is only visible from the root.
          */
-        if (!clawt_remove_tree(child, root, error))
+        if (!remove_tree_literal(child, root, error))
             return FALSE;
     }
 
@@ -1702,6 +1882,19 @@ clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
+{
+    g_autofree gchar *expanded = NULL;
+
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(root != NULL, FALSE);
+
+    expanded = clawt_expand_path(path);
+
+    return remove_tree_literal(expanded, root, error);
 }
 
 const gchar *

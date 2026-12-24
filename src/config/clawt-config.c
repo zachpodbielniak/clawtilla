@@ -219,6 +219,29 @@ node_at_path(YamlNode    *root,
             yaml_node_unref(next);
 
             next = yaml_mapping_get_member(mapping, parts[i]);
+        } else if (create &&
+                   yaml_node_get_node_type(next) == YAML_NODE_NULL) {
+            /*
+             * `runtime:` with nothing under it -- or everything under it
+             * commented out -- reads as null, and means an empty section.
+             * It is made one, comments kept: refused, every value set
+             * under it was dropped and the caller told it was saved.
+             */
+            YamlNode *section = yaml_node_new_mapping(NULL);
+
+            yaml_node_set_leading_comments(section,
+                yaml_node_get_leading_comments(next));
+            yaml_node_set_trailing_comment(section,
+                yaml_node_get_trailing_comment(next));
+            yaml_node_set_foot_comments(section,
+                yaml_node_get_foot_comments(next),
+                yaml_node_get_foot_blank_before(next));
+            yaml_node_set_blank_before(section,
+                yaml_node_get_blank_before(next));
+            yaml_mapping_set_member(mapping, parts[i], section);
+            yaml_node_unref(section);
+
+            next = yaml_mapping_get_member(mapping, parts[i]);
         }
 
         current = next;
@@ -5463,6 +5486,59 @@ clawt_config_save_unref(ClawtConfigSave *save)
 }
 
 /*
+ * Whether @text, about to become the file, loads again: read back with
+ * the parser a start uses.  The daemon keeps running on its own copy
+ * whatever the file holds, so a text that does not load is found out at
+ * the next start, by a daemon that will not come up.  Better refused
+ * here, with the good file still in place.
+ */
+static gboolean
+check_loads_back(const gchar *path, const gchar *text, GError **error)
+{
+    g_autoptr(YamlParser) parser = yaml_parser_new();
+    g_autoptr(GError) local = NULL;
+    YamlNode *root;
+
+    if (yaml_parser_load_from_data(parser, text, -1, &local)) {
+        root = yaml_parser_get_root(parser);
+        if (root == NULL || yaml_node_get_node_type(root) == YAML_NODE_MAPPING)
+            return TRUE;
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+                "the configuration as it would be written does not load "
+                "again (%s), so nothing was saved and %s is as it was. A "
+                "value set just now is the likely cause. Run `clawtilla "
+                "config reload` to go back to the file.",
+                local != NULL ? local->message
+                              : "it is not a mapping at the top level",
+                path);
+    return FALSE;
+}
+
+/*
+ * Writes the configuration file, through a link to the file it names: the
+ * rename below replaces whatever has the name, so a config kept in a
+ * dotfiles repository and linked into place lost its link at the first
+ * save, and every later change went to a file the repository never saw.
+ */
+static gboolean
+write_config_file(const gchar *path, const gchar *text, GError **error)
+{
+    g_autofree gchar *target = NULL;
+
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        gchar *real = realpath(path, NULL);
+
+        target = g_strdup(real);
+        free(real);
+    }
+
+    return clawt_write_file_atomic(target != NULL ? target : path, text, -1,
+                                   0600, TRUE, error);
+}
+
+/*
  * On the writer thread: the hand-edit check against what this thread
  * last wrote or was told the file held, then the atomic write.  Only
  * the disk and the job's own fields are touched here.
@@ -5505,8 +5581,8 @@ save_worker(gpointer data, gpointer user_data)
                     save->path);
 
     if (error == NULL &&
-        clawt_write_file_atomic(save->path, save->text, -1, 0600, TRUE,
-                                &error)) {
+        check_loads_back(save->path, save->text, &error) &&
+        write_config_file(save->path, save->text, &error)) {
         g_free(self->known_hash);
         self->known_hash = g_strdup(save->hash);
     }
@@ -5817,7 +5893,8 @@ clawt_config_save(ClawtConfig *self, GError **error)
      * environment variables that say a good deal about the setup, and a
      * config nobody else can read costs nothing.
      */
-    if (!clawt_write_file_atomic(self->path, text, -1, 0600, TRUE, error))
+    if (!check_loads_back(self->path, text, error) ||
+        !write_config_file(self->path, text, error))
         return FALSE;
 
     /* What the file holds now is what this daemon wrote. */
@@ -5870,7 +5947,8 @@ clawt_config_save_text(ClawtConfig  *self,
         return TRUE;
     }
 
-    if (!clawt_write_file_atomic(self->path, text, -1, 0600, TRUE, error))
+    if (!check_loads_back(self->path, text, error) ||
+        !write_config_file(self->path, text, error))
         return FALSE;
 
     self->replacing = TRUE;

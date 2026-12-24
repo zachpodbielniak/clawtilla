@@ -16,6 +16,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -1312,6 +1313,145 @@ test_a_replacement_text_is_written_and_holds_off_saves(void)
     g_clear_pointer(&observed_note, g_free);
     g_clear_object(&config);
     clawt_test_remove_tree(dir);
+}
+
+/*
+ * A text that does not load again is not written, on either path: the
+ * daemon would run on and the next start would find a config it cannot
+ * read.
+ */
+static void
+test_a_text_that_would_not_load_is_refused(void)
+{
+    static const gchar *const broken[] = {
+        "agents:\n  - id: a\n b: [\n", "- not\n- a mapping\n", NULL
+    };
+    guint queued;
+    guint i;
+
+    for (queued = 0; queued < 2; queued++) {
+        for (i = 0; broken[i] != NULL; i++) {
+            g_autofree gchar *dir = g_dir_make_tmp("clawt-cfg-XXXXXX", NULL);
+            g_autofree gchar *path = g_build_filename(dir, "config.yaml",
+                                                      NULL);
+            g_autofree gchar *contents = NULL;
+            g_autofree gchar *backup = g_strconcat(path, ".bak", NULL);
+            g_autoptr(GPtrArray) saves = NULL;
+            g_autoptr(GError) error = NULL;
+            g_autoptr(ClawtConfig) config = NULL;
+
+            g_assert_true(g_file_set_contents(path, sample_config, -1,
+                                              &error));
+            config = clawt_config_load(path, &error);
+            g_assert_no_error(error);
+
+            if (queued) {
+                clawt_config_set_save_context(config,
+                                              g_main_context_default());
+                clawt_config_capture_saves(config);
+                g_assert_true(clawt_config_save_text(config, broken[i], NULL,
+                                                     &error));
+                saves = clawt_config_take_captured_saves(config);
+                clawt_config_wait_for_saves(config);
+                g_assert_cmpuint(saves->len, ==, 1);
+                g_assert_error(clawt_config_save_get_error(
+                                   g_ptr_array_index(saves, 0)),
+                               CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE);
+            } else {
+                g_assert_false(clawt_config_save_text(config, broken[i], NULL,
+                                                      &error));
+                g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE);
+                g_assert_nonnull(strstr(error->message, "nothing was saved"));
+            }
+
+            g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+            g_assert_cmpstr(contents, ==, sample_config);
+            g_assert_false(g_file_test(backup, G_FILE_TEST_EXISTS));
+
+            g_clear_object(&config);
+            clawt_test_remove_tree(dir);
+        }
+    }
+}
+
+/* A config linked into place stays a link, and what it names is written. */
+static void
+test_a_linked_config_stays_linked(void)
+{
+    guint queued;
+
+    for (queued = 0; queued < 2; queued++) {
+        g_autofree gchar *dir = g_dir_make_tmp("clawt-cfg-XXXXXX", NULL);
+        g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+        g_autofree gchar *real = g_build_filename(dir, "dotfiles.yaml", NULL);
+        g_autofree gchar *backup = g_strconcat(real, ".bak", NULL);
+        g_autofree gchar *contents = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtConfig) config = NULL;
+
+        g_assert_true(g_file_set_contents(real, sample_config, -1, &error));
+        g_assert_cmpint(symlink("dotfiles.yaml", path), ==, 0);
+        config = clawt_config_load(path, &error);
+        g_assert_no_error(error);
+        if (queued)
+            clawt_config_set_save_context(config, g_main_context_default());
+
+        clawt_config_set_string(config, "defaults.model", "haiku");
+        g_assert_true(clawt_config_save(config, &error));
+        g_assert_no_error(error);
+        clawt_config_wait_for_saves(config);
+
+        g_assert_true(g_file_test(path, G_FILE_TEST_IS_SYMLINK));
+        g_assert_false(g_file_test(real, G_FILE_TEST_IS_SYMLINK));
+        g_assert_true(g_file_get_contents(real, &contents, NULL, &error));
+        g_assert_nonnull(strstr(contents, "haiku"));
+        g_assert_true(g_file_test(backup, G_FILE_TEST_IS_REGULAR));
+
+        g_clear_object(&config);
+        clawt_test_remove_tree(dir);
+    }
+}
+
+/*
+ * A section with nothing under it reads as null, and takes a value: the
+ * agent's own and the fleet's, its comment kept.
+ */
+static void
+test_an_empty_section_takes_a_value(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(ClawtConfig) again = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "# the fleet's\n"
+        "defaults:\n"
+        "agents:\n"
+        "  - id: chief\n"
+        "    # how it runs\n"
+        "    runtime:\n"
+        "    computer: none\n", &error);
+    ClawtAgentConfig *agent;
+
+    g_assert_no_error(error);
+    agent = clawt_config_get_agent(config, "chief");
+
+    g_assert_true(clawt_agent_config_set_from_string(agent,
+                                                     "runtime.autostart",
+                                                     "true"));
+    g_assert_true(clawt_config_set_string(config, "defaults.model", "haiku"));
+    /* A section that is something else is not written over. */
+    g_assert_false(clawt_agent_config_set_from_string(agent, "computer.type",
+                                                      "host"));
+
+    text = clawt_config_to_string(config);
+    g_assert_nonnull(strstr(text, "# how it runs"));
+    g_assert_nonnull(strstr(text, "# the fleet's"));
+    again = clawt_config_load_from_string(text, &error);
+    g_assert_no_error(error);
+    g_assert_true(clawt_agent_config_get_boolean(
+        clawt_config_get_agent(again, "chief"), "runtime.autostart"));
+    g_assert_cmpstr(clawt_config_get_string(again, "defaults.model"), ==,
+                    "haiku");
 }
 
 static void
@@ -3927,6 +4067,12 @@ main(int argc, char *argv[])
                     test_a_save_landing_late_keeps_its_actor);
     g_test_add_func("/config/save/a-replacement-text-holds-off-saves",
                     test_a_replacement_text_is_written_and_holds_off_saves);
+    g_test_add_func("/config/save-text/would-not-load",
+                    test_a_text_that_would_not_load_is_refused);
+    g_test_add_func("/config/save/linked-config-stays-linked",
+                    test_a_linked_config_stays_linked);
+    g_test_add_func("/config/empty-section-takes-a-value",
+                    test_an_empty_section_takes_a_value);
     g_test_add_func("/config/selinux-level/at-load",
                     test_selinux_level_at_load);
     g_test_add_func("/config/selinux-level/shared-folder-warns",

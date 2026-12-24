@@ -1012,6 +1012,15 @@ Now the daemon remembers a SHA-256 of the file's bytes each time it reads or wri
 - ~fleet import~ writes its merged file through the same check (=clawt_config_save_text()=), and asks it before installing any persona file too, so it is refused the same way, writing nothing.
 - ~clawtilla config edit~ asks for a reload as it finishes, so the editor's own change never conflicts.
 
+** What is written always loads again
+
+Before a save replaces the file, on the same thread that writes it, the text is read back with the parser a start uses (VENTURE #995).  A text that does not load, or is not a mapping at the top, is not written: the request is answered =config-write=, saying what the parser said and that nothing was saved, and the old file and its ~.bak~ are as they were.  The change stays in the daemon's memory until ~clawtilla config reload~, as with any refused save.  It cannot see a text that loads and says something else; free text is judged where it arrives for that.
+
+- *Free text is judged where it arrives.*  A name, title or label is one line; any other text may have line breaks (~\n~, ~\r\n~) and tabs.  Neither may hold another control character, a lone carriage return, or a Unicode line or paragraph separator (U+0085, U+2028, U+2029).  ~agent.create~, ~agent.set~, ~room.create~, ~room.set~, ~team.create~, ~team.set~, ~project.create~, ~project.set~, ~routine.add~, ~routine.update~, ~trigger.add~, ~trigger.update~, ~integration.add~, ~integration.update~ and the agent tools that do the same refuse one with =invalid-argument=, naming the key and the character, before anything is changed.
+- *A section left empty* (~runtime:~ with nothing under it) is an empty section, and a value set under it goes there with the section's comments kept.  A key whose section is something else -- a word or a list where a mapping belongs -- is refused by ~agent set~ rather than reported as set (VENTURE #1001).
+- *The backup is a copy.*  ~config.yaml.bak~ is copied before the new file takes the name, so there is never a moment with no ~config.yaml~ for a crash to leave behind (VENTURE #1002).
+- *A linked file stays linked.*  When ~config.yaml~ is a symbolic link -- into a dotfiles repository, say -- the file it names is the one written, and the ~.bak~ sits beside that file (VENTURE #1002).
+
 ** Saves are written off the main loop (since 0.83.5)
 
 Until 0.83.5 each of those writes -- the read-back, the hash and the atomic write with its fsync -- ran on the daemon's main loop, inside the request that made the change, so a slow disk held every client and timer for as long (VENTURE #243).  Now the daemon renders the file in the request and writes it on a thread of the configuration's own, one save after another in the order they were made, with the hand-edit check made on that thread against what it last wrote.
