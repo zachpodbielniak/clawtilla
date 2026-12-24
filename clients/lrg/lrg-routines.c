@@ -740,8 +740,17 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
 
 typedef struct {
     ClawtLrgApp *app;
-    LrgDialog   *dialog;
+    LrgDialog   *dialog;    /* weak */
 } RoutinePick;
+
+static void
+routine_pick_free(gpointer data)
+{
+    RoutinePick *pick = data;
+
+    g_clear_weak_pointer(&pick->dialog);
+    g_free(pick);
+}
 
 static void
 on_pick_simple(LrgButton *button, gpointer user_data)
@@ -804,10 +813,11 @@ on_new_clicked(LrgButton *button, gpointer user_data)
                                          G_CALLBACK(on_pick_conditional),
                                          pick));
     dialog = clawt_lrg_dialog(pick->app, "New routine", NULL, box, "Cancel",
-                              FALSE, on_pick_cancel, pick, g_free);
-    pick->dialog = dialog;
-    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&pick->dialog);
+                              FALSE, on_pick_cancel, pick,
+                              routine_pick_free);
+    g_set_weak_pointer(&pick->dialog, dialog);
     g_object_unref(dialog);
+    g_object_unref(box);
 }
 
 static void

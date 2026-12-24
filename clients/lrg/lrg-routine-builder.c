@@ -96,6 +96,7 @@ editor_free(CondEditor *editor)
 	g_clear_pointer(&editor->fors, g_ptr_array_unref);
 	g_free(editor->id);
 	g_free(editor->yaml_snapshot);
+	g_clear_weak_pointer(&editor->dialog);
 
 	if (editor->content != NULL)
 		g_object_unref(editor->content);
@@ -1164,8 +1165,7 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 				  scroll, editor->creating ? "Create" : "Save",
 				  FALSE, on_save, editor,
 				  (GDestroyNotify)editor_unref);
-	editor->dialog = dialog;
-	g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&editor->dialog);
+	g_set_weak_pointer(&editor->dialog, dialog);
 	g_object_unref(dialog);
 	g_object_unref(content);
 }

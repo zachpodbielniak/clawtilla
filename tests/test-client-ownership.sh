@@ -10,9 +10,15 @@
 # seven times over and crashed clawtilla-web, and lrg's peer rows drew no
 # buttons and crashed a tree walk (0.73.3).
 #
+# And a weak pointer kept in a struct is cleared by whatever frees the
+# struct.  GLib writes NULL through it when the object goes, wherever the
+# struct has got to by then: three lrg dialogs freed theirs first, and
+# each close wrote into memory already handed back.
+#
 # What this cannot see: a reference released further away than the next
 # line, through another variable, or in a function the helper is not
 # named in.  It is a per-function scan by name, not an ownership checker.
+# The weak pointers are matched per file, on the member's name alone.
 set -eu
 
 CDPATH='' cd "$(dirname "$0")/.."
@@ -53,6 +59,47 @@ then
 	echo 'client-ownership: a child released twice:' >&2
 	echo "${offenders}" >&2
 	echo 'Pass g_steal_pointer(&child), or drop the extra g_object_unref().' >&2
+	exit 1
+fi
+
+kept="$(awk '
+	function member(text) {
+		sub(/.*->/, "", text)
+		sub(/[^A-Za-z_0-9].*/, "", text)
+		return text
+	}
+	function report(   name) {
+		for (name in set)
+			if (!(name in cleared))
+				printf "%s:%d: ->%s\n", file, set[name], name
+		delete set
+		delete cleared
+		statement = ""
+	}
+	FNR == 1 { report(); file = FILENAME }
+	{
+		# a call may run over two lines
+		statement = statement $0
+		if ($0 !~ /[;{}]/)
+			next
+		if (match(statement, /g_object_add_weak_pointer\([^;]*&[a-z_]+->[a-z_]+/))
+			set[member(substr(statement, RSTART, RLENGTH))] = FNR
+		if (match(statement, /g_set_weak_pointer\([[:space:]]*&[a-z_]+->[a-z_]+/))
+			set[member(substr(statement, RSTART, RLENGTH))] = FNR
+		if (match(statement, /g_clear_weak_pointer\([[:space:]]*&[a-z_]+->[a-z_]+/))
+			cleared[member(substr(statement, RSTART, RLENGTH))] = 1
+		if (match(statement, /g_object_remove_weak_pointer\([^;]*&[a-z_]+->[a-z_]+/))
+			cleared[member(substr(statement, RSTART, RLENGTH))] = 1
+		statement = ""
+	}
+	END { report() }
+' clients/lrg/*.c)"
+
+if [ -n "${kept}" ]
+then
+	echo 'client-ownership: a weak pointer nothing clears:' >&2
+	echo "${kept}" >&2
+	echo 'g_clear_weak_pointer() it in the function that frees the struct.' >&2
 	exit 1
 fi
 
