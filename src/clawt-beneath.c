@@ -401,38 +401,102 @@ clawt_beneath_read(const gchar *root, const gchar *path, gboolean follow,
 	return ok;
 }
 
+/* The links on the way to a file before it is a loop (the kernel's 40). */
+#define LINKS_MAX (40)
+
+/* @rest with its "." and ".." taken by text, or NULL when that climbs out. */
+static gchar *
+tidy(const gchar *rest)
+{
+	static const gchar top[] = "/below/";
+	g_autofree gchar *whole = g_strconcat(top, rest, NULL);
+	g_autofree gchar *plain = g_canonicalize_filename(whole, "/");
+
+	return g_str_has_prefix(plain, top) ? g_strdup(plain + strlen(top)) : NULL;
+}
+
 /*
  * What of @path is below @root, or NULL when it never goes through it.
- * Asked of each directory on the way by device and inode, not by
+ *
+ * Walked one name at a time as the kernel would, since any of them can be
+ * a link that leads into @root: the operator's own `faces/kudu.png` may be
+ * a link to a picture in the workspace, and from there on the names are
+ * the agent's.  Each directory is known by device and inode, not by
  * spelling: a workspace reached through a link to it is still the
  * directory the agent writes in.
  */
 static gchar *
 part_below(const gchar *root, const gchar *path)
 {
-	g_autofree gchar *plain = g_canonicalize_filename(path, "/");
-	const gchar *rest = NULL;
+	g_autofree gchar *at = g_strdup("/");
+	g_autofree gchar *rest = NULL;
 	struct stat wanted;
-	gchar *slash;
+	guint links = 0;
 
 	if (stat(root, &wanted) != 0)
 		return NULL;
 
-	for (slash = strchr(plain + 1, '/'); slash != NULL;
-	     slash = strchr(slash + 1, '/')) {
+	rest = g_path_is_absolute(path) ? g_strdup(path)
+	                                : g_canonicalize_filename(path, NULL);
+
+	for (;;) {
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *next = NULL;
+		g_autofree gchar *target = NULL;
+		const gchar *from = rest + strspn(rest, "/");
+		gsize length = strcspn(from, "/");
 		struct stat st;
-		gboolean same;
 
-		*slash = '\0';
-		same = stat(plain, &st) == 0 && st.st_dev == wanted.st_dev &&
-		       st.st_ino == wanted.st_ino;
-		*slash = '/';
+		if (length == 0)
+			return NULL;
 
-		if (same)
-			rest = slash + 1;
+		if (stat(at, &st) == 0 && st.st_dev == wanted.st_dev &&
+		    st.st_ino == wanted.st_ino) {
+			gchar *below = tidy(from);
+
+			if (below != NULL)
+				return below;
+		}
+
+		name = g_strndup(from, length);
+		{
+			gchar *left = g_strdup(from + length);
+
+			g_free(rest);
+			rest = left;
+		}
+
+		if (strcmp(name, ".") == 0)
+			continue;
+
+		/* @at has no link left in it, so its parent is its text's. */
+		if (strcmp(name, "..") == 0) {
+			next = g_path_get_dirname(at);
+		} else {
+			next = g_build_filename(at, name, NULL);
+			target = g_file_read_link(next, NULL);
+		}
+
+		if (target != NULL) {
+			gchar *joined;
+
+			if (++links > LINKS_MAX)
+				return NULL;
+
+			joined = g_strconcat(target, "/", rest, NULL);
+			g_free(rest);
+			rest = joined;
+
+			if (g_path_is_absolute(target)) {
+				g_free(at);
+				at = g_strdup("/");
+			}
+			continue;
+		}
+
+		g_free(at);
+		at = g_steal_pointer(&next);
 	}
-
-	return g_strdup(rest);
 }
 
 gboolean
@@ -677,23 +741,24 @@ clawt_beneath_write_if_unchanged(const gchar *root, const gchar *path,
 		goto out;
 	}
 
-	/* linkat(2) refuses a name that is taken, where a rename replaces it. */
-	if (linkat(dir, tmp, dir, name, 0) == 0) {
+	/*
+	 * Refused when the name is taken, where a plain rename replaces it.
+	 * Not a linkat() and an unlink() first: between the two the file has
+	 * two names, which every reader here refuses, and a daemon that ended
+	 * there would have left it so for good.  Only a file system without
+	 * RENAME_NOREPLACE gets that.
+	 */
+	if (renameat2(dir, tmp, dir, name, RENAME_NOREPLACE) == 0) {
 		ok = TRUE;
+		g_clear_pointer(&tmp, g_free);
 		goto out;
 	}
 
 	saved = errno;
 
-	/*
-	 * A file system without hard links: the same refusal from
-	 * RENAME_NOREPLACE.  One that has neither says so.
-	 */
-	if ((saved == EPERM || saved == EOPNOTSUPP || saved == ENOSYS ||
-	     saved == EMLINK)) {
-		if (renameat2(dir, tmp, dir, name, RENAME_NOREPLACE) == 0) {
+	if (saved == EINVAL || saved == ENOSYS) {
+		if (linkat(dir, tmp, dir, name, 0) == 0) {
 			ok = TRUE;
-			g_clear_pointer(&tmp, g_free);
 			goto out;
 		}
 		saved = errno;

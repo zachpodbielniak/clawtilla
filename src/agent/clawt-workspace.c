@@ -2108,10 +2108,13 @@ clawt_workspace_measure_identity_files(const gchar         *workspace,
          * listed.  libreclaw warns and carries on for exactly the same
          * reason, and a breakdown that quietly omitted a name would
          * invite somebody to go looking for a file that is not there.
+         *
+         * Named by the operator, and it need not be in the workspace: a
+         * `../house.org` several agents share is read, as libreclaw does.
          */
-        if (clawt_beneath_read(workspace, path, follow,
-                               CLAWT_BENEATH_TEXT_MAX, &contents, NULL,
-                               NULL)) {
+        if (clawt_beneath_read_named(workspace, path, follow,
+                                     CLAWT_BENEATH_TEXT_MAX, &contents, NULL,
+                                     NULL)) {
             /*
              * libreclaw's own arithmetic:
              * g_string_append_printf(prompt, "# %s\n\n%s\n\n", name, text).

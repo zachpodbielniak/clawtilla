@@ -19,12 +19,39 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "agent/clawt-file-plan.h"
 #include "clawt-test-util.h"
 
 #define SECRET "sk-somebody-elses-key"
+
+/*
+ * A file made here never has a second name, not even for a moment: a
+ * reader refuses one that has.  And renameat2() is made to fail once, as
+ * on a file system without RENAME_NOREPLACE, to see the way round it.
+ */
+static guint linked;
+static gboolean no_noreplace;
+
+int
+linkat(int from_dir, const char *from, int to_dir, const char *to, int flags)
+{
+	linked++;
+	return (int)syscall(SYS_linkat, from_dir, from, to_dir, to, flags);
+}
+
+int
+renameat2(int from_dir, const char *from, int to_dir, const char *to,
+          unsigned int flags)
+{
+	if (no_noreplace && flags != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	return (int)syscall(SYS_renameat2, from_dir, from, to_dir, to, flags);
+}
 
 typedef struct {
 	gchar *dir;
@@ -249,8 +276,16 @@ test_write_if_unchanged(Fixture *f, gconstpointer data)
 
 	(void)data;
 
+	no_noreplace = TRUE;
+	g_assert_true(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, NULL, "none", 0600, &error));
+	g_assert_cmpuint(linked, ==, 1);
+	no_noreplace = FALSE;
+	g_assert_cmpint(g_unlink(path), ==, 0);
+
 	g_assert_true(clawt_beneath_write_if_unchanged(
 		f->root, path, FALSE, NULL, "one", 0600, &error));
+	g_assert_cmpuint(linked, ==, 1);
 	g_assert_false(clawt_beneath_write_if_unchanged(
 		f->root, path, FALSE, NULL, "two", 0600, &error));
 	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS);
@@ -530,6 +565,29 @@ test_an_operators_links(Fixture *f, gconstpointer data)
 	g_assert_cmpint(g_unlink(f->root), ==, 0);
 }
 
+/* A persona file the operator keeps beside the workspace is counted. */
+static void
+test_a_shared_persona_file(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *house = g_build_filename(f->dir, "agents", "house.org",
+	                                           NULL);
+	g_autoptr(ClawtConfig) config = load(f,
+		"    runtime:\n      confine: bwrap\n"
+		"    persona:\n      identity_files: [\"../house.org\"]\n");
+	ClawtIdentitySize *size;
+	ClawtIdentityFile *file;
+
+	(void)data;
+
+	g_assert_true(g_file_set_contents(house, "the house rules", -1, NULL));
+	size = clawt_workspace_measure_identity(
+		clawt_config_get_agent(config, "scribe"));
+	g_assert_cmpuint(size->files->len, ==, 1);
+	file = g_ptr_array_index(size->files, 0);
+	g_assert_true(file->present);
+	clawt_identity_size_free(size);
+}
+
 /* Who has a wall: every way an agent can write there and be held in. */
 static void
 test_who_is_confined(Fixture *f, gconstpointer data)
@@ -608,6 +666,41 @@ test_read_named(Fixture *f, gconstpointer data)
 		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
 		g_clear_error(&error);
 		g_assert_null(got);
+	}
+
+	/* his own link to a name in there, and to a directory in there */
+	{
+		g_autofree gchar *face = g_build_filename(f->dir, "face", NULL);
+		g_autofree gchar *faces = g_build_filename(f->dir, "faces", NULL);
+		g_autofree gchar *in = g_build_filename(faces, "one", NULL);
+		g_autofree gchar *mine = at(f, "pic");
+		g_autofree gchar *pics = at(f, "pics");
+		const gchar *const names[] = { face, in };
+		gchar *got = NULL;
+
+		plant_link(f, f->secret, "pic");
+		g_assert_cmpint(symlink("agents/../agents/scribe/pic", face), ==, 0);
+		g_assert_cmpint(g_mkdir(pics, 0700), ==, 0);
+		plant_link(f, f->secret, "pics/one");
+		g_assert_cmpint(symlink(pics, faces), ==, 0);
+
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_assert_false(clawt_beneath_read_named(f->root, names[i], FALSE,
+			                                        4096, &got, NULL,
+			                                        &error));
+			g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+			g_clear_error(&error);
+			g_assert_null(got);
+		}
+
+		/* an ordinary picture there is read through the same links */
+		g_unlink(mine);
+		g_assert_true(g_file_set_contents(mine, "a face", -1, NULL));
+		g_assert_true(clawt_beneath_read_named(f->root, face, FALSE, 4096,
+		                                       &got, NULL, &error));
+		g_assert_no_error(error);
+		g_assert_cmpstr(got, ==, "a face");
+		g_free(got);
 	}
 }
 
@@ -795,6 +888,7 @@ main(gint argc, gchar **argv)
 	ADD("/beneath/render/mcp-config-is-made-again",
 	    test_mcp_config_is_made_again);
 	ADD("/beneath/render/an-operators-links", test_an_operators_links);
+	ADD("/beneath/a-shared-persona-file", test_a_shared_persona_file);
 	ADD("/beneath/who-is-confined", test_who_is_confined);
 	ADD("/beneath/read-named", test_read_named);
 	ADD("/beneath/avatar", test_avatar);
