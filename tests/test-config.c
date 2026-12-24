@@ -4080,6 +4080,73 @@ test_an_empty_string_is_unset(void)
     g_object_unref(config);
 }
 
+/* Adds an item called `new-one` to the list section @section. */
+static gboolean
+add_to_section(ClawtConfig *config, const gchar *section, GError **error)
+{
+    if (g_str_equal(section, "agents"))
+        return clawt_config_add_agent(config, "new-one", error) != NULL;
+    if (g_str_equal(section, "teams"))
+        return clawt_config_add_team(config, "new-one", error);
+    if (g_str_equal(section, "projects"))
+        return clawt_config_add_project(config, "new-one", error);
+    if (g_str_equal(section, "routines"))
+        return clawt_config_add_routine(config, "new-one", error) != NULL;
+    if (g_str_equal(section, "triggers"))
+        return clawt_config_add_trigger(config, "new-one", error) != NULL;
+    if (g_str_equal(section, "integrations"))
+        return clawt_config_add_integration(config, "new-one", "matrix", error) != NULL;
+    if (g_str_equal(section, "rooms"))
+        return clawt_config_add_room(config, "new-one", "New", NULL, error);
+    return clawt_config_add_account(config, "new-one", "claude-code", "/nowhere/claude",
+                                    NULL, error);
+}
+
+/*
+ * A list section with everything in it commented out is an empty list:
+ * the first item added goes in it, and the comments stay (#1020).  One
+ * written as something else is refused, and is left as it was.
+ */
+static void
+test_adding_to_a_bare_section_keeps_its_comments(void)
+{
+    static const gchar *const sections[] = {
+        "agents", "teams", "projects", "routines", "triggers", "integrations", "rooms",
+        "accounts"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(sections); i++) {
+        g_autofree gchar *bare = g_strdup_printf(
+            "# above it\n%s:  # beside it\n  # - id: commented-out\n", sections[i]);
+        g_autofree gchar *wrong = g_strdup_printf("%s:\n  mine: kept\n", sections[i]);
+        g_autofree gchar *text = NULL;
+        g_autofree gchar *after = NULL;
+        g_autoptr(ClawtConfig) config = NULL;
+        g_autoptr(ClawtConfig) other = NULL;
+        g_autoptr(GError) error = NULL;
+
+        g_test_message("%s", sections[i]);
+        config = clawt_config_load_from_string(bare, &error);
+        g_assert_no_error(error);
+        g_assert_true(add_to_section(config, sections[i], &error));
+        g_assert_no_error(error);
+        text = clawt_config_to_string(config);
+        g_assert_nonnull(strstr(text, "new-one"));
+        g_assert_nonnull(strstr(text, "# above it"));
+        g_assert_nonnull(strstr(text, "# beside it"));
+        g_assert_nonnull(strstr(text, "# - id: commented-out"));
+
+        other = clawt_config_load_from_string(wrong, NULL);
+        if (other == NULL)
+            continue;
+        g_assert_false(add_to_section(other, sections[i], &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+        after = clawt_config_to_string(other);
+        g_assert_nonnull(strstr(after, "mine: kept"));
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4281,6 +4348,8 @@ main(int argc, char *argv[])
                     test_an_empty_string_is_unset);
     g_test_add_func("/config/a-write-keeps-the-starter-configs-comments",
                     test_a_write_keeps_the_starter_configs_comments);
+    g_test_add_func("/config/adding-to-a-bare-section-keeps-its-comments",
+                    test_adding_to_a_bare_section_keeps_its_comments);
     g_test_add_func("/config/rename-agent-follows-every-reference",
                     test_renaming_an_agent_follows_every_reference);
     g_test_add_func("/config/agent-config-outlives-its-config",

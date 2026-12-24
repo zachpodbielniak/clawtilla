@@ -11,6 +11,7 @@
 #include <yaml-glib.h>
 
 #include "clawtilla.h"
+#include "config/clawt-config-private.h"
 #include "config/clawt-fleet-pack.h"
 
 /* The config sections a pack carries, each a list of items with an id. */
@@ -182,10 +183,12 @@ find_dangerous(YamlMapping *mapping,
 
 /* A text as a fresh, writable YAML tree. */
 static YamlNode *
-parse_tree(const gchar *text, GError **error)
+parse_tree(const gchar *text, gboolean comments, GError **error)
 {
 	g_autoptr(YamlParser) parser = yaml_parser_new();
 	YamlNode *root;
+
+	yaml_parser_set_capture_comments(parser, comments);
 
 	/* What the generator answers for a value that is not UTF-8. */
 	if (text == NULL) {
@@ -214,22 +217,16 @@ tree_text(YamlNode *root)
 {
 	g_autoptr(YamlGenerator) generator = yaml_generator_new();
 
+	yaml_generator_set_emit_comments(generator, TRUE);
 	yaml_generator_set_root(generator, root);
 	return yaml_generator_to_data(generator, NULL, NULL);
 }
 
 static YamlSequence *
-section_of(YamlNode *root, const gchar *section, gboolean create)
+section_of(YamlNode *root, const gchar *section)
 {
-	YamlMapping *mapping = yaml_node_get_mapping(root);
-	YamlNode *node = yaml_mapping_get_member(mapping, section);
-
-	if (node == NULL && create) {
-		g_autoptr(YamlNode) fresh = yaml_node_new_sequence(NULL);
-
-		yaml_mapping_set_member(mapping, section, fresh);
-		node = yaml_mapping_get_member(mapping, section);
-	}
+	YamlNode *node = yaml_mapping_get_member(yaml_node_get_mapping(root),
+	                                         section);
 
 	if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE)
 		return NULL;
@@ -338,7 +335,11 @@ clawt_fleet_pack_export(ClawtConfig        *config,
 		return NULL;
 
 	text = clawt_config_to_string(config);
-	current = parse_tree(text, error);
+	/*
+	 * Without the comments: they are notes about this machine, or a key
+	 * commented out with its value, and nothing here could strip them.
+	 */
+	current = parse_tree(text, FALSE, error);
 	if (current == NULL)
 		return NULL;
 
@@ -360,7 +361,7 @@ clawt_fleet_pack_export(ClawtConfig        *config,
 
 	/* The five sections, each item stripped of what must not travel. */
 	for (s = 0; SECTIONS[s] != NULL; s++) {
-		YamlSequence *items = section_of(current, SECTIONS[s], FALSE);
+		YamlSequence *items = section_of(current, SECTIONS[s]);
 		g_autoptr(YamlNode) copy = yaml_node_new_sequence(NULL);
 		guint length = (items != NULL) ? yaml_sequence_get_length(items) : 0;
 
@@ -499,7 +500,7 @@ read_manifest(const gchar *source, GError **error)
 	if (!g_file_get_contents(path, &text, NULL, error))
 		return NULL;
 
-	root = parse_tree(text, error);
+	root = parse_tree(text, FALSE, error);
 
 	if (root != NULL &&
 	    g_strcmp0(yaml_mapping_get_string_member(yaml_node_get_mapping(root),
@@ -561,7 +562,7 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 	json_builder_begin_array(builder);
 
 	for (s = 0; SECTIONS[s] != NULL; s++) {
-		YamlSequence *items = section_of(manifest, SECTIONS[s], FALSE);
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
 
 		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
 		     i++) {
@@ -657,20 +658,24 @@ resolution_for(JsonObject  *resolutions,
 	return exists ? "skip" : "add";
 }
 
-/* Removes the item called @id from @items; TRUE if one was there. */
-static gboolean
-remove_item(YamlSequence *items, const gchar *id)
+/* Removes @id's item, leaving the comment above it to @successor. */
+static void
+take_out_item(YamlSequence *items, const gchar *id, YamlNode *successor)
 {
 	guint i;
 
 	for (i = 0; items != NULL && i < yaml_sequence_get_length(items); i++) {
-		if (g_strcmp0(item_id(yaml_sequence_get_element(items, i)), id) == 0) {
+		YamlNode *item = yaml_sequence_get_element(items, i);
+
+		if (g_strcmp0(item_id(item), id) == 0) {
+			yaml_node_set_leading_comments(successor,
+				yaml_node_get_leading_comments(item));
+			yaml_node_set_blank_before(successor,
+				yaml_node_get_blank_before(item));
 			yaml_sequence_remove_element(items, i);
-			return TRUE;
+			return;
 		}
 	}
-
-	return FALSE;
 }
 
 /* `runtime.autostart: false`, whatever the pack said: arrived held. */
@@ -717,12 +722,13 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 		return NULL;
 
 	current = clawt_config_to_string(config);
-	merged = parse_tree(current, error);
+	/* This becomes clawtilla.yaml, so what somebody wrote in it stays. */
+	merged = parse_tree(current, TRUE, error);
 	if (merged == NULL)
 		return NULL;
 
 	for (s = 0; SECTIONS[s] != NULL; s++) {
-		YamlSequence *items = section_of(manifest, SECTIONS[s], FALSE);
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
 		const gchar *kind = kind_of(SECTIONS[s]);
 
 		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
@@ -775,7 +781,7 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 				yaml_mapping_set_string_member(yaml_node_get_mapping(copy),
 				                               "id", as);
 			} else if (g_strcmp0(what, "replace") == 0) {
-				remove_item(section_of(merged, SECTIONS[s], FALSE), id);
+				take_out_item(section_of(merged, SECTIONS[s]), id, copy);
 			} else if (g_strcmp0(what, "add") != 0) {
 				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 				            "%s %s: '%s' is not skip, replace, add or "
@@ -791,8 +797,8 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 			if (g_strcmp0(SECTIONS[s], "agents") == 0)
 				hold_agent(copy);
 
-			yaml_sequence_add_element(section_of(merged, SECTIONS[s], TRUE),
-			                          copy);
+			if (!clawt_config_list_add(merged, SECTIONS[s], copy, error))
+				return NULL;
 			g_ptr_array_add(taken, g_strdup_printf("%s:%s", kind, as));
 		}
 	}
@@ -814,6 +820,27 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 	check = clawt_config_load_from_string(text, error);
 	if (check == NULL)
 		return NULL;
+
+	/* And what is reported as taken in is there to be found. */
+	for (i = 0; i < taken->len; i++) {
+		const gchar *item = g_ptr_array_index(taken, i);
+		const gchar *id = strchr(item, ':') + 1;
+		gboolean there = FALSE;
+
+		for (s = 0; SECTIONS[s] != NULL; s++) {
+			g_autofree gchar *prefix = g_strconcat(kind_of(SECTIONS[s]), ":",
+			                                       NULL);
+
+			if (g_str_has_prefix(item, prefix))
+				there = item_exists(check, SECTIONS[s], id);
+		}
+		if (!there) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+			            "%s from the pack is not in the configuration it "
+			            "would make, so nothing was taken in", item);
+			return NULL;
+		}
+	}
 
 	if (out_taken != NULL)
 		*out_taken = g_steal_pointer(&taken);
