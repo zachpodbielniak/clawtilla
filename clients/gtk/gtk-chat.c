@@ -72,6 +72,8 @@ clawt_gtk_note_typing(ClawtWindow *self, const gchar *room,
                     g_strcmp0(room, self->selected_room) == 0;
     gboolean was_shown = FALSE;
 
+    self->typing_edges++;
+
     if (doing == NULL && self->streaming != NULL)
         was_shown = g_strcmp0(g_hash_table_lookup(self->typing_rooms, key),
                               gtk_label_get_text(self->streaming)) == 0;
@@ -959,23 +961,79 @@ export_label(ClawtWindow *self)
     return g_strdelimit(label, G_DIR_SEPARATOR_S, '-');
 }
 
+/* As many of the last messages as one reply is asked for. */
+#define EXPORT_MESSAGES (5000)
+#define EXPORT_MESSAGES_LEAST (50)
+
+/*
+ * The conversation on screen, as far back as one reply carries.
+ *
+ * A reply over the frame limit is refused whole, and a long conversation
+ * reaches it well before EXPORT_MESSAGES; the newest half is then asked
+ * for, and so on down.  What was left out is said: a file that silently
+ * starts in the middle reads as the whole of it.
+ */
+static JsonNode *
+export_history(ClawtWindow *self)
+{
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *room = NULL;
+    g_autofree gchar *as = NULL;
+    g_autofree gchar *why = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonNode *reply = NULL;
+    const gchar *viewed;
+    const gchar *viewer;
+    guint limit;
+
+    viewed_conversation(self, &viewed, &viewer);
+    if (viewed == NULL || self->client == NULL)
+        return NULL;
+
+    /* one conversation of one daemon, whatever is opened meanwhile */
+    room = g_strdup(viewed);
+    as = g_strdup(viewer);
+    client = g_object_ref(self->client);
+
+    for (limit = EXPORT_MESSAGES; limit >= EXPORT_MESSAGES_LEAST; limit /= 2) {
+        g_autofree gchar *asked = g_strdup_printf("%u", limit);
+
+        g_clear_error(&error);
+        reply = clawt_gtk_request(
+            client, "room.history",
+            clawt_build_payload("room", room, "as", as, "limit", asked,
+                                NULL), &error);
+
+        if (reply != NULL ||
+            !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL))
+            break;
+    }
+
+    if (reply == NULL) {
+        why = clawt_ipc_reply_toast_text(error, NULL);
+        if (why != NULL)
+            clawt_window_toast(self, why);
+        return NULL;
+    }
+
+    if (limit < EXPORT_MESSAGES) {
+        why = g_strdup_printf("This conversation is too long for one export: "
+                              "only its last %u messages are in it.", limit);
+        clawt_window_toast(self, why);
+    }
+
+    return reply;
+}
+
 static gchar *
 conversation_markdown(ClawtWindow *self, const gchar *label)
 {
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GPtrArray) messages = NULL;
     JsonArray *array;
-    const gchar *room;
-    const gchar *as;
     guint i;
 
-    viewed_conversation(self, &room, &as);
-    if (room == NULL)
-        return NULL;
-
-    reply = clawt_window_request(
-        self, "room.history",
-        clawt_build_payload("room", room, "as", as, "limit", "5000", NULL));
+    reply = export_history(self);
 
     if (reply == NULL)
         return NULL;

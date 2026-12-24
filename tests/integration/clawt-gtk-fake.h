@@ -42,6 +42,8 @@ typedef struct {
 	const FakeAnswer  *answers;     /* terminated by a NULL kind */
 	const gchar       *hold_kind;   /* answered by the test, or never */
 	JsonNode          *held;
+	gint64             history_most;    /* a longer room.history is refused
+	                                     * as over the frame limit; 0: any */
 	GPtrArray         *seen;        /* each request's frame, in order */
 	gboolean           stop;
 } FakeDaemon;
@@ -93,6 +95,20 @@ fake_answer(FakeDaemon *fake, JsonNode *request)
 		fake->held = json_node_ref(request);
 		g_mutex_unlock(&fake->lock);
 		return;
+	}
+
+	if (fake->history_most > 0 && g_strcmp0(kind, "room.history") == 0) {
+		JsonObject *asked = json_object_get_object_member(
+			json_node_get_object(request), "payload");
+
+		if (g_ascii_strtoll(json_object_get_string_member_with_default(
+		                        asked, "limit", "0"), NULL, 10) >
+		    fake->history_most) {
+			reply = clawt_ipc_error_new(request, CLAWT_ERROR_PROTOCOL,
+			                            "over the limit on one frame");
+			fake_send(fake, reply);
+			return;
+		}
 	}
 
 	for (i = 0; fake->answers != NULL && fake->answers[i].kind != NULL; i++) {

@@ -1999,6 +1999,8 @@ Most of what clawtilla-gtk asks goes through =clawt_window_request()=, which wai
 
 *Save changes* on the Agent page follows from the third.  It writes to the agent the page is about, whoever has been chosen since, and only the settings that differ from what the page was drawn with.  A setting that only showed the fleet's value is left following the fleet.  Choosing another daemon stops a save that is still running, and the window says that not everything was saved: the same id there is another agent.
 
+*Export* and *Copy conversation* ask for the last 5000 messages.  A conversation too long for one 8 MiB reply is asked for again in halves, and a toast says how many of its last messages the result holds.
+
 Each window has its own connection.  A new one opens on the daemon the last used window is on, and choosing another daemon in one window changes nothing in the others.  The text in the composer is kept as a draft for the daemon you are leaving.
 
 *** Window buttons under a tiling window manager

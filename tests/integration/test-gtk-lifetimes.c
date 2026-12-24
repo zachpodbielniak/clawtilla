@@ -1714,6 +1714,77 @@ test_a_dialog_that_closes_and_then_asks(void)
 	fixture_stop(&f);
 }
 
+static const FakeAnswer SCOUT_BUSY[] = {
+	{ "agent.list", "{\"agents\":[{\"id\":\"scout\",\"name\":\"Scout\","
+	  "\"state\":\"running\",\"busy\":true,\"mailbox_depth\":0,"
+	  "\"computer_machine\":false,\"computer_stop_removes\":false}]}", 0 },
+	{ "agent.show", SHOWN, 0 },
+	{ NULL, NULL, 0 }
+};
+
+static void
+a_turn_begins(Fixture *f)
+{
+	f->fake->answers = SCOUT_BUSY;
+	arrive(f, typing_event("dm:scout:user", "true", "user"));
+}
+
+/*
+ * A turn whose last frame never came: the listing says the agent is idle,
+ * and the line goes.  A listing from before the turn began does not.
+ */
+static void
+test_a_missed_end_of_a_turn(void)
+{
+	Fixture f;
+	GtkWidget *bar;
+
+	fixture_start(&f, NULL);
+	f.fake->hold_kind = "team.list";
+	f.answer = "{\"teams\":[]}";
+	clawt_gtk_select_agent(f.window, "scout");
+	bar = f.window->activity_bar;
+	f.fake->answers = SCOUT_BUSY;
+	arrive(&f, typing_event("dm:rover:scout", "true", "rover"));
+	g_assert_true(gtk_widget_get_visible(bar));
+	f.fake->answers = ANSWERS;
+	clawt_gtk_refresh_agents(f.window);
+	g_assert_false(gtk_widget_get_visible(bar));
+
+	/* "delivered" is about no turn, and stays */
+	clawt_gtk_set_activity(f.window, "delivered -- waiting for a reply");
+	clawt_gtk_refresh_agents(f.window);
+	g_assert_true(gtk_widget_get_visible(bar));
+	clawt_gtk_set_activity(f.window, NULL);
+
+	f.steps = 0;
+	f.step = a_turn_begins;
+	clawt_gtk_refresh_agents(f.window);
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_true(gtk_widget_get_visible(bar));
+	g_assert_cmpstr(gtk_label_get_text(f.window->streaming), ==, "thinking");
+	fixture_stop(&f);
+}
+
+/* Too long for one reply: the last of it, and the person is told. */
+static void
+test_export_of_a_very_long_conversation(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) asked = NULL;
+	g_autofree gchar *text = NULL;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	f.fake->history_most = 2000;
+	text = conversation_markdown(f.window, "scout");
+	g_assert_nonnull(text);
+	asked = fake_last(f.fake, "room.history");
+	g_assert_cmpstr(sent(asked, "limit"), ==, "1250");
+	g_assert_nonnull(strstr(f.window->last_toast, "last 1250 messages"));
+	fixture_stop(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1811,6 +1882,10 @@ main(int argc, char **argv)
 	                test_a_message_stays_in_its_conversation);
 	g_test_add_func("/gtk/lifetimes/a-dialog-that-closes-and-then-asks",
 	                test_a_dialog_that_closes_and_then_asks);
+	g_test_add_func("/gtk/lifetimes/a-missed-end-of-a-turn",
+	                test_a_missed_end_of_a_turn);
+	g_test_add_func("/gtk/lifetimes/export-of-a-very-long-conversation",
+	                test_export_of_a_very_long_conversation);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

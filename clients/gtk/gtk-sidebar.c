@@ -2420,8 +2420,10 @@ refresh_agents_once(ClawtWindow *self)
     g_autoptr(GHashTable) rooms_emitted = g_hash_table_new_full(g_str_hash,
                                                                 g_str_equal,
                                                                 g_free, NULL);
+    guint typing_edges;
     guint i;
 
+    typing_edges = self->typing_edges;
     reply = clawt_window_request(self, "agent.list", NULL);
 
     if (reply == NULL)
@@ -2683,9 +2685,19 @@ refresh_agents_once(ClawtWindow *self)
             clawt_gtk_sync_stop_turn(self,
                                      clawt_json_boolean(agent, "busy", FALSE));
 
-            /* an agent that died mid-turn says so here and nowhere else */
-            if (!clawt_json_boolean(agent, "busy", FALSE))
+            /*
+             * An agent that died mid-turn, or whose last frame was missed,
+             * says so here and nowhere else, so its line goes too.  Not
+             * "delivered -- waiting", which names no turn, and not on a
+             * listing older than a frame that has come in since.
+             */
+            if (!clawt_json_boolean(agent, "busy", FALSE) &&
+                typing_edges == self->typing_edges &&
+                g_hash_table_size(self->typing_rooms) > 0) {
                 g_hash_table_remove_all(self->typing_rooms);
+                clawt_gtk_set_activity(self, NULL);
+                clawt_gtk_steps_seal(self);
+            }
         }
     }
 
