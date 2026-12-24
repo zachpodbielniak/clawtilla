@@ -294,13 +294,15 @@ test_a_reused_id_starts_afresh(void)
 	request(&fixture, "routine.remove", "{\"id\":\"hourly\"}");
 	g_assert_cmpuint(history_count(&fixture, CLAWT_RUN_OUTCOME_STARTED), ==,
 	                 0);
+
+	/* Added after two of its times: neither was this one's to miss. */
+	fixture.now_us = (fixture.first_slot + 2 * 3600 + 1800) *
+	                 G_USEC_PER_SEC;
 	request(&fixture, "routine.add",
 	        "{\"id\":\"hourly\",\"agent\":\"worker\","
 	        "\"instructions\":\"Another.\",\"schedule\":\"custom\","
 	        "\"cron\":\"0 * * * *\"}");
 
-	fixture.now_us = (fixture.first_slot + 2 * 3600 + 1800) *
-	                 G_USEC_PER_SEC;
 	clawt_routine_runner_tick(fixture.daemon->routines);
 	drain(&fixture);
 	g_assert_cmpuint(queued(&fixture), ==, 1);
