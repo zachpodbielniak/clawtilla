@@ -591,8 +591,6 @@ clawt_media_spend_record(
 	g_autoptr(JsonNode) root = NULL;
 	g_autofree gchar *line = NULL;
 	g_autofree gchar *dir = NULL;
-	g_autoptr(GFile) file = NULL;
-	g_autoptr(GFileOutputStream) stream = NULL;
 
 	g_return_val_if_fail(path != NULL, FALSE);
 
@@ -620,16 +618,7 @@ clawt_media_spend_record(
 		return FALSE;
 	}
 
-	file = g_file_new_for_path(path);
-	stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, error);
-	if (stream == NULL)
-		return FALSE;
-
-	return g_output_stream_write_all(G_OUTPUT_STREAM(stream), line,
-	                                 strlen(line), NULL, NULL, error) &&
-	       g_output_stream_write_all(G_OUTPUT_STREAM(stream), "\n", 1,
-	                                 NULL, NULL, error) &&
-	       g_output_stream_close(G_OUTPUT_STREAM(stream), NULL, error);
+	return clawt_append_line(path, line, error);
 }
 
 void

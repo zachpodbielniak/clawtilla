@@ -28,8 +28,8 @@ struct _ClawtEventLog {
     gint           retention_days;
     ClawtEventBus *bus;
     gulong         handler;
-    gchar         *open_day; /* which file the handle below belongs to */
-    FILE          *handle;
+    gchar         *open_day; /* which file the descriptor below is of */
+    gint           fd;       /* -1 when no file is open */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtEventLog, clawt_event_log, G_TYPE_OBJECT)
@@ -65,23 +65,23 @@ day_string(gint64 timestamp_us)
     return g_date_time_format(when, "%Y-%m-%d");
 }
 
-static FILE *
+/* The day file for @timestamp_us, or -1 with @error set. */
+static gint
 open_for(ClawtEventLog *self, gint64 timestamp_us, GError **error)
 {
     g_autofree gchar *day = day_string(timestamp_us);
     g_autofree gchar *path = NULL;
-    gint fd;
 
-    if (self->handle != NULL && g_strcmp0(self->open_day, day) == 0)
-        return self->handle;
+    if (self->fd >= 0 && g_strcmp0(self->open_day, day) == 0)
+        return self->fd;
 
-    if (self->handle != NULL) {
-        fclose(self->handle);
-        self->handle = NULL;
+    if (self->fd >= 0) {
+        close(self->fd);
+        self->fd = -1;
     }
 
     if (!clawt_ensure_dir(self->dir, 0700, error))
-        return NULL;
+        return -1;
 
     {
         g_autofree gchar *filename = g_strdup_printf("%s.ndjson", day);
@@ -93,25 +93,17 @@ open_for(ClawtEventLog *self, gint64 timestamp_us, GError **error)
      * Opened with an explicit 0600 rather than through fopen, whose mode
      * is at the mercy of umask.  The log holds message bodies.
      */
-    fd = g_open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) {
+    self->fd = g_open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (self->fd < 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
                     "could not open %s: %s", path, g_strerror(errno));
-        return NULL;
-    }
-
-    self->handle = fdopen(fd, "a");
-    if (self->handle == NULL) {
-        close(fd);
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
-                    "could not open %s: %s", path, g_strerror(errno));
-        return NULL;
+        return -1;
     }
 
     g_free(self->open_day);
     self->open_day = g_strdup(day);
 
-    return self->handle;
+    return self->fd;
 }
 
 gboolean
@@ -120,13 +112,13 @@ clawt_event_log_append(ClawtEventLog *self, ClawtEvent *event, GError **error)
     g_autoptr(JsonNode) node = NULL;
     g_autoptr(JsonGenerator) generator = NULL;
     g_autofree gchar *line = NULL;
-    FILE *handle;
+    gint fd;
 
     g_return_val_if_fail(CLAWT_IS_EVENT_LOG(self), FALSE);
     g_return_val_if_fail(event != NULL, FALSE);
 
-    handle = open_for(self, clawt_event_get_timestamp(event), error);
-    if (handle == NULL)
+    fd = open_for(self, clawt_event_get_timestamp(event), error);
+    if (fd < 0)
         return FALSE;
 
     node = clawt_event_to_json(event);
@@ -134,21 +126,14 @@ clawt_event_log_append(ClawtEventLog *self, ClawtEvent *event, GError **error)
     json_generator_set_root(generator, node);
     line = json_generator_to_data(generator, NULL);
 
-    if (fprintf(handle, "%s\n", line) < 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
-                    "could not write to the event log: %s",
-                    g_strerror(errno));
-        return FALSE;
-    }
-
     /*
-     * Flushed per event.  The log is read after a crash more often than
-     * during ordinary running, and a buffered tail lost at exactly that
-     * moment is the part somebody needed.
+     * Straight to the file, whole or not at all.  The log is read after a
+     * crash more often than during ordinary running, and a buffered tail
+     * lost at exactly that moment is the part somebody needed; and a
+     * buffer that failed to flush once wrote its fragment into the front
+     * of the next event (VENTURE #1023).
      */
-    fflush(handle);
-
-    return TRUE;
+    return clawt_append_line_to_fd(fd, line, "the event log", error);
 }
 
 static void
@@ -750,9 +735,9 @@ clawt_event_log_dispose(GObject *object)
 
     g_clear_object(&self->bus);
 
-    if (self->handle != NULL) {
-        fclose(self->handle);
-        self->handle = NULL;
+    if (self->fd >= 0) {
+        close(self->fd);
+        self->fd = -1;
     }
 
     G_OBJECT_CLASS(clawt_event_log_parent_class)->dispose(object);
@@ -782,4 +767,5 @@ static void
 clawt_event_log_init(ClawtEventLog *self)
 {
     self->retention_days = 0;
+    self->fd = -1;
 }

@@ -525,8 +525,6 @@ transcript_line_run(
 ){
 	TranscriptLine *job = data;
 	g_autofree gchar *dir = g_path_get_dirname(job->path);
-	g_autoptr(GFile) file = NULL;
-	g_autoptr(GFileOutputStream) stream = NULL;
 	g_autoptr(GError) error = NULL;
 
 	if (!clawt_ensure_dir(dir, 0700, &error)) {
@@ -534,14 +532,9 @@ transcript_line_run(
 		return;
 	}
 
-	file = g_file_new_for_path(job->path);
-	stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, &error);
-
-	if (stream == NULL ||
-	    !g_output_stream_write_all(G_OUTPUT_STREAM(stream), job->line,
-	                               strlen(job->line), NULL, NULL, &error))
+	if (!clawt_append_line(job->path, job->line, &error))
 		g_warning("room: a line was not written to %s: %s", job->path,
-		          error != NULL ? error->message : "unknown error");
+		          error->message);
 }
 
 /* Queues @line (taken) as the next line of @path. */
@@ -553,9 +546,7 @@ queue_transcript_line(
 	TranscriptLine *job = g_new0(TranscriptLine, 1);
 
 	job->path = g_strdup(path);
-	/* the newline rides with the line: one write, never half a pair */
-	job->line = g_strconcat(line, "\n", NULL);
-	g_free(line);
+	job->line = line;
 
 	clawt_store_writer_push(transcript_line_run, job, transcript_line_free);
 }
