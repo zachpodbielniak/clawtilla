@@ -144,7 +144,50 @@ test_locked_and_symlink(void)
 	g_assert_cmpint(symlink("/etc", link), ==, 0);
 	g_assert_false(clawt_backup_create(dir, archive, &error));
 	g_assert_nonnull(strstr(error->message, "symlinks"));
+	g_assert_nonnull(strstr(error->message, "escape"));
 	g_assert_false(g_file_test(archive, G_FILE_TEST_EXISTS));
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * The link `agent import --link` makes is left out and named; its target
+ * is not read, and a link anywhere under an agent still refuses.
+ */
+static void
+test_linked_agent(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-backup-XXXXXX", NULL);
+	g_autofree gchar *state = g_build_filename(dir, "state", NULL);
+	g_autofree gchar *bot = g_build_filename(state, "agents", "bot", NULL);
+	g_autofree gchar *soul = g_build_filename(bot, "SOUL.org", NULL);
+	g_autofree gchar *outside = g_build_filename(dir, "outside", NULL);
+	g_autofree gchar *notes = g_build_filename(outside, "notes.org", NULL);
+	g_autofree gchar *linked = g_build_filename(state, "agents", "linked", NULL);
+	g_autofree gchar *inner = g_build_filename(bot, "inner", NULL);
+	g_autofree gchar *archive = g_build_filename(dir, "a.clawt", NULL);
+	g_autofree gchar *second = g_build_filename(dir, "b.clawt", NULL);
+	g_autofree gchar *listed = NULL;
+	g_auto(GStrv) links = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(bot, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(outside, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(soul, "* Bot\n", -1, NULL));
+	g_assert_true(g_file_set_contents(notes, "elsewhere\n", -1, NULL));
+	g_assert_cmpint(symlink(outside, linked), ==, 0);
+
+	g_assert_true(clawt_backup_create_full(state, archive, &links, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(links), ==, 1);
+	g_assert_cmpstr(links[0], ==, "agents/linked");
+	listed = clawt_backup_restore(archive, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(listed, "agents/bot/SOUL.org\n"));
+	g_assert_null(strstr(listed, "linked"));
+
+	g_assert_cmpint(symlink(outside, inner), ==, 0);
+	g_assert_false(clawt_backup_create(state, second, &error));
+	g_assert_nonnull(strstr(error->message, "agents/bot/inner"));
 	clawt_test_remove_tree(dir);
 }
 
@@ -245,6 +288,7 @@ main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/backup/roundtrip", test_roundtrip);
 	g_test_add_func("/backup/locked-symlink", test_locked_and_symlink);
+	g_test_add_func("/backup/linked-agent", test_linked_agent);
 	g_test_add_func("/backup/hostile-manifest", test_hostile_manifest);
 	g_test_add_func("/backup/cli", test_cli);
 	return g_test_run();

@@ -2387,9 +2387,11 @@ agent and wrong for the case people actually hit --- a workspace they
 are already maintaining somewhere they like it.
 
 =--link= symlinks the workspace at that directory instead.  clawtilla
-writes into it, your editor writes into it, and there is one copy.  Two
+writes into it, your editor writes into it, and there is one copy.  Three
 consequences worth knowing:
 
+- ~clawtilla backup create~ leaves the agent out and says so: its files
+  are yours, where you keep them.
 - Removing the agent with =--purge= removes *the link* and leaves the
   directory alone, and says so.  It used to say "Its files are gone
   too" whatever had happened, which was exactly wrong for the mode
