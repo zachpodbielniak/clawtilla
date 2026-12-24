@@ -2563,6 +2563,88 @@ test_an_error_restarts_the_count(void)
 	g_free(cmd.argv0);
 }
 
+/* Every tree in one YAML document of the manual is one a daemon takes. */
+static guint
+check_documented(
+	const gchar *yaml
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) document = NULL;
+	g_autoptr(GPtrArray) trees = g_ptr_array_new();
+	JsonObject *root;
+	guint i;
+
+	if (strstr(yaml, "when:") == NULL)
+		return 0;
+
+	document = clawt_condition_mapping_from_yaml(yaml, &error);
+	g_assert_no_error(error);
+	root = json_node_get_object(document);
+
+	if (json_object_has_member(root, "when"))
+		g_ptr_array_add(trees, json_object_get_member(root, "when"));
+
+	if (json_object_has_member(root, "routines")) {
+		JsonArray *routines = json_object_get_array_member(root, "routines");
+
+		for (i = 0; i < json_array_get_length(routines); i++) {
+			JsonObject *one = json_array_get_object_element(routines, i);
+
+			if (json_object_has_member(one, "when"))
+				g_ptr_array_add(trees, json_object_get_member(one, "when"));
+		}
+	}
+
+	for (i = 0; i < trees->len; i++) {
+		g_autoptr(ClawtCondition) tree = clawt_condition_parse_json(
+			g_ptr_array_index(trees, i), "when", &error);
+
+		if (tree == NULL || !clawt_condition_validate(tree, "when", &error))
+			g_error("docs/routines.org shows a condition the daemon "
+			        "refuses (%s):\n%s", error->message, yaml);
+	}
+
+	return trees->len;
+}
+
+/*
+ * The manual's own conditions, copied as they stand, are accepted
+ * (VENTURE #1019): one gave a command as a list, which is refused.
+ */
+static void
+test_the_documented_trees_are_valid(void)
+{
+	g_autofree gchar *path = g_build_filename(CLAWT_TEST_SRCDIR, "docs",
+	                                          "routines.org", NULL);
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *at;
+	guint checked = 0;
+
+	g_file_get_contents(path, &text, NULL, &error);
+	g_assert_no_error(error);
+
+	for (at = strstr(text, "#+begin_src yaml\n"); at != NULL;
+	     at = strstr(at, "#+begin_src yaml\n")) {
+		const gchar *body = at + strlen("#+begin_src yaml\n");
+		const gchar *end = strstr(body, "#+end_src");
+		g_autofree gchar *block = NULL;
+		g_auto(GStrv) documents = NULL;
+		guint i;
+
+		g_assert_nonnull(end);
+		block = g_strndup(body, (gsize)(end - body));
+		documents = g_strsplit(block, "\n---\n", -1);
+
+		for (i = 0; documents[i] != NULL; i++)
+			checked += check_documented(documents[i]);
+
+		at = end;
+	}
+
+	g_assert_cmpuint(checked, >=, 10);
+}
+
 int
 main(
 	int    argc,
@@ -2624,6 +2706,8 @@ main(
 	g_test_add_func("/condition/forgotten-leaves-nothing",
 	                test_a_forgotten_routine_leaves_nothing);
 	g_test_add_func("/condition/once-and-cap", test_once_and_the_daily_cap);
+	g_test_add_func("/condition/documented-trees",
+	                test_the_documented_trees_are_valid);
 
 	return g_test_run();
 }
