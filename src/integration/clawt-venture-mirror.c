@@ -4709,7 +4709,7 @@ number_text(JsonObject *o, const gchar *key)
     if (json_node_get_value_type(v) == G_TYPE_STRING)
         return g_strdup(json_node_get_string(v));
 
-    return g_strdup_printf("%g", json_node_get_double(v));
+    return clawt_number_to_text(json_node_get_double(v));
 }
 
 gchar *

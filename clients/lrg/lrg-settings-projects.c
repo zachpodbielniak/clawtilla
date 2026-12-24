@@ -206,7 +206,7 @@ field_text(JsonObject *project, const gchar *key)
     }
 
     if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
-        return g_strdup_printf("%g", json_node_get_double(node));
+        return clawt_number_to_text(json_node_get_double(node));
     if (json_node_get_value_type(node) == G_TYPE_INT64)
         return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
     if (json_node_get_value_type(node) == G_TYPE_STRING)

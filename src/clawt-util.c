@@ -2534,3 +2534,28 @@ clawt_copy_file(const gchar  *source,
                        G_FILE_COPY_OVERWRITE | G_FILE_COPY_NOFOLLOW_SYMLINKS,
                        NULL, NULL, NULL, error);
 }
+
+/**
+ * clawt_number_to_text:
+ * @value: a number
+ *
+ * The shortest text that reads back as @value, with a "." whatever the
+ * locale: 12345.67 is "12345.67" and 5.0 is "5".  For a number put in a
+ * field somebody may save again.  "%g" keeps six digits, so a budget of
+ * 12345.67 went back as 12345.7 when only the project's name was edited.
+ *
+ * Returns: (transfer full): the text
+ */
+gchar *
+clawt_number_to_text(gdouble value)
+{
+    gchar text[G_ASCII_DTOSTR_BUF_SIZE];
+
+    /* fifteen digits are always exact as typed; seventeen always read back */
+    g_ascii_formatd(text, sizeof(text), "%.15g", value);
+
+    if (g_ascii_strtod(text, NULL) != value)
+        g_ascii_dtostr(text, sizeof(text), value);
+
+    return g_strdup(text);
+}

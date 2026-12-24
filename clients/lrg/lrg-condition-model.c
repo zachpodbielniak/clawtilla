@@ -648,8 +648,7 @@ filter_text(JsonObject *filter)
 						   json_node_get_int(value));
 		else if (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
 			 json_node_get_value_type(value) == G_TYPE_DOUBLE)
-			rendered = g_strdup_printf("%g",
-						   json_node_get_double(value));
+			rendered = clawt_number_to_text(json_node_get_double(value));
 		else if (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
 			 json_node_get_value_type(value) == G_TYPE_STRING)
 			rendered = g_strdup(json_node_get_string(value));
@@ -763,7 +762,7 @@ clawt_lrg_condition_field_text(const ClawtLrgCondNode  *node,
 					       json_node_get_int(value));
 		if (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
 		    json_node_get_value_type(value) == G_TYPE_DOUBLE)
-			return g_strdup_printf("%g", json_node_get_double(value));
+			return clawt_number_to_text(json_node_get_double(value));
 		return g_strdup("");
 
 	case CLAWT_LRG_CF_LINES:
@@ -1761,7 +1760,7 @@ value_brief(JsonNode *node)
 					       json_node_get_int(node));
 
 		if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
-			return g_strdup_printf("%g", json_node_get_double(node));
+			return clawt_number_to_text(json_node_get_double(node));
 	}
 
 	text = json_to_string(node, FALSE);

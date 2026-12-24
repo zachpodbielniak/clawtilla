@@ -146,7 +146,7 @@ append_diff_line(GString *out, const gchar *name, JsonNode *value)
             text = g_strdup_printf("%" G_GINT64_FORMAT,
                                    json_node_get_int(value));
         else if (type == G_TYPE_DOUBLE)
-            text = g_strdup_printf("%g", json_node_get_double(value));
+            text = clawt_number_to_text(json_node_get_double(value));
     } else if (JSON_NODE_HOLDS_NULL(value)) {
         text = g_strdup("(cleared)");
     }

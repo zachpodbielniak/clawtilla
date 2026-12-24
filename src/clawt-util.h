@@ -1032,5 +1032,6 @@ gboolean clawt_navigation_matches(const gchar *query, const gchar *text);
 GVariant *clawt_variant_new_string_lossy(const gchar *value);
 gchar *clawt_utf8_cap(const gchar *text, gsize cap);
 gchar *clawt_utf8_from_bytes(const void *data, gsize length);
+gchar *clawt_number_to_text(gdouble value);
 
 G_END_DECLS
