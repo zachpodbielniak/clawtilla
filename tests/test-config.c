@@ -3968,6 +3968,17 @@ test_renaming_an_agent_follows_every_reference(void)
     g_assert_true(g_error_matches(error, CLAWT_ERROR,
                                   CLAWT_ERROR_ALREADY_EXISTS));
     g_clear_error(&error);
+    /* a sender name the routing keys on, and a room's id */
+    g_assert_false(clawt_config_rename_agent(config, "impala", "user", NULL,
+                                             &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_INVALID_ARGUMENT));
+    g_clear_error(&error);
+    g_assert_false(clawt_config_rename_agent(config, "impala", "standup",
+                                             NULL, &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_ALREADY_EXISTS));
+    g_clear_error(&error);
     g_assert_false(clawt_config_rename_agent(config, "impala", "no good",
                                              NULL, &error));
     g_assert_true(g_error_matches(error, CLAWT_ERROR,

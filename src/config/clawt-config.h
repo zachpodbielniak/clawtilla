@@ -528,6 +528,25 @@ GPtrArray *clawt_config_get_agents(ClawtConfig *self);
 ClawtAgentConfig *clawt_config_get_agent(ClawtConfig *self, const gchar *id);
 
 /**
+ * clawt_config_check_new_agent_id:
+ * @self: a #ClawtConfig
+ * @id: an id an agent is to be given
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether an agent could be given @id: a usable id, not one of the sender
+ * names the routing keys on (clawt_agent_id_is_reserved()), and neither
+ * an agent's nor a room's already.  One rule for a new agent and a
+ * renamed one.
+ *
+ * Returns: %TRUE if it could
+ *
+ * Since: 0.103.1
+ */
+gboolean clawt_config_check_new_agent_id(ClawtConfig  *self,
+                                         const gchar  *id,
+                                         GError      **error);
+
+/**
  * clawt_config_add_agent:
  * @self: a #ClawtConfig
  * @id: the new agent's id
@@ -759,11 +778,13 @@ gboolean clawt_config_remove_agent(ClawtConfig *self, const gchar *id);
  * is @from -- a room's members, a routine's agent, the chief of staff,
  * another agent's review_by -- wherever it sits, at the top, in a list
  * of entries or inside any agent's block.  The schema is walked, never a
- * list of keys kept here.  Nothing is saved: the caller saves.
+ * list of keys kept here; the `agent` a routine's condition is about and
+ * the agent selectors in `federation.rules` follow too, by their own
+ * grammars.  Nothing is saved: the caller saves.
  *
  * Refused when @from is no agent in the file (a scratch, ephemeral or
- * rehearsal agent is not), when @to is not a usable id, or when an
- * agent already has it.
+ * rehearsal agent is not), and when a new agent could not be given @to
+ * (clawt_config_check_new_agent_id()).
  *
  * Returns: %TRUE if it was renamed
  *

@@ -6911,6 +6911,60 @@ clawt_config_get_agent(ClawtConfig *self, const gchar *id)
     return NULL;
 }
 
+gboolean
+clawt_config_check_new_agent_id(ClawtConfig *self, const gchar *id,
+                                GError **error)
+{
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    if (!clawt_is_valid_id(id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a usable agent id: ids may hold only "
+                    "lowercase letters, digits, '-' and '_', and must not "
+                    "start with punctuation",
+                    id != NULL ? id : "");
+        return FALSE;
+    }
+
+    if (clawt_agent_id_is_reserved(id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is reserved: it is a sender name clawtilla's own "
+                    "routing keys on. Pick another id.", id);
+        return FALSE;
+    }
+
+    if (clawt_config_get_agent(self, id) != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "an agent called '%s' already exists", id);
+        return FALSE;
+    }
+
+    /*
+     * Nor a room's: every resolver tries a room first, so the room would
+     * shadow the conversation with the agent.  The room manager refuses
+     * the same pair the other way round.
+     */
+    rooms = clawt_config_get_rooms(self);
+
+    for (i = 0; i < rooms->len; i++) {
+        ClawtRoomSpec *spec = g_ptr_array_index(rooms, i);
+
+        if (g_strcmp0(spec->id, id) != 0)
+            continue;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "'%s' is a room, and an agent of the same name could "
+                    "not be talked to: its conversation would open on the "
+                    "room. Pick another id.", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 ClawtAgentConfig *
 clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
 {
@@ -6920,27 +6974,8 @@ clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
 
-    if (!clawt_is_valid_id(id)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a usable agent id: ids may hold only "
-                    "lowercase letters, digits, '-' and '_', and must not "
-                    "start with punctuation",
-                    id != NULL ? id : "");
+    if (!clawt_config_check_new_agent_id(self, id, error))
         return NULL;
-    }
-
-    if (clawt_agent_id_is_reserved(id)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is reserved: it is a sender name clawtilla's own "
-                    "routing keys on. Pick another id.", id);
-        return NULL;
-    }
-
-    if (clawt_config_get_agent(self, id) != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
-                    "an agent called '%s' already exists", id);
-        return NULL;
-    }
 
     agents_node = node_at_path(self->root, "agents", FALSE);
 
@@ -8118,24 +8153,15 @@ clawt_config_rename_agent(ClawtConfig  *self,
     if (out_references != NULL)
         *out_references = 0;
 
-    if (!clawt_is_valid_id(to)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a usable agent id: ids may hold only "
-                    "letters, digits, '-' and '_'", to);
-        return FALSE;
-    }
-
     if (g_strcmp0(from, to) == 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "'%s' already has that id", from);
         return FALSE;
     }
 
-    if (clawt_config_get_agent(self, to) != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
-                    "there is already an agent called '%s'", to);
+    /* The rules a new agent's id is held to: it is one. */
+    if (!clawt_config_check_new_agent_id(self, to, error))
         return FALSE;
-    }
 
     /* Only an agent written in the file: the others have no entry here. */
     agents_node = node_at_path(self->root, "agents", FALSE);
