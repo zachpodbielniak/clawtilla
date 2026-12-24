@@ -397,6 +397,108 @@ clawt_handoff_store_update(ClawtHandoffStore *self,
     return ok;
 }
 
+/*
+ * One handoff as the rename leaves it, or %FALSE when it does not name
+ * the agent.  The room is judged by clawt_room_id_rename_agent(), the one
+ * place that knows which room ids carry an agent.
+ */
+static gboolean
+rename_row(ClawtHandoffStore *self, const gchar *id, const gchar *room,
+           const gchar *from, const gchar *to, gint *changed, GError **error)
+{
+    g_autofree gchar *moved = room != NULL
+        ? clawt_room_id_rename_agent(room, from, to) : NULL;
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "UPDATE handoffs SET"
+                           " from_agent = CASE from_agent WHEN ?1 THEN ?2"
+                           "              ELSE from_agent END,"
+                           " to_agent = CASE to_agent WHEN ?1 THEN ?2"
+                           "            ELSE to_agent END,"
+                           " owner = CASE owner WHEN ?1 THEN ?2"
+                           "         ELSE owner END,"
+                           " room = COALESCE(?3, room)"
+                           " WHERE id = ?4 AND (from_agent = ?1"
+                           "   OR to_agent = ?1 OR owner = ?1"
+                           "   OR ?3 IS NOT NULL)",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "renaming an agent's handoffs");
+        return FALSE;
+    }
+
+    bind_text_or_null(stmt, 1, from);
+    bind_text_or_null(stmt, 2, to);
+    bind_text_or_null(stmt, 3, moved);
+    bind_text_or_null(stmt, 4, id);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (ok)
+        *changed += sqlite3_changes(self->db);
+    else
+        set_sqlite_error(error, self->db, "renaming an agent's handoffs");
+
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+gint
+clawt_handoff_store_rename_agent(ClawtHandoffStore *self, const gchar *from,
+                                 const gchar *to, GError **error)
+{
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+    sqlite3_stmt *stmt = NULL;
+    gint changed = 0;
+    gint step;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_HANDOFF_STORE(self), -1);
+    g_return_val_if_fail(from != NULL && to != NULL, -1);
+
+    if (sqlite3_exec(self->db, "BEGIN IMMEDIATE", NULL, NULL,
+                     NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "renaming an agent's handoffs");
+        return -1;
+    }
+
+    /* read first: a row changed under an open SELECT may come round again */
+    if (sqlite3_prepare_v2(self->db, "SELECT id, room FROM handoffs", -1,
+                           &stmt, NULL) != SQLITE_OK)
+        goto failed;
+
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        g_ptr_array_add(ids, g_strdup(
+            (const gchar *)sqlite3_column_text(stmt, 0)));
+        g_ptr_array_add(rooms, g_strdup(
+            (const gchar *)sqlite3_column_text(stmt, 1)));
+    }
+
+    if (step != SQLITE_DONE)
+        goto failed;
+
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    for (i = 0; i < ids->len; i++)
+        if (!rename_row(self, g_ptr_array_index(ids, i),
+                        g_ptr_array_index(rooms, i), from, to, &changed,
+                        error)) {
+            sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+            return -1;
+        }
+
+    if (sqlite3_exec(self->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return changed;
+
+failed:
+    set_sqlite_error(error, self->db, "renaming an agent's handoffs");
+    sqlite3_finalize(stmt);
+    sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+    return -1;
+}
+
 /* ── Reading ─────────────────────────────────────────────────────── */
 
 ClawtHandoff *

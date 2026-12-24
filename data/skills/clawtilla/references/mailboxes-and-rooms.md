@@ -125,7 +125,7 @@ clawtilla attachment get ID [-o FILE|-]
 
 ## Notices (the bell) and mute
 
-The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30). "X is degraded" is a notice and a push once per agent per `notices.degraded_cooldown_seconds` (600) and never in the stop drain; a repeat still publishes `agent.state` (with `repeat: true`), so clients redraw the state. An agent leaving the fleet by any route (a reload of a hand-edited config included) dismisses its open notices and publishes `agent.removed` once. There is no rename verb: changing an id in the config is remove + add, and the old id's rooms, tasks and sessions keep the old id.
+The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30). "X is degraded" is a notice and a push once per agent per `notices.degraded_cooldown_seconds` (600) and never in the stop drain; a repeat still publishes `agent.state` (with `repeat: true`), so clients redraw the state. An agent leaving the fleet by any route (a reload of a hand-edited config included) dismisses its open notices and publishes `agent.removed` once. To change an id use `clawtilla agent rename` (it moves everything); changing it in the config is remove + add, and the old id's rooms, tasks and sessions keep the old id.
 
 ```bash
 clawtilla notices [--agent A] [--all]       # --all includes dismissed

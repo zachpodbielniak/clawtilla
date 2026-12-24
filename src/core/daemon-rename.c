@@ -33,8 +33,8 @@
  *     before it is written, and is refused if the file was edited by
  *     hand meanwhile, so nothing else follows until it has landed
  *     (VENTURE #998).
- *  5. Then the rooms, the tasks, the waits, the named sessions and the
- *     hold follow, the reload drops the old id and starts the new one,
+ *  5. Then the rooms, the tasks, the waits, the handoffs, the named
+ *     sessions and the hold follow, the reload drops the old id and starts the new one,
  *     and only now are the old transcripts deleted.
  *
  * Any step up to the save failing undoes the ones before it
@@ -925,6 +925,21 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
     if (self->waits != NULL)
         job->waits = clawt_wait_manager_rename_agent(self->waits, job->from,
                                                      job->to);
+
+    /*
+     * And its handoffs, on either side.  One it had been given, or had
+     * asked for in a turn that never settled, still named an agent that
+     * no longer exists -- and one whose task had just moved to the new id
+     * no longer matched its owner -- so it was dropped when it came up to
+     * run (VENTURE #1014).
+     */
+    if (self->handoffs != NULL &&
+        clawt_handoff_store_rename_agent(self->handoffs, job->from, job->to,
+                                         &error) < 0) {
+        g_warning("rename %s: its handoffs keep the old id: %s",
+                  job->from, error->message);
+        g_clear_error(&error);
+    }
 
     if (self->sessions != NULL &&
         !clawt_session_store_rename_agent(self->sessions, job->from, job->to,
