@@ -51,13 +51,18 @@ clawt_param_info_to_schema(const ClawtParamInfo *params, gsize n_params)
     json_builder_begin_object(builder);
 
     for (i = 0; i < n_params; i++) {
+        const gchar *type_name = params[i].type_name;
+
+        /* Not JSON's types: text with items in it. */
+        if (type_name == NULL || g_strcmp0(type_name, "list") == 0 ||
+            g_strcmp0(type_name, "lines") == 0)
+            type_name = "string";
+
         json_builder_set_member_name(builder, params[i].name);
         json_builder_begin_object(builder);
 
         json_builder_set_member_name(builder, "type");
-        json_builder_add_string_value(builder,
-                                      params[i].type_name != NULL
-                                      ? params[i].type_name : "string");
+        json_builder_add_string_value(builder, type_name);
 
         json_builder_set_member_name(builder, "description");
         json_builder_add_string_value(builder,

@@ -1171,6 +1171,8 @@ Served over each agent's link as an MCP endpoint.
 | ~clawtilla_create_agent~, ~_agent_options~ | grow the fleet |
 | plugin tools | whatever a ~ClawtToolProvider~ registers |
 
+*A list may be text or an array* (VENTURE #1019).  A list argument -- ~after~, ~tags~, ~members~, a decision's ~options~, ~settings~, an email's ~to~ and ~cc~ -- is declared as a string, separated by commas or one item a line, and an array of strings is taken as the same list.  Anything else in one is refused with the argument's name and nothing is done: ~after: ["task-a"]~ used to be read as no ~after~, and the work started at once.  One string where an array is declared (~attachments~) is a list of one.
+
 That is the whole registered set.  Which of them an agent is actually
 offered depends on a gate per tool:
 
@@ -3704,9 +3706,11 @@ if that has changed by the time it runs -- the delegator and the assignee
 both gave it away -- it is ~dropped~ and says whose it is now.  Before,
 each agent named was told "it is yours now" and both worked on it.
 
+*A task that has not started moves without starting*, and one that waits on somebody goes on waiting for its new owner (VENTURE #1020): see [[file:tasks.org][tasks.org]], "Handed on while it is held" and "Handed on while it waits".
+
 | Receipt | What it means | What to do |
 |---+---+---|
-| ~done~ | the new owner has it and has been told | nothing; it is theirs |
+| ~done~ | the new owner has it and has been told, or is told when a held task is released | nothing; it is theirs |
 | ~busy_gave_up~ | they stayed mid-turn for every retry | it is *still yours* --- do it, or find somebody else |
 | ~denied~ | the team rule refused it when it came to run | it was never yours to assign there |
 | ~dropped~ | the turn was interrupted, the task or agent went away, a later handoff replaced it, or the task had already moved | re-read the task before doing anything |

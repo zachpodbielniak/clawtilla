@@ -148,7 +148,8 @@ typedef struct {
     gchar                *agent_id;
     gchar                *rule;
     gchar                *summary;
-    ClawtPolicyReplyFunc  reply;
+    GCancellable         *cancellable;
+    ClawtPolicyReplyFunc  reply;        /* NULL once the call was answered */
     gpointer              reply_data;
 } Review;
 
@@ -156,10 +157,45 @@ static void
 review_free(Review *review)
 {
     g_object_unref(review->daemon);
+    g_object_unref(review->cancellable);
     g_free(review->agent_id);
     g_free(review->rule);
     g_free(review->summary);
     g_free(review);
+}
+
+/*
+ * Answers every call @agent_id (NULL: any agent) has in review with a no,
+ * and lets its reviewer go.
+ *
+ * A review is a wait like an ask, only on a model instead of a person, and
+ * nothing counted it as one: a turn that was stopped had its asks withdrawn
+ * while its review ran on, and the verdict then ran the call -- or posted a
+ * question -- for a turn that was over (#1020).
+ */
+static void
+abandon_reviews(ClawtDaemon *self, const gchar *agent_id, const gchar *why)
+{
+    guint i = 0;
+
+    while (self->policy_reviews != NULL && i < self->policy_reviews->len) {
+        Review *review = g_ptr_array_index(self->policy_reviews, i);
+        ClawtPolicyReplyFunc reply = review->reply;
+
+        if (agent_id != NULL && g_strcmp0(review->agent_id, agent_id) != 0) {
+            i++;
+            continue;
+        }
+
+        /* Off the list before the answer, which may ask for another. */
+        g_ptr_array_remove_index(self->policy_reviews, i);
+        review->reply = NULL;
+        reply(FALSE, why, review->reply_data);
+
+        /* Last: it may finish the review, which frees it. */
+        g_cancellable_cancel(review->cancellable);
+        i = 0;
+    }
 }
 
 static void
@@ -171,6 +207,13 @@ on_reviewed(GObject *source, GAsyncResult *result, gpointer user_data)
         ai_decider_decide_finish(AI_DECIDER(source), result, &error);
     gdouble p = response != NULL
         ? ai_decision_response_get_probability(response, "fits", NULL) : -1.0;
+
+    /* Answered already: whatever the reviewer thought, the turn is over. */
+    if (review->reply == NULL) {
+        review_free(review);
+        return;
+    }
+    g_ptr_array_remove(review->daemon->policy_reviews, review);
 
     /*
      * A failed or doubtful review becomes a question for a person, never
@@ -211,7 +254,9 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
         return;
     }
 
-    decider = ai_provider_factory_new_decider(reviewer, NULL, &error);
+    decider = self->policy_decider != NULL
+        ? g_object_ref(self->policy_decider)
+        : ai_provider_factory_new_decider(reviewer, NULL, &error);
     if (decider == NULL || !AI_IS_DECIDER(decider)) {
         g_autofree gchar *doubt = g_strdup_printf(
             "The reviewer '%s' could not be built: %s", reviewer,
@@ -257,8 +302,14 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
     review->summary = g_strdup(summary);
     review->reply = reply;
     review->reply_data = reply_data;
+    review->cancellable = g_cancellable_new();
 
-    ai_decider_decide_async(AI_DECIDER(decider), request, NULL, on_reviewed, review);
+    if (self->policy_reviews == NULL)
+        self->policy_reviews = g_ptr_array_new();
+    g_ptr_array_add(self->policy_reviews, review);
+
+    ai_decider_decide_async(AI_DECIDER(decider), request, review->cancellable,
+                            on_reviewed, review);
 }
 
 /* ── The one entry point ──────────────────────────────────────────── */
@@ -395,7 +446,13 @@ clawt_daemon_policy_abandon(ClawtDaemon *self, const gchar *agent_id)
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    if (self->policy_waits == NULL || agent_id == NULL)
+    if (agent_id == NULL)
+        return;
+
+    abandon_reviews(self, agent_id, "The turn that asked ended before the "
+                    "review did, so it was not done.");
+
+    if (self->policy_waits == NULL)
         return;
 
     /* Collected first: settling steals from the table being walked. */
@@ -548,6 +605,10 @@ clawt_daemon_policy_teardown(ClawtDaemon *self)
     }
 
     /* Whoever is still waiting is told no, rather than never told anything. */
+    abandon_reviews(self, NULL, "The daemon stopped before the review was "
+                    "done, so it was not done.");
+    g_clear_pointer(&self->policy_reviews, g_ptr_array_unref);
+    g_clear_object(&self->policy_decider);
     if (self->policy_waits != NULL) {
         g_hash_table_iter_init(&iter, self->policy_waits);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {

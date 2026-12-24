@@ -1458,7 +1458,7 @@ Podman gives a container ten seconds and a guest is given thirty, so every stop 
 
 - a start of any agent on it is refused with "is being stopped" (or "removed"), and so are ~computer.start~, ~stop~, ~restart~ and ~rebuild~.  A start nobody waits for -- a message waking an idle agent, a pod's ~start_agent~ -- is kept and made once the machine is down; stopping the agent drops it;
 - removing the agent is accepted: its machine is destroyed after the stop, not beside it;
-- a shared machine goes down with the last agent that is running on it /or on its way up/, so stopping one agent does not take it from another that is still starting;
+- a shared machine goes down with the last agent that is running on it /or on its way up/, so stopping one agent does not take it from another that is still starting.  An agent stopped and removed before its own start was over is no different: the machine stays with whoever is on it;
 - a daemon that is stopping waits up to 20 seconds for the machines still going down, and starts nothing after them.  What takes longer goes on without the daemon.
 
 *** An agent asking for a rebuild

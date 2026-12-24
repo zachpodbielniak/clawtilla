@@ -919,6 +919,13 @@ struct _ClawtDaemon {
 
     /* Calls waiting on an `ask`, keyed by decision id (daemon-policy.c). */
     GHashTable        *policy_waits;
+    /* Calls a decision model is judging now; owned by its callback. */
+    GPtrArray         *policy_reviews;
+    /*
+     * An AiDecider in place of defaults.policy.reviewer's, for a test: a
+     * hermetic suite has no model to ask.
+     */
+    GObject           *policy_decider;
     GSource           *policy_tick;
 
     /* Idle agents put to sleep, and the day's spend (daemon-idle.c). */

@@ -136,6 +136,7 @@ typedef struct {
     guint         ticks;
     const gchar  *pod;       /* a pod file's text, set before the setup */
     const gchar   *resuming;    /* must be on its way out once started */
+    gboolean       no_modules;  /* podomation's are not where it looks */
 } Fixture;
 
 static gboolean
@@ -182,6 +183,7 @@ static void
 fixture_setup(Fixture *fixture, const gchar *agents)
 {
     g_autofree gchar *yaml = NULL;
+    g_autofree gchar *modules = NULL;
     g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
                                                 "fake-libreclaw", NULL);
 
@@ -190,9 +192,14 @@ fixture_setup(Fixture *fixture, const gchar *agents)
     fixture->config_path = g_build_filename(fixture->dir, "config.yaml",
                                             NULL);
 
+    modules = fixture->no_modules
+        ? g_strdup_printf("  pod_module_dir: \"%s/none\"\n", fixture->dir)
+        : g_strdup("");
+
     yaml = g_strdup_printf(
         "daemon:\n"
         "  tailscale: false\n"
+        "%s"
         "  state_dir: \"%s/state\"\n"
         "  socket: \"%s/daemon.sock\"\n"
         "  automation_dir: \"%s/pods\"\n"
@@ -203,8 +210,8 @@ fixture_setup(Fixture *fixture, const gchar *agents)
         "  exchange_dir: \"%s/exchange\"\n"
         "  libreclaw_binary: \"%s\"\n"
         "%s",
-        fixture->dir, fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-        fixture->dir, fixture->dir, binary, agents);
+        modules, fixture->dir, fixture->dir, fixture->dir, fixture->dir,
+        fixture->dir, fixture->dir, fixture->dir, binary, agents);
     g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1, NULL));
 
     if (fixture->pod != NULL) {
@@ -739,6 +746,57 @@ test_a_removal_is_not_finished_on_a_guess(void)
     g_assert_false(g_file_test(busy, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);
+}
+
+/*
+ * A machine nobody could be asked about, podomation's module being
+ * missing, stays on the record through the removal and the next start.
+ */
+static void
+test_an_unasked_machine_stays_on_the_record(void)
+{
+    static const gchar *const types[] = { "container", "distrobox" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(types); i++) {
+        Fixture fixture = { 0 };
+        g_autofree gchar *agents = g_strdup_printf(
+            "agents:\n  - id: kudu\n    runtime:\n      autostart: false\n"
+            "    computer:\n      type: %s\n      %s:\n"
+            "        image: fedora:latest\n  - id: oryx\n", types[i],
+            types[i]);
+        g_autofree gchar *record = NULL;
+        g_autofree gchar *file = NULL;
+        guint n;
+
+        g_test_message("%s", types[i]);
+        fixture.no_modules = TRUE;
+        fixture_setup(&fixture, agents);
+        file = put_file(&fixture, "kudu");
+        record = g_build_filename(fixture.dir, "state", "teardowns",
+                                  "kudu.yaml", NULL);
+        ask_ok(&fixture, "agent.remove",
+               "{\"agent\":\"kudu\",\"remove_files\":true,"
+               "\"remove_computer\":true}");
+
+        for (n = 0; n < 2; n++) {
+            g_autofree gchar *left = NULL;
+
+            g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+            g_assert_true(g_file_get_contents(record, &left, NULL, NULL));
+            g_assert_nonnull(strstr(left, types[i]));
+            g_assert_null(strstr(left, "workspace"));
+            if (n == 1)
+                break;
+
+            fixture_down(&fixture);
+            fixture.resuming = "kudu";
+            fixture_up(&fixture);
+            wait_removed(&fixture);
+        }
+
+        fixture_teardown(&fixture);
+    }
 }
 
 /*
@@ -1692,6 +1750,60 @@ test_a_shared_machine_waits_for_a_start(void)
 }
 
 /*
+ * An agent stopped on its way up and removed before that start is over
+ * leaves the machine to whoever runs on it.  Its entry has gone by then,
+ * and with nobody on the machine it still goes down, once, as the shared
+ * machine it is.
+ */
+static void
+test_a_removed_start_leaves_a_shared_machine(void)
+{
+    guint i;
+
+    for (i = 0; i < 2; i++) {
+        gboolean used = i == 0;
+        Fixture fixture = { 0 };
+        g_autoptr(TestBox) box = NULL;
+        Started started = { 0 };
+
+        g_test_message("%s", used ? "kudu is on it" : "nobody is on it");
+        fixture_setup(&fixture, SHARED_FLEET);
+        box = give_box(&fixture, "kudu", 0);
+        clawt_agent_set_computer(agent_of(&fixture, "oryx"),
+                                 CLAWT_COMPUTER(box));
+        if (used)
+            start_now(&fixture, "kudu");
+        box->hold_ms = 2 * HELD_MS;
+
+        clawt_daemon_start_agent_then(fixture.daemon, "oryx", on_started,
+                                      &started, NULL);
+        while (g_atomic_int_get(&box->in_verb) == 0)
+            g_main_context_iteration(fixture.context, TRUE);
+        ask_ok(&fixture, "agent.stop", "{\"agent\":\"oryx\"}");
+        ask_ok(&fixture, "agent.remove", "{\"agent\":\"oryx\"}");
+        g_assert_null(config_of(&fixture, "oryx"));
+        g_assert_false(started.called);
+
+        while (!started.called)
+            g_main_context_iteration(fixture.context, TRUE);
+        g_assert_nonnull(started.error);
+
+        /* on its way down as alpha, which is what kudu's start asks after */
+        if (!used)
+            g_assert_false(clawt_daemon_machine_check_startable(
+                fixture.daemon, "kudu", NULL));
+        wait_machines_down(&fixture);
+        g_assert_cmpint(g_atomic_int_get(&box->stops), ==, used ? 0 : 1);
+        g_assert_cmpint(clawt_computer_get_state(CLAWT_COMPUTER(box)), ==,
+                        used ? CLAWT_COMPUTER_STATE_RUNNING
+                             : CLAWT_COMPUTER_STATE_STOPPED);
+
+        g_free(started.error);
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
  * An idle agent's machine goes down off the loop, and the message that
  * wakes it meanwhile is not lost: it is up again once the machine is free.
  */
@@ -2149,6 +2261,8 @@ main(int argc, char **argv)
                     test_a_cut_short_removal_is_finished);
     g_test_add_func("/agent-lifecycle/remove/not-on-a-guess",
                     test_a_removal_is_not_finished_on_a_guess);
+    g_test_add_func("/agent-lifecycle/remove/unasked-stays-on-the-record",
+                    test_an_unasked_machine_stays_on_the_record);
     g_test_add_func("/agent-lifecycle/remove/keeps-the-loop",
                     test_a_removal_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/remove/forgets-its-conversations",
@@ -2185,6 +2299,8 @@ main(int argc, char **argv)
                     test_a_shared_machine_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/machine/shared-waits-for-a-start",
                     test_a_shared_machine_waits_for_a_start);
+    g_test_add_func("/agent-lifecycle/machine/a-removed-start-leaves-it",
+                    test_a_removed_start_leaves_a_shared_machine);
     g_test_add_func("/agent-lifecycle/machine/idle-keeps-the-loop",
                     test_an_idle_stop_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/machine/pod-keeps-the-loop",

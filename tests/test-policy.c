@@ -858,6 +858,7 @@ daemon_setup(DaemonFixture *fixture)
                            "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
                            "defaults:\n  workspace_root: \"%s/agents\"\n"
                            "  policy:\n    ask_timeout_seconds: 1\n"
+                           "    reviewer: ollama\n"
                            "agents:\n  - id: worker\n    runtime:\n      autostart: false\n",
                            fixture->dir, fixture->dir, fixture->dir, fixture->dir);
     g_assert_true(g_file_set_contents(path, yaml, -1, &error));
@@ -1002,6 +1003,149 @@ test_ask_withdrawn_when_turn_ends(void)
     g_free(mine.refusal);
     daemon_teardown(&fixture);
     g_free(theirs.refusal);
+}
+
+/*
+ * A reviewer that answers when the test says, whatever became of the call:
+ * a verdict already on the wire is not stopped by a cancel.
+ */
+typedef struct {
+    GObject    parent;
+    GPtrArray *asked;   /* GTasks, in the order asked */
+} SlowDecider;
+typedef struct { GObjectClass parent_class; } SlowDeciderClass;
+
+static GType slow_decider_get_type(void);
+
+static void
+slow_decide_async(AiDecider *decider, AiDecisionRequest *request,
+                  GCancellable *cancellable, GAsyncReadyCallback callback,
+                  gpointer data)
+{
+    GTask *task = g_task_new(decider, cancellable, callback, data);
+
+    g_task_set_check_cancellable(task, FALSE);
+    g_task_set_task_data(task, g_object_ref(request), g_object_unref);
+    g_ptr_array_add(((SlowDecider *)decider)->asked, task);
+}
+
+static AiDecisionResponse *
+slow_decide_finish(AiDecider *decider, GAsyncResult *result, GError **error)
+{
+    (void)decider;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+slow_decider_iface(AiDeciderInterface *iface)
+{
+    iface->decide_async = slow_decide_async;
+    iface->decide_finish = slow_decide_finish;
+}
+
+G_DEFINE_TYPE_WITH_CODE(SlowDecider, slow_decider, G_TYPE_OBJECT,
+                        G_IMPLEMENT_INTERFACE(AI_TYPE_DECIDER,
+                                              slow_decider_iface))
+
+static void
+slow_decider_init(SlowDecider *self)
+{
+    self->asked = g_ptr_array_new_with_free_func(g_object_unref);
+}
+
+static void
+slow_decider_finalize(GObject *object)
+{
+    g_ptr_array_unref(((SlowDecider *)object)->asked);
+    G_OBJECT_CLASS(slow_decider_parent_class)->finalize(object);
+}
+
+static void
+slow_decider_class_init(SlowDeciderClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = slow_decider_finalize;
+}
+
+/* The verdict on call @i: how well it fits. */
+static void
+slow_decider_answer(SlowDecider *self, guint i, const gchar *fits)
+{
+    GTask *task = g_ptr_array_index(self->asked, i);
+    g_autofree gchar *json = g_strdup_printf(
+        "{\"model\":\"test\",\"answers\":{\"fits\":"
+        "{\"type\":\"noul\",\"noul\":%s}}}", fits);
+    g_autoptr(GError) error = NULL;
+    AiDecisionResponse *response = ai_decision_response_new_from_json(
+        g_task_get_task_data(task), json, 1.0, &error);
+
+    g_assert_no_error(error);
+    g_task_return_pointer(task, response, g_object_unref);
+}
+
+/*
+ * A review is withdrawn with the turn too, and what the reviewer says
+ * afterwards neither runs the call nor asks a person about it.  Another
+ * agent's review goes on, and a daemon that stops answers what is left.
+ */
+static void
+test_review_withdrawn_when_turn_ends(void)
+{
+    static const gchar *const agents[] = { "worker", "worker", "other",
+                                           "other" };
+    DaemonFixture fixture = { 0 };
+    Reply replies[4] = { { FALSE, FALSE, NULL } };
+    SlowDecider *reviewer = g_object_new(slow_decider_get_type(), NULL);
+    g_autoptr(GPtrArray) open = NULL;
+    guint i;
+
+    daemon_setup(&fixture);
+    fixture.daemon->policy_decider = g_object_ref(G_OBJECT(reviewer));
+    g_main_context_push_thread_default(fixture.context);
+    for (i = 0; i < G_N_ELEMENTS(agents); i++)
+        clawt_daemon_policy_request(fixture.daemon, agents[i], "Bash",
+                                    CLAWT_ACTION_EXEC, CLAWT_POLICY_REVIEW,
+                                    "exec=review", "Bash", on_reply,
+                                    &replies[i]);
+    g_main_context_pop_thread_default(fixture.context);
+    g_assert_cmpuint(reviewer->asked->len, ==, 4);
+
+    clawt_daemon_turn_settle(fixture.daemon, "worker");
+    for (i = 0; i < 2; i++) {
+        g_assert_true(replies[i].replied);
+        g_assert_false(replies[i].allowed);
+        g_assert_nonnull(strstr(replies[i].refusal, "turn that asked ended"));
+        g_assert_true(g_cancellable_is_cancelled(g_task_get_cancellable(
+            g_ptr_array_index(reviewer->asked, i))));
+        replies[i].replied = FALSE;
+    }
+    g_assert_false(replies[2].replied);
+
+    /* one yes and one doubt too late, and one yes in time */
+    slow_decider_answer(reviewer, 0, "0.99");
+    slow_decider_answer(reviewer, 1, "0.10");
+    slow_decider_answer(reviewer, 2, "0.99");
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+    g_assert_false(replies[0].replied);
+    g_assert_false(replies[1].replied);
+    g_assert_true(replies[2].allowed);
+    open = clawt_decision_store_list(fixture.daemon->decisions, TRUE);
+    g_assert_cmpuint(open->len, ==, 0);
+
+    clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
+    g_assert_true(replies[3].replied);
+    g_assert_false(replies[3].allowed);
+    slow_decider_answer(reviewer, 3, "0.10");
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+
+    for (i = 0; i < G_N_ELEMENTS(replies); i++)
+        g_free(replies[i].refusal);
+    /* each task holds the reviewer that keeps it */
+    g_ptr_array_set_size(reviewer->asked, 0);
+    g_object_unref(reviewer);
+    daemon_teardown(&fixture);
 }
 
 /*
@@ -1479,6 +1623,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/daemon/ask-defaults", test_daemon_ask_defaults);
     g_test_add_func("/policy/daemon/ask-withdrawn-when-turn-ends",
                     test_ask_withdrawn_when_turn_ends);
+    g_test_add_func("/policy/daemon/review-withdrawn-when-turn-ends",
+                    test_review_withdrawn_when_turn_ends);
     g_test_add_func("/policy/daemon/ask-dismissed-after-restart",
                     test_ask_dismissed_after_restart);
     g_test_add_func("/policy/daemon/agent-decision-defaults", test_agent_decision_defaults);

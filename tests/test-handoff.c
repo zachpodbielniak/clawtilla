@@ -674,6 +674,53 @@ told(Fixture *fixture, const gchar *agent_id)
     return items->len;
 }
 
+/* Everything @agent_id has been sent, one after another. */
+static gchar *
+said_to(Fixture *fixture, const gchar *agent_id)
+{
+    g_autoptr(GPtrArray) items = clawt_mailbox_list(
+        clawt_agent_get_mailbox(clawt_agent_manager_get(
+            clawt_daemon_get_agents(fixture->daemon), agent_id)), NULL);
+    GString *all = g_string_new(NULL);
+    guint i;
+
+    for (i = 0; i < items->len; i++)
+        g_string_append_printf(all, "%s\n--\n",
+            clawt_mailbox_item_get_body(g_ptr_array_index(items, i)));
+
+    return g_string_free(all, FALSE);
+}
+
+static void
+run_idles(Fixture *fixture)
+{
+    while (g_main_context_iteration(fixture->context, FALSE))
+        ;
+}
+
+/* @from hands @task_id on to @to, and its turn ends. */
+static void
+hands_on(Fixture *fixture, const gchar *from, const gchar *task_id,
+         const gchar *to)
+{
+    g_autofree gchar *arguments = handoff_json(task_id, to);
+    g_autofree gchar *answer = NULL;
+    g_autoptr(ClawtHandoff) receipt = NULL;
+    gboolean is_error = TRUE;
+
+    answer = call_tool(fixture, from, "clawtilla_handoff", arguments,
+                       &is_error);
+    g_test_message("%s", answer);
+    g_assert_false(is_error);
+    clawt_daemon_turn_settle(fixture->daemon, from);
+
+    receipt = receipt_to(fixture, task_id, to);
+    g_assert_nonnull(receipt);
+    g_test_message("%s", clawt_handoff_get_verdict(receipt));
+    g_assert_cmpint(clawt_handoff_get_state(receipt), ==,
+                    CLAWT_HANDOFF_DONE);
+}
+
 #define FOUR_AGENTS \
     TWO_AGENTS \
     "  - id: beta\n" \
@@ -726,6 +773,250 @@ test_a_change_of_mind_tells_one_agent(void)
     g_assert_cmpint(clawt_handoff_get_state(dropped), ==,
                     CLAWT_HANDOFF_DROPPED);
     g_assert_nonnull(strstr(clawt_handoff_get_verdict(dropped), "gamma"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A task held by `after` changes hands without starting.  What releases
+ * it hands it to the new owner, once, and the old one hears nothing.  It
+ * may go back to its delegator the same way, and a restart in between
+ * changes none of it.
+ */
+static void
+test_a_held_task_moves_and_stays_held(void)
+{
+    static const gchar *const takers[] = { "gamma", "chief", "gamma" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(takers); i++) {
+        const gchar *to = takers[i];
+        gboolean restarted = i == 2;
+        Fixture fixture = { 0 };
+        ClawtTaskManager *tasks;
+        ClawtTask *task = NULL;
+        g_autoptr(GPtrArray) open = NULL;
+        g_autofree gchar *first = NULL;
+        g_autofree gchar *held = NULL;
+        g_autofree gchar *arguments = NULL;
+        g_autofree gchar *answer = NULL;
+        g_autofree gchar *said = NULL;
+        g_autofree gchar *guidance = NULL;
+        g_autoptr(GError) error = NULL;
+        gboolean is_error = TRUE;
+        guint before;
+        guint n;
+
+        g_test_message("to %s%s", to, restarted ? ", restarted" : "");
+        /* beta leads the chief's team, so it may hand the work back */
+        fixture_setup(&fixture,
+                      "teams:\n  - id: build\n"
+                      "agents:\n"
+                      "  - id: chief\n    chief_of_staff: true\n"
+                      "    team: build\n"
+                      "  - id: beta\n    team: build\n    team_role: lead\n"
+                      "  - id: worker\n"
+                      "  - id: gamma\n");
+        tasks = clawt_daemon_get_tasks(fixture.daemon);
+        first = g_strdup(clawt_task_get_id(make_task(&fixture, "chief",
+                                                     "worker")));
+        arguments = g_strdup_printf(
+            "{\"agent_id\":\"beta\",\"task\":\"publish the summary\","
+            "\"after\":\"%s\"}", first);
+        answer = call_tool(&fixture, "chief", "clawtilla_delegate", arguments,
+                           &is_error);
+        g_test_message("%s", answer);
+        g_assert_false(is_error);
+        open = clawt_task_manager_list(tasks, "beta", FALSE);
+        g_assert_cmpuint(open->len, ==, 1);
+        held = g_strdup(clawt_task_get_id(g_ptr_array_index(open, 0)));
+
+        /* mid-turn is no reason to wait: nothing is sent to it yet */
+        before = told(&fixture, to);
+        if (g_strcmp0(to, "gamma") == 0)
+            mark_busy(&fixture, "gamma", TRUE);
+        hands_on(&fixture, g_strcmp0(to, "chief") == 0 ? "beta" : "chief",
+                 held, to);
+        mark_busy(&fixture, "gamma", FALSE);
+
+        task = clawt_task_manager_get(tasks, held);
+        g_assert_cmpstr(clawt_task_get_assignee(task), ==, to);
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+        g_assert_cmpuint(told(&fixture, to), ==, before);
+
+        if (restarted) {
+            clawt_daemon_stop(fixture.daemon);
+            clawt_test_daemon_stopped();
+            g_clear_object(&fixture.daemon);
+            fixture.daemon = clawt_daemon_new(fixture.config_path,
+                                              fixture.context);
+            g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+            g_assert_no_error(error);
+            tasks = clawt_daemon_get_tasks(fixture.daemon);
+        }
+
+        g_assert_true(clawt_task_manager_complete(tasks, first, "done"));
+        run_idles(&fixture);
+
+        task = clawt_task_manager_get(tasks, held);
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+        g_assert_cmpstr(clawt_task_get_assignee(task), ==, to);
+        said = said_to(&fixture, to);
+        g_assert_nonnull(strstr(said, "publish the summary"));
+        g_assert_nonnull(strstr(said, "[clawtilla] "));
+        guidance = clawt_task_assignment_guidance_for(task);
+        g_assert_nonnull(strstr(said, guidance));
+        for (n = 0; n < 2; n++) {
+            g_autofree gchar *other = said_to(&fixture, n == 0 ? "beta"
+                                                               : "worker");
+
+            g_assert_null(strstr(other, "publish the summary"));
+        }
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
+ * One handed on by a daemon that left what was held alone still names the
+ * agent that gave it away.  It goes to the task's owner all the same.
+ */
+static void
+test_an_old_held_delivery_follows_the_owner(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTaskManager *tasks;
+    ClawtTask *task;
+    g_autoptr(GPtrArray) open = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *arguments = NULL;
+    g_autofree gchar *answer = NULL;
+    g_autofree gchar *said = NULL;
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture, FOUR_AGENTS);
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    first = g_strdup(clawt_task_get_id(make_task(&fixture, "chief",
+                                                 "worker")));
+    arguments = g_strdup_printf(
+        "{\"agent_id\":\"beta\",\"task\":\"publish the summary\","
+        "\"after\":\"%s\"}", first);
+    answer = call_tool(&fixture, "chief", "clawtilla_delegate", arguments,
+                       &is_error);
+    g_assert_false(is_error);
+    open = clawt_task_manager_list(tasks, "beta", FALSE);
+    g_assert_cmpuint(open->len, ==, 1);
+    task = g_ptr_array_index(open, 0);
+    g_assert_true(clawt_task_transfer_owner(task, "gamma"));
+    clawt_task_manager_save(tasks, task, NULL);
+
+    g_assert_true(clawt_task_manager_complete(tasks, first, "done"));
+    run_idles(&fixture);
+    said = said_to(&fixture, "gamma");
+    g_assert_nonnull(strstr(said, "publish the summary"));
+    g_assert_cmpuint(told(&fixture, "beta"), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A task handed on while it waits on a colleague hears the answer, though
+ * the answer goes to the agent that asked.  Its new owner is told what it
+ * waits for, and then what came; a new question of its own is its own.
+ */
+static void
+test_a_waiting_task_hears_the_answer(void)
+{
+    gboolean restarted;
+
+    for (restarted = FALSE; restarted <= TRUE; restarted++) {
+        Fixture fixture = { 0 };
+        ClawtTask *task;
+        g_autofree gchar *task_id = NULL;
+        g_autofree gchar *asking = NULL;
+        g_autofree gchar *answer = NULL;
+        g_autofree gchar *notice = NULL;
+        g_autofree gchar *heard = NULL;
+        g_autoptr(GError) error = NULL;
+        gboolean is_error = TRUE;
+
+        fixture_setup(&fixture, FOUR_AGENTS);
+        task = make_task(&fixture, "chief", "beta");
+        task_id = g_strdup(clawt_task_get_id(task));
+        asking = g_strdup_printf(
+            "{\"task_id\":\"%s\",\"note\":\"stuck\","
+            "\"waiting_on\":\"worker\",\"question\":\"which colour?\"}",
+            task_id);
+        answer = call_tool(&fixture, "beta", "clawtilla_task_progress",
+                           asking, &is_error);
+        g_test_message("%s", answer);
+        g_assert_false(is_error);
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+
+        hands_on(&fixture, "chief", task_id, "gamma");
+        g_assert_cmpstr(clawt_task_get_assignee(task), ==, "gamma");
+        g_assert_cmpstr(clawt_task_get_asked_by(task), ==, "beta");
+        notice = said_to(&fixture, "gamma");
+        g_assert_nonnull(strstr(notice, "waiting on worker"));
+        g_assert_nonnull(strstr(notice, "which colour?"));
+
+        if (restarted) {
+            clawt_daemon_stop(fixture.daemon);
+            clawt_test_daemon_stopped();
+            g_clear_object(&fixture.daemon);
+            fixture.daemon = clawt_daemon_new(fixture.config_path,
+                                              fixture.context);
+            g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+            g_assert_no_error(error);
+            task = clawt_task_manager_get(
+                clawt_daemon_get_tasks(fixture.daemon), task_id);
+        }
+
+        g_assert_cmpint(clawt_mailbox_router_send_to(
+            fixture.daemon->router, "worker", "beta", "teal, always teal",
+            NULL, 1, &error), >=, 0);
+        g_assert_no_error(error);
+        run_idles(&fixture);
+
+        g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+        g_assert_null(clawt_task_get_waiting_on(task));
+        g_assert_cmpstr(clawt_task_get_asked_by(task), ==, "gamma");
+        heard = said_to(&fixture, "gamma");
+        g_assert_nonnull(strstr(heard, "teal, always teal"));
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/* Handed to the agent it waited on, it waits on nobody. */
+static void
+test_a_task_handed_to_whom_it_waits_on(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTask *task;
+    g_autofree gchar *task_id = NULL;
+    g_autofree gchar *asking = NULL;
+    g_autofree gchar *answer = NULL;
+    g_autofree gchar *notice = NULL;
+    gboolean is_error = TRUE;
+
+    fixture_setup(&fixture, FOUR_AGENTS);
+    task = make_task(&fixture, "chief", "beta");
+    task_id = g_strdup(clawt_task_get_id(task));
+    asking = g_strdup_printf(
+        "{\"task_id\":\"%s\",\"note\":\"stuck\","
+        "\"waiting_on\":\"gamma\",\"question\":\"which colour?\"}",
+        task_id);
+    answer = call_tool(&fixture, "beta", "clawtilla_task_progress", asking,
+                       &is_error);
+    g_assert_false(is_error);
+
+    hands_on(&fixture, "chief", task_id, "gamma");
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "gamma");
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+    g_assert_null(clawt_task_get_waiting_on(task));
+    notice = said_to(&fixture, "gamma");
+    g_assert_nonnull(strstr(notice, "waiting for you to answer beta"));
 
     fixture_teardown(&fixture);
 }
@@ -1410,6 +1701,14 @@ main(int argc, char *argv[])
                     test_a_handoff_runs_when_the_source_turn_settles);
     g_test_add_func("/handoff/daemon/a-change-of-mind-tells-one-agent",
                     test_a_change_of_mind_tells_one_agent);
+    g_test_add_func("/handoff/daemon/held-moves-and-stays-held",
+                    test_a_held_task_moves_and_stays_held);
+    g_test_add_func("/handoff/daemon/old-held-delivery-follows-the-owner",
+                    test_an_old_held_delivery_follows_the_owner);
+    g_test_add_func("/handoff/daemon/waiting-hears-the-answer",
+                    test_a_waiting_task_hears_the_answer);
+    g_test_add_func("/handoff/daemon/to-whom-it-waits-on",
+                    test_a_task_handed_to_whom_it_waits_on);
     g_test_add_func("/handoff/daemon/two-givers-move-a-task-once",
                     test_two_givers_move_a_task_once);
 	g_test_add_func("/handoff/a-forged-line-in-a-handoff-reason-is-escaped",
