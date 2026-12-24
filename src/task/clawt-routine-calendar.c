@@ -760,10 +760,9 @@ libreclaw_jobs(
 		entry->enabled = TRUE;
 
 		enabled_text = yaml_mapping_get_string_member(job, "enabled");
-		if (enabled_text != NULL)
-			entry->enabled = g_ascii_strcasecmp(enabled_text, "true") == 0 ||
-			                 g_ascii_strcasecmp(enabled_text, "yes") == 0 ||
-			                 g_strcmp0(enabled_text, "1") == 0;
+		if (enabled_text != NULL &&
+		    !clawt_boolean_from_text(enabled_text, &entry->enabled))
+			entry->enabled = FALSE;
 
 		g_ptr_array_add(out, entry);
 	}

@@ -1712,6 +1712,14 @@ apply_trigger_fields(ClawtTrigger *trigger, JsonObject *payload)
             !json_object_has_member(payload, leaf))
             continue;
 
+        /* Not set: the key goes, and its default is what is read again. */
+        if ((entries[i].type == CLAWT_SCHEMA_BOOLEAN ||
+             entries[i].type == CLAWT_SCHEMA_INT) &&
+            clawt_daemon_field_cleared(payload, leaf)) {
+            clawt_trigger_set_string(trigger, leaf, NULL);
+            continue;
+        }
+
         switch (entries[i].type) {
         case CLAWT_SCHEMA_SECRET:
             /*
@@ -1828,7 +1836,8 @@ check_trigger_fields(
 	ClawtTriggerMode mode;
 	const gchar *room;
 
-	if (!clawt_daemon_text_ok(payload, error))
+	if (!clawt_daemon_text_ok(payload, error) ||
+	    !clawt_daemon_fields_typed(payload, "triggers.", error))
 		return FALSE;
 
 	if (json_object_has_member(payload, "match")) {

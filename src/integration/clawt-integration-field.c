@@ -22,6 +22,7 @@
 
 #include "clawt-integration-field.h"
 #include "clawt-error.h"
+#include "clawt-util.h"
 #include "config/clawt-config-schema.h"
 
 #include <string.h>
@@ -879,6 +880,7 @@ clawt_integration_field_flag_default(const ClawtIntegrationField *field)
 {
     g_autofree gchar *key = NULL;
     const ClawtSchemaEntry *entry;
+    gboolean on = FALSE;
 
     g_return_val_if_fail(field != NULL, FALSE);
 
@@ -886,11 +888,8 @@ clawt_integration_field_flag_default(const ClawtIntegrationField *field)
     key = g_strdup_printf("integrations.%s", field->key);
     entry = clawt_config_schema_lookup(key);
 
-    return entry != NULL && entry->default_value != NULL &&
-           (g_ascii_strcasecmp(entry->default_value, "true") == 0 ||
-            g_ascii_strcasecmp(entry->default_value, "yes") == 0 ||
-            g_ascii_strcasecmp(entry->default_value, "on") == 0 ||
-            g_strcmp0(entry->default_value, "1") == 0);
+    return entry != NULL &&
+           clawt_boolean_from_text(entry->default_value, &on) && on;
 }
 
 const gchar *

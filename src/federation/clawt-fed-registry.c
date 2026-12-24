@@ -73,9 +73,10 @@ read_bool(
     if (t == G_TYPE_BOOLEAN)
         return json_node_get_boolean(n);
     if (t == G_TYPE_STRING) {
-        const gchar *s = json_node_get_string(n);
-        return g_ascii_strcasecmp(s, "true") == 0 || g_ascii_strcasecmp(s, "yes") == 0
-            || g_ascii_strcasecmp(s, "on") == 0;
+        gboolean parsed = FALSE;
+
+        return clawt_boolean_from_text(json_node_get_string(n), &parsed)
+            && parsed;
     }
     if (t == G_TYPE_INT64)
         return json_node_get_int(n) != 0;

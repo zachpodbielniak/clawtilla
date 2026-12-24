@@ -286,11 +286,7 @@ clawt_point_settings_set_text(ClawtPointSettings  *self,
     case CLAWT_POINT_SETTING_BOOLEAN: {
         gboolean on;
 
-        if (g_ascii_strcasecmp(value, "true") == 0)
-            on = TRUE;
-        else if (g_ascii_strcasecmp(value, "false") == 0)
-            on = FALSE;
-        else {
+        if (!clawt_boolean_from_text(value, &on)) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                         "%s must be true or false, not '%s'", key, value);
             return FALSE;

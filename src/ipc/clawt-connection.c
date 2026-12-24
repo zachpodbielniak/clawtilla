@@ -426,9 +426,10 @@ member_string(YamlMapping *mapping, const gchar *key)
 static gboolean
 member_boolean(YamlMapping *mapping, const gchar *key)
 {
-    const gchar *text = member_string(mapping, key);
+    gboolean parsed = FALSE;
 
-    return g_strcmp0(text, "true") == 0 || g_strcmp0(text, "yes") == 0;
+    return clawt_boolean_from_text(member_string(mapping, key), &parsed) &&
+           parsed;
 }
 
 /*

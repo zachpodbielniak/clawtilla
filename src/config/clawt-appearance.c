@@ -1996,19 +1996,22 @@ clawt_appearance_parse(const gchar *text, GError **error)
      */
     value = member_string(mapping, "animate_faces");
 
-    if (value != NULL)
+    if (value != NULL) {
+        gboolean animate = TRUE;
+
+        /* on unless it says off: a word it does not know changes nothing */
         clawt_appearance_set_animate_faces(
-            self, !(g_ascii_strcasecmp(value, "false") == 0 ||
-                    g_ascii_strcasecmp(value, "no") == 0 ||
-                    g_strcmp0(value, "0") == 0));
+            self, !clawt_boolean_from_text(value, &animate) || animate);
+    }
 
     value = member_string(mapping, "sidebar_collapsed");
 
-    if (value != NULL)
+    if (value != NULL) {
+        gboolean collapsed = FALSE;
+
         clawt_appearance_set_sidebar_collapsed(
-            self, g_ascii_strcasecmp(value, "true") == 0 ||
-                  g_ascii_strcasecmp(value, "yes") == 0 ||
-                  g_strcmp0(value, "1") == 0);
+            self, clawt_boolean_from_text(value, &collapsed) && collapsed);
+    }
 
     /*
      * A width that is not a number is the default, same as an absent key.

@@ -1048,6 +1048,7 @@ clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
 
     for (l = keys; l != NULL; l = l->next) {
         const gchar *key = l->data;
+        const gchar *value;
 
         if (g_strcmp0(key, "id") == 0)
             continue;
@@ -1059,8 +1060,25 @@ clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
          * tools was one entry naming neither and denied nothing, and an
          * allow of two withheld every orchestration tool (VENTURE #871).
          */
-        clawt_agent_config_set_from_string(
-            agent, key, g_hash_table_lookup(self->draft, key));
+        value = g_hash_table_lookup(self->draft, key);
+
+        /*
+         * A value the schema refuses refuses the commit.  Dropped, it
+         * made an agent other than the one the person looked at and
+         * approved, and said nothing.
+         */
+        if (!clawt_agent_config_check_text(key, value, error)) {
+            clawt_config_remove_agent(self->config, id);
+            return NULL;
+        }
+
+        if (!clawt_agent_config_set_from_string(agent, key, value)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "%s cannot be set to '%s'; nothing was created",
+                        key, value);
+            clawt_config_remove_agent(self->config, id);
+            return NULL;
+        }
     }
 
     /* Validated before anything is planned, so a refusal plans nothing. */

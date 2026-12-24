@@ -14,6 +14,7 @@
 #include "clawtilla.h"
 #include "config/clawt-config-schema.h"
 
+#include <math.h>
 #include <string.h>
 
 /*
@@ -7563,6 +7564,79 @@ clawt_config_schema_lookup(const gchar *key)
     }
 
     return NULL;
+}
+
+gboolean
+clawt_config_schema_check_text(const ClawtSchemaEntry  *entry,
+                               const gchar             *label,
+                               const gchar             *text,
+                               GError                 **error)
+{
+    g_return_val_if_fail(label != NULL, FALSE);
+
+    if (entry == NULL || text == NULL || *text == '\0')
+        return TRUE;
+
+    switch (entry->type) {
+    case CLAWT_SCHEMA_BOOLEAN:
+        if (clawt_boolean_from_text(text, NULL))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a value for %s: it takes true or false "
+                    "(yes, no, on, off, 1 and 0 mean the same)", text, label);
+        return FALSE;
+
+    case CLAWT_SCHEMA_INT:
+        if (g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64,
+                                     NULL, NULL))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a value for %s: it takes a whole number",
+                    text, label);
+        return FALSE;
+
+    case CLAWT_SCHEMA_DOUBLE: {
+        gchar *end = NULL;
+        gdouble value = g_ascii_strtod(text, &end);
+
+        /* strtod also reads "nan" and "inf", and neither is an amount. */
+        if (end != text && *end == '\0' && isfinite(value))
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a value for %s: it takes a number",
+                    text, label);
+        return FALSE;
+    }
+
+    case CLAWT_SCHEMA_ENUM: {
+        g_autofree gchar *allowed = NULL;
+        gint parsed = 0;
+
+        if (entry->enum_type == NULL ||
+            clawt_enum_from_nick(entry->enum_type(), text, &parsed))
+            return TRUE;
+
+        allowed = clawt_enum_nick_list(entry->enum_type());
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a value for %s: it takes one of %s",
+                    text, label, allowed);
+        return FALSE;
+    }
+
+    case CLAWT_SCHEMA_SECTION:
+    case CLAWT_SCHEMA_STRING:
+    case CLAWT_SCHEMA_STRING_LIST:
+    case CLAWT_SCHEMA_PATH:
+    case CLAWT_SCHEMA_SECRET:
+    case CLAWT_SCHEMA_MAPPING:
+    case CLAWT_SCHEMA_LIST_OF:
+        break;
+    }
+
+    return TRUE;
 }
 
 const gchar *

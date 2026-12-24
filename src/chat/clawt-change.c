@@ -382,9 +382,12 @@ member_boolean(
 	if (json_node_get_value_type(node) == G_TYPE_BOOLEAN)
 		return json_node_get_boolean(node);
 
-	if (json_node_get_value_type(node) == G_TYPE_STRING)
-		return g_ascii_strcasecmp(json_node_get_string(node), "true") == 0 ||
-		       g_ascii_strcasecmp(json_node_get_string(node), "yes") == 0;
+	if (json_node_get_value_type(node) == G_TYPE_STRING) {
+		gboolean parsed = FALSE;
+
+		return clawt_boolean_from_text(json_node_get_string(node),
+		                               &parsed) && parsed;
+	}
 
 	return fallback;
 }

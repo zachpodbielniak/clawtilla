@@ -11,6 +11,9 @@
  *
  *   - free text with a control character or a line separator in it, from a
  *     client or an agent's tool, is refused before anything is written;
+ *   - text that is not a number, or not true or false, is refused for a
+ *     setting that is one, at every door, and one list of words says what
+ *     true and false are;
  *   - a value set under a section the file left empty is really set, and
  *     one that has nowhere to go is refused;
  *   - room.set judges everything before it applies any of it, and its
@@ -281,6 +284,240 @@ test_text_is_judged_where_it_arrives(void)
 	            "\"value\":\"a\\r\\nb\\n\\tc\"}");
 
 	fixture_teardown(&fixture);
+}
+
+/* ── Numbers and flags ───────────────────────────────────────────── */
+
+typedef struct {
+	const gchar *kind;
+	const gchar *payload;
+	const gchar *needle;
+} Door;
+
+static const gchar FURNISHED[] =
+	"agents:\n"
+	"  - id: chief\n"
+	"    computer:\n      type: none\n"
+	"  - id: bob\n"
+	"    computer:\n      type: none\n"
+	"teams:\n"
+	"  - id: crew\n"
+	"projects:\n"
+	"  - id: site\n"
+	"rooms:\n"
+	"  - id: ops\n    members: [chief]\n"
+	"routines:\n"
+	"  - id: r1\n    agent: chief\n    schedule: daily\n    at: '09:00'\n"
+	"    instructions: look\n    jitter_seconds: 7\n    enabled: false\n"
+	"triggers:\n"
+	"  - id: t1\n    agent: chief\n    instructions: look\n"
+	"integrations:\n"
+	"  - name: alerts\n    type: notify\n    scope: none\n";
+
+/*
+ * A number or a flag given as something else, at each door that writes
+ * one: refused, with nothing changed.  Every row was saved as 0, as false
+ * or as the reader's fallback, and reported as saved.
+ */
+static void
+test_numbers_and_flags_are_judged(void)
+{
+	static const Door doors[] = {
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_age_minutes\","
+		  "\"value\":\"abc\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_age_minutes\","
+		  "\"value\":\"3x\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"session.max_sessions\","
+		  "\"value\":\"0\"}", "positive number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"mailbox.max_depth\","
+		  "\"value\":\"lots\"}", "whole number" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"runtime.autostart\","
+		  "\"value\":\"maybe\"}", "true or false" },
+		{ "agent.set",
+		  "{\"agent\":\"chief\",\"key\":\"runtime.autostart\","
+		  "\"value\":[true]}", "not a list" },
+		{ "agent.create",
+		  "{\"id\":\"new\",\"vm_cpus\":\"lots\"}", "whole number" },
+		{ "team.set",
+		  "{\"team\":\"crew\",\"key\":\"order\",\"value\":\"abc\"}",
+		  "whole number" },
+		{ "team.set",
+		  "{\"team\":\"crew\",\"key\":\"colour\",\"value\":\"red\"}",
+		  "no setting" },
+		{ "routine.update", "{\"id\":\"r1\",\"enabled\":\"maybe\"}",
+		  "true or false" },
+		{ "routine.update", "{\"id\":\"r1\",\"jitter_seconds\":\"soon\"}",
+		  "whole number" },
+		{ "trigger.update", "{\"id\":\"t1\",\"worktree\":\"maybe\"}",
+		  "true or false" },
+		{ "integration.update",
+		  "{\"name\":\"alerts\",\"enabled\":\"maybe\"}", "true or false" },
+		{ "room.set", "{\"room\":\"ops\",\"require_mention\":\"maybe\"}",
+		  "true or false" },
+		{ "room.create",
+		  "{\"room\":\"two\",\"require_mention\":\"maybe\"}",
+		  "true or false" },
+		{ "incident.configure", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "office.set", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "broker.serve", "{\"enabled\":\"maybe\"}", "true or false" },
+		{ "connector.settings", "{\"max_result_bytes\":\"abc\"}",
+		  "whole number" },
+		{ "agent.mount.add",
+		  "{\"agent\":\"chief\",\"source\":\"/usr/share\","
+		  "\"relabel\":\"none\",\"target\":\"/mnt/x\","
+		  "\"required\":\"maybe\"}", "true or false" }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(doors); i++)
+		assert_refused(&fixture, doors[i].kind, doors[i].payload,
+		               doors[i].needle);
+
+	/* And a JSON number is a number, not a value left out. */
+	assert_done(&fixture, "agent.create", "{\"id\":\"new\",\"vm_cpus\":3}");
+	g_assert_cmpint(clawt_agent_config_get_int(
+		clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
+		                       "new"), "computer.vm.cpus"), ==, 3);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What is accepted is what is read: one list of words for a flag, at
+ * every door, and written as the flag it is.
+ */
+static void
+test_a_flag_is_one_list_of_words(void)
+{
+	static const struct {
+		const gchar *json;
+		gboolean     on;
+	} words[] = {
+		{ "\"on\"", TRUE },    { "\"off\"", FALSE },
+		{ "\"Yes\"", TRUE },   { "\"No\"", FALSE },
+		{ "\"1\"", TRUE },     { "\"0\"", FALSE },
+		{ "\"TRUE\"", TRUE },  { "\"false\"", FALSE },
+		{ "true", TRUE },      { "false", FALSE },
+		{ "1", TRUE },         { "0", FALSE }
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture, FURNISHED);
+
+	for (i = 0; i < G_N_ELEMENTS(words); i++) {
+		g_autofree gchar *agent = g_strdup_printf(
+			"{\"agent\":\"chief\",\"key\":\"browser.allow_scripts\","
+			"\"value\":%s}", words[i].json);
+		g_autofree gchar *routine = g_strdup_printf(
+			"{\"id\":\"r1\",\"worktree\":%s}", words[i].json);
+		g_autofree gchar *room = g_strdup_printf(
+			"{\"room\":\"ops\",\"require_mention\":%s}", words[i].json);
+		g_autofree gchar *integration = g_strdup_printf(
+			"{\"name\":\"alerts\",\"enabled\":%s}", words[i].json);
+		g_autofree gchar *text = NULL;
+		g_autoptr(ClawtConfig) again = NULL;
+		g_autoptr(GError) error = NULL;
+		ClawtAgentConfig *chief;
+
+		assert_done(&fixture, "agent.set", agent);
+		assert_done(&fixture, "routine.update", routine);
+		assert_done(&fixture, "room.set", room);
+		assert_done(&fixture, "integration.update", integration);
+
+		g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL,
+		                                  NULL));
+		again = clawt_config_load_from_string(text, &error);
+		g_assert_no_error(error);
+		chief = clawt_config_get_agent(again, "chief");
+		g_assert_cmpstr(clawt_agent_config_get_string(chief,
+		                                              "browser.allow_scripts"),
+		                ==, words[i].on ? "true" : "false");
+		g_assert_cmpint(clawt_routine_get_boolean(
+			clawt_config_get_routine(again, "r1"), "worktree"), ==,
+			words[i].on);
+		g_assert_cmpint(clawt_integration_config_get_enabled(
+			clawt_config_get_integration(again, "alerts")), ==,
+			words[i].on);
+	}
+
+	/* An empty field is "not set": the default is read again. */
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"r1\",\"jitter_seconds\":\"\"}");
+	g_assert_false(clawt_routine_has_key(
+		clawt_config_get_routine(clawt_daemon_get_config(fixture.daemon),
+		                         "r1"), "jitter_seconds"));
+
+	fixture_teardown(&fixture);
+}
+
+/* The setter itself, for a door that has no check of its own. */
+static void
+test_the_setter_refuses_what_it_cannot_read(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+		"agents:\n  - id: chief\n    session:\n      max_sessions: 4\n",
+		&error);
+	ClawtAgentConfig *chief = clawt_config_get_agent(config, "chief");
+
+	g_assert_no_error(error);
+	g_assert_false(clawt_agent_config_set_from_string(
+		chief, "session.max_sessions", "abc"));
+	g_assert_cmpint(clawt_agent_config_get_int(chief, "session.max_sessions"),
+	                ==, 4);
+	g_assert_false(clawt_agent_config_set_from_string(
+		chief, "runtime.autostart", "maybe"));
+	g_assert_false(clawt_agent_config_has_key(chief, "runtime.autostart"));
+	g_assert_true(clawt_agent_config_set_from_string(
+		chief, "session.max_sessions", "6"));
+	g_assert_cmpint(clawt_agent_config_get_int(chief, "session.max_sessions"),
+	                ==, 6);
+	g_assert_true(clawt_agent_config_set_from_string(
+		chief, "runtime.autostart", "On"));
+	g_assert_cmpstr(clawt_agent_config_get_string(chief, "runtime.autostart"),
+	                ==, "true");
+}
+
+/*
+ * The same mistake made by hand in the file is said at load, and a file
+ * without one says nothing.
+ */
+static void
+test_a_bad_number_in_the_file_is_said(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+		"daemon:\n  tailscale: perhaps\n"
+		"agents:\n  - id: chief\n    session:\n      max_age_minutes: 3x\n"
+		"routines:\n  - id: r1\n    agent: chief\n    instructions: a\n"
+		"    schedule: daily\n    at: '09:00'\n    enabled: 1\n"
+		"    worktree: si\n", &error);
+	g_autofree gchar *said = NULL;
+	GPtrArray *warnings;
+
+	g_assert_no_error(error);
+	warnings = clawt_config_get_warnings(config);
+	g_ptr_array_add(warnings, NULL);
+	said = g_strjoinv("\n", (gchar **)warnings->pdata);
+	g_ptr_array_set_size(warnings, (gint)warnings->len - 1);
+
+	g_assert_nonnull(strstr(said, "'perhaps' is not a value for "
+	                              "daemon.tailscale"));
+	g_assert_nonnull(strstr(said, "'3x' is not a value for "
+	                              "session.max_age_minutes"));
+	g_assert_nonnull(strstr(said, "'si' is not a value for worktree"));
+	g_assert_null(strstr(said, "for enabled"));
+	g_assert_true(clawt_routine_get_boolean(
+		clawt_config_get_routine(config, "r1"), "enabled"));
 }
 
 /* ── A section the file left empty ───────────────────────────────── */
@@ -780,6 +1017,15 @@ main(
 	                test_a_full_mailbox_refuses_the_message);
 	g_test_add_func("/config-doors/a-forgotten-transcript-stays-gone",
 	                test_a_forgotten_transcript_stays_gone);
+
+	g_test_add_func("/config-doors/numbers-and-flags-are-judged",
+	                test_numbers_and_flags_are_judged);
+	g_test_add_func("/config-doors/a-flag-is-one-list-of-words",
+	                test_a_flag_is_one_list_of_words);
+	g_test_add_func("/config-doors/the-setter-refuses",
+	                test_the_setter_refuses_what_it_cannot_read);
+	g_test_add_func("/config-doors/a-bad-number-in-the-file-is-said",
+	                test_a_bad_number_in_the_file_is_said);
 
 	return g_test_run();
 }

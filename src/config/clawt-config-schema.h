@@ -293,6 +293,32 @@ const ClawtSchemaEntry *
 clawt_config_schema_lookup(const gchar *key);
 
 /**
+ * clawt_config_schema_check_text:
+ * @entry: (nullable): the option, or %NULL for one the schema has no row for
+ * @label: what the message calls it, as the caller's reader spells it
+ * @text: (nullable): the value as text
+ * @error: (out) (optional): why it was refused
+ *
+ * Whether @text is a value of @entry's type.  A setting arrives as text
+ * from every client, and one written as it came was saved, reported as
+ * saved, and then read as something else: `abc` for a number read 0 and
+ * `maybe` for a flag read false.
+ *
+ * A flag takes the words clawt_boolean_from_text() knows, a number is the
+ * whole text, and an enum is one of its own nicknames.  %NULL and the empty
+ * string mean "not set" and pass; so does anything for a type that is text.
+ *
+ * Returns: %TRUE when it can be written
+ *
+ * Since: 0.104.0
+ */
+gboolean
+clawt_config_schema_check_text(const ClawtSchemaEntry  *entry,
+                               const gchar             *label,
+                               const gchar             *text,
+                               GError                 **error);
+
+/**
  * clawt_config_schema_type_name:
  * @type: a #ClawtSchemaType
  *

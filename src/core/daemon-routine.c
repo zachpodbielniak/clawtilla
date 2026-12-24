@@ -225,7 +225,8 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
-    if (!clawt_daemon_text_ok(payload, error))
+    if (!clawt_daemon_text_ok(payload, error) ||
+        !clawt_daemon_fields_typed(payload, "routines.", error))
         return FALSE;
 
     /*
@@ -347,6 +348,14 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         if (strchr(leaf, '.') != NULL || g_strcmp0(leaf, "id") == 0 ||
             !json_object_has_member(payload, leaf))
             continue;
+
+        /* Not set: the key goes, and its default is what is read again. */
+        if ((entries[i].type == CLAWT_SCHEMA_BOOLEAN ||
+             entries[i].type == CLAWT_SCHEMA_INT) &&
+            clawt_daemon_field_cleared(payload, leaf)) {
+            clawt_routine_set_string(routine, leaf, NULL);
+            continue;
+        }
 
         switch (entries[i].type) {
         case CLAWT_SCHEMA_BOOLEAN:

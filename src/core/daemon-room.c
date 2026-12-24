@@ -915,6 +915,9 @@ clawt_daemon_handle_room(
         const gchar *room_id = clawt_ipc_payload_string(payload, "room");
         ClawtRoom *room;
 
+        if (!clawt_daemon_fields_typed(payload, "rooms.", &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         room = clawt_daemon_create_room(
             self, room_id,
             clawt_ipc_payload_string(payload, "name"),
@@ -928,7 +931,8 @@ clawt_daemon_handle_room(
          * Otherwise the room resolves it from its own shape, which is
          * the answer somebody editing the file by hand also gets.
          */
-        if (json_object_has_member(payload, "require_mention")) {
+        if (json_object_has_member(payload, "require_mention") &&
+            !clawt_daemon_field_cleared(payload, "require_mention")) {
             gboolean require =
                 clawt_ipc_payload_boolean(payload, "require_mention", TRUE);
 
@@ -1018,8 +1022,13 @@ clawt_daemon_handle_room(
         if (!clawt_check_line("the room's name", name, &error) ||
             !clawt_check_line("the room's team",
                               clawt_ipc_payload_string(payload, "team"),
-                              &error))
+                              &error) ||
+            !clawt_daemon_fields_typed(payload, "rooms.", &error))
             return clawt_ipc_error_new(request, error->code, error->message);
+
+        if (clawt_daemon_field_cleared(payload, "require_mention"))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "require_mention takes true or false");
 
         /*
          * A member is an agent, as at room.create.  One already in the

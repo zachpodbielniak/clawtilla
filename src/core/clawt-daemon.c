@@ -5273,6 +5273,9 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
             clawt_mount_set_scope(mount, CLAWT_SCOPE_SELECTED);
     }
 
+    if (!clawt_daemon_fields_typed(payload, "agents.computer.mounts.", error))
+        return NULL;
+
     clawt_mount_set_create(
         mount, clawt_ipc_payload_boolean(payload, "create", FALSE));
     clawt_mount_set_required(
@@ -12460,6 +12463,93 @@ clawt_daemon_text_ok(JsonObject *payload, GError **error)
     return TRUE;
 }
 
+gboolean
+clawt_daemon_payload_text(JsonObject   *payload,
+                          const gchar  *member,
+                          gchar       **out,
+                          GError      **error)
+{
+    JsonNode *node = (payload != NULL)
+        ? json_object_get_member(payload, member) : NULL;
+
+    *out = NULL;
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return TRUE;
+
+    if (JSON_NODE_HOLDS_VALUE(node)) {
+        GType type = json_node_get_value_type(node);
+
+        if (type == G_TYPE_STRING)
+            *out = g_strdup(json_node_get_string(node));
+        else if (type == G_TYPE_BOOLEAN)
+            *out = g_strdup(json_node_get_boolean(node) ? "true" : "false");
+        else if (type == G_TYPE_INT64)
+            *out = g_strdup_printf("%" G_GINT64_FORMAT,
+                                   json_node_get_int(node));
+        else if (type == G_TYPE_DOUBLE) {
+            gchar text[G_ASCII_DTOSTR_BUF_SIZE];
+
+            *out = g_strdup(g_ascii_dtostr(text, sizeof text,
+                                           json_node_get_double(node)));
+        }
+
+        if (*out != NULL)
+            return TRUE;
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                "%s is text, a number or true or false, not a list or an "
+                "object", member);
+    return FALSE;
+}
+
+gboolean
+clawt_daemon_field_cleared(JsonObject *payload, const gchar *member)
+{
+    JsonNode *node = (payload != NULL)
+        ? json_object_get_member(payload, member) : NULL;
+
+    if (node == NULL)
+        return FALSE;
+
+    return JSON_NODE_HOLDS_NULL(node) ||
+           (JSON_NODE_HOLDS_VALUE(node) &&
+            json_node_get_value_type(node) == G_TYPE_STRING &&
+            *json_node_get_string(node) == '\0');
+}
+
+gboolean
+clawt_daemon_fields_typed(JsonObject   *payload,
+                          const gchar  *section,
+                          GError      **error)
+{
+    g_autoptr(GList) members = NULL;
+    GList *l;
+
+    if (payload == NULL)
+        return TRUE;
+
+    members = json_object_get_members(payload);
+
+    for (l = members; l != NULL; l = l->next) {
+        const gchar *member = l->data;
+        g_autofree gchar *key = g_strconcat(section, member, NULL);
+        g_autofree gchar *text = NULL;
+        const ClawtSchemaEntry *entry = clawt_config_schema_lookup(key);
+
+        if (entry == NULL || (entry->type != CLAWT_SCHEMA_BOOLEAN &&
+                              entry->type != CLAWT_SCHEMA_INT))
+            continue;
+
+        if (!clawt_daemon_payload_text(payload, member, &text, error) ||
+            !clawt_config_schema_check_text(entry, member, text, error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 /*
  * Creating an agent, once.
  *
@@ -12496,7 +12586,8 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
     if (fields != NULL) {
         g_hash_table_iter_init(&iter, fields);
         while (g_hash_table_iter_next(&iter, &key, &value))
-            if (!clawt_daemon_value_ok(key, value, error))
+            if (!clawt_daemon_value_ok(key, value, error) ||
+                !clawt_agent_config_check_text(key, value, error))
                 goto refused;
     }
     if (clawt_daemon_id_refusal(self, agent_id, error))
@@ -16791,6 +16882,9 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
     gsize n_entries = 0;
     gsize i;
 
+    if (!clawt_daemon_fields_typed(payload, "integrations.", error))
+        return FALSE;
+
     entries = clawt_config_schema_get(&n_entries);
 
     for (i = 0; i < n_entries; i++) {
@@ -16851,9 +16945,13 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         }
 
         case CLAWT_SCHEMA_BOOLEAN:
-            clawt_integration_config_set_boolean(
-                instance, agent_id, leaf,
-                clawt_ipc_payload_boolean(payload, leaf, TRUE));
+            if (clawt_daemon_field_cleared(payload, leaf))
+                clawt_integration_config_set_string(instance, agent_id, leaf,
+                                                    NULL);
+            else
+                clawt_integration_config_set_boolean(
+                    instance, agent_id, leaf,
+                    clawt_ipc_payload_boolean(payload, leaf, TRUE));
             break;
 
         case CLAWT_SCHEMA_STRING_LIST: {

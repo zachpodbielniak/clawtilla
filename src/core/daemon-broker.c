@@ -924,6 +924,10 @@ clawt_daemon_handle_broker(
 	if (g_strcmp0(kind, "broker.serve") == 0) {
 		ClawtIpcPending *pending;
 
+		if (!clawt_daemon_fields_typed(payload, "broker.", &error))
+			return clawt_ipc_error_new(request, error->code,
+			                           error->message);
+
 		if (payload != NULL && json_object_has_member(payload, "enabled")) {
 			gboolean on = clawt_ipc_payload_boolean(payload, "enabled",
 			                                        FALSE);
