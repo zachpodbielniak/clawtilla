@@ -4195,6 +4195,31 @@ test_second_copy_is_the_same(void)
         link_answer_clear(&answer);
         g_assert_cmpuint(g_hash_table_size(p.b->fed_holds), ==, 1);
     }
+
+    /* A post in a room B shares with A, the same way: one line, twice yes. */
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    {
+        g_autofree gchar *text = clawt_fed_post_text("design", "post-1002", "user", "posted once");
+        g_autofree gchar *sig = clawt_fleet_key_sign_text(p.a->fed_key, text);
+        g_autofree gchar *post = g_strdup_printf(
+            "{\"room\":\"design\",\"id\":\"post-1002\",\"from\":\"user\",\"body\":\"posted once\","
+            "\"depth\":0,\"author\":{\"fleet\":\"%s\",\"key_index\":0,\"room\":\"design\","
+            "\"id\":\"post-1002\",\"from\":\"user\",\"sig\":\"%s\"}}", p.a->fed_fleet_id, sig);
+
+        for (i = 0; i < 2; i++) {
+            LinkAnswer answer = { 0 };
+
+            if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "room.post", post,
+                             &answer))
+                goto out;
+            g_assert_no_error(answer.error);
+            link_answer_clear(&answer);
+        }
+        g_assert_cmpuint(lines_with(p.cb, "design", "posted once"), ==, 1);
+    }
 out:
     pair_down(&p);
 }
