@@ -1099,7 +1099,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     if (refusal != NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE, refusal);
 
-    if (clawt_daemon_id_refusal(self, from, &error) ||
+    if (clawt_daemon_agent_unsettled(self, from, &error) ||
         clawt_daemon_id_refusal(self, to, &error))
         return clawt_ipc_error_new(request, error->code, error->message);
 

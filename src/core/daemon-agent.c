@@ -2925,16 +2925,15 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        was_running = clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
-
         /*
          * Stopped first, and not only to be tidy: the agent holds its
          * own session files and its own sqlite connection open, and
          * clearing either underneath a running process is how you get a
-         * half-reset session that resumes anyway.
+         * half-reset session that resumes anyway.  Whatever its state
+         * says: a start on its way leaves it STOPPED, and would come up
+         * on the sessions being cleared (VENTURE #1001).
          */
-        if (was_running)
-            clawt_daemon_stop_agent(self, agent_id, FALSE);
+        was_running = clawt_daemon_stop_agent(self, agent_id, FALSE);
 
         /* Every conversation ends here, and so do its directories (#213). */
         clawt_daemon_session_dirs_release_agent(self, agent_id);

@@ -555,6 +555,10 @@ clawt_daemon_computer_rebuild(ClawtDaemon  *self,
         return FALSE;
     }
 
+    /* Stopped by its state, with its machine still going up or down. */
+    if (agent != NULL && clawt_daemon_agent_unsettled(self, agent_id, error))
+        return FALSE;
+
     if ((ClawtComputerType)clawt_agent_config_get_enum(
             agent_config, "computer.type") == CLAWT_COMPUTER_NONE) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,

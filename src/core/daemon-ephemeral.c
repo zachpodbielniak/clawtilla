@@ -467,8 +467,13 @@ on_ephemeral_started(ClawtDaemon  *self,
         return;
     }
 
-    /* Reaped meanwhile, or the daemon is on its way down: nothing to do. */
-    if (config == NULL || !clawt_agent_config_is_ephemeral(config) ||
+    /*
+     * Reaped meanwhile, or the daemon is on its way down: nothing to do.
+     * Nor when somebody stopped it as it came up: that is a decision, and
+     * trying again would start it behind them (VENTURE #1001).
+     */
+    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CANCELLED) ||
+        config == NULL || !clawt_agent_config_is_ephemeral(config) ||
         !self->running) {
         ephemeral_retry_forget(self, agent_id);
         return;

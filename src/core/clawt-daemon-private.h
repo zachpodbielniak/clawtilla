@@ -1443,6 +1443,18 @@ gboolean clawt_daemon_id_refusal(ClawtDaemon *self, const gchar *agent_id,
                                  GError **error);
 
 /*
+ * Whether @agent_id's machine and files may still change hands under
+ * whoever takes them now: a start is on its way, a stop is still taking
+ * its machine down, or clawt_daemon_id_refusal().  The agent's state says
+ * STOPPED in all of them, so what needs a stopped agent asks this too.
+ *
+ * Returns: %TRUE with @error set when it is refused
+ */
+gboolean clawt_daemon_agent_unsettled(ClawtDaemon *self,
+                                      const gchar *agent_id,
+                                      GError     **error);
+
+/*
  * The computer that is @agent_id's alone, made from its configuration
  * when it has not been started: %NULL for none and for a shared one.
  *

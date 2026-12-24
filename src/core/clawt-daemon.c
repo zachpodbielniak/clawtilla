@@ -8915,7 +8915,7 @@ start_agent_job_stopped(ClawtDaemon *self, StartAgentJob *job)
         g_info("agent %s: start refused: it was stopped before it was up",
                job->agent_id);
         start_agent_job_failed(job, g_error_new(
-            CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+            CLAWT_ERROR, CLAWT_ERROR_CANCELLED,
             "%s was stopped before it had started", job->agent_id));
         clawt_daemon_routine_wake_done(self, job->agent_id);
     }
@@ -9182,12 +9182,28 @@ start_agent_on_probed(GObject *source, GAsyncResult *result,
 
     /*
      * Stopped while the probes ran: the socket they bound is not adopted
-     * and goes with the job.
+     * and goes with the job -- unless the agent has been started again
+     * since.  That start found this one's bind claimed and left the
+     * socket to it, so it is served for that one: without it a confined
+     * agent's box has nothing to bind, and its tools nothing to dial.
      */
     if (start_agent_job_stopped(self, job)) {
-        if (job->probes->socket_claimed && self->agent_socket_binds != NULL)
+        StartProbes *probes = job->probes;
+
+        if (probes->socket_claimed && self->agent_socket_binds != NULL)
             g_hash_table_remove(self->agent_socket_binds, job->agent_id);
-        job->probes->socket_claimed = FALSE;
+        probes->socket_claimed = FALSE;
+
+        if (probes->socket != NULL && self->ipc_server != NULL &&
+            starts_pending(self, job->agent_id)) {
+            if (!clawt_ipc_server_adopt_agent_socket(self->ipc_server,
+                                                     job->agent_id,
+                                                     probes->socket_path,
+                                                     probes->socket, &error))
+                g_warning("agent %s: its own daemon socket: %s",
+                          job->agent_id, error->message);
+            g_clear_object(&probes->socket);
+        }
         g_task_return_boolean(task, TRUE);
         return;
     }
@@ -10167,6 +10183,44 @@ clawt_daemon_id_refusal(ClawtDaemon *self, const gchar *agent_id,
     }
 
     return FALSE;
+}
+
+gboolean
+clawt_daemon_agent_unsettled(ClawtDaemon *self, const gchar *agent_id,
+                             GError **error)
+{
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL, FALSE);
+
+    if (self->stopping != NULL &&
+        g_hash_table_contains(self->stopping, agent_id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                    "%s is still stopping; try again once it has stopped",
+                    agent_id);
+        return TRUE;
+    }
+
+    for (i = 0; self->start_jobs != NULL && i < self->start_jobs->len; i++) {
+        StartAgentJob *job = g_ptr_array_index(self->start_jobs, i);
+
+        if (g_strcmp0(job->agent_id, agent_id) != 0)
+            continue;
+
+        if (job->stopped)
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                        "%s was stopped while it was starting, and that "
+                        "start is not over yet; try again in a moment",
+                        agent_id);
+        else
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                        "%s is on its way up; stop it first "
+                        "(clawtilla agent stop %s)", agent_id, agent_id);
+        return TRUE;
+    }
+
+    return clawt_daemon_id_refusal(self, agent_id, error);
 }
 
 ClawtComputer *

@@ -1440,7 +1440,12 @@ while -- files are written, a container comes up, a credential command runs
 -- and the agent reads ~stopped~ until its process is launched.  Since
 0.102.0 (VENTURE #1001) a stop in that time is not lost: the start comes to
 nothing, whoever asked for it is told "stopped before it had started", and a
-machine it had already brought up is taken down again.
+machine it had already brought up is taken down again.  A helper stopped
+that way is not tried again, and ~agent reset~ ends such a start too.
+
+The other way round, an agent reads ~stopped~ while its machine is still
+going down.  Renaming it and rebuilding its computer are refused in both
+cases, saying which it is, until it has settled.
 
 *** What it is doing, and which process is doing it
 :PROPERTIES:
