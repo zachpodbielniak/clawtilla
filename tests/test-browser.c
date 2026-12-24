@@ -676,7 +676,9 @@ test_which_urls_may_be_opened(void)
         { "https://example.org/",       CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
         { "http://127.0.0.1:3000/x",    CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
         { "about:blank",                CLAWT_RUNTIME_NETWORK_NONE,  TRUE },
-        { "data:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_GATED, TRUE },
+        { "data:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
+        { "DATA:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_GATED, FALSE },
+        { "data:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_NONE,  FALSE },
         { "file:///etc/hostname",       CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
         { "FILE:/etc/hostname",         CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
         { "ftp://example.org/",         CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
@@ -760,6 +762,44 @@ test_tools_hold_to_the_urls(void)
     }
 
     fixture_teardown(&fixture);
+}
+
+/* The home page is the operator's choice, and nothing else on its host is. */
+static void
+test_the_home_page_is_not_judged(void)
+{
+    g_autoptr(ClawtBrowser) browser = clawt_browser_new("web", "/nonexistent/web");
+    static const struct {
+        const gchar *url;
+        gboolean     allowed;
+    } rows[] = {
+        { "http://127.0.0.1:3000",       TRUE },
+        { "http://127.0.0.1:3000/",      TRUE },
+        { "http://127.0.0.1:3000/admin", FALSE },
+        { "http://127.0.0.1:30001/",     FALSE }
+    };
+    Fake *fake = fake_new();
+    guint i;
+
+    clawt_browser_set_transport(browser, fake_transport, fake, NULL);
+    clawt_browser_configure(browser, "http://127.0.0.1:3000", 0, 0, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *opened = clawt_browser_open_refusal(
+            browser, rows[i].url, CLAWT_RUNTIME_NETWORK_GATED, NULL);
+        g_autofree gchar *on = NULL;
+
+        fake->lands_on = rows[i].url;
+        on = clawt_browser_page_refusal(browser, CLAWT_RUNTIME_NETWORK_GATED,
+                                        NULL);
+        g_assert_true((opened == NULL) == rows[i].allowed);
+        g_assert_true((on == NULL) == rows[i].allowed);
+    }
+
+    /* Only the two refused pages were left. */
+    g_assert_cmpuint(fake_count(fake, "navigate"), ==, 2);
+    g_clear_object(&browser);
+    fake_free(fake);
 }
 
 /* Two agents on one shared session: the second is refused while the first drives. */
@@ -1251,6 +1291,8 @@ main(int argc, char *argv[])
                     test_open_waits_for_the_new_page);
     g_test_add_func("/browser/which-urls-may-be-opened",
                     test_which_urls_may_be_opened);
+    g_test_add_func("/browser/the-home-page-is-not-judged",
+                    test_the_home_page_is_not_judged);
     g_test_add_func("/browser/tools/hold-to-the-urls",
                     test_tools_hold_to_the_urls);
     g_test_add_func("/browser/tools/a-shared-session-has-one-driver",

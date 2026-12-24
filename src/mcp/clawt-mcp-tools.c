@@ -17410,11 +17410,10 @@ typedef struct {
     gboolean       shared;
     gint           allow_scripts;
 
-    /* What clawt_browser_url_refusal() judges by, read on the tools'
-     * context: the agent's network, and the one page its operator chose. */
+    /* What clawt_browser_page_refusal() judges by, read on the tools'
+     * context: the agent's network. */
     ClawtRuntimeNetwork   network;
     ClawtEgressAllowlist *allow;     /* owned, nullable */
-    gchar                *home;      /* nullable */
 
     /*
      * clawtilla_browser_fill_secret: the entry the reference was spent
@@ -17438,7 +17437,6 @@ browser_job_free(gpointer data)
     g_free(job->room_id);
     g_clear_pointer(&job->vault_entry, clawt_vault_entry_free);
     g_clear_pointer(&job->allow, clawt_egress_allowlist_unref);
-    g_free(job->home);
     g_free(job->secrets_dir);
     g_free(job->tool);
     g_clear_pointer(&job->arguments, json_object_unref);
@@ -17761,59 +17759,14 @@ browser_fill_secret(BrowserJob *job)
     return make_response(job->request_id, text, FALSE);
 }
 
-/*
- * Why this agent may not have @url in its browser, or NULL.  Its
- * browser.home is the operator's own choice of page and is not judged.
- */
-static gchar *
-browser_job_url_refusal(BrowserJob *job, const gchar *url)
-{
-    const gchar *rest = (job->home != NULL && *job->home != '\0' &&
-                         g_str_has_prefix(url, job->home))
-        ? url + strlen(job->home) : NULL;
-
-    /* The browser puts a slash after a bare host. */
-    if (rest != NULL && (*rest == '\0' || g_strcmp0(rest, "/") == 0))
-        return NULL;
-
-    return clawt_browser_url_refusal(url, job->network, job->allow);
-}
-
-/*
- * The refusal for the page the session is on now, or NULL.  An open is
- * judged by the address it was given, but a redirect, a click, the back
- * button or a script can leave the session anywhere, so the page itself
- * is judged round every call that acts on it or reads it.  A page that
- * is refused is left at once: the next call must not find it.
- */
+/* The refusal for the page the session is on now, or NULL. */
 static JsonNode *
 browser_job_page_refusal(BrowserJob *job)
 {
-    g_autofree gchar *uri = NULL;
-    g_autofree gchar *why = NULL;
-    g_autofree gchar *text = NULL;
-    g_autoptr(JsonNode) params = NULL;
-    g_autoptr(JsonNode) left = NULL;
+    g_autofree gchar *why = clawt_browser_page_refusal(
+        job->browser, job->network, job->allow);
 
-    /* Not running: it will start on its home. */
-    if (!clawt_browser_is_running(job->browser))
-        return NULL;
-
-    clawt_browser_refresh_page(job->browser);
-    uri = clawt_browser_dup_uri(job->browser);
-
-    if (uri == NULL || *uri == '\0')
-        return NULL;
-
-    why = browser_job_url_refusal(job, uri);
-    if (why == NULL)
-        return NULL;
-
-    params = browser_params("uri", "about:blank", NULL);
-    left = clawt_browser_call(job->browser, "navigate", params, 30, NULL);
-    text = g_strdup_printf("The page your browser ended up on is not one you "
-                           "may see, so it was closed. %s", why);
-    return make_response(job->request_id, text, TRUE);
+    return why != NULL ? make_response(job->request_id, why, TRUE) : NULL;
 }
 
 /*
@@ -17924,7 +17877,8 @@ browser_job_act(BrowserJob *job)
         if (url == NULL || *url == '\0')
             return make_response(job->request_id, "Give a url to open.", TRUE);
         full = browser_full_url(url);
-        why = browser_job_url_refusal(job, full);
+        why = clawt_browser_open_refusal(browser, full, job->network,
+                                         job->allow);
         if (why != NULL)
             return make_response(job->request_id, why, TRUE);
         result = clawt_browser_navigate(browser, full, 20, &loaded, &error);
@@ -18411,7 +18365,6 @@ browser_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *room
     job->outer = outer;
     job->shared = mode == CLAWT_BROWSER_SHARED;
     job->allow_scripts = clawt_agent_config_get_boolean(config, "browser.allow_scripts");
-    job->home = g_strdup(clawt_agent_config_get_string(config, "browser.home"));
     job->network = (ClawtRuntimeNetwork)clawt_agent_config_get_enum(config, "runtime.network");
     if (job->network == CLAWT_RUNTIME_NETWORK_GATED && tools_config(self) != NULL) {
         g_auto(GStrv) entries = clawt_config_get_string_list(tools_config(self),

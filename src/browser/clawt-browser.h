@@ -404,9 +404,10 @@ gboolean clawt_browser_wait_loaded(ClawtBrowser *self, guint timeout_seconds);
  * outside the agent's sandbox and outside its egress gate, so what those
  * withhold has to be withheld here:
  *
- * - only `http` and `https`, `about:blank` and a self-contained `data:`
- *   page.  Never `file:`: a browser that reads files reads them as the
- *   daemon's user, whatever the agent's box or `deny_paths` say;
+ * - only `http` and `https`, `about:blank`, and `data:` for an agent
+ *   whose network is `open`.  Never `file:`: a browser that reads files
+ *   reads them as the daemon's user, whatever the agent's box or
+ *   `deny_paths` say;
  * - an agent whose network is `gated` reaches what its gate would let it
  *   reach, decided by clawt_egress_decide() on every address the host
  *   resolves to;
@@ -423,6 +424,42 @@ gboolean clawt_browser_wait_loaded(ClawtBrowser *self, guint timeout_seconds);
 gchar *clawt_browser_url_refusal(const gchar          *url,
                                  ClawtRuntimeNetwork   network,
                                  ClawtEgressAllowlist *allow);
+
+/**
+ * clawt_browser_open_refusal:
+ * @self: a #ClawtBrowser
+ * @url: (nullable): an absolute URL an agent wants to open in it
+ * @network: the agent's `runtime.network`
+ * @allow: (nullable): the fleet's `egress.allow`, for a gated agent
+ *
+ * clawt_browser_url_refusal(), except that the session's own home page is
+ * never refused: the operator chose it.  Blocks as that does.
+ *
+ * Returns: (transfer full) (nullable): a sentence for the agent, or %NULL
+ */
+gchar *clawt_browser_open_refusal(ClawtBrowser         *self,
+                                  const gchar          *url,
+                                  ClawtRuntimeNetwork   network,
+                                  ClawtEgressAllowlist *allow);
+
+/**
+ * clawt_browser_page_refusal:
+ * @self: a #ClawtBrowser
+ * @network: the agent's `runtime.network`
+ * @allow: (nullable): the fleet's `egress.allow`, for a gated agent
+ *
+ * Why an agent may not have the page the session is on now, or %NULL when
+ * it may.  An open is judged by the address it was given, but a redirect,
+ * a click, the back button or a script can leave the session anywhere, so
+ * this is asked before and after everything an agent does with a page.
+ * A refused page is left at once (`about:blank`): the next call must not
+ * find it.  Blocks on the page and on a name lookup.
+ *
+ * Returns: (transfer full) (nullable): a sentence for the agent, or %NULL
+ */
+gchar *clawt_browser_page_refusal(ClawtBrowser         *self,
+                                  ClawtRuntimeNetwork   network,
+                                  ClawtEgressAllowlist *allow);
 
 /**
  * clawt_browser_navigate:

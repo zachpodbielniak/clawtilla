@@ -49,7 +49,8 @@ setup(
 		"agents:\n"
 		AGENT("ann", "") AGENT("bob", "") AGENT("cy", "")
 		AGENT("careful", "    policy:\n      rules: [\"message=ask\"]\n")
-		AGENT("mute", "    policy:\n      rules: [\"message=deny\"]\n"),
+		AGENT("mute", "    policy:\n      rules: [\"message=deny\"]\n")
+		AGENT("walled", ""),
 		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
 		fixture->dir);
 	g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
@@ -737,6 +738,145 @@ test_over_a_connection(void)
 	teardown(&fixture);
 }
 
+/* ── browser.open, browser.click, browser.frame ──────────────────── */
+
+typedef struct {
+	const gchar *on;        /* the page the session is on */
+	gint         opened;    /* navigations to somewhere real */
+	gint         acted;     /* clicks and pictures */
+} FakePage;
+
+/* A gsurf whose page is wherever the test says. */
+static JsonNode *
+fake_page(
+	ClawtBrowser *browser,
+	const gchar  *method,
+	JsonNode     *params,
+	GError      **error,
+	gpointer      user_data
+){
+	FakePage *page = user_data;
+	JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+	JsonObject *object = json_object_new();
+
+	(void)browser;
+	(void)error;
+
+	if (g_strcmp0(method, "navigate") == 0 &&
+	    g_strcmp0(json_object_get_string_member(
+	                  json_node_get_object(params), "uri"),
+	              "about:blank") != 0)
+		g_atomic_int_inc(&page->opened);
+	if (g_strcmp0(method, "page.click") == 0 ||
+	    g_strcmp0(method, "page.screenshot") == 0)
+		g_atomic_int_inc(&page->acted);
+
+	if (g_strcmp0(method, "page.uri") == 0 ||
+	    g_strcmp0(method, "page.title") == 0 ||
+	    g_strcmp0(method, "page.eval") == 0) {
+		json_object_unref(object);
+		json_node_unref(node);
+		node = json_node_new(JSON_NODE_VALUE);
+		json_node_set_string(node, g_strcmp0(method, "page.eval") == 0
+		                     ? "complete" : page->on);
+		return node;
+	}
+
+	json_object_set_string_member(object, "png_base64", "iVBORw==");
+	json_object_set_boolean_member(object, "secret_hold", FALSE);
+	json_node_take_object(node, object);
+
+	return node;
+}
+
+/*
+ * The browser is outside an agent's box, so its shell is held to the
+ * addresses its browser tools are: what it opens, and the page a click or
+ * a picture is of.  The operator is held to none of it.
+ */
+static void
+test_browser(void)
+{
+	static const struct {
+		const gchar *actor;
+		const gchar *kind;
+		const gchar *url;      /* for an open */
+		const gchar *on;       /* where the session is, or lands */
+		gboolean     allowed;
+	} rows[] = {
+		{ "walled", "browser.open",  "http://127.0.0.1:3000/",
+		  "http://93.184.216.34/", FALSE },
+		{ "walled", "browser.frame", NULL, "http://127.0.0.1:3000/", FALSE },
+		{ "walled", "browser.click", NULL, "http://127.0.0.1:3000/", FALSE },
+		{ "walled", "browser.frame", NULL, "http://93.184.216.34/",  TRUE },
+		{ "walled", "browser.click", NULL, "http://93.184.216.34/",  TRUE },
+		{ NULL,     "browser.frame", NULL, "http://127.0.0.1:3000/", TRUE },
+		{ NULL,     "browser.click", NULL, "http://127.0.0.1:3000/", TRUE }
+	};
+	Fixture fixture = { 0 };
+	ClawtAgentConfig *config;
+	ClawtClient *client;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *socket = NULL;
+	FakePage page = { NULL, 0, 0 };
+	guint i;
+
+	setup(&fixture);
+	/* Set here: in the file, a build with no GSURF=1 disables the agent. */
+	config = clawt_config_get_agent(fixture.daemon->config, "walled");
+	clawt_agent_config_set_string(config, "browser.mode", "own");
+	clawt_agent_config_set_string(config, "runtime.network", "gated");
+	g_assert_nonnull(fixture.daemon->browsers);
+	clawt_browser_manager_set_transport(fixture.daemon->browsers, fake_page,
+	                                    &page);
+	g_main_context_push_thread_default(fixture.context);
+	socket = g_build_filename(fixture.dir, "d.sock", NULL);
+	client = clawt_client_new(socket);
+	g_assert_true(clawt_client_connect(client, &error));
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		Probe answer = { 0 };
+		JsonNode *payload = clawt_ipc_payload_new("agent", "walled", NULL);
+		JsonObject *object = json_node_get_object(payload);
+
+		if (rows[i].url != NULL)
+			json_object_set_string_member(object, "url", rows[i].url);
+		json_object_set_int_member(object, "x", 1);
+		json_object_set_int_member(object, "y", 1);
+
+		page.on = rows[i].on;
+		page.opened = 0;
+		page.acted = 0;
+
+		if (rows[i].actor != NULL)
+			g_setenv("CLAWTILLA_AGENT_ID", rows[i].actor, TRUE);
+		clawt_client_request_async(client, rows[i].kind, payload, NULL,
+		                           on_answer, &answer);
+		g_unsetenv("CLAWTILLA_AGENT_ID");
+
+		while (!answer.done)
+			g_main_context_iteration(fixture.context, TRUE);
+
+		g_test_message("%s by %s on %s: %s", rows[i].kind,
+		               rows[i].actor != NULL ? rows[i].actor : "operator",
+		               rows[i].on,
+		               answer.error != NULL ? answer.error->message : "done");
+		g_assert_true((answer.error == NULL) == rows[i].allowed);
+		g_assert_cmpint(page.opened, ==, 0);
+		g_assert_cmpint(page.acted, ==, rows[i].allowed ? 1 : 0);
+		if (answer.error != NULL)
+			g_assert_nonnull(strstr(answer.error->message, "egress"));
+
+		g_clear_error(&answer.error);
+		g_clear_pointer(&answer.reply, json_node_unref);
+	}
+
+	clawt_client_disconnect(client);
+	g_clear_object(&client);
+	g_main_context_pop_thread_default(fixture.context);
+	teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -751,6 +891,7 @@ main(
 	g_test_add_func("/cli-actor/decision", test_decision);
 	g_test_add_func("/cli-actor/other-approvals", test_other_approvals);
 	g_test_add_func("/cli-actor/wait-cancel", test_wait_cancel);
+	g_test_add_func("/cli-actor/browser", test_browser);
 
 	g_test_add_func("/cli-actor/over-a-connection", test_over_a_connection);
 
