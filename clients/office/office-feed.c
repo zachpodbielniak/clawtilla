@@ -19,8 +19,15 @@
 #include <string.h>
 
 #define LAYOUT_EVERY_MS (1000)
-/* pictures held at once; a larger fleet refetches the ones that fell off */
-#define PORTRAIT_CACHE_MAX (48)
+/*
+ * Pictures held at once, 64 KiB each.  Everybody in the room is on screen
+ * together, so one is never dropped to make space for another: with a
+ * fleet larger than the cache each list refetched the pictures the last
+ * one had pushed out.  Past this an agent keeps its generated face.
+ */
+#ifndef PORTRAIT_CACHE_MAX
+#define PORTRAIT_CACHE_MAX (512)
+#endif
 /* fetches in flight, so a roster cannot fill the render loop with replies */
 #define PORTRAIT_FETCH_MAX (4)
 
@@ -57,7 +64,6 @@ typedef struct {
     gboolean inflight;
     gboolean queued;
     guint    token;         /* an in-flight reply older than this is dropped */
-    gint64   used;
 } Portrait;
 
 typedef struct {
@@ -427,48 +433,54 @@ portrait_deliver(ClawtOfficeFeed *self, Portrait *portrait)
 }
 
 static void
-portrait_evict(ClawtOfficeFeed *self)
+portrait_drop(ClawtOfficeFeed *self, Portrait *portrait)
 {
-    while (g_hash_table_size(self->portraits) > PORTRAIT_CACHE_MAX) {
-        GHashTableIter iter;
-        gpointer value;
-        Portrait *oldest = NULL;
-
-        g_hash_table_iter_init(&iter, self->portraits);
-        while (g_hash_table_iter_next(&iter, NULL, &value)) {
-            Portrait *portrait = value;
-
-            if (oldest == NULL || portrait->used < oldest->used)
-                oldest = portrait;
-        }
-        if (oldest == NULL)
-            return;
-        /*
-         * Dropped from the host too, or a picture that fell out of the
-         * cache would stay on screen after the bytes were freed.
-         */
-        if (oldest->rgba != NULL && self->funcs.portrait != NULL)
-            self->funcs.portrait(oldest->id, NULL, 0, NULL, self->user_data);
-        oldest->token++;
-        g_hash_table_remove(self->portraits, oldest->id);
-    }
+    /* from the host too, or it stays on screen after the bytes are freed */
+    if (portrait->rgba != NULL && self->funcs.portrait != NULL)
+        self->funcs.portrait(portrait->id, NULL, 0, NULL, self->user_data);
+    portrait->token++;
+    g_hash_table_remove(self->portraits, portrait->id);
 }
 
+/* The pictures of agents @agents no longer lists, which nobody will show. */
+static void
+portrait_forget_gone(ClawtOfficeFeed *self, JsonArray *agents)
+{
+    g_autoptr(GHashTable) listed = g_hash_table_new(g_str_hash, g_str_equal);
+    g_autoptr(GPtrArray) gone = g_ptr_array_new();
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    guint i;
+
+    for (i = 0; i < json_array_get_length(agents); i++) {
+        const gchar *id = json_object_get_string_member_with_default(
+            json_array_get_object_element(agents, i), "id", NULL);
+
+        if (id != NULL)
+            g_hash_table_add(listed, (gpointer)id);
+    }
+
+    g_hash_table_iter_init(&iter, self->portraits);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        if (!g_hash_table_contains(listed, key))
+            g_ptr_array_add(gone, value);
+    for (i = 0; i < gone->len; i++)
+        portrait_drop(self, g_ptr_array_index(gone, i));
+}
+
+/* Returns: (nullable): the record for @id, or NULL when there is no room */
 static Portrait *
 portrait_get(ClawtOfficeFeed *self, const gchar *id)
 {
     Portrait *portrait = g_hash_table_lookup(self->portraits, id);
 
-    if (portrait == NULL) {
-        portrait = g_new0(Portrait, 1);
-        portrait->id = g_strdup(id);
-        portrait->used = g_get_monotonic_time();
-        g_hash_table_insert(self->portraits, portrait->id, portrait);
-        portrait_evict(self);
-        portrait = g_hash_table_lookup(self->portraits, id);
-    }
-    if (portrait != NULL)
-        portrait->used = g_get_monotonic_time();
+    if (portrait != NULL ||
+        g_hash_table_size(self->portraits) >= PORTRAIT_CACHE_MAX)
+        return portrait;
+    portrait = g_new0(Portrait, 1);
+    portrait->id = g_strdup(id);
+    g_hash_table_insert(self->portraits, portrait->id, portrait);
     return portrait;
 }
 
@@ -553,7 +565,6 @@ portrait_decoded(GObject *source, GAsyncResult *result, gpointer user_data)
     portrait->etag = g_strdup(job->etag);
     portrait->rgba = rgba;
     portrait->size = (gint)job->length;
-    portrait->used = g_get_monotonic_time();
     portrait_deliver(self, portrait);
     portrait_pump(self);
 }
@@ -685,7 +696,6 @@ portrait_pump(ClawtOfficeFeed *self)
         if (!portrait->dirty || portrait->inflight)
             continue;
         portrait->inflight = TRUE;
-        portrait->used = g_get_monotonic_time();
         self->portraits_inflight++;
         req = g_new0(PortraitJob, 1);
         req->feed = self;
@@ -706,10 +716,7 @@ portrait_consider(ClawtOfficeFeed *self, const gchar *id, gboolean has_avatar)
     if (!has_avatar) {
         if (portrait == NULL)
             return;
-        portrait->token++;
-        if (portrait->rgba != NULL && self->funcs.portrait != NULL)
-            self->funcs.portrait(id, NULL, 0, NULL, self->user_data);
-        g_hash_table_remove(self->portraits, id);
+        portrait_drop(self, portrait);
         return;
     }
     portrait = portrait_get(self, id);
@@ -790,6 +797,8 @@ on_agents(GObject *source, GAsyncResult *result, gpointer user_data)
 
     agents = reply != NULL && json_object_has_member(reply, "agents")
         ? json_object_get_array_member(reply, "agents") : NULL;
+    if (agents != NULL)
+        portrait_forget_gone(self, agents);
     for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
         JsonObject *agent = json_array_get_object_element(agents, i);
         const gchar *id = json_object_get_string_member_with_default(agent, "id", NULL);

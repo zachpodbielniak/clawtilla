@@ -265,6 +265,7 @@ struct _ClawtOfficeScene {
     GHashTable           *actors;     /* id -> Actor */
     GHashTable           *colors;     /* id -> "#rrggbb" */
     GHashTable           *beams;      /* "a|b" -> LrgBeam */
+    gboolean              beams_3d;   /* the view they were made for */
     GHashTable           *sheets;     /* id -> Sheet */
     GHashTable           *bodies;     /* default body id -> Sheet */
     JsonArray            *body_list;  /* the bodies' layouts, for clawt_office_body_pick() */
@@ -938,6 +939,8 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
         a = actor_for(self, id);
         a->seen = TRUE;
         a->leaving = FALSE;
+        /* back before it had faded out: all of it, not what was left */
+        a->fade = 1.0f;
         replace(&a->name, p != NULL && member(p, "name") != NULL ? member(p, "name") : id);
         replace(&a->kind, p != NULL ? member(p, "kind") : NULL);
         replace(&a->own_color, p != NULL ? member(p, "color") : NULL);
@@ -970,7 +973,6 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
             a->y = g_hash_table_size(self->actors) > 0 && self->clock > 1.0f
                 ? self->entrance_y : a->ty;
             a->placed = TRUE;
-            a->fade = 1.0f;
         }
 
         mark = mark_for(a->activity, a->emote);
@@ -1409,6 +1411,14 @@ guint
 clawt_office_scene_n_participants(ClawtOfficeScene *self)
 {
     return g_hash_table_size(self->actors);
+}
+
+gfloat
+clawt_office_scene_participant_fade(ClawtOfficeScene *self, const gchar *id)
+{
+    Actor *a = g_hash_table_lookup(self->actors, id);
+
+    return a != NULL ? a->fade : 0.0f;
 }
 
 void
@@ -2017,6 +2027,17 @@ sync_beams(ClawtOfficeScene *self, gboolean three_d)
     g_autoptr(GPtrArray) stale = g_ptr_array_new_with_free_func(g_free);
     gpointer key;
     guint i;
+
+    /*
+     * A call outlives a change of view, and the two draw in different
+     * units: a beam made for one is a hair or a wall in the other.  Made
+     * again rather than restyled each frame, since setting a dash starts
+     * its flow over.
+     */
+    if (self->beams_3d != three_d) {
+        g_hash_table_remove_all(self->beams);
+        self->beams_3d = three_d;
+    }
 
     g_hash_table_iter_init(&iter, self->actors);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
