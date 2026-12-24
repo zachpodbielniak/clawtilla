@@ -77,6 +77,10 @@ gboolean clawt_ensure_dir(const gchar  *path,
  * and each rename puts one whole file in place.  It is not fsync()ed, the
  * same as the g_file_set_contents() temporary it replaced.
  *
+ * The backup is a copy of the file, made first, so @path always names a
+ * whole file: the old one until the new one replaces it.  A @path that is
+ * a link is replaced by a file, and the link itself becomes the backup.
+ *
  * Returns: %TRUE on success
  */
 gboolean clawt_write_file_atomic(const gchar  *path,
@@ -85,6 +89,38 @@ gboolean clawt_write_file_atomic(const gchar  *path,
                                  gint          mode,
                                  gboolean      keep_backup,
                                  GError      **error);
+
+/**
+ * clawt_check_line:
+ * @what: what @text is, for the message ("the room's name")
+ * @text: (nullable): the text
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether @text is one line of ordinary text: valid UTF-8 with no control
+ * character, line break or Unicode line separator.  For a name, a title or
+ * a label, which is stored in YAML and drawn on one line everywhere.
+ *
+ * Returns: %TRUE when it is, or is %NULL
+ */
+gboolean clawt_check_line(const gchar  *what,
+                          const gchar  *text,
+                          GError      **error);
+
+/**
+ * clawt_check_prose:
+ * @what: what @text is, for the message
+ * @text: (nullable): the text
+ * @error: (out) (optional): return location for a #GError
+ *
+ * As clawt_check_line(), for text that may run over several lines: tabs
+ * and line breaks (`\n`, `\r\n`) are allowed, and nothing else that
+ * clawt_check_line() refuses.
+ *
+ * Returns: %TRUE when it is, or is %NULL
+ */
+gboolean clawt_check_prose(const gchar  *what,
+                           const gchar  *text,
+                           GError      **error);
 
 /**
  * clawt_create_file_exclusive:

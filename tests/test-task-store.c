@@ -6628,6 +6628,8 @@ test_fleet_pack_round_trip(void)
 		"    runtime:\n      autostart: true\n"
 		"    integrations:\n      matrix:\n        enabled: false\n"
 		"        access_token: {env: SCOUT_TOKEN}\n"
+		"    env:\n      GITHUB_TOKEN: fake-forge-value\n"
+		"      Db-Password: fake-db-value\n      MODE: quick\n"
 		"  - id: risky\n"
 		"    model:\n      provider: claude-code\n"
 		"    runtime:\n      autostart: false\n"
@@ -6681,6 +6683,10 @@ test_fleet_pack_round_trip(void)
 
 		g_assert_true(g_file_get_contents(path, &manifest, NULL, NULL));
 		g_assert_null(strstr(manifest, "SCOUT_TOKEN"));
+		/* nor a literal one, in whatever case its name is */
+		g_assert_null(strstr(manifest, "fake-forge-value"));
+		g_assert_null(strstr(manifest, "fake-db-value"));
+		g_assert_nonnull(strstr(manifest, "MODE: quick"));
 		g_assert_null(strstr(manifest, "state_dir"));
 		g_assert_nonnull(strstr(manifest, "clawtilla-fleet"));
 		g_assert_true(g_file_test(soul, G_FILE_TEST_IS_REGULAR));

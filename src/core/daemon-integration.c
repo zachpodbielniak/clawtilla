@@ -294,6 +294,9 @@ clawt_daemon_handle_integration(
         const gchar *type_id = clawt_ipc_payload_string(payload, "type");
         ClawtIntegrationConfig *instance;
 
+        if (!clawt_daemon_text_ok(payload, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         instance = clawt_config_add_integration(self->config, name, type_id,
                                                 &error);
 
@@ -390,6 +393,9 @@ clawt_daemon_handle_integration(
         if (instance == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "there is no integration called that");
+
+        if (!clawt_daemon_text_ok(payload, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         broken_before = matrix_glib_embedded_agents(self->config, instance);
 

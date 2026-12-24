@@ -97,7 +97,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 | `daily_fleet_budget_micros` / `daily_agent_budget_micros` | 0 / 0 | spend since local midnight | midnight or raised cap | new deliveries wait; see [spending-and-usage.md](spending-and-usage.md) |
 
 - Answers are never counted and never refused by tree or pair budgets. Settle notices and daemon notices pass unmeasured. A stopped agent's tasks handed back in the delegator's name are not counted against the delegator (tree, rate, cycle, pair); stall, hops and task budget still apply.
-- Every refusal publishes `message.refused`. Check order: hops, budget, tree, rate, cycle; nothing counted for a refused message.
+- Every refusal publishes `message.refused`, a full mailbox's too (asked first). Check order: hops, budget, tree, rate, cycle; nothing counted for a refused message.
 - `max_hops` refusal in a room says it is a room (long talk reaches it on its own); raise `rooms.max_hops` for that room rather than the fleet value.
 - Change a fleet limit: edit `clawtilla.yaml` (`clawtilla config edit`, or by hand then `clawtilla config reload`); a reload reaches the loop guard. `orchestration.set` (IPC, clients' Orchestration page) sets `tree_message_budget` and `ack_check_model` live.
 

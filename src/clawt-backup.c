@@ -135,10 +135,21 @@ read_file(gint parent, const gchar *name, gsize limit, GError **error)
 	return g_bytes_new_take(data, offset);
 }
 
+/*
+ * agents/<id> itself: where `agent import --link` puts a link to the
+ * directory the agent was imported from.  The one link clawtilla makes.
+ */
+static gboolean
+imported_agent_link(const gchar *path)
+{
+	return g_str_has_prefix(path, "agents/") &&
+		strchr(path + strlen("agents/"), '/') == NULL;
+}
+
 /* Descriptor-relative traversal prevents symlinks from escaping the state tree. */
 static gboolean
 collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
-	gsize *total, guint *entries, guint depth, GError **error)
+	gsize *total, guint *entries, guint depth, GPtrArray *links, GError **error)
 {
 	g_autofree gchar *proc = g_strdup_printf("/proc/self/fd/%d", fd);
 	g_autoptr(GDir) dir = NULL;
@@ -168,13 +179,23 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 			return fail(error, "Backup filenames must be safe UTF-8 relative paths without control characters");
 		if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
 			return fail(error, g_strerror(errno));
-		if (S_ISLNK(st.st_mode))
-			return fail(error, "Backup refuses symlinks; move them outside the state tree");
+		if (S_ISLNK(st.st_mode)) {
+			g_autofree gchar *message = NULL;
+
+			/* The agent's files are the operator's own, elsewhere: named, not followed. */
+			if (imported_agent_link(path)) {
+				g_ptr_array_add(links, g_strdup(path));
+				continue;
+			}
+			message = g_strdup_printf("Backup refuses symlinks, and %s is one; "
+				"move it outside the state tree", path);
+			return fail(error, message);
+		}
 		if (S_ISDIR(st.st_mode)) {
 			child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (child < 0)
 				return fail(error, g_strerror(errno));
-			if (!collect(child, path, builder, total, entries, depth + 1, error)) {
+			if (!collect(child, path, builder, total, entries, depth + 1, links, error)) {
 				close(child);
 				return FALSE;
 			}
@@ -199,6 +220,14 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 gboolean
 clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error)
 {
+	return clawt_backup_create_full(state_dir, archive, NULL, error);
+}
+
+gboolean
+clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
+	gchar ***out_links, GError **error)
+{
+	g_autoptr(GPtrArray) links = g_ptr_array_new_with_free_func(g_free);
 	gint fd, lock_fd;
 	struct stat lock_stat;
 	GVariantBuilder builder;
@@ -225,7 +254,7 @@ clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error
 		return fail(error, "Cannot lock state directory; stop the daemon before backup");
 	}
 	g_variant_builder_init(&builder, G_VARIANT_TYPE("a(ssay)"));
-	ok = collect(fd, "", &builder, &total, &entries, 0, error);
+	ok = collect(fd, "", &builder, &total, &entries, 0, links, error);
 	if (ok)
 		payload = g_variant_ref_sink(g_variant_builder_end(&builder));
 	else
@@ -253,6 +282,10 @@ clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error
 	close(lock_fd);
 	if (!ok)
 		return fail(error, io_error->message);
+	if (out_links != NULL) {
+		g_ptr_array_add(links, NULL);
+		*out_links = (gchar **)g_ptr_array_free(g_steal_pointer(&links), FALSE);
+	}
 	return ok;
 }
 

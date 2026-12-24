@@ -424,11 +424,14 @@ The clients render all of it as plain text, never markup.
 
 ** Not libreclaw's ~skills:~
 
-libreclaw has a ~skills.dir~ of its own, rendered into every agent's
-~config.yaml~ as ~<workspace>/skills~.  It is a different mechanism: a
-flat directory of ~.md~ or ~.org~ files, read by libreclaw itself.
+libreclaw has a ~skills:~ block of its own.  It is a different mechanism:
+a flat directory of ~.md~ or ~.org~ files, read by libreclaw itself.
 clawtilla's library is the agentskills layout, read by the agent's
-*CLI*, and the two do not interact.
+*CLI*, and the two do not interact.  clawtilla leaves the block out of
+every agent's ~config.yaml~ and refuses one in the ~libreclaw:~
+passthrough.  Until VENTURE #1002 it rendered ~skills.dir~ as
+~<workspace>/skills~, a key libreclaw does not read, so a skill put there
+never loaded and the file said it would.
 
 ** Bundled skills
 

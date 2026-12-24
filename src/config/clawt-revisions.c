@@ -9,6 +9,7 @@
 
 #include <sqlite3.h>
 #include <yaml.h>
+#include <yaml-glib.h>
 #include <string.h>
 
 #include "clawtilla.h"
@@ -235,8 +236,12 @@ redact_value(
 		return FALSE;
 
 	/* A reference: a file in the secrets directory, a path, a variable. */
-	if (g_str_has_suffix(key, "_file"))
-		return FALSE;
+	{
+		g_autofree gchar *folded = g_ascii_strdown(key, -1);
+
+		if (g_str_has_suffix(folded, "_file"))
+			return FALSE;
+	}
 	{
 		const ClawtSchemaEntry *entry = clawt_config_schema_lookup(path);
 
@@ -349,6 +354,18 @@ redact_config_text(
 						event.start_mark.index, ascii);
 					span.end = redact_offset(text, length,
 						event.end_mark.index, ascii);
+					/*
+					 * A block scalar ends after its last line
+					 * break, and that break is what separates it
+					 * from the next key: it is kept, or the version
+					 * reads `"[REDACTED]"    model:` and no longer
+					 * loads.  Blank lines below the block stay as well.
+					 */
+					while (span.end > span.start &&
+					       (text[span.end - 1] == '\n' ||
+					        text[span.end - 1] == '\r' ||
+					        text[span.end - 1] == ' '))
+						span.end--;
 					if (span.end > span.start)
 						g_array_append_val(spans, span);
 				}
@@ -422,6 +439,254 @@ revision_text(
 	kept = redact_config_text(text);
 
 	return kept != NULL ? kept : clawt_redact_secrets(text);
+}
+
+/* ── Putting a redacted version back ─────────────────────────────── */
+
+/* What stands where a value was: ours, or the line rule's inside a text. */
+static gboolean
+is_redacted(
+	YamlNode *node
+){
+	const gchar *text;
+
+	if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_SCALAR)
+		return FALSE;
+
+	text = yaml_node_get_string(node);
+	return text != NULL && strstr(text, "[REDACTED") != NULL;
+}
+
+/* The `id`, else the `name`, a list entry goes by; NULL for neither. */
+static const gchar *
+entry_label(
+	YamlNode *node
+){
+	YamlMapping *mapping;
+	YamlNode *label;
+
+	if (node == NULL || yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+		return NULL;
+
+	mapping = yaml_node_get_mapping(node);
+	label = yaml_mapping_get_member(mapping, "id");
+	if (label == NULL)
+		label = yaml_mapping_get_member(mapping, "name");
+	if (label == NULL || yaml_node_get_node_type(label) != YAML_NODE_SCALAR)
+		return NULL;
+
+	return yaml_node_get_string(label);
+}
+
+/*
+ * The element of @current that @element, the @index-th of a list of
+ * @length, was: by its label, or by its place when it has none and the
+ * list has not changed length.
+ */
+static YamlNode *
+matching_element(
+	YamlNode *current,
+	YamlNode *element,
+	guint     index,
+	guint     length
+){
+	const gchar *label = entry_label(element);
+	YamlSequence *list;
+	guint i;
+
+	if (current == NULL ||
+	    yaml_node_get_node_type(current) != YAML_NODE_SEQUENCE)
+		return NULL;
+
+	list = yaml_node_get_sequence(current);
+
+	if (label == NULL)
+		return yaml_sequence_get_length(list) == length
+			? yaml_sequence_get_element(list, index) : NULL;
+
+	for (i = 0; i < yaml_sequence_get_length(list); i++) {
+		YamlNode *other = yaml_sequence_get_element(list, i);
+
+		if (g_strcmp0(entry_label(other), label) == 0)
+			return other;
+	}
+
+	return NULL;
+}
+
+/* Gives @node the comments of @from. */
+static void
+copy_comments(
+	YamlNode *node,
+	YamlNode *from
+){
+	yaml_node_set_leading_comments(node,
+		yaml_node_get_leading_comments(from));
+	yaml_node_set_trailing_comment(node,
+		yaml_node_get_trailing_comment(from));
+	yaml_node_set_foot_comments(node, yaml_node_get_foot_comments(from),
+		yaml_node_get_foot_blank_before(from));
+}
+
+/* Gives the scalar @node the value of the scalar @from, comments kept. */
+static void
+take_scalar(
+	YamlNode *node,
+	YamlNode *from
+){
+	/* setting a value drops the comments with the old one */
+	g_autoptr(YamlNode) was = yaml_node_copy(node);
+
+	yaml_node_set_string(node, yaml_node_get_string(from));
+	yaml_node_set_scalar_style(node, yaml_node_get_scalar_style(from));
+	copy_comments(node, was);
+}
+
+/*
+ * Fills @node, which is not itself redacted, from @current (NULL when the
+ * configuration has nothing there), adding to @missing each key @current
+ * cannot fill.  Returns how many were redacted.
+ */
+static guint
+fill_node(
+	YamlNode    *node,
+	YamlNode    *current,
+	const gchar *path,
+	GPtrArray   *missing
+){
+	guint found = 0;
+
+	if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+		YamlMapping *mapping = yaml_node_get_mapping(node);
+		YamlMapping *now = (current != NULL &&
+			yaml_node_get_node_type(current) == YAML_NODE_MAPPING)
+			? yaml_node_get_mapping(current) : NULL;
+		/* the names are the mapping's own, and a set keeps them */
+		g_autoptr(GList) keys = yaml_mapping_get_members(mapping);
+		GList *l;
+
+		for (l = keys; l != NULL; l = l->next) {
+			const gchar *key = l->data;
+			YamlNode *member = yaml_mapping_get_member(mapping, key);
+			YamlNode *value = now != NULL
+				? yaml_mapping_get_member(now, key) : NULL;
+			g_autofree gchar *child = *path != '\0'
+				? g_strconcat(path, ".", key, NULL) : g_strdup(key);
+
+			if (!is_redacted(member)) {
+				found += fill_node(member, value, child, missing);
+				continue;
+			}
+
+			found++;
+			if (value == NULL ||
+			    yaml_node_get_node_type(value) == YAML_NODE_NULL) {
+				g_ptr_array_add(missing, g_steal_pointer(&child));
+			} else if (yaml_node_get_node_type(value) == YAML_NODE_SCALAR) {
+				take_scalar(member, value);
+			} else {
+				/* a literal then, a reference ({env: X}) now */
+				g_autoptr(YamlNode) copy = yaml_node_copy(value);
+
+				copy_comments(copy, member);
+				yaml_mapping_set_member(mapping, key, copy);
+			}
+		}
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(node);
+		guint length = yaml_sequence_get_length(list);
+		guint i;
+
+		for (i = 0; i < length; i++) {
+			YamlNode *element = yaml_sequence_get_element(list, i);
+			YamlNode *value = matching_element(current, element, i, length);
+			const gchar *label = entry_label(element);
+			g_autofree gchar *child = label != NULL
+				? g_strdup_printf("%s[%s]", path, label)
+				: g_strdup_printf("%s[%u]", path, i);
+
+			if (!is_redacted(element)) {
+				found += fill_node(element, value, child, missing);
+				continue;
+			}
+
+			found++;
+			if (value != NULL &&
+			    yaml_node_get_node_type(value) == YAML_NODE_SCALAR)
+				take_scalar(element, value);
+			else
+				g_ptr_array_add(missing, g_steal_pointer(&child));
+		}
+	}
+
+	return found;
+}
+
+/* @text as a tree of its own, comments and all. */
+static YamlNode *
+config_tree(
+	const gchar  *text,
+	GError      **error
+){
+	g_autoptr(YamlParser) parser = yaml_parser_new();
+	YamlNode *root;
+
+	yaml_parser_set_capture_comments(parser, TRUE);
+	if (!yaml_parser_load_from_data(parser, text, -1, error))
+		return NULL;
+
+	root = yaml_parser_get_root(parser);
+	return root != NULL ? yaml_node_copy(root) : yaml_node_new_null();
+}
+
+gchar *
+clawt_revisions_fill_redacted(
+	const gchar  *kept,
+	const gchar  *current,
+	GError      **error
+){
+	g_autoptr(YamlNode) root = NULL;
+	g_autoptr(YamlNode) now = NULL;
+	g_autoptr(YamlGenerator) generator = NULL;
+	g_autoptr(GPtrArray) missing = g_ptr_array_new_with_free_func(g_free);
+
+	g_return_val_if_fail(kept != NULL, NULL);
+	g_return_val_if_fail(current != NULL, NULL);
+
+	/* Nothing was taken out: put back byte for byte. */
+	if (strstr(kept, "[REDACTED") == NULL)
+		return g_strdup(kept);
+
+	root = config_tree(kept, error);
+	if (root == NULL)
+		return NULL;
+	now = config_tree(current, error);
+	if (now == NULL)
+		return NULL;
+
+	/* The word in a comment or a key is not a value. */
+	if (fill_node(root, now, "", missing) == 0)
+		return g_strdup(kept);
+
+	if (missing->len > 0) {
+		g_autofree gchar *names = NULL;
+
+		g_ptr_array_add(missing, NULL);
+		names = g_strjoinv(", ", (gchar **)missing->pdata);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "this version does not hold the value of %s: a secret "
+		            "is left out of the history, and the configuration now "
+		            "has none there to keep. Nothing was restored. Set it "
+		            "in the configuration first and restore again, or copy "
+		            "what you need out of the version by hand.", names);
+		return NULL;
+	}
+
+	generator = yaml_generator_new();
+	yaml_generator_set_emit_comments(generator, TRUE);
+	yaml_generator_set_root(generator, root);
+
+	return yaml_generator_to_data(generator, NULL, error);
 }
 
 /* The newest revision of a subject: its id and text, or 0. */

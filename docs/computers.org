@@ -773,6 +773,11 @@ shared with a button to stop sharing it.
 Changes apply when the computer next starts: a bind mount is part of a
 container's creation, not something added to a running one.
 
+An agent with ~computer.use~ set runs on a machine of ~computers:~, and
+that machine's folders are the ones it has.  ~agent mount add~ and ~rm~
+refuse such an agent, naming the machine; they used to save a folder
+nothing read (VENTURE #1002).
+
 *Relabelling defaults to shared* (~:z~).  On Fedora and friends an
 unlabelled bind mount is visible inside the container with every access
 denied -- which reads like a permissions bug rather than a labelling

@@ -54,6 +54,28 @@ clawt_daemon_handle_mount(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
+        /*
+         * An agent on a shared computer has that machine's folders, read
+         * from computers:.  One written on the agent was saved and
+         * reported as added, and no computer ever saw it.
+         */
+        {
+            const gchar *use = clawt_agent_config_get_string(agent_config,
+                                                             "computer.use");
+
+            if (use != NULL && *use != '\0') {
+                g_autofree gchar *message = g_strdup_printf(
+                    "'%s' uses the shared computer '%s', so its shared "
+                    "folders are that machine's; change them under "
+                    "computers: (id %s), or clear computer.use first",
+                    agent_id, use, use);
+
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
+            }
+        }
+
         if (g_strcmp0(kind, "agent.mount.remove") == 0) {
             if (!clawt_agent_config_remove_mount(agent_config, target))
                 return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,

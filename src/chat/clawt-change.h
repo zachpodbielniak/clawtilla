@@ -195,7 +195,8 @@ clawt_change_kind_from_nick(
  * @key: the last segment of @path
  *
  * Whether a key holds a credential: by its schema type, or -- for keys
- * the schema types as plain strings -- by its name.  One rule, shared by
+ * the schema types as plain strings -- by its name, in any case and with
+ * `-` for `_` (`DB_PASSWORD`, `x-api-key`).  One rule, shared by
  * the fleet pack's export and the change notes, so the two cannot
  * disagree about what is a secret.
  *

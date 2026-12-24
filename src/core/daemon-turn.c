@@ -1072,6 +1072,7 @@ release_room_steers(ClawtDaemon *self, const gchar *agent_id,
 {
     ClawtAgent *agent;
     g_autofree gchar *steered = NULL;
+    g_autoptr(ClawtMessage) typed = NULL;
     g_autoptr(GError) error = NULL;
 
     if (self->steers == NULL || self->agents == NULL)
@@ -1098,8 +1099,8 @@ release_room_steers(ClawtDaemon *self, const gchar *agent_id,
     if (self->router == NULL)
         return;
 
-    if (clawt_mailbox_router_send_to(self->router, "user", agent_id,
-                                     steered, NULL, 0, &error) < 0)
+    typed = clawt_message_new(agent_id, "user", steered);
+    if (clawt_daemon_send_or_record(self, typed, &error) < 0)
         g_warning("steer: could not deliver to %s: %s", agent_id,
                   error != NULL ? error->message : "unknown");
 }
@@ -1309,6 +1310,7 @@ clawt_daemon_turn_settle(ClawtDaemon *self, const gchar *agent_id)
      * holding something; each becomes one follow-up turn.
      */
     for (;;) {
+        g_autoptr(ClawtMessage) typed = NULL;
         g_autoptr(GError) error = NULL;
 
         g_clear_pointer(&thread_id, g_free);
@@ -1329,8 +1331,8 @@ clawt_daemon_turn_settle(ClawtDaemon *self, const gchar *agent_id)
         if (self->router == NULL)
             break;
 
-        if (clawt_mailbox_router_send_to(self->router, "user", agent_id,
-                                         steered, NULL, 0, &error) < 0)
+        typed = clawt_message_new(agent_id, "user", steered);
+        if (clawt_daemon_send_or_record(self, typed, &error) < 0)
             g_warning("steer: could not deliver to %s: %s", agent_id,
                       error != NULL ? error->message : "unknown");
     }

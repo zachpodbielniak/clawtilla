@@ -264,6 +264,9 @@ clawt_daemon_handle_team(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "a team needs an id");
 
+        if (!clawt_daemon_text_ok(payload, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         if (!clawt_config_add_team(self->config, team_id, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
@@ -321,6 +324,9 @@ clawt_daemon_handle_team(
         if (team_id == NULL || key == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "team and key are both required");
+
+        if (!clawt_daemon_text_ok(payload, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         if (!clawt_broker_check_setting(self->config, NULL, team_id, key,
                                         value, &error))
@@ -644,7 +650,8 @@ team_saved:
 
     /* ── accounts ── */
     if (g_strcmp0(kind, "account.add") == 0) {
-        if (!clawt_config_add_account(self->config,
+        if (!clawt_daemon_text_ok(payload, &error) ||
+            !clawt_config_add_account(self->config,
                                       clawt_ipc_payload_string(payload, "id"),
                                       clawt_ipc_payload_string(payload, "provider"),
                                       clawt_ipc_payload_string(payload, "config_dir"),

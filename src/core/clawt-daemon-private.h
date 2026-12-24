@@ -3919,6 +3919,33 @@ JsonNode *clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
                                     JsonObject *payload);
 
 /*
+ * Whether every string in @payload is text the configuration can hold and
+ * a person can read, asked where it arrives and before any of it is used:
+ * clawt_check_line() for a member called `name`, `title` or `label` (or a
+ * `value` whose `key` ends in one), clawt_check_prose() for the rest,
+ * through nested objects and lists.  Every request, and every agent's
+ * tool, that writes free text into the configuration asks it.
+ */
+gboolean clawt_daemon_text_ok(JsonObject *payload, GError **error);
+
+/*
+ * clawt_daemon_text_ok() for one value: @key as in the configuration.
+ */
+gboolean clawt_daemon_value_ok(const gchar *key, const gchar *value,
+                               GError **error);
+
+/*
+ * Sends @message for a sender with nobody left to be told of a refusal: a
+ * turn's closing text, words typed at a busy agent, a post from another
+ * fleet.  As clawt_mailbox_router_send(), except that a message refused
+ * because the mailbox is full is put on the room's record, marked as not
+ * delivered, so what was written is not lost.  Still -1 with @error set:
+ * it woke nobody.
+ */
+gint clawt_daemon_send_or_record(ClawtDaemon *self, ClawtMessage *message,
+                                 GError **error);
+
+/*
  * Whether @member may be put in a room: a valid id naming an agent this
  * fleet has (daemon-room.c, VENTURE #451).  The one check room.create,
  * room.add and an agent's clawtilla_create_room all make.

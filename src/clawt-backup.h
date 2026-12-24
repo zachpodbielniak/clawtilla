@@ -18,6 +18,24 @@ G_BEGIN_DECLS
  */
 gboolean clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error);
 /**
+ * clawt_backup_create_full:
+ * @state_dir: fleet state directory
+ * @archive: archive filename to create
+ * @out_links: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   the agents left out because `agent import --link` made them a link to a
+ *   directory elsewhere, as paths under @state_dir; empty when none were
+ * @error: (out) (optional): return location for an error
+ *
+ * clawt_backup_create(), saying what is not in the archive.  A linked
+ * agent's files are where it was imported from and are not followed; any
+ * other link refuses the backup.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
+	gchar ***out_links, GError **error);
+
+/**
  * clawt_backup_restore:
  * @archive: archive filename
  * @destination: (nullable): new directory, or NULL for verification only

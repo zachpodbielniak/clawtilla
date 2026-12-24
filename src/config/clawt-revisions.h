@@ -111,6 +111,28 @@ gchar *clawt_revisions_get(ClawtRevisions  *self,
                            gchar          **out_subject);
 
 /**
+ * clawt_revisions_fill_redacted:
+ * @kept: a config version, as clawt_revisions_get() gives it
+ * @current: the configuration in force
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A version holds `[REDACTED]` where a secret value was, so putting it
+ * back as it stands would write that word over the real value.  Each such
+ * place is given the value @current has there -- found by the same keys,
+ * and in a list by the entry's `id` or `name` -- and the rest of @kept is
+ * left as it was.
+ *
+ * Fails, naming the keys, when @current has no value for one of them: the
+ * value is not in the history, so nothing here can supply it.
+ *
+ * Returns: (transfer full) (nullable): the text to restore, or %NULL
+ *   with @error set
+ */
+gchar *clawt_revisions_fill_redacted(const gchar  *kept,
+                                     const gchar  *current,
+                                     GError      **error);
+
+/**
  * clawt_revisions_prune:
  * @self: a #ClawtRevisions
  * @keep: how many revisions to keep per subject, newest first

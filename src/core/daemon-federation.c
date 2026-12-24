@@ -7318,7 +7318,7 @@ receive_room(
                 clawt_message_set_depth(message, depth + 1);
                 g_hash_table_replace(self->fed_room_depth, g_strdup(mirror),
                                      GINT_TO_POINTER(depth + 1));
-                if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+                if (clawt_daemon_send_or_record(self, message, &error) < 0)
                     g_warning("federation: a post in %s was not delivered: %s", mirror,
                               error->message);
             } else if (!clawt_mailbox_router_record(self->router, message, &error)) {
@@ -7374,7 +7374,7 @@ receive_room(
                     clawt_message_set_depth(message, depth + 1);
                     g_hash_table_replace(self->fed_room_depth, g_strdup(room),
                                          GINT_TO_POINTER(depth + 1));
-                    clawt_mailbox_router_send(self->router, message, NULL);
+                    clawt_daemon_send_or_record(self, message, NULL);
                 }
             }
         } else {

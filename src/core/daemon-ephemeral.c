@@ -598,6 +598,8 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
                             "this helper is for");
         return NULL;
     }
+    if (!clawt_daemon_text_ok(args, error))
+        return NULL;
 
     /* the limits, each naming what is holding the room */
     per_parent = clawt_config_get_int(self->config,

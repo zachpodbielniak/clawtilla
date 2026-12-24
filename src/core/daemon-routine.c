@@ -211,6 +211,9 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
         return FALSE;
     }
 
+    if (!clawt_daemon_text_ok(payload, error))
+        return FALSE;
+
     /*
      * The agent it runs on is one this fleet has, asked before anything
      * is written.  An unknown one was saved, listed with a next run, and

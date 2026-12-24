@@ -147,5 +147,6 @@ See [skills-and-teach.md](skills-and-teach.md), [plugins.md](plugins.md), [offic
 | `clawtilla backup verify ARCHIVE` / `preview ARCHIVE` | check it; list what is in it |
 | `clawtilla backup restore ARCHIVE NEW_DIRECTORY` | restore into a new directory (never over the old) |
 
-Limits: 256 MiB archive, 64 MiB per file, symlinks refused. See
+Limits: 256 MiB archive, 64 MiB per file, symlinks refused (an agent
+imported with `--link` is left out and named instead). See
 [operating.md](operating.md).

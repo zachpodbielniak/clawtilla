@@ -38,6 +38,19 @@
 G_BEGIN_DECLS
 
 /*
+ * clawt_mailbox_check_room:
+ * @self: a #ClawtMailbox
+ * @error: (out) (optional): the refusal a post would get
+ *
+ * Whether a post would be taken now, without making one or dropping
+ * anything for it.  What the router asks before it records a message.
+ *
+ * Returns: %TRUE when it would
+ */
+gboolean clawt_mailbox_check_room(ClawtMailbox  *self,
+                                  GError       **error);
+
+/*
  * clawt_mailbox_new_on_context:
  * @agent_id: the agent this belongs to
  * @db_path: where to keep the queue

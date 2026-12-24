@@ -1462,6 +1462,68 @@ test_a_slow_make_is_waited_for_a_bounded_time(void)
 }
 
 /*
+ * A release of a directory the daemon had not seen this run -- a session
+ * ended before anything was said in it since the start -- and a delivery
+ * into that room while it is under way.  The delivery waits for its bound
+ * and then goes; the record the release made had no daemon in it, and
+ * settling the wait went through a NULL.
+ */
+static void
+test_a_delivery_during_an_unseen_release(void)
+{
+	Fixture fixture = { 0 };
+	Agent agent = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *real = NULL;
+	g_autofree gchar *bin = NULL;
+	g_autofree gchar *slow = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *new_path = NULL;
+	g_autoptr(JsonObject) first = NULL;
+
+	if (!fake_present() || !git_present())
+		return;
+
+	fixture_setup(&fixture);
+	clawt_daemon_session_dirs_set_timing(fixture.daemon, 200, 0);
+	agent_connect(&fixture, &agent);
+	room = new_session(&fixture);
+	path = room_dir(&fixture, room);
+	sh(path, GIT " init -q tree && cd tree && echo a > a && "
+	         GIT " add a && " GIT " commit -qm a");
+
+	/* A git that takes a second per call keeps the release under way. */
+	real = g_find_program_in_path("git");
+	bin = g_build_filename(fixture.dir, "slowbin", NULL);
+	g_assert_cmpint(g_mkdir(bin, 0700), ==, 0);
+	slow = g_build_filename(bin, "git", NULL);
+	script = g_strdup_printf("#!/bin/sh\nsleep 1\nexec %s \"$@\"\n", real);
+	g_assert_true(g_file_set_contents(slow, script, -1, NULL));
+	g_assert_cmpint(g_chmod(slow, 0700), ==, 0);
+	old_path = g_strdup(g_getenv("PATH"));
+	new_path = g_strdup_printf("%s:%s", bin, old_path);
+	g_setenv("PATH", new_path, TRUE);
+
+	clawt_daemon_session_dir_release(fixture.daemon, "chief", room);
+	g_assert_cmpuint(clawt_daemon_session_dirs_busy(fixture.daemon), ==, 1);
+
+	say_to_chief(&fixture, room, "go");
+	first = agent_expect_in(&fixture, &agent, room, 10000);
+	g_assert_nonnull(first);
+
+	pump_until_idle(&fixture, 30000);
+	g_setenv("PATH", old_path, TRUE);
+
+	/* An unpushed commit: kept, whatever was said meanwhile. */
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+
+	agent_close(&agent);
+	fixture_teardown(&fixture);
+}
+
+/*
  * The operator's task.create is the first message in the direct room
  * and the first turn of a new task.  The room directory and the task
  * scope are both still being made, both are asked in one pass, and the
@@ -1585,6 +1647,8 @@ main(int argc, char **argv)
 		test_a_failed_make_never_holds);
 	g_test_add_func("/session-dir/daemon/wait-is-bounded",
 		test_a_slow_make_is_waited_for_a_bounded_time);
+	g_test_add_func("/session-dir/daemon/delivery-during-an-unseen-release",
+		test_a_delivery_during_an_unseen_release);
 	g_test_add_func("/session-dir/daemon/scope-and-dir-once",
 		test_scope_and_dir_deliver_once);
 
