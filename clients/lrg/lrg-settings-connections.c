@@ -332,13 +332,38 @@ on_switch_clicked(LrgButton *button, gpointer user_data)
     probe(app, connection, PROBE_SWITCH);
 }
 
+/*
+ * The list as the file has it now, before it is changed and written back
+ * whole.  The page keeps the one it read when it was opened, and that was
+ * empty if the file had an error in it: correcting the file and trying
+ * again, which is what the refusal says to do, wrote the empty one over it.
+ */
+static gboolean
+connections_as_saved(ClawtLrgApp *app)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_connection_list_check(NULL, &error)) {
+        clawt_lrg_toast(app, error->message);
+        return FALSE;
+    }
+
+    reload_connections(app);
+    rebuild_list(app);
+    return TRUE;
+}
+
 static void
 on_remove_clicked(LrgButton *button, gpointer user_data)
 {
     ClawtLrgApp *app = user_data;
-    const gchar *name = g_object_get_data(G_OBJECT(button),
-                                          "clawt-connection-name");
+    /* ours: the button goes when the list is drawn again */
+    g_autofree gchar *name = g_strdup(g_object_get_data(
+        G_OBJECT(button), "clawt-connection-name"));
     guint i;
+
+    if (!connections_as_saved(app))
+        return;
 
     for (i = 0; name != NULL && i < links.connections->len; i++) {
         ClawtConnection *connection =
@@ -517,6 +542,9 @@ on_save_clicked(LrgButton *button, gpointer user_data)
     g_autoptr(GError) error = NULL;
     ClawtConnection *connection;
 
+    if (!connections_as_saved(app))
+        return;
+
     connection = clawt_lrg_settings_connection_from_form(
         links.connections, clawt_lrg_entry_text(links.name),
         clawt_lrg_entry_text(links.host), clawt_lrg_entry_text(links.port),
@@ -641,6 +669,9 @@ on_paired(GObject *source, GAsyncResult *result, gpointer user_data)
         clawt_lrg_toast(app, error->message);
         return;
     }
+
+    if (!connections_as_saved(app))
+        return;
 
     g_ptr_array_add(links.connections,
                     clawt_connection_copy(job->connection));

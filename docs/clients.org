@@ -372,7 +372,7 @@ point of a profile is to reach a daemon that is somewhere else, and a
 laptop connecting to a workstation may have no fleet, no state directory
 and no ~clawtilla.yaml~ of its own.
 
-A file with an error in it is never written over.  When ~connections.yaml~ cannot be read whole -- it is not valid YAML, it is not readable, or an entry names a ~host~ with no usable ~port~ -- every client shows what it could read and refuses to add, pair or remove a connection until the file is corrected or moved aside, naming the file and the reason.  Saving from what was read would delete the entries, and the tokens, that were not.  Pairing checks this before the code is sent, because a code works once.
+A file with an error in it is never written over.  When ~connections.yaml~ cannot be read whole -- it is not valid YAML, it is not readable, or an entry names a ~host~ with no usable ~port~ -- every client shows what it could read and refuses to add, pair or remove a connection until the file is corrected or moved aside, naming the file and the reason.  Saving from what was read would delete the entries, and the tokens, that were not.  Pairing checks this before the code is sent, because a code works once.  Every change is made to the list as the file has it at that moment, never to the one a window read earlier, so a file corrected while the window is open keeps its entries.
 
 A verb makes one request and exits, so the CLI has nothing to reconnect
 for and does not try.  What the keepalive on a network connection

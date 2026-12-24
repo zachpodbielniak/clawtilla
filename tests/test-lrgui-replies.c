@@ -307,6 +307,13 @@ is_input(LrgWidget *widget, gconstpointer placeholder)
 }
 
 static gboolean
+is_switch(LrgWidget *widget, gconstpointer label)
+{
+    return LRG_IS_CHECKBOX(widget) &&
+           g_strcmp0(lrg_checkbox_get_label(LRG_CHECKBOX(widget)), label) == 0;
+}
+
+static gboolean
 is_editor(LrgWidget *widget, gconstpointer data)
 {
     (void)data;
@@ -952,6 +959,64 @@ test_a_rule_is_added_to_the_rules_there_are(void)
     g_assert_cmpuint(json_array_get_length(rules_written()), ==, 0);
 }
 
+/*
+ * The refusal to write over a broken file says to correct it and try
+ * again.  Trying again must not write the list the page read while the
+ * file was broken.
+ */
+static void
+test_a_corrected_connections_file_is_kept(void)
+{
+    g_autofree gchar *path = clawt_connection_list_default_path();
+    g_autofree gchar *dir = g_path_get_dirname(path);
+    g_autoptr(GPtrArray) saved = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *port = g_strdup_printf("%d", CLAWT_DEFAULT_TCP_PORT);
+    LrgWidget *card;
+
+    /* never the file of whoever runs this */
+    g_assert_true(g_str_has_prefix(path, scratch));
+    set_up();
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_file_set_contents(path, "connections: [ {name: desk", -1, &error);
+    g_assert_no_error(error);
+    open_settings("connections");
+
+    /* the card with the token box, past the pairing one above it */
+    card = find_in(front(), is_input, "Token");
+    g_assert_nonnull(card);
+    lrg_text_input_set_text(LRG_TEXT_INPUT(card), "fake");
+
+    while (find_in(card, is_input, "workstation") == NULL)
+        card = LRG_WIDGET(lrg_widget_get_parent(card));
+
+    /* nothing listens on port 1 of this machine, and nothing leaves it */
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(card, is_input, "workstation")), "attic");
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(card, is_input, "100.64.0.7 or a name")),
+        "127.0.0.1");
+    lrg_text_input_set_text(LRG_TEXT_INPUT(find_in(card, holds_text, port)),
+                            "1");
+    press(card, "Save");
+    settle();
+    g_assert_true(said("could not be read"));
+
+    g_file_set_contents(path,
+                        "connections:\n  - name: desk\n"
+                        "    host: 127.0.0.1\n    port: 1\n"
+                        "    token: fake-too\n", -1, &error);
+    g_assert_no_error(error);
+    press(card, "Save");
+    settle();
+
+    saved = clawt_connection_list_load(NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(clawt_connection_list_find(saved, "attic"));
+    g_assert_nonnull(clawt_connection_list_find(saved, "desk"));
+    g_unlink(path);
+}
+
 /* ── Another daemon ───────────────────────────────────────────────── */
 
 /* The conversations of the fleet before are not the next one's. */
@@ -1383,13 +1448,6 @@ test_the_earlier_log_stays_open(void)
     settle();
 }
 
-static gboolean
-is_switch(LrgWidget *widget, gconstpointer label)
-{
-    return LRG_IS_CHECKBOX(widget) &&
-           g_strcmp0(lrg_checkbox_get_label(LRG_CHECKBOX(widget)), label) == 0;
-}
-
 /* The YAML box under the form, by what "Form to YAML" put in it. */
 static gboolean
 holds_yaml(LrgWidget *widget, gconstpointer needle)
@@ -1522,6 +1580,8 @@ main(int argc, char *argv[])
                     test_an_unsaved_threshold_survives_an_event);
     g_test_add_func("/lrgui/replies/a-rule-is-added-to-the-rules-there-are",
                     test_a_rule_is_added_to_the_rules_there_are);
+    g_test_add_func("/lrgui/replies/a-corrected-connections-file-is-kept",
+                    test_a_corrected_connections_file_is_kept);
     g_test_add_func("/lrgui/replies/the-flow-page-forgets-the-last-fleet",
                     test_the_flow_page_forgets_the_last_fleet);
     g_test_add_func("/lrgui/replies/a-board-filter-survives-a-new-agent",
