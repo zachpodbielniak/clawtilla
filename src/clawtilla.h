@@ -32,6 +32,7 @@
 #include "clawt-error.h"
 #include "clawt-util.h"
 #include "clawt-disk.h"
+#include "clawt-beneath.h"
 #include "clawt-git-remote.h"
 #include "clawt-backup.h"
 #include "clawt-qr.h"

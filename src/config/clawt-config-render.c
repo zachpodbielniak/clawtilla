@@ -2149,6 +2149,7 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
                                     prefix);
     }
 
+    clawt_workspace_plan_roots(agent, plan);
     clawt_file_plan_ensure_dir(plan, state_dir, 0700);
 
     /*

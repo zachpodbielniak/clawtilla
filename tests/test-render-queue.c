@@ -36,11 +36,11 @@
  *    regions is kept, and the region is spliced into it.
  *
  * The last two land their write at the one moment that matters: when
- * the worker's new contents are already on disk as a temporary, and
- * before they replace the real file.  That is the rename that puts the
- * temporary itself in place (g_file_set_contents() inside
- * clawt_write_file_atomic()), so the test needs nothing from the code
- * under test and shows the old writer losing the edit.
+ * the worker is making its temporary, after it has read the file and
+ * before it replaces it.  The temporary's name says so, whether it comes
+ * from a rename (g_file_set_contents() inside clawt_write_file_atomic())
+ * or an openat (clawt_beneath_write()), so the test needs nothing from
+ * the code under test and shows the old writer losing the edit.
  */
 
 #ifndef _GNU_SOURCE
@@ -50,7 +50,9 @@
 #include <clawtilla.h>
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -122,45 +124,112 @@ maybe_land(const char *to)
 }
 
 /*
- * rename(2), as every atomic write in the tree ends.  A rename whose
+ * A rename onto @to, as every atomic write in the tree ends.  One whose
  * target is a temporary (g_file_set_contents() writing clawtilla's own
  * temporary) is passed straight through: only the rename that replaces
  * the real file is delayed and counted, so one write is one count.
  */
+static void
+note_rename(const char *to)
+{
+    gboolean counted = FALSE;
+    gint delay;
+
+    maybe_land(to);
+
+    if (strstr(to, ".tmp-") != NULL)
+        return;
+
+    g_mutex_lock(&rename_lock);
+    if (rename_scope != NULL && g_str_has_prefix(to, rename_scope)) {
+        if (renames == NULL)
+            renames = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, NULL);
+        g_hash_table_insert(renames, g_strdup(to),
+            GUINT_TO_POINTER(GPOINTER_TO_UINT(
+                g_hash_table_lookup(renames, to)) + 1));
+        counted = TRUE;
+    }
+    g_mutex_unlock(&rename_lock);
+
+    delay = g_atomic_int_get(&rename_delay_ms);
+    if (counted && delay > 0)
+        g_usleep((gulong)delay * 1000);
+}
+
+/* @name in the directory open at @dir, as a path. */
+static gchar *
+path_at(int dir, const char *name)
+{
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *where = NULL;
+
+    if (dir == AT_FDCWD || g_path_is_absolute(name))
+        return g_strdup(name);
+
+    link = g_strdup_printf("/proc/self/fd/%d", dir);
+    where = g_file_read_link(link, NULL);
+
+    return g_build_filename(where != NULL ? where : "/", name, NULL);
+}
+
 int
 rename(const char *from, const char *to)
 {
     static int (*real_rename)(const char *, const char *) = NULL;
-    gint delay;
 
     if (real_rename == NULL)
         real_rename = (int (*)(const char *, const char *))
             dlsym(RTLD_NEXT, "rename");
 
     if (to != NULL)
-        maybe_land(to);
-
-    if (to != NULL && strstr(to, ".tmp-") == NULL) {
-        gboolean counted = FALSE;
-
-        g_mutex_lock(&rename_lock);
-        if (rename_scope != NULL && g_str_has_prefix(to, rename_scope)) {
-            if (renames == NULL)
-                renames = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                g_free, NULL);
-            g_hash_table_insert(renames, g_strdup(to),
-                GUINT_TO_POINTER(GPOINTER_TO_UINT(
-                    g_hash_table_lookup(renames, to)) + 1));
-            counted = TRUE;
-        }
-        g_mutex_unlock(&rename_lock);
-
-        delay = g_atomic_int_get(&rename_delay_ms);
-        if (counted && delay > 0)
-            g_usleep((gulong)delay * 1000);
-    }
+        note_rename(to);
 
     return real_rename(from, to);
+}
+
+/* clawt_beneath_write() ends in this one, beside its temporary. */
+int
+renameat(int from_dir, const char *from, int to_dir, const char *to)
+{
+    static int (*real_renameat)(int, const char *, int, const char *) = NULL;
+    g_autofree gchar *path = path_at(to_dir, to);
+
+    if (real_renameat == NULL)
+        real_renameat = (int (*)(int, const char *, int, const char *))
+            dlsym(RTLD_NEXT, "renameat");
+
+    note_rename(path);
+
+    return real_renameat(from_dir, from, to_dir, to);
+}
+
+/* And begins by making it. */
+int
+openat(int dir, const char *name, int flags, ...)
+{
+    static int (*real_openat)(int, const char *, int, ...) = NULL;
+    mode_t mode = 0;
+
+    if (real_openat == NULL)
+        real_openat = (int (*)(int, const char *, int, ...))
+            dlsym(RTLD_NEXT, "openat");
+
+    if ((flags & O_CREAT) != 0) {
+        va_list args;
+
+        va_start(args, flags);
+        mode = (mode_t)va_arg(args, int);
+        va_end(args);
+    }
+
+    if (strstr(name, ".tmp-") != NULL) {
+        g_autofree gchar *path = path_at(dir, name);
+
+        maybe_land(path);
+    }
+
+    return real_openat(dir, name, flags, mode);
 }
 
 static void

@@ -941,6 +941,19 @@ void clawt_workspace_plan_projects(ClawtAgentConfig      *agent,
                                    struct _ClawtFilePlan *plan);
 
 /**
+ * clawt_workspace_plan_roots: (skip)
+ * @agent: the agent
+ * @plan: a plan for its files
+ *
+ * Tells @plan which directories @agent can write and whether the links
+ * in them are followed (clawt_file_plan_add_root()).  Every
+ * `clawt_workspace_plan_` call does it for itself; a caller that adds an
+ * op for a file of the agent's by path has to.
+ */
+void clawt_workspace_plan_roots(ClawtAgentConfig      *agent,
+                                struct _ClawtFilePlan *plan);
+
+/**
  * clawt_workspace_plan_venture_user: (skip)
  * @config: the fleet's config
  * @agent_id: the agent
@@ -958,6 +971,7 @@ void clawt_workspace_plan_venture_user(ClawtConfig           *config,
 /**
  * clawt_workspace_measure_identity_files: (skip)
  * @workspace: (nullable): the workspace
+ * @follow: clawt_agent_config_follows_links() for the agent
  * @names: the identity files, in load order
  *
  * clawt_workspace_measure_identity() from what it reads off the agent's
@@ -967,6 +981,7 @@ void clawt_workspace_plan_venture_user(ClawtConfig           *config,
  */
 ClawtIdentitySize *
 clawt_workspace_measure_identity_files(const gchar         *workspace,
+                                       gboolean             follow,
                                        const gchar * const *names);
 
 G_END_DECLS

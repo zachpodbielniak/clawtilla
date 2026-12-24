@@ -1232,6 +1232,22 @@ A hit refuses the box: the agent is not started, its error names the server, the
 
 The only binds that skip the question are the ones the daemon computes itself and hands the builder (~grant_daemon_path()~): the two socket files it gives the agent on purpose, its link socket and its own agent socket, which are what the check guards; and the agent's state directory, ~<daemon.state_dir>/agents/<id>~, which sits inside the link socket's directory and never contains it. Neither comes from the workspace. The process runtime's own binds (the libreclaw binary it settled on, the relay, the display's X socket, the egress files) are made outside the builder from paths the daemon chose, not from anything the agent writes.
 
+*** Files in a directory an agent can write
+:PROPERTIES:
+:CUSTOM_ID: beneath
+:END:
+
+A box binds the agent's workspace and its state directory writable, and the daemon, which nothing confines, opens files there by name: it renders ~AGENTS.md~, the regions of ~TOOLS.org~, ~.mcp.json~ and ~config.yaml~, and reads the profile files, pictures and usage back.  So a name there is the agent's word, and since 0.105.0 (VENTURE #1021, #1022) every such open goes through one helper (=src/clawt-beneath.c=, the ~clawt_beneath_~ calls) with one set of rules:
+
+- the root -- the workspace or the state directory, as the configuration names it -- is opened as given; below it no component may be a link;
+- a file that is read is a regular file with one name and no larger than the caller's bound; a FIFO, a socket or a device is refused and never waited for;
+- a file is written as a temporary beside it and renamed over the name, in a directory held open since it was checked, so a link in its place is replaced and never written through;
+- a refusal is an error that names the path, never an empty file.
+
+*What a refusal does.*  A render warns, naming the file, leaves it as it is and goes on with the agent's other files.  ~.mcp.json~ is the exception, since without it an agent has none of its tools: what is there is moved to ~.mcp.json.bad~ and a new one is written.  A profile file asked for over IPC (~agent.file_read~) answers with the refusal.
+
+*Links the operator made.*  A workspace that is itself a link, or that lies below one, is fine for every agent.  A link /inside/ a workspace -- ~SOUL.org~ kept in a dotfiles repository, say -- is followed only for an agent nothing confines (=clawt_agent_config_follows_links()=): ~runtime.confine: none~, no ~computer.confine_tools~, and no computer that is a wall (a container, a distrobox, a VM, or a host with ~confine: bwrap~).  Such an agent already reads whatever the daemon's user can, so there is nothing a link there would add; the file it leads to must still be a regular one, within the bound.  For any other agent the link is refused, whoever made it, because the daemon cannot tell: put a copy in the workspace, or make the whole workspace the link.
+
 *** Hard links through a bind
 
 A bind protects a path, not an inode. A file bound read-only that has a second name under a writable bind is writable through that name; a denied file covered with ~/dev/null~ is readable through its other one; a denied directory covered with a tmpfs hides its names, not the files in it. So a ~bwrap~ box -- either kind -- refuses to start when a read-only *file* bind or a denied file has ~st_nlink > 1~, and walks a denied directory (to 20000 entries) for the same, naming the file and how to find its other names. Anything under ~/usr~ and ~/etc~ is exempt: those are root's, and ~fs.protected_hardlinks~ stops an agent naming them again. A read-only *directory* bind is not walked -- the CLI's install can be large -- so a second name for a file inside one is not caught; that would need the operator to have bound a writable directory inside a read-only one, which the mount list already shows. The check runs once, when the box is spawned (~clawt_sandbox_check_links()~, called wherever ~clawt_sandbox_wrap_argv()~ is): a second name the agent makes afterwards, under a writable bind of a box already running, is not seen until the next spawn. And a denied directory with more than 20000 entries (~CLAWT_SANDBOX_LINK_WALK_LIMIT~) is refused outright, naming the directory, rather than checked halfway.

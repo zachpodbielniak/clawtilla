@@ -1,0 +1,586 @@
+/*
+ * test-beneath.c - Files in a directory an agent can write
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * The clawt_beneath_ calls, and the render of an agent's files through
+ * them: what a confined agent leaves under a name the daemon opens is
+ * never followed, never waited for and never copied (VENTURE #1021,
+ * #1022).
+ */
+
+#include <clawtilla.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "agent/clawt-file-plan.h"
+#include "clawt-test-util.h"
+
+#define SECRET "sk-somebody-elses-key"
+
+typedef struct {
+	gchar *dir;
+	gchar *root;       /* what the agent can write */
+	gchar *outside;    /* what it cannot */
+	gchar *secret;     /* a file in there */
+} Fixture;
+
+static void
+setup(Fixture *f, gconstpointer data)
+{
+	(void)data;
+
+	/* A read that waits on a FIFO is a failure, not a hung suite. */
+	alarm(60);
+
+	f->dir = g_dir_make_tmp("clawt-beneath-XXXXXX", NULL);
+	f->root = g_build_filename(f->dir, "agents", "scribe", NULL);
+	f->outside = g_build_filename(f->dir, "outside", NULL);
+	f->secret = g_build_filename(f->outside, "secret", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(f->root, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir(f->outside, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(f->secret, SECRET "\n", -1, NULL));
+}
+
+static void
+teardown(Fixture *f, gconstpointer data)
+{
+	(void)data;
+
+	alarm(0);
+	clawt_test_remove_tree(f->dir);
+	g_free(f->dir);
+	g_free(f->root);
+	g_free(f->outside);
+	g_free(f->secret);
+}
+
+static gchar *
+at(Fixture *f, const gchar *name)
+{
+	return g_build_filename(f->root, name, NULL);
+}
+
+static void
+plant_link(Fixture *f, const gchar *target, const gchar *name)
+{
+	g_autofree gchar *path = at(f, name);
+
+	g_unlink(path);
+	g_assert_cmpint(symlink(target, path), ==, 0);
+}
+
+static void
+plant_fifo(Fixture *f, const gchar *name)
+{
+	g_autofree gchar *path = at(f, name);
+
+	g_unlink(path);
+	g_assert_cmpint(mkfifo(path, 0600), ==, 0);
+}
+
+static void
+assert_secret_is_untouched(Fixture *f)
+{
+	g_autofree gchar *text = NULL;
+	struct stat st;
+
+	g_assert_true(g_file_get_contents(f->secret, &text, NULL, NULL));
+	g_assert_cmpstr(text, ==, SECRET "\n");
+	g_assert_cmpint(stat(f->secret, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 0777, ==, 0644 & st.st_mode);
+}
+
+static void
+assert_refuses_to_read(Fixture *f, const gchar *path)
+{
+	g_autoptr(GError) error = NULL;
+	gchar *text = NULL;
+
+	g_assert_false(clawt_beneath_read(f->root, path, FALSE, 4096, &text, NULL,
+	                                  &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_null(text);
+}
+
+static void
+test_read(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *path = at(f, "a.txt");
+	g_autofree gchar *link_root = g_build_filename(f->dir, "link", NULL);
+	g_autofree gchar *through = g_build_filename(link_root, "a.txt", NULL);
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	gsize length = 0;
+
+	(void)data;
+
+	g_assert_false(clawt_beneath_read(f->root, path, FALSE, 10, &text, NULL,
+	                                  &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+
+	g_assert_true(g_file_set_contents(path, "0123456789", -1, NULL));
+	g_assert_true(clawt_beneath_read(f->root, path, FALSE, 10, &text, &length,
+	                                 &error));
+	g_assert_cmpstr(text, ==, "0123456789");
+	g_assert_cmpuint(length, ==, 10);
+	g_clear_pointer(&text, g_free);
+
+	/* relative to the root, and through a root that is itself a link */
+	g_assert_true(clawt_beneath_read(f->root, "./a.txt", FALSE, 10, &text,
+	                                 NULL, &error));
+	g_clear_pointer(&text, g_free);
+	g_assert_cmpint(symlink(f->root, link_root), ==, 0);
+	g_assert_true(clawt_beneath_read(link_root, through, FALSE, 10, &text,
+	                                 NULL, &error));
+	g_clear_pointer(&text, g_free);
+	g_assert_true(clawt_beneath_read(link_root, path, FALSE, 10, &text, NULL,
+	                                 &error));
+	g_assert_no_error(error);
+
+	/* a bound, a way out, and somewhere else altogether */
+	g_assert_true(g_file_set_contents(path, "0123456789a", -1, NULL));
+	{
+		gchar *none = NULL;
+
+		g_assert_false(clawt_beneath_read(f->root, path, FALSE, 10, &none,
+		                                  NULL, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_assert_null(none);
+	}
+	assert_refuses_to_read(f, "../scribe/a.txt");
+	assert_refuses_to_read(f, f->secret);
+}
+
+static void
+test_read_refuses_what_leads_elsewhere(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *hard = at(f, "hard");
+	g_autofree gchar *text = NULL;
+
+	(void)data;
+
+	plant_link(f, f->secret, "link");
+	assert_refuses_to_read(f, "link");
+
+	plant_link(f, f->outside, "dir");
+	assert_refuses_to_read(f, "dir/secret");
+
+	g_assert_cmpint(link(f->secret, hard), ==, 0);
+	assert_refuses_to_read(f, "hard");
+
+	plant_fifo(f, "fifo");
+	assert_refuses_to_read(f, "fifo");
+
+	plant_link(f, "/dev/zero", "device");
+	assert_refuses_to_read(f, "device");
+
+	/* An agent nothing confines may have its links; not its FIFOs. */
+	g_assert_true(clawt_beneath_read(f->root, "link", TRUE, 4096, &text, NULL,
+	                                 NULL));
+	g_assert_cmpstr(text, ==, SECRET "\n");
+	g_clear_pointer(&text, g_free);
+	g_assert_false(clawt_beneath_read(f->root, "fifo", TRUE, 4096, &text, NULL,
+	                                  NULL));
+	g_assert_false(clawt_beneath_read(f->root, "device", TRUE, 4096, &text,
+	                                  NULL, NULL));
+}
+
+static void
+test_write_replaces_a_name(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = at(f, "link");
+	g_autofree gchar *made = at(f, "one/two");
+	struct stat st;
+
+	(void)data;
+
+	plant_link(f, f->secret, "link");
+	g_assert_true(clawt_beneath_write(f->root, "link", FALSE, "mine", -1, 0600,
+	                                  &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(lstat(path, &st), ==, 0);
+	g_assert_true(S_ISREG(st.st_mode));
+	assert_secret_is_untouched(f);
+
+	/* below a link: not written, not made */
+	plant_link(f, f->outside, "dir");
+	g_assert_false(clawt_beneath_write(f->root, "dir/new", FALSE, "mine", -1,
+	                                   0600, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_clear_error(&error);
+	g_assert_false(clawt_beneath_mkdir(f->root, "dir", FALSE, 0777, &error));
+	g_clear_error(&error);
+	g_assert_false(clawt_beneath_mkdir(f->root, "dir/sub", FALSE, 0700,
+	                                   &error));
+	g_clear_error(&error);
+	g_assert_false(clawt_beneath_remove(f->root, "dir/secret", FALSE, &error));
+	g_clear_error(&error);
+	assert_secret_is_untouched(f);
+
+	g_assert_true(clawt_beneath_mkdir(f->root, "one/two", FALSE, 0750,
+	                                  &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(stat(made, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 0777, ==, 0750);
+
+	/* the link goes, and not what it leads to */
+	g_assert_true(clawt_beneath_remove(f->root, "dir", FALSE, &error));
+	g_assert_true(clawt_beneath_remove(f->root, "dir", FALSE, &error));
+	assert_secret_is_untouched(f);
+}
+
+static void
+test_write_if_unchanged(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = at(f, "a.txt");
+	g_autofree gchar *text = NULL;
+
+	(void)data;
+
+	g_assert_true(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, NULL, "one", 0600, &error));
+	g_assert_false(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, NULL, "two", 0600, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS);
+	g_clear_error(&error);
+	g_assert_true(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, "one", "two", 0600, &error));
+	g_assert_no_error(error);
+	g_assert_false(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, "one", "three", 0600, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WRONG_ETAG);
+	g_clear_error(&error);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_cmpstr(text, ==, "two");
+
+	/* a link in its place, holding just what was expected */
+	plant_link(f, f->secret, "a.txt");
+	g_assert_false(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, SECRET "\n", "three", 0600, &error));
+	g_clear_error(&error);
+	g_assert_false(clawt_beneath_write_if_unchanged(
+		f->root, path, FALSE, NULL, "three", 0600, &error));
+	assert_secret_is_untouched(f);
+
+	/* no temporary is left by any of it */
+	{
+		g_autoptr(GDir) dir = g_dir_open(f->root, 0, NULL);
+		const gchar *name;
+
+		while ((name = g_dir_read_name(dir)) != NULL)
+			g_assert_cmpstr(name, ==, "a.txt");
+	}
+}
+
+/* ── A render ────────────────────────────────────────────────────── */
+
+static ClawtConfig *
+load(Fixture *f, const gchar *agent)
+{
+	g_autofree gchar *yaml = g_strdup_printf(
+		"daemon:\n  state_dir: \"%s\"\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n"
+		"agents:\n  - id: scribe\n%s", f->dir, f->dir, agent);
+	g_autoptr(GError) error = NULL;
+	ClawtConfig *config = clawt_config_load_from_string(yaml, &error);
+
+	g_assert_no_error(error);
+	return config;
+}
+
+static void
+quiet(const gchar *domain, GLogLevelFlags level, const gchar *message,
+      gpointer data)
+{
+	guint *warnings = data;
+
+	(void)domain;
+	(void)message;
+
+	if ((level & G_LOG_LEVEL_WARNING) != 0)
+		(*warnings)++;
+}
+
+/* Everything a start writes for an agent; how many warnings it gave. */
+static guint
+render(ClawtConfig *config)
+{
+	ClawtAgentConfig *agent = clawt_config_get_agent(config, "scribe");
+	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	guint warnings = 0;
+	guint handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_MASK, quiet,
+	                                  &warnings);
+	g_autofree gchar *state = clawt_config_agent_state_dir(config, "scribe");
+
+	/* Any may fail over what is planted; none may hang or be fooled. */
+	clawt_config_write_agent_files(config, agent, "/nowhere/link.sock", NULL,
+	                               NULL);
+	clawt_workspace_write_mcp_config(config, agent, "/nowhere/d.sock", state,
+	                                 NULL);
+	clawt_workspace_update_tools_org(config, agent, NULL);
+	clawt_workspace_update_tool_list(agent, "the tools", NULL);
+	clawt_workspace_update_operator_profile(agent, "the operator", NULL);
+	clawt_workspace_update_projects(agent, "the projects", NULL);
+	clawt_identity_size_free(clawt_workspace_measure_identity(agent));
+
+	g_log_remove_handler("Clawtilla", handler);
+	g_log_set_always_fatal(fatal);
+	return warnings;
+}
+
+/* No ordinary file the agent can read holds the secret. */
+static void
+assert_nothing_leaked(const gchar *path)
+{
+	g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
+	const gchar *name;
+
+	g_assert_nonnull(dir);
+	while ((name = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *child = g_build_filename(path, name, NULL);
+		g_autofree gchar *text = NULL;
+		struct stat st;
+
+		g_assert_cmpint(lstat(child, &st), ==, 0);
+		if (S_ISDIR(st.st_mode)) {
+			assert_nothing_leaked(child);
+		} else if (S_ISREG(st.st_mode)) {
+			g_assert_true(g_file_get_contents(child, &text, NULL, NULL));
+			if (strstr(text, SECRET) != NULL)
+				g_error("%s holds what a planted link leads to", child);
+		}
+	}
+}
+
+static const gchar *const RENDERED[] = {
+	"AGENTS.md", "CLAUDE.md", "SOUL.org", "TOOLS.org", "USER.org",
+	"PROJECTS.org", ".mcp.json", "config.yaml", "token",
+	"claude-settings.json", "credentials", NULL
+};
+
+static const gchar CONFINED[] = "    runtime:\n      confine: bwrap\n";
+
+/* Every name a render opens, as a link to a file and to a directory. */
+static void
+test_render_copies_nothing(Fixture *f, gconstpointer data)
+{
+	g_autoptr(ClawtConfig) config = load(f, CONFINED);
+	guint pass;
+	guint i;
+
+	(void)data;
+
+	render(config);
+
+	for (pass = 0; pass < 3; pass++) {
+		for (i = 0; RENDERED[i] != NULL; i++) {
+			g_autofree gchar *path = at(f, RENDERED[i]);
+
+			if (pass == 1)
+				g_assert_true(clawt_remove_tree(path, f->dir, NULL));
+			else
+				g_unlink(path);
+			if (g_file_test(path, G_FILE_TEST_EXISTS))
+				continue;    /* credentials, with files in it */
+			if (pass < 2)
+				plant_link(f, pass == 0 ? f->secret : f->outside,
+				           RENDERED[i]);
+			else
+				g_assert_cmpint(link(f->secret, path), ==, 0);
+		}
+
+		g_assert_cmpuint(render(config), >, 0);
+		assert_secret_is_untouched(f);
+
+		/* pass 2 is a second name for the secret: that name goes */
+		if (pass < 2)
+			assert_nothing_leaked(f->root);
+	}
+
+	/* Nothing was made in the directory a link led to. */
+	{
+		g_autoptr(GDir) dir = g_dir_open(f->outside, 0, NULL);
+		const gchar *name;
+
+		while ((name = g_dir_read_name(dir)) != NULL)
+			g_assert_cmpstr(name, ==, "secret");
+	}
+}
+
+/* The same names as FIFOs: a render ends, and the rest is written. */
+static void
+test_render_does_not_wait(Fixture *f, gconstpointer data)
+{
+	static const gchar *const confined[] = {
+		"    runtime:\n      confine: bwrap\n", ""
+	};
+	guint c;
+	guint i;
+
+	(void)data;
+
+	for (c = 0; c < G_N_ELEMENTS(confined); c++) {
+		g_autoptr(ClawtConfig) config = load(f, confined[c]);
+
+		render(config);
+		for (i = 0; RENDERED[i] != NULL; i++) {
+			g_autofree gchar *path = at(f, RENDERED[i]);
+			g_autofree gchar *others = at(f, "USER.org");
+			g_autofree gchar *text = NULL;
+
+			if (g_file_test(path, G_FILE_TEST_IS_DIR))
+				continue;
+
+			plant_fifo(f, RENDERED[i]);
+			render(config);
+
+			/* One planted file does not cost the ones after it. */
+			if (g_strcmp0(RENDERED[i], "TOOLS.org") == 0) {
+				g_assert_true(g_file_get_contents(others, &text, NULL,
+				                                  NULL));
+				g_assert_nonnull(strstr(text, "the operator"));
+			}
+			g_unlink(path);
+		}
+	}
+}
+
+/* .mcp.json is what gives an agent its tools: kept aside, and made anew. */
+static void
+test_mcp_config_is_made_again(Fixture *f, gconstpointer data)
+{
+	g_autoptr(ClawtConfig) config = load(f, CONFINED);
+	g_autofree gchar *path = at(f, ".mcp.json");
+	g_autofree gchar *aside = at(f, ".mcp.json.bad");
+	g_autofree gchar *text = NULL;
+
+	(void)data;
+
+	plant_link(f, f->secret, ".mcp.json");
+	render(config);
+	g_assert_true(g_file_test(aside, G_FILE_TEST_IS_SYMLINK));
+	g_assert_false(g_file_test(path, G_FILE_TEST_IS_SYMLINK));
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "\"clawtilla\""));
+}
+
+/*
+ * The operator's own link in the workspace of an agent nothing confines
+ * is still read; a write still replaces it, as it always has.  And so is
+ * a workspace that is itself a link, whatever the agent.
+ */
+static void
+test_an_operators_links(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *dotfile = g_build_filename(f->outside, "SOUL.org", NULL);
+	g_autofree gchar *kept = g_build_filename(f->outside, "ws", NULL);
+	g_autofree gchar *real_tools = g_build_filename(kept, "TOOLS.org", NULL);
+	g_autofree gchar *soul = at(f, "SOUL.org");
+	g_autofree gchar *text = NULL;
+
+	(void)data;
+
+	g_assert_true(g_file_set_contents(dotfile, "my own words", -1, NULL));
+	{
+		g_autoptr(ClawtConfig) config = load(f, "");
+		ClawtAgentConfig *agent = clawt_config_get_agent(config, "scribe");
+		g_autoptr(GPtrArray) found = NULL;
+		ClawtIdentitySize *size;
+		guint i;
+		gboolean measured = FALSE;
+
+		g_assert_true(clawt_agent_config_follows_links(agent));
+		plant_link(f, dotfile, "SOUL.org");
+		g_assert_cmpuint(render(config), ==, 0);
+		g_assert_true(g_file_test(soul, G_FILE_TEST_IS_SYMLINK));
+		size = clawt_workspace_measure_identity(agent);
+		for (i = 0; i < size->files->len; i++) {
+			ClawtIdentityFile *file = g_ptr_array_index(size->files, i);
+
+			if (g_strcmp0(file->name, "SOUL.org") == 0)
+				measured = file->present;
+		}
+		clawt_identity_size_free(size);
+		g_assert_true(measured);
+	}
+
+	/* the workspace moved elsewhere, and a link left in its place */
+	clawt_test_remove_tree(f->root);
+	g_assert_cmpint(g_mkdir(kept, 0700), ==, 0);
+	g_assert_cmpint(symlink(kept, f->root), ==, 0);
+	{
+		g_autoptr(ClawtConfig) config = load(f, CONFINED);
+
+		g_assert_cmpuint(render(config), ==, 0);
+	}
+	g_assert_true(g_file_get_contents(real_tools, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "the tools"));
+	g_assert_cmpint(g_unlink(f->root), ==, 0);
+}
+
+/* Who has a wall: every way an agent can write there and be held in. */
+static void
+test_who_is_confined(Fixture *f, gconstpointer data)
+{
+	static const struct {
+		const gchar *yaml;
+		gboolean     follows;
+	} cases[] = {
+		{ "", TRUE },
+		{ "    runtime:\n      confine: bwrap\n", FALSE },
+		{ "    computer:\n      type: host\n", TRUE },
+		{ "    computer:\n      type: host\n      host:\n"
+		  "        confine: bwrap\n", FALSE },
+		{ "    computer:\n      type: host\n      confine_tools: true\n",
+		  FALSE },
+		{ "    computer:\n      type: container\n", FALSE },
+		{ "    computer:\n      type: distrobox\n", FALSE },
+		{ "    computer:\n      type: vm\n", FALSE },
+	};
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(ClawtConfig) config = load(f, cases[i].yaml);
+
+		if (clawt_agent_config_follows_links(
+			clawt_config_get_agent(config, "scribe")) != cases[i].follows)
+			g_error("wrong for:\n%s", cases[i].yaml);
+	}
+}
+
+gint
+main(gint argc, gchar **argv)
+{
+	g_test_init(&argc, &argv, NULL);
+
+#define ADD(path, func) \
+	g_test_add(path, Fixture, NULL, setup, func, teardown)
+
+	ADD("/beneath/read", test_read);
+	ADD("/beneath/read-refuses-what-leads-elsewhere",
+	    test_read_refuses_what_leads_elsewhere);
+	ADD("/beneath/write-replaces-a-name", test_write_replaces_a_name);
+	ADD("/beneath/write-if-unchanged", test_write_if_unchanged);
+	ADD("/beneath/render/copies-nothing", test_render_copies_nothing);
+	ADD("/beneath/render/does-not-wait", test_render_does_not_wait);
+	ADD("/beneath/render/mcp-config-is-made-again",
+	    test_mcp_config_is_made_again);
+	ADD("/beneath/render/an-operators-links", test_an_operators_links);
+	ADD("/beneath/who-is-confined", test_who_is_confined);
+
+	return g_test_run();
+}

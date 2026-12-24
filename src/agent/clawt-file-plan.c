@@ -88,10 +88,73 @@ typedef struct {
     GPtrArray           *ops;       /* Op*, owned */
 } Group;
 
+/* A directory the agent can write, and whether its links are followed. */
+typedef struct {
+    gchar    *path;
+    gboolean  follow;
+} Root;
+
 struct _ClawtFilePlan {
     gchar     *agent_id;
     GPtrArray *groups;              /* Group*, owned */
+    GPtrArray *roots;               /* Root*, owned */
 };
+
+/*
+ * Where one op's path is judged from: the longest of the plan's roots it
+ * is under.  A path under none is judged from its own directory, and
+ * strictly: nobody said that its links may be followed.
+ */
+typedef struct {
+    const gchar *root;
+    gboolean     follow;
+    gchar       *parent;            /* owned; what @root is when none is */
+} Place;
+
+static void
+place_find(Place *place, ClawtFilePlan *self, const gchar *path)
+{
+    gsize best = 0;
+    guint i;
+
+    place->root = NULL;
+    place->follow = FALSE;
+    place->parent = NULL;
+
+    for (i = 0; path != NULL && i < self->roots->len; i++) {
+        Root *root = g_ptr_array_index(self->roots, i);
+        gsize length = strlen(root->path);
+
+        if (length < best || strncmp(path, root->path, length) != 0 ||
+            (path[length] != '/' && path[length] != '\0'))
+            continue;
+
+        best = length;
+        place->root = root->path;
+        place->follow = root->follow;
+    }
+
+    if (place->root == NULL && path != NULL) {
+        place->parent = g_path_get_dirname(path);
+        place->root = place->parent;
+    }
+}
+
+/* Reads a file of the plan's; FALSE and @error unset when it is missing. */
+static gboolean
+plan_read(Place *place, const gchar *path, gchar **contents, GError **error)
+{
+    g_autoptr(GError) local = NULL;
+
+    if (clawt_beneath_read(place->root, path, place->follow,
+                           CLAWT_BENEATH_TEXT_MAX, contents, NULL, &local))
+        return TRUE;
+
+    if (!g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        g_propagate_error(error, g_steal_pointer(&local));
+
+    return FALSE;
+}
 
 /* Every write and removal goes through here, so the outcome counts it. */
 static void
@@ -103,12 +166,14 @@ note_write(ClawtFilePlanOutcome *outcome, const gchar *path)
 }
 
 static gboolean
-plan_write_file(ClawtFilePlanOutcome *outcome, const gchar *path,
-                const gchar *content, gint mode, GError **error)
+plan_write_file(ClawtFilePlanOutcome *outcome, Place *place,
+                const gchar *path, const gchar *content, gint mode,
+                GError **error)
 {
     note_write(outcome, path);
 
-    return clawt_write_file_atomic(path, content, -1, mode, FALSE, error);
+    return clawt_beneath_write(place->root, path, place->follow, content, -1,
+                               mode, error);
 }
 
 /*
@@ -129,16 +194,17 @@ lost_to_another_writer(const GError *error)
  * Sets *@lost (and returns TRUE) when somebody else got there first.
  */
 static gboolean
-plan_write_guarded(ClawtFilePlanOutcome *outcome, const gchar *path,
-                   const gchar *expected, const gchar *content, gint mode,
-                   gboolean *lost, GError **error)
+plan_write_guarded(ClawtFilePlanOutcome *outcome, Place *place,
+                   const gchar *path, const gchar *expected,
+                   const gchar *content, gint mode, gboolean *lost,
+                   GError **error)
 {
     g_autoptr(GError) local = NULL;
 
     *lost = FALSE;
 
-    if (clawt_replace_file_if_unchanged(path, expected, content, -1, mode,
-                                        &local)) {
+    if (clawt_beneath_write_if_unchanged(place->root, path, place->follow,
+                                         expected, content, mode, &local)) {
         note_write(outcome, path);
         return TRUE;
     }
@@ -208,6 +274,15 @@ group_free(gpointer data)
     g_free(group);
 }
 
+static void
+root_free(gpointer data)
+{
+    Root *root = data;
+
+    g_free(root->path);
+    g_free(root);
+}
+
 ClawtFilePlan *
 clawt_file_plan_new(const gchar *agent_id)
 {
@@ -215,8 +290,35 @@ clawt_file_plan_new(const gchar *agent_id)
 
     self->agent_id = g_strdup(agent_id);
     self->groups = g_ptr_array_new_with_free_func(group_free);
+    self->roots = g_ptr_array_new_with_free_func(root_free);
 
     return self;
+}
+
+void
+clawt_file_plan_add_root(ClawtFilePlan *self, const gchar *path,
+                         gboolean follow)
+{
+    Root *root;
+    guint i;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    /* Said again is the newer answer. */
+    for (i = 0; i < self->roots->len; i++) {
+        root = g_ptr_array_index(self->roots, i);
+
+        if (strcmp(root->path, path) == 0) {
+            root->follow = follow;
+            return;
+        }
+    }
+
+    root = g_new0(Root, 1);
+    root->path = g_strdup(path);
+    root->follow = follow;
+    g_ptr_array_add(self->roots, root);
 }
 
 void
@@ -227,6 +329,7 @@ clawt_file_plan_free(ClawtFilePlan *self)
 
     g_free(self->agent_id);
     g_ptr_array_unref(self->groups);
+    g_ptr_array_unref(self->roots);
     g_free(self);
 }
 
@@ -682,6 +785,12 @@ clawt_file_plan_absorb(ClawtFilePlan *self, ClawtFilePlan *newer)
     if (newer == NULL)
         return;
 
+    for (g = 0; g < newer->roots->len; g++) {
+        Root *root = g_ptr_array_index(newer->roots, g);
+
+        clawt_file_plan_add_root(self, root->path, root->follow);
+    }
+
     /*
      * Each of the newer plan's ops against the older plan: a write
      * replaces the older write of the same thing, a create-if-missing is
@@ -820,7 +929,7 @@ splice_projects(const gchar *existing, const gchar *begin_marker,
 
 /* The section with its slot filled from the slot's file, or emptied. */
 static gchar *
-fill_slot(Op *op)
+fill_slot(Op *op, Place *source)
 {
     g_autofree gchar *value = NULL;
     g_autofree gchar *filled = NULL;
@@ -831,7 +940,7 @@ fill_slot(Op *op)
         return g_strdup(op->content);
 
     if (op->slot_source != NULL &&
-        g_file_get_contents(op->slot_source, &value, NULL, NULL)) {
+        plan_read(source, op->slot_source, &value, NULL)) {
         g_strstrip(value);
         if (*value != '\0')
             filled = g_strconcat(op->slot_before, value, op->slot_after,
@@ -915,7 +1024,8 @@ defang_markers(const gchar *section, const gchar *begin_marker,
 #define REGION_ATTEMPTS (3)
 
 static gboolean
-apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_region(Op *op, Place *place, Place *source,
+             ClawtFilePlanOutcome *outcome, GError **error)
 {
     g_autofree gchar *section = NULL;
     guint attempt;
@@ -926,7 +1036,7 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
         if (section == NULL)
             section = g_strdup("");
     } else {
-        section = fill_slot(op);
+        section = fill_slot(op, source);
     }
 
     if (*section != '\0') {
@@ -945,6 +1055,7 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     for (attempt = 0; attempt < REGION_ATTEMPTS; attempt++) {
         g_autofree gchar *existing = NULL;
         g_autofree gchar *updated = NULL;
+        g_autoptr(GError) refused = NULL;
         gboolean lost;
 
         /*
@@ -952,9 +1063,19 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
          * the scaffolder runs first on every path that matters, and
          * refusing here would turn "this agent has no workspace" into
          * "this agent will not start".
+         *
+         * One that is there and is not to be read -- a link, a FIFO, a
+         * file with no end -- is left as it is and said, and it is no
+         * failure either: the group goes on to the files after it.
+         * Reading it would have copied whatever it leads to into a file
+         * the agent can read (VENTURE #1021).
          */
-        if (!g_file_get_contents(op->path, &existing, NULL, NULL))
+        if (!plan_read(place, op->path, &existing, &refused)) {
+            if (refused != NULL)
+                g_warning("%s; its %s region is not up to date",
+                          refused->message, op->begin);
             return TRUE;
+        }
 
         updated = (op->flavour == CLAWT_FILE_PLAN_REGION_PROJECTS)
             ? splice_projects(existing, op->begin, op->end, section)
@@ -963,7 +1084,7 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
         if (g_strcmp0(existing, updated) == 0)
             return TRUE;
 
-        if (!plan_write_guarded(outcome, op->path, existing, updated, 0600,
+        if (!plan_write_guarded(outcome, place, op->path, existing, updated, 0600,
                                 &lost, error))
             return FALSE;
         if (!lost)
@@ -977,7 +1098,8 @@ apply_region(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 }
 
 static gboolean
-apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_scaffold(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+               GError **error)
 {
     g_autofree gchar *existing = NULL;
     gboolean lost;
@@ -988,9 +1110,9 @@ apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * exists to make possible -- except a file clawtilla itself wrote in
      * a shape it has since given up (see AGENTS_MD in clawt-workspace.c).
      */
-    if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
+    if (clawt_beneath_exists(place->root, op->path, place->follow)) {
         if (op->rewrite_if == NULL ||
-            !g_file_get_contents(op->path, &existing, NULL, NULL) ||
+            !plan_read(place, op->path, &existing, NULL) ||
             !op->rewrite_if(existing))
             return TRUE;
     }
@@ -1003,7 +1125,7 @@ apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * existence check above is only the cheap path; this is the one that
      * decides.
      */
-    if (!plan_write_guarded(outcome, op->path, existing, op->content, 0600,
+    if (!plan_write_guarded(outcome, place, op->path, existing, op->content, 0600,
                             &lost, error))
         return FALSE;
     if (lost)
@@ -1018,13 +1140,33 @@ apply_scaffold(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     return TRUE;
 }
 
+/*
+ * @path made, with its mode.  A root itself was named by the
+ * configuration, and is made the ordinary way; so is a directory outside
+ * every root, which is no agent's to write.  Below a root it is made
+ * from the root's own descriptor.
+ */
 static gboolean
-apply_write(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+plan_ensure_dir(Place *place, const gchar *path, gint mode, GError **error)
+{
+    if (place->parent != NULL || strcmp(place->root, path) == 0)
+        return clawt_ensure_dir(path, mode, error);
+
+    if (!g_file_test(place->root, G_FILE_TEST_IS_DIR) &&
+        !clawt_ensure_dir(place->root, 0700, error))
+        return FALSE;
+
+    return clawt_beneath_mkdir(place->root, path, place->follow, mode, error);
+}
+
+static gboolean
+apply_write(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+            GError **error)
 {
     if (op->only_if_changed) {
         g_autofree gchar *existing = NULL;
 
-        if (g_file_get_contents(op->path, &existing, NULL, NULL) &&
+        if (plan_read(place, op->path, &existing, NULL) &&
             g_strcmp0(existing, op->content) == 0)
             return TRUE;
     }
@@ -1032,11 +1174,11 @@ apply_write(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     if (op->parent_mode != 0) {
         g_autofree gchar *parent = g_path_get_dirname(op->path);
 
-        if (!clawt_ensure_dir(parent, op->parent_mode, error))
+        if (!plan_ensure_dir(place, parent, op->parent_mode, error))
             return FALSE;
     }
 
-    return plan_write_file(outcome, op->path, op->content, op->mode, error);
+    return plan_write_file(outcome, place, op->path, op->content, op->mode, error);
 }
 
 /* Takes @token as the outcome's, wiping any earlier one. */
@@ -1052,11 +1194,13 @@ set_token(ClawtFilePlanOutcome *outcome, gchar *token)
 
 /* The token already at @path, into the outcome. */
 static gboolean
-read_token(ClawtFilePlanOutcome *outcome, const gchar *path, GError **error)
+read_token(ClawtFilePlanOutcome *outcome, Place *place, const gchar *path,
+           GError **error)
 {
     gchar *contents = NULL;
 
-    if (!g_file_get_contents(path, &contents, NULL, error))
+    if (!clawt_beneath_read(place->root, path, place->follow,
+                            CLAWT_BENEATH_TEXT_MAX, &contents, NULL, error))
         return FALSE;
 
     g_strstrip(contents);
@@ -1079,7 +1223,8 @@ read_token(ClawtFilePlanOutcome *outcome, const gchar *path, GError **error)
 }
 
 static gboolean
-apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_token(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+            GError **error)
 {
     g_autofree gchar *token = NULL;
     gboolean lost;
@@ -1095,20 +1240,20 @@ apply_token(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * the only place the file is read, so a token minted or replaced on
      * disk reaches the daemon with the render that found it.
      */
-    if (g_file_test(op->path, G_FILE_TEST_EXISTS))
-        return read_token(outcome, op->path, error);
+    if (clawt_beneath_exists(place->root, op->path, place->follow))
+        return read_token(outcome, place, op->path, error);
 
     token = clawt_generate_token(error);
     if (token == NULL)
         return FALSE;
 
     /* Created only if still missing: one written meanwhile is in use. */
-    if (!plan_write_guarded(outcome, op->path, NULL, token, 0600, &lost,
+    if (!plan_write_guarded(outcome, place, op->path, NULL, token, 0600, &lost,
                             error))
         return FALSE;
 
     if (lost)
-        return read_token(outcome, op->path, error);
+        return read_token(outcome, place, op->path, error);
 
     set_token(outcome, g_steal_pointer(&token));
     return TRUE;
@@ -1126,7 +1271,8 @@ json_text(JsonBuilder *builder)
 }
 
 static gboolean
-apply_secret(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_secret(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+             GError **error)
 {
     g_autoptr(GError) local = NULL;
     g_autofree gchar *value = NULL;
@@ -1171,7 +1317,7 @@ apply_secret(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * 0600 and no backup: a .bak of a credential file is a second copy of
      * the secret nobody asked for.
      */
-    return plan_write_file(outcome, op->path, contents, 0600, error);
+    return plan_write_file(outcome, place, op->path, contents, 0600, error);
 }
 
 /*
@@ -1235,8 +1381,10 @@ resolve_mcp_env(McpEnv *env, JsonObject *entry, GError **error)
 }
 
 static gboolean
-apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_mcp(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+          GError **error)
 {
+    g_autoptr(GError) refused = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(JsonGenerator) generator = json_generator_new();
     g_autoptr(JsonNode) root = NULL;
@@ -1270,7 +1418,7 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * Everything else in the file is the user's, and is read back rather
      * than regenerated: only clawtilla's keys are managed.
      */
-    if (g_file_get_contents(op->path, &existing_text, NULL, NULL) &&
+    if (plan_read(place, op->path, &existing_text, &refused) &&
         json_parser_load_from_data(parser, existing_text, -1, NULL)) {
         JsonNode *node = json_parser_get_root(parser);
 
@@ -1282,16 +1430,24 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
                                                               "mcpServers")))
                 previous = json_object_get_object_member(out, "mcpServers");
         }
-    } else if (existing_text != NULL) {
+    } else if (existing_text != NULL || refused != NULL) {
         /*
-         * Unparseable, and moved aside rather than overwritten: it is
+         * Unparseable, or not a file to read at all, and moved aside rather than overwritten: it is
          * something a person wrote, and a stray comma is not a reason to
          * delete their work without a copy of it.
          */
         g_autofree gchar *aside = g_strconcat(op->path, ".bad", NULL);
 
-        g_warning("%s is not valid JSON; keeping it as %s", op->path, aside);
-        g_rename(op->path, aside);
+        if (refused != NULL)
+            g_warning("%s; keeping it as %s and writing a new one",
+                      refused->message, aside);
+        else
+            g_warning("%s is not valid JSON; keeping it as %s", op->path,
+                      aside);
+
+        if (!clawt_beneath_rename(place->root, op->path, aside,
+                                  place->follow, error))
+            return FALSE;
         g_clear_pointer(&existing_text, g_free);
     }
 
@@ -1396,7 +1552,7 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
      * above is theirs.  Not merged again -- op->wanted was consumed --
      * so it waits for the next render, which reads the new file.
      */
-    if (!plan_write_guarded(outcome, op->path, existing_text, text, 0600,
+    if (!plan_write_guarded(outcome, place, op->path, existing_text, text, 0600,
                             &lost, error))
         return FALSE;
     if (lost)
@@ -1407,45 +1563,47 @@ apply_mcp(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
 }
 
 static void
-apply_measure(Op *op, ClawtFilePlanOutcome *outcome)
+apply_measure(Op *op, Place *place, ClawtFilePlanOutcome *outcome)
 {
     g_clear_pointer(&outcome->identity, clawt_identity_size_free);
     outcome->identity = clawt_workspace_measure_identity_files(
         op->path != NULL && *op->path != '\0' ? op->path : NULL,
+        place->follow,
         (const gchar * const *)op->names);
 }
 
 static gboolean
-apply_op(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
+apply_op_at(Op *op, Place *place, Place *source,
+            ClawtFilePlanOutcome *outcome, GError **error)
 {
     switch (op->kind) {
     case OP_ENSURE_DIR:
-        return clawt_ensure_dir(op->path, op->mode, error);
+        return plan_ensure_dir(place, op->path, op->mode, error);
     case OP_SCAFFOLD:
-        return apply_scaffold(op, outcome, error);
+        return apply_scaffold(op, place, outcome, error);
     case OP_REGION:
-        return apply_region(op, outcome, error);
+        return apply_region(op, place, source, outcome, error);
     case OP_WRITE:
-        return apply_write(op, outcome, error);
+        return apply_write(op, place, outcome, error);
     case OP_REMOVE:
-        if (!g_file_test(op->path, G_FILE_TEST_EXISTS))
+        if (!clawt_beneath_exists(place->root, op->path, FALSE))
             return TRUE;
         note_write(outcome, op->path);
-        g_unlink(op->path);
-        return TRUE;
+        return clawt_beneath_remove(place->root, op->path, place->follow,
+                                    error);
     case OP_TOKEN:
-        return apply_token(op, outcome, error);
+        return apply_token(op, place, outcome, error);
     case OP_SECRET:
-        return apply_secret(op, outcome, error);
+        return apply_secret(op, place, outcome, error);
     case OP_MCP:
-        return apply_mcp(op, outcome, error);
+        return apply_mcp(op, place, outcome, error);
     case OP_MEASURE:
-        apply_measure(op, outcome);
+        apply_measure(op, place, outcome);
         return TRUE;
     case OP_LOGIN:
         return clawt_login_plan_prepare(op->login, error);
     case OP_PROBE:
-        if (g_file_test(op->path, G_FILE_TEST_EXISTS)) {
+        if (clawt_beneath_exists(place->root, op->path, place->follow)) {
             if (outcome->present == NULL)
                 outcome->present = g_hash_table_new_full(g_str_hash,
                                                          g_str_equal,
@@ -1458,6 +1616,23 @@ apply_op(Op *op, ClawtFilePlanOutcome *outcome, GError **error)
     }
 
     return FALSE;
+}
+
+static gboolean
+apply_op(ClawtFilePlan *self, Op *op, ClawtFilePlanOutcome *outcome,
+         GError **error)
+{
+    Place place;
+    Place source;
+    gboolean ok;
+
+    place_find(&place, self, op->path);
+    place_find(&source, self, op->slot_source);
+    ok = apply_op_at(op, &place, &source, outcome, error);
+    g_free(place.parent);
+    g_free(source.parent);
+
+    return ok;
 }
 
 static void
@@ -1488,7 +1663,8 @@ clawt_file_plan_apply(ClawtFilePlan *self, ClawtFilePlanOutcome *outcome)
         for (o = 0; o < group->ops->len; o++) {
             GError *error = NULL;
 
-            if (apply_op(g_ptr_array_index(group->ops, o), outcome, &error))
+            if (apply_op(self, g_ptr_array_index(group->ops, o), outcome,
+                         &error))
                 continue;
 
             /* A group stops at its first failure; the next one carries on. */

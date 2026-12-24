@@ -1111,6 +1111,7 @@ clawt_agent_designer_commit_into(ClawtAgentDesigner  *self,
 
         clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_REFUSE,
                                     NULL);
+        clawt_workspace_plan_roots(agent, plan);
 
         for (f = file_names; f != NULL; f = f->next) {
             g_autofree gchar *path =

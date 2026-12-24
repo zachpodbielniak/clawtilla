@@ -124,6 +124,22 @@ typedef struct {
 ClawtFilePlan *clawt_file_plan_new(const gchar *agent_id);
 
 /**
+ * clawt_file_plan_add_root: (skip)
+ * @self: a plan
+ * @path: a directory the agent can write: its workspace or its state
+ *   directory
+ * @follow: clawt_agent_config_follows_links() for the agent
+ *
+ * Says how the ops at and below @path treat what they find there: every
+ * file of a plan is read and written with the clawt_beneath_ calls, from
+ * the root it is under.  An op under no root is judged from its own
+ * directory, without following a link.
+ */
+void clawt_file_plan_add_root(ClawtFilePlan *self,
+                              const gchar   *path,
+                              gboolean       follow);
+
+/**
  * clawt_file_plan_free: (skip)
  * @self: (nullable) (transfer full): a plan
  */

@@ -33,6 +33,46 @@ clawt_agent_confine_tools_wanted(ClawtAgentConfig *config)
     return clawt_agent_config_get_boolean(config, "computer.confine_tools");
 }
 
+gboolean
+clawt_agent_config_follows_links(ClawtAgentConfig *config)
+{
+    const gchar *shared;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    /* Its own process, or its own file tools, behind a wall. */
+    if (clawt_agent_confine_wanted(config) ||
+        clawt_agent_confine_tools_wanted(config))
+        return FALSE;
+
+    /* Somebody else's computer: what that is, is theirs to change. */
+    shared = clawt_agent_config_get_string(config, "computer.use");
+    if (shared != NULL && *shared != '\0')
+        return FALSE;
+
+    /*
+     * And its computer, which writes in the same workspace.  Every value
+     * by name, so a new kind of computer is a decision made here and not
+     * the permissive answer by default.
+     */
+    switch ((ClawtComputerType)clawt_agent_config_get_enum(
+                config, "computer.type")) {
+    case CLAWT_COMPUTER_NONE:
+    case CLAWT_COMPUTER_SSH:
+        return TRUE;
+    case CLAWT_COMPUTER_HOST:
+    case CLAWT_COMPUTER_DISPLAY:
+        return clawt_agent_config_get_enum(config, "computer.host.confine") !=
+               CLAWT_CONFINE_BWRAP;
+    case CLAWT_COMPUTER_CONTAINER:
+    case CLAWT_COMPUTER_VM:
+    case CLAWT_COMPUTER_DISTROBOX:
+        return FALSE;
+    }
+
+    return FALSE;
+}
+
 /*
  * The answer per CLI, kept: it is a class datum and cannot change while
  * the process runs, and every agent listing asks it for every agent.
