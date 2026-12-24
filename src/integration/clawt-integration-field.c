@@ -878,6 +878,13 @@ is_choice_of(const ClawtIntegrationField *field, const gchar *value)
     if (g_strv_contains(field->choices, value))
         return TRUE;
 
+    /* The one list of flags, which its reader takes in any case too. */
+    if (field->kind == CLAWT_FIELD_FLAGS && g_str_equal(field->key, "events")) {
+        guint flag = 0;
+
+        return clawt_flags_from_nick(CLAWT_TYPE_NOTIFY_EVENTS, value, &flag);
+    }
+
     /* A key read as an enum is read in any case, `Low_Risk` as low_risk. */
     schema_key = g_strdup_printf("integrations.%s", field->key);
     entry = clawt_config_schema_lookup(schema_key);

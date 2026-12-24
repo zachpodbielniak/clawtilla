@@ -716,7 +716,17 @@ test_a_setting_nothing_can_use_is_refused(void)
 		"    computer:\n      type: none\n"
 		"  - id: bob\n"
 		"    model:\n      provider: openai\n"
-		"    computer:\n      type: none\n");
+		"    computer:\n      type: none\n"
+		"      mounts:\n        mode: ro\n");
+
+	/* what the old spelling left behind is named, not just "could not" */
+	{
+		g_autofree gchar *mount = g_strdup_printf(
+			"{\"agent\":\"bob\",\"source\":\"%s/share\",\"target\":\"/w\",\"create\":true}",
+			fixture.dir);
+
+		assert_refused(&fixture, "agent.mount.add", mount, "is not a list");
+	}
 
 	/* the file loads, and says so */
 	g_assert_nonnull(clawt_config_get_agent(
@@ -806,6 +816,15 @@ test_an_integration_choice_is_one_of_its_own(void)
 	assert_done(&fixture, "integration.update",
 	            "{\"name\":\"pager\",\"events\":[\"question\",\"done\"],"
 	            "\"priority\":\"high\",\"quiet_hours\":\"23:00-07:00\"}");
+	/* the notifier reads them in any case, so they are taken in any */
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"pager\",\"events\":[\"Question\",\"ERROR\"]}");
+	g_assert_false(load_says(&fixture, "Question"));
+	/* the block inside an agent is the same integration */
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\","
+	               "\"key\":\"integrations.matrix.encryption_share\","
+	               "\"value\":\"everyone\"}", "cross_signed");
 	/* blank is not set, not a value called nothing */
 	assert_done(&fixture, "integration.update",
 	            "{\"name\":\"mx\",\"backend\":\"\"}");

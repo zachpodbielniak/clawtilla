@@ -6327,6 +6327,15 @@ clawt_agent_config_check_text(
 	if (g_str_equal(key, "model.provider"))
 		return check_agent_provider(text, key, error);
 
+	/* the block inside the agent is the same integration, written there */
+	if (g_str_has_prefix(key, "integrations.")) {
+		g_auto(GStrv) parts = g_strsplit(key, ".", 3);
+
+		if (g_strv_length(parts) == 3 &&
+		    !clawt_integration_check_value(parts[1], parts[2], text, error))
+			return FALSE;
+	}
+
 	if (entry == NULL || entry->type != CLAWT_SCHEMA_INT ||
 	    text == NULL || *text == '\0')
 		return TRUE;
