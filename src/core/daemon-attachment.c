@@ -19,6 +19,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "chat/clawt-room-private.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1000,6 +1001,10 @@ clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now)
 
     if (self->attachment_dir == NULL || self->state_dir == NULL ||
         now - self->attachments_swept_at < 24 * 60 * 60)
+        return;
+
+    /* A copy named only in a line that has no room yet is not unnamed. */
+    if (clawt_room_unwritten_any())
         return;
 
     self->attachments_swept_at = now;

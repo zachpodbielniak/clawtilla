@@ -54,6 +54,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "chat/clawt-room-private.h"
 #include "clawt-store-writer.h"
 
 #include <errno.h>
@@ -877,6 +878,31 @@ rename_stage(RenameJob *job)
         container_stage(job);
 }
 
+/*
+ * Every line said is in the file it was said in.  One that waits for room
+ * on the disk is written there later, whatever it is called by then: the
+ * copy would be without it and the old conversation would come back.
+ */
+static gboolean
+transcripts_whole(RenameJob *job)
+{
+    guint i;
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+
+        if (!move->transcript || clawt_room_unwritten_settle(move->from))
+            continue;
+
+        g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "there is no room to write the last lines of %s; free "
+                    "some space and rename it then", move->from);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 /* The moves.  On the store writer; job->error is set when undone. */
 static void
 rename_move_files(RenameJob *job)
@@ -884,7 +910,8 @@ rename_move_files(RenameJob *job)
     guint i;
 
     /* Again: a commit may have taken minutes. */
-    if (!destinations_free(job) || !record_write(job, &job->error))
+    if (!destinations_free(job) || !transcripts_whole(job) ||
+        !record_write(job, &job->error))
         return;
 
     /*
@@ -949,7 +976,17 @@ rename_drop_old(RenameJob *job)
         g_autoptr(GError) error = NULL;
         GStatBuf info;
 
-        if (!move->transcript || g_stat(move->from, &info) != 0)
+        if (!move->transcript)
+            continue;
+
+        /* Room ran out since: its last lines are still on their way here. */
+        if (!clawt_room_unwritten_settle(move->from)) {
+            g_warning("rename %s: %s was kept: there is no room to write its "
+                      "last lines", job->from, move->from);
+            continue;
+        }
+
+        if (g_stat(move->from, &info) != 0)
             continue;
 
         /*

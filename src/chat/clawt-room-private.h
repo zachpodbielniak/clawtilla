@@ -6,7 +6,7 @@
  *
  * This file is part of clawtilla.
  *
- * For the room manager alone: not in <clawtilla.h>.
+ * For the room manager and a rename: not in <clawtilla.h>.
  */
 
 #pragma once
@@ -21,5 +21,14 @@ void clawt_room_unwritten_try(void);
 
 /* On the store writer: those of the transcript at @path are not wanted. */
 void clawt_room_unwritten_forget(const gchar *path);
+
+/* Tries them once more, and answers whether every line said in the
+ * transcript at @path is in it.  A line still waiting makes the file again
+ * when there is room, so nobody may move or remove it before that.  Behind
+ * what the store writer has queued: on it, or after a flush. */
+gboolean clawt_room_unwritten_settle(const gchar *path);
+
+/* Whether any line of any transcript waits for room. */
+gboolean clawt_room_unwritten_any(void);
 
 G_END_DECLS

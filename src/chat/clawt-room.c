@@ -524,13 +524,16 @@ transcript_line_free(
 
 /*
  * Lines the disk or the descriptors had no room for, oldest first, and
- * how many it may come to.  The store writer's thread only.
+ * how many it may come to.  Written on the store writer; locked because a
+ * rename nobody can wait for asks from the thread it was called on
+ * (clawt_room_unwritten_settle()).
  *
  * The sender was told its message was sent, and the transcript is where
  * it is read back from: a line dropped here was a message that had been
  * answered and was gone after the next restart (VENTURE #1023).
  */
 static GQueue unwritten = G_QUEUE_INIT;
+static GMutex unwritten_lock;
 
 #define UNWRITTEN_MAX     20000
 #define UNWRITTEN_WAIT_US (250 * 1000)
@@ -576,7 +579,7 @@ transcript_line_write(
 	return TRUE;
 }
 
-/* As many as can be written, in the order they were said. */
+/* As many as can be written, in the order they were said.  Locked. */
 static gboolean
 unwritten_drain(void)
 {
@@ -596,9 +599,13 @@ static void
 unwritten_try(
 	gpointer data
 ){
-	gboolean done = unwritten_drain();
+	gboolean done;
 
 	(void)data;
+
+	g_mutex_lock(&unwritten_lock);
+	done = unwritten_drain();
+	g_mutex_unlock(&unwritten_lock);
 
 	g_mutex_lock(&retry_lock);
 	retry_asked = FALSE;
@@ -662,8 +669,11 @@ transcript_line_run(
 	gpointer data
 ){
 	TranscriptLine *job = data;
-	gboolean waiting = !g_queue_is_empty(&unwritten);
 	TranscriptLine *line = g_new0(TranscriptLine, 1);
+	g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&unwritten_lock);
+	gboolean waiting = !g_queue_is_empty(&unwritten);
+
+	(void)locker;
 
 	line->path = g_steal_pointer(&job->path);
 	line->line = g_steal_pointer(&job->line);
@@ -696,7 +706,10 @@ void
 clawt_room_unwritten_forget(
 	const gchar *path
 ){
+	g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&unwritten_lock);
 	GList *link = unwritten.head;
+
+	(void)locker;
 
 	while (link != NULL) {
 		GList *next = link->next;
@@ -708,6 +721,38 @@ clawt_room_unwritten_forget(
 		}
 		link = next;
 	}
+}
+
+gboolean
+clawt_room_unwritten_settle(
+	const gchar *path
+){
+	g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&unwritten_lock);
+	GList *link;
+
+	(void)locker;
+
+	/* Whether another try is wanted is the retry's own to find out. */
+	if (unwritten_drain())
+		return TRUE;
+
+	for (link = unwritten.head; link != NULL; link = link->next)
+		if (g_strcmp0(((TranscriptLine *)link->data)->path, path) == 0)
+			return FALSE;
+
+	return TRUE;
+}
+
+gboolean
+clawt_room_unwritten_any(void)
+{
+	gboolean any;
+
+	g_mutex_lock(&unwritten_lock);
+	any = !g_queue_is_empty(&unwritten);
+	g_mutex_unlock(&unwritten_lock);
+
+	return any;
 }
 
 /* Queues @line (taken) as the next line of @path. */
