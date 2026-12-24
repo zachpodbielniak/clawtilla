@@ -1750,6 +1750,60 @@ test_a_shared_machine_waits_for_a_start(void)
 }
 
 /*
+ * An agent stopped on its way up and removed before that start is over
+ * leaves the machine to whoever runs on it.  Its entry has gone by then,
+ * and with nobody on the machine it still goes down, once, as the shared
+ * machine it is.
+ */
+static void
+test_a_removed_start_leaves_a_shared_machine(void)
+{
+    guint i;
+
+    for (i = 0; i < 2; i++) {
+        gboolean used = i == 0;
+        Fixture fixture = { 0 };
+        g_autoptr(TestBox) box = NULL;
+        Started started = { 0 };
+
+        g_test_message("%s", used ? "kudu is on it" : "nobody is on it");
+        fixture_setup(&fixture, SHARED_FLEET);
+        box = give_box(&fixture, "kudu", 0);
+        clawt_agent_set_computer(agent_of(&fixture, "oryx"),
+                                 CLAWT_COMPUTER(box));
+        if (used)
+            start_now(&fixture, "kudu");
+        box->hold_ms = 2 * HELD_MS;
+
+        clawt_daemon_start_agent_then(fixture.daemon, "oryx", on_started,
+                                      &started, NULL);
+        while (g_atomic_int_get(&box->in_verb) == 0)
+            g_main_context_iteration(fixture.context, TRUE);
+        ask_ok(&fixture, "agent.stop", "{\"agent\":\"oryx\"}");
+        ask_ok(&fixture, "agent.remove", "{\"agent\":\"oryx\"}");
+        g_assert_null(config_of(&fixture, "oryx"));
+        g_assert_false(started.called);
+
+        while (!started.called)
+            g_main_context_iteration(fixture.context, TRUE);
+        g_assert_nonnull(started.error);
+
+        /* on its way down as alpha, which is what kudu's start asks after */
+        if (!used)
+            g_assert_false(clawt_daemon_machine_check_startable(
+                fixture.daemon, "kudu", NULL));
+        wait_machines_down(&fixture);
+        g_assert_cmpint(g_atomic_int_get(&box->stops), ==, used ? 0 : 1);
+        g_assert_cmpint(clawt_computer_get_state(CLAWT_COMPUTER(box)), ==,
+                        used ? CLAWT_COMPUTER_STATE_RUNNING
+                             : CLAWT_COMPUTER_STATE_STOPPED);
+
+        g_free(started.error);
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
  * An idle agent's machine goes down off the loop, and the message that
  * wakes it meanwhile is not lost: it is up again once the machine is free.
  */
@@ -2245,6 +2299,8 @@ main(int argc, char **argv)
                     test_a_shared_machine_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/machine/shared-waits-for-a-start",
                     test_a_shared_machine_waits_for_a_start);
+    g_test_add_func("/agent-lifecycle/machine/a-removed-start-leaves-it",
+                    test_a_removed_start_leaves_a_shared_machine);
     g_test_add_func("/agent-lifecycle/machine/idle-keeps-the-loop",
                     test_an_idle_stop_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/machine/pod-keeps-the-loop",

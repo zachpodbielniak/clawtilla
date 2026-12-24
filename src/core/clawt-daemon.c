@@ -8838,6 +8838,14 @@ typedef struct {
     gboolean       refused;    /* lost to a removal; not a start failure */
 
     /*
+     * The computers: entry @computer is, or NULL for the agent's own.
+     * Taken as the start begins, not asked when it ends: an agent removed
+     * meanwhile has no entry to say it by, and the machine others were
+     * running on was then stopped as if it had been its own (#1020).
+     */
+    gchar         *shared;
+
+    /*
      * Whoever asked to be told (clawt_daemon_start_agent_then()), with
      * why it did not start.  Without one, a failure is warned about.
      */
@@ -8931,6 +8939,7 @@ start_agent_job_free(gpointer data)
     g_clear_error(&job->error);
     g_free(job->agent_id);
     g_free(job->config_path);
+    g_free(job->shared);
     g_clear_object(&job->computer);
     g_clear_pointer(&job->credential_refs, g_hash_table_unref);
     g_free(job->secrets_dir);
@@ -9083,18 +9092,21 @@ on_agent_computer_started(GObject *source, GAsyncResult *result,
          * A shared machine is looked at however far this start came: the
          * agent that was stopped meanwhile left it up for this one.
          */
-        if (job->computer == NULL &&
-            clawt_daemon_shared_computer_id(self, job->agent_id) != NULL) {
+        if (job->computer == NULL && job->shared != NULL) {
             ClawtAgent *agent = clawt_agent_manager_get(self->agents,
                                                         job->agent_id);
+            ClawtComputer *machine = agent != NULL
+                ? clawt_agent_get_computer(agent) : NULL;
 
-            if (agent != NULL && clawt_agent_get_computer(agent) != NULL)
-                job->computer = g_object_ref(
-                    clawt_agent_get_computer(agent));
+            /* Removed meanwhile: the pool has the machine still. */
+            if (agent == NULL && self->shared_computers != NULL)
+                machine = g_hash_table_lookup(self->shared_computers,
+                                              job->shared);
+            if (machine != NULL)
+                job->computer = g_object_ref(machine);
         }
         if (job->computer != NULL &&
-            ((up && job->prepared) ||
-             clawt_daemon_shared_computer_id(self, job->agent_id) != NULL))
+            ((up && job->prepared) || job->shared != NULL))
             end_of_start_machine(self, job);
         start_agent_job_finish(self, job, done);
         return;
@@ -9393,6 +9405,7 @@ daemon_start_agent_async(ClawtDaemon             *self,
         g_main_context_pop_thread_default(self->main_context);
 
     job->agent_id = g_strdup(agent_id);
+    job->shared = g_strdup(clawt_daemon_shared_computer_id(self, agent_id));
     job->then = then;
     job->then_data = then_data;
     job->then_destroy = then_destroy;
@@ -10429,8 +10442,6 @@ static void
 end_of_start_machine(ClawtDaemon *self, StartAgentJob *job)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->agent_id);
-    const gchar *shared = clawt_daemon_shared_computer_id(self,
-                                                          job->agent_id);
     g_autofree gchar *owner = NULL;
 
     if (job->machine == START_MACHINE_KEEP ||
@@ -10445,18 +10456,19 @@ end_of_start_machine(ClawtDaemon *self, StartAgentJob *job)
             return;
     }
 
-    if (shared != NULL) {
+    if (job->shared != NULL) {
         g_autoptr(GPtrArray) others = clawt_daemon_shared_in_use(
-            self, shared, job->agent_id);
+            self, job->shared, job->agent_id);
 
         if (others->len > 0)
             return;
     }
 
-    owner = clawt_daemon_machine_owner(self, job->agent_id);
+    owner = job->shared != NULL ? clawt_computer_shared_owner(job->shared)
+                                : g_strdup(job->agent_id);
     clawt_daemon_computer_down_then(
         self, owner, job->computer,
-        job->machine == START_MACHINE_TEARDOWN && shared == NULL,
+        job->machine == START_MACHINE_TEARDOWN && job->shared == NULL,
         note_start_machine_down, g_strdup(job->agent_id), g_free);
 }
 
@@ -10481,9 +10493,13 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
     g_autoptr(ClawtAgent) agent = NULL;
     g_autoptr(ClawtComputer) computer = NULL;
     g_autofree gchar *id = g_strdup(agent_id);
+    g_autofree gchar *shared = NULL;
     gboolean was_starting;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    /* Now: a removal served while this waits takes the entry with it. */
+    shared = g_strdup(clawt_daemon_shared_computer_id(self, agent_id));
 
     if (machine != NULL)
         *machine = NULL;
@@ -10566,10 +10582,9 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      * still coming up is on it too: its start may have the machine
      * already, and would launch on one that had just been stopped.
      */
-    if (stop_machine && computer != NULL &&
-        clawt_daemon_shared_computer_id(self, agent_id) != NULL) {
+    if (stop_machine && computer != NULL && shared != NULL) {
         g_autoptr(GPtrArray) others = clawt_daemon_shared_in_use(
-            self, clawt_daemon_shared_computer_id(self, agent_id), agent_id);
+            self, shared, agent_id);
 
         if (others->len > 0)
             stop_machine = FALSE;
@@ -10665,6 +10680,9 @@ clawt_daemon_stop_agent_then(ClawtDaemon             *self,
     stop->data = data;
     stop->destroy = destroy;
 
+    /* Before the stop, which may serve the agent's removal. */
+    owner = clawt_daemon_machine_owner(self, stop->agent_id);
+
     was_running = stop_agent_internal(self, agent_id, TRUE, TRUE, &machine);
 
     if (machine == NULL) {
@@ -10674,7 +10692,6 @@ clawt_daemon_stop_agent_then(ClawtDaemon             *self,
         return was_running;
     }
 
-    owner = clawt_daemon_machine_owner(self, stop->agent_id);
     clawt_daemon_computer_down_then(self, owner, machine, FALSE,
                                     on_stopped_machine_down, stop,
                                     stop_then_free);
@@ -10703,16 +10720,17 @@ clawt_daemon_stop_agent_for_good(ClawtDaemon *self, const gchar *agent_id,
                                  gboolean stop_machine, const gchar *why)
 {
     g_autoptr(ClawtComputer) machine = NULL;
+    g_autofree gchar *owner = NULL;
     gboolean was_running;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
     g_return_val_if_fail(why != NULL, FALSE);
 
+    owner = clawt_daemon_machine_owner(self, agent_id);
+
     was_running = stop_agent_internal(self, agent_id, stop_machine, FALSE,
                                       &machine);
     if (machine != NULL) {
-        g_autofree gchar *owner = clawt_daemon_machine_owner(self, agent_id);
-
         /* Nobody waits for it: a shared machine whose last helper went. */
         g_hash_table_remove(self->stopping, agent_id);
         clawt_daemon_computer_down_then(self, owner, machine, FALSE,
