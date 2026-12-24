@@ -773,6 +773,57 @@ test_an_empty_number_is_not_zero(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A list is one line of text in the form, so an item with a comma in it
+ * has to survive being shown and saved: opening an integration and
+ * pressing Save used to turn one argument into two.
+ */
+static void
+test_an_unchanged_list_is_saved_as_it_was(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *value = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *saved = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	JsonArray *args;
+	const gchar *at;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list",
+	     "{\"integrations\":[{\"name\":\"files\",\"type\":\"mcp\","
+	     "\"command\":\"serve\",\"args\":[\"--only=a,b\",\"/srv\"]}]}");
+
+	page = get(&fixture, "/settings/integrations/files");
+	at = strstr(page, "name=\"args\"");
+	g_assert_nonnull(at);
+	while (at > page && *at != '<')
+		at--;
+	at = strstr(at, "value=\"");
+	g_assert_nonnull(at);
+	at += strlen("value=\"");
+	value = g_strndup(at, strcspn(at, "\""));
+
+	/* sent back exactly as the form showed it */
+	{
+		g_autofree gchar *encoded = g_uri_escape_string(value, NULL, FALSE);
+
+		form = g_strdup_printf("command=serve&args=%s", encoded);
+	}
+	saved = post(&fixture, "/settings/integrations/files/save", form);
+	g_assert_true(status_is(saved, 303));
+
+	sent = asked(fixture.daemon, "integration.update");
+	g_assert_nonnull(sent);
+	args = json_object_get_array_member(json_node_get_object(sent), "args");
+	g_assert_cmpuint(json_array_get_length(args), ==, 2);
+	g_assert_cmpstr(json_array_get_string_element(args, 0), ==,
+	                "--only=a,b");
+	g_assert_cmpstr(json_array_get_string_element(args, 1), ==, "/srv");
+	fixture_teardown(&fixture);
+}
+
 /* ── What the daemon said, still there when it is drawn ──────────── */
 
 /*
@@ -1707,6 +1758,8 @@ main(int argc, char *argv[])
 	                test_our_pages_say_whose_they_are);
 	g_test_add_func("/web-pages/gate/sign-in-is-a-write",
 	                test_a_link_starts_no_sign_in);
+	g_test_add_func("/web-pages/integration/list",
+	                test_an_unchanged_list_is_saved_as_it_was);
 	g_test_add_func("/web-pages/said/refused-action",
 	                test_a_refused_action_says_why);
 	g_test_add_func("/web-pages/said/routine-in-part",

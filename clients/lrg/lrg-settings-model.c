@@ -603,7 +603,7 @@ clawt_lrg_settings_field_initial(const ClawtIntegrationField *field,
     }
 
     case CLAWT_FIELD_LIST:
-        return clawt_lrg_settings_join_strings(integration, field->key, ", ");
+        return clawt_integration_field_list_text(integration, field->key);
 
     case CLAWT_FIELD_INT:
         if (!present)
@@ -749,7 +749,7 @@ add_field(JsonBuilder *builder, JsonArray *secrets,
         return TRUE;
 
     case CLAWT_FIELD_LIST: {
-        g_auto(GStrv) items = clawt_lrg_settings_split_list(value);
+        g_auto(GStrv) items = clawt_integration_field_split_list(value);
 
         add_string_array(builder, field->key, (const gchar *const *)items);
         return TRUE;

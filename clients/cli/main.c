@@ -12580,18 +12580,14 @@ apply_setting(JsonBuilder *builder, JsonArray *secrets,
     }
 
     case CLAWT_SCHEMA_STRING_LIST: {
-        g_auto(GStrv) values = NULL;
+        g_auto(GStrv) values = clawt_integration_field_split_list(value);
         guint k;
 
         json_builder_set_member_name(builder, key);
         json_builder_begin_array(builder);
 
-        if (*value != '\0') {
-            values = g_strsplit(value, ",", -1);
-
-            for (k = 0; values[k] != NULL; k++)
-                json_builder_add_string_value(builder, g_strstrip(values[k]));
-        }
+        for (k = 0; values[k] != NULL; k++)
+            json_builder_add_string_value(builder, values[k]);
 
         json_builder_end_array(builder);
 
