@@ -39,6 +39,8 @@ static struct {
     LrgViewport      *viewport;
     ClawtOfficeScene *scene;
     ClawtOfficeFeed  *feed;
+    guint             fleet;        /* the ClawtLrgApp:fleet the feed reads */
+    gboolean          reached;      /* it was made on a connected client */
     gdouble           last_time;
     gfloat            pointer_x;
     gfloat            pointer_y;
@@ -405,6 +407,42 @@ on_open_office(LrgButton *button, gpointer user_data)
         ? CLAWT_OFFICE_VIEW_3D : CLAWT_OFFICE_VIEW_2D);
 }
 
+static void
+start_feed(ClawtLrgApp *app)
+{
+    clawt_office_feed_free(view.feed);
+    view.fleet = app->fleet;
+    view.reached = clawt_client_is_connected(app->client);
+    view.feed = clawt_office_feed_new(app->client, app->context, NULL, &feed_funcs, app);
+}
+
+/*
+ * The feed holds the client it was made with, and the page is built once:
+ * after a switch the office went on asking a client that had hung up, and
+ * drew the last fleet's people standing still.  A new daemon gets a new
+ * feed and an empty office, in the view the person had chosen; and a feed
+ * whose one read of the world went to a daemon not reached yet is made
+ * again now that it is.
+ */
+void
+clawt_lrg_office_view_refresh(ClawtLrgApp *app)
+{
+    if (view.feed == NULL)
+        return;
+
+    if (view.fleet != app->fleet) {
+        ClawtOfficeSceneMode mode = clawt_office_scene_get_mode(view.scene);
+
+        clawt_office_feed_free(g_steal_pointer(&view.feed));
+        clawt_office_scene_free(view.scene);
+        view.scene = clawt_office_scene_new();
+        clawt_office_scene_set_mode(view.scene, mode);
+        start_feed(app);
+    } else if (!view.reached && clawt_client_is_connected(app->client)) {
+        start_feed(app);
+    }
+}
+
 void
 clawt_lrg_office_view_add(ClawtLrgApp *app, LrgWidget *parent)
 {
@@ -412,7 +450,7 @@ clawt_lrg_office_view_add(ClawtLrgApp *app, LrgWidget *parent)
     LrgWidget *bar = clawt_lrg_hbox(8.0f);
 
     view.app = app;
-    clawt_office_feed_free(view.feed);
+    clawt_office_feed_free(g_steal_pointer(&view.feed));
     clawt_office_scene_free(view.scene);
     view.scene = clawt_office_scene_new();
     view.last_time = 0.0;
@@ -467,7 +505,7 @@ clawt_lrg_office_view_add(ClawtLrgApp *app, LrgWidget *parent)
     g_object_unref(view.viewport);
     clawt_lrg_take(parent, clawt_lrg_card(box));
 
-    view.feed = clawt_office_feed_new(app->client, app->context, NULL, &feed_funcs, app);
+    start_feed(app);
 }
 
 void

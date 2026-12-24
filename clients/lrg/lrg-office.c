@@ -258,6 +258,7 @@ build(ClawtLrgApp *app)
 static void
 refresh(ClawtLrgApp *app)
 {
+    clawt_lrg_office_view_refresh(app);
     request_worlds(app);
     request_snapshot(app);
 }
@@ -350,6 +351,12 @@ clawt_lrg_office_view_event(ClawtLrgApp *app, ClawtEvent *event)
 {
     (void)app;
     (void)event;
+}
+
+void
+clawt_lrg_office_view_refresh(ClawtLrgApp *app)
+{
+    (void)app;
 }
 
 gboolean
