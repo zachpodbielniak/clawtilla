@@ -1944,7 +1944,7 @@ main(
 	g_autofree gchar *path = NULL;
 	gint status;
 
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	/* Ours first, so the adoption finds the fake and not a real one. */
 	cli_dir = g_dir_make_tmp("clawt-keep-cli-XXXXXX", NULL);
