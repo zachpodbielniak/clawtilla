@@ -300,7 +300,9 @@ draw_columns(ClawtLrgApp *app, LrgWidget *host, ClawtLrgBoard *model)
 
     lrg_scroll_box_set_hscroll(scroll, TRUE);
     lrg_scroll_box_set_vscroll(scroll, TRUE);
+    /* it takes its own reference; keeping ours lost every column per redraw */
     lrg_scroll_box_set_child(scroll, row);
+    g_object_unref(row);
     lrg_widget_set_height(LRG_WIDGET(scroll), 480.0f);
     clawt_lrg_take(host, LRG_WIDGET(scroll));
 }
@@ -703,12 +705,17 @@ static void
 install_combo(LrgWidget **where, LrgWidget *slot, gchar **ids, gchar **labels,
               const gchar *keep, ClawtLrgApp *app)
 {
+    /*
+     * Copied before the slot is emptied: a caller keeping the choice made
+     * passes the id the old combo holds, and emptying the slot frees it.
+     */
+    g_autofree gchar *kept = g_strdup(keep);
     LrgWidget *combo;
 
     board.filling = TRUE;
     clawt_lrg_clear(slot);
     combo = clawt_lrg_combo((const gchar *const *)ids,
-                            (const gchar *const *)labels, keep);
+                            (const gchar *const *)labels, kept);
     g_signal_connect(combo, "changed", G_CALLBACK(on_filter), app);
     clawt_lrg_add(slot, combo);
     *where = combo;
