@@ -521,7 +521,7 @@ GPtrArray *clawt_config_get_agents(ClawtConfig *self);
 /**
  * clawt_config_get_agent:
  * @self: a #ClawtConfig
- * @id: an agent id
+ * @id: (nullable): an agent id
  *
  * Returns: (transfer none) (nullable): the agent, or %NULL
  */
@@ -2436,7 +2436,7 @@ GPtrArray *clawt_config_get_integrations(ClawtConfig *self);
 /**
  * clawt_config_get_integration:
  * @self: a #ClawtConfig
- * @name: an instance name
+ * @name: (nullable): an instance name
  *
  * Returns: (transfer none) (nullable): the instance, or %NULL
  */
@@ -2558,7 +2558,7 @@ GPtrArray *clawt_config_get_routines(ClawtConfig *self);
 /**
  * clawt_config_get_routine:
  * @self: a #ClawtConfig
- * @id: a routine id
+ * @id: (nullable): a routine id
  *
  * Returns: (transfer none) (nullable): the routine
  */

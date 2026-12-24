@@ -1376,6 +1376,21 @@ obj_str(
     return json_node_get_string(n);
 }
 
+/*
+ * Element @index of a list somebody else sent, or NULL when it is not a
+ * string: json-glib's own getter needs to be told it is a value first.
+ */
+static const gchar *
+list_str(
+    JsonArray *list,
+    guint      index
+){
+    JsonNode *node = json_array_get_element(list, index);
+
+    return node != NULL && json_node_get_value_type(node) == G_TYPE_STRING
+        ? json_node_get_string(node) : NULL;
+}
+
 /* A short, single-line, printable copy of something another fleet said. */
 static gchar *
 bounded(
@@ -8472,7 +8487,7 @@ receive_room(
                 guint k;
 
                 for (k = 0; k < json_array_get_length(list) && k < 16; k++) {
-                    const gchar *mentioned = json_array_get_string_element(list, k);
+                    const gchar *mentioned = list_str(list, k);
                     ClawtAgent *agent = mentioned != NULL && clawt_is_valid_id(mentioned)
                         ? clawt_agent_manager_get(self->agents, mentioned) : NULL;
                     ClawtAgentConfig *config = agent != NULL ? clawt_agent_get_config(agent) : NULL;
@@ -8945,7 +8960,7 @@ handle_discover(
         guint i;
 
         for (i = 0; i < json_array_get_length(list); i++) {
-            const gchar *endpoint = json_array_get_string_element(list, i);
+            const gchar *endpoint = list_str(list, i);
             if (endpoint != NULL)
                 discover_probe(d, endpoint, NULL);
         }
@@ -10809,8 +10824,12 @@ clawt_daemon_handle_federation(
     if (g_strcmp0(kind, "federation.invite.accept") == 0)
         return handle_invite_accept(self, request, payload);
     if (g_strcmp0(kind, "federation.invite.revoke") == 0) {
-        if (!clawt_fed_registry_remove_invite(self->fed_registry,
-                                              clawt_ipc_payload_string(payload, "id")))
+        const gchar *id = clawt_ipc_payload_string(payload, "id");
+
+        if (id == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                       "federation.invite.revoke needs an id");
+        if (!clawt_fed_registry_remove_invite(self->fed_registry, id))
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND, "no such invite");
         save_registry(self);
         return reply_object(request, json_object_new());
@@ -10868,7 +10887,7 @@ clawt_daemon_handle_federation(
             g_autoptr(GError) error = NULL;
 
             for (i = 0; i < json_array_get_length(list); i++) {
-                const gchar *rule = json_array_get_string_element(list, i);
+                const gchar *rule = list_str(list, i);
 
                 if (rule == NULL || !clawt_fed_rule_check(rule, &error)) {
                     json_array_unref(out);

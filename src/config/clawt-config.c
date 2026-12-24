@@ -6899,7 +6899,9 @@ clawt_config_get_agent(ClawtConfig *self, const gchar *id)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(id != NULL, NULL);
+
+    if (id == NULL)
+        return NULL;
 
     for (i = 0; i < self->agents->len; i++) {
         ClawtAgentConfig *agent = g_ptr_array_index(self->agents, i);
@@ -9227,7 +9229,9 @@ clawt_config_get_integration(ClawtConfig *self, const gchar *name)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(name != NULL, NULL);
+
+    if (name == NULL)
+        return NULL;
 
     for (i = 0; i < self->integrations->len; i++) {
         ClawtIntegrationConfig *instance =
@@ -10035,7 +10039,9 @@ clawt_config_get_routine(ClawtConfig *self, const gchar *id)
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
-    g_return_val_if_fail(id != NULL, NULL);
+
+    if (id == NULL)
+        return NULL;
 
     for (i = 0; i < self->routines->len; i++) {
         ClawtRoutine *routine = g_ptr_array_index(self->routines, i);

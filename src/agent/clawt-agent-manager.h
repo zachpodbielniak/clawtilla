@@ -95,7 +95,7 @@ GPtrArray *clawt_agent_manager_list(ClawtAgentManager *self);
 /**
  * clawt_agent_manager_get:
  * @self: a #ClawtAgentManager
- * @agent_id: an agent id
+ * @agent_id: (nullable): an agent id
  *
  * Returns: (transfer none) (nullable): the agent, or %NULL
  */

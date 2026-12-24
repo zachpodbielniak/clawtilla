@@ -881,7 +881,8 @@ clawt_fed_registry_remove(
     ClawtFedRegistry *self,
     const gchar      *alias
 ){
-    return g_hash_table_remove(self->peers, alias);
+    /* g_str_hash() reads its key: a caller with no name removes nothing */
+    return alias != NULL && g_hash_table_remove(self->peers, alias);
 }
 
 void
@@ -905,7 +906,8 @@ clawt_fed_registry_remove_invite(
     ClawtFedRegistry *self,
     const gchar      *id
 ){
-    return g_hash_table_remove(self->invites, id);
+    /* as clawt_fed_registry_find_invite(): no id is no such invite */
+    return id != NULL && g_hash_table_remove(self->invites, id);
 }
 
 GPtrArray *

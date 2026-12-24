@@ -772,7 +772,10 @@ ClawtAgent *
 clawt_agent_manager_get(ClawtAgentManager *self, const gchar *agent_id)
 {
     g_return_val_if_fail(CLAWT_IS_AGENT_MANAGER(self), NULL);
-    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    /* An id a client left out names no agent, as in every other lookup. */
+    if (agent_id == NULL)
+        return NULL;
 
     return g_hash_table_lookup(self->by_id, agent_id);
 }

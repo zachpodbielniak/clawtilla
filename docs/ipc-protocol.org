@@ -106,6 +106,8 @@ CRITICAL and its fallback answer.  In ~clawtilla-gtk~ that reader runs on
 *every* reply, so pressing Start printed a critical and started the agent
 anyway.
 
+A request with no payload, or with one that is not an object, is read as one with an empty object, and a member that is missing or of another type as one that is not there: it is answered, with an error when the member was needed (VENTURE #1020).
+
 ** Kinds
 
 *** control.*
