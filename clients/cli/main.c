@@ -11731,10 +11731,8 @@ read_secret(const gchar *prompt)
  * the first one.
  */
 static gboolean
-apply_setting(JsonBuilder *builder, JsonArray *secrets, const gchar *argument)
+apply_setting(JsonBuilder *builder, const gchar *argument)
 {
-    ClawtIntegrationField field = { 0 };
-    g_autoptr(GError) error = NULL;
     g_auto(GStrv) parts = g_strsplit(argument, "=", 2);
     g_autofree gchar *schema_key = NULL;
     const ClawtSchemaEntry *entry;
@@ -11764,22 +11762,25 @@ apply_setting(JsonBuilder *builder, JsonArray *secrets, const gchar *argument)
         return FALSE;
     }
 
-    /* The rules for a number and a secret are the ones the forms use. */
-    field.key = key;
-    field.label = key;
-
     switch (entry->type) {
-    case CLAWT_SCHEMA_SECRET:
-        /* Empty is "keep it" in a form; typed here, it is a mistake. */
-        if (*value == '\0' ||
-            !clawt_integration_field_add_secret(&field, secrets, value,
-                                                NULL)) {
+    case CLAWT_SCHEMA_SECRET: {
+        g_auto(GStrv) ref = g_strsplit(value, ":", 2);
+
+        if (ref[1] == NULL) {
             g_printerr("clawtilla: %s must be a reference -- file:PATH, "
                        "env:NAME or command:\"...\"\n", key);
             return FALSE;
         }
 
+        json_builder_set_member_name(builder, "secret_key");
+        json_builder_add_string_value(builder, key);
+        json_builder_set_member_name(builder, "secret_backend");
+        json_builder_add_string_value(builder, ref[0]);
+        json_builder_set_member_name(builder, "secret_locator");
+        json_builder_add_string_value(builder, ref[1]);
+
         return TRUE;
+    }
 
     case CLAWT_SCHEMA_STRING_LIST: {
         g_auto(GStrv) values = NULL;
@@ -11801,13 +11802,8 @@ apply_setting(JsonBuilder *builder, JsonArray *secrets, const gchar *argument)
     }
 
     case CLAWT_SCHEMA_INT:
-        /* `key=` is the default again, and a typo is refused, never 0. */
-        if (!clawt_integration_field_add_int(&field, builder, value,
-                                             &error)) {
-            g_printerr("clawtilla: %s\n", error->message);
-            return FALSE;
-        }
-
+        json_builder_set_member_name(builder, key);
+        json_builder_add_int_value(builder, g_ascii_strtoll(value, NULL, 10));
         return TRUE;
 
     case CLAWT_SCHEMA_BOOLEAN:
@@ -11839,7 +11835,6 @@ build_integration_payload(const gchar *name, const gchar *type_id,
                           int argc, char *argv[], int first)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonArray) secrets = json_array_new();
     int i;
 
     json_builder_begin_object(builder);
@@ -11864,11 +11859,9 @@ build_integration_payload(const gchar *name, const gchar *type_id,
         if (argv[i] == NULL)
             continue;
 
-        if (!apply_setting(builder, secrets, argv[i]))
+        if (!apply_setting(builder, argv[i]))
             return NULL;
     }
-
-    clawt_integration_secrets_write(secrets, builder);
 
     json_builder_end_object(builder);
 
