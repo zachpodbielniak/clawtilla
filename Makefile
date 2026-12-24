@@ -1630,6 +1630,8 @@ $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-sentinel: $(CLI_BIN_TARGET)
 # The policy hook test runs the real CLI's policy-hook against a fake daemon.
 $(OUTDIR)/tests/test-policy-hook: $(CLI_BIN_TARGET)
+# So does the approval test, with the CLI's connector relay as well.
+$(OUTDIR)/tests/test-approval-shows-call: $(CLI_BIN_TARGET)
 # The notify test reads the unit the real CLI generates.
 $(OUTDIR)/tests/test-daemon-notify: $(CLI_BIN_TARGET)
 # routine set --when runs the real CLI against a fake daemon.

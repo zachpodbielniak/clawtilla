@@ -4716,21 +4716,24 @@ cmd_policy_hook(int argc, char *argv[])
         return 2;
     }
 
-    /* The call, for the person asked: the tool and its input, bounded. */
-    if (json_object_has_member(call, "tool_input")) {
-        g_autofree gchar *full = json_to_string(json_object_get_member(call, "tool_input"), FALSE);
-        /*
-         * Cut on a character: a byte cut lands mid-sequence in two of
-         * three CJK calls, the frame is then not UTF-8, the daemon cannot
-         * parse it and answers nothing the hook can match, so the call
-         * was blocked at the deadline as an unanswered question
-         * (VENTURE #875).
-         */
-        g_autofree gchar *args = clawt_utf8_truncate(full, 400, FALSE);
+    /* The call, for the person asked. */
+    {
+        JsonNode *given = json_object_get_member(call, "tool_input");
+        g_autoptr(GError) unsure = NULL;
 
-        summary = g_strdup_printf("%s %s", tool, args);
-    } else {
-        summary = g_strdup(tool);
+        summary = clawt_policy_describe_call(
+            tool, (given != NULL && JSON_NODE_HOLDS_OBJECT(given))
+                ? json_node_get_object(given) : NULL);
+
+        /* The CLI has already read it its own way, so it is only said. */
+        if (!clawt_policy_call_is_exact(input, &unsure)) {
+            gchar *said = g_strdup_printf(
+                "%s\n\nWhat runs may differ from what is shown: %s.", summary,
+                unsure->message);
+
+            g_free(summary);
+            summary = said;
+        }
     }
 
     client = clawt_client_new(socket_path);
@@ -11168,7 +11171,8 @@ cmd_task(int argc, char *argv[])
  * starts and so cannot fail open.
  */
 static gboolean relay_policy_gate(const gchar *agent_id, const gchar *tool,
-                                  const gchar *klass, gchar **refusal);
+                                  JsonObject *arguments, const gchar *klass,
+                                  gchar **refusal);
 
 typedef struct {
     const gchar *agent_id;
@@ -11209,7 +11213,7 @@ desktop_control_gate(const gchar *tool, JsonObject *arguments,
     }
 
     /* The agent's action rules first: a takeover is about now, a rule always. */
-    if (!relay_policy_gate(agent_id, tool, "desktop_input", refusal))
+    if (!relay_policy_gate(agent_id, tool, arguments, "desktop_input", refusal))
         return FALSE;
 
     client = connect_to_daemon();
@@ -12845,14 +12849,16 @@ connector_connect(ClawtClient *client, const gchar *name)
  */
 static gboolean
 relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
+                       JsonObject *arguments,
                        const gchar *klass, const gchar *origin,
                        gchar **refusal);
 
 static gboolean
-relay_policy_gate(const gchar *agent_id, const gchar *tool, const gchar *klass,
-                  gchar **refusal)
+relay_policy_gate(const gchar *agent_id, const gchar *tool,
+                  JsonObject *arguments, const gchar *klass, gchar **refusal)
 {
-    return relay_policy_gate_full(agent_id, tool, klass, NULL, refusal);
+    return relay_policy_gate_full(agent_id, tool, arguments, klass, NULL,
+                                  refusal);
 }
 
 /*
@@ -12862,6 +12868,7 @@ relay_policy_gate(const gchar *agent_id, const gchar *tool, const gchar *klass,
  */
 static gboolean
 relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
+                       JsonObject *arguments,
                        const gchar *klass, const gchar *origin,
                        gchar **refusal)
 {
@@ -12879,10 +12886,16 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
      * (docs/mailboxes.org, "A turn a restart cut short").
      */
     {
-        g_autofree gchar *summary = (origin != NULL)
+        g_autofree gchar *label = (origin != NULL)
             ? g_strdup_printf("%s, asked by an app in chat (not the model)",
                               tool)
             : g_strdup(tool);
+        /*
+         * With what it is called with: an approval of a tool's name alone
+         * is an approval of whatever it was going to do (VENTURE #1023).
+         */
+        g_autofree gchar *summary = clawt_policy_describe_call(label,
+                                                               arguments);
 
         reply = clawt_client_request_full(
             client, "policy.check",
@@ -12907,10 +12920,8 @@ static gboolean
 connector_policy_gate(const gchar *tool, JsonObject *arguments,
                       gchar **refusal, gpointer user_data)
 {
-    (void)arguments;
-
     *refusal = NULL;
-    return relay_policy_gate(user_data, tool, "external", refusal);
+    return relay_policy_gate(user_data, tool, arguments, "external", refusal);
 }
 
 /* The same rules for a call an MCP app's view made, said as the app's. */
@@ -12918,11 +12929,9 @@ static gboolean
 connector_app_policy_gate(const gchar *tool, JsonObject *arguments,
                           gchar **refusal, gpointer user_data)
 {
-    (void)arguments;
-
     *refusal = NULL;
-    return relay_policy_gate_full(user_data, tool, "external", "app",
-                                  refusal);
+    return relay_policy_gate_full(user_data, tool, arguments, "external",
+                                  "app", refusal);
 }
 
 /*

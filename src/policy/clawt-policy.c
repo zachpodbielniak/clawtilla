@@ -15,6 +15,8 @@
 #include "clawtilla.h"
 #include "policy/clawt-policy.h"
 
+#include <errno.h>
+#include <math.h>
 #include <string.h>
 #include <libreclaw.h>
 
@@ -406,4 +408,360 @@ clawt_policy_hook_timeout_seconds(gint configured)
 {
     return clawt_policy_ask_timeout_seconds(configured) +
            CLAWT_POLICY_HOOK_TIMEOUT_MARGIN_SECONDS;
+}
+
+/* ── What an approval shows ───────────────────────────────────────── */
+
+#define REDACTED "[REDACTED]"
+
+/* How much of one value is shown, tried in turn until the whole fits. */
+static const gsize value_caps[] = { 600, 200, 60 };
+
+/* Nothing a tool takes nests this far; a text that does is not read down. */
+#define DESCRIBE_MAX_DEPTH (24)
+
+/*
+ * Whether an argument called @name holds a credential, whatever its value.
+ * The rule notes on a changed setting use, and the few names that are
+ * credentials on their own in a request.
+ */
+static gboolean
+argument_is_credential(const gchar *name, const gchar *value)
+{
+    static const gchar * const alone[] = {
+        "auth", "authorization", "proxy_authorization", "bearer", "cookie",
+        "set_cookie", "credential", "credentials", "pass", "pwd", "pw", NULL
+    };
+    static const gchar * const keys[] = {
+        "api_key", "apikey", "access_key", "private_key", "secret_key",
+        "signing_key", "encryption_key", NULL
+    };
+    g_autofree gchar *folded = NULL;
+    guint i;
+
+    while (*name == '-')
+        name++;
+    folded = g_ascii_strdown(name, -1);
+    g_strdelimit(folded, "-", '_');
+
+    if (g_strv_contains(alone, folded))
+        return TRUE;
+    if (!clawt_change_key_is_credential(folded, folded))
+        return FALSE;
+    if (!g_str_has_suffix(folded, "_key"))
+        return TRUE;
+
+    for (i = 0; keys[i] != NULL; i++)
+        if (g_str_has_suffix(folded, keys[i]))
+            return TRUE;
+
+    /*
+     * `issue_key`, `project_key`: what is being acted on, which is the
+     * one thing the reader must see.  Hidden only when it looks random.
+     */
+    return value != NULL && strlen(value) >= 16 && strchr(value, ' ') == NULL;
+}
+
+/* @text as the inside of a JSON string, nothing in it able to redraw the rest. */
+static void
+append_quoted(GString *out, const gchar *text)
+{
+    const gchar *p;
+
+    g_string_append_c(out, '"');
+
+    for (p = text; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+
+        switch (c) {
+        case '"':  g_string_append(out, "\\\""); continue;
+        case '\\': g_string_append(out, "\\\\"); continue;
+        case '\n': g_string_append(out, "\\n"); continue;
+        case '\r': g_string_append(out, "\\r"); continue;
+        case '\t': g_string_append(out, "\\t"); continue;
+        default: break;
+        }
+
+        /*
+         * Controls, and the format characters: a direction override shows
+         * an address backwards and a zero-width one hides in it.
+         */
+        if (g_unichar_iscntrl(c) || g_unichar_type(c) == G_UNICODE_FORMAT ||
+            g_unichar_type(c) == G_UNICODE_LINE_SEPARATOR ||
+            g_unichar_type(c) == G_UNICODE_PARAGRAPH_SEPARATOR) {
+            if (c > 0xFFFF)
+                g_string_append_printf(out, "\\u%04X\\u%04X",
+                                       (guint)(0xD800 + ((c - 0x10000) >> 10)),
+                                       (guint)(0xDC00 + ((c - 0x10000) & 0x3FF)));
+            else
+                g_string_append_printf(out, "\\u%04X", (guint)c);
+        } else {
+            g_string_append_unichar(out, c);
+        }
+    }
+
+    g_string_append_c(out, '"');
+}
+
+static void
+append_text_value(GString *out, const gchar *text, gsize cap)
+{
+    g_autofree gchar *head = NULL;
+    g_autofree gchar *clean = NULL;
+    g_autofree gchar *shown = NULL;
+    gsize whole = strlen(text);
+
+    /*
+     * Redacted before it is cut, since half a key is not recognised as
+     * one; and only as much of it as could be shown, since redacting a
+     * file somebody is writing would hold the caller for nothing.
+     */
+    head = clawt_utf8_cap(text, 8192);
+    clean = clawt_redact_secrets(head);
+    shown = clawt_utf8_cap(clean, cap);
+    append_quoted(out, shown);
+
+    if (strlen(shown) < strlen(clean) || strlen(head) < whole)
+        g_string_append_printf(out, "[... %" G_GSIZE_FORMAT " more bytes not "
+                               "shown]", (strlen(clean) - strlen(shown)) +
+                               (whole - MIN(strlen(head), whole)));
+}
+
+static void
+append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
+            guint depth)
+{
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node)) {
+        g_string_append(out, "null");
+        return;
+    }
+
+    if (depth > DESCRIBE_MAX_DEPTH) {
+        g_string_append(out, "[... nested too deep to show]");
+        return;
+    }
+
+    if (JSON_NODE_HOLDS_OBJECT(node)) {
+        JsonObject *object = json_node_get_object(node);
+        g_autoptr(GList) members = json_object_get_members(object);
+        const gchar *named = NULL;
+        GList *l;
+
+        /* A header or a variable, as {"name": ..., "value": ...}. */
+        if (json_object_has_member(object, "value")) {
+            JsonNode *name = json_object_get_member(object, "name");
+
+            if (name == NULL)
+                name = json_object_get_member(object, "key");
+            if (name != NULL && JSON_NODE_HOLDS_VALUE(name) &&
+                json_node_get_value_type(name) == G_TYPE_STRING)
+                named = json_node_get_string(name);
+        }
+
+        g_string_append_c(out, '{');
+        for (l = members; l != NULL; l = l->next) {
+            JsonNode *value = json_object_get_member(object, l->data);
+            const gchar *text = (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
+                                 json_node_get_value_type(value) == G_TYPE_STRING)
+                ? json_node_get_string(value) : NULL;
+
+            if (l != members)
+                g_string_append_c(out, ',');
+            append_quoted(out, l->data);
+            g_string_append_c(out, ':');
+            append_node(out, value,
+                        secret || argument_is_credential(l->data, text) ||
+                        (named != NULL && g_strcmp0(l->data, "value") == 0 &&
+                         argument_is_credential(named, text)),
+                        cap, depth + 1);
+        }
+        g_string_append_c(out, '}');
+        return;
+    }
+
+    if (JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *array = json_node_get_array(node);
+        gboolean next_is_secret = FALSE;
+        guint i;
+
+        g_string_append_c(out, '[');
+        for (i = 0; i < json_array_get_length(array); i++) {
+            JsonNode *item = json_array_get_element(array, i);
+            const gchar *text = (JSON_NODE_HOLDS_VALUE(item) &&
+                                 json_node_get_value_type(item) == G_TYPE_STRING)
+                ? json_node_get_string(item) : NULL;
+
+            if (i > 0)
+                g_string_append_c(out, ',');
+            append_node(out, item, secret || next_is_secret, cap, depth + 1);
+
+            /* A command line: `--password` and then its value. */
+            next_is_secret = text != NULL && text[0] == '-' &&
+                strpbrk(text, " =") == NULL &&
+                argument_is_credential(text, NULL);
+
+            /* No more is shown however many there are. */
+            if (out->len > CLAWT_POLICY_CALL_MAX_BYTES * 8) {
+                g_string_append_printf(out, ",[... %u more items]",
+                                       json_array_get_length(array) - i - 1);
+                break;
+            }
+        }
+        g_string_append_c(out, ']');
+        return;
+    }
+
+    /* A switch says nothing secret by itself, whatever it is called. */
+    if (secret && json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
+        g_string_append(out, REDACTED);
+        return;
+    }
+
+    if (json_node_get_value_type(node) == G_TYPE_STRING) {
+        append_text_value(out, json_node_get_string(node), cap);
+    } else {
+        g_autofree gchar *scalar = json_to_string(node, FALSE);
+
+        g_string_append(out, scalar);
+    }
+}
+
+gchar *
+clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
+{
+    g_autoptr(GString) shown = g_string_new(NULL);
+    g_autoptr(JsonNode) node = NULL;
+    guint i;
+
+    g_return_val_if_fail(label != NULL, NULL);
+
+    if (arguments == NULL || json_object_get_size(arguments) == 0)
+        return g_utf8_make_valid(label, -1);
+
+    node = json_node_init_object(json_node_alloc(), arguments);
+
+    for (i = 0; i < G_N_ELEMENTS(value_caps); i++) {
+        g_string_truncate(shown, 0);
+        append_node(shown, node, FALSE, value_caps[i], 0);
+        if (shown->len <= CLAWT_POLICY_CALL_MAX_BYTES)
+            break;
+    }
+
+    if (shown->len > CLAWT_POLICY_CALL_MAX_BYTES) {
+        g_autofree gchar *cut = clawt_utf8_cap(shown->str,
+                                               CLAWT_POLICY_CALL_MAX_BYTES);
+
+        /* First, so it is read before a list that looks complete. */
+        return g_strdup_printf("%s [cut: at least %" G_GSIZE_FORMAT " more "
+                               "bytes of this call are not shown] %s [...]",
+                               label, shown->len - strlen(cut), cut);
+    }
+
+    return g_strdup_printf("%s %s", label, shown->str);
+}
+
+typedef struct {
+    GHashTable *objects;    /* JsonObject* -> set of its member names */
+    gchar      *twice;
+} MemberCheck;
+
+static void
+on_object_member(JsonParser *parser, JsonObject *object, const gchar *name,
+                 gpointer user_data)
+{
+    MemberCheck *check = user_data;
+    GHashTable *names = g_hash_table_lookup(check->objects, object);
+
+    (void)parser;
+
+    if (names == NULL) {
+        names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        /* Held, so another object cannot turn up at this address. */
+        g_hash_table_insert(check->objects, json_object_ref(object), names);
+    }
+
+    if (!g_hash_table_add(names, g_strdup(name)) && check->twice == NULL)
+        check->twice = g_strdup(name);
+}
+
+/* What in @json, known to parse, is not held as it is written; or NULL. */
+static const gchar *
+inexact_value(const gchar *json)
+{
+    const gchar *p = json;
+    gboolean quoted = FALSE;
+
+    while (*p != '\0') {
+        if (quoted) {
+            if (*p == '\\' && p[1] != '\0') {
+                if (strncmp(p, "\\u0000", 6) == 0)
+                    return "a NUL inside a string";
+                p += 2;
+                continue;
+            }
+            quoted = *p != '"';
+            p++;
+        } else if (*p == '"') {
+            quoted = TRUE;
+            p++;
+        } else if (*p == '-' || g_ascii_isdigit(*p)) {
+            gsize length = strspn(p, "+-.0123456789eE");
+            g_autofree gchar *number = g_strndup(p, length);
+
+            errno = 0;
+            if (strpbrk(number, ".eE") != NULL) {
+                if (!isfinite(g_ascii_strtod(number, NULL)))
+                    return "a number too large to read";
+            } else {
+                g_ascii_strtoll(number, NULL, 10);
+                if (errno == ERANGE)
+                    return "a number too large to read";
+            }
+            p += MAX(length, 1);
+        } else {
+            p++;
+        }
+    }
+
+    return NULL;
+}
+
+gboolean
+clawt_policy_call_is_exact(const gchar *json, GError **error)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    MemberCheck check = { 0 };
+    const gchar *what;
+    gboolean read;
+
+    g_return_val_if_fail(json != NULL, FALSE);
+
+    check.objects = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                          (GDestroyNotify)json_object_unref,
+                                          (GDestroyNotify)g_hash_table_unref);
+    g_signal_connect(parser, "object-member", G_CALLBACK(on_object_member),
+                     &check);
+    read = json_parser_load_from_data(parser, json, -1, error);
+    g_hash_table_unref(check.objects);
+
+    if (!read) {
+        g_free(check.twice);
+        return FALSE;
+    }
+
+    if (check.twice != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "it gives '%s' twice", check.twice);
+        g_free(check.twice);
+        return FALSE;
+    }
+
+    what = inexact_value(json);
+    if (what != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "it holds %s", what);
+        return FALSE;
+    }
+
+    return TRUE;
 }

@@ -1614,7 +1614,7 @@ agents:
 
 Each rule is ~MATCH=MODE~. ~MATCH~ is an action class or a tool-name glob (~clawtilla_create_*~, ~Bash~, ~mcp__github__*~). The first rule that matches decides; a call no rule matches runs -- except a paid media generation (~clawtilla_meshy_generate~, ~clawtilla_pixellab_generate~, since 0.75.0), which is asked when no rule matches, because spending money until somebody writes a rule is the wrong default (see [[file:media-generation.org][media-generation.org]]). An agent's own ~policy.rules~ replaces the fleet's ~defaults.policy.rules~ rather than adding to it, so one list, read top to bottom, is the whole answer.
 
-~repos:~ on a connector grant is not an action rule.  A rule matches a tool name or an action class and never the call's arguments, and the daemon's ~policy.check~ is not given those arguments.  ~repos:~ is a per-call allowlist of repositories, enforced in the connector relay before the action-rule gate, from the config already loaded.  It fails closed: a repository that is not on the list, or that the relay cannot read out of the arguments, is refused, and the refusal names the allowlist.  The check does not call the forge, so a numeric project id is allowed only when the list contains that exact id.  Unset, it changes nothing.  See [[file:connectors.org][connectors.org]], "A worker that may file issues".
+~repos:~ on a connector grant is not an action rule.  A rule matches a tool name or an action class and never the call's arguments; the daemon's ~policy.check~ is given them only as the text a person is shown ([[*What an approval shows][What an approval shows]]).  ~repos:~ is a per-call allowlist of repositories, enforced in the connector relay before the action-rule gate, from the config already loaded.  It fails closed: a repository that is not on the list, or that the relay cannot read out of the arguments, is refused, and the refusal names the allowlist.  The check does not call the forge, so a numeric project id is allowed only when the list contains that exact id.  Unset, it changes nothing.  See [[file:connectors.org][connectors.org]], "A worker that may file issues".
 
 | Class           | Covers |
 |-----------------+--------|
@@ -1643,12 +1643,23 @@ Every clawtilla tool declares its class in its own definition, so a tool added l
 
 A rule that does not parse makes the agent a shadow, with the rule in the reason: an agent whose ~exec=ask~ was misspelt must not run every command unasked while its config says it asks. ~agent.set~ refuses one where it arrives.
 
+*** What an approval shows
+
+Whichever way a call arrives -- a clawtilla tool, a connector, a desktop, remote view, an MCP app or the CLI's own tool -- the card an ~ask~ posts, what a ~hand_back~ files and what a ~review~ judges name the tool *and what it is called with* (VENTURE #1023; a connector's card used to name the tool alone, so approving it approved whatever it was about to do).  One function words it, =clawt_policy_describe_call()=:
+
+- The arguments are shown as JSON.  The value of an argument named like a credential, and anything shaped like one inside another value, is =[REDACTED]= -- in the text only; the call itself is not changed.
+- A long value is cut where it stands and says how much is not shown, so the arguments after it are still there.  The whole is at most 2400 bytes of arguments, and a call that fits nowhere starts with =[cut: ...]=.  *Not shown means not approved knowingly*: refuse a call whose cut part matters and have the agent do it in smaller steps, or read it where it is.
+- Direction overrides, zero-width and control characters are written as =\uXXXX=.
+- What runs is what was shown.  A relay passes on the line the agent sent, so it refuses one with more than one reading before anybody is asked (=clawt_policy_call_is_exact()=): a member given twice, a NUL inside a string, a number too large to hold.  The CLI has already read its own call by the time the hook sees it, so there the card says that what runs may differ.
+
+A rule still matches the tool or its class, never the arguments.
+
 *** What each route can see
 
 | Route | Gated by | Covers |
 |-------+----------+--------|
 | clawtilla's own tools | the daemon, when the call arrives at ~tool.rpc~ | every backend |
-| a connector | the connector relay asking ~policy.check~ per call | every backend, stdio connectors; a connector reached by URL is filtered against its tool list but not gated per call |
+| a connector | the connector relay asking ~policy.check~ per call | every backend; a connector reached by URL too |
 | a guest desktop | the desktop relay asking ~policy.check~ before ~computer.control~ | every backend |
 | the CLI's own tools (~Bash~, ~Write~, ...) | a Claude Code =PreToolUse= hook running ~clawtilla policy-hook~ | claude-code and claude-tmux only |
 | the CLI's own tools, with ~computer.confine_tools~ | the CLI's own flags: the tools are not in its tool list at all | claude-code, claude-tmux, grok-build, opencode; every other CLI is refused |

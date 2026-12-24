@@ -822,6 +822,22 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
         g_autofree gchar *denied = NULL;
         g_autoptr(JsonObject) arguments =
             clawt_mcp_relay_call_arguments(effective);
+        g_autoptr(GError) unsure = NULL;
+
+        /*
+         * The gate judges, and a person may approve, what was read here,
+         * and the server is sent the line.  A line that could be read as
+         * another call is not one anybody approved.
+         */
+        if (!clawt_policy_call_is_exact(effective, &unsure)) {
+            g_autofree gchar *why = g_strdup_printf(
+                "clawtilla did not relay that call: %s, so what runs might "
+                "not be what was checked. Send it again without that.",
+                unsure->message);
+
+            *to_client = clawt_mcp_relay_build_refusal(effective, why);
+            return;
+        }
 
         if (!policy->gate(tool, arguments, &denied, policy->gate_data)) {
             *to_client = clawt_mcp_relay_build_refusal(

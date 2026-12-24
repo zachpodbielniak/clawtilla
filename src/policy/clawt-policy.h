@@ -253,6 +253,50 @@ gboolean clawt_policy_relay_verdict(JsonNode      *reply,
 #define CLAWT_POLICY_HOOK_CONNECT_BUDGET_MS (5000)
 
 /**
+ * CLAWT_POLICY_CALL_MAX_BYTES:
+ *
+ * The most of a call's arguments clawt_policy_describe_call() shows.
+ */
+#define CLAWT_POLICY_CALL_MAX_BYTES (2400)
+
+/**
+ * clawt_policy_describe_call:
+ * @label: what the call is, normally the tool's name
+ * @arguments: (nullable): the call's arguments
+ *
+ * A call as the person asked to approve it is shown it: @label and the
+ * arguments as JSON.  Every door that asks uses this, so what an
+ * approval shows does not depend on which way the call arrived.
+ *
+ * The value of an argument whose name says it holds a credential, and any
+ * credential inside another value, is `[REDACTED]`.  A long value is cut
+ * where it stands, so what follows it is still shown, and the whole is
+ * kept under %CLAWT_POLICY_CALL_MAX_BYTES; each cut says how much is not
+ * shown.  A character that would change how the text around it is drawn
+ * is written as `\\uXXXX`.
+ *
+ * Returns: (transfer full): the text, valid UTF-8
+ */
+gchar *clawt_policy_describe_call(const gchar *label,
+                                  JsonObject  *arguments);
+
+/**
+ * clawt_policy_call_is_exact:
+ * @json: a call as JSON text
+ * @error: return location for what about it has more than one reading
+ *
+ * Whether every reader of @json reads what this one does.  A member given
+ * twice, a NUL inside a string and a number this process cannot hold are
+ * each read one way here and possibly another by the program the text is
+ * passed on to, so an approval of what was read would not be an approval
+ * of what runs.
+ *
+ * Returns: %TRUE when it is; %FALSE also when @json is not JSON
+ */
+gboolean clawt_policy_call_is_exact(const gchar  *json,
+                                    GError      **error);
+
+/**
  * CLAWT_POLICY_HOOK_DEADLINE_MARGIN_SECONDS:
  *
  * What the policy hook's own deadline adds to the ask timeout: room for

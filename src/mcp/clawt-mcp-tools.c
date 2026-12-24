@@ -5436,13 +5436,12 @@ policy_waits(ClawtPolicyMode mode)
     return TRUE;
 }
 
-/* The call, for the person asked to approve it: tool and arguments, bounded. */
+/* The call, for the person asked to approve it. */
 static gchar *
 policy_summary(const gchar *tool, JsonObject *arguments)
 {
-    g_autofree gchar *json = NULL;
-    g_autofree gchar *shown = NULL;
     const gchar *service = clawt_media_service_for_tool(tool);
+    g_autofree gchar *call = clawt_policy_describe_call(tool, arguments);
 
     /*
      * A paid generation says what it costs first: the question a person
@@ -5455,23 +5454,8 @@ policy_summary(const gchar *tool, JsonObject *arguments)
     g_autofree gchar *cost = (service != NULL && g_str_has_suffix(tool, "_generate"))
         ? clawt_media_approval_line(service, arguments) : NULL;
 
-    if (cost != NULL) {
-        g_autofree gchar *rest = NULL;
-
-        json = arguments_json(arguments);
-        shown = clawt_utf8_cap(json, 300);
-        rest = g_strdup_printf("%s\n%s %s", cost, tool, shown);
-        return g_steal_pointer(&rest);
-    }
-
-    /*
-     * Cut on a character: half of one makes the decision's question
-     * invalid UTF-8, and then no client can parse the whole list it is in.
-     */
-    json = arguments_json(arguments);
-    shown = clawt_utf8_cap(json, 400);
-    return g_strdup_printf("%s %s%s", tool, shown,
-                           strlen(json) > 400 ? "..." : "");
+    return cost != NULL ? g_strdup_printf("%s\n%s", cost, call)
+                        : g_steal_pointer(&call);
 }
 
 /*
