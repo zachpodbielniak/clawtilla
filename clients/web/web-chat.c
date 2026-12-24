@@ -73,21 +73,33 @@ attachment_ids(const gchar *body, gchar **out_prose)
     return ids;
 }
 
-static gboolean
-looks_like_an_image(const gchar *name)
+/*
+ * The type a file is served as when it is a picture, from its name, or
+ * NULL when it is not one.  One table for both questions, and in either
+ * case: SHOT.PNG was drawn as a picture and served as a JPEG, and an
+ * upper-case .SVG served so does not draw at all (VENTURE #1002).
+ */
+static const gchar *
+image_type(const gchar *name)
 {
-    static const gchar *const extensions[] = {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", NULL
+    static const struct {
+        const gchar *extension;
+        const gchar *type;
+    } images[] = {
+        { ".png", "image/png" },   { ".jpg", "image/jpeg" },
+        { ".jpeg", "image/jpeg" }, { ".gif", "image/gif" },
+        { ".webp", "image/webp" }, { ".bmp", "image/bmp" },
+        { ".svg", "image/svg+xml" },
     };
     g_autofree gchar *lowered = g_ascii_strdown(name, -1);
     gsize i;
 
-    for (i = 0; extensions[i] != NULL; i++) {
-        if (g_str_has_suffix(lowered, extensions[i]))
-            return TRUE;
+    for (i = 0; i < G_N_ELEMENTS(images); i++) {
+        if (g_str_has_suffix(lowered, images[i].extension))
+            return images[i].type;
     }
 
-    return FALSE;
+    return NULL;
 }
 
 /*
@@ -107,7 +119,7 @@ attachment_element(const gchar *id)
 
     name = g_strdup((dash != NULL && dash[1] != '\0') ? dash + 1 : id);
 
-    if (looks_like_an_image(name)) {
+    if (image_type(name) != NULL) {
         g_autoptr(HtmxImg) picture = htmx_img_new_with_src(url, name);
 
         htmx_element_add_class(HTMX_ELEMENT(picture), "attachment-image");
@@ -977,6 +989,11 @@ turn_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer,
                                                            NULL, FALSE);
 
             url = g_strdup_printf("/f/a/%s/steps?session=%s", escaped, quoted);
+        } else if (peer != NULL) {
+            g_autofree gchar *with = g_uri_escape_string(peer, NULL, FALSE);
+
+            /* or the first refresh shows the operator's conversation */
+            url = g_strdup_printf("/f/a/%s/steps?with=%s", escaped, with);
         } else {
             url = g_strdup_printf("/f/a/%s/steps", escaped);
         }
@@ -2184,6 +2201,7 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         g_autoptr(HtmxForm) rename = clawt_web_form(action);
         g_autoptr(HtmxForm) archive = clawt_web_form(action);
         g_autoptr(HtmxForm) delete_form = clawt_web_form(action);
+        g_autoptr(HtmxElement) remove = HTMX_ELEMENT(htmx_details_new());
 
         for (i = 0; sessions != NULL &&
              i < json_array_get_length(sessions); i++) {
@@ -2227,28 +2245,38 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
             clawt_web_add(delete_form,
                           htmx_input_new_hidden("confirm", "true"));
 
+            /*
+             * Behind a disclosure, so nothing is deleted by one press and
+             * the second one works without a script.  The button used to
+             * delete at once beside a sentence saying to send it again
+             * with confirm (VENTURE #1002).
+             */
             {
                 g_autofree gchar *loss = g_strdup_printf(
                     "Delete \"%s\"? The transcript and the libreclaw "
-                    "conversation cannot come back. Send again with "
-                    "confirm.",
+                    "conversation cannot come back.",
                     name);
-                g_autoptr(HtmxButton) button = clawt_web_button("Delete",
-                                                                "danger");
+                g_autoptr(HtmxButton) button =
+                    clawt_web_button("Delete for good", "danger");
+                g_autoptr(HtmxElement) summary =
+                    HTMX_ELEMENT(htmx_summary_new());
 
-                g_autoptr(HtmxDiv) note = htmx_div_new();
+                htmx_element_add_class(remove, "session-delete");
+                htmx_element_add_class(summary, "btn");
+                htmx_element_add_class(summary, "btn-danger");
+                htmx_node_set_text_content(HTMX_NODE(summary), "Delete");
+                htmx_node_add_child(HTMX_NODE(remove), HTMX_NODE(summary));
 
-                htmx_element_add_class(HTMX_ELEMENT(note), "session-delete");
-                htmx_node_set_text_content(HTMX_NODE(note), loss);
+                clawt_web_add(delete_form, clawt_web_text(loss, "small"));
                 htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
                                            "submit");
-                htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(note));
                 htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(button));
+                htmx_node_add_child(HTMX_NODE(remove), HTMX_NODE(delete_form));
             }
 
             htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(rename));
             htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(archive));
-            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(delete_form));
+            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(remove));
         }
     }
 
@@ -3371,9 +3399,7 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
      * message that leaves the composer and appears nowhere reads exactly
      * like a message that was lost.
      */
-    if (clawt_web_member_bool(clawt_web_member_object(clawt_web_root(reply),
-                                                      "payload"),
-                              "steered", FALSE)) {
+    if (clawt_web_member_bool(clawt_web_root(reply), "steered", FALSE)) {
         g_autofree gchar *note = g_strdup_printf(
             "%s is mid-turn -- held, and sent when this turn ends",
             agent_id);
@@ -3616,6 +3642,7 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autoptr(HtmxElement) fragment = NULL;
     const gchar *peer = htmx_request_get_query_param(request, "with");
+    const gchar *session = htmx_request_get_query_param(request, "session");
 
     if (peer != NULL && *peer == '\0')
         peer = NULL;
@@ -3628,10 +3655,9 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
      * sidebar and stay: the page render that clears the count only
      * happens on a navigation.
      */
-    clawt_web_app_set_viewing(app, agent_id);
+    clawt_web_app_set_viewing_chat(app, agent_id, peer, session);
 
-    fragment = transcript(app, agent_id, FALSE, FALSE, peer,
-                          htmx_request_get_query_param(request, "session"));
+    fragment = transcript(app, agent_id, FALSE, FALSE, peer, session);
 
     return clawt_web_fragment_response(fragment);
 }
@@ -3672,8 +3698,12 @@ on_steps_fragment(HtmxRequest *request, GHashTable *params,
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autoptr(HtmxElement) fragment = NULL;
+    const gchar *peer = htmx_request_get_query_param(request, "with");
 
-    fragment = turn_steps(app, agent_id, NULL,
+    if (peer != NULL && *peer == '\0')
+        peer = NULL;
+
+    fragment = turn_steps(app, agent_id, peer,
                           htmx_request_get_query_param(request, "session"));
 
     return clawt_web_fragment_response(fragment);
@@ -3719,13 +3749,8 @@ on_attachment(HtmxRequest *request, GHashTable *params, gpointer user_data)
      * rendering something as HTML.
      */
     htmx_response_set_content_type(
-        response, looks_like_an_image(name)
-                      ? (g_str_has_suffix(name, ".png") ? "image/png"
-                         : g_str_has_suffix(name, ".gif") ? "image/gif"
-                         : g_str_has_suffix(name, ".webp") ? "image/webp"
-                         : g_str_has_suffix(name, ".svg")
-                             ? "image/svg+xml" : "image/jpeg")
-                      : "application/octet-stream");
+        response, image_type(name) != NULL ? image_type(name)
+                                           : "application/octet-stream");
 
     /*
      * An attachment is content this server did not write, so it is served
@@ -3751,7 +3776,7 @@ on_attachment(HtmxRequest *request, GHashTable *params, gpointer user_data)
      * browser render it in this origin is how a transcript becomes a
      * script.
      */
-    if (!looks_like_an_image(name)) {
+    if (image_type(name) == NULL) {
         g_autofree gchar *disposition = g_strdup_printf(
             "attachment; filename=\"%s\"", name);
 
@@ -4339,7 +4364,8 @@ on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
         kind = "session.archive";
     else if (g_strcmp0(op, "delete") == 0) {
         kind = "session.delete";
-        confirm = TRUE;
+        /* the daemon refuses one without it, and says what it destroys */
+        confirm = clawt_web_form_flag(request, "confirm");
     } else {
         return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_CHAT,
                                     "which session action?");

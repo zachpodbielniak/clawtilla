@@ -419,6 +419,24 @@ ClawtConnectionStatus *clawt_web_app_connection_status(ClawtWebApp *self,
 void clawt_web_app_set_viewing(ClawtWebApp *self, const gchar *agent_id);
 
 /**
+ * clawt_web_app_set_viewing_chat:
+ * @self: a #ClawtWebApp
+ * @agent_id: (nullable): whose chat page is on screen, or %NULL
+ * @peer: (nullable): whom that agent is talking to there; %NULL for the
+ *   operator
+ * @session: (nullable): the named session's room there; %NULL for none
+ *
+ * clawt_web_app_set_viewing() for a chat page, which shows one of an
+ * agent's conversations and not always the operator's.  @agent_id is the
+ * row that stays selected either way; only the conversation shown is
+ * read, so its count is the one cleared and held at nothing.
+ */
+void clawt_web_app_set_viewing_chat(ClawtWebApp *self,
+                                    const gchar *agent_id,
+                                    const gchar *peer,
+                                    const gchar *session);
+
+/**
  * clawt_web_app_set_viewing_room:
  * @self: a #ClawtWebApp
  * @room_id: (nullable): the group room on screen, or %NULL for none

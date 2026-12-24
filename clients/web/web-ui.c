@@ -3182,8 +3182,19 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
      * selected room.  Set before the sidebar is built, because the
      * sidebar is what draws the counts.
      */
-    clawt_web_app_set_viewing(app, (view == CLAWT_PAGE_CHAT)
-                                       ? agent_id : NULL);
+    {
+        const gchar *peer = NULL;
+        const gchar *session = NULL;
+
+        /* The page says which of the agent's conversations it shows. */
+        if (request != NULL) {
+            peer = htmx_request_get_query_param(request, "with");
+            session = htmx_request_get_query_param(request, "session");
+        }
+
+        clawt_web_app_set_viewing_chat(
+            app, (view == CLAWT_PAGE_CHAT) ? agent_id : NULL, peer, session);
+    }
 
     open_document(builder, title, look);
 

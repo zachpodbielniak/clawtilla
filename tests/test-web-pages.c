@@ -923,6 +923,166 @@ test_an_export_keeps_the_dates(void)
 	fixture_teardown(&fixture);
 }
 
+/* A message held behind the running turn is said to be. */
+static void
+test_a_held_message_is_said_to_be(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *held = NULL;
+	g_autofree gchar *sent = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "msg.send", "{\"queued\":1,\"steered\":false}");
+	sent = post(&fixture, "/a/beta/send", "body=hello");
+	g_assert_null(strstr(sent, "is mid-turn"));
+
+	says(fixture.daemon, "msg.send", "{\"queued\":0,\"steered\":true}");
+	held = post(&fixture, "/a/beta/send", "body=hello");
+	g_assert_nonnull(strstr(held, "is mid-turn"));
+	fixture_teardown(&fixture);
+}
+
+/* Pressing Delete asks; only the button behind it deletes. */
+static void
+test_deleting_a_session_takes_two_presses(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *bare = NULL;
+	g_autofree gchar *sure = NULL;
+	g_autoptr(JsonNode) first = NULL;
+	g_autoptr(JsonNode) second = NULL;
+	const gchar *details;
+	const gchar *form;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "session.list",
+	     "{\"sessions\":[{\"room\":\"session:beta:s1\",\"sid\":\"s1\","
+	     "\"name\":\"plans\"}]}");
+	page = get(&fixture, "/a/beta/chat?session=session%3Abeta%3As1");
+	details = strstr(page, "class=\"session-delete\"");
+	g_assert_nonnull(details);
+	form = strstr(page, "value=\"delete\"");
+	g_assert_nonnull(form);
+	/* the form is inside the closed disclosure */
+	g_assert_true(details < form);
+	g_assert_null(g_strstr_len(details, form - details, "</details>"));
+	g_assert_nonnull(strstr(details, "cannot come back"));
+
+	bare = post(&fixture, "/a/beta/session", "op=delete&sid=s1");
+	first = asked(fixture.daemon, "session.delete");
+	g_assert_false(json_object_has_member(json_node_get_object(first),
+	                                      "confirm"));
+	sure = post(&fixture, "/a/beta/session",
+	            "op=delete&sid=s1&confirm=true");
+	second = asked(fixture.daemon, "session.delete");
+	g_assert_true(json_object_has_member(json_node_get_object(second),
+	                                     "confirm"));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An agent's page showing another of its conversations does not read the
+ * operator's: its count stays, on the page and on the refreshes after it.
+ */
+static void
+test_only_the_conversation_shown_is_read(void)
+{
+	static const gchar *const pages[] = {
+		"/a/beta/chat?with=gamma",
+		"/a/beta/chat?session=session%3Abeta%3As1", NULL
+	};
+	Fixture fixture = { 0 };
+	g_autofree gchar *own = NULL;
+	guint i;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "room.list",
+	     "{\"rooms\":[{\"id\":\"dm:beta:user\",\"unread\":3}]}");
+
+	for (i = 0; pages[i] != NULL; i++) {
+		g_autofree gchar *page = get(&fixture, pages[i]);
+		g_autofree gchar *url = refetch_url(page, "transcript");
+		g_autofree gchar *fragment = get(&fixture, url);
+		g_autofree gchar *sidebar = get(&fixture, "/f/sidebar");
+
+		g_assert_cmpstr(clawt_web_app_get_viewing(fixture.app), ==,
+		                "beta");
+		g_assert_cmpuint(clawt_web_app_unread(fixture.app,
+		                                      "dm:beta:user"), ==, 3);
+	}
+
+	own = get(&fixture, "/a/beta/chat");
+	g_assert_cmpuint(clawt_web_app_unread(fixture.app, "dm:beta:user"), ==,
+	                 0);
+	fixture_teardown(&fixture);
+}
+
+/* The steps of a conversation with a peer stay that conversation's. */
+static void
+test_a_peers_steps_stay_a_peers(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *again = NULL;
+	g_autoptr(JsonNode) drawn = NULL;
+	g_autoptr(JsonNode) refreshed = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/a/beta/chat?with=gamma");
+	drawn = asked(fixture.daemon, "room.steps");
+	url = refetch_url(page, "turn-steps");
+	fragment = get(&fixture, url);
+	refreshed = asked(fixture.daemon, "room.steps");
+	again = refetch_url(fragment, "turn-steps");
+
+	g_assert_nonnull(strstr(url, "with=gamma"));
+	g_assert_cmpstr(again, ==, url);
+	g_assert_nonnull(drawn);
+	first = json_to_string(drawn, FALSE);
+	second = json_to_string(refreshed, FALSE);
+	g_assert_nonnull(strstr(first, "gamma"));
+	g_assert_cmpstr(second, ==, first);
+	fixture_teardown(&fixture);
+}
+
+/* A picture is served as what its name says, in either case. */
+static void
+test_a_picture_has_its_own_type(void)
+{
+	static const struct {
+		const gchar *name;
+		const gchar *type;
+	} cases[] = {
+		{ "SHOT.PNG", "image/png" },     { "logo.SVG", "image/svg+xml" },
+		{ "logo.svg", "image/svg+xml" }, { "Photo.JPG", "image/jpeg" },
+		{ "old.bmp", "image/bmp" },
+		{ "notes.txt", "application/octet-stream" },
+		{ "page.HTML", "application/octet-stream" },
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *file = g_strdup_printf(
+			"{\"name\":\"%s\",\"base64\":\"aGVsbG8=\",\"bytes\":5}",
+			cases[i].name);
+		g_autofree gchar *reply = NULL;
+		g_autofree gchar *type = NULL;
+
+		says(fixture.daemon, "attachment.get", file);
+		reply = get(&fixture, "/f/attachment/1-x");
+		g_assert_true(status_is(reply, 200));
+		type = header(reply, "Content-Type");
+		g_assert_cmpstr(type, ==, cases[i].type);
+	}
+	fixture_teardown(&fixture);
+}
 
 /* ── The connection ──────────────────────────────────────────────── */
 
@@ -1190,6 +1350,15 @@ main(int argc, char *argv[])
 	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
 	g_test_add_func("/web-pages/integration/every-secret",
 	                test_every_secret_is_sent);
+	g_test_add_func("/web-pages/chat/held", test_a_held_message_is_said_to_be);
+	g_test_add_func("/web-pages/chat/delete-session",
+	                test_deleting_a_session_takes_two_presses);
+	g_test_add_func("/web-pages/chat/viewing",
+	                test_only_the_conversation_shown_is_read);
+	g_test_add_func("/web-pages/chat/peer-steps",
+	                test_a_peers_steps_stay_a_peers);
+	g_test_add_func("/web-pages/attachment/type",
+	                test_a_picture_has_its_own_type);
 	g_test_add_func("/web-pages/connection/one-name",
 	                test_a_profile_name_is_used_once);
 	g_test_add_func("/web-pages/wait/daemon",

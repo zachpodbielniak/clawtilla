@@ -54,6 +54,8 @@ flight.
 Delete removes the room and the transcript and asks libreclaw to drop
 the session.  The confirmation is: Delete "<name>"? The transcript and the
 libreclaw conversation cannot come back. Send again with confirm.
+The web page's *Delete* opens that sentence with a second button,
+*Delete for good*, which is the one that sends it.
 Delete does not wait for the drop.  A row whose drop already happened
 is removed at once.  Otherwise the row stays, hidden from
 ~session.list~, and it is not given ~dropped_at~.  That column is only

@@ -68,6 +68,12 @@ struct _ClawtWebApp {
     gchar       *viewing_room;
 
     /*
+     * Which of `viewing`'s conversations its page shows, as a room id,
+     * when it is not the operator's own: with a peer, or a named session.
+     */
+    gchar       *viewing_chat;
+
+    /*
      * Every conversation the sidebar draws a row for: each agent's room
      * with the operator, and each declared room.  An unread count may
      * only be keyed on one of these, because a number against a room
@@ -505,6 +511,27 @@ clawt_web_app_unread_total(ClawtWebApp *self)
     return clawt_unread_total(self->unread, self->muted);
 }
 
+/*
+ * The conversation on screen, as a room id, or NULL for none.
+ *
+ * A group, or one of the selected agent's own: the operator's with it
+ * unless the page said which other (VENTURE #1002).
+ */
+static gchar *
+conversation_on_screen(ClawtWebApp *self)
+{
+    if (self->viewing_room != NULL)
+        return g_strdup(self->viewing_room);
+
+    if (self->viewing == NULL)
+        return NULL;
+
+    if (self->viewing_chat != NULL)
+        return g_strdup(self->viewing_chat);
+
+    return clawt_room_manager_direct_id("user", self->viewing);
+}
+
 void
 clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
                          JsonArray *rooms)
@@ -589,13 +616,7 @@ clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
      * render rather than at the next reconnect.
      */
     {
-        g_autofree gchar *viewing_room = NULL;
-
-        if (self->viewing_room != NULL)
-            viewing_room = g_strdup(self->viewing_room);
-        else if (self->viewing != NULL)
-            viewing_room = clawt_room_manager_direct_id("user",
-                                                        self->viewing);
+        g_autofree gchar *viewing_room = conversation_on_screen(self);
 
         clawt_unread_seed(self->unread, rooms, self->sidebar_rooms,
                           viewing_room);
@@ -605,7 +626,21 @@ clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
 void
 clawt_web_app_set_viewing(ClawtWebApp *self, const gchar *agent_id)
 {
+    clawt_web_app_set_viewing_chat(self, agent_id, NULL, NULL);
+}
+
+void
+clawt_web_app_set_viewing_chat(ClawtWebApp *self, const gchar *agent_id,
+                               const gchar *peer, const gchar *session)
+{
     g_return_if_fail(CLAWT_IS_WEB_APP(self));
+
+    g_clear_pointer(&self->viewing_chat, g_free);
+
+    if (agent_id != NULL && session != NULL && *session != '\0')
+        self->viewing_chat = g_strdup(session);
+    else if (agent_id != NULL && peer != NULL && *peer != '\0')
+        self->viewing_chat = clawt_room_manager_direct_id(agent_id, peer);
 
     g_free(self->viewing);
     self->viewing = g_strdup(agent_id);
@@ -631,8 +666,7 @@ clawt_web_app_set_viewing(ClawtWebApp *self, const gchar *agent_id)
          * By the room, because that is what the count is against -- a
          * group has no agent to key on.
          */
-        g_autofree gchar *room = clawt_room_manager_direct_id("user",
-                                                              agent_id);
+        g_autofree gchar *room = conversation_on_screen(self);
 
         g_hash_table_remove(self->unread, room);
     }
@@ -1046,7 +1080,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
     if (g_strcmp0(kind, "message") == 0) {
         const gchar *from = clawt_event_get_detail(event, "from");
-        g_autofree gchar *viewing_room = NULL;
+        g_autofree gchar *viewing_room = conversation_on_screen(self);
 
         /*
          * The rule is clawt_unread_should_count(), in libclawt, because
@@ -1062,12 +1096,6 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
          * clears `viewing`, so there was nothing to compare against and
          * the badge lit on the very row somebody was looking at.
          */
-        if (self->viewing_room != NULL)
-            viewing_room = g_strdup(self->viewing_room);
-        else if (self->viewing != NULL)
-            viewing_room = clawt_room_manager_direct_id("user",
-                                                        self->viewing);
-
         /*
          * Counted against the room rather than the agent whose room it
          * is.  It used to give up when the room resolved to no agent --
@@ -1342,6 +1370,7 @@ clawt_web_app_finalize(GObject *object)
     g_clear_pointer(&self->sidebar_rooms, g_hash_table_unref);
     g_clear_pointer(&self->viewing, g_free);
     g_clear_pointer(&self->viewing_room, g_free);
+    g_clear_pointer(&self->viewing_chat, g_free);
     g_clear_pointer(&self->notices, json_node_unref);
     g_clear_pointer(&self->muted, g_hash_table_unref);
     g_clear_pointer(&self->connection, clawt_connection_free);

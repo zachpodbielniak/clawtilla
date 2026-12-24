@@ -81,10 +81,13 @@ clawt_web_topbar(ClawtWebApp *app, const gchar *agent_id, ClawtPage view)
  * which needs a daemon.
  */
 void
-clawt_web_app_set_viewing(ClawtWebApp *app, const gchar *agent_id)
+clawt_web_app_set_viewing_chat(ClawtWebApp *app, const gchar *agent_id,
+                               const gchar *peer, const gchar *session)
 {
     (void)app;
     (void)agent_id;
+    (void)peer;
+    (void)session;
 }
 
 /*
