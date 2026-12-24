@@ -421,7 +421,7 @@ test_credential_names(void)
     static const gchar *const secret[] = {
         "access_token", "ACCESS_TOKEN", "GITHUB_TOKEN", "api-key", "ApiKey",
         "OPENAI_API_KEY", "DB_PASS", "DB_PASSWORD", "SSH_PRIVATE_KEY",
-        "GITLAB_PAT", "client-secret", NULL
+        "GITLAB_PAT", "client-secret", "PGPASSWORD", "clientSecret", NULL
     };
     static const gchar *const plain[] = {
         "agents.computer.vm.ssh_key", "id", "keyboard", "MODE", "monkey",

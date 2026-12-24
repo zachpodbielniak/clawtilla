@@ -85,6 +85,12 @@ test_a_scheme_before_the_value(void)
     assert_redacted("api_key: ApiKey opaquevalue1234567890",
                     "opaquevalue1234567890");
 
+    assert_redacted("token: Bearer \"opaquevalue1234567890\"",
+                    "opaquevalue1234567890");
+
+    /* The next line is not the value: this one is a word of its own. */
+    assert_redacted("password: digest\nuser: somebody", "digest");
+
     /* The scheme stays, as it does after Authorization. */
     g_assert_cmpstr(header, ==, "X-Auth-Token: Bearer [REDACTED]");
 

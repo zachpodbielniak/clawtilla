@@ -236,8 +236,13 @@ clawt_change_key_is_credential(
 		gsize length = strlen(folded);
 		gsize name = strlen(names[i]);
 
+		/*
+		 * Run together with the word before it (PGPASSWORD,
+		 * clientSecret) only where the schema has nothing to say.
+		 */
 		if (g_str_has_suffix(folded, names[i]) &&
-		    (length == name || folded[length - name - 1] == '_'))
+		    (length == name || folded[length - name - 1] == '_' ||
+		     entry == NULL))
 			return TRUE;
 	}
 

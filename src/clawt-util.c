@@ -1530,7 +1530,7 @@ clawt_redact_secrets(const gchar *text)
          */
         pattern = g_strdup_printf(
             "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?"
-            "(?:(?i:" REDACT_SCHEMES ")\\s{1,64})?)"
+            "(?:(?i:" REDACT_SCHEMES ")[ \\t]{1,64}[\"']?)?)"
             "([^\\s\"',;)}]{4,})",
             assignment_keys[i]);
 
