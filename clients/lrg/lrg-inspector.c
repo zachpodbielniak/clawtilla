@@ -3186,7 +3186,8 @@ static void
 on_remove_confirmed_once(ClawtLrgApp *app, gpointer user_data)
 {
     JsonObject *agent = clawt_lrg_find_agent(app, user_data);
-    const gchar *type = clawt_ipc_payload_string(agent, "computer");
+    gint type = CLAWT_COMPUTER_NONE;
+    g_autofree gchar *label = NULL;
     RemoveAsk *ask = g_new0(RemoveAsk, 1);
     LrgWidget *box = clawt_lrg_vbox(10.0f);
 
@@ -3197,12 +3198,12 @@ on_remove_confirmed_once(ClawtLrgApp *app, gpointer user_data)
      * may hold work that was never anywhere else, and removing the agent
      * used to leave it running under a name nobody remembered.
      */
-    if (g_strcmp0(type, "container") == 0 || g_strcmp0(type, "vm") == 0) {
-        g_autofree gchar *label = g_strdup_printf(
-            "Also delete its %s, clawt-%s",
-            g_strcmp0(type, "vm") == 0 ? "virtual machine" : "container",
-            ask->agent_id);
+    clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                         clawt_ipc_payload_string(agent, "computer"), &type);
+    label = clawt_computer_type_delete_label((ClawtComputerType)type,
+                                             ask->agent_id);
 
+    if (label != NULL) {
         ask->remove_computer = clawt_lrg_switch(label, FALSE);
         clawt_lrg_add(box, ask->remove_computer);
     }

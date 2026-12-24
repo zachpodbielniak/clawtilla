@@ -538,6 +538,35 @@ test_vm_domain_xml_includes_shared_memory_for_mounts(void)
 }
 
 /*
+ * Removing an agent offers to delete what it leaves behind, on every
+ * backend that leaves something: distrobox did not, in two clients.
+ */
+static void
+test_which_types_leave_a_machine(void)
+{
+    static const struct {
+        ClawtComputerType  type;
+        const gchar       *label;
+    } types[] = {
+        { CLAWT_COMPUTER_NONE, NULL },
+        { CLAWT_COMPUTER_HOST, NULL },
+        { CLAWT_COMPUTER_SSH, NULL },
+        { CLAWT_COMPUTER_DISPLAY, NULL },
+        { CLAWT_COMPUTER_CONTAINER, "Also delete its container, clawt-ada" },
+        { CLAWT_COMPUTER_VM, "Also delete its virtual machine, clawt-ada" },
+        { CLAWT_COMPUTER_DISTROBOX, "Also delete its distrobox, clawt-ada" }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(types); i++) {
+        g_autofree gchar *label =
+            clawt_computer_type_delete_label(types[i].type, "ada");
+
+        g_assert_cmpstr(label, ==, types[i].label);
+    }
+}
+
+/*
  * Which computer types have a machine you can power on and off.
  *
  * A predicate rather than a branch in each client, so a backend added
@@ -7373,6 +7402,8 @@ main(int argc, char *argv[])
     g_test_add_func("/computer/container/no-mounts",
                     test_container_mount_json_handles_no_mounts);
 
+    g_test_add_func("/computer/which-types-leave-a-machine",
+                    test_which_types_leave_a_machine);
     g_test_add_func("/computer/types/which-have-a-machine",
                     test_which_types_have_a_machine);
     g_test_add_func("/computer/stop/never-a-silent-success",

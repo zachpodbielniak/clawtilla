@@ -678,7 +678,7 @@ For a computer type that takes mounts (=clawt_computer_type_takes_mounts()=) and
 
 *** Danger zone
 
-Reset session asks first and sends ~agent.reset~; the toast reports how many stored sessions were cleared and whether the agent restarted (=restarted= read as the JSON boolean it is). Delete this agent asks twice: "Are you sure?", then a louder dialog with two switches, off by default -- delete its container or VM (shown only for those types) and delete everything it owns -- read off that dialog, not the window. It sends ~agent.remove~ with =remove_computer= and =remove_files=, and the toast reports the computer's actual fate.
+Reset session asks first and sends ~agent.reset~; the toast reports how many stored sessions were cleared and whether the agent restarted (=restarted= read as the JSON boolean it is). Delete this agent asks twice: "Are you sure?", then a louder dialog with two switches, off by default -- delete its container, virtual machine or distrobox (=clawt_computer_type_delete_label()=, shown only for a type that leaves one behind) and delete everything it owns -- read off that dialog, not the window. It sends ~agent.remove~ with =remove_computer= and =remove_files=, and the toast reports the computer's actual fate.
 
 ** Mailbox
 

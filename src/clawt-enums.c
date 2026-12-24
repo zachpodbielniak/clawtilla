@@ -537,6 +537,37 @@ clawt_computer_type_has_machine(ClawtComputerType type)
            type == CLAWT_COMPUTER_DISPLAY;
 }
 
+gchar *
+clawt_computer_type_delete_label(ClawtComputerType type, const gchar *agent_id)
+{
+    const gchar *noun = NULL;
+
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    /* every value named, so -Wswitch makes the next backend answer this */
+    switch (type) {
+    case CLAWT_COMPUTER_CONTAINER:
+        noun = "container";
+        break;
+    case CLAWT_COMPUTER_VM:
+        noun = "virtual machine";
+        break;
+    case CLAWT_COMPUTER_DISTROBOX:
+        noun = "distrobox";
+        break;
+    case CLAWT_COMPUTER_NONE:
+    case CLAWT_COMPUTER_HOST:
+    case CLAWT_COMPUTER_SSH:
+    case CLAWT_COMPUTER_DISPLAY:
+        break;
+    }
+
+    /* the name all three backends give it */
+    return noun != NULL
+        ? g_strdup_printf("Also delete its %s, clawt-%s", noun, agent_id)
+        : NULL;
+}
+
 gboolean
 clawt_computer_type_starts_lazily(ClawtComputerType type)
 {
