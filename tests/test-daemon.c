@@ -14229,8 +14229,13 @@ static void
 pump_for(Fixture *fixture, guint ms)
 {
     gint64 until = g_get_monotonic_time() + (gint64)ms * 1000;
+    guint turns;
 
-    while (g_get_monotonic_time() < until) {
+    /*
+     * That many turns of the loop as well as that long: on a busy machine
+     * the time can pass while this thread is not running at all.
+     */
+    for (turns = 0; turns < ms || g_get_monotonic_time() < until; turns++) {
         g_main_context_iteration(fixture->context, FALSE);
         g_usleep(1000);
     }
@@ -15366,6 +15371,7 @@ test_a_person_reopening_a_room_resumes_its_tasks_once(void)
 	ClawtTask *second;
 	ClawtTask *own_limit;
 	ClawtTask *elsewhere;
+	guint i;
 
 	fixture_setup(&fixture,
 		"agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
@@ -15385,6 +15391,12 @@ test_a_person_reopening_a_room_resumes_its_tasks_once(void)
 	g_assert_cmpint(clawt_task_get_state(elsewhere), ==, CLAWT_TASK_STALLED);
 
 	person_says(&fixture, room, "Carry on, use plan B.");
+
+	/* Handed back on a later iteration, which a busy machine delays. */
+	for (i = 0; i < 100 &&
+	     (clawt_task_get_state(first) != CLAWT_TASK_PENDING ||
+	      clawt_task_get_state(second) != CLAWT_TASK_PENDING); i++)
+		pump_for(&fixture, 50);
 
 	g_assert_cmpint(clawt_task_get_state(first), ==, CLAWT_TASK_PENDING);
 	g_assert_cmpint(clawt_task_get_state(second), ==, CLAWT_TASK_PENDING);
