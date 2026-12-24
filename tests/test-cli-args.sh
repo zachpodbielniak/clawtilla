@@ -119,6 +119,14 @@ check_usage 1 "clawtilla unmute <agent>" "unmute"
 check_usage 0 "notices dismiss <ID>" "notices --help"
 check_usage 1 "notices dismiss <ID>" "notices dismiss"
 
+# VENTURE #1002: a word `notices` does not read is refused.  `notices
+# clear scout` cleared every agent's.
+check_usage 1 "'scout' is not something" "notices clear scout"
+check_usage 1 "'scout' is not something" "notices list scout"
+check_usage 1 "notices read <ID|--all>" "notices read --all --agent scout"
+check_usage 1 "notices read <ID|--all>" "notices read 4 --all"
+check_usage 1 "'5' is not something" "notices dismiss 4 5"
+
 # `agent face` (0.53.0): the shape list and a shape's SVG need no daemon,
 # so they are answered against a socket that does not exist; a colour
 # that is not hex is refused rather than written into the markup.
@@ -169,6 +177,21 @@ check_raw 1 "give it with -c" "-s /nonexistent/d.sock config edit"
 
 # Item 2: cp's local side is the daemon's machine; refused when remote.
 check_raw 1 "is not on this machine" "-H 192.0.2.1 cp notes.org scout:/mnt/clawtilla/exchange/scout/"
+
+# VENTURE #1002: what reads this machine's files does not answer for a
+# daemon on another one, nor for a connection nobody saved.
+#
+# With a HOME and a runtime directory that are not there: a build without
+# the refusal would read the operator's fleet, and sentinel writes to it.
+export HOME=/nonexistent XDG_RUNTIME_DIR=/nonexistent
+for local_only in "cost --chart" "cost --task t1" "cost --by agent,tag" \
+    "why --cost ${BASH_SOURCE[0]}:1" "sentinel" "backup list"
+do
+    check_raw 1 "this machine's own files" "-H 192.0.2.1 ${local_only}"
+    check_raw 1 "no saved connection called 'nope'" "-p nope ${local_only}"
+done
+check_raw 1 "run it there" "-H 192.0.2.1 account login work"
+check_raw 1 "run it there" "-H 192.0.2.1 skill edit review"
 
 if [[ ${failures} -ne 0 ]]
 then

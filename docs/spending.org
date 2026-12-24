@@ -28,6 +28,8 @@ fleet                      52          210        18130        $0.27
 
 Agents are listed most expensive first. LAST TURN is the newest recorded turn, and IDLE is =clawt_usage_idle_label()= against =orchestration.idle_hours= -- the same words the Fleet page draws. ~--by-day~ adds the fleet's cost for each of the last 14 days (or ~--days N~) and the strip the Fleet page draws. ~--by model~, ~--by origin~, ~--by day~ and ~--by tag~ group the same turns another way, ~--csv~ exports them, and turns with no recorded price get a column of their own -- see [[#ledger][the ledger]].
 
+~cost --chart~, ~cost --task~, ~cost --by agent,tag~ and ~why --cost~ read the ledgers on the machine they run on, not through the daemon. With ~--host~ or a ~--profile~ that names a daemon elsewhere they are refused (0.102.0): run them on that machine.
+
 ** Where the figure comes from
 
 The cost is *the number the provider itself reported for that turn*, not

@@ -5106,6 +5106,24 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
         }
     }
 
+    /*
+     * And a host directory by its whole path.  Kept relative, it would be
+     * looked for from wherever this daemon was started, which is not where
+     * whoever typed it was (VENTURE #1002).  A volume's source is a name.
+     */
+    if (clawt_mount_get_mount_type(mount) != CLAWT_MOUNT_VOLUME &&
+        clawt_mount_get_mount_type(mount) != CLAWT_MOUNT_TMPFS) {
+        g_autofree gchar *expanded = clawt_expand_path(source);
+
+        if (expanded != NULL && *expanded != '\0' &&
+            !g_path_is_absolute(expanded)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MOUNT,
+                        "'%s' is a relative path; give the folder's whole "
+                        "path on the daemon's machine", source);
+            return NULL;
+        }
+    }
+
     if (size != NULL)
         clawt_mount_set_size(mount, size);
 

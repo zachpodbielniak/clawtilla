@@ -530,6 +530,41 @@ sent_string(FakeDaemon *fake, const gchar *member)
     return value;
 }
 
+/*
+ * A mistyped option is refused, and an id with nothing on disk is not
+ * adopted.  `agent import foo --form DIR` made a new agent called foo,
+ * started it, and said it had been imported.
+ */
+static void
+test_agent_import_makes_nothing_new(void)
+{
+    FakeDaemon *fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import", "foo",
+                            "--form", "/tmp/x", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "'--form'"));
+    fake_stop(fake);
+
+    fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import", "foo",
+                            NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "nothing on disk to adopt"));
+    g_assert_null(strstr(fake->log->str, "agent.create"));
+    fake_stop(fake);
+
+    /* One that is there is adopted, and is not started. */
+    fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import",
+                            "ghost", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->log->str,
+                            "agent.create {\"id\":\"ghost\","
+                            "\"start\":\"false\"}"));
+    fake_stop(fake);
+}
+
 /* Two secrets in one command are two references, not the last one. */
 static void
 test_integration_set_sends_every_secret(void)
@@ -674,6 +709,98 @@ test_config_reload_reports_refusals(void)
     fake_stop(fake);
 }
 
+/*
+ * A relative path means the directory the command was typed in; the
+ * daemon would look for it from its own.  One that is absolute, or that
+ * begins with ~, goes as it was typed.
+ */
+static void
+test_relative_paths_are_the_callers(void)
+{
+    static const struct {
+        const gchar *argv[6];
+        const gchar *member;
+    } verbs[] = {
+        { { "folders", "add", "PATH" }, "source" },
+        { { "agent", "mount", "add", "scout", "PATH", "/work" }, "source" },
+        { { "skill", "import", "PATH" }, "source" },
+        { { "agent", "import", "scout", "--from", "PATH" }, "from" },
+        { { "account", "add", "work", "claude-code", "PATH" }, "config_dir" }
+    };
+    static const gchar *const typed[] = { ".", "./x/../y", "/abs/z", "~/w" };
+    gsize i;
+    gsize t;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        for (t = 0; t < G_N_ELEMENTS(typed); t++) {
+            FakeDaemon *fake = fake_start("{}");
+            g_autofree gchar *here = realpath(fake->dir, NULL);
+            g_autofree gchar *wanted = NULL;
+            g_autofree gchar *got = NULL;
+            g_autofree gchar *out = NULL;
+            const gchar *argv[6] = { NULL };
+            gsize a;
+
+            for (a = 0; a < G_N_ELEMENTS(argv); a++)
+                argv[a] = g_strcmp0(verbs[i].argv[a], "PATH") == 0
+                    ? typed[t] : verbs[i].argv[a];
+
+            wanted = (typed[t][0] == '.')
+                ? g_canonicalize_filename(typed[t], here)
+                : g_strdup(typed[t]);
+
+            run_cli(fake, fake->dir, &out, argv[0], argv[1], argv[2],
+                    argv[3], argv[4], argv[5], NULL);
+            got = sent_string(fake, verbs[i].member);
+            g_assert_cmpstr(got, ==, wanted);
+            fake_stop(fake);
+        }
+    }
+}
+
+/* Words after a free-text argument are part of it, quoted or not. */
+static void
+test_free_text_is_sent_whole(void)
+{
+    static const struct {
+        const gchar *argv[5];
+        const gchar *member;
+    } verbs[] = {
+        { { "decision", "answer", "d1" }, "answer" },
+        { { "task", "comment", "t1" }, "text" },
+        { { "task", "review", "t1", "changes" }, "notes" },
+        { { "skill", "reject", "p1" }, "note" },
+        { { "memory", "search", "scout" }, "query" },
+        { { "team", "create", "forge" }, "description" },
+        { { "agent", "set", "scout", "description" }, "value" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        FakeDaemon *fake = fake_start("{\"memories\":[],\"total\":0,"
+                                      "\"decision\":{\"agent\":\"a\"}}");
+        g_autofree gchar *out = NULL;
+        g_autofree gchar *got = NULL;
+        const gchar *argv[8] = { NULL };
+        const gchar *const words[] = { "neither,", "do", "X" };
+        gsize n = 0;
+        gsize w;
+
+        while (n < G_N_ELEMENTS(verbs[i].argv) && verbs[i].argv[n] != NULL) {
+            argv[n] = verbs[i].argv[n];
+            n++;
+        }
+        for (w = 0; w < G_N_ELEMENTS(words); w++)
+            argv[n++] = words[w];
+
+        run_cli(fake, fake->dir, &out, argv[0], argv[1], argv[2], argv[3],
+                argv[4], argv[5], argv[6], argv[7], NULL);
+        got = sent_string(fake, verbs[i].member);
+        g_assert_cmpstr(got, ==, "neither, do X");
+        fake_stop(fake);
+    }
+}
+
 /* A setting that is neither yes nor no is refused, not saved as no. */
 static void
 test_settings_are_read_or_refused(void)
@@ -733,6 +860,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/cli-replies/task-list-refusals",
                     test_task_list_refuses_what_it_cannot_send);
 
+    g_test_add_func("/cli-replies/agent-import-makes-nothing-new",
+                    test_agent_import_makes_nothing_new);
     g_test_add_func("/cli-replies/integration-set-every-secret",
                     test_integration_set_sends_every_secret);
     g_test_add_func("/cli-replies/connector-add-drops-nothing",
@@ -743,6 +872,10 @@ main(gint argc, gchar *argv[])
                     test_federation_log_f_names_no_fleet);
     g_test_add_func("/cli-replies/config-reload-refusals",
                     test_config_reload_reports_refusals);
+    g_test_add_func("/cli-replies/relative-paths",
+                    test_relative_paths_are_the_callers);
+    g_test_add_func("/cli-replies/free-text-whole",
+                    test_free_text_is_sent_whole);
     g_test_add_func("/cli-replies/settings-read-or-refused",
                     test_settings_are_read_or_refused);
 

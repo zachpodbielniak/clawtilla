@@ -148,7 +148,7 @@ clawtilla agent new                      # six questions, a model drafts config 
 clawtilla agent new --ai "reads my notes" [--commit] [--designer P --designer-model M]
 clawtilla agent import scribe --from DIR | --link DIR | --git URL [--keep-git]
 clawtilla agent discover                 # dirs on disk not in config
-clawtilla agent import ghost             # adopt one in place (same as create)
+clawtilla agent import ghost             # adopt one `agent discover` lists; it is left stopped
 clawtilla agent forget ghost             # renames to <path>.discarded; deletes nothing
 clawtilla agent rm researcher [--with-computer] [--purge]
 clawtilla agent git-init [agent]

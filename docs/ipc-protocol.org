@@ -817,7 +817,8 @@ Every agent in ~agent.list~ and ~agent.show~ carries three members for its gener
 mount that could never work is refused here rather than at the agent's
 next start -- by which
 time the config has been saved and the failure mentions neither the path
-nor the reason. ~agent.mount.remove~ takes ~target~, which is what has
+nor the reason. A relative ~source~ is one of those (0.102.0): the daemon
+would look for it from its own working directory. ~agent.mount.remove~ takes ~target~, which is what has
 to be unique.
 
 ~defaults.mount.list~, ~defaults.mount.add~ and ~defaults.mount.remove~

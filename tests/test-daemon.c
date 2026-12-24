@@ -5268,6 +5268,18 @@ test_an_unapplicable_relabel_is_refused_when_it_is_added(void)
                       "{\"agent\":\"chief\",\"source\":\"/usr\","
                       "\"target\":\"/work/usr\"}");
     g_assert_true(clawt_ipc_frame_is_error(refused));
+    g_clear_pointer(&refused, json_node_unref);
+
+    /* Nor a relative one: it would be this process's directory. */
+    refused = request(&fixture, "agent.mount.add",
+                      "{\"agent\":\"chief\",\"source\":\"./usr\","
+                      "\"target\":\"/work/rel\",\"relabel\":\"none\"}");
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    {
+        g_autoptr(GError) error = clawt_ipc_frame_to_error(refused);
+
+        g_assert_nonnull(strstr(error->message, "relative path"));
+    }
 
     /* The fleet's own verb answers the same way. */
     fleet = request(&fixture, "defaults.mount.add",
