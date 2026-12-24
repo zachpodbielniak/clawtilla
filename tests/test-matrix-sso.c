@@ -1771,7 +1771,12 @@ test_an_oversize_refresh_answer_is_refused(void)
 
 /* ── Round 2: what remove may delete, and store failures ────────── */
 
-/* Writes @text at @path, 0600, making the directory first. */
+/*
+ * Writes @text at @path, 0600, making the directory first.  Not through
+ * clawt_write_file_atomic(): the daemon's start sweeps stray temporaries
+ * from secrets.dir on a worker, and on a loaded machine took this one's
+ * before it was renamed.
+ */
 static void
 put_file(const gchar *path, const gchar *text)
 {
@@ -1779,8 +1784,9 @@ put_file(const gchar *path, const gchar *text)
 	g_autoptr(GError) error = NULL;
 
 	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
-	g_assert_true(clawt_write_file_atomic(path, text, -1, 0600, FALSE,
-	                                      &error));
+	g_assert_true(g_file_set_contents_full(path, text, -1,
+	                                       G_FILE_SET_CONTENTS_CONSISTENT,
+	                                       0600, &error));
 	g_assert_no_error(error);
 }
 
