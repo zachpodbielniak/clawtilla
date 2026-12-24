@@ -377,52 +377,8 @@ host_observe_send_input(ClawtObservable  *observable,
         return TRUE;
     }
 
-    {
-        const gchar *socket_path =
-            clawt_desktop_get_socket_path(self->desktop);
-        g_autoptr(JsonNode) arguments = NULL;
-        g_autoptr(JsonNode) result = NULL;
-        const gchar *tool;
-
-        /*
-         * A click is two calls here and one on GNOME.  gowl's
-         * send_mouse presses wherever the pointer already is, so a click
-         * that skipped the move would land at the last place anything
-         * touched -- which during a takeover is wherever the *agent*
-         * left it.
-         */
-        if (event->kind == CLAWT_INPUT_CLICK) {
-            g_autoptr(ClawtInputEvent) move =
-                clawt_input_event_new(CLAWT_INPUT_MOVE);
-            g_autoptr(JsonNode) move_arguments = NULL;
-            g_autoptr(JsonNode) move_result = NULL;
-            const gchar *move_tool;
-
-            move->x = event->x;
-            move->y = event->y;
-            move_tool = clawt_screen_gowl_input_tool(move, &move_arguments);
-            move_result = clawt_mcp_socket_call(socket_path, move_tool,
-                                                move_arguments, 10, error);
-
-            if (move_result == NULL)
-                return FALSE;
-        }
-
-        tool = clawt_screen_gowl_input_tool(event, &arguments);
-
-        if (tool == NULL) {
-            g_set_error_literal(error, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT,
-                                "there is nothing to send: a key or a "
-                                "string was asked for and none was given");
-            return FALSE;
-        }
-
-        result = clawt_mcp_socket_call(socket_path, tool, arguments, 10,
-                                       error);
-
-        return result != NULL;
-    }
+    return clawt_screen_gowl_send_input(
+        clawt_desktop_get_socket_path(self->desktop), event, 10, error);
 }
 
 /*

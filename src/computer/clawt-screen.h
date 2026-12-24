@@ -344,6 +344,24 @@ const gchar *clawt_screen_gowl_input_tool(ClawtInputEvent  *event,
                                           JsonNode        **arguments);
 
 /**
+ * clawt_screen_gowl_send_input:
+ * @socket_path: gowl's MCP socket
+ * @event: what to do to the screen
+ * @timeout_seconds: how long to wait for each call
+ * @error: (nullable): return location for a #GError
+ *
+ * Performs @event on a gowl: the pointer moved first for a click or a
+ * scroll, then the tool clawt_screen_gowl_input_tool() names.  It waits, so
+ * it is called from a worker.
+ *
+ * Returns: %TRUE when gowl did it, %FALSE with @error set
+ */
+gboolean clawt_screen_gowl_send_input(const gchar      *socket_path,
+                                      ClawtInputEvent  *event,
+                                      guint             timeout_seconds,
+                                      GError          **error);
+
+/**
  * clawt_screen_png_size:
  * @bytes: (nullable): a PNG
  * @width: (out) (optional): its width

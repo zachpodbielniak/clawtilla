@@ -2515,7 +2515,7 @@ The display is the cheap middle: no VM to build, apps you already have installed
 
 | ~computer.display.backend~ | What draws the screen | Pictures | Keys and clicks | A person's live view |
 |------+------+------+------+------|
-| ~gowl~ | gowl, headless, in a runtime directory of its own | gowl's MCP ~screenshot_monitor~ | gowl's MCP ~send_key~, ~send_text~, ~send_mouse_move~ + ~send_mouse~, ~send_scroll~ | the Screen tab |
+| ~gowl~ | gowl, headless, in a runtime directory of its own | gowl's MCP ~screenshot_monitor~ | gowl's MCP ~send_key~, ~send_text~, ~send_mouse_move~ + ~send_mouse~, ~send_mouse_move~ + ~send_scroll~ | the Screen tab |
 | ~xvnc~ | TigerVNC's X server | ImageMagick ~import -window root~ | ~xdotool~ | the Screen tab, and a VNC viewer |
 | ~xvfb~ | an X server drawing into memory | its framebuffer file, read and encoded here | ~xdotool~ | the Screen tab |
 

@@ -746,15 +746,25 @@ clawt_screen_gowl_input_tool(ClawtInputEvent *event, JsonNode **arguments)
         json_object_set_int_member(object, "y", event->y);
         break;
 
-    case CLAWT_INPUT_SCROLL:
+    case CLAWT_INPUT_SCROLL: {
+        /*
+         * The larger axis decides and the notches are whole, at least one,
+         * as clawt_display_xdotool_argv() counts them: the same call has
+         * to scroll as far on either kind of display.  gowl's own default
+         * is one notch, so the amount is always said.
+         */
+        gboolean vertical = ABS(event->dy) >= ABS(event->dx);
+        gdouble amount = vertical ? event->dy : event->dx;
+
         tool = "send_scroll";
         json_object_set_string_member(
             object, "direction",
-            (event->dy > 0) ? "down"
-                            : (event->dy < 0) ? "up"
-                                              : (event->dx > 0) ? "right"
-                                                                : "left");
+            vertical ? ((amount < 0) ? "up" : "down")
+                     : ((amount < 0) ? "left" : "right"));
+        json_object_set_double_member(
+            object, "amount", (gdouble)(gint)MAX(1.0, ABS(amount) + 0.5));
         break;
+    }
     }
 
     if (tool == NULL)
@@ -768,6 +778,57 @@ clawt_screen_gowl_input_tool(ClawtInputEvent *event, JsonNode **arguments)
     }
 
     return tool;
+}
+
+gboolean
+clawt_screen_gowl_send_input(const gchar      *socket_path,
+                             ClawtInputEvent  *event,
+                             guint             timeout_seconds,
+                             GError          **error)
+{
+    g_autoptr(JsonNode) arguments = NULL;
+    g_autoptr(JsonNode) result = NULL;
+    const gchar *tool;
+
+    g_return_val_if_fail(socket_path != NULL, FALSE);
+    g_return_val_if_fail(event != NULL, FALSE);
+
+    /*
+     * A click and a scroll are two calls here and one on GNOME.  gowl's
+     * send_mouse presses, and its send_scroll scrolls, wherever the
+     * pointer already is, so one that skipped the move would land at the
+     * last place anything touched -- which during a takeover is wherever
+     * the *agent* left it.
+     */
+    if (event->kind == CLAWT_INPUT_CLICK ||
+        event->kind == CLAWT_INPUT_SCROLL) {
+        g_autoptr(ClawtInputEvent) move =
+            clawt_input_event_new(CLAWT_INPUT_MOVE);
+        g_autoptr(JsonNode) move_arguments = NULL;
+        g_autoptr(JsonNode) moved = NULL;
+        const gchar *move_tool;
+
+        move->x = event->x;
+        move->y = event->y;
+        move_tool = clawt_screen_gowl_input_tool(move, &move_arguments);
+        moved = clawt_mcp_socket_call(socket_path, move_tool, move_arguments,
+                                      timeout_seconds, error);
+        if (moved == NULL)
+            return FALSE;
+    }
+
+    tool = clawt_screen_gowl_input_tool(event, &arguments);
+    if (tool == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "there is nothing to send: a key or a string was "
+                            "asked for and none was given");
+        return FALSE;
+    }
+
+    result = clawt_mcp_socket_call(socket_path, tool, arguments,
+                                   timeout_seconds, error);
+
+    return result != NULL;
 }
 
 gboolean
