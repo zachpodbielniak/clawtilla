@@ -1752,6 +1752,7 @@ query_git(
 ){
 	const gchar *repo;
 	const gchar *ref;
+	const gchar *tag;
 	const gchar *agent_id;
 	g_autoptr(ExecPlace) place = NULL;
 	g_autofree gchar *sha = NULL;
@@ -1780,6 +1781,8 @@ query_git(
 		                    "the git repo or ref is not a path git can be given");
 		return NULL;
 	}
+
+	tag = field_string(fields, "tag");
 
 	agent_id = clawt_condition_context_get_agent(ctx);
 
@@ -1824,9 +1827,14 @@ query_git(
 
 		g_strchomp(sha);
 
-		{
+		/*
+		 * Only the tag asked about.  The whole list was cut at the
+		 * output limit, so in a repository with thousands of tags one
+		 * that sorted late was never seen.
+		 */
+		if (tag != NULL && *tag != '\0') {
 			const gchar *tag_argv[] = {
-				"git", "-C", repo, "tag", "--list", NULL
+				"git", "-C", repo, "tag", "--list", "--", tag, NULL
 			};
 			g_autoptr(GError) local = NULL;
 
@@ -1844,7 +1852,7 @@ query_git(
 	}
 
 	tags = json_array_new();
-	lines = g_strsplit(tags_text, "\n", -1);
+	lines = g_strsplit(tags_text != NULL ? tags_text : "", "\n", -1);
 
 	for (i = 0; lines[i] != NULL; i++) {
 		if (lines[i][0] == '\0')

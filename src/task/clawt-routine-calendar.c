@@ -1638,12 +1638,22 @@ ics_event(
 	/*
 	 * The same routine at the same time is the same event, whenever it
 	 * is exported, so a calendar that imports twice updates rather than
-	 * doubles.  A Run now is its own event at the time it started.
+	 * doubles.  A Run now is its own event at the time it started.  A
+	 * libreclaw job's name is its agent's own, so the agent is part of
+	 * it: two agents' `heartbeat` at one time were one event.
 	 */
-	uid_raw = g_strdup_printf("%s-%s-%s%s@clawtilla",
-	                          member_text(occurrence, "source"),
-	                          member_text(occurrence, "routine"), start,
-	                          manual ? "-manual" : "");
+	{
+		gboolean cron_job = g_strcmp0(member_text(occurrence, "source"),
+		                              CLAWT_CALENDAR_SOURCE_LIBRECLAW_CRON) == 0;
+
+		uid_raw = g_strdup_printf("%s-%s%s%s-%s%s@clawtilla",
+		                          member_text(occurrence, "source"),
+		                          cron_job ? member_text(occurrence, "agent")
+		                                   : "",
+		                          cron_job ? "-" : "",
+		                          member_text(occurrence, "routine"), start,
+		                          manual ? "-manual" : "");
+	}
 	uid = ics_escape(uid_raw);
 	summary = ics_escape(member_text(occurrence, "title"));
 

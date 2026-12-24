@@ -1381,8 +1381,8 @@ test_decision_event_routine_git(void)
 	json_node_unref(node);
 	json_object_unref(table);
 
+	/* the daemon lists the tag a leaf names, and these name none */
 	tags = json_array_new();
-	json_array_add_string_element(tags, "v1");
 	fact = json_object_new();
 	json_object_set_string_member(fact, "sha", "aaa");
 	json_object_set_array_member(fact, "tags", tags);
@@ -1404,6 +1404,19 @@ test_decision_event_routine_git(void)
 		"commits: true\n",
 		NULL, table, prior, 0, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "true");
+	json_node_unref(node);
+
+	/* a tag no look has asked about is not news for being there already */
+	tags = json_array_new();
+	json_array_add_string_element(tags, "v1");
+	json_object_set_array_member(fact, "tags", tags);
+	node = eval_tree(
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"tag: v1\n",
+		NULL, table, prior, 0, FALSE, &error);
+	g_assert_cmpstr(result_text(node), ==, "false");
 	json_node_unref(node);
 	json_object_unref(prior);
 	json_object_unref(table);

@@ -3804,6 +3804,101 @@ test_git_leaf_uses_its_timeout(void)
 	fixture_teardown(&fixture);
 }
 
+/* Runs git in @repo; its stdout, trimmed. */
+static gchar *
+git_in(
+	const gchar *repo,
+	const gchar *first,
+	const gchar *second,
+	const gchar *third,
+	const gchar *fourth
+){
+	const gchar *argv[] = {
+		"git", "-C", repo, "-c", "user.name=t", "-c",
+		"user.email=t@example.invalid", first, second, third, fourth, NULL
+	};
+	gchar *out = NULL;
+	gint status = -1;
+
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, NULL,
+	                           G_SPAWN_SEARCH_PATH, NULL, NULL, &out, NULL,
+	                           &status, NULL));
+	g_assert_cmpint(status, ==, 0);
+
+	return g_strchomp(out);
+}
+
+/*
+ * An awaited tag is seen however many the repository has.  Every tag was
+ * listed and the listing cut at the output limit, so one that sorts after
+ * the cut never fired (#1002).
+ */
+static void
+test_git_leaf_finds_a_tag_among_thousands(void)
+{
+	Fixture fixture;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) before = NULL;
+	g_autoptr(JsonNode) after = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *packed = NULL;
+	g_autofree gchar *when = NULL;
+	g_autofree gchar *sha = NULL;
+	GString *refs;
+	guint i;
+
+	if (!have_program("git")) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "worker");
+
+	repo = g_build_filename(fixture.dir, "repo", NULL);
+	g_assert_cmpint(g_mkdir(repo, 0700), ==, 0);
+	g_free(git_in(repo, "init", "-q", NULL, NULL));
+	g_free(git_in(repo, "commit", "-q", "--allow-empty", "-mx"));
+	sha = git_in(repo, "rev-parse", "HEAD", NULL, NULL);
+
+	refs = g_string_new("# pack-refs with: peeled fully-peeled sorted \n");
+	for (i = 0; i < 8000; i++)
+		g_string_append_printf(refs,
+			"%s refs/tags/build-of-the-nightly-pipeline-number-%05u\n",
+			sha, i);
+	packed = g_build_filename(repo, ".git", "packed-refs", NULL);
+	g_assert_true(g_file_set_contents(packed, refs->str, -1, NULL));
+	g_string_free(refs, TRUE);
+
+	when = g_strdup_printf("{\"id\": \"release\", \"agent\": \"worker\", "
+		"\"instructions\": \"Ship.\", \"kind\": \"conditional\", "
+		"\"every\": \"1h\", \"when\": {\"kind\": \"git\", "
+		"\"repo\": \"%s\", \"ref\": \"HEAD\", \"tag\": \"v1.0\"}}",
+		repo);
+	{
+		g_autoptr(JsonParser) parser = json_parser_new();
+
+		g_assert_true(json_parser_load_from_data(parser, when, -1, NULL));
+		g_assert_true(clawt_daemon_routine_save(fixture.daemon, "release",
+			json_node_get_object(json_parser_get_root(parser)), TRUE,
+			&error));
+		g_assert_no_error(error);
+	}
+
+	before = clawt_routine_runner_check_now(fixture.daemon->routines,
+	                                        "release", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(before), ==, "false");
+
+	g_free(git_in(repo, "tag", "v1.0", NULL, NULL));
+	after = clawt_routine_runner_check_now(fixture.daemon->routines,
+	                                       "release", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(after), ==, "true");
+
+	fixture_teardown(&fixture);
+}
+
 /* ── The URL leaf's timeout (G3b) ────────────────────────────────── */
 
 /*
@@ -4288,6 +4383,9 @@ main(
 	                test_saved_routine_refuses_exec_without_computer_exec);
 	g_test_add_func("/condition-daemon/withdrawn-exec-refuses-at-eval",
 	                test_withdrawn_exec_permission_refuses_at_evaluation);
+
+	g_test_add_func("/condition-daemon/git-tag-among-thousands",
+	                test_git_leaf_finds_a_tag_among_thousands);
 
 	return g_test_run();
 }

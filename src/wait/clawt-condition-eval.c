@@ -3577,6 +3577,13 @@ eval_git(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 	json_object_set_boolean_member(out_prior, "seen", TRUE);
 	json_object_set_string_member(out_prior, "sha", sha);
 	copy_tags(fact, out_prior);
+
+	if (json_object_has_member(fields, "tag"))
+		json_object_set_string_member(out_prior, "tag",
+			json_object_get_string_member(fields, "tag"));
+	else
+		json_object_set_string_member(out_prior, "tag", "");
+
 	json_object_set_string_member(value, "sha", sha);
 	json_object_set_boolean_member(value, "changed", changed);
 
@@ -3605,7 +3612,17 @@ eval_git(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 
 		tag = json_object_get_string_member(fields, "tag");
 		now = tag_listed(fact, tag);
-		before = tag_listed(prior, tag);
+
+		/*
+		 * The last look holds the one tag it asked about, or every tag
+		 * when it was made before 0.102.0.  A different one is new to
+		 * this look, and being there already is not news.
+		 */
+		if (json_object_has_member(prior, "tag") &&
+		    g_strcmp0(json_object_get_string_member(prior, "tag"), tag) != 0)
+			before = now;
+		else
+			before = tag_listed(prior, tag);
 		json_object_set_boolean_member(value, "tag", now);
 
 		if (!(now && !before))

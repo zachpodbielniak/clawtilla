@@ -345,7 +345,7 @@ and what it does not is in
 | =mailbox= | =depth= at least N. |
 | =event= | A daemon event of kind =event= since the previous check, optionally filtered by =agent= or =team=. An event is about an agent when the agent is its subject or its =agent= detail, so ~routine.turned_off~ (whose subject is the routine) and ~task.changed~ are found by the agent they concern. The first check stores a cursor and does not fire. |
 | =routine= | How another routine's last run went, =succeeded= or =failed=, judged by the task it became: completed, or failed, cancelled, stalled or never started. A run still going is FALSE for both, so =last: succeeded= waits for the work and not for its start, and so is a routine that has never run. |
-| =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. =timeout= is 1 to 3599 seconds (default 30) and is how long each git command may run. |
+| =git= | In a repo the agent can read: =moved= or =commits= (both mean the ref's sha changed since the last check; this is not a merge-base) and/or =tag= (the tag is listed now and was not listed last check; only that tag is asked for, so the number of tags does not matter). The first look records the tip and does not fire. =repo= and =ref= must not start with =-= or contain a newline. =timeout= is 1 to 3599 seconds (default 30) and is how long each git command may run. |
 | =crispy= | A C snippet run with crispy on the routine agent's own computer. =code= (inline, as =crispy -i=) or =path= (a file in the workspace, relative, no =..=), never both; =args= a list of strings; =timeout= at most 300 seconds. The snippet's last non-empty line of stdout starts with =true= or =false=; whatever follows the word (after an optional =:=) is the message. See [[*crispy][crispy]]. |
 | =venture= | A count of VENTURE records, read with the routine agent's own connector token. =type= (a record type, or =confirmation=), =filter=, =q=, =older_than=, =count= with =op= (default =gte=), =connector=, =timeout= (at most 120 seconds). See [[*venture][venture]]. |
 | =usage= | =measure: plan= (a provider plan window with less than =left_below= percent left), =cost= (today's spend above =usd_above= dollars) or =project= (=project= has spent at least =spent_above= percent of this month's budget). A fleet read. See [[*usage][usage]]. |
@@ -1653,7 +1653,8 @@ clawtilla routine calendar --ics -o ~/routines.ics
 The table is grouped by day, in the daemon's zone, and folded unless
 =--expand=.  =--ics= writes iCalendar (RFC 5545) for org-agenda or any
 calendar application: one read-only event per run, never folded, with a
-UID that is the same for the same routine at the same time on every
+UID that is the same for the same routine at the same time (a libreclaw
+job's holds its agent too, since 0.102.0) on every
 export -- so importing again updates rather than duplicates -- DTSTART in
 UTC, the jitter window as DTEND, the title as SUMMARY and the agent,
 status and task as DESCRIPTION.  Lines end in CRLF and are folded at 75

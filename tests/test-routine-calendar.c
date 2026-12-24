@@ -1200,6 +1200,42 @@ test_ics_folds_and_keeps_its_uids(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * Two agents' libreclaw jobs may share a name: at one time they are two
+ * events, and an import kept only one of them (#1002).
+ */
+static void
+test_ics_tells_two_agents_jobs_apart(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GDateTime) from = local(2026, 11, 23, 0, 0);
+	g_autoptr(GDateTime) to = local(2026, 11, 24, 0, 0);
+	g_autoptr(GDateTime) now = local(2026, 11, 23, 12, 0);
+	g_autofree gchar *ics = NULL;
+	g_autofree gchar *unfolded = NULL;
+	g_autoptr(GPtrArray) uids = NULL;
+	g_autoptr(GRegex) folds = NULL;
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: hornbill\n    libreclaw:\n      cron:\n"
+		"        - name: ping\n          schedule: \"0 7 * * *\"\n"
+		"          command: \"true\"\n"
+		"  - id: oxpecker\n    libreclaw:\n      cron:\n"
+		"        - name: ping\n          schedule: \"0 7 * * *\"\n"
+		"          command: \"true\"\n", NULL);
+
+	ics = export(&fixture, from, to, now);
+	folds = g_regex_new("\r\n ", 0, 0, NULL);
+	unfolded = g_regex_replace_literal(folds, ics, -1, 0, "", 0, NULL);
+	uids = uids_of(unfolded);
+	g_assert_cmpuint(uids->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(uids, 0), !=,
+	                g_ptr_array_index(uids, 1));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── Over the daemon's own frames ────────────────────────────────── */
 
 typedef struct {
@@ -1478,6 +1514,9 @@ main(
 	g_test_add_func("/calendar/frames/upcoming-is-next-run",
 	                test_frames_upcoming_matches_list);
 	g_test_add_func("/calendar/frames/occurrences", test_frames_occurrences);
+
+	g_test_add_func("/routine-calendar/ics-two-agents-jobs",
+	                test_ics_tells_two_agents_jobs_apart);
 
 	return g_test_run();
 }
