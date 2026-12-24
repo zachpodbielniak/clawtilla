@@ -1060,8 +1060,8 @@ test_known_words_are_sent(void)
         FakeDaemon *fake = fake_start("{\"runs\":[]}");
         g_autofree gchar *out = NULL;
 
-        run_cli(fake, fake->dir, &out, a[0], a[1], a[2], a[3], a[4], a[5],
-                a[6], NULL);
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, a[0], a[1], a[2],
+                                a[3], a[4], a[5], a[6], NULL), ==, 0);
         g_assert_nonnull(fake->sent);
         g_assert_nonnull(strstr(fake->sent, taken[i].sent));
         fake_stop(fake);

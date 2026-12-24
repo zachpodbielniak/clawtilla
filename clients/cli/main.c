@@ -11400,7 +11400,7 @@ cmd_computer(int argc, char *argv[])
          * answers; a stop is bounded by the machine's shutdown grace.
          */
         reply = call_for(client, frame,
-                         json_node_ref(json_builder_get_root(payload)),
+                         json_builder_get_root(payload),
                          g_strcmp0(verb, "stop") == 0 ? 0
                                                       : CLI_BOOT_WAIT_SECONDS);
         if (reply == NULL)
