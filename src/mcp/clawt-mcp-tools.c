@@ -7615,15 +7615,18 @@ call_starts_process(ClawtMcpTools *self, const gchar *agent_id,
     }
 
     if (g_strcmp0(tool, "clawtilla_wait_until") == 0) {
+        JsonNode *when = json_object_get_member(arguments, "when");
         g_autoptr(JsonNode) leaf = NULL;
 
-        if (g_strcmp0(argument_string(arguments, "kind"), "command") == 0 ||
-            saved_when_process_leaves(arguments) > 0)
+        if (g_strcmp0(argument_string(arguments, "kind"), "command") == 0)
             return TRUE;
 
-        /* With no `when` the arguments themselves are a one-leaf tree. */
-        if (json_object_has_member(arguments, "when"))
-            return FALSE;
+        /*
+         * With no tree in `when` the arguments themselves are a one-leaf
+         * tree, as wait_condition() reads them: a null `when` is no tree.
+         */
+        if (when != NULL && JSON_NODE_HOLDS_OBJECT(when))
+            return node_process_leaves(when) > 0;
 
         leaf = json_node_new(JSON_NODE_OBJECT);
         json_node_set_object(leaf, arguments);
@@ -9471,6 +9474,7 @@ message_options_refusal(const gchar *target, JsonObject *arguments,
     g_autoptr(GPtrArray) named = g_ptr_array_new();
     const gchar *reply = argument_string(arguments, "reply");
     const gchar *priority = argument_string(arguments, "priority");
+    const gchar *task_id = argument_string(arguments, "task_id");
 
     if (argument_boolean(arguments, "consult", FALSE))
         g_ptr_array_add(named, (gpointer)"consult");
@@ -9479,7 +9483,7 @@ message_options_refusal(const gchar *target, JsonObject *arguments,
     if (priority != NULL && *priority != '\0' &&
         g_ascii_strcasecmp(priority, "normal") != 0)
         g_ptr_array_add(named, (gpointer)"priority");
-    if (with_task && argument_string(arguments, "task_id") != NULL)
+    if (with_task && task_id != NULL && *task_id != '\0')
         g_ptr_array_add(named, (gpointer)"task_id");
 
     return options_not_carried(target, named);
