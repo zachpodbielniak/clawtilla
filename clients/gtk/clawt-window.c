@@ -6544,6 +6544,7 @@ on_pair_with_code(GtkButton *button, gpointer user_data)
         gtk_editable_get_text(GTK_EDITABLE(dialog->pair_code_entry));
     g_autofree gchar *digits = clawt_device_code_normalize(code);
     g_autoptr(GTask) task = NULL;
+    g_autoptr(GError) error = NULL;
     PairJob *job;
     gint64 port;
 
@@ -6575,6 +6576,12 @@ on_pair_with_code(GtkButton *button, gpointer user_data)
     if (clawt_connection_list_find(self->connections, name) != NULL) {
         clawt_window_toast(self, "There is already a connection with that "
                                  "name.");
+        return;
+    }
+
+    /* a code works once: not spent on a token that could not be saved */
+    if (!clawt_connection_list_check(NULL, &error)) {
+        clawt_window_toast(self, error->message);
         return;
     }
 

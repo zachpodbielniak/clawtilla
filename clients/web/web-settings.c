@@ -3755,6 +3755,16 @@ on_connection_pair(HtmxRequest *request, GHashTable *params,
                                  TRUE);
     }
 
+    /* a code works once: not spent on a token that could not be saved */
+    if (!clawt_connection_list_check(path, &error)) {
+        g_autofree gchar *failure = g_strdup(error->message);
+
+        content = connections_content(app);
+
+        return settings_response(app, request, "connections", content,
+                                 failure, TRUE);
+    }
+
     fresh = clawt_connection_new_paired(name, host, (guint16)port_number,
                                         FALSE, FALSE, code, NULL, &error);
 
@@ -3820,9 +3830,20 @@ on_connection_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
     if (socket_path != NULL && *socket_path != '\0') {
         fresh = clawt_connection_new_local(name, socket_path);
     } else if (host != NULL && *host != '\0') {
+        gint64 number = (port != NULL && *port != '\0')
+                        ? g_ascii_strtoll(port, NULL, 10)
+                        : CLAWT_DEFAULT_TCP_PORT;
+
+        /* a profile with no port is skipped at every load: saved, and gone */
+        if (number <= 0 || number > G_MAXUINT16) {
+            content = connections_content(app);
+
+            return settings_response(app, request, "connections", content,
+                                     "That is not a port.", TRUE);
+        }
+
         fresh = clawt_connection_new_remote(
-            name, host,
-            (guint16)(port != NULL ? g_ascii_strtoll(port, NULL, 10) : 0),
+            name, host, (guint16)number,
             (token != NULL && *token != '\0') ? token : NULL);
     } else {
         content = connections_content(app);
@@ -3907,7 +3928,9 @@ on_connection_forget(HtmxRequest *request, GHashTable *params,
         break;
     }
 
-    if (list != NULL && !clawt_connection_list_save(path, list, &error)) {
+    /* "Forgotten" about a file that could not be read would be untrue */
+    if (list == NULL ? !clawt_connection_list_check(path, &error)
+                     : !clawt_connection_list_save(path, list, &error)) {
         g_autofree gchar *failure = g_strdup(error->message);
 
         content = connections_content(app);

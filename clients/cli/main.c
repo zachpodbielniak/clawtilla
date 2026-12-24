@@ -17875,6 +17875,12 @@ cmd_remote(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        /* a code works once: not spent on a token that cannot be saved */
+        if (!clawt_connection_list_check(NULL, &error)) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
         connection = clawt_connection_new_paired(name, host, port, tls,
                                                  insecure, code, device_name,
                                                  &error);

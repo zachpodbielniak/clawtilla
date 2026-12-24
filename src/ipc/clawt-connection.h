@@ -578,12 +578,30 @@ gchar *clawt_connection_list_to_data(GPtrArray *connections);
 GPtrArray *clawt_connection_list_load(const gchar *path, GError **error);
 
 /**
+ * clawt_connection_list_check:
+ * @path: (nullable): the file, or %NULL for the default
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Whether clawt_connection_list_save() would write @path.  It refuses a
+ * file that exists and cannot be read whole -- unreadable, not YAML, or
+ * holding an entry clawt_connection_list_load() leaves out -- because the
+ * list a client holds then lacks what a save would overwrite.
+ *
+ * Ask before spending something that cannot be had back, such as a
+ * pairing code, on a token that is then to be saved.
+ *
+ * Returns: %TRUE if the file is absent or was understood whole
+ */
+gboolean clawt_connection_list_check(const gchar *path, GError **error);
+
+/**
  * clawt_connection_list_save:
  * @path: (nullable): the file, or %NULL for the default
  * @connections: (element-type ClawtConnection): the profiles
  * @error: (out) (optional): return location for a #GError
  *
- * Writes the profiles, 0600, into a directory created 0700.
+ * Writes the profiles, 0600, into a directory created 0700.  Refused, with
+ * the file untouched, when clawt_connection_list_check() refuses it.
  *
  * Returns: %TRUE if written
  */

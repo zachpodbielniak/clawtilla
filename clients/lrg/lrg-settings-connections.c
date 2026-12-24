@@ -352,8 +352,12 @@ on_remove_clicked(LrgButton *button, gpointer user_data)
         break;
     }
 
-    if (!save_connections(app))
+    /* not saved is not removed: the list goes back to what the file says */
+    if (!save_connections(app)) {
+        reload_connections(app);
+        rebuild_list(app);
         return;
+    }
 
     clawt_lrg_toast(app, "Removed.");
     reload_connections(app);
@@ -690,6 +694,13 @@ on_pair_clicked(LrgButton *button, gpointer user_data)
 
     if (connection == NULL) {
         clawt_lrg_toast(app, error->message);
+        return;
+    }
+
+    /* a code works once: not spent on a token that could not be saved */
+    if (!clawt_connection_list_check(NULL, &error)) {
+        clawt_lrg_toast(app, error->message);
+        clawt_connection_free(connection);
         return;
     }
 
