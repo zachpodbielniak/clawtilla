@@ -3264,6 +3264,15 @@ poll_apply_ticket(PollJob *poll, JsonObject *ticket)
                                  "Changes were asked for in VENTURE, by "
                                  "moving the ticket out of review.",
                                  "VENTURE");
+    } else if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED &&
+               clawt_task_get_waiting_on(task) != NULL &&
+               g_strcmp0(status, "done") == 0) {
+        /*
+         * Somebody answered "is there anything left?" with "no".  Not
+         * for a task held by its blockers: that one has not begun.
+         */
+        if (self->inbound.done != NULL)
+            self->inbound.done(self->inbound_data, task_id, "VENTURE");
     }
 }
 
@@ -3406,6 +3415,38 @@ is_assignees_own(ClawtVentureMirror *self, const gchar *task_id,
             g_strcmp0(author, owner->actor) == 0);
 }
 
+/*
+ * Who @author is to a task that waits on somebody: the fleet agent whose
+ * account on this server it is, or the operator for a person.  An actor
+ * that is only a token ("API token #12") and no account here may be any
+ * program's, so it is nobody's answer: %NULL.
+ */
+static const gchar *
+comment_party(PollJob *poll, const gchar *author)
+{
+    GHashTableIter it;
+    gpointer slot;
+
+    if (author == NULL || *author == '\0')
+        return NULL;
+
+    g_hash_table_iter_init(&it, poll->mirror->accounts);
+    while (g_hash_table_iter_next(&it, NULL, &slot)) {
+        Account *account = slot;
+
+        if (!account->known ||
+            g_strcmp0(account->base, poll->account->base) != 0 ||
+            (g_strcmp0(author, account->actor) != 0 &&
+             g_strcmp0(author, account->user) != 0))
+            continue;
+
+        return g_strcmp0(account->agent_id, "user") == 0
+            ? "operator" : account->agent_id;
+    }
+
+    return g_str_has_prefix(author, "API token") ? NULL : "operator";
+}
+
 /* How many of a ticket's delivered comments are remembered. */
 #define COMMENTS_REMEMBERED (100)
 
@@ -3508,6 +3549,7 @@ on_poll_comments(PollJob *poll, guint status, const gchar *body)
         if (self->inbound_on && self->inbound.comment != NULL) {
             self->inbound.comment(self->inbound_data, task_id,
                                   author != NULL ? author : "somebody",
+                                  comment_party(poll, author),
                                   json_object_get_string_member_with_default(
                                       c, "body", ""));
             comment_said(poll, ticket, id);

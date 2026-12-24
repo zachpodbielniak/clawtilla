@@ -934,6 +934,9 @@ struct _ClawtDaemon {
     gulong             reopen_bus_handler;
     /* pair_key() set: an answer queued, its wait not yet ended */
     GHashTable        *answers_due;
+
+    /* The comment now ending a task's wait (daemon-task.c), or NULL. */
+    gpointer           wait_answer;
     GHashTable        *answers_by_pair;
 
     /* daemon-browser.c: every browser session, made on an agent's first call */
@@ -2691,11 +2694,16 @@ JsonNode *clawt_daemon_run_cli_tool(ClawtDaemon         *self,
                                     ClawtDaemonToolFunc  func,
                                     gpointer             data);
 
-/* A comment kept on a task and said to its assignee (daemon-task.c). */
+/*
+ * A comment kept on a task and said to its assignee (daemon-task.c).
+ * @party is who it is from as `waiting_on` names them -- `operator`, an
+ * agent id, or NULL for neither -- and one from the party the task waits
+ * on ends the wait.
+ */
 gint64   clawt_daemon_task_comment(ClawtDaemon *self, const gchar *task_id,
-                                   const gchar *author, const gchar *said,
-                                   const gchar *text, gboolean *told,
-                                   GError **error);
+                                   const gchar *author, const gchar *party,
+                                   const gchar *said, const gchar *text,
+                                   gboolean *told, GError **error);
 /* An operator-style task handed to its assignee; fails it if refused. */
 gboolean clawt_daemon_deliver_operator_task(ClawtDaemon *self,
                                             ClawtTask *task, GError **error);
@@ -2779,6 +2787,11 @@ gchar    *clawt_daemon_venture_mirror_intake(ClawtDaemon *self,
                                              const gchar *description,
                                              const gchar *url,
                                              const gchar *from_agent);
+
+/* Completes a task that waits on somebody: its ticket was set to done. */
+void     clawt_daemon_venture_mirror_done(ClawtDaemon *self,
+                                          const gchar *task_id,
+                                          const gchar *who);
 
 /*
  * Grok bots, in daemon-grok.c.

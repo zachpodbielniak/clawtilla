@@ -61,6 +61,7 @@ typedef struct {
     gchar          *comments;           /* GET ticket_comment?ticket_id__in */
     gchar          *assigned;           /* GET ticket?assignee=scout-bot */
     GPtrArray      *inbound;            /* "cancel <task>", ... */
+    gchar          *party;              /* whose the last comment was */
     gboolean        budget_refuses;     /* POST runs/external answers 409 */
     gint64          create_org;         /* organization_id in a created ticket */
     gchar          *intake_url;         /* the url intake was handed */
@@ -485,6 +486,7 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
     g_clear_object(&fixture->store);
     g_ptr_array_unref(fixture->sent);
     g_ptr_array_unref(fixture->inbound);
+    g_free(fixture->party);
     g_free(fixture->remote);
     g_free(fixture->changed);
     g_free(fixture->comments);
@@ -1489,9 +1491,12 @@ rec_review(gpointer data, const gchar *task_id, gboolean accept,
 
 static void
 rec_comment(gpointer data, const gchar *task_id, const gchar *who,
-            const gchar *text)
+            const gchar *party, const gchar *text)
 {
     Fixture *fixture = data;
+
+    g_free(fixture->party);
+    fixture->party = g_strdup(party);
 
     g_ptr_array_add(fixture->inbound, g_strdup_printf(
         "comment %s %s: %s", task_id, who, text));
@@ -1547,8 +1552,17 @@ rec_standing(gpointer data, const gchar *agent_id, gboolean *leads)
     return GPOINTER_TO_INT(g_hash_table_lookup(fixture->open_tasks, agent_id));
 }
 
+static void
+rec_done(gpointer data, const gchar *task_id, const gchar *who)
+{
+    Fixture *fixture = data;
+
+    (void)who;
+    g_ptr_array_add(fixture->inbound, g_strdup_printf("done %s", task_id));
+}
+
 static const ClawtVentureMirrorInbound recorder = {
-    rec_cancel, rec_review, rec_comment, rec_intake, rec_standing
+    rec_cancel, rec_review, rec_comment, rec_intake, rec_standing, rec_done
 };
 
 static gboolean
@@ -1657,6 +1671,78 @@ test_done_in_venture_accepts_review(Fixture *fixture, gconstpointer data)
     fixture->changed = changed_ticket(clawt_task_get_id(task), 2, "done");
     poll(fixture);
     g_assert_true(inbound_has(fixture, line));
+}
+
+/*
+ * VENTURE #1013: done on the ticket finishes a task that waits on
+ * somebody, and is nothing to one held for other tasks.
+ */
+static void
+test_done_in_venture_ends_a_wait(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_BLOCKED);
+    g_autofree gchar *line = g_strdup_printf("done %s",
+                                             clawt_task_get_id(task));
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    drain(fixture);
+
+    /* held by a blocker: left as the person set it */
+    fixture->changed = changed_ticket(clawt_task_get_id(task), 2, "done");
+    poll(fixture);
+    g_assert_cmpuint(fixture->inbound->len, ==, 0);
+
+    clawt_task_set_waiting_on(task, "operator");
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    g_free(fixture->changed);
+    fixture->changed = changed_ticket(clawt_task_get_id(task), 9, "done");
+    poll(fixture);
+    g_assert_true(inbound_has(fixture, line));
+    g_assert_cmpuint(fixture->inbound->len, ==, 1);
+}
+
+/*
+ * VENTURE #1013: a comment says whose it is, since only the party a task
+ * waits on answers it.  A person is the operator, an account of ours its
+ * agent, and a token nobody here knows neither.
+ */
+static void
+test_a_comment_names_its_party(Fixture *fixture, gconstpointer data)
+{
+    static const struct {
+        const gchar *author;
+        const gchar *party;
+    } cases[] = {
+        { "alice", "operator" },
+        { "lead-bot", "lead" },
+        { "API token #999", NULL }
+    };
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    drain(fixture);
+    fixture->comments = g_strdup(
+        "[{\"id\":4,\"ticket_id\":1,\"author\":\"alice\",\"body\":\"old\"}]");
+    poll(fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_free(fixture->comments);
+        fixture->comments = g_strdup_printf(
+            "[{\"id\":%u,\"ticket_id\":1,\"author\":\"%s\","
+            "\"body\":\"x\"}]", 10 + i, cases[i].author);
+        poll(fixture);
+        g_assert_cmpuint(fixture->inbound->len, ==, i + 1);
+        g_assert_cmpstr(fixture->party, ==, cases[i].party);
+    }
 }
 
 /*
@@ -4353,6 +4439,8 @@ main(int argc, char *argv[])
     ADD("cancel-in-venture-reaches-a-stalled-task",
         test_cancel_in_venture_reaches_a_stalled_task);
     ADD("done-in-venture-accepts-review", test_done_in_venture_accepts_review);
+    ADD("done-in-venture-ends-a-wait", test_done_in_venture_ends_a_wait);
+    ADD("a-comment-names-its-party", test_a_comment_names_its_party);
     ADD("comments-come-back", test_comments_come_back);
     ADD("a-comment-is-said-once", test_a_comment_is_said_once);
     ADD("a-later-account-starts-from-when-it-came",

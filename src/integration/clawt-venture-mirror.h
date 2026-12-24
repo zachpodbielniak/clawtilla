@@ -151,7 +151,10 @@ void clawt_venture_mirror_set_lookup_func(ClawtVentureMirror           *self,
  * @cancel: a person cancelled the task's ticket: cancel the task
  * @review: the ticket left review -- @accept for `done`, otherwise
  *   changes were asked for, with @notes
- * @comment: somebody other than the mirror and the assignee commented
+ * @comment: somebody other than the mirror and the assignee commented.
+ *   @party is who that is to a task that waits on somebody: the fleet
+ *   agent whose VENTURE account it is, `operator` for a person, or %NULL
+ *   when VENTURE named only a token that is no account here
  * @intake: a ticket assigned to @agent_id's VENTURE user, still `todo`
  *   and from no system: start a task for it, and return its id (or
  *   %NULL when it was refused).  @from_agent is the fleet agent whose
@@ -162,6 +165,8 @@ void clawt_venture_mirror_set_lookup_func(ClawtVentureMirror           *self,
  *   VENTURE team it is a member of: its open tasks, with @leads set when
  *   it leads a clawtilla team -- or -1 when it is not a fleet agent.
  *   %NULL: team tickets are not taken in
+ * @done: (nullable): the ticket was set to `done` while the task waited
+ *   on somebody: finish the task
  *
  * What the mirror asks the daemon to do with changes made in VENTURE
  * (since 0.45.0).  @who is the VENTURE actor or author, as VENTURE spelt
@@ -173,12 +178,13 @@ typedef struct {
     void      (*review)(gpointer data, const gchar *task_id, gboolean accept,
                         const gchar *notes, const gchar *who);
     void      (*comment)(gpointer data, const gchar *task_id, const gchar *who,
-                         const gchar *text);
+                         const gchar *party, const gchar *text);
     gchar    *(*intake)(gpointer data, const gchar *agent_id, gint64 ticket,
                         const gchar *title, const gchar *description,
                         const gchar *url, const gchar *from_agent);
     gint      (*standing)(gpointer data, const gchar *agent_id,
                           gboolean *leads);
+    void      (*done)(gpointer data, const gchar *task_id, const gchar *who);
 } ClawtVentureMirrorInbound;
 
 /**

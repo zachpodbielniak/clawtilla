@@ -281,9 +281,45 @@ inbound_review(gpointer data, const gchar *task_id, gboolean accept,
                   "taken: %s", task_id, error->message);
 }
 
+/*
+ * The ticket of a task that waits on somebody was set to done: whoever
+ * did it says nothing is left to do, so the task is completed (VENTURE
+ * #1013).  Completed and not cancelled, because done is what the ticket
+ * says and what the task then writes back to it.  A reviewer is not
+ * asked: the operator's own door has already said it is finished.
+ */
+void
+clawt_daemon_venture_mirror_done(ClawtDaemon *self, const gchar *task_id,
+                                 const gchar *who)
+{
+    ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
+    g_autofree gchar *result = NULL;
+
+    if (task == NULL || clawt_task_get_waiting_on(task) == NULL)
+        return;
+
+    result = g_strdup_printf("Its ticket was set to done in %s while it "
+                             "waited on %s%s%s", who,
+                             clawt_task_get_waiting_on(task),
+                             clawt_task_get_question(task) != NULL ? ": " : ".",
+                             clawt_task_get_question(task) != NULL
+                                 ? clawt_task_get_question(task) : "");
+    clawt_task_set_reviewer(task, NULL);
+
+    if (clawt_task_manager_complete(self->tasks, task_id, result))
+        g_message("venture mirror: task %s completed: its ticket was set to "
+                  "done", task_id);
+}
+
+static void
+inbound_done(gpointer data, const gchar *task_id, const gchar *who)
+{
+    clawt_daemon_venture_mirror_done(data, task_id, who);
+}
+
 static void
 inbound_comment(gpointer data, const gchar *task_id, const gchar *who,
-                const gchar *text)
+                const gchar *party, const gchar *text)
 {
     ClawtDaemon *self = data;
     g_autoptr(GError) error = NULL;
@@ -291,8 +327,8 @@ inbound_comment(gpointer data, const gchar *task_id, const gchar *who,
     g_autofree gchar *said = clawt_venture_mirror_comment_body(who, task_id,
                                                                text);
 
-    if (clawt_daemon_task_comment(self, task_id, author, said, text, NULL,
-                                  &error) == 0)
+    if (clawt_daemon_task_comment(self, task_id, author, party, said, text,
+                                  NULL, &error) == 0)
         g_message("venture mirror: task %s: a VENTURE comment was not kept: "
                   "%s", task_id, error->message);
 }
@@ -479,7 +515,7 @@ inbound_standing(gpointer data, const gchar *agent_id, gboolean *leads)
 
 static const ClawtVentureMirrorInbound inbound = {
     inbound_cancel, inbound_review, inbound_comment, inbound_intake,
-    inbound_standing
+    inbound_standing, inbound_done
 };
 
 /*

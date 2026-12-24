@@ -7985,6 +7985,201 @@ test_a_blocker_read_back_still_holds(void)
 	daemon_teardown(&fixture);
 }
 
+/* The newest thing queued for @agent about @task_id, or NULL. */
+static gchar *
+last_said(
+	DaemonFixture *fixture,
+	const gchar   *agent,
+	const gchar   *task_id
+){
+	ClawtMailboxFilter filter = { -1, 0, TRUE };
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(
+		clawt_agent_get_mailbox(clawt_agent_manager_get(
+			fixture->daemon->agents, agent)), &filter);
+	guint i;
+
+	for (i = items != NULL ? items->len : 0; i > 0; i--) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i - 1);
+
+		if (g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) == 0)
+			return g_strdup(clawt_mailbox_item_get_body(item));
+	}
+
+	return NULL;
+}
+
+/* A task of "watcher"'s that waits on @party. */
+static gchar *
+make_waiting(
+	DaemonFixture *fixture,
+	const gchar   *party
+){
+	g_autoptr(JsonNode) made = ask(fixture, "task.create",
+		clawt_ipc_payload_new("prompt", "Deploy", "agent", "watcher", NULL));
+	g_autoptr(GError) error = NULL;
+	gchar *id;
+
+	g_assert_false(clawt_ipc_frame_is_error(made));
+	id = g_strdup(json_object_get_string_member(json_object_get_object_member(
+		clawt_ipc_frame_get_payload(made), "task"), "id"));
+	clawt_task_manager_start(fixture->daemon->tasks, id);
+	g_assert_true(clawt_task_manager_wait_on(fixture->daemon->tasks, id,
+	                                         party, "which host?", NULL, 0,
+	                                         &error));
+	g_assert_no_error(error);
+
+	return id;
+}
+
+/*
+ * VENTURE #1013.  The operator's comment is the answer a task waiting on
+ * the operator was asked for: it reaches the assignee, once, and the task
+ * runs again.  It was only kept, and the task stayed blocked on a
+ * question that had been answered.
+ */
+static void
+test_the_operators_comment_ends_the_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *client = NULL;
+	g_autofree gchar *venture = NULL;
+	g_autofree gchar *heard = NULL;
+	g_autofree gchar *fenced = NULL;
+	g_autoptr(JsonNode) comment = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean told = FALSE;
+	guint before;
+
+	daemon_setup(&fixture);
+
+	/* from a clawtilla client */
+	client = make_waiting(&fixture, "operator");
+	before = queued_for(&fixture, "watcher", client);
+	comment = ask(&fixture, "task.comment", clawt_ipc_payload_new(
+		"task", client, "text", "use staging-2", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(comment));
+	g_assert_true(clawt_ipc_payload_boolean(
+		clawt_ipc_frame_get_payload(comment), "delivered", FALSE));
+	g_assert_cmpint(state_of(&fixture, client), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", client), ==, before + 1);
+	heard = last_said(&fixture, "watcher", client);
+	g_assert_nonnull(strstr(heard, "use staging-2"));
+	g_assert_nonnull(strstr(heard, "no longer waits on operator"));
+
+	/* from VENTURE, as the mirror hands it over */
+	venture = make_waiting(&fixture, "operator");
+	before = queued_for(&fixture, "watcher", venture);
+	g_assert_cmpint(clawt_daemon_task_comment(fixture.daemon, venture,
+		"venture:alice", "operator", "alice said: ship it", "ship it", &told,
+		&error), >, 0);
+	g_assert_no_error(error);
+	g_assert_true(told);
+	g_assert_cmpint(state_of(&fixture, venture), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", venture), ==, before + 1);
+	fenced = last_said(&fixture, "watcher", venture);
+	g_assert_nonnull(strstr(fenced, "alice said: ship it"));
+
+	daemon_teardown(&fixture);
+}
+
+/* Keeps every status a mirrored ticket would have been given. */
+static void
+note_ticket_status(
+	ClawtTaskManager *tasks,
+	const gchar      *task_id,
+	gint              state,
+	gpointer          user_data
+){
+	(void)tasks;
+	(void)task_id;
+	g_string_append_printf(user_data, "%s ",
+		clawt_venture_mirror_ticket_status((ClawtTaskState)state));
+}
+
+/*
+ * VENTURE #1013.  The ticket set to done while the task waits: the task
+ * completes, whoever was to review it, and nothing but done is ever
+ * written back.  A task held for another is not touched.
+ */
+static void
+test_a_done_ticket_ends_the_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *waiting = NULL;
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	g_autoptr(GString) written = g_string_new(NULL);
+	ClawtTask *task;
+	gulong handler;
+
+	daemon_setup(&fixture);
+	waiting = make_waiting(&fixture, "operator");
+	task = clawt_task_manager_get(fixture.daemon->tasks, waiting);
+	clawt_task_set_reviewer(task, "chief");
+
+	handler = g_signal_connect(fixture.daemon->tasks, "task-changed",
+	                           G_CALLBACK(note_ticket_status), written);
+	clawt_daemon_venture_mirror_done(fixture.daemon, waiting, "VENTURE");
+	g_signal_handler_disconnect(fixture.daemon->tasks, handler);
+
+	g_assert_cmpint(state_of(&fixture, waiting), ==, CLAWT_TASK_COMPLETED);
+	g_assert_cmpstr(written->str, ==, "done ");
+	g_assert_nonnull(strstr(clawt_task_get_result(task), "which host?"));
+
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	held = make_over_ipc(&fixture, "Deploy", NULL, blocker);
+	clawt_daemon_venture_mirror_done(fixture.daemon, held, "VENTURE");
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * VENTURE #1013.  Anybody else's comment is said and answers nothing: the
+ * task goes on waiting.  One held for another task has not begun, and
+ * still only keeps what is said on it.
+ */
+static void
+test_another_partys_comment_leaves_the_wait(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *waiting = NULL;
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	g_autofree gchar *heard = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean told = FALSE;
+	guint before;
+
+	daemon_setup(&fixture);
+
+	waiting = make_waiting(&fixture, "operator");
+	before = queued_for(&fixture, "watcher", waiting);
+	g_assert_cmpint(clawt_daemon_task_comment(fixture.daemon, waiting,
+		"venture:chief-bot", "chief", "chief said: try staging", "try staging",
+		&told, &error), >, 0);
+	g_assert_no_error(error);
+	g_assert_true(told);
+	g_assert_cmpint(state_of(&fixture, waiting), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpstr(clawt_task_get_waiting_on(clawt_task_manager_get(
+		fixture.daemon->tasks, waiting)), ==, "operator");
+	g_assert_cmpuint(queued_for(&fixture, "watcher", waiting), ==, before + 1);
+	heard = last_said(&fixture, "watcher", waiting);
+	g_assert_nonnull(strstr(heard, "try staging"));
+
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	held = make_over_ipc(&fixture, "Deploy", NULL, blocker);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	before = queued_for(&fixture, "watcher", held);
+	g_assert_cmpint(clawt_daemon_task_comment(fixture.daemon, held, "user",
+		"operator", NULL, "when it is built", &told, &error), >, 0);
+	g_assert_false(told);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, before);
+
+	daemon_teardown(&fixture);
+}
+
 /*
  * VENTURE #1001.  A task waiting on the operator is not released by a
  * blocker completing, so its project being out of money has nothing to
@@ -9112,6 +9307,12 @@ main(
 	                test_a_blocker_read_back_still_holds);
 	g_test_add_func("/task-store/waiting-on-somebody-is-not-failed-by-its-project",
 	                test_a_task_waiting_on_somebody_is_not_failed_by_its_project);
+	g_test_add_func("/daemon/task/the-operators-comment-ends-the-wait",
+	                test_the_operators_comment_ends_the_wait);
+	g_test_add_func("/daemon/task/a-done-ticket-ends-the-wait",
+	                test_a_done_ticket_ends_the_wait);
+	g_test_add_func("/daemon/task/another-partys-comment-leaves-the-wait",
+	                test_another_partys_comment_leaves_the_wait);
 	g_test_add_func("/task-store/a-failed-spend-read-is-not-zero",
 	                test_a_failed_spend_read_is_not_zero);
 	g_test_add_func("/task-store/spend-off-loop/daily-cap",

@@ -340,6 +340,16 @@ static void publish_note(ClawtDaemon *self, ClawtTask *task,
 static void arm_rate_held(ClawtDaemon *self, gint64 wait);
 
 /*
+ * The comment that ends a task's wait, for on_task_resumed() to put in
+ * the notice it sends; self->wait_answer for as long as the resume runs.
+ */
+typedef struct {
+	const gchar *task_id;
+	const gchar *body;
+	gboolean     told;
+} WaitAnswer;
+
+/*
  * An agent's comment, said to the assignee as that agent's (VENTURE
  * #919): from the agent, one hop deeper than the turn it is in, so the
  * loop limits count it.  An agent that is not in the task's own room
@@ -395,7 +405,13 @@ send_agent_comment(
  * router does what it does with any message for a busy agent -- steers
  * it into the running turn when steering is on, or queues it for the
  * next -- so a comment never starts a turn of its own on a busy agent.
- * A backlog, blocked or finished task only keeps it.
+ * A backlog or finished task, or one held for other tasks, only keeps it.
+ *
+ * A task that waits on somebody is with its assignee too (VENTURE
+ * #1013).  A comment by @party, when that is who it waits on, is the
+ * answer: it ends the wait, and the one notice that says so carries the
+ * comment, so the assignee is woken once, in the task's own room.
+ * Anybody else's is said and the task goes on waiting.
  *
  * @said is how the assignee hears it, when that is not the author's
  * plain words (a VENTURE comment is fenced).  With none, an agent's
@@ -407,6 +423,7 @@ clawt_daemon_task_comment(
 	ClawtDaemon  *self,
 	const gchar  *task_id,
 	const gchar  *author,
+	const gchar  *party,
 	const gchar  *said,
 	const gchar  *text,
 	gboolean     *told,
@@ -415,6 +432,7 @@ clawt_daemon_task_comment(
 	ClawtTask *task;
 	ClawtAgent *agent = (said == NULL && author != NULL)
 		? clawt_agent_manager_get(self->agents, author) : NULL;
+	const gchar *waits_on;
 	gint64 note_id;
 
 	if (told != NULL)
@@ -428,8 +446,34 @@ clawt_daemon_task_comment(
 
 	task = clawt_task_manager_get(self->tasks, task_id);
 
-	if (task != NULL &&
-	    clawt_task_state_is_active(clawt_task_get_state(task)) &&
+	/* Set only while blocked on somebody, never by an `after` hold. */
+	waits_on = (task != NULL &&
+	            clawt_task_get_state(task) == CLAWT_TASK_BLOCKED)
+		? clawt_task_get_waiting_on(task) : NULL;
+
+	if (waits_on != NULL && clawt_task_get_assignee(task) != NULL &&
+	    g_strcmp0(waits_on, party) == 0) {
+		g_autofree gchar *on = g_strdup(waits_on);
+		g_autofree gchar *quoted = (said == NULL)
+			? clawt_preamble_escape(text) : NULL;
+		g_autofree gchar *body = (said != NULL) ? g_strdup(said)
+			: g_strdup_printf("%s%s commented on task %s:\n\n%s",
+			                  agent != NULL ? "" : "The ",
+			                  agent != NULL ? author : "operator", task_id,
+			                  quoted);
+		WaitAnswer answer = { task_id, body, FALSE };
+
+		/* ::task-resumed is emitted, and handled, inside the call. */
+		self->wait_answer = &answer;
+		clawt_task_manager_resume(self->tasks, task_id, on,
+		                          "the answer is a comment on the task");
+		self->wait_answer = NULL;
+
+		if (told != NULL)
+			*told = answer.told;
+	} else if (task != NULL &&
+	    (waits_on != NULL ||
+	     clawt_task_state_is_active(clawt_task_get_state(task))) &&
 	    clawt_task_get_assignee(task) != NULL &&
 	    (agent == NULL ||
 	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
@@ -957,6 +1001,10 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
     g_autofree gchar *body = NULL;
     const gchar *assignee;
     ClawtRoom *room = NULL;
+    WaitAnswer *answer = self->wait_answer;
+
+    if (answer != NULL && g_strcmp0(answer->task_id, task_id) != 0)
+        answer = NULL;
 
     if (task == NULL || self->router == NULL || self->rooms == NULL)
         return;
@@ -994,18 +1042,45 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
 
     body = g_strdup_printf(
         "[clawtilla] Task %s no longer waits on %s%s%s. It is running and "
-        "yours again: carry on with it.",
+        "yours again: carry on with it.%s%s",
         task_id, waiting_on != NULL ? waiting_on : "anybody",
-        by != NULL ? " -- " : "", by != NULL ? by : "");
+        by != NULL ? " -- " : "", by != NULL ? by : "",
+        answer != NULL ? "\n\n" : "", answer != NULL ? answer->body : "");
 
     message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
                                 body);
     clawt_message_set_task_id(message, task_id);
     clawt_message_set_only_for(message, assignee);
 
-    if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+    if (clawt_mailbox_router_send(self->router, message, &error) < 0 &&
+        answer != NULL) {
+        /*
+         * Refused with the comment in it -- too long for a message, most
+         * likely.  The task runs again either way, so its assignee hears
+         * that much, and where the comment is.
+         */
+        g_autofree gchar *plain = g_strdup_printf(
+            "[clawtilla] Task %s no longer waits on %s: the answer is a "
+            "comment on the task (clawtilla_task_status shows it). It is "
+            "running and yours again: carry on with it.",
+            task_id, waiting_on != NULL ? waiting_on : "anybody");
+
+        g_message("daemon: the comment on task %s was not sent whole: %s",
+                  task_id, error->message);
+        g_clear_error(&error);
+        g_clear_object(&message);
+        message = clawt_message_new(clawt_room_get_id(room),
+                                    CLAWT_SYSTEM_SENDER, plain);
+        clawt_message_set_task_id(message, task_id);
+        clawt_message_set_only_for(message, assignee);
+        clawt_mailbox_router_send(self->router, message, &error);
+    }
+
+    if (error != NULL)
         g_warning("daemon: task %s resumed and %s could not be told: %s",
                   task_id, assignee, error->message);
+    else if (answer != NULL)
+        answer->told = TRUE;
 }
 
 /*
@@ -2782,8 +2857,15 @@ clawt_daemon_handle_task(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which task, and what to say?");
 
-        note_id = clawt_daemon_task_comment(self, task_id, clawt_daemon_request_actor(),
-                                            NULL, text, &told, &error);
+        /* An agent's shell comments as that agent; anybody else is the
+         * operator, as the wording above has it. */
+        note_id = clawt_daemon_task_comment(
+            self, task_id, clawt_daemon_request_actor(),
+            clawt_daemon_request_actor() != NULL &&
+                    clawt_agent_manager_get(self->agents,
+                                            clawt_daemon_request_actor()) != NULL
+                ? clawt_daemon_request_actor() : "operator",
+            NULL, text, &told, &error);
 
         if (note_id == 0)
             return clawt_ipc_error_new(request, error->code, error->message);
