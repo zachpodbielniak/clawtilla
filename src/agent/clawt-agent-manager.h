@@ -129,7 +129,8 @@ guint clawt_agent_manager_start_all(ClawtAgentManager *self);
  * clawt_agent_manager_stop_all:
  * @self: a #ClawtAgentManager
  *
- * Stops every running agent.
+ * Stops every running agent, all at once: it takes as long as the
+ * slowest of them, not as long as all of them.
  */
 void clawt_agent_manager_stop_all(ClawtAgentManager *self);
 

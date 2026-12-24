@@ -741,6 +741,10 @@ clawt_agent_manager_load(ClawtAgentManager *self, GError **error)
         g_ptr_array_remove_index(self->agents, i - 1);
     }
 
+    /* Asked together, so the wait is one grace however many went. */
+    for (i = 0; i < removed->len; i++)
+        clawt_agent_stop_begin(g_ptr_array_index(removed, i));
+
     for (i = 0; i < removed->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(removed, i);
 
@@ -861,12 +865,28 @@ clawt_agent_manager_start_all(ClawtAgentManager *self)
 void
 clawt_agent_manager_stop_all(ClawtAgentManager *self)
 {
+    g_autoptr(GPtrArray) agents = NULL;
     guint i;
 
     g_return_if_fail(CLAWT_IS_AGENT_MANAGER(self));
 
+    /* Held: a wait serves the loop, which may drop one of them. */
+    agents = g_ptr_array_new_with_free_func(g_object_unref);
     for (i = 0; i < self->agents->len; i++)
-        clawt_agent_stop(g_ptr_array_index(self->agents, i));
+        g_ptr_array_add(agents,
+                        g_object_ref(g_ptr_array_index(self->agents, i)));
+
+    /*
+     * Every one is asked before any is waited for.  Asked in turn, a
+     * fleet took the sum of its agents' shutdowns, up to five seconds
+     * each, and systemd's stop timeout ended the daemon of a larger one
+     * before it had written what it still held (VENTURE #1024).
+     */
+    for (i = 0; i < agents->len; i++)
+        clawt_agent_stop_begin(g_ptr_array_index(agents, i));
+
+    for (i = 0; i < agents->len; i++)
+        clawt_agent_stop(g_ptr_array_index(agents, i));
 }
 
 static void
