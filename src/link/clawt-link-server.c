@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "link/clawt-link-server.h"
+#include "clawt-descriptors.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -760,7 +761,7 @@ clawt_link_server_start(ClawtLinkServer *self, GError **error)
     if (!clear_stale_socket(self->socket_path, error))
         return FALSE;
 
-    self->service = g_socket_service_new();
+    self->service = clawt_accept_service_new();
     address = g_unix_socket_address_new(self->socket_path);
 
     if (!g_socket_listener_add_address(G_SOCKET_LISTENER(self->service),
@@ -791,7 +792,7 @@ clawt_link_server_start(ClawtLinkServer *self, GError **error)
         self->context = g_main_context_ref_thread_default();
 
     g_signal_connect(self->service, "incoming", G_CALLBACK(on_incoming), self);
-    g_socket_service_start(self->service);
+    clawt_accept_start(self->service, TRUE);
 
     /*
      * Attached to the thread-default context, which for an embedded
@@ -824,7 +825,7 @@ clawt_link_server_stop(ClawtLinkServer *self)
     }
 
     if (self->service != NULL) {
-        g_socket_service_stop(self->service);
+        clawt_accept_stop(self->service);
         g_socket_listener_close(G_SOCKET_LISTENER(self->service));
         g_clear_object(&self->service);
     }

@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "net/clawt-egress-gate.h"
 #include "clawt-net.h"
+#include "clawt-descriptors.h"
 
 #include <errno.h>
 #include <string.h>
@@ -442,7 +443,7 @@ agent_gate_stop_service(
 	if (agent->service == NULL)
 		return;
 
-	g_socket_service_stop(agent->service);
+	clawt_accept_stop(agent->service);
 	g_socket_listener_close(G_SOCKET_LISTENER(agent->service));
 	g_clear_object(&agent->service);
 
@@ -1770,18 +1771,17 @@ clawt_egress_gate_open(
 	g_unlink(agent->path);
 
 	address = g_unix_socket_address_new(agent->path);
-	service = g_socket_service_new();
+	service = clawt_accept_service_new();
 	g_signal_connect(service, "incoming", G_CALLBACK(on_incoming), agent);
 
-	/*
-	 * An active service starts accepting inside add_address(), so that
-	 * is the call the context has to be pushed around.
-	 */
+	/* The context the connections arrive on, and are served from. */
 	g_main_context_push_thread_default(self->context);
 	bound = g_socket_listener_add_address(G_SOCKET_LISTENER(service),
 	                                      address, G_SOCKET_TYPE_STREAM,
 	                                      G_SOCKET_PROTOCOL_DEFAULT, NULL,
 	                                      NULL, error);
+	if (bound)
+		clawt_accept_start(service, TRUE);
 	g_main_context_pop_thread_default(self->context);
 
 	if (!bound) {
@@ -1790,6 +1790,7 @@ clawt_egress_gate_open(
 	}
 
 	if (g_chmod(agent->path, 0600) != 0) {
+		clawt_accept_stop(service);
 		g_socket_listener_close(G_SOCKET_LISTENER(service));
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 		            "could not restrict %s: %s", agent->path,

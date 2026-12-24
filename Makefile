@@ -358,6 +358,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
 	$(SRCDIR)/clawt-store-writer.c \
+	$(SRCDIR)/clawt-descriptors.c \
 	$(SRCDIR)/clawt-log-queue.c \
 	$(SRCDIR)/clawt-line-reader.c \
 	$(SRCDIR)/clawt-backup.c \

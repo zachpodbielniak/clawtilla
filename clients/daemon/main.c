@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "clawt-log-queue.h"
+#include "clawt-descriptors.h"
 
 static gboolean opt_foreground = FALSE;
 static gboolean opt_version = FALSE;
@@ -421,6 +422,13 @@ main(int argc, char *argv[])
      * reason signal handling lives in this file.
      */
     install_log_writer(opt_config_path);
+
+    /*
+     * Every connection, agent pipe and store is a descriptor, and the
+     * usual 1024 is a few dozen agents.  Here and not in the library: it
+     * is the whole process's, which an embedder owns.
+     */
+    g_debug("up to %u open files", clawt_descriptors_raise());
 
     /*
      * This installation's bin directory, read once before the loop runs

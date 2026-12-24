@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-wake.h"
+#include "clawt-descriptors.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -60,6 +61,7 @@ bounded_child_setup(
 
 	(void)setpgid(0, 0);
 	(void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+	clawt_descriptors_restore();
 }
 
 /*

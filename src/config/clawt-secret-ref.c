@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "config/clawt-secret-ref.h"
 #include "config/clawt-secret-ref-private.h"
+#include "clawt-descriptors.h"
 
 #include <yaml-glib.h>
 #include <string.h>
@@ -305,6 +306,7 @@ static void
 command_child_setup(gpointer user_data)
 {
 	(void)user_data;
+	clawt_descriptors_restore();
 	if (setpgid(0, 0) != 0)
 		_exit(127);
 }

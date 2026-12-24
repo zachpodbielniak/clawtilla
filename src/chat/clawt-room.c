@@ -519,11 +519,25 @@ transcript_line_free(
 	g_free(job);
 }
 
-static void
-transcript_line_run(
-	gpointer data
+/*
+ * Lines the disk or the descriptors had no room for, oldest first, and
+ * how many it may come to.  The store writer's thread only.
+ *
+ * The sender was told its message was sent, and the transcript is where
+ * it is read back from: a line dropped here was a message that had been
+ * answered and was gone after the next restart (VENTURE #1023).
+ */
+static GQueue unwritten = G_QUEUE_INIT;
+
+#define UNWRITTEN_MAX      20000
+#define UNWRITTEN_WAIT_US  (100 * 1000)
+#define UNWRITTEN_RETRY_US (30 * G_USEC_PER_SEC)
+
+/* Whether it was written, or never will be: FALSE is try again. */
+static gboolean
+transcript_line_write(
+	TranscriptLine *job
 ){
-	TranscriptLine *job = data;
 	g_autofree gchar *dir = g_path_get_dirname(job->path);
 	g_autoptr(GFile) file = NULL;
 	g_autoptr(GFileOutputStream) stream = NULL;
@@ -531,17 +545,102 @@ transcript_line_run(
 
 	if (!clawt_ensure_dir(dir, 0700, &error)) {
 		g_warning("room: %s: %s", job->path, error->message);
-		return;
+		return TRUE;
 	}
 
 	file = g_file_new_for_path(job->path);
 	stream = g_file_append_to(file, G_FILE_CREATE_PRIVATE, NULL, &error);
+
+	/* Nothing of it is written yet, so nothing is written twice. */
+	if (stream == NULL &&
+	    (g_error_matches(error, G_IO_ERROR,
+	                     G_IO_ERROR_TOO_MANY_OPEN_FILES) ||
+	     g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE)))
+		return FALSE;
 
 	if (stream == NULL ||
 	    !g_output_stream_write_all(G_OUTPUT_STREAM(stream), job->line,
 	                               strlen(job->line), NULL, NULL, &error))
 		g_warning("room: a line was not written to %s: %s", job->path,
 		          error != NULL ? error->message : "unknown error");
+
+	return TRUE;
+}
+
+/* As many as can be written, in the order they were said. */
+static gboolean
+unwritten_drain(void)
+{
+	TranscriptLine *line;
+
+	while ((line = g_queue_peek_head(&unwritten)) != NULL) {
+		if (!transcript_line_write(line))
+			return FALSE;
+		transcript_line_free(g_queue_pop_head(&unwritten));
+	}
+
+	return TRUE;
+}
+
+/*
+ * Tried again behind whatever else the writer has to do, for half a
+ * minute: a flush waits for the queue to empty, so this must end.  What is
+ * still waiting then goes out with the next line anybody says.
+ */
+static void
+unwritten_retry(
+	gpointer data
+){
+	gint64 *until = data;
+	gint64 *again;
+
+	if (unwritten_drain())
+		return;
+
+	if (g_get_monotonic_time() >= *until) {
+		g_warning("room: %u lines still have no room on the disk; they go "
+		          "out with the next one", g_queue_get_length(&unwritten));
+		return;
+	}
+
+	g_usleep(UNWRITTEN_WAIT_US);
+	again = g_new(gint64, 1);
+	*again = *until;
+	clawt_store_writer_push(unwritten_retry, again, g_free);
+}
+
+/* The line, behind any that are still waiting for room. */
+static void
+transcript_line_run(
+	gpointer data
+){
+	TranscriptLine *job = data;
+	gboolean waiting = !g_queue_is_empty(&unwritten);
+	TranscriptLine *line = g_new0(TranscriptLine, 1);
+
+	line->path = g_steal_pointer(&job->path);
+	line->line = g_steal_pointer(&job->line);
+	g_queue_push_tail(&unwritten, line);
+
+	if (unwritten_drain())
+		return;
+
+	/* The first to find a shortage says so, and starts the retry. */
+	if (!waiting) {
+		gint64 *until = g_new(gint64, 1);
+
+		g_warning("room: there is no room to write %s; its lines are kept "
+		          "and tried again", line->path);
+		*until = g_get_monotonic_time() + UNWRITTEN_RETRY_US;
+		clawt_store_writer_push(unwritten_retry, until, g_free);
+	}
+
+	while (g_queue_get_length(&unwritten) > UNWRITTEN_MAX) {
+		line = g_queue_pop_head(&unwritten);
+		g_warning("room: a line was not written to %s: too many are "
+		          "waiting", line->path);
+		transcript_line_free(line);
+	}
 }
 
 /* Queues @line (taken) as the next line of @path. */

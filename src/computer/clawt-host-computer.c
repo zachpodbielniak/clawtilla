@@ -16,6 +16,7 @@
 #include "computer/clawt-observable.h"
 #include "computer/clawt-screen.h"
 #include "mcp/clawt-mcp-socket.h"
+#include "clawt-descriptors.h"
 
 #include <glib/gstdio.h>
 #include <glib-unix.h>
@@ -1521,6 +1522,7 @@ host_child_setup(gpointer user_data)
      * says this leader still owns it.
      */
     (void)setpgid(0, 0);
+    clawt_descriptors_restore();
 
     /*
      * The Landlock scope bwrap cannot apply: without it a box with

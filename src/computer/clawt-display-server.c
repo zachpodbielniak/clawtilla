@@ -27,6 +27,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-descriptors.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -73,6 +74,9 @@ die_with_parent(gpointer user_data)
 
     procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &sig);
 #endif
+    /* The daemon's limit on open files is its own (VENTURE #1023). */
+    clawt_descriptors_restore();
+
     if (extra != NULL && extra->setup != NULL)
         extra->setup(extra->data);
 }
