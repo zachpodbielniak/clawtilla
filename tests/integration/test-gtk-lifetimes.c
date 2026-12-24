@@ -1539,6 +1539,44 @@ test_messages_arriving_during_a_load(void)
 	fixture_stop(&f);
 }
 
+static ClawtConnection *elsewhere;
+
+static void
+go_elsewhere(Fixture *f)
+{
+	switch_connection(f->window, elsewhere);
+}
+
+/*
+ * Another daemon chosen during a Save: what is left of it is not written
+ * to the agent of the same name there.
+ */
+static void
+test_a_save_stays_with_its_daemon(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *there = NULL;
+
+	fixture_start(&f, "agent.set");
+	clawt_gtk_select_agent(f.window, "scout");
+	f.steps = 0;
+	elsewhere = second;
+	f.step = go_elsewhere;
+	gtk_editable_set_text(GTK_EDITABLE(f.window->description_row), "Listens");
+	adw_switch_row_set_active(ADW_SWITCH_ROW(f.window->manage_fleet_row),
+	                          TRUE);
+	press(GTK_WIDGET(f.window->inspector), "Save changes");
+
+	there = settings_sent(other);
+	g_assert_cmpstr(there, ==, "");
+	g_assert_nonnull(strstr(f.window->last_toast, "not everything"));
+	fixture_stop(&f);
+	fake_stop(other);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1628,6 +1666,8 @@ main(int argc, char **argv)
 	                test_the_invite_preview_is_of_the_field);
 	g_test_add_func("/gtk/lifetimes/messages-arriving-during-a-load",
 	                test_messages_arriving_during_a_load);
+	g_test_add_func("/gtk/lifetimes/a-save-stays-with-its-daemon",
+	                test_a_save_stays_with_its_daemon);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

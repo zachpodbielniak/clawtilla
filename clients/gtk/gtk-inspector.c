@@ -1280,6 +1280,7 @@ keep_text(gchar **slot, const gchar *value)
  */
 typedef struct {
     ClawtWindow   *window;
+    ClawtClient   *client;      /* the daemon the page came from */
     InspectorPage *page;
     gboolean       restart;     /* a write needs the agent restarted */
 } Save;
@@ -1304,6 +1305,13 @@ save_send(Save *save, const gchar *key, const gchar *value)
 {
     InspectorPage *page = save->page;
     gboolean restart = FALSE;
+
+    /*
+     * An agent id means nothing without its daemon: after a switch, the
+     * same id is somebody else's agent.
+     */
+    if (save->window->client != save->client)
+        return FALSE;
 
     if (!clawt_gtk_apply_setting_for(save->window, page->agent, key, value,
                                      &restart))
@@ -1436,6 +1444,10 @@ restore_fallbacks(Save *save, const gchar *fallbacks, const gchar *provider,
 
     keep = clawt_model_fallback_restore_plan(fallbacks, provider, account,
                                              model, FALSE);
+
+    /* gone to another daemon; on_save_agent() says so */
+    if (save->window->client != save->client)
+        return;
 
     if (save_model_plan(save, keep)) {
         clawt_window_toast(save->window,
@@ -1597,12 +1609,13 @@ on_save_agent(GtkButton *button, gpointer user_data)
     g_autoptr(InspectorPage) page = NULL;
     g_autoptr(GPtrArray) settings = NULL;
     g_autofree gchar *fallbacks = NULL;
-    Save save = { NULL, NULL, FALSE };
+    g_autoptr(ClawtClient) held_client = NULL;
+    Save save = { NULL, NULL, NULL, FALSE };
     gboolean confine_changes;
     gboolean confine_saved;
     gboolean ok = TRUE;
 
-    if (self->inspector_page == NULL)
+    if (self->inspector_page == NULL || self->client == NULL)
         return;
 
     /*
@@ -1625,7 +1638,9 @@ on_save_agent(GtkButton *button, gpointer user_data)
     page = page_ref(self->inspector_page);
     settings = collect_settings(self);
     order_memory_settings(page, settings);
+    held_client = g_object_ref(self->client);
     save.window = self;
+    save.client = held_client;
     save.page = page;
     confine_changes = page_differs(
         page, "computer.confine_tools",
@@ -1643,6 +1658,15 @@ on_save_agent(GtkButton *button, gpointer user_data)
     confine_saved = confine_changes &&
         !page_differs(page, "computer.confine_tools",
                       setting_value(settings, "computer.confine_tools"));
+
+    if (self->client != held_client) {
+        g_autofree gchar *text = g_strdup_printf(
+            "The daemon was changed during the save, so not everything was "
+            "saved on %s.", page->agent);
+
+        clawt_window_toast(self, text);
+        return;
+    }
 
     if (!ok)
         return;
@@ -1704,9 +1728,11 @@ leave_agent(ClawtWindow *self, const gchar *agent)
         return;
 
     g_clear_pointer(&self->selected_agent, g_free);
-    g_clear_pointer(&self->selected_room, g_free);
+    g_clear_pointer(&self->selected_conversation, g_free);
+    clawt_gtk_clear_session(self);
     clawt_gtk_clear_box(self->inspector);
-    clawt_gtk_reset_transcript(self);
+    /* nobody's now: empties it, and ends a load that is still under way */
+    clawt_gtk_load_history(self);
 }
 
 static void
