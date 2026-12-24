@@ -64,6 +64,12 @@ serve(JsonNode *request, gpointer user_data)
         return NULL;
     }
 
+    /* A tool call that waits for something, as an approval. */
+    if (g_strcmp0(kind, "test.hold") == 0) {
+        fixture->held = clawt_ipc_server_defer(fixture->server, request);
+        return NULL;
+    }
+
     /* As for a frame that could not be parsed: whose it was is unknown. */
     if (g_strcmp0(kind, "test.nameless") == 0)
         return clawt_ipc_error_new(NULL, CLAWT_ERROR_PROTOCOL, "not JSON");
@@ -309,6 +315,59 @@ test_an_agents_connections_are_few(void)
     fixture_teardown(&fixture);
 }
 
+/* One that waits for its answer is quiet, and is not the one to go. */
+static void
+test_one_that_waits_is_kept(void)
+{
+    static const gchar *const frame =
+        "{\"v\":1,\"id\":\"q\",\"kind\":\"test.hold\"}\n";
+    Fixture fixture;
+    g_autofree gchar *agent_path = NULL;
+    GSocketConnection *agent[5];
+    GLogLevelFlags fatal;
+    guint i;
+
+    fixture_setup(&fixture);
+    agent_path = g_build_filename(fixture.dir, "a.sock", NULL);
+    clawt_ipc_server_set_agent_connections(fixture.server, 2);
+    g_assert_true(clawt_ipc_server_add_agent_socket(fixture.server, "a",
+                                                    agent_path, NULL));
+
+    fatal = g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
+    agent[0] = dial(agent_path);
+    settle(&fixture);
+    g_assert_true(g_output_stream_write_all(
+        g_io_stream_get_output_stream(G_IO_STREAM(agent[0])), frame,
+        strlen(frame), NULL, NULL, NULL));
+    settle(&fixture);
+    g_assert_nonnull(fixture.held);
+
+    for (i = 1; i < 4; i++) {
+        agent[i] = dial(agent_path);
+        settle(&fixture);
+    }
+    g_assert_true(is_open(agent[0]));
+    g_assert_false(is_open(agent[1]));
+    g_assert_false(is_open(agent[2]));
+    g_assert_true(is_open(agent[3]));
+
+    /* Answered, it is as any other: the quietest. */
+    clawt_ipc_pending_respond(fixture.held, clawt_ipc_response_new(
+        clawt_ipc_pending_get_request(fixture.held), NULL));
+    settle(&fixture);
+    agent[4] = dial(agent_path);
+    settle(&fixture);
+    g_log_set_always_fatal(fatal);
+    g_assert_true(is_open(agent[3]));
+    g_assert_true(is_open(agent[4]));
+    g_assert_cmpuint(clawt_ipc_server_count_clients(fixture.server), ==, 2);
+
+    for (i = 0; i < 5; i++)
+        g_object_unref(agent[i]);
+    settle(&fixture);
+    fixture_teardown(&fixture);
+}
+
 /* ── Text that is not text ───────────────────────────────────────── */
 
 static JsonNode *
@@ -390,6 +449,8 @@ main(int argc, char **argv)
                     test_the_outer_request_keeps_its_connection);
     g_test_add_func("/ipc-overlap/an-agents-connections-are-few",
                     test_an_agents_connections_are_few);
+    g_test_add_func("/ipc-overlap/one-that-waits-is-kept",
+                    test_one_that_waits_is_kept);
     g_test_add_func("/ipc-overlap/not-utf8-is-refused",
                     test_a_request_not_in_utf8_is_refused);
     g_test_add_func("/ipc-overlap/a-nameless-refusal",

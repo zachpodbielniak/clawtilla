@@ -541,8 +541,8 @@ void clawt_ipc_server_set_write_timeout(ClawtIpcServer *self,
  * @max_connections: how many connections each agent's own socket holds at
  *   once; 0 restores the default of 64
  *
- * At the number, the connection that has said nothing for longest is
- * closed to admit the next, so an agent's processes can never take the
+ * At the number, the connection that has said nothing for longest, and is
+ * waiting for no answer, is closed to admit the next, so an agent's processes can never take the
  * descriptors everybody else needs.  The operator's socket has no such
  * number: it is how anybody gets in to look.
  *

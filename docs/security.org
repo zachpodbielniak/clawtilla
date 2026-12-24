@@ -315,7 +315,7 @@ Three kinds, all 0600, all under directories the daemon creates 0700:
 The agent sockets live beside ~daemon.socket~ wherever it is configured,
 in an ~agent-sockets~ directory of their own.
 
-An agent's socket holds 64 connections at once (since 0.105.0, VENTURE #1023).  One more closes the connection that has said nothing for longest, with a warning naming the agent.  The daemon also keeps its last 64 descriptors back: when only those are left, a connection on an agent's socket, the link socket or a network address is turned away, and ~daemon.sock~ still answers.  So nothing an agent opens keeps the operator out.
+An agent's socket holds 64 connections at once (since 0.105.0, VENTURE #1023).  One more closes the connection that has said nothing for longest, with a warning naming the agent; one that is waiting for an answer, such as a tool call held for approval, is closed only when they all are.  The daemon also keeps its last 64 descriptors back: when only those are left, a connection on an agent's socket, the link socket or a network address is turned away, and ~daemon.sock~ still answers.  So nothing an agent opens keeps the operator out.
 
 A unix socket rather than a loopback HTTP port, deliberately: a port has
 no owner, is reachable by anything on the machine, and brings DNS

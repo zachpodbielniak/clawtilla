@@ -210,6 +210,9 @@ typedef struct {
     /* When it connected or last sent a frame (monotonic). */
     gint64            heard_at;
 
+    /* Requests of its still to be answered later (ClawtIpcPending). */
+    guint             owed;
+
     /*
      * What has arrived and is not yet a whole frame, bounded by
      * CLAWT_IPC_MAX_FRAME_BYTES.
@@ -1172,6 +1175,7 @@ clawt_ipc_server_defer(ClawtIpcServer *self, JsonNode *request)
 
     pending = g_new0(ClawtIpcPending, 1);
     pending->client = client_ref(self->current);
+    pending->client->owed++;
     pending->request = json_node_ref(request);
     pending->stamp = self->current_stamp;
 
@@ -1327,6 +1331,7 @@ clawt_ipc_pending_respond(ClawtIpcPending *self, JsonNode *response)
     if (g_strcmp0(clawt_ipc_frame_get_kind(self->request), "fed.hello") == 0)
         self->client->proving_fleet = FALSE;
 
+    self->client->owed--;
     client_unref(self->client);
     json_node_unref(self->request);
     g_free(self->secret);
@@ -1681,6 +1686,7 @@ dispatch_line(Client *client, const gchar *line, gsize length)
                 ClawtIpcPending *pending = g_new0(ClawtIpcPending, 1);
 
                 pending->client = client_ref(client);
+                client->owed++;
                 pending->request = json_node_ref(request);
                 pending->stamp = stamp;
                 clawt_ipc_pending_respond(pending, reply);
@@ -1993,7 +1999,9 @@ on_incoming(GSocketService *service, GSocketConnection *connection,
 
 /*
  * How many connections are on @agent_id's own socket, and which of them
- * has been quiet for longest.
+ * has been quiet for longest.  One that is owed an answer is quiet
+ * because it is waiting for it -- a tool call may take an hour, or wait
+ * for a person to allow it -- so it goes only when they all are.
  */
 static guint
 count_agent_clients(ClawtIpcServer *self, const gchar *agent_id,
@@ -2012,7 +2020,10 @@ count_agent_clients(ClawtIpcServer *self, const gchar *agent_id,
             continue;
 
         count++;
-        if (*quietest == NULL || client->heard_at < (*quietest)->heard_at)
+        if (*quietest == NULL ||
+            (client->owed > 0) < ((*quietest)->owed > 0) ||
+            ((client->owed > 0) == ((*quietest)->owed > 0) &&
+             client->heard_at < (*quietest)->heard_at))
             *quietest = client;
     }
 
