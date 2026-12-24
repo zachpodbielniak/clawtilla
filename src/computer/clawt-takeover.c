@@ -14,13 +14,25 @@ typedef struct {
     gchar  *holder;
     gint64  expires_at;   /* microseconds since the epoch, 0 = not held */
     gchar  *request;      /* why the agent wants hands, or NULL */
+
+    /*
+     * Says that the hold has lapsed; it does not decide it.  NULL when
+     * nothing is held.
+     */
+    GSource *lapse;
 } Hold;
 
 struct _ClawtTakeover {
     GObject     parent_instance;
 
-    GHashTable *holds;    /* agent id -> Hold */
+    GHashTable   *holds;    /* agent id -> Hold */
+    GMainContext *context;  /* where a lapse is announced */
 };
+
+typedef struct {
+    ClawtTakeover *takeover;    /* not a reference: it owns the source */
+    gchar         *agent_id;
+} Lapse;
 
 enum {
     SIGNAL_CHANGED,
@@ -32,6 +44,25 @@ static guint signals[N_SIGNALS];
 G_DEFINE_FINAL_TYPE(ClawtTakeover, clawt_takeover, G_TYPE_OBJECT)
 
 static void
+hold_stop_lapse(Hold *hold)
+{
+    if (hold->lapse == NULL)
+        return;
+
+    g_source_destroy(hold->lapse);
+    g_clear_pointer(&hold->lapse, g_source_unref);
+}
+
+static void
+lapse_free(gpointer data)
+{
+    Lapse *lapse = data;
+
+    g_free(lapse->agent_id);
+    g_free(lapse);
+}
+
+static void
 hold_free(gpointer data)
 {
     Hold *hold = data;
@@ -39,6 +70,7 @@ hold_free(gpointer data)
     if (hold == NULL)
         return;
 
+    hold_stop_lapse(hold);
     g_free(hold->holder);
     g_free(hold->request);
     g_free(hold);
@@ -66,6 +98,9 @@ hold_for(ClawtTakeover *self, const gchar *agent_id, gboolean create)
  * a source, and under load that is not soon -- so an agent would go on
  * being refused after its lease had lapsed, for a length of time nothing
  * could explain and nothing could reproduce.
+ *
+ * It says nothing to anybody, since it runs inside a read; on_lapsed()
+ * does that.
  */
 static gboolean
 expire_if_lapsed(ClawtTakeover *self, const gchar *agent_id, Hold *hold)
@@ -84,10 +119,72 @@ expire_if_lapsed(ClawtTakeover *self, const gchar *agent_id, Hold *hold)
     return FALSE;
 }
 
+static void hold_arm_lapse(ClawtTakeover *self, const gchar *agent_id,
+                           Hold *hold);
+
+/*
+ * The lease is over and nobody released it: said once, here, because the
+ * clients draw the hold from ::changed and a lapse used to emit none --
+ * so a screen the agent was free to use again was drawn as taken until
+ * something else redrew it.  A read may have dropped the hold already.
+ */
+static gboolean
+on_lapsed(gpointer user_data)
+{
+    Lapse *lapse = user_data;
+    ClawtTakeover *self = lapse->takeover;
+    g_autofree gchar *agent_id = g_strdup(lapse->agent_id);
+    Hold *hold = hold_for(self, agent_id, FALSE);
+
+    if (hold == NULL)
+        return G_SOURCE_REMOVE;
+
+    /*
+     * The lease is wall-clock time and this source is not, so it can come
+     * due while the lease still has a moment to run.
+     */
+    if (expire_if_lapsed(self, agent_id, hold)) {
+        hold_arm_lapse(self, agent_id, hold);
+        return G_SOURCE_REMOVE;
+    }
+
+    hold_stop_lapse(hold);
+    g_signal_emit(self, signals[SIGNAL_CHANGED], 0, agent_id);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+hold_arm_lapse(ClawtTakeover *self, const gchar *agent_id, Hold *hold)
+{
+    gint64 left_ms = (hold->expires_at - g_get_real_time()) / 1000;
+    Lapse *lapse = g_new0(Lapse, 1);
+
+    lapse->takeover = self;
+    lapse->agent_id = g_strdup(agent_id);
+
+    hold_stop_lapse(hold);
+    hold->lapse = g_timeout_source_new(
+        (guint)CLAMP(left_ms + 1, 1, (gint64)G_MAXINT));
+    g_source_set_callback(hold->lapse, on_lapsed, lapse, lapse_free);
+    g_source_attach(hold->lapse, self->context);
+}
+
 ClawtTakeover *
 clawt_takeover_new(void)
 {
     return g_object_new(CLAWT_TYPE_TAKEOVER, NULL);
+}
+
+void
+clawt_takeover_set_context(ClawtTakeover *self, GMainContext *context)
+{
+    g_return_if_fail(CLAWT_IS_TAKEOVER(self));
+
+    if (context != NULL)
+        g_main_context_ref(context);
+    g_clear_pointer(&self->context, g_main_context_unref);
+    self->context = context;
 }
 
 gboolean
@@ -130,6 +227,7 @@ clawt_takeover_take(ClawtTakeover  *self,
                             ? holder : "somebody");
     hold->expires_at = g_get_real_time() +
                        (lease_seconds * G_USEC_PER_SEC);
+    hold_arm_lapse(self, agent_id, hold);
 
     g_signal_emit(self, signals[SIGNAL_CHANGED], 0, agent_id);
 
@@ -152,6 +250,7 @@ clawt_takeover_release(ClawtTakeover *self, const gchar *agent_id)
 
     was_held = expire_if_lapsed(self, agent_id, hold);
 
+    hold_stop_lapse(hold);
     hold->expires_at = 0;
     g_clear_pointer(&hold->holder, g_free);
 
@@ -298,6 +397,7 @@ clawt_takeover_finalize(GObject *object)
     ClawtTakeover *self = CLAWT_TAKEOVER(object);
 
     g_clear_pointer(&self->holds, g_hash_table_unref);
+    g_clear_pointer(&self->context, g_main_context_unref);
 
     G_OBJECT_CLASS(clawt_takeover_parent_class)->finalize(object);
 }
@@ -312,7 +412,8 @@ clawt_takeover_class_init(ClawtTakeoverClass *klass)
      * @self: the #ClawtTakeover
      * @agent_id: whose screen changed hands
      *
-     * Somebody took the screen, let it go, or asked for it.
+     * Somebody took the screen, let it go, or asked for it, or a hold ran
+     * out its lease.
      */
     signals[SIGNAL_CHANGED] =
         g_signal_new("changed", CLAWT_TYPE_TAKEOVER, G_SIGNAL_RUN_LAST,
@@ -324,4 +425,5 @@ clawt_takeover_init(ClawtTakeover *self)
 {
     self->holds = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         hold_free);
+    self->context = g_main_context_ref_thread_default();
 }

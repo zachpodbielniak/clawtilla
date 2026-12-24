@@ -12336,6 +12336,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
     }
 
     self->takeover = clawt_takeover_new();
+    clawt_takeover_set_context(self->takeover, self->main_context);
 
     g_signal_connect(self->observer, "frame",
                      G_CALLBACK(clawt_daemon_on_observer_frame), self);

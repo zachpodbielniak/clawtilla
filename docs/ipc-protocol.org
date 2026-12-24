@@ -2248,7 +2248,8 @@ Three events go with these.  ~computer.frame~ carries ~stamp~ and names
 the agent, never the path -- a client fetches the bytes.
 ~computer.frame_failed~ carries the backend's own ~error~, because a
 preview that stops updating in silence reads as a machine doing nothing.
-~computer.takeover~ carries ~held~, ~holder~ and ~request~.
+~computer.takeover~ carries ~held~, ~holder~ and ~request~; it is sent when
+a hold is taken, released or runs out its lease, and when the agent asks.
 
 *** image.* and state.*
 

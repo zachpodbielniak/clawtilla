@@ -4231,7 +4231,10 @@ Three decisions, each arrived at by imagining the alternative:
   something that already happened.
 - *The lease expires.*  ~computer.desktop.takeover_lease_seconds~,
   default 900.  A browser tab closed mid-takeover would otherwise lock
-  an agent out for ever with nothing on any screen to say why.
+  an agent out for ever with nothing on any screen to say why.  A lapse
+  is announced like a release (~computer.takeover~, ~held~ false), so
+  every client stops drawing the screen as taken.  Unlike a release it
+  leaves the agent's request for hands standing: nobody said it was done.
 
 Only the *acting* tools are gated.  An agent that can still take
 screenshots can wait usefully; one that has been blinded as well simply
