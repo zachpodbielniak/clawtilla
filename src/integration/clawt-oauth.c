@@ -801,6 +801,45 @@ device_poll_later(DevicePoll *poll)
                                             on_poll_timer, poll);
 }
 
+/*
+ * Waits for the next poll, or ends the flow when the code has run out.
+ * @trouble is what went wrong with the poll just made, when something
+ * did, so an expiry nobody caused by being slow says so.
+ */
+static void
+device_poll_again(DevicePoll *poll, const gchar *trouble)
+{
+    if (g_get_real_time() / G_USEC_PER_SEC >= poll->expires_at) {
+        if (trouble != NULL)
+            g_task_return_new_error(poll->task, CLAWT_ERROR,
+                                    CLAWT_ERROR_TIMEOUT,
+                                    "the code expired before the sign-in was "
+                                    "confirmed; the last poll failed: %s",
+                                    trouble);
+        else
+            g_task_return_new_error(poll->task, CLAWT_ERROR,
+                                    CLAWT_ERROR_TIMEOUT,
+                                    "the code expired before it was entered");
+        device_poll_free(poll);
+        return;
+    }
+
+    device_poll_later(poll);
+}
+
+/*
+ * Whether a poll that got no answer may get one next time.  A dropped
+ * connection or a timeout says nothing about the code; a certificate
+ * that does not verify, a refused redirect or an oversize answer will be
+ * the same in five seconds, and a cancelled flow is over.
+ */
+static gboolean
+poll_may_recover(const GError *error)
+{
+    return error->domain != CLAWT_ERROR && error->domain != G_TLS_ERROR &&
+           !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+}
+
 static void
 on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -809,23 +848,48 @@ on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(GError) error = NULL;
     g_autofree gchar *message = NULL;
     ClawtOauthToken *token = NULL;
+    ClawtOauthPollResult outcome;
+    SoupMessage *sent;
     const gchar *text;
     gsize length = 0;
+    guint status;
 
+    sent = soup_session_get_async_result_message(SOUP_SESSION(source), result);
+    status = (sent != NULL) ? soup_message_get_status(sent) : 0;
     body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
                                            &error);
 
+    /*
+     * The code outlives one bad answer.  A person takes minutes to
+     * approve, and one dropped connection or a proxy's 502 meanwhile used
+     * to end a sign-in they were about to finish -- or had finished.
+     */
     if (body == NULL) {
+        if (poll_may_recover(error)) {
+            device_poll_again(poll, error->message);
+            return;
+        }
+
         g_task_return_error(poll->task, g_steal_pointer(&error));
         device_poll_free(poll);
         return;
     }
 
     text = g_bytes_get_data(body, &length);
+    outcome = clawt_oauth_read_poll(text, (gssize)length,
+                                    g_get_real_time() / G_USEC_PER_SEC,
+                                    &token, &message);
 
-    switch (clawt_oauth_read_poll(text, (gssize)length,
-                                  g_get_real_time() / G_USEC_PER_SEC,
-                                  &token, &message)) {
+    /* The server in trouble or asking for time, not the provider's no. */
+    if (outcome == CLAWT_OAUTH_POLL_FAILED &&
+        (status == 408 || status == 429 || status >= 500)) {
+        g_autofree gchar *trouble = g_strdup_printf("HTTP %u", status);
+
+        device_poll_again(poll, trouble);
+        return;
+    }
+
+    switch (outcome) {
     case CLAWT_OAUTH_POLL_GRANTED:
         g_task_return_pointer(poll->task, token,
                               (GDestroyNotify)clawt_oauth_token_free);
@@ -844,15 +908,7 @@ on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
         /* fall through */
 
     case CLAWT_OAUTH_POLL_PENDING:
-        if (g_get_real_time() / G_USEC_PER_SEC >= poll->expires_at) {
-            g_task_return_new_error(poll->task, CLAWT_ERROR,
-                                    CLAWT_ERROR_TIMEOUT,
-                                    "the code expired before it was entered");
-            device_poll_free(poll);
-            return;
-        }
-
-        device_poll_later(poll);
+        device_poll_again(poll, NULL);
         return;
 
     case CLAWT_OAUTH_POLL_DENIED:

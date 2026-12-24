@@ -11233,37 +11233,61 @@ clawt_daemon_sweep_connector_flows(ClawtDaemon *self)
 void
 clawt_daemon_refresh_job_free(RefreshJob *job)
 {
+    if (job->daemon != NULL &&
+        g_hash_table_lookup(job->daemon->connector_renewals, job->name) == job)
+        g_hash_table_remove(job->daemon->connector_renewals, job->name);
+
+    g_clear_weak_pointer(&job->daemon);
+
     g_free(job->name);
     clawt_oauth_token_free(job->sent);
+    g_ptr_array_unref(job->pending);
     g_free(job);
+}
+
+static gboolean
+same_credential(const ClawtOauthToken *a, const ClawtOauthToken *b)
+{
+    return g_strcmp0(a->access_token, b->access_token) == 0 &&
+           g_strcmp0(a->refresh_token, b->refresh_token) == 0;
+}
+
+RefreshJob *
+clawt_daemon_connector_renewal(ClawtDaemon *self, const gchar *name,
+                               const ClawtOauthToken *token)
+{
+    RefreshJob *job = g_hash_table_lookup(self->connector_renewals, name);
+
+    return (job != NULL && same_credential(job->sent, token)) ? job : NULL;
 }
 
 static void
 refresh_job_answer(RefreshJob *job, gboolean ok, const gchar *message)
 {
-    g_autoptr(JsonBuilder) builder = NULL;
+    guint i;
 
-    if (job->pending == NULL)
-        return;
+    for (i = 0; i < job->pending->len; i++) {
+        ClawtIpcPending *pending = g_ptr_array_index(job->pending, i);
+        JsonNode *request = clawt_ipc_pending_get_request(pending);
+        g_autoptr(JsonBuilder) builder = NULL;
 
-    if (!ok) {
+        if (!ok) {
+            clawt_ipc_pending_respond(
+                pending, clawt_ipc_error_new(request, CLAWT_ERROR_AUTH,
+                                             message));
+            continue;
+        }
+
+        builder = json_builder_new();
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "renewed");
+        json_builder_add_boolean_value(builder, TRUE);
+        json_builder_end_object(builder);
+
         clawt_ipc_pending_respond(
-            job->pending,
-            clawt_ipc_error_new(clawt_ipc_pending_get_request(job->pending),
-                                CLAWT_ERROR_AUTH, message));
-        return;
+            pending,
+            clawt_ipc_response_new(request, json_builder_get_root(builder)));
     }
-
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "renewed");
-    json_builder_add_boolean_value(builder, TRUE);
-    json_builder_end_object(builder);
-
-    clawt_ipc_pending_respond(
-        job->pending,
-        clawt_ipc_response_new(clawt_ipc_pending_get_request(job->pending),
-                               json_builder_get_root(builder)));
 }
 
 /* Whether what is stored is still what @job was started to renew. */
@@ -11279,9 +11303,7 @@ refresh_still_wanted(RefreshJob *job)
 
     stored = clawt_daemon_connector_token(job->daemon, instance, NULL);
 
-    return stored != NULL &&
-           g_strcmp0(stored->access_token, job->sent->access_token) == 0 &&
-           g_strcmp0(stored->refresh_token, job->sent->refresh_token) == 0;
+    return stored != NULL && same_credential(stored, job->sent);
 }
 
 void
@@ -11293,6 +11315,12 @@ clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
     g_autoptr(GError) error = NULL;
 
     token = clawt_oauth_refresh_finish(result, &error);
+
+    /* The daemon went while it was out, and its clients with it. */
+    if (job->daemon == NULL) {
+        clawt_daemon_refresh_job_free(job);
+        return;
+    }
 
     if (token == NULL) {
         g_warning("could not renew the credential for '%s': %s", job->name,
@@ -11312,6 +11340,10 @@ clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
         g_free(token->refresh_token);
         token->refresh_token = g_strdup(job->sent->refresh_token);
     }
+
+    /* And one that names no scope has granted the same one (RFC 6749, 5.1). */
+    if (token->scopes == NULL)
+        token->scopes = g_strdup(job->sent->scopes);
 
     g_free(token->server);
     token->server = g_strdup(job->sent->server);
@@ -11347,6 +11379,33 @@ clawt_daemon_on_connector_refreshed(GObject *source, GAsyncResult *result,
     clawt_daemon_refresh_job_free(job);
 }
 
+RefreshJob *
+clawt_daemon_connector_renew(ClawtDaemon *self, const gchar *name,
+                             ClawtOauthToken *token, gchar *server,
+                             const gchar *token_url, const gchar *client_id,
+                             const gchar *client_secret,
+                             const gchar *resource, gboolean basic)
+{
+    RefreshJob *job = g_new0(RefreshJob, 1);
+
+    g_set_weak_pointer(&job->daemon, self);
+    job->name = g_strdup(name);
+    job->sent = token;
+    job->pending = g_ptr_array_new();
+
+    if (job->sent->server == NULL)
+        job->sent->server = server;
+    else
+        g_free(server);
+
+    g_hash_table_replace(self->connector_renewals, g_strdup(name), job);
+    clawt_oauth_refresh_async(token_url, client_id, client_secret,
+                              job->sent->refresh_token, resource, basic, NULL,
+                              clawt_daemon_on_connector_refreshed, job);
+
+    return job;
+}
+
 static void
 refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
                   gint64 margin)
@@ -11361,7 +11420,6 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     g_autofree gchar *resource = NULL;
     g_autofree gchar *revoke_url = NULL;
     gboolean basic = FALSE;
-    RefreshJob *job;
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 
     token = clawt_daemon_connector_token(self, instance, NULL);
@@ -11369,7 +11427,8 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     if (token == NULL || token->refresh_token == NULL)
         return;
 
-    if (!clawt_oauth_token_is_expired(token, now, margin))
+    if (!clawt_oauth_token_is_expired(token, now, margin) ||
+        clawt_daemon_connector_renewal(self, name, token) != NULL)
         return;
 
     binding = clawt_daemon_connector_binding(self, name, &connector, NULL);
@@ -11384,17 +11443,9 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     if (token_url == NULL || client_id == NULL)
         return;
 
-    job = g_new0(RefreshJob, 1);
-    job->daemon = self;
-    job->name = g_strdup(name);
-    job->sent = g_steal_pointer(&token);
-
-    if (job->sent->server == NULL)
-        job->sent->server = clawt_connector_server_id(binding);
-
-    clawt_oauth_refresh_async(token_url, client_id, secret,
-                              job->sent->refresh_token, resource, basic, NULL,
-                              clawt_daemon_on_connector_refreshed, job);
+    clawt_daemon_connector_renew(self, name, g_steal_pointer(&token),
+                                 clawt_connector_server_id(binding), token_url,
+                                 client_id, secret, resource, basic);
 }
 
 /*
@@ -18147,6 +18198,7 @@ clawt_daemon_finalize(GObject *object)
     clawt_daemon_matrix_shutdown(self);
     g_clear_pointer(&self->connector_flows, g_hash_table_unref);
     g_clear_pointer(&self->connector_sign_in_wanted, g_hash_table_unref);
+    g_clear_pointer(&self->connector_renewals, g_hash_table_unref);
     g_clear_pointer(&self->connector_catalog, g_ptr_array_unref);
     g_clear_pointer(&self->bind_specs, g_ptr_array_unref);
     g_free(self->config_path);
@@ -18202,6 +18254,8 @@ clawt_daemon_init(ClawtDaemon *self)
     self->connector_flows =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                               (GDestroyNotify)connector_flow_free);
+    self->connector_renewals =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     self->connector_sign_in_wanted =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     self->running = FALSE;

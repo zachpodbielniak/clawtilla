@@ -25,6 +25,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <libsoup/soup.h>
+#include <gio/gunixsocketaddress.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <arpa/inet.h>
@@ -1494,6 +1495,127 @@ test_the_bounded_reader_wipes_what_it_outgrows(void)
     soup_server_disconnect(server);
 }
 
+typedef struct {
+    guint            polls;
+    gboolean         always_502;
+    gboolean         done;
+    ClawtOauthToken *token;
+    GError          *error;
+} FlakyProvider;
+
+/* A proxy's error page, a dropped connection, then the grant. */
+static void
+serve_flaky(SoupServer *server, SoupServerMessage *message, const char *path,
+            GHashTable *query, gpointer user_data)
+{
+    static const gchar page[] = "<html>Bad gateway</html>";
+    static const gchar grant[] = "{\"access_token\":\"at-last\","
+                                 "\"token_type\":\"bearer\"}";
+    FlakyProvider *flaky = user_data;
+
+    (void)server;
+    (void)path;
+    (void)query;
+    flaky->polls++;
+
+    if (flaky->always_502 || flaky->polls == 1) {
+        soup_server_message_set_status(message, 502, NULL);
+        soup_server_message_set_response(message, "text/html",
+                                         SOUP_MEMORY_STATIC, page,
+                                         sizeof(page) - 1);
+    } else if (flaky->polls == 2) {
+        g_autoptr(GIOStream) stream =
+            soup_server_message_steal_connection(message);
+
+        g_io_stream_close(stream, NULL, NULL);
+    } else {
+        soup_server_message_set_status(message, 200, NULL);
+        soup_server_message_set_response(message, "application/json",
+                                         SOUP_MEMORY_STATIC, grant,
+                                         sizeof(grant) - 1);
+    }
+}
+
+static void
+on_flaky_polled(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    FlakyProvider *flaky = user_data;
+
+    (void)source;
+    flaky->token = clawt_oauth_device_poll_finish(result, &flaky->error);
+    flaky->done = TRUE;
+}
+
+static gboolean
+flaky_watchdog(gpointer data)
+{
+    (void)data;
+    g_error("the device flow did not finish within 20 seconds");
+    return G_SOURCE_REMOVE;
+}
+
+static void
+poll_flaky(FlakyProvider *flaky, gint64 seconds_left)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-poll-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "p.sock", NULL);
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(path);
+    g_autoptr(SoupSession) session = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtDeviceCode code = { 0 };
+    guint watchdog;
+
+    soup_server_add_handler(server, NULL, serve_flaky, flaky, NULL);
+    g_assert_true(soup_server_listen(server, address, 0, &error));
+    g_assert_no_error(error);
+    session = soup_session_new_with_options("remote-connectable", address,
+                                            NULL);
+    clawt_oauth_set_session(session);
+
+    code.device_code = (gchar *)"dc";
+    code.interval = 0;
+    code.expires_at = g_get_real_time() / G_USEC_PER_SEC + seconds_left;
+    watchdog = g_timeout_add_seconds(20, flaky_watchdog, NULL);
+    clawt_oauth_device_poll_async("http://provider.test/token", "cid", NULL,
+                                  &code, NULL, on_flaky_polled, flaky);
+    while (!flaky->done)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_source_remove(watchdog);
+    clawt_oauth_set_session(NULL);
+    soup_server_disconnect(server);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
+/*
+ * A device code lives for minutes, and a bad answer in the middle of them
+ * is not the end of it: the poll goes on until the code runs out, which
+ * then says what the last poll met.
+ */
+static void
+test_a_poll_outlives_a_bad_answer(void)
+{
+    FlakyProvider flaky = { 0 };
+    FlakyProvider down = { 0 };
+
+    poll_flaky(&flaky, 600);
+    g_assert_no_error(flaky.error);
+    g_assert_cmpstr(flaky.token->access_token, ==, "at-last");
+    g_assert_cmpuint(flaky.polls, >=, 3);
+    clawt_oauth_token_free(flaky.token);
+
+    down.always_502 = TRUE;
+    poll_flaky(&down, 0);
+    g_assert_null(down.token);
+    g_assert_error(down.error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT);
+    g_assert_nonnull(strstr(down.error->message, "502"));
+    g_clear_error(&down.error);
+}
+
 /* A refusal is not "it was dead already", and only the body says which. */
 static void
 test_a_refused_revocation_is_not_success(void)
@@ -1573,6 +1695,8 @@ main(int argc, char *argv[])
                     test_a_silent_connection_times_out);
     g_test_add_func("/oauth/oversize-token-response",
                     test_an_oversize_token_response_is_refused);
+    g_test_add_func("/oauth/poll-outlives-a-bad-answer",
+                    test_a_poll_outlives_a_bad_answer);
     g_test_add_func("/oauth/refused-revocation-is-not-success",
                     test_a_refused_revocation_is_not_success);
     g_test_add_func("/oauth/connections-past-the-cap-are-closed",

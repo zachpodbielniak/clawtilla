@@ -138,10 +138,11 @@ Connected.
 code nobody has typed yet answers =400 Bad Request= with
 ~{"error": "authorization_pending"}~ in the body -- so a client that
 reads the status and gives up has built a device flow that can never
-once succeed, while looking entirely correct.  clawtilla never looks at
-the status here: ~clawt_oauth_read_poll()~ classifies the *body*, and it
-is a pure function so the classification can be tested without a
-provider.
+once succeed, while looking entirely correct.  ~clawt_oauth_read_poll()~
+classifies the *body*, and it is a pure function so the classification can
+be tested without a provider.  The status is looked at only when the body
+says nothing usable: a 408, a 429 or a 5xx, like a dropped connection, is
+polled again until the code runs out.
 
 ~slow_down~ lengthens the interval *permanently*.  A provider that has
 asked once to be polled less often will ask again, and reverting after a
@@ -677,15 +678,15 @@ than ~connectors.registry_refresh_hours~ would.
 clawtilla connector registry-refresh
 #+end_src
 
-The registry's entries are read whether each is the server itself or that server under ~server~ with the registry's ~_meta~ beside it.  An import that is told of servers, can read none of them and has nothing from before fails and says so, rather than saving an empty catalogue.
+The registry's entries are read whether each is the server itself or that server under ~server~ with the registry's ~_meta~ beside it.  An import that is told of servers, can read none of them and has nothing from before fails and says so, rather than saving an empty catalogue.  So does one whose registry answers anything but 200, or whose list goes back to a page already read; the previous catalogue stays.
 
 *** Why this is safe to leave off, and safe to test
 
 ~make test~ opens no network socket, which means nothing here is allowed
 to either.  The importer is split so that only one function --
-~clawt_connector_registry_refresh_async()~ -- ever calls out, and it is
-never invoked by anything the test suite runs.  Everything the suite
-*does* exercise is a pure function over a fixture: parsing one page of
+~clawt_connector_registry_refresh_async()~ -- ever calls out, and the
+suite runs it only against a server of its own on a unix socket.
+Everything else it exercises is a pure function over a fixture: parsing one page of
 the registry's own JSON shape, merging entries into a catalogue, and
 reading or writing the cache file. That split is the same reasoning
 CLAUDE.md already records against ~model.list~, which once asked five
@@ -919,7 +920,7 @@ struct.  Forgejo uses the Gitea table: same ~owner~ and ~repo~ arguments.
 | Pack | Fields that name the repository | Case | Numeric ids |
 |------+---------------------------------+------+-------------|
 | github | ~owner~ and ~repo~ (both required). ~repository~, ~full_name~ and ~url~, if also sent, must be the same path | insensitive | no |
-| gitea, forgejo | same as github. ~related_owner~ and ~related_repo~ are a second repository | insensitive | no |
+| gitea, forgejo | same as github. ~related_owner~ and ~related_repo~ are a second repository. A numeric ~id~ is a label, milestone or release in it | insensitive | no |
 | gitlab | at least one of ~id~, ~project_id~, ~project_path~, ~url~. All of them, plus ~owner~ and ~repo~ if either is sent, must agree | sensitive | yes, exact text only |
 
 | Class | When ~repos:~ is set |
@@ -1474,7 +1475,9 @@ bound in.  The reply carries no credential.
 
 The relay to a remote server reads the file again before every request, so an agent that has been running since yesterday sends the token renewed this morning, and sends none once the connector is revoked.  A stdio server is given its credential in its environment when it starts and keeps that one until the agent's CLI starts it again: restart the agent after a new sign-in, a pasted key or a revocation.
 
-A renewal replaces only the credential it renews.  If the connector was revoked, given a new key or pointed at another server while the provider was answering, the answer is dropped, and ~connector refresh~ says the credential was replaced or withdrawn meanwhile.
+A remote server that restarts forgets its MCP sessions and answers 404.  The relay then opens a new session itself, with the handshake the agent's CLI made, and sends the request again once, so the CLI does not have to be restarted.
+
+A renewal replaces only the credential it renews.  If the connector was revoked, given a new key or pointed at another server while the provider was answering, the answer is dropped, and ~connector refresh~ says the credential was replaced or withdrawn meanwhile.  Only one renewal of a credential is out at a time -- a provider that rotates refresh tokens may withdraw the grant when one is used twice -- so ~connector refresh~ during another answers with that one's result.
 
 An access token often lasts an hour.  The daemon renews any that is
 within ~connectors.refresh_margin_seconds~ of expiring, on a timer of its

@@ -93,6 +93,14 @@ mock_handler(
 		return;
 	}
 
+	/* A second MCP server at the same origin: what `url` is changed to. */
+	if (g_strcmp0(path, "/.well-known/oauth-protected-resource/other") == 0) {
+		respond_json(message, 200,
+			"{\"resource\":\"" MOCK_ORIGIN "/other\","
+			"\"authorization_servers\":[\"" MOCK_ORIGIN "\"]}");
+		return;
+	}
+
 	if (g_strcmp0(path, "/.well-known/oauth-authorization-server") == 0) {
 		respond_json(message, 200,
 			"{\"issuer\":\"" MOCK_ORIGIN "\","
@@ -626,6 +634,137 @@ test_a_renewal_only_replaces_what_it_renews(
 	g_assert_null(withdrawn);
 }
 
+static void
+ask_to_renew_plain(
+	ClawtClient *client,
+	Late        *late
+){
+	clawt_client_request_async_full(client, "connector.refresh",
+	                                json_from_string("{\"name\":\"plain\"}",
+	                                                 NULL), 0, NULL, on_late,
+	                                late);
+}
+
+/*
+ * Two asks for one renewal are one request to the provider, answered to
+ * both: a refresh token that rotates may be spent once, and a second use
+ * can cost the grant.  (The mock refuses a second one while the first is
+ * out.)  And a renewal that names no scope leaves the recorded one.
+ */
+static void
+test_a_renewal_is_asked_for_once(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *socket_path = NULL;
+	g_autofree gchar *scope = NULL;
+	g_autoptr(ClawtClient) first = NULL;
+	g_autoptr(ClawtClient) second = NULL;
+	g_autoptr(ClawtOauthToken) token = g_new0(ClawtOauthToken, 1);
+	g_autoptr(ClawtOauthToken) stored = NULL;
+	g_autoptr(GError) error = NULL;
+	Late a = { 0 };
+	Late b = { 0 };
+	gint64 until;
+
+	fixture_setup(&fixture);
+	scope = begin_sign_in(&fixture, "plain");
+	token->access_token = g_strdup("at-old");
+	token->refresh_token = g_strdup("rt-old");
+	token->scopes = g_strdup("youtube.read");
+	g_assert_true(clawt_daemon_store_connector_token(fixture.daemon, "plain",
+	                                                 token, &error));
+	g_assert_no_error(error);
+
+	socket_path = g_build_filename(fixture.dir, "d.sock", NULL);
+	first = clawt_client_new(socket_path);
+	second = clawt_client_new(socket_path);
+	g_assert_true(clawt_client_connect(first, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_client_connect(second, &error));
+	g_assert_no_error(error);
+
+	ask_to_renew_plain(first, &a);
+	until = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (fixture.renewal == NULL && g_get_monotonic_time() < until)
+		g_main_context_iteration(fixture.context, FALSE);
+	g_assert_nonnull(fixture.renewal);
+
+	/* Long enough for the second to reach the provider if it is going to. */
+	ask_to_renew_plain(second, &b);
+	until = g_get_monotonic_time() + G_USEC_PER_SEC / 2;
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(fixture.context, FALSE);
+
+	respond_json(fixture.renewal, 200,
+	             "{\"access_token\":\"at-new\",\"refresh_token\":\"rt-new\","
+	             "\"token_type\":\"bearer\",\"expires_in\":3600}");
+	soup_server_message_unpause(fixture.renewal);
+	pump_until(&fixture, &a.done);
+	pump_until(&fixture, &b.done);
+	g_assert_no_error(a.error);
+	g_assert_no_error(b.error);
+
+	stored = clawt_daemon_connector_token(
+		fixture.daemon,
+		clawt_config_get_integration(fixture.daemon->config, "plain"),
+		NULL);
+	g_assert_nonnull(stored);
+	g_assert_cmpstr(stored->access_token, ==, "at-new");
+	g_assert_cmpstr(stored->scopes, ==, "youtube.read");
+
+	/* Settled: the next one is a request of its own. */
+	g_clear_object(&fixture.renewal);
+	g_clear_pointer(&a.reply, json_node_unref);
+	a.done = FALSE;
+	ask_to_renew_plain(first, &a);
+	until = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (fixture.renewal == NULL && g_get_monotonic_time() < until)
+		g_main_context_iteration(fixture.context, FALSE);
+	g_assert_nonnull(fixture.renewal);
+	respond_json(fixture.renewal, 200,
+	             "{\"access_token\":\"at-3\",\"token_type\":\"bearer\"}");
+	soup_server_message_unpause(fixture.renewal);
+	pump_until(&fixture, &a.done);
+	g_assert_no_error(a.error);
+
+	g_clear_pointer(&a.reply, json_node_unref);
+	g_clear_pointer(&b.reply, json_node_unref);
+	g_clear_object(&fixture.renewal);
+	clawt_client_disconnect(first);
+	clawt_client_disconnect(second);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What discovery found belongs to the URL it was found for: a connector
+ * pointed at another server is discovered again before it signs in.
+ */
+static void
+test_a_changed_url_is_discovered_again(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *path = NULL;
+	g_autoptr(ClawtMcpAuthMetadata) metadata = NULL;
+
+	fixture_setup(&fixture);
+	before = begin_sign_in(&fixture, "plain");
+	g_assert_true(clawt_integration_config_set_string(
+		clawt_config_get_integration(fixture.daemon->config, "plain"),
+		NULL, "url", MOCK_ORIGIN "/other"));
+	after = begin_sign_in(&fixture, "plain");
+
+	path = clawt_daemon_connector_auth_path(fixture.daemon, "plain");
+	g_assert_true(clawt_mcp_auth_load(path, &metadata, NULL, NULL));
+	g_assert_nonnull(metadata);
+	g_assert_cmpstr(metadata->resource, ==, MOCK_ORIGIN "/other");
+
+	fixture_teardown(&fixture);
+}
+
 /* connector.revoke for "plain"; whether the reply says the provider knows. */
 static gboolean
 revoke_plain(
@@ -728,6 +867,10 @@ main(
 
 	g_test_add_func("/connector-sign-in/a-renewal-only-replaces-what-it-renews",
 	                test_a_renewal_only_replaces_what_it_renews);
+	g_test_add_func("/connector-sign-in/a-renewal-is-asked-for-once",
+	                test_a_renewal_is_asked_for_once);
+	g_test_add_func("/connector-sign-in/a-changed-url-is-discovered-again",
+	                test_a_changed_url_is_discovered_again);
 	g_test_add_func("/connector-sign-in/a-revocation-is-the-whole-grant",
 	                test_a_revocation_is_the_whole_grant);
 	g_test_add_func("/connector-sign-in/a-revocation-can-use-basic",

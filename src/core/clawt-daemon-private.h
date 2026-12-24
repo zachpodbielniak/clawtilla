@@ -387,6 +387,7 @@ struct _ClawtDaemon {
      * that restarted learns it again on the next refused call.
      */
     GHashTable *connector_sign_in_wanted;
+    GHashTable *connector_renewals; /* name -> RefreshJob* in flight, borrowed */
     GSource    *connector_refresh;
     /*
      * Matrix SSO and OIDC sign-ins in progress (daemon-matrix-sso.c).
@@ -1218,12 +1219,17 @@ typedef struct {
  * A renewal, which may or may not have somebody waiting on it: the timer
  * starts these with no client attached, and `connector.refresh` starts
  * one with a deferred request to answer.
+ *
+ * One is out for a credential at a time (self->connector_renewals): a
+ * provider that rotates refresh tokens takes the second use of one for
+ * theft and withdraws the grant.  Whoever asks meanwhile is answered with
+ * the one that is out.
  */
 typedef struct {
-    ClawtDaemon     *daemon;
+    ClawtDaemon     *daemon;    /* weak: NULL once the daemon has gone */
     gchar           *name;
     ClawtOauthToken *sent;      /* what is being renewed, as it was read */
-    ClawtIpcPending *pending;
+    GPtrArray       *pending;   /* ClawtIpcPending*: who asked, if anybody */
 } RefreshJob;
 
 /*
@@ -1923,6 +1929,26 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
 
 void
 clawt_daemon_refresh_job_free(RefreshJob *job);
+
+/*
+ * The renewal of @name's @token already out, or %NULL.  One for a
+ * credential since replaced is no answer to a request about the new one.
+ */
+RefreshJob *
+clawt_daemon_connector_renewal(ClawtDaemon *self, const gchar *name,
+                               const ClawtOauthToken *token);
+
+/*
+ * Starts renewing @token (transfer full) for connector @name, for the
+ * server @server (transfer full; used when the token records none), and
+ * returns the job, for a caller with a request to answer from it.
+ */
+RefreshJob *
+clawt_daemon_connector_renew(ClawtDaemon *self, const gchar *name,
+                             ClawtOauthToken *token, gchar *server,
+                             const gchar *token_url, const gchar *client_id,
+                             const gchar *client_secret,
+                             const gchar *resource, gboolean basic);
 
 void
 clawt_daemon_reload_skills(ClawtDaemon *self);

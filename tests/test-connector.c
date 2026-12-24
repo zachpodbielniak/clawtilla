@@ -615,6 +615,302 @@ test_the_http_bridge_relays_a_successful_reply(void)
     clawt_test_remove_tree(dir);
 }
 
+/* The bridge over @requests against @handler at @url; what it wrote. */
+static gchar *
+relay_over(SoupServerCallback handler, gpointer data, const gchar *url,
+           const gchar *requests)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-relay-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "mcp.sock", NULL);
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(path);
+    g_autoptr(ClawtConnectorPlan) plan = g_new0(ClawtConnectorPlan, 1);
+    g_autoptr(GError) error = NULL;
+    RelayRun run = { 0 };
+    GThread *thread;
+    guint watchdog;
+
+    soup_server_add_handler(server, NULL, handler, data, NULL);
+    g_assert_true(soup_server_listen(server, address, 0, &error));
+    g_assert_no_error(error);
+
+    plan->name = g_strdup("fake");
+    plan->url = g_strdup(url);
+    run.plan = plan;
+    run.address = address;
+    run.input = g_bytes_new(requests, strlen(requests));
+
+    thread = g_thread_new("relay", relay_thread, &run);
+    watchdog = g_timeout_add_seconds(20, relay_watchdog, NULL);
+
+    while (!g_atomic_int_get(&run.done))
+        g_main_context_iteration(NULL, TRUE);
+
+    g_thread_join(thread);
+    g_source_remove(watchdog);
+    g_assert_cmpint(run.status, ==, EXIT_SUCCESS);
+
+    soup_server_disconnect(server);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_bytes_unref(run.input);
+    clawt_test_remove_tree(dir);
+
+    return run.output;
+}
+
+typedef struct {
+    GString *methods;
+    guint    opened;      /* sessions given out */
+    guint    current;     /* the one it knows, 0 for none */
+    guint    max_opened;  /* how many it will give out */
+} ForgetfulServer;
+
+/* Knows a session until it has answered one tools/list in it. */
+static void
+forgetful_handler(SoupServer        *server,
+                  SoupServerMessage *message,
+                  const char        *path,
+                  GHashTable        *query,
+                  gpointer           user_data)
+{
+    ForgetfulServer *self = user_data;
+    const gchar *sent = soup_message_headers_get_one(
+        soup_server_message_get_request_headers(message), "Mcp-Session-Id");
+    g_autoptr(GBytes) body = soup_message_body_flatten(
+        soup_server_message_get_request_body(message));
+    g_autofree gchar *text = g_strndup(g_bytes_get_data(body, NULL),
+                                       g_bytes_get_size(body));
+    g_autoptr(JsonNode) node = json_from_string(text, NULL);
+    JsonObject *request = json_node_get_object(node);
+    const gchar *method = json_object_get_string_member(request, "method");
+    g_autofree gchar *known = g_strdup_printf("s-%u", self->current);
+    g_autofree gchar *reply = NULL;
+    guint status = 200;
+
+    g_string_append_printf(self->methods, "%s ", method);
+
+    if (g_strcmp0(method, "initialize") == 0) {
+        /* the handshake opens a session, so it never carries an old one */
+        g_assert_null(sent);
+
+        if (self->opened == self->max_opened) {
+            soup_server_message_set_status(message, 503, NULL);
+            return;
+        }
+
+        self->current = ++self->opened;
+        g_free(known);
+        known = g_strdup_printf("s-%u", self->current);
+        soup_message_headers_replace(
+            soup_server_message_get_response_headers(message),
+            "Mcp-Session-Id", known);
+    } else if (self->current == 0 || g_strcmp0(sent, known) != 0) {
+        status = 404;
+    }
+
+    if (!json_object_has_member(request, "id")) {
+        soup_server_message_set_status(message, status == 200 ? 202 : status,
+                                       NULL);
+        return;
+    }
+
+    if (status == 404)
+        reply = g_strdup("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":"
+                         "{\"code\":-32001,\"message\":"
+                         "\"Session not found\"}}");
+    else
+        reply = g_strdup_printf("{\"jsonrpc\":\"2.0\",\"id\":%"
+                                G_GINT64_FORMAT ",\"result\":{\"in\":%u}}",
+                                json_object_get_int_member(request, "id"),
+                                self->current);
+
+    if (status == 200 && g_strcmp0(method, "tools/list") == 0)
+        self->current = 0;
+
+    soup_server_message_set_status(message, status, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_COPY, reply, strlen(reply));
+}
+
+/*
+ * A server that restarted answers 404 to the session it no longer knows.
+ * The client did its handshake once and will not do it again, so the
+ * bridge does, and the request is answered in the new session; the client
+ * sees one answer to each of its own requests and nothing else.  When no
+ * new session is to be had, the request is still answered.
+ */
+static void
+test_the_bridge_opens_a_new_session(void)
+{
+    static const gchar requests[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+        "\"params\":{}}\n"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n";
+    ForgetfulServer again = { NULL, 0, 0, 9 };
+    ForgetfulServer never = { NULL, 0, 0, 1 };
+    g_autofree gchar *output = NULL;
+    g_autofree gchar *refused = NULL;
+    g_auto(GStrv) lines = NULL;
+
+    again.methods = g_string_new(NULL);
+    output = relay_over(forgetful_handler, &again, "http://mcp.test/mcp",
+                        requests);
+    g_assert_cmpstr(again.methods->str, ==,
+                    "initialize notifications/initialized tools/list "
+                    "tools/list "
+                    "initialize notifications/initialized tools/list ");
+    g_assert_cmpstr(output, ==,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"in\":1}}\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"in\":1}}\n"
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"in\":2}}\n");
+
+    never.methods = g_string_new(NULL);
+    refused = relay_over(forgetful_handler, &never, "http://mcp.test/mcp",
+                         requests);
+    lines = g_strsplit(g_strchomp(refused), "\n", -1);
+    g_assert_cmpuint(g_strv_length(lines), ==, 3);
+    g_assert_nonnull(strstr(lines[2], "\"id\":3"));
+    g_assert_nonnull(strstr(lines[2], "forgotten this session"));
+
+    g_string_free(again.methods, TRUE);
+    g_string_free(never.methods, TRUE);
+}
+
+/*
+ * A url that cannot be dialled is said to the client, which otherwise
+ * waits on its initialize until it gives up.
+ */
+static void
+test_an_undialable_url_still_answers(void)
+{
+    g_autofree gchar *output = relay_over(
+        forgetful_handler, NULL, "mcp.example.com/mcp",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+        "\"params\":{}}\n"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    g_autoptr(JsonNode) node = json_from_string(output, NULL);
+
+    g_assert_nonnull(node);
+    g_assert_cmpint(json_object_get_int_member(json_node_get_object(node),
+                                               "id"), ==, 1);
+    g_assert_nonnull(strstr(json_object_get_string_member(
+        json_object_get_object_member(json_node_get_object(node), "error"),
+        "message"), "cannot be dialled"));
+}
+
+/* ── The registry import, over a socket ──────────────────────────── */
+
+typedef struct {
+    guint    status;
+    gboolean endless;     /* every page names the same next one */
+    guint    pages;
+    gboolean done;
+    GError  *error;
+} FakeRegistry;
+
+static void
+registry_handler(SoupServer        *server,
+                 SoupServerMessage *message,
+                 const char        *path,
+                 GHashTable        *query,
+                 gpointer           user_data)
+{
+    FakeRegistry *self = user_data;
+    g_autofree gchar *body = NULL;
+
+    self->pages++;
+    g_assert_cmpuint(self->pages, <, 10);
+
+    body = g_strdup_printf(
+        "{\"servers\":[{\"name\":\"com.example/s%u\","
+        "\"description\":\"One.\",\"version\":\"1\",\"remotes\":"
+        "[{\"type\":\"streamable-http\","
+        "\"url\":\"https://s%u.example.com/mcp\"}]}]%s}",
+        self->pages, self->pages,
+        self->endless ? ",\"metadata\":{\"nextCursor\":\"again\"}" : "");
+    soup_server_message_set_status(message, self->status, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+on_registry_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    FakeRegistry *self = user_data;
+
+    clawt_connector_registry_refresh_finish(result, NULL, &self->error);
+    self->done = TRUE;
+}
+
+/* Imports from @self over the cache at @cache. */
+static void
+import_from(FakeRegistry *self, const gchar *dir, const gchar *cache)
+{
+    g_autofree gchar *path = g_build_filename(dir, "registry.sock", NULL);
+    g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(path);
+    g_autoptr(SoupSession) session = NULL;
+    g_autoptr(GError) error = NULL;
+    guint watchdog;
+
+    soup_server_add_handler(server, NULL, registry_handler, self, NULL);
+    g_assert_true(soup_server_listen(server, address, 0, &error));
+    g_assert_no_error(error);
+    session = soup_session_new_with_options("remote-connectable", address,
+                                            NULL);
+    clawt_connector_registry_set_session(session);
+    watchdog = g_timeout_add_seconds(20, relay_watchdog, NULL);
+
+    clawt_connector_registry_refresh_async("http://registry.test", cache,
+                                           NULL, on_registry_done, self);
+    while (!self->done)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_source_remove(watchdog);
+    clawt_connector_registry_set_session(NULL);
+    soup_server_disconnect(server);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_unlink(path);
+}
+
+/*
+ * An import that fails says so and leaves the cache as it was: a failure
+ * status whose body happens to be a page is not a page, and a list whose
+ * next page is one already read is not followed for ever.
+ */
+static void
+test_a_registry_that_misbehaves_is_a_failure(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-registry-XXXXXX", NULL);
+    g_autofree gchar *cache = g_build_filename(dir, "registry.json", NULL);
+    FakeRegistry good = { 200, FALSE, 0, FALSE, NULL };
+    FakeRegistry failing = { 500, FALSE, 0, FALSE, NULL };
+    FakeRegistry endless = { 200, TRUE, 0, FALSE, NULL };
+    g_autoptr(GPtrArray) kept = NULL;
+
+    import_from(&good, dir, cache);
+    g_assert_no_error(good.error);
+
+    import_from(&failing, dir, cache);
+    g_assert_error(failing.error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+    g_assert_nonnull(strstr(failing.error->message, "500"));
+
+    import_from(&endless, dir, cache);
+    g_assert_error(endless.error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL);
+    g_assert_cmpuint(endless.pages, ==, 2);
+
+    kept = clawt_connector_registry_cache_load(cache, NULL);
+    g_assert_cmpuint(kept->len, ==, 1);
+
+    g_clear_error(&failing.error);
+    g_clear_error(&endless.error);
+    clawt_test_remove_tree(dir);
+}
+
 typedef struct {
     FakeMcpServer mcp;
     GString      *credentials;   /* each request's, one a line */
@@ -1951,6 +2247,12 @@ main(int argc, char *argv[])
                     test_a_wrapped_page_parses_the_same);
     g_test_add_func("/connector/registry-page-parses",
                     test_a_page_parses_into_catalog_entries);
+    g_test_add_func("/connector/http-bridge-opens-a-new-session",
+                    test_the_bridge_opens_a_new_session);
+    g_test_add_func("/connector/undialable-url-still-answers",
+                    test_an_undialable_url_still_answers);
+    g_test_add_func("/connector/registry-that-misbehaves-is-a-failure",
+                    test_a_registry_that_misbehaves_is_a_failure);
     g_test_add_func("/connector/registry-malformed-entry-warned",
                     test_a_malformed_entry_is_skipped_with_a_warning);
     g_test_add_func("/connector/registry-no-servers-list-fails",

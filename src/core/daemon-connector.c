@@ -1411,6 +1411,7 @@ clawt_daemon_handle_connector(
         g_autofree gchar *resource = NULL;
         g_autofree gchar *revoke_url = NULL;
         gboolean basic = FALSE;
+        ClawtIpcPending *pending;
         RefreshJob *job;
 
         binding = clawt_daemon_connector_binding(self, name, &connector,
@@ -1439,27 +1440,23 @@ clawt_daemon_handle_connector(
             return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_INVALID,
                                        "there is nowhere to renew it");
 
-        job = g_new0(RefreshJob, 1);
-        job->daemon = self;
-        job->name = g_strdup(name);
-        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+        pending = clawt_ipc_server_defer(self->ipc_server, request);
 
-        if (job->pending == NULL) {
-            clawt_daemon_refresh_job_free(job);
-
+        if (pending == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "this request cannot be answered "
                                        "later");
-        }
 
-        job->sent = g_steal_pointer(&token);
+        /* Out already, from the timer or another client: its answer is ours. */
+        job = clawt_daemon_connector_renewal(self, name, token);
 
-        if (job->sent->server == NULL)
-            job->sent->server = clawt_connector_server_id(binding);
+        if (job == NULL)
+            job = clawt_daemon_connector_renew(
+                self, name, g_steal_pointer(&token),
+                clawt_connector_server_id(binding), token_url, client_id,
+                secret, resource, basic);
 
-        clawt_oauth_refresh_async(
-            token_url, client_id, secret, job->sent->refresh_token, resource,
-            basic, NULL, clawt_daemon_on_connector_refreshed, job);
+        g_ptr_array_add(job->pending, pending);
 
         return NULL;
     }

@@ -697,6 +697,15 @@ typedef struct {
 
     /* Messages read off responses so far, so a broken body is noticed. */
     guint                      delivered;
+
+    /*
+     * The client's own `initialize`, to open a second session with when
+     * the server has forgotten the first.  @reopening is while the
+     * request that found it out is sent again: that is done once, not
+     * until a server that forgets every session stops.
+     */
+    gchar                     *initialize;
+    gboolean                   reopening;
 } HttpBridge;
 
 static void
@@ -906,28 +915,19 @@ refresh_credential(ClawtConnectorPlan *plan)
             plan->credential_info, token->access_token);
 }
 
-static void
-forward_one(HttpBridge *bridge, const gchar *line)
+/* @line as a POST to the connector's server; NULL when its URL is not one. */
+static SoupMessage *
+bridge_message(HttpBridge *bridge, const gchar *line)
 {
     g_autoptr(SoupMessage) message = NULL;
-    g_autoptr(GInputStream) response = NULL;
     g_autoptr(GBytes) request = NULL;
-    g_autoptr(GError) error = NULL;
-    g_autofree gchar *text = NULL;
-    g_autofree gchar *head = NULL;
     SoupMessageHeaders *headers;
-    const gchar *content_type;
-    const gchar *fresh_session;
-    gsize head_length = 0;
 
     message = clawt_http_message_new("POST", bridge->plan->url,
                                      CLAWT_HTTP_CARRIES_CREDENTIALS);
 
-    if (message == NULL) {
-        g_printerr("clawtilla: '%s' is not a URL that can be dialled\n",
-                   bridge->plan->url);
-        return;
-    }
+    if (message == NULL)
+        return NULL;
 
     request = g_bytes_new(line, strlen(line));
     soup_message_set_request_body_from_bytes(message, "application/json",
@@ -953,6 +953,135 @@ forward_one(HttpBridge *bridge, const gchar *line)
     if (bridge->session_id != NULL)
         soup_message_headers_replace(headers, "Mcp-Session-Id",
                                      bridge->session_id);
+
+    return g_steal_pointer(&message);
+}
+
+/* Sends @line and drops the answer, keeping the session id it came with. */
+static gboolean
+bridge_exchange(HttpBridge *bridge, const gchar *line)
+{
+    g_autoptr(SoupMessage) message = bridge_message(bridge, line);
+    g_autoptr(GInputStream) response = NULL;
+    g_autofree gchar *chunk = g_malloc(RELAY_BUFFER_BYTES);
+    const gchar *fresh;
+    gsize taken = 0;
+
+    if (message == NULL)
+        return FALSE;
+
+    response = soup_session_send(bridge->session, message, NULL, NULL);
+
+    if (response == NULL || soup_message_get_status(message) < 200 ||
+        soup_message_get_status(message) >= 300)
+        return FALSE;
+
+    /* To its end, so the server is done with it; no further than a limit. */
+    while (taken < CLAWT_MCP_RESULT_HOLD_MAX) {
+        gssize got = g_input_stream_read(response, chunk, RELAY_BUFFER_BYTES,
+                                         NULL, NULL);
+
+        if (got <= 0)
+            break;
+
+        taken += (gsize)got;
+    }
+
+    fresh = soup_message_headers_get_one(
+        soup_message_get_response_headers(message), "Mcp-Session-Id");
+
+    if (fresh != NULL) {
+        g_free(bridge->session_id);
+        bridge->session_id = g_strdup(fresh);
+    }
+
+    return TRUE;
+}
+
+/*
+ * Opens a new session after the server answered 404 to the old one, which
+ * is how it says the session is gone: it restarted, or let it expire.  The
+ * client did its handshake once and will not do it again, so without this
+ * every later call failed until the agent's CLI was started afresh.
+ *
+ * On failure the old id is kept: the next request finds the same 404 and
+ * tries again, by when the server may be back.
+ */
+static gboolean
+reopen_session(HttpBridge *bridge)
+{
+    g_autofree gchar *old = g_steal_pointer(&bridge->session_id);
+
+    if (!bridge_exchange(bridge, bridge->initialize)) {
+        g_free(bridge->session_id);
+        bridge->session_id = g_steal_pointer(&old);
+        return FALSE;
+    }
+
+    (void)bridge_exchange(bridge, "{\"jsonrpc\":\"2.0\","
+                                  "\"method\":\"notifications/initialized\"}");
+    g_printerr("clawtilla: the tool server of connector '%s' had forgotten "
+               "this session; a new one is open\n",
+               bridge->plan->name != NULL ? bridge->plan->name : "?");
+
+    return TRUE;
+}
+
+/* Keeps the client's handshake, and starts it without an old session. */
+static void
+note_initialize(HttpBridge *bridge, const gchar *line)
+{
+    g_autoptr(JsonNode) node = NULL;
+
+    if (strstr(line, "\"initialize\"") == NULL)
+        return;
+
+    node = json_from_string(line, NULL);
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node) ||
+        g_strcmp0(json_object_get_string_member_with_default(
+                      json_node_get_object(node), "method", NULL),
+                  "initialize") != 0)
+        return;
+
+    g_free(bridge->initialize);
+    bridge->initialize = g_strdup(line);
+    g_clear_pointer(&bridge->session_id, g_free);
+}
+
+static void
+forward_one(HttpBridge *bridge, const gchar *line)
+{
+    g_autoptr(SoupMessage) message = NULL;
+    g_autoptr(GInputStream) response = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *head = NULL;
+    const gchar *content_type;
+    const gchar *fresh_session;
+    gsize head_length = 0;
+
+    note_initialize(bridge, line);
+    message = bridge_message(bridge, line);
+
+    if (message == NULL) {
+        g_autofree gchar *said = g_strdup_printf(
+            "The connector '%s' has a url that cannot be dialled: '%s'. It "
+            "must be a whole one, https:// included; the person corrects it "
+            "on the connector.",
+            bridge->plan->name != NULL ? bridge->plan->name : "?",
+            bridge->plan->url);
+        g_autofree gchar *reply =
+            clawt_connector_relay_failure_reply(line, said);
+
+        /* Answered, or the client waits on its initialize for ever. */
+        if (reply != NULL)
+            write_line(bridge->out, reply);
+
+        g_printerr("clawtilla: '%s' is not a URL that can be dialled\n",
+                   bridge->plan->url);
+        return;
+    }
 
     /*
      * The body as a stream, so it is bounded while it is read; the
@@ -1000,6 +1129,35 @@ forward_one(HttpBridge *bridge, const gchar *line)
 
         g_printerr("clawtilla: the request to the tool server failed: %s\n",
                    error->message);
+        return;
+    }
+
+    /*
+     * A 404 to a request that carried a session id: the session is gone.
+     * A new one is opened and the request sent in it, once.
+     */
+    if (soup_message_get_status(message) == SOUP_STATUS_NOT_FOUND &&
+        bridge->session_id != NULL && bridge->initialize != NULL &&
+        !bridge->reopening) {
+        /* Its connection goes back first: a session has only two per host. */
+        g_clear_object(&response);
+        bridge->reopening = TRUE;
+
+        if (reopen_session(bridge)) {
+            forward_one(bridge, line);
+        } else {
+            g_autofree gchar *said = g_strdup_printf(
+                "The connector '%s' tool server has forgotten this session "
+                "(HTTP 404) and did not open a new one, so nothing ran.",
+                bridge->plan->name != NULL ? bridge->plan->name : "?");
+            g_autofree gchar *reply =
+                clawt_connector_relay_failure_reply(line, said);
+
+            if (reply != NULL)
+                write_line(bridge->out, reply);
+        }
+
+        bridge->reopening = FALSE;
         return;
     }
 
@@ -1209,6 +1367,7 @@ run_http_on(ClawtConnectorPlan        *plan,
     }
 
     g_free(bridge.session_id);
+    g_free(bridge.initialize);
 
     return EXIT_SUCCESS;
 }
