@@ -1292,6 +1292,7 @@ test_a_forms_blanks_are_not_values(void)
 {
     Fixture fixture = { 0 };
     g_autoptr(JsonNode) saved = NULL;
+    g_autoptr(JsonNode) pushed = NULL;
     g_autoptr(JsonNode) quiet = NULL;
     g_autoptr(JsonNode) dated = NULL;
     g_autoptr(JsonNode) sent = NULL;
@@ -1313,8 +1314,16 @@ test_a_forms_blanks_are_not_values(void)
         "    kind: conditional\n    every: 10m\n"
         "    expires: \"2099-12-01\"\n    cooldown: 1h\n"
         "    when: { kind: file, path: x, exists: true }\n"
-        "    instructions: Look.\n");
+        "    instructions: Look.\n"
+        "triggers:\n"
+        "  - id: push\n    agent: chief\n    branch: main\n"
+        "    max_pending: 9\n    instructions: Look.\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    pushed = request(&fixture, "trigger.update",
+                     "{\"id\":\"push\",\"branch\":\"\","
+                     "\"max_pending\":null}");
+    g_assert_false(clawt_ipc_frame_is_error(pushed));
 
     saved = request(&fixture, "integration.update",
                     "{\"name\":\"tools\",\"command\":\"npx\",\"url\":\"\"}");
@@ -1333,6 +1342,8 @@ test_a_forms_blanks_are_not_values(void)
     g_assert_null(strstr(yaml, "url:"));
     g_assert_null(strstr(yaml, "expires:"));
     g_assert_null(strstr(yaml, "cooldown:"));
+    g_assert_null(strstr(yaml, "branch:"));
+    g_assert_null(strstr(yaml, "max_pending:"));
     g_assert_nonnull(strstr(yaml, "events:"));
 
     sent = request(&fixture, "msg.send",

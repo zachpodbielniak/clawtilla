@@ -97,7 +97,7 @@ See [integrations.md](integrations.md), [connectors.md](connectors.md).
 | `clawtilla routine calendar [--from D] [--to D] [--agent A] [--team T] [--disabled] [--expand] [--ics [-o FILE]]` | every routine's runs in a window (default today + 6 days), past ones with ok/failed/skipped/running, folded per day unless `--expand`; `--ics` writes RFC 5545 |
 | `clawtilla trigger list` | webhooks that can start a run |
 | `clawtilla trigger add <id> <agent> [key=value...]` | prints the secret and address ONCE; starts disabled and unverified. Providers: generic, forgejo, gitea, github, gitlab, venture; mode run or post |
-| `clawtilla trigger set <id> [key=value...]` | e.g. `enabled=true`, `match=path=value` (repeat, at most 10), `mode=post room=ops`, `max_pending=2` |
+| `clawtilla trigger set <id> [key=value...]` | e.g. `enabled=true`, `match=path=value` (repeat, at most 10), `mode=post room=ops`, `max_pending=2`; `key=` with nothing after it unsets that key |
 | `clawtilla trigger rm <id>` / `rotate <id>` | remove, with its address and minted secret; new secret and address, switched off until its next delivery is captured and it is enabled again |
 | `clawtilla trigger test <id> [--run]` / `replay <id> [receipt] [--run]` | show the prompt or run it; replay a stored delivery |
 | `clawtilla trigger capture <id>` / `check <id> [path=value...]` / `deliveries [id]` | first delivery as it arrived; try a filter; what came of each |

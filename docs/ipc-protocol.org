@@ -2736,6 +2736,8 @@ before anything is written, more than ten pairs, a pair
 =clawt_trigger_match_check()= rejects, a ~max_pending~ outside 1 to 50,
 a ~mode~ the enum does not have, and ~mode: post~ with no ~room~ (taking
 whichever of the two the payload does not carry from the saved trigger).
+Any other key sent empty or as null is a key that is not set, so
+~max_pending~ goes back to its default.
 
 ~trigger.match_test~ takes an ~id~, an optional ~match~ (in any of the
 spellings above; the saved filter when absent) and an optional
