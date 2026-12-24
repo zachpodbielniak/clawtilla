@@ -180,7 +180,7 @@ clawtilla history restore <id>                              # goes through the e
 
 ## Fleet packs (`fleet`, since 0.42.0)
 
-- `clawtilla fleet export <dir>` (dir absent or empty): `FLEET.yaml` (agents, teams, routines, triggers, projects), `agents/<id>/*.org`, library skills. Never exported: secret values/refs (schema SECRET type or credential-shaped names), workspaces, the `daemon` section, credential files, ephemeral helpers. Each omission listed in `to_fill`.
+- `clawtilla fleet export <dir>` (dir absent or empty): `FLEET.yaml` (agents, teams, routines, triggers, projects), `agents/<id>/*.org`, library skills. Never exported: secret values/refs (schema SECRET type or credential-shaped names in any case, `env:` included), workspaces, the `daemon` section, credential files, ephemeral helpers. Each omission listed in `to_fill`.
 - `clawtilla fleet import <dir> --preview` shows each item, `exists`/`new`, dangerous settings it turns on, and `to_fill`.
 - `clawtilla fleet import <dir> [--skip KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]`. Existing items skipped unless told. Any item turning on a `CLAWT_SCHEMA_FLAG_DANGEROUS` setting (e.g. `tools.manage_fleet`, `tools.ephemeral`, a `host` computer) refuses the WHOLE import without `--allow-dangerous`.
 - Agents arrive held (`runtime.autostart: false`), skills disabled, persona files never overwritten; import is a history version (author `import`).

@@ -106,6 +106,22 @@ strip_item(YamlMapping *mapping,
 		if (node != NULL && yaml_node_get_node_type(node) ==
 		                    YAML_NODE_MAPPING)
 			strip_item(yaml_node_get_mapping(node), child, label, to_fill);
+
+		/* A list of mappings holds keys too. */
+		if (node != NULL && yaml_node_get_node_type(node) ==
+		                    YAML_NODE_SEQUENCE) {
+			YamlSequence *list = yaml_node_get_sequence(node);
+			guint i;
+
+			for (i = 0; i < yaml_sequence_get_length(list); i++) {
+				YamlNode *element = yaml_sequence_get_element(list, i);
+
+				if (element != NULL && yaml_node_get_node_type(element) ==
+				                       YAML_NODE_MAPPING)
+					strip_item(yaml_node_get_mapping(element), child,
+					           label, to_fill);
+			}
+		}
 	}
 }
 

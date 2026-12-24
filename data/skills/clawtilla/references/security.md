@@ -144,7 +144,7 @@ clawtilla fleet import ~/fleet-pack --preview
 clawtilla fleet import ~/fleet-pack [--skip KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]
 ```
 
-- Export strips every SECRET-typed key and credential-shaped name, plus machine paths, listing each under `to_fill`. Fill those by reference afterwards; never by pasting values into the pack.
+- Export strips every SECRET-typed key and credential-shaped name (any case: `GITHUB_TOKEN`, `DB_PASS`), plus machine paths, listing each under `to_fill`. Fill those by reference afterwards; never by pasting values into the pack.
 - Import never widens on its own: any item turning on a DANGEROUS-flagged key refuses the whole import unless `--allow-dangerous`; agents arrive held; skills arrive disabled and markdown-only; persona files never overwrite existing ones. Read a pack's personas and skills as instructions you are about to give.
 - DANGEROUS keys in this build: `daemon.allow_unconfined_host`, `agents.computer.host` (section), `computer.host.confirm_host_control`, `computer.host.allow_sudo`, `agents.computer.desktop` (section), `computer.desktop.allow_spawn`, `computer.desktop.allow_recording`, `browser.allow_scripts`, `tools.manage_fleet`, `tools.ephemeral`. Generated config carries an extra warning on each.
 

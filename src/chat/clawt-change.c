@@ -192,10 +192,24 @@ clawt_change_key_is_credential(
 	const gchar *key
 ){
 	const ClawtSchemaEntry *entry;
+	/* Alone, or as the last words of a longer name: DB_PASSWORD. */
 	static const gchar *const names[] = {
-		"token", "secret", "password", "api_key", "token_file",
-		"secret_file", "password_file", NULL
+		"token", "secret", "password", "passwd", "passphrase",
+		"api_key", "apikey", NULL
 	};
+	static const gchar *const files[] = {
+		"token_file", "secret_file", "password_file", NULL
+	};
+	/*
+	 * Too short or too common to mean it alone (`key`, `pass`), and only
+	 * for a key the schema does not know: `ssh_key` there is a path, and
+	 * the schema has said what it is.
+	 */
+	static const gchar *const suffixes[] = {
+		"_key", "_pass", "_pwd", "_pw", "_pat", "_credential",
+		"_credentials", NULL
+	};
+	g_autofree gchar *folded = NULL;
 	guint i;
 
 	g_return_val_if_fail(path != NULL, FALSE);
@@ -205,14 +219,34 @@ clawt_change_key_is_credential(
 	if (entry != NULL && entry->type == CLAWT_SCHEMA_SECRET)
 		return TRUE;
 
-	for (i = 0; names[i] != NULL; i++) {
-		if (g_strcmp0(key, names[i]) == 0)
+	/*
+	 * Whatever case it is written in, and `-` for `_`: an environment
+	 * variable is upper case by habit, so comparing with the schema's
+	 * own lower-case spelling matched none of them.
+	 */
+	folded = g_ascii_strdown(key, -1);
+	g_strdelimit(folded, "-", '_');
+
+	for (i = 0; files[i] != NULL; i++) {
+		if (g_strcmp0(folded, files[i]) == 0)
 			return TRUE;
 	}
 
-	return g_str_has_suffix(key, "_token") ||
-	       g_str_has_suffix(key, "_secret") ||
-	       g_str_has_suffix(key, "_password");
+	for (i = 0; names[i] != NULL; i++) {
+		gsize length = strlen(folded);
+		gsize name = strlen(names[i]);
+
+		if (g_str_has_suffix(folded, names[i]) &&
+		    (length == name || folded[length - name - 1] == '_'))
+			return TRUE;
+	}
+
+	for (i = 0; entry == NULL && suffixes[i] != NULL; i++) {
+		if (g_str_has_suffix(folded, suffixes[i]))
+			return TRUE;
+	}
+
+	return FALSE;
 }
 
 /*
