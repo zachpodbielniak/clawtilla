@@ -439,6 +439,53 @@ test_update_writes_every_secret(
 }
 
 /*
+ * A refused update changes nothing, in memory either: the half of it
+ * that came before the refusal used to be saved by the next update.
+ */
+static void
+test_a_refused_update_leaves_nothing(
+	void
+){
+	static const gchar *const bad[] = {
+		"{\"name\":\"inbox\",\"wake\":\"never\","
+		"\"secret_key\":\"token\",\"secret_backend\":\"env\","
+		"\"secret_locator\":\"T1\","
+		"\"secrets\":[{\"key\":\"nope\",\"locator\":\"T2\"}]}",
+		"{\"name\":\"inbox\",\"wake\":\"never\",\"secrets\":7}",
+	};
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) later = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	guint i;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: inbox\n"
+	             "    type: agentmail\n"
+	             "    scope: none\n");
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+		g_autoptr(JsonNode) refused = ask(&fixture, "integration.update",
+		                                  bad[i]);
+
+		g_assert_false(reply_ok(refused));
+	}
+
+	later = ask(&fixture, "integration.update",
+	            "{\"name\":\"inbox\",\"max_wakes_per_hour\":3}");
+	g_assert_true(reply_ok(later));
+
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "max_wakes_per_hour: 3"));
+	g_assert_null(strstr(text, "never"));
+	g_assert_null(strstr(text, "T1"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * null for a number takes the key out, which is how a client says its box
  * was left empty; 0 stays a number somebody can mean (VENTURE #1001).
  */
@@ -1241,6 +1288,8 @@ main(
 	                test_update_null_number_is_unset);
 	g_test_add_func("/matrix-default/update/every-secret",
 	                test_update_writes_every_secret);
+	g_test_add_func("/matrix-default/update/refused-leaves-nothing",
+	                test_a_refused_update_leaves_nothing);
 	g_test_add_func("/matrix-default/set/embedded-refused",
 	                test_set_embedded_refused_on_matrix_glib);
 	g_test_add_func("/matrix-default/create/embedded-refused",

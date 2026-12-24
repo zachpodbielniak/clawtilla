@@ -49,6 +49,24 @@ apply_initial_values(ClawtIntegrationConfig *instance, const gchar *type_id,
 }
 
 /*
+ * Takes a refused integration.update back out of memory.
+ *
+ * The edit is already in the instance, part of it or all of it, and an
+ * instance has no undo; the config as last saved is what the request
+ * found, so that is what memory goes back to.  Left in place, the refused
+ * change would be saved by whatever saved next.
+ */
+static void
+undo_refused_update(ClawtDaemon *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_daemon_reload_from_saved(self, &error))
+        g_warning("integration.update: undoing a refused change: %s",
+                  error->message);
+}
+
+/*
  * The ids of the embedded agents whose Matrix channel @instance makes
  * libreclaw's matrix-glib one.
  *
@@ -393,25 +411,17 @@ clawt_daemon_handle_integration(
 
         broken_before = matrix_glib_embedded_agents(self->config, instance);
 
-        if (!clawt_daemon_apply_integration_fields(instance, payload, &error))
+        if (!clawt_daemon_apply_integration_fields(instance, payload,
+                                                   &error)) {
+            undo_refused_update(self);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
 
         broken_after = matrix_glib_embedded_agents(self->config, instance);
 
         if (!check_matrix_glib_embedded(broken_before, broken_after,
                                         &error)) {
-            g_autoptr(GError) reload_error = NULL;
-
-            /*
-             * The edit is already in the instance, and an instance has no
-             * undo; the config as last saved is what this request found,
-             * so that is what memory goes back to.  Left in place, the
-             * refused change would be saved by whatever saved next.
-             */
-            if (!clawt_daemon_reload_from_saved(self, &reload_error))
-                g_warning("integration.update: undoing a refused change: %s",
-                          reload_error->message);
-
+            undo_refused_update(self);
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 

@@ -15811,7 +15811,13 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         JsonArray *more = JSON_NODE_HOLDS_ARRAY(node)
             ? json_node_get_array(node) : NULL;
 
-        for (i = 0; more != NULL && i < json_array_get_length(more); i++) {
+        if (more == NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "secrets is a list of key, backend and locator");
+            return FALSE;
+        }
+
+        for (i = 0; i < json_array_get_length(more); i++) {
             JsonNode *element = json_array_get_element(more, (guint)i);
             JsonObject *one = JSON_NODE_HOLDS_OBJECT(element)
                 ? json_node_get_object(element) : NULL;
