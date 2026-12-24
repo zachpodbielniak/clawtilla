@@ -389,6 +389,43 @@ test_help_names_the_conditional_flags(void)
 	g_assert_nonnull(strstr(help, "routine history"));
 }
 
+/* A word that is neither yes nor no, or no number, is refused by name. */
+static void
+test_values_are_read_or_refused(void)
+{
+	gchar *good[] = {
+		"clawtilla", "routine", "set", "daily",
+		"enabled=on", "once=True", "jitter_seconds=30", NULL
+	};
+	gchar *flag[] = {
+		"clawtilla", "routine", "set", "daily", "enabled=ye", NULL
+	};
+	gchar *number[] = {
+		"clawtilla", "routine", "set", "daily", "jitter_seconds=abc", NULL
+	};
+	const gchar *method = NULL;
+	g_autoptr(JsonNode) node = payload_of(G_N_ELEMENTS(good) - 1, good,
+	                                      &method);
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *payload = json_node_get_object(node);
+
+	g_assert_true(json_object_get_boolean_member(payload, "enabled"));
+	g_assert_true(json_object_get_boolean_member(payload, "once"));
+	g_assert_cmpint(json_object_get_int_member(payload, "jitter_seconds"),
+	                ==, 30);
+
+	g_assert_cmpint(clawt_cli_routine_change_payload(
+		G_N_ELEMENTS(flag) - 1, flag, &refused, &method, &error), ==, -1);
+	g_assert_nonnull(strstr(error->message, "enabled is true or false"));
+	g_clear_error(&error);
+
+	g_assert_cmpint(clawt_cli_routine_change_payload(
+		G_N_ELEMENTS(number) - 1, number, &refused, &method, &error), ==, -1);
+	g_assert_nonnull(strstr(error->message,
+	                        "jitter_seconds is a whole number"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -410,6 +447,9 @@ main(int argc, char **argv)
 	                test_history_limit_and_the_fixture_text);
 	g_test_add_func("/cli/routine/help",
 	                test_help_names_the_conditional_flags);
+
+	g_test_add_func("/cli/routine/values",
+	                test_values_are_read_or_refused);
 
 	return g_test_run();
 }

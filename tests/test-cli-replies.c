@@ -11,7 +11,8 @@
  * agent, `send` called a message that went into the running turn
  * "queued", and `attachment get` wrote a file named by whoever sent it
  * over whatever had that name in the current directory -- `.bashrc`
- * included.  Each runs the real `clawtilla` against a fake daemon on a
+ * included.  Since then also what a verb sends, and that one it cannot
+ * carry out sends nothing (VENTURE #1001, #1002).  Each runs the real `clawtilla` against a fake daemon on a
  * unix socket that answers the hello and then the one request with a
  * canned payload, so no daemon, agent or network is needed.
  */
@@ -32,6 +33,7 @@ typedef struct {
     gchar    *payload;     /* JSON object the request is answered with */
     gchar    *asked;       /* the request's kind, once it arrived */
     gchar    *sent;        /* and its payload, as JSON */
+    GString  *log;         /* every request: "KIND PAYLOAD\n" */
     GSocket  *listener;
     GThread  *thread;
     GMutex    lock;
@@ -93,11 +95,12 @@ fake_thread(gpointer data)
     out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
 
     /* The hello, then the request; anything after gets an empty yes. */
-    for (n = 0; n < 4; n++) {
+    for (n = 0; n < 16; n++) {
         g_autofree gchar *line = g_data_input_stream_read_line(in, NULL, NULL,
                                                                NULL);
         g_autoptr(JsonNode) frame = NULL;
         g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *payload = NULL;
         const gchar *kind;
 
         if (line == NULL)
@@ -111,12 +114,18 @@ fake_thread(gpointer data)
             reply = clawt_ipc_response_new(frame,
                                            clawt_ipc_payload_new(NULL, NULL));
         } else {
+            if (json_object_has_member(json_node_get_object(frame),
+                                       "payload"))
+                payload = json_to_string(json_object_get_member(
+                    json_node_get_object(frame), "payload"), FALSE);
+
             g_mutex_lock(&fake->lock);
             if (fake->asked == NULL) {
                 fake->asked = g_strdup(kind);
-                fake->sent = json_to_string(json_object_get_member(
-                    json_node_get_object(frame), "payload"), FALSE);
+                fake->sent = g_strdup(payload);
             }
+            g_string_append_printf(fake->log, "%s %s\n", kind,
+                                   payload != NULL ? payload : "");
             g_mutex_unlock(&fake->lock);
             reply = clawt_ipc_response_new(frame,
                                            json_from_string(fake->payload,
@@ -125,6 +134,7 @@ fake_thread(gpointer data)
         fake_send(out, reply);
     }
 
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
     return NULL;
 }
 
@@ -139,6 +149,7 @@ fake_start(const gchar *payload)
     g_assert_no_error(error);
     fake->path = g_build_filename(fake->dir, "daemon.sock", NULL);
     fake->payload = g_strdup(payload);
+    fake->log = g_string_new(NULL);
     g_mutex_init(&fake->lock);
 
     fake->listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
@@ -169,6 +180,7 @@ fake_stop(FakeDaemon *fake)
     g_free(fake->asked);
     g_free(fake->sent);
     g_free(fake->payload);
+    g_string_free(fake->log, TRUE);
     g_free(fake->path);
     g_free(fake->dir);
     g_free(fake);
@@ -461,6 +473,104 @@ test_task_list_refuses_what_it_cannot_send(void)
     }
 }
 
+/* Two secrets in one command are two references, not the last one. */
+static void
+test_integration_set_sends_every_secret(void)
+{
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "access_token=env:TOK",
+                            "password=file:/p:q", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"access_token\":{\"backend\":\"env\","
+                            "\"locator\":\"TOK\"}"));
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"password\":{\"backend\":\"file\","
+                            "\"locator\":\"/p:q\"}"));
+    fake_stop(fake);
+}
+
+/*
+ * `connector add` sends each option as the schema has it, and refuses
+ * what it cannot send rather than saying the connector was added.
+ */
+static void
+test_connector_add_drops_nothing(void)
+{
+    static const gchar *const refused[][3] = {
+        { "--bogus", "x", "'bogus'" },
+        { "--trailing", NULL, "--trailing needs a value" },
+        { "stray", NULL, "'stray'" },
+        { "--env", "FOO=1", "env is a mapping" },
+        { "--name", "other", "'name'" }
+    };
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+    gsize i;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "connector", "add", "my",
+                            "--provider", "custom", "--command", "/bin/true",
+                            "--args", "-a,b", "--client-secret", "env:S",
+                            NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"args\":[\"-a\",\"b\"]"));
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"client_secret\":{\"backend\":\"env\""));
+    fake_stop(fake);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        g_autofree gchar *said = NULL;
+
+        fake = fake_start("{}");
+        g_assert_cmpint(run_cli(fake, fake->dir, &said, "connector", "add",
+                                "my", "--provider", "custom", refused[i][0],
+                                refused[i][1], NULL), ==, 1);
+        g_assert_nonnull(strstr(said, refused[i][2]));
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
+/* A setting that is neither yes nor no is refused, not saved as no. */
+static void
+test_settings_are_read_or_refused(void)
+{
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "enabled=on", "encryption=False",
+                            "imap_port=993", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"enabled\":true"));
+    g_assert_nonnull(strstr(fake->sent, "\"encryption\":false"));
+    g_assert_nonnull(strstr(fake->sent, "\"imap_port\":993"));
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "trigger", "set", "hook",
+                            "enabled=On", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"enabled\":true"));
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "trigger", "set", "hook",
+                            "enabled=ture", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "enabled is true or false, not 'ture'"));
+    g_assert_null(fake->asked);
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "imap_port=abc", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "imap_port is a whole number, not 'abc'"));
+    g_assert_null(fake->asked);
+    fake_stop(fake);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -480,6 +590,13 @@ main(gint argc, gchar *argv[])
                     test_task_list_says_how_to_go_on);
     g_test_add_func("/cli-replies/task-list-refusals",
                     test_task_list_refuses_what_it_cannot_send);
+
+    g_test_add_func("/cli-replies/integration-set-every-secret",
+                    test_integration_set_sends_every_secret);
+    g_test_add_func("/cli-replies/connector-add-drops-nothing",
+                    test_connector_add_drops_nothing);
+    g_test_add_func("/cli-replies/settings-read-or-refused",
+                    test_settings_are_read_or_refused);
 
     return g_test_run();
 }

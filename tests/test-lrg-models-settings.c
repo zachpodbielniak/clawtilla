@@ -589,11 +589,15 @@ test_integration_payload_walks_table(void)
             }
 
             if (field->kind == CLAWT_FIELD_SECRET) {
-                g_assert_cmpstr(clawt_ipc_payload_string(object,
-                                                         "secret_backend"),
+                JsonObject *reference;
+
+                g_assert_true(json_object_has_member(object, field->key));
+                reference = json_object_get_object_member(object, field->key);
+                g_assert_cmpstr(clawt_ipc_payload_string(reference,
+                                                         "backend"),
                                 ==, "env");
-                g_assert_cmpstr(clawt_ipc_payload_string(object,
-                                                         "secret_locator"),
+                g_assert_cmpstr(clawt_ipc_payload_string(reference,
+                                                         "locator"),
                                 ==, "SECRET_NAME");
                 continue;
             }

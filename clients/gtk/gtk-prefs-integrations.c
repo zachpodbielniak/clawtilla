@@ -369,12 +369,14 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                     return;
                 }
 
-                json_builder_set_member_name(builder, "secret_key");
-                json_builder_add_string_value(builder, field->key);
-                json_builder_set_member_name(builder, "secret_backend");
+                /* Under its own key, so a form with two sends both. */
+                json_builder_set_member_name(builder, field->key);
+                json_builder_begin_object(builder);
+                json_builder_set_member_name(builder, "backend");
                 json_builder_add_string_value(builder, parts[0]);
-                json_builder_set_member_name(builder, "secret_locator");
+                json_builder_set_member_name(builder, "locator");
                 json_builder_add_string_value(builder, parts[1]);
+                json_builder_end_object(builder);
                 break;
             }
 

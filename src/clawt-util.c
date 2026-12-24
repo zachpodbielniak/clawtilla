@@ -95,6 +95,33 @@ clawt_expand_path(const gchar *path)
 }
 
 gboolean
+clawt_boolean_from_text(const gchar *text, gboolean *out)
+{
+    static const struct {
+        const gchar *word;
+        gboolean     value;
+    } words[] = {
+        { "true", TRUE },   { "yes", TRUE }, { "on", TRUE },   { "1", TRUE },
+        { "false", FALSE }, { "no", FALSE }, { "off", FALSE }, { "0", FALSE }
+    };
+    gsize i;
+
+    if (text == NULL)
+        return FALSE;
+
+    for (i = 0; i < G_N_ELEMENTS(words); i++) {
+        if (g_ascii_strcasecmp(text, words[i].word) != 0)
+            continue;
+
+        if (out != NULL)
+            *out = words[i].value;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
 clawt_ensure_dir(const gchar *path, gint mode, GError **error)
 {
     g_autofree gchar *expanded = NULL;

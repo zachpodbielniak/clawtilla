@@ -254,6 +254,38 @@ apply_member(JsonObject *payload, const gchar *key, JsonNode *node,
 	return TRUE;
 }
 
+JsonNode *
+clawt_cli_scalar_node(ClawtSchemaType type, const gchar *key,
+                      const gchar *text, GError **error)
+{
+	JsonNode *node;
+	gboolean flag = FALSE;
+	gint64 number = 0;
+
+	if (type == CLAWT_SCHEMA_BOOLEAN) {
+		if (!clawt_boolean_from_text(text, &flag)) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is true or false, not '%s'", key, text);
+			return NULL;
+		}
+
+		node = json_node_new(JSON_NODE_VALUE);
+		json_node_set_boolean(node, flag);
+		return node;
+	}
+
+	if (!g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64,
+	                              &number, NULL)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is a whole number, not '%s'", key, text);
+		return NULL;
+	}
+
+	node = json_node_new(JSON_NODE_VALUE);
+	json_node_set_int(node, number);
+	return node;
+}
+
 static gboolean
 apply_text_member(JsonObject *payload, const gchar *key, const gchar *value,
                   GError **error)
@@ -272,17 +304,16 @@ apply_text_member(JsonObject *payload, const gchar *key, const gchar *value,
 
 	switch (entry->type) {
 	case CLAWT_SCHEMA_BOOLEAN:
-		json_object_set_boolean_member(
-			payload, key,
-			g_strcmp0(value, "true") == 0 ||
-			g_strcmp0(value, "yes") == 0 ||
-			g_strcmp0(value, "1") == 0);
-		break;
+	case CLAWT_SCHEMA_INT: {
+		JsonNode *node = clawt_cli_scalar_node(entry->type, key, value,
+		                                       error);
 
-	case CLAWT_SCHEMA_INT:
-		json_object_set_int_member(payload, key,
-		                           g_ascii_strtoll(value, NULL, 10));
+		if (node == NULL)
+			return FALSE;
+
+		json_object_set_member(payload, key, node);
 		break;
+	}
 
 	case CLAWT_SCHEMA_MAPPING:
 		return set_when_text(payload, value, error);

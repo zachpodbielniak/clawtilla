@@ -2411,9 +2411,12 @@ has one is refused (~CLAWT_ERROR_INVALID_ARGUMENT~) without an ~account~,
 and with one another account on that provider already folds to
 (~CLAWT_ERROR_ALREADY_EXISTS~); nothing is written either way.
 
-A secret is written by naming its *reference*: ~secret_key~,
-~secret_backend~ (~file~, ~env~ or ~command~) and ~secret_locator~.  A
-reply carries the reference back, never the value.
+A secret is written by naming its *reference*, under its own key:
+~"password": {"backend": "file", "locator": "/path"}~, where ~backend~ is
+~file~ (the default), ~env~ or ~command~.  A request may name several
+(0.102.0).  ~secret_key~, ~secret_backend~ and ~secret_locator~ still name
+one.  Plain text under a secret's key is not written.  A reply carries the
+reference back, never the value.
 
 ~integration.matrix_login~ takes ~integration~, ~homeserver~, ~user~ and
 ~password~, and optionally ~agent~ to write the result under

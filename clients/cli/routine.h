@@ -27,6 +27,25 @@ G_BEGIN_DECLS
 #define CLAWT_CLI_ROUTINE_LICENSE (2)
 
 /**
+ * clawt_cli_scalar_node:
+ * @type: %CLAWT_SCHEMA_BOOLEAN or %CLAWT_SCHEMA_INT
+ * @key: the setting, for the message
+ * @text: what was typed after the `=`
+ * @error: (out) (optional): why it was refused
+ *
+ * One value of a `key=value` argument, for the routine, trigger and
+ * integration verbs alike.  Refused when it is not one: each verb read
+ * `enabled=on` as false and `jitter_seconds=abc` as 0, and saved that
+ * (VENTURE #1002).
+ *
+ * Returns: (transfer full) (nullable): the value, or %NULL with @error set
+ */
+JsonNode *clawt_cli_scalar_node(ClawtSchemaType   type,
+                                const gchar      *key,
+                                const gchar      *text,
+                                GError          **error);
+
+/**
  * clawt_cli_routine_change_help:
  *
  * The --help text for `routine add` and `routine set`, including the

@@ -785,9 +785,12 @@ add_field(JsonBuilder *builder, const ClawtIntegrationField *field,
                                  "file:PATH or command:... -- not the "
                                  "value itself.");
 
-        add_string(builder, "secret_key", field->key);
-        add_string(builder, "secret_backend", parts[0]);
-        add_string(builder, "secret_locator", parts[1]);
+        /* under its own key, so a form with two sends both */
+        json_builder_set_member_name(builder, field->key);
+        json_builder_begin_object(builder);
+        add_string(builder, "backend", parts[0]);
+        add_string(builder, "locator", parts[1]);
+        json_builder_end_object(builder);
         return TRUE;
     }
 

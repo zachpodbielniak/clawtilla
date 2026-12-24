@@ -15623,6 +15623,35 @@ clawt_daemon_add_binding_object(JsonBuilder *builder,
 }
 
 /*
+ * Writes one secret's reference: which backend, and what to look up in it.
+ * The value is read when it is needed and is never here.
+ */
+static gboolean
+apply_secret_reference(ClawtIntegrationConfig  *instance,
+                       const gchar             *agent_id,
+                       const gchar             *key,
+                       const gchar             *backend_nick,
+                       const gchar             *locator,
+                       GError                 **error)
+{
+    gint backend = CLAWT_SECRET_BACKEND_FILE;
+
+    if (backend_nick != NULL &&
+        !clawt_enum_from_nick(CLAWT_TYPE_SECRET_BACKEND, backend_nick,
+                              &backend)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a secret backend: use file, env or "
+                    "command", backend_nick);
+        return FALSE;
+    }
+
+    clawt_integration_config_set_secret(instance, agent_id, key,
+                                        (ClawtSecretBackend)backend,
+                                        locator);
+    return TRUE;
+}
+
+/*
  * Applies whatever the client sent, ignoring what it did not.
  *
  * Absent and empty are deliberately different: a member that is not
@@ -15649,14 +15678,37 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
             continue;
 
         switch (entries[i].type) {
-        case CLAWT_SCHEMA_SECRET:
+        case CLAWT_SCHEMA_SECRET: {
+            JsonNode *node = json_object_get_member(payload, leaf);
+            JsonObject *reference;
+
             /*
              * Never from a plain member.  A secret is written by naming
-             * its reference -- secret_key, secret_backend, secret_locator
-             * -- so there is no path here that could put a value in the
-             * file even if a client sent one.
+             * its reference -- an object of `backend` and `locator` here,
+             * so a request can name several, or the one that secret_key,
+             * secret_backend and secret_locator name below -- so there is
+             * no path here that could put a value in the file even if a
+             * client sent one.
              */
+            if (!JSON_NODE_HOLDS_OBJECT(node))
+                break;
+
+            reference = json_node_get_object(node);
+
+            if (clawt_ipc_payload_string(reference, "locator") == NULL) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "%s names no locator: a secret's reference is a "
+                            "backend and what to look up in it", leaf);
+                return FALSE;
+            }
+
+            if (!apply_secret_reference(
+                    instance, agent_id, leaf,
+                    clawt_ipc_payload_string(reference, "backend"),
+                    clawt_ipc_payload_string(reference, "locator"), error))
+                return FALSE;
             break;
+        }
 
         case CLAWT_SCHEMA_INT: {
             JsonNode *node = json_object_get_member(payload, leaf);
@@ -15759,7 +15811,6 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         const gchar *locator =
             clawt_ipc_payload_string(payload, "secret_locator");
         const ClawtSchemaEntry *entry = NULL;
-        gint backend = CLAWT_SECRET_BACKEND_FILE;
 
         if (key != NULL) {
             g_autofree gchar *full = g_strdup_printf("integrations.%s", key);
@@ -15774,18 +15825,9 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
             return FALSE;
         }
 
-        if (backend_nick != NULL &&
-            !clawt_enum_from_nick(CLAWT_TYPE_SECRET_BACKEND, backend_nick,
-                                  &backend)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "'%s' is not a secret backend: use file, env or "
-                        "command", backend_nick);
+        if (!apply_secret_reference(instance, agent_id, key, backend_nick,
+                                    locator, error))
             return FALSE;
-        }
-
-        clawt_integration_config_set_secret(instance, agent_id, key,
-                                            (ClawtSecretBackend)backend,
-                                            locator);
     }
 
     return TRUE;

@@ -215,6 +215,52 @@ test_add_writes_matrix_glib(
 	daemon_teardown(&fixture);
 }
 
+/* One request may write several secrets, each under its own key. */
+static void
+test_two_secrets_are_both_saved(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) added = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(ClawtSecretRef) token = NULL;
+	g_autoptr(ClawtSecretRef) password = NULL;
+	ClawtIntegrationConfig *instance;
+
+	daemon_setup(&fixture, NULL);
+
+	added = ask(&fixture, "integration.add",
+	            "{\"name\":\"home\",\"type\":\"matrix\",\"scope\":\"none\","
+	            "\"access_token\":{\"backend\":\"env\",\"locator\":\"TOK\"},"
+	            "\"password\":{\"backend\":\"file\",\"locator\":\"/p\"}}");
+	g_assert_true(reply_ok(added));
+
+	instance = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home");
+	token = clawt_integration_config_get_secret(instance, NULL,
+	                                            "access_token");
+	password = clawt_integration_config_get_secret(instance, NULL,
+	                                               "password");
+	g_assert_nonnull(token);
+	g_assert_cmpint(clawt_secret_ref_get_backend(token), ==,
+	                CLAWT_SECRET_BACKEND_ENV);
+	g_assert_cmpstr(clawt_secret_ref_get_locator(token), ==, "TOK");
+	g_assert_nonnull(password);
+	g_assert_cmpint(clawt_secret_ref_get_backend(password), ==,
+	                CLAWT_SECRET_BACKEND_FILE);
+	g_assert_cmpstr(clawt_secret_ref_get_locator(password), ==, "/p");
+
+	/* One that says nothing to look up is refused, and nothing is made. */
+	refused = ask(&fixture, "integration.add",
+	              "{\"name\":\"other\",\"type\":\"matrix\","
+	              "\"password\":{\"backend\":\"env\"}}");
+	g_assert_false(reply_ok(refused));
+	g_assert_null(clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "other"));
+
+	daemon_teardown(&fixture);
+}
+
 /* A backend the request names is the request's answer. */
 static void
 test_add_keeps_a_named_backend(
@@ -1143,6 +1189,8 @@ main(
 
 	g_test_add_func("/matrix-default/add/writes-matrix-glib",
 	                test_add_writes_matrix_glib);
+	g_test_add_func("/matrix-default/add/two-secrets",
+	                test_two_secrets_are_both_saved);
 	g_test_add_func("/matrix-default/add/named-backend-kept",
 	                test_add_keeps_a_named_backend);
 	g_test_add_func("/matrix-default/add/other-types-untouched",

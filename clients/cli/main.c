@@ -11756,7 +11756,9 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     schema_key = g_strdup_printf("integrations.%s", key);
     entry = clawt_config_schema_lookup(schema_key);
 
-    if (entry == NULL) {
+    /* Its name and type are arguments already on the frame, not settings. */
+    if (entry == NULL || g_strcmp0(key, "name") == 0 ||
+        g_strcmp0(key, "type") == 0) {
         g_printerr("clawtilla: '%s' is not something an integration holds\n",
                    key);
         return FALSE;
@@ -11766,18 +11768,24 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     case CLAWT_SCHEMA_SECRET: {
         g_auto(GStrv) ref = g_strsplit(value, ":", 2);
 
-        if (ref[1] == NULL) {
+        if (ref[0] == NULL || ref[1] == NULL) {
             g_printerr("clawtilla: %s must be a reference -- file:PATH, "
                        "env:NAME or command:\"...\"\n", key);
             return FALSE;
         }
 
-        json_builder_set_member_name(builder, "secret_key");
-        json_builder_add_string_value(builder, key);
-        json_builder_set_member_name(builder, "secret_backend");
+        /*
+         * Under the setting's own name, so two secrets are two members.
+         * As secret_key, secret_backend and secret_locator the second
+         * overwrote the first, and one was saved (VENTURE #1001).
+         */
+        json_builder_set_member_name(builder, key);
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "backend");
         json_builder_add_string_value(builder, ref[0]);
-        json_builder_set_member_name(builder, "secret_locator");
+        json_builder_set_member_name(builder, "locator");
         json_builder_add_string_value(builder, ref[1]);
+        json_builder_end_object(builder);
 
         return TRUE;
     }
@@ -11802,17 +11810,20 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     }
 
     case CLAWT_SCHEMA_INT:
-        json_builder_set_member_name(builder, key);
-        json_builder_add_int_value(builder, g_ascii_strtoll(value, NULL, 10));
-        return TRUE;
+    case CLAWT_SCHEMA_BOOLEAN: {
+        g_autoptr(GError) error = NULL;
+        JsonNode *node = clawt_cli_scalar_node(entry->type, key, value,
+                                               &error);
 
-    case CLAWT_SCHEMA_BOOLEAN:
+        if (node == NULL) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return FALSE;
+        }
+
         json_builder_set_member_name(builder, key);
-        json_builder_add_boolean_value(builder,
-                                       g_strcmp0(value, "true") == 0 ||
-                                       g_strcmp0(value, "yes") == 0 ||
-                                       g_strcmp0(value, "1") == 0);
+        json_builder_add_value(builder, node);
         return TRUE;
+    }
 
     case CLAWT_SCHEMA_MAPPING:
         g_printerr("clawtilla: %s is a mapping; edit it in the config "
@@ -13601,31 +13612,36 @@ cmd_connector(int argc, char *argv[])
          * daemon looks for is the schema key: a `--client-id` passed
          * straight through becomes `client-id`, which nothing has ever
          * heard of and which is ignored without a word.
+         *
+         * Each pair is then `integration add`'s key=value, so the schema
+         * says which are lists and which there are.  Two names were lists
+         * here and everything else went over as text: --args was dropped
+         * by the daemon, and --bogus with it, under "Added connector"
+         * (VENTURE #1001).
          */
-        for (a = 4; a + 1 < argc; a += 2) {
+        for (a = 4; a < argc; a += 2) {
             g_autofree gchar *key = NULL;
+            g_autofree gchar *setting = NULL;
 
-            if (argv[a] == NULL || !g_str_has_prefix(argv[a], "--"))
-                continue;
+            if (!g_str_has_prefix(argv[a], "--")) {
+                g_printerr("clawtilla: connector add: '%s' is not an "
+                           "option; each is --name VALUE\n", argv[a]);
+                return EXIT_FAILURE;
+            }
 
             key = g_strdup(argv[a] + 2);
             g_strdelimit(key, "-", '_');
 
-            if (g_strcmp0(key, "agents") == 0 ||
-                g_strcmp0(key, "tools") == 0) {
-                g_auto(GStrv) values = g_strsplit(argv[a + 1], ",", -1);
-                gsize v;
-
-                json_builder_set_member_name(builder, key);
-                json_builder_begin_array(builder);
-
-                for (v = 0; values[v] != NULL; v++)
-                    json_builder_add_string_value(builder,
-                                                  g_strstrip(values[v]));
-
-                json_builder_end_array(builder);
-                continue;
+            if (a + 1 >= argc) {
+                g_printerr("clawtilla: connector add: %s needs a value\n",
+                           argv[a]);
+                return EXIT_FAILURE;
             }
+
+            setting = g_strdup_printf("%s=%s", key, argv[a + 1]);
+
+            if (!apply_setting(builder, setting))
+                return EXIT_FAILURE;
 
             if (g_strcmp0(key, "provider") == 0)
                 have_provider = TRUE;
@@ -13635,9 +13651,6 @@ cmd_connector(int argc, char *argv[])
 
             if (g_strcmp0(key, "client_id") == 0)
                 client_id = argv[a + 1];
-
-            json_builder_set_member_name(builder, key);
-            json_builder_add_string_value(builder, argv[a + 1]);
         }
 
         json_builder_end_object(builder);
@@ -16937,16 +16950,19 @@ cmd_trigger(int argc, char *argv[])
 
             switch (entry->type) {
             case CLAWT_SCHEMA_BOOLEAN:
-                json_builder_add_boolean_value(
-                    builder, g_strcmp0(parts[1], "true") == 0 ||
-                             g_strcmp0(parts[1], "yes") == 0 ||
-                             g_strcmp0(parts[1], "1") == 0);
-                break;
+            case CLAWT_SCHEMA_INT: {
+                g_autoptr(GError) error = NULL;
+                JsonNode *node = clawt_cli_scalar_node(entry->type, parts[0],
+                                                       parts[1], &error);
 
-            case CLAWT_SCHEMA_INT:
-                json_builder_add_int_value(
-                    builder, g_ascii_strtoll(parts[1], NULL, 10));
+                if (node == NULL) {
+                    g_printerr("clawtilla: %s\n", error->message);
+                    return EXIT_FAILURE;
+                }
+
+                json_builder_add_value(builder, node);
                 break;
+            }
 
             default:
                 /*
