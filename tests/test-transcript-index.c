@@ -552,7 +552,7 @@ cost_of_adding(Fixture *fixture, guint count)
  * A message costs the same to index however many are there already.  Each
  * one deleted its own id from the full-text table first, which reads every
  * row of it (VENTURE #1002).  CPU time of this thread, so a loaded machine
- * does not fail it; the old cost here was some twenty times the first.
+ * does not fail it; the old cost here was four times the first.
  */
 static void
 test_adding_does_not_grow_with_the_index(void)

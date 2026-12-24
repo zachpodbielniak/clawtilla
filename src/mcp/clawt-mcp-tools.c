@@ -14200,8 +14200,12 @@ memory_call_failed(MemoryCall *call, const GError *error)
         return FALSE;
 
     call->is_error = TRUE;
-    call->text = g_strdup_printf("Your memories could not be read: %s",
-                                 error->message);
+    /* A query with no word in it is the caller's to mend, not the store's. */
+    call->text = g_error_matches(error, CLAWT_ERROR,
+                                 CLAWT_ERROR_INVALID_ARGUMENT)
+        ? g_strdup(error->message)
+        : g_strdup_printf("Your memories could not be read: %s",
+                          error->message);
     return TRUE;
 }
 
