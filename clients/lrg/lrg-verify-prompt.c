@@ -288,7 +288,7 @@ prompt_close(ClawtLrgApp *app, ClawtVerifyChange *change)
 	if (dialog != NULL) {
 		closing_from_tracker = TRUE;
 		if (lrg_dialog_get_presented(dialog))
-			lrg_dialog_close(dialog);
+			clawt_lrg_dialog_close(dialog);
 		closing_from_tracker = FALSE;
 		g_hash_table_remove(verify.dialogs, id);
 	}

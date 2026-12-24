@@ -208,7 +208,7 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     refresh_list(app, CLAWT_LRG_QUIET);
 
     if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 }
 
 /* The extra schema fields, typed, or NULL with a toast if one is not. */
@@ -368,7 +368,7 @@ on_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     refresh_list(app, CLAWT_LRG_QUIET);
 
     if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 }
 
 static void
@@ -762,7 +762,7 @@ on_pick_simple(LrgButton *button, gpointer user_data)
     (void)button;
 
     if (dialog != NULL)
-        lrg_dialog_close(dialog);
+        clawt_lrg_dialog_close(dialog);
 
     open_editor(app, NULL);
 }
@@ -777,7 +777,7 @@ on_pick_conditional(LrgButton *button, gpointer user_data)
     (void)button;
 
     if (dialog != NULL)
-        lrg_dialog_close(dialog);
+        clawt_lrg_dialog_close(dialog);
 
     clawt_lrg_open_conditional(app, NULL);
 }

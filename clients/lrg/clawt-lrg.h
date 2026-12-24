@@ -921,6 +921,13 @@ typedef gboolean (*ClawtLrgDialogFunc)(ClawtLrgApp *app,
                                        gpointer     user_data);
 
 /*
+ * Closes @dialog and nothing else.  lrg_dialog_close() also closes every
+ * dialog opened over it, so a confirmation that led to a second question
+ * took the question with it.  Nothing here calls that one.
+ */
+void clawt_lrg_dialog_close(LrgDialog *dialog);
+
+/*
  * Sends what a form holds, from its ClawtLrgDialogFunc: the dialog closes
  * when the daemon says yes and stays up, with everything typed in it, when
  * the daemon says no (the refusal is the request's toast).  Until then a

@@ -90,7 +90,7 @@ on_team_set(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         clawt_lrg_toast(app, "Saved.");
 
         if (editor->dialog != NULL)
-            lrg_dialog_close(editor->dialog);
+            clawt_lrg_dialog_close(editor->dialog);
     }
 
     changed(app);
@@ -175,7 +175,7 @@ on_team_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_toast(app, text);
 
     if (removal->editor != NULL)
-        lrg_dialog_close(removal->editor);
+        clawt_lrg_dialog_close(removal->editor);
 
     changed(app);
 }
@@ -294,7 +294,7 @@ on_team_created(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                          "chief of staff knows what belongs here.");
 
     if (*dialog != NULL)
-        lrg_dialog_close(*dialog);
+        clawt_lrg_dialog_close(*dialog);
 
     changed(app);
 }
@@ -325,10 +325,10 @@ on_add_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     }
 
     g_set_weak_pointer(weak, dialog);
-    clawt_lrg_request(app, "team.create",
-                      clawt_ipc_payload_new("id", team_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_team_created, weak,
-                      weak_dialog_free);
+    clawt_lrg_dialog_request(app, dialog, "team.create",
+                             clawt_ipc_payload_new("id", team_id, NULL),
+                             on_team_created, weak,
+                             weak_dialog_free);
 
     /* closed by the reply, so a refused id is still there to fix */
     return FALSE;

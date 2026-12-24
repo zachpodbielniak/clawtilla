@@ -109,7 +109,7 @@ on_added(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                          "computer.");
 
     if (add->dialog != NULL)
-        lrg_dialog_close(add->dialog);
+        clawt_lrg_dialog_close(add->dialog);
 
     refresh(app);
 }
@@ -134,9 +134,9 @@ on_add_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "defaults.mount.add", payload,
-                      CLAWT_LRG_REQUEST_NONE, on_added,
-                      g_rc_box_acquire(add), add_folder_release);
+    clawt_lrg_dialog_request(app, dialog, "defaults.mount.add", payload,
+                             on_added,
+                             g_rc_box_acquire(add), add_folder_release);
 
     /* closed by the reply: a refused path is still there to correct */
     return FALSE;

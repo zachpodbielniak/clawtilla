@@ -71,7 +71,7 @@ on_awaited(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     Flow *flow = user_data;
 
     if (flow->dialog != NULL)
-        lrg_dialog_close(flow->dialog);
+        clawt_lrg_dialog_close(flow->dialog);
 
     if (reply != NULL)
         clawt_lrg_toast(app, "Connected.");
@@ -222,7 +222,7 @@ static void
 close_menu(Action *action)
 {
     if (action->menu != NULL)
-        lrg_dialog_close(action->menu);
+        clawt_lrg_dialog_close(action->menu);
 }
 
 static void
@@ -254,7 +254,7 @@ on_key_stored(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         clawt_lrg_toast(app, "Token stored.");
 
         if (*dialog != NULL)
-            lrg_dialog_close(*dialog);
+            clawt_lrg_dialog_close(*dialog);
     }
 
     refresh(app);
@@ -291,10 +291,11 @@ on_key_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     }
 
     g_set_weak_pointer(weak, dialog);
-    clawt_lrg_request(app, "connector.key",
-                      clawt_ipc_payload_new("name", name, "key", key, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_key_stored, weak,
-                      weak_dialog_free);
+    clawt_lrg_dialog_request(app, dialog, "connector.key",
+                             clawt_ipc_payload_new("name", name, "key", key,
+                                                   NULL),
+                             on_key_stored, weak,
+                             weak_dialog_free);
     memset(key, 0, strlen(key));
 
     return FALSE;
@@ -774,7 +775,7 @@ on_connector_added(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
 
     if (add->dialog != NULL)
-        lrg_dialog_close(add->dialog);
+        clawt_lrg_dialog_close(add->dialog);
 
     refresh(app);
 
@@ -825,9 +826,9 @@ on_add_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     add->authorise = client_id != NULL && *client_id != '\0';
     add->remote = url != NULL && *url != '\0';
 
-    clawt_lrg_request(app, "integration.add", payload,
-                      CLAWT_LRG_REQUEST_NONE, on_connector_added,
-                      g_rc_box_acquire(add), add_release);
+    clawt_lrg_dialog_request(app, dialog, "integration.add", payload,
+                             on_connector_added,
+                             g_rc_box_acquire(add), add_release);
 
     return FALSE;
 }

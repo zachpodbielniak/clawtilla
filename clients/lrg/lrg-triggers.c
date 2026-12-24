@@ -151,7 +151,7 @@ static void
 close_editor(TriggerEditor *editor)
 {
     if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 }
 
 static void

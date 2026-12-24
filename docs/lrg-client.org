@@ -439,7 +439,7 @@ While the list sits beside the page it is the start pane of a horizontal splitte
 | Right-click an agent: Mark as read (N) | the operator's conversation with it, read up to its newest message; the label is =clawt_agent_menu_read_label()= and the item is greyed out with nothing unread | ~room.read~ (=room=, the agent's =dm_room=) |
 | Right-click: Mark all as read | every conversation at once (=clawt_lrg_mark_all_read()=); greyed out when nothing is unread | ~room.read~ (=all: true=) |
 | Right-click: Mute notifications / Unmute | silences the agent everywhere -- its alerts arrive read, it leaves every total, its pill dims, the push and desktop notifiers skip it -- or lets it through again; the label flips (=clawt_agent_menu_mute_label()=) | ~notice.mute~, ~notice.unmute~ |
-| Right-click: Delete… | asked twice; the second dialog offers "Also delete its container/virtual machine" (for those types) and "Also delete everything it owns", both off | ~agent.remove~ |
+| Right-click: Delete… | asked twice; the second dialog offers "Also delete its container/virtual machine/distrobox" (for a type that leaves one behind) and "Also delete everything it owns", both off | ~agent.remove~ |
 | Drag a row onto a row | reorders: the whole order is sent, the dragged row placed above or below by which half was dropped on; dropped among another team's rows, it joins that team first and the order is sent only if that was accepted | ~fleet.reorder~ (after ~agent.set~ / ~room.set~) |
 | Drag a row onto a team heading | puts it on that team (the team only; a heading names no position). Already there is accepted, not refused | ~agent.set~, ~room.set~ |
 
@@ -1241,6 +1241,7 @@ Rules every client shares go one level further down, in ~libclawt~: ~clawt_ipc_r
 
 - *A form waits for its answer.*  A dialog whose button asks the daemon uses =clawt_lrg_dialog_request()=: it stays up while the request is out, ignores a second press, closes when the daemon agrees and keeps everything typed when it does not (the refusal is a toast).
 - *Returning FALSE keeps a dialog open.*  libregnum's ~lrg_dialog_respond()~ always closes the dialog once it has emitted =response=, so =clawt_lrg_dialog()= puts its own handler on the primary button and responds only when the form was accepted.
+- *Closing a dialog leaves the ones over it.*  libregnum's ~lrg_dialog_close()~ closes everything stacked on a dialog too, which took away the question a confirmation leads to and a secret shown once.  Every dialog here is closed with =clawt_lrg_dialog_close()=, which puts them back.
 - *A refresh does not take back what was typed.*  A page's entries are filled with =clawt_lrg_entry_show()=, which leaves one alone while it holds something other than the last value the daemon gave.
 - *A page that keeps state asks whose it is.*  ~app->fleet~ moves when the window goes to another daemon; the flow page and the drawn office compare it and start again.
 

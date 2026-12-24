@@ -1255,7 +1255,7 @@ id it named, after all the declared ones.
 
 The confirmation offers two things, both off:
 
-- *its container or VM* -- otherwise it keeps running under a name
+- *its container, virtual machine or distrobox* -- otherwise it keeps running under a name
   derived from an agent that no longer exists
 - *everything it owns* -- its persona, notes, mailbox, memories,
   transcripts and credentials
@@ -3503,8 +3503,8 @@ Removing an agent stops it and takes it out of every room, and one click
 between browsing and gone is too few.  Its mailbox and transcripts stay
 on disk: removing an agent is reversible, deleting its history is not.
 
-The second dialog carries a checkbox for the agent's container or VM,
-named -- "Also delete its container, clawt-researcher".  Off by default:
+The second dialog carries a checkbox for the agent's container, VM or
+distrobox, named -- "Also delete its container, clawt-researcher".  Off by default:
 a container may hold work that was never anywhere else.  Agents with no
 computer do not get one.
 

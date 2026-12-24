@@ -273,7 +273,7 @@ on_open_full(LrgButton *button, gpointer user_data)
         clawt_lrg_show_page(b->app, CLAWT_PAGE_CHAT);
     }
     if (b->dialog != NULL)
-        lrg_dialog_close(b->dialog);
+        clawt_lrg_dialog_close(b->dialog);
 }
 
 /* ── The picker ──────────────────────────────────────────────────────── */
@@ -1213,7 +1213,7 @@ clawt_lrg_point_open(ClawtLrgApp *app, const gchar *agent,
         return;
     /* one bubble: a second key press replaces the first */
     if (point_state.bubble != NULL && point_state.bubble->dialog != NULL)
-        lrg_dialog_close(point_state.bubble->dialog);
+        clawt_lrg_dialog_close(point_state.bubble->dialog);
     point_state.capturing = TRUE;
     o = g_new0(Opening, 1);
     o->app = app;

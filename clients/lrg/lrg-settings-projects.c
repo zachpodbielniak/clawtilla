@@ -88,7 +88,7 @@ on_project_set(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         clawt_lrg_toast(app, "Saved.");
 
         if (editor->dialog != NULL)
-            lrg_dialog_close(editor->dialog);
+            clawt_lrg_dialog_close(editor->dialog);
     }
 
     refresh(app);
@@ -173,7 +173,7 @@ on_remove_clicked(LrgButton *button, gpointer user_data)
     (void)button;
 
     if (editor->dialog != NULL)
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 
     clawt_lrg_confirm(editor->app, title,
                       "Its tasks keep its name in their history; new work "
@@ -292,7 +292,7 @@ on_project_created(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                          "so work finds its way to it.");
 
     if (*dialog != NULL)
-        lrg_dialog_close(*dialog);
+        clawt_lrg_dialog_close(*dialog);
 
     refresh(app);
 }
@@ -325,10 +325,10 @@ on_add_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 
     weak = g_new0(LrgDialog *, 1);
     g_set_weak_pointer(weak, dialog);
-    clawt_lrg_request(app, "project.create",
-                      clawt_ipc_payload_new("project", project_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_project_created, weak,
-                      weak_dialog_free);
+    clawt_lrg_dialog_request(app, dialog, "project.create",
+                             clawt_ipc_payload_new("project", project_id, NULL),
+                             on_project_created, weak,
+                             weak_dialog_free);
 
     return FALSE;
 }

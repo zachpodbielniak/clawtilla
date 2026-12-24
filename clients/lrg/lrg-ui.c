@@ -661,6 +661,48 @@ dialog_data_free(gpointer data)
     g_free(d);
 }
 
+void
+clawt_lrg_dialog_close(LrgDialog *dialog)
+{
+    g_autoptr(GPtrArray) above = g_ptr_array_new_with_free_func(
+        g_object_unref);
+    g_autoptr(LrgWidget) focused = NULL;
+    LrgCanvas *canvas;
+    LrgWidget *top;
+    guint i;
+
+    if (!lrg_dialog_get_presented(dialog))
+        return;
+
+    canvas = LRG_CANVAS(lrg_widget_get_root(LRG_WIDGET(dialog)));
+    focused = lrg_canvas_get_focused_widget(canvas);
+
+    if (focused != NULL)
+        g_object_ref(focused);
+
+    /*
+     * The canvas closes a popup and everything stacked on it.  A menu may
+     * go; a dialog opened from this one, or that arrived over it, may not:
+     * it is the question a confirmation leads to, or a secret shown once.
+     */
+    while ((top = lrg_canvas_get_top_popup(canvas)) != NULL &&
+           top != LRG_WIDGET(dialog)) {
+        if (LRG_IS_DIALOG(top))
+            g_ptr_array_add(above, g_object_ref(top));
+
+        lrg_canvas_dismiss_popup(canvas, top);
+    }
+
+    lrg_dialog_close(dialog);
+
+    for (i = above->len; i > 0; i--)
+        lrg_dialog_present(g_ptr_array_index(above, i - 1), canvas);
+
+    if (above->len > 0 && focused != NULL &&
+        lrg_widget_is_ancestor(focused, g_ptr_array_index(above, 0)))
+        lrg_canvas_set_focused_widget(canvas, focused);
+}
+
 /*
  * The primary button.  Not the dialog's "response": lrg_dialog_respond()
  * closes the dialog once its handlers have run, whatever they decided, so
@@ -681,7 +723,7 @@ on_primary_clicked(LrgButton *button, gpointer user_data)
         return;
 
     if (d->func == NULL || d->func(d->app, dialog, 1, d->user_data))
-        lrg_dialog_close(dialog);
+        clawt_lrg_dialog_close(dialog);
 
     clawt_lrg_app_wake(d->app);
 }
@@ -784,7 +826,7 @@ on_dialog_request_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     /* before @func, which may open a dialog of its own */
     if (reply != NULL && request->dialog != NULL)
-        lrg_dialog_close(request->dialog);
+        clawt_lrg_dialog_close(request->dialog);
 
     if (request->func != NULL)
         request->func(app, reply, error, request->user_data);

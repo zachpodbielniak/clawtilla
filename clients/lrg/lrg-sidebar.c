@@ -379,25 +379,25 @@ on_delete_confirmed_once(ClawtLrgApp *app, gpointer user_data)
 {
     const gchar *agent_id = user_data;
     JsonObject *agent = clawt_lrg_find_agent(app, agent_id);
-    const gchar *computer = clawt_ipc_payload_string(agent, "computer");
+    gint type = CLAWT_COMPUTER_NONE;
+    g_autofree gchar *label = NULL;
     DeleteAsk *ask = g_new0(DeleteAsk, 1);
     LrgWidget *content = clawt_lrg_vbox(10.0f);
 
     ask->agent_id = g_strdup(agent_id);
 
     /*
-     * The container or VM is a separate decision, off by default: it may
-     * hold work that was never anywhere else.  Removing the agent used to
-     * leave it running under a name derived from an agent that no longer
+     * The machine is a separate decision, off by default: it may hold
+     * work that was never anywhere else.  Removing the agent used to leave
+     * it running under a name derived from an agent that no longer
      * existed.
      */
-    if (g_strcmp0(computer, "container") == 0 ||
-        g_strcmp0(computer, "vm") == 0) {
-        g_autofree gchar *label = g_strdup_printf(
-            "Also delete its %s, clawt-%s",
-            g_strcmp0(computer, "vm") == 0 ? "virtual machine" : "container",
-            agent_id);
+    clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                         clawt_ipc_payload_string(agent, "computer"), &type);
+    label = clawt_computer_type_delete_label((ClawtComputerType)type,
+                                             agent_id);
 
+    if (label != NULL) {
         ask->remove_computer = clawt_lrg_switch(label, FALSE);
         clawt_lrg_add(content, ask->remove_computer);
     }

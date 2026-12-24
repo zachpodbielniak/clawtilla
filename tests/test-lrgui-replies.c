@@ -959,6 +959,26 @@ test_a_rule_is_added_to_the_rules_there_are(void)
     g_assert_cmpuint(json_array_get_length(rules_written()), ==, 0);
 }
 
+/* A create form stays up until it is answered, and is one request. */
+static void
+test_a_project_is_created_once(void)
+{
+    set_up();
+    answers("project.list", "{\"projects\":[]}");
+    open_settings("projects");
+    press(front(), "Add a project");
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(front(), is_input, "website")), "books");
+
+    hold("project.create");
+    press(front(), "Create");
+    until_held("project.create");
+    press(front(), "Create");
+    release("project.create", "!no such luck");
+    g_assert_cmpuint(times_asked("project.create"), ==, 1);
+    g_assert_nonnull(find_in(front(), holds_text, "books"));
+}
+
 /*
  * The refusal to write over a broken file says to correct it and try
  * again.  Trying again must not write the list the page read while the
@@ -1015,6 +1035,63 @@ test_a_corrected_connections_file_is_kept(void)
     g_assert_nonnull(clawt_connection_list_find(saved, "attic"));
     g_assert_nonnull(clawt_connection_list_find(saved, "desk"));
     g_unlink(path);
+}
+
+/* The sidebar's Delete offers what the inspector's does. */
+static void
+test_deleting_offers_the_distrobox(void)
+{
+    set_up();
+    answers("agent.list",
+            "{\"agents\":[{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"stopped\",\"dm_room\":\"dm:user:ann\","
+            "\"computer\":\"distrobox\"}]}");
+    clawt_lrg_refresh_fleet(app);
+
+    /* the shell gathers list reads up on a timer */
+    while (times_asked("agent.list") == 0)
+        g_main_context_iteration(NULL, TRUE);
+
+    settle();
+    clawt_lrg_agent_action(app, "ann", "delete");
+    press(front(), "Delete");
+
+    /* the first question closed under the second, and left it standing */
+    g_assert_nonnull(find_in(front(), is_switch,
+                             "Also delete its distrobox, clawt-ann"));
+    g_assert_cmpuint(lrg_canvas_get_popup_count(app->canvas), ==, 1);
+    press(front(), "Delete it for good");
+    settle();
+    g_assert_cmpuint(times_asked("agent.remove"), ==, 1);
+}
+
+/*
+ * A webhook's secret is shown once, over the editor its reply closes.  It
+ * was closed along with it, before anybody could have read it.
+ */
+static void
+test_a_new_secret_is_left_on_screen(void)
+{
+    set_up();
+    answers("trigger.list", "{\"triggers\":[]}");
+    answers("trigger.add",
+            "{\"id\":\"push-review\",\"secret\":\"fake-secret\","
+            "\"secret_shown_once\":true}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_TRIGGERS);
+    settle();
+    press(front(), "New trigger");
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(front(), is_input, "push-review")),
+        "push-review");
+    lrg_text_editor_set_text(
+        LRG_TEXT_EDITOR(find_in(front(), is_editor, NULL)), "Review it");
+    press(front(), "Create");
+    settle();
+
+    g_assert_cmpuint(times_asked("trigger.add"), ==, 1);
+    g_assert_cmpuint(lrg_canvas_get_popup_count(app->canvas), ==, 1);
+    g_assert_nonnull(find_in(front(), is_button, "Copy"));
+    frames();
 }
 
 /* ── Another daemon ───────────────────────────────────────────────── */
@@ -1580,8 +1657,14 @@ main(int argc, char *argv[])
                     test_an_unsaved_threshold_survives_an_event);
     g_test_add_func("/lrgui/replies/a-rule-is-added-to-the-rules-there-are",
                     test_a_rule_is_added_to_the_rules_there_are);
+    g_test_add_func("/lrgui/replies/a-project-is-created-once",
+                    test_a_project_is_created_once);
     g_test_add_func("/lrgui/replies/a-corrected-connections-file-is-kept",
                     test_a_corrected_connections_file_is_kept);
+    g_test_add_func("/lrgui/replies/a-new-secret-is-left-on-screen",
+                    test_a_new_secret_is_left_on_screen);
+    g_test_add_func("/lrgui/replies/deleting-offers-the-distrobox",
+                    test_deleting_offers_the_distrobox);
     g_test_add_func("/lrgui/replies/the-flow-page-forgets-the-last-fleet",
                     test_the_flow_page_forgets_the_last_fleet);
     g_test_add_func("/lrgui/replies/a-board-filter-survives-a-new-agent",

@@ -903,7 +903,7 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 	clawt_lrg_routines_refresh(app);
 
 	if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-		lrg_dialog_close(editor->dialog);
+		clawt_lrg_dialog_close(editor->dialog);
 }
 
 static gboolean
