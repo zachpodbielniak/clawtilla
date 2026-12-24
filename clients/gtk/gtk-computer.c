@@ -700,6 +700,12 @@ clawt_gtk_refresh_computer(ClawtWindow *self, JsonObject *agent)
 
         if (was_watching)
             screen_set_watching(self, TRUE);
+
+        /* the tab reads its list when it is opened, and it is open */
+        if (clawt_computer_view_from_nick(
+                adw_view_stack_get_visible_child_name(self->computer_stack)) ==
+            CLAWT_COMPUTER_VIEW_MOUNTS)
+            clawt_gtk_refresh_computer_mounts(self);
     }
 
     /*

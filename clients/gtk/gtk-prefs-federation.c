@@ -260,7 +260,8 @@ static void
 on_invite_text_changed(GtkEditable *editable, gpointer user_data)
 {
     AcceptForm *form = user_data;
-    const gchar *text = gtk_editable_get_text(editable);
+    /* copied: the field's own text goes at the next keystroke */
+    g_autofree gchar *text = g_strdup(gtk_editable_get_text(editable));
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *line = NULL;
     JsonObject *o;
@@ -278,6 +279,14 @@ on_invite_text_changed(GtkEditable *editable, gpointer user_data)
      */
     reply = clawt_gtk_request(form->window->client, "federation.invite.inspect",
                                  clawt_build_payload("invite", text, NULL), NULL);
+
+    /*
+     * Typing goes on inside the wait, and a later change's answer is
+     * back before this one: it describes text that is no longer there.
+     */
+    if (g_strcmp0(gtk_editable_get_text(editable), text) != 0)
+        return;
+
     o = reply != NULL && JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
     if (o == NULL) {
         gtk_label_set_text(GTK_LABEL(form->preview), "That is not a usable invite.");
