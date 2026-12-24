@@ -4516,7 +4516,8 @@ settings_action_new(ClawtWebApp *app, const gchar *kind, const gchar *param,
                     const gchar *member, const gchar *page,
                     const gchar *done)
 {
-    SettingsAction *action = g_new0(SettingsAction, 1);
+    SettingsAction *action =
+        clawt_web_app_keep(app, g_new0(SettingsAction, 1));
 
     action->app = app;
     action->kind = kind;

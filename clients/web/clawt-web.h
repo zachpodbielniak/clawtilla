@@ -247,6 +247,18 @@ GBytes *clawt_web_app_get_attachment(ClawtWebApp *self,
 const gchar *clawt_web_app_last_error(ClawtWebApp *self);
 
 /**
+ * clawt_web_app_keep:
+ * @self: a #ClawtWebApp
+ * @data: (transfer full): a g_malloc()ed block
+ *
+ * Frees @data with @self.  For what a route is registered with: the
+ * router borrows it and has no notify to free it by.
+ *
+ * Returns: (transfer none): @data
+ */
+gpointer clawt_web_app_keep(ClawtWebApp *self, gpointer data);
+
+/**
  * clawt_web_app_last_refusal:
  * @self: a #ClawtWebApp
  *

@@ -2138,7 +2138,8 @@ on_lifecycle(HtmxRequest *request, GHashTable *params, gpointer user_data)
 static LifecycleAction *
 lifecycle_new(ClawtWebApp *app, const gchar *kind, const gchar *done)
 {
-    LifecycleAction *action = g_new0(LifecycleAction, 1);
+    LifecycleAction *action =
+        clawt_web_app_keep(app, g_new0(LifecycleAction, 1));
 
     action->app = app;
     action->kind = kind;

@@ -1213,6 +1213,23 @@ on_resync(ClawtClient *client, gpointer user_data)
 
 /* ── Construction ────────────────────────────────────────────────── */
 
+static void
+free_kept(gpointer data, GObject *was)
+{
+    (void)was;
+    g_free(data);
+}
+
+gpointer
+clawt_web_app_keep(ClawtWebApp *self, gpointer data)
+{
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), data);
+
+    g_object_weak_ref(G_OBJECT(self), free_kept, data);
+
+    return data;
+}
+
 /*
  * Everything this app listens to on its daemon client, in one place.
  *
