@@ -1007,7 +1007,13 @@ clawt_daemon_attachments_sweep(ClawtDaemon *self, gint64 now)
     job->transcripts = g_build_filename(self->state_dir, "transcripts", NULL);
     job->before = now - CLAWT_ATTACHMENT_ORPHAN_SECONDS;
 
+    /* Its end goes to the loop that runs, or an embedded daemon keeps it. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
     task = g_task_new(NULL, NULL, NULL, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
     g_task_set_task_data(task, job, sweep_job_free);
     g_task_run_in_thread(task, sweep_job_thread);
 }

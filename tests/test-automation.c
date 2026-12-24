@@ -911,7 +911,7 @@ test_an_agents_folder_holds_no_pods(void)
 int
 main(int argc, char *argv[])
 {
-    g_test_init(&argc, &argv, NULL);
+    clawt_test_init(&argc, &argv);
 
     g_test_add_func("/automation/unparsable-pod-names-its-file",
                     test_a_pod_that_does_not_parse_is_a_problem_naming_the_file);
