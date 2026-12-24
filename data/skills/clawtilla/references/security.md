@@ -85,6 +85,7 @@ agents:
 
 - Answer with `clawtilla decision list` / `clawtilla decision answer <id> approve` or any client's Decisions page. An ask lives only as long as its turn: interrupt, stop or restart withdraws it.
 - A rule that does not parse makes the agent a SHADOW (never runs unasked).
+- A condition that starts a program (`command`, `script_file`, `git`, `crispy` leaves, in `clawtilla_wait_until` and `clawtilla_routine_add/_update/_test`) is judged as `exec` as well, the stricter answer holding. `deny` is read again at every run of such a leaf, for operator-written routines too; `ask` is asked when it is set.
 - Coverage: clawtilla tools gated at `tool.rpc`; connectors and guest desktops via `policy.check` from their relays; the CLI's own tools (Bash, Write...) only on claude-code / claude-tmux, through a `PreToolUse` hook (`clawtilla policy-hook`, written to `<state_dir>/claude-settings.json`, fails closed). That file also turns Claude Code's background tasks off (`env` `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`) for every claude-code / claude-tmux agent, rules or not: a turn waiting on a background job holds every message behind it. Run long jobs with `systemd-run --user --unit=NAME`, then `clawtilla_wait_until`. codex, grok, opencode, cursor, antigravity: rules on `exec` govern only `clawtilla_computer_exec`.
 - Routines with `read_only` / `proactive` refuse every non-`read` call (claude-code/claude-tmux only).
 

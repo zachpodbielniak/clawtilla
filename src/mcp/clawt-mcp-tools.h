@@ -1811,6 +1811,26 @@ gboolean clawt_mcp_tools_call_defers(ClawtMcpTools *self,
                                      JsonNode      *request);
 
 /**
+ * clawt_mcp_tools_call_defers_in_room: (skip)
+ * @self: a #ClawtMcpTools
+ * @agent_id: the agent calling
+ * @room_id: (nullable): the room the call came from, as passed to
+ *   clawt_mcp_tools_call() or clawt_mcp_tools_call_async()
+ * @request: (transfer none): an MCP JSON-RPC request
+ *
+ * clawt_mcp_tools_call_defers(), for a caller that knows the room.  Some
+ * rules are about the conversation -- a linked fleet's cap, a
+ * consultation -- so a caller with a room in hand must pass it, or a call
+ * that has to ask a person is answered "this route cannot wait".
+ *
+ * Returns: %TRUE if the call blocks
+ */
+gboolean clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
+                                             const gchar   *agent_id,
+                                             const gchar   *room_id,
+                                             JsonNode      *request);
+
+/**
  * clawt_mcp_tools_call_async: (skip)
  * @self: a #ClawtMcpTools
  * @agent_id: the agent calling

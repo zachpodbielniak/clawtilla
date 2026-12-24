@@ -842,8 +842,12 @@ finish_saving(
 		gsize limit = 4000;
 		gboolean cut = strlen(output_text) > limit;
 
-		if (cut)
-			output_text[limit] = '\0';
+		if (cut) {
+			gchar *head = clawt_utf8_cap(output_text, limit);
+
+			g_free(output_text);
+			output_text = head;
+		}
 		g_string_append_printf(text, "The service's answer (output.json)%s:\n"
 		                       "%s%s\n", cut ? ", cut short here" : "",
 		                       output_text, cut ? "..." : "");

@@ -272,7 +272,7 @@ This is the list a security review should check, door by door:
 | A connector | no relay or token in the box; the daemon's relay stubs writes in-process, fail-closed |
 | A user MCP server in the live =.mcp.json= | not cloned; the copy's file is regenerated |
 | A user-scope MCP server in the CLI's own config | runs inside the box, on the gated network; each call goes through the hook, where outward names are stubbed |
-| Delegation and messages | routed to copies; a live agent is never reached; a live agent cannot reach a copy. Behind every door, the router's fence refuses a copy's message to a live agent and a live agent's to a copy |
+| Delegation and messages | routed to copies, every agent a best-of lists in =candidates= included (one that has no copy contains the whole call); a live agent is never reached; a live agent cannot reach a copy. Behind every door, the router's fence refuses a copy's message to a live agent and a live agent's to a copy |
 | =waiting_on= | refused across the rehearsal's edge, both ways, at the tool and in =on_task_waiting()= |
 | The incident desk | raises nothing for a copy or a rehearsal's task, so no failure report reaches the live lead or the chief |
 | Cross-talk summaries | a rehearsal's events are skipped; =crosstalk_summary= is not copied |

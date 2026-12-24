@@ -31,6 +31,7 @@ typedef struct {
     guint      documents;   /* one more for every navigate */
     guint      commit_lag;  /* reads after a navigate still on the old page */
     guint      stale;       /* how many of those are left */
+    const gchar *lands_on;  /* where every navigate ends up, or NULL */
 } Fake;
 
 static JsonNode *
@@ -101,7 +102,8 @@ fake_transport(ClawtBrowser *browser, const gchar *method, JsonNode *params,
     if (g_strcmp0(method, "page.text") == 0)
         return string_node("rendered by javascript");
     if (g_strcmp0(method, "page.uri") == 0)
-        return string_node("https://example.org/");
+        return string_node(fake->lands_on != NULL ? fake->lands_on
+                                                  : "https://example.org/");
     if (g_strcmp0(method, "page.title") == 0)
         return string_node("Example Domain");
     if (g_strcmp0(method, "page.eval") == 0) {
@@ -435,6 +437,10 @@ fixture_setup(Fixture *fixture)
                            "    browser:\n      mode: shared\n      use: web\n"
                            "  - id: two\n"
                            "    browser:\n      mode: shared\n      use: web\n"
+                           "  - id: walled\n"
+                           "    runtime:\n      confine: bwrap\n"
+                           "      network: gated\n"
+                           "    browser:\n      mode: own\n"
                            "  - id: plain\n",
                            fixture->dir, fixture->dir, fixture->dir);
     fixture->config = clawt_config_load_from_string(yaml, &error);
@@ -539,6 +545,9 @@ result_text(JsonNode *response, gboolean *is_error, guint *n_content)
     }
     return NULL;
 }
+
+static guint fake_count(Fake *fake, const gchar *method);
+static const gchar *fake_last_params_of(Fake *fake, const gchar *method);
 
 /* Offered where there is a browser; eval only with allow_scripts. */
 static void
@@ -650,6 +659,147 @@ test_open_waits_for_the_new_page(void)
     }
 
     fixture_teardown(&fixture);
+}
+
+/*
+ * Which addresses are an agent's to open.  Literal addresses only for the
+ * gated rows, so nothing is looked up.
+ */
+static void
+test_which_urls_may_be_opened(void)
+{
+    static const struct {
+        const gchar         *url;
+        ClawtRuntimeNetwork  network;
+        gboolean             allowed;
+    } rows[] = {
+        { "https://example.org/",       CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
+        { "http://127.0.0.1:3000/x",    CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
+        { "about:blank",                CLAWT_RUNTIME_NETWORK_NONE,  TRUE },
+        { "data:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_OPEN,  TRUE },
+        { "DATA:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_GATED, FALSE },
+        { "data:text/html,<p>hi",       CLAWT_RUNTIME_NETWORK_NONE,  FALSE },
+        { "file:///etc/hostname",       CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "FILE:/etc/hostname",         CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "ftp://example.org/",         CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "view-source:file:///etc/x",  CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "javascript:alert(1)",        CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "http://a\\@b/",              CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "fi\tle:///etc/hostname",     CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "",                           CLAWT_RUNTIME_NETWORK_OPEN,  FALSE },
+        { "http://93.184.216.34/",      CLAWT_RUNTIME_NETWORK_GATED, TRUE },
+        { "http://10.0.0.5/",           CLAWT_RUNTIME_NETWORK_GATED, TRUE },
+        { "http://10.0.0.6/",           CLAWT_RUNTIME_NETWORK_GATED, FALSE },
+        { "http://127.0.0.1:3000/",     CLAWT_RUNTIME_NETWORK_GATED, FALSE },
+        { "http://[::ffff:127.0.0.1]/", CLAWT_RUNTIME_NETWORK_GATED, FALSE },
+        { "http://93.184.216.34/",      CLAWT_RUNTIME_NETWORK_NONE,  FALSE }
+    };
+    static const gchar *const allow[] = { "10.0.0.5", NULL };
+    ClawtEgressAllowlist *list = clawt_egress_allowlist_new(allow, NULL);
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *why = clawt_browser_url_refusal(
+            rows[i].url, rows[i].network, list);
+
+        g_test_message("%s: %s", rows[i].url, why != NULL ? why : "allowed");
+        g_assert_true((why == NULL) == rows[i].allowed);
+    }
+    clawt_egress_allowlist_unref(list);
+}
+
+/*
+ * The tools hold to it: an address that is refused is never sent to the
+ * browser, and a page the session came to by another way -- a redirect,
+ * a link -- is left rather than read.
+ */
+static void
+test_tools_hold_to_the_urls(void)
+{
+    Fixture fixture = { 0 };
+    gboolean is_error = FALSE;
+    const gchar *text;
+
+    fixture_setup(&fixture);
+
+    {
+        g_autoptr(JsonNode) file = run_tool(&fixture, "surfer", "clawtilla_browser_open",
+                                            "{\"url\":\"file:///etc/hostname\"}");
+
+        result_text(file, &is_error, NULL);
+        g_assert_true(is_error);
+        g_assert_cmpuint(fake_count(fixture.fake, "navigate"), ==, 0);
+    }
+    {
+        g_autoptr(JsonNode) inside = run_tool(&fixture, "walled", "clawtilla_browser_open",
+                                              "{\"url\":\"http://127.0.0.1:3000/\"}");
+
+        text = result_text(inside, &is_error, NULL);
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(text, "egress"));
+        g_assert_cmpuint(fake_count(fixture.fake, "navigate"), ==, 0);
+    }
+
+    /* It was allowed to open that, and it went somewhere else. */
+    fixture.fake->lands_on = "http://10.0.0.7/admin";
+    {
+        g_autoptr(JsonNode) moved = run_tool(&fixture, "walled", "clawtilla_browser_open",
+                                             "{\"url\":\"http://93.184.216.34/\"}");
+
+        text = result_text(moved, &is_error, NULL);
+        g_assert_true(is_error);
+        g_assert_nonnull(strstr(text, "ended up"));
+        g_assert_nonnull(strstr(fake_last_params_of(fixture.fake, "navigate"),
+                                "about:blank"));
+    }
+    {
+        g_autoptr(JsonNode) read = run_tool(&fixture, "walled", "clawtilla_browser_read",
+                                            "{}");
+
+        text = result_text(read, &is_error, NULL);
+        g_assert_true(is_error);
+        g_assert_null(strstr(text, "rendered by javascript"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/* The home page is the operator's choice, and nothing else on its host is. */
+static void
+test_the_home_page_is_not_judged(void)
+{
+    g_autoptr(ClawtBrowser) browser = clawt_browser_new("web", "/nonexistent/web");
+    static const struct {
+        const gchar *url;
+        gboolean     allowed;
+    } rows[] = {
+        { "http://127.0.0.1:3000",       TRUE },
+        { "http://127.0.0.1:3000/",      TRUE },
+        { "http://127.0.0.1:3000/admin", FALSE },
+        { "http://127.0.0.1:30001/",     FALSE }
+    };
+    Fake *fake = fake_new();
+    guint i;
+
+    clawt_browser_set_transport(browser, fake_transport, fake, NULL);
+    clawt_browser_configure(browser, "http://127.0.0.1:3000", 0, 0, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *opened = clawt_browser_open_refusal(
+            browser, rows[i].url, CLAWT_RUNTIME_NETWORK_GATED, NULL);
+        g_autofree gchar *on = NULL;
+
+        fake->lands_on = rows[i].url;
+        on = clawt_browser_page_refusal(browser, CLAWT_RUNTIME_NETWORK_GATED,
+                                        NULL);
+        g_assert_true((opened == NULL) == rows[i].allowed);
+        g_assert_true((on == NULL) == rows[i].allowed);
+    }
+
+    /* Only the two refused pages were left. */
+    g_assert_cmpuint(fake_count(fake, "navigate"), ==, 2);
+    g_clear_object(&browser);
+    fake_free(fake);
 }
 
 /* Two agents on one shared session: the second is refused while the first drives. */
@@ -1139,6 +1289,12 @@ main(int argc, char *argv[])
     g_test_add_func("/browser/tools/send-and-say", test_tools_send_and_say);
     g_test_add_func("/browser/tools/open-waits-for-the-new-page",
                     test_open_waits_for_the_new_page);
+    g_test_add_func("/browser/which-urls-may-be-opened",
+                    test_which_urls_may_be_opened);
+    g_test_add_func("/browser/the-home-page-is-not-judged",
+                    test_the_home_page_is_not_judged);
+    g_test_add_func("/browser/tools/hold-to-the-urls",
+                    test_tools_hold_to_the_urls);
     g_test_add_func("/browser/tools/a-shared-session-has-one-driver",
                     test_a_shared_session_has_one_driver);
     g_test_add_func("/browser/tools/eval-with-allow-scripts",

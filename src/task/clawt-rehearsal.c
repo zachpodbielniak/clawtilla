@@ -113,10 +113,10 @@ would_have(JsonObject *call)
 
 	text = json_to_string(json_object_get_member(call, "would_have"), FALSE);
 	if (strlen(text) > 400) {
-		text[397] = '.';
-		text[398] = '.';
-		text[399] = '.';
-		text[400] = '\0';
+		g_autofree gchar *head = clawt_utf8_cap(text, 397);
+
+		g_free(text);
+		text = g_strconcat(head, "...", NULL);
 	}
 
 	return g_steal_pointer(&text);

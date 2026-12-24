@@ -33,6 +33,9 @@
  * sensible rather than an unknown number.
  */
 #define JSONRPC_PARSE_ERROR      (-32700)
+
+/* A server-defined error (JSON-RPC 2.0, -32000 to -32099). */
+#define JSONRPC_SERVER_GONE (-32000)
 #define JSONRPC_INVALID_REQUEST  (-32600)
 #define JSONRPC_METHOD_NOT_FOUND (-32601)
 
@@ -63,10 +66,18 @@ typedef struct {
     GSubprocess    *child;
 
     /*
-     * Both directions have to finish before the loop stops.  Quitting on
-     * the first EOF would cut off a reply that was still being written.
+     * The client going away does not stop the loop by itself: what the
+     * server was still writing is delivered first, and its own EOF ends
+     * it.  The server going away does, since nothing can be answered
+     * after that (guest_gone()).
      */
     gint            open_directions;
+
+    /*
+     * The client's requests with no answer yet: the id as JSON text to
+     * the id itself.
+     */
+    GHashTable     *waiting;
     gint            status;
 } Relay;
 
@@ -968,6 +979,91 @@ direction_closed(Relay *relay)
         g_main_loop_quit(relay->loop);
 }
 
+/*
+ * The id of a message, as JSON text, or NULL when it has none.  @answer
+ * picks a reply (a result or an error), otherwise a request (a method).
+ */
+static gchar *
+message_id(const gchar *line, gboolean answer, JsonNode **out_id)
+{
+    g_autoptr(JsonObject) object = NULL;
+    JsonNode *id;
+
+    parse_object(line, &object, NULL);
+
+    if (object == NULL || !json_object_has_member(object, "id") ||
+        json_object_has_member(object, "method") == answer)
+        return NULL;
+
+    id = json_object_get_member(object, "id");
+
+    if (JSON_NODE_HOLDS_NULL(id))
+        return NULL;
+
+    if (out_id != NULL)
+        *out_id = json_node_copy(id);
+
+    /* Some servers answer "id":"1" to "id":1, and that is an answer. */
+    if (JSON_NODE_HOLDS_VALUE(id) &&
+        json_node_get_value_type(id) == G_TYPE_STRING)
+        return g_strdup(json_node_get_string(id));
+
+    return json_to_string(id, FALSE);
+}
+
+/* Writes to the client, and strikes off the request it answers. */
+static gboolean
+write_client(Relay *relay, const gchar *line)
+{
+    if (g_hash_table_size(relay->waiting) > 0) {
+        g_autofree gchar *id = message_id(line, TRUE, NULL);
+
+        if (id != NULL)
+            g_hash_table_remove(relay->waiting, id);
+    }
+
+    return write_line(relay->to_client, line);
+}
+
+/*
+ * The server has closed its end: crashed, exited, or its ssh dropped.
+ *
+ * Every request it still owed is answered with an error, and the relay
+ * stops, so the CLI sees its connector go.  It used to wait for the
+ * client to finish as well, and a call outstanding at the crash was a
+ * silent hang for the CLI's own timeout.
+ */
+static void
+guest_gone(Relay *relay)
+{
+    GHashTableIter iter;
+    gpointer id;
+
+    g_hash_table_iter_init(&iter, relay->waiting);
+
+    while (g_hash_table_iter_next(&iter, NULL, &id)) {
+        g_autoptr(JsonObject) reply = json_object_new();
+        g_autofree gchar *line = NULL;
+        JsonObject *error = json_object_new();
+
+        json_object_set_string_member(reply, "jsonrpc", "2.0");
+        json_object_set_member(reply, "id", json_node_copy(id));
+        json_object_set_int_member(error, "code", JSONRPC_SERVER_GONE);
+        json_object_set_string_member(
+            error, "message",
+            "The tool server stopped before it answered, so whether this "
+            "was done is not known.");
+        json_object_set_object_member(reply, "error", error);
+        line = render(reply);
+
+        if (!write_line(relay->to_client, line))
+            break;
+    }
+
+    g_hash_table_remove_all(relay->waiting);
+    g_main_loop_quit(relay->loop);
+}
+
 static void
 on_line(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -1018,6 +1114,15 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
             return;
         }
 
+        /* Before the write: a server already gone still owes this one. */
+        if (to_server != NULL && to_client == NULL) {
+            JsonNode *id = NULL;
+            gchar *key = message_id(line, FALSE, &id);
+
+            if (key != NULL)
+                g_hash_table_replace(relay->waiting, key, id);
+        }
+
         if (to_server != NULL && !write_line(relay->to_guest, to_server)) {
             direction_closed(relay);
             return;
@@ -1064,7 +1169,7 @@ on_guest_message(const gchar             *message,
                                    &to_server);
 
     if (to_client != NULL)
-        (void)write_line(relay->to_client, to_client);
+        (void)write_client(relay, to_client);
 
     if (to_server != NULL)
         (void)write_line(relay->to_guest, to_server);
@@ -1087,7 +1192,7 @@ on_guest_bytes(GObject *source, GAsyncResult *result, gpointer user_data)
             g_printerr("clawtilla: relay: %s\n", error->message);
 
         clawt_mcp_reader_finish(relay->guest_reader);
-        direction_closed(relay);
+        guest_gone(relay);
         return;
     }
 
@@ -1118,6 +1223,7 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     g_autoptr(GDataInputStream) from_client = NULL;
     g_autoptr(ClawtMcpReader) guest_reader = NULL;
     g_autoptr(GMainLoop) loop = NULL;
+    g_autoptr(GHashTable) waiting = NULL;
     g_autoptr(GError) error = NULL;
 
     g_return_val_if_fail(argv != NULL && argv[0] != NULL, EXIT_FAILURE);
@@ -1180,6 +1286,10 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
             ? clawt_mcp_results_get_spill_dir(policy->results) : NULL,
         on_guest_message, &relay);
 
+    waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                    (GDestroyNotify)json_node_unref);
+
+    relay.waiting = waiting;
     relay.loop = loop;
     relay.policy = policy;
     relay.from_client = from_client;

@@ -110,7 +110,7 @@ static const gchar usage_text[] =
  * CLI on the other end is waiting on this response before it does
  * anything else, so a buffered reply is a hang rather than a delay.
  */
-static void
+static gboolean
 write_line(GOutputStream *out, JsonNode *node)
 {
     g_autoptr(JsonGenerator) generator = json_generator_new();
@@ -122,17 +122,18 @@ write_line(GOutputStream *out, JsonNode *node)
     text = json_generator_to_data(generator, NULL);
 
     if (text == NULL)
-        return;
+        return TRUE;
 
     if (!g_output_stream_write_all(out, text, strlen(text), &written, NULL,
                                    &error) ||
         !g_output_stream_write_all(out, "\n", 1, &written, NULL, &error)) {
         g_printerr("clawtilla-mcp-server: could not write a reply: %s\n",
                    error != NULL ? error->message : "unknown");
-        return;
+        return FALSE;
     }
 
     g_output_stream_flush(out, NULL, NULL);
+    return TRUE;
 }
 
 static JsonNode *
@@ -216,7 +217,13 @@ make_initialize_result(JsonNode *id)
 /* ── Asking the daemon ───────────────────────────────────────────── */
 
 typedef struct {
-    ClawtClient *client;
+    ClawtClient      *client;
+    GDataInputStream *in;
+    GOutputStream    *out;
+    GMainLoop        *loop;
+    GPtrArray        *calls;    /* Call, not owned: every one in flight */
+    gboolean          eof;      /* the CLI has closed our stdin */
+    gint              status;
     gchar       *agent;
     gchar       *token;
     const gchar *room;   /* which conversation, from the environment */
@@ -227,6 +234,148 @@ typedef struct {
 } Bridge;
 
 /*
+ * One request sent to the daemon and not answered yet.
+ *
+ * Many at once, never one at a time: a call may wait on a person for the
+ * whole of policy.ask_timeout_seconds or run a command for an hour, and
+ * a CLI that made three calls together, or pings meanwhile, was left
+ * without the other answers until that one was in.
+ */
+typedef struct {
+    Bridge       *bridge;
+    JsonNode     *id;          /* owned; NULL for a notification */
+    gchar        *id_text;     /* the id as JSON, to match a cancel */
+    const gchar  *missing;     /* what to say when "response" is absent */
+    GCancellable *cancellable;
+} Call;
+
+static void
+call_free(Call *call)
+{
+    g_clear_pointer(&call->id, json_node_unref);
+    g_free(call->id_text);
+    g_object_unref(call->cancellable);
+    g_free(call);
+}
+
+/* Writes an answer; a CLI that is not there to read it ends the server. */
+static void
+bridge_answer(Bridge *bridge, JsonNode *node)
+{
+    if (write_line(bridge->out, node))
+        return;
+
+    bridge->status = EXIT_FAILURE;
+    g_main_loop_quit(bridge->loop);
+}
+
+/* bridge_answer() for a node made for the purpose.  Takes @node. */
+static void
+bridge_answer_take(Bridge *bridge, JsonNode *node)
+{
+    bridge_answer(bridge, node);
+    json_node_unref(node);
+}
+
+static void
+on_call_answered(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Call *call = user_data;
+    Bridge *bridge = call->bridge;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonNode *response = NULL;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+    g_ptr_array_remove_fast(bridge->calls, call);
+
+    /*
+     * A cancelled call gets no answer, which is what the protocol asks.
+     * One that failed is a JSON-RPC error rather than the end of this
+     * server: the CLI has a whole conversation in flight, and a daemon
+     * that was restarted should cost one tool call, not the session.
+     */
+    if (call->id != NULL && !g_cancellable_is_cancelled(call->cancellable)) {
+        if (reply == NULL)
+            bridge_answer_take(bridge, make_error(
+                call->id, -32000,
+                error != NULL ? error->message : "the daemon did not answer"));
+        else if (!JSON_NODE_HOLDS_OBJECT(reply))
+            bridge_answer_take(bridge, make_error(
+                call->id, -32000, "the daemon sent a malformed reply"));
+        else {
+            response = json_object_get_member(json_node_get_object(reply),
+                                              "response");
+
+            if (response == NULL || JSON_NODE_HOLDS_NULL(response))
+                bridge_answer_take(bridge, make_error(call->id, -32000,
+                                                      call->missing));
+            else
+                bridge_answer(bridge, response);
+        }
+    }
+
+    call_free(call);
+
+    /* The CLI has gone and everything it asked for is answered. */
+    if (bridge->eof && bridge->calls->len == 0)
+        g_main_loop_quit(bridge->loop);
+}
+
+/*
+ * Sends one request to the daemon.  @payload is taken.
+ *
+ * Two hours (TOOL_RPC_TIMEOUT_SECONDS), not the client's default two
+ * minutes: a tool call may be a research run, a command the agent gave
+ * an hour to, or a call an action rule holds until a person answers.
+ * Giving up first reports a timeout for work that is about to succeed --
+ * or that the daemon then does with nobody listening.
+ */
+static void
+bridge_send(Bridge *bridge, const gchar *kind, JsonNode *payload,
+            JsonNode *id, const gchar *missing)
+{
+    Call *call = g_new0(Call, 1);
+
+    call->bridge = bridge;
+    call->id = id != NULL ? json_node_copy(id) : NULL;
+    call->id_text = id != NULL ? json_to_string(id, FALSE) : NULL;
+    call->missing = missing;
+    call->cancellable = g_cancellable_new();
+    g_ptr_array_add(bridge->calls, call);
+
+    clawt_client_request_async_full(bridge->client, kind, payload,
+                                    TOOL_RPC_TIMEOUT_SECONDS,
+                                    call->cancellable, on_call_answered, call);
+}
+
+/*
+ * notifications/cancelled: the CLI no longer wants the answer to one
+ * request.  The daemon is not told -- it has no way to take a call back,
+ * so a command already running runs to its end -- but nothing is written
+ * for a request the CLI has forgotten.
+ */
+static void
+bridge_cancel(Bridge *bridge, JsonObject *notice)
+{
+    JsonNode *params = json_object_get_member(notice, "params");
+    JsonNode *id = params != NULL && JSON_NODE_HOLDS_OBJECT(params)
+        ? json_object_get_member(json_node_get_object(params), "requestId")
+        : NULL;
+    g_autofree gchar *text = id != NULL ? json_to_string(id, FALSE) : NULL;
+    guint i;
+
+    for (i = 0; text != NULL && i < bridge->calls->len; i++) {
+        Call *call = g_ptr_array_index(bridge->calls, i);
+
+        if (g_strcmp0(call->id_text, text) == 0) {
+            g_cancellable_cancel(call->cancellable);
+            return;
+        }
+    }
+}
+
+/*
  * A rehearsal's connector shim (VENTURE #148): one MCP message, sent
  * whole to the daemon, which hands it to a relay of its own running
  * outside this sandbox.  Everything is forwarded, the handshake
@@ -234,13 +383,10 @@ typedef struct {
  * stubs every write before the server can see it.  A notification has
  * no answer and the daemon sends none.
  */
-static JsonNode *
+static void
 forward_connector(Bridge *bridge, JsonNode *message, JsonNode *id)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GError) error = NULL;
-    JsonObject *result;
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
@@ -261,44 +407,21 @@ forward_connector(Bridge *bridge, JsonNode *message, JsonNode *id)
     json_builder_add_value(builder, json_node_ref(message));
     json_builder_end_object(builder);
 
-    reply = clawt_client_request_full(bridge->client, "rehearsal.connector",
-                                      json_builder_get_root(builder),
-                                      TOOL_RPC_TIMEOUT_SECONDS, &error);
-
-    if (id == NULL)
-        return NULL;
-
-    if (reply == NULL)
-        return make_error(id, -32000,
-                          error != NULL ? error->message
-                                        : "the daemon did not answer");
-
-    if (!JSON_NODE_HOLDS_OBJECT(reply))
-        return make_error(id, -32000, "the daemon sent a malformed reply");
-
-    result = json_node_get_object(reply);
-
-    if (!json_object_has_member(result, "response") ||
-        JSON_NODE_HOLDS_NULL(json_object_get_member(result, "response")))
-        return make_error(id, -32000, "the connector sent no response");
-
-    return json_node_ref(json_object_get_member(result, "response"));
+    bridge_send(bridge, "rehearsal.connector", json_builder_get_root(builder),
+                id, "the connector sent no response");
 }
 
 /*
- * Forwards one request and returns the daemon's answer.
+ * Forwards one request; its answer is written when it comes.
  *
  * The request goes across whole and the response comes back whole:
  * clawt_mcp_tools_call() speaks JSON-RPC at both ends, so the tools have
  * one implementation and this cannot drift from it.
  */
-static JsonNode *
+static void
 forward(Bridge *bridge, JsonNode *request, JsonNode *id)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GError) error = NULL;
-    JsonObject *result;
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
@@ -350,67 +473,84 @@ forward(Bridge *bridge, JsonNode *request, JsonNode *id)
     json_builder_add_value(builder, json_node_ref(request));
     json_builder_end_object(builder);
 
-    /*
-     * The payload is handed over, not borrowed: clawt_client_request()
-     * takes it (transfer full).  Keeping a g_autoptr on it as well
-     * unreferenced a node the request had already freed.
-     */
-    /*
-     * Two hours (TOOL_RPC_TIMEOUT_SECONDS), not the client's default two
-     * minutes: a tool call may be a research run, a command the agent
-     * gave an hour to, or a call an action rule holds until a person
-     * answers. Giving up first reports a
-     * timeout for work that is about to succeed -- or that the daemon then
-     * does with nobody listening.
-     */
-    reply = clawt_client_request_full(bridge->client, "tool.rpc",
-                                      json_builder_get_root(builder),
-                                      TOOL_RPC_TIMEOUT_SECONDS, &error);
-
-    if (reply == NULL) {
-        /*
-         * Reported as a JSON-RPC error rather than by dying.  The CLI
-         * has a whole conversation in flight; a daemon that was
-         * restarted should cost one tool call, not the session.
-         */
-        return make_error(id, -32000,
-                          error != NULL ? error->message
-                                        : "the daemon did not answer");
-    }
-
-    if (!JSON_NODE_HOLDS_OBJECT(reply))
-        return make_error(id, -32000, "the daemon sent a malformed reply");
-
-    result = json_node_get_object(reply);
-
-    if (!json_object_has_member(result, "response"))
-        return make_error(id, -32000, "the daemon sent no response");
-
-    return json_node_ref(json_object_get_member(result, "response"));
+    bridge_send(bridge, "tool.rpc", json_builder_get_root(builder), id,
+                "the daemon sent no response");
 }
 
 /* ── The loop ────────────────────────────────────────────────────── */
 
+/* A result with one member: an empty array, or nothing when @member is NULL. */
+static JsonNode *
+make_empty_result(JsonNode *id, const gchar *member)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "jsonrpc");
+    json_builder_add_string_value(builder, "2.0");
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_value(builder, json_node_ref(id));
+    json_builder_set_member_name(builder, "result");
+    json_builder_begin_object(builder);
+    if (member != NULL) {
+        json_builder_set_member_name(builder, member);
+        json_builder_begin_array(builder);
+        json_builder_end_array(builder);
+    }
+    json_builder_end_object(builder);
+    json_builder_end_object(builder);
+
+    return json_builder_get_root(builder);
+}
+
+/*
+ * What the daemon does not implement, answered here.
+ *
+ * Clients ask for the lists as a matter of course, and an error for one
+ * reads as a broken server rather than one with nothing in it.  Each list
+ * has its own member -- a templates list answered with "resources" does
+ * not decode -- and the methods that fetch one thing have no empty
+ * answer at all, so they are errors.
+ */
+static JsonNode *
+make_unserved(JsonNode *id, const gchar *method)
+{
+    if (g_strcmp0(method, "resources/list") == 0)
+        return make_empty_result(id, "resources");
+    if (g_strcmp0(method, "resources/templates/list") == 0)
+        return make_empty_result(id, "resourceTemplates");
+    if (g_strcmp0(method, "prompts/list") == 0)
+        return make_empty_result(id, "prompts");
+    if (g_strcmp0(method, "resources/read") == 0)
+        return make_error(id, -32002, "Resource not found: this server has "
+                                      "no resources");
+    if (g_strcmp0(method, "prompts/get") == 0)
+        return make_error(id, -32602, "Unknown prompt: this server has no "
+                                      "prompts");
+
+    return make_error(id, -32601, "Method not found");
+}
+
 static void
-handle_line(Bridge *bridge, GOutputStream *out, const gchar *line)
+handle_line(Bridge *bridge, const gchar *line)
 {
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(GError) error = NULL;
-    g_autoptr(JsonNode) response = NULL;
     JsonNode *root;
     JsonObject *request;
     JsonNode *id = NULL;
     const gchar *method;
 
     if (!json_parser_load_from_data(parser, line, -1, &error)) {
-        write_line(out, make_error(NULL, -32700, "Parse error"));
+        bridge_answer_take(bridge, make_error(NULL, -32700, "Parse error"));
         return;
     }
 
     root = json_parser_get_root(parser);
 
     if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root)) {
-        write_line(out, make_error(NULL, -32600, "Invalid request"));
+        bridge_answer_take(bridge, make_error(NULL, -32600,
+                                              "Invalid request"));
         return;
     }
 
@@ -419,19 +559,20 @@ handle_line(Bridge *bridge, GOutputStream *out, const gchar *line)
     if (json_object_has_member(request, "id"))
         id = json_object_get_member(request, "id");
 
+    method = json_object_get_string_member_with_default(
+        request, "method", NULL);
+
+    if (id == NULL && g_strcmp0(method, "notifications/cancelled") == 0)
+        bridge_cancel(bridge, request);
+
     /* A rehearsal's connector shim: everything goes to the daemon. */
     if (bridge->connector != NULL) {
-        response = forward_connector(bridge, root, id);
-        if (response != NULL)
-            write_line(out, response);
+        forward_connector(bridge, root, id);
         return;
     }
 
-    method = json_object_has_member(request, "method")
-             ? json_object_get_string_member(request, "method") : NULL;
-
     if (method == NULL) {
-        write_line(out, make_error(id, -32600, "Invalid request"));
+        bridge_answer_take(bridge, make_error(id, -32600, "Invalid request"));
         return;
     }
 
@@ -440,65 +581,51 @@ handle_line(Bridge *bridge, GOutputStream *out, const gchar *line)
      * protocol error, and some clients treat the stray response as the
      * answer to whatever they ask next.
      */
-    if (id == NULL) {
+    if (id == NULL)
+        return;
+
+    if (g_strcmp0(method, "initialize") == 0)
+        bridge_answer_take(bridge, make_initialize_result(id));
+    else if (g_strcmp0(method, "ping") == 0)
+        bridge_answer_take(bridge, make_empty_result(id, NULL));
+    else if (g_strcmp0(method, "tools/list") == 0 ||
+             g_strcmp0(method, "tools/call") == 0)
+        forward(bridge, root, id);
+    else
+        bridge_answer_take(bridge, make_unserved(id, method));
+}
+
+static void
+on_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Bridge *bridge = user_data;
+    g_autofree gchar *line = NULL;
+    g_autoptr(GError) error = NULL;
+    gsize length = 0;
+
+    line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source),
+                                                result, &length, &error);
+
+    if (line == NULL) {
+        if (error != NULL) {
+            g_printerr("clawtilla-mcp-server: read failed: %s\n",
+                       error->message);
+            bridge->status = EXIT_FAILURE;
+        }
+
+        /* Clean end of stdin: the CLI finished.  What it asked is answered. */
+        bridge->eof = TRUE;
+        if (error != NULL || bridge->calls->len == 0)
+            g_main_loop_quit(bridge->loop);
         return;
     }
 
-    if (g_strcmp0(method, "initialize") == 0) {
-        write_line(out, make_initialize_result(id));
-        return;
-    }
+    /* Re-armed before the line is handled, which may answer it at once. */
+    g_data_input_stream_read_line_async(bridge->in, G_PRIORITY_DEFAULT, NULL,
+                                        on_line, bridge);
 
-    if (g_strcmp0(method, "ping") == 0) {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "jsonrpc");
-        json_builder_add_string_value(builder, "2.0");
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_value(builder, json_node_ref(id));
-        json_builder_set_member_name(builder, "result");
-        json_builder_begin_object(builder);
-        json_builder_end_object(builder);
-        json_builder_end_object(builder);
-
-        write_line(out, json_builder_get_root(builder));
-        return;
-    }
-
-    /*
-     * Everything the daemon does not implement is answered here rather
-     * than forwarded: resources/list and prompts/list are asked for by
-     * clients as a matter of course, and an error for them reads as a
-     * broken server rather than one with no resources.
-     */
-    if (g_str_has_prefix(method, "resources/") ||
-        g_str_has_prefix(method, "prompts/")) {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "jsonrpc");
-        json_builder_add_string_value(builder, "2.0");
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_value(builder, json_node_ref(id));
-        json_builder_set_member_name(builder, "result");
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(
-            builder, g_str_has_prefix(method, "resources/") ? "resources"
-                                                            : "prompts");
-        json_builder_begin_array(builder);
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
-        json_builder_end_object(builder);
-
-        write_line(out, json_builder_get_root(builder));
-        return;
-    }
-
-    response = forward(bridge, root, id);
-
-    if (response != NULL)
-        write_line(out, response);
+    if (length > 0)
+        handle_line(bridge, line);
 }
 
 int
@@ -510,8 +637,9 @@ main(int argc, char *argv[])
     g_autoptr(GDataInputStream) in = NULL;
     g_autoptr(GOutputStream) out = NULL;
     g_autoptr(GInputStream) raw_in = NULL;
+    g_autoptr(GMainLoop) loop = NULL;
+    g_autoptr(GPtrArray) calls = NULL;
     Bridge bridge = { 0 };
-    gint status = EXIT_SUCCESS;
 
     context = g_option_context_new("- clawtilla's tools over MCP");
     g_option_context_add_main_entries(context, entries, NULL);
@@ -602,31 +730,20 @@ main(int argc, char *argv[])
     g_data_input_stream_set_newline_type(in, G_DATA_STREAM_NEWLINE_TYPE_ANY);
     out = g_unix_output_stream_new(STDOUT_FILENO, FALSE);
 
-    for (;;) {
-        g_autofree gchar *line = NULL;
-        gsize length = 0;
+    loop = g_main_loop_new(NULL, FALSE);
+    calls = g_ptr_array_new();
+    bridge.in = in;
+    bridge.out = out;
+    bridge.loop = loop;
+    bridge.calls = calls;
+    bridge.status = EXIT_SUCCESS;
 
-        line = g_data_input_stream_read_line(in, &length, NULL, &error);
-
-        if (line == NULL) {
-            /* Clean end of stdin: the CLI finished. */
-            if (error != NULL) {
-                g_printerr("clawtilla-mcp-server: read failed: %s\n",
-                           error->message);
-                status = EXIT_FAILURE;
-            }
-
-            break;
-        }
-
-        if (length == 0)
-            continue;
-
-        handle_line(&bridge, out, line);
-    }
+    g_data_input_stream_read_line_async(in, G_PRIORITY_DEFAULT, NULL, on_line,
+                                        &bridge);
+    g_main_loop_run(loop);
 
     g_free(bridge.token);
     g_free(bridge.session);
 
-    return status;
+    return bridge.status;
 }

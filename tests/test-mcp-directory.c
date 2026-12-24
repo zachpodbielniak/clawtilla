@@ -914,6 +914,56 @@ test_two_accounts_and_a_directory(void)
 	}
 }
 
+/*
+ * A signature is shortened between characters.  A tool's words are its
+ * author's, in any language, and half a character made the whole reply
+ * something no JSON parser takes.
+ */
+static void
+test_a_signature_stays_text(void)
+{
+	guint pad;
+
+	for (pad = 0; pad < 4; pad++) {
+		g_autoptr(ClawtMcpDirectory) directory = clawt_mcp_directory_new(
+			"forge", CLAWT_TOOL_DIRECTORY_AUTO, TRUE, 1, 1);
+		g_autoptr(JsonArray) tools = json_array_new();
+		g_autoptr(GString) owl = g_string_new("");
+		g_autofree gchar *found = NULL;
+		guint i;
+
+		for (i = 0; i < pad; i++)
+			g_string_append_c(owl, 'x');
+		for (i = 0; i < 80; i++)
+			g_string_append(owl, "\360\237\246\211");
+
+		for (i = 0; i < 3; i++) {
+			g_autofree gchar *name = g_strdup_printf("bird_%u", i);
+			JsonObject *tool = make_tool(name, "Find a bird.",
+			                             i == 0 ? "kind" : owl->str);
+
+			if (i == 0) {
+				JsonArray *values = json_array_new();
+
+				json_array_add_string_element(values, owl->str);
+				json_object_set_array_member(
+					json_object_get_object_member(
+						json_object_get_object_member(
+							json_object_get_object_member(
+								tool, "inputSchema"),
+							"properties"), "kind"),
+					"enum", values);
+			}
+			json_array_add_object_element(tools, tool);
+		}
+
+		clawt_mcp_directory_load(directory, tools);
+		found = clawt_mcp_directory_search(directory, "bird", 3);
+		g_assert_nonnull(strstr(found, "bird_0"));
+		g_assert_true(g_utf8_validate(found, -1, NULL));
+	}
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -930,6 +980,8 @@ main(int argc, char *argv[])
 			test_pages_are_gathered);
 	g_test_add_func("/mcp-directory/census-round-trip",
 			test_census_round_trip);
+	g_test_add_func("/mcp-directory/a-signature-stays-text",
+			test_a_signature_stays_text);
 	g_test_add_func("/mcp-directory/status-label", test_status_label);
 	g_test_add_func("/mcp-directory/two-accounts-and-a-directory",
 			test_two_accounts_and_a_directory);

@@ -1992,7 +1992,9 @@ clawt_daemon_handle_misc(
                     clawt_ipc_payload_string(payload, "peer"));
         }
 
-        if (clawt_mcp_tools_call_defers(self->mcp_tools, agent_id, rpc)) {
+        if (clawt_mcp_tools_call_defers_in_room(
+                self->mcp_tools, agent_id,
+                clawt_ipc_payload_string(payload, "room"), rpc)) {
             ClawtIpcPending *pending =
                 clawt_ipc_server_defer(self->ipc_server, request);
 

@@ -1472,7 +1472,14 @@ pass-through: ~clawt_mcp_tools_call()~ already takes a JSON-RPC request
 and returns a JSON-RPC response, so the tools have one implementation
 and the server cannot drift from it.  It answers ~initialize~, ~ping~
 and the empty ~resources/~ and ~prompts/~ lists itself, because those
-are transport boilerplate the daemon has no opinion about.
+are transport boilerplate the daemon has no opinion about.  Each list has
+its own member (~resources~, ~resourceTemplates~, ~prompts~); fetching
+one resource or prompt is an error, since there are none.
+
+Calls are independent: one that waits on a person or a long command holds
+up neither the calls sent after it nor a ~ping~, and answers come back as
+they are ready.  A ~notifications/cancelled~ drops the answer; it does not
+take the call back, so a command already running runs to its end.
 
 It authenticates with the agent's own token -- the same one the link
 uses -- so one agent on this machine cannot call tools as another.  The

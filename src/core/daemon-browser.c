@@ -94,6 +94,12 @@ typedef struct {
     ClawtBrowser    *browser;
     ClawtIpcPending *pending;   /* NULL for a stop nobody waits on */
     gchar           *url;
+
+    /* An agent asked, from its shell: judged as its own tool would be. */
+    gboolean              by_agent;
+    ClawtRuntimeNetwork   network;
+    ClawtEgressAllowlist *allow;    /* owned, nullable */
+
     gint             x;
     gint             y;
     JsonNode        *payload;   /* the answer, built on the worker */
@@ -107,6 +113,7 @@ job_free(gpointer data)
 
     g_clear_object(&job->browser);
     g_free(job->url);
+    g_clear_pointer(&job->allow, clawt_egress_allowlist_unref);
     g_clear_pointer(&job->payload, json_node_unref);
     g_clear_error(&job->error);
     g_free(job);
@@ -164,6 +171,33 @@ add_page(JsonBuilder *builder, ClawtBrowser *browser)
     add_fill(builder, browser);
 }
 
+/*
+ * For an agent's request: whether what the browser is asked for, or the
+ * page it is on, is one that agent may have.  Judged before and after, as
+ * its own browser tools are, or its shell would be a way round them.
+ */
+static gboolean
+job_allowed(Job *job, gboolean before)
+{
+    g_autofree gchar *why = NULL;
+
+    if (!job->by_agent || job->kind == JOB_STOP || job->error != NULL)
+        return job->error == NULL;
+
+    /* An open leaves the page behind, so only where it lands matters. */
+    why = before && job->kind == JOB_OPEN
+        ? clawt_browser_open_refusal(job->browser, job->url, job->network,
+                                     job->allow)
+        : clawt_browser_page_refusal(job->browser, job->network, job->allow);
+
+    if (why == NULL)
+        return TRUE;
+
+    g_set_error_literal(&job->error, CLAWT_ERROR,
+                        CLAWT_ERROR_PERMISSION_DENIED, why);
+    return FALSE;
+}
+
 static void
 job_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
 {
@@ -174,15 +208,21 @@ job_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellabl
     (void)source;
     (void)cancellable;
 
+    if (!job_allowed(job, TRUE)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
     switch (job->kind) {
     case JOB_STOP:
         clawt_browser_stop(job->browser);
         break;
 
     case JOB_OPEN: {
-        g_autoptr(JsonNode) result = clawt_browser_navigate(job->browser, job->url, 20,
-                                                            NULL, &job->error);
+        g_autoptr(JsonNode) result = NULL;
 
+        result = clawt_browser_navigate(job->browser, job->url, 20, NULL,
+                                        &job->error);
         (void)result;
         break;
     }
@@ -218,7 +258,7 @@ job_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellabl
         break;
     }
 
-    if (job->error == NULL) {
+    if (job_allowed(job, FALSE)) {
         clawt_browser_refresh_page(job->browser);
         json_builder_begin_object(builder);
         add_page(builder, job->browser);
@@ -569,6 +609,21 @@ clawt_daemon_handle_browser(ClawtDaemon *self, const gchar *kind, JsonNode *requ
 
     job = g_new0(Job, 1);
     job->browser = g_steal_pointer(&browser);
+
+    if (clawt_daemon_cli_agent() != NULL) {
+        ClawtAgent *caller = clawt_agent_manager_get(self->agents,
+                                                     clawt_daemon_cli_agent());
+        g_auto(GStrv) entries = clawt_config_get_string_list(self->config,
+                                                             "egress.allow");
+
+        job->by_agent = TRUE;
+        job->network = caller != NULL
+            ? (ClawtRuntimeNetwork)clawt_agent_config_get_enum(
+                  clawt_agent_get_config(caller), "runtime.network")
+            : CLAWT_RUNTIME_NETWORK_NONE;
+        job->allow = clawt_egress_allowlist_new(
+            (const gchar * const *)entries, NULL);
+    }
 
     if (g_strcmp0(kind, "browser.frame") == 0) {
         job->kind = JOB_FRAME;

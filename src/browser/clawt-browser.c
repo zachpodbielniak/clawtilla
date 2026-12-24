@@ -601,10 +601,10 @@ start_locked(ClawtBrowser *self, GError **error)
         gsize length = 0;
 
         if (g_file_get_contents(log, &tail, &length, NULL) && length > 400) {
-            gchar *start = tail + length - 400;
+            gchar *last = clawt_utf8_truncate(tail, 400, TRUE);
 
-            memmove(tail, start, 400);
-            tail[400] = '\0';
+            g_free(tail);
+            tail = last;
         }
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
                     "gsurf %s before its control socket appeared (%s)%s%s",
@@ -1197,6 +1197,176 @@ read_document(ClawtBrowser *self, gchar **state, gchar **identity)
     *state = g_strndup(line, (gsize)(space - line));
     *identity = g_strdup(space + 1);
     return TRUE;
+}
+
+gchar *
+clawt_browser_url_refusal(const gchar          *url,
+                          ClawtRuntimeNetwork   network,
+                          ClawtEgressAllowlist *allow)
+{
+    g_autoptr(GUri) uri = NULL;
+    g_autoptr(GPtrArray) addresses = NULL;
+    g_autoptr(GInetAddress) literal = NULL;
+    g_autofree gchar *why = NULL;
+    const gchar *scheme;
+    const gchar *host;
+    const gchar *c;
+    gint port;
+
+    if (url == NULL || *url == '\0')
+        return g_strdup("Give a url to open.");
+
+    /*
+     * 1. Characters the browser reads differently from GUri -- it drops a
+     *    tab or newline and takes a backslash for a slash -- would have it
+     *    open another address than the one judged below.
+     */
+    for (c = url; *c != '\0' && *c != '?' && *c != '#'; c++)
+        if (g_ascii_iscntrl(*c) || *c == '\\')
+            return g_strdup("That url has a control character or a backslash "
+                            "in it; write it without.");
+
+    /* 2. The scheme. */
+    scheme = g_uri_peek_scheme(url);
+
+    if (g_ascii_strcasecmp(url, "about:blank") == 0)
+        return NULL;
+
+    /*
+     * A data: page is the caller's own markup, and markup loads things:
+     * a frame on a private address, then a screenshot.  With a network
+     * of its own to keep to, the agent does not get to write one.
+     */
+    if (g_strcmp0(scheme, "data") == 0)
+        return network == CLAWT_RUNTIME_NETWORK_OPEN ? NULL : g_strdup(
+            "Your browser does not open data: pages, because what such a "
+            "page loads would not go through your network's limits "
+            "(runtime.network).");
+
+    if (g_strcmp0(scheme, "http") != 0 && g_strcmp0(scheme, "https") != 0)
+        return g_strdup_printf(
+            "Your browser opens http and https pages, not %s: ones. It runs "
+            "outside your computer, so it is not a way to read files; use "
+            "your own file tools for those.",
+            scheme != NULL ? scheme : "schemeless");
+
+    uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED | G_URI_FLAGS_ENCODED,
+                      NULL);
+    host = uri != NULL ? g_uri_get_host(uri) : NULL;
+
+    if (host == NULL || *host == '\0')
+        return g_strdup("That url names no host.");
+
+    /* 3. The host, for an agent whose network is not the machine's own. */
+    switch (network) {
+    case CLAWT_RUNTIME_NETWORK_OPEN:
+        return NULL;
+
+    case CLAWT_RUNTIME_NETWORK_NONE:
+        return g_strdup("You have no network (runtime.network is none), and "
+                        "your browser is not a way round that.");
+
+    case CLAWT_RUNTIME_NETWORK_GATED:
+        break;
+    }
+
+    port = g_uri_get_port(uri);
+    if (port < 0)
+        port = g_strcmp0(scheme, "https") == 0 ? 443 : 80;
+
+    literal = g_inet_address_new_from_string(host);
+    addresses = g_ptr_array_new_with_free_func(g_object_unref);
+
+    if (literal != NULL) {
+        g_ptr_array_add(addresses, g_object_ref(literal));
+    } else {
+        g_autoptr(GResolver) resolver = g_resolver_get_default();
+        GList *found = g_resolver_lookup_by_name(resolver, host, NULL, NULL);
+        GList *l;
+
+        for (l = found; l != NULL; l = l->next)
+            g_ptr_array_add(addresses, g_object_ref(l->data));
+        g_resolver_free_addresses(found);
+    }
+
+    why = clawt_egress_decide(host, (guint16)port, addresses, allow);
+    if (why == NULL)
+        return NULL;
+
+    return g_strdup_printf(
+        "Your browser is held to what your egress gate allows, and it does "
+        "not allow this: %s. If you need it, ask your operator to add it to "
+        "egress.allow.", why);
+}
+
+/* Whether @url is the session's home, which the operator chose. */
+static gboolean
+is_home(ClawtBrowser *self, const gchar *url)
+{
+    g_autofree gchar *home = NULL;
+    const gchar *rest;
+
+    g_mutex_lock(&self->state);
+    home = g_strdup(self->home);
+    g_mutex_unlock(&self->state);
+
+    if (home == NULL || *home == '\0' || !g_str_has_prefix(url, home))
+        return FALSE;
+
+    /* The browser puts a slash after a bare host. */
+    rest = url + strlen(home);
+    return *rest == '\0' || g_strcmp0(rest, "/") == 0;
+}
+
+gchar *
+clawt_browser_open_refusal(ClawtBrowser         *self,
+                           const gchar          *url,
+                           ClawtRuntimeNetwork   network,
+                           ClawtEgressAllowlist *allow)
+{
+    g_return_val_if_fail(CLAWT_IS_BROWSER(self), NULL);
+
+    if (url != NULL && is_home(self, url))
+        return NULL;
+
+    return clawt_browser_url_refusal(url, network, allow);
+}
+
+gchar *
+clawt_browser_page_refusal(ClawtBrowser         *self,
+                           ClawtRuntimeNetwork   network,
+                           ClawtEgressAllowlist *allow)
+{
+    g_autofree gchar *uri = NULL;
+    g_autofree gchar *why = NULL;
+    g_autoptr(JsonNode) params = NULL;
+    g_autoptr(JsonNode) left = NULL;
+    JsonObject *object;
+
+    g_return_val_if_fail(CLAWT_IS_BROWSER(self), NULL);
+
+    /* Not running: it will start on its home. */
+    if (!clawt_browser_is_running(self))
+        return NULL;
+
+    clawt_browser_refresh_page(self);
+    uri = clawt_browser_dup_uri(self);
+
+    if (uri == NULL || *uri == '\0')
+        return NULL;
+
+    why = clawt_browser_open_refusal(self, uri, network, allow);
+    if (why == NULL)
+        return NULL;
+
+    object = json_object_new();
+    json_object_set_string_member(object, "uri", "about:blank");
+    params = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(params, object);
+    left = clawt_browser_call(self, "navigate", params, 30, NULL);
+
+    return g_strdup_printf("The page your browser ended up on is not one you "
+                           "may see, so it was closed. %s", why);
 }
 
 JsonNode *

@@ -166,6 +166,8 @@ typedef struct {
     gboolean           approve;
     guint              asked;
     gchar             *asked_rule;
+    gchar             *asked_summary;
+    ClawtWaitManager  *waits;
 } ToolsFixture;
 
 static void
@@ -175,8 +177,10 @@ fake_policy(const gchar *agent_id, const gchar *tool, ClawtActionClass action,
 {
     ToolsFixture *fixture = user_data;
 
-    (void)agent_id; (void)tool; (void)action; (void)mode; (void)summary;
+    (void)agent_id; (void)tool; (void)action; (void)mode;
     fixture->asked++;
+    g_free(fixture->asked_summary);
+    fixture->asked_summary = g_strdup(summary);
     g_free(fixture->asked_rule);
     fixture->asked_rule = g_strdup(rule);
     reply(fixture->approve, fixture->approve ? NULL : "the operator said no", reply_data);
@@ -208,11 +212,13 @@ static void
 tools_teardown(ToolsFixture *fixture)
 {
     g_clear_object(&fixture->tools);
+    g_clear_object(&fixture->waits);
     g_clear_object(&fixture->guard);
     g_clear_object(&fixture->tasks);
     g_clear_object(&fixture->agents);
     g_clear_object(&fixture->config);
     g_clear_pointer(&fixture->asked_rule, g_free);
+    g_clear_pointer(&fixture->asked_summary, g_free);
     clawt_test_remove_tree(fixture->dir);
     g_clear_pointer(&fixture->dir, g_free);
 }
@@ -273,16 +279,22 @@ on_done(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 static JsonNode *
-call_deferred(ToolsFixture *fixture, JsonNode *request)
+call_deferred_in(ToolsFixture *fixture, const gchar *room, JsonNode *request)
 {
     Probe probe = { FALSE, NULL };
     gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
 
-    clawt_mcp_tools_call_async(fixture->tools, "chief", NULL, request, on_done, &probe);
+    clawt_mcp_tools_call_async(fixture->tools, "chief", room, request, on_done, &probe);
     while (!probe.arrived && g_get_monotonic_time() < deadline)
         g_main_context_iteration(NULL, FALSE);
     g_assert_true(probe.arrived);
     return probe.response;
+}
+
+static JsonNode *
+call_deferred(ToolsFixture *fixture, JsonNode *request)
+{
+    return call_deferred_in(fixture, NULL, request);
 }
 
 /* A waiting rule defers even a tool that normally answers at once. */
@@ -338,6 +350,489 @@ test_ask_without_inbox_refuses(void)
     response = call_deferred(&fixture, request);
     g_assert_nonnull(strstr(text_of(response, &is_error), "nobody here to ask"));
     g_assert_true(is_error);
+
+    tools_teardown(&fixture);
+}
+
+static JsonNode *
+request_with(const gchar *tool, const gchar *arguments)
+{
+    g_autofree gchar *text = g_strdup_printf(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"%s\",\"arguments\":%s}}", tool, arguments);
+    JsonNode *node = json_from_string(text, NULL);
+
+    g_assert_nonnull(node);
+    return node;
+}
+
+static gboolean
+no_routine(const gchar *verb, const gchar *id, JsonObject *payload,
+           gpointer user_data, GError **error)
+{
+    (void)verb; (void)id; (void)payload; (void)user_data; (void)error;
+    return TRUE;
+}
+
+/*
+ * chief's own computer, the host confined to its directory, and what its
+ * routine and wait tools need to be offered.
+ */
+static void
+give_chief_a_computer(ToolsFixture *fixture)
+{
+    g_autofree gchar *waits_dir = g_build_filename(fixture->dir, "waits", NULL);
+    ClawtAgent *agent = clawt_agent_manager_get(fixture->agents, "chief");
+    g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE,
+                                                        fixture->dir);
+    g_autoptr(ClawtComputer) computer = clawt_host_computer_new("chief", sandbox);
+
+    g_assert_true(clawt_computer_start(computer, NULL));
+    clawt_agent_set_computer(agent, computer);
+
+    clawt_mcp_tools_set_routine_func(fixture->tools, no_routine, NULL, NULL);
+    fixture->waits = clawt_wait_manager_new(waits_dir, NULL);
+    clawt_mcp_tools_set_waits(fixture->tools, fixture->waits);
+}
+
+/* Calls that carry a condition, with one that starts a process. */
+static const struct {
+    const gchar *tool;
+    const gchar *process;
+    const gchar *plain;
+} condition_calls[] = {
+    { "clawtilla_routine_add",
+      "{\"id\":\"g\",\"instructions\":\"x\",\"kind\":\"conditional\","
+      "\"every\":\"30m\",\"when\":{\"any\":[{\"kind\":\"file\","
+      "\"path\":\"a\"},{\"kind\":\"command\",\"command\":\"true\"}]}}",
+      "{\"id\":\"g\",\"instructions\":\"x\",\"schedule\":\"0 7 * * *\"}" },
+    { "clawtilla_wait_until",
+      "{\"label\":\"n\",\"kind\":\"command\",\"command\":\"true\"}",
+      "{\"label\":\"n\",\"kind\":\"file\",\"path\":\"a\"}" }
+};
+
+/*
+ * A condition that runs a program is a program the agent runs: the rule
+ * on `exec` is the rule on it, whichever tool carries it in.
+ */
+static void
+test_a_condition_s_command_is_exec(void)
+{
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(condition_calls); i++) {
+        ToolsFixture denied = { 0 };
+        ToolsFixture asked = { 0 };
+        g_autoptr(JsonNode) process = request_with(condition_calls[i].tool,
+                                                   condition_calls[i].process);
+        g_autoptr(JsonNode) plain = request_with(condition_calls[i].tool,
+                                                 condition_calls[i].plain);
+        g_autoptr(JsonNode) refused = NULL;
+        g_autoptr(JsonNode) no = NULL;
+        g_autofree gchar *why = NULL;
+        gboolean is_error = FALSE;
+
+        tools_setup(&denied, "\"exec=deny\"", TRUE);
+        give_chief_a_computer(&denied);
+        refused = clawt_mcp_tools_call(denied.tools, "chief", NULL, process);
+        g_test_message("%s", text_of(refused, &is_error));
+        g_assert_nonnull(strstr(text_of(refused, &is_error), "'exec=deny'"));
+        g_assert_true(is_error);
+
+        /* And at the moment one saved before the rule would run. */
+        why = clawt_mcp_exec_refusal(denied.tools, "chief");
+        g_assert_nonnull(why);
+        tools_teardown(&denied);
+
+        tools_setup(&asked, "\"exec=ask\"", TRUE);
+        give_chief_a_computer(&asked);
+        g_assert_true(clawt_mcp_tools_call_defers(asked.tools, "chief", process));
+        g_assert_false(clawt_mcp_tools_call_defers(asked.tools, "chief", plain));
+        no = call_deferred(&asked, process);
+        g_assert_cmpstr(text_of(no, &is_error), ==, "the operator said no");
+        g_assert_true(is_error);
+        g_assert_cmpstr(asked.asked_rule, ==, "exec=ask");
+        g_assert_cmpuint(asked.asked, ==, 1);
+        tools_teardown(&asked);
+    }
+}
+
+/* Counts what a check would have run. */
+static gboolean
+count_command(const gchar *agent_id, const gchar *const *argv,
+              guint timeout_seconds, gboolean already_wrapped,
+              GCancellable *cancellable, gint *out_exit, gchar **out_stdout,
+              gpointer user_data, GError **error)
+{
+    (void)agent_id; (void)argv; (void)timeout_seconds; (void)already_wrapped;
+    (void)cancellable; (void)error;
+
+    g_atomic_int_inc((gint *)user_data);
+    if (out_exit != NULL)
+        *out_exit = 0;
+    if (out_stdout != NULL)
+        *out_stdout = g_strdup("");
+    return TRUE;
+}
+
+/*
+ * clawtilla_routine_test is a read, and the check it makes can run a
+ * program: a rule on exec, a consultation and a read-only run each stop
+ * it, for a tree in the call and for one already saved.  A check that
+ * runs nothing is still a read.
+ */
+static void
+test_a_routine_test_is_exec_when_it_runs_one(void)
+{
+    static const gchar *const process[] = {
+        "{\"when\":{\"kind\":\"command\",\"command\":\"true\"}}",
+        "{\"id\":\"saved\"}"
+    };
+    static const struct {
+        const gchar *rules;
+        const gchar *room;
+        const gchar *says;   /* the refusal, or NULL when it runs */
+    } rows[] = {
+        { "\"exec=deny\"", NULL,       "'exec=deny'" },
+        { "\"exec=ask\"",  NULL,       "the operator said no" },
+        { "",               "consult",  "consult" },
+        { "",               "looking",  "read-only" },
+        { "",               NULL,       NULL }
+    };
+    guint i;
+    guint k;
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        ToolsFixture fixture = { 0 };
+        g_autofree gchar *state = NULL;
+        g_autoptr(ClawtRoutineRunner) runner = NULL;
+        g_autoptr(ClawtMailboxItem) asked = NULL;
+        g_autoptr(JsonNode) tree = json_from_string(
+            "{\"kind\":\"command\",\"command\":\"true\"}", NULL);
+        g_autoptr(JsonNode) plain = request_with(
+            "clawtilla_routine_test",
+            "{\"when\":{\"kind\":\"file\",\"path\":\"a\"}}");
+        g_autoptr(JsonNode) looked = NULL;
+        ClawtRoutine *saved;
+        ClawtAgent *chief;
+        gboolean is_error = FALSE;
+        gint ran = 0;
+
+        tools_setup(&fixture, rows[i].rules, TRUE);
+        give_chief_a_computer(&fixture);
+        chief = clawt_agent_manager_get(fixture.agents, "chief");
+
+        saved = clawt_config_add_routine(fixture.config, "saved", NULL);
+        clawt_routine_set_string(saved, "agent", "chief");
+        clawt_routine_set_string(saved, "kind", "conditional");
+        clawt_routine_set_string(saved, "every", "30m");
+        clawt_routine_set_json(saved, "when", tree);
+
+        state = g_build_filename(fixture.dir, "routines.json", NULL);
+        runner = clawt_routine_runner_new(fixture.config, state);
+        clawt_routine_runner_set_command(runner, count_command, &ran);
+        clawt_mcp_tools_set_routine_runner(fixture.tools, runner);
+
+        asked = clawt_mailbox_item_new("lead", "chief", "is this sound?");
+        clawt_mailbox_item_set_room(asked, "consult");
+        clawt_mailbox_item_set_consult(asked, TRUE);
+        clawt_agent_deliver_item(chief, asked, TRUE);
+        clawt_agent_note_typing(chief, "consult", TRUE);
+        clawt_agent_deliver_turn(chief, "dm:chief:user", 0, TRUE, "user", NULL);
+        clawt_agent_note_typing(chief, "dm:chief:user", TRUE);
+        clawt_mcp_tools_set_room_read_only(fixture.tools, "looking", TRUE);
+
+        for (k = 0; k < G_N_ELEMENTS(process); k++) {
+            g_autoptr(JsonNode) request = request_with("clawtilla_routine_test",
+                                                       process[k]);
+            g_autoptr(JsonNode) answer = call_deferred_in(
+                &fixture, rows[i].room != NULL ? rows[i].room
+                                               : "dm:chief:user", request);
+            const gchar *text = text_of(answer, &is_error);
+
+            g_test_message("%s %s %s: %s", rows[i].rules,
+                           rows[i].room != NULL ? rows[i].room : "-",
+                           process[k], text);
+            g_assert_true(is_error == (rows[i].says != NULL));
+            if (rows[i].says != NULL)
+                g_assert_nonnull(strstr(text, rows[i].says));
+            g_assert_cmpint(g_atomic_int_get(&ran), ==,
+                            rows[i].says != NULL ? 0 : (gint)k + 1);
+        }
+
+        looked = call_deferred_in(&fixture, rows[i].room != NULL
+                                  ? rows[i].room : "dm:chief:user", plain);
+        (void)text_of(looked, &is_error);
+        g_assert_false(is_error);
+
+        clawt_mcp_tools_set_routine_runner(fixture.tools, NULL);
+        g_clear_object(&runner);
+        tools_teardown(&fixture);
+    }
+}
+
+/*
+ * The question the operator reads is cut between characters: a frame
+ * with half of one is not UTF-8, and the client that got it dropped it.
+ */
+static void
+test_a_long_question_stays_text(void)
+{
+    ToolsFixture fixture = { 0 };
+    guint pad;
+
+    tools_setup(&fixture, "\"exec=ask\"", TRUE);
+    give_chief_a_computer(&fixture);
+
+    for (pad = 0; pad < 4; pad++) {
+        g_autoptr(GString) command = g_string_new("{\"command\":\"");
+        g_autoptr(JsonNode) request = NULL;
+        g_autoptr(JsonNode) no = NULL;
+        guint i;
+
+        for (i = 0; i < pad; i++)
+            g_string_append_c(command, 'x');
+        for (i = 0; i < 2000; i++)
+            g_string_append(command, "\xf0\x9f\xa6\x89");
+        g_string_append(command, "\"}");
+
+        request = request_with("clawtilla_computer_exec", command->str);
+        no = call_deferred(&fixture, request);
+        g_assert_nonnull(no);
+        g_assert_nonnull(fixture.asked_summary);
+        g_assert_true(g_utf8_validate(fixture.asked_summary, -1, NULL));
+        g_assert_cmpuint(strlen(fixture.asked_summary), <, 4000);
+    }
+
+    tools_teardown(&fixture);
+}
+
+static ClawtPolicyMode
+fake_cap(const gchar *agent_id, const gchar *room_id, const gchar *tool,
+         ClawtActionClass action, gpointer user_data)
+{
+    (void)agent_id; (void)tool; (void)action; (void)user_data;
+
+    return g_strcmp0(room_id, "fed:lab:chief:atlas") == 0 ? CLAWT_POLICY_ASK
+                                                           : CLAWT_POLICY_ALLOW;
+}
+
+/*
+ * A linked fleet's cap is on a conversation, so whether a call waits is
+ * a question about the conversation too.  Judged without it, the call was
+ * sent down the route that cannot wait and refused there.
+ */
+static void
+test_deferral_is_judged_in_the_room(void)
+{
+    ToolsFixture fixture = { 0 };
+    ClawtMcpFederationHooks hooks = { 0 };
+    g_autoptr(JsonNode) request = request_for("clawtilla_list_agents");
+
+    tools_setup(&fixture, "", TRUE);
+    hooks.cap = fake_cap;
+    clawt_mcp_tools_set_federation_hooks(fixture.tools, &hooks, NULL, NULL);
+
+    g_assert_true(clawt_mcp_tools_call_defers_in_room(
+        fixture.tools, "chief", "fed:lab:chief:atlas", request));
+    g_assert_false(clawt_mcp_tools_call_defers_in_room(
+        fixture.tools, "chief", "dm:chief:user", request));
+    g_assert_false(clawt_mcp_tools_call_defers(fixture.tools, "chief", request));
+
+    tools_teardown(&fixture);
+}
+
+typedef struct {
+    ClawtTaskManager *tasks;
+    guint             sent;
+    guint             delegated;
+} Remote;
+
+static gchar *
+fake_send(const gchar *agent_id, const gchar *ref, const gchar *body,
+          gboolean *is_error, gpointer user_data)
+{
+    (void)agent_id; (void)ref; (void)body; (void)is_error;
+    ((Remote *)user_data)->sent++;
+    return g_strdup("sent");
+}
+
+static gchar *
+fake_delegate(const gchar *agent_id, const gchar *ref, const gchar *work,
+              const gchar *title, const gchar *reason, const gchar *turn_room,
+              gboolean *is_error, gpointer user_data)
+{
+    Remote *remote = user_data;
+
+    (void)title; (void)reason; (void)turn_room; (void)is_error;
+
+    /* The proxy, as the daemon's own hook makes it. */
+    g_assert_nonnull(clawt_task_manager_create(remote->tasks, agent_id, ref,
+                                               work, NULL, NULL));
+    remote->delegated++;
+    return g_strdup("delegated");
+}
+
+static gboolean
+fake_deliver(const gchar *from, const gchar *target, const gchar *body,
+             const gchar *task_id, gint depth, ClawtPriority priority,
+             gpointer user_data, GError **error)
+{
+    (void)from; (void)target; (void)body; (void)task_id; (void)depth;
+    (void)priority; (void)user_data; (void)error;
+    return TRUE;
+}
+
+/*
+ * An option the link does not carry is refused by name, and nothing is
+ * sent.  Dropped, a consultation arrived as work and work that was to
+ * wait began at once, both reported as done.
+ */
+static void
+test_another_fleet_is_not_given_what_it_is_not_told(void)
+{
+    static const struct {
+        const gchar *tool;
+        const gchar *option;    /* one more member */
+        const gchar *names;     /* what the refusal says, or NULL: it goes */
+    } rows[] = {
+        { "clawtilla_message_agent", "\"reply\":\"none\"",    "reply: none" },
+        { "clawtilla_message_agent", "\"consult\":true",      "consult" },
+        { "clawtilla_message_agent", "\"priority\":\"high\"", "priority" },
+        { "clawtilla_message_agent", "\"task_id\":\"task-1\"", "task_id" },
+        { "clawtilla_message_agent", "\"priority\":\"normal\"", NULL },
+        { "clawtilla_message_agent", "\"task_id\":\"\"",    NULL },
+        { "clawtilla_ask_agent",     "\"consult\":true",      "consult" },
+        { "clawtilla_delegate", "\"after\":\"task-1\"",       "after" },
+        { "clawtilla_delegate", "\"mode\":\"consult\"",       "mode: consult" },
+        { "clawtilla_delegate", "\"thread\":\"new\"",         "thread: new" },
+        { "clawtilla_delegate", "\"model\":\"m\"",            "model" },
+        { "clawtilla_delegate", "\"review\":\"delegator\"",   "review" },
+        { "clawtilla_delegate", "\"repo\":\"/src/x\"",        "repo" },
+        { "clawtilla_delegate", "\"base\":\"main\"",          "base" },
+        { "clawtilla_delegate", "\"project\":\"p\"",          "project" },
+        { "clawtilla_delegate", "\"parent\":\"this\"",        "parent" },
+        { "clawtilla_delegate", "\"ticket\":12",              "ticket" },
+        { "clawtilla_delegate",
+          "\"mode\":\"work\",\"thread\":\"standing\",\"review\":\"none\","
+          "\"tags\":\"fix\"",
+          NULL }
+    };
+    ToolsFixture fixture = { 0 };
+    ClawtMcpFederationHooks hooks = { 0 };
+    Remote remote = { NULL, 0, 0 };
+    g_autoptr(GPtrArray) made = NULL;
+    guint went = 0;
+    guint i;
+
+    tools_setup(&fixture, "", FALSE);
+    remote.tasks = fixture.tasks;
+    hooks.send = fake_send;
+    hooks.delegate = fake_delegate;
+    clawt_mcp_tools_set_federation_hooks(fixture.tools, &hooks, &remote, NULL);
+    clawt_mcp_tools_set_deliver_func(fixture.tools, fake_deliver, NULL, NULL);
+    clawt_agent_config_set_boolean(
+        clawt_agent_get_config(clawt_agent_manager_get(fixture.agents, "chief")),
+        "tools.federation", TRUE);
+    clawt_agent_config_set_boolean(
+        clawt_agent_get_config(clawt_agent_manager_get(fixture.agents, "chief")),
+        "chief_of_staff", TRUE);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *arguments = g_strdup_printf(
+            "{\"agent_id\":\"atlas@lab\",\"task\":\"look\","
+            "\"body\":\"look\",\"message\":\"look\",%s}", rows[i].option);
+        g_autoptr(JsonNode) request = request_with(rows[i].tool, arguments);
+        g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+            fixture.tools, "chief", NULL, request);
+        gboolean is_error = FALSE;
+        const gchar *text = text_of(response, &is_error);
+
+        g_test_message("%s %s: %s", rows[i].tool, rows[i].option, text);
+
+        if (rows[i].names == NULL) {
+            g_assert_false(is_error);
+            went++;
+        } else {
+            g_assert_true(is_error);
+            g_assert_nonnull(strstr(text, rows[i].names));
+            g_assert_nonnull(strstr(text, "Nothing was sent"));
+        }
+
+        g_assert_cmpuint(remote.sent + remote.delegated, ==, went);
+    }
+
+    /* Tags are ours, so they are kept on the proxy. */
+    made = clawt_task_manager_list(fixture.tasks, NULL, TRUE);
+    g_assert_cmpuint(made->len, ==, 1);
+    g_assert_nonnull(clawt_task_get_tags(g_ptr_array_index(made, 0)));
+    g_assert_cmpstr(clawt_task_get_tags(g_ptr_array_index(made, 0))[0], ==,
+                    "fix");
+
+    tools_teardown(&fixture);
+}
+
+static JsonArray *
+one_bot(const gchar *agent_id, gpointer user_data)
+{
+    JsonArray *bots = json_array_new();
+    JsonObject *bot = json_object_new();
+
+    (void)agent_id; (void)user_data;
+    json_object_set_string_member(bot, "name", "scout");
+    json_array_add_object_element(bots, bot);
+    return bots;
+}
+
+static void
+count_dispatch(const gchar *agent_id, const gchar *turn_room,
+               const gchar *task_id, gint depth, JsonObject *arguments,
+               ClawtMcpGrokReply reply, gpointer reply_data, gpointer user_data)
+{
+    (void)agent_id; (void)turn_room; (void)task_id; (void)depth;
+    (void)arguments;
+    (*(guint *)user_data)++;
+    reply("queued", FALSE, reply_data);
+}
+
+/* A Grok job is a job: the options of a message are refused there too. */
+static void
+test_a_bot_is_not_given_what_it_is_not_told(void)
+{
+    static const struct {
+        const gchar *option;
+        gboolean     goes;
+    } rows[] = {
+        { "\"consult\":true",      FALSE },
+        { "\"reply\":\"none\"",    FALSE },
+        { "\"priority\":\"high\"", FALSE },
+        { "\"reply\":\"answer\"",  TRUE }
+    };
+    ToolsFixture fixture = { 0 };
+    ClawtMcpGrokHooks hooks = { 0 };
+    guint dispatched = 0;
+    guint i;
+
+    tools_setup(&fixture, "", FALSE);
+    hooks.bots = one_bot;
+    hooks.dispatch = count_dispatch;
+    clawt_mcp_tools_set_grok_hooks(fixture.tools, &hooks, &dispatched, NULL);
+    clawt_mcp_tools_set_deliver_func(fixture.tools, fake_deliver, NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *arguments = g_strdup_printf(
+            "{\"agent_id\":\"grok:scout\",\"body\":\"look\",%s}",
+            rows[i].option);
+        g_autoptr(JsonNode) request = request_with("clawtilla_message_agent",
+                                                   arguments);
+        g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+            fixture.tools, "chief", NULL, request);
+        gboolean is_error = FALSE;
+
+        g_test_message("%s: %s", rows[i].option, text_of(response, &is_error));
+        g_assert_true(is_error != rows[i].goes);
+        g_assert_cmpuint(dispatched, ==, rows[i].goes ? 1 : 0);
+    }
 
     tools_teardown(&fixture);
 }
@@ -968,6 +1463,18 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/tools/deny-refuses-at-once", test_deny_refuses_at_once);
     g_test_add_func("/policy/tools/ask-defers-and-runs-on-yes", test_ask_defers_and_runs_on_yes);
     g_test_add_func("/policy/tools/ask-without-inbox-refuses", test_ask_without_inbox_refuses);
+    g_test_add_func("/policy/tools/a-condition-s-command-is-exec",
+                    test_a_condition_s_command_is_exec);
+    g_test_add_func("/policy/tools/a-routine-test-is-exec-when-it-runs-one",
+                    test_a_routine_test_is_exec_when_it_runs_one);
+    g_test_add_func("/policy/tools/a-long-question-stays-text",
+                    test_a_long_question_stays_text);
+    g_test_add_func("/policy/tools/deferral-is-judged-in-the-room",
+                    test_deferral_is_judged_in_the_room);
+    g_test_add_func("/policy/tools/another-fleet-is-not-given-what-it-is-not-told",
+                    test_another_fleet_is_not_given_what_it_is_not_told);
+    g_test_add_func("/policy/tools/a-bot-is-not-given-what-it-is-not-told",
+                    test_a_bot_is_not_given_what_it_is_not_told);
     g_test_add_func("/policy/daemon/ask-answered", test_daemon_ask_answered);
     g_test_add_func("/policy/daemon/ask-defaults", test_daemon_ask_defaults);
     g_test_add_func("/policy/daemon/ask-withdrawn-when-turn-ends",

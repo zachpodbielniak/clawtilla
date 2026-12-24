@@ -1714,7 +1714,8 @@ static const ToolDefinition tools[] = {
          "need nothing back -- a notice, an FYI, \"done\" -- pass reply: "
          "\"none\": they are told not to answer, and you are not woken by an "
          "acknowledgement. An agent in a linked fleet is AGENT@ALIAS, when "
-         "you may write to other fleets; its answer comes back the same way. "
+         "you may write to other fleets; its answer comes back the same way, "
+         "and reply: none, consult, priority and task_id are refused. "
          "A grok:<name> target, or a configured Grok bot's name, starts a "
          "job instead; the report comes back from grok:<name> in your "
          "conversation with that bot. clawtilla_grok_dispatch is the old "
@@ -1740,7 +1741,8 @@ static const ToolDefinition tools[] = {
          "context, so put every constraint and scope limit into the task "
          "text itself. You can assign within your own team; for anything "
          "belonging to another team, send it to the chief of staff rather "
-         "than to that team directly. thread: new runs it in a "
+         "than to that team directly. AGENT@ALIAS, in a linked fleet, takes "
+         "only task, title, reason and tags. thread: new runs it in a "
          "conversation of its own; mode: consult asks for an answer "
          "rather than work. candidates, or n with agent_id, runs the "
          "same brief N times and you are asked to pick once.",
@@ -4610,7 +4612,95 @@ rehearsal_lead_of(ClawtMcpTools *self, const gchar *target)
 }
 
 /*
- * The live agents a copy's routed call would have copied: the one it
+ * The agents a routed call hands work to: a best-of's candidates when it
+ * lists them, the one it names otherwise.  Borrowed from @arguments.
+ */
+static GPtrArray *
+rehearsal_targets(const gchar *tool, JsonObject *arguments)
+{
+    GPtrArray *targets = g_ptr_array_new();
+    JsonNode *node = g_strcmp0(tool, "clawtilla_delegate") == 0 &&
+                     arguments != NULL
+        ? json_object_get_member(arguments, "candidates") : NULL;
+    const gchar *named = argument_string(arguments, "agent_id");
+    guint i;
+
+    if (node != NULL && JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *list = json_node_get_array(node);
+
+        for (i = 0; i < json_array_get_length(list); i++) {
+            JsonNode *one = json_array_get_element(list, i);
+            const gchar *id = JSON_NODE_HOLDS_OBJECT(one)
+                ? argument_string(json_node_get_object(one), "agent_id")
+                : NULL;
+
+            if (id != NULL)
+                g_ptr_array_add(targets, (gpointer)id);
+        }
+    }
+
+    if (named != NULL)
+        g_ptr_array_add(targets, (gpointer)named);
+
+    return targets;
+}
+
+/*
+ * Names each of @rewritten's candidates by its copy.  A new list, since
+ * a copied node shares the caller's.  Returns the first agent there is no
+ * copy of, with the reason in @why, or NULL when all were found.
+ */
+static gchar *
+rehearsal_candidates(ClawtMcpTools *self, const gchar *agent_id,
+                     JsonObject *rewritten, gchar **why)
+{
+    JsonNode *node = json_object_get_member(rewritten, "candidates");
+    g_autoptr(JsonArray) copies = NULL;
+    JsonArray *list;
+    guint i;
+
+    if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+        return NULL;
+
+    list = json_node_get_array(node);
+    copies = json_array_new();
+
+    for (i = 0; i < json_array_get_length(list); i++) {
+        JsonNode *one = json_array_get_element(list, i);
+        const gchar *id = JSON_NODE_HOLDS_OBJECT(one)
+            ? argument_string(json_node_get_object(one), "agent_id") : NULL;
+        g_autofree gchar *copy = NULL;
+        JsonObject *attempt;
+        JsonObject *from;
+
+        /* Not an attempt: the tool says what is wrong with it. */
+        if (id == NULL) {
+            json_array_add_element(copies, json_node_copy(one));
+            continue;
+        }
+
+        copy = self->rehearsal.resolve(agent_id, id, why,
+                                       self->rehearsal_data);
+        if (copy == NULL)
+            return g_strdup(id);
+
+        from = json_node_get_object(one);
+        attempt = json_object_new();
+        json_object_set_string_member(attempt, "agent_id", copy);
+        if (json_object_has_member(from, "model"))
+            json_object_set_member(attempt, "model",
+                json_node_copy(json_object_get_member(from, "model")));
+        json_array_add_object_element(copies, attempt);
+    }
+
+    json_object_set_array_member(rewritten, "candidates",
+                                 g_steal_pointer(&copies));
+
+    return NULL;
+}
+
+/*
+ * The live agents a copy's routed call would have copied: those it
  * names and, for a delegation, the reviewer rehearsal_review() would
  * map -- each only when the daemon says naming it clones a copy.
  * %NULL when there are none, which is the usual case.
@@ -4622,7 +4712,7 @@ rehearsal_copies_wanted(ClawtMcpTools *self,
                         JsonObject    *arguments)
 {
     g_autoptr(GStrvBuilder) wanted = NULL;
-    const gchar *candidates[2] = { NULL, NULL };
+    g_autoptr(GPtrArray) candidates = NULL;
     guint n = 0;
     guint i;
 
@@ -4633,29 +4723,41 @@ rehearsal_copies_wanted(ClawtMcpTools *self,
         self->rehearsal.of_agent(agent_id, self->rehearsal_data) == NULL)
         return NULL;
 
-    candidates[0] = argument_string(arguments, "agent_id");
+    candidates = rehearsal_targets(tool, arguments);
 
     if (g_strcmp0(tool, "clawtilla_delegate") == 0) {
         const gchar *spec = argument_string(arguments, "review");
 
-        if (g_strcmp0(spec, "lead") == 0)
-            candidates[1] = rehearsal_lead_of(self, candidates[0]);
+        if (g_strcmp0(spec, "lead") == 0) {
+            const gchar *lead = candidates->len > 0
+                ? rehearsal_lead_of(self, g_ptr_array_index(candidates, 0))
+                : NULL;
+
+            if (lead != NULL)
+                g_ptr_array_add(candidates, (gpointer)lead);
+        }
         else if (spec != NULL && *spec != '\0' &&
                  g_strcmp0(spec, "none") != 0 &&
                  g_strcmp0(spec, "delegator") != 0 &&
                  g_strcmp0(spec, "operator") != 0 &&
                  g_strcmp0(spec, "user") != 0)
-            candidates[1] = spec;
+            g_ptr_array_add(candidates, (gpointer)spec);
     }
 
     wanted = g_strv_builder_new();
-    for (i = 0; i < G_N_ELEMENTS(candidates); i++) {
-        if (candidates[i] == NULL ||
-            (i == 1 && g_strcmp0(candidates[1], candidates[0]) == 0) ||
-            !self->rehearsal.wants_copy(agent_id, candidates[i],
+    for (i = 0; i < candidates->len; i++) {
+        const gchar *named = g_ptr_array_index(candidates, i);
+        guint before = 0;
+
+        /* Each agent once, however many attempts are its. */
+        while (g_strcmp0(g_ptr_array_index(candidates, before), named) != 0)
+            before++;
+
+        if (before != i ||
+            !self->rehearsal.wants_copy(agent_id, named,
                                         self->rehearsal_data))
             continue;
-        g_strv_builder_add(wanted, candidates[i]);
+        g_strv_builder_add(wanted, named);
         n++;
     }
 
@@ -4742,12 +4844,18 @@ rehearsal_intercept(ClawtMcpTools    *self,
     rid = self->rehearsal.of_agent(agent_id, self->rehearsal_data);
 
     if (rid == NULL) {
-        const gchar *target = in_list(REHEARSAL_ROUTES, tool)
-            ? argument_string(arguments, "agent_id") : NULL;
+        g_autoptr(GPtrArray) targets = in_list(REHEARSAL_ROUTES, tool)
+            ? rehearsal_targets(tool, arguments) : NULL;
+        guint t;
 
-        if (target != NULL &&
-            self->rehearsal.of_agent(target, self->rehearsal_data) != NULL) {
-            g_autofree gchar *refusal = g_strdup_printf(
+        for (t = 0; targets != NULL && t < targets->len; t++) {
+            const gchar *target = g_ptr_array_index(targets, t);
+            g_autofree gchar *refusal = NULL;
+
+            if (self->rehearsal.of_agent(target, self->rehearsal_data) == NULL)
+                continue;
+
+            refusal = g_strdup_printf(
                 "%s is a rehearsal's throwaway copy, not an agent of the "
                 "fleet; it takes no work from outside its rehearsal.",
                 target);
@@ -4813,18 +4921,20 @@ rehearsal_intercept(ClawtMcpTools    *self,
 
     case CLAWT_REHEARSAL_ROUTE: {
         const gchar *target = argument_string(arguments, "agent_id");
+        g_autoptr(GPtrArray) targets = rehearsal_targets(tool, arguments);
         g_autofree gchar *why = NULL;
         g_autofree gchar *copy = NULL;
+        g_autofree gchar *outside = NULL;
+
+        /* A best-of may name its agents in the list alone. */
+        if (target == NULL && targets->len > 0)
+            target = g_ptr_array_index(targets, 0);
 
         if (target != NULL && self->rehearsal.resolve != NULL)
             copy = self->rehearsal.resolve(agent_id, target, &why,
                                            self->rehearsal_data);
 
         if (copy != NULL) {
-            g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
-                                                     target, copy);
-            g_autofree gchar *review = NULL;
-
             *rewritten = json_object_new();
             {
                 GList *members = json_object_get_members(arguments);
@@ -4836,7 +4946,22 @@ rehearsal_intercept(ClawtMcpTools    *self,
                                                               l->data)));
                 g_list_free(members);
             }
-            json_object_set_string_member(*rewritten, "agent_id", copy);
+            if (json_object_has_member(arguments, "agent_id"))
+                json_object_set_string_member(*rewritten, "agent_id", copy);
+
+            /* Every attempt is a copy's, or none is made. */
+            if (g_strcmp0(tool, "clawtilla_delegate") == 0)
+                outside = rehearsal_candidates(self, agent_id, *rewritten,
+                                               &why);
+        }
+
+        if (outside != NULL) {
+            g_clear_pointer(rewritten, json_object_unref);
+            target = outside;
+        } else if (copy != NULL) {
+            g_autofree gchar *note = g_strdup_printf("%s is reached as %s",
+                                                     target, copy);
+            g_autofree gchar *review = NULL;
 
             /* Its reviewer is reached the same way. */
             if (g_strcmp0(tool, "clawtilla_delegate") == 0)
@@ -4928,11 +5053,15 @@ clawt_mcp_tools_turn_is_consult(ClawtMcpTools *self, const gchar *agent_id,
 }
 
 static gboolean policy_waits(ClawtPolicyMode mode);
+static gboolean call_starts_process(ClawtMcpTools *self, const gchar *agent_id,
+                                    const gchar *tool, JsonObject *arguments);
 
+/* policy_mode() for @tool alone, whatever its arguments would start. */
 static ClawtPolicyMode
-policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
-            const gchar *tool, JsonObject *arguments,
-            ClawtActionClass *out_action, gchar **out_rule)
+policy_mode_for_tool(ClawtMcpTools *self, const gchar *agent_id,
+                     const gchar *room_id, const gchar *tool,
+                     JsonObject *arguments, ClawtActionClass *out_action,
+                     gchar **out_rule)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
     ClawtActionClass action = CLAWT_ACTION_EXTERNAL;
@@ -5073,6 +5202,53 @@ policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
     }
 }
 
+/*
+ * What the rules say about one call.
+ *
+ * A condition with a leaf that starts a process is
+ * clawtilla_computer_exec by another name, so such a call is judged as
+ * that tool as well and gets the stricter of the two answers: the action
+ * rules for `exec`, a read-only run, a consultation and a linked fleet's
+ * cap all reach it.  Judged here, where every route asks, and not in the
+ * tools that take a condition.  A rehearsal's answer about the call
+ * itself stands: a stub or a refusal is already as strict as it gets.
+ */
+static ClawtPolicyMode
+policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
+            const gchar *tool, JsonObject *arguments,
+            ClawtActionClass *out_action, gchar **out_rule)
+{
+    g_autofree gchar *exec_rule = NULL;
+    ClawtActionClass exec_action = CLAWT_ACTION_EXEC;
+    ClawtPolicyMode mode;
+    ClawtPolicyMode exec;
+
+    mode = policy_mode_for_tool(self, agent_id, room_id, tool, arguments,
+                                out_action, out_rule);
+
+    if (mode == CLAWT_POLICY_DENY || mode == CLAWT_POLICY_STUB ||
+        !call_starts_process(self, agent_id, tool, arguments))
+        return mode;
+
+    exec = policy_mode_for_tool(self, agent_id, room_id,
+                                "clawtilla_computer_exec", NULL,
+                                &exec_action, &exec_rule);
+
+    if (exec == CLAWT_POLICY_STUB ||
+        clawt_fed_policy_stricter(mode, exec) == mode)
+        return mode;
+
+    if (out_action != NULL)
+        *out_action = exec_action;
+
+    if (out_rule != NULL) {
+        g_free(*out_rule);
+        *out_rule = g_steal_pointer(&exec_rule);
+    }
+
+    return exec;
+}
+
 static gboolean
 policy_waits(ClawtPolicyMode mode)
 {
@@ -5094,6 +5270,7 @@ static gchar *
 policy_summary(const gchar *tool, JsonObject *arguments)
 {
     g_autofree gchar *json = NULL;
+    g_autofree gchar *shown = NULL;
     const gchar *service = clawt_media_service_for_tool(tool);
 
     /*
@@ -5111,18 +5288,19 @@ policy_summary(const gchar *tool, JsonObject *arguments)
         g_autofree gchar *rest = NULL;
 
         json = arguments_json(arguments);
-        if (strlen(json) > 300)
-            json[300] = '\0';
-        rest = g_strdup_printf("%s\n%s %s", cost, tool, json);
+        shown = clawt_utf8_cap(json, 300);
+        rest = g_strdup_printf("%s\n%s %s", cost, tool, shown);
         return g_steal_pointer(&rest);
     }
 
+    /*
+     * Cut on a character: half of one makes the decision's question
+     * invalid UTF-8, and then no client can parse the whole list it is in.
+     */
     json = arguments_json(arguments);
-    if (strlen(json) > 400) {
-        json[400] = '\0';
-        return g_strdup_printf("%s %s...", tool, json);
-    }
-    return g_strdup_printf("%s %s", tool, json);
+    shown = clawt_utf8_cap(json, 400);
+    return g_strdup_printf("%s %s%s", tool, shown,
+                           strlen(json) > 400 ? "..." : "");
 }
 
 /*
@@ -6744,11 +6922,54 @@ argument_int(JsonObject *arguments, const gchar *name, gint64 fallback)
      * sending "timeout": "soon" silently got a zero timeout instead of
      * the documented 120 seconds.
      */
+    if (json_node_get_value_type(json_object_get_member(arguments, name)) ==
+        G_TYPE_DOUBLE) {
+        gdouble value = json_object_get_double_member(arguments, name);
+
+        /* 24.0 is the integer 24, in JSON Schema and to whoever wrote it. */
+        if (value >= -9007199254740992.0 && value <= 9007199254740992.0 &&
+            value == (gdouble)(gint64)value)
+            return (gint64)value;
+
+        return fallback;
+    }
+
     if (json_node_get_value_type(json_object_get_member(arguments, name)) !=
         G_TYPE_INT64)
         return fallback;
 
     return json_object_get_int_member(arguments, name);
+}
+
+/*
+ * A "number" parameter, whole or not.  FALSE when it is there and is not
+ * one, for the caller to say so; absent or null leaves @out alone.
+ */
+static gboolean
+argument_number(JsonObject *arguments, const gchar *name, gdouble *out)
+{
+    JsonNode *node;
+    GType type;
+
+    if (arguments == NULL || !json_object_has_member(arguments, name))
+        return TRUE;
+
+    node = json_object_get_member(arguments, name);
+
+    if (JSON_NODE_HOLDS_NULL(node))
+        return TRUE;
+
+    type = JSON_NODE_HOLDS_VALUE(node) ? json_node_get_value_type(node)
+                                       : G_TYPE_INVALID;
+
+    if (type == G_TYPE_INT64)
+        *out = (gdouble)json_node_get_int(node);
+    else if (type == G_TYPE_DOUBLE)
+        *out = json_node_get_double(node);
+    else
+        return FALSE;
+
+    return TRUE;
 }
 
 /* ── Tool implementations ────────────────────────────────────────── */
@@ -7264,15 +7485,13 @@ routine_field_problem(JsonObject *arguments, gboolean adding)
 }
 
 /*
- * Whether this agent may have the daemon start a process for it.
- *
- * The same two sentences as a command wait: no computer, or
- * clawtilla_computer_exec withheld.  NULL when it may, and NULL when
- * there is no tool object to ask -- a library embedded without one
- * cannot apply the list.  The caller frees the sentence.
+ * Whether this agent has a computer and clawtilla_computer_exec.  NULL
+ * when it does, and NULL when there is no tool object to ask -- a
+ * library embedded without one cannot apply the list.  The caller frees
+ * the sentence.
  */
-gchar *
-clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
+static gchar *
+exec_grant_refusal(ClawtMcpTools *self, const gchar *agent_id)
 {
     ClawtAgent *agent;
 
@@ -7298,31 +7517,123 @@ clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
 }
 
 /*
- * command, script_file, git and crispy leaves in a when this call is
- * about to save.  Zero when the call carries no when, or it does not
- * parse: routine_field_problem() already refused a bad tree.
+ * Whether this agent may have the daemon start a process for it: the
+ * grant above, and no action rule that denies the command tool.
+ *
+ * Also asked when a saved condition is evaluated, with no call and no
+ * turn, so only a standing `deny` counts here.  A rule that asks was
+ * answered when the condition was saved or tested (policy_mode()), and
+ * an operator's own routine was the operator's to write.
  */
-static guint
-saved_when_process_leaves(JsonObject *arguments)
+gchar *
+clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
 {
-    JsonNode *when;
-    g_autoptr(GError) error = NULL;
+    g_autofree gchar *rule = NULL;
+    ClawtAgent *agent;
+    gchar *refusal = exec_grant_refusal(self, agent_id);
+
+    if (refusal != NULL || self == NULL)
+        return refusal;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    if (clawt_policy_mode_for(clawt_agent_get_config(agent),
+                              "clawtilla_computer_exec", CLAWT_ACTION_EXEC,
+                              &rule) != CLAWT_POLICY_DENY)
+        return NULL;
+
+    return g_strdup_printf("Refused by the action rule '%s': you may not run "
+                           "commands, so clawtilla does not run one for you "
+                           "either.", rule);
+}
+
+/* command, script_file, git and crispy leaves in @when; 0 for a bad tree. */
+static guint
+node_process_leaves(JsonNode *when)
+{
     g_autoptr(ClawtCondition) tree = NULL;
-
-    if (arguments == NULL || !json_object_has_member(arguments, "when"))
-        return 0;
-
-    when = json_object_get_member(arguments, "when");
 
     if (when == NULL || !JSON_NODE_HOLDS_OBJECT(when))
         return 0;
 
-    tree = clawt_condition_parse_json(when, "when", &error);
+    tree = clawt_condition_parse_json(when, "when", NULL);
 
-    if (tree == NULL)
+    return tree != NULL ? clawt_condition_count_process_leaves(tree) : 0;
+}
+
+/*
+ * The same for the when this call is about to save.  Zero when the call
+ * carries no when, or it does not parse: routine_field_problem() already
+ * refused a bad tree.
+ */
+static guint
+saved_when_process_leaves(JsonObject *arguments)
+{
+    if (arguments == NULL || !json_object_has_member(arguments, "when"))
         return 0;
 
-    return clawt_condition_count_process_leaves(tree);
+    return node_process_leaves(json_object_get_member(arguments, "when"));
+}
+
+/*
+ * Whether this call has the daemon start a process on the agent's
+ * computer, now or later: a routine whose condition does, a test of one,
+ * or a wait on one.  A tool that takes a condition and is not named here
+ * is a way round every rule about commands.
+ */
+static gboolean
+call_starts_process(ClawtMcpTools *self, const gchar *agent_id,
+                    const gchar *tool, JsonObject *arguments)
+{
+    if (arguments == NULL)
+        return FALSE;
+
+    if (g_strcmp0(tool, "clawtilla_routine_add") == 0 ||
+        g_strcmp0(tool, "clawtilla_routine_update") == 0)
+        return saved_when_process_leaves(arguments) > 0;
+
+    if (g_strcmp0(tool, "clawtilla_routine_test") == 0) {
+        ClawtConfig *config = tools_config(self);
+        const gchar *id = argument_string(arguments, "id");
+        ClawtRoutine *routine;
+        g_autoptr(JsonNode) saved = NULL;
+
+        /* An unsaved tree is tested instead of the saved one. */
+        if (json_object_has_member(arguments, "when"))
+            return saved_when_process_leaves(arguments) > 0;
+
+        routine = (config != NULL && id != NULL)
+            ? clawt_config_get_routine(config, id) : NULL;
+
+        if (routine == NULL ||
+            g_strcmp0(clawt_routine_get_string(routine, "agent"),
+                      agent_id) != 0)
+            return FALSE;
+
+        saved = clawt_routine_get_json(routine, "when");
+        return node_process_leaves(saved) > 0;
+    }
+
+    if (g_strcmp0(tool, "clawtilla_wait_until") == 0) {
+        JsonNode *when = json_object_get_member(arguments, "when");
+        g_autoptr(JsonNode) leaf = NULL;
+
+        if (g_strcmp0(argument_string(arguments, "kind"), "command") == 0)
+            return TRUE;
+
+        /*
+         * With no tree in `when` the arguments themselves are a one-leaf
+         * tree, as wait_condition() reads them: a null `when` is no tree.
+         */
+        if (when != NULL && JSON_NODE_HOLDS_OBJECT(when))
+            return node_process_leaves(when) > 0;
+
+        leaf = json_node_new(JSON_NODE_OBJECT);
+        json_node_set_object(leaf, arguments);
+        return node_process_leaves(leaf) > 0;
+    }
+
+    return FALSE;
 }
 
 static gchar *
@@ -7635,10 +7946,10 @@ leaf_scalar_text(JsonNode *node)
     }
 
     if (strlen(text) > CLAWT_MCP_VALUE_CAP) {
-        text[CLAWT_MCP_VALUE_CAP - 3] = '.';
-        text[CLAWT_MCP_VALUE_CAP - 2] = '.';
-        text[CLAWT_MCP_VALUE_CAP - 1] = '.';
-        text[CLAWT_MCP_VALUE_CAP] = '\0';
+        g_autofree gchar *head = clawt_utf8_cap(text, CLAWT_MCP_VALUE_CAP - 3);
+
+        g_free(text);
+        text = g_strconcat(head, "...", NULL);
     }
 
     return text;
@@ -7996,8 +8307,12 @@ tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
 
 /* A deferred clawtilla_routine_test, waiting for the runner's answer. */
 typedef struct {
-    GTask    *outer;       /* owned: the answer this call is waiting on */
-    JsonNode *request_id;  /* owned, nullable */
+    GTask         *outer;       /* owned: the answer this call is waiting on */
+    JsonNode      *request_id;  /* owned, nullable */
+    ClawtMcpTools *tools;       /* owned */
+    gchar         *agent_id;
+    gchar         *turn_room;
+    gboolean       process;     /* the check ran something on the computer */
 } RoutineTestCall;
 
 static void
@@ -8016,6 +8331,11 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
     if (eval != NULL) {
         text = format_routine_test(json_node_get_object(eval));
         is_error = FALSE;
+
+        /* As a command of the agent's own does: this one ran too. */
+        if (call->process)
+            mark_turn_outward(call->tools, call->agent_id, call->turn_room,
+                              "clawtilla_computer_exec");
     } else {
         text = g_strdup(error != NULL && error->message != NULL
                         ? error->message : "The check did not run.");
@@ -8026,6 +8346,9 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
                           (GDestroyNotify)json_node_unref);
     g_object_unref(call->outer);
     g_clear_pointer(&call->request_id, json_node_unref);
+    g_object_unref(call->tools);
+    g_free(call->agent_id);
+    g_free(call->turn_room);
     g_free(call);
 }
 
@@ -8039,8 +8362,8 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
  */
 static void
 routine_test_call_start(ClawtMcpTools *self, const gchar *agent_id,
-                        JsonObject *arguments, JsonNode *request_id,
-                        GTask *outer)
+                        const gchar *turn_room, JsonObject *arguments,
+                        JsonNode *request_id, GTask *outer)
 {
     const gchar *id = NULL;
     JsonNode *when = NULL;
@@ -8062,6 +8385,11 @@ routine_test_call_start(ClawtMcpTools *self, const gchar *agent_id,
     call->outer = outer;
     call->request_id = (request_id != NULL) ? json_node_ref(request_id)
                                             : NULL;
+    call->tools = g_object_ref(self);
+    call->agent_id = g_strdup(agent_id);
+    call->turn_room = g_strdup(turn_room);
+    call->process = call_starts_process(self, agent_id,
+                                        "clawtilla_routine_test", arguments);
 
     if (self->main_context != NULL)
         g_main_context_push_thread_default(self->main_context);
@@ -8566,6 +8894,9 @@ tool_agent_options(ClawtMcpTools *self)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/* A century: past any real deadline, and well inside a timestamp. */
+#define REVERSIBLE_HOURS_MAX (24.0 * 365.0 * 100.0)
+
 /*
  * An agent files a choice for its operator, and keeps working.
  *
@@ -8586,7 +8917,7 @@ tool_ask_decision(ClawtMcpTools *self,
     const gchar *fallback = argument_string(arguments, "default");
     const gchar *reason = argument_string(arguments, "default_reason");
     const gchar *task = argument_string(arguments, "task_id");
-    gint64 hours = argument_int(arguments, "reversible_hours", 0);
+    gdouble hours = 0.0;
     g_autoptr(ClawtDecision) decision = NULL;
     g_autoptr(GError) error = NULL;
     gchar *answer;
@@ -8604,6 +8935,13 @@ tool_ask_decision(ClawtMcpTools *self,
             "a question, and an inbox of stalled work stops being read. "
             "Decide what you would do, say so here, and carry on doing "
             "it.");
+    }
+
+    /* Said rather than dropped: without it the question never settles. */
+    if (!argument_number(arguments, "reversible_hours", &hours)) {
+        *is_error = TRUE;
+        return g_strdup("reversible_hours is a number of hours, such as 0.5 "
+                        "or 24. The decision was not filed.");
     }
 
     /*
@@ -8640,10 +8978,11 @@ tool_ask_decision(ClawtMcpTools *self,
      * one in the wrong year often enough to matter, and "how long until
      * this is hard to undo" is the thing it actually knows.
      */
-    if (hours > 0)
+    if (hours > 0.0)
         clawt_decision_set_reversible_until(
             decision,
-            (g_get_real_time() / G_USEC_PER_SEC) + (hours * 3600));
+            (g_get_real_time() / G_USEC_PER_SEC) +
+                MAX((gint64)(MIN(hours, REVERSIBLE_HOURS_MAX) * 3600.0), 1));
 
     answer = self->ask_decision(agent_id, decision, self->ask_decision_data,
                                 &error);
@@ -9100,6 +9439,56 @@ on_bot_reply(const gchar *text, gboolean is_error, gpointer data)
  * unique-prefix rule stays for `grok:` names and for the send path.
  * A bare "ch" used to prefix-match chief and start an external job.
  */
+/*
+ * Why a call to @target cannot be made as asked: it names options that
+ * mean something only where this fleet runs the turn.  NULL when it names
+ * none.
+ *
+ * Refused rather than left out.  The link carries a message or a piece of
+ * work and nothing about the turn it starts, so an option dropped in
+ * silence was a consultation that came back as work done, or work that
+ * did not wait for what it had to wait for -- reported as sent.
+ */
+static gchar *
+options_not_carried(const gchar *target, GPtrArray *named)
+{
+    g_autofree gchar *list = NULL;
+
+    if (named->len == 0)
+        return NULL;
+
+    g_ptr_array_add(named, NULL);
+    list = g_strjoinv(", ", (gchar **)named->pdata);
+
+    return g_strdup_printf("%s cannot be given %s: that works only with an "
+                           "agent in this fleet. Nothing was sent. Leave it "
+                           "out, and say what you need in the text.",
+                           target, list);
+}
+
+/* The options of a message neither another fleet nor a Grok bot is told. */
+static gchar *
+message_options_refusal(const gchar *target, JsonObject *arguments,
+                        gboolean with_task)
+{
+    g_autoptr(GPtrArray) named = g_ptr_array_new();
+    const gchar *reply = argument_string(arguments, "reply");
+    const gchar *priority = argument_string(arguments, "priority");
+    const gchar *task_id = argument_string(arguments, "task_id");
+
+    if (argument_boolean(arguments, "consult", FALSE))
+        g_ptr_array_add(named, (gpointer)"consult");
+    if (reply != NULL && g_ascii_strcasecmp(reply, "none") == 0)
+        g_ptr_array_add(named, (gpointer)"reply: none");
+    if (priority != NULL && *priority != '\0' &&
+        g_ascii_strcasecmp(priority, "normal") != 0)
+        g_ptr_array_add(named, (gpointer)"priority");
+    if (with_task && task_id != NULL && *task_id != '\0')
+        g_ptr_array_add(named, (gpointer)"task_id");
+
+    return options_not_carried(target, named);
+}
+
 static gchar *
 message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
                  const gchar *turn_room, const gchar *target,
@@ -9187,6 +9576,15 @@ message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
 
     name = names[index];
     peer = g_strconcat("grok:", name, NULL);
+
+    {
+        gchar *refusal = message_options_refusal(peer, arguments, FALSE);
+
+        if (refusal != NULL) {
+            *is_error = TRUE;
+            return refusal;
+        }
+    }
 
     if (self->room_manager != NULL)
         room = clawt_room_manager_get_direct(self->room_manager, agent_id,
@@ -9334,6 +9732,14 @@ tool_message_agent(ClawtMcpTools *self,
                                    "(agents.tools.federation is off). Ask your "
                                    "operator, or write to an agent here.", target);
         }
+
+        refusal = message_options_refusal(target, arguments, TRUE);
+
+        if (refusal != NULL) {
+            *is_error = TRUE;
+            return g_steal_pointer(&refusal);
+        }
+
         return self->federation.send(agent_id, target, body, is_error,
                                      self->federation_data);
     }
@@ -11289,12 +11695,46 @@ delegate_cli_call(ClawtMcpTools *self, JsonObject *arguments)
            ? token : NULL;
 }
 
+/*
+ * The options of a delegation another fleet is not told.  A value that
+ * asks for what happens anyway (thread: standing, mode: work, review:
+ * none) is not one of them.
+ */
+static gchar *
+delegate_options_refusal(const gchar *target, JsonObject *arguments)
+{
+    static const gchar *const options[] = {
+        "after", "model", "review", "repo", "base", "project", "parent"
+    };
+    g_autoptr(GPtrArray) named = g_ptr_array_new();
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(options); i++) {
+        const gchar *value = argument_string(arguments, options[i]);
+
+        if (value != NULL && *value != '\0' &&
+            !(g_strcmp0(options[i], "review") == 0 &&
+              g_strcmp0(value, "none") == 0))
+            g_ptr_array_add(named, (gpointer)options[i]);
+    }
+
+    if (delegate_ticket(arguments) != 0)
+        g_ptr_array_add(named, (gpointer)"ticket");
+    if (g_strcmp0(argument_string(arguments, "mode"), "consult") == 0)
+        g_ptr_array_add(named, (gpointer)"mode: consult");
+    if (g_strcmp0(argument_string(arguments, "thread"), "new") == 0)
+        g_ptr_array_add(named, (gpointer)"thread: new");
+
+    return options_not_carried(target, named);
+}
+
 /* Another fleet's work: the proxy task its delegation makes. */
 typedef struct {
     ClawtMcpTools *tools;
-    const gchar   *token;
+    const gchar   *token;    /* the CLI call it is, or NULL */
     const gchar   *origin;
     const gchar   *assignee;
+    gchar         *task_id;  /* owned: the proxy, once made */
 } CliProxyWatch;
 
 static void
@@ -11308,9 +11748,13 @@ on_cli_proxy_changed(ClawtTaskManager *tasks, const gchar *task_id,
 
     if (task != NULL &&
         g_strcmp0(clawt_task_get_origin(task), watch->origin) == 0 &&
-        g_strcmp0(clawt_task_get_assignee(task), watch->assignee) == 0)
-        g_hash_table_replace(watch->tools->cli_calls,
-                             g_strdup(watch->token), g_strdup(task_id));
+        g_strcmp0(clawt_task_get_assignee(task), watch->assignee) == 0) {
+        g_free(watch->task_id);
+        watch->task_id = g_strdup(task_id);
+        if (watch->token != NULL)
+            g_hash_table_replace(watch->tools->cli_calls,
+                                 g_strdup(watch->token), g_strdup(task_id));
+    }
 }
 
 static gchar *
@@ -11420,29 +11864,33 @@ tool_delegate(ClawtMcpTools *self,
         }
         {
             CliProxyWatch watch = { self, delegate_cli_call(self, arguments),
-                                    agent_id, assignee };
-            gulong handler = 0;
-            gchar *said;
+                                    agent_id, assignee, NULL };
+            gulong handler;
+            gchar *said = delegate_options_refusal(assignee, arguments);
 
-            if (watch.token != NULL)
-                handler = g_signal_connect(self->tasks, "task-changed",
-                                           G_CALLBACK(on_cli_proxy_changed),
-                                           &watch);
+            if (said != NULL) {
+                *is_error = TRUE;
+                return said;
+            }
+
+            handler = g_signal_connect(self->tasks, "task-changed",
+                                       G_CALLBACK(on_cli_proxy_changed),
+                                       &watch);
             said = self->federation.delegate(agent_id, assignee, work, title,
                                              reason, turn_room, is_error,
                                              self->federation_data);
-            if (handler != 0) {
-                ClawtTask *proxy;
+            g_signal_handler_disconnect(self->tasks, handler);
 
-                g_signal_handler_disconnect(self->tasks, handler);
-                proxy = clawt_task_manager_get(self->tasks,
-                    g_hash_table_lookup(self->cli_calls, watch.token));
+            if (watch.task_id != NULL && tags != NULL) {
+                ClawtTask *proxy = clawt_task_manager_get(self->tasks,
+                                                          watch.task_id);
 
-                if (proxy != NULL && tags != NULL) {
+                if (proxy != NULL) {
                     clawt_task_set_tags(proxy, (const gchar *const *)tags);
                     clawt_task_manager_save(self->tasks, proxy, NULL);
                 }
             }
+            g_free(watch.task_id);
 
             return said;
         }
@@ -14735,6 +15183,7 @@ tool_react(ClawtMcpTools *self, const gchar *agent_id,
     const gchar *room_id = argument_string(arguments, "room_id");
     const gchar *message_id = argument_string(arguments, "message_id");
     ClawtAgent *agent = NULL;
+    ClawtRoom *room;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *key = NULL;
 
@@ -14762,11 +15211,15 @@ tool_react(ClawtMcpTools *self, const gchar *agent_id,
         room_id = turn_room;
     if (room_id == NULL && agent != NULL)
         room_id = clawt_agent_get_last_turn_room(agent);
-    if (room_id == NULL || room_for(self, room_id, agent_id) == NULL) {
+    room = room_id != NULL ? room_for(self, room_id, agent_id) : NULL;
+    if (room == NULL) {
         *is_error = TRUE;
         return g_strdup_printf("There is no room '%s' you are in.",
                                room_id != NULL ? room_id : "(none)");
     }
+
+    /* The room's own id from here on: a peer's id names a room too. */
+    room_id = clawt_room_get_id(room);
 
     /* The message: the one named, else the one that started the turn. */
     if (message_id == NULL && agent != NULL)
@@ -15360,7 +15813,11 @@ wait_condition(
 	}
 
 	case CLAWT_WAIT_COMPUTER:
-		return wait_exec_refusal(self, agent_id, agent);
+		/*
+		 * The grant alone: this looks with `true`, which is not a
+		 * command of the agent's for an action rule to judge.
+		 */
+		return exec_grant_refusal(self, agent_id);
 
 	case CLAWT_WAIT_COMMAND: {
 		const gchar *command = argument_string(arguments, "command");
@@ -15766,6 +16223,15 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
                             const gchar   *agent_id,
                             JsonNode      *request)
 {
+    return clawt_mcp_tools_call_defers_in_room(self, agent_id, NULL, request);
+}
+
+gboolean
+clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
+                                    const gchar   *agent_id,
+                                    const gchar   *room_id,
+                                    JsonNode      *request)
+{
     JsonObject *root;
     JsonObject *params;
     JsonObject *arguments = NULL;
@@ -15850,8 +16316,12 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         /*
          * Any tool defers when a rule says somebody must look first: the
          * answer is minutes away, and only the deferred path can wait.
+         * Asked with the room and the arguments the call itself is judged
+         * with: judged on less, a call that has to ask is sent down the
+         * route that cannot.
          */
-        if (policy_waits(policy_mode(self, agent_id, NULL, tool_name, NULL, NULL, NULL)))
+        if (policy_waits(policy_mode(self, agent_id, room_id, tool_name,
+                                     arguments, NULL, NULL)))
             return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
         return FALSE;
     }
@@ -16265,12 +16735,11 @@ web_render(const gchar *tool, JsonNode *doc, guint max_rows)
         gchar *text = json_to_string(doc, TRUE);
 
         if (strlen(text) > WEB_ENVIRONMENT_MAX_BYTES) {
-            gchar *bounded;
+            g_autofree gchar *head = clawt_utf8_cap(text,
+                                                    WEB_ENVIRONMENT_MAX_BYTES);
 
-            text[WEB_ENVIRONMENT_MAX_BYTES] = '\0';
-            bounded = g_strconcat(text, "\n[truncated]\n", NULL);
             g_free(text);
-            text = bounded;
+            text = g_strconcat(head, "\n[truncated]\n", NULL);
         }
         return text;
     }
@@ -16945,6 +17414,11 @@ typedef struct {
     gboolean       shared;
     gint           allow_scripts;
 
+    /* What clawt_browser_page_refusal() judges by, read on the tools'
+     * context: the agent's network. */
+    ClawtRuntimeNetwork   network;
+    ClawtEgressAllowlist *allow;     /* owned, nullable */
+
     /*
      * clawtilla_browser_fill_secret: the entry the reference was spent
      * on, looked up on the tools' context -- the config is not the
@@ -16966,6 +17440,7 @@ browser_job_free(gpointer data)
     g_free(job->agent_id);
     g_free(job->room_id);
     g_clear_pointer(&job->vault_entry, clawt_vault_entry_free);
+    g_clear_pointer(&job->allow, clawt_egress_allowlist_unref);
     g_free(job->secrets_dir);
     g_free(job->tool);
     g_clear_pointer(&job->arguments, json_object_unref);
@@ -17288,20 +17763,50 @@ browser_fill_secret(BrowserJob *job)
     return make_response(job->request_id, text, FALSE);
 }
 
+/* The refusal for the page the session is on now, or NULL. */
+static JsonNode *
+browser_job_page_refusal(BrowserJob *job)
+{
+    g_autofree gchar *why = clawt_browser_page_refusal(
+        job->browser, job->network, job->allow);
+
+    return why != NULL ? make_response(job->request_id, why, TRUE) : NULL;
+}
+
+/*
+ * @url as something to navigate to: https:// is put before one with no
+ * scheme.  A scheme is only one at the front -- localhost:3000/?to=http://x
+ * has none.
+ */
+static gchar *
+browser_full_url(const gchar *url)
+{
+    const gchar *c = url;
+
+    while (g_ascii_isalnum(*c) || *c == '+' || *c == '-' || *c == '.')
+        c++;
+
+    if (g_str_has_prefix(c, "://") ||
+        g_ascii_strncasecmp(url, "about:", 6) == 0 ||
+        g_ascii_strncasecmp(url, "data:", 5) == 0 ||
+        g_ascii_strncasecmp(url, "file:", 5) == 0)
+        return g_strdup(url);
+
+    return g_strconcat("https://", url, NULL);
+}
+
+static JsonNode *browser_job_act(BrowserJob *job);
+
 /* Runs one tool on the worker.  Returns the response node. */
 static JsonNode *
 browser_job_run(BrowserJob *job)
 {
     ClawtBrowser *browser = job->browser;
-    JsonObject *arguments = job->arguments;
     g_autoptr(GError) error = NULL;
-    g_autoptr(JsonNode) params = NULL;
-    g_autoptr(JsonNode) result = NULL;
-    g_autofree gchar *where = NULL;
-    const gchar *tool = job->tool;
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    JsonNode *answer;
+    JsonNode *refused;
 
-    if (g_strcmp0(tool, "clawtilla_browser_release") == 0) {
+    if (g_strcmp0(job->tool, "clawtilla_browser_release") == 0) {
         gboolean held = job->shared && clawt_browser_release(browser, job->agent_id);
 
         return make_response(job->request_id,
@@ -17312,8 +17817,40 @@ browser_job_run(BrowserJob *job)
     }
 
     /* One driver at a time on a shared session; the claim is renewed by every call. */
-    if (job->shared && !clawt_browser_claim(browser, job->agent_id, now, &error))
+    if (job->shared && !clawt_browser_claim(browser, job->agent_id,
+                                            g_get_real_time() / G_USEC_PER_SEC, &error))
         return make_response(job->request_id, error->message, TRUE);
+
+    /* An open leaves the page behind, so only where it lands matters. */
+    if (g_strcmp0(job->tool, "clawtilla_browser_open") != 0) {
+        refused = browser_job_page_refusal(job);
+        if (refused != NULL)
+            return refused;
+    }
+
+    answer = browser_job_act(job);
+
+    /* And again: the call may have moved the page, or it moved meanwhile. */
+    refused = browser_job_page_refusal(job);
+    if (refused != NULL) {
+        json_node_unref(answer);
+        return refused;
+    }
+
+    return answer;
+}
+
+/* The tool itself, on a page browser_job_run() has judged. */
+static JsonNode *
+browser_job_act(BrowserJob *job)
+{
+    ClawtBrowser *browser = job->browser;
+    JsonObject *arguments = job->arguments;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) params = NULL;
+    g_autoptr(JsonNode) result = NULL;
+    g_autofree gchar *where = NULL;
+    const gchar *tool = job->tool;
 
     if (g_strcmp0(tool, "clawtilla_browser_fill_secret") == 0)
         return browser_fill_secret(job);
@@ -17338,13 +17875,16 @@ browser_job_run(BrowserJob *job)
     if (g_strcmp0(tool, "clawtilla_browser_open") == 0) {
         const gchar *url = argument_string(arguments, "url");
         g_autofree gchar *full = NULL;
+        g_autofree gchar *why = NULL;
         gboolean loaded;
 
         if (url == NULL || *url == '\0')
             return make_response(job->request_id, "Give a url to open.", TRUE);
-        full = strstr(url, "://") != NULL || g_str_has_prefix(url, "about:") ||
-               g_str_has_prefix(url, "data:") || g_str_has_prefix(url, "file:")
-            ? g_strdup(url) : g_strconcat("https://", url, NULL);
+        full = browser_full_url(url);
+        why = clawt_browser_open_refusal(browser, full, job->network,
+                                         job->allow);
+        if (why != NULL)
+            return make_response(job->request_id, why, TRUE);
         result = clawt_browser_navigate(browser, full, 20, &loaded, &error);
         if (result == NULL)
             goto failed;
@@ -17829,6 +18369,14 @@ browser_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *room
     job->outer = outer;
     job->shared = mode == CLAWT_BROWSER_SHARED;
     job->allow_scripts = clawt_agent_config_get_boolean(config, "browser.allow_scripts");
+    job->network = (ClawtRuntimeNetwork)clawt_agent_config_get_enum(config, "runtime.network");
+    if (job->network == CLAWT_RUNTIME_NETWORK_GATED && tools_config(self) != NULL) {
+        g_auto(GStrv) entries = clawt_config_get_string_list(tools_config(self),
+                                                             "egress.allow");
+
+        /* A list that will not parse opens nothing, as at the gate. */
+        job->allow = clawt_egress_allowlist_new((const gchar * const *)entries, NULL);
+    }
 
     /* A secret reference is spent here, on the tools' context, where the
      * config may be read; only the page and the value go to the worker. */
@@ -18847,7 +19395,9 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
      * agent stalled the fleet.
      */
     if (g_strcmp0(tool, "clawtilla_routine_test") == 0) {
-        routine_test_call_start(self, agent_id, arguments, request_id,
+        routine_test_call_start(self, agent_id,
+                                call_room(self, agent_id, room_id, arguments),
+                                arguments, request_id,
                                 outer);
         return;
     }
@@ -19691,7 +20241,10 @@ tools_call_run(ClawtMcpTools *self,
 	 * a refused or failed call did nothing worth not repeating.
 	 */
 	if (!is_error)
-		mark_turn_outward(self, agent_id, turn_room, tool_name);
+		mark_turn_outward(self, agent_id, turn_room,
+			g_strcmp0(tool_name, "clawtilla_routine_test") == 0 &&
+			call_starts_process(self, agent_id, tool_name, arguments)
+				? "clawtilla_computer_exec" : tool_name);
 
     return make_response(request_id, text, is_error);
 }

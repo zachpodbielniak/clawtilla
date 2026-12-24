@@ -1626,6 +1626,10 @@ A rule that does not parse makes the agent a shadow, with the rule in the reason
 | the CLI's own tools (~Bash~, ~Write~, ...) | a Claude Code =PreToolUse= hook running ~clawtilla policy-hook~ | claude-code and claude-tmux only |
 | the CLI's own tools, with ~computer.confine_tools~ | the CLI's own flags: the tools are not in its tool list at all | claude-code, claude-tmux, grok-build, opencode; every other CLI is refused |
 
+*A condition that starts a program is ~exec~ too.*  A call whose condition holds a ~command~, ~script_file~, ~git~ or ~crispy~ leaf -- ~clawtilla_wait_until~, ~clawtilla_routine_add~, ~_update~ and ~_test~ -- is judged as its own class and as ~clawtilla_computer_exec~, and the stricter answer holds, so ~exec=ask~ asks before one is set and ~exec=deny~ refuses it.  A ~deny~ is read again each time such a leaf would run, whoever saved the routine; an ~ask~ is not, since it was answered when the condition was set and nobody is there to answer at three in the morning.
+
+*The browser* is judged by action class like any tool, and which addresses it may open is a rule of its own that no action rule widens: [[file:browser.org::#urls][What an agent may open]].
+
 The fourth row is the honest gap. codex, grok, opencode, cursor and antigravity run their own tools inside their own process with nothing clawtilla can intercept, so a rule about ~exec~ on a codex agent governs ~clawtilla_computer_exec~ and nothing else. It is said here rather than implied away.
 
 ~computer.confine_tools~ (0.89.0, [[file:computers.org][computers.org]]) closes it for the CLIs that can be told to: the shell, file and fetch tools are taken away by the CLI's own static flags, so no per-call hook decides and no hook timeout can reopen them. Per backend:
@@ -1716,7 +1720,8 @@ that tool refuses them, with the sentence a command wait already uses.
 ~clawtilla_routine_add~ and ~clawtilla_routine_update~ use that same
 sentence when the ~when~ they save holds one of those four leaves.
 A routine already saved is checked again when it runs: if
-~clawtilla_computer_exec~ has been withdrawn, that leaf is ERROR and
+~clawtilla_computer_exec~ has been withdrawn, or an action rule now
+denies it, that leaf is ERROR and
 the computer is not asked to run it.  The operator's own save path
 does not apply the tool list; the check at run time is what holds for
 a tree saved that way, or saved before the deny.

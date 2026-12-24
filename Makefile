@@ -1616,6 +1616,8 @@ $(OUTDIR)/tests/test-daemon-notify: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-routine-set-when: $(CLI_BIN_TARGET)
 # grok setup --routine-key - runs the real CLI against the test's daemon.
 $(OUTDIR)/tests/test-grok: $(CLI_BIN_TARGET)
+# The MCP server test runs the real server against a stand-in daemon.
+$(OUTDIR)/tests/test-mcp-server: $(MCP_BIN_TARGET)
 
 # Each binary runs on its own, TEST_JOBS at a time (default: one per
 # core), with its own log under $(OUTDIR)/test-logs/ and its own private
