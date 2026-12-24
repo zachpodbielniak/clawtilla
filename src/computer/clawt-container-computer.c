@@ -1910,7 +1910,7 @@ container_stop(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);
 
     if (!self->keep)
-        return clawt_computer_teardown(computer, NULL);
+        return clawt_computer_teardown(computer, error);
 
     return TRUE;
 }
@@ -1921,6 +1921,7 @@ container_teardown(ClawtComputer *computer, GError **error)
     ClawtContainerComputer *self = CLAWT_CONTAINER_COMPUTER(computer);
     g_autoptr(GHashTable) params = NULL;
     g_autoptr(GHashTable) result = NULL;
+    g_autoptr(GError) local = NULL;
 
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("target"),
@@ -1936,7 +1937,22 @@ container_teardown(ClawtComputer *computer, GError **error)
 
     result = clawt_pod_bridge_call_for(self->bridge, "container",
                                        self->connection, "remove",
-                                   params, error);
+                                       params, &local);
+
+    /*
+     * A remove podman refused leaves the container where it was, so what
+     * is remembered of it stays too: ABSENT with no id is what "it was
+     * removed" looks like, and the next question asked of this computer
+     * was answered from that.  Only a 404 is already gone.
+     */
+    if (result == NULL &&
+        (local == NULL || strstr(local->message, "HTTP 404") == NULL)) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 local != NULL ? local->message : NULL);
+        if (local != NULL)
+            g_propagate_error(error, g_steal_pointer(&local));
+        return FALSE;
+    }
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ABSENT, NULL);
     g_clear_pointer(&self->container_id, g_free);
@@ -1944,7 +1960,7 @@ container_teardown(ClawtComputer *computer, GError **error)
     /* Nothing is left to recreate: the next start makes one afresh. */
     g_clear_pointer(&self->recreate_reason, g_free);
 
-    return result != NULL;
+    return TRUE;
 }
 
 static ClawtExecResult *

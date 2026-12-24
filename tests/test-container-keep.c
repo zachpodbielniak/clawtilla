@@ -1511,6 +1511,50 @@ test_tmp_mount_at_create_only(
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * A remove podman refuses is a failed teardown: the container is still
+ * there, so the object still knows it.  One that is already gone is torn
+ * down.
+ */
+static void
+test_teardown_refused_keeps_the_container(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
+	Podman *podman = podman_start();
+
+	computer = fresh_keeper(podman, &bridge, dir);
+	if (computer == NULL)
+		goto out;
+
+	g_assert_true(clawt_computer_start(computer, &error));
+	g_assert_no_error(error);
+
+	podman->remove_fails = TRUE;
+	g_assert_false(clawt_computer_teardown(computer, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION);
+	g_clear_error(&error);
+	g_assert_true(podman->exists);
+	g_assert_cmpint(clawt_computer_get_state(computer), ==,
+	                CLAWT_COMPUTER_STATE_ERROR);
+	g_assert_cmpstr(clawt_container_computer_get_container_id(
+	                    CLAWT_CONTAINER_COMPUTER(computer)), ==, "fresh0001");
+
+	podman->remove_fails = FALSE;
+	podman->exists = FALSE;
+	g_assert_true(clawt_computer_teardown(computer, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_computer_get_state(computer), ==,
+	                CLAWT_COMPUTER_STATE_ABSENT);
+
+out:
+	podman_stop(podman);
+	clawt_test_remove_tree(dir);
+}
+
 /* ── The daemon's own verbs ────────────────────────────────────────── */
 
 typedef struct {
@@ -1850,6 +1894,8 @@ main(
 	                test_nothing_there_is_created);
 	g_test_add_func("/container-keep/exec/quiet-within-deadline",
 	                test_quiet_exec_within_deadline);
+	g_test_add_func("/container-keep/teardown-refused",
+	                test_teardown_refused_keeps_the_container);
 	g_test_add_func("/container-keep/daemon/start-mounts-the-exchange",
 	                test_computer_start_mounts_the_exchange);
 	g_test_add_func("/container-keep/daemon/start-is-the-shared-machine",
