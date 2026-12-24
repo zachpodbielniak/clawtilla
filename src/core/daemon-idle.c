@@ -24,85 +24,211 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 
 #include <string.h>
 
 #define IDLE_TICK_SECONDS (60)
 
-/* When @agent_id last did anything: its last turn, or its start if later. */
+/*
+ * How long @agent is to be left idle, when it is one this may stop:
+ * running, with hours set, and in no turn -- an agent typing somewhere is
+ * not idle.  0 otherwise.
+ */
 static gint64
-last_activity(ClawtDaemon *self, const gchar *agent_id)
+hours_allowed(ClawtAgent *agent)
 {
-    g_autofree gchar *state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-    g_autofree gchar *db_path = NULL;
-    ClawtUsageTotals totals;
-    gint64 last_turn_at = 0;
-    gpointer started;
+    gint64 hours = clawt_agent_config_get_int(clawt_agent_get_config(agent),
+                                              "runtime.idle_stop_hours");
 
-    if (state_dir != NULL) {
-        db_path = clawt_usage_database_path(state_dir);
-        if (!clawt_usage_read_report(db_path, G_MAXINT64, NULL, 0, &totals,
-                                     &last_turn_at, NULL, NULL))
-            last_turn_at = 0;
-    }
+    if (hours <= 0 ||
+        clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING ||
+        clawt_agent_get_typing_rooms(agent) > 0)
+        return 0;
 
-    /*
-     * An agent that has never taken a turn is measured from when it
-     * started -- or it would be stopped the minute it came up.  And one
-     * restarted after a long sleep is measured from the restart, not
-     * from a turn days ago.
-     */
-    started = g_hash_table_lookup(self->idle_started, agent_id);
-    if (started != NULL)
-        last_turn_at = MAX(last_turn_at, *(gint64 *)started);
-
-    return last_turn_at;
+    return hours;
 }
 
+/*
+ * When @agent_id was last known to do anything: its start, or a turn a
+ * read found after it.  An agent that has never taken a turn is measured
+ * from when it started -- or it would be stopped the minute it came up --
+ * and one restarted after a long sleep from the restart, not from a turn
+ * days ago.
+ */
+static gint64
+known_activity(ClawtDaemon *self, const gchar *agent_id)
+{
+    const gint64 *known = g_hash_table_lookup(self->idle_started, agent_id);
+
+    return known != NULL ? *known : 0;
+}
+
+static void
+stop_idle_agent(ClawtDaemon *self, const gchar *id, gint64 hours)
+{
+    g_autoptr(ClawtEvent) event = NULL;
+
+    g_message("%s: no turn for %" G_GINT64_FORMAT " hours; stopping it "
+              "until a message arrives (agents.runtime.idle_stop_hours)",
+              id, hours);
+
+    /*
+     * Its machine goes down off this loop.  A message that wakes it
+     * meanwhile is not lost: that start waits for the machine.
+     */
+    if (!clawt_daemon_stop_agent_then(self, id, NULL, NULL, NULL))
+        return;
+
+    g_hash_table_add(self->idle_stopped, g_strdup(id));
+
+    event = clawt_event_new("agent.idle_stopped", id);
+    clawt_event_set_detail_int(event, "hours", hours);
+    clawt_event_bus_publish(self->bus, event);
+}
+
+/* One agent whose last recorded turn has to be read. */
+typedef struct {
+    gchar  *agent_id;
+    gchar  *state_dir;
+    gint64  last_turn_at;
+} IdleRow;
+
+typedef struct {
+    ClawtDaemon *daemon;    /* owned */
+    GArray      *rows;      /* IdleRow */
+} IdleJob;
+
+static void
+idle_row_clear(gpointer data)
+{
+    IdleRow *row = data;
+
+    g_free(row->agent_id);
+    g_free(row->state_dir);
+}
+
+static void
+idle_job_free(gpointer data)
+{
+    IdleJob *job = data;
+
+    g_object_unref(job->daemon);
+    g_array_unref(job->rows);
+    g_free(job);
+}
+
+static void
+idle_job_thread(GTask *task, gpointer source, gpointer data,
+                GCancellable *cancellable)
+{
+    IdleJob *job = data;
+    guint i;
+
+    (void)source;
+    (void)cancellable;
+
+    for (i = 0; i < job->rows->len; i++) {
+        IdleRow *row = &g_array_index(job->rows, IdleRow, i);
+
+        row->last_turn_at = clawt_usage_read_last_turn(row->state_dir);
+    }
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * The turns are read.  Everything else is asked again: a turn may have
+ * begun, or the agent stopped, removed or restarted, meanwhile.
+ */
+static void
+on_last_turns_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    IdleJob *job = g_task_get_task_data(G_TASK(result));
+    ClawtDaemon *self = job->daemon;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    guint i;
+
+    (void)source;
+    (void)data;
+
+    self->idle_reading = FALSE;
+
+    /* Stopped while the read was out. */
+    if (self->idle_started == NULL || self->agents == NULL)
+        return;
+
+    for (i = 0; i < job->rows->len; i++) {
+        IdleRow *row = &g_array_index(job->rows, IdleRow, i);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents,
+                                                    row->agent_id);
+        gint64 hours = agent != NULL ? hours_allowed(agent) : 0;
+        gint64 since;
+
+        if (hours == 0)
+            continue;
+
+        since = known_activity(self, row->agent_id);
+
+        /* Kept, so it is not read again until that is long ago too. */
+        if (row->last_turn_at > since) {
+            since = row->last_turn_at;
+            g_hash_table_replace(self->idle_started,
+                                 g_strdup(row->agent_id),
+                                 g_memdup2(&since, sizeof(since)));
+        }
+
+        if (since > 0 && now - since >= hours * 3600)
+            stop_idle_agent(self, row->agent_id, hours);
+    }
+}
+
+/*
+ * Only an agent whose last known activity is long enough ago has its
+ * turns looked up, and that is a disk read, so it happens on a worker.
+ * This used to read every row of every running agent's history each
+ * minute, on the loop: a tenth of a second for an ordinary fleet, over a
+ * second for a large one, with every client waiting.
+ */
 static void
 stop_idle_agents(ClawtDaemon *self, gint64 now)
 {
     GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    IdleJob *job;
     guint i;
+
+    if (self->idle_reading || self->idle_started == NULL)
+        return;
+
+    job = g_new0(IdleJob, 1);
+    job->daemon = g_object_ref(self);
+    job->rows = g_array_new(FALSE, TRUE, sizeof(IdleRow));
+    g_array_set_clear_func(job->rows, idle_row_clear);
 
     for (i = 0; agents != NULL && i < agents->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(agents, i);
         const gchar *id = clawt_agent_get_id(agent);
-        gint64 hours = clawt_agent_config_get_int(clawt_agent_get_config(agent),
-                                                  "runtime.idle_stop_hours");
-        gint64 since;
-        g_autoptr(ClawtEvent) event = NULL;
-        g_autofree gchar *hours_text = NULL;
+        gint64 hours = hours_allowed(agent);
+        IdleRow row = { 0 };
 
-        if (hours <= 0 || clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING)
+        if (hours == 0 || now - known_activity(self, id) < hours * 3600)
             continue;
 
-        /* never mid-turn: an agent typing somewhere is not idle */
-        if (clawt_agent_get_typing_rooms(agent) > 0)
+        row.state_dir = clawt_config_agent_state_dir(self->config, id);
+        if (row.state_dir == NULL)
             continue;
-
-        since = last_activity(self, id);
-        if (since <= 0 || now - since < hours * 3600)
-            continue;
-
-        g_message("%s: no turn for %" G_GINT64_FORMAT " hours; stopping it "
-                  "until a message arrives (agents.runtime.idle_stop_hours)",
-                  id, hours);
-
-        /*
-         * Its machine goes down off this loop.  A message that wakes it
-         * meanwhile is not lost: that start waits for the machine.
-         */
-        if (!clawt_daemon_stop_agent_then(self, id, NULL, NULL, NULL))
-            continue;
-
-        g_hash_table_add(self->idle_stopped, g_strdup(id));
-
-        event = clawt_event_new("agent.idle_stopped", id);
-        hours_text = g_strdup_printf("%" G_GINT64_FORMAT, hours);
-        clawt_event_set_detail(event, "hours", hours_text);
-        clawt_event_bus_publish(self->bus, event);
+        row.agent_id = g_strdup(id);
+        g_array_append_val(job->rows, row);
     }
+
+    if (job->rows->len == 0) {
+        idle_job_free(job);
+        return;
+    }
+
+    self->idle_reading = TRUE;
+    clawt_daemon_usage_run_in_thread(self, job, idle_job_free,
+                                     idle_job_thread, on_last_turns_read);
 }
 
 void

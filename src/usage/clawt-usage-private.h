@@ -34,6 +34,14 @@ typedef void (*ClawtUsageScanHook)(const gchar *state_dir,
 void clawt_usage_set_scan_hook(ClawtUsageScanHook hook, gpointer user_data);
 
 /*
+ * When the agent whose state directory is @state_dir last finished a
+ * turn, in seconds since the epoch; 0 for never, or for a history that
+ * cannot be read.  One row from its live database and one from each a
+ * reset moved aside.  Reads the disk: for a worker, not the daemon's loop.
+ */
+gint64 clawt_usage_read_last_turn(const gchar *state_dir);
+
+/*
  * ClawtUsageDrainedFunc:
  * @usage: the #ClawtUsage drained
  * @agent_id: whose usage

@@ -7207,64 +7207,121 @@ tool_list_agents(ClawtMcpTools *self, const gchar *agent_id)
  * identical from where it sat.  Reported per agent, because the useful
  * answer is nearly always which one is most of it.
  */
-static gchar *
-tool_fleet_cost(ClawtMcpTools *self, const gchar *agent_id)
+typedef struct {
+    gchar            *agent_id;
+    gchar            *state_dir;
+    ClawtUsageTotals  totals;
+} FleetCostRow;
+
+typedef struct {
+    GArray   *rows;         /* FleetCostRow; NULL without a configuration */
+    gdouble   budget;       /* orchestration.task_budget_usd */
+    gchar    *text;         /* the deferred route's answer */
+    JsonNode *request_id;   /* owned, nullable: the deferred route's */
+    GTask    *outer;        /* owned: the answer that call waits on */
+} FleetCost;
+
+static void
+fleet_cost_row_clear(gpointer data)
 {
-    g_autoptr(GString) out = g_string_new(NULL);
-    ClawtUsageTotals fleet = { 0, 0, 0, 0 };
-    ClawtConfig *config;
+    FleetCostRow *row = data;
+
+    g_free(row->agent_id);
+    g_free(row->state_dir);
+}
+
+static void
+fleet_cost_free(gpointer data)
+{
+    FleetCost *cost = data;
+
+    g_clear_pointer(&cost->rows, g_array_unref);
+    g_clear_pointer(&cost->request_id, json_node_unref);
+    g_clear_object(&cost->outer);
+    g_free(cost->text);
+    g_free(cost);
+}
+
+/* Which agents, and where their figures are: read on the tools' context. */
+static FleetCost *
+fleet_cost_prepare(ClawtMcpTools *self)
+{
+    FleetCost *cost = g_new0(FleetCost, 1);
+    ClawtConfig *config = (self->agents != NULL)
+        ? clawt_agent_manager_get_config(self->agents) : NULL;
     GPtrArray *agents;
-    gdouble budget;
     guint i;
 
-    (void)agent_id;
-
-    config = (self->agents != NULL)
-             ? clawt_agent_manager_get_config(self->agents) : NULL;
-
     if (config == NULL)
-        return g_strdup("This fleet has no configuration to read spending "
-                        "from.");
+        return cost;
 
+    cost->budget = clawt_config_get_double(config,
+                                           "orchestration.task_budget_usd");
+    cost->rows = g_array_new(FALSE, TRUE, sizeof(FleetCostRow));
+    g_array_set_clear_func(cost->rows, fleet_cost_row_clear);
     agents = clawt_agent_manager_list(self->agents);
 
     for (i = 0; i < agents->len; i++) {
-        ClawtAgent *agent = g_ptr_array_index(agents, i);
-        const gchar *id = clawt_agent_get_id(agent);
-        g_autofree gchar *state_dir = NULL;
-        g_autofree gchar *cost = NULL;
-        ClawtUsageTotals totals = { 0, 0, 0, 0 };
+        FleetCostRow row = { 0 };
+        const gchar *id = clawt_agent_get_id(g_ptr_array_index(agents, i));
 
-        state_dir = clawt_config_agent_state_dir(config, id);
-        if (state_dir == NULL)
+        row.state_dir = clawt_config_agent_state_dir(config, id);
+        if (row.state_dir == NULL)
             continue;
 
-        clawt_usage_read_agent_report(state_dir, 0, NULL, 0, &totals, NULL,
-                                      NULL, NULL);
-        clawt_usage_totals_add(&fleet, &totals);
+        row.agent_id = g_strdup(id);
+        g_array_append_val(cost->rows, row);
+    }
 
-        cost = clawt_usage_format_cost(totals.cost_micros);
+    return cost;
+}
+
+/*
+ * Reads every agent's history and says what it came to.  Disk and its own
+ * copies only, so it runs on a worker: a fleet with a long history held
+ * the daemon's loop for the whole of it.
+ */
+static gchar *
+fleet_cost_read(FleetCost *cost)
+{
+    g_autoptr(GString) out = g_string_new(NULL);
+    ClawtUsageTotals fleet = { 0, 0, 0, 0 };
+    guint i;
+
+    if (cost->rows == NULL)
+        return g_strdup("This fleet has no configuration to read spending "
+                        "from.");
+
+    for (i = 0; i < cost->rows->len; i++) {
+        FleetCostRow *row = &g_array_index(cost->rows, FleetCostRow, i);
+        g_autofree gchar *spent = NULL;
+
+        clawt_usage_read_agent_report(row->state_dir, 0, NULL, 0,
+                                      &row->totals, NULL, NULL, NULL);
+        clawt_usage_totals_add(&fleet, &row->totals);
+
+        spent = clawt_usage_format_cost(row->totals.cost_micros);
         g_string_append_printf(out, "%s: %s over %" G_GINT64_FORMAT
-                                    " turns\n", id, cost, totals.turns);
+                                    " turns\n", row->agent_id, spent,
+                               row->totals.turns);
     }
 
     {
-        g_autofree gchar *cost = clawt_usage_format_cost(fleet.cost_micros);
+        g_autofree gchar *spent = clawt_usage_format_cost(fleet.cost_micros);
 
         g_string_append_printf(out, "\nFleet total: %s over %"
-                                    G_GINT64_FORMAT " turns.\n", cost,
+                                    G_GINT64_FORMAT " turns.\n", spent,
                                fleet.turns);
     }
 
-    budget = clawt_config_get_double(config, "orchestration.task_budget_usd");
-
-    if (budget > 0.0)
+    if (cost->budget > 0.0)
         g_string_append_printf(
             out,
             "Each delegated task, with everything it hands on, may spend "
             "$%.2f before its messages are refused. Subtasks share that "
             "budget rather than adding to it, so a task near the figure "
-            "needs reporting back, not splitting or retrying.\n", budget);
+            "needs reporting back, not splitting or retrying.\n",
+            cost->budget);
 
     /*
      * Said here as well as in the clients, because an agent asked to
@@ -7278,6 +7335,65 @@ tool_fleet_cost(ClawtMcpTools *self, const gchar *agent_id)
                     "billed but not reported as tokens.\n");
 
     return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/* The synchronous route: a caller with nowhere to defer to. */
+static gchar *
+tool_fleet_cost(ClawtMcpTools *self)
+{
+    FleetCost *cost = fleet_cost_prepare(self);
+    gchar *text = fleet_cost_read(cost);
+
+    fleet_cost_free(cost);
+
+    return text;
+}
+
+static void
+fleet_cost_thread(GTask *task, gpointer source, gpointer data,
+                  GCancellable *cancellable)
+{
+    FleetCost *cost = data;
+
+    (void)source;
+    (void)cancellable;
+
+    cost->text = fleet_cost_read(cost);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_fleet_cost_read(GObject *source, GAsyncResult *result, gpointer data)
+{
+    FleetCost *cost = g_task_get_task_data(G_TASK(result));
+    g_autoptr(GTask) outer = g_steal_pointer(&cost->outer);
+
+    (void)source;
+    (void)data;
+
+    g_task_return_pointer(outer,
+                          make_response(cost->request_id, cost->text, FALSE),
+                          (GDestroyNotify)json_node_unref);
+}
+
+/* The deferred route.  Takes @outer. */
+static void
+fleet_cost_call_start(ClawtMcpTools *self, JsonNode *request_id, GTask *outer)
+{
+    FleetCost *cost = fleet_cost_prepare(self);
+    g_autoptr(GTask) task = NULL;
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    task = g_task_new(NULL, NULL, on_fleet_cost_read, NULL);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    cost->request_id = (request_id != NULL) ? json_node_copy(request_id)
+                                            : NULL;
+    cost->outer = outer;
+    g_task_set_task_data(task, cost, fleet_cost_free);
+    g_task_run_in_thread(task, fleet_cost_thread);
 }
 
 
@@ -16448,6 +16564,7 @@ clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
         g_strcmp0(tool_name, "clawtilla_recall") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_fleet_cost") != 0 &&
         clawt_media_service_for_tool(tool_name) == NULL &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_web_") &&
         !g_str_has_prefix(tool_name != NULL ? tool_name : "", "clawtilla_inbox_") &&
@@ -19506,6 +19623,11 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    if (g_strcmp0(tool, "clawtilla_fleet_cost") == 0) {
+        fleet_cost_call_start(self, request_id, outer);
+        return;
+    }
+
     if (g_strcmp0(tool, "clawtilla_grok_jobs") == 0) {
         grok_jobs_call_start(self, agent_id, request_id, outer);
         return;
@@ -19869,7 +19991,7 @@ tools_call_run(ClawtMcpTools *self,
     else if (g_strcmp0(tool_name, "clawtilla_decision_answer") == 0)
         text = tool_decision_answer(self, agent_id, arguments, &is_error);
     else if (g_strcmp0(tool_name, "clawtilla_fleet_cost") == 0)
-        text = tool_fleet_cost(self, agent_id);
+        text = tool_fleet_cost(self);
     else if (g_strcmp0(tool_name, "clawtilla_list_teams") == 0)
         text = tool_list_teams(self, agent_id);
     else if (g_strcmp0(tool_name, "clawtilla_delegate") == 0)

@@ -32,6 +32,7 @@
  * and the typing edge is exactly the wire between the two.
  */
 #include "core/clawt-daemon-private.h"
+#include "usage/clawt-usage-private.h"
 #include "clawt-store-writer.h"
 
 typedef struct {
@@ -16521,6 +16522,10 @@ test_an_idle_agent_sleeps_and_a_message_wakes_it(void)
     g_assert_nonnull(started);
     *started -= 2 * 3600;
     clawt_daemon_idle_tick(fixture.daemon);
+    for (spun = 0; spun < 5000 && fixture.daemon->idle_reading; spun++) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
     g_assert_true(clawt_daemon_idle_is_asleep(fixture.daemon, "sleeper"));
     g_assert_cmpuint(slept.seen, ==, 1);
     g_assert_cmpint(clawt_agent_get_state(agent), !=, CLAWT_AGENT_STATE_RUNNING);
@@ -16565,6 +16570,146 @@ record_turn(Fixture *fixture, const gchar *agent_id, gint64 cost_micros,
     g_assert_true(lc_database_add_token_usage(db, "k", "clawtilla", "r", "p", "m",
         1, 1, cost_micros, at, &error));
     lc_database_close(db);
+}
+
+/* How often a usage history was looked for, and how often on the loop. */
+static gint history_reads;
+static gint history_reads_on_main;
+
+static void
+on_history_read(const gchar *state_dir, gpointer user_data)
+{
+    (void)state_dir;
+
+    g_atomic_int_inc(&history_reads);
+    if (g_thread_self() == user_data)
+        g_atomic_int_inc(&history_reads_on_main);
+}
+
+static void
+wait_for_idle_read(Fixture *fixture)
+{
+    guint spun;
+
+    for (spun = 0; spun < 5000 && fixture->daemon->idle_reading; spun++) {
+        g_main_context_iteration(fixture->context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(fixture->daemon->idle_reading);
+}
+
+/*
+ * The idle check runs every minute over every running agent, and it read
+ * each one's whole history on the loop.  A history is read on a worker,
+ * only for an agent that has been quiet long enough to matter, and not
+ * again while the turn it found is recent.
+ */
+static void
+test_an_idle_check_reads_no_history_on_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
+                                              "fake-libreclaw", NULL);
+    g_autofree gchar *extra = NULL;
+    g_autoptr(GSocketConnection) link = NULL;
+    ClawtAgent *agent;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 *started;
+
+    extra = g_strdup_printf(
+        "  libreclaw_binary: \"%s\"\n"
+        "agents:\n"
+        "  - id: sleeper\n"
+        "    enabled: true\n"
+        "    runtime:\n"
+        "      idle_stop_hours: 1\n"
+        "    env:\n"
+        "      FAKE_LIBRECLAW_SLEEP: \"30\"\n"
+        "    computer:\n"
+        "      type: none\n", fake);
+
+    fixture_setup(&fixture, extra);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    link = run_one_agent(&fixture, "sleeper");
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "sleeper");
+    record_turn(&fixture, "sleeper", 1000, now - 60);
+
+    g_atomic_int_set(&history_reads, 0);
+    g_atomic_int_set(&history_reads_on_main, 0);
+    clawt_usage_set_scan_hook(on_history_read, g_thread_self());
+
+    /* just started: there is nothing to look up */
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 0);
+
+    /* two hours up, and a turn a minute ago: read once, and left running */
+    started = g_hash_table_lookup(fixture.daemon->idle_started, "sleeper");
+    g_assert_nonnull(started);
+    *started -= 2 * 3600;
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    clawt_daemon_idle_tick(fixture.daemon);
+    wait_for_idle_read(&fixture);
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&history_reads_on_main), ==, 0);
+    g_assert_cmpint(clawt_agent_get_state(agent), ==,
+                    CLAWT_AGENT_STATE_RUNNING);
+
+    clawt_usage_set_scan_hook(NULL, NULL);
+    g_io_stream_close(G_IO_STREAM(link), NULL, NULL);
+    fixture_teardown(&fixture);
+}
+
+static void
+on_fleet_cost_answered(GObject *source, GAsyncResult *result, gpointer data)
+{
+    JsonNode **answer = data;
+
+    *answer = clawt_mcp_tools_call_finish(CLAWT_MCP_TOOLS(source), result);
+}
+
+/* clawtilla_fleet_cost reads every agent's history: off the loop too. */
+static void
+test_fleet_cost_reads_no_history_on_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) request_node = NULL;
+    g_autoptr(JsonNode) answer = NULL;
+    g_autofree gchar *text = NULL;
+    ClawtMcpTools *tools;
+    guint spun;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n  - id: scribe\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    record_turn(&fixture, "scribe", 1500000,
+                g_get_real_time() / G_USEC_PER_SEC);
+    tools = fixture.daemon->mcp_tools;
+    request_node = json_from_string(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_fleet_cost\",\"arguments\":{}}}",
+        NULL);
+
+    g_atomic_int_set(&history_reads, 0);
+    g_atomic_int_set(&history_reads_on_main, 0);
+    clawt_usage_set_scan_hook(on_history_read, g_thread_self());
+
+    g_assert_true(clawt_mcp_tools_call_defers(tools, "chief", request_node));
+    clawt_mcp_tools_call_async(tools, "chief", NULL, request_node,
+                               on_fleet_cost_answered, &answer);
+    for (spun = 0; spun < 5000 && answer == NULL; spun++) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_nonnull(answer);
+    text = json_to_string(answer, FALSE);
+    g_assert_nonnull(strstr(text, "scribe: $1.50 over 1 turns"));
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 2);
+    g_assert_cmpint(g_atomic_int_get(&history_reads_on_main), ==, 0);
+
+    clawt_usage_set_scan_hook(NULL, NULL);
+    fixture_teardown(&fixture);
 }
 
 /*
@@ -21651,6 +21796,10 @@ main(int argc, char *argv[])
                     test_fallbacks_are_checked_where_they_arrive);
     g_test_add_func("/daemon/idle/sleeps-and-wakes",
                     test_an_idle_agent_sleeps_and_a_message_wakes_it);
+    g_test_add_func("/daemon/idle/check-off-the-loop",
+                    test_an_idle_check_reads_no_history_on_the_loop);
+    g_test_add_func("/daemon/fleet-cost-off-the-loop",
+                    test_fleet_cost_reads_no_history_on_the_loop);
     g_test_add_func("/daemon/idle/a-reached-cap-is-a-notice",
                     test_a_reached_cap_is_a_notice);
     g_test_add_func("/daemon/starts", test_starts_with_an_empty_config);

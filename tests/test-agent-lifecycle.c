@@ -2528,7 +2528,9 @@ test_an_idle_stop_keeps_the_loop(void)
     *since -= 2 * 3600;
     before = fixture.ticks;
     clawt_daemon_idle_tick(fixture.daemon);
-    g_assert_true(clawt_daemon_idle_is_asleep(fixture.daemon, "kudu"));
+    /* its last turn is read on a worker first */
+    while (!clawt_daemon_idle_is_asleep(fixture.daemon, "kudu"))
+        g_main_context_iteration(fixture.context, TRUE);
     g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
 
     ask_ok(&fixture, "msg.send",

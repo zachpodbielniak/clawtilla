@@ -424,14 +424,16 @@ on_summary_read(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 /*
- * Runs @thread on a worker with @job as its data, the callback landing
- * on the daemon's context.  No source object: the worker drops its
+ * Runs @thread on a worker with @job as its data, @callback landing on
+ * the daemon's context.  No source object: the worker drops its
  * reference to the task, and that must never be the daemon's last --
  * each job holds its own reference to the daemon instead.
  */
-static void
-usage_run_in_thread(ClawtDaemon *self, gpointer job, GDestroyNotify free_job,
-                    GTaskThreadFunc thread, GAsyncReadyCallback callback)
+void
+clawt_daemon_usage_run_in_thread(ClawtDaemon *self, gpointer job,
+                                 GDestroyNotify free_job,
+                                 GTaskThreadFunc thread,
+                                 GAsyncReadyCallback callback)
 {
     g_autoptr(GTask) task = NULL;
 
@@ -512,8 +514,8 @@ usage_summary_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return reply;
     }
 
-    usage_run_in_thread(self, job, summary_job_free, summary_job_thread,
-                        on_summary_read);
+    clawt_daemon_usage_run_in_thread(self, job, summary_job_free,
+                                     summary_job_thread, on_summary_read);
     return NULL;
 }
 
@@ -808,8 +810,8 @@ usage_ledger_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return reply;
     }
 
-    usage_run_in_thread(self, job, ledger_job_free, ledger_job_thread,
-                        on_ledger_read);
+    clawt_daemon_usage_run_in_thread(self, job, ledger_job_free,
+                                     ledger_job_thread, on_ledger_read);
     return NULL;
 }
 

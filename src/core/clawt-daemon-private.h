@@ -930,7 +930,9 @@ struct _ClawtDaemon {
 
     /* Idle agents put to sleep, and the day's spend (daemon-idle.c). */
     GSource           *idle_tick;
-    GHashTable        *idle_started;   /* agent -> gint64 unix start */
+    GHashTable        *idle_started;   /* agent -> gint64: its start, or a
+                                          later turn already read */
+    gboolean           idle_reading;   /* a last-turn read is on a worker */
     GHashTable        *idle_stopped;   /* agents asleep until a message */
     gulong             idle_bus_handler;
     /* Stuck tasks: the watch and what feeds it (daemon-stuck.c). */
@@ -5921,6 +5923,17 @@ void     clawt_daemon_idle_setup(ClawtDaemon *self);
 void     clawt_daemon_idle_teardown(ClawtDaemon *self);
 /* One tick now, for tests: stop idle agents, check the day's spend. */
 void     clawt_daemon_idle_tick(ClawtDaemon *self);
+/*
+ * Reads usage databases: @thread on a worker with @job as its task data,
+ * @callback on the daemon's context.  @job holds its own reference to
+ * the daemon.
+ */
+void     clawt_daemon_usage_run_in_thread(ClawtDaemon         *self,
+                                          gpointer             job,
+                                          GDestroyNotify       free_job,
+                                          GTaskThreadFunc      thread,
+                                          GAsyncReadyCallback  callback);
+
 /* Whether the daemon stopped @agent_id for being idle and will wake it. */
 gboolean clawt_daemon_idle_is_asleep(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_policy_abandon(ClawtDaemon *self, const gchar *agent_id);
