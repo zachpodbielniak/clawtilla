@@ -594,6 +594,8 @@ test_an_unknown_name_is_refused(void)
 		  "\"room\":\"ops\"}", NULL },
 		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"dm:chief:user\"}",
 		  NULL },
+		/* an agent's id is the operator's chat with it */
+		{ "trigger.update", "{\"id\":\"t1\",\"room\":\"bob\"}", NULL },
 		{ "integration.update",
 		  "{\"name\":\"alerts\",\"scope\":\"selected\","
 		  "\"agents\":[\"bob\"]}", NULL },

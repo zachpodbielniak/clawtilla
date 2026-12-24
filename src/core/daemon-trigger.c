@@ -1869,17 +1869,19 @@ check_trigger_fields(
 
 		/*
 		 * A declared room is one somebody made.  A derived one
-		 * (`dm:...`, `trigger:...`) is made when it is first spoken in.
+		 * (`dm:...`, `trigger:...`) is made when it is first spoken in,
+		 * and an agent's id means the operator's chat with it.
 		 */
 		if (named != NULL && *named != '\0' &&
 		    clawt_room_is_declared(named) &&
+		    clawt_config_get_agent(self->config, named) == NULL &&
 		    (trigger == NULL ||
 		     g_strcmp0(named, clawt_trigger_get_string(trigger,
 		                                               "room")) != 0) &&
 		    (self->rooms == NULL ||
 		     clawt_room_manager_get(self->rooms, named) == NULL)) {
 			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-			            "there is no room called '%s'", named);
+			            "there is no room or agent called '%s'", named);
 			return FALSE;
 		}
 	}
