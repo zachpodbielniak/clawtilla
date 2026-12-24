@@ -472,6 +472,7 @@ tool_names_windows(const gchar *tool)
 
 typedef struct {
     gchar      *socket;
+    gchar      *endpoint;
     gchar      *tool;
     JsonObject *arguments;
     ClawtPointSettings *settings;
@@ -483,28 +484,58 @@ pass_job_free(gpointer data)
     PassJob *job = data;
 
     g_free(job->socket);
+    g_free(job->endpoint);
     g_free(job->tool);
     g_clear_pointer(&job->arguments, json_object_unref);
     clawt_point_settings_free(job->settings);
     g_free(job);
 }
 
+/* How much of the screen a passthrough picture can show. */
+typedef enum {
+    PICTURE_SCREEN,     /* whatever is visible */
+    PICTURE_WINDOW,     /* one window, by id */
+    PICTURE_PATTERN     /* one window, by a pattern only the server reads */
+} PictureReach;
+
+/*
+ * Decided by the tool, and only then by its arguments (VENTURE #996): the
+ * one window a call names says nothing about a tool that pictures a
+ * whole monitor.  A tool not named here is the widest.
+ */
+static PictureReach
+picture_reach(PassJob *job)
+{
+    if (job->arguments == NULL)
+        return PICTURE_SCREEN;
+    if (g_strcmp0(job->endpoint, CLAWT_VIEW_ENDPOINT_GOWL) == 0 &&
+        g_strcmp0(job->tool, "screenshot_client") == 0 &&
+        json_object_has_member(job->arguments, "id"))
+        return PICTURE_WINDOW;
+    if (g_strcmp0(job->endpoint, CLAWT_VIEW_ENDPOINT_CMACS) == 0 &&
+        g_strcmp0(job->tool, "gowl_screenshot") == 0 &&
+        json_object_has_member(job->arguments, "client"))
+        return PICTURE_PATTERN;
+    return PICTURE_SCREEN;
+}
+
 /*
  * The deny list, before a passthrough picture: a window by id is refused
  * when it is private; anything wider (a monitor, a region) is refused
- * while any private window is visible.  Asked of gowl's own window list;
- * with no gowl to ask, refused -- not knowing is not permission.
+ * while any private window is visible; and one picked by a pattern while
+ * any is open at all, because which window it matches is cmacs's to say
+ * and a hidden one can match.  Asked of gowl's own window list; with no
+ * gowl to ask, refused -- not knowing is not permission.
  */
 static gboolean
 passthrough_picture_allowed(PassJob *job, GError **error)
 {
     g_autoptr(JsonNode) listed = NULL;
-    g_autofree gchar *id_text = argument_text(job->arguments, "id");
+    PictureReach reach = picture_reach(job);
+    gint64 wanted = reach == PICTURE_WINDOW
+        ? json_object_get_int_member(job->arguments, "id") : -1;
     JsonArray *windows;
     guint i;
-
-    if (id_text == NULL)
-        id_text = argument_text(job->arguments, "client");
 
     listed = clawt_point_gowl_list_windows(NULL, job->settings, error);
     if (listed == NULL) {
@@ -516,21 +547,31 @@ passthrough_picture_allowed(PassJob *job, GError **error)
                                            "windows");
     for (i = 0; windows != NULL && i < json_array_get_length(windows); i++) {
         JsonObject *w = json_array_get_object_element(windows, i);
-        g_autofree gchar *wid = NULL;
+        gboolean shown;
 
         if (w == NULL ||
             !json_object_get_boolean_member_with_default(w, "private", FALSE))
             continue;
 
-        wid = g_strdup_printf("%" G_GINT64_FORMAT,
-                              json_object_get_int_member_with_default(w, "id", -1));
-        if (id_text != NULL ? g_strcmp0(id_text, wid) == 0
-                            : json_object_get_boolean_member_with_default(
-                                  w, "visible", TRUE)) {
+        if (reach == PICTURE_WINDOW)
+            shown = json_object_get_int_member_with_default(w, "id", -1) ==
+                    wanted;
+        else if (reach == PICTURE_PATTERN)
+            shown = TRUE;
+        else
+            shown = json_object_get_boolean_member_with_default(w, "visible",
+                                                                TRUE);
+
+        if (shown) {
             g_set_error_literal(error, CLAWT_ERROR,
                                 CLAWT_ERROR_PERMISSION_DENIED,
-                                "a window on the operator's deny list is "
-                                "in that picture; nothing was captured");
+                                reach == PICTURE_PATTERN
+                                    ? "a window on the operator's deny list "
+                                      "is open and a pattern could match it; "
+                                      "nothing was captured"
+                                    : "a window on the operator's deny list "
+                                      "is in that picture; nothing was "
+                                      "captured");
             return FALSE;
         }
     }
@@ -643,6 +684,7 @@ serve_passthrough(Call *call)
     PassJob *job = g_new0(PassJob, 1);
 
     job->socket = g_strdup(call->socket);
+    job->endpoint = g_strdup(call->endpoint);
     job->tool = g_strdup(call->tool);
     job->arguments = call->arguments != NULL ? json_object_ref(call->arguments)
                                              : NULL;
@@ -668,6 +710,7 @@ on_view_call(ClawtClient *client, JsonObject *payload, gpointer data)
     JsonNode *request_node;
     JsonObject *params = NULL;
     JsonNode *arguments_node;
+    g_autoptr(GError) refused = NULL;
     Mine *mine;
     Call *call;
 
@@ -721,6 +764,14 @@ on_view_call(ClawtClient *client, JsonObject *payload, gpointer data)
         !clawt_view_lease_get_drive(mine->lease)) {
         call_fail(call, "Driving is off on this machine; only observing "
                         "tools work.", "refused");
+        return;
+    }
+
+    /* The daemon's other half of the same rule, again: an older one, or
+       a wrong one, passes on whatever the agent wrote. */
+    if (!clawt_view_check_observe_arguments(endpoint, call->tool,
+                                            call->arguments, &refused)) {
+        call_fail(call, refused->message, "refused");
         return;
     }
 

@@ -104,7 +104,13 @@ recorder_for_agent(ClawtDaemon *self, const gchar *agent_id)
         ClawtTeachRecorder *recorder = value;
         ClawtTeachTrace *trace = clawt_teach_recorder_get_trace(recorder);
 
-        if (!clawt_teach_recorder_is_active(recorder))
+        /*
+         * One still starting counts: its backend is being asked now, and
+         * a second start let in here was two recordings at once (VENTURE
+         * #1002).
+         */
+        if (!clawt_teach_recorder_is_active(recorder) &&
+            !clawt_teach_recorder_is_starting(recorder))
             continue;
 
         if (g_strcmp0(clawt_teach_trace_get_agent_id(trace), agent_id) == 0)
@@ -284,8 +290,9 @@ on_started(GObject *source, GAsyncResult *result, gpointer user_data)
          * so the obvious next thing -- turning consent on and trying
          * again -- would be refused as a duplicate.
          */
-        g_hash_table_remove(job->daemon->teach_recorders,
-                            clawt_teach_recorder_get_id(job->recorder));
+        if (job->daemon->teach_recorders != NULL)
+            g_hash_table_remove(job->daemon->teach_recorders,
+                                clawt_teach_recorder_get_id(job->recorder));
 
         clawt_ipc_pending_respond(
             job->pending,
@@ -294,6 +301,13 @@ on_started(GObject *source, GAsyncResult *result, gpointer user_data)
         recorder_job_free(job);
         return;
     }
+
+    /*
+     * The daemon stopped while this was starting.  The teardown stops
+     * what is active, and this was not yet, so nothing else ends it.
+     */
+    if (job->daemon->teach_recorders == NULL)
+        clawt_teach_recorder_stop(job->recorder, "clawtilla stopped", NULL);
 
     clawt_event_bus_emit(job->daemon->bus, "teach.changed",
                          clawt_teach_recorder_get_id(job->recorder));
@@ -667,6 +681,12 @@ clawt_daemon_handle_teach(
                                        "no recording of that name is "
                                        "running");
 
+        /* a stop now would end nothing, and the start would go on */
+        if (clawt_teach_recorder_is_starting(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still starting; "
+                                       "try again in a moment");
+
         job = g_new0(RecorderJob, 1);
         job->daemon = g_object_ref(self);
         job->recorder = g_object_ref(recorder);
@@ -734,6 +754,11 @@ clawt_daemon_handle_teach(
 
         recorder = g_hash_table_lookup(self->teach_recorders, id);
 
+        if (recorder != NULL && clawt_teach_recorder_is_starting(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still starting; "
+                                       "try again in a moment");
+
         if (recorder != NULL && clawt_teach_recorder_is_active(recorder))
             return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                        "that recording is still running; "
@@ -786,6 +811,11 @@ clawt_daemon_handle_teach(
 
         recorder = (id != NULL)
                    ? g_hash_table_lookup(self->teach_recorders, id) : NULL;
+
+        if (recorder != NULL && clawt_teach_recorder_is_starting(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still starting; "
+                                       "try again in a moment");
 
         if (recorder != NULL && clawt_teach_recorder_is_active(recorder))
             return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,

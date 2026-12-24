@@ -55,7 +55,8 @@ bundled_digest(const gchar *skill)
  * mistaken for a finished one of ours.
  */
 static gboolean
-install_one(const gchar *skills_dir, const gchar *skill, const gchar *digest, GError **error)
+install_one(const gchar *skills_dir, const gchar *skill, const gchar *digest,
+            const gchar *sidecar, GError **error)
 {
     g_autofree gchar *directory = g_build_filename(skills_dir, skill, NULL);
     g_autofree gchar *marker = g_build_filename(directory, CLAWT_SKILL_BUNDLED_MARKER, NULL);
@@ -77,6 +78,13 @@ install_one(const gchar *skills_dir, const gchar *skill, const gchar *digest, GE
             return FALSE;
     }
 
+    if (sidecar != NULL) {
+        g_autofree gchar *settings = g_build_filename(directory, CLAWT_SKILL_SIDECAR, NULL);
+
+        if (!clawt_write_file_atomic(settings, sidecar, -1, 0600, FALSE, error))
+            return FALSE;
+    }
+
     return clawt_write_file_atomic(marker, digest, -1, 0600, FALSE, error);
 }
 
@@ -94,6 +102,7 @@ clawt_skill_install_bundled(const gchar *skills_dir, GError **error)
         g_autofree gchar *marker = NULL;
         g_autofree gchar *digest = NULL;
         g_autofree gchar *written = NULL;
+        g_autofree gchar *sidecar = NULL;
 
         if (g_hash_table_contains(done, skill))
             continue;
@@ -114,14 +123,29 @@ clawt_skill_install_bundled(const gchar *skills_dir, GError **error)
              * left behind every file a newer clawtilla no longer ships --
              * a reference for a config section that has gone, still read
              * as current by the agent the skill was meant to keep right.
+             *
+             * All but the sidecar, which is the operator's word and not
+             * part of the copy: a skill they turned off came back on with
+             * the next version of it (VENTURE #1002).
              */
+            {
+                g_autofree gchar *settings = g_build_filename(directory, CLAWT_SKILL_SIDECAR, NULL);
+                g_autoptr(GError) problem = NULL;
+
+                if (!g_file_get_contents(settings, &sidecar, NULL, &problem) &&
+                    !g_error_matches(problem, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+                    g_propagate_prefixed_error(error, g_steal_pointer(&problem),
+                                               "bundled skill '%s': ", skill);
+                    return FALSE;
+                }
+            }
             if (!clawt_remove_tree(directory, skills_dir, error)) {
                 g_prefix_error(error, "bundled skill '%s': ", skill);
                 return FALSE;
             }
         }
 
-        if (!install_one(skills_dir, skill, digest, error)) {
+        if (!install_one(skills_dir, skill, digest, sidecar, error)) {
             g_prefix_error(error, "bundled skill '%s': ", skill);
             return FALSE;
         }

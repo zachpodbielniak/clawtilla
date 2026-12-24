@@ -997,6 +997,31 @@ test_invalid_utf8_helpers(void)
     g_assert_cmpstr(g_variant_get_string(empty, NULL), ==, "");
 }
 
+/* Every detail a declaration names reaches the pod (VENTURE #1002). */
+static void
+test_failures_reaches_a_pod(void)
+{
+    g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(16);
+    g_autoptr(ClawtPodModule) template = clawt_pod_module_new(bus, NULL, NULL);
+    g_autoptr(ClawtPodModule) instance = instance_for(template, NULL);
+    g_autoptr(ClawtEvent) event = clawt_event_new("routine.turned_off", "nightly");
+    g_autoptr(GVariant) failures = NULL;
+    Fired fired = { 0 };
+
+    g_signal_connect(instance, "event-fired", G_CALLBACK(on_fired), &fired);
+    g_assert_true(pod_event_source_start(POD_EVENT_SOURCE(instance), NULL, NULL));
+    clawt_event_set_detail_int(event, "failures", 3);
+    clawt_event_bus_publish(bus, event);
+
+    g_assert_cmpuint(fired.count, ==, 1);
+    failures = g_variant_lookup_value(fired.data, "failures", G_VARIANT_TYPE_STRING);
+    g_assert_nonnull(failures);
+    g_assert_cmpstr(g_variant_get_string(failures, NULL), ==, "3");
+
+    g_free(fired.name);
+    g_clear_pointer(&fired.data, g_variant_unref);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1047,6 +1072,8 @@ main(int argc, char *argv[])
                     test_computer_exec_says_why_it_will_not);
     g_test_add_func("/pod-module/no-daemon",
                     test_a_module_with_no_daemon_says_so);
+    g_test_add_func("/pod-module/failures-reaches-a-pod",
+                    test_failures_reaches_a_pod);
 
     return g_test_run();
 }

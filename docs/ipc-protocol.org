@@ -1098,7 +1098,11 @@ takes ~pinned~ to show only those.
 An agent with ~memories.enabled~ off has no store, and that is answered
 as ~CLAWT_ERROR_NOT_SUPPORTED~ naming the key rather than as an empty
 list -- an empty result and a feature that is switched off look identical
-from a client, and only one of them is worth acting on.
+from a client, and only one of them is worth acting on.  For the same
+reason a store that cannot be read, and a query with no letter or digit
+in it, are errors rather than empty lists (since 0.102.0); when only one
+of the scopes could not be read, the others are answered and the log says
+which was not.
 
 Each memory also carries ~scope~ -- ~agent~, ~team~ or ~fleet~ -- saying
 which database it was read out of.  A listing that mixed an agent's own
@@ -1875,7 +1879,8 @@ from a scan that found nothing (an empty ~issues~).  See
 ~office.custodians_install~ and ~office.character~ (since 0.58.0),
 ~office.characters~ (the whole characters: ~agent~, ~sheet~,
 ~sheet_sha256~, ~frame~, ~animations~, and ~mesh~, ~mesh_sha256~ and ~background~ when set), ~office.character_file~
-(~agent~, ~path~ → ~path~, ~size~, ~base64~, resolved inside
+(~agent~, ~path~, ~offset~ optional → ~path~, ~size~, ~base64~, and with
+~offset~ also ~offset~ and ~version~, resolved inside
 =<state_dir>/office/characters/<agent>/=) and ~office.api_key~ (since 0.60.0),
 ~office.world.restyle~ (since 0.77.0: ~base~, ~name~, ~style~, ~two_d~, ~three_d~ → ~decision~, the priced card a restyle waits on),
 ~office.peers~ and ~office.peer_pair~ (since 0.64.0: other fleets' people, visiting --
@@ -2889,8 +2894,11 @@ draft is kept so that ~teach.commit~ writes exactly what was previewed;
 running the model again would create something nobody reviewed.
 
 ~teach.commit~ takes the ~id~ and writes the skill **disabled**, through
-the same path manual creation uses.  ~teach.remove~ deletes a recording
-and its frames, and refuses while it is still running.
+the same path manual creation uses.  While ~teach.start~ is still being
+answered, a second one for that agent and ~teach.stop~,
+~teach.synthesize~ or ~teach.remove~ of the recording are refused.
+~teach.remove~ deletes a recording and its frames, and refuses while it
+is still running.
 
 ~teach.changed~ is published as an event.
 

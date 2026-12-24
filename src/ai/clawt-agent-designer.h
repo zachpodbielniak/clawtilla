@@ -238,6 +238,21 @@ gchar *clawt_agent_designer_preview(ClawtAgentDesigner *self);
 GHashTable *clawt_agent_designer_get_files(ClawtAgentDesigner *self);
 
 /**
+ * clawt_agent_designer_set_config:
+ * @self: a #ClawtAgentDesigner
+ * @config: the configuration to commit into
+ *
+ * A design is kept while a person reads it, and a reload in the meantime
+ * replaces the configuration it was made against.  Set before
+ * clawt_agent_designer_commit(), or the agent is added to one nobody
+ * saves.
+ *
+ * Since: 0.102.0
+ */
+void clawt_agent_designer_set_config(ClawtAgentDesigner *self,
+                                     ClawtConfig        *config);
+
+/**
  * clawt_agent_designer_commit:
  * @self: a #ClawtAgentDesigner
  * @error: (out) (optional): return location for a #GError

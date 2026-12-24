@@ -86,6 +86,30 @@ find_world(
 	return NULL;
 }
 
+/*
+ * Where @relative is, when that is inside the pack at @dir.  Its links
+ * are followed before it is believed, as office.file does: a pack is
+ * something an agent may have written, and what a restyle reads goes to a
+ * paid service.
+ */
+static gchar *
+path_in_pack(
+	const gchar *dir,
+	const gchar *relative
+){
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *real = NULL;
+	g_autofree gchar *root = NULL;
+
+	if (relative == NULL || !clawt_office_pack_path_is_safe(relative))
+		return NULL;
+	path = g_build_filename(dir, relative, NULL);
+	real = clawt_canonicalize_missing(path);
+	root = clawt_canonicalize_missing(dir);
+	return real != NULL && root != NULL && clawt_path_is_within(real, root)
+		? g_steal_pointer(&path) : NULL;
+}
+
 /* A file of the base pack, read whole. */
 static gchar *
 read_base(
@@ -94,16 +118,15 @@ read_base(
 	gsize        *length,
 	GError      **error
 ){
-	g_autofree gchar *path = NULL;
+	g_autofree gchar *path = path_in_pack(dir, relative);
 	gchar *text = NULL;
 
-	if (relative == NULL || !clawt_office_pack_path_is_safe(relative)) {
+	if (path == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		            "the base pack names no usable %s", relative != NULL ? relative
 		                                                                 : "file");
 		return NULL;
 	}
-	path = g_build_filename(dir, relative, NULL);
 	if (!g_file_get_contents(path, &text, length, error))
 		return NULL;
 	return text;
@@ -173,6 +196,7 @@ read_base_pack(
 	g_autoptr(ClawtOfficeWorld) world = find_world(self, id);
 	g_autoptr(Base) base = NULL;
 	g_autoptr(JsonNode) tmj = NULL;
+	g_autofree gchar *tiles = NULL;
 	JsonObject *tileset;
 	JsonArray *tilesets;
 
@@ -211,6 +235,19 @@ read_base_pack(
 		return NULL;
 	}
 	base->tiles_path = g_strdup(json_object_get_string_member(tileset, "image"));
+
+	/*
+	 * Read from the base pack and written into the new one, so held to
+	 * the rule every other path in a pack is: a map is a file an agent
+	 * may have written, and nothing else checks what it names.
+	 */
+	tiles = path_in_pack(base->base_dir, base->tiles_path);
+	if (tiles == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the base map's tileset image is not a path inside "
+		                    "its pack");
+		return NULL;
+	}
 	base->tile = (guint)json_object_get_int_member_with_default(tileset, "tilewidth", 32);
 	base->columns = (guint)json_object_get_int_member_with_default(tileset, "columns", 8);
 

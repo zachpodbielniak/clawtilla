@@ -136,6 +136,7 @@ clawt_skill_parse(const gchar  *text,
     g_auto(GStrv) lines = NULL;
     g_autoptr(GPtrArray) keys = NULL;
     g_autoptr(GPtrArray) values = NULL;
+    g_autoptr(GPtrArray) sources = NULL;
     g_autoptr(GString) body = NULL;
     g_autoptr(ClawtSkill) skill = NULL;
     const gchar *name = NULL;
@@ -183,6 +184,7 @@ clawt_skill_parse(const gchar  *text,
 
     keys = g_ptr_array_new_with_free_func(g_free);
     values = g_ptr_array_new_with_free_func(g_free);
+    sources = g_ptr_array_new_with_free_func(g_free);
 
     for (i = 1; lines[i] != NULL; i++) {
         g_autofree gchar *trimmed = g_strdup(lines[i]);
@@ -230,6 +232,10 @@ clawt_skill_parse(const gchar  *text,
             gboolean block = (*value == '>' || *value == '|') &&
                              strspn(value + 1, "+-0123456789") == strlen(value + 1);
             GString *joined = NULL;
+            GString *source = g_string_new(NULL);
+            gboolean bare = *value == '\0';
+
+            g_string_append(source, g_strchomp(lines[i]));
 
             /*
              * The lines after the key that are indented (or blank) are
@@ -242,17 +248,28 @@ clawt_skill_parse(const gchar  *text,
              * literal (|) keeps the newlines; a plain value continued on
              * indented lines folds like >.  Chomping is moot: the result
              * is stripped.
+             *
+             * A list may also sit at the margin under its key, which YAML
+             * allows of a key with nothing after the colon; so may the
+             * bracket that closes a flow list or map opened on the key's
+             * line, and one written back without it reads as nothing.
              */
             while (lines[i + 1] != NULL) {
                 const gchar *next = lines[i + 1];
                 g_autofree gchar *piece = NULL;
 
-                if (*next != '\0' && !g_ascii_isspace(*next))
+                if (*next != '\0' && !g_ascii_isspace(*next) &&
+                    !(bare && *next == '-' &&
+                      (next[1] == '\0' || g_ascii_isspace(next[1]))) &&
+                    !(*value == '[' && *next == ']') &&
+                    !(*value == '{' && *next == '}'))
                     break;
                 piece = g_strstrip(g_strdup(next));
                 if (g_strcmp0(piece, "---") == 0 || g_strcmp0(piece, "...") == 0)
                     break;
                 i++;
+                g_string_append_c(source, '\n');
+                g_string_append(source, g_strchomp(lines[i]));
 
                 if (joined == NULL)
                     joined = g_string_new(block ? "" : value);
@@ -266,6 +283,7 @@ clawt_skill_parse(const gchar  *text,
             }
 
             g_ptr_array_add(keys, key);
+            g_ptr_array_add(sources, g_strchomp(g_string_free(source, FALSE)));
             if (joined != NULL) {
                 g_autofree gchar *text_value = g_string_free(joined, FALSE);
 
@@ -364,6 +382,7 @@ clawt_skill_parse(const gchar  *text,
          * one CLI it was written against.
          */
         clawt_skill_set_meta(skill, key, g_ptr_array_index(values, i));
+        clawt_skill_set_meta_source(skill, key, g_ptr_array_index(sources, i));
     }
 
     body = g_string_new(NULL);

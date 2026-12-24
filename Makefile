@@ -698,6 +698,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/mcp/clawt-mcp-app.c \
 	$(SRCDIR)/mcp/clawt-mcp-app-call.c \
 	$(SRCDIR)/mcp/clawt-mcp-socket.c \
+	$(SRCDIR)/mcp/clawt-tool-arguments.c \
 	$(SRCDIR)/mcp/clawt-mcp-tools.c \
 	$(SRCDIR)/skill/clawt-skill.c \
 	$(SRCDIR)/skill/clawt-skill-scan.c \

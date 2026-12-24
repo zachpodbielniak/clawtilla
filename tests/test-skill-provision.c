@@ -1078,6 +1078,99 @@ test_warnings_are_said_once_per_agent(void)
     g_assert_null(clawt_skill_provision_warnings_unsaid("unsaid-a", NULL));
 }
 
+/*
+ * A skill in skills.extra_dirs is linked like any other, so its link is
+ * clawtilla's too: provisioned twice without a word, and gone when the
+ * skill is no longer assigned (VENTURE #1001).  Reached through a link in
+ * that directory as well, which is how a dotfiles checkout keeps them.
+ */
+static void
+test_a_link_into_an_extra_root_is_ours(void)
+{
+    static const gchar *const names[] = { "release", "linked", NULL };
+    guint n;
+
+    for (n = 0; names[n] != NULL; n++) {
+        Fixture fixture = { 0 };
+        g_autofree gchar *extra = NULL;
+        g_autofree gchar *held = NULL;
+        g_autofree gchar *dir = NULL;
+        g_autofree gchar *file = NULL;
+        g_autofree gchar *entry = NULL;
+        g_autofree gchar *workspace = NULL;
+        g_autofree gchar *link = NULL;
+        g_autoptr(GPtrArray) first = NULL;
+        g_autoptr(GPtrArray) second = NULL;
+        g_autoptr(GPtrArray) third = NULL;
+        gboolean linked = g_strcmp0(names[n], "linked") == 0;
+
+        fixture_setup(&fixture, "claude-code");
+        extra = g_build_filename(fixture.dir, "extra", NULL);
+        held = g_build_filename(fixture.dir, linked ? "dotfiles" : "extra", NULL);
+        dir = g_build_filename(held, "release", NULL);
+        file = g_build_filename(dir, "SKILL.md", NULL);
+        entry = g_build_filename(extra, "release", NULL);
+        g_assert_true(clawt_ensure_dir(extra, 0700, NULL));
+        g_assert_true(clawt_ensure_dir(dir, 0700, NULL));
+        g_assert_true(g_file_set_contents(file,
+            "---\nname: release\ndescription: Cut a release\n---\nDo it.\n",
+            -1, NULL));
+        if (linked)
+            g_assert_cmpint(symlink(dir, entry), ==, 0);
+        clawt_skill_library_add_extra_directory(fixture.library, extra);
+        clawt_skill_library_scan(fixture.library);
+
+        g_assert_true(provision(&fixture, &first));
+        workspace = clawt_agent_config_get_workspace(builder(&fixture));
+        link = g_build_filename(workspace, ".claude/skills/release", NULL);
+        g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+        g_assert_true(provision(&fixture, &second));
+        g_assert_true(second == NULL || second->len == 0);
+
+        /* unassigned: ours, so taken away */
+        g_assert_true(clawt_config_set_string_list(fixture.config,
+                                                   "defaults.skills", NULL));
+        clawt_skill_library_scan(fixture.library);
+        provision(&fixture, &third);
+        g_assert_false(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/* A description is prose; the command file's front matter still parses. */
+static void
+test_a_command_files_description_is_quoted(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GPtrArray) warnings = NULL;
+
+    fixture_setup(&fixture, "claude-code");
+    dir = g_build_filename(fixture.skills_dir, "release", NULL);
+    file = g_build_filename(dir, "SKILL.md", NULL);
+    g_assert_true(clawt_ensure_dir(dir, 0700, NULL));
+    g_assert_true(g_file_set_contents(file,
+        "---\nname: release\n"
+        "description: \"Use this when: the \\\"gate\\\" is green\"\n---\nDo it.\n",
+        -1, NULL));
+    clawt_skill_library_scan(fixture.library);
+    g_assert_true(provision(&fixture, &warnings));
+
+    workspace = clawt_agent_config_get_workspace(builder(&fixture));
+    path = g_build_filename(workspace, ".claude/commands/release.md", NULL);
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text,
+        "\ndescription: \"Use this when: the \\\"gate\\\" is green\"\n"));
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1129,6 +1222,10 @@ main(int argc, char *argv[])
                     test_having_no_skills_is_said_out_loud);
     g_test_add_func("/skill-provision/tools-org-once",
                     test_the_tools_org_region_does_not_duplicate);
+    g_test_add_func("/skill-provision/extra-root-is-ours",
+                    test_a_link_into_an_extra_root_is_ours);
+    g_test_add_func("/skill-provision/command-description-quoted",
+                    test_a_command_files_description_is_quoted);
 
     return g_test_run();
 }

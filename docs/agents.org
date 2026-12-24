@@ -758,7 +758,9 @@ reviewable one at a time.
   "it did not say" is never read as "it proposed nothing".
 - *What is believed.*  Each proposal must name only memories the model
   was shown; a merge needs two or more and a text of at most 4000
-  characters; a pin of a pinned memory (or an unpin of an unpinned one) is
+  characters, and none of them may be over 4800 bytes, which is where the
+  request cuts a memory off (since 0.102.0: accepting one archived the part
+  the model never saw); a pin of a pinned memory (or an unpin of an unpinned one) is
   dropped as saying nothing; at most twenty are kept per pass.  Kept at
   0600 in =<state_dir>/memory-review/<agent>.json=.
 - *Applied only when accepted, through the journal.*

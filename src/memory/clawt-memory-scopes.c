@@ -257,6 +257,10 @@ compare_ranked(gconstpointer a, gconstpointer b)
  * clawt_memory_scopes_readable(), because each memory has to be tagged
  * with the scope it came out of and an array of stores has forgotten
  * that by the time it is returned.
+ *
+ * A scope that cannot be read is an error only when nothing else had an
+ * answer: one damaged fleet database must not take every agent's own
+ * memories away, but an empty listing has to say why it is empty.
  */
 static GPtrArray *
 fan_out(ClawtMemoryScopes *self, ClawtMemoryStore *own, const gchar *team_id,
@@ -270,6 +274,7 @@ fan_out(ClawtMemoryScopes *self, ClawtMemoryStore *own, const gchar *team_id,
     gsize n_sources = 0;
     g_autoptr(GPtrArray) ranked = NULL;
     g_autoptr(GPtrArray) out = NULL;
+    g_autoptr(GError) failure = NULL;
     ClawtMemoryStore *store;
     gsize source_index;
     guint i;
@@ -315,6 +320,7 @@ fan_out(ClawtMemoryScopes *self, ClawtMemoryStore *own, const gchar *team_id,
 
     for (source_index = 0; source_index < n_sources; source_index++) {
         g_autoptr(GPtrArray) found = NULL;
+        g_autoptr(GError) problem = NULL;
 
         /*
          * Each scope is asked for the whole limit rather than a share of
@@ -324,9 +330,17 @@ fan_out(ClawtMemoryScopes *self, ClawtMemoryStore *own, const gchar *team_id,
          */
         found = listing
             ? clawt_memory_store_list(sources[source_index].store, category,
-                                      pinned_only, limit, error)
+                                      pinned_only, limit, &problem)
             : clawt_memory_store_search(sources[source_index].store, query,
-                                        category, limit, error);
+                                        category, limit, &problem);
+
+        if (problem != NULL && failure == NULL) {
+            failure = g_steal_pointer(&problem);
+            if (!g_error_matches(failure, CLAWT_ERROR,
+                                 CLAWT_ERROR_INVALID_ARGUMENT))
+                g_prefix_error(&failure, "%s memories: ",
+                               sources[source_index].nick);
+        }
 
         /*
          * The free func goes *before* anything is taken out.
@@ -358,6 +372,11 @@ fan_out(ClawtMemoryScopes *self, ClawtMemoryStore *own, const gchar *team_id,
             g_ptr_array_add(ranked, entry);
         }
     }
+
+    if (failure != NULL && ranked->len == 0)
+        g_propagate_error(error, g_steal_pointer(&failure));
+    else if (failure != NULL)
+        g_warning("%s; the other scopes were read", failure->message);
 
     g_ptr_array_sort(ranked, compare_ranked);
 

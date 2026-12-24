@@ -81,7 +81,9 @@ clawt_operator_profile_write_text(ClawtOperatorProfile *self,
 GPtrArray *
 clawt_operator_profile_learned(ClawtOperatorProfile *self, guint limit)
 {
+    g_autoptr(GError) error = NULL;
     ClawtMemoryStore *fleet;
+    GPtrArray *found;
 
     g_return_val_if_fail(CLAWT_IS_OPERATOR_PROFILE(self), NULL);
 
@@ -101,8 +103,21 @@ clawt_operator_profile_learned(ClawtOperatorProfile *self, guint limit)
         return g_ptr_array_new_with_free_func(
             (GDestroyNotify)clawt_memory_free);
 
-    return clawt_memory_store_list(fleet, CLAWT_OPERATOR_CATEGORY, FALSE,
-                                   limit, NULL);
+    /*
+     * The store opens its file here, not above, so this is where a damaged
+     * one is found out.  The profile then has only its written half: every
+     * agent's render asks for it, so passing the failure on as %NULL took
+     * the daemon down at each start (VENTURE #1001).
+     */
+    found = clawt_memory_store_list(fleet, CLAWT_OPERATOR_CATEGORY, FALSE,
+                                    limit, &error);
+    if (error != NULL)
+        g_warning("operator profile: what the fleet has recorded could not "
+                  "be read, and is left out: %s", error->message);
+
+    return found != NULL ? found
+                         : g_ptr_array_new_with_free_func(
+                               (GDestroyNotify)clawt_memory_free);
 }
 
 gchar *

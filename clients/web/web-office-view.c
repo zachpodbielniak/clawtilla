@@ -108,17 +108,71 @@ office_agent_id_is_safe(const gchar *agent)
     return office_world_id_is_safe(agent);
 }
 
-/* One file of a pack, as office.file answers it (base64), or NULL. */
-static JsonNode *
-office_file_reply(ClawtWebApp *app, const gchar *world, const gchar *path)
+/*
+ * One file, by @kind (office.file or office.character_file), or NULL.  A
+ * frame cannot hold a large one, so it is asked for a piece at a time.
+ *
+ * A file over @most is given up at its first piece, with @out_over TRUE:
+ * the page that would inline it wants a URL instead, and nobody should
+ * wait for sixty megabytes to learn that.
+ */
+static GBytes *
+office_read_file(ClawtWebApp *app, const gchar *kind, const gchar *owner_member,
+                 const gchar *owner, const gchar *path, gboolean body, gsize most,
+                 gboolean *out_over)
 {
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(GByteArray) bytes = g_byte_array_new();
+    g_autofree gchar *version = NULL;
+    gboolean done = FALSE;
 
-    clawt_web_payload_set(payload, "world", world);
-    clawt_web_payload_set(payload, "path", path);
+    if (out_over != NULL)
+        *out_over = FALSE;
+    while (!done) {
+        g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+        g_autoptr(JsonNode) reply = NULL;
+        g_autoptr(GError) error = NULL;
+        JsonObject *root;
 
-    return clawt_web_app_call(app, "office.file",
-                              clawt_web_payload_take(g_steal_pointer(&payload)));
+        clawt_web_payload_set(payload, owner_member, owner);
+        clawt_web_payload_set(payload, "path", path);
+        clawt_web_payload_set_int(payload, "offset", (gint64)bytes->len);
+        if (body)
+            clawt_web_payload_set_bool(payload, "body", TRUE);
+        reply = clawt_web_app_call(app, kind,
+                                   clawt_web_payload_take(g_steal_pointer(&payload)));
+        root = clawt_web_root(reply);
+        if (root == NULL)
+            return NULL;
+        if (!clawt_office_file_join(bytes, &version, root, &done, &error)) {
+            g_warning("web: %s was not read: %s", path, error->message);
+            return NULL;
+        }
+        if (bytes->len > most ||
+            json_object_get_int_member_with_default(root, "size", 0) > (gint64)most) {
+            if (out_over != NULL)
+                *out_over = TRUE;
+            return NULL;
+        }
+    }
+    return g_byte_array_free_to_bytes(g_steal_pointer(&bytes));
+}
+
+/* One file of a pack, or NULL. */
+static GBytes *
+office_file(ClawtWebApp *app, const gchar *world, const gchar *path, gsize most)
+{
+    return office_read_file(app, "office.file", "world", world, path, FALSE, most, NULL);
+}
+
+/* @bytes as a data: URI of @path's type. */
+static gchar *
+office_data_uri(const gchar *path, GBytes *bytes)
+{
+    gsize length = 0;
+    const guchar *data = g_bytes_get_data(bytes, &length);
+    g_autofree gchar *encoded = g_base64_encode(data, length);
+
+    return g_strdup_printf("data:%s;base64,%s", office_file_type(path), encoded);
 }
 
 /*
@@ -151,29 +205,23 @@ office_resolve_tileset(ClawtWebApp *app, const gchar *world,
     const gchar *source = clawt_web_member(tileset, "source", NULL);
     g_autofree gchar *image_dir = g_strdup(map_dir);
     g_autofree gchar *image_path = NULL;
-    g_autoptr(JsonNode) image = NULL;
-    const gchar *encoded;
+    g_autoptr(GBytes) image = NULL;
     const gchar *image_name;
 
     if (source != NULL) {
         g_autofree gchar *path = g_strconcat(map_dir, source, NULL);
-        g_autoptr(JsonNode) reply = NULL;
+        g_autoptr(GBytes) file = NULL;
         g_autoptr(JsonParser) parser = json_parser_new();
-        g_autofree guchar *raw = NULL;
-        gsize length = 0;
         JsonObject *external;
         GList *members;
         GList *l;
 
         if (!clawt_office_pack_path_is_safe(path))
             return;
-        reply = office_file_reply(app, world, path);
-        encoded = clawt_web_member(clawt_web_root(reply), "base64", NULL);
-        if (encoded == NULL)
-            return;
-        raw = g_base64_decode(encoded, &length);
-        if (!json_parser_load_from_data(parser, (const gchar *)raw,
-                                        (gssize)length, NULL) ||
+        file = office_file(app, world, path, CLAWT_OFFICE_PACK_MAX_ASSET);
+        if (file == NULL || g_bytes_get_size(file) == 0 ||
+            !json_parser_load_from_data(parser, g_bytes_get_data(file, NULL),
+                                        (gssize)g_bytes_get_size(file), NULL) ||
             !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
             return;
         external = json_node_get_object(json_parser_get_root(parser));
@@ -195,12 +243,10 @@ office_resolve_tileset(ClawtWebApp *app, const gchar *world,
     if (!clawt_office_pack_path_is_safe(image_path))
         return;
 
-    image = office_file_reply(app, world, image_path);
-    encoded = clawt_web_member(clawt_web_root(image), "base64", NULL);
+    image = office_file(app, world, image_path, OFFICE_INLINE_IMAGE_MAX);
 
-    if (encoded != NULL && strlen(encoded) / 4 * 3 <= OFFICE_INLINE_IMAGE_MAX) {
-        g_autofree gchar *uri = g_strdup_printf(
-            "data:%s;base64,%s", office_file_type(image_path), encoded);
+    if (image != NULL) {
+        g_autofree gchar *uri = office_data_uri(image_path, image);
 
         json_object_set_string_member(tileset, "src", uri);
     } else {
@@ -243,17 +289,12 @@ office_scene_world(ClawtWebApp *app, const gchar *world_id)
     map_2d = clawt_web_member(world, "map_2d", NULL);
 
     if (id != NULL && map_2d != NULL && clawt_office_pack_path_is_safe(map_2d)) {
-        g_autoptr(JsonNode) file = office_file_reply(app, id, map_2d);
-        const gchar *encoded = clawt_web_member(clawt_web_root(file), "base64", NULL);
+        g_autoptr(GBytes) file = office_file(app, id, map_2d, CLAWT_OFFICE_PACK_MAX_ASSET);
         g_autoptr(JsonParser) parser = json_parser_new();
-        g_autofree guchar *raw = NULL;
-        gsize length = 0;
 
-        if (encoded != NULL)
-            raw = g_base64_decode(encoded, &length);
-        if (raw != NULL &&
-            json_parser_load_from_data(parser, (const gchar *)raw,
-                                       (gssize)length, NULL) &&
+        if (file != NULL && g_bytes_get_size(file) > 0 &&
+            json_parser_load_from_data(parser, g_bytes_get_data(file, NULL),
+                                       (gssize)g_bytes_get_size(file), NULL) &&
             JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
             JsonObject *map = json_node_get_object(json_parser_get_root(parser));
             JsonArray *tilesets = clawt_web_member_array(map, "tilesets");
@@ -355,19 +396,12 @@ office_faces(ClawtWebApp *app, JsonArray *participants)
  * One file of an agent's character, as office.character_file answers it;
  * with @body, of one of the shipped default bodies (`body: true`).
  */
-static JsonNode *
-office_character_file_reply(ClawtWebApp *app, const gchar *agent, const gchar *path,
-                            gboolean body)
+static GBytes *
+office_character_file(ClawtWebApp *app, const gchar *agent, const gchar *path,
+                      gboolean body, gsize most, gboolean *out_over)
 {
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-
-    clawt_web_payload_set(payload, "agent", agent);
-    clawt_web_payload_set(payload, "path", path);
-    if (body)
-        clawt_web_payload_set_bool(payload, "body", TRUE);
-
-    return clawt_web_app_call(app, "office.character_file",
-                              clawt_web_payload_take(g_steal_pointer(&payload)));
+    return office_read_file(app, "office.character_file", "agent", agent, path, body, most,
+                            out_over);
 }
 
 /*
@@ -425,20 +459,15 @@ office_sheets(ClawtWebApp *app, JsonArray *listed, gboolean body, gboolean inlin
             continue;
 
         if (inline_sheets) {
-            g_autoptr(JsonNode) file = office_character_file_reply(app, agent, sheet, body);
-            const gchar *encoded = clawt_web_member(clawt_web_root(file), "base64", NULL);
-            guchar *raw;
-            gsize length = 0;
-            g_autoptr(GBytes) bytes = NULL;
+            gboolean over = FALSE;
+            g_autoptr(GBytes) bytes = office_character_file(app, agent, sheet, body,
+                                                            OFFICE_INLINE_IMAGE_MAX, &over);
 
-            if (encoded == NULL)
+            /* one too large to inline is held to its checksum by the route */
+            if (!over && (bytes == NULL || !office_sheet_matches(bytes, sha)))
                 continue;
-            raw = g_base64_decode(encoded, &length);
-            bytes = g_bytes_new_take(raw, length);
-            if (!office_sheet_matches(bytes, sha))
-                continue;
-            if (length <= OFFICE_INLINE_IMAGE_MAX)
-                src = g_strdup_printf("data:%s;base64,%s", office_file_type(sheet), encoded);
+            if (bytes != NULL)
+                src = office_data_uri(sheet, bytes);
         }
         if (src == NULL) {
             g_autofree gchar *escaped_agent = g_uri_escape_string(agent, NULL, FALSE);
@@ -883,10 +912,6 @@ on_file(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *world = (params != NULL && g_hash_table_lookup(params, "world") != NULL)
         ? g_uri_unescape_string(g_hash_table_lookup(params, "world"), NULL) : NULL;
     const gchar *path = htmx_request_get_query_param(request, "path");
-    g_autoptr(JsonNode) reply = NULL;
-    const gchar *encoded;
-    guchar *raw;
-    gsize length = 0;
     g_autoptr(GBytes) bytes = NULL;
     HtmxResponse *response;
 
@@ -897,13 +922,10 @@ on_file(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return response;
     }
 
-    reply = office_file_reply(app, world, path);
-    encoded = clawt_web_member(clawt_web_root(reply), "base64", NULL);
-    if (encoded == NULL)
+    bytes = office_file(app, world, path, CLAWT_OFFICE_PACK_MAX_ASSET);
+    if (bytes == NULL)
         return htmx_response_not_found();
 
-    raw = g_base64_decode(encoded, &length);
-    bytes = g_bytes_new_take(raw, length);
     response = htmx_response_new();
     htmx_response_set_bytes(response, bytes);
     htmx_response_set_content_type(response, office_file_type(path));
@@ -946,10 +968,6 @@ on_character(HtmxRequest *request, GHashTable *params, gpointer user_data)
     const gchar *sha = htmx_request_get_query_param(request, "sha256");
     /* `body=1`: one of the shipped default bodies, by its id */
     gboolean body = g_strcmp0(htmx_request_get_query_param(request, "body"), "1") == 0;
-    g_autoptr(JsonNode) reply = NULL;
-    const gchar *encoded;
-    guchar *raw;
-    gsize length = 0;
     g_autoptr(GBytes) bytes = NULL;
     HtmxResponse *response;
 
@@ -957,13 +975,10 @@ on_character(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return office_text_response("that path is outside the character\n",
                                     SOUP_STATUS_FORBIDDEN);
 
-    reply = office_character_file_reply(app, agent, path, body);
-    encoded = clawt_web_member(clawt_web_root(reply), "base64", NULL);
-    if (encoded == NULL)
+    bytes = office_character_file(app, agent, path, body, CLAWT_OFFICE_PACK_MAX_ASSET, NULL);
+    if (bytes == NULL)
         return htmx_response_not_found();
 
-    raw = g_base64_decode(encoded, &length);
-    bytes = g_bytes_new_take(raw, length);
     if (!office_sheet_matches(bytes, sha))
         return office_text_response("that file does not match its manifest\n",
                                     SOUP_STATUS_CONFLICT);

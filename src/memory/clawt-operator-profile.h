@@ -122,7 +122,7 @@ gchar *clawt_operator_profile_render(ClawtOperatorProfile *self,
  * The fleet-scope memories filed under %CLAWT_OPERATOR_CATEGORY.
  *
  * Empty, never %NULL, when the fleet database does not exist -- reading
- * the profile must not create it.
+ * the profile must not create it -- or cannot be read, which is logged.
  *
  * Returns: (transfer full) (element-type ClawtMemory): the memories
  */

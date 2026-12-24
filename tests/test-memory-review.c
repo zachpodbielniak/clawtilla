@@ -747,6 +747,41 @@ test_the_tick_skips_an_unread_list(
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A memory too long to be shown whole is never merged: the model wrote the
+ * merged text from its start, and accepting it archived the rest unread
+ * (VENTURE #1002).
+ */
+static void
+test_a_cut_memory_is_not_merged(
+	void
+){
+	g_autoptr(GPtrArray) memories = two_memories();
+	g_autoptr(GPtrArray) proposals = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = g_strnfill(6000, 'x');
+	g_autofree gchar *prompt = NULL;
+	ClawtMemory *longer = clawt_memory_new(text);
+
+	g_free(longer->id);
+	longer->id = g_strdup("m3");
+	g_ptr_array_add(memories, longer);
+
+	prompt = clawt_memory_review_prompt(memories);
+	g_assert_nonnull(strstr(prompt, "id: m3\npinned: no\ncut: yes"));
+	g_assert_null(strstr(prompt, "id: m1\npinned: no\ncut: yes"));
+
+	proposals = clawt_memory_review_parse(
+		"{\"proposals\": ["
+		"{\"kind\": \"merge\", \"ids\": [\"m1\", \"m3\"], \"content\": \"x\"},"
+		"{\"kind\": \"forget\", \"ids\": [\"m3\"]}"
+		"]}", memories, 100, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(proposals->len, ==, 1);
+	g_assert_cmpint(((ClawtMemoryProposal *)g_ptr_array_index(proposals,
+		0))->kind, ==, CLAWT_MEMORY_PROPOSAL_FORGET);
+}
+
 int
 main(
 	int    argc,
@@ -772,6 +807,8 @@ main(
 	g_test_add_func("/memory-review/daemon-off",
 		test_daemon_is_off_by_default);
 	g_test_add_func("/memory-review/tick", test_the_tick_skips_an_unread_list);
+	g_test_add_func("/memory-review/cut-is-not-merged",
+		test_a_cut_memory_is_not_merged);
 
 	return g_test_run();
 }

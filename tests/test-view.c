@@ -78,6 +78,72 @@ test_tools_classify(void)
                     CLAWT_VIEW_CLASS_DRIVE);
 }
 
+static gboolean
+may_observe_with(const gchar *endpoint, const gchar *tool, const gchar *json)
+{
+    g_autoptr(JsonNode) node = json_from_string(json, NULL);
+    g_autoptr(GError) error = NULL;
+    gboolean ok = clawt_view_check_observe_arguments(
+        endpoint, tool, json_node_get_object(node), &error);
+
+    g_assert_true(ok == (error == NULL));
+    return ok;
+}
+
+/*
+ * An observing tool is one only with the arguments that look (VENTURE
+ * #996): each is listed by name, type and range, and the rest refused.
+ */
+static void
+test_observe_arguments_are_listed(void)
+{
+    static const gchar *const pictures[] = {
+        "screenshot_client", "screenshot_monitor", "screenshot_region", NULL
+    };
+    guint i;
+
+    g_assert_true(may_observe_with("gowl", "list_clients", "{}"));
+    g_assert_true(may_observe_with("gowl", "screenshot_monitor",
+                                   "{\"monitor\":\"DP-1\"}"));
+    g_assert_true(may_observe_with("gowl", "screenshot_client", "{\"id\":7}"));
+    g_assert_true(may_observe_with("gowl", "screenshot_region",
+                                   "{\"x\":-5,\"y\":0,\"width\":9,"
+                                   "\"height\":9}"));
+    g_assert_true(may_observe_with("cmacs", "get_buffer_content",
+                                   "{\"buffer\":\"a\",\"start\":1}"));
+
+    for (i = 0; pictures[i] != NULL; i++) {
+        g_assert_false(may_observe_with("gowl", pictures[i],
+                                        "{\"path\":\"/nowhere/a.png\"}"));
+        g_assert_false(may_observe_with("gowl", pictures[i],
+                                        "{\"next_years\":true}"));
+    }
+    g_assert_false(may_observe_with("gowl", "screenshot_monitor",
+                                    "{\"id\":7}"));
+    g_assert_false(may_observe_with("gowl", "screenshot_region",
+                                    "{\"client\":7}"));
+    g_assert_false(may_observe_with("gowl", "list_clients", "{\"path\":\"a\"}"));
+    /* A prefix of a listed name is another name. */
+    g_assert_false(may_observe_with("gowl", "screenshot_client", "{\"i\":7}"));
+
+    /* An id is judged as the number the server will use, or not at all. */
+    g_assert_false(may_observe_with("gowl", "screenshot_client",
+                                    "{\"id\":4294967303}"));
+    g_assert_false(may_observe_with("gowl", "screenshot_client", "{\"id\":-1}"));
+    g_assert_false(may_observe_with("gowl", "screenshot_client", "{\"id\":7.5}"));
+    g_assert_false(may_observe_with("gowl", "screenshot_client",
+                                    "{\"id\":\"7\"}"));
+    g_assert_false(may_observe_with("gowl", "screenshot_client",
+                                    "{\"id\":null}"));
+
+    /* cmacs's OCR can also write the clipboard, which is not looking. */
+    g_assert_false(may_observe_with("cmacs", "gowl_screen_text",
+                                    "{\"copy\":true}"));
+
+    /* A drive tool's gate is Drive. */
+    g_assert_true(may_observe_with("gowl", "spawn", "{\"command\":\"a\"}"));
+}
+
 /*
  * The fixtures hold each upstream's own `tools/list` names.  Every one
  * must classify -- trivially true -- and every one that is not on an
@@ -1036,6 +1102,15 @@ test_daemon_drive_gate_and_policy(void)
                             "not allowed driving"));
     g_assert_true(is_error);
     relay_call_clear(&call);
+    /* So is an observing tool with an argument that does more than look. */
+    g_assert_nonnull(strstr(relay(&fixture, &call, "kudu", kudu_room,
+                                  "view_call",
+                                  "{\"endpoint\":\"gowl\","
+                                  "\"tool\":\"screenshot_monitor\","
+                                  "\"arguments\":{\"path\":\"/nowhere/a.png\"}}",
+                                  &is_error), "path"));
+    g_assert_true(is_error);
+    relay_call_clear(&call);
     g_assert_cmpuint(fixture.a.calls->len, ==, 1);
 
     /* view_list_tools is answered here and labels each tool. */
@@ -1414,6 +1489,7 @@ typedef struct {
     GThread         *thread;
     GObject         *mcp_tag;      /* which socket a connection came in on */
     gboolean         private_on_screen;
+    gboolean         private_hidden;   /* open, on a tag nobody shows */
     gint             mcp_calls;    /* tools/call answered, atomically */
 } FakeGowl;
 
@@ -1430,7 +1506,7 @@ answer_png(const gchar *path)
 
 static void
 add_window(JsonBuilder *b, gint id, const gchar *app, const gchar *title,
-           gboolean focused)
+           gboolean focused, gboolean visible)
 {
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "id");
@@ -1452,7 +1528,7 @@ add_window(JsonBuilder *b, gint id, const gchar *app, const gchar *title,
     json_builder_set_member_name(b, "focused");
     json_builder_add_boolean_value(b, focused);
     json_builder_set_member_name(b, "visible");
-    json_builder_add_boolean_value(b, TRUE);
+    json_builder_add_boolean_value(b, visible);
     json_builder_end_object(b);
 }
 
@@ -1491,6 +1567,10 @@ fake_gowl_reply(FakeGowl *f, gboolean mcp, const gchar *method,
         json_builder_set_member_name(b, "name");
         json_builder_add_string_value(b, "send_text");
         json_builder_end_object(b);
+        json_builder_begin_object(b);
+        json_builder_set_member_name(b, "name");
+        json_builder_add_string_value(b, "gowl_screenshot");
+        json_builder_end_object(b);
         json_builder_end_array(b);
         json_builder_end_object(b);
     } else if (mcp && g_strcmp0(method, "tools/call") == 0) {
@@ -1513,7 +1593,7 @@ fake_gowl_reply(FakeGowl *f, gboolean mcp, const gchar *method,
         g_autoptr(JsonNode) window = NULL;
         g_autoptr(JsonBuilder) w = json_builder_new();
 
-        add_window(w, 7, "org.example.Editor", "notes.txt", TRUE);
+        add_window(w, 7, "org.example.Editor", "notes.txt", TRUE, TRUE);
         window = json_builder_get_root(w);
         json_builder_add_value(b, json_node_copy(window));
     } else if (g_strcmp0(method, "window.screenshot") == 0 ||
@@ -1531,9 +1611,10 @@ fake_gowl_reply(FakeGowl *f, gboolean mcp, const gchar *method,
         json_builder_end_object(b);
     } else if (g_strcmp0(method, "windows.list") == 0) {
         json_builder_begin_array(b);
-        add_window(b, 7, "org.example.Editor", "notes.txt", TRUE);
+        add_window(b, 7, "org.example.Editor", "notes.txt", TRUE, TRUE);
         if (f->private_on_screen)
-            add_window(b, 9, "com.bitwarden.desktop", "Bitwarden", FALSE);
+            add_window(b, 9, "com.bitwarden.desktop", "Bitwarden", FALSE,
+                       !f->private_hidden);
         json_builder_end_array(b);
     } else if (g_strcmp0(method, "monitors.list") == 0) {
         json_builder_begin_array(b);
@@ -1706,6 +1787,23 @@ relay_item(RelayCall *call, const gchar *type)
     return NULL;
 }
 
+/* A view_call that must be refused with @why before gowl or cmacs hears it. */
+static void
+refused_call(Fixture *fixture, FakeGowl *gowl, const gchar *room,
+             const gchar *arguments, const gchar *why)
+{
+    RelayCall call = { 0 };
+    gint before = g_atomic_int_get(&gowl->mcp_calls);
+    gboolean is_error = FALSE;
+    const gchar *text = relay(fixture, &call, "kudu", room, "view_call",
+                              arguments, &is_error);
+
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(text, why));
+    g_assert_cmpint(g_atomic_int_get(&gowl->mcp_calls), ==, before);
+    relay_call_clear(&call);
+}
+
 static void
 test_host_serves_and_refuses(void)
 {
@@ -1727,7 +1825,10 @@ test_host_serves_and_refuses(void)
     g_assert_true(clawt_point_settings_set_text(settings, "backend", "gowl",
                                                 NULL));
     g_assert_true(clawt_point_settings_set_text(settings, "view_endpoints",
-                                                "screen,gowl", NULL));
+                                                "screen,gowl,cmacs", NULL));
+    /* The fake answers any tool by name, so it plays cmacs as well. */
+    g_assert_true(clawt_point_settings_set_text(settings, "view_cmacs_socket",
+                                                gowl.mcp_path, NULL));
     log = g_build_filename(fixture.dir, "view.log", NULL);
 
     client = connect_client(&fixture);
@@ -1812,6 +1913,35 @@ test_host_serves_and_refuses(void)
     relay_call_clear(&call);
     g_assert_cmpint(g_atomic_int_get(&gowl.mcp_calls), ==, 1);
 
+    /*
+     * What a passthrough picture shows is decided by the tool, not by a
+     * window its arguments mention (VENTURE #996): the whole monitor
+     * named beside another window's id is still the whole monitor.
+     */
+    refused_call(&fixture, &gowl, kudu_room,
+                 "{\"endpoint\":\"gowl\",\"tool\":\"screenshot_monitor\","
+                 "\"arguments\":{\"id\":7}}", "takes");
+    refused_call(&fixture, &gowl, kudu_room,
+                 "{\"endpoint\":\"gowl\",\"tool\":\"screenshot_client\","
+                 "\"arguments\":{\"id\":9}}", "deny list");
+    /* cmacs reads `client` as a pattern, which is never a window id. */
+    refused_call(&fixture, &gowl, kudu_room,
+                 "{\"endpoint\":\"cmacs\",\"tool\":\"gowl_screenshot\","
+                 "\"arguments\":{\"client\":\"example\"}}", "deny list");
+    gowl.private_hidden = TRUE;
+    refused_call(&fixture, &gowl, kudu_room,
+                 "{\"endpoint\":\"cmacs\",\"tool\":\"gowl_screenshot\","
+                 "\"arguments\":{\"client\":\"example\"}}", "deny list");
+    gowl.private_hidden = FALSE;
+
+    /* One window that is not private may still be pictured, by id. */
+    relay(&fixture, &call, "kudu", kudu_room, "view_call",
+          "{\"endpoint\":\"gowl\",\"tool\":\"screenshot_client\","
+          "\"arguments\":{\"id\":7}}", &is_error);
+    g_assert_false(is_error);
+    relay_call_clear(&call);
+    g_assert_cmpint(g_atomic_int_get(&gowl.mcp_calls), ==, 2);
+
     /* The window list names the private window as private, nothing more. */
     {
         const gchar *listed = relay(&fixture, &call, "kudu", kudu_room,
@@ -1822,6 +1952,11 @@ test_host_serves_and_refuses(void)
         relay_call_clear(&call);
     }
     gowl.private_on_screen = FALSE;
+
+    /* Nothing private about: a picture is still only looked at. */
+    refused_call(&fixture, &gowl, kudu_room,
+                 "{\"endpoint\":\"gowl\",\"tool\":\"screenshot_monitor\","
+                 "\"arguments\":{\"path\":\"/nowhere/shot.png\"}}", "path");
 
     /* The context line names the focused window, inside its bound. */
     wait.done = FALSE;
@@ -1872,6 +2007,8 @@ main(int argc, char *argv[])
     clawt_test_init(&argc, &argv);
 
     g_test_add_func("/view/tools/classify", test_tools_classify);
+    g_test_add_func("/view/tools/observe-arguments",
+                    test_observe_arguments_are_listed);
     g_test_add_func("/view/tools/fixture-names",
                     test_tools_fixture_names_are_classified);
     g_test_add_func("/view/relay/tools-list-is-fixed",

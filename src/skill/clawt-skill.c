@@ -38,6 +38,7 @@ struct _ClawtSkill {
 
     /* Front matter we do not act on, kept in file order. */
     GHashTable       *meta;      /* gchar* -> gchar* */
+    GHashTable       *meta_source; /* gchar* -> gchar*, the lines read */
     GPtrArray        *meta_order;
 
     GPtrArray        *warnings;  /* gchar* */
@@ -203,6 +204,8 @@ clawt_skill_new(const gchar *name)
 
     self->meta = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                        g_free);
+    self->meta_source = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                              g_free);
     self->meta_order = g_ptr_array_new_with_free_func(g_free);
     self->warnings = g_ptr_array_new_with_free_func(g_free);
     self->skipped = g_ptr_array_new_with_free_func(g_free);
@@ -226,6 +229,7 @@ clawt_skill_free(ClawtSkill *self)
     g_free(self->origin_url);
     g_free(self->digest);
     g_hash_table_unref(self->meta);
+    g_hash_table_unref(self->meta_source);
     g_ptr_array_unref(self->meta_order);
     g_ptr_array_unref(self->warnings);
     g_ptr_array_unref(self->skipped);
@@ -259,6 +263,9 @@ clawt_skill_copy(ClawtSkill *self)
 
         clawt_skill_set_meta(copy, key,
                              g_hash_table_lookup(self->meta, key));
+        clawt_skill_set_meta_source(copy, key,
+                                    g_hash_table_lookup(self->meta_source,
+                                                        key));
     }
 
     for (i = 0; i < self->warnings->len; i++)
@@ -428,6 +435,8 @@ clawt_skill_set_meta(ClawtSkill *self, const gchar *key, const gchar *value)
     g_return_if_fail(self != NULL);
     g_return_if_fail(key != NULL);
 
+    g_hash_table_remove(self->meta_source, key);
+
     if (value == NULL) {
         g_hash_table_remove(self->meta, key);
 
@@ -445,6 +454,20 @@ clawt_skill_set_meta(ClawtSkill *self, const gchar *key, const gchar *value)
         g_ptr_array_add(self->meta_order, g_strdup(key));
 
     g_hash_table_replace(self->meta, g_strdup(key), g_strdup(value));
+}
+
+void
+clawt_skill_set_meta_source(ClawtSkill *self, const gchar *key,
+                            const gchar *source)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(key != NULL);
+
+    if (source == NULL || !g_hash_table_contains(self->meta, key))
+        g_hash_table_remove(self->meta_source, key);
+    else
+        g_hash_table_replace(self->meta_source, g_strdup(key),
+                             g_strdup(source));
 }
 
 GStrv
@@ -519,32 +542,27 @@ clawt_skill_add_skipped(ClawtSkill *self, const gchar *filename)
  * description written in ordinary prose -- "Use this when: the build
  * fails" -- would come back as something other than what went in.
  */
-static void
-append_meta_value(GString *out, const gchar *key, const gchar *value)
+gchar *
+clawt_skill_quote_scalar(const gchar *value)
 {
+    g_autoptr(GString) out = NULL;
     gboolean needs_quotes;
 
-    if (value == NULL)
-        return;
+    g_return_val_if_fail(value != NULL, NULL);
 
+    /* the characters YAML gives a meaning to at the start of a scalar */
     needs_quotes = *value == '\0' ||
+                   strchr("#&*[]{}!%@`>|'\"-?:, ", value[0]) != NULL ||
                    strstr(value, ": ") != NULL ||
-                   strchr(value, '\n') != NULL ||
-                   strchr(value, '"') != NULL ||
-                   value[0] == '#' || value[0] == '&' || value[0] == '*' ||
-                   value[0] == '[' || value[0] == '{' || value[0] == '!' ||
-                   value[0] == '%' || value[0] == '@' || value[0] == '`' ||
-                   value[0] == '>' || value[0] == '|' || value[0] == '\'' ||
-                   value[0] == ' ' ||
+                   strstr(value, " #") != NULL ||
+                   strpbrk(value, "\n\r\t\"") != NULL ||
                    g_str_has_suffix(value, ":") ||
                    g_str_has_suffix(value, " ");
 
-    if (!needs_quotes) {
-        g_string_append_printf(out, "%s: %s\n", key, value);
-        return;
-    }
+    if (!needs_quotes)
+        return g_strdup(value);
 
-    g_string_append_printf(out, "%s: \"", key);
+    out = g_string_new("\"");
 
     for (; *value != '\0'; value++) {
         switch (*value) {
@@ -566,7 +584,21 @@ append_meta_value(GString *out, const gchar *key, const gchar *value)
         }
     }
 
-    g_string_append(out, "\"\n");
+    g_string_append_c(out, '"');
+
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+static void
+append_meta_value(GString *out, const gchar *key, const gchar *value)
+{
+    g_autofree gchar *quoted = NULL;
+
+    if (value == NULL)
+        return;
+
+    quoted = clawt_skill_quote_scalar(value);
+    g_string_append_printf(out, "%s: %s\n", key, quoted);
 }
 
 gchar *
@@ -585,6 +617,18 @@ clawt_skill_render(ClawtSkill *self)
 
     for (i = 0; i < self->meta_order->len; i++) {
         const gchar *key = g_ptr_array_index(self->meta_order, i);
+        const gchar *source = g_hash_table_lookup(self->meta_source, key);
+
+        /*
+         * A key that is not ours goes back as it came: what is held of a
+         * list or a map is its lines run together, and writing that made
+         * a file no YAML parser would read (VENTURE #1001).
+         */
+        if (source != NULL) {
+            g_string_append(out, source);
+            g_string_append_c(out, '\n');
+            continue;
+        }
 
         append_meta_value(out, key, g_hash_table_lookup(self->meta, key));
     }

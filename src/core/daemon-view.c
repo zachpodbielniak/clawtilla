@@ -694,6 +694,17 @@ handle_rpc(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         return rpc_reply(request, rpc_text(rpc_id, text, TRUE));
     }
 
+    /*
+     * An observing tool is waved through as a read, so its arguments must
+     * only look as well (VENTURE #996).  The client checks this again.
+     */
+    if (!clawt_view_check_observe_arguments(endpoint, inner_tool,
+                                            inner_arguments, &error)) {
+        publish_call(self, agent_id, room, endpoint, inner_tool, klass,
+                     "refused", g_get_monotonic_time());
+        return rpc_reply(request, rpc_text(rpc_id, error->message, TRUE));
+    }
+
     policy_tool = clawt_view_policy_tool_name(endpoint, inner_tool);
     mode = view_policy_mode(self, agent_id, room, policy_tool,
                             klass == CLAWT_VIEW_CLASS_DRIVE

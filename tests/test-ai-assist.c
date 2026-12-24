@@ -323,6 +323,239 @@ test_a_full_table_drops_the_oldest_draft(void)
     }
 }
 
+static JsonNode *
+in_process(Fixture *fixture, const gchar *kind, JsonNode *payload)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "t");
+
+    clawt_ipc_frame_set_payload(frame, payload);
+    return clawt_daemon_handle_request(fixture->daemon, frame);
+}
+
+/* Designs "made" with the canned model; the draft's id. */
+static gchar *
+design_one(Fixture *fixture, ClawtTestProvider *provider)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+
+    clawt_test_provider_push_tool_use(
+        provider, "set_identity",
+        "{\"id\":\"made\",\"name\":\"Made\","
+        "\"description\":\"Answers questions about releases.\"}");
+    clawt_test_provider_push_text(provider, "Drafted.");
+    clawt_daemon_ai_test_set_provider(AI_PROVIDER(provider));
+
+    reply = clawt_client_request(fixture->client, "design.agent",
+        clawt_ipc_payload_new("purpose", "answer questions", NULL), &error);
+    g_assert_no_error(error);
+    return g_strdup(json_object_get_string_member(json_node_get_object(reply),
+                                                  "draft"));
+}
+
+static JsonNode *
+commit_payload(const gchar *draft)
+{
+    JsonNode *payload = clawt_ipc_payload_new("draft", draft, NULL);
+
+    json_object_set_boolean_member(json_node_get_object(payload), "start",
+                                   FALSE);
+    return payload;
+}
+
+/*
+ * A reload between the design and the commit replaces the configuration;
+ * the agent went into the old one and the reply said it was committed
+ * (VENTURE #1001).
+ */
+static void
+test_a_design_outlives_a_reload(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(1);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *draft = NULL;
+    g_autofree gchar *saved = NULL;
+
+    fixture_setup(&fixture);
+    draft = design_one(&fixture, provider);
+
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    reply = in_process(&fixture, "design.commit", commit_payload(draft));
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+    g_assert_true(json_object_get_boolean_member(
+        clawt_ipc_frame_get_payload(reply), "committed"));
+
+    g_assert_nonnull(clawt_agent_manager_get(fixture.daemon->agents, "made"));
+    g_assert_true(g_file_get_contents(fixture.config_path, &saved, NULL, NULL));
+    g_assert_nonnull(strstr(saved, "id: made"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * A save that is refused -- the file was edited by hand -- leaves no agent
+ * behind, in the fleet or for the next save to write, and the design is
+ * still there to commit again (VENTURE #1002).
+ */
+static void
+test_a_refused_commit_leaves_no_agent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTestProvider) provider = clawt_test_provider_new(1);
+    g_autoptr(JsonNode) refused = NULL;
+    g_autoptr(JsonNode) again = NULL;
+    g_autofree gchar *draft = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *edited = NULL;
+
+    fixture_setup(&fixture);
+    draft = design_one(&fixture, provider);
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL, NULL));
+    edited = g_strconcat(text, "federation:\n  ping_seconds: 31\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+
+    refused = in_process(&fixture, "design.commit", commit_payload(draft));
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    g_assert_null(clawt_agent_manager_get(fixture.daemon->agents, "made"));
+    g_assert_null(clawt_config_get_agent(
+        clawt_daemon_get_config(fixture.daemon), "made"));
+
+    again = in_process(&fixture, "design.commit", commit_payload(draft));
+    g_assert_false(clawt_ipc_frame_is_error(again));
+    g_assert_nonnull(clawt_agent_manager_get(fixture.daemon->agents, "made"));
+
+    fixture_teardown(&fixture);
+}
+
+/* A backend whose start waits to be let go, as a compositor's does. */
+#define TEST_TYPE_SLOW_RECORDER (test_slow_recorder_get_type())
+G_DECLARE_FINAL_TYPE(TestSlowRecorder, test_slow_recorder, TEST, SLOW_RECORDER,
+                     ClawtTeachRecorder)
+
+struct _TestSlowRecorder {
+    ClawtTeachRecorder parent_instance;
+    gint               go;
+};
+
+G_DEFINE_FINAL_TYPE(TestSlowRecorder, test_slow_recorder,
+                    CLAWT_TYPE_TEACH_RECORDER)
+
+static gboolean
+slow_start(ClawtTeachRecorder *recorder, GError **error)
+{
+    gint waited;
+
+    (void)error;
+    for (waited = 0; waited < 5000; waited++) {
+        if (g_atomic_int_get(&TEST_SLOW_RECORDER(recorder)->go))
+            break;
+        g_usleep(2000);
+    }
+    return TRUE;
+}
+
+static gboolean
+slow_nothing(ClawtTeachRecorder *recorder, GError **error)
+{
+    (void)recorder;
+    (void)error;
+    return TRUE;
+}
+
+static void
+test_slow_recorder_class_init(TestSlowRecorderClass *klass)
+{
+    ClawtTeachRecorderClass *recorder_class = CLAWT_TEACH_RECORDER_CLASS(klass);
+
+    recorder_class->start = slow_start;
+    recorder_class->stop = slow_nothing;
+    recorder_class->drain = slow_nothing;
+}
+
+static void
+test_slow_recorder_init(TestSlowRecorder *self)
+{
+    (void)self;
+}
+
+static void
+on_slow_started(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_assert_true(clawt_teach_recorder_start_finish(
+        CLAWT_TEACH_RECORDER(source), result, NULL));
+    *(gboolean *)data = TRUE;
+}
+
+/*
+ * While a recording is still starting its worker holds the recorder and
+ * its directory: no second one for that agent, and it is not removed
+ * (VENTURE #1002).
+ */
+static void
+test_a_starting_recording_is_left_alone(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtTeachRecorder) recorder = NULL;
+    g_autoptr(ClawtTeachTrace) trace = NULL;
+    g_autoptr(JsonNode) second = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autoptr(JsonNode) stopped = NULL;
+    g_autoptr(JsonNode) drafted = NULL;
+    g_autoptr(JsonNode) listed = NULL;
+    g_autofree gchar *directory = NULL;
+    gboolean started = FALSE;
+
+    fixture_setup(&fixture);
+    /* the table is made by the first teach request */
+    listed = in_process(&fixture, "teach.list",
+                        clawt_ipc_payload_new("agent", "kudu", NULL));
+
+    directory = g_build_filename(fixture.dir, "state", "teach", "slow", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(directory, 0700), ==, 0);
+    recorder = g_object_new(TEST_TYPE_SLOW_RECORDER, NULL);
+    trace = clawt_teach_trace_new("slow", CLAWT_TEACH_SOURCE_HOST_DEMO);
+    clawt_teach_trace_set_directory(trace, directory);
+    clawt_teach_trace_set_agent_id(trace, "kudu");
+    clawt_teach_recorder_adopt_trace(recorder, trace);
+    g_hash_table_insert(fixture.daemon->teach_recorders, g_strdup("slow"),
+                        g_object_ref(recorder));
+    clawt_teach_recorder_start_async(recorder, on_slow_started, &started);
+
+    second = in_process(&fixture, "teach.start",
+                        clawt_ipc_payload_new("agent", "kudu", NULL));
+    g_assert_true(clawt_ipc_frame_is_error(second));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+        json_node_get_object(second), "error"), "already being"));
+
+    removed = in_process(&fixture, "teach.remove",
+                         clawt_ipc_payload_new("id", "slow", NULL));
+    g_assert_true(clawt_ipc_frame_is_error(removed));
+    g_assert_true(g_file_test(directory, G_FILE_TEST_IS_DIR));
+
+    stopped = in_process(&fixture, "teach.stop",
+                         clawt_ipc_payload_new("id", "slow", NULL));
+    g_assert_true(clawt_ipc_frame_is_error(stopped));
+
+    /* nor is a skill drafted from a trace that has nothing in it yet */
+    drafted = in_process(&fixture, "teach.synthesize",
+                         clawt_ipc_payload_new("id", "slow", NULL));
+    g_assert_true(clawt_ipc_frame_is_error(drafted));
+    g_assert_nonnull(strstr(json_object_get_string_member(
+        json_node_get_object(drafted), "error"), "still starting"));
+
+    g_atomic_int_set(&TEST_SLOW_RECORDER(recorder)->go, 1);
+    while (!started)
+        g_main_context_iteration(fixture.context, TRUE);
+    clawt_teach_recorder_stop(recorder, "done", NULL);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -337,6 +570,12 @@ main(int argc, char *argv[])
                     test_the_recordings_cap_counts_the_disk);
     g_test_add_func("/design-daemon/full-table-drops-the-oldest",
                     test_a_full_table_drops_the_oldest_draft);
+    g_test_add_func("/ai-assist/design-outlives-a-reload",
+                    test_a_design_outlives_a_reload);
+    g_test_add_func("/ai-assist/refused-commit-leaves-no-agent",
+                    test_a_refused_commit_leaves_no_agent);
+    g_test_add_func("/ai-assist/starting-recording-left-alone",
+                    test_a_starting_recording_is_left_alone);
 
     return g_test_run();
 }

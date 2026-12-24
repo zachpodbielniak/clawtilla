@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
 
 /*
  * The stale-list test holds agent.list replies and delivers a newer one
@@ -127,6 +128,7 @@ typedef struct {
     gchar        *etag;
     gint          size;
     guint8        center[4];
+    gchar        *character; /* the directory a character's files are in */
     gchar        *reacted;   /* "agent emoji" from the reaction func */
 } FeedFixture;
 
@@ -241,6 +243,50 @@ on_reaction(const gchar *agent, const gchar *emoji, gpointer user_data)
 }
 
 static void
+on_character_ready(const gchar *agent, const gchar *dir, JsonObject *character,
+                   gpointer user_data)
+{
+    FeedFixture *fixture = user_data;
+
+    (void)character;
+    if (g_strcmp0(agent, "ada") != 0)
+        return;
+    g_free(fixture->character);
+    fixture->character = g_strdup(dir);
+}
+
+/* A model for "ada" longer than one frame holds, before the feed asks. */
+static gboolean with_large_model = FALSE;
+#define LARGE_MODEL_BYTES (9 * 1024 * 1024 + 7)
+
+static gchar *
+large_model(void)
+{
+    gchar *data = g_malloc(LARGE_MODEL_BYTES);
+
+    memset(data, 'm', LARGE_MODEL_BYTES);
+    memcpy(data, "glTF", 4);
+    data[LARGE_MODEL_BYTES - 1] = 'z';
+    return data;
+}
+
+static void
+put_large_model(FeedFixture *fixture)
+{
+    g_autofree gchar *chars = clawt_daemon_office_characters_dir(fixture->daemon);
+    g_autofree gchar *source = g_build_filename(fixture->dir, "source.glb", NULL);
+    g_autofree gchar *data = large_model();
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_file_set_contents(source, data, LARGE_MODEL_BYTES, NULL));
+    g_assert_true(clawt_office_character_import_asset(chars, "ada", source, "body.glb",
+                                                      NULL, "test", NULL, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_office_character_set_mesh(chars, "ada", "body.glb", &error));
+    g_assert_no_error(error);
+}
+
+static void
 fixture_setup(FeedFixture *fixture)
 {
     g_autofree gchar *config_path = NULL;
@@ -289,7 +335,11 @@ fixture_setup(FeedFixture *fixture)
     g_assert_true(clawt_client_subscribe(fixture->client, 0, NULL, &error));
     g_assert_no_error(error);
 
+    if (with_large_model)
+        put_large_model(fixture);
+
     memset(&funcs, 0, sizeof(funcs));
+    funcs.character = on_character_ready;
     funcs.look = on_look;
     funcs.portrait = on_portrait;
     funcs.reaction = on_reaction;
@@ -315,6 +365,7 @@ fixture_teardown(FeedFixture *fixture)
     g_clear_pointer(&fixture->dir, g_free);
     g_clear_pointer(&fixture->socket_path, g_free);
     g_clear_pointer(&fixture->etag, g_free);
+    g_clear_pointer(&fixture->character, g_free);
     g_clear_pointer(&fixture->reacted, g_free);
 }
 
@@ -633,6 +684,35 @@ test_reaction_reaches_the_host(void)
     fixture_teardown(&fixture);
 }
 
+/* A model longer than one frame holds is fetched, checked and announced. */
+static void
+test_a_large_model_arrives(void)
+{
+    FeedFixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *got = NULL;
+    g_autofree gchar *want = large_model();
+    gsize length = 0;
+    gint64 end;
+
+    with_large_model = TRUE;
+    fixture_setup(&fixture);
+    with_large_model = FALSE;
+
+    end = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (g_get_monotonic_time() < end && fixture.character == NULL) {
+        while (g_main_context_pending(fixture.context))
+            g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(2000);
+    }
+    g_assert_nonnull(fixture.character);
+    path = g_build_filename(fixture.character, "body.glb", NULL);
+    g_assert_true(g_file_get_contents(path, &got, &length, NULL));
+    g_assert_cmpmem(got, length, want, LARGE_MODEL_BYTES);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -644,6 +724,7 @@ main(int argc, char *argv[])
     g_test_add_func("/office-feed/stale-list-keeps-picture", test_stale_list_keeps_picture);
     g_test_add_func("/office-feed/free-during-avatar", test_free_during_avatar);
     g_test_add_func("/office-feed/free-during-decode", test_free_during_decode);
+    g_test_add_func("/office-feed/large-model-arrives", test_a_large_model_arrives);
 
     return g_test_run();
 }

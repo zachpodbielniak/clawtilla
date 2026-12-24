@@ -371,6 +371,79 @@ test_a_budget_never_slices_a_character(void)
     }
 }
 
+static void
+swallow(const gchar *domain, GLogLevelFlags level, const gchar *text,
+        gpointer data)
+{
+    (void)domain;
+    (void)level;
+    (void)text;
+    (*(guint *)data)++;
+}
+
+/*
+ * A fleet database that is not one (VENTURE #1001, #1002).  Every agent's
+ * render reads the operator profile out of it, so a NULL from there took
+ * the daemon down at each start; and a listing said "no memories" about a
+ * file it could not read.
+ */
+static void
+test_a_damaged_store_is_not_an_empty_one(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *own_path = NULL;
+    g_autofree gchar *rendered = NULL;
+    g_autoptr(ClawtOperatorProfile) profile = NULL;
+    g_autoptr(ClawtMemoryStore) own = NULL;
+    g_autoptr(GPtrArray) learned = NULL;
+    g_autoptr(GPtrArray) none = NULL;
+    g_autoptr(GPtrArray) some = NULL;
+    g_autoptr(GError) error = NULL;
+    GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_LEVEL_ERROR);
+    GLogFunc previous;
+    guint said = 0;
+
+    fixture_setup(&fixture);
+    path = clawt_memory_scopes_path_for(fixture.scopes,
+                                        CLAWT_MEMORY_SCOPE_FLEET, NULL);
+    dir = g_path_get_dirname(path);
+    g_assert_true(clawt_ensure_dir(dir, 0700, NULL));
+    g_assert_true(g_file_set_contents(path,
+        "this is not a database, and is longer than sqlite's header is: "
+        "0123456789012345678901234567890123456789", -1, NULL));
+
+    previous = g_log_set_default_handler(swallow, &said);
+
+    profile = clawt_operator_profile_new(fixture.dir, fixture.scopes);
+    learned = clawt_operator_profile_learned(profile, 0);
+    g_assert_nonnull(learned);
+    g_assert_cmpuint(learned->len, ==, 0);
+    g_assert_cmpuint(said, >, 0);
+    rendered = clawt_operator_profile_render(profile, 0);
+
+    /* Nothing else to show: said, not shown as nothing. */
+    none = clawt_memory_scopes_list(fixture.scopes, NULL, NULL, NULL, FALSE,
+                                    0, &error);
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+
+    /* An agent's own memories are still there beside it. */
+    own_path = clawt_memory_scopes_path_for(fixture.scopes,
+                                            CLAWT_MEMORY_SCOPE_AGENT, "alpha");
+    own = clawt_memory_store_new(own_path, NULL);
+    remember(own, "mine", 1000);
+    some = clawt_memory_scopes_list(fixture.scopes, own, NULL, NULL, FALSE,
+                                    0, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(some->len, ==, 1);
+
+    g_log_set_default_handler(previous, NULL);
+    g_log_set_always_fatal(fatal);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -390,6 +463,8 @@ main(int argc, char *argv[])
                     test_the_limit_is_on_the_merge);
     g_test_add_func("/memory-scope/budget-keeps-utf8-whole",
                     test_a_budget_never_slices_a_character);
+    g_test_add_func("/memory-scope/damaged-is-not-empty",
+                    test_a_damaged_store_is_not_an_empty_one);
 
     return g_test_run();
 }

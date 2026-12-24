@@ -14614,11 +14614,11 @@ memory_call_prepare(ClawtMcpTools *self, const gchar *agent_id,
 
 /* Search or list, fanned out as clawt_agent_manager_memory_search() does. */
 static GPtrArray *
-memory_call_read(MemoryCall *call, gboolean listing)
+memory_call_read(MemoryCall *call, gboolean listing, GError **error)
 {
     if (!call->fan_out)
         return clawt_memory_store_search(call->store, call->query,
-                                         call->category, call->limit, NULL);
+                                         call->category, call->limit, error);
 
     /* An own request with no query is a listing, as the manager's is. */
     if (!listing && (call->query == NULL || *call->query == '\0'))
@@ -14627,17 +14627,34 @@ memory_call_read(MemoryCall *call, gboolean listing)
     if (call->scopes == NULL)
         return listing
             ? clawt_memory_store_list(call->store, call->category,
-                                      call->pinned_only, call->limit, NULL)
+                                      call->pinned_only, call->limit, error)
             : clawt_memory_store_search(call->store, call->query,
-                                        call->category, call->limit, NULL);
+                                        call->category, call->limit, error);
 
     return listing
         ? clawt_memory_scopes_list(call->scopes, call->store, call->team,
                                    call->category, call->pinned_only,
-                                   call->limit, NULL)
+                                   call->limit, error)
         : clawt_memory_scopes_search(call->scopes, call->store, call->team,
                                      call->query, call->category,
-                                     call->limit, NULL);
+                                     call->limit, error);
+}
+
+/* "Nothing remembered" said of a store that would not open is a lie. */
+static gboolean
+memory_call_failed(MemoryCall *call, const GError *error)
+{
+    if (error == NULL)
+        return FALSE;
+
+    call->is_error = TRUE;
+    /* A query with no word in it is the caller's to mend, not the store's. */
+    call->text = g_error_matches(error, CLAWT_ERROR,
+                                 CLAWT_ERROR_INVALID_ARGUMENT)
+        ? g_strdup(error->message)
+        : g_strdup_printf("Your memories could not be read: %s",
+                          error->message);
+    return TRUE;
 }
 
 /*
@@ -14671,15 +14688,19 @@ memory_call_run(MemoryCall *call)
         return;
     }
     case MEMORY_SEARCH: {
-        g_autoptr(GPtrArray) found = memory_call_read(call, FALSE);
+        g_autoptr(GPtrArray) found = memory_call_read(call, FALSE, &error);
 
+        if (memory_call_failed(call, error))
+            return;
         call->text = memories_to_text(found,
                                       "Nothing remembered matches that.");
         return;
     }
     case MEMORY_LIST: {
-        g_autoptr(GPtrArray) memories = memory_call_read(call, TRUE);
+        g_autoptr(GPtrArray) memories = memory_call_read(call, TRUE, &error);
 
+        if (memory_call_failed(call, error))
+            return;
         call->text = memories_to_text(memories,
                                       "You have not remembered anything yet.");
         return;

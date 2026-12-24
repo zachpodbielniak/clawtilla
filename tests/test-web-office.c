@@ -624,6 +624,36 @@ test_character_route(void)
     fixture_teardown(&fixture);
 }
 
+/* A model longer than one frame holds still comes back whole (VENTURE #1001). */
+static void
+test_large_character_file(void)
+{
+    OfficeFixture fixture = { 0 };
+    g_autofree gchar *sum = NULL;
+    g_autofree gchar *path = NULL;
+    gsize length = 9 * 1024 * 1024 + 7;
+    g_autofree gchar *data = g_malloc(length);
+    g_autoptr(HtmxResponse) response = NULL;
+    GBytes *bytes;
+
+    fixture_setup(&fixture, TRUE);
+    sum = put_character(&fixture, "ada", NULL, NULL);
+    memset(data, 'm', length);
+    data[length - 1] = 'z';
+    path = g_build_filename(fixture.dir, "state", "office", "characters", "ada",
+                            "body.glb", NULL);
+    g_assert_true(g_file_set_contents(path, data, (gssize)length, NULL));
+
+    response = get_param(&fixture, on_character, "/office/character/ada?path=body.glb",
+                         "agent", "ada");
+    g_assert_cmpuint(htmx_response_get_status(response), ==, SOUP_STATUS_OK);
+    bytes = htmx_response_get_bytes(response);
+    g_assert_nonnull(bytes);
+    g_assert_cmpmem(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), data, length);
+
+    fixture_teardown(&fixture);
+}
+
 /* An agent id or path that could not name a character never reaches the daemon. */
 static void
 test_character_refused_without_asking(void)
@@ -855,6 +885,7 @@ main(int argc, char *argv[])
     g_test_add_func("/web-office/markup-when-on", test_markup_when_on);
     g_test_add_func("/web-office/nothing-when-off", test_nothing_when_off);
     g_test_add_func("/web-office/character-route", test_character_route);
+    g_test_add_func("/web-office/large-character-file", test_large_character_file);
     g_test_add_func("/web-office/character-refused-without-asking",
                     test_character_refused_without_asking);
     g_test_add_func("/web-office/characters-in-scene", test_characters_in_scene);

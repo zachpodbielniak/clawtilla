@@ -59,7 +59,7 @@ A *lease* is what turning the eye on makes. It covers:
 | Step    | Who            | Frame                     |
 |---------+----------------+---------------------------|
 | on      | the client     | ~view.offer~ -> lease     |
-| renew   | the client     | ~view.renew~              |
+| renew   | the connection that offered it | ~view.renew~ (for a client of your own: clawtilla's own clients do not send it) |
 | off     | the client, the operator anywhere | ~view.withdraw~ |
 | list    | anyone (not an agent) | ~view.list~        |
 
@@ -70,6 +70,8 @@ A lease ends in exactly one of these ways, and each one fails the calls in fligh
 - *expired*: its time ran out. The time is ~point.yaml~'s =view_minutes= (default 30), capped by =remote_view.max_lease_minutes= (default 60);
 - *replaced*: somebody turned remote view on for the same room again, from any client;
 - *stopped*: the daemon stopped.
+
+clawtilla-gtk and clawtilla-lrg never extend a lease on their own: the time you allowed is the time it lasts, and turning the eye on again starts a new one. For longer, raise =view_minutes=.
 
 Every end is published as a ~view.withdrawn~ event with the reason, and every start as ~view.offered~.
 
@@ -167,6 +169,8 @@ Which endpoints the eye offers is ~point.yaml~'s =view_endpoints= (default =scre
 | =gowl=   | gowl's own MCP server, passed through       | =$GOWL_MCP_SOCKET=, else =$XDG_RUNTIME_DIR/gowl-mcp.sock= |
 | =cmacs=  | cmacs's own MCP server, passed through      | =view_cmacs_socket=, else the newest =$XDG_RUNTIME_DIR/cmacs-mcp-PID.sock= whose process is alive |
 
+An observing tool is passed only the arguments that observe (VENTURE #996). Each one's arguments are listed by name, type and range -- gowl's in =src/computer/clawt-desktop.c=, cmacs's in =src/view/clawt-view-tools.c= -- and a call with any other is refused by the daemon and again by the client, naming the argument and what the tool takes. So gowl's =screenshot_*= tools always return the picture and never save it to a file on your machine, and cmacs's =gowl_screen_text= never copies to your clipboard. A drive tool's arguments are passed as they are: its gate is Drive.
+
 A passthrough call is one connection: initialise, the call, close (=clawt_mcp_socket_call()=). There is no session to go stale across a compositor or editor restart.
 
 ** What =screen= can capture
@@ -195,7 +199,7 @@ The line is refreshed every three seconds while the eye is on (=clawt_view_host_
 - *The deny list* is Point and Chat's (=deny_apps= in ~point.yaml~: password managers, prompts, the lock screen, anything titled "password"). It is honoured before every capture:
   - a window, focused or by id, is checked against it;
   - a =screen= capture under gowl is refused while any visible window on that monitor is denied;
-  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked;
+  - a gowl or cmacs screenshot tool passed through is checked against gowl's window list first, and refused when the deny list cannot be checked.  One window by id (gowl's =screenshot_client=) is refused when that window is denied; a monitor or a region while any denied window is visible, whatever else the call names; and cmacs's =gowl_screenshot= with =client=, which is a pattern cmacs matches, while any denied window is open at all;
   - a gowl or cmacs tool that names windows -- gowl's =list_clients=, =get_focused_client=, =find_window=, =describe_desktop= and the like, cmacs's =gowl_list_clients=, =gowl_focused_client= and =gsurf_*= page listings -- is refused while any window on the deny list is open, visible or not, and refused when the deny list cannot be checked.  These are observing tools, so they run with Drive off, and they know nothing of ~point.yaml~: until VENTURE #865 they handed out exactly the title =view_windows= withholds.  With an empty deny list they always run.
   - a refusal never names the window or the pattern that matched it.  It goes to the agent and its provider, and the deny list exists so that the name does not leave the machine (VENTURE #866).  The client logs the detail for you (its own log, at the =message= level).
 - *Under the portals* only the focused window can be named, so only the focused window is checked. A denied window that is visible but not focused can appear in a =screen= picture there. That is the portals' limit, the same one Point and Chat has. If it matters, use gowl.

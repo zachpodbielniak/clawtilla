@@ -4104,9 +4104,9 @@ static const ClawtSchemaEntry schema[] = {
 { "remote_view.max_lease_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "60", NULL,
   "The longest a client may turn remote view on for at once, in minutes.\n"
-  "A longer request is shortened to this. A client renews its lease\n"
-  "while the eye stays on, so this bounds how long an offer survives a\n"
-  "client that stopped renewing without closing.", "0.93.0" },
+  "A longer request, or a renewal (view.renew), is shortened to this.\n"
+  "clawtilla's own clients do not renew: the eye goes off when the time\n"
+  "is up, and turning it on again starts a new lease.", "0.93.0" },
 
 { "remote_view.call_timeout_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
   "30", NULL,

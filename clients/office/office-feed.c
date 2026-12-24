@@ -65,6 +65,8 @@ typedef struct {
     GCancellable    *cancellable; /* own ref; the liveness test, not the feed's */
     gchar           *path;
     guint            generation;
+    GByteArray      *bytes;       /* what has arrived; a file comes in pieces */
+    gchar           *version;
 } FileRequest;
 
 /* One agent.list.  seq is list_seq at the moment it was sent. */
@@ -95,9 +97,12 @@ typedef struct {
     guint            generation;
     gboolean         failed;
     gboolean         body;       /* a shipped default body, not an agent's own */
+    GByteArray      *bytes;      /* what has arrived of the file being fetched */
+    gchar           *version;
 } SheetRequest;
 
 static void fetch_next(ClawtOfficeFeed *self);
+static void on_file(GObject *source, GAsyncResult *result, gpointer user_data);
 static void request_layout(ClawtOfficeFeed *self);
 static void request_characters(ClawtOfficeFeed *self);
 static void request_usage(ClawtOfficeFeed *self);
@@ -189,6 +194,20 @@ want_map_images(ClawtOfficeFeed *self, const gchar *map_path)
     }
 }
 
+/* Asks for the next piece of @req's file, from where the last one ended. */
+static void
+ask_file(FileRequest *req)
+{
+    ClawtOfficeFeed *self = req->feed;
+    JsonNode *payload = clawt_ipc_payload_new("world",
+        json_object_get_string_member_with_default(self->world, "id", ""),
+        "path", req->path, NULL);
+
+    json_object_set_int_member(json_node_get_object(payload), "offset",
+                               (gint64)req->bytes->len);
+    request(self, "office.file", payload, on_file, req);
+}
+
 static void
 on_file(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -197,6 +216,7 @@ on_file(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) node = NULL;
     JsonObject *reply;
+    gboolean whole = FALSE;
 
     if (g_cancellable_is_cancelled(req->cancellable))
         goto done;
@@ -210,33 +230,33 @@ on_file(GObject *source, GAsyncResult *result, gpointer user_data)
      */
     if (req->generation != self->generation)
         goto done;
-    if (reply == NULL) {
+    if (reply == NULL ||
+        !clawt_office_file_join(req->bytes, &req->version, reply, &whole, &error)) {
         g_autofree gchar *line = g_strdup_printf("Could not read %s from the daemon: %s",
                                                  req->path,
                                                  error != NULL ? error->message : "no reply");
 
         say(self, line);
+    } else if (!whole) {
+        ask_file(req);
+        return;
     } else {
-        const gchar *encoded = json_object_get_string_member_with_default(reply, "base64",
-                                                                          NULL);
         g_autofree gchar *full = g_build_filename(self->pack_dir, req->path, NULL);
         g_autofree gchar *parent = g_path_get_dirname(full);
-        g_autofree guchar *data = NULL;
-        gsize length = 0;
 
-        if (encoded != NULL) {
-            data = g_base64_decode(encoded, &length);
-            g_mkdir_with_parents(parent, 0700);
-            if (!g_file_set_contents(full, (const gchar *)data, (gssize)length, &error))
-                g_warning("office: could not cache %s: %s", full, error->message);
-            else if (g_str_has_suffix(req->path, ".tmj"))
-                want_map_images(self, req->path);
-        }
+        g_mkdir_with_parents(parent, 0700);
+        if (!g_file_set_contents(full, (const gchar *)req->bytes->data,
+                                 (gssize)req->bytes->len, &error))
+            g_warning("office: could not cache %s: %s", full, error->message);
+        else if (g_str_has_suffix(req->path, ".tmj"))
+            want_map_images(self, req->path);
     }
     fetch_next(self);
 
 done:
     g_object_unref(req->cancellable);
+    g_byte_array_unref(req->bytes);
+    g_free(req->version);
     g_free(req->path);
     g_free(req);
 }
@@ -246,7 +266,6 @@ fetch_next(ClawtOfficeFeed *self)
 {
     gchar *path = g_queue_pop_head(&self->pending);
     FileRequest *req;
-    JsonNode *payload;
 
     if (path == NULL) {
         /* the whole pack is here: draw it, then keep the layout coming */
@@ -263,11 +282,8 @@ fetch_next(ClawtOfficeFeed *self)
     req->cancellable = g_object_ref(self->cancellable);
     req->path = path;
     req->generation = self->generation;
-    payload = clawt_ipc_payload_new("world",
-                                    json_object_get_string_member_with_default(self->world,
-                                                                               "id", ""),
-                                    "path", path, NULL);
-    request(self, "office.file", payload, on_file, req);
+    req->bytes = g_byte_array_new();
+    ask_file(req);
 }
 
 static void
@@ -821,6 +837,8 @@ sheet_request_free(SheetRequest *req)
     g_clear_object(&req->cancellable);
     json_object_unref(req->character);
     g_free(req->dir);
+    g_free(req->version);
+    g_byte_array_unref(req->bytes);
     g_queue_clear_full(&req->files, g_free);
     g_free(req);
 }
@@ -837,32 +855,33 @@ on_character_file(GObject *source, GAsyncResult *result, gpointer user_data)
     SheetRequest *req = user_data;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) node = NULL;
-    g_autofree gchar *member = g_queue_pop_head(&req->files);
+    g_autofree gchar *member = g_strdup(g_queue_peek_head(&req->files));
     g_autofree gchar *sum_member = g_strconcat(member, "_sha256", NULL);
     const gchar *relative = json_object_get_string_member_with_default(req->character, member,
                                                                        NULL);
     const gchar *want = json_object_get_string_member_with_default(req->character, sum_member,
                                                                    NULL);
     JsonObject *reply;
-    const gchar *encoded;
-    g_autofree guchar *data = NULL;
     g_autofree gchar *sum = NULL;
     g_autofree gchar *local = NULL;
     g_autofree gchar *parent = NULL;
-    gsize length = 0;
+    gboolean whole = FALSE;
 
     if (g_cancellable_is_cancelled(req->cancellable)) {
         sheet_request_free(req);
         return;
     }
     reply = finish(source, result, &node, &error);
-    encoded = reply != NULL ? json_object_get_string_member_with_default(reply, "base64", NULL)
-                            : NULL;
-    if (encoded == NULL) {
+    if (reply == NULL ||
+        !clawt_office_file_join(req->bytes, &req->version, reply, &whole, &error)) {
         req->failed = TRUE;
+    } else if (!whole) {
+        /* the same file again, from where this piece ended */
+        fetch_character_file(req);
+        return;
     } else {
-        data = g_base64_decode(encoded, &length);
-        sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, length);
+        sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, req->bytes->data,
+                                          req->bytes->len);
         if (want != NULL && g_ascii_strcasecmp(want, sum) != 0) {
             g_warning("office: %s's %s does not match its manifest; not drawn",
                       json_object_get_string_member_with_default(req->character, "agent", "?"),
@@ -872,10 +891,14 @@ on_character_file(GObject *source, GAsyncResult *result, gpointer user_data)
             local = g_build_filename(req->dir, relative, NULL);
             parent = g_path_get_dirname(local);
             g_mkdir_with_parents(parent, 0700);
-            if (!g_file_set_contents(local, (const gchar *)data, (gssize)length, NULL))
+            if (!g_file_set_contents(local, (const gchar *)req->bytes->data,
+                                     (gssize)req->bytes->len, NULL))
                 req->failed = TRUE;
         }
     }
+    g_free(g_queue_pop_head(&req->files));
+    g_byte_array_set_size(req->bytes, 0);
+    g_clear_pointer(&req->version, g_free);
     fetch_character_file(req);
 }
 
@@ -904,6 +927,8 @@ fetch_character_file(SheetRequest *req)
 
         if (req->body)
             json_object_set_boolean_member(json_node_get_object(payload), "body", TRUE);
+        json_object_set_int_member(json_node_get_object(payload), "offset",
+                                   (gint64)req->bytes->len);
         request(self, "office.character_file", payload, on_character_file, req);
     }
 }
@@ -935,6 +960,7 @@ fetch_characters(ClawtOfficeFeed *self, JsonArray *list, gboolean body)
         req->body = body;
         req->dir = g_build_filename(g_get_user_cache_dir(), "clawtilla", "office",
                                     body ? "bodies" : "characters", agent, NULL);
+        req->bytes = g_byte_array_new();
         g_queue_init(&req->files);
         for (m = 0; members[m] != NULL; m++) {
             const gchar *path = json_object_get_string_member_with_default(c, members[m], NULL);

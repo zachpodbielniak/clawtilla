@@ -215,6 +215,8 @@ clawt_agent_manager_memory_search(ClawtAgentManager *self,
     ClawtAgent *agent;
     ClawtMemoryScopes *scopes;
     ClawtMemoryStore *own;
+    g_autoptr(GError) error = NULL;
+    GPtrArray *found;
 
     g_return_val_if_fail(CLAWT_IS_AGENT_MANAGER(self), NULL);
 
@@ -238,17 +240,25 @@ clawt_agent_manager_memory_search(ClawtAgentManager *self,
             return g_ptr_array_new_with_free_func(
                 (GDestroyNotify)clawt_memory_free);
 
-        return (query != NULL && *query != '\0')
-            ? clawt_memory_store_search(own, query, category, limit, NULL)
+        found = (query != NULL && *query != '\0')
+            ? clawt_memory_store_search(own, query, category, limit, &error)
             : clawt_memory_store_list(own, category, pinned_only, limit,
-                                      NULL);
+                                      &error);
+    } else {
+        found = (query != NULL && *query != '\0')
+            ? clawt_memory_scopes_search(scopes, own, team_of(self, agent_id),
+                                         query, category, limit, &error)
+            : clawt_memory_scopes_list(scopes, own, team_of(self, agent_id),
+                                       category, pinned_only, limit, &error);
     }
 
-    return (query != NULL && *query != '\0')
-        ? clawt_memory_scopes_search(scopes, own, team_of(self, agent_id),
-                                     query, category, limit, NULL)
-        : clawt_memory_scopes_list(scopes, own, team_of(self, agent_id),
-                                   category, pinned_only, limit, NULL);
+    /* There is no error to return through, and no memories is not one. */
+    if (error != NULL)
+        g_warning("agent %s: memories: %s", agent_id, error->message);
+
+    return found != NULL ? found
+                         : g_ptr_array_new_with_free_func(
+                               (GDestroyNotify)clawt_memory_free);
 }
 
 static void

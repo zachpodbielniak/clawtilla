@@ -139,6 +139,28 @@ ClawtViewClass clawt_view_tool_class(const gchar *endpoint,
                                      const gchar *tool);
 
 /**
+ * clawt_view_check_observe_arguments:
+ * @endpoint: an endpoint name
+ * @tool: a tool name on it
+ * @arguments: (nullable): the call's arguments
+ * @error: return location for a #GError
+ *
+ * Whether an observing passthrough call carries only arguments that
+ * observe.  gowl's and cmacs's tools are handed what the agent wrote, so
+ * each one's arguments are listed by name and type and anything else is
+ * refused.  %TRUE for a drive tool, whose gate is Drive, and for
+ * `screen`, whose arguments clawtilla reads itself.
+ *
+ * Returns: %TRUE when the arguments may be passed on
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_view_check_observe_arguments(const gchar  *endpoint,
+                                            const gchar  *tool,
+                                            JsonObject   *arguments,
+                                            GError      **error);
+
+/**
  * clawt_view_policy_tool_name:
  * @endpoint: an endpoint name
  * @tool: a tool name

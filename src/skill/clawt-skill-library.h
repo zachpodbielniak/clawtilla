@@ -284,6 +284,20 @@ gboolean clawt_skill_library_remove(ClawtSkillLibrary  *self,
                                     GError            **error);
 
 /**
+ * clawt_skill_library_get_roots:
+ * @self: a #ClawtSkillLibrary
+ *
+ * Every directory a skill of this library may live in: `skills.dir`, the
+ * bundled one, and each of `skills.extra_dirs`.  What a link into a
+ * workspace is recognised as clawtilla's by.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the directories
+ *
+ * Since: 0.102.0
+ */
+GStrv clawt_skill_library_get_roots(ClawtSkillLibrary *self);
+
+/**
  * clawt_skill_library_add_extra_directory:
  * @self: a #ClawtSkillLibrary
  * @directory: another root of skill directories, read and never written

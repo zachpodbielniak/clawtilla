@@ -145,6 +145,10 @@ GPtrArray *clawt_memory_scopes_readable(ClawtMemoryScopes *self,
  * a fact an agent established itself outranks one it inherited from the
  * fleet, which is the order somebody reading the list would want.
  *
+ * @error is set, and the result empty, only when no scope had an answer
+ * and at least one could not be read or searched; a scope that failed
+ * beside one that answered is logged.
+ *
  * Returns: (transfer full) (element-type ClawtMemory): the matches
  */
 GPtrArray *clawt_memory_scopes_search(ClawtMemoryScopes  *self,
@@ -166,6 +170,8 @@ GPtrArray *clawt_memory_scopes_search(ClawtMemoryScopes  *self,
  * @error: (out) (optional): return location for a #GError
  *
  * The recent memories from every scope the agent may read.
+ *
+ * @error as for clawt_memory_scopes_search().
  *
  * Returns: (transfer full) (element-type ClawtMemory): the memories
  */

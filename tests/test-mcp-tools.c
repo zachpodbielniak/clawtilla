@@ -1738,6 +1738,22 @@ test_memory_tools_keep_the_loop(void)
     g_assert_nonnull(strstr(found, "the rota moved to Tuesday"));
 
     clawt_mcp_tools_set_memory_delay(0);
+
+    /*
+     * A query with no word in it is refused as that.  Neither "nothing
+     * matches" nor a store that could not be read: the agent acts on
+     * which it is told (VENTURE #1002).
+     */
+    {
+        g_autoptr(JsonNode) refused = call_tool(&fixture, "chief",
+                                                "clawtilla_memory_search",
+                                                "{\"query\":\"?!\"}");
+        const gchar *text = response_text(refused, &is_error);
+
+        g_assert_true(is_error);
+        g_assert_null(strstr(text, "could not be read"));
+        g_assert_null(strstr(text, "Nothing remembered"));
+    }
     g_source_destroy(ticker);
     g_source_unref(ticker);
 

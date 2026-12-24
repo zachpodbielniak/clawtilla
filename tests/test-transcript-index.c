@@ -18,6 +18,7 @@
 
 #include <sqlite3.h>
 #include <string.h>
+#include <time.h>
 
 #include "clawt-test-util.h"
 
@@ -530,6 +531,47 @@ test_history_is_seeded_after_a_live_message(void)
     fixture_teardown(&fixture);
 }
 
+/* This thread's CPU time over @count new messages, microseconds. */
+static gint64
+cost_of_adding(Fixture *fixture, guint count)
+{
+    struct timespec start;
+    struct timespec end;
+    guint i;
+
+    g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start), ==, 0);
+    for (i = 0; i < count; i++)
+        said(fixture, "ops", "alpha", "the deploy key expired again", 1000 + i);
+    g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &end), ==, 0);
+
+    return ((gint64)end.tv_sec - start.tv_sec) * G_USEC_PER_SEC +
+           (end.tv_nsec - start.tv_nsec) / 1000;
+}
+
+/*
+ * A message costs the same to index however many are there already.  Each
+ * one deleted its own id from the full-text table first, which reads every
+ * row of it (VENTURE #1002).  CPU time of this thread, so a loaded machine
+ * does not fail it; the old cost here was four times the first.
+ */
+static void
+test_adding_does_not_grow_with_the_index(void)
+{
+    Fixture fixture = { 0 };
+    gint64 empty;
+    gint64 full;
+
+    fixture_setup(&fixture);
+    empty = cost_of_adding(&fixture, 300);
+    cost_of_adding(&fixture, 6000);
+    full = cost_of_adding(&fixture, 300);
+    g_test_message("300 messages: %" G_GINT64_FORMAT " us, then %"
+                   G_GINT64_FORMAT " us", empty, full);
+    g_assert_cmpint(full, <, empty * 5 / 2);
+
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -556,6 +598,8 @@ main(int argc, char *argv[])
                     test_a_secret_cannot_be_searched_for);
     g_test_add_func("/transcript/unindexable-is-not-a-failure",
                     test_an_unindexable_message_is_not_a_failed_send);
+    g_test_add_func("/transcript/cost-does-not-grow",
+                    test_adding_does_not_grow_with_the_index);
 
     return g_test_run();
 }

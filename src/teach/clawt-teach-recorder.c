@@ -21,6 +21,7 @@ typedef struct {
 
     gboolean         active;
     gboolean         stopping;
+    gboolean         starting;   /* start_async() to start_finish(), owner thread */
 
     /*
      * A scheduled drain is on a worker.  The poll ticks every couple of
@@ -153,6 +154,14 @@ clawt_teach_recorder_is_active(ClawtTeachRecorder *self)
     g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
 
     return PRIV(self)->active;
+}
+
+gboolean
+clawt_teach_recorder_is_starting(ClawtTeachRecorder *self)
+{
+    g_return_val_if_fail(CLAWT_IS_TEACH_RECORDER(self), FALSE);
+
+    return PRIV(self)->starting;
 }
 
 gboolean
@@ -835,6 +844,7 @@ clawt_teach_recorder_start_async(ClawtTeachRecorder  *self,
 
     g_return_if_fail(CLAWT_IS_TEACH_RECORDER(self));
 
+    PRIV(self)->starting = TRUE;
     task = new_task(self, callback, user_data);
     g_task_run_in_thread(task, start_worker);
 }
@@ -845,6 +855,8 @@ clawt_teach_recorder_start_finish(ClawtTeachRecorder  *self,
                                   GError             **error)
 {
     g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    PRIV(self)->starting = FALSE;
 
     return g_task_propagate_boolean(G_TASK(result), error);
 }
