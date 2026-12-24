@@ -333,6 +333,53 @@ test_attachment_get_replaces_nothing(void)
     fake_stop(fake);
 }
 
+/*
+ * `integration set`: `key=` is the default and not 0, both references go
+ * up, and a number that is not one is refused before anything is sent.
+ */
+static void
+test_integration_set_keeps_what_was_typed(void)
+{
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+    g_autoptr(JsonNode) sent = NULL;
+    g_autoptr(JsonNode) wanted = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "inbox", "max_wakes_per_hour=",
+                            "token=env:T1", "wake_delay_minutes=10",
+                            "admin_token=file:T2", NULL), ==, 0);
+    g_assert_cmpstr(fake->asked, ==, "integration.update");
+    sent = json_from_string(fake->sent, NULL);
+    wanted = json_from_string(
+        "{\"name\": \"inbox\", \"max_wakes_per_hour\": null, "
+        "\"wake_delay_minutes\": 10, \"secret_key\": \"token\", "
+        "\"secret_backend\": \"env\", \"secret_locator\": \"T1\", "
+        "\"secrets\": [{\"key\": \"admin_token\", \"backend\": \"file\", "
+        "\"locator\": \"T2\"}]}", NULL);
+    g_assert_true(json_node_equal(sent, wanted));
+    fake_stop(fake);
+}
+
+static void
+test_integration_set_refuses_what_is_not_one(void)
+{
+    static const gchar *const bad[] = {
+        "max_wakes_per_hour=3x", "token=", "token=plain"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+        FakeDaemon *fake = fake_start("{}");
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                                "inbox", bad[i], NULL), ==, 1);
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
 #define TASK_PAGE \
     "{\"since\": 1, \"kept\": true, \"retention_days\": 180, " \
     "\"tasks\": [{\"id\": \"task-b\", \"state\": \"failed\", " \
@@ -472,6 +519,10 @@ main(gint argc, gchar *argv[])
                     test_send_says_it_steered);
     g_test_add_func("/cli-replies/attachment-get-replaces-nothing",
                     test_attachment_get_replaces_nothing);
+    g_test_add_func("/cli-replies/integration-set",
+                    test_integration_set_keeps_what_was_typed);
+    g_test_add_func("/cli-replies/integration-set-refuses",
+                    test_integration_set_refuses_what_is_not_one);
     g_test_add_func("/cli-replies/task-list-json",
                     test_task_list_json_keeps_stdout_clean);
     g_test_add_func("/cli-replies/task-list-json-end",
