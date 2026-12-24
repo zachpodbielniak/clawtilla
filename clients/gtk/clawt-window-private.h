@@ -681,6 +681,7 @@ struct _ClawtWindow {
     GtkBox            *browser_secrets;
     JsonObject        *browser_vault;     /* the last vault.list reply, owned */
     gboolean           browser_vault_filling;   /* drawing it: toggles are not the person */
+    guint              browser_grants;    /* agent.set still unanswered */
     GtkListBox        *computer_mount_list;
     GtkListBox        *exchange_list;
 
@@ -1705,6 +1706,8 @@ clawt_gtk_refresh_screen(ClawtWindow *self);
 GtkWidget *clawt_gtk_build_browser_view(ClawtWindow *self);
 void       clawt_gtk_browser_set_agent(ClawtWindow *self, JsonObject *agent);
 void       clawt_gtk_browser_set_showing(ClawtWindow *self, gboolean showing);
+/* Takes down everything the view holds about its agent. */
+void       clawt_gtk_browser_forget(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_computer_mounts(ClawtWindow *self);

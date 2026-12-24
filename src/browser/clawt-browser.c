@@ -1394,6 +1394,22 @@ clawt_vault_grants_with(JsonObject *reply, const gchar *name, gboolean granted)
     return g_string_free(out, FALSE);
 }
 
+void
+clawt_vault_set_granted(JsonObject *reply, const gchar *name, gboolean granted)
+{
+    JsonArray *entries = reply != NULL && json_object_has_member(reply, "entries")
+        ? json_object_get_array_member(reply, "entries") : NULL;
+    guint i;
+
+    for (i = 0; entries != NULL && i < json_array_get_length(entries); i++) {
+        JsonObject *entry = json_array_get_object_element(entries, i);
+
+        if (g_strcmp0(json_object_get_string_member_with_default(entry, "name", ""),
+                      name) == 0)
+            json_object_set_boolean_member(entry, "granted", granted);
+    }
+}
+
 /* ── The manager ──────────────────────────────────────────────────── */
 
 struct _ClawtBrowserManager {
