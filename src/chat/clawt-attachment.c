@@ -1132,3 +1132,24 @@ clawt_attachment_text_head(const gchar  *dir,
 
     return g_string_free(out, FALSE);
 }
+
+gchar *
+clawt_attachment_room_agent(JsonArray *members)
+{
+    const gchar *agent = NULL;
+    guint i;
+
+    for (i = 0; members != NULL && i < json_array_get_length(members); i++) {
+        const gchar *member = json_array_get_string_element(members, i);
+
+        if (member == NULL || g_strcmp0(member, "user") == 0)
+            continue;
+
+        if (agent != NULL && g_strcmp0(agent, member) != 0)
+            return NULL;
+
+        agent = member;
+    }
+
+    return g_strdup(agent);
+}

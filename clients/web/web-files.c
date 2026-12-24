@@ -83,29 +83,8 @@ clawt_web_composer_read(const gchar  *content_type,
 gchar *
 clawt_web_room_file_agent(JsonArray *members)
 {
-    const gchar *agent = NULL;
-    guint i;
-
-    /*
-     * Exactly one agent, or nobody.  attachment.put writes into one
-     * agent's exchange directory, so a room with two agents has no
-     * answer to "whose workspace does this go in" that would not hide
-     * the file from the other -- and a file only one of the people the
-     * message is addressed to can open is worse than no Attach button.
-     */
-    for (i = 0; members != NULL && i < json_array_get_length(members); i++) {
-        const gchar *member = json_array_get_string_element(members, i);
-
-        if (member == NULL || g_strcmp0(member, "user") == 0)
-            continue;
-
-        if (agent != NULL && g_strcmp0(agent, member) != 0)
-            return NULL;
-
-        agent = member;
-    }
-
-    return g_strdup(agent);
+    /* the library's rule, which the GTK composer applies too */
+    return clawt_attachment_room_agent(members);
 }
 
 gchar *

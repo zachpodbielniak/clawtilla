@@ -829,6 +829,36 @@ test_a_picked_file_over_the_limit_is_refused(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A file goes in one agent's exchange directory, so a room has an agent
+ * for it only when it has exactly one (#1002).
+ */
+static void
+test_a_room_of_one_agent_has_one_for_its_files(void)
+{
+    static const struct {
+        const gchar *members;
+        const gchar *agent;
+    } rooms[] = {
+        { "[\"user\",\"scout\"]", "scout" },
+        { "[\"scout\",\"user\"]", "scout" },
+        { "[\"user\",\"scout\",\"rover\"]", NULL },
+        { "[\"user\"]", NULL },
+        { "[]", NULL },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(rooms); i++) {
+        g_autoptr(JsonNode) node = json_from_string(rooms[i].members, NULL);
+        g_autofree gchar *agent = clawt_attachment_room_agent(
+            json_node_get_array(node));
+
+        g_assert_cmpstr(agent, ==, rooms[i].agent);
+    }
+
+    g_assert_null(clawt_attachment_room_agent(NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -867,6 +897,8 @@ main(int argc, char *argv[])
                     test_a_text_thumbnail_is_its_first_lines);
     g_test_add_func("/attachment/thumbnail/id-checked",
                     test_a_thumbnail_id_is_checked);
+    g_test_add_func("/attachment/room-agent",
+                    test_a_room_of_one_agent_has_one_for_its_files);
 
     return g_test_run();
 }

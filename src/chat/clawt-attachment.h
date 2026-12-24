@@ -15,6 +15,7 @@
 #endif
 
 #include <gio/gio.h>
+#include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
 
@@ -461,6 +462,20 @@ gchar *clawt_attachment_text_head(const gchar  *dir,
                                   const gchar  *id,
                                   guint         lines,
                                   GError      **error);
+
+/**
+ * clawt_attachment_room_agent:
+ * @members: (nullable): a room's `members`, as `room.list` gives them
+ *
+ * Whose exchange directory a file sent to a room goes in: its one agent
+ * member.  `attachment.put` writes into one agent's exchange, so a room
+ * of two agents has no answer that would not hide the file from the
+ * other, and a client offers no way to attach one there.
+ *
+ * Returns: (transfer full) (nullable): the agent, or %NULL when the room
+ *   has none or more than one
+ */
+gchar *clawt_attachment_room_agent(JsonArray *members);
 
 G_END_DECLS
 
