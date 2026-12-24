@@ -509,9 +509,13 @@ store_add(ClawtMemoryStore *self, ClawtMemory *memory,
     if (self->full_text) {
         g_autofree gchar *body = searchable(memory);
 
-        /* Replaced rather than appended, so an updated memory is not
-         * indexed twice under the same id. */
-        if (sqlite3_prepare_v2(self->db,
+        /*
+         * Replaced rather than appended, so an updated memory is not
+         * indexed twice under the same id.  Only an id already here: FTS5
+         * can find one by nothing but reading every row, and a new memory
+         * has no row to find (VENTURE #1002).
+         */
+        if (existed && sqlite3_prepare_v2(self->db,
                                "DELETE FROM memories_fts WHERE id = ?",
                                -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);

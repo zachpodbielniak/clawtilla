@@ -265,6 +265,24 @@ clawt_transcript_index_new(const gchar *path, GError **error)
     return g_steal_pointer(&self);
 }
 
+static gboolean
+has_message(ClawtTranscriptIndex *self, const gchar *id)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean found = TRUE;
+
+    /* Not knowing is answered yes, which only costs the slower path. */
+    if (sqlite3_prepare_v2(self->db, "SELECT 1 FROM messages WHERE id = ?",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return TRUE;
+
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+    found = sqlite3_step(stmt) != SQLITE_DONE;
+    sqlite3_finalize(stmt);
+
+    return found;
+}
+
 gboolean
 clawt_transcript_index_add(ClawtTranscriptIndex *self, const gchar *room_id,
                            ClawtMessage *message, GError **error)
@@ -273,6 +291,7 @@ clawt_transcript_index_add(ClawtTranscriptIndex *self, const gchar *room_id,
     g_autofree gchar *body = NULL;
     const gchar *id;
     const gchar *raw;
+    gboolean existed;
 
     g_return_val_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self), FALSE);
     g_return_val_if_fail(room_id != NULL, FALSE);
@@ -300,6 +319,7 @@ clawt_transcript_index_add(ClawtTranscriptIndex *self, const gchar *room_id,
      * the store and cannot be forgotten at a third call site.
      */
     body = clawt_redact_secrets(raw);
+    existed = has_message(self, id);
 
     if (sqlite3_prepare_v2(self->db,
                            "INSERT OR REPLACE INTO messages ("
@@ -327,9 +347,12 @@ clawt_transcript_index_add(ClawtTranscriptIndex *self, const gchar *room_id,
     if (self->full_text) {
         /*
          * Deleted then inserted, so a message re-indexed at start is
-         * indexed once rather than once per daemon lifetime.
+         * indexed once rather than once per daemon lifetime.  Only for a
+         * message already here: the FTS table's id is not indexed, so the
+         * delete reads every row of it, and paying that for each new
+         * message made each one dearer than the last (VENTURE #1002).
          */
-        if (sqlite3_prepare_v2(self->db,
+        if (existed && sqlite3_prepare_v2(self->db,
                                "DELETE FROM messages_fts WHERE id = ?",
                                -1, &stmt, NULL) == SQLITE_OK) {
             sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
