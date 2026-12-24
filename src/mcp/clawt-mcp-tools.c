@@ -12353,6 +12353,16 @@ tool_handoff(ClawtMcpTools *self,
                                       : "that handoff could not be queued");
     }
 
+    /* Held for other tasks: moving it does not start it. */
+    if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED &&
+        clawt_task_get_waiting_on(task) == NULL)
+        return g_strdup_printf(
+            "Task %s will belong to %s when this turn ends. It is still held "
+            "for the tasks it waits for, and %s is handed it when they have "
+            "completed, not before. You have %u queued. Check "
+            "clawtilla_task_status for what came of it; it answers even "
+            "after a restart.", task_id, target, target, queued);
+
     /*
      * Says when it runs, because an agent told only "queued" checks
      * whether it has happened yet -- and the answer for the whole rest

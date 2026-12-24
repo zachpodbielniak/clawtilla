@@ -719,9 +719,13 @@ answered_free(gpointer data)
     g_free(answered);
 }
 
-/* The assignee's tasks blocked on @party; borrowed tasks, in a container. */
+/*
+ * The tasks blocked on what @asker asked @party; borrowed tasks, in a
+ * container.  The asker's, not the assignee's: a task handed on while it
+ * waited is somebody else's by the time the answer comes.
+ */
 static GPtrArray *
-tasks_waiting_for(ClawtDaemon *self, const gchar *assignee,
+tasks_waiting_for(ClawtDaemon *self, const gchar *asker,
                   const gchar *party)
 {
     g_autoptr(GPtrArray) mine = NULL;
@@ -731,12 +735,13 @@ tasks_waiting_for(ClawtDaemon *self, const gchar *assignee,
     if (self->tasks == NULL)
         return out;
 
-    mine = clawt_task_manager_list(self->tasks, assignee, FALSE);
+    mine = clawt_task_manager_list(self->tasks, NULL, FALSE);
 
     for (i = 0; mine != NULL && i < mine->len; i++) {
         ClawtTask *task = g_ptr_array_index(mine, i);
 
         if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED &&
+            g_strcmp0(clawt_task_get_asked_by(task), asker) == 0 &&
             g_strcmp0(clawt_task_get_waiting_on(task), party) == 0)
             g_ptr_array_add(out, task);
     }
@@ -749,6 +754,10 @@ pair_key(const gchar *assignee, const gchar *party)
 {
     return g_strconcat(assignee, "\n", party, NULL);
 }
+
+static ClawtPairAnswer *answer_between(ClawtDaemon *self,
+                                       const gchar *assignee,
+                                       const gchar *party);
 
 static gboolean
 on_answer_idle(gpointer user_data)
@@ -776,9 +785,33 @@ on_answer_idle(gpointer user_data)
     by = g_strdup_printf("%s answered you in your direct room",
                          answered->party);
 
-    for (i = 0; i < ids->len; i++)
-        clawt_task_manager_resume(self->tasks, g_ptr_array_index(ids, i),
-                                  answered->party, by);
+    for (i = 0; i < ids->len; i++) {
+        const gchar *id = g_ptr_array_index(ids, i);
+        ClawtTask *task = clawt_task_manager_get(self->tasks, id);
+        ClawtPairAnswer *answer = answer_between(self, answered->assignee,
+                                                 answered->party);
+        g_autofree gchar *handed = NULL;
+
+        /*
+         * Handed on since it was asked: its owner was never sent the
+         * answer, so it is told as the party's comment on the task, which
+         * ends the wait and is what the notice carries.
+         */
+        if (task != NULL && answer != NULL && answer->text != NULL &&
+            g_strcmp0(clawt_task_get_assignee(task),
+                      answered->assignee) != 0 &&
+            clawt_daemon_task_comment(self, id, answered->party,
+                                      answered->party, NULL, answer->text,
+                                      NULL, NULL) != 0)
+            continue;
+
+        if (task != NULL && g_strcmp0(clawt_task_get_assignee(task),
+                                      answered->assignee) != 0)
+            handed = g_strdup_printf("%s answered %s, who asked",
+                                     answered->party, answered->assignee);
+        clawt_task_manager_resume(self->tasks, id, answered->party,
+                                  handed != NULL ? handed : by);
+    }
 
     return G_SOURCE_REMOVE;
 }
@@ -1033,10 +1066,12 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
      */
     if (room != NULL && !clawt_room_has_member(room, assignee))
         room = NULL;
+    /* Handed back to its delegator, it has no such room but the operator's. */
     if (room == NULL && clawt_task_get_origin(task) != NULL)
         room = clawt_room_manager_get_direct(self->rooms,
-                                             clawt_task_get_origin(task),
-                                             assignee);
+            g_strcmp0(clawt_task_get_origin(task), assignee) != 0
+                ? clawt_task_get_origin(task) : "user",
+            assignee);
     if (room == NULL)
         return;
 
@@ -1111,7 +1146,8 @@ carries_wait(ClawtMessage *message, gpointer user_data)
 
     for (i = 0; open != NULL && i < open->len; i++) {
         ClawtTask *task = g_ptr_array_index(open, i);
-        const gchar *assignee = clawt_task_get_assignee(task);
+        /* Where it was asked is where it is answered, handed on or not. */
+        const gchar *assignee = clawt_task_get_asked_by(task);
         const gchar *party = clawt_task_get_waiting_on(task);
         g_autofree gchar *direct = NULL;
         g_autofree gchar *key = NULL;
@@ -5357,11 +5393,28 @@ send_held_delivery(
 ){
 	g_autoptr(ClawtMessage) message = NULL;
 	JsonObject *delivery;
+	const gchar *target;
+	const gchar *owner;
+	const gchar *from;
+	gboolean composed;
 
 	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
 		return FALSE;
 
 	delivery = json_node_get_object(held);
+	target = json_object_get_string_member_with_default(delivery, "target",
+	                                                    "");
+
+	/*
+	 * To whoever has the task now.  A handoff rewrites what is held, and
+	 * before 0.103.1 it did not: a task handed on under one of those still
+	 * names the agent that gave it away.  A room is left as it is.
+	 */
+	owner = clawt_task_get_assignee(
+		clawt_task_manager_get(self->tasks, task_id));
+	if (owner != NULL && clawt_agent_manager_get(self->agents, target) != NULL &&
+	    clawt_agent_manager_get(self->agents, owner) != NULL)
+		target = owner;
 
 	if (g_strcmp0(json_object_get_string_member_with_default(delivery, "via",
 	                                                         ""), "tool") == 0
@@ -5369,7 +5422,7 @@ send_held_delivery(
 		return clawt_mcp_tools_deliver_held(
 			self->mcp_tools,
 			json_object_get_string_member_with_default(delivery, "from", ""),
-			json_object_get_string_member_with_default(delivery, "target", ""),
+			target,
 			json_object_get_string_member_with_default(delivery, "body", ""),
 			task_id,
 			(gint)json_object_get_int_member_with_default(delivery, "depth", 0),
@@ -5382,14 +5435,23 @@ send_held_delivery(
 	if (self->router == NULL)
 		return FALSE;
 
+	composed = json_object_get_boolean_member_with_default(delivery,
+	                                                       "composed", FALSE);
+	from = json_object_get_string_member_with_default(delivery, "from",
+	                                                  "user");
+	/* A handoff's notice, whose giver may have been removed since. */
+	if (composed && clawt_agent_manager_get(self->agents, from) == NULL)
+		from = CLAWT_SYSTEM_SENDER;
+
 	message = clawt_message_new(
-		json_object_get_string_member_with_default(delivery, "target", ""),
-		json_object_get_string_member_with_default(delivery, "from", "user"),
+		target, from,
 		json_object_get_string_member_with_default(delivery, "body", ""));
 	clawt_message_set_task_id(message, task_id);
 	clawt_message_set_depth(message,
 		(gint)json_object_get_int_member_with_default(delivery, "depth", 0));
 	clawt_message_set_hand_over(message, TRUE);
+	/* The daemon's own notice, its quoted parts escaped as it was held. */
+	clawt_message_set_composed(message, composed);
 
 	return clawt_mailbox_router_send(self->router, message, error) >= 0;
 }

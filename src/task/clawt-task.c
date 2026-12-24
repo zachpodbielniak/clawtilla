@@ -100,6 +100,7 @@ struct _ClawtTask {
     gchar *progress_note;
     gchar *waiting_on;    /* who or what a blocked task waits on, 0.78 */
     gchar *question;      /* what it asked them */
+    gchar *asked_by;      /* who asked, once it was handed on; else NULL */
     gchar *cancelled_by;
     gchar *retried_by;
     gchar *stopped_by;    /* whose limit stalled it, never its delegator */
@@ -331,6 +332,7 @@ clawt_task_copy(ClawtTask *self)
     copy->progress_note = g_strdup(self->progress_note);
     copy->waiting_on = g_strdup(self->waiting_on);
     copy->question = g_strdup(self->question);
+    copy->asked_by = g_strdup(self->asked_by);
     copy->cancelled_by = g_strdup(self->cancelled_by);
     copy->retried_by = g_strdup(self->retried_by);
     copy->stopped_by = g_strdup(self->stopped_by);
@@ -428,6 +430,7 @@ clawt_task_free(ClawtTask *self)
     g_free(self->progress_note);
     g_free(self->waiting_on);
     g_free(self->question);
+    g_free(self->asked_by);
     g_free(self->cancelled_by);
     g_free(self->retried_by);
     g_free(self->stopped_by);
@@ -567,12 +570,21 @@ SETTER(result, result)
 SETTER(progress_note, progress_note)
 SETTER(waiting_on, waiting_on)
 SETTER(question, question)
+SETTER(asked_by, asked_by)
 SETTER(cancelled_by, cancelled_by)
 SETTER(stopped_by, stopped_by)
 SETTER(stalled_room, stalled_room)
 SETTER(unasked, unasked)
 
 #undef SETTER
+
+const gchar *
+clawt_task_get_asked_by(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return self->asked_by != NULL ? self->asked_by : self->assignee;
+}
 
 gchar *
 clawt_task_assignment_guidance(const gchar *task_id)
@@ -1151,6 +1163,16 @@ clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner)
     if (g_strcmp0(self->assignee, new_owner) == 0)
         return FALSE;
 
+    /*
+     * Whoever it waits on was asked by the owner it had then, and answers
+     * that agent.  Matched on the new owner, the answer ended no wait and
+     * the task stayed blocked for good (#1020).
+     */
+    if (self->waiting_on != NULL && self->asked_by == NULL)
+        self->asked_by = g_strdup(self->assignee);
+    if (g_strcmp0(self->asked_by, new_owner) == 0)
+        g_clear_pointer(&self->asked_by, g_free);
+
     g_free(self->assignee);
     self->assignee = g_strdup(new_owner);
     self->stuck_since = 0;
@@ -1200,6 +1222,7 @@ clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
     changed |= rename_field(&self->assignee, from, to);
     changed |= rename_field(&self->reviewer, from, to);
     changed |= rename_field(&self->waiting_on, from, to);
+    changed |= rename_field(&self->asked_by, from, to);
     changed |= rename_field(&self->cancelled_by, from, to);
     changed |= rename_field(&self->retried_by, from, to);
     changed |= rename_field(&self->stopped_by, from, to);
@@ -1576,6 +1599,7 @@ clawt_task_to_json(ClawtTask *self)
     add_string(builder, "progress_note", self->progress_note);
     add_string(builder, "waiting_on", self->waiting_on);
     add_string(builder, "question", self->question);
+    add_string(builder, "asked_by", self->asked_by);
     add_string(builder, "cancelled_by", self->cancelled_by);
     add_string(builder, "retried_by", self->retried_by);
     add_string(builder, "stopped_by", self->stopped_by);
@@ -1802,6 +1826,7 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->progress_note = dup_member(object, "progress_note");
     self->waiting_on = dup_member(object, "waiting_on");
     self->question = dup_member(object, "question");
+    self->asked_by = dup_member(object, "asked_by");
     self->cancelled_by = dup_member(object, "cancelled_by");
     self->retried_by = dup_member(object, "retried_by");
     self->stopped_by = dup_member(object, "stopped_by");

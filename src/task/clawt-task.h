@@ -236,6 +236,32 @@ const gchar   *clawt_task_get_waiting_on(ClawtTask *self);
 const gchar   *clawt_task_get_question(ClawtTask *self);
 
 /**
+ * clawt_task_get_asked_by:
+ * @self: a #ClawtTask
+ *
+ * Who asked whoever a blocked task waits on.  Its assignee, unless the
+ * task was handed on while it waited: the answer still comes to the agent
+ * that asked.
+ *
+ * Returns: (transfer none) (nullable): the agent that asked
+ *
+ * Since: 0.103.1
+ */
+const gchar   *clawt_task_get_asked_by(ClawtTask *self);
+
+/**
+ * clawt_task_set_asked_by:
+ * @self: a #ClawtTask
+ * @value: (nullable): the agent that asked, or %NULL for the assignee
+ *
+ * clawt_task_transfer_owner() keeps this as the task moves;
+ * #ClawtTaskManager clears it with each new wait.
+ *
+ * Since: 0.103.1
+ */
+void           clawt_task_set_asked_by(ClawtTask *self, const gchar *value);
+
+/**
  * clawt_task_get_cancelled_by:
  * @self: a #ClawtTask
  *

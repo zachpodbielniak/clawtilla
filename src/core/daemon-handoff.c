@@ -200,6 +200,162 @@ settle(ClawtDaemon      *self,
     publish_handoff(self, "handoff.settled", handoff);
 }
 
+/* ── What the new owner is told ──────────────────────────────────── */
+
+/*
+ * Whether @task has not been handed over yet: it waits for the tasks it
+ * was delegated `after`, or for its sender's rate limit.  Its delivery is
+ * kept until then.
+ */
+static gboolean
+is_held(ClawtDaemon *self, ClawtTask *task)
+{
+    if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED)
+        return clawt_task_get_waiting_on(task) == NULL;
+
+    return self->task_store != NULL &&
+           clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+           clawt_task_store_has_delivery(self->task_store,
+                                         clawt_task_get_id(task));
+}
+
+/*
+ * What a task handed on while it waits on somebody says about that, or "".
+ * Its new owner did not ask the question and cannot see that anybody did.
+ */
+static gchar *
+waiting_paragraph(ClawtTask *task, const gchar *to)
+{
+    const gchar *party = clawt_task_get_waiting_on(task);
+    const gchar *asked_by = clawt_task_get_asked_by(task);
+    g_autofree gchar *question = NULL;
+
+    if (clawt_task_get_state(task) != CLAWT_TASK_BLOCKED || party == NULL)
+        return g_strdup("");
+
+    question = clawt_preamble_escape(clawt_task_get_question(task));
+
+    if (g_strcmp0(party, to) == 0)
+        return g_strdup_printf(
+            "\n\nIt was waiting for you to answer %s, and is not any more, "
+            "since it is yours. What you were asked:\n%s", asked_by,
+            question != NULL ? question : "(nothing recorded)");
+
+    return g_strdup_printf(
+        "\n\nIt is blocked, waiting on %s. You will be told here when that "
+        "is over, with the answer if there is one: do not ask again.%s%s",
+        party, question != NULL ? " What was asked:\n" : "",
+        question != NULL ? question : "");
+}
+
+/*
+ * The notice that gives @task to its new owner, now or, @held, when what
+ * holds it is over.
+ *
+ * The same closing contract a delegation carries, from the same function
+ * -- handed-off work settles the same way, and two texts describing how a
+ * task ends would drift into two lifecycles.
+ */
+static gchar *
+handoff_notice(ClawtHandoff *handoff, ClawtTask *task, gboolean held)
+{
+    g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
+    g_autofree gchar *waiting = NULL;
+    g_autofree gchar *reason = NULL;
+    g_autofree gchar *prompt = NULL;
+
+    /*
+     * The reason and the task's prompt are agents' words inside the
+     * daemon's own notice, and the notice goes out under the giver's name,
+     * so the router would escape it whole -- the genuine opening line with
+     * it.  So the quoted parts are escaped here and the message is marked
+     * composed by whoever sends it.
+     */
+    reason = clawt_preamble_escape(clawt_handoff_get_reason(handoff));
+    prompt = clawt_preamble_escape(clawt_task_get_prompt(task));
+    waiting = waiting_paragraph(task, clawt_handoff_get_to_agent(handoff));
+
+    return g_strdup_printf(
+        "[clawtilla] %s has handed you task %s. %s\n\nWhy you: %s%s\n\n"
+        "What the task is:\n%s%s",
+        clawt_handoff_get_from_agent(handoff), clawt_task_get_id(task),
+        held ? "It was held until now and nobody has started it: it is "
+               "yours to do."
+             : "It is yours now -- they are no longer working on it.",
+        reason != NULL ? reason : "not said", waiting,
+        prompt != NULL ? prompt : "(nothing recorded)", guidance);
+}
+
+/* Ownership moves, and is written.  See run_one() for when. */
+static void
+move_task(ClawtDaemon *self, ClawtTask *task, const gchar *to)
+{
+    g_autofree gchar *what = NULL;
+
+    if (!clawt_task_transfer_owner(task, to))
+        return;
+
+    what = g_strdup_printf("handed over to %s", to);
+    clawt_task_manager_save(self->tasks, task, what);
+
+    /* Its new owner is whom it waited on, and nobody asks themselves. */
+    if (g_strcmp0(clawt_task_get_waiting_on(task), to) == 0 &&
+        clawt_task_get_state(task) == CLAWT_TASK_BLOCKED) {
+        clawt_task_set_waiting_on(task, NULL);
+        clawt_task_set_question(task, NULL);
+        clawt_task_set_asked_by(task, NULL);
+        clawt_task_manager_unblock(self->tasks, clawt_task_get_id(task));
+    }
+}
+
+/*
+ * Hands on a task that has not been handed over yet.
+ *
+ * What is held is rewritten for the new owner and stays held.  It used to
+ * keep naming the old one, and the new one was told "it is yours now" at
+ * once: it began before the work it was to wait for, and the release then
+ * gave the same task to the agent that had given it away (#1020).
+ *
+ * Nobody is woken, so the new owner may be busy.  The delivery is written
+ * first: cut between the two, the handoff is still queued and runs again.
+ */
+static void
+hand_on_held(ClawtDaemon *self, ClawtHandoff *handoff, ClawtTask *task)
+{
+    const gchar *from = clawt_handoff_get_from_agent(handoff);
+    const gchar *to = clawt_handoff_get_to_agent(handoff);
+    const gchar *task_id = clawt_task_get_id(task);
+    g_autofree gchar *body = handoff_notice(handoff, task, TRUE);
+    g_autofree gchar *reason = NULL;
+    g_autofree gchar *verdict = NULL;
+    g_autoptr(JsonNode) held = NULL;
+    g_autoptr(GError) error = NULL;
+
+    held = clawt_task_build_held_delivery("router", from, to, body,
+                                          clawt_handoff_get_depth(handoff),
+                                          CLAWT_PRIORITY_NORMAL, NULL);
+    json_object_set_boolean_member(json_node_get_object(held), "composed",
+                                   TRUE);
+
+    if (!clawt_task_manager_hold_delivery(self->tasks, task_id, held,
+                                          &error)) {
+        verdict = g_strdup_printf("Handing task %s to %s failed: %s", task_id,
+                                  to, error->message);
+        settle(self, handoff, CLAWT_HANDOFF_FAILED, verdict);
+        return;
+    }
+
+    move_task(self, task, to);
+
+    reason = clawt_preamble_escape(clawt_handoff_get_reason(handoff));
+    verdict = g_strdup_printf(
+        "Task %s now belongs to %s, handed over by %s: %s. It has not "
+        "started: it is still held, and %s gets it when what holds it is "
+        "over.", task_id, to, from,
+        reason != NULL ? reason : "no reason given", to);
+    settle(self, handoff, CLAWT_HANDOFF_DONE, verdict);
+}
+
 /* ── Running one ─────────────────────────────────────────────────── */
 
 /*
@@ -340,6 +496,11 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
         }
     }
 
+    if (is_held(self, task)) {
+        hand_on_held(self, handoff, task);
+        return TRUE;
+    }
+
     /*
      * A busy recipient waits rather than being interrupted.  Delivering
      * into a running turn is what the mailbox is for, but a *handoff*
@@ -378,35 +539,7 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
         return FALSE;
     }
 
-    /*
-     * The same closing contract a delegation carries, from the same
-     * function -- handed-off work settles the same way, and two texts
-     * describing how a task ends would drift into two lifecycles.
-     */
-    {
-        g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
-		g_autofree gchar *reason = NULL;
-		g_autofree gchar *prompt = NULL;
-
-		/*
-		 * The reason and the task's prompt are agents' words inside
-		 * the daemon's own notice, and the notice goes out under the
-		 * giver's name, so the router would escape it whole -- the
-		 * genuine opening line with it.  So the quoted parts are
-		 * escaped here and the message is marked composed below.
-		 */
-		reason = clawt_preamble_escape(clawt_handoff_get_reason(handoff));
-		prompt = clawt_preamble_escape(clawt_task_get_prompt(task));
-
-        body = g_strdup_printf(
-            "[clawtilla] %s has handed you task %s. It is yours now -- "
-            "they are no longer working on it.\n\nWhy you: %s\n\n"
-            "What the task is:\n%s%s",
-            from, task_id,
-            reason != NULL ? reason : "not said",
-            prompt != NULL ? prompt : "(nothing recorded)",
-            guidance);
-    }
+    body = handoff_notice(handoff, task, FALSE);
 
 	/* The same refusals clawt_mailbox_router_send_to() made, kept. */
 	if (self->router != NULL && from != NULL && to != NULL) {
@@ -441,11 +574,7 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
      * hear about it, since the mailbox is durable and survives them
      * being stopped.
      */
-    if (clawt_task_transfer_owner(task, to)) {
-        g_autofree gchar *what = g_strdup_printf("handed over to %s", to);
-
-        clawt_task_manager_save(self->tasks, task, what);
-    }
+    move_task(self, task, to);
 
     {
 		/* The giver's reason, quoted in a note a room's catch-up shows. */

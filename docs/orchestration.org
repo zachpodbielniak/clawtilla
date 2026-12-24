@@ -3704,9 +3704,11 @@ if that has changed by the time it runs -- the delegator and the assignee
 both gave it away -- it is ~dropped~ and says whose it is now.  Before,
 each agent named was told "it is yours now" and both worked on it.
 
+*A task that has not started moves without starting*, and one that waits on somebody goes on waiting for its new owner (VENTURE #1020): see [[file:tasks.org][tasks.org]], "Handed on while it is held" and "Handed on while it waits".
+
 | Receipt | What it means | What to do |
 |---+---+---|
-| ~done~ | the new owner has it and has been told | nothing; it is theirs |
+| ~done~ | the new owner has it and has been told, or is told when a held task is released | nothing; it is theirs |
 | ~busy_gave_up~ | they stayed mid-turn for every retry | it is *still yours* --- do it, or find somebody else |
 | ~denied~ | the team rule refused it when it came to run | it was never yours to assign there |
 | ~dropped~ | the turn was interrupted, the task or agent went away, a later handoff replaced it, or the task had already moved | re-read the task before doing anything |

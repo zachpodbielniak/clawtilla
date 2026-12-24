@@ -320,6 +320,7 @@ end_wait(ClawtTask *task)
 {
     clawt_task_set_waiting_on(task, NULL);
     clawt_task_set_question(task, NULL);
+    clawt_task_set_asked_by(task, NULL);
     clawt_task_set_state(task, CLAWT_TASK_RUNNING);
 }
 
@@ -3340,7 +3341,7 @@ clawt_task_manager_unblock(ClawtTaskManager *self, const gchar *task_id)
     clawt_task_set_state(task, clawt_task_get_assignee(task) != NULL
                                    ? CLAWT_TASK_PENDING
                                    : CLAWT_TASK_UNASSIGNED);
-    emit_changed(self, task, "released: everything it waited for completed");
+    emit_changed(self, task, "released: nothing holds it now");
 
     return TRUE;
 }
@@ -3360,6 +3361,7 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
     g_autofree gchar *what = NULL;
     g_autofree gchar *was_on = NULL;
     g_autofree gchar *was_asked = NULL;
+    g_autofree gchar *was_by = NULL;
     g_autofree gchar *unsent = NULL;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
@@ -3389,6 +3391,7 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
 
     was_on = g_strdup(clawt_task_get_waiting_on(task));
     was_asked = g_strdup(clawt_task_get_question(task));
+    was_by = g_strdup(clawt_task_get_asked_by(task));
 
     /*
      * Who and what first, so whoever handles ::task-waiting reads them
@@ -3399,6 +3402,10 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
      */
     clawt_task_set_waiting_on(task, waiting_on);
     clawt_task_set_question(task, question);
+
+    /* A new question is its assignee's, whoever asked the last one. */
+    if (moved)
+        clawt_task_set_asked_by(task, NULL);
 
     if (moved)
         g_signal_emit(self, signals[SIGNAL_TASK_WAITING], 0, task_id, depth,
@@ -3412,6 +3419,7 @@ clawt_task_manager_wait_on(ClawtTaskManager *self,
         /* Back to what it was: still running, or the wait it had. */
         clawt_task_set_waiting_on(task, was_waiting ? was_on : NULL);
         clawt_task_set_question(task, was_waiting ? was_asked : NULL);
+        clawt_task_set_asked_by(task, was_waiting ? was_by : NULL);
         clawt_task_manager_note_unasked(self, task_id, waiting_on, question);
         note(self, task, clawt_task_get_assignee(task),
              CLAWT_TASK_NOTE_PROGRESS, body);
