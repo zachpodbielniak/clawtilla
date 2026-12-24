@@ -34,8 +34,12 @@ clawt_web_form_value(HtmxRequest *request, const gchar *name)
 {
     const gchar *value = htmx_request_get_form_value(request, name);
 
-    if (value == NULL)
-        return NULL;
+    /*
+     * The request owns the string and the handler reads it many times:
+     * put right in place, once.  Here, not in the handlers that save a
+     * file, because there are twenty text boxes.
+     */
+    clawt_web_unix_lines((gchar *)value);
 
     return value;
 }

@@ -1089,6 +1089,35 @@ test_a_picture_has_its_own_type(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Forms a browser sends by itself ─────────────────────────────── */
+
+/* A text box's CRLF is not written into the file it came from. */
+static void
+test_a_saved_file_keeps_its_line_ends(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autofree gchar *said = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) message = NULL;
+
+	fixture_setup(&fixture);
+	saved = post(&fixture, "/a/beta/file",
+	             "name=SOUL.org&content=one%0D%0Atwo%0D%0A%0D%0Aa%0Db%0D");
+	sent = asked(fixture.daemon, "agent.file_write");
+	g_assert_nonnull(sent);
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(sent), "content"),
+	                ==, "one\ntwo\n\na\rb\r");
+
+	said = post(&fixture, "/a/beta/send", "body=one%0D%0Atwo");
+	message = asked(fixture.daemon, "msg.send");
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(message), "body"),
+	                ==, "one\ntwo");
+	fixture_teardown(&fixture);
+}
+
 /*
  * No form on the inbox carries two fields called `answer` in a way that
  * lets an empty one replace the option pressed: a browser sends every
@@ -1404,6 +1433,8 @@ main(int argc, char *argv[])
 	                test_a_peers_steps_stay_a_peers);
 	g_test_add_func("/web-pages/attachment/type",
 	                test_a_picture_has_its_own_type);
+	g_test_add_func("/web-pages/form/line-ends",
+	                test_a_saved_file_keeps_its_line_ends);
 	g_test_add_func("/web-pages/decisions/option",
 	                test_an_option_is_not_answered_with_nothing);
 	g_test_add_func("/web-pages/connection/one-name",

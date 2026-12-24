@@ -889,6 +889,16 @@ typedef JsonNode *(*ClawtWebPutFunc)(const gchar *agent_id,
                                      gpointer     user_data);
 
 /**
+ * clawt_web_unix_lines:
+ * @text: (nullable) (inout): what a form sent, changed in place
+ *
+ * Takes the carriage returns out of the CRLF line ends a browser puts in
+ * a text box it submits by itself, so a file saved from a page with
+ * scripts off keeps the line ends it was read with.
+ */
+void clawt_web_unix_lines(gchar *text);
+
+/**
  * clawt_web_composer_read:
  * @content_type: (nullable): the request's Content-Type
  * @raw: (nullable): the request body

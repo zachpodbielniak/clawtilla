@@ -21,6 +21,25 @@
 
 #include "web-pages.h"
 
+void
+clawt_web_unix_lines(gchar *text)
+{
+    gchar *in;
+    gchar *out;
+
+    if (text == NULL || strstr(text, "\r\n") == NULL)
+        return;
+
+    for (in = out = text; *in != '\0'; in++) {
+        if (in[0] == '\r' && in[1] == '\n')
+            continue;
+        *out++ = *in;
+    }
+
+    /* the whole tail: what a form held is wiped up to its first NUL */
+    memset(out, 0, (gsize)(in - out));
+}
+
 GPtrArray *
 clawt_web_composer_read(const gchar  *content_type,
                         GBytes       *raw,
@@ -55,6 +74,8 @@ clawt_web_composer_read(const gchar  *content_type,
 
     if (fields != NULL)
         *body = g_strdup(g_hash_table_lookup(fields, "body"));
+
+    clawt_web_unix_lines(*body);
 
     /*
      * Every file input is in the body whether or not anybody chose a

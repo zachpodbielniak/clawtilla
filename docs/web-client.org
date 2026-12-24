@@ -1190,6 +1190,10 @@ Every action is a real form or a real link.  With scripting off the whole
 client still works: each action posts and the page re-renders.  htmx is
 what makes it feel live rather than what makes it work.
 
+A browser sends the text of a box with CRLF line ends, whatever was in it.
+=clawt_web_unix_lines()= takes them back to LF as each form value is read,
+so saving a persona file unchanged writes the bytes it was read with.
+
 *** The colour schemes are the library's list, not this client's
 
 Both clients build the scheme control by walking
