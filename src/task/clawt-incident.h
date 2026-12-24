@@ -537,7 +537,7 @@ void clawt_incident_desk_set_event_bus(ClawtIncidentDesk *self,
  *
  * Returns: how many changed
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 guint clawt_incident_desk_rename_agent(ClawtIncidentDesk *self,
                                        const gchar       *from,

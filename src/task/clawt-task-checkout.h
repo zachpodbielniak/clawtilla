@@ -669,7 +669,7 @@ gboolean clawt_task_checkout_discard_finish(GAsyncResult  *result,
  *
  * Returns: %TRUE when the record names @to
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean clawt_task_checkout_moved(const gchar  *repository,
                                    const gchar  *from,

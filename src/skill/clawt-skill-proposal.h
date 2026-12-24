@@ -546,7 +546,7 @@ clawt_skill_proposals_edit(
  *
  * Returns: how many proposals changed
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 guint
 clawt_skill_proposals_rename_agent(

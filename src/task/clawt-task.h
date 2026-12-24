@@ -245,7 +245,7 @@ const gchar   *clawt_task_get_question(ClawtTask *self);
  *
  * Returns: (transfer none) (nullable): the agent that asked
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 const gchar   *clawt_task_get_asked_by(ClawtTask *self);
 
@@ -257,7 +257,7 @@ const gchar   *clawt_task_get_asked_by(ClawtTask *self);
  * clawt_task_transfer_owner() keeps this as the task moves;
  * #ClawtTaskManager clears it with each new wait.
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void           clawt_task_set_asked_by(ClawtTask *self, const gchar *value);
 
@@ -559,7 +559,7 @@ gboolean clawt_task_rename_agent(ClawtTask   *self,
  *
  * Returns: %TRUE if anything changed
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean clawt_task_move_workspace(ClawtTask   *self,
                                    const gchar *from,

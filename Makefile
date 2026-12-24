@@ -1751,6 +1751,12 @@ install: all
 	@for m in $(CLAWT_POD_MODULE_DIR)/*.so; do \
 		[ -f "$$m" ] && install -m 755 "$$m" $(DESTDIR)$(POD_MODULE_SYSTEM_DIR)/ || true; \
 	done
+	@# And the program the bacon module runs copies of its shell in, which
+	@# it looks for beside itself: without it a command substitution in a
+	@# rule's bacon script can hang the daemon (VENTURE #1020).
+	@if [ -x "$(CLAWT_POD_MODULE_DIR)/bacon" ]; then \
+		install -m 755 "$(CLAWT_POD_MODULE_DIR)/bacon" $(DESTDIR)$(POD_MODULE_SYSTEM_DIR)/; \
+	fi
 	@if [ -f $(GIR_FILE) ]; then \
 		install -d $(DESTDIR)$(DATADIR)/gir-1.0; \
 		install -m 644 $(GIR_FILE) $(DESTDIR)$(DATADIR)/gir-1.0/; \

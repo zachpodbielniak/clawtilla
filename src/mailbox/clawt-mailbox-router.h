@@ -895,7 +895,7 @@ guint clawt_mailbox_router_count_ack_notes(ClawtMailboxRouter *self,
  * answer to the old one would reach nobody.  It waits in the mailbox, and
  * every agent is drained when this is over.
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void clawt_mailbox_router_set_renaming(ClawtMailboxRouter *self,
                                        const gchar        *agent_id,

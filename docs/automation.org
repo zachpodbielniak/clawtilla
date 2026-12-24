@@ -530,6 +530,16 @@ did nothing:
   other.  The tables above are the reference for the names; a warning at
   dispatch is the only other one.
 
+** A rule's bacon script and the program beside the modules
+
+A handler written in bacon runs inside the daemon, which has threads.  Its
+command substitutions, subshells and compound pipeline parts run in a small
+program of their own, ~bacon~, which ~make~ builds and ~make install~ puts in
+the modules directory beside ~libpod-module-bacon.so~.  Copy it along when you
+point ~daemon.pod_module_dir~ at a directory of your own.  Without it those
+constructs still work, but can now and then hang the daemon, as they could
+before 0.104.0.
+
 ** The other direction: clawtilla consuming podomation
 
 Everything above is a pod reaching *into* the fleet.  The container,

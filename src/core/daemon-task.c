@@ -5411,7 +5411,7 @@ send_held_delivery(
 
 	/*
 	 * To whoever has the task now.  A handoff rewrites what is held, and
-	 * before 0.103.1 it did not: a task handed on under one of those still
+	 * before 0.104.0 it did not: a task handed on under one of those still
 	 * names the agent that gave it away.  A room is left as it is.
 	 */
 	owner = clawt_task_get_assignee(

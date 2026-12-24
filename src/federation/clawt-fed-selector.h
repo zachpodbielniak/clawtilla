@@ -106,7 +106,7 @@ gboolean clawt_fed_agent_selector_matches(const gchar *selector,
  * Returns: (transfer full) (nullable): the new selector, or %NULL when
  *   @selector does not name @from
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gchar *clawt_fed_agent_selector_rename_agent(const gchar *selector,
                                              const gchar *from,
@@ -125,7 +125,7 @@ gchar *clawt_fed_agent_selector_rename_agent(const gchar *selector,
  * Returns: (transfer full) (nullable): the new rule, or %NULL when @rule
  *   does not name @from
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gchar *clawt_fed_rule_rename_agent(const gchar *rule,
                                    const gchar *from,

@@ -1075,7 +1075,7 @@ guint clawt_task_manager_rename_agent(ClawtTaskManager *self,
  *
  * Returns: how many tasks in memory changed
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 guint clawt_task_manager_rename_agent_moved(ClawtTaskManager *self,
                                             const gchar      *from,

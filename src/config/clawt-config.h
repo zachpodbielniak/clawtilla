@@ -540,7 +540,7 @@ ClawtAgentConfig *clawt_config_get_agent(ClawtConfig *self, const gchar *id);
  *
  * Returns: %TRUE if it could
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean clawt_config_check_new_agent_id(ClawtConfig  *self,
                                          const gchar  *id,

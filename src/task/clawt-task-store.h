@@ -571,7 +571,7 @@ gboolean clawt_task_store_hold_delivery(ClawtTaskStore  *self,
  * which names the task's checkout, when that has moved.  Does nothing
  * when @task_id has no delivery, or its body does not end with @from.
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void clawt_task_store_edit_held_body(ClawtTaskStore *self,
                                      const gchar    *task_id,
@@ -592,7 +592,7 @@ void clawt_task_store_edit_held_body(ClawtTaskStore *self,
  * manager's memory, and who wrote each note.  The rest goes through
  * clawt_task_manager_rename_agent().
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void clawt_task_store_rename_agent(ClawtTaskStore *self,
                                    const gchar    *from,

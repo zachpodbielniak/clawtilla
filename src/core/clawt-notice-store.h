@@ -403,7 +403,7 @@ gboolean clawt_notice_store_unmute(ClawtNoticeStore *self,
  *
  * Returns: %TRUE if @from was muted, and @to now is
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean clawt_notice_store_rename_mute(ClawtNoticeStore *self,
                                         const gchar      *from,

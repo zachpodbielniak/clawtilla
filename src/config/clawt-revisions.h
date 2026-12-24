@@ -288,7 +288,7 @@ void clawt_revisions_prune_later(ClawtRevisions *self, guint keep);
  * The history of the agent's persona files, under its new id, on the
  * store's own thread.
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void clawt_revisions_rename_agent_later(ClawtRevisions *self,
                                         const gchar    *from,

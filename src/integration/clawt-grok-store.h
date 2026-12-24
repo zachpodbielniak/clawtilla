@@ -214,7 +214,7 @@ guint clawt_grok_store_prune(ClawtGrokStore *self, gint64 before);
  * The jobs an agent asked for and what it said back to a bot, under its
  * new id, with the rooms they are answered in.
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 void clawt_grok_store_rename_agent(ClawtGrokStore *self,
                                    const gchar    *from,

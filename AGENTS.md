@@ -1105,6 +1105,12 @@ critical fired.
   carries the fix upstream.
 - A container computer runs `sleep infinity` unless given a command. A
   service in one (the broker's containers) must name the image's own.
+- **The bacon module needs a program, not only its `.so`.** The daemon has
+  threads, and a shell forked from one can wait for ever on a lock another
+  thread held, so libbacon runs a command substitution, a subshell or a
+  compound pipeline part in the `bacon` program beside the module, and
+  refuses one built from another bacon. Whatever copies the modules
+  directory copies `bacon` with it (`make install` does).
 - Rootless podman under pasta maps `host.containers.internal` to the
   machine's *external* address, not its loopback: a service published on
   127.0.0.1 is unreachable from a sibling container. Share a unix socket

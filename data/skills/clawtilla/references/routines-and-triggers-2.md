@@ -90,4 +90,4 @@ every_ten->on_tick => clawtilla->message_agent(agent: "scribe", body: "Anything 
 
 ## The other direction
 
-Container, distrobox and VM computers drive podomation's `container`, `distrobox` and `vm_virtmanager` modules as `.so` plugins through `ClawtPodBridge`, searched from `daemon.pod_module_dir` first. No pod or DSL is involved; see [computers.md](computers.md).
+Container, distrobox and VM computers drive podomation's `container`, `distrobox` and `vm_virtmanager` modules as `.so` plugins through `ClawtPodBridge`, searched from `daemon.pod_module_dir` first. No pod or DSL is involved; see [computers.md](computers.md). A directory set there also needs the `bacon` program from beside the shipped modules: without it, a command substitution in a rule's bacon script can hang the daemon.

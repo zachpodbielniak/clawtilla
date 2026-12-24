@@ -258,7 +258,7 @@ gboolean clawt_mailbox_move_item(ClawtMailbox  *self,
  *
  * Returns: %TRUE when the queue names @from nowhere
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean clawt_mailbox_rename_agent(ClawtMailbox  *self,
                                     const gchar   *from,

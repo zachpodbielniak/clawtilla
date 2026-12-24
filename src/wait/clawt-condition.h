@@ -249,7 +249,7 @@ gchar *clawt_condition_to_yaml(ClawtCondition  *self,
  * Returns: (transfer full) (nullable): the new text, or %NULL when no
  *   leaf names @from
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gchar *clawt_condition_text_rename_agent(const gchar *text,
                                          const gchar *from,

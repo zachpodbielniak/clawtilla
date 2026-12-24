@@ -119,7 +119,7 @@ gboolean clawt_read_store_set(ClawtReadStore *self,
  *
  * Returns: how many marks moved
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 guint clawt_read_store_rename_agent(ClawtReadStore *self,
                                     const gchar    *from,

@@ -431,7 +431,7 @@ clawt_inbox_store_list(
  *
  * Returns: %TRUE when they all moved, or %FALSE with none of them moved
  *
- * Since: 0.103.1
+ * Since: 0.104.0
  */
 gboolean
 clawt_inbox_store_rename_agent(
