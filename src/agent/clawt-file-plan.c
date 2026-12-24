@@ -125,8 +125,12 @@ place_find(Place *place, ClawtFilePlan *self, const gchar *path)
         Root *root = g_ptr_array_index(self->roots, i);
         gsize length = strlen(root->path);
 
+        /* `workspace: /srv/kudu/` is the directory without the slash. */
+        while (length > 1 && root->path[length - 1] == '/')
+            length--;
+
         if (length < best || strncmp(path, root->path, length) != 0 ||
-            (path[length] != '/' && path[length] != '\0'))
+            (length > 1 && path[length] != '/' && path[length] != '\0'))
             continue;
 
         best = length;
@@ -1140,6 +1144,19 @@ apply_scaffold(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
     return TRUE;
 }
 
+/* Whether @path is the root, with or without a slash at the end. */
+static gboolean
+is_root_itself(Place *place, const gchar *path)
+{
+    gsize length = strlen(place->root);
+
+    while (length > 1 && place->root[length - 1] == '/')
+        length--;
+
+    return strncmp(place->root, path, length) == 0 &&
+           path[length + strspn(path + length, "/")] == '\0';
+}
+
 /*
  * @path made, with its mode.  A root itself was named by the
  * configuration, and is made the ordinary way; so is a directory outside
@@ -1149,7 +1166,7 @@ apply_scaffold(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
 static gboolean
 plan_ensure_dir(Place *place, const gchar *path, gint mode, GError **error)
 {
-    if (place->parent != NULL || strcmp(place->root, path) == 0)
+    if (place->parent != NULL || is_root_itself(place, path))
         return clawt_ensure_dir(path, mode, error);
 
     if (!g_file_test(place->root, G_FILE_TEST_IS_DIR) &&
@@ -1432,9 +1449,10 @@ apply_mcp(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
         }
     } else if (existing_text != NULL || refused != NULL) {
         /*
-         * Unparseable, or not a file to read at all, and moved aside rather than overwritten: it is
-         * something a person wrote, and a stray comma is not a reason to
-         * delete their work without a copy of it.
+         * Unparseable, or not a file to read at all, and moved aside
+         * rather than overwritten: it is something a person wrote, and a
+         * stray comma is not a reason to delete their work without a copy
+         * of it.
          */
         g_autofree gchar *aside = g_strconcat(op->path, ".bad", NULL);
 
@@ -1586,7 +1604,12 @@ apply_op_at(Op *op, Place *place, Place *source,
     case OP_WRITE:
         return apply_write(op, place, outcome, error);
     case OP_REMOVE:
-        if (!clawt_beneath_exists(place->root, op->path, FALSE))
+        /*
+         * By its own name, so that a link which leads nowhere goes as well,
+         * or through the operator's link to the directory it is in.
+         */
+        if (!clawt_beneath_exists(place->root, op->path, FALSE) &&
+            !clawt_beneath_exists(place->root, op->path, place->follow))
             return TRUE;
         note_write(outcome, op->path);
         return clawt_beneath_remove(place->root, op->path, place->follow,

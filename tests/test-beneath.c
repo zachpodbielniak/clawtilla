@@ -565,6 +565,81 @@ test_an_operators_links(Fixture *f, gconstpointer data)
 	g_assert_cmpint(g_unlink(f->root), ==, 0);
 }
 
+/*
+ * A workspace written with a slash at the end is the same directory: its
+ * own links are refused for a confined agent, a linked directory in it
+ * included, and the operator's are kept for one that is not.
+ */
+static void
+test_a_slash_at_the_end(Fixture *f, gconstpointer data)
+{
+	static const gchar slash[] = "    workspace: \"%s/\"\n%s";
+	g_autofree gchar *settings = g_build_filename(f->outside,
+	                                              "settings.json", NULL);
+	g_autofree gchar *through = NULL;
+	g_autofree gchar *tools = NULL;
+	guint i;
+
+	(void)data;
+
+	/* not the state directory, which has no slash and would cover it */
+	g_free(f->root);
+	f->root = g_build_filename(f->dir, "ws", NULL);
+	g_assert_cmpint(g_mkdir(f->root, 0700), ==, 0);
+	through = at(f, ".claude/settings.json");
+	tools = at(f, "TOOLS.org");
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *yaml = g_strdup_printf(slash, f->root,
+		                                         i == 0 ? CONFINED : "");
+		g_autoptr(ClawtConfig) config = load(f, yaml);
+		ClawtAgentConfig *agent = clawt_config_get_agent(config, "scribe");
+		g_autoptr(ClawtFilePlan) plan = clawt_file_plan_new("scribe");
+		g_autoptr(GError) error = NULL;
+
+		plant_link(f, f->outside, ".claude");
+		clawt_workspace_plan_roots(agent, plan);
+		clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_RETURN,
+		                            NULL);
+		clawt_file_plan_write(plan, through, "{}", 0600, FALSE, 0);
+		clawt_file_plan_run(g_steal_pointer(&plan), NULL, &error);
+		if (i == 0)
+			g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		else
+			g_assert_no_error(error);
+		g_assert_cmpint(g_file_test(settings, G_FILE_TEST_EXISTS), ==,
+		                i == 1);
+		plant_link(f, f->secret, "TOOLS.org");
+		g_assert_cmpuint(render(config) == 0, ==, i == 1);
+		g_unlink(tools);
+	}
+}
+
+/* What the operator linked is taken away through his link, as it was. */
+static void
+test_a_removal_through_a_link(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *old = g_build_filename(f->outside, "old.json", NULL);
+	g_autofree gchar *through = at(f, ".claude/old.json");
+	guint i;
+
+	(void)data;
+
+	g_assert_true(g_file_set_contents(old, "{}", -1, NULL));
+	plant_link(f, f->outside, ".claude");
+
+	for (i = 0; i < 2; i++) {
+		g_autoptr(ClawtFilePlan) plan = clawt_file_plan_new("scribe");
+
+		clawt_file_plan_add_root(plan, f->root, i == 1);
+		clawt_file_plan_begin_group(plan, CLAWT_FILE_PLAN_REPORT_RETURN,
+		                            NULL);
+		clawt_file_plan_remove(plan, through);
+		clawt_file_plan_run(g_steal_pointer(&plan), NULL, NULL);
+		g_assert_cmpint(g_file_test(old, G_FILE_TEST_EXISTS), ==, i == 0);
+	}
+}
+
 /* A persona file the operator keeps beside the workspace is counted. */
 static void
 test_a_shared_persona_file(Fixture *f, gconstpointer data)
@@ -888,6 +963,9 @@ main(gint argc, gchar **argv)
 	ADD("/beneath/render/mcp-config-is-made-again",
 	    test_mcp_config_is_made_again);
 	ADD("/beneath/render/an-operators-links", test_an_operators_links);
+	ADD("/beneath/render/a-slash-at-the-end", test_a_slash_at_the_end);
+	ADD("/beneath/render/a-removal-through-a-link",
+	    test_a_removal_through_a_link);
 	ADD("/beneath/a-shared-persona-file", test_a_shared_persona_file);
 	ADD("/beneath/who-is-confined", test_who_is_confined);
 	ADD("/beneath/read-named", test_read_named);
