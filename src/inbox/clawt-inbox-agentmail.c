@@ -951,6 +951,18 @@ poll_page(
 	                            g_task_get_cancellable(task), on_poll_page, task);
 }
 
+/*
+ * A kept cursor's time, never past now.  Before 0.102.0 one could be the
+ * date a sender wrote, and a stored one still a year ahead went on hiding
+ * every message until then.
+ */
+static gint64
+cursor_time(
+	const gchar *text
+){
+	return MIN(clawt_inbox_time_from_iso8601(text), g_get_real_time());
+}
+
 static void
 agentmail_poll_async(
 	ClawtInboxBackend   *backend,
@@ -977,8 +989,8 @@ agentmail_poll_async(
 		                                 "\t", 3);
 
 		if (g_strv_length(parts) == 3 && *parts[2] != '\0') {
-			call->newest = clawt_inbox_time_from_iso8601(parts[0]);
-			call->since = clawt_inbox_time_from_iso8601(parts[1]);
+			call->newest = cursor_time(parts[0]);
+			call->since = cursor_time(parts[1]);
 			call->resume = g_strdup(parts[2]);
 			call->first = call->since <= 0;
 			poll_page(task, call->first ? NULL : call->resume);
@@ -987,7 +999,7 @@ agentmail_poll_async(
 		cursor = NULL;
 	}
 
-	call->since = clawt_inbox_time_from_iso8601(cursor);
+	call->since = cursor_time(cursor);
 	call->first = cursor == NULL || call->since <= 0;
 
 	poll_page(task, NULL);

@@ -1116,6 +1116,17 @@ test_a_message_date_does_not_hide_mail(
 	g_assert_false(arrived(&wait, "old"));
 	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
 
+	/* a cursor an older release left a year ahead starts again from now */
+	g_free(cursor);
+	cursor = iso_now(365 * 24 * 3600);
+	poll_on(backend, &cursor, &wait);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+	g_usleep(2000);
+	fake_add("upgraded", "jane@x.test", "hello", "after the upgrade");
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "upgraded"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
 	/* written an hour ago, and only now here: it stands below the rest */
 	json_array_unref(fake.messages);
 	fake.messages = json_array_new();
