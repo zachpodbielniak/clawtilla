@@ -1093,7 +1093,7 @@ config restored from a backup leaves everything it did not mention.
 None of that was visible anywhere.
 
 ~agent.forget~ (~id~) is what answers a discovery.  It renames both
-directories to ~<path>.discarded~ (~<path>.2.discarded~ when that is taken)
+directories, its store and its login to ~<path>.discarded~ (~<path>.2.discarded~ for all of them when any of those is taken)
 and answers with ~moved~; an id that is not one directory's name is
 refused, as are one with nothing on disk (=NOT_FOUND=) and a directory
 that could not be moved, with the reason.  And
@@ -1103,7 +1103,7 @@ never created this" is a thing people say about directories they later
 want back.  It refuses an id the configuration still has, naming
 ~agent.remove~ instead.
 
-~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued, and it is answered once the save of the new id has landed -- refused, everything is moved back and the refusal is the answer.  It is refused with =AGENT_STATE= while the agent runs, while a start of it is on its way or a stop is still taking its machine down, while its mailbox holds work, while a peer is answering in a conversation with it (since 0.104.0), for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use -- an agent's, or a room's (since 0.104.0) -- or a destination already on disk; with =INVALID_ARGUMENT= for an id no agent may have, the reserved sender names included (since 0.104.0).  See [[file:agents.org::#rename][Renaming an agent]].
+~agent.rename~ (~from~, ~to~, since 0.92.0) gives a stopped agent a new id and keeps what it has, and answers with ~from~, ~to~, ~workspace~ and the counts ~references~ (other configuration values that named it), ~rooms~, ~tasks~ and ~waits~ (since 0.96.0), and for an agent whose own container was kept (since 0.92.1) ~image~ (the commit its next container is made from) and ~set_aside~ (the old container's name now).  It is deferred: the files move on the store writer, after any transcript line already queued, and it is answered once the save of the new id has landed -- refused, everything is moved back and the refusal is the answer.  So is a full disk that still holds up the last lines of one of its transcripts (since 0.105.0).  It is refused with =AGENT_STATE= while the agent runs, while a start of it is on its way or a stop is still taking its machine down, while its mailbox holds work, while a peer is answering in a conversation with it (since 0.104.0), for a helper, scratch or rehearsal agent, for an agent with a distrobox or VM of its own, and when podman cannot say whether its container exists; with =ALREADY_EXISTS= for an id in use -- an agent's, or a room's (since 0.104.0) -- or a destination already on disk; with =INVALID_ARGUMENT= for an id no agent may have, the reserved sender names included (since 0.104.0).  See [[file:agents.org::#rename][Renaming an agent]].
 
 ~agent.import~ (~id~, ~from~, ~mode~, ~keep_git~) adopts an existing
 workspace and answers with ~id~, ~workspace~, ~files~, ~mode~ and
@@ -2548,7 +2548,7 @@ Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answe
 daemon works out: ~expression~ (what the schedule *means* as cron),
 ~next_run~ (ISO 8601) and ~last_run~ / ~last_state~ / ~last_detail~.  A
 conditional routine checked by its ~every~ has no ~expression~ (since
-0.104.1), and its ~next_run~ is its last check plus that interval.  One
+0.105.0), and its ~next_run~ is its last check plus that interval.  One
 whose ~when~ or ~every~ cannot be read is never checked: it has a
 ~problem~ and no ~next_run~.  A
 client that had to turn "weekdays at 09:00" into an expression itself
@@ -2648,7 +2648,7 @@ Reply:
 | ~time_zone~   | the daemon's zone name |
 | ~count~       | every occurrence in the window, folded or not |
 | ~routines~    | an index of every routine and scheduled libreclaw cron that passed the filters, with or without occurrences: ~source~, ~id~, ~agent~, ~title~, ~enabled~, ~schedule~ (the preset, =custom= for a cron), ~expression~, ~jitter_seconds~, ~every_seconds~ (the shortest gap between runs -- 3600 for hourly; absent for a manual routine), ~problem~ when the schedule cannot be read |
-| ~unscheduled~ | libreclaw crons that cannot go on a calendar: an =interval_seconds= job (counted from when the agent's process started) with ~interval_seconds~, or a schedule clawtilla cannot parse with ~problem~.  Since 0.104.1 also a routine checked by its ~every~, with ~source~ =routine= and ~interval_seconds~ and no ~schedule~.  Same fields as ~routines~ |
+| ~unscheduled~ | libreclaw crons that cannot go on a calendar: an =interval_seconds= job (counted from when the agent's process started) with ~interval_seconds~, or a schedule clawtilla cannot parse with ~problem~.  Since 0.105.0 also a routine checked by its ~every~, with ~source~ =routine= and ~interval_seconds~ and no ~schedule~.  Same fields as ~routines~ |
 | ~occurrences~ | the occurrences, soonest first; with ~collapse~, only those not in a group |
 | ~groups~      | with ~collapse~ only: one per routine per local day with three or more runs |
 

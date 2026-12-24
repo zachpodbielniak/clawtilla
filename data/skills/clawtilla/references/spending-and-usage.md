@@ -28,7 +28,7 @@ clawtilla cost --task ID            # priced turns stored for that task, plus a 
 clawtilla why FILE --cost           # priced total; an unpriced turn is left out and the line says it has no price. A free turn stays $0.00
 ```
 
-- `--chart`, `--by agent,tag` and `--task` open the session database read-only and do not create tables. A file with no `token_usage` table is no history. `clawtilla-ledger.db` uses WAL, so that read does not make a tag write fail with `database is locked`.
+- `--chart`, `--by agent,tag` and `--task` open the session database read-only and do not create tables. A file with no `token_usage` table is no history. The ledger (`<state_dir>/stores/<id>/ledger/sessions.db`) uses WAL, so that read does not make a tag write fail with `database is locked`.
 - Origins (`clawt_usage_origin_classify()`): `routine:<id>` and `trigger:<id>` (including work they delegated on), `operator`, `agent:<id>`, `task:<id>`, `channel:<name>` (the agent's own Matrix/email channel), `other:<sender>` (e.g. a Grok bot), `untagged`. Run-to-task mapping survives restarts in `<state_dir>/task-sources.tsv`.
 - CSV: RFC 4180, CRLF, exact six-place dollars, no total line, formula-looking cells prefixed with `'`.
 - Sub-cent non-zero costs keep four decimals.
@@ -59,7 +59,7 @@ Task budget facts:
 
 Daily cap facts:
 - Admission limits, not billing ceilings: no reservation for in-flight work, a running turn can overshoot, internal model/tool iterations are not interrupted. Checked when work is queued and again before leasing each pending delivery; queued work waits and drains after midnight or a raised cap. Transcript-only notes still work.
-- Uses persisted usage since local midnight (DST-aware), including `sessions.reset-*` archives, so resetting a conversation does not restore today's allowance. Restart does not reset it. Unreadable existing databases refuse admission; missing ones count as zero. A removed agent, reaped helper or forgotten (`.discarded`) one stays in the fleet total, its project's month and its task (`<state_dir>/spent/<id>.<time>/`, figures only): removing one does not free any budget. `clawtilla cost` shows them as one `(removed)` line; `usage.summary` as `removed`.
+- Uses persisted usage since local midnight (DST-aware), including `sessions.reset-*` archives, so resetting a conversation does not restore today's allowance. Restart does not reset it. Unreadable existing databases refuse admission; missing ones count as zero. A removed agent, reaped helper or forgotten (`.discarded`) one stays in the fleet total, its project's month and its task (`<state_dir>/spent/<id>.<time>/`, figures only): removing one does not free any budget. `clawtilla cost` shows them as one `(removed)` line, `clawtilla_fleet_cost` as "(agents since removed)", the graphical Fleet pages beside the total ("$0.80 of it by agents since removed"); `usage.summary` as `removed`.
 - First block per scope per day publishes `spending.limit-reached` (subject `fleet` or `agent:<id>`, `cost_micros`, `limit_micros`): an alerts-drawer notice in every client and a `budget` event for notify integrations. See `clawtilla event list`.
 - Do not add a second daily budget key: `daily_fleet_budget_micros` is the cap (AGENTS.md "Grep the schema for the concept").
 

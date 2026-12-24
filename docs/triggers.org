@@ -123,7 +123,7 @@ names the receiver as the reason there is nothing to show.
 
 ** Who is calling
 
-A provider that is none of these is refused when the trigger is saved (since 0.104.1).  One already in the file loads with a warning and is read as =generic=.
+A provider that is none of these is refused when the trigger is saved (since 0.105.0).  One already in the file loads with a warning and is read as =generic=.
 
 =triggers.provider= is one of =generic=, =forgejo=, =gitea=, =github=,
 =gitlab= or =venture=, and it decides *how a delivery proves it is

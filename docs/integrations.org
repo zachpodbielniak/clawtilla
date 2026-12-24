@@ -1017,7 +1017,7 @@ set; left blank under =per_agent=, it is the instance's own value.
 A range that cannot be parsed does *not* silence anything: the failure
 nobody would ever find is a typo turning a notifier off for good.
 
-A typo is refused where it is typed (since 0.104.1, VENTURE #1023): a word =events= does not have, a =priority=, =backend= or any other choice that is none of the integration's own, and a =quiet_hours= that is no range are refused by every client, naming what is allowed (=clawt_integration_check_value()=).  ~agent.set~ on a key of an agent's own ~integrations~ block is judged the same way.  A file that already holds one still loads, with a warning: an unknown word in =events= means that notifier is told nothing.
+A typo is refused where it is typed (since 0.105.0, VENTURE #1023): a word =events= does not have, a =priority=, =backend= or any other choice that is none of the integration's own, and a =quiet_hours= that is no range are refused by every client, naming what is allowed (=clawt_integration_check_value()=).  ~agent.set~ on a key of an agent's own ~integrations~ block is judged the same way.  A file that already holds one still loads, with a warning: an unknown word in =events= means that notifier is told nothing.
 
 *** A muted agent is not notified about
 

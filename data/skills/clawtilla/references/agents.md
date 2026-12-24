@@ -75,7 +75,7 @@ libreclaw drives CLIs only. `lc_provider_type_normalize()` accepts eight; anythi
 | `codex-cli` | `codex`, `codex_cli` | `codex exec`; never given an MCP server's `env` |
 | `acp` | `acp-agent`, `acp_agent` | any Agent Client Protocol program from `model.command` (or `$AI_ACP_COMMAND`); model is always `default`; cannot steer |
 
-A provider that is none of these is refused by `agent set` (0.104.1+), naming the list; one already in the file loads with a warning and every turn is refused.
+A provider that is none of these is refused by `agent set` (0.105.0+), naming the list; one already in the file loads with a warning and every turn is refused.
 
 Trap: `claude`/`grok` in `model.provider` mean the CLI, not the HTTP API (HTTP providers only drive the agent *designer*). `clawtilla model` lists providers and models (refreshing from the CLIs) and marks which can run an agent. `model.effort`: low/medium/high/xhigh/max. `model.routing_profile` is reserved and read by nothing.
 
@@ -151,7 +151,7 @@ clawtilla agent new --ai "reads my notes" [--commit] [--designer P --designer-mo
 clawtilla agent import scribe --from DIR | --link DIR | --git URL [--keep-git]
 clawtilla agent discover                 # dirs on disk not in config
 clawtilla agent import ghost             # adopt one `agent discover` lists; it is left stopped
-clawtilla agent forget ghost             # renames to <path>.discarded (.2.discarded if taken); deletes nothing; NOT_FOUND if nothing is on disk
+clawtilla agent forget ghost             # renames files, store and login to <path>.discarded (.2.discarded for all if any is taken); deletes nothing; NOT_FOUND if nothing is on disk
 clawtilla agent rm researcher [--with-computer] [--purge]
 clawtilla agent git-init [agent]
 ```
@@ -193,6 +193,7 @@ clawtilla status               # fleet summary, who is working
 - Out of session allowance: agent is paused until the stated reset, its mailbox is not drained, and the whole fleet on that account stops together. Do not restart things; see [operating.md](operating.md).
 - Removing an agent with its machine or files (or reaping a helper) first writes what goes to `<state_dir>/teardowns/<id>.yaml`. A daemon that stopped part way, or a machine that would not go or could not be asked (podomation module missing), is finished at the next daemon start; until done the id is refused ("still being removed"). Nothing is removed if an agent has that id again, another agent uses that machine name or workspace, or an entry under `computers:` has that machine name: the log names the record. Delete a record to keep its machine. Never write one by hand.
 - A daemon that stopped in the middle of `agent rename` finishes it at the next start when the config already has the new id, and puts everything back when it still has the old one (`<state_dir>/renames/<old-id>.yaml`); then the same rename can be asked again. If the log says the config has both or neither of the ids, nothing was moved: put the files right, then delete that record.
+- "there is no room to write the last lines of ..." from `agent rename`: the disk is full and a transcript waits for space. Nothing moved; free some and ask again.
 - Embedded: no env/credentials of its own, no bwrap (refused/disabled), no interrupt.
 
 ## Confinement of the agent's own process

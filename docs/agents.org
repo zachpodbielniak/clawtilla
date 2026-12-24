@@ -456,7 +456,7 @@ warns with the valid list; the agent's every turn is refused with that
 reason until ~model.provider~ is fixed, and a fallback naming it is
 skipped.
 
-Since 0.104.1 clawtilla refuses it too: ~agent.set model.provider~ and a new
+Since 0.105.0 clawtilla refuses it too: ~agent.set model.provider~ and a new
 ephemeral agent take only a provider ~lc_provider_type_normalize()~ knows,
 and the refusal lists them.  A file that already names another still
 loads, with a warning.
@@ -2354,7 +2354,7 @@ An agent's id is in a lot of places: its workspace directory, its state director
 - its pending waits (since 0.96.0, VENTURE #785), with the room each one's notice goes to renamed the same way.  Before, they stayed under the old id and were dropped at their next look as an agent that no longer existed, telling nobody.  Since 0.104.0 a peer's wait on something this agent does is renamed as well;
 - since 0.104.0, what is waiting in every other agent's mailbox from it or about its rooms, so the answer reaches it (VENTURE #1020); its incidents, its notice mute, what the operator has read in its rooms, its inboxes' cursors, its Grok jobs and unread bot replies, its skill proposals, its media jobs, the kept versions of its persona files, its browser profile, a confined agent's own CLI login, its memory review, saved steps and office character, its helpers, and what is held or allowed for it on a federation link.
 
-The files move on the daemon's store writer, after anything still queued for those transcripts and after every render of the agent's files already queued; no new render is queued for it until the rename is done, so nothing writes into the old workspace after it has moved.  The request is answered when they have: the daemon never waits on the disk.  A step that fails undoes the ones before it, and nothing is moved over anything already there.
+The files move on the daemon's store writer, after anything still queued for those transcripts and after every render of the agent's files already queued; no new render is queued for it until the rename is done, so nothing writes into the old workspace after it has moved.  The request is answered when they have: the daemon never waits on the disk.  A conversation whose last lines the disk had no room for is written up first; while there is still no room the rename is refused, and nothing has moved (0.105.0).  A step that fails undoes the ones before it, and nothing is moved over anything already there.
 
 *The save is one of those steps* (since 0.102.0, VENTURE #998).  A save is answered before it is written, and is refused if ~clawtilla.yaml~ was edited by hand meanwhile.  The rename waits for it: refused, the files, the transcripts and the container go back and the answer is the refusal; landed, the rooms, tasks, waits, sessions and hold follow, and only then are the old transcripts deleted, with any line that arrived during the move carried across.  Until it is over neither id can be started, created, imported or removed, and nothing is handed to any agent for a room that carries the old id: it waits in the mailbox and is handed over in the renamed room (since 0.104.0).
 
@@ -2595,7 +2595,8 @@ clawtilla agent forget ghost-writer
 renames it to ~<path>.discarded~ -- or ~<path>.2.discarded~ and so on, when
 an earlier agent of that name was put aside too -- and stops listing it. An
 id with nothing on disk is refused, and so is a directory that could not be
-moved, saying why. Nothing is
+moved, saying why. Its store under ~stores/~ and its login are put aside
+with it, under the same suffix. Nothing is
 deleted: this is somebody's agent -- its transcripts, its memories --
 and "I never created this" is a thing people say about directories they
 later want back. What it spent stays in the fleet's totals for as long as
