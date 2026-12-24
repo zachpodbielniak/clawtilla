@@ -2279,6 +2279,7 @@ clawt_client_request_full(ClawtClient  *self,
                           gint          timeout_seconds,
                           GError      **error)
 {
+    g_autoptr(ClawtClient) held = NULL;
     g_autofree gchar *id = NULL;
     g_autoptr(GSource) wake = NULL;
     Pending *pending;
@@ -2286,6 +2287,14 @@ clawt_client_request_full(ClawtClient  *self,
 
     g_return_val_if_fail(CLAWT_IS_CLIENT(self), NULL);
     g_return_val_if_fail(kind != NULL, NULL);
+
+    /*
+     * Held for the wait.  The iteration below dispatches whatever else
+     * the caller's loop has, and in a graphical client that includes
+     * switching to another connection, which drops this one: the loop
+     * then read the stream and the pending table of a freed client.
+     */
+    held = g_object_ref(self);
 
     if (timeout_seconds <= 0)
         timeout_seconds = default_timeout_seconds;
@@ -2584,6 +2593,7 @@ clawt_client_subscribe(ClawtClient  *self,
                        gboolean     *out_resumed,
                        GError      **error)
 {
+    g_autoptr(ClawtClient) held = NULL;
     g_autoptr(JsonNode) payload = NULL;
     g_autoptr(JsonNode) reply = NULL;
     JsonObject *object;
@@ -2591,6 +2601,8 @@ clawt_client_subscribe(ClawtClient  *self,
 
     g_return_val_if_fail(CLAWT_IS_CLIENT(self), FALSE);
 
+    /* the request iterates the context; the reply is adopted after it */
+    held = g_object_ref(self);
     payload = build_subscribe_payload(self, cursor);
 
     /*
