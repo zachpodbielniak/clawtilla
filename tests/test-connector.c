@@ -1023,6 +1023,33 @@ test_a_page_parses_into_catalog_entries(void)
 }
 
 /*
+ * The registry may wrap each server, with its own word on it beside it.
+ * Read as the server itself, every entry had no name, each was skipped,
+ * and an empty catalogue was saved as a success.
+ */
+static void
+test_a_wrapped_page_parses_the_same(void)
+{
+    g_autoptr(JsonParser) parser =
+        load_fixture_json("mcp-registry-page-wrapped.json");
+    g_autoptr(GPtrArray) entries =
+        g_ptr_array_new_with_free_func((GDestroyNotify)
+                                       clawt_connector_info_free);
+    g_autofree gchar *next_cursor = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_connector_registry_parse_page(
+        json_parser_get_root(parser), entries, &next_cursor, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(entries->len, ==, 2);
+    g_assert_nonnull(clawt_connector_catalog_find(
+        entries, "registry:io.github.acme/widget-tools"));
+    g_assert_nonnull(clawt_connector_catalog_find(
+        entries, "registry:io.github.acme/widget-remote"));
+    g_assert_cmpstr(next_cursor, ==, "io.github.acme/widget-remote:1.0.0");
+}
+
+/*
  * One entry with no name and one naming neither a package nor a remote,
  * either side of a usable one -- proving a bad listing costs only
  * itself, the same rule an overlay file's own broken entry follows.
@@ -1787,6 +1814,8 @@ main(int argc, char *argv[])
     g_test_add_func("/connector/is-a-tools-integration",
                     test_connector_is_a_tools_integration);
 
+    g_test_add_func("/connector/registry-page-wrapped",
+                    test_a_wrapped_page_parses_the_same);
     g_test_add_func("/connector/registry-page-parses",
                     test_a_page_parses_into_catalog_entries);
     g_test_add_func("/connector/registry-malformed-entry-warned",

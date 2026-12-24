@@ -671,6 +671,8 @@ than ~connectors.registry_refresh_hours~ would.
 clawtilla connector registry-refresh
 #+end_src
 
+The registry's entries are read whether each is the server itself or that server under ~server~ with the registry's ~_meta~ beside it.  An import that is told of servers, can read none of them and has nothing from before fails and says so, rather than saving an empty catalogue.
+
 *** Why this is safe to leave off, and safe to test
 
 ~make test~ opens no network socket, which means nothing here is allowed

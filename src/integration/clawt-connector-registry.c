@@ -6,16 +6,18 @@
  *
  * This file is part of clawtilla.
  *
- * Verified against https://registry.modelcontextprotocol.io/v0.1/servers
- * on 2026-08-29: `GET /v0.1/servers` takes `cursor`, `limit`,
+ * Written against https://registry.modelcontextprotocol.io/v0.1/servers:
+ * `GET /v0.1/servers` takes `cursor`, `limit`,
  * `updated_since` (RFC 3339) and `search`; a response is
- * `{"servers": [...], "metadata": {"nextCursor": ..., "count": ...}}`;
+ * `{"servers": [...], "metadata": {"nextCursor": ..., "count": ...}}`,
+ * each element either the server itself or that server wrapped as
+ * `{"server": {...}, "_meta": {...}}`, and both are read;
  * a server names either a `packages` array (`registryType`,
  * `identifier`, `runtimeHint`, `packageArguments`, `environmentVariables`
  * with `name`/`isRequired`/`isSecret`) or a `remotes` array (`type`,
  * `url`).  This is a *preview* API and the one place in this file that
  * is somebody else's decision rather than clawtilla's: the field names
- * above are what was true on the date at the top of this comment, not a
+ * above are what was true when this was written, not a
  * promise about what will be true afterwards -- which is exactly why the
  * catalogue's own overlay mechanism exists, and why this importer only
  * ever *adds* to it rather than replacing anything a person or the
@@ -403,6 +405,7 @@ clawt_connector_registry_parse_page(JsonNode   *root,
     for (i = 0; i < length; i++) {
         JsonNode *element = json_array_get_element(servers, i);
         g_autoptr(GError) entry_error = NULL;
+        JsonObject *server;
         ClawtConnectorInfo *entry;
 
         if (element == NULL || !JSON_NODE_HOLDS_OBJECT(element)) {
@@ -410,8 +413,14 @@ clawt_connector_registry_parse_page(JsonNode   *root,
             continue;
         }
 
-        entry = entry_from_server_object(json_node_get_object(element),
-                                         &entry_error);
+        server = json_node_get_object(element);
+
+        /* Wrapped, with the registry's own word on it beside it. */
+        if (json_object_has_member(server, "server") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(server, "server")))
+            server = json_object_get_object_member(server, "server");
+
+        entry = entry_from_server_object(server, &entry_error);
 
         if (entry == NULL) {
             g_warning("mcp registry: entry %u skipped: %s", i,
@@ -748,6 +757,7 @@ typedef struct {
     GCancellable *cancellable;
     SoupSession  *session;
     GHashTable   *merged;         /* id -> ClawtConnectorInfo* (owned) */
+    guint         listed;         /* servers the registry named, all pages */
     GTask        *task;
 } RegistryRefresh;
 
@@ -859,6 +869,10 @@ on_registry_page(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
+    self->listed += json_array_get_length(
+        obj_array(json_node_get_object(json_parser_get_root(parser)),
+                  "servers"));
+
     for (i = 0; i < page_entries->len; i++)
         merged_put(self->merged, g_ptr_array_index(page_entries, i));
 
@@ -867,6 +881,19 @@ on_registry_page(GObject *source, GAsyncResult *result, gpointer user_data)
 
     if (self->cursor != NULL) {
         registry_fetch_page(self);
+        return;
+    }
+
+    /*
+     * Servers were listed and not one could be read: the registry has
+     * changed its shape, and an empty catalogue saved as a success would
+     * say it has nothing to offer.
+     */
+    if (self->listed > 0 && g_hash_table_size(self->merged) == 0) {
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                    "the registry listed %u servers and none of them could "
+                    "be read", self->listed);
+        registry_refresh_done(self, g_steal_pointer(&error));
         return;
     }
 
