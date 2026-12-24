@@ -1007,6 +1007,188 @@ test_the_office_follows_the_switch(void)
 }
 #endif
 
+/* ── What a late or refused reply may touch ───────────────────────── */
+
+/* The same daemon under a new connection, as the switcher makes one. */
+static void
+switch_daemon(void)
+{
+    g_autoptr(ClawtConnection) connection =
+        clawt_connection_copy(app->connection);
+
+    clawt_lrg_app_switch_connection(app, connection);
+    settle();
+}
+
+/* A picture belongs to one daemon's agent, not to whoever has its id. */
+static void
+test_a_picture_is_asked_of_each_daemon(void)
+{
+    LrgWidget *avatar;
+
+    set_up();
+    answers("agent.avatar", "{}");
+    avatar = clawt_lrg_avatar(app, "Pia", "pia", TRUE, NULL, 32.0f, FALSE);
+    g_object_ref_sink(avatar);
+    g_object_unref(avatar);
+    settle();
+    g_assert_cmpuint(times_asked("agent.avatar"), ==, 1);
+
+    /* one that did not come is not asked for on every redraw */
+    avatar = clawt_lrg_avatar(app, "Pia", "pia", TRUE, NULL, 32.0f, FALSE);
+    g_object_unref(avatar);
+    settle();
+    g_assert_cmpuint(times_asked("agent.avatar"), ==, 1);
+
+    switch_daemon();
+    avatar = clawt_lrg_avatar(app, "Pia", "pia", TRUE, NULL, 32.0f, FALSE);
+    g_object_unref(avatar);
+    settle();
+    g_assert_cmpuint(times_asked("agent.avatar"), ==, 2);
+}
+
+/* A message waiting for its file is not sent to the next daemon. */
+static void
+test_a_send_does_not_follow_the_switch(void)
+{
+    set_up();
+    clawt_lrg_chat_debug_attach(app, "a.txt", "contents");
+    hold("attachment.put");
+    say("read this");
+    until_held("attachment.put");
+    switch_daemon();
+    release("attachment.put", "!gone");
+    g_assert_cmpuint(times_asked("msg.send"), ==, 0);
+    g_assert_true(said("Not sent to ann"));
+
+    /* and does not hold up what is said there */
+    clawt_lrg_select_agent(app, "bob");
+    settle();
+    say("hello Bob");
+    settle();
+    g_assert_cmpuint(times_asked("msg.send"), ==, 1);
+    g_assert_cmpstr(subject_of(last_asked("msg.send")), ==, "bob");
+    clawt_lrg_select_agent(app, "ann");
+    settle();
+    lrg_text_editor_set_text(composer(), "");
+}
+
+/* A remote conversation opens only for somebody still waiting for it. */
+static void
+test_a_late_remote_open_stays_behind(void)
+{
+    set_up();
+    hold("federation.open");
+    clawt_lrg_open_remote(app, "ada@away");
+    until_held("federation.open");
+    clawt_lrg_select_agent(app, "bob");
+    settle();
+    release("federation.open", "{\"room\":\"fed:away:user:ada\"}");
+    g_assert_cmpstr(app->agent_id, ==, "bob");
+    g_assert_cmpstr(app->room_id, !=, "fed:away:user:ada");
+
+    answers("federation.open", "{\"room\":\"fed:away:user:ada\"}");
+    clawt_lrg_open_remote(app, "ada@away");
+    settle();
+    g_assert_cmpstr(app->room_id, ==, "fed:away:user:ada");
+}
+
+static const gchar MACHINES[] =
+    "{\"agents\":["
+    "{\"id\":\"ann\",\"name\":\"Ann\",\"state\":\"running\","
+    " \"computer\":\"host\",\"caps\":\"computer\"},"
+    "{\"id\":\"bob\",\"name\":\"Bob\",\"state\":\"running\","
+    " \"computer\":\"host\",\"caps\":\"computer\"}]}";
+
+/* The one read-only editor of the Computer page's console. */
+static gchar *
+console_text(void)
+{
+    LrgWidget *terminal = find_in(
+        lrg_switcher_get_visible_child(LRG_SWITCHER(app->switcher)),
+        is_editor, NULL);
+
+    g_assert_nonnull(terminal);
+    return clawt_lrg_editor_text(terminal);
+}
+
+/* Each agent's console holds what was run there, whoever is on screen. */
+static void
+test_a_command_prints_in_its_own_console(void)
+{
+    LrgWidget *run;
+    LrgWidget *entry;
+    g_autofree gchar *bobs = NULL;
+    g_autofree gchar *anns = NULL;
+
+    set_up();
+    answers("agent.list", MACHINES);
+    publish(clawt_event_new("agent.changed", "ann"));
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    run = find_in(app->root, is_button, "Run");
+    g_assert_nonnull(run);
+    entry = find_in(LRG_WIDGET(lrg_widget_get_parent(run)), is_input, NULL);
+    g_assert_nonnull(entry);
+    lrg_text_input_set_text(LRG_TEXT_INPUT(entry), "uptime");
+    hold("computer.exec");
+    g_signal_emit_by_name(run, "clicked");
+    until_held("computer.exec");
+    clawt_lrg_select_agent(app, "bob");
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    release("computer.exec", "!it is Ann's error");
+    bobs = console_text();
+    g_assert_cmpstr(bobs, ==, "");
+    clawt_lrg_select_agent(app, "ann");
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    anns = console_text();
+    g_assert_nonnull(strstr(anns, "$ uptime"));
+    g_assert_nonnull(strstr(anns, "it is Ann's error"));
+}
+
+static gboolean
+is_expander(LrgWidget *widget, gconstpointer title)
+{
+    return LRG_IS_EXPANDER(widget) &&
+           g_strcmp0(lrg_expander_get_title(LRG_EXPANDER(widget)), title) == 0;
+}
+
+/* The log somebody opened stays open when a notice arrives. */
+static void
+test_the_earlier_log_stays_open(void)
+{
+    LrgWidget *earlier;
+
+    set_up();
+    answers("notice.list", "{\"notices\":[],\"unread\":0}");
+    answers("event.list",
+            "{\"events\":[{\"kind\":\"agent.started\","
+            "\"subject\":\"ann\",\"time\":1000000,\"ts\":1000000}]}");
+    clawt_lrg_alerts_toggle(app);
+    settle();
+    earlier = find_in(app->root, is_expander, "Earlier, from the daemon's log");
+    g_assert_nonnull(earlier);
+    lrg_expander_set_expanded(LRG_EXPANDER(earlier), TRUE);
+    settle();
+    g_assert_cmpuint(times_asked("event.list"), ==, 1);
+    clawt_lrg_alerts_refresh(app);
+    settle();
+    g_assert_true(find_in(app->root, is_expander,
+                          "Earlier, from the daemon's log") == earlier);
+    g_assert_true(lrg_expander_get_expanded(LRG_EXPANDER(earlier)));
+    g_assert_cmpuint(times_asked("event.list"), ==, 1);
+
+    /* another daemon's log is not this one's */
+    switch_daemon();
+    clawt_lrg_alerts_refresh(app);
+    settle();
+    g_assert_false(lrg_expander_get_expanded(LRG_EXPANDER(earlier)));
+    clawt_lrg_alerts_toggle(app);
+    settle();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1087,6 +1269,17 @@ main(int argc, char *argv[])
     g_test_add_func("/lrgui/replies/the-office-follows-the-switch",
                     test_the_office_follows_the_switch);
 #endif
+
+    g_test_add_func("/lrgui/replies/a-picture-is-asked-of-each-daemon",
+                    test_a_picture_is_asked_of_each_daemon);
+    g_test_add_func("/lrgui/replies/a-send-does-not-follow-the-switch",
+                    test_a_send_does_not_follow_the_switch);
+    g_test_add_func("/lrgui/replies/a-late-remote-open-stays-behind",
+                    test_a_late_remote_open_stays_behind);
+    g_test_add_func("/lrgui/replies/a-command-prints-in-its-own-console",
+                    test_a_command_prints_in_its_own_console);
+    g_test_add_func("/lrgui/replies/the-earlier-log-stays-open",
+                    test_the_earlier_log_stays_open);
 
     result = g_test_run();
 

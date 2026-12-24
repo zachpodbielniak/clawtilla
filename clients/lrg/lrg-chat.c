@@ -279,6 +279,9 @@ notice_connection(ClawtLrgApp *app)
     g_clear_pointer(&chat.session_sid, g_free);
     g_clear_pointer(&chat.session_name, g_free);
     chat.primed = FALSE;
+
+    /* a send still out is the last daemon's; it does not hold this one's */
+    chat.sending = FALSE;
 }
 
 /* ── A row that can be clicked ────────────────────────────────────── */
@@ -4778,6 +4781,15 @@ queue_attachment(ClawtLrgApp *app, const gchar *name, GBytes *bytes)
     refresh_attachment_strip(app);
 }
 
+void
+clawt_lrg_chat_debug_attach(ClawtLrgApp *app, const gchar *name,
+                            const gchar *text)
+{
+    g_autoptr(GBytes) bytes = g_bytes_new(text, strlen(text));
+
+    queue_attachment(app, name, bytes);
+}
+
 static void
 on_files_chosen(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -6225,6 +6237,7 @@ typedef struct {
     gchar     *body;       /* what goes, before the attachment block */
     GPtrArray *files;      /* ClawtLrgSentFile, in queue order */
     guint      waiting;    /* files not yet answered for */
+    guint      fleet;      /* app->fleet when Send was pressed */
 } SendJob;
 
 static void
@@ -6246,6 +6259,10 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     g_autofree gchar *note = NULL;
     gboolean here = g_strcmp0(chat.key, job->draft_key) == 0;
     gboolean waiting = FALSE;
+
+    /* the last daemon's, whose drafts and send in flight are not these */
+    if (job->fleet != app->fleet)
+        return;
 
     chat.sending = FALSE;
 
@@ -6288,9 +6305,27 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 send_now(ClawtLrgApp *app, SendJob *job)
 {
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *full = NULL;
+
+    /*
+     * The window went to another daemon while the files were on their
+     * way: the target is an id, and that daemon may have an agent of the
+     * same one.  The text is that conversation's draft by now.
+     */
+    if (job->fleet != app->fleet) {
+        g_autofree gchar *line = g_strdup_printf(
+            "Not sent to %s: the connection changed while its files were "
+            "going out. The text is kept as a draft there.", job->target);
+
+        clawt_lrg_toast(app, line);
+        send_job_free(job);
+        return;
+    }
+
     /* a complete :shortcode: typed and never picked is its emoji (0.83.0) */
-    g_autofree gchar *expanded = clawt_emoji_expand(job->body);
-    g_autofree gchar *full = clawt_lrg_body_with_attachments(
+    expanded = clawt_emoji_expand(job->body);
+    full = clawt_lrg_body_with_attachments(
         expanded != NULL ? expanded : job->body, job->files);
 
     /*
@@ -6650,6 +6685,7 @@ send_text(ClawtLrgApp *app, const gchar *text)
     job = g_new0(SendJob, 1);
     job->target = g_strdup(target);
     job->draft_key = g_strdup(chat.key);
+    job->fleet = app->fleet;
 
     /*
      * Only what the box holds is cleared by the reply.  A skill's prompt

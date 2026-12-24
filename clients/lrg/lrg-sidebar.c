@@ -1492,14 +1492,38 @@ fed_header(ClawtLrgApp *app, JsonObject *fleet, guint shown, gboolean folded)
     return header;
 }
 
+/* Where the window was when a remote conversation was asked for. */
+typedef struct {
+    guint     seq;
+    guint     generation;
+    ClawtPage page;
+    gboolean  nowhere;      /* nothing was selected: --open, at startup */
+} FedOpen;
+
+static guint fed_open_seq = 0;
+
 static void
 on_fed_opened(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
 {
+    FedOpen *asked = user_data;
     JsonObject *o = clawt_ipc_reply_object(reply);
     const gchar *room = o != NULL ? clawt_ipc_payload_string(o, "room") : NULL;
 
     (void)error;
-    (void)user_data;
+
+    /*
+     * Opening is one step of somebody going somewhere.  If they have
+     * since gone elsewhere -- another conversation, another page, another
+     * remote agent -- the room is still made and in the list, and the
+     * window stays where they put it.  A refusal is toasted either way.
+     * At startup the window picks a first agent by itself, which is
+     * nobody going anywhere.
+     */
+    if (asked->seq != fed_open_seq ||
+        (!asked->nowhere && (asked->generation != app->generation ||
+                             asked->page != app->page)))
+        return;
+
     if (room != NULL)
         clawt_lrg_select_room(app, room);
 }
@@ -1510,11 +1534,16 @@ clawt_lrg_open_remote(ClawtLrgApp *app, const gchar *ref)
 {
     JsonObject *o = json_object_new();
     JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
+    FedOpen *asked = g_new0(FedOpen, 1);
 
+    asked->seq = ++fed_open_seq;
+    asked->generation = app->generation;
+    asked->page = app->page;
+    asked->nowhere = app->agent_id == NULL && app->room_id == NULL;
     json_object_set_string_member(o, "ref", ref);
     json_node_take_object(payload, o);
     clawt_lrg_request(app, "federation.open", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_fed_opened, NULL, NULL);
+                      on_fed_opened, asked, g_free);
 }
 
 /* A remote agent clicked: open the conversation with it, a `fed:` room. */

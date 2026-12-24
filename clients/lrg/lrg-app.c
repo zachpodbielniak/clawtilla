@@ -745,6 +745,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     clawt_lrg_view_attach(app);
 
     /* everything the window holds describes the old daemon */
+    clawt_lrg_avatars_forget();
     g_clear_pointer(&app->agents, json_node_unref);
     g_clear_pointer(&app->rooms, json_node_unref);
     g_hash_table_remove_all(app->unread);

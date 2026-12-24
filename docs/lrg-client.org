@@ -402,7 +402,7 @@ Four sections, each drawn only when it has rows: *Chats* (conversations with unr
 | Right-click a decision | Open Decisions | -- |
 | Right-click a Grok job | Open Grok, Remove… (confirmed in the daemon's =remove_question=) | ~grok.remove~ |
 | Right-click an alert | Mark read (when unread), Dismiss, Mute notifications | ~notice.read~, ~notice.dismiss~, ~notice.mute~ |
-| *Earlier, from the daemon's log* | reads the 50 most recent events from the daemon's own log (~event.list~, narrowed to the agent when the drawer is) -- the routine stream, which the drawer no longer keeps | ~event.list~ |
+| *Earlier, from the daemon's log* | reads the 50 most recent events from the daemon's own log (~event.list~, narrowed to the agent when the drawer is, and read again when that changes; it stays open while notices arrive, and is folded when the window goes to another daemon) -- the routine stream, which the drawer no longer keeps | ~event.list~ |
 
 Each row's menu is its own =lrg_widget_set_context_menu()= with an action group ("notice") whose verbs carry their target as a string parameter, so the menu acts on the row it was opened on however the drawer has been rebuilt since.
 
@@ -700,7 +700,7 @@ Start machine, Stop machine and Restart machine (~computer.start~, ~computer.sto
 
 *** Shell
 
-A command run inside the computer with ~computer.exec~, its echo, stdout, stderr and a non-zero exit status appended to a read-only =clawt-terminal= editor. Return in the entry or Run sends it. The string form is a command, not a shell line: a line with =|=, =>=, =&&= or =$VAR= is refused in the console with the library's own sentence (=clawt_command_shell_syntax_refusal()=, the check the daemon applies to the same string), naming =bash -c=.
+A command run inside the computer with ~computer.exec~, its echo, stdout, stderr and a non-zero exit status appended to a read-only =clawt-terminal= editor. Return in the entry or Run sends it. The string form is a command, not a shell line: a line with =|=, =>=, =&&= or =$VAR= is refused in the console with the library's own sentence (=clawt_command_shell_syntax_refusal()=, the check the daemon applies to the same string), naming =bash -c=.  The console is one per agent, kept until the window goes to another daemon: a command answered after you picked another agent prints in the console it was run in.
 
 *** Screen
 

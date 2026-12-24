@@ -502,6 +502,13 @@ guint clawt_lrg_chat_debug_reactions(ClawtLrgApp *app, JsonNode *reactions,
  * click would, and answers what the composer then holds (g_free()).
  */
 gchar *clawt_lrg_chat_debug_pick(ClawtLrgApp *app, guint index);
+
+/*
+ * For tests (lrg-chat.c): a file waiting to go with the next message, as
+ * if picked -- the picker is a native dialog no test can answer.
+ */
+void clawt_lrg_chat_debug_attach(ClawtLrgApp *app, const gchar *name,
+                                 const gchar *text);
 const ClawtLrgPage *clawt_lrg_agent_page(void);      /* lrg-inspector.c */
 const ClawtLrgPage *clawt_lrg_mailbox_page(void);    /* lrg-mailbox.c */
 const ClawtLrgPage *clawt_lrg_computer_page(void);   /* lrg-computer.c */
@@ -731,6 +738,9 @@ LrgWidget *clawt_lrg_avatar(ClawtLrgApp *app,
                             gfloat       size,
                             gboolean     live);
 void       clawt_lrg_avatar_invalidate(const gchar *agent_id);
+/* Every picture, when the window goes to another daemon: its agents may
+ * have the same ids. */
+void       clawt_lrg_avatars_forget(void);
 
 /* ── Generated faces (lrg-face.c, 0.53.0) ─────────────────────────── */
 

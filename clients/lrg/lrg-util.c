@@ -29,8 +29,12 @@
 typedef struct {
     GrlTexture *texture;   /* nullable: none, or not loaded yet */
     gboolean    asked;     /* a fetch is in flight or has answered */
+    gint64      retry_at;  /* monotonic: no fetch before it, after a failed one */
     GPtrArray  *images;    /* weak LrgImage pointers waiting for it */
 } AvatarEntry;
+
+/* How long a picture that did not come is left alone. */
+#define AVATAR_RETRY_USEC (2 * G_USEC_PER_SEC)
 
 static GHashTable *avatars = NULL; /* agent id -> AvatarEntry */
 
@@ -127,6 +131,7 @@ decode_texture(const guchar *data, gsize length)
 
 typedef struct {
     gchar *agent_id;
+    guint  fleet;       /* app->fleet when it was asked for */
 } AvatarFetch;
 
 static void
@@ -143,17 +148,32 @@ on_avatar(ClawtLrgApp *app, JsonNode *reply, const GError *error,
           gpointer user_data)
 {
     AvatarFetch *fetch = user_data;
-    AvatarEntry *entry = avatar_entry(fetch->agent_id);
+    AvatarEntry *entry;
     const gchar *base64;
     g_autofree guchar *raw = NULL;
     gsize length = 0;
     guint i;
 
+    (void)error;
+
+    /* the last daemon's answer, about an agent that may share its id */
+    if (fetch->fleet != app->fleet)
+        return;
+
+    entry = avatar_entry(fetch->agent_id);
     base64 = clawt_ipc_payload_string(clawt_ipc_reply_object(reply),
                                       "base64");
 
-    if (base64 == NULL)
+    /*
+     * No picture came.  It is asked for again by the next avatar drawn,
+     * but not at once: the sidebar redraws on every event, and an agent
+     * whose picture cannot be read would cost a request each time.
+     */
+    if (base64 == NULL) {
+        entry->asked = FALSE;
+        entry->retry_at = g_get_monotonic_time() + AVATAR_RETRY_USEC;
         return;
+    }
 
     raw = g_base64_decode(base64, &length);
     g_clear_object(&entry->texture);
@@ -188,10 +208,31 @@ clawt_lrg_avatar_invalidate(const gchar *agent_id)
 
     /* the next avatar drawn asks again; those on screen drop the old one */
     entry->asked = FALSE;
+    entry->retry_at = 0;
     g_clear_object(&entry->texture);
 
     for (i = 0; i < entry->images->len; i++)
         lrg_widget_set_visible(g_ptr_array_index(entry->images, i), FALSE);
+}
+
+void
+clawt_lrg_avatars_forget(void)
+{
+    g_autofree gpointer *ids = NULL;
+    guint n = 0;
+    guint i;
+
+    if (avatars == NULL)
+        return;
+
+    /*
+     * Emptied one by one rather than dropped: the images on screen are
+     * weakly held by the entries, and outlive this.
+     */
+    ids = g_hash_table_get_keys_as_array(avatars, &n);
+
+    for (i = 0; i < n; i++)
+        clawt_lrg_avatar_invalidate(ids[i]);
 }
 
 /* Up to two initials from @name's first two words, upper-cased. */
@@ -353,11 +394,13 @@ clawt_lrg_avatar(ClawtLrgApp *app, const gchar *name, const gchar *agent_id,
         if (entry->texture != NULL) {
             lrg_image_set_texture(image, entry->texture);
             lrg_widget_set_visible(LRG_WIDGET(image), TRUE);
-        } else if (!entry->asked) {
+        } else if (!entry->asked &&
+                   g_get_monotonic_time() >= entry->retry_at) {
             AvatarFetch *fetch = g_new0(AvatarFetch, 1);
 
             entry->asked = TRUE;
             fetch->agent_id = g_strdup(agent_id);
+            fetch->fleet = app->fleet;
             clawt_lrg_request(app, "agent.avatar",
                               clawt_ipc_payload_new("agent", agent_id, NULL),
                               CLAWT_LRG_QUIET, on_avatar, fetch,
