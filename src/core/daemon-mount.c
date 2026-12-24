@@ -90,8 +90,11 @@ clawt_daemon_handle_mount(
                                            error->message);
 
             if (!clawt_agent_config_add_mount(agent_config, mount))
-                return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                           "could not add the mount");
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_FAILED,
+                    "could not add the mount: this agent's computer.mounts "
+                    "is not a list in clawtilla.yaml. Remove what is written "
+                    "there and add the folders again");
         }
 
         if (!clawt_config_save(self->config, &error))
@@ -148,7 +151,9 @@ clawt_daemon_handle_mount(
 
             if (!clawt_config_add_default_mount(self->config, mount))
                 return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
-                                           "could not add the shared folder");
+                                           "could not add the shared folder: "
+                                           "defaults.mounts is not a list in "
+                                           "clawtilla.yaml");
         }
 
         if (!clawt_config_save(self->config, &error))

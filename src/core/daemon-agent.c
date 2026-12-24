@@ -694,6 +694,11 @@ agent_setting_key(const gchar *key, GError **error)
         kind == CLAWT_SCHEMA_AGENT_PATH_FREE)
         return g_strdup(key);
 
+    /* something inside a list: said as that, with what does change it */
+    if (clawt_config_schema_agent_list_at(key) != NULL &&
+        !clawt_agent_config_check_text(key, NULL, error))
+        return NULL;
+
     candidates = clawt_config_schema_agent_path_candidates(key);
 
     if (strchr(key, '.') == NULL && g_strv_length(candidates) == 1)

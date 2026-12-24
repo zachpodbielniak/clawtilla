@@ -5281,6 +5281,39 @@ warn_about_selinux_levels(ClawtConfig *self)
         g_ptr_array_add(self->warnings, g_strdup(warnings[i]));
 }
 
+static gboolean check_agent_provider(const gchar *provider, const gchar *key,
+                                     GError **error);
+
+/*
+ * A provider no agent can run on, in the fleet's default or an agent's
+ * own block.  A warning: the file loads, and that agent's turns fail.
+ */
+static void
+warn_about_providers(ClawtConfig *self)
+{
+    g_autoptr(GError) fleet = NULL;
+    guint i;
+
+    if (!check_agent_provider(clawt_config_get_string(self,
+                                                      "defaults.provider"),
+                              "defaults.provider", &fleet))
+        g_ptr_array_add(self->warnings, g_strdup(fleet->message));
+
+    for (i = 0; i < self->agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(self->agents, i);
+        g_autoptr(GError) why = NULL;
+
+        /* its own only: an inherited one is said once, above */
+        if (clawt_agent_config_has_key(agent, "model.provider") &&
+            !check_agent_provider(
+                clawt_agent_config_get_string(agent, "model.provider"),
+                "model.provider", &why))
+            g_ptr_array_add(self->warnings, g_strdup_printf(
+                "agent '%s': %s", clawt_agent_config_get_id(agent),
+                why->message));
+    }
+}
+
 /*
  * model.refused_drafts: drop on a CLI that cannot drop one.  A warning:
  * the agent works, but somebody who set it expects their Stop hook to
@@ -5411,6 +5444,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
      * reload_integrations() has built the instance list.
      */
     warn_about_socket_mounts(self);
+    warn_about_providers(self);
     warn_about_refused_drafts(self);
     reload_routines(self);
     warn_about_routines(self);
@@ -6138,6 +6172,74 @@ validate_daily_limit(const gchar *value, const gchar *key, GError **error)
 	return FALSE;
 }
 
+/*
+ * A list of mappings has entries, not members: `computer.mounts.mode`
+ * written as a dotted key turned the list into a mapping, and from then
+ * on no shared folder could be added to it (VENTURE #1024).
+ */
+static gboolean
+check_not_in_list(const gchar *key, GError **error)
+{
+	const gchar *list = clawt_config_schema_agent_list_at(key);
+
+	if (list == NULL)
+		return TRUE;
+
+	/* the one list with a spelling as text: provider:model@account */
+	if (g_str_equal(list, "model.fallbacks")) {
+		if (g_str_equal(key, list))
+			return TRUE;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			"'%s' is not a setting: model.fallbacks is a list. Set the "
+			"whole of it, as provider:model@account entries with commas "
+			"between them", key);
+		return FALSE;
+	}
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		"'%s' is not a setting: %s is a list, and its entries are added "
+		"and removed one at a time (`clawtilla agent mount`)", key, list);
+	return FALSE;
+}
+
+/*
+ * A provider an agent can run on.  The catalogue's own names first; then
+ * libreclaw's, which knows the aliases a file may say (`codex`, `grok`)
+ * and has the last word on what it will start.  Any other name was saved
+ * and failed every turn (VENTURE #1023).
+ */
+static gboolean
+check_agent_provider(const gchar *provider, const gchar *key, GError **error)
+{
+	const ClawtProviderInfo *info;
+	g_autoptr(GString) offered = NULL;
+	gsize n = 0;
+	gsize i;
+
+	if (provider == NULL || *provider == '\0')
+		return TRUE;
+
+	info = clawt_model_catalog_find_provider(provider);
+
+	if ((info != NULL && info->agent) ||
+	    lc_provider_type_normalize(provider, key) != NULL)
+		return TRUE;
+
+	offered = g_string_new(NULL);
+	info = clawt_model_catalog_get(&n);
+
+	for (i = 0; i < n; i++)
+		if (info[i].agent)
+			g_string_append_printf(offered, "%s%s",
+				offered->len > 0 ? ", " : "", info[i].id);
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		"'%s' is not a provider an agent can run on (%s): it takes one "
+		"of %s", provider, key, offered->str);
+	return FALSE;
+}
+
 gboolean
 clawt_agent_config_check_text(
 	const gchar  *key,
@@ -6156,10 +6258,16 @@ clawt_agent_config_check_text(
 
 	g_return_val_if_fail(key != NULL, FALSE);
 
+	if (!check_not_in_list(key, error))
+		return FALSE;
+
 	entry = agent_schema_entry(key);
 
 	if (!clawt_config_schema_check_text(entry, key, text, error))
 		return FALSE;
+
+	if (g_str_equal(key, "model.provider"))
+		return check_agent_provider(text, key, error);
 
 	if (entry == NULL || entry->type != CLAWT_SCHEMA_INT ||
 	    text == NULL || *text == '\0')

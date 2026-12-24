@@ -600,6 +600,20 @@ test_limits_and_computer(void)
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
     g_clear_error(&error);
 
+    /* a provider no agent can run on makes no helper (VENTURE #1023) */
+    {
+        GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+        g_autofree gchar *none = spawn(
+            &fixture, "chief",
+            "{\"description\":\"x\",\"provider\":\"openai\"}", &error);
+
+        g_log_set_always_fatal(fatal);
+        g_assert_null(none);
+        g_assert_nonnull(error);
+        g_assert_nonnull(strstr(error->message, "opencode"));
+        g_clear_error(&error);
+    }
+
     first = spawn(&fixture, "chief", "{\"description\":\"one\"}", &error);
     g_assert_no_error(error);
     second = spawn(&fixture, "chief", "{\"description\":\"two\"}", &error);

@@ -25,6 +25,8 @@
  *     record's;
  *   - a config version put back keeps the secrets the history left out;
  *   - a message nobody's mailbox has room for is refused and not recorded;
+ *   - a provider no agent can run on and a setting inside a list are
+ *     refused, and said at load when the file already holds one;
  *   - work for an agent whose mailbox takes nothing fails, saying why.
  *
  * Hermetic: a scratch daemon, no agent process, no network.
@@ -665,6 +667,91 @@ test_a_name_already_there_may_stay(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Values with nobody to read them ─────────────────────────────── */
+
+/* Whether the loaded file complains of @needle. */
+static gboolean
+load_says(Fixture *fixture, const gchar *needle)
+{
+	GPtrArray *said_at_load = clawt_config_get_warnings(
+		clawt_daemon_get_config(fixture->daemon));
+	guint i;
+
+	for (i = 0; i < said_at_load->len; i++)
+		if (strstr(g_ptr_array_index(said_at_load, i), needle) != NULL)
+			return TRUE;
+
+	return FALSE;
+}
+
+/* The daemon prints its load warnings too; load_says() is the test. */
+static void
+drop_message(const gchar *domain, GLogLevelFlags level, const gchar *message,
+             gpointer data)
+{
+	(void)data;
+
+	if ((level & G_LOG_LEVEL_MASK) <= G_LOG_LEVEL_CRITICAL)
+		g_log_default_handler(domain, level, message, NULL);
+}
+
+/*
+ * A provider nothing can run was saved and refused at every turn instead,
+ * and a setting inside a list was saved where nothing reads it
+ * (VENTURE #1023, #1024).
+ */
+static void
+test_a_setting_nothing_can_use_is_refused(void)
+{
+	Fixture fixture = { 0 };
+	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	GLogFunc handler = g_log_set_default_handler(drop_message, NULL);
+
+	fixture_setup(&fixture,
+		"agents:\n"
+		"  - id: chief\n"
+		"    model:\n      provider: opencode\n"
+		"    runtime:\n      cli_path: /bin/true\n"
+		"    computer:\n      type: none\n"
+		"  - id: bob\n"
+		"    model:\n      provider: openai\n"
+		"    computer:\n      type: none\n");
+
+	/* the file loads, and says so */
+	g_assert_nonnull(clawt_config_get_agent(
+		clawt_daemon_get_config(fixture.daemon), "bob"));
+	g_assert_true(load_says(&fixture, "openai"));
+
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	               "\"value\":\"openai\"}", "openai");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	               "\"value\":\"no-such\"}", "opencode");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\",\"key\":\"computer.mounts.mode\","
+	               "\"value\":\"ro\"}", "computer.mounts");
+	assert_refused(&fixture, "agent.set",
+	               "{\"agent\":\"chief\","
+	               "\"key\":\"model.fallbacks.provider\","
+	               "\"value\":\"opencode\"}", "model.fallbacks");
+
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"codex-cli\"}");
+	/* another name of one libreclaw knows */
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"claude\"}");
+	assert_done(&fixture, "agent.set",
+	            "{\"agent\":\"chief\",\"key\":\"model.provider\","
+	            "\"value\":\"\"}");
+
+	fixture_teardown(&fixture);
+	g_log_set_default_handler(handler, NULL);
+	g_log_set_always_fatal(fatal);
+}
+
 /* ── What an integration reports ─────────────────────────────────── */
 
 /*
@@ -1256,6 +1343,9 @@ main(
 	                test_an_unknown_name_is_refused);
 	g_test_add_func("/config-doors/a-name-already-there-may-stay",
 	                test_a_name_already_there_may_stay);
+
+	g_test_add_func("/config-doors/a-setting-nothing-can-use",
+	                test_a_setting_nothing_can_use_is_refused);
 
 	g_test_add_func("/config-doors/an-unwritten-choice-is-not-reported",
 	                test_an_unwritten_choice_is_not_reported);

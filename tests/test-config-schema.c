@@ -499,7 +499,7 @@ write_relation_config(const gchar *dir, gboolean with_agent_values)
         "  tailscale: false\n"
         "defaults:\n"
         "  workspace_root: '%s/agents'\n"
-        "  provider: fleet-provider\n"
+        "  provider: opencode\n"
         "  model: fleet-model\n"
         "  computer: host\n"
         "  restart: always\n"
@@ -535,7 +535,7 @@ write_relation_config(const gchar *dir, gboolean with_agent_values)
             "      max_results: 88\n"
             "      readers: [agent-reader]\n"
             "    model:\n"
-            "      provider: agent-provider\n"
+            "      provider: codex-cli\n"
             "      model: agent-model\n"
             "    computer:\n"
             "      type: container\n"
@@ -597,7 +597,7 @@ test_an_agents_own_value_wins(void)
     g_assert_false(clawt_agent_config_get_boolean(agent, "memories.enabled"));
 
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "model.provider"),
-                    ==, "agent-provider");
+                    ==, "codex-cli");
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "model.model"),
                     ==, "agent-model");
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "computer.type"),
@@ -674,7 +674,7 @@ test_the_fleet_value_comes_next(void)
                     ==, CLAWT_OVERFLOW_DROP_OLDEST);
 
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "model.provider"),
-                    ==, "fleet-provider");
+                    ==, "opencode");
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "computer.type"),
                     ==, "host");
     g_assert_cmpstr(clawt_agent_config_get_string(agent, "runtime.restart"),

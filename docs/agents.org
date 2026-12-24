@@ -456,6 +456,11 @@ warns with the valid list; the agent's every turn is refused with that
 reason until ~model.provider~ is fixed, and a fallback naming it is
 skipped.
 
+Since 0.104.1 clawtilla refuses it too: ~agent.set model.provider~ and a new
+ephemeral agent take only a provider ~lc_provider_type_normalize()~ knows,
+and the refusal lists them.  A file that already names another still
+loads, with a warning.
+
 Two spellings are still accepted rather than refused, and they are the
 ones somebody is most likely to type: ~claude~ is ~claude-code~ and
 ~grok~ is ~grok-build~, treated as spellings of the CLI.  That is the

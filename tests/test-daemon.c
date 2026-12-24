@@ -2332,26 +2332,37 @@ test_the_model_catalog_is_served(void)
     fixture_teardown(&fixture);
 }
 
-/* An agent created with a provider keeps it. */
+/*
+ * An agent created with a provider keeps it, and one no agent can run on
+ * -- ollama is for the designer -- creates nothing: it used to be made,
+ * and to fail every turn (VENTURE #1023).
+ */
 static void
 test_creating_an_agent_records_its_provider(void)
 {
     Fixture fixture = { 0 };
     g_autoptr(JsonNode) created = NULL;
+    g_autoptr(JsonNode) refused = NULL;
     ClawtAgentConfig *config;
 
     fixture_setup(&fixture, NULL);
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
 
-    /*
-     * `ollama` is not a CLI libreclaw can drive, so it warns and runs
-     * Claude Code -- which is the behaviour this test is about keeping,
-     * and which the skills provisioner now also asks about when it
-     * works out which harness's directories to link into.  Swallowed on
-     * the domain libreclaw logs in, because the warning is true and the
-     * assertion below is about the value being recorded, not about how
-     * many things noticed it.
-     */
+    created = request(&fixture, "agent.create",
+                      "{\"id\":\"researcher\",\"provider\":\"opencode\","
+                      "\"model\":\"llama3.3\"}");
+    g_assert_false(clawt_ipc_frame_is_error(created));
+
+    config = clawt_config_get_agent(
+        clawt_daemon_get_config(fixture.daemon), "researcher");
+
+    g_assert_nonnull(config);
+    g_assert_cmpstr(clawt_agent_config_get_string(config, "model.provider"),
+                    ==, "opencode");
+    g_assert_cmpstr(clawt_agent_config_get_string(config, "model.model"),
+                    ==, "llama3.3");
+
+    /* libreclaw's own warning about the name is not what is tested */
     {
         GLogLevelFlags was_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
         guint handler = g_log_set_handler("LibreClaw",
@@ -2360,24 +2371,17 @@ test_creating_an_agent_records_its_provider(void)
                                           G_LOG_FLAG_RECURSION,
                                           swallow_warnings, NULL);
 
-        created = request(&fixture, "agent.create",
-                          "{\"id\":\"researcher\",\"provider\":\"ollama\","
+        refused = request(&fixture, "agent.create",
+                          "{\"id\":\"other\",\"provider\":\"ollama\","
                           "\"model\":\"llama3.3\"}");
 
         g_log_remove_handler("LibreClaw", handler);
         g_log_set_always_fatal(was_fatal);
     }
 
-    g_assert_false(clawt_ipc_frame_is_error(created));
-
-    config = clawt_config_get_agent(
-        clawt_daemon_get_config(fixture.daemon), "researcher");
-
-    g_assert_nonnull(config);
-    g_assert_cmpstr(clawt_agent_config_get_string(config, "model.provider"),
-                    ==, "ollama");
-    g_assert_cmpstr(clawt_agent_config_get_string(config, "model.model"),
-                    ==, "llama3.3");
+    g_assert_true(clawt_ipc_frame_is_error(refused));
+    g_assert_null(clawt_config_get_agent(
+        clawt_daemon_get_config(fixture.daemon), "other"));
 
     fixture_teardown(&fixture);
 }
