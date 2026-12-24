@@ -125,6 +125,9 @@ typedef enum {
     CLAWT_N_REFRESH
 } ClawtRefreshKind;
 
+/* What the Agent page was drawn from; gtk-inspector.c's own. */
+typedef struct _InspectorPage InspectorPage;
+
 struct _ClawtWindow {
     AdwApplicationWindow parent_instance;
 
@@ -534,10 +537,11 @@ struct _ClawtWindow {
      */
     GtkWidget         *account_row;
     GPtrArray         *account_ids;
-    /* model.account as the inspector was drawn, so a save clears it only on a change */
-    gchar             *inspector_account;
-    gchar             *inspector_provider;  /* model.provider, likewise */
-    gchar             *inspector_model;     /* model.model, for putting a backend back */
+    /*
+     * Whose page is drawn, and what each setting on it holds on the
+     * daemon: what Save compares with (gtk-inspector.c).
+     */
+    InspectorPage     *inspector_page;
 
     /*
      * model.fallbacks: the expander holding the editor (weak), its
@@ -560,12 +564,8 @@ struct _ClawtWindow {
     GtkWidget         *restart_row;
     GtkWidget         *autostart_row;
     GtkWidget         *confine_row;   /* runtime.confine, as a switch */
-    gboolean           confine_shown; /* what it held when drawn */
     GtkWidget         *confine_tools_row;   /* computer.confine_tools */
-    gboolean           confine_tools_shown; /* what it held when drawn */
-    gboolean           confine_tools_saved; /* changed by this save */
     GtkWidget         *network_row;   /* runtime.network, as a combo */
-    guint              network_shown; /* the enum index drawn */
     GtkWidget         *chief_row;
     GtkWidget         *manage_fleet_row;
     GtkWidget         *team_row;
@@ -574,7 +574,6 @@ struct _ClawtWindow {
     GtkWidget         *crosstalk_row;  /* crosstalk_summary, likewise */
     GtkWidget         *crosstalk_to_row;  /* crosstalk_summary_to, likewise */
     GStrv              team_ids;
-    gboolean           settings_need_restart;
 
     /*
      * The rows built straight from the schema, and the key each one
@@ -642,8 +641,7 @@ struct _ClawtWindow {
     /*
      * When the machine starts, its podman limits and an ssh machine's
      * wake command.  Each is NULL unless the daemon reported the member
-     * behind it, and each row carries what it was opened with as
-     * "clawt-shown" so a save writes only what was changed.
+     * behind it.
      */
     GtkWidget         *computer_start_row;
     GtkWidget         *container_pids_row;
@@ -1968,11 +1966,13 @@ clawt_gtk_agent_action_for(ClawtWindow *self, const gchar *agent_id,
                            const gchar *kind);
 
 gboolean
-clawt_gtk_apply_setting(ClawtWindow *self, const gchar *key, const gchar *value);
-
-gboolean
 clawt_gtk_apply_setting_for(ClawtWindow *self, const gchar *agent_id,
-                            const gchar *key, const gchar *value);
+                            const gchar *key, const gchar *value,
+                            gboolean *restart_required);
+
+/* For the window's finalize; takes NULL. */
+void
+clawt_gtk_inspector_page_unref(gpointer data);
 
 void
 clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payload);

@@ -8781,9 +8781,7 @@ clawt_window_finalize(GObject *object)
     g_clear_pointer(&self->schema_rows, g_ptr_array_unref);
     g_clear_pointer(&self->account_ids, g_ptr_array_unref);
     g_clear_pointer(&self->use_ids, g_ptr_array_unref);
-    g_clear_pointer(&self->inspector_account, g_free);
-    g_clear_pointer(&self->inspector_provider, g_free);
-    g_clear_pointer(&self->inspector_model, g_free);
+    g_clear_pointer(&self->inspector_page, clawt_gtk_inspector_page_unref);
     clawt_gtk_fallback_editor_clear(self);
 
     /*

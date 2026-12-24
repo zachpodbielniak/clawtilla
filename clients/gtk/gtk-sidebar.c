@@ -2955,7 +2955,8 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
         g_strcmp0(g_variant_get_string(state, NULL), team) == 0)
         return;
 
-    if (!clawt_gtk_apply_setting_for(self, self->menu_agent, "team", team))
+    if (!clawt_gtk_apply_setting_for(self, self->menu_agent, "team", team,
+                                     NULL))
         return;
 
     g_simple_action_set_state(action, g_variant_new_string(team));

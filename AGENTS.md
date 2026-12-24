@@ -2156,6 +2156,13 @@ versions apart.
   `gtk_list_box_remove()`.
 - A **`GtkListBox` in a popover fires `::row-selected` the moment it opens**,
   because a popover takes focus. Context menus are plain `GtkButton`s.
+- **`clawt_window_request()` runs the main loop, so anything can happen
+  inside it** -- another agent chosen, the window or dialog closed, the
+  daemon switched. Ask through `clawt_gtk_request()` (it counts the wait,
+  which is what defers a close), present and close dialogs with
+  `clawt_gtk_present_dialog()` / `clawt_gtk_close_dialog()`, copy the agent
+  before the first request and check the selection after each. Save wrote
+  half of one agent's settings onto another (VENTURE #998).
 - A popover parented to a leaf widget is one of that widget's children: to a
   `GtkListBox` it makes a remove-loop spin for ever; to a `GtkEntry` the window
   **never maps at all** -- no window, no log line, nothing to attach to.
