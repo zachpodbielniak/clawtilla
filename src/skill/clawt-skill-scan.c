@@ -250,7 +250,9 @@ clawt_skill_parse(const gchar  *text,
              * is stripped.
              *
              * A list may also sit at the margin under its key, which YAML
-             * allows of a key with nothing after the colon.
+             * allows of a key with nothing after the colon; so may the
+             * bracket that closes a flow list or map opened on the key's
+             * line, and one written back without it reads as nothing.
              */
             while (lines[i + 1] != NULL) {
                 const gchar *next = lines[i + 1];
@@ -258,7 +260,9 @@ clawt_skill_parse(const gchar  *text,
 
                 if (*next != '\0' && !g_ascii_isspace(*next) &&
                     !(bare && *next == '-' &&
-                      (next[1] == '\0' || g_ascii_isspace(next[1]))))
+                      (next[1] == '\0' || g_ascii_isspace(next[1]))) &&
+                    !(*value == '[' && *next == ']') &&
+                    !(*value == '{' && *next == '}'))
                     break;
                 piece = g_strstrip(g_strdup(next));
                 if (g_strcmp0(piece, "---") == 0 || g_strcmp0(piece, "...") == 0)
