@@ -1036,6 +1036,10 @@ guint clawt_task_manager_load(ClawtTaskManager  *self,
  * the children index here, which the cancel cascade and
  * clawt_task_manager_count_unfinished_children() read.
  */
+void clawt_task_manager_save(ClawtTaskManager *self,
+                             ClawtTask        *task,
+                             const gchar      *what);
+
 /**
  * clawt_task_manager_rename_agent:
  * @self: a #ClawtTaskManager
@@ -1043,9 +1047,11 @@ guint clawt_task_manager_load(ClawtTaskManager  *self,
  * @to: the id it is to have
  *
  * clawt_task_rename_agent() on every task, finished ones included -- the
- * same agent did that work -- each one it changed saved.
+ * same agent did that work -- each one it changed saved.  The deliveries
+ * held for blocked tasks, the notes and the tasks only the store still
+ * has follow in clawt_task_store_rename_agent().
  *
- * Returns: how many tasks changed
+ * Returns: how many tasks in memory changed
  *
  * Since: 0.92.0
  */
@@ -1053,9 +1059,29 @@ guint clawt_task_manager_rename_agent(ClawtTaskManager *self,
                                       const gchar      *from,
                                       const gchar      *to);
 
-void clawt_task_manager_save(ClawtTaskManager *self,
-                             ClawtTask        *task,
-                             const gchar      *what);
+/**
+ * clawt_task_manager_rename_agent_moved:
+ * @self: a #ClawtTaskManager
+ * @from: an agent's id now
+ * @to: the id it is to have
+ * @old_workspace: (nullable): where its workspace was, or %NULL when it
+ *   did not move
+ * @new_workspace: (nullable): where it is now
+ *
+ * clawt_task_manager_rename_agent() for an agent whose workspace moved
+ * with it: the checkouts its tasks have there are where they are now
+ * (clawt_task_move_workspace()), in the task and in the text it is still
+ * to be handed over with.
+ *
+ * Returns: how many tasks in memory changed
+ *
+ * Since: 0.103.1
+ */
+guint clawt_task_manager_rename_agent_moved(ClawtTaskManager *self,
+                                            const gchar      *from,
+                                            const gchar      *to,
+                                            const gchar      *old_workspace,
+                                            const gchar      *new_workspace);
 
 /**
  * clawt_task_manager_forget_finished:

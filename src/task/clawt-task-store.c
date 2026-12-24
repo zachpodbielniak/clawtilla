@@ -3405,6 +3405,214 @@ clawt_task_store_has_delivery(ClawtTaskStore *self, const gchar *task_id)
            g_hash_table_contains(self->deliveries, task_id);
 }
 
+void
+clawt_task_store_edit_held_body(ClawtTaskStore *self, const gchar *task_id,
+                                const gchar *from, const gchar *to)
+{
+    const gchar *text;
+    const gchar *body;
+    g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *start = NULL;
+    g_autofree gchar *edited = NULL;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(task_id != NULL && from != NULL && to != NULL);
+
+    text = g_hash_table_lookup(self->deliveries, task_id);
+    node = text != NULL ? json_from_string(text, NULL) : NULL;
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+        return;
+
+    body = json_object_get_string_member_with_default(
+        json_node_get_object(node), "body", "");
+
+    if (*from == '\0' || !g_str_has_suffix(body, from))
+        return;
+
+    start = g_strndup(body, strlen(body) - strlen(from));
+    edited = g_strconcat(start, to, NULL);
+    json_object_set_string_member(json_node_get_object(node), "body", edited);
+    clawt_task_store_hold_delivery(self, task_id, node, NULL);
+}
+
+typedef struct {
+    gchar *from;
+    gchar *to;
+    gchar *old_workspace;   /* NULL when it did not move */
+    gchar *new_workspace;
+} RenameArgs;
+
+static void
+rename_args_free(RenameArgs *a)
+{
+    g_free(a->from);
+    g_free(a->to);
+    g_free(a->old_workspace);
+    g_free(a->new_workspace);
+    g_free(a);
+}
+
+/*
+ * The rows of tasks that are not in memory any more -- finished long
+ * enough ago -- and the authors of notes.  No journal entry and no row
+ * for the VENTURE mirror: nothing happened to these tasks.
+ *
+ * Two passes, since a row is not updated under the statement reading it.
+ */
+static gpointer
+run_rename_agent(ClawtTaskStore *self, gpointer args, GError **error)
+{
+    RenameArgs *a = args;
+    g_autoptr(GPtrArray) changed = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_task_free);
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok = FALSE;
+    guint i;
+
+    if (!exec(self, "BEGIN IMMEDIATE", error))
+        return NULL;
+
+    /* instr() only narrows it: clawt_task_rename_agent() decides. */
+    if (sqlite3_prepare_v2(self->db,
+            "SELECT id, data FROM tasks WHERE instr(data, ?1) > 0", -1, &stmt,
+            NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "reading tasks to rename");
+        goto out;
+    }
+
+    sqlite3_bind_text(stmt, 1, a->from, -1, SQLITE_TRANSIENT);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        g_autoptr(ClawtTask) task = task_from_text_or_warn(
+            (const gchar *)sqlite3_column_text(stmt, 0),
+            (const gchar *)sqlite3_column_text(stmt, 1));
+        gboolean named;
+
+        if (task == NULL)
+            continue;
+
+        named = clawt_task_rename_agent(task, a->from, a->to);
+
+        if (a->old_workspace != NULL)
+            named |= clawt_task_move_workspace(task, a->old_workspace,
+                                               a->new_workspace);
+
+        if (named)
+            g_ptr_array_add(changed, g_steal_pointer(&task));
+    }
+
+    g_clear_pointer(&stmt, sqlite3_finalize);
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE tasks SET assignee = ?1, origin = ?2, data = ?3 "
+            "WHERE id = ?4", -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "preparing to rename tasks");
+        goto out;
+    }
+
+    for (i = 0; i < changed->len; i++) {
+        ClawtTask *task = g_ptr_array_index(changed, i);
+        g_autoptr(JsonNode) node = clawt_task_to_json(task);
+        g_autofree gchar *data = json_to_string(node, FALSE);
+
+        sqlite3_reset(stmt);
+        sqlite3_bind_text(stmt, 1, clawt_task_get_assignee(task), -1,
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, clawt_task_get_origin(task), -1,
+                          SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, data, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, clawt_task_get_id(task), -1,
+                          SQLITE_TRANSIENT);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            set_sqlite_error(error, self->db, "renaming a task's agent");
+            goto out;
+        }
+    }
+
+    ok = run_text2(self, "UPDATE task_notes SET author = ?2 WHERE author = ?1",
+                   a->from, a->to, error);
+
+out:
+    g_clear_pointer(&stmt, sqlite3_finalize);
+
+    if (!ok || !exec(self, "COMMIT", error))
+        sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+
+    return NULL;
+}
+
+void
+clawt_task_store_rename_agent(ClawtTaskStore *self,
+                              const gchar    *from,
+                              const gchar    *to,
+                              const gchar    *old_workspace,
+                              const gchar    *new_workspace)
+{
+    static const gchar *const members[] = { "from", "target" };
+    g_autoptr(GList) held = NULL;
+    RenameArgs *a;
+    GList *l;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(self));
+    g_return_if_fail(from != NULL && to != NULL);
+    g_return_if_fail((old_workspace == NULL) == (new_workspace == NULL));
+
+    held = g_hash_table_get_keys(self->deliveries);
+
+    for (l = held; l != NULL; l = l->next) {
+        /* Holding it again replaces the key this came from. */
+        g_autofree gchar *task_id = g_strdup(l->data);
+        g_autoptr(JsonNode) node = json_from_string(
+            g_hash_table_lookup(self->deliveries, task_id), NULL);
+        g_autofree gchar *turn_room = NULL;
+        JsonObject *delivery;
+        gboolean changed = FALSE;
+        guint i;
+
+        if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+            continue;
+
+        delivery = json_node_get_object(node);
+
+        /* Each of these is an agent, or a room that may be the agent's. */
+        for (i = 0; i < G_N_ELEMENTS(members); i++) {
+            const gchar *value = json_object_get_string_member_with_default(
+                delivery, members[i], NULL);
+            g_autofree gchar *room = clawt_room_id_rename_agent(value, from,
+                                                                to);
+
+            if (g_strcmp0(value, from) != 0 && room == NULL)
+                continue;
+
+            json_object_set_string_member(delivery, members[i],
+                                          room != NULL ? room : to);
+            changed = TRUE;
+        }
+
+        turn_room = clawt_room_id_rename_agent(
+            json_object_get_string_member_with_default(delivery, "turn_room",
+                                                       NULL), from, to);
+
+        if (turn_room != NULL) {
+            json_object_set_string_member(delivery, "turn_room", turn_room);
+            changed = TRUE;
+        }
+
+        if (changed)
+            clawt_task_store_hold_delivery(self, task_id, node, NULL);
+    }
+
+    a = g_new0(RenameArgs, 1);
+    a->from = g_strdup(from);
+    a->to = g_strdup(to);
+    a->old_workspace = g_strdup(old_workspace);
+    a->new_workspace = g_strdup(new_workspace);
+    store_queue(self, "renaming an agent", run_rename_agent, a,
+                (GDestroyNotify)rename_args_free);
+}
+
 /* ── Incidents ─────────────────────────────────────────────────────── */
 
 typedef struct {
