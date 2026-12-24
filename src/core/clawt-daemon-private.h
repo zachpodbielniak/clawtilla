@@ -3126,6 +3126,16 @@ JsonNode *clawt_daemon_handle_grok(ClawtDaemon *self,
 void clawt_daemon_venture_replay_tick(ClawtDaemon *self);
 
 /*
+ * clawt_daemon_venture_replay_set_session:
+ * @self: the daemon
+ * @session: the session the feed is read on from now on
+ *
+ * For tests: points the replay at a socket the test serves.
+ */
+void clawt_daemon_venture_replay_set_session(ClawtDaemon *self,
+                                             SoupSession *session);
+
+/*
  * clawt_daemon_venture_replay_page:
  * @self: the daemon
  * @trigger_id: the trigger the page was read for
@@ -3136,10 +3146,11 @@ void clawt_daemon_venture_replay_tick(ClawtDaemon *self);
  * @error: (out) (optional): why the page was not taken
  *
  * Delivers one page through clawt_daemon_trigger_deliver() and then, and
- * only then, saves its cursor.  Split from the HTTP so a test can drive
+ * only then, saves its cursor.  A baseline page that is full is not the
+ * end, and its cursor is returned without being saved.  Split from the HTTP so a test can drive
  * the whole of the catch-up without a server.
  *
- * Returns: (transfer full) (nullable): the cursor now saved, or %NULL if
+ * Returns: (transfer full) (nullable): where the next page starts, or %NULL if
  *   the page was not taken and must be read again
  */
 gchar *clawt_daemon_venture_replay_page(ClawtDaemon  *self,

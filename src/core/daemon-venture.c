@@ -462,8 +462,10 @@ clawt_daemon_venture_sync(ClawtDaemon *self)
  *
  * A minute, like the confirmations poll: VENTURE pushes the lane itself
  * with retries, so this exists for the deliveries made while the daemon
- * was down, not for latency.  The baseline read takes the largest page
- * VENTURE allows, because it delivers nothing and only wants the end.
+ * was down, not for latency.  A baseline read takes the largest page
+ * VENTURE allows, because it delivers nothing and only wants the end --
+ * and pages on from there, because the feed is read oldest first and an
+ * organization's history can be longer than one page.
  */
 #define REPLAY_INTERVAL_SECONDS (60)
 #define REPLAY_PAGE (100)
@@ -511,14 +513,15 @@ typedef struct {
     gchar       *base;
     gchar       *token;
     gint64       organization_id;
-    gboolean     baseline;
+    gchar       *after;        /* the cursor it reads from, or NULL */
+    gboolean     baseline;     /* finding the end: delivers nothing */
     guint        limit;
 } ReplayRead;
 
 static void replay_read_page(struct _ClawtVentureReplay *replay,
                              const gchar *trigger_id, const gchar *base,
                              const gchar *token, gint64 organization_id,
-                             const gchar *after);
+                             const gchar *after, gboolean baseline);
 
 static void
 replay_read_free(ReplayRead *self)
@@ -529,6 +532,7 @@ replay_read_free(ReplayRead *self)
     g_clear_object(&self->message);
     g_free(self->trigger_id);
     g_free(self->base);
+    g_free(self->after);
     replay_unref(self->replay);
 
     if (self->token != NULL)
@@ -634,6 +638,15 @@ clawt_daemon_venture_replay_page(ClawtDaemon  *self,
         }
     }
 
+    /*
+     * A baseline's cursor is saved only once it is the end.  A saved
+     * cursor is what makes the next read deliver, so one saved halfway
+     * through the history -- and then a restart, or a page that failed --
+     * would hand the rest of it to the agent as news.
+     */
+    if (baseline && events->len >= REPLAY_BASELINE_PAGE)
+        return g_steal_pointer(&next);
+
     if (!clawt_trigger_store_set_cursor(self->trigger_store, trigger_id,
                                         next, error))
         return NULL;
@@ -718,11 +731,12 @@ on_replay_page(GObject *source, GAsyncResult *result, gpointer user_data)
      * A full page means there may be more, so it asks again at once
      * rather than a minute from now -- otherwise a daemon down for a
      * busy day would take an hour of ticks to catch up a hundred at a
-     * time.
+     * time.  A full page that did not move the cursor would ask for
+     * itself for ever.
      */
-    if (full)
+    if (full && g_strcmp0(next, read->after) != 0)
         replay_read_page(replay, read->trigger_id, read->base, read->token,
-                         read->organization_id, next);
+                         read->organization_id, next, read->baseline);
 
     replay_read_free(read);
 }
@@ -730,7 +744,8 @@ on_replay_page(GObject *source, GAsyncResult *result, gpointer user_data)
 static void
 replay_read_page(struct _ClawtVentureReplay *replay, const gchar *trigger_id,
                  const gchar *base, const gchar *token,
-                 gint64 organization_id, const gchar *after)
+                 gint64 organization_id, const gchar *after,
+                 gboolean baseline)
 {
     ReplayRead *read;
     g_autofree gchar *url = NULL;
@@ -746,7 +761,8 @@ replay_read_page(struct _ClawtVentureReplay *replay, const gchar *trigger_id,
     read->base = g_strdup(base);
     read->token = g_strdup(token);
     read->organization_id = organization_id;
-    read->baseline = (after == NULL);
+    read->after = g_strdup(after);
+    read->baseline = baseline;
     read->limit = read->baseline ? REPLAY_BASELINE_PAGE : REPLAY_PAGE;
 
     url = clawt_venture_business_events_url(base, organization_id, after,
@@ -914,10 +930,20 @@ clawt_daemon_venture_replay_tick(ClawtDaemon *self)
 
         replay_read_page(replay, id, base, token,
                          clawt_trigger_get_int(trigger, "organization_id"),
-                         cursor);
+                         cursor, cursor == NULL);
 
         memset((void *volatile)token, 0, strlen(token));
     }
+}
+
+void
+clawt_daemon_venture_replay_set_session(ClawtDaemon *self,
+                                        SoupSession *session)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(self->venture_replay != NULL);
+
+    g_set_object(&self->venture_replay->session, session);
 }
 
 static gboolean

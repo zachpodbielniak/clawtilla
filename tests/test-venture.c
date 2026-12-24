@@ -15,7 +15,9 @@
 
 #include <clawtilla.h>
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
+#include <libsoup/soup.h>
 #include <string.h>
 
 #include "clawt-test-util.h"
@@ -1129,6 +1131,8 @@ typedef struct {
     GPtrArray    *sent;
     const gchar  *extra_yaml;   /* appended to the config, or NULL */
     const gchar  *integration_extra;  /* more keys on the connector */
+    const gchar  *instance;           /* its server, or NULL for one that
+                                       * nothing here reaches */
 } DaemonFixture;
 
 static void
@@ -1194,13 +1198,16 @@ daemon_fixture_setup(DaemonFixture *fixture)
         "    type: connector\n"
         "    provider: venture\n"
         "    scope: all\n"
-        "    instance: \"https://books.example\"\n"
+        "    instance: \"%s\"\n"
         "    token_file: \"%s\"\n"
         "%s"
         "agents:\n  - id: bookkeeper\n"
         "%s",
         fixture->dir, fixture->dir, fixture->dir, secrets, fixture->dir,
-        fixture->dir, token_path,
+        fixture->dir,
+        fixture->instance != NULL ? fixture->instance
+                                  : "https://books.example",
+        token_path,
         fixture->integration_extra != NULL ? fixture->integration_extra : "",
         fixture->extra_yaml != NULL ? fixture->extra_yaml : "");
 
@@ -1880,6 +1887,158 @@ test_the_feed_is_replayed_once(void)
     daemon_fixture_teardown(&fixture);
 }
 
+typedef struct {
+    gint64  events;     /* how many the feed holds, their cursors 1..n */
+    guint   requests;
+    guint   fail_from;  /* this request and every later one answers 503 */
+} Feed;
+
+/* VENTURE's feed: the events after `after`, oldest first, up to `limit`. */
+static void
+feed_handler(SoupServer *server, SoupServerMessage *message,
+             const char *path, GHashTable *query, gpointer user_data)
+{
+    Feed *feed = user_data;
+    g_autoptr(GString) body = g_string_new("{\"events\":[");
+    gint64 after = g_ascii_strtoll(g_hash_table_lookup(query, "after"), NULL,
+                                   10);
+    gint64 limit = g_ascii_strtoll(g_hash_table_lookup(query, "limit"), NULL,
+                                   10);
+    gint64 id;
+
+    (void)server;
+    g_assert_cmpstr(path, ==, "/api/v1/business-events");
+    feed->requests++;
+
+    if (feed->fail_from > 0 && feed->requests >= feed->fail_from) {
+        soup_server_message_set_status(message, 503, NULL);
+        return;
+    }
+
+    for (id = after + 1; id <= feed->events && id <= after + limit; id++)
+        g_string_append_printf(body,
+            "%s{\"id\":\"e%" G_GINT64_FORMAT "\",\"cursor\":%"
+            G_GINT64_FORMAT ",\"source_type\":\"deal\",\"source_id\":3,"
+            "\"event\":\"deal.won\"}", id > after + 1 ? "," : "", id, id);
+
+    g_string_append_printf(body, "],\"next_cursor\":%" G_GINT64_FORMAT "}",
+                           id - 1);
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_COPY, body->str, body->len);
+}
+
+/* One tick, and every page it leads to. */
+static void
+replay_once(DaemonFixture *fixture, Feed *feed, guint until)
+{
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    gint64 settle;
+
+    clawt_daemon_venture_replay_tick(fixture->daemon);
+
+    while (feed->requests < until && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture->context, FALSE);
+    g_assert_cmpuint(feed->requests, >=, until);
+
+    /* the last answer has yet to be read, and must lead to no more */
+    settle = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < settle)
+        g_main_context_iteration(fixture->context, FALSE);
+    g_assert_cmpuint(feed->requests, ==, until);
+}
+
+static guint
+deliveries_to(DaemonFixture *fixture, const gchar *trigger)
+{
+    g_autoptr(GPtrArray) receipts = clawt_trigger_store_list_deliveries(
+        fixture->daemon->trigger_store, trigger, 50);
+
+    return receipts->len;
+}
+
+/*
+ * A feed longer than one page: the first read follows it to its end and
+ * delivers none of it.  Only the first page counted as that read, so
+ * everything after event 1000 was run as if it had just happened.
+ */
+static void
+test_a_long_history_is_not_replayed(void)
+{
+    DaemonFixture fixture = { 0 };
+    Feed feed = { 2500, 0, 2 };
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(SoupServer) server = NULL;
+    g_autoptr(SoupSession) session = NULL;
+    g_autoptr(ClawtTriggerEvent) handshake = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *sock = NULL;
+    g_autofree gchar *unsaved = NULL;
+    g_autofree gchar *end = NULL;
+    g_autofree gchar *later = NULL;
+
+    fixture.instance = "http://127.0.0.1";
+    fixture.extra_yaml =
+        "triggers:\n"
+        "  - id: ledger\n"
+        "    agent: bookkeeper\n"
+        "    provider: venture\n"
+        "    instructions: \"look at {{kind}} {{number}}\"\n"
+        "    replay_connector: books\n"
+        "    organization_id: 1\n";
+
+    daemon_fixture_setup(&fixture);
+    g_main_context_push_thread_default(fixture.context);
+
+    sock = g_build_filename(fixture.dir, "feed.sock", NULL);
+    address = g_unix_socket_address_new(sock);
+    server = soup_server_new(NULL, NULL);
+    soup_server_add_handler(server, NULL, feed_handler, &feed, NULL);
+    g_assert_true(soup_server_listen(server, address, 0, &error));
+    g_assert_no_error(error);
+    session = soup_session_new_with_options("remote-connectable", address,
+                                            NULL);
+    clawt_daemon_venture_replay_set_session(fixture.daemon, session);
+
+    /* Past its handshake, or it is not caught up at all. */
+    handshake = clawt_trigger_event_new(CLAWT_TRIGGER_PROVIDER_VENTURE, "x",
+                                        NULL);
+    clawt_trigger_store_capture(fixture.daemon->trigger_store, "ledger",
+                                handshake, NULL);
+
+    /* The second page fails: nothing is saved, so nothing is news yet. */
+    g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+                          "*'ledger' could not catch up*503*");
+    replay_once(&fixture, &feed, 2);
+    g_test_assert_expected_messages();
+    unsaved = clawt_trigger_store_get_cursor(fixture.daemon->trigger_store,
+                                             "ledger");
+    g_assert_null(unsaved);
+    g_assert_cmpuint(deliveries_to(&fixture, "ledger"), ==, 0);
+
+    /* Read again from the start: three pages, and the end. */
+    feed.fail_from = 0;
+    feed.requests = 0;
+    replay_once(&fixture, &feed, 3);
+    end = clawt_trigger_store_get_cursor(fixture.daemon->trigger_store,
+                                         "ledger");
+    g_assert_cmpstr(end, ==, "2500");
+    g_assert_cmpuint(deliveries_to(&fixture, "ledger"), ==, 0);
+
+    /* What comes after it is delivered. */
+    feed.events = 2501;
+    feed.requests = 0;
+    replay_once(&fixture, &feed, 1);
+    later = clawt_trigger_store_get_cursor(fixture.daemon->trigger_store,
+                                           "ledger");
+    g_assert_cmpstr(later, ==, "2501");
+    g_assert_cmpuint(deliveries_to(&fixture, "ledger"), ==, 1);
+
+    soup_server_disconnect(server);
+    g_main_context_pop_thread_default(fixture.context);
+    daemon_fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1969,6 +2128,8 @@ main(int argc, char **argv)
                     test_a_feed_page_parses);
     g_test_add_func("/venture/feed/replayed-once",
                     test_the_feed_is_replayed_once);
+    g_test_add_func("/venture/feed-long-history-is-not-replayed",
+                    test_a_long_history_is_not_replayed);
 
     return g_test_run();
 }
