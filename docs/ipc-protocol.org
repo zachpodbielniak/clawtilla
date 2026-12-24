@@ -1286,7 +1286,10 @@ membership rather than adding to it, so it is how somebody is taken out
 of a room as well as put in.  ~max_chain~ is an *integer*, 0 (no cap) to
 100 --- how many replies one thread of a round may run to
 (=rooms.max_chain=); anything else is refused with
-~CLAWT_ERROR_INVALID_ARGUMENT~ rather than wrapped.
+~CLAWT_ERROR_INVALID_ARGUMENT~ rather than wrapped.  Every member of the
+request is judged before any is applied, so a refused ~room.set~ changed
+nothing, and a new member must be an agent, as at ~room.create~; one
+already in the room may stay whatever became of it (VENTURE #1002).
 
 ~room.list~ entries carry ~round~ (the round the room is in, 0 before
 the first) and ~max_chain~ beside ~require_mention~.

@@ -3919,6 +3919,22 @@ JsonNode *clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
                                     JsonObject *payload);
 
 /*
+ * Whether every string in @payload is text the configuration can hold and
+ * a person can read, asked where it arrives and before any of it is used:
+ * clawt_check_line() for a member called `name`, `title` or `label` (or a
+ * `value` whose `key` ends in one), clawt_check_prose() for the rest,
+ * through nested objects and lists.  Every request, and every agent's
+ * tool, that writes free text into the configuration asks it.
+ */
+gboolean clawt_daemon_text_ok(JsonObject *payload, GError **error);
+
+/*
+ * clawt_daemon_text_ok() for one value: @key as in the configuration.
+ */
+gboolean clawt_daemon_value_ok(const gchar *key, const gchar *value,
+                               GError **error);
+
+/*
  * Whether @member may be put in a room: a valid id naming an agent this
  * fleet has (daemon-room.c, VENTURE #451).  The one check room.create,
  * room.add and an agent's clawtilla_create_room all make.

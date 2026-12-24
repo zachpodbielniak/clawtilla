@@ -1274,7 +1274,8 @@ clawt_daemon_handle_project(
 	}
 
 	if (g_strcmp0(kind, "project.create") == 0) {
-		if (!clawt_config_add_project(self->config, project_id, &error))
+		if (!clawt_daemon_text_ok(payload, &error) ||
+		    !clawt_config_add_project(self->config, project_id, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
 		/* The fields given with it, in one request. */
@@ -1319,6 +1320,9 @@ clawt_daemon_handle_project(
 		if (project_id == NULL || key == NULL)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 			                           "project and key are both required");
+
+		if (!clawt_daemon_text_ok(payload, &error))
+			return clawt_ipc_error_new(request, error->code, error->message);
 
 		if (!clawt_config_set_project_value(
 		        self->config, project_id, key,

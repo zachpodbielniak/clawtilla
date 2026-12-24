@@ -11436,6 +11436,75 @@ mission_release_notify(gpointer data)
     clawt_daemon_mission_release(mission);
 }
 
+gboolean
+clawt_daemon_value_ok(const gchar *key, const gchar *value, GError **error)
+{
+    const gchar *leaf = strrchr(key, '.');
+
+    leaf = (leaf != NULL) ? leaf + 1 : key;
+
+    if (g_strcmp0(leaf, "name") == 0 || g_strcmp0(leaf, "title") == 0 ||
+        g_strcmp0(leaf, "label") == 0)
+        return clawt_check_line(key, value, error);
+
+    return clawt_check_prose(key, value, error);
+}
+
+/* One member, and whatever is in it. */
+static gboolean
+text_node_ok(const gchar *key, JsonNode *node, GError **error)
+{
+    if (node == NULL)
+        return TRUE;
+
+    if (JSON_NODE_HOLDS_VALUE(node))
+        return json_node_get_value_type(node) != G_TYPE_STRING ||
+               clawt_daemon_value_ok(key, json_node_get_string(node), error);
+
+    if (JSON_NODE_HOLDS_ARRAY(node)) {
+        JsonArray *array = json_node_get_array(node);
+        guint i;
+
+        for (i = 0; array != NULL && i < json_array_get_length(array); i++)
+            if (!text_node_ok(key, json_array_get_element(array, i), error))
+                return FALSE;
+        return TRUE;
+    }
+
+    if (JSON_NODE_HOLDS_OBJECT(node))
+        return clawt_daemon_text_ok(json_node_get_object(node), error);
+
+    return TRUE;
+}
+
+gboolean
+clawt_daemon_text_ok(JsonObject *payload, GError **error)
+{
+    g_autoptr(GList) members = NULL;
+    const gchar *setting;
+    GList *l;
+
+    if (payload == NULL)
+        return TRUE;
+
+    /* {key: ..., value: ...}: the value is judged as the key it is for. */
+    setting = clawt_ipc_payload_string(payload, "key");
+    members = json_object_get_members(payload);
+
+    for (l = members; l != NULL; l = l->next) {
+        const gchar *name = l->data;
+        gboolean value = g_strcmp0(name, "value") == 0 ||
+                         g_strcmp0(name, "values") == 0;
+
+        if (!text_node_ok(value && setting != NULL && *setting != '\0'
+                              ? setting : name,
+                          json_object_get_member(payload, name), error))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 /*
  * Creating an agent, once.
  *
@@ -11468,6 +11537,13 @@ clawt_daemon_create_agent(ClawtDaemon             *self,
 
     if (mission_out != NULL)
         *mission_out = NULL;
+
+    if (fields != NULL) {
+        g_hash_table_iter_init(&iter, fields);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            if (!clawt_daemon_value_ok(key, value, error))
+                goto refused;
+    }
 
     created = clawt_config_add_agent(self->config, agent_id, error);
 

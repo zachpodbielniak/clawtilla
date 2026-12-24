@@ -103,6 +103,9 @@ clawt_daemon_create_room(ClawtDaemon  *self,
         return NULL;
     }
 
+    if (!clawt_check_line("the room's name", name, error))
+        return NULL;
+
     /*
      * Every member is an agent this fleet has, before anything is
      * written.  room.create took any string, so a room collected members
@@ -989,6 +992,7 @@ clawt_daemon_handle_room(
         const gchar *room_id = clawt_ipc_payload_string(payload, "room");
         const gchar *members = clawt_ipc_payload_string(payload, "members");
         const gchar *name = clawt_ipc_payload_string(payload, "name");
+        gint64 max_chain = 0;
         ClawtRoom *room;
 
         if (room_id == NULL)
@@ -1006,6 +1010,51 @@ clawt_daemon_handle_room(
         if (room == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such room");
+
+        /*
+         * Everything judged before anything is applied: a refusal says
+         * nothing was changed, and part of the change had been.
+         */
+        if (!clawt_check_line("the room's name", name, &error) ||
+            !clawt_check_line("the room's team",
+                              clawt_ipc_payload_string(payload, "team"),
+                              &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
+        /*
+         * A member is an agent, as at room.create.  One already in the
+         * room may stay whatever became of it, or a room with a removed
+         * agent in its list could not be edited at all.
+         */
+        if (members != NULL) {
+            g_auto(GStrv) parts = g_strsplit(members, ",", -1);
+            gsize i;
+
+            for (i = 0; parts[i] != NULL; i++) {
+                const gchar *member = g_strstrip(parts[i]);
+
+                if (*member != '\0' && !clawt_room_has_member(room, member) &&
+                    !clawt_daemon_room_member_ok(self, member, &error))
+                    return clawt_ipc_error_new(request, error->code,
+                                               error->message);
+            }
+        }
+
+        /*
+         * How long one thread of a round may run.  Refused when
+         * negative rather than wrapped, and bounded so a typo cannot
+         * turn the cap into "never": past 100 replies a thread is not a
+         * conversation, and max_hops would have stopped it long before.
+         */
+        if (json_object_has_member(payload, "max_chain")) {
+            max_chain = clawt_ipc_payload_int(payload, "max_chain", -1);
+
+            if (max_chain < 0 || max_chain > 100)
+                return clawt_ipc_error_new(
+                    request, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "max_chain is how many replies one thread of a round "
+                    "may run to: 0 (no cap) to 100");
+        }
 
         if (name != NULL) {
             clawt_room_set_name(room, name);
@@ -1079,24 +1128,10 @@ clawt_daemon_handle_room(
                                           "require_mention", require);
         }
 
-        /*
-         * How long one thread of a round may run.  Refused when
-         * negative rather than wrapped, and bounded so a typo cannot
-         * turn the cap into "never": past 100 replies a thread is not a
-         * conversation, and max_hops would have stopped it long before.
-         */
         if (json_object_has_member(payload, "max_chain")) {
-            gint64 chain = clawt_ipc_payload_int(payload, "max_chain", -1);
-
-            if (chain < 0 || chain > 100)
-                return clawt_ipc_error_new(
-                    request, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "max_chain is how many replies one thread of a round "
-                    "may run to: 0 (no cap) to 100");
-
-            clawt_room_set_max_chain(room, (guint)chain);
+            clawt_room_set_max_chain(room, (guint)max_chain);
             clawt_config_set_room_int(self->config, room_id, "max_chain",
-                                      chain);
+                                      max_chain);
         }
 
         if (!clawt_config_save(self->config, &error))

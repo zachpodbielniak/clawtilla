@@ -986,6 +986,13 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
     return changed;
 }
 
+/* On the store writer: a forgotten room's transcript, once and for all. */
+static void
+forget_transcript_run(gpointer data)
+{
+    g_unlink(data);
+}
+
 /*
  * Remove the room and unlink its transcript.
  *
@@ -1005,8 +1012,17 @@ clawt_room_manager_forget(ClawtRoomManager *self, const gchar *room_id)
     path = transcript_path(self, room_id);
     removed = clawt_room_manager_remove(self, room_id);
 
-    if (path != NULL)
+    /*
+     * Now, and again behind the lines still waiting for the store writer:
+     * each opens the file by name and makes it when it is not there, so a
+     * line written after the unlink brought back a transcript the operator
+     * had been told was deleted.
+     */
+    if (path != NULL) {
         g_unlink(path);
+        clawt_store_writer_push(forget_transcript_run,
+                                g_steal_pointer(&path), g_free);
+    }
 
     return removed;
 }

@@ -1640,6 +1640,9 @@ check_trigger_fields(
 	ClawtTriggerMode mode;
 	const gchar *room;
 
+	if (!clawt_daemon_text_ok(payload, error))
+		return FALSE;
+
 	if (json_object_has_member(payload, "match")) {
 		g_autoptr(GPtrArray) matches = clawt_trigger_match_from_json(
 			json_object_get_member(payload, "match"), error);

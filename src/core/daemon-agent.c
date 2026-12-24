@@ -3297,6 +3297,9 @@ clawt_daemon_handle_agent(
             return clawt_ipc_error_new(request, error->code, error->message);
         key = resolved;
 
+        if (!clawt_daemon_value_ok(key, value, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         /*
          * An enum is checked against the schema before it is written.
          *
@@ -3821,7 +3824,18 @@ clawt_daemon_handle_agent(
                 clawt_daemon_agent_renders(self, config, NULL);
 
             clawt_agent_config_begin_change(config);
-            clawt_agent_config_set_from_string(config, key, value);
+            if (!clawt_agent_config_set_from_string(config, key, value)) {
+                g_autofree gchar *message = g_strdup_printf(
+                    "%s could not be set: the value does not parse, or what "
+                    "the configuration of %s has above that key is not a "
+                    "section (`clawtilla config edit` shows it). Nothing "
+                    "was changed.", key, agent_id);
+
+                clawt_agent_config_rollback_change(config);
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_CONFIG_INVALID,
+                                           message);
+            }
 
             if (rendered_before &&
                 !clawt_daemon_agent_renders(self, config, &render_error)) {

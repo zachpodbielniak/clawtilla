@@ -19,6 +19,11 @@ them ([mcp-tools.md](mcp-tools.md)); these are the operator's spellings.
      `clawtilla config edit` (opens `$EDITOR`, reloads on save), or edit the
      file and run `clawtilla config reload`. There is no `config set`.
 4. Validate a hand edit before reloading: `clawtilla config validate --file ~/.clawtilla/config.yaml --strict`.
+   Text sent to the daemon (names, descriptions, instructions, goals) is
+   refused with `invalid-argument` when it holds a control character or a
+   Unicode line separator, and a name must be one line. A save whose text
+   would not load again is refused and the old file kept (`config-write`):
+   `clawtilla config reload` goes back to it.
 5. Make it take effect -- `agent set` says which:
    - "Restart it" (tool lists, computer, runtime keys): `clawtilla agent restart <agent>`;
    - any `persona.*` key, `computer.confine_tools`, or an edited persona file:
@@ -76,7 +81,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [orchestration.md](orchest
 ## Share a folder
 
 - Whole fleet: `clawtilla folders add ~/source` (add `--ro`, `--team T` or `--agent A`; repeatable).
-- One agent: `clawtilla agent mount add scout ~/src /work rw`, then `clawtilla agent restart scout`.
+- One agent: `clawtilla agent mount add scout ~/src /work rw`, then `clawtilla agent restart scout`. Refused for an agent with `computer.use`: its folders are that machine's, under `computers:`.
 - A source this user does not own: add `--relabel none`. Check with `clawtilla folders list` / `clawtilla agent mount list scout`.
 - A VM guest only sees a share added before its first boot: `clawtilla computer rebuild <agent>` (agent stopped). See [computers.md](computers.md).
 
