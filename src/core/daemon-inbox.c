@@ -327,6 +327,7 @@ backend_build(
  */
 static gchar *
 fingerprint_of(
+	ClawtDaemon             *self,
 	ClawtIntegrationBinding *binding
 ){
 	g_autoptr(ClawtSecretRef) ref = clawt_integration_binding_get_secret(binding,
@@ -360,6 +361,23 @@ fingerprint_of(
 	                       clawt_integration_binding_get_int(binding,
 	                                                         "max_wakes_per_hour"),
 	                       priority_text, ignore_text);
+
+	/*
+	 * An inbox that names no address reads the fleet's mail server, whose
+	 * address is not in the binding: without it here, an account went on
+	 * asking the server the fleet had moved away from.
+	 */
+	{
+		const gchar *url = clawt_integration_binding_get_string(binding, "url");
+
+		if (g_strcmp0(clawt_integration_binding_get_info(binding)->id,
+		              "agentmail") != 0 && (url == NULL || *url == '\0')) {
+			g_autofree gchar *fleet = clawt_daemon_mailserver_jmap_url(self,
+			                                                           NULL);
+
+			g_string_append_printf(out, "\x1f%s", fleet != NULL ? fleet : "");
+		}
+	}
 
 	return g_string_free(out, FALSE);
 }
@@ -612,7 +630,7 @@ add_account(
 	GHashTable              *keep
 ){
 	g_autofree gchar *key = g_strconcat(agent_id, "\x1f", label, NULL);
-	g_autofree gchar *print = fingerprint_of(binding);
+	g_autofree gchar *print = fingerprint_of(self, binding);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(ClawtSecretRef) ref = NULL;
 	g_autofree gchar *secret = NULL;

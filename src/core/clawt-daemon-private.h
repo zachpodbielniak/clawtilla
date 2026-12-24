@@ -296,6 +296,7 @@ struct _ClawtDaemon {
 	AiProvider *ack_provider;
 	gchar      *ack_provider_spec;
 	AiProvider *ack_provider_override;
+	GPtrArray  *ack_jobs;    /* AckJob*, unowned: checks in flight */
 
 	/*
 	 * The memory review (memories.review.*, daemon-memory-review.c): its
@@ -5333,6 +5334,12 @@ gboolean clawt_daemon_ack_consider(ClawtDaemon  *self,
 gboolean clawt_daemon_route_answer(ClawtDaemon *self, ClawtMessage *message,
                                    GError **error);
 
+/*
+ * Routes every answer still waiting for its verdict, before the daemon
+ * stops: nothing would after.
+ */
+void clawt_daemon_ack_teardown(ClawtDaemon *self);
+
 /* A test's fake model; wins over orchestration.ack_check_model. */
 void clawt_daemon_ack_set_provider(ClawtDaemon *self, AiProvider *provider);
 
@@ -5596,6 +5603,17 @@ void clawt_daemon_publish_decision_asked(ClawtDaemon   *self,
 void clawt_daemon_decision_place(ClawtDaemon   *self,
                                  ClawtDecision *decision);
 void clawt_daemon_search_teardown(ClawtDaemon *self);
+
+/* Drops the clients kept, whose tokens a reload may have changed. */
+void clawt_daemon_search_forget(ClawtDaemon *self);
+
+/*
+ * The libresearch client @agent_id's tools use.
+ * Returns: (transfer full) (nullable): NULL with no error when it has none
+ */
+AiLibresearchSearch *clawt_daemon_search_client(ClawtDaemon  *self,
+                                                const gchar  *agent_id,
+                                                GError      **error);
 void clawt_daemon_handoff_teardown(ClawtDaemon *self);
 
 /*

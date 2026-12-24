@@ -18111,6 +18111,86 @@ test_a_failed_trigger_add_leaves_no_secret(void)
     fixture_teardown(&fixture);
 }
 
+/* Replaces @from with @to in the config file, and reloads. */
+static void
+reload_with_edit(Fixture *fixture, const gchar *from, const gchar *to)
+{
+    g_autofree gchar *text = NULL;
+    g_autoptr(GString) edited = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(g_file_get_contents(fixture->config_path, &text, NULL,
+                                      NULL));
+    edited = g_string_new(text);
+    g_assert_cmpuint(g_string_replace(edited, from, to, 0), >, 0);
+    g_assert_true(g_file_set_contents(fixture->config_path, edited->str, -1,
+                                      NULL));
+    g_assert_true(clawt_daemon_reload(fixture->daemon, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * What is kept for a server follows the configuration (#1002): an inbox
+ * that reads the fleet's mail server moves with `mailserver.url`, and a
+ * reload reads a search token again, which is kept under its file's name.
+ * Nothing listens at either address: a connection is refused at once.
+ */
+static void
+test_a_reload_moves_what_is_kept_for_a_server(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtInboxBackend) first = NULL;
+    g_autoptr(AiLibresearchSearch) search = NULL;
+    g_autoptr(AiLibresearchSearch) same = NULL;
+    g_autoptr(AiLibresearchSearch) again = NULL;
+    ClawtInboxBackend *now;
+
+    g_setenv("CLAWT_TEST_INBOX_TOKEN", "fake", TRUE);
+    fixture_setup(&fixture,
+        "mailserver:\n  mode: external\n  url: http://127.0.0.1:1\n"
+        "agents:\n  - id: scout\n"
+        "integrations:\n"
+        "  - name: search\n    type: libresearch\n    scope: selected\n"
+        "    agents: [scout]\n    url: http://127.0.0.1:1\n"
+        "    token: {env: CLAWT_TEST_INBOX_TOKEN}\n"
+        "  - name: post\n    type: stalwart\n    scope: selected\n"
+        "    agents: [scout]\n    address: scout@agents.test\n"
+        "    username: scout\n"
+        "    token: {env: CLAWT_TEST_INBOX_TOKEN}\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    now = clawt_inbox_service_get_backend(fixture.daemon->inbox_service,
+                                          "scout", "post");
+    g_assert_nonnull(now);
+    first = g_object_ref(now);
+    search = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(search);
+    same = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_true(same == search);
+
+    /* an edit that is about neither leaves the account's stream open */
+    reload_with_edit(&fixture, "username: scout", "username: scout  # x");
+    g_assert_true(clawt_inbox_service_get_backend(
+        fixture.daemon->inbox_service, "scout", "post") == first);
+    again = clawt_daemon_search_client(fixture.daemon, "scout", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(again);
+    g_assert_true(again != search);
+
+    reload_with_edit(&fixture, "mode: external\n  url: http://127.0.0.1:1",
+                     "mode: external\n  url: http://127.0.0.1:2");
+    now = clawt_inbox_service_get_backend(fixture.daemon->inbox_service,
+                                          "scout", "post");
+    g_assert_nonnull(now);
+    g_assert_true(now != first);
+
+    fixture_teardown(&fixture);
+    g_unsetenv("CLAWT_TEST_INBOX_TOKEN");
+}
+
 /* What a rotation that was not saved must leave as it was. */
 static void
 assert_not_rotated(Fixture *fixture, const gchar *path, const gchar *secret,
@@ -21589,6 +21669,8 @@ main(int argc, char *argv[])
                     test_enabling_before_the_first_delivery_is_refused);
     g_test_add_func("/daemon/trigger/failed-add-leaves-no-secret",
                     test_a_failed_trigger_add_leaves_no_secret);
+    g_test_add_func("/daemon/reload/moves-what-is-kept-for-a-server",
+                    test_a_reload_moves_what_is_kept_for_a_server);
     g_test_add_func("/daemon/trigger/failed-rotate-changes-nothing",
                     test_a_failed_rotation_changes_nothing);
     g_test_add_func("/daemon/trigger/receipts-pruned-hourly",

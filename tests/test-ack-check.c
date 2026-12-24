@@ -478,6 +478,36 @@ test_daemon_delivers_needs_and_unsaid(void)
 }
 
 /*
+ * An answer still waiting for its verdict when the daemon stops is
+ * delivered: it was in neither the room nor the asker's mailbox, so it
+ * was lost (#1002).  The verdict that comes after is not acted on.
+ */
+static void
+test_stopping_delivers_what_is_being_checked(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(AiMockProvider) mock = ai_mock_provider_new();
+	g_autoptr(ClawtMessage) last = NULL;
+
+	fixture_setup(&fixture, NULL);
+	clawt_daemon_ack_set_provider(fixture.daemon, AI_PROVIDER(mock));
+	ai_mock_provider_push_text(mock, "ACK");
+
+	beta_answers(&fixture, "Thanks, noted.", FALSE);
+	g_assert_cmpuint(alpha_queue(&fixture), ==, 0);
+	clawt_daemon_stop(fixture.daemon);
+	g_assert_cmpuint(alpha_queue(&fixture), ==, 1);
+	settle(&fixture);
+
+	g_assert_cmpuint(alpha_queue(&fixture), ==, 1);
+	last = last_in_room(&fixture);
+	g_assert_cmpstr(clawt_message_get_body(last), ==, "Thanks, noted.");
+	g_assert_false(clawt_message_get_acknowledged(last));
+
+	fixture_teardown(&fixture);
+}
+
+/*
  * An answer that needed its asker goes back where the question came
  * from, checked or not (0.34.2).
  *
@@ -673,6 +703,9 @@ main(int argc, char **argv)
 	g_test_add_func("/ack-check/daemon-gates", test_daemon_gates_before_asking);
 	g_test_add_func("/ack-check/daemon-off", test_daemon_is_off_by_default);
 	g_test_add_func("/ack-check/frames", test_the_orchestration_frames);
+
+	g_test_add_func("/ack-check/daemon/stop-delivers-what-is-checked",
+	                test_stopping_delivers_what_is_being_checked);
 
 	return g_test_run();
 }

@@ -10082,6 +10082,7 @@ release_components(ClawtDaemon *self)
      * dropped it -- never reaches clawt_daemon_stop().
      */
     clawt_daemon_reply_parts_teardown(self);
+    clawt_daemon_ack_teardown(self);
     clawt_daemon_turn_teardown(self);
     clawt_daemon_task_scope_teardown(self);
     clawt_daemon_sentinel_teardown(self);
@@ -13264,6 +13265,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      * a task manager and a router to settle it with.
      */
     clawt_daemon_reply_parts_teardown(self);
+    clawt_daemon_ack_teardown(self);
     clawt_daemon_turn_teardown(self);
     clawt_daemon_sentinel_teardown(self);
     clawt_daemon_tree_teardown(self);
@@ -13612,6 +13614,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      * away, and nothing a reload changed ever took effect.
      */
     clawt_agent_manager_set_config(self->agents, self->config);
+    clawt_daemon_search_forget(self);
     /* office.enabled may have changed */
     clawt_daemon_office_reconfigure(self);
     clawt_agent_manager_load(self->agents, NULL);

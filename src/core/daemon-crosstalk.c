@@ -88,6 +88,8 @@ struct _ClawtDaemonCrosstalk {
 	gchar          *provider_spec;
 	AiProvider     *provider_override;
 	guint           rewrites;   /* in flight */
+	GPtrArray      *rewriting;  /* RewriteJob*, unowned: those */
+	GPtrArray      *posting;    /* MatrixPost*, unowned: with no token yet */
 
 	/* A test's stand-in for posting into a channel (Matrix). */
 	ClawtDaemonCrosstalkChannelSend channel_send;
@@ -799,6 +801,7 @@ typedef struct {
 	gchar       *rooms;
 	gchar       *messages;
 	gchar       *homeserver;
+	gboolean     landed;   /* put in the chat as the daemon stopped */
 } MatrixPost;
 
 static void
@@ -850,10 +853,16 @@ on_matrix_token(
 
 	(void)source;
 
-	if (daemon->crosstalk == NULL) {
+	/* the token is not logged, and not left in memory either */
+	if (post->landed || daemon->crosstalk == NULL) {
+		if (token != NULL)
+			memset(token, 0, strlen(token));
+
 		matrix_post_free(post);
 		return;
 	}
+
+	g_ptr_array_remove(daemon->crosstalk->posting, post);
 
 	if (token == NULL) {
 		matrix_fallback(daemon, post->agent_id, post->room_id, post->body,
@@ -925,6 +934,7 @@ post_matrix(
 	post->messages = g_strdup(messages);
 	post->homeserver = g_strdup(
 		clawt_integration_binding_get_string(binding, "homeserver"));
+	g_ptr_array_add(self->posting, post);
 
 	/*
 	 * The token on a worker: a `command:` secret runs a program, and a
@@ -974,6 +984,7 @@ typedef struct {
 	gchar       *body;
 	gchar       *rooms;
 	gchar       *messages;
+	gboolean     landed;   /* posted as built, as the daemon stopped */
 } RewriteJob;
 
 static void
@@ -1005,13 +1016,12 @@ on_rewritten(
 
 	rewrite = clawt_crosstalk_rewrite_finish(result, &error);
 
-	if (job->daemon->crosstalk != NULL &&
-		job->daemon->crosstalk->rewrites > 0)
-		job->daemon->crosstalk->rewrites--;
-
-	/* A daemon that stopped meanwhile has nowhere to post it. */
-	if (job->daemon->crosstalk == NULL)
+	/* A daemon that stopped meanwhile has posted it already, as built. */
+	if (job->landed || job->daemon->crosstalk == NULL)
 		return;
+
+	g_ptr_array_remove(job->daemon->crosstalk->rewriting, job);
+	job->daemon->crosstalk->rewrites--;
 
 	/*
 	 * The record-built note on anything but a usable rewrite: turning
@@ -1111,6 +1121,7 @@ post(
 		job->rooms = g_steal_pointer(&rooms);
 		job->messages = g_steal_pointer(&messages);
 		daemon->crosstalk->rewrites++;
+		g_ptr_array_add(daemon->crosstalk->rewriting, job);
 
 		/* Under the daemon's context, so the timer fires on its loop. */
 		g_main_context_push_thread_default(daemon->main_context);
@@ -1279,6 +1290,8 @@ clawt_daemon_crosstalk_setup(
 	                                      waiting_free);
 	self->ledger = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                     through_free);
+	self->rewriting = g_ptr_array_new();
+	self->posting = g_ptr_array_new();
 
 	if (daemon->state_dir != NULL)
 		self->ledger_path = g_build_filename(daemon->state_dir,
@@ -1298,6 +1311,73 @@ clawt_daemon_crosstalk_setup(
 	self->tick = g_timeout_source_new_seconds(CROSSTALK_TICK_SECONDS);
 	g_source_set_callback(self->tick, on_tick, daemon, NULL);
 	g_source_attach(self->tick, daemon->main_context);
+}
+
+/*
+ * A note that cannot wait: into its room, or for a Matrix room into the
+ * chat, because a stopping daemon does not see a post through.
+ */
+static void
+deliver_now(
+	ClawtDaemon *daemon,
+	const gchar *agent_id,
+	Dest         dest,
+	const gchar *target,
+	const gchar *body,
+	const gchar *rooms,
+	const gchar *messages
+){
+	if (dest == DEST_MATRIX)
+		matrix_fallback(daemon, agent_id, target, body, rooms, messages,
+		                "the daemon was stopping");
+	else
+		deliver(daemon, agent_id, dest, target, body, rooms, messages);
+}
+
+/*
+ * Every summary not yet posted is posted, as built.  Its exchange is
+ * already marked told in the ledger, so the next start does not tell it
+ * again: one still piled up, with the model or waiting for its token was
+ * never told at all.
+ */
+static void
+post_what_waits(
+	ClawtDaemon *daemon
+){
+	ClawtDaemonCrosstalk *self = daemon->crosstalk;
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	for (i = 0; i < self->posting->len; i++) {
+		MatrixPost *post = g_ptr_array_index(self->posting, i);
+
+		post->landed = TRUE;
+		deliver_now(daemon, post->agent_id, DEST_MATRIX, post->room_id,
+		            post->body, post->rooms, post->messages);
+	}
+
+	for (i = 0; i < self->rewriting->len; i++) {
+		RewriteJob *job = g_ptr_array_index(self->rewriting, i);
+
+		job->landed = TRUE;
+		deliver_now(daemon, job->agent_id, job->dest, job->target, job->body,
+		            job->rooms, job->messages);
+	}
+
+	g_hash_table_iter_init(&iter, self->waiting);
+
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		Waiting *waiting = value;
+		g_autofree gchar *body = clawt_crosstalk_compose(waiting->exchanges,
+		                                                 waiting->agent_id);
+		g_autofree gchar *rooms = NULL;
+		g_autofree gchar *messages = NULL;
+
+		clawt_crosstalk_join_targets(waiting->exchanges, &rooms, &messages);
+		deliver_now(daemon, waiting->agent_id, waiting->dest, waiting->target,
+		            body, rooms, messages);
+	}
 }
 
 void
@@ -1325,11 +1405,14 @@ clawt_daemon_crosstalk_teardown(
 	 * Cleared before anything is freed, so a rewrite answering after
 	 * this finds no crosstalk and posts nothing into a daemon going away.
 	 */
+	post_what_waits(daemon);
 	daemon->crosstalk = NULL;
 
 	g_clear_object(&self->tracker);
 	g_clear_pointer(&self->waiting, g_hash_table_unref);
 	g_clear_pointer(&self->handed, g_hash_table_unref);
+	g_clear_pointer(&self->rewriting, g_ptr_array_unref);
+	g_clear_pointer(&self->posting, g_ptr_array_unref);
 	g_clear_pointer(&self->ledger, g_hash_table_unref);
 	g_free(self->ledger_path);
 	g_clear_object(&self->provider);

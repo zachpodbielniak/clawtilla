@@ -42,10 +42,10 @@ libresearch_binding(ClawtDaemon *self, const gchar *agent_id)
     return NULL;
 }
 
-static AiLibresearchSearch *
-search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
+AiLibresearchSearch *
+clawt_daemon_search_client(ClawtDaemon *self, const gchar *agent_id,
+                           GError **error)
 {
-    ClawtDaemon *self = user_data;
     ClawtIntegrationBinding *binding = NULL;
     g_autoptr(ClawtSecretRef) ref = NULL;
     g_autofree gchar *key = NULL;
@@ -89,6 +89,27 @@ search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
     clawt_integration_binding_unref(binding);
 
     return client;
+}
+
+static AiLibresearchSearch *
+search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
+{
+    return clawt_daemon_search_client(user_data, agent_id, error);
+}
+
+/*
+ * A client is kept under where its token is, not what it is, so a new
+ * token in the same file was not read until the daemon was restarted.
+ * Every client is made again at its next search after a reload; one in
+ * use holds its own reference.
+ */
+void
+clawt_daemon_search_forget(ClawtDaemon *self)
+{
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->search_clients != NULL)
+        g_hash_table_remove_all(self->search_clients);
 }
 
 void
