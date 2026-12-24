@@ -773,6 +773,94 @@ test_an_empty_number_is_not_zero(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── What the daemon said, still there when it is drawn ──────────── */
+
+/*
+ * A page asks the daemon more questions on its way to being drawn, and
+ * each one frees the reason the last was refused with.  The reason is
+ * shown all the same.
+ */
+static void
+test_a_refused_action_says_why(void)
+{
+	Fixture fixture = { 0 };
+	static const struct {
+		const gchar *path;
+		const gchar *form;
+		const gchar *kind;
+	} actions[] = {
+		{ "/routines/add", "id=daily&agent=beta&prompt=x&schedule=0+9+*+*+*",
+		  "routine.add" },
+		{ "/routines/daily/run", "", "routine.run" },
+		{ "/tasks/t1/comment", "text=hello", "task.comment" },
+		{ "/tasks/t1/cancel", "", "task.cancel" },
+		{ "/tasks/t1/link", "to=t2&kind=blocks", "task.link" },
+	};
+	g_autoptr(GString) silent = g_string_new(NULL);
+	guint i;
+
+	fixture_setup(&fixture);
+	clawt_web_register_work(htmx_server_get_router(fixture.server),
+	                        fixture.app);
+	says(fixture.daemon, "task.show",
+	     "{\"task\":{\"id\":\"t1\",\"title\":\"One\","
+	     "\"state\":\"running\",\"assignee\":\"beta\"}}");
+
+	for (i = 0; i < G_N_ELEMENTS(actions); i++) {
+		g_autofree gchar *reason = g_strdup_printf(
+			"because the %s moon is in the wrong house tonight",
+			actions[i].kind);
+		g_autofree gchar *reply = NULL;
+		g_autoptr(JsonNode) sent = NULL;
+
+		refuses(fixture.daemon, actions[i].kind, reason);
+		reply = post(&fixture, actions[i].path, actions[i].form);
+		sent = asked(fixture.daemon, actions[i].kind);
+		if (sent == NULL)
+			g_error("%s asked no %s", actions[i].path, actions[i].kind);
+		if (strstr(reply, reason) == NULL)
+			g_string_append_printf(silent, " %s", actions[i].path);
+	}
+
+	/* every one of them, not only the first */
+	g_assert_cmpstr(silent->str, ==, "");
+
+	fixture_teardown(&fixture);
+}
+
+/* A save that was taken with something refused says the something. */
+static void
+test_a_routine_saved_in_part_says_so(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+
+	fixture_setup(&fixture);
+	clawt_web_register_work(htmx_server_get_router(fixture.server),
+	                        fixture.app);
+	says(fixture.daemon, "routine.add",
+	     "{\"ok\":true,\"refused\":[{\"agent\":\"beta\","
+	     "\"message\":\"its computer cannot be confined\"}]}");
+	reply = post(&fixture, "/routines/add",
+	             "id=daily&agent=beta&prompt=x&schedule=0+9+*+*+*");
+	g_assert_nonnull(strstr(reply, "its computer cannot be confined"));
+	fixture_teardown(&fixture);
+}
+
+/* The sidebar names what the daemon refused the fleet with. */
+static void
+test_the_sidebar_says_why_it_is_empty(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+
+	fixture_setup(&fixture);
+	refuses(fixture.daemon, "agent.list", "the fleet is being moved");
+	reply = get(&fixture, "/f/sidebar");
+	g_assert_nonnull(strstr(reply, "the fleet is being moved"));
+	fixture_teardown(&fixture);
+}
+
 /* Both of an integration's references go up when both were filled in. */
 static void
 test_every_secret_is_sent(void)
@@ -1619,6 +1707,12 @@ main(int argc, char *argv[])
 	                test_our_pages_say_whose_they_are);
 	g_test_add_func("/web-pages/gate/sign-in-is-a-write",
 	                test_a_link_starts_no_sign_in);
+	g_test_add_func("/web-pages/said/refused-action",
+	                test_a_refused_action_says_why);
+	g_test_add_func("/web-pages/said/routine-in-part",
+	                test_a_routine_saved_in_part_says_so);
+	g_test_add_func("/web-pages/said/sidebar",
+	                test_the_sidebar_says_why_it_is_empty);
 	g_test_add_func("/web-pages/gate/not-framed",
 	                test_no_page_can_be_framed);
 	g_test_add_func("/web-pages/integration/empty-number",
