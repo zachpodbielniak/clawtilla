@@ -606,9 +606,24 @@ assert_work_fails(
 		"New work", "d", "https://venture.test/ticket/70", NULL);
 	g_assert_nonnull(ticket);
 
+	/* and an automation's delegate action */
+	{
+		g_autoptr(GHashTable) params = g_hash_table_new(g_str_hash,
+		                                                g_str_equal);
+		g_autoptr(GHashTable) result = NULL;
+		g_autoptr(GError) error = NULL;
+
+		g_hash_table_insert(params, "agent", (gpointer)agent);
+		g_hash_table_insert(params, "prompt", "count them again");
+		g_assert_false(clawt_daemon_pod_action("delegate", params, &result,
+		                                       fixture->daemon, &error));
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, why));
+	}
+
 	tasks = clawt_task_manager_list(clawt_daemon_get_tasks(fixture->daemon),
 	                                agent, TRUE);
-	g_assert_cmpuint(tasks->len, ==, 2);
+	g_assert_cmpuint(tasks->len, ==, 3);
 	for (i = 0; i < tasks->len; i++)
 		g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(tasks, i)),
 		                ==, CLAWT_TASK_FAILED);

@@ -229,6 +229,26 @@ ClawtDecision *clawt_decision_store_settle_default(ClawtDecisionStore *self,
                                                    GError            **error);
 
 /**
+ * clawt_decision_store_rename_agent:
+ * @self: a #ClawtDecisionStore
+ * @from: the agent's id
+ * @to: its new id
+ * @error: (nullable): return location for a #GError
+ *
+ * Rewrites every decision that names @from -- who asked, whom it was put
+ * to first, who answered -- and the direct room it was asked in, open and
+ * settled alike, all or nothing.
+ *
+ * Returns: how many decisions changed, or -1 with @error set
+ *
+ * Since: 0.103.0
+ */
+gint clawt_decision_store_rename_agent(ClawtDecisionStore *self,
+                                       const gchar        *from,
+                                       const gchar        *to,
+                                       GError            **error);
+
+/**
  * clawt_decision_store_count_open:
  * @self: a #ClawtDecisionStore
  *

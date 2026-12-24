@@ -423,7 +423,7 @@ GPtrArray *clawt_room_get_history(ClawtRoom *self, guint limit);
  * Returns: (transfer full) (nullable) (element-type ClawtMessage): the
  *   page, oldest first, or %NULL when the room does not hold @before
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 GPtrArray *clawt_room_get_history_before(ClawtRoom   *self,
                                          const gchar *before,

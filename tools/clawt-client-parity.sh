@@ -156,7 +156,7 @@ declare -A AFFORDANCES=(
     ["zoom"]="clawt_gtk_bind_zoom|clawt_zoom_native|clawt_lrg_bind_zoom"
     ["named sessions"]="clawt_gtk_fill_session_menu|session_switcher|fill_session_bar"
     # An export or a copy of a conversation holds all of it, read back a
-    # page at a time (0.102.0, VENTURE #1014), not the end of it.
+    # page at a time (0.103.0, VENTURE #1014), not the end of it.
     ["whole conversation export"]="clawt_history_pages_next|clawt_history_pages_next|clawt_history_pages_next"
     ["session events"]="clawt_gtk_on_session_event|on_session_fragment|on_session_event"
     ["session last activity"]="session_activity_label|session_activity_label|session_activity_label"

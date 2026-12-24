@@ -2694,6 +2694,11 @@ JsonNode *clawt_daemon_run_cli_tool(ClawtDaemon         *self,
                                     ClawtDaemonToolFunc  func,
                                     gpointer             data);
 
+/* What a pod's clawtilla action does; @user_data is the daemon. */
+gboolean clawt_daemon_pod_action(const gchar *action, GHashTable *params,
+                                 GHashTable **out_result, gpointer user_data,
+                                 GError **error);
+
 /*
  * A comment kept on a task and said to its assignee (daemon-task.c).
  * @party is who it is from as `waiting_on` names them -- `operator`, an

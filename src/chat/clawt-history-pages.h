@@ -46,7 +46,7 @@ G_BEGIN_DECLS
  * }
  * ]|
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 typedef struct _ClawtHistoryPages ClawtHistoryPages;
 
@@ -61,7 +61,7 @@ GType clawt_history_pages_get_type(void) G_GNUC_CONST;
  *
  * Returns: (transfer full): the conversation, nothing read yet
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 ClawtHistoryPages *clawt_history_pages_new(const gchar *room,
                                            const gchar *as);
@@ -72,7 +72,7 @@ ClawtHistoryPages *clawt_history_pages_new(const gchar *room,
  *
  * Returns: (transfer full): @self
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 ClawtHistoryPages *clawt_history_pages_ref(ClawtHistoryPages *self);
 
@@ -80,7 +80,7 @@ ClawtHistoryPages *clawt_history_pages_ref(ClawtHistoryPages *self);
  * clawt_history_pages_unref:
  * @self: (transfer full): a #ClawtHistoryPages
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 void clawt_history_pages_unref(ClawtHistoryPages *self);
 
@@ -91,7 +91,7 @@ void clawt_history_pages_unref(ClawtHistoryPages *self);
  * Returns: (transfer full) (nullable): the payload of the next
  *   `room.history` to send, or %NULL when there is nothing left to ask
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 JsonNode *clawt_history_pages_next(ClawtHistoryPages *self);
 
@@ -108,7 +108,7 @@ JsonNode *clawt_history_pages_next(ClawtHistoryPages *self);
  * Returns: %FALSE when the conversation cannot be read, for the reason
  *   in @error
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gboolean clawt_history_pages_take(ClawtHistoryPages *self,
                                   JsonNode          *reply,
@@ -121,7 +121,7 @@ gboolean clawt_history_pages_take(ClawtHistoryPages *self,
  * Returns: (transfer none): the room the daemon says this is, or what was
  *   asked for until it has answered
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 const gchar *clawt_history_pages_get_room(ClawtHistoryPages *self);
 
@@ -134,7 +134,7 @@ const gchar *clawt_history_pages_get_room(ClawtHistoryPages *self);
  * Returns: (transfer none) (element-type ClawtMessage): everything read,
  *   oldest first, timestamped, for clawt_export_transcript()
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 GPtrArray *clawt_history_pages_get_messages(ClawtHistoryPages *self);
 
@@ -143,12 +143,12 @@ GPtrArray *clawt_history_pages_get_messages(ClawtHistoryPages *self);
  * @self: a #ClawtHistoryPages
  *
  * What to tell the person when the daemon could not give all of it: one
- * older than 0.102.0 has no `before` and only ever gives the end.
+ * older than 0.103.0 has no `before` and only ever gives the end.
  *
  * Returns: (transfer full) (nullable): the sentence, or %NULL when
  *   nothing is missing
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gchar *clawt_history_pages_dup_caveat(ClawtHistoryPages *self);
 

@@ -461,7 +461,7 @@ In the main chat it clears the agent's whole AI session, the same as before.
 
 =/export= and =/copy= go through =clawt_export_transcript()=, the same
 function the GTK client uses, so the two produce the same bytes.  Three
-formats: markdown, org, plain.  They hold the whole conversation, read a page at a time (since 0.102.0; before, only its last 1000 messages, without a word).
+formats: markdown, org, plain.  They hold the whole conversation, read a page at a time (since 0.103.0; before, only its last 1000 messages, without a word).
 
 **** Sending
 

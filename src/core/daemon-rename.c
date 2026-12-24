@@ -941,6 +941,15 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
         g_clear_error(&error);
     }
 
+    /* Its questions, or one still open names an agent there is no more. */
+    if (self->decisions != NULL &&
+        clawt_decision_store_rename_agent(self->decisions, job->from, job->to,
+                                          &error) < 0) {
+        g_warning("rename %s: its decisions keep the old id: %s",
+                  job->from, error->message);
+        g_clear_error(&error);
+    }
+
     if (self->sessions != NULL &&
         !clawt_session_store_rename_agent(self->sessions, job->from, job->to,
                                           &error)) {

@@ -1007,6 +1007,44 @@ test_a_rename_moves_its_handoffs(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A question kept under the old id: the inbox showed an agent that was
+ * gone, and answering it reached nobody (VENTURE #1014).
+ */
+static void
+test_a_rename_moves_its_decisions(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtDecision) asked = clawt_decision_new("d-asked", "kudu",
+                                                        "Which host?");
+    g_autoptr(ClawtDecision) other = clawt_decision_new("d-other", "oryx",
+                                                        "Which port?");
+    g_autoptr(ClawtDecision) moved = NULL;
+    g_autoptr(ClawtDecision) left = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *one = NULL;
+    g_autofree gchar *two = NULL;
+
+    fixture_setup(&fixture, ONE_AGENT);
+    clawt_decision_set_room(asked, "dm:kudu:oryx");
+    clawt_decision_set_room(other, "ops");
+    one = clawt_decision_store_post(fixture.daemon->decisions, asked, &error);
+    g_assert_no_error(error);
+    two = clawt_decision_store_post(fixture.daemon->decisions, other, &error);
+    g_assert_no_error(error);
+
+    ask_ok(&fixture, "agent.rename", "{\"from\":\"kudu\",\"to\":\"zebra\"}");
+
+    moved = clawt_decision_store_get(fixture.daemon->decisions, one);
+    left = clawt_decision_store_get(fixture.daemon->decisions, two);
+    g_assert_cmpstr(clawt_decision_get_agent(moved), ==, "zebra");
+    g_assert_cmpstr(clawt_decision_get_room(moved), ==, "dm:oryx:zebra");
+    g_assert_cmpstr(clawt_decision_get_agent(left), ==, "oryx");
+    g_assert_cmpstr(clawt_decision_get_room(left), ==, "ops");
+
+    fixture_teardown(&fixture);
+}
+
 /* ── Stopping ────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1426,6 +1464,8 @@ main(int argc, char **argv)
                     test_a_rename_keeps_the_hold);
     g_test_add_func("/agent-lifecycle/rename/moves-its-handoffs",
                     test_a_rename_moves_its_handoffs);
+    g_test_add_func("/agent-lifecycle/rename/moves-its-decisions",
+                    test_a_rename_moves_its_decisions);
     g_test_add_func("/agent-lifecycle/stop/reaches-a-start-on-its-way",
                     test_a_stop_reaches_a_start_on_its_way);
     g_test_add_func("/agent-lifecycle/rename/takes-what-was-said",

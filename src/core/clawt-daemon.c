@@ -1054,9 +1054,10 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
  * rule is not a feature anybody asked for, and adding it later is easier
  * than taking it back.
  */
-static gboolean
-pod_action(const gchar *action, GHashTable *params, GHashTable **out_result,
-           gpointer user_data, GError **error)
+gboolean
+clawt_daemon_pod_action(const gchar *action, GHashTable *params,
+                        GHashTable **out_result, gpointer user_data,
+                        GError **error)
 {
     ClawtDaemon *self = user_data;
     const gchar *agent = g_hash_table_lookup(params, "agent");
@@ -1125,6 +1126,7 @@ pod_action(const gchar *action, GHashTable *params, GHashTable **out_result,
 
     if (g_strcmp0(action, "delegate") == 0) {
         const gchar *prompt = g_hash_table_lookup(params, "prompt");
+        g_autoptr(GError) refused = NULL;
         ClawtTask *task;
 
         if (agent == NULL || prompt == NULL) {
@@ -1144,8 +1146,13 @@ pod_action(const gchar *action, GHashTable *params, GHashTable **out_result,
 
         if (clawt_mailbox_router_send_to(self->router, "user", agent, prompt,
                                          clawt_task_get_id(task), 0,
-                                         error) < 0)
+                                         &refused) < 0) {
+            /* Nobody has it, so it is not left running. */
+            clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
+                                    refused->message);
+            g_propagate_error(error, g_steal_pointer(&refused));
             return FALSE;
+        }
 
         g_hash_table_insert(result, g_strdup("id"),
                             g_strdup(clawt_task_get_id(task)));
@@ -13364,7 +13371,7 @@ daemon_start(ClawtDaemon *self, GError **error)
         g_autoptr(GError) local = NULL;
 
         self->automation = clawt_automation_new(self->bus, self->main_context,
-                                                pod_action, self);
+                                                clawt_daemon_pod_action, self);
 
         /*
          * A failure here disables the automation and nothing else. Pods

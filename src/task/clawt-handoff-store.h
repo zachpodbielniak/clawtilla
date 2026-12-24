@@ -104,7 +104,7 @@ gboolean clawt_handoff_store_update(ClawtHandoffStore *self,
  *
  * Returns: how many handoffs changed, or -1 on failure
  *
- * Since: 0.102.0
+ * Since: 0.103.0
  */
 gint clawt_handoff_store_rename_agent(ClawtHandoffStore *self,
                                       const gchar       *from,

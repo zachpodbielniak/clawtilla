@@ -682,6 +682,102 @@ clawt_decision_store_settle_default(
     return g_steal_pointer(&decision);
 }
 
+/* One decision as the rename leaves it; its room is judged by the one
+ * function that knows which room ids carry an agent. */
+static gboolean
+rename_row(ClawtDecisionStore *self, const gchar *id, const gchar *room,
+           const gchar *from, const gchar *to, gint *changed)
+{
+    g_autofree gchar *moved = room != NULL
+        ? clawt_room_id_rename_agent(room, from, to) : NULL;
+    sqlite3_stmt *stmt = NULL;
+    gboolean ok;
+
+    if (sqlite3_prepare_v2(self->db,
+                           "UPDATE decisions SET"
+                           " agent = CASE agent WHEN ?1 THEN ?2"
+                           "         ELSE agent END,"
+                           " routed_to = CASE routed_to WHEN ?1 THEN ?2"
+                           "             ELSE routed_to END,"
+                           " answered_by = CASE answered_by WHEN ?1 THEN ?2"
+                           "               ELSE answered_by END,"
+                           " room = COALESCE(?3, room)"
+                           " WHERE id = ?4 AND (agent = ?1"
+                           "   OR routed_to = ?1 OR answered_by = ?1"
+                           "   OR ?3 IS NOT NULL)",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return FALSE;
+
+    sqlite3_bind_text(stmt, 1, from, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, to, -1, SQLITE_TRANSIENT);
+    if (moved != NULL)
+        sqlite3_bind_text(stmt, 3, moved, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, id, -1, SQLITE_TRANSIENT);
+
+    ok = sqlite3_step(stmt) == SQLITE_DONE;
+    if (ok)
+        *changed += sqlite3_changes(self->db);
+    sqlite3_finalize(stmt);
+
+    return ok;
+}
+
+gint
+clawt_decision_store_rename_agent(ClawtDecisionStore *self,
+                                  const gchar *from, const gchar *to,
+                                  GError **error)
+{
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+    sqlite3_stmt *stmt = NULL;
+    gint changed = 0;
+    gint step = SQLITE_ERROR;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), -1);
+    g_return_val_if_fail(from != NULL && to != NULL, -1);
+
+    if (sqlite3_exec(self->db, "BEGIN IMMEDIATE", NULL, NULL,
+                     NULL) != SQLITE_OK) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "could not rename an agent's decisions: %s",
+                    sqlite3_errmsg(self->db));
+        return -1;
+    }
+
+    /* Read first: a row changed under an open SELECT may come round again. */
+    if (sqlite3_prepare_v2(self->db, "SELECT id, room FROM decisions", -1,
+                           &stmt, NULL) == SQLITE_OK)
+        while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+            g_ptr_array_add(ids, g_strdup(
+                (const gchar *)sqlite3_column_text(stmt, 0)));
+            g_ptr_array_add(rooms, g_strdup(
+                (const gchar *)sqlite3_column_text(stmt, 1)));
+        }
+
+    if (step != SQLITE_DONE)
+        goto failed;
+
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    for (i = 0; i < ids->len; i++)
+        if (!rename_row(self, g_ptr_array_index(ids, i),
+                        g_ptr_array_index(rooms, i), from, to, &changed))
+            goto failed;
+
+    if (sqlite3_exec(self->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return changed;
+
+failed:
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                "could not rename an agent's decisions: %s",
+                sqlite3_errmsg(self->db));
+    sqlite3_finalize(stmt);
+    sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+    return -1;
+}
+
 guint
 clawt_decision_store_count_open(ClawtDecisionStore *self)
 {
