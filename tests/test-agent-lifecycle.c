@@ -20,6 +20,7 @@
 
 #include <clawtilla.h>
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -143,14 +144,38 @@ tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/* A daemon on the fixture's files, and a client of it. */
+static void
+fixture_up(Fixture *fixture)
+{
+    g_autofree gchar *socket = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture->context = g_main_context_new();
+    g_main_context_push_thread_default(fixture->context);
+    fixture->daemon = clawt_daemon_new(fixture->config_path,
+                                       fixture->context);
+    g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+    g_assert_no_error(error);
+    clawt_daemon_render_flush(fixture->daemon);
+    clawt_store_writer_flush();
+
+    socket = g_build_filename(fixture->dir, "daemon.sock", NULL);
+    fixture->client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(fixture->client, &error));
+    g_assert_no_error(error);
+
+    fixture->ticker = g_timeout_source_new(20);
+    g_source_set_callback(fixture->ticker, tick, fixture, NULL);
+    g_source_attach(fixture->ticker, fixture->context);
+}
+
 static void
 fixture_setup(Fixture *fixture, const gchar *agents)
 {
     g_autofree gchar *yaml = NULL;
-    g_autofree gchar *socket = NULL;
     g_autofree gchar *binary = g_build_filename(CLAWT_TEST_FIXTURES,
                                                 "fake-libreclaw", NULL);
-    g_autoptr(GError) error = NULL;
 
     fixture->dir = g_dir_make_tmp("clawt-lifecycle-XXXXXX", NULL);
     g_assert_nonnull(fixture->dir);
@@ -182,27 +207,11 @@ fixture_setup(Fixture *fixture, const gchar *agents)
         g_assert_true(g_file_set_contents(pod, fixture->pod, -1, NULL));
     }
 
-    fixture->context = g_main_context_new();
-    g_main_context_push_thread_default(fixture->context);
-    fixture->daemon = clawt_daemon_new(fixture->config_path,
-                                       fixture->context);
-    g_assert_true(clawt_daemon_start(fixture->daemon, &error));
-    g_assert_no_error(error);
-    clawt_daemon_render_flush(fixture->daemon);
-    clawt_store_writer_flush();
-
-    socket = g_build_filename(fixture->dir, "daemon.sock", NULL);
-    fixture->client = clawt_client_new(socket);
-    g_assert_true(clawt_client_connect(fixture->client, &error));
-    g_assert_no_error(error);
-
-    fixture->ticker = g_timeout_source_new(20);
-    g_source_set_callback(fixture->ticker, tick, fixture, NULL);
-    g_source_attach(fixture->ticker, fixture->context);
+    fixture_up(fixture);
 }
 
 static void
-fixture_teardown(Fixture *fixture)
+fixture_down(Fixture *fixture)
 {
     g_source_destroy(fixture->ticker);
     g_source_unref(fixture->ticker);
@@ -215,7 +224,12 @@ fixture_teardown(Fixture *fixture)
         ;
     g_main_context_pop_thread_default(fixture->context);
     g_main_context_unref(fixture->context);
+}
 
+static void
+fixture_teardown(Fixture *fixture)
+{
+    fixture_down(fixture);
     clawt_test_remove_tree(fixture->dir);
     g_free(fixture->dir);
     g_free(fixture->config_path);
@@ -427,6 +441,7 @@ test_a_refused_removal_destroys_nothing(void)
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *file = NULL;
+    g_autofree gchar *record = NULL;
     const gchar *remove = "{\"agent\":\"kudu\",\"remove_files\":true,"
                           "\"remove_computer\":true}";
 
@@ -442,6 +457,9 @@ test_a_refused_removal_destroys_nothing(void)
     edit_by_hand(&fixture);
     ask_refused(&fixture, "agent.remove", remove, "changed on disk");
     assert_untouched(&fixture, box, file);
+    record = g_build_filename(fixture.dir, "state", "teardowns", "kudu.yaml",
+                              NULL);
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
 
     /* and with nobody to answer later */
     edit_by_hand(&fixture);
@@ -493,6 +511,210 @@ test_a_removal_keeps_the_loop(void)
     ask_clear(&removal);
 
     ask_ok(&fixture, "agent.create", "{\"id\":\"kudu\",\"start\":false}");
+    fixture_teardown(&fixture);
+}
+
+/* A file with something in it, its directories made. */
+static void
+write_file(const gchar *path, const gchar *text)
+{
+    g_autofree gchar *dir = g_path_get_dirname(path);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+/* Until no removal is under way. */
+static void
+wait_removed(Fixture *fixture)
+{
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    while (fixture->daemon->removing != NULL &&
+           g_hash_table_size(fixture->daemon->removing) > 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+}
+
+#define QEMU_AGENT                                                          \
+    "agents:\n  - id: kudu\n    runtime:\n      autostart: false\n"         \
+    "    computer:\n      type: vm\n      vm:\n        backend: qemu\n"      \
+    "  - id: oryx\n    runtime:\n      autostart: false\n"
+
+/*
+ * A daemon that stopped between the agent leaving the file and its machine
+ * and files going finishes the removal at its next start, from what was
+ * written down first.  The stop is played by putting back what a removal
+ * under way had on disk: a real one is over before a test can stop it.
+ */
+static void
+test_a_cut_short_removal_is_finished(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    g_autofree gchar *record = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *theirs = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *disk = g_build_filename(
+        g_get_user_data_dir(), "clawtilla", "vms", "kudu", "overlay.qcow2",
+        NULL);
+    GStatBuf status;
+    Ask removal;
+
+    fixture_setup(&fixture, QEMU_AGENT);
+    box = give_box(&fixture, "kudu", HELD_MS);
+    file = put_file(&fixture, "kudu");
+    theirs = put_file(&fixture, "oryx");
+    record = g_build_filename(fixture.dir, "state", "teardowns", "kudu.yaml",
+                              NULL);
+    state = g_build_filename(fixture.dir, "state", "agents", "kudu", "kept",
+                             NULL);
+
+    ask_begin(&fixture, &removal, "agent.remove",
+              "{\"agent\":\"kudu\",\"remove_files\":true,"
+              "\"remove_computer\":true}");
+    while (agent_of(&fixture, "kudu") != NULL)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_true(g_file_get_contents(record, &text, NULL, NULL));
+    g_assert_cmpint(g_stat(record, &status), ==, 0);
+    g_assert_cmpint(status.st_mode & 0777, ==, 0600);
+
+    /* and an unhindered one leaves no record */
+    ask_wait(&fixture, &removal);
+    g_assert_no_error(removal.error);
+    ask_clear(&removal);
+    g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+    fixture_down(&fixture);
+
+    write_file(record, text);
+    write_file(file, "left\n");
+    write_file(state, "left\n");
+    write_file(disk, "left\n");
+    fixture_up(&fixture);
+    ask_refused(&fixture, "agent.create",
+                "{\"id\":\"kudu\",\"start\":false}", "still being removed");
+    wait_removed(&fixture);
+
+    g_assert_false(g_file_test(disk, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(theirs, G_FILE_TEST_EXISTS));
+
+    ask_ok(&fixture, "agent.create", "{\"id\":\"kudu\",\"start\":false}");
+    fixture_teardown(&fixture);
+}
+
+/* A record of @id: its workspace, and a qemu machine when @machine. */
+static gchar *
+put_record(Fixture *fixture, const gchar *id, const gchar *workspace,
+           gboolean machine)
+{
+    g_autofree gchar *name = g_strconcat(id, ".yaml", NULL);
+    gchar *path = g_build_filename(fixture->dir, "state", "teardowns", name,
+                                   NULL);
+    g_autofree gchar *text = g_strdup_printf(
+        "agent: %s\n%sfiles:\n  workspace: \"%s\"\n"
+        "  state_dir: \"%s/state/agents/%s\"\n", id,
+        machine ? "computer:\n  computer.type: vm\n"
+                  "  computer.vm.backend: qemu\n" : "",
+        workspace, fixture->dir, id);
+
+    write_file(path, text);
+    return path;
+}
+
+/*
+ * What a record may not do: take what an agent has now, reach outside the
+ * roots, or destroy a machine that did not say it was gone.
+ */
+static void
+test_a_removal_is_not_finished_on_a_guess(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GSocketListener) qmp = g_socket_listener_new();
+    g_autoptr(GSocketAddress) address = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *sockets = g_build_filename(g_get_user_runtime_dir(),
+                                                 "clawtilla", "vm", NULL);
+    g_autofree gchar *socket = g_build_filename(sockets, "clawt-busy", NULL);
+    g_autofree gchar *disk = g_build_filename(
+        g_get_user_data_dir(), "clawtilla", "vms", "busy", "overlay.qcow2",
+        NULL);
+    g_autofree gchar *busy_file = NULL;
+    g_autofree gchar *oryx_file = NULL;
+    g_autofree gchar *outside_file = NULL;
+    g_autofree gchar *oryx_dir = NULL;
+    g_autofree gchar *outside_dir = NULL;
+    g_autofree gchar *busy_dir = NULL;
+    g_autofree gchar *oryx = NULL;
+    g_autofree gchar *outside = NULL;
+    g_autofree gchar *taken = NULL;
+    g_autofree gchar *busy = NULL;
+    g_autofree gchar *junk = NULL;
+    g_autofree gchar *left = NULL;
+
+    fixture_setup(&fixture, QEMU_AGENT);
+    fixture_down(&fixture);
+
+    oryx_file = put_file(&fixture, "oryx");
+    busy_file = put_file(&fixture, "busy");
+    outside_file = g_build_filename(fixture.dir, "elsewhere", "mine", NULL);
+    write_file(outside_file, "mine\n");
+    write_file(disk, "in use\n");
+    oryx_dir = g_path_get_dirname(oryx_file);
+    busy_dir = g_path_get_dirname(busy_file);
+    outside_dir = g_path_get_dirname(outside_file);
+
+    oryx = put_record(&fixture, "oryx", oryx_dir, FALSE);
+    outside = put_record(&fixture, "outside", outside_dir, FALSE);
+    taken = put_record(&fixture, "taken", oryx_dir, FALSE);
+    busy = put_record(&fixture, "busy", busy_dir, TRUE);
+    junk = g_build_filename(fixture.dir, "state", "teardowns", "junk.yaml",
+                            NULL);
+    write_file(junk, "agent: kudu\nfiles: {}\n");
+
+    /* something answers for busy's guest, so its disk is in use */
+    g_assert_cmpint(g_mkdir_with_parents(sockets, 0700), ==, 0);
+    address = g_unix_socket_address_new(socket);
+    g_assert_true(g_socket_listener_add_address(
+        qmp, address, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL,
+        NULL, &error));
+    g_assert_no_error(error);
+
+    fixture_up(&fixture);
+    wait_removed(&fixture);
+
+    /* the agent that has the id, and the one that has the directory */
+    g_assert_true(g_file_test(oryx_file, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(oryx, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(taken, G_FILE_TEST_EXISTS));
+
+    /* outside the roots, reported once; unreadable, left where it is */
+    g_assert_true(g_file_test(outside_file, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(outside, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(junk, G_FILE_TEST_EXISTS));
+
+    /* the files went, the machine is still on the record */
+    g_assert_true(g_file_test(disk, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(busy_file, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_get_contents(busy, &left, NULL, NULL));
+    g_assert_nonnull(strstr(left, "computer.vm.backend"));
+    g_assert_null(strstr(left, "workspace"));
+    fixture_down(&fixture);
+
+    /* and goes at the start after the guest has */
+    g_socket_listener_close(qmp);
+    fixture_up(&fixture);
+    wait_removed(&fixture);
+    g_assert_false(g_file_test(disk, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(busy, G_FILE_TEST_EXISTS));
+
     fixture_teardown(&fixture);
 }
 
@@ -1605,6 +1827,7 @@ test_a_reaped_helper_takes_its_container(void)
         g_autoptr(GError) error = NULL;
         g_autofree gchar *child = NULL;
         g_autofree gchar *json = NULL;
+        g_autofree gchar *record = NULL;
         Ask ask;
 
         child = clawt_daemon_ephemeral_spawn(fixture.daemon, "kudu",
@@ -1614,9 +1837,16 @@ test_a_reaped_helper_takes_its_container(void)
         box = give_box(&fixture, child, HELD_MS);
         json = g_strdup_printf("{\"agent\":\"%s\",\"force\":true}", child);
 
+        record = g_strdup_printf("%s/state/teardowns/%s.yaml", fixture.dir,
+                                 child);
+
         ask_begin(&fixture, &ask, kinds[i], json);
+        while (agent_of(&fixture, child) != NULL)
+            g_main_context_iteration(fixture.context, TRUE);
+        g_assert_true(g_file_test(record, G_FILE_TEST_EXISTS));
         ask_wait(&fixture, &ask);
         g_assert_no_error(ask.error);
+        g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
         g_assert_cmpuint(ask.ticks, >=, MIN_TICKS);
         ask_clear(&ask);
 
@@ -1753,15 +1983,23 @@ main(int argc, char **argv)
 {
     g_autofree gchar *data = g_dir_make_tmp("clawt-lifecycle-data-XXXXXX",
                                             NULL);
+    g_autofree gchar *runtime = g_build_filename(data, "run", NULL);
     gint status;
 
     g_setenv("XDG_DATA_HOME", data, TRUE);
+    /* a qemu guest's control socket, removed with the guest */
+    g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
+    g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
     clawt_test_init(&argc, &argv);
     /* a refused save and a reload over one warn, which is the case here */
     g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
 
     g_test_add_func("/agent-lifecycle/remove/refused-destroys-nothing",
                     test_a_refused_removal_destroys_nothing);
+    g_test_add_func("/agent-lifecycle/remove/finished-by-the-next-start",
+                    test_a_cut_short_removal_is_finished);
+    g_test_add_func("/agent-lifecycle/remove/not-on-a-guess",
+                    test_a_removal_is_not_finished_on_a_guess);
     g_test_add_func("/agent-lifecycle/remove/keeps-the-loop",
                     test_a_removal_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/remove/forgets-its-conversations",

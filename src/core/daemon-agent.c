@@ -1982,8 +1982,11 @@ static void
 on_removal_purged(gboolean ok, gboolean was_linked, const GError *error,
                   gpointer data)
 {
-    agent_removal_note_files(data, ok, was_linked, error);
-    agent_removal_answer(data);
+    AgentRemoval *removal = data;
+
+    clawt_daemon_teardown_files_done(removal->daemon, removal->agent_id);
+    agent_removal_note_files(removal, ok, was_linked, error);
+    agent_removal_answer(removal);
 }
 
 /* The files, after the machine that may have had them mounted. */
@@ -2016,8 +2019,7 @@ agent_removal_files(AgentRemoval *removal)
         gboolean ok = clawt_daemon_agent_purge_finish(removal->daemon, purge,
                                                       &linked, &error);
 
-        agent_removal_note_files(removal, ok, linked, error);
-        agent_removal_answer(removal);
+        on_removal_purged(ok, linked, error, removal);
     }
 }
 
@@ -2027,7 +2029,7 @@ on_removal_computer_down(ClawtDaemon *self, const GError *error,
 {
     AgentRemoval *removal = data;
 
-    (void)self;
+    clawt_daemon_teardown_computer_done(self, removal->agent_id, error);
 
     /*
      * Reported, not fatal.  The agent is gone, and failing its removal
@@ -2058,6 +2060,7 @@ on_removal_saved(ClawtDaemon *self, const GError *refused, gpointer data)
          */
         clawt_daemon_agent_purge_cancel(self,
                                         g_steal_pointer(&removal->purge));
+        clawt_daemon_teardown_forget(self, removal->agent_id);
         g_hash_table_remove(self->removing, removal->agent_id);
 
         if (!clawt_daemon_reload(self, &error))
@@ -2200,6 +2203,17 @@ agent_remove(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
                 purge_error != NULL ? purge_error->message : "not removed");
     }
 
+    /*
+     * Before the entry goes, which is all that points at either: a daemon
+     * that stops in between finishes from this (VENTURE #1014).
+     */
+    if (!clawt_daemon_teardown_record(self, config, removal->computer,
+                                      removal->purge != NULL, &error)) {
+        reply = clawt_ipc_error_new(request, error->code, error->message);
+        agent_removal_release(removal);
+        return reply;
+    }
+
     /* The id is not free until its machine and its files have gone. */
     if (self->removing == NULL)
         self->removing = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -2214,6 +2228,7 @@ agent_remove(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
         if (!clawt_daemon_reload(self, &reload_error))
             g_warning("config: reload after a refused save failed: %s",
                       reload_error->message);
+        clawt_daemon_teardown_forget(self, agent_id);
         reply = clawt_ipc_error_new(request, error->code, error->message);
         agent_removal_release(removal);
         return reply;

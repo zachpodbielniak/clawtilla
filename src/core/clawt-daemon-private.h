@@ -1618,6 +1618,39 @@ ClawtAgentPurge *clawt_daemon_agent_purge_begin(ClawtDaemon      *self,
                                                ClawtAgentConfig *config,
                                                GError          **error);
 
+/* The same for an agent the configuration no longer has. */
+ClawtAgentPurge *clawt_daemon_agent_purge_begin_at(ClawtDaemon  *self,
+                                                   const gchar  *agent_id,
+                                                   const gchar  *workspace,
+                                                   GError      **error);
+
+/*
+ * Writes down what the removal of @config's agent is about to destroy,
+ * before its entry goes: a daemon that stops in between finishes it at its
+ * next start (daemon-teardown.c, VENTURE #1014).  @computer is the machine
+ * to destroy, or %NULL; @files whether its files go.  On %FALSE nothing
+ * may be removed.
+ *
+ * Forgotten when the agent stays after all, adopted when an agent has its
+ * id again, which is said in the log; struck off as the machine and the files go.  @error is why the machine did not,
+ * and keeps it on the record.
+ */
+gboolean clawt_daemon_teardown_record(ClawtDaemon      *self,
+                                      ClawtAgentConfig *config,
+                                      ClawtComputer    *computer,
+                                      gboolean          files,
+                                      GError          **error);
+void clawt_daemon_teardown_forget(ClawtDaemon *self, const gchar *agent_id);
+void clawt_daemon_teardown_adopted(ClawtDaemon *self, const gchar *agent_id);
+void clawt_daemon_teardown_computer_done(ClawtDaemon  *self,
+                                         const gchar  *agent_id,
+                                         const GError *error);
+void clawt_daemon_teardown_files_done(ClawtDaemon *self,
+                                      const gchar *agent_id);
+
+/* Finishes, or reports, every removal an earlier daemon left. */
+void clawt_daemon_teardowns_resume(ClawtDaemon *self);
+
 /* Drops a snapshot that will not be finished.  Clears the render skip. */
 void clawt_daemon_agent_purge_cancel(ClawtDaemon     *self,
                                     ClawtAgentPurge *purge);

@@ -2061,6 +2061,17 @@ on_agent_removed_announce(ClawtAgentManager *manager,
     clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
 }
 
+/* What an earlier agent of this id left half removed is this one's now. */
+static void
+on_agent_added_keeps_its_machine(ClawtAgentManager *manager,
+                                 const gchar       *agent_id,
+                                 gpointer           user_data)
+{
+    (void)manager;
+
+    clawt_daemon_teardown_adopted(CLAWT_DAEMON(user_data), agent_id);
+}
+
 /*
  * Whether an agent entering DEGRADED now is a repeat nobody should be
  * told about again: inside notices.degraded_cooldown_seconds of the last
@@ -5649,14 +5660,27 @@ clawt_daemon_agent_purge_begin(ClawtDaemon      *self,
                                ClawtAgentConfig *config,
                                GError          **error)
 {
-    const gchar *agent_id;
-    ClawtAgentPurge *purge;
-    g_autofree gchar *state_root = NULL;
+    g_autofree gchar *workspace = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
     g_return_val_if_fail(config != NULL, NULL);
 
-    agent_id = clawt_agent_config_get_id(config);
+    workspace = clawt_agent_config_get_workspace(config);
+    return clawt_daemon_agent_purge_begin_at(
+        self, clawt_agent_config_get_id(config), workspace, error);
+}
+
+ClawtAgentPurge *
+clawt_daemon_agent_purge_begin_at(ClawtDaemon  *self,
+                                  const gchar  *agent_id,
+                                  const gchar  *workspace,
+                                  GError      **error)
+{
+    ClawtAgentPurge *purge;
+    g_autofree gchar *state_root = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
     state_root = clawt_config_get_path_value(self->config, "daemon.state_dir");
 
     if (agent_id == NULL || state_root == NULL) {
@@ -5668,7 +5692,7 @@ clawt_daemon_agent_purge_begin(ClawtDaemon      *self,
     purge = g_new0(ClawtAgentPurge, 1);
     purge->daemon = self;
     purge->agent_id = g_strdup(agent_id);
-    purge->workspace = clawt_agent_config_get_workspace(config);
+    purge->workspace = g_strdup(workspace);
     purge->workspace_root = clawt_config_get_path_value(
         self->config, "defaults.workspace_root");
     purge->state_root = g_steal_pointer(&state_root);
@@ -13480,6 +13504,8 @@ daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_agent_removed_close_socket), self);
     g_signal_connect(self->agents, "agent-removed",
                      G_CALLBACK(on_agent_removed_announce), self);
+    g_signal_connect(self->agents, "agent-added",
+                     G_CALLBACK(on_agent_added_keeps_its_machine), self);
     clawt_daemon_tasks_watch_waits(self);
     g_signal_connect(self->tasks, "task-changed",
                      G_CALLBACK(on_task_changed), self);
@@ -14138,6 +14164,9 @@ daemon_start(ClawtDaemon *self, GError **error)
 
     /* Scratch agents a previous daemon made for skill tests: their files. */
     clawt_daemon_skill_tests_sweep(self);
+
+    /* Agents removed as the last daemon stopped: their machines and files. */
+    clawt_daemon_teardowns_resume(self);
 
     /*
      * Not before the restored tasks' spend is in (seed_task_spend()):

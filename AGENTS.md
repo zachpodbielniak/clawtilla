@@ -1204,6 +1204,12 @@ are checked by each caller before it. A server binary is chosen by running it
 - `clawt_computer_type_has_machine()` says which types have a machine to
   start and stop. A client answering from a list of its own would offer Stop
   on a backend added later.
+- **A removal is written down before the agent leaves the file.**
+  `clawt_daemon_teardown_record()` (`src/core/daemon-teardown.c`) comes
+  before the config entry goes, in every path that then destroys a machine
+  or files; `_computer_done()` and `_files_done()` strike off what went, and
+  the next start finishes the rest. It refuses on anything a current agent
+  has, and a failure to ask keeps the record (VENTURE #1014).
 - **A machine has one user at a time.** `clawt_daemon_computer_down_then()`
   is how anything on the loop takes a machine down, and it takes the
   machine in `machines_busy` until it is: a start is refused or kept

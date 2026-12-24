@@ -37,6 +37,7 @@
   connector-tools.yaml            each connector's tool list, as last fetched
   hold.yaml                       the pause, while the fleet is held
   ephemeral.yaml                  ephemeral agents, never in config.yaml
+  teardowns/<id>.yaml             a removal under way or not finished; see Removing an agent
   sentinel.yaml                   the last sentinel report
   OPERATOR.org  memories/         the operator profile; fleet-scope memories
   bundled-skills/                 skills clawtilla ships, rewritten when they change
@@ -1040,6 +1041,22 @@ are sure.
 Which is why ~agents/*.discarded/~ is in the ignore block.  What it
 leaves holds a token, a mailbox and resolved credentials, and it must not
 arrive in history on the next ~git add~ of the state directory.
+
+*** A removal the daemon did not finish
+
+An agent leaves the configuration before its machine and files are destroyed, so a daemon that stops in between used to leave a container, a guest or a directory that nothing pointed at (VENTURE #1014).  What a removal is about to destroy -- the agent's own machine with ~remove_computer~, its files with ~remove_files~, both for a reaped helper -- is now written to ~<state_dir>/teardowns/<id>.yaml~ (0600, no secrets) first, and a removal that cannot write it is refused.  Each part is struck off as it goes; the last takes the record with it.
+
+The next daemon start finishes what is on record, off the loop, and the id is "still being removed" until then.  It deletes only what the record names, and only inside the workspace and state directories the configuration has now:
+
+| Found at the start | What happens |
+|--------------------+--------------|
+| an agent with that id | nothing is removed, the log says so, the record goes.  Creating an agent with the id later does the same |
+| another agent using that machine name or workspace | nothing is removed; a warning names the agent and the record |
+| the state directory has moved, or the record cannot be read | nothing is removed; a warning names the record |
+| a machine that could not be asked about, or would not go | its files go, the record stays, a warning says why, and the next start tries again |
+| a workspace outside =defaults.workspace_root= | refused by the same check as an ordinary removal; a warning names the paths once and the record goes |
+
+A machine that would not go during an ordinary ~agent remove~ stays on record the same way, so it is tried again at the next start instead of being forgotten.  To keep such a machine, delete its record.
 
 ** Health checks
 
