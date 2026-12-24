@@ -12598,9 +12598,10 @@ clawt_daemon_fields_typed(JsonObject   *payload,
     members = json_object_get_members(payload);
 
     for (l = members; l != NULL; l = l->next) {
-        const gchar *member = l->data;
+        g_autofree gchar *member = g_strdup(l->data);
         g_autofree gchar *key = g_strconcat(section, member, NULL);
         g_autofree gchar *text = NULL;
+        gboolean on = FALSE;
         const ClawtSchemaEntry *entry = clawt_config_schema_lookup(key);
 
         if (entry == NULL || (entry->type != CLAWT_SCHEMA_BOOLEAN &&
@@ -12610,6 +12611,17 @@ clawt_daemon_fields_typed(JsonObject   *payload,
         if (!clawt_daemon_payload_text(payload, member, &text, error) ||
             !clawt_config_schema_check_text(entry, member, text, error))
             return FALSE;
+
+        /*
+         * 1 and 0 sent as numbers are the words they are as text.  Made a
+         * flag here, where it is judged: the reader the handlers use takes
+         * no number for one, and would apply its fallback instead.
+         */
+        if (entry->type == CLAWT_SCHEMA_BOOLEAN &&
+            json_node_get_value_type(json_object_get_member(payload,
+                                                            member)) ==
+                G_TYPE_INT64 && clawt_boolean_from_text(text, &on))
+            json_object_set_boolean_member(payload, member, on);
     }
 
     return TRUE;

@@ -4263,7 +4263,8 @@ gboolean clawt_daemon_payload_text(JsonObject   *payload,
  * @section of the schema ("routines.") holds one; null and the empty
  * string mean "not set" and pass.  Asked before a handler applies
  * anything: the payload readers answer with a fallback for a value they
- * cannot read, so a typo was applied as that fallback.
+ * cannot read, so a typo was applied as that fallback.  A flag sent as
+ * the number 1 or 0 is made the boolean it stands for in @payload.
  */
 gboolean clawt_daemon_fields_typed(JsonObject   *payload,
                                    const gchar  *section,

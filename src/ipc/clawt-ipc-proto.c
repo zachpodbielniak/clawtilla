@@ -497,11 +497,6 @@ clawt_ipc_payload_boolean(JsonObject *payload, const gchar *key,
         if (type == G_TYPE_BOOLEAN)
             return json_object_get_boolean_member(payload, key);
 
-        /* 1 and 0 as numbers mean what they mean as text */
-        if (type == G_TYPE_INT64 && (json_node_get_int(node) == 0 ||
-                                     json_node_get_int(node) == 1))
-            return json_node_get_int(node) == 1;
-
         if (type == G_TYPE_STRING) {
             gboolean value = fallback;
 

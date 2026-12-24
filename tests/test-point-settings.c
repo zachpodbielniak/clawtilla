@@ -86,7 +86,7 @@ test_set_text_refuses_and_keeps(
 		const gchar *key;
 		const gchar *text;
 	} bad[] = {
-		{ "send_image", "yes" },
+		{ "send_image", "maybe" },
 		{ "send_image", "" },
 		{ "crop_width", "63" },
 		{ "crop_width", "4097" },
@@ -109,6 +109,14 @@ test_set_text_refuses_and_keeps(
 		after = clawt_point_settings_get_text(s, bad[i].key);
 		g_assert_cmpstr(after, ==, before);
 	}
+
+	/* a flag takes the words every flag does (VENTURE #1020) */
+	g_assert_true(clawt_point_settings_set_text(s, "send_image", "off",
+	                                            NULL));
+	g_assert_false(clawt_point_settings_get_send_image(s));
+	g_assert_true(clawt_point_settings_set_text(s, "send_image", "yes",
+	                                            NULL));
+	g_assert_true(clawt_point_settings_get_send_image(s));
 
 	/* and the good ones are taken, case-insensitively where it reads so */
 	g_assert_true(clawt_point_settings_set_text(s, "send_image", "FALSE",
