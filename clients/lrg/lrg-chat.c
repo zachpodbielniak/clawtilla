@@ -634,30 +634,41 @@ open_document_in_editor(ClawtLrgApp *app, const gchar *contents,
     clawt_lrg_open_in_editor(app, path);
 }
 
+/* An export on its way: what is to be done with it, and what has come. */
+typedef struct {
+    gchar             *action;
+    gchar             *label;
+    ClawtHistoryPages *pages;
+} Export;
+
 static void
-on_conversation_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
-                        gpointer user_data)
+export_free(gpointer data)
 {
-    const gchar *action = user_data;
-    g_autoptr(GPtrArray) messages = NULL;
+    Export *export = data;
+
+    g_free(export->action);
+    g_free(export->label);
+    clawt_history_pages_unref(export->pages);
+    g_free(export);
+}
+
+static void
+finish_export(ClawtLrgApp *app, Export *export)
+{
+    g_autofree gchar *caveat = clawt_history_pages_dup_caveat(export->pages);
     g_autofree gchar *markdown = NULL;
     g_autofree gchar *converted = NULL;
     g_autoptr(GError) failure = NULL;
-    ClawtExportFormat format = clawt_lrg_export_format(action);
-    const gchar *label = selected_label(app);
-
-    if (reply == NULL)
-        return;
+    ClawtExportFormat format = clawt_lrg_export_format(export->action);
 
     /*
      * Read back from the daemon rather than scraped off the widgets: the
      * transcript on screen is the last two hundred messages, and an
      * export that stopped there would be of the window, not the talk.
      */
-    messages = clawt_lrg_chat_export_messages(reply, chat.room);
-    markdown = clawt_export_transcript(label != NULL ? label : "chat",
-                                       messages, CLAWT_EXPORT_MARKDOWN,
-                                       &failure);
+    markdown = clawt_export_transcript(
+        export->label, clawt_history_pages_get_messages(export->pages),
+        CLAWT_EXPORT_MARKDOWN, &failure);
 
     if (markdown == NULL) {
         clawt_lrg_toast(app, failure != NULL ? failure->message
@@ -673,31 +684,87 @@ on_conversation_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     }
 
-    if (g_str_has_prefix(action, "copy"))
+    if (g_str_has_prefix(export->action, "copy"))
         copy_text(app, converted, "Conversation");
-    else if (g_str_has_prefix(action, "edit"))
-        open_document_in_editor(app, converted, label != NULL ? label : "chat",
-                                format);
-    else if (g_str_has_prefix(action, "save"))
-        save_document(app, converted, label != NULL ? label : "chat", format);
+    else if (g_str_has_prefix(export->action, "edit"))
+        open_document_in_editor(app, converted, export->label, format);
+    else if (g_str_has_prefix(export->action, "save"))
+        save_document(app, converted, export->label, format);
+
+    if (caveat != NULL)
+        clawt_lrg_toast(app, caveat);
+}
+
+static void on_export_page(ClawtLrgApp *app, JsonNode *reply,
+                           const GError *error, gpointer user_data);
+
+/*
+ * The next page, or the end.  Quiet, because a reply too big for one
+ * frame is asked for again smaller; a failure that ends it is toasted in
+ * on_export_page().  Takes @export.
+ */
+static void
+export_step(ClawtLrgApp *app, Export *export)
+{
+    JsonNode *payload = clawt_history_pages_next(export->pages);
+
+    if (payload == NULL) {
+        finish_export(app, export);
+        export_free(export);
+        return;
+    }
+
+    clawt_lrg_request(app, "room.history", payload,
+                      CLAWT_LRG_GUARDED | CLAWT_LRG_QUIET, on_export_page,
+                      export, export_free);
+}
+
+static void
+on_export_page(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+               gpointer user_data)
+{
+    Export *export = user_data;
+    Export *next;
+
+    if (!clawt_history_pages_take(export->pages, reply, error)) {
+        g_autofree gchar *why = clawt_ipc_reply_toast_text(error, NULL);
+
+        if (why != NULL)
+            clawt_lrg_toast(app, why);
+        return;
+    }
+
+    /* this request's own is freed when it returns */
+    next = g_new0(Export, 1);
+    next->action = g_strdup(export->action);
+    next->label = g_strdup(export->label);
+    next->pages = clawt_history_pages_ref(export->pages);
+    export_step(app, next);
 }
 
 static void
 conversation_action(ClawtLrgApp *app, const gchar *action)
 {
-    JsonNode *payload = clawt_lrg_history_payload(
+    g_autoptr(JsonNode) asked = clawt_lrg_history_payload(
         room_entry(app) != NULL ? room_entry(app) : chat.session_room,
         (room_entry(app) == NULL && chat.session_room == NULL)
             ? chat.conversation : NULL,
-        app->agent_id, "5000");
+        app->agent_id, NULL);
+    const gchar *label = selected_label(app);
+    Export *export;
 
-    if (payload == NULL) {
+    if (asked == NULL) {
         clawt_lrg_toast(app, "there is no conversation to export");
         return;
     }
 
-    clawt_lrg_request(app, "room.history", payload, CLAWT_LRG_GUARDED,
-                      on_conversation_history, g_strdup(action), g_free);
+    export = g_new0(Export, 1);
+    export->action = g_strdup(action);
+    export->label = g_strdup(label != NULL ? label : "chat");
+    export->pages = clawt_history_pages_new(
+        clawt_ipc_payload_string(json_node_get_object(asked), "room"),
+        clawt_ipc_payload_string(json_node_get_object(asked), "as"));
+    export_step(app, export);
 }
 
 /* ── Context menus ────────────────────────────────────────────────── */

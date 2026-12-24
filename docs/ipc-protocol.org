@@ -1331,6 +1331,8 @@ read and post into the operator's private conversation with another.
 means the direct room with that agent, the same way it does for
 ~msg.send~.  Pass ~as~ to say who is asking; it defaults to ~user~.
 
+It answers ~room~, ~read_upto~ and ~messages~, oldest first: the last ~limit~ of the room (50 unless said; 0 is all of it).  ~before~ (a message id, since 0.102.0, VENTURE #1014) gives the messages before that one instead, which is not among them; an id the room does not hold is refused with ~NOT_FOUND~.  ~next~ is the ~before~ of the page before this one, and is there only when there is one, as in ~task.list~: follow it until it is absent to read a conversation whole.  One reply is one frame, so a page too big for it (~PROTOCOL~) is asked for again with a smaller ~limit~.  =ClawtHistoryPages= (=src/chat/clawt-history-pages.h=) is that loop, and what every client's export uses; it also notices a daemon older than ~before~, which gives only the end, and has a sentence for saying so.
+
 **** Reactions: ~message.react~ / ~message.unreact~ (since 0.83.0)
 
 An emoji reaction is something somebody puts *on* a message, the way any chat shows a thumbs-up under it.  The client is the operator's, so a reaction made through IPC is ~user~'s.

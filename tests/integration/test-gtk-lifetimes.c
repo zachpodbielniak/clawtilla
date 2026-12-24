@@ -1766,22 +1766,34 @@ test_a_missed_end_of_a_turn(void)
 	fixture_stop(&f);
 }
 
-/* Too long for one reply: the last of it, and the person is told. */
+/* Too long for one reply: read in several, and all of it is there. */
 static void
 test_export_of_a_very_long_conversation(void)
 {
+	static const FakeAnswer answers[] = {
+		{ "room.history", "{\"room\":\"dm:scout:user\",\"next\":\"m2\","
+		  "\"messages\":[{\"id\":\"m2\",\"sender\":\"scout\",\"ts\":2000,"
+		  "\"body\":\"the end of it\"}]}", 0 },
+		{ NULL, NULL, 0 }
+	};
 	Fixture f;
 	g_autoptr(JsonNode) asked = NULL;
 	g_autofree gchar *text = NULL;
 
 	fixture_start(&f, NULL);
 	clawt_gtk_select_agent(f.window, "scout");
-	f.fake->history_most = 2000;
+	f.fake->answers = answers;
+	f.fake->history_most = 300;
+	f.fake->history_older =
+		"{\"room\":\"dm:scout:user\",\"messages\":[{\"id\":\"m1\","
+		"\"sender\":\"user\",\"ts\":1000,\"body\":\"how it began\"}]}";
 	text = conversation_markdown(f.window, "scout");
 	g_assert_nonnull(text);
+	g_assert_nonnull(strstr(text, "how it began"));
+	g_assert_nonnull(strstr(text, "the end of it"));
 	asked = fake_last(f.fake, "room.history");
-	g_assert_cmpstr(sent(asked, "limit"), ==, "1250");
-	g_assert_nonnull(strstr(f.window->last_toast, "last 1250 messages"));
+	g_assert_cmpstr(sent(asked, "before"), ==, "m2");
+	g_assert_cmpstr(sent(asked, "limit"), ==, "250");
 	fixture_stop(&f);
 }
 

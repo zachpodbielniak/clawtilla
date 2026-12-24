@@ -125,7 +125,7 @@ Same protocol on the unix socket (`daemon.socket`, default `$XDG_RUNTIME_DIR/cla
 | `agent.list`, `agent.show` (`agent`), `agent.start`/`stop`/`restart`/`interrupt`/`reset` | lifecycle; each agent carries `activity` (`working`, `waiting` or `idle` -- a turn beats a pending wait or an open task beats nothing; #198 #306), `waiting` (bool, never with `busy`), `waiting_reason` (`wait: <label>` or `task: <id>`), `waiting_task`, `waits_pending`, and while one is pending `wait_label` (newest wait's `job`, else label) and `waiting_since` (Unix s) (0.78.0; event `agent.activity`; CLI `clawtilla agent list [--json]`) |
 | `agent.set` (`agent`, `key`, `value`) | `refused`, `restart_required`, `shadow` |
 | `msg.send` (`target`, `body`, `from`) | `queued`, `target_state` |
-| `room.list`, `room.history`, `room.steps`, `room.read` | rooms and transcripts |
+| `room.list`, `room.history`, `room.steps`, `room.read` | rooms and transcripts; `room.history` pages back with `before` (a message id), its reply's `next` is the next `before`, absent at the beginning (0.102.0) |
 | `message.react`, `message.unreact` | emoji reactions on a message (0.83.0) |
 | `task.list`, `decision.list`, `decision.answer`, `activity.list`, `notice.list`, `mailbox.list` | work in flight |
 | `task.board` (`agent` or `team`, `window`, `timeline`) | one agent's work by column: `header`, seven `columns` of cards with worker `chips`, `lanes`, `totals` (0.78.0; CLI `clawtilla task board --agent A [--json]`; GTK and lrg Tasks views List / Board / Timeline, plus an Agent-page status card that opens Board filtered to that agent; rows in `clients/lrg/lrg-board-model.c`) |

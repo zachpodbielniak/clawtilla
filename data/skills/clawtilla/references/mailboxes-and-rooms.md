@@ -78,7 +78,7 @@ rooms:
 clawtilla room list                     # id, message count, members
 clawtilla room create ROOM [--members a,b]
 clawtilla room add ROOM AGENT
-clawtilla room history ROOM             # or dm:a:b
+clawtilla room history ROOM             # or dm:a:b; the last 50, --all for the whole of it
 clawtilla room read AGENT|ROOM ; clawtilla room read --all     # clear unread in every client
 ```
 

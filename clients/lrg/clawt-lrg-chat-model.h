@@ -598,17 +598,6 @@ gchar *clawt_lrg_chat_send_note(const gchar *target,
 /* "copy-org" -> ORG, "save-text" -> PLAIN, anything else MARKDOWN. */
 ClawtExportFormat clawt_lrg_export_format(const gchar *action);
 
-/**
- * clawt_lrg_chat_export_messages:
- * @history: a `room.history` reply
- * @room_id: (nullable): the room, for the messages
- *
- * Returns: (transfer full) (element-type ClawtMessage): the messages,
- *   timestamped, for clawt_export_transcript()
- */
-GPtrArray *clawt_lrg_chat_export_messages(JsonNode    *history,
-                                          const gchar *room_id);
-
 /* "task 1a2b3c4d" for a message carrying a task id, else NULL. */
 gchar *clawt_lrg_task_chip_text(const gchar *task);
 
@@ -867,7 +856,7 @@ gchar *clawt_lrg_conversation_label(const gchar *peer);
  * @room_entry: (nullable): a selected room
  * @conversation: (nullable): a peer conversation of @agent_id
  * @agent_id: (nullable): the selected agent
- * @limit: (nullable): "5000" for an export, %NULL for the default
+ * @limit: (nullable): how many messages, %NULL for the default
  *
  * A group is named directly; an agent's own chat and its peer chats are
  * resolved by the daemon from a member and a viewer, so no client has to

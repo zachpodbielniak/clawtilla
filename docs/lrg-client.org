@@ -540,8 +540,8 @@ The same set, order and words as GTK (=clawt_lrg_slash_commands()=); =/help= pri
 | =/tasks= | go to the Tasks page | none |
 | =/reset= | start the agent's AI session again | ~agent.reset~ |
 | =/retry= | put your last message back in the composer | ~room.history~ |
-| =/export [text\vert{}markdown\vert{}org]= | save the conversation | ~room.history~ (limit 5000) |
-| =/copy [text\vert{}markdown\vert{}org]= | copy the conversation | ~room.history~ (limit 5000) |
+| =/export [text\vert{}markdown\vert{}org]= | save the conversation | ~room.history~, page by page |
+| =/copy [text\vert{}markdown\vert{}org]= | copy the conversation | ~room.history~, page by page |
 | =/clear= | clear the transcript on screen only | none |
 | =/new= | create an agent | none |
 | =/<skill> [args]= | sent as =Use skill: <skill>= and the arguments (a command file is expanded) by the daemon, as an ordinary message | ~skill.expand~, ~msg.send~ |
@@ -549,7 +549,7 @@ The same set, order and words as GTK (=clawt_lrg_slash_commands()=); =/help= pri
 A command about one agent typed in a room says it is about one agent; an unknown command says there is no such command and is never sent.
 
 *** Menus
-- *Right-click the conversation* (anywhere in the transcript but a message): copy as text / markdown / org, open in =$EDITOR= as text / markdown / org, save as text / markdown / org. The export is read back from the daemon (~room.history~, limit 5000), not scraped from the screen, and converted with =clawt_export_convert()=.
+- *Right-click the conversation* (anywhere in the transcript but a message): copy as text / markdown / org, open in =$EDITOR= as text / markdown / org, save as text / markdown / org. The export is the whole conversation, read back from the daemon a page at a time (~room.history~, =ClawtHistoryPages=), not scraped from the screen, and converted with =clawt_export_convert()=.
 - *Right-click a message*: Copy, Copy as text, Copy as org -- of what was said, not what the label rendered -- and, for a message with an id, a *React* section (since 0.83.0): eight quick reactions and a *More reactions* submenu.
 
 *** Reactions (since 0.83.0)

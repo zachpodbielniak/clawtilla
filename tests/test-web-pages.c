@@ -52,8 +52,18 @@ reply_to(FakeDaemon *daemon, GSocketConnection *connection, JsonNode *frame)
 	const gchar *kind = clawt_ipc_frame_get_kind(frame);
 	const gchar *refusal = g_hash_table_lookup(daemon->refusals, kind);
 	const gchar *payload = g_hash_table_lookup(daemon->replies, kind);
+	const gchar *before = clawt_ipc_payload_string(
+		clawt_ipc_frame_get_payload(frame), "before");
 	g_autoptr(JsonNode) reply = NULL;
 	g_autofree gchar *text = NULL;
+
+	/* a page of its own, said as "KIND before ID" */
+	if (before != NULL) {
+		g_autofree gchar *page = g_strdup_printf("%s before %s", kind,
+		                                         before);
+
+		payload = g_hash_table_lookup(daemon->replies, page);
+	}
 
 	if (refusal != NULL)
 		reply = clawt_ipc_error_new(frame, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -929,6 +939,33 @@ test_an_export_keeps_the_dates(void)
 	fixture_teardown(&fixture);
 }
 
+/* An export holds the pages before the last one too (VENTURE #1014). */
+static void
+test_an_export_holds_every_page(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *document = NULL;
+	const gchar *first;
+	const gchar *second;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "room.history",
+	     "{\"room\":\"dm:beta:user\",\"next\":\"m2\",\"messages\":["
+	     "{\"id\":\"m2\",\"sender\":\"beta\",\"body\":\"the end of it\","
+	     "\"ts\":1200000000}]}");
+	says(fixture.daemon, "room.history before m2",
+	     "{\"room\":\"dm:beta:user\",\"messages\":["
+	     "{\"id\":\"m1\",\"sender\":\"user\",\"body\":\"how it began\","
+	     "\"ts\":1000000000}]}");
+	document = get(&fixture, "/a/beta/export?format=markdown");
+	first = strstr(document, "how it began");
+	second = strstr(document, "the end of it");
+	g_assert_nonnull(first);
+	g_assert_nonnull(second);
+	g_assert_true(first < second);
+	fixture_teardown(&fixture);
+}
+
 /* A message held behind the running turn is said to be. */
 static void
 test_a_held_message_is_said_to_be(void)
@@ -1479,6 +1516,8 @@ main(int argc, char *argv[])
 	                test_the_sidebar_keeps_its_selection);
 	g_test_add_func("/web-pages/room/selection", test_a_room_stays_selected);
 	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
+	g_test_add_func("/web-pages/export/every-page",
+	                test_an_export_holds_every_page);
 	g_test_add_func("/web-pages/integration/every-secret",
 	                test_every_secret_is_sent);
 	g_test_add_func("/web-pages/chat/held", test_a_held_message_is_said_to_be);
