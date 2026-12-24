@@ -68,6 +68,12 @@ struct _ClawtWebApp {
     gchar       *viewing_room;
 
     /*
+     * Which of `viewing`'s conversations its page shows, as a room id,
+     * when it is not the operator's own: with a peer, or a named session.
+     */
+    gchar       *viewing_chat;
+
+    /*
      * Every conversation the sidebar draws a row for: each agent's room
      * with the operator, and each declared room.  An unread count may
      * only be keyed on one of these, because a number against a room
@@ -262,18 +268,69 @@ clawt_web_app_request(ClawtWebApp  *self,
     return reply;
 }
 
-JsonNode *
-clawt_web_app_request_timeout(ClawtWebApp  *self,
-                              const gchar  *kind,
-                              JsonNode     *payload,
-                              gint          timeout_seconds,
-                              GError      **error)
-{
-    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
-    g_return_val_if_fail(kind != NULL, NULL);
+/* One clawt_web_app_call_deferred() waiting on the daemon. */
+typedef struct {
+    ClawtWebApp        *app;        /* reffed */
+    HtmxRequest        *request;    /* reffed */
+    HtmxResponse       *deferred;   /* reffed */
+    ClawtWebAnswerFunc  answer;
+    gpointer            data;
+    GDestroyNotify      destroy;
+} DeferredCall;
 
-    return clawt_client_request_full(self->client, kind, payload,
-                                     timeout_seconds, error);
+static void
+on_deferred_answered(GObject *source, GAsyncResult *result,
+                     gpointer user_data)
+{
+    DeferredCall *call = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxResponse) final = NULL;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+
+    if (reply == NULL && error == NULL)
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the daemon did not answer");
+
+    final = call->answer(call->app, call->request, reply, error, call->data);
+    htmx_response_complete(call->deferred, final);
+
+    if (call->destroy != NULL)
+        call->destroy(call->data);
+
+    g_object_unref(call->app);
+    g_object_unref(call->request);
+    g_object_unref(call->deferred);
+    g_free(call);
+}
+
+HtmxResponse *
+clawt_web_app_call_deferred(ClawtWebApp *self, HtmxRequest *request,
+                            const gchar *kind, JsonNode *payload,
+                            guint timeout_seconds, ClawtWebAnswerFunc answer,
+                            gpointer data, GDestroyNotify destroy)
+{
+    DeferredCall *call;
+    HtmxResponse *deferred;
+
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
+    g_return_val_if_fail(kind != NULL && answer != NULL, NULL);
+
+    deferred = htmx_response_new_deferred();
+    call = g_new0(DeferredCall, 1);
+    call->app = g_object_ref(self);
+    call->request = g_object_ref(request);
+    call->deferred = g_object_ref(deferred);
+    call->answer = answer;
+    call->data = data;
+    call->destroy = destroy;
+
+    clawt_client_request_async_full(self->client, kind, payload,
+                                    timeout_seconds, NULL,
+                                    on_deferred_answered, call);
+
+    return deferred;
 }
 
 JsonNode *
@@ -454,6 +511,27 @@ clawt_web_app_unread_total(ClawtWebApp *self)
     return clawt_unread_total(self->unread, self->muted);
 }
 
+/*
+ * The conversation on screen, as a room id, or NULL for none.
+ *
+ * A group, or one of the selected agent's own: the operator's with it
+ * unless the page said which other (VENTURE #1002).
+ */
+static gchar *
+conversation_on_screen(ClawtWebApp *self)
+{
+    if (self->viewing_room != NULL)
+        return g_strdup(self->viewing_room);
+
+    if (self->viewing == NULL)
+        return NULL;
+
+    if (self->viewing_chat != NULL)
+        return g_strdup(self->viewing_chat);
+
+    return clawt_room_manager_direct_id("user", self->viewing);
+}
+
 void
 clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
                          JsonArray *rooms)
@@ -538,13 +616,7 @@ clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
      * render rather than at the next reconnect.
      */
     {
-        g_autofree gchar *viewing_room = NULL;
-
-        if (self->viewing_room != NULL)
-            viewing_room = g_strdup(self->viewing_room);
-        else if (self->viewing != NULL)
-            viewing_room = clawt_room_manager_direct_id("user",
-                                                        self->viewing);
+        g_autofree gchar *viewing_room = conversation_on_screen(self);
 
         clawt_unread_seed(self->unread, rooms, self->sidebar_rooms,
                           viewing_room);
@@ -554,7 +626,21 @@ clawt_web_app_note_fleet(ClawtWebApp *self, JsonArray *agents,
 void
 clawt_web_app_set_viewing(ClawtWebApp *self, const gchar *agent_id)
 {
+    clawt_web_app_set_viewing_chat(self, agent_id, NULL, NULL);
+}
+
+void
+clawt_web_app_set_viewing_chat(ClawtWebApp *self, const gchar *agent_id,
+                               const gchar *peer, const gchar *session)
+{
     g_return_if_fail(CLAWT_IS_WEB_APP(self));
+
+    g_clear_pointer(&self->viewing_chat, g_free);
+
+    if (agent_id != NULL && session != NULL && *session != '\0')
+        self->viewing_chat = g_strdup(session);
+    else if (agent_id != NULL && peer != NULL && *peer != '\0')
+        self->viewing_chat = clawt_room_manager_direct_id(agent_id, peer);
 
     g_free(self->viewing);
     self->viewing = g_strdup(agent_id);
@@ -580,8 +666,7 @@ clawt_web_app_set_viewing(ClawtWebApp *self, const gchar *agent_id)
          * By the room, because that is what the count is against -- a
          * group has no agent to key on.
          */
-        g_autofree gchar *room = clawt_room_manager_direct_id("user",
-                                                              agent_id);
+        g_autofree gchar *room = conversation_on_screen(self);
 
         g_hash_table_remove(self->unread, room);
     }
@@ -647,8 +732,7 @@ clawt_web_app_get_client(ClawtWebApp *self)
     return self->client;
 }
 
-static void on_daemon_event(ClawtClient *client, ClawtEvent *event,
-                            gpointer user_data);
+static void watch_client(ClawtWebApp *self);
 
 const gchar *
 clawt_web_app_get_connection_name(ClawtWebApp *self)
@@ -771,8 +855,7 @@ clawt_web_app_switch(ClawtWebApp *self, ClawtConnection *connection,
     }
 
     self->client = g_steal_pointer(&fresh);
-    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
-                     self);
+    watch_client(self);
 
     clawt_web_app_set_connection(self, connection);
 
@@ -997,7 +1080,7 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
     if (g_strcmp0(kind, "message") == 0) {
         const gchar *from = clawt_event_get_detail(event, "from");
-        g_autofree gchar *viewing_room = NULL;
+        g_autofree gchar *viewing_room = conversation_on_screen(self);
 
         /*
          * The rule is clawt_unread_should_count(), in libclawt, because
@@ -1013,12 +1096,6 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
          * clears `viewing`, so there was nothing to compare against and
          * the badge lit on the very row somebody was looking at.
          */
-        if (self->viewing_room != NULL)
-            viewing_room = g_strdup(self->viewing_room);
-        else if (self->viewing != NULL)
-            viewing_room = clawt_room_manager_direct_id("user",
-                                                        self->viewing);
-
         /*
          * Counted against the room rather than the agent whose room it
          * is.  It used to give up when the room resolved to no agent --
@@ -1215,6 +1292,50 @@ on_resync(ClawtClient *client, gpointer user_data)
 
 /* ── Construction ────────────────────────────────────────────────── */
 
+static void
+free_kept(gpointer data, GObject *was)
+{
+    (void)was;
+    g_free(data);
+}
+
+gpointer
+clawt_web_app_keep(ClawtWebApp *self, gpointer data)
+{
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), data);
+
+    g_object_weak_ref(G_OBJECT(self), free_kept, data);
+
+    return data;
+}
+
+/*
+ * Everything this app listens to on its daemon client, in one place.
+ *
+ * The first client was given four handlers and the one a switch of
+ * connection made was given one: after a switch, a daemon that went away
+ * said nothing and one that came back was never re-read (VENTURE #1001).
+ */
+static void
+watch_client(ClawtWebApp *self)
+{
+    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
+                     self);
+
+    /*
+     * A daemon that goes away mid-session is otherwise indistinguishable
+     * from a fleet that has gone quiet -- and here the reader is a
+     * browser, so there is not even a process exiting to notice.  Both
+     * signals simply push every open page to re-render, which is how the
+     * banner gets drawn and undrawn.
+     */
+    g_signal_connect(self->client, "disconnected",
+                     G_CALLBACK(on_connection_changed), self);
+    g_signal_connect(self->client, "connected",
+                     G_CALLBACK(on_connection_changed), self);
+    g_signal_connect(self->client, "resync", G_CALLBACK(on_resync), self);
+}
+
 ClawtWebApp *
 clawt_web_app_new(ClawtClient *client)
 {
@@ -1226,21 +1347,7 @@ clawt_web_app_new(ClawtClient *client)
     self->client = g_object_ref(client);
     self->connected_at = g_get_real_time();
 
-    g_signal_connect(client, "event", G_CALLBACK(on_daemon_event), self);
-
-    /*
-     * A daemon that goes away mid-session is otherwise indistinguishable
-     * from a fleet that has gone quiet -- and here the reader is a
-     * browser, so there is not even a process exiting to notice.  Both
-     * signals simply push every open page to re-render, which is how the
-     * banner gets drawn and undrawn.
-     */
-    g_signal_connect(client, "disconnected",
-                     G_CALLBACK(on_connection_changed), self);
-    g_signal_connect(client, "connected",
-                     G_CALLBACK(on_connection_changed), self);
-    g_signal_connect(client, "resync", G_CALLBACK(on_resync), self);
-
+    watch_client(self);
     note_daemon_version(self);
 
     return self;
@@ -1263,6 +1370,7 @@ clawt_web_app_finalize(GObject *object)
     g_clear_pointer(&self->sidebar_rooms, g_hash_table_unref);
     g_clear_pointer(&self->viewing, g_free);
     g_clear_pointer(&self->viewing_room, g_free);
+    g_clear_pointer(&self->viewing_chat, g_free);
     g_clear_pointer(&self->notices, json_node_unref);
     g_clear_pointer(&self->muted, g_hash_table_unref);
     g_clear_pointer(&self->connection, clawt_connection_free);
@@ -1457,6 +1565,25 @@ clawt_web_payload_set_int(ClawtWebPayload *self, const gchar *key,
 
     json_builder_set_member_name(self->builder, key);
     json_builder_add_int_value(self->builder, value);
+}
+
+gboolean
+clawt_web_payload_set_int_field(ClawtWebPayload             *self,
+                                const ClawtIntegrationField *field,
+                                const gchar                 *text,
+                                GError                     **error)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    return clawt_integration_field_add_int(field, self->builder, text, error);
+}
+
+void
+clawt_web_payload_set_secrets(ClawtWebPayload *self, JsonArray *secrets)
+{
+    g_return_if_fail(self != NULL);
+
+    clawt_integration_secrets_write(secrets, self->builder);
 }
 
 void

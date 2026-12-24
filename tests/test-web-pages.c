@@ -1,0 +1,1511 @@
+/*
+ * test-web-pages.c - The web client answering real requests
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * The other web tests include a page's source and call its renderer.
+ * What they cannot see is a handler that reads the wrong half of a
+ * request, a refusal nobody shows, or a fragment that forgets where it is
+ * going -- each of those shipped, and each was right in the function a
+ * test would have called (VENTURE #997, #1001, #1002).
+ *
+ * So this one is linked with the whole client except main.c and sends it
+ * HTTP: bytes down a socket pair handed to the server's own libsoup, with
+ * the gate and the routes installed as main() installs them.  Nothing
+ * listens and nothing leaves the process.  Behind it is a daemon made of
+ * canned answers on a thread, which also keeps what it was asked.
+ */
+
+#include "clawtilla.h"
+
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
+#include <string.h>
+#include <sys/socket.h>
+
+#include "clawt-test-util.h"
+#include "web-pages.h"
+
+/* ── A daemon of canned answers ──────────────────────────────────── */
+
+typedef struct {
+	GSocketListener   *listener;
+	GCancellable      *stop;
+	GThread           *thread;
+	GMutex             lock;
+	GHashTable        *replies;     /* kind -> payload JSON */
+	GHashTable        *refusals;    /* kind -> message */
+	GHashTable        *asked;       /* kind -> its last payload JSON */
+	GHashTable        *held;        /* kind -> its frame; "" until asked */
+	gchar             *freed_by;    /* asking this ... */
+	gchar             *frees;       /* ... answers that one */
+	GSocketConnection *connection;  /* the client talking now */
+} FakeDaemon;
+
+/* Answers one frame.  With the lock held: two threads may answer. */
+static void
+reply_to(FakeDaemon *daemon, GSocketConnection *connection, JsonNode *frame)
+{
+	const gchar *kind = clawt_ipc_frame_get_kind(frame);
+	const gchar *refusal = g_hash_table_lookup(daemon->refusals, kind);
+	const gchar *payload = g_hash_table_lookup(daemon->replies, kind);
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *text = NULL;
+
+	if (refusal != NULL)
+		reply = clawt_ipc_error_new(frame, CLAWT_ERROR_INVALID_ARGUMENT,
+		                            refusal);
+	else
+		reply = clawt_ipc_response_new(
+			frame, json_from_string(payload != NULL ? payload : "{}",
+			                        NULL));
+
+	text = clawt_ipc_frame_to_line(reply);
+	g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), text,
+		strlen(text), NULL, NULL, NULL);
+}
+
+/* Answers the @kind that was kept waiting, if one was.  Lock held. */
+static void
+release_locked(FakeDaemon *daemon, const gchar *kind)
+{
+	const gchar *line = g_hash_table_lookup(daemon->held, kind);
+
+	if (line != NULL && *line != '\0' && daemon->connection != NULL) {
+		g_autoptr(JsonNode) frame = clawt_ipc_frame_from_line(line, NULL);
+
+		reply_to(daemon, daemon->connection, frame);
+	}
+	g_hash_table_remove(daemon->held, kind);
+}
+
+static void
+answer(FakeDaemon *daemon, GSocketConnection *connection, const gchar *line)
+{
+	g_autoptr(JsonNode) frame = clawt_ipc_frame_from_line(line, NULL);
+	const gchar *kind;
+	JsonObject *asked;
+
+	g_assert_nonnull(frame);
+	kind = clawt_ipc_frame_get_kind(frame);
+	asked = clawt_ipc_frame_get_payload(frame);
+
+	g_mutex_lock(&daemon->lock);
+
+	if (asked != NULL) {
+		g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+
+		json_node_set_object(node, asked);
+		g_hash_table_replace(daemon->asked, g_strdup(kind),
+		                     json_to_string(node, FALSE));
+	} else {
+		g_hash_table_replace(daemon->asked, g_strdup(kind),
+		                     g_strdup("{}"));
+	}
+
+	if (g_hash_table_contains(daemon->held, kind))
+		g_hash_table_replace(daemon->held, g_strdup(kind),
+		                     g_strdup(line));
+	else
+		reply_to(daemon, connection, frame);
+
+	if (daemon->frees != NULL && g_strcmp0(kind, daemon->freed_by) == 0)
+		release_locked(daemon, daemon->frees);
+
+	g_mutex_unlock(&daemon->lock);
+}
+
+/* One client at a time, until the listener is closed. */
+static gpointer
+daemon_thread(gpointer data)
+{
+	FakeDaemon *daemon = data;
+
+	for (;;) {
+		g_autoptr(GSocketConnection) connection =
+			g_socket_listener_accept(daemon->listener, NULL, daemon->stop,
+			                         NULL);
+		g_autoptr(GDataInputStream) input = NULL;
+		gchar *line;
+
+		if (connection == NULL)
+			return NULL;
+
+		g_mutex_lock(&daemon->lock);
+		g_set_object(&daemon->connection, connection);
+		g_mutex_unlock(&daemon->lock);
+
+		input = g_data_input_stream_new(
+			g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+
+		while ((line = g_data_input_stream_read_line(input, NULL, NULL,
+		                                             NULL)) != NULL) {
+			answer(daemon, connection, line);
+			g_free(line);
+		}
+	}
+}
+
+static FakeDaemon *
+fake_daemon_new(const gchar *path)
+{
+	FakeDaemon *daemon = g_new0(FakeDaemon, 1);
+	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(path);
+	g_autoptr(GError) error = NULL;
+
+	g_mutex_init(&daemon->lock);
+	daemon->replies = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                        g_free);
+	daemon->refusals = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                         g_free, g_free);
+	daemon->asked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                      g_free);
+	daemon->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                     g_free);
+	daemon->stop = g_cancellable_new();
+	daemon->listener = g_socket_listener_new();
+	g_socket_listener_add_address(daemon->listener, address,
+	                              G_SOCKET_TYPE_STREAM,
+	                              G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+	                              &error);
+	g_assert_no_error(error);
+	daemon->thread = g_thread_new("fake-daemon", daemon_thread, daemon);
+
+	return daemon;
+}
+
+/* The daemon goes away under whoever is connected. */
+static void
+fake_daemon_hang_up(FakeDaemon *daemon)
+{
+	g_mutex_lock(&daemon->lock);
+	if (daemon->connection != NULL)
+		g_socket_shutdown(
+			g_socket_connection_get_socket(daemon->connection), TRUE,
+			TRUE, NULL);
+	g_mutex_unlock(&daemon->lock);
+}
+
+static void
+fake_daemon_free(FakeDaemon *daemon)
+{
+	/* closing the listener does not wake an accept(); this does */
+	g_cancellable_cancel(daemon->stop);
+	fake_daemon_hang_up(daemon);
+	g_thread_join(daemon->thread);
+	g_socket_listener_close(daemon->listener);
+	g_clear_object(&daemon->stop);
+	g_clear_object(&daemon->connection);
+	g_clear_object(&daemon->listener);
+	g_hash_table_unref(daemon->replies);
+	g_hash_table_unref(daemon->refusals);
+	g_hash_table_unref(daemon->asked);
+	g_hash_table_unref(daemon->held);
+	g_free(daemon->freed_by);
+	g_free(daemon->frees);
+	g_mutex_clear(&daemon->lock);
+	g_free(daemon);
+}
+
+/* @kind is answered with @json from now on. */
+static void
+says(FakeDaemon *daemon, const gchar *kind, const gchar *json)
+{
+	g_mutex_lock(&daemon->lock);
+	g_hash_table_replace(daemon->replies, g_strdup(kind), g_strdup(json));
+	g_mutex_unlock(&daemon->lock);
+}
+
+static void
+refuses(FakeDaemon *daemon, const gchar *kind, const gchar *message)
+{
+	g_mutex_lock(&daemon->lock);
+	g_hash_table_replace(daemon->refusals, g_strdup(kind),
+	                     g_strdup(message));
+	g_mutex_unlock(&daemon->lock);
+}
+
+/* @kind is not answered until release(). */
+static void
+holds(FakeDaemon *daemon, const gchar *kind)
+{
+	g_mutex_lock(&daemon->lock);
+	g_hash_table_replace(daemon->held, g_strdup(kind), g_strdup(""));
+	g_mutex_unlock(&daemon->lock);
+}
+
+static void
+release(FakeDaemon *daemon, const gchar *kind)
+{
+	g_mutex_lock(&daemon->lock);
+	release_locked(daemon, kind);
+	g_mutex_unlock(&daemon->lock);
+}
+
+/* What @kind was last asked with, or NULL when it never was. */
+static JsonNode *
+asked(FakeDaemon *daemon, const gchar *kind)
+{
+	JsonNode *node = NULL;
+	const gchar *text;
+
+	g_mutex_lock(&daemon->lock);
+	text = g_hash_table_lookup(daemon->asked, kind);
+	if (text != NULL)
+		node = json_from_string(text, NULL);
+	g_mutex_unlock(&daemon->lock);
+
+	return node;
+}
+
+/* ── The web client in front of it ───────────────────────────────── */
+
+typedef struct {
+	gchar        *dir;
+	gchar        *path;
+	FakeDaemon   *daemon;
+	GMainContext *context;
+	ClawtClient  *client;
+	ClawtWebApp  *app;
+	HtmxServer   *server;
+} Fixture;
+
+static void
+fixture_setup(Fixture *fixture)
+{
+	static const gchar *const names[] = { "fleet.example.org", NULL };
+	g_autoptr(GError) error = NULL;
+	HtmxRouter *router;
+
+	fixture->dir = g_dir_make_tmp("clawt-web-pages-XXXXXX", NULL);
+	fixture->path = g_build_filename(fixture->dir, "d.sock", NULL);
+	fixture->daemon = fake_daemon_new(fixture->path);
+
+	says(fixture->daemon, "agent.list",
+	     "{\"agents\":[{\"id\":\"beta\",\"name\":\"Beta\","
+	     "\"state\":\"stopped\",\"dm_room\":\"dm:beta:user\"},"
+	     "{\"id\":\"gamma\",\"name\":\"Gamma\","
+	     "\"state\":\"stopped\",\"dm_room\":\"dm:gamma:user\"}]}");
+	says(fixture->daemon, "room.list",
+	     "{\"rooms\":[{\"id\":\"ops\",\"name\":\"Ops\","
+	     "\"members\":[\"beta\"]}]}");
+
+	fixture->context = g_main_context_new();
+	g_main_context_push_thread_default(fixture->context);
+	fixture->client = clawt_client_new(fixture->path);
+	clawt_client_set_auto_reconnect(fixture->client, FALSE);
+	clawt_client_connect(fixture->client, &error);
+	g_assert_no_error(error);
+
+	fixture->app = clawt_web_app_new(fixture->client);
+	fixture->server = htmx_server_new();
+	router = htmx_server_get_router(fixture->server);
+
+	clawt_web_guard_install(fixture->server, "workstation.lan", names);
+	clawt_web_register_fleet(router, fixture->app);
+	clawt_web_register_chat(router, fixture->app);
+	clawt_web_register_browser(router, fixture->app);
+	clawt_web_register_settings(router, fixture->app);
+	clawt_web_register_events(router, fixture->app);
+	clawt_web_register_memory(router, fixture->app);
+	clawt_web_register_creation(router, fixture->app);
+	clawt_web_register_extras(router, fixture->app);
+	clawt_web_register_decisions(router, fixture->app);
+	clawt_web_register_views(router, fixture->app);
+}
+
+static void
+fixture_teardown(Fixture *fixture)
+{
+	ClawtClient *current = clawt_web_app_get_client(fixture->app);
+
+	clawt_client_set_auto_reconnect(current, FALSE);
+	clawt_client_disconnect(current);
+	g_clear_object(&fixture->server);
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+	g_clear_object(&fixture->app);
+	clawt_client_disconnect(fixture->client);
+	g_clear_object(&fixture->client);
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+	g_main_context_pop_thread_default(fixture->context);
+	g_clear_pointer(&fixture->context, g_main_context_unref);
+
+	fake_daemon_free(fixture->daemon);
+	clawt_test_remove_tree(fixture->dir);
+	g_free(fixture->dir);
+	g_free(fixture->path);
+}
+
+/* One end of a pair, the other given to the server as a new connection. */
+static GSocketConnection *
+dial(Fixture *fixture)
+{
+	g_autoptr(GSocket) ours = NULL;
+	g_autoptr(GSocket) theirs = NULL;
+	g_autoptr(GSocketConnection) accepted = NULL;
+	g_autoptr(GSocketAddress) address = NULL;   /* a name; nothing binds it */
+	g_autoptr(GError) error = NULL;
+	gint fds[2];
+
+	g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds),
+	                ==, 0);
+	ours = g_socket_new_from_fd(fds[0], &error);
+	g_assert_no_error(error);
+	theirs = g_socket_new_from_fd(fds[1], &error);
+	g_assert_no_error(error);
+
+	address = g_inet_socket_address_new_from_string("127.0.0.1", 8790);
+	accepted = g_socket_connection_factory_create_connection(theirs);
+	soup_server_accept_iostream(
+		htmx_server_get_soup_server(fixture->server),
+		G_IO_STREAM(accepted), address, address, &error);
+	g_assert_no_error(error);
+
+	g_socket_set_blocking(ours, FALSE);
+	return g_socket_connection_factory_create_connection(ours);
+}
+
+static void
+send_text(GSocketConnection *connection, const gchar *text)
+{
+	GSocket *socket = g_socket_connection_get_socket(connection);
+
+	g_assert_cmpint(g_socket_send(socket, text, strlen(text), NULL, NULL),
+	                ==, (gssize)strlen(text));
+}
+
+/*
+ * Everything the server says until it closes, or until @needle has come.
+ * Ten seconds is a watchdog: what is missing then is missing.
+ */
+static gchar *
+read_until(Fixture *fixture, GSocketConnection *connection,
+           const gchar *needle)
+{
+	GSocket *socket = g_socket_connection_get_socket(connection);
+	g_autoptr(GString) out = g_string_new(NULL);
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	while (g_get_monotonic_time() < deadline) {
+		gchar buffer[4096];
+		gssize n;
+
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+
+		n = g_socket_receive(socket, buffer, sizeof buffer, NULL, NULL);
+		if (n == 0)
+			break;
+		if (n > 0)
+			g_string_append_len(out, buffer, n);
+		else
+			g_usleep(1000);
+
+		if (needle != NULL && strstr(out->str, needle) != NULL)
+			break;
+	}
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/* Sends one request and does not wait. */
+static GSocketConnection *
+ask_for(Fixture *fixture, const gchar *method, const gchar *path,
+        const gchar *host, const gchar *extra, const gchar *form)
+{
+	GSocketConnection *connection = dial(fixture);
+	g_autofree gchar *request = g_strdup_printf(
+		"%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s"
+		"Content-Type: application/x-www-form-urlencoded\r\n"
+		"Content-Length: %u\r\n\r\n%s",
+		method, path, host, extra != NULL ? extra : "",
+		(guint)(form != NULL ? strlen(form) : 0),
+		form != NULL ? form : "");
+
+	send_text(connection, request);
+	return connection;
+}
+
+/* One whole answer.  @extra is further headers, each ending in CRLF. */
+static gchar *
+fetch(Fixture *fixture, const gchar *method, const gchar *path,
+      const gchar *host, const gchar *extra, const gchar *form)
+{
+	g_autoptr(GSocketConnection) connection =
+		ask_for(fixture, method, path, host, extra, form);
+
+	return read_until(fixture, connection, NULL);
+}
+
+static gchar *
+get(Fixture *fixture, const gchar *path)
+{
+	return fetch(fixture, "GET", path, "127.0.0.1:8790", NULL, NULL);
+}
+
+static gchar *
+post(Fixture *fixture, const gchar *path, const gchar *form)
+{
+	return fetch(fixture, "POST", path, "127.0.0.1:8790",
+	             "Sec-Fetch-Site: same-origin\r\n", form);
+}
+
+static gboolean
+status_is(const gchar *reply, guint status)
+{
+	g_autofree gchar *line = g_strdup_printf("HTTP/1.1 %u ", status);
+
+	return g_str_has_prefix(reply, line);
+}
+
+/* A header's value, or NULL. */
+static gchar *
+header(const gchar *reply, const gchar *name)
+{
+	g_autofree gchar *wanted = g_strdup_printf("\r\n%s: ", name);
+	const gchar *end = strstr(reply, "\r\n\r\n");
+	const gchar *at = strstr(reply, wanted);
+
+	if (at == NULL || end == NULL || at > end)
+		return NULL;
+
+	at += strlen(wanted);
+	return g_strndup(at, strcspn(at, "\r"));
+}
+
+/* ── The gate ────────────────────────────────────────────────────── */
+
+/* A form that makes a room, so a refusal is the gate's and not its own. */
+static const gchar a_room[] = "room=standup&beta=true&gamma=true";
+
+/* Which names are this server's, and that an address always is. */
+static void
+test_the_names_that_are_ours(void)
+{
+	static const gchar *const ours[] = {
+		"127.0.0.1:8790", "127.0.0.1", "100.84.12.7:8790", "[::1]:8790",
+		"[fd7a:115c:a1e0::1]", "localhost:8790", "LocalHost.",
+		"fleet.localhost:8790", "workstation:8790", "WORKSTATION.lan:8790",
+		"workstation.local", "workstation.tail1234.ts.net:8790",
+		"fleet.example.org", NULL
+	};
+	static const gchar *const not_ours[] = {
+		"evil.example:8790", "evil.example", "localhost.evil.example",
+		"127.0.0.1.evil.example:8790", "workstation.evil.example",
+		"workstation.lan.evil.example", "other.tail1234.ts.net",
+		"workstationx.local", "notlocalhost", "fleet.example.org.evil",
+		"evil-fleet.example.org", "", " ", "[::1", NULL
+	};
+	static const gchar *const allowed[] = { "Fleet.example.org:443", NULL };
+	guint i;
+
+	for (i = 0; ours[i] != NULL; i++) {
+		if (!clawt_web_host_is_ours(ours[i], "Workstation.lan", allowed))
+			g_error("%s was refused", ours[i]);
+	}
+	for (i = 0; not_ours[i] != NULL; i++) {
+		if (clawt_web_host_is_ours(not_ours[i], "Workstation.lan",
+		                           allowed))
+			g_error("%s was accepted", not_ours[i]);
+	}
+
+	g_assert_false(clawt_web_host_is_ours(NULL, "workstation", NULL));
+	g_assert_false(clawt_web_host_is_ours("workstation", NULL, NULL));
+	g_assert_false(clawt_web_host_is_ours(".local", "", NULL));
+}
+
+/*
+ * A page whose own name was pointed here is same-origin with itself, and
+ * is still not us: it can neither read a page nor post a form.
+ */
+static void
+test_a_foreign_name_reaches_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *wrote = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *read = NULL;
+	g_autofree gchar *proxied = NULL;
+	g_autofree gchar *ours = NULL;
+	g_autoptr(JsonNode) created = NULL;
+	g_autoptr(JsonNode) now = NULL;
+
+	fixture_setup(&fixture);
+
+	wrote = fetch(&fixture, "POST", "/new-room", "evil.example:8790",
+	              "Origin: http://evil.example:8790\r\n"
+	              "Sec-Fetch-Site: same-origin\r\n", a_room);
+	g_assert_true(status_is(wrote, 403));
+
+	/* the same from a browser that does not send Sec-Fetch-Site */
+	said = fetch(&fixture, "POST", "/new-room", "evil.example:8790",
+	             "Origin: http://evil.example:8790\r\n", a_room);
+	g_assert_true(status_is(said, 403));
+	created = asked(fixture.daemon, "room.create");
+	g_assert_null(created);
+
+	read = fetch(&fixture, "GET", "/a/beta/chat", "evil.example:8790", NULL,
+	             NULL);
+	g_assert_true(status_is(read, 403));
+	g_assert_null(strstr(read, "Beta"));
+
+	/* a name somebody gave it, and an address, still work */
+	proxied = fetch(&fixture, "GET", "/a/beta/chat", "fleet.example.org",
+	                NULL, NULL);
+	g_assert_true(status_is(proxied, 200));
+	ours = post(&fixture, "/new-room", a_room);
+	g_assert_false(status_is(ours, 403));
+	now = asked(fixture.daemon, "room.create");
+	g_assert_nonnull(now);
+
+	fixture_teardown(&fixture);
+}
+
+/* A post from another site is refused through the gate, not only by it. */
+static void
+test_a_cross_site_post_is_refused(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autoptr(JsonNode) created = NULL;
+
+	fixture_setup(&fixture);
+	reply = fetch(&fixture, "POST", "/new-room", "127.0.0.1:8790",
+	              "Origin: http://evil.example\r\n", a_room);
+	g_assert_true(status_is(reply, 403));
+	created = asked(fixture.daemon, "room.create");
+	g_assert_null(created);
+	fixture_teardown(&fixture);
+}
+
+/* Nobody else's page may draw one of ours inside it. */
+static void
+test_no_page_can_be_framed(void)
+{
+	Fixture fixture = { 0 };
+	static const gchar *const paths[] = {
+		"/a/beta/chat", "/f/sidebar", "/no/such/page/at/all", NULL
+	};
+	guint i;
+
+	fixture_setup(&fixture);
+	for (i = 0; paths[i] != NULL; i++) {
+		g_autofree gchar *reply = get(&fixture, paths[i]);
+		g_autofree gchar *frame = header(reply, "X-Frame-Options");
+		g_autofree gchar *policy = header(reply,
+		                                  "Content-Security-Policy");
+
+		g_assert_cmpstr(frame, ==, "DENY");
+		g_assert_cmpstr(policy, ==, "frame-ancestors 'none'");
+	}
+	fixture_teardown(&fixture);
+}
+
+/* ── Integrations ────────────────────────────────────────────────── */
+
+static const gchar an_inbox[] =
+	"{\"integrations\":[{\"name\":\"mail\",\"type\":\"email\"}]}";
+
+/*
+ * A number left empty goes up as "no value", never as 0, and one that is
+ * not a number is not sent at all.
+ */
+static void
+test_an_empty_number_is_not_zero(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *where = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) after = NULL;
+	JsonObject *object;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list", an_inbox);
+
+	saved = post(&fixture, "/settings/integrations/mail/save",
+	             "imap_host=imap.example.org&imap_port=&smtp_port=2525");
+	g_assert_true(status_is(saved, 303));
+	sent = asked(fixture.daemon, "integration.update");
+	g_assert_nonnull(sent);
+	object = json_node_get_object(sent);
+	g_assert_true(json_object_get_null_member(object, "imap_port"));
+	g_assert_cmpint(json_object_get_int_member(object, "smtp_port"), ==,
+	                2525);
+
+	refused = post(&fixture, "/settings/integrations/mail/save",
+	               "imap_host=other.example.org&imap_port=99x");
+	where = header(refused, "Location");
+	g_assert_nonnull(where);
+	g_assert_nonnull(strstr(where, "problem="));
+	after = asked(fixture.daemon, "integration.update");
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(after), "imap_host"),
+	                ==, "imap.example.org");
+	fixture_teardown(&fixture);
+}
+
+/* Both of an integration's references go up when both were filled in. */
+static void
+test_every_secret_is_sent(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	JsonObject *object;
+	JsonObject *second;
+	JsonArray *more;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list",
+	     "{\"integrations\":[{\"name\":\"inbox\",\"type\":\"agentmail\"}]}");
+	saved = post(&fixture, "/settings/integrations/inbox/save",
+	             "token=env%3AT1&admin_token=file%3AT2");
+	g_assert_true(status_is(saved, 303));
+
+	sent = asked(fixture.daemon, "integration.update");
+	object = json_node_get_object(sent);
+	g_assert_cmpstr(json_object_get_string_member(object, "secret_key"),
+	                ==, "token");
+	g_assert_cmpstr(json_object_get_string_member(object,
+	                                              "secret_locator"),
+	                ==, "T1");
+	more = json_object_get_array_member(object, "secrets");
+	g_assert_cmpuint(json_array_get_length(more), ==, 1);
+	second = json_array_get_object_element(more, 0);
+	g_assert_cmpstr(json_object_get_string_member(second, "key"), ==,
+	                "admin_token");
+	g_assert_cmpstr(json_object_get_string_member(second, "backend"), ==,
+	                "file");
+	g_assert_cmpstr(json_object_get_string_member(second, "locator"), ==,
+	                "T2");
+	fixture_teardown(&fixture);
+}
+
+/* What the daemon refused is on the page that comes back. */
+static void
+test_a_refused_save_says_so(void)
+{
+	static const struct {
+		const gchar *kind;
+		const gchar *path;
+		const gchar *form;
+	} cases[] = {
+		{ "integration.update", "/settings/integrations/mail/save",
+		  "imap_host=x" },
+		{ "integration.matrix_login",
+		  "/settings/integrations/mail/matrix-login",
+		  "homeserver=https%3A%2F%2Fm.example.org&user=a&password=b" },
+		{ "integration.matrix_login",
+		  "/settings/integrations/mail/matrix-login",
+		  "homeserver=https%3A%2F%2Fm.example.org&flow=sso" },
+		{ "connector.key", "/settings/connectors/mail/key",
+		  "key=not-a-real-key" },
+		{ "operator.set", "/memory/operator", "text=hello" },
+		{ "decision.answer", "/decisions/answer",
+		  "decision=d1&answer=blue" },
+		{ "decision.dismiss", "/decisions/dismiss?decision=d1", "" },
+		{ "decision.delete", "/decisions/delete?decision=d1", "" },
+		{ "design.discard", "/design/discard", "draft=d1" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fixture fixture = { 0 };
+		g_autofree gchar *reply = NULL;
+		g_autofree gchar *where = NULL;
+		g_autofree gchar *page = NULL;
+
+		fixture_setup(&fixture);
+		says(fixture.daemon, "integration.list", an_inbox);
+		refuses(fixture.daemon, cases[i].kind, "the daemon said no here");
+
+		reply = post(&fixture, cases[i].path, cases[i].form);
+		where = header(reply, "Location");
+		page = (where != NULL) ? get(&fixture, where)
+		                       : g_strdup(reply);
+
+		if (strstr(page, "the daemon said no here") == NULL)
+			g_error("%s was refused and %s did not say so",
+			        cases[i].kind, cases[i].path);
+		fixture_teardown(&fixture);
+	}
+}
+
+/* ── The browser view ────────────────────────────────────────────── */
+
+/* Its three forms are read as forms. */
+static void
+test_the_browser_forms_are_read(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *opened = NULL;
+	g_autofree gchar *clicked = NULL;
+	g_autofree gchar *revoked = NULL;
+	g_autoptr(JsonNode) open = NULL;
+	g_autoptr(JsonNode) click = NULL;
+	g_autoptr(JsonNode) set = NULL;
+	JsonObject *object;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "vault.list",
+	     "{\"entries\":[{\"name\":\"shop\",\"granted\":true},"
+	     "{\"name\":\"bank\",\"granted\":true}]}");
+
+	opened = post(&fixture, "/a/beta/browser/open",
+	              "url=https%3A%2F%2Fexample.org%2F");
+	g_assert_true(status_is(opened, 303));
+	open = asked(fixture.daemon, "browser.open");
+	g_assert_cmpstr(json_object_get_string_member_with_default(
+	                        json_node_get_object(open), "url", NULL),
+	                ==, "https://example.org/");
+
+	clicked = post(&fixture, "/a/beta/browser/click", "x=10&y=20");
+	g_assert_true(status_is(clicked, 303));
+	click = asked(fixture.daemon, "browser.click");
+	object = json_node_get_object(click);
+	g_assert_cmpint(json_object_get_int_member(object, "x"), ==, 10);
+	g_assert_cmpint(json_object_get_int_member(object, "y"), ==, 20);
+
+	revoked = post(&fixture, "/a/beta/browser/secret",
+	               "name=shop&grant=0");
+	g_assert_true(status_is(revoked, 303));
+	set = asked(fixture.daemon, "agent.set");
+	object = json_node_get_object(set);
+	g_assert_cmpstr(json_object_get_string_member(object, "key"), ==,
+	                "browser.secrets");
+	g_assert_null(strstr(json_object_get_string_member(object, "value"),
+	                     "shop"));
+	g_assert_nonnull(strstr(json_object_get_string_member(object, "value"),
+	                        "bank"));
+	fixture_teardown(&fixture);
+}
+
+/* ── The designer ────────────────────────────────────────────────── */
+
+/*
+ * No form starts inside another, anywhere on the draft's page.  A browser
+ * drops the inner one, and its button submits the outer.
+ */
+static void
+test_discard_is_a_form_of_its_own(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	const gchar *at;
+	gint depth = 0;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "design.agent",
+	     "{\"draft\":\"d1\",\"preview\":\"id: gamma\"}");
+	page = post(&fixture, "/design", "description=a+helper");
+	g_assert_nonnull(strstr(page, "action=\"/design/commit\""));
+	g_assert_nonnull(strstr(page, "action=\"/design/discard\""));
+
+	for (at = page; (at = strchr(at, '<')) != NULL; at++) {
+		if (g_str_has_prefix(at, "<form"))
+			depth++;
+		else if (g_str_has_prefix(at, "</form"))
+			depth--;
+		g_assert_cmpint(depth, <=, 1);
+	}
+	g_assert_cmpint(depth, ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* ── The sidebar ─────────────────────────────────────────────────── */
+
+/* The address the element with @id re-fetches itself from. */
+static gchar *
+refetch_url(const gchar *page, const gchar *id)
+{
+	g_autofree gchar *mark = g_strdup_printf("id=\"%s\"", id);
+	const gchar *at = strstr(page, mark);
+	const gchar *start;
+	const gchar *url;
+	g_auto(GStrv) parts = NULL;
+	g_autofree gchar *raw = NULL;
+
+	g_assert_nonnull(at);
+	for (start = at; *start != '<'; start--)
+		;
+	url = strstr(start, "hx-get=\"");
+	g_assert_nonnull(url);
+	g_assert_true(url < strchr(at, '>') );
+	url += strlen("hx-get=\"");
+	raw = g_strndup(url, strcspn(url, "\""));
+	parts = g_strsplit(raw, "&amp;", -1);
+
+	return g_strjoinv("&", parts);
+}
+
+/*
+ * The sidebar that replaces the sidebar still has the open agent
+ * selected, with its move and team controls.
+ */
+static void
+test_the_sidebar_keeps_its_selection(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *again = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/a/beta/chat");
+	g_assert_nonnull(strstr(page, "/a/beta/reorder?direction=up"));
+
+	url = refetch_url(page, "sidebar");
+	fragment = get(&fixture, url);
+	g_assert_nonnull(strstr(fragment, "/a/beta/reorder?direction=up"));
+	g_assert_nonnull(strstr(fragment, "agent-row selected"));
+
+	/* and the one after that, which is fetched from this one */
+	again = refetch_url(fragment, "sidebar");
+	g_assert_cmpstr(again, ==, url);
+	fixture_teardown(&fixture);
+}
+
+/* A room stays the room being read when its transcript refreshes. */
+static void
+test_a_room_stays_selected(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *sidebar = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/r/ops");
+	g_assert_cmpstr(clawt_web_app_get_viewing_room(fixture.app), ==, "ops");
+
+	url = refetch_url(page, "transcript");
+	fragment = get(&fixture, url);
+	g_assert_true(status_is(fragment, 200));
+	g_assert_cmpstr(clawt_web_app_get_viewing_room(fixture.app), ==, "ops");
+	g_assert_null(clawt_web_app_get_viewing(fixture.app));
+
+	sidebar = get(&fixture, "/f/sidebar");
+	g_assert_nonnull(strstr(sidebar, "/r/ops/reorder?direction=up"));
+	fixture_teardown(&fixture);
+}
+
+/* ── The chat ────────────────────────────────────────────────────── */
+
+/* An export carries when each message was sent, and is never made up. */
+static void
+test_an_export_keeps_the_dates(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *document = NULL;
+	g_autofree gchar *failed = NULL;
+	g_autofree gchar *kind = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "room.history",
+	     "{\"room\":\"dm:beta:user\",\"messages\":["
+	     "{\"id\":\"m1\",\"sender\":\"user\",\"body\":\"first\","
+	     "\"ts\":1000000000},"
+	     "{\"id\":\"m2\",\"sender\":\"beta\",\"body\":\"second\","
+	     "\"ts\":1200000000}]}");
+	document = get(&fixture, "/a/beta/export?format=markdown");
+	g_assert_nonnull(strstr(document, "2001-09-"));
+	g_assert_nonnull(strstr(document, "2008-01-"));
+
+	refuses(fixture.daemon, "room.history", "no history for you");
+	failed = get(&fixture, "/a/beta/export?format=markdown");
+	kind = header(failed, "Content-Disposition");
+	g_assert_null(kind);
+	g_assert_nonnull(strstr(failed, "no history for you"));
+	fixture_teardown(&fixture);
+}
+
+/* A message held behind the running turn is said to be. */
+static void
+test_a_held_message_is_said_to_be(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *held = NULL;
+	g_autofree gchar *sent = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "msg.send", "{\"queued\":1,\"steered\":false}");
+	sent = post(&fixture, "/a/beta/send", "body=hello");
+	g_assert_null(strstr(sent, "is mid-turn"));
+
+	says(fixture.daemon, "msg.send", "{\"queued\":0,\"steered\":true}");
+	held = post(&fixture, "/a/beta/send", "body=hello");
+	g_assert_nonnull(strstr(held, "is mid-turn"));
+	fixture_teardown(&fixture);
+}
+
+/* Pressing Delete asks; only the button behind it deletes. */
+static void
+test_deleting_a_session_takes_two_presses(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *bare = NULL;
+	g_autofree gchar *sure = NULL;
+	g_autoptr(JsonNode) first = NULL;
+	g_autoptr(JsonNode) second = NULL;
+	const gchar *details;
+	const gchar *form;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "session.list",
+	     "{\"sessions\":[{\"room\":\"session:beta:s1\",\"sid\":\"s1\","
+	     "\"name\":\"plans\"}]}");
+	page = get(&fixture, "/a/beta/chat?session=session%3Abeta%3As1");
+	details = strstr(page, "class=\"session-delete\"");
+	g_assert_nonnull(details);
+	form = strstr(page, "value=\"delete\"");
+	g_assert_nonnull(form);
+	/* the form is inside the closed disclosure */
+	g_assert_true(details < form);
+	g_assert_null(g_strstr_len(details, form - details, "</details>"));
+	g_assert_nonnull(strstr(details, "cannot come back"));
+
+	bare = post(&fixture, "/a/beta/session", "op=delete&sid=s1");
+	first = asked(fixture.daemon, "session.delete");
+	g_assert_false(json_object_has_member(json_node_get_object(first),
+	                                      "confirm"));
+	sure = post(&fixture, "/a/beta/session",
+	            "op=delete&sid=s1&confirm=true");
+	second = asked(fixture.daemon, "session.delete");
+	g_assert_true(json_object_has_member(json_node_get_object(second),
+	                                     "confirm"));
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An agent's page showing another of its conversations does not read the
+ * operator's: its count stays, on the page and on the refreshes after it.
+ */
+static void
+test_only_the_conversation_shown_is_read(void)
+{
+	static const gchar *const pages[] = {
+		"/a/beta/chat?with=gamma",
+		"/a/beta/chat?session=session%3Abeta%3As1", NULL
+	};
+	Fixture fixture = { 0 };
+	g_autofree gchar *own = NULL;
+	guint i;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "room.list",
+	     "{\"rooms\":[{\"id\":\"dm:beta:user\",\"unread\":3}]}");
+
+	for (i = 0; pages[i] != NULL; i++) {
+		g_autofree gchar *page = get(&fixture, pages[i]);
+		g_autofree gchar *url = refetch_url(page, "transcript");
+		g_autofree gchar *fragment = get(&fixture, url);
+		g_autofree gchar *sidebar = get(&fixture, "/f/sidebar");
+
+		g_assert_cmpstr(clawt_web_app_get_viewing(fixture.app), ==,
+		                "beta");
+		g_assert_cmpuint(clawt_web_app_unread(fixture.app,
+		                                      "dm:beta:user"), ==, 3);
+	}
+
+	own = get(&fixture, "/a/beta/chat");
+	g_assert_cmpuint(clawt_web_app_unread(fixture.app, "dm:beta:user"), ==,
+	                 0);
+	fixture_teardown(&fixture);
+}
+
+/* The steps of a conversation with a peer stay that conversation's. */
+static void
+test_a_peers_steps_stay_a_peers(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *fragment = NULL;
+	g_autofree gchar *again = NULL;
+	g_autoptr(JsonNode) drawn = NULL;
+	g_autoptr(JsonNode) refreshed = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+
+	fixture_setup(&fixture);
+	page = get(&fixture, "/a/beta/chat?with=gamma");
+	drawn = asked(fixture.daemon, "room.steps");
+	url = refetch_url(page, "turn-steps");
+	fragment = get(&fixture, url);
+	refreshed = asked(fixture.daemon, "room.steps");
+	again = refetch_url(fragment, "turn-steps");
+
+	g_assert_nonnull(strstr(url, "with=gamma"));
+	g_assert_cmpstr(again, ==, url);
+	g_assert_nonnull(drawn);
+	first = json_to_string(drawn, FALSE);
+	second = json_to_string(refreshed, FALSE);
+	g_assert_nonnull(strstr(first, "gamma"));
+	g_assert_cmpstr(second, ==, first);
+	fixture_teardown(&fixture);
+}
+
+/* A picture is served as what its name says, in either case. */
+static void
+test_a_picture_has_its_own_type(void)
+{
+	static const struct {
+		const gchar *name;
+		const gchar *type;
+	} cases[] = {
+		{ "SHOT.PNG", "image/png" },     { "logo.SVG", "image/svg+xml" },
+		{ "logo.svg", "image/svg+xml" }, { "Photo.JPG", "image/jpeg" },
+		{ "old.bmp", "image/bmp" },
+		{ "notes.txt", "application/octet-stream" },
+		{ "page.HTML", "application/octet-stream" },
+	};
+	Fixture fixture = { 0 };
+	guint i;
+
+	fixture_setup(&fixture);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *file = g_strdup_printf(
+			"{\"name\":\"%s\",\"base64\":\"aGVsbG8=\",\"bytes\":5}",
+			cases[i].name);
+		g_autofree gchar *reply = NULL;
+		g_autofree gchar *type = NULL;
+
+		says(fixture.daemon, "attachment.get", file);
+		reply = get(&fixture, "/f/attachment/1-x");
+		g_assert_true(status_is(reply, 200));
+		type = header(reply, "Content-Type");
+		g_assert_cmpstr(type, ==, cases[i].type);
+	}
+	fixture_teardown(&fixture);
+}
+
+/* ── Forms a browser sends by itself ─────────────────────────────── */
+
+/* A text box's CRLF is not written into the file it came from. */
+static void
+test_a_saved_file_keeps_its_line_ends(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autofree gchar *said = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) message = NULL;
+
+	fixture_setup(&fixture);
+	saved = post(&fixture, "/a/beta/file",
+	             "name=SOUL.org&content=one%0D%0Atwo%0D%0A%0D%0Aa%0Db%0D");
+	sent = asked(fixture.daemon, "agent.file_write");
+	g_assert_nonnull(sent);
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(sent), "content"),
+	                ==, "one\ntwo\n\na\rb\r");
+
+	said = post(&fixture, "/a/beta/send", "body=one%0D%0Atwo");
+	message = asked(fixture.daemon, "msg.send");
+	g_assert_cmpstr(json_object_get_string_member(
+	                        json_node_get_object(message), "body"),
+	                ==, "one\ntwo");
+	fixture_teardown(&fixture);
+}
+
+/*
+ * No form on the inbox carries two fields called `answer` in a way that
+ * lets an empty one replace the option pressed: a browser sends every
+ * field of the form, in order, and the last one is read.
+ */
+static void
+test_an_option_is_not_answered_with_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_auto(GStrv) forms = NULL;
+	gboolean options = FALSE;
+	gboolean box = FALSE;
+	guint i;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "decision.list",
+	     "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"beta\","
+	     "\"question\":\"which?\",\"options\":[\"red\",\"blue\"],"
+	     "\"state\":0}]}");
+	page = get(&fixture, "/decisions");
+	forms = g_strsplit(page, "<form", -1);
+
+	for (i = 1; forms[i] != NULL; i++) {
+		g_autofree gchar *form = g_strndup(
+			forms[i], strstr(forms[i], "</form>") - forms[i]);
+		gboolean has_option = strstr(form, "value=\"red\"") != NULL;
+		gboolean has_box = strstr(form, "Or say something else") != NULL;
+
+		g_assert_false(has_option && has_box);
+		if (has_option || has_box)
+			g_assert_nonnull(strstr(form, "value=\"d1\""));
+		options = options || has_option;
+		box = box || has_box;
+	}
+	g_assert_true(options);
+	g_assert_true(box);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A reaction the daemon refused is not answered as one it took: the page
+ * script closes the picker, and empties it, on any answer that is good.
+ */
+static void
+test_a_refused_reaction_is_not_a_good_answer(void)
+{
+	static const gchar form[] =
+		"room=ops&message_id=m1&op=add&emoji_text=%3Anope%3A";
+	Fixture fixture = { 0 };
+	g_autofree gchar *taken = NULL;
+	g_autofree gchar *refused = NULL;
+
+	fixture_setup(&fixture);
+	taken = fetch(&fixture, "POST", "/react", "127.0.0.1",
+	              "Sec-Fetch-Site: same-origin\r\nHX-Request: true\r\n",
+	              form);
+	g_assert_true(status_is(taken, 204));
+
+	refuses(fixture.daemon, "message.react", "no emoji by that name");
+	refused = fetch(&fixture, "POST", "/react", "127.0.0.1",
+	                "Sec-Fetch-Site: same-origin\r\nHX-Request: true\r\n",
+	                form);
+	g_assert_true(status_is(refused, 422));
+	fixture_teardown(&fixture);
+}
+
+/* ── The connection ──────────────────────────────────────────────── */
+
+/* A profile file that cannot be read is not one with nothing in it. */
+static void
+test_an_unreadable_profile_file_is_kept(void)
+{
+	static const gchar broken[] = "connections: [{name: \"old\"\n  }: [\n";
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *dir = g_path_get_dirname(path);
+	g_autofree gchar *added = NULL;
+	g_autofree gchar *paired = NULL;
+	g_autofree gchar *kept = NULL;
+
+	fixture_setup(&fixture);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, broken, -1, NULL));
+
+	added = post(&fixture, "/settings/connections/add",
+	             "name=two&host=192.0.2.1&port=&token=");
+	g_assert_null(strstr(added, "Saved."));
+	paired = post(&fixture, "/settings/connections/pair",
+	              "name=two&host=192.0.2.1&port=&code=x");
+	g_assert_true(status_is(paired, 200));
+
+	g_assert_true(g_file_get_contents(path, &kept, NULL, NULL));
+	g_assert_cmpstr(kept, ==, broken);
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* A second profile by a name in use is refused, and no port is ours. */
+static void
+test_a_profile_name_is_used_once(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *wrong = NULL;
+	g_autoptr(GPtrArray) list = NULL;
+	ClawtConnection *saved;
+
+	fixture_setup(&fixture);
+	first = post(&fixture, "/settings/connections/add",
+	             "name=two&host=192.0.2.1&port=&token=");
+	g_assert_nonnull(strstr(first, "Saved."));
+	second = post(&fixture, "/settings/connections/add",
+	              "name=two&host=192.0.2.9&port=9000&token=");
+	g_assert_nonnull(strstr(second, "already a profile by that name"));
+	wrong = post(&fixture, "/settings/connections/add",
+	             "name=three&host=192.0.2.9&port=70000&token=");
+	g_assert_nonnull(strstr(wrong, "That is not a port."));
+
+	list = clawt_connection_list_load(path, NULL);
+	g_assert_nonnull(list);
+	g_assert_cmpuint(list->len, ==, 1);
+	saved = g_ptr_array_index(list, 0);
+	g_assert_cmpstr(clawt_connection_get_host(saved), ==, "192.0.2.1");
+	g_assert_cmpuint(clawt_connection_get_port(saved), ==,
+	                 CLAWT_DEFAULT_TCP_PORT);
+
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* ── Waiting ─────────────────────────────────────────────────────── */
+
+typedef struct {
+	FakeDaemon  *daemon;
+	const gchar *kind;
+	GSocket     *peer;      /* or: this is closed */
+	GMutex       lock;
+	GCond        cond;
+	gboolean     done;
+	gboolean     fired;
+} Watchdog;
+
+/* Ends the wait after ten seconds, so a page held by it fails, not hangs. */
+static gpointer
+watchdog_thread(gpointer data)
+{
+	Watchdog *dog = data;
+	gint64 end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	g_mutex_lock(&dog->lock);
+	while (!dog->done && g_cond_wait_until(&dog->cond, &dog->lock, end))
+		;
+	dog->fired = !dog->done;
+	g_mutex_unlock(&dog->lock);
+
+	if (dog->fired && dog->kind != NULL)
+		release(dog->daemon, dog->kind);
+	if (dog->fired && dog->peer != NULL)
+		g_socket_close(dog->peer, NULL);
+
+	return NULL;
+}
+
+static gboolean
+watchdog_stop(Watchdog *dog, GThread *thread)
+{
+	g_mutex_lock(&dog->lock);
+	dog->done = TRUE;
+	g_cond_signal(&dog->cond);
+	g_mutex_unlock(&dog->lock);
+	g_thread_join(thread);
+	g_mutex_clear(&dog->lock);
+	g_cond_clear(&dog->cond);
+
+	return dog->fired;
+}
+
+/*
+ * A page that was already waiting on the daemon is answered while a
+ * sign-in, an app's call or a new link is still waited for.
+ */
+static void
+test_a_long_wait_holds_no_other_page(void)
+{
+	static const struct {
+		const gchar *kind;
+		const gchar *path;
+		const gchar *form;
+	} cases[] = {
+		{ "integration.matrix_login_await",
+		  "/settings/integrations/mail/matrix-login-await", "flow=f1" },
+		{ "connector.await", "/settings/connectors/f1/await", "" },
+		{ "federation.invite.accept",
+		  "/settings/federation/accept", "invite=x&tier=chat" },
+		{ "connector.app_call", "/a/beta/app/a1/call",
+		  "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+		  "\"params\":{\"name\":\"add\",\"arguments\":{}}}" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fixture fixture = { 0 };
+		Watchdog dog = { 0 };
+		GThread *thread;
+		g_autoptr(GSocketConnection) page = NULL;
+		g_autoptr(GSocketConnection) wait = NULL;
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *waited = NULL;
+		g_autoptr(JsonNode) both = NULL;
+
+		fixture_setup(&fixture);
+		says(fixture.daemon, "integration.list", an_inbox);
+		holds(fixture.daemon, "integration.matrix_rooms");
+		holds(fixture.daemon, cases[i].kind);
+		fixture.daemon->freed_by = g_strdup(cases[i].kind);
+		fixture.daemon->frees = g_strdup("integration.matrix_rooms");
+
+		g_mutex_init(&dog.lock);
+		g_cond_init(&dog.cond);
+		dog.daemon = fixture.daemon;
+		dog.kind = cases[i].kind;
+		thread = g_thread_new("watchdog", watchdog_thread, &dog);
+
+		page = ask_for(&fixture, "POST",
+		               "/settings/integrations/mail/matrix-rooms",
+		               "127.0.0.1", "Sec-Fetch-Site: same-origin\r\n",
+		               "");
+		wait = ask_for(&fixture, "POST", cases[i].path, "127.0.0.1",
+		               "Sec-Fetch-Site: same-origin\r\n",
+		               cases[i].form);
+		shown = read_until(&fixture, page, NULL);
+		both = asked(fixture.daemon, cases[i].kind);
+		g_assert_nonnull(both);
+
+		if (watchdog_stop(&dog, thread))
+			g_error("%s held a page that was not its own",
+			        cases[i].kind);
+		g_assert_true(status_is(shown, 200));
+
+		release(fixture.daemon, cases[i].kind);
+		waited = read_until(&fixture, wait, NULL);
+		g_assert_true(status_is(waited, 200) || status_is(waited, 303));
+		fixture_teardown(&fixture);
+	}
+}
+
+/* Checking a daemon that never answers holds nothing but its own page. */
+static void
+test_a_check_holds_no_other_page(void)
+{
+	Fixture fixture = { 0 };
+	Watchdog dog = { 0 };
+	GThread *thread;
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *asleep = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *added = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *checked = NULL;
+	g_autoptr(GSocketConnection) check = NULL;
+	g_autoptr(GSocket) listener = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture_setup(&fixture);
+	asleep = g_build_filename(fixture.dir, "z.sock", NULL);
+	address = g_unix_socket_address_new(asleep);
+	listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+	                        G_SOCKET_PROTOCOL_DEFAULT, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_socket_bind(listener, address, TRUE, &error));
+	g_assert_true(g_socket_listen(listener, &error));
+
+	form = g_strdup_printf("name=asleep&socket=%s", asleep);
+	added = post(&fixture, "/settings/connections/add", form);
+	g_assert_nonnull(strstr(added, "Saved."));
+
+	g_mutex_init(&dog.lock);
+	g_cond_init(&dog.cond);
+	dog.peer = listener;
+	thread = g_thread_new("watchdog", watchdog_thread, &dog);
+
+	check = ask_for(&fixture, "POST", "/settings/connections/asleep/check",
+	                "127.0.0.1", "Sec-Fetch-Site: same-origin\r\n", "");
+	other = get(&fixture, "/f/sidebar");
+	if (watchdog_stop(&dog, thread))
+		g_error("the check held another page");
+	g_assert_true(status_is(other, 200));
+
+	g_socket_close(listener, NULL);
+	checked = read_until(&fixture, check, NULL);
+	g_assert_nonnull(strstr(checked, "asleep is "));
+
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* The daemon somebody switched to is watched as the first one was. */
+static void
+test_a_switched_daemon_is_watched(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = NULL;
+	FakeDaemon *second;
+	g_autoptr(ClawtConnection) connection = NULL;
+	g_autoptr(GSocketConnection) stream = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ready = NULL;
+	g_autofree gchar *heard = NULL;
+
+	fixture_setup(&fixture);
+	path = g_build_filename(fixture.dir, "two.sock", NULL);
+	second = fake_daemon_new(path);
+	connection = clawt_connection_new_local("two", path);
+	clawt_web_app_switch(fixture.app, connection, &error);
+	g_assert_no_error(error);
+	clawt_client_set_auto_reconnect(clawt_web_app_get_client(fixture.app),
+	                                FALSE);
+
+	stream = dial(&fixture);
+	send_text(stream, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+	ready = read_until(&fixture, stream, "connected");
+	g_assert_nonnull(strstr(ready, "connected"));
+
+	fake_daemon_hang_up(second);
+	heard = read_until(&fixture, stream, "connection.changed");
+	g_assert_nonnull(strstr(heard, "connection.changed"));
+
+	g_io_stream_close(G_IO_STREAM(stream), NULL, NULL);
+	fixture_teardown(&fixture);
+	fake_daemon_free(second);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
+
+	g_test_add_func("/web-pages/gate/names", test_the_names_that_are_ours);
+	g_test_add_func("/web-pages/gate/foreign-name",
+	                test_a_foreign_name_reaches_nothing);
+	g_test_add_func("/web-pages/gate/cross-site",
+	                test_a_cross_site_post_is_refused);
+	g_test_add_func("/web-pages/gate/not-framed",
+	                test_no_page_can_be_framed);
+	g_test_add_func("/web-pages/integration/empty-number",
+	                test_an_empty_number_is_not_zero);
+	g_test_add_func("/web-pages/integration/refusal-is-said",
+	                test_a_refused_save_says_so);
+	g_test_add_func("/web-pages/browser/forms",
+	                test_the_browser_forms_are_read);
+	g_test_add_func("/web-pages/design/discard",
+	                test_discard_is_a_form_of_its_own);
+	g_test_add_func("/web-pages/sidebar/selection",
+	                test_the_sidebar_keeps_its_selection);
+	g_test_add_func("/web-pages/room/selection", test_a_room_stays_selected);
+	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
+	g_test_add_func("/web-pages/integration/every-secret",
+	                test_every_secret_is_sent);
+	g_test_add_func("/web-pages/chat/held", test_a_held_message_is_said_to_be);
+	g_test_add_func("/web-pages/chat/delete-session",
+	                test_deleting_a_session_takes_two_presses);
+	g_test_add_func("/web-pages/chat/viewing",
+	                test_only_the_conversation_shown_is_read);
+	g_test_add_func("/web-pages/chat/peer-steps",
+	                test_a_peers_steps_stay_a_peers);
+	g_test_add_func("/web-pages/attachment/type",
+	                test_a_picture_has_its_own_type);
+	g_test_add_func("/web-pages/form/line-ends",
+	                test_a_saved_file_keeps_its_line_ends);
+	g_test_add_func("/web-pages/decisions/option",
+	                test_an_option_is_not_answered_with_nothing);
+	g_test_add_func("/web-pages/connection/one-name",
+	                test_a_profile_name_is_used_once);
+	g_test_add_func("/web-pages/connection/unreadable-file",
+	                test_an_unreadable_profile_file_is_kept);
+	g_test_add_func("/web-pages/reactions/refused",
+	                test_a_refused_reaction_is_not_a_good_answer);
+	g_test_add_func("/web-pages/wait/daemon",
+	                test_a_long_wait_holds_no_other_page);
+	g_test_add_func("/web-pages/wait/check",
+	                test_a_check_holds_no_other_page);
+	g_test_add_func("/web-pages/connection/switched",
+	                test_a_switched_daemon_is_watched);
+
+	return g_test_run();
+}

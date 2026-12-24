@@ -15,96 +15,6 @@
 
 const gchar *clawt_web_stylesheet(void);
 
-/* ── Where a write came from ────────────────────────────────── */
-
-/*
- * "host:port", from a URL or from a Host header.
- *
- * Both are parsed the same way so the comparison is between two things of
- * the same shape.  A bare `Host` is not a URL, so it is given a scheme to
- * make one -- which also gets the bracket form of an IPv6 address right,
- * where splitting on the last colon does not.
- */
-static gchar *
-authority_of(const gchar *value, gboolean is_url)
-{
-    g_autofree gchar *url = NULL;
-    g_autofree gchar *host = NULL;
-    gint port = -1;
-
-    if (value == NULL || *value == '\0')
-        return NULL;
-
-    url = is_url ? g_strdup(value) : g_strconcat("http://", value, NULL);
-
-    if (!g_uri_split_network(url, G_URI_FLAGS_NONE, NULL, &host, &port, NULL))
-        return NULL;
-
-    if (host == NULL || *host == '\0')
-        return NULL;
-
-    if (port < 0)
-        return g_ascii_strdown(host, -1);
-
-    {
-        g_autofree gchar *lowered = g_ascii_strdown(host, -1);
-
-        return g_strdup_printf("%s:%d", lowered, port);
-    }
-}
-
-gboolean
-clawt_web_write_is_cross_site(HtmxMethod   method,
-                              const gchar *sec_fetch_site,
-                              const gchar *origin,
-                              const gchar *referer,
-                              const gchar *host)
-{
-    g_autofree gchar *mine = NULL;
-    g_autofree gchar *theirs = NULL;
-
-    /*
-     * A read changes nothing, and refusing one would break every link
-     * anybody has ever sent somebody else.
-     */
-    if (method == HTMX_METHOD_GET)
-        return FALSE;
-
-    /*
-     * The browser's own answer, when it gives one.  "none" is a request
-     * the person started themselves -- a typed address or a bookmark --
-     * which no page can cause.
-     */
-    if (sec_fetch_site != NULL && *sec_fetch_site != '\0')
-        return g_ascii_strcasecmp(sec_fetch_site, "same-origin") != 0 &&
-               g_ascii_strcasecmp(sec_fetch_site, "none") != 0;
-
-    mine = authority_of(host, FALSE);
-
-    /*
-     * Without a Host there is nothing to compare against, and a write
-     * whose destination cannot be established is refused rather than
-     * guessed at.  HTTP/1.1 requires the header.
-     */
-    if (mine == NULL)
-        return TRUE;
-
-    /*
-     * Origin is sent on every cross-origin write, including the form
-     * post that has no preflight; Referer is the fallback for the older
-     * browser that sends neither of the other two.
-     */
-    theirs = authority_of(origin, TRUE);
-
-    if (theirs == NULL)
-        theirs = authority_of(referer, TRUE);
-
-    if (theirs == NULL)
-        return FALSE;
-
-    return g_strcmp0(mine, theirs) != 0;
-}
-
 /* ── Small helpers ───────────────────────────────────────────────── */
 
 void
@@ -2574,6 +2484,11 @@ open_document(HtmxBuilder *builder, const gchar *title,
         "r.className='unread-rule';r.id='unread-rule';"
         "r.appendChild(document.createTextNode('New messages'));"
         "msgs[seen].parentNode.insertBefore(r,msgs[seen]);mark=true;});"
+        /* A reaction sent from the picker, which outlives the swap. */
+        "document.addEventListener('htmx:afterRequest',function(e){"
+        "var f=e.detail.elt;var d=f&&f.closest&&f.closest('.react-picker');"
+        "if(d&&e.detail.successful){d.removeAttribute('open');"
+        "var i=d.querySelector('.emoji-field');if(i){i.value='';}}});"
         /* Opening a conversation starts at the newest message. */
         "document.addEventListener('DOMContentLoaded',function(){"
         "var b=box();if(b){b.scrollTop=b.scrollHeight;}});"
@@ -3272,8 +3187,19 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
      * selected room.  Set before the sidebar is built, because the
      * sidebar is what draws the counts.
      */
-    clawt_web_app_set_viewing(app, (view == CLAWT_PAGE_CHAT)
-                                       ? agent_id : NULL);
+    {
+        const gchar *peer = NULL;
+        const gchar *session = NULL;
+
+        /* The page says which of the agent's conversations it shows. */
+        if (request != NULL) {
+            peer = htmx_request_get_query_param(request, "with");
+            session = htmx_request_get_query_param(request, "session");
+        }
+
+        clawt_web_app_set_viewing_chat(
+            app, (view == CLAWT_PAGE_CHAT) ? agent_id : NULL, peer, session);
+    }
 
     open_document(builder, title, look);
 
@@ -4583,7 +4509,18 @@ clawt_web_reactions(JsonObject *message, const gchar *room)
         g_autoptr(HtmxElement) summary = HTMX_ELEMENT(htmx_summary_new());
         g_autoptr(HtmxForm) form = react_form(room, message_id);
         g_autoptr(HtmxInput) field = htmx_input_new_text("emoji_text");
+        g_autofree gchar *keep_id = NULL;
 
+        /*
+         * Kept across a refresh.  The transcript is swapped whole on
+         * every fleet event, and an open picker was swapped for a closed
+         * one before anybody could choose (VENTURE #1002).  htmx keeps
+         * the element with this id instead of taking the new one; the
+         * page script closes it once a reaction has been sent.
+         */
+        keep_id = g_strdup_printf("react-%s", message_id);
+        htmx_element_set_id(details, keep_id);
+        htmx_element_set_attribute(details, "hx-preserve", "true");
         htmx_element_add_class(details, "react-picker");
         htmx_node_set_text_content(HTMX_NODE(summary), "+\360\237\231\202");
         htmx_element_set_attribute(summary, "title", "Add a reaction");

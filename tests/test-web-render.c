@@ -25,6 +25,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "../clients/web/web-guard.c"
 #include "../clients/web/web-ui.c"
 #include "../clients/web/web-style.c"
 /* A matching hostile name is escaped, its URL remains an attribute, and
@@ -80,10 +81,13 @@ clawt_web_topbar(ClawtWebApp *app, const gchar *agent_id, ClawtPage view)
  * which needs a daemon.
  */
 void
-clawt_web_app_set_viewing(ClawtWebApp *app, const gchar *agent_id)
+clawt_web_app_set_viewing_chat(ClawtWebApp *app, const gchar *agent_id,
+                               const gchar *peer, const gchar *session)
 {
     (void)app;
     (void)agent_id;
+    (void)peer;
+    (void)session;
 }
 
 /*
@@ -3462,6 +3466,9 @@ test_reaction_chips_and_picker(void)
     g_assert_nonnull(strstr(html, "hx-swap=\"none\""));
     g_assert_nonnull(strstr(html, "value=\"dm:kudu:user\""));
     g_assert_nonnull(strstr(html, "value=\"m-1\""));
+    /* Kept by htmx when the transcript around it is swapped. */
+    g_assert_nonnull(strstr(html, "id=\"react-m-1\""));
+    g_assert_nonnull(strstr(html, "hx-preserve=\"true\""));
     /* The picker: quick emoji and the :shortcode: field. */
     g_assert_nonnull(strstr(html, "react-picker"));
     g_assert_nonnull(strstr(html, "name=\"emoji_text\""));

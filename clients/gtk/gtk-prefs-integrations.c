@@ -199,20 +199,6 @@ add_string_member(JsonBuilder *builder, const gchar *member, GtkWidget *row)
 }
 
 static void
-add_int_member(JsonBuilder *builder, const gchar *member, GtkWidget *row)
-{
-    const gchar *text;
-
-    if (row == NULL)
-        return;
-
-    text = gtk_editable_get_text(GTK_EDITABLE(row));
-
-    json_builder_set_member_name(builder, member);
-    json_builder_add_int_value(builder, g_ascii_strtoll(text, NULL, 10));
-}
-
-static void
 on_integration_saved(GtkButton *button, gpointer user_data)
 {
     IntegrationDialog *dialog = user_data;
@@ -270,6 +256,7 @@ on_integration_saved(GtkButton *button, gpointer user_data)
      */
     {
         const ClawtIntegrationField *list;
+        g_autoptr(JsonArray) secrets = json_array_new();
         gsize n = 0;
         gsize f;
 
@@ -339,42 +326,32 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                                 gtk_editable_get_text(GTK_EDITABLE(row)));
                 break;
 
-            case CLAWT_FIELD_INT:
-                add_int_member(builder, field->key, row);
+            case CLAWT_FIELD_INT: {
+                g_autoptr(GError) problem = NULL;
+
+                /* empty is the default, never 0: the library's rule */
+                if (!clawt_integration_field_add_int(
+                        field, builder,
+                        gtk_editable_get_text(GTK_EDITABLE(row)), &problem)) {
+                    clawt_window_toast(dialog->window, problem->message);
+                    return;
+                }
                 break;
+            }
 
             case CLAWT_FIELD_SECRET: {
                 /*
-                 * A secret is sent as a reference -- env:NAME, file:PATH
-                 * -- because there is no way to put a secret's value into
-                 * clawtilla.yaml and this dialog is not going to be the
-                 * first.  Empty means keep what is set: clearing one by
-                 * accident costs an authorization nobody can see the
-                 * reason for.
+                 * A reference, and collected: the payload has room for
+                 * all of them once, not for one at a time.
                  */
-                const gchar *text =
-                    gtk_editable_get_text(GTK_EDITABLE(row));
-                g_auto(GStrv) parts = NULL;
+                g_autoptr(GError) problem = NULL;
 
-                if (text == NULL || *text == '\0')
-                    break;
-
-                parts = g_strsplit(text, ":", 2);
-
-                if (parts[1] == NULL || *parts[1] == '\0') {
-                    clawt_window_toast(dialog->window,
-                                       "A secret is a reference: env:NAME, "
-                                       "file:PATH or command:... -- not the "
-                                       "value itself.");
+                if (!clawt_integration_field_add_secret(
+                        field, secrets,
+                        gtk_editable_get_text(GTK_EDITABLE(row)), &problem)) {
+                    clawt_window_toast(dialog->window, problem->message);
                     return;
                 }
-
-                json_builder_set_member_name(builder, "secret_key");
-                json_builder_add_string_value(builder, field->key);
-                json_builder_set_member_name(builder, "secret_backend");
-                json_builder_add_string_value(builder, parts[0]);
-                json_builder_set_member_name(builder, "secret_locator");
-                json_builder_add_string_value(builder, parts[1]);
                 break;
             }
 
@@ -384,6 +361,8 @@ on_integration_saved(GtkButton *button, gpointer user_data)
                 break;
             }
         }
+
+        clawt_integration_secrets_write(secrets, builder);
     }
 
     json_builder_end_object(builder);

@@ -112,7 +112,7 @@ add_skill_card(HtmxElement *parent, JsonObject *skill)
         HtmxA *link = htmx_a_new_with_href(tests);
 
         htmx_node_set_text_content(HTMX_NODE(link), "Tests");
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(link));
+        clawt_web_add(body, link);
     }
 
     g_free(action);
@@ -752,7 +752,7 @@ tests_page(ClawtWebApp *app, HtmxRequest *request, const gchar *name,
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(run));
     }
     htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(form));
-    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    clawt_web_add(view, g_steal_pointer(&pad));
     html = clawt_web_page(app, NULL, CLAWT_PAGE_SKILLS, view, request);
 
     return clawt_web_html_response(html);

@@ -1092,6 +1092,18 @@ endif
 $(OUTDIR)/tests/test-web-app: $(WEB_SRCDIR)/web-app.c $(WEB_SRCDIR)/web-files.c \
                               $(WEB_SRCDIR)/web-pages.h $(WEB_SRCDIR)/clawt-web.h
 
+# test-web-pages.c is linked with the whole web client except main.c, and
+# sends it HTTP: what a handler reads and what a page says back are not in
+# any one file a test could #include.
+WEB_CLIENT_SOURCES = $(filter-out $(WEB_SRCDIR)/main.c,$(WEB_SOURCES))
+
+$(OUTDIR)/tests/test-web-pages: $(TESTDIR)/test-web-pages.c \
+        $(WEB_CLIENT_SOURCES) $(wildcard $(WEB_SRCDIR)/*.h) $(LIB_STATIC) \
+        $(BUILD_FLAGS_STAMP) | $(OUTDIR)/tests
+	$(CC) $(CFLAGS) -I$(SRCDIR) -I$(TESTDIR) -I$(WEB_SRCDIR) -I$(LRG_SRCDIR) \
+		-DCLAWT_TEST_SRCDIR='"$(CURDIR)"' \
+		$< $(WEB_CLIENT_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
+
 # test-attachment-transfer.c #includes them too, for the composer's path.
 $(OUTDIR)/tests/test-attachment-transfer: $(WEB_SRCDIR)/web-app.c \
                               $(WEB_SRCDIR)/web-files.c \
@@ -1122,6 +1134,8 @@ $(OUTDIR)/tests/test-web-schedule: $(WEB_SRCDIR)/web-schedule.c \
 # builder, what it is drawn with, and the CLI's routine.c, so the form and
 # `clawtilla routine add` can be asked for the same routine and compared.
 $(OUTDIR)/tests/test-web-routines-conditional: \
+                                   $(WEB_SRCDIR)/web-guard.c \
+                                   $(WEB_SRCDIR)/web-guard.h \
                                    $(WEB_SRCDIR)/web-routine-builder.c \
                                    $(CLI_SRCDIR)/routine.c \
                                    $(CLI_SRCDIR)/routine.h \
@@ -1174,6 +1188,8 @@ $(OUTDIR)/tests/test-web-board: $(WEB_SRCDIR)/web-board.c \
                                 $(WEB_SRCDIR)/clawt-web.h
 
 $(OUTDIR)/tests/test-web-render: $(WEB_SRCDIR)/web-ui.c \
+                                 $(WEB_SRCDIR)/web-guard.c \
+                                 $(WEB_SRCDIR)/web-guard.h \
                                  $(WEB_SRCDIR)/web-navigation.c \
                                  $(WEB_SRCDIR)/web-style.c \
                                  $(WEB_SRCDIR)/web-ui.h \

@@ -1291,6 +1291,8 @@ clawt_web_stylesheet(void)
     ".react-picker form{display:flex;gap:2px;flex-wrap:wrap;margin-top:4px}"
     ".react-picker button{font-size:1em;padding:1px 4px}"
     ".react-picker input{width:9em;font-size:.85em}"
+    ".session-delete>summary{list-style:none;display:inline-block}"
+    ".session-delete>summary::-webkit-details-marker{display:none}"
     ".session-lineage{display:block;font-size:.75em;opacity:.75}"
     /*
      * A cross-talk summary: the daemon's note about a conversation

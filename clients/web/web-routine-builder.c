@@ -2287,7 +2287,12 @@ rb_param(GHashTable *params, const gchar *name)
 static const gchar *
 rb_request_lookup(gpointer data, const gchar *name)
 {
-	return htmx_request_get_form_value(data, name);
+	const gchar *value = htmx_request_get_form_value(data, name);
+
+	/* as clawt_web_form_value(): the request's own copy, put right once */
+	clawt_web_unix_lines((gchar *)value);
+
+	return value;
 }
 
 /* The fleet's agent ids, for the agent select and the page's frame. */

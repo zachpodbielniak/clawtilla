@@ -714,7 +714,7 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
                     HTMX_NODE(link),
                     clawt_web_member(task, "title",
                                      clawt_web_member(task, "prompt", "")));
-                htmx_node_add_child(HTMX_NODE(label), HTMX_NODE(link));
+                clawt_web_add(label, link);
                 htmx_node_add_child(HTMX_NODE(head), HTMX_NODE(label));
             }
 
@@ -1678,7 +1678,7 @@ task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
         clawt_web_add(pad, clawt_web_section_title("Changes"));
         clawt_web_add(pad, clawt_web_text(where, "small muted"));
         htmx_node_set_text_content(HTMX_NODE(link), "Show changes");
-        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(link));
+        clawt_web_add(pad, link);
 
         if (present) {
             g_autofree gchar *action = g_strdup_printf(
@@ -1725,7 +1725,7 @@ task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
             htmx_node_set_text_content(HTMX_NODE(link), "Open in VENTURE");
             htmx_element_set_attribute(HTMX_ELEMENT(link), "target", "_blank");
             htmx_element_set_attribute(HTMX_ELEMENT(link), "rel", "noopener");
-            htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(link));
+            clawt_web_add(pad, link);
         }
 
         if (g_strcmp0(vstate, "dead") == 0 ||
@@ -1856,7 +1856,7 @@ on_task_changes(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *escaped = g_uri_escape_string(id, NULL, FALSE);
     g_autofree gchar *back_href = g_strdup_printf("/tasks/%s", escaped);
     g_autofree gchar *html = NULL;
-    HtmxA *back = htmx_a_new_with_href(back_href);
+    g_autoptr(HtmxA) back = htmx_a_new_with_href(back_href);
     JsonObject *root;
 
     clawt_web_payload_set(payload, "task", id);
@@ -1890,7 +1890,7 @@ on_task_changes(HtmxRequest *request, GHashTable *params, gpointer user_data)
     htmx_element_add_class(view, "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
     htmx_node_set_text_content(HTMX_NODE(back), "Back to the task");
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    clawt_web_add(pad, g_steal_pointer(&back));
     clawt_web_add(pad, clawt_web_section_title("Changes"));
     clawt_web_add(pad, clawt_web_text(
         "Pick a line of a file to see who wrote it and why.", "small muted"));
@@ -1925,18 +1925,18 @@ on_task_changes(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
                 htmx_element_add_class(HTMX_ELEMENT(link), "diff-line");
                 htmx_node_set_text_content(HTMX_NODE(link), line_text);
-                htmx_node_add_child(HTMX_NODE(pre), HTMX_NODE(link));
+                clawt_web_add(pre, link);
             } else {
                 HtmxSpan *plain = htmx_span_new();
 
                 htmx_node_set_text_content(HTMX_NODE(plain), line_text);
-                htmx_node_add_child(HTMX_NODE(pre), HTMX_NODE(plain));
+                clawt_web_add(pre, plain);
             }
         }
     }
 
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(g_steal_pointer(&pre)));
-    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    clawt_web_add(pad, g_steal_pointer(&pre));
+    clawt_web_add(view, g_steal_pointer(&pad));
     html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
 
     return clawt_web_html_response(html);
@@ -1961,7 +1961,7 @@ why_hop_links(HtmxDiv *row, JsonObject *hop)
         HtmxA *link = htmx_a_new_with_href(href);
 
         htmx_node_set_text_content(HTMX_NODE(link), "task");
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+        clawt_web_add(row, link);
     }
 
     if (room != NULL) {
@@ -1974,7 +1974,7 @@ why_hop_links(HtmxDiv *row, JsonObject *hop)
 
         htmx_node_set_text_content(HTMX_NODE(link),
                                    message != NULL ? "the message" : "room");
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+        clawt_web_add(row, link);
     }
 
     if (agent != NULL) {
@@ -1982,7 +1982,7 @@ why_hop_links(HtmxDiv *row, JsonObject *hop)
         HtmxA *link = htmx_a_new_with_href(href);
 
         htmx_node_set_text_content(HTMX_NODE(link), agent);
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+        clawt_web_add(row, link);
     }
 }
 
@@ -2003,7 +2003,7 @@ on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                                   escaped);
     g_autofree gchar *heading = NULL;
     g_autofree gchar *html = NULL;
-    HtmxA *back = htmx_a_new_with_href(back_href);
+    g_autoptr(HtmxA) back = htmx_a_new_with_href(back_href);
     JsonArray *answers;
     guint i;
 
@@ -2023,7 +2023,7 @@ on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
     htmx_element_add_class(view, "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
     htmx_node_set_text_content(HTMX_NODE(back), "Back to the changes");
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    clawt_web_add(pad, g_steal_pointer(&back));
     heading = g_strdup_printf("Why? %s:%s", path, line);
     clawt_web_add(pad, clawt_web_section_title(heading));
 
@@ -2073,17 +2073,17 @@ on_task_why(HtmxRequest *request, GHashTable *params, gpointer user_data)
             clawt_web_add(row, clawt_web_text(
                 clawt_web_member(hop, "text", ""), "why-text"));
             why_hop_links(row, hop);
-            htmx_node_add_child(HTMX_NODE(card), HTMX_NODE(g_steal_pointer(&row)));
+            clawt_web_add(card, g_steal_pointer(&row));
         }
 
         for (j = 0; checks != NULL && j < json_array_get_length(checks); j++)
             clawt_web_add(card, clawt_web_text(
                 json_array_get_string_element(checks, j), "small muted"));
 
-        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(g_steal_pointer(&card)));
+        clawt_web_add(pad, g_steal_pointer(&card));
     }
 
-    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    clawt_web_add(view, g_steal_pointer(&pad));
     html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
 
     return clawt_web_html_response(html);
@@ -2212,17 +2212,15 @@ on_task_compare(HtmxRequest *request, GHashTable *params, gpointer user_data)
     htmx_element_add_class(view, "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
     htmx_node_set_text_content(HTMX_NODE(back), "Back to the task");
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    clawt_web_add(pad, back);
     clawt_web_add(pad, clawt_web_section_title("best-of candidates"));
     htmx_element_add_class(left_pre, "console");
     htmx_element_add_class(right_pre, "console");
     htmx_node_set_text_content(HTMX_NODE(left_pre), left_text);
     htmx_node_set_text_content(HTMX_NODE(right_pre), right_text);
-    htmx_node_add_child(HTMX_NODE(pad),
-                        HTMX_NODE(g_steal_pointer(&left_pre)));
-    htmx_node_add_child(HTMX_NODE(pad),
-                        HTMX_NODE(g_steal_pointer(&right_pre)));
-    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(g_steal_pointer(&pad)));
+    clawt_web_add(pad, g_steal_pointer(&left_pre));
+    clawt_web_add(pad, g_steal_pointer(&right_pre));
+    clawt_web_add(view, g_steal_pointer(&pad));
     html = clawt_web_page(app, NULL, CLAWT_PAGE_TASKS, view, request);
 
     return clawt_web_html_response(html);

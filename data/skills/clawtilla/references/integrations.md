@@ -80,7 +80,7 @@ integrations:
 | `matrix-rooms <name> [--agent ID]` | `integration.matrix_rooms` | the account's joined rooms, by id and name |
 | `health <agent> [integration]` | `integration.health` | connectivity checks; non-zero exit on any failure |
 
-`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. An empty secret field in a client means "keep what is set".
+`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. An empty secret field in a client means "keep what is set"; an empty number means the default (JSON null in the payload, never 0).
 
 Health is `integration health <agent>`.
 

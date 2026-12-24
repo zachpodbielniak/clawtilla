@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "web-guard.h"
 #include "web-ui.h"
 
 G_BEGIN_DECLS
@@ -402,6 +403,21 @@ void clawt_web_register_triggers(HtmxRouter *router, ClawtWebApp *app);
  */
 void clawt_web_register_skills(HtmxRouter *router, ClawtWebApp *app);
 void clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app);
+
+/**
+ * clawt_web_connectors_problem:
+ * @app: a #ClawtWebApp
+ * @request: the request being answered
+ * @problem: what the daemon refused; copied before the page is built
+ *
+ * The connectors page with a refusal on it, for a handler outside
+ * web-settings.c.
+ *
+ * Returns: (transfer full): the response
+ */
+HtmxResponse *clawt_web_connectors_problem(ClawtWebApp *app,
+                                           HtmxRequest *request,
+                                           const gchar *problem);
 void clawt_web_register_events(HtmxRouter *router, ClawtWebApp *app);
 void clawt_web_register_alerts(HtmxRouter *router, ClawtWebApp *app);
 
@@ -871,6 +887,16 @@ typedef JsonNode *(*ClawtWebPutFunc)(const gchar *agent_id,
                                      const gchar *name,
                                      GBytes      *bytes,
                                      gpointer     user_data);
+
+/**
+ * clawt_web_unix_lines:
+ * @text: (nullable) (inout): what a form sent, changed in place
+ *
+ * Takes the carriage returns out of the CRLF line ends a browser puts in
+ * a text box it submits by itself, so a file saved from a page with
+ * scripts off keeps the line ends it was read with.
+ */
+void clawt_web_unix_lines(gchar *text);
 
 /**
  * clawt_web_composer_read:

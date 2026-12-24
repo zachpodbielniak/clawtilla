@@ -156,8 +156,8 @@ activity_panel(ClawtWebApp *app)
 
         htmx_element_add_class(HTMX_ELEMENT(list), "list");
         for (i = 0; i < json_array_get_length(turns); i++)
-            htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(
-                turn_element(json_array_get_object_element(turns, i), now)));
+            clawt_web_add(list,
+                          turn_element(json_array_get_object_element(turns, i), now));
         htmx_node_add_child(HTMX_NODE(panel), HTMX_NODE(list));
     }
 
@@ -177,7 +177,7 @@ clawt_web_activity_body(ClawtWebApp *app, const gchar *agent_id)
     clawt_web_add(pad, clawt_web_text(
         "Every turn running across the fleet. Stop interrupts the whole "
         "agent, not one turn.", "lede"));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(activity_panel(app)));
+    clawt_web_add(pad, activity_panel(app));
 
     /* What keeps going wrong, outside the polled fragment (web-issues.c). */
     clawt_web_add_issues_card(app, HTMX_ELEMENT(pad), agent_id);

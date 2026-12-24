@@ -100,6 +100,31 @@ test_viewing_keeps_the_sidebar_and_counts(void)
     g_assert_cmpuint(clawt_web_app_unread_total(app), ==, 1);
 }
 
+/*
+ * An agent's page showing its talk with a peer, or a named session, is
+ * not its talk with the operator: what arrives there is counted.
+ */
+static void
+test_another_conversation_is_not_the_operators(void)
+{
+    g_autoptr(ClawtWebApp) app = new_app();
+    g_autoptr(JsonArray) agents = agents_with_rooms();
+
+    clawt_web_app_note_fleet(app, agents, NULL);
+
+    clawt_web_app_set_viewing_chat(app, "lead", "scout", NULL);
+    deliver(app, lead_room, "lead");
+    g_assert_cmpuint(clawt_web_app_unread(app, lead_room), ==, 1);
+
+    clawt_web_app_set_viewing_chat(app, "lead", NULL, "session:lead:s1");
+    deliver(app, lead_room, "lead");
+    g_assert_cmpuint(clawt_web_app_unread(app, lead_room), ==, 2);
+
+    clawt_web_app_set_viewing_chat(app, "lead", NULL, NULL);
+    deliver(app, lead_room, "lead");
+    g_assert_cmpuint(clawt_web_app_unread(app, lead_room), ==, 0);
+}
+
 /* A room with no row -- peer traffic between agents -- is never counted. */
 static void
 test_a_room_with_no_row_is_not_counted(void)
@@ -407,6 +432,8 @@ main(int argc, char *argv[])
                     test_viewing_keeps_the_sidebar_and_counts);
     g_test_add_func("/web-app/a-room-with-no-row-is-not-counted",
                     test_a_room_with_no_row_is_not_counted);
+    g_test_add_func("/web-app/unread/another-conversation",
+                    test_another_conversation_is_not_the_operators);
 
     g_test_add_func("/web-app/files/composer-post-is-read",
                     test_a_composer_post_is_read);

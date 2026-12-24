@@ -2435,6 +2435,10 @@ and with one another account on that provider already folds to
 
 A secret is written by naming its *reference*: ~secret_key~,
 ~secret_backend~ (~file~, ~env~ or ~command~) and ~secret_locator~.  A
+form with more than one secret sends the others in ~secrets~, a list of
+objects with ~key~, ~backend~ and ~locator~ (since 0.102.0).  A number
+sent as null goes back to its default.  A refused ~integration.update~
+changes nothing: what was applied before the refusal is undone.  A
 reply carries the reference back, never the value.
 
 ~integration.matrix_login~ takes ~integration~, ~homeserver~, ~user~ and

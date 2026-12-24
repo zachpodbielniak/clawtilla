@@ -21,6 +21,7 @@
  */
 
 #include "clawt-integration-field.h"
+#include "clawt-error.h"
 #include "config/clawt-config-schema.h"
 
 #include <string.h>
@@ -906,6 +907,114 @@ clawt_integration_field_initial(const ClawtIntegrationField *field)
     }
 
     return NULL;
+}
+
+gboolean
+clawt_integration_field_add_int(const ClawtIntegrationField *field,
+                                JsonBuilder                 *builder,
+                                const gchar                 *text,
+                                GError                     **error)
+{
+    g_autofree gchar *trimmed = NULL;
+    gint64 value = 0;
+
+    g_return_val_if_fail(field != NULL, FALSE);
+    g_return_val_if_fail(JSON_IS_BUILDER(builder), FALSE);
+
+    trimmed = g_strstrip(g_strdup(text != NULL ? text : ""));
+
+    if (*trimmed != '\0' &&
+        !g_ascii_string_to_signed(trimmed, 10, G_MININT64, G_MAXINT64,
+                                  &value, NULL)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is a whole number.", field->label);
+        return FALSE;
+    }
+
+    json_builder_set_member_name(builder, field->key);
+
+    if (*trimmed == '\0')
+        json_builder_add_null_value(builder);
+    else
+        json_builder_add_int_value(builder, value);
+
+    return TRUE;
+}
+
+gboolean
+clawt_integration_field_add_secret(const ClawtIntegrationField *field,
+                                   JsonArray *secrets, const gchar *text,
+                                   GError **error)
+{
+    g_auto(GStrv) parts = NULL;
+    JsonObject *one;
+
+    g_return_val_if_fail(field != NULL, FALSE);
+    g_return_val_if_fail(secrets != NULL, FALSE);
+
+    if (text == NULL || *text == '\0')
+        return TRUE;
+
+    parts = g_strsplit(text, ":", 2);
+
+    if (parts[1] == NULL || *parts[1] == '\0') {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "A secret is a reference: env:NAME, file:PATH or "
+                    "command:... -- not the value itself.");
+        return FALSE;
+    }
+
+    one = json_object_new();
+    json_object_set_string_member(one, "key", field->key);
+    json_object_set_string_member(one, "backend", parts[0]);
+    json_object_set_string_member(one, "locator", parts[1]);
+    json_array_add_object_element(secrets, one);
+
+    return TRUE;
+}
+
+void
+clawt_integration_secrets_write(JsonArray *secrets, JsonBuilder *builder)
+{
+    guint n;
+    guint i;
+
+    g_return_if_fail(secrets != NULL);
+    g_return_if_fail(JSON_IS_BUILDER(builder));
+
+    n = json_array_get_length(secrets);
+
+    for (i = 0; i < n; i++) {
+        JsonObject *one = json_array_get_object_element(secrets, i);
+
+        /*
+         * The first in the members a daemon of any version reads, so a
+         * form with one secret is the payload it always was.
+         */
+        if (i == 0) {
+            json_builder_set_member_name(builder, "secret_key");
+            json_builder_add_string_value(
+                builder, json_object_get_string_member(one, "key"));
+            json_builder_set_member_name(builder, "secret_backend");
+            json_builder_add_string_value(
+                builder, json_object_get_string_member(one, "backend"));
+            json_builder_set_member_name(builder, "secret_locator");
+            json_builder_add_string_value(
+                builder, json_object_get_string_member(one, "locator"));
+            continue;
+        }
+
+        if (i == 1) {
+            json_builder_set_member_name(builder, "secrets");
+            json_builder_begin_array(builder);
+        }
+
+        json_builder_add_value(
+            builder, json_node_copy(json_array_get_element(secrets, i)));
+    }
+
+    if (n > 1)
+        json_builder_end_array(builder);
 }
 
 gchar *

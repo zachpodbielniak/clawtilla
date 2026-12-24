@@ -73,21 +73,33 @@ attachment_ids(const gchar *body, gchar **out_prose)
     return ids;
 }
 
-static gboolean
-looks_like_an_image(const gchar *name)
+/*
+ * The type a file is served as when it is a picture, from its name, or
+ * NULL when it is not one.  One table for both questions, and in either
+ * case: SHOT.PNG was drawn as a picture and served as a JPEG, and an
+ * upper-case .SVG served so does not draw at all (VENTURE #1002).
+ */
+static const gchar *
+image_type(const gchar *name)
 {
-    static const gchar *const extensions[] = {
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", NULL
+    static const struct {
+        const gchar *extension;
+        const gchar *type;
+    } images[] = {
+        { ".png", "image/png" },   { ".jpg", "image/jpeg" },
+        { ".jpeg", "image/jpeg" }, { ".gif", "image/gif" },
+        { ".webp", "image/webp" }, { ".bmp", "image/bmp" },
+        { ".svg", "image/svg+xml" },
     };
     g_autofree gchar *lowered = g_ascii_strdown(name, -1);
     gsize i;
 
-    for (i = 0; extensions[i] != NULL; i++) {
-        if (g_str_has_suffix(lowered, extensions[i]))
-            return TRUE;
+    for (i = 0; i < G_N_ELEMENTS(images); i++) {
+        if (g_str_has_suffix(lowered, images[i].extension))
+            return images[i].type;
     }
 
-    return FALSE;
+    return NULL;
 }
 
 /*
@@ -107,7 +119,7 @@ attachment_element(const gchar *id)
 
     name = g_strdup((dash != NULL && dash[1] != '\0') ? dash + 1 : id);
 
-    if (looks_like_an_image(name)) {
+    if (image_type(name) != NULL) {
         g_autoptr(HtmxImg) picture = htmx_img_new_with_src(url, name);
 
         htmx_element_add_class(HTMX_ELEMENT(picture), "attachment-image");
@@ -244,13 +256,9 @@ fork_form(const gchar *agent_id, const gchar *room, const gchar *message_id)
     g_autoptr(HtmxButton) button = clawt_web_button("Fork from here", NULL);
 
     htmx_element_add_class(HTMX_ELEMENT(form), "msg-fork");
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("op", "fork")));
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("room", room)));
-    htmx_node_add_child(HTMX_NODE(form),
-                        HTMX_NODE(htmx_input_new_hidden("message_id",
-                                                        message_id)));
+    clawt_web_add(form, htmx_input_new_hidden("op", "fork"));
+    clawt_web_add(form, htmx_input_new_hidden("room", room));
+    clawt_web_add(form, htmx_input_new_hidden("message_id", message_id));
     htmx_element_set_attribute(HTMX_ELEMENT(button), "type", "submit");
     htmx_element_set_attribute(HTMX_ELEMENT(button), "title",
                                "A new session with this conversation up to "
@@ -981,6 +989,11 @@ turn_steps(ClawtWebApp *app, const gchar *agent_id, const gchar *peer,
                                                            NULL, FALSE);
 
             url = g_strdup_printf("/f/a/%s/steps?session=%s", escaped, quoted);
+        } else if (peer != NULL) {
+            g_autofree gchar *with = g_uri_escape_string(peer, NULL, FALSE);
+
+            /* or the first refresh shows the operator's conversation */
+            url = g_strdup_printf("/f/a/%s/steps?with=%s", escaped, with);
         } else {
             url = g_strdup_printf("/f/a/%s/steps", escaped);
         }
@@ -1051,8 +1064,8 @@ unread_rule(void)
 }
 
 static HtmxElement *
-transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
-           const gchar *peer, const gchar *session_room)
+transcript(ClawtWebApp *app, const gchar *agent_id, gboolean is_room,
+           gboolean cleared, const gchar *peer, const gchar *session_room)
 {
     g_autoptr(HtmxDiv) scroll = htmx_div_new();
     g_autoptr(HtmxDiv) inner = htmx_div_new();
@@ -1090,7 +1103,12 @@ transcript(ClawtWebApp *app, const gchar *agent_id, gboolean cleared,
             url = g_strdup_printf("/f/a/%s/transcript?with=%s", escaped,
                                   with);
         } else {
-            url = g_strdup_printf("/f/a/%s/transcript", escaped);
+            /*
+             * A room asks as a room: the fragment records what is being
+             * read, and an id alone does not say which of the two it is.
+             */
+            url = g_strdup_printf("/f/%s/%s/transcript", is_room ? "r" : "a",
+                                  escaped);
         }
         htmx_element_set_attribute(HTMX_ELEMENT(scroll), "hx-get", url);
         /*
@@ -1987,7 +2005,8 @@ clawt_web_room_body(ClawtWebApp *app, const gchar *room_id)
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, room_id, FALSE, NULL, NULL));
+        clawt_web_add(body, transcript(app, room_id, TRUE, FALSE, NULL,
+                                       NULL));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
         htmx_node_add_child(HTMX_NODE(main_el), HTMX_NODE(body));
     }
@@ -2155,15 +2174,13 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         g_autoptr(HtmxDiv) note = htmx_div_new();
 
         htmx_element_add_class(HTMX_ELEMENT(form), "session-new");
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_hidden("op", "new")));
+        clawt_web_add(form, htmx_input_new_hidden("op", "new"));
         htmx_node_set_text_content(
             HTMX_NODE(note),
             "Persona, memories, skills and tasks are shared. This "
             "session has its own history and CLI context.");
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(note));
-        htmx_node_add_child(HTMX_NODE(form),
-                            HTMX_NODE(htmx_input_new_text("name")));
+        clawt_web_add(form, htmx_input_new_text("name"));
 
         {
             g_autoptr(HtmxButton) open = clawt_web_button("New session",
@@ -2184,6 +2201,7 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         g_autoptr(HtmxForm) rename = clawt_web_form(action);
         g_autoptr(HtmxForm) archive = clawt_web_form(action);
         g_autoptr(HtmxForm) delete_form = clawt_web_form(action);
+        g_autoptr(HtmxElement) remove = HTMX_ELEMENT(htmx_details_new());
 
         for (i = 0; sessions != NULL &&
              i < json_array_get_length(sessions); i++) {
@@ -2195,16 +2213,11 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
         }
 
         if (sid != NULL) {
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("op",
-                                                                "rename")));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_hidden("session",
-                                                                session_room)));
-            htmx_node_add_child(HTMX_NODE(rename),
-                                HTMX_NODE(htmx_input_new_text("name")));
+            clawt_web_add(rename, htmx_input_new_hidden("op", "rename"));
+            clawt_web_add(rename, htmx_input_new_hidden("sid", sid));
+            clawt_web_add(rename,
+                          htmx_input_new_hidden("session", session_room));
+            clawt_web_add(rename, htmx_input_new_text("name"));
 
             {
                 g_autoptr(HtmxButton) button = clawt_web_button("Rename",
@@ -2215,11 +2228,8 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
                 htmx_node_add_child(HTMX_NODE(rename), HTMX_NODE(button));
             }
 
-            htmx_node_add_child(HTMX_NODE(archive),
-                                HTMX_NODE(htmx_input_new_hidden("op",
-                                                                "archive")));
-            htmx_node_add_child(HTMX_NODE(archive),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
+            clawt_web_add(archive, htmx_input_new_hidden("op", "archive"));
+            clawt_web_add(archive, htmx_input_new_hidden("sid", sid));
 
             {
                 g_autoptr(HtmxButton) button = clawt_web_button("Archive",
@@ -2230,37 +2240,43 @@ session_switcher(ClawtWebApp *app, const gchar *agent_id,
                 htmx_node_add_child(HTMX_NODE(archive), HTMX_NODE(button));
             }
 
-            htmx_node_add_child(
-                HTMX_NODE(delete_form),
-                HTMX_NODE(htmx_input_new_hidden("op", "delete")));
-            htmx_node_add_child(HTMX_NODE(delete_form),
-                                HTMX_NODE(htmx_input_new_hidden("sid", sid)));
-            htmx_node_add_child(
-                HTMX_NODE(delete_form),
-                HTMX_NODE(htmx_input_new_hidden("confirm", "true")));
+            clawt_web_add(delete_form, htmx_input_new_hidden("op", "delete"));
+            clawt_web_add(delete_form, htmx_input_new_hidden("sid", sid));
+            clawt_web_add(delete_form,
+                          htmx_input_new_hidden("confirm", "true"));
 
+            /*
+             * Behind a disclosure, so nothing is deleted by one press and
+             * the second one works without a script.  The button used to
+             * delete at once beside a sentence saying to send it again
+             * with confirm (VENTURE #1002).
+             */
             {
                 g_autofree gchar *loss = g_strdup_printf(
                     "Delete \"%s\"? The transcript and the libreclaw "
-                    "conversation cannot come back. Send again with "
-                    "confirm.",
+                    "conversation cannot come back.",
                     name);
-                g_autoptr(HtmxButton) button = clawt_web_button("Delete",
-                                                                "danger");
+                g_autoptr(HtmxButton) button =
+                    clawt_web_button("Delete for good", "danger");
+                g_autoptr(HtmxElement) summary =
+                    HTMX_ELEMENT(htmx_summary_new());
 
-                g_autoptr(HtmxDiv) note = htmx_div_new();
+                htmx_element_add_class(remove, "session-delete");
+                htmx_element_add_class(summary, "btn");
+                htmx_element_add_class(summary, "btn-danger");
+                htmx_node_set_text_content(HTMX_NODE(summary), "Delete");
+                htmx_node_add_child(HTMX_NODE(remove), HTMX_NODE(summary));
 
-                htmx_element_add_class(HTMX_ELEMENT(note), "session-delete");
-                htmx_node_set_text_content(HTMX_NODE(note), loss);
+                clawt_web_add(delete_form, clawt_web_text(loss, "small"));
                 htmx_element_set_attribute(HTMX_ELEMENT(button), "type",
                                            "submit");
-                htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(note));
                 htmx_node_add_child(HTMX_NODE(delete_form), HTMX_NODE(button));
+                htmx_node_add_child(HTMX_NODE(remove), HTMX_NODE(delete_form));
             }
 
             htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(rename));
             htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(archive));
-            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(delete_form));
+            htmx_node_add_child(HTMX_NODE(bar), HTMX_NODE(remove));
         }
     }
 
@@ -2332,7 +2348,7 @@ clawt_web_chat_body_full(ClawtWebApp *app, const gchar *agent_id,
         htmx_element_set_attribute(HTMX_ELEMENT(pill), "aria-label",
                                    "Jump to the newest message");
 
-        clawt_web_add(body, transcript(app, agent_id, cleared,
+        clawt_web_add(body, transcript(app, agent_id, FALSE, cleared,
                                        in_session ? NULL : peer,
                                        session_room));
         htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pill));
@@ -2485,19 +2501,28 @@ conversation_document(ClawtWebApp *app, const gchar *agent_id,
 
     reply = clawt_web_app_call(app, "room.history",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
+
+    /* An empty document would claim that nothing was ever said. */
+    if (reply == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            clawt_web_app_last_error(app));
+        return NULL;
+    }
+
     root = clawt_web_root(reply);
     list = clawt_web_member_array(root, "messages");
     room = clawt_web_member(root, "room", agent_id);
 
     for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
-        JsonObject *message = json_array_get_object_element(list, i);
+        JsonObject *item = json_array_get_object_element(list, i);
+        ClawtMessage *message = clawt_message_new(
+            room, clawt_web_member(item, "sender", "?"),
+            clawt_web_member(item, "body", ""));
 
-        g_ptr_array_add(messages,
-                        clawt_message_new(room,
-                                          clawt_web_member(message, "sender",
-                                                           "?"),
-                                          clawt_web_member(message, "body",
-                                                           "")));
+        /* clawt_message_new() stamps now; when it was sent is the record */
+        clawt_message_set_timestamp(message,
+                                    clawt_web_member_int(item, "ts", 0));
+        g_ptr_array_add(messages, message);
     }
 
     return clawt_export_transcript(room, messages, format, error);
@@ -3374,9 +3399,7 @@ clawt_web_send_message(ClawtWebApp *app, HtmxRequest *request,
      * message that leaves the composer and appears nowhere reads exactly
      * like a message that was lost.
      */
-    if (clawt_web_member_bool(clawt_web_member_object(clawt_web_root(reply),
-                                                      "payload"),
-                              "steered", FALSE)) {
+    if (clawt_web_member_bool(clawt_web_root(reply), "steered", FALSE)) {
         g_autofree gchar *note = g_strdup_printf(
             "%s is mid-turn -- held, and sent when this turn ends",
             agent_id);
@@ -3619,6 +3642,7 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autoptr(HtmxElement) fragment = NULL;
     const gchar *peer = htmx_request_get_query_param(request, "with");
+    const gchar *session = htmx_request_get_query_param(request, "session");
 
     if (peer != NULL && *peer == '\0')
         peer = NULL;
@@ -3631,10 +3655,31 @@ on_transcript_fragment(HtmxRequest *request, GHashTable *params,
      * sidebar and stay: the page render that clears the count only
      * happens on a navigation.
      */
-    clawt_web_app_set_viewing(app, agent_id);
+    clawt_web_app_set_viewing_chat(app, agent_id, peer, session);
 
-    fragment = transcript(app, agent_id, FALSE, peer,
-                          htmx_request_get_query_param(request, "session"));
+    fragment = transcript(app, agent_id, FALSE, FALSE, peer, session);
+
+    return clawt_web_fragment_response(fragment);
+}
+
+/*
+ * The same for a room, which is its own selection.  Served by the agent's
+ * handler, a room was recorded as an agent called that: its row lost the
+ * selection at the first refresh, and its messages counted as unread
+ * while it was on screen (VENTURE #1002).
+ */
+static HtmxResponse *
+on_room_transcript_fragment(HtmxRequest *request, GHashTable *params,
+                            gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    g_autofree gchar *room_id = clawt_web_param(params, "id");
+    g_autoptr(HtmxElement) fragment = NULL;
+
+    (void)request;
+
+    clawt_web_app_set_viewing_room(app, room_id);
+    fragment = transcript(app, room_id, TRUE, FALSE, NULL, NULL);
 
     return clawt_web_fragment_response(fragment);
 }
@@ -3653,8 +3698,12 @@ on_steps_fragment(HtmxRequest *request, GHashTable *params,
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     g_autoptr(HtmxElement) fragment = NULL;
+    const gchar *peer = htmx_request_get_query_param(request, "with");
 
-    fragment = turn_steps(app, agent_id, NULL,
+    if (peer != NULL && *peer == '\0')
+        peer = NULL;
+
+    fragment = turn_steps(app, agent_id, peer,
                           htmx_request_get_query_param(request, "session"));
 
     return clawt_web_fragment_response(fragment);
@@ -3700,13 +3749,8 @@ on_attachment(HtmxRequest *request, GHashTable *params, gpointer user_data)
      * rendering something as HTML.
      */
     htmx_response_set_content_type(
-        response, looks_like_an_image(name)
-                      ? (g_str_has_suffix(name, ".png") ? "image/png"
-                         : g_str_has_suffix(name, ".gif") ? "image/gif"
-                         : g_str_has_suffix(name, ".webp") ? "image/webp"
-                         : g_str_has_suffix(name, ".svg")
-                             ? "image/svg+xml" : "image/jpeg")
-                      : "application/octet-stream");
+        response, image_type(name) != NULL ? image_type(name)
+                                           : "application/octet-stream");
 
     /*
      * An attachment is content this server did not write, so it is served
@@ -3732,7 +3776,7 @@ on_attachment(HtmxRequest *request, GHashTable *params, gpointer user_data)
      * browser render it in this origin is how a transcript becomes a
      * script.
      */
-    if (!looks_like_an_image(name)) {
+    if (image_type(name) == NULL) {
         g_autofree gchar *disposition = g_strdup_printf(
             "attachment; filename=\"%s\"", name);
 
@@ -4171,6 +4215,41 @@ on_app_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return clawt_web_html_response(html);
 }
 
+/* A JSON-RPC answer for an app's view.  Always 200: the view reads it. */
+static HtmxResponse *
+app_call_response(const gchar *answer)
+{
+    HtmxResponse *response = htmx_response_new_with_content(answer);
+
+    htmx_response_set_content_type(response, "application/json");
+    htmx_response_add_header(response, "Cache-Control", "no-store");
+
+    return response;
+}
+
+/* @data is the view's own JSON-RPC id, or %NULL when it sent none. */
+static HtmxResponse *
+app_call_answered(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                  const GError *error, gpointer data)
+{
+    JsonObject *root = clawt_web_root(reply);
+    g_autofree gchar *answer = NULL;
+
+    (void)app;
+    (void)request;
+
+    if (root != NULL && json_object_has_member(root, "result") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "result")))
+        answer = clawt_web_app_bridge_response(
+            data, json_object_get_object_member(root, "result"), NULL);
+    else
+        answer = clawt_web_app_bridge_response(
+            data, NULL,
+            error != NULL ? error->message : "the daemon did not answer");
+
+    return app_call_response(answer);
+}
+
 /*
  * An app's own tools/call, forwarded by the page's bridge.  The body is
  * the view's message as it posted it; the answer is the JSON-RPC
@@ -4185,58 +4264,39 @@ on_app_call(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *app_id = clawt_web_param(params, "app");
     g_autofree gchar *tool = NULL;
     g_autofree gchar *refusal = NULL;
-    g_autofree gchar *answer = NULL;
     g_autoptr(JsonNode) arguments = NULL;
     g_autoptr(JsonNode) id = NULL;
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GError) error = NULL;
-    HtmxResponse *response;
+    g_autoptr(JsonBuilder) builder = NULL;
 
     if (!clawt_web_app_bridge_parse(htmx_request_get_body(request), &tool,
-                                    &arguments, &id, &refusal)) {
-        answer = g_steal_pointer(&refusal);
-    } else {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-        JsonObject *root;
+                                    &arguments, &id, &refusal))
+        return app_call_response(refusal);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "agent");
-        json_builder_add_string_value(builder, agent_id);
-        json_builder_set_member_name(builder, "app");
-        json_builder_add_string_value(builder, app_id);
-        json_builder_set_member_name(builder, "tool");
-        json_builder_add_string_value(builder, tool);
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder, agent_id);
+    json_builder_set_member_name(builder, "app");
+    json_builder_add_string_value(builder, app_id);
+    json_builder_set_member_name(builder, "tool");
+    json_builder_add_string_value(builder, tool);
 
-        if (arguments != NULL) {
-            json_builder_set_member_name(builder, "arguments");
-            json_builder_add_value(builder, json_node_copy(arguments));
-        }
-
-        json_builder_end_object(builder);
-
-        /*
-         * Longer than the daemon's own limit on the call, so the
-         * daemon's sentence arrives rather than this client's timeout.
-         */
-        reply = clawt_web_app_request_timeout(app, "connector.app_call",
-            json_builder_get_root(builder),
-            CLAWT_MCP_APP_CALL_TIMEOUT_SECONDS + 30, &error);
-        root = clawt_web_root(reply);
-
-        if (root != NULL && json_object_has_member(root, "result") &&
-            JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "result")))
-            answer = clawt_web_app_bridge_response(id,
-                json_object_get_object_member(root, "result"), NULL);
-        else
-            answer = clawt_web_app_bridge_response(id, NULL,
-                error != NULL ? error->message : "the daemon did not answer");
+    if (arguments != NULL) {
+        json_builder_set_member_name(builder, "arguments");
+        json_builder_add_value(builder, json_node_copy(arguments));
     }
 
-    response = htmx_response_new_with_content(answer);
-    htmx_response_set_content_type(response, "application/json");
-    htmx_response_add_header(response, "Cache-Control", "no-store");
+    json_builder_end_object(builder);
 
-    return response;
+    /*
+     * Longer than the daemon's own limit on the call, so the daemon's
+     * sentence arrives rather than this client's timeout.  And deferred:
+     * the call may be waiting on a person's approval.
+     */
+    return clawt_web_app_call_deferred(
+        app, request, "connector.app_call", json_builder_get_root(builder),
+        CLAWT_MCP_APP_CALL_TIMEOUT_SECONDS + 30, app_call_answered,
+        g_steal_pointer(&id), (GDestroyNotify)json_node_unref);
 }
 
 /* The web app manifest; see clawt_web_manifest_json(). */
@@ -4304,7 +4364,8 @@ on_session(HtmxRequest *request, GHashTable *params, gpointer user_data)
         kind = "session.archive";
     else if (g_strcmp0(op, "delete") == 0) {
         kind = "session.delete";
-        confirm = TRUE;
+        /* the daemon refuses one without it, and says what it destroys */
+        confirm = clawt_web_form_flag(request, "confirm");
     } else {
         return clawt_web_error_page(app, request, agent_id, CLAWT_PAGE_CHAT,
                                     "which session action?");
@@ -4402,8 +4463,9 @@ on_emoji_fragment(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /*
  * POST /react (0.83.0): room, message_id, op (add or remove) and either
  * emoji (a chip or a quick button) or emoji_text (the :shortcode: field).
- * htmx gets 204 -- the stream redraws the transcript; a plain post goes
- * back where it came from.
+ * htmx gets 204 -- the stream redraws the transcript -- or, for one that
+ * was refused, 422, which leaves the picker open with what was typed in
+ * it; a plain post goes back where it came from.
  */
 static HtmxResponse *
 on_react(HtmxRequest *request, GHashTable *params, gpointer user_data)
@@ -4443,7 +4505,7 @@ on_react(HtmxRequest *request, GHashTable *params, gpointer user_data)
     }
 
     response = htmx_response_new();
-    htmx_response_set_status(response, 204);
+    htmx_response_set_status(response, reply != NULL ? 204 : 422);
     return response;
 }
 
@@ -4459,6 +4521,8 @@ clawt_web_register_chat(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/react", on_react, app);
     htmx_router_get(router, "/f/emoji", on_emoji_fragment, app);
     htmx_router_get(router, "/f/a/:id/transcript", on_transcript_fragment, app);
+    htmx_router_get(router, "/f/r/:id/transcript", on_room_transcript_fragment,
+                    app);
     htmx_router_get(router, "/f/a/:id/sessions", on_session_fragment, app);
     htmx_router_get(router, "/f/a/:id/steps", on_steps_fragment, app);
     htmx_router_get(router, "/f/attachment/:id", on_attachment, app);

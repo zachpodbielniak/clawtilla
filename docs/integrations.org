@@ -1226,6 +1226,8 @@ rejected field.
 An empty secret field means "keep what is set", not "clear it".  Clearing
 one by accident costs an authorization nobody can see the reason for.
 
+An empty number field is the default: every client's form sends JSON null for it (=clawt_integration_field_add_int()=), which takes the key out of the integration. It is never sent as 0, and text that is not a whole number is refused rather than read as one.
+
 ** From the GTK client
 
 *Settings → Integrations* lists every instance with its type, who it

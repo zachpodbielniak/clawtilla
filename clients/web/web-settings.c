@@ -386,7 +386,7 @@ pack_content(const gchar *preview)
 
         htmx_element_add_class(pre, "console");
         htmx_node_set_text_content(HTMX_NODE(pre), preview);
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(g_steal_pointer(&pre)));
+        clawt_web_add(body, g_steal_pointer(&pre));
     }
 
     htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
@@ -507,7 +507,7 @@ history_content(ClawtWebApp *app, const gchar *open)
                                 ? clawt_web_member(clawt_web_root(diff),
                                                    "diff", "")
                                 : "This version is how it reads now."));
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(g_steal_pointer(&pre)));
+        clawt_web_add(body, g_steal_pointer(&pre));
         clawt_web_add(body, clawt_web_post_button("Restore this version",
             action, "primary",
             "Put this version back? It becomes the newest version; nothing "
@@ -545,7 +545,7 @@ history_content(ClawtWebApp *app, const gchar *open)
         HtmxA *link = htmx_a_new_with_href(href);
 
         htmx_node_set_text_content(HTMX_NODE(link), label);
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+        clawt_web_add(row, link);
         htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(row));
     }
 
@@ -3148,14 +3148,33 @@ on_federation_inspect(HtmxRequest *request, GHashTable *params, gpointer user_da
 }
 
 static HtmxResponse *
+federation_accepted(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                    const GError *error, gpointer data)
+{
+    g_autoptr(HtmxElement) content = NULL;
+    g_autofree gchar *done = NULL;
+
+    (void)data;
+
+    if (reply != NULL) {
+        JsonObject *o = clawt_web_root(reply);
+
+        done = g_strdup_printf("Linked with %s. Check its safety words with its owner: %s.",
+                               clawt_web_member(o, "label", clawt_web_member(o, "alias", "?")),
+                               clawt_web_member(o, "safety_words", "?"));
+    }
+
+    content = federation_content(app, NULL, NULL, NULL);
+
+    return settings_response(app, request, "federation", content,
+                             reply != NULL ? done : error->message, reply == NULL);
+}
+
+static HtmxResponse *
 on_federation_accept(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(HtmxElement) content = NULL;
-    g_autoptr(GError) error = NULL;
-    g_autofree gchar *done = NULL;
     g_auto(GStrv) tags = NULL;
     g_autoptr(GPtrArray) clean = g_ptr_array_new();
     const gchar *tag_text = clawt_web_form_value(request, "tags");
@@ -3172,18 +3191,10 @@ on_federation_accept(HtmxRequest *request, GHashTable *params, gpointer user_dat
     g_ptr_array_add(clean, NULL);
     clawt_web_payload_set_list(payload, "tags", (const gchar *const *)clean->pdata);
     /* The other fleet may be a tunnel away: a minute, not the default. */
-    reply = clawt_web_app_request_timeout(app, "federation.invite.accept",
-                                          clawt_web_payload_take(g_steal_pointer(&payload)),
-                                          60, &error);
-    if (reply != NULL) {
-        JsonObject *o = clawt_web_root(reply);
-        done = g_strdup_printf("Linked with %s. Check its safety words with its owner: %s.",
-                               clawt_web_member(o, "label", clawt_web_member(o, "alias", "?")),
-                               clawt_web_member(o, "safety_words", "?"));
-    }
-    content = federation_content(app, NULL, NULL, NULL);
-    return settings_response(app, request, "federation", content,
-                             reply != NULL ? done : error->message, reply == NULL);
+    return clawt_web_app_call_deferred(
+        app, request, "federation.invite.accept",
+        clawt_web_payload_take(g_steal_pointer(&payload)), 60,
+        federation_accepted, NULL, NULL);
 }
 
 /* Every one-press action on a peer, by the last path segment. */
@@ -3706,11 +3717,168 @@ on_device_revoke(HtmxRequest *request, GHashTable *params,
 }
 
 /*
+ * A port box: empty is the default port, and what is not a port is
+ * refused.  Adding a profile read an empty one as 0 and saved that.
+ */
+static gboolean
+read_port(HtmxRequest *request, guint16 *port)
+{
+    g_autofree gchar *text = g_strdup(clawt_web_form_value(request, "port"));
+    guint64 number = CLAWT_DEFAULT_TCP_PORT;
+
+    if (text != NULL && *g_strstrip(text) != '\0' &&
+        !g_ascii_string_to_unsigned(text, 10, 1, G_MAXUINT16, &number, NULL))
+        return FALSE;
+
+    *port = (guint16)number;
+
+    return TRUE;
+}
+
+/* The connections page with one line on it. */
+static HtmxResponse *
+connections_response(ClawtWebApp *app, HtmxRequest *request,
+                     const gchar *text, gboolean bad)
+{
+    g_autofree gchar *said = g_strdup(text);
+    g_autoptr(HtmxElement) content = connections_content(app);
+
+    return settings_response(app, request, "connections", content, said, bad);
+}
+
+static const gchar name_is_taken[] =
+    "There is already a profile by that name.";
+
+/*
+ * Another daemon being dialled for a page: a check, or a pairing.
+ *
+ * clawt_connection_probe() and clawt_connection_new_paired() block until
+ * the far end answers, and a laptop that is asleep answers when its
+ * route times out.  On a worker, so that the page asked for is the only
+ * one that waits; the answer is drawn back on the server's own context.
+ */
+typedef struct {
+    ClawtWebApp     *app;         /* reffed */
+    HtmxRequest     *request;     /* reffed */
+    HtmxResponse    *deferred;    /* reffed */
+    ClawtConnection *connection;  /* to check; a copy */
+    gchar           *name;
+    gchar           *host;
+    gchar           *code;
+    guint16          port;
+} DialJob;
+
+static void
+dial_job_free(gpointer data)
+{
+    DialJob *job = data;
+
+    g_object_unref(job->app);
+    g_object_unref(job->request);
+    g_object_unref(job->deferred);
+    g_clear_pointer(&job->connection, clawt_connection_free);
+    g_free(job->name);
+    g_free(job->host);
+    g_free(job->code);
+    g_free(job);
+}
+
+/* Takes @job, runs @work on it off the loop, and has @done answer. */
+static HtmxResponse *
+dial_deferred(ClawtWebApp *app, HtmxRequest *request, DialJob *job,
+              GTaskThreadFunc work, GAsyncReadyCallback done)
+{
+    HtmxResponse *deferred = htmx_response_new_deferred();
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, done, NULL);
+
+    job->app = g_object_ref(app);
+    job->request = g_object_ref(request);
+    job->deferred = g_object_ref(deferred);
+    g_task_set_task_data(task, job, dial_job_free);
+    g_task_run_in_thread(task, work);
+
+    return deferred;
+}
+
+static void
+pair_worker(GTask *task, gpointer source, gpointer data,
+            GCancellable *cancellable)
+{
+    DialJob *job = data;
+    ClawtConnection *fresh;
+    GError *error = NULL;
+
+    (void)source;
+    (void)cancellable;
+
+    fresh = clawt_connection_new_paired(job->name, job->host, job->port,
+                                        FALSE, FALSE, job->code, NULL,
+                                        &error);
+
+    if (fresh != NULL)
+        g_task_return_pointer(task, fresh,
+                              (GDestroyNotify)clawt_connection_free);
+    else
+        g_task_return_error(task, error);
+}
+
+/* Paired: saved, or why it could not be. */
+static HtmxResponse *
+save_paired(DialJob *job, ClawtConnection *paired, const GError *problem)
+{
+    g_autoptr(ClawtConnection) fresh = paired;
+    g_autofree gchar *path = clawt_connection_list_default_path();
+    g_autoptr(GPtrArray) list = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    if (fresh == NULL)
+        return connections_response(job->app, job->request,
+                                    problem->message, TRUE);
+
+    /* Read now, and asked again: the list may have moved meanwhile. */
+    list = clawt_connection_list_load(path, &error);
+
+    if (list == NULL)
+        return connections_response(job->app, job->request, error->message,
+                                    TRUE);
+
+    if (clawt_connection_list_find(list, clawt_connection_get_name(fresh)) !=
+        NULL)
+        return connections_response(job->app, job->request, name_is_taken,
+                                    TRUE);
+
+    said = g_strdup_printf("Paired with %s. Press Connect to use it.",
+                           clawt_connection_get_name(fresh));
+    g_ptr_array_add(list, g_steal_pointer(&fresh));
+
+    if (!clawt_connection_list_save(path, list, &error)) {
+        g_autofree gchar *failure = g_strdup_printf(
+            "Paired, but the token could not be saved: %s", error->message);
+
+        return connections_response(job->app, job->request, failure, TRUE);
+    }
+
+    return connections_response(job->app, job->request, said, FALSE);
+}
+
+static void
+on_paired(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DialJob *job = g_task_get_task_data(G_TASK(result));
+    g_autoptr(GError) error = NULL;
+    ClawtConnection *fresh = g_task_propagate_pointer(G_TASK(result), &error);
+    g_autoptr(HtmxResponse) final = save_paired(job, fresh, error);
+
+    (void)source;
+    (void)user_data;
+
+    htmx_response_complete(job->deferred, final);
+}
+
+/*
  * "Pair with a code": the easy way to add a remote daemon.  The token it
  * produces goes straight into connections.yaml (0600) and is never drawn.
- *
- * Blocks this request for as long as the far end takes, the way Check
- * does: clawt_connection_pair() runs on a context of its own.
  */
 static HtmxResponse *
 on_connection_pair(HtmxRequest *request, GHashTable *params,
@@ -3719,72 +3887,36 @@ on_connection_pair(HtmxRequest *request, GHashTable *params,
     ClawtWebApp *app = user_data;
     const gchar *name = clawt_web_form_value(request, "name");
     const gchar *host = clawt_web_form_value(request, "host");
-    const gchar *port = clawt_web_form_value(request, "port");
-    const gchar *code = clawt_web_form_value(request, "code");
+    const gchar *wanted = (name != NULL && *name != '\0') ? name : host;
     g_autofree gchar *path = clawt_connection_list_default_path();
     g_autoptr(GError) error = NULL;
-    g_autoptr(GPtrArray) list = NULL;
-    g_autoptr(HtmxElement) content = NULL;
-    g_autofree gchar *done = NULL;
-    ClawtConnection *fresh;
-    gint64 port_number = (port != NULL && *port != '\0')
-                         ? g_ascii_strtoll(port, NULL, 10)
-                         : CLAWT_DEFAULT_TCP_PORT;
+    g_autoptr(GPtrArray) list = clawt_connection_list_load(path, &error);
+    DialJob *job;
+    guint16 port = 0;
 
     (void)params;
 
-    list = clawt_connection_list_load(path, NULL);
+    if (!read_port(request, &port))
+        return connections_response(app, request, "That is not a port.",
+                                    TRUE);
 
+    /*
+     * Before the code is spent.  A file that cannot be read is not an
+     * empty one: saving over it would take every other profile's token.
+     */
     if (list == NULL)
-        list = g_ptr_array_new_with_free_func(
-            (GDestroyNotify)clawt_connection_free);
+        return connections_response(app, request, error->message, TRUE);
 
-    if (port_number <= 0 || port_number > G_MAXUINT16) {
-        content = connections_content(app);
+    if (wanted != NULL && clawt_connection_list_find(list, wanted) != NULL)
+        return connections_response(app, request, name_is_taken, TRUE);
 
-        return settings_response(app, request, "connections", content,
-                                 "That is not a port.", TRUE);
-    }
+    job = g_new0(DialJob, 1);
+    job->name = g_strdup(name);
+    job->host = g_strdup(host);
+    job->code = g_strdup(clawt_web_form_value(request, "code"));
+    job->port = port;
 
-    if (clawt_connection_list_find(
-            list, (name != NULL && *name != '\0') ? name : host) != NULL) {
-        content = connections_content(app);
-
-        return settings_response(app, request, "connections", content,
-                                 "There is already a profile by that name.",
-                                 TRUE);
-    }
-
-    fresh = clawt_connection_new_paired(name, host, (guint16)port_number,
-                                        FALSE, FALSE, code, NULL, &error);
-
-    if (fresh == NULL) {
-        g_autofree gchar *failure = g_strdup(error->message);
-
-        content = connections_content(app);
-
-        return settings_response(app, request, "connections", content,
-                                 failure, TRUE);
-    }
-
-    g_ptr_array_add(list, fresh);
-
-    if (!clawt_connection_list_save(path, list, &error)) {
-        g_autofree gchar *failure = g_strdup_printf(
-            "Paired, but the token could not be saved: %s", error->message);
-
-        content = connections_content(app);
-
-        return settings_response(app, request, "connections", content,
-                                 failure, TRUE);
-    }
-
-    done = g_strdup_printf("Paired with %s. Press Connect to use it.",
-                           clawt_connection_get_name(fresh));
-    content = connections_content(app);
-
-    return settings_response(app, request, "connections", content, done,
-                             FALSE);
+    return dial_deferred(app, request, job, pair_worker, on_paired);
 }
 
 static HtmxResponse *
@@ -3794,13 +3926,13 @@ on_connection_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
     const gchar *name = clawt_web_form_value(request, "name");
     const gchar *socket_path = clawt_web_form_value(request, "socket");
     const gchar *host = clawt_web_form_value(request, "host");
-    const gchar *port = clawt_web_form_value(request, "port");
     const gchar *token = clawt_web_form_value(request, "token");
     g_autofree gchar *path = clawt_connection_list_default_path();
     g_autoptr(GError) error = NULL;
     g_autoptr(GPtrArray) list = NULL;
     g_autoptr(HtmxElement) content = NULL;
     ClawtConnection *fresh;
+    guint16 port = 0;
 
     (void)params;
 
@@ -3811,18 +3943,29 @@ on_connection_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                  "It needs a name.", TRUE);
     }
 
-    list = clawt_connection_list_load(path, NULL);
+    if (!read_port(request, &port))
+        return connections_response(app, request, "That is not a port.",
+                                    TRUE);
+
+    /* Unreadable is not empty: a save would take the others' tokens. */
+    list = clawt_connection_list_load(path, &error);
 
     if (list == NULL)
-        list = g_ptr_array_new_with_free_func(
-            (GDestroyNotify)clawt_connection_free);
+        return connections_response(app, request, error->message, TRUE);
+
+    /*
+     * A name is how a profile is picked, by Connect and by Forget, and
+     * both take the first match: a second one would be listed and never
+     * reached (VENTURE #1002).
+     */
+    if (clawt_connection_list_find(list, name) != NULL)
+        return connections_response(app, request, name_is_taken, TRUE);
 
     if (socket_path != NULL && *socket_path != '\0') {
         fresh = clawt_connection_new_local(name, socket_path);
     } else if (host != NULL && *host != '\0') {
         fresh = clawt_connection_new_remote(
-            name, host,
-            (guint16)(port != NULL ? g_ascii_strtoll(port, NULL, 10) : 0),
+            name, host, port,
             (token != NULL && *token != '\0') ? token : NULL);
     } else {
         content = connections_content(app);
@@ -3923,6 +4066,53 @@ on_connection_forget(HtmxRequest *request, GHashTable *params,
                              FALSE);
 }
 
+static void
+probe_worker(GTask *task, gpointer source, gpointer data,
+             GCancellable *cancellable)
+{
+    DialJob *job = data;
+
+    (void)source;
+    (void)cancellable;
+
+    g_task_return_pointer(task, clawt_connection_probe(job->connection),
+                          (GDestroyNotify)clawt_connection_status_free);
+}
+
+static void
+on_probed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    DialJob *job = g_task_get_task_data(G_TASK(result));
+    ClawtConnectionStatus *status = g_task_propagate_pointer(G_TASK(result),
+                                                             NULL);
+    gboolean bad = status->reach != CLAWT_REACH_REACHABLE;
+    g_autofree gchar *notice = NULL;
+    g_autoptr(HtmxResponse) final = NULL;
+
+    (void)source;
+    (void)user_data;
+
+    notice = !bad
+        ? g_strdup_printf("%s is reachable: clawtillad %s, %u agent%s.",
+                          job->name,
+                          status->version != NULL ? status->version : "?",
+                          status->agents, status->agents == 1 ? "" : "s")
+        : g_strdup_printf("%s is %s. %s", job->name,
+                          clawt_reachability_word(status->reach),
+                          status->detail != NULL ? status->detail : "");
+
+    /* takes @status */
+    clawt_web_app_note_connection_status(job->app, job->name, status);
+
+    final = connections_response(job->app, job->request, notice, bad);
+    htmx_response_complete(job->deferred, final);
+}
+
+/*
+ * One connection, because a reader asked about one.  Probing the whole
+ * list here would put every saved daemon's timeout in front of this page,
+ * including the ones nobody is thinking about.
+ */
 static HtmxResponse *
 on_connection_check(HtmxRequest *request, GHashTable *params,
                     gpointer user_data)
@@ -3931,54 +4121,19 @@ on_connection_check(HtmxRequest *request, GHashTable *params,
     g_autofree gchar *name = clawt_web_param(params, "connection");
     g_autofree gchar *path = clawt_connection_list_default_path();
     g_autoptr(GPtrArray) list = clawt_connection_list_load(path, NULL);
-    g_autoptr(HtmxElement) content = NULL;
-    g_autofree gchar *notice = NULL;
-    ClawtConnection *found = NULL;
-    ClawtConnectionStatus *status;
-    guint i;
+    ClawtConnection *found = clawt_connection_list_find(list, name);
+    DialJob *job;
 
-    for (i = 0; list != NULL && i < list->len; i++) {
-        ClawtConnection *connection = g_ptr_array_index(list, i);
+    if (found == NULL)
+        return connections_response(app, request,
+                                    "There is no profile by that name.",
+                                    TRUE);
 
-        if (g_strcmp0(clawt_connection_get_name(connection), name) == 0) {
-            found = connection;
-            break;
-        }
-    }
+    job = g_new0(DialJob, 1);
+    job->connection = clawt_connection_copy(found);
+    job->name = g_steal_pointer(&name);
 
-    if (found == NULL) {
-        content = connections_content(app);
-
-        return settings_response(app, request, "connections", content,
-                                 "There is no profile by that name.", TRUE);
-    }
-
-    /*
-     * One connection, because a reader asked about one. Probing the
-     * whole list here would put every saved daemon's timeout in front of
-     * this page, including the ones nobody is thinking about.
-     */
-    status = clawt_connection_probe(found);
-
-    notice = (status->reach == CLAWT_REACH_REACHABLE)
-        ? g_strdup_printf("%s is reachable: clawtillad %s, %u agent%s.",
-                          name,
-                          status->version != NULL ? status->version : "?",
-                          status->agents, status->agents == 1 ? "" : "s")
-        : g_strdup_printf("%s is %s. %s", name,
-                          clawt_reachability_word(status->reach),
-                          status->detail != NULL ? status->detail : "");
-
-    {
-        gboolean bad = status->reach != CLAWT_REACH_REACHABLE;
-
-        clawt_web_app_note_connection_status(app, name, status);
-
-        content = connections_content(app);
-
-        return settings_response(app, request, "connections", content,
-                                 notice, bad);
-    }
+    return dial_deferred(app, request, job, probe_worker, on_probed);
 }
 
 /* ── Routes ──────────────────────────────────────────────────────── */
@@ -4516,7 +4671,8 @@ settings_action_new(ClawtWebApp *app, const gchar *kind, const gchar *param,
                     const gchar *member, const gchar *page,
                     const gchar *done)
 {
-    SettingsAction *action = g_new0(SettingsAction, 1);
+    SettingsAction *action =
+        clawt_web_app_keep(app, g_new0(SettingsAction, 1));
 
     action->app = app;
     action->kind = kind;
@@ -4848,6 +5004,17 @@ on_connector_apps(HtmxRequest *request, GHashTable *params,
                              "session starts.", FALSE);
 }
 
+HtmxResponse *
+clawt_web_connectors_problem(ClawtWebApp *app, HtmxRequest *request,
+                             const gchar *problem)
+{
+    /* Copied first: drawing the page asks the daemon, which frees it. */
+    g_autofree gchar *said = g_strdup(problem);
+    g_autoptr(HtmxElement) content = connectors_content(app);
+
+    return settings_response(app, request, "connectors", content, said, TRUE);
+}
+
 static HtmxResponse *
 on_connector_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -5042,34 +5209,34 @@ on_connector_authorize(HtmxRequest *request, GHashTable *params,
 }
 
 static HtmxResponse *
+connector_answered(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                   const GError *error, gpointer data)
+{
+    g_autoptr(HtmxElement) content = connectors_content(app);
+
+    (void)reply;
+    (void)data;
+
+    return settings_response(app, request, "connectors", content,
+                             error != NULL ? error->message : "Authorized.",
+                             error != NULL);
+}
+
+static HtmxResponse *
 on_connector_await(HtmxRequest *request, GHashTable *params,
                    gpointer user_data)
 {
-    g_autofree gchar *failure = NULL;
     ClawtWebApp *app = user_data;
     g_autofree gchar *flow = clawt_web_param(params, "connector");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(HtmxElement) content = NULL;
-
-    (void)request;
 
     clawt_web_payload_set(payload, "flow", flow);
 
-    reply = clawt_web_app_call(app, "connector.await",
-                               clawt_web_payload_take(g_steal_pointer(&payload)));
-
-    if (reply == NULL)
-        failure = g_strdup(clawt_web_app_last_error(app));
-
-    content = connectors_content(app);
-
-    if (failure != NULL)
-        return settings_response(app, request, "connectors", content,
-                                 failure, TRUE);
-
-    return settings_response(app, request, "connectors", content,
-                             "Authorized.", FALSE);
+    /* As long as a device code is good for, as the GTK client waits. */
+    return clawt_web_app_call_deferred(
+        app, request, "connector.await",
+        clawt_web_payload_take(g_steal_pointer(&payload)), 900,
+        connector_answered, NULL, NULL);
 }
 
 /*

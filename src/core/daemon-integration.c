@@ -49,6 +49,24 @@ apply_initial_values(ClawtIntegrationConfig *instance, const gchar *type_id,
 }
 
 /*
+ * Takes a refused integration.update back out of memory.
+ *
+ * The edit is already in the instance, part of it or all of it, and an
+ * instance has no undo; the config as last saved is what the request
+ * found, so that is what memory goes back to.  Left in place, the refused
+ * change would be saved by whatever saved next.
+ */
+static void
+undo_refused_update(ClawtDaemon *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_daemon_reload_from_saved(self, &error))
+        g_warning("integration.update: undoing a refused change: %s",
+                  error->message);
+}
+
+/*
  * The ids of the embedded agents whose Matrix channel @instance makes
  * libreclaw's matrix-glib one.
  *

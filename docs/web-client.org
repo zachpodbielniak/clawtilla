@@ -76,6 +76,31 @@ started anyway is running somewhere nobody knows about.  The tailnet
 address -- which clawtilla chose, not the person -- is a warning, and the
 loopback still comes up.
 
+*** The names it answers to
+:PROPERTIES:
+:CUSTOM_ID: names
+:END:
+
+A request says which name it was sent to, and this client answers only when that name is its own. Anything else gets a 403, a read as much as a write. A name belongs to whoever registered it, who may point it at any address, this machine's included, so a page is not ours because its address and its form agree; it is ours because the name is.
+
+| Name | Why |
+|---+---|
+| any IP address | nobody else can point one anywhere |
+| =localhost= and names under it | always this machine |
+| this machine's host name, bare or in full | its own |
+| =NAME.local= and =NAME.TAILNET.ts.net= | the same name over mDNS and on the tailnet |
+| each ~--allow-host NAME~ | because somebody said so |
+
+A name from =/etc/hosts=, a DNS record of your own or a reverse proxy that passes the browser's ~Host~ on is added on the command line:
+
+#+begin_src bash
+clawtilla-web --allow-host fleet.example.org
+#+end_src
+
+The port is not compared, since a proxy or a tunnel changes it. The flag repeats. A proxy that rewrites ~Host~ to the address it forwards to needs nothing here, though browsers' posts are then judged by ~Sec-Fetch-Site~ alone.
+
+No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. The gate is ~clients/web/web-guard.c~, installed before every route.
+
 *** What it reports is what it bound
 
 The startup banner is built from the addresses the server is actually
@@ -92,7 +117,9 @@ something that can require a login.
 There is deliberately no password flag: a password on the command line is
 in the shell history and in the process table, and a real login for this
 would need session handling, storage and a reset path -- which is a
-reverse proxy's job, done properly, rather than ours done badly.
+reverse proxy's job, done properly, rather than ours done badly.  Such a
+proxy usually passes on the name the browser asked for, which has to be
+named here with ~--allow-host~ ([[#names][The names it answers to]]).
 
 ** The views
 
@@ -192,6 +219,10 @@ The transcript draws a *Round N* divider (=.round-divider=) where a group room's
 
 =transcript()= reads the room's decisions (~decision.list~ with the ~room~ ~room.history~ resolved) and merges them between the messages with =clawt_decision_precedes()=, each drawn by =clawt_web_decision_inline()= in =web-ui.c= (so =test-web-render= can hold it).  An open card is a form posting to =/f/decision/answer= with ~via: chat~ and one submit button per option; it targets ~closest .decision-inline~ with an ~outerHTML~ swap, has ~hx-sync="this:drop"~ so a second press while the first is in flight is dropped, and ~hx-disabled-elt~ so its buttons are disabled for the wait.  The route answers with the card redrawn from the daemon's reply -- settled -- or, when the daemon refused (a stale card, a double tap's second press, the inbox got there first), from the decision as the daemon now holds it with the refusal written into the card.  A decision deleted meanwhile becomes the refusal text in the card's place.  Without htmx the route redirects to =/decisions=.  The transcript re-renders on every fleet event anyway, so a decision settled in the inbox, another window or by its deadline is redrawn as settled with the next ~decision.settled~.  The inbox's own answers send ~via: inbox~.  See [[file:clients.org][Decisions inline]].
 
+*** The decisions page's forms
+
+On =/decisions= the options and the *Or say something else* box are two forms (since 0.102.0): in one form, an option pressed was sent together with the empty box.  Enter in the box sends the box.  An answer, a dismissal or a deletion the daemon refuses is shown on the page that comes back.
+
 *** Interrupted turns and rebuild requests
 
 =message_element()= also reads =interrupted=: the daemon's notice that a turn was cut short and will not be resumed gets a =warn= badge, =clawt_message_interrupted_label()= with =clawt_message_interrupted_tooltip()= as its =title=, and its body is boxed with =.msg-interrupted=.  On =/decisions= a rebuild request (=kind: "rebuild"=) has a =bad= *rebuild* badge, its =loses= sentence in a =.decision-loses= box, a =danger= *approve* button, and no free-text field or Answer button -- only ~approve~ rebuilds.  See [[file:clients.org][clients.org]].
@@ -262,6 +293,8 @@ because a secret is written by naming its reference.
 ~make parity~ could not see any of it: both clients send
 ~integration.update~ either way, so layer one was satisfied. It is a
 declared affordance now.
+
+A type with two secrets (agentmail's =token= and =admin_token=) sends both when both are filled in: the first as =secret_key=, =secret_backend= and =secret_locator=, the rest in =secrets= (since 0.102.0; see [[file:ipc-protocol.org][ipc-protocol.org]]).
 
 *** On a phone
 
@@ -367,6 +400,8 @@ The counts are the daemon's since 0.52.0 (see "Unread" in [[file:clients.org][cl
 
 *The transcript marks what it draws as read.*  =transcript()= reads =read_upto= from ~room.history~, draws a =.unread-rule= (=id="unread-rule"=, the same element the page script draws live) above the message =clawt_unread_rule_index()= picks, and then sends ~room.read~ up to the last message drawn -- *only when the mark is not already there*.  That condition is load-bearing: the ~room.read~ event is itself a fleet event, which re-renders this very fragment, and an unconditional mark would go round that loop for ever.  A peer conversation (=?with==) draws no rule and marks nothing.
 
+*Only the conversation on screen is read.*  An agent's page can show its talk with the operator, with a peer (=?with==) or in a named session (=?session==).  =clawt_web_app_set_viewing_chat()= records which, and only that one's messages go uncounted (since 0.102.0).
+
 *The rule survives the refreshes that follow.*  After the first render the mark has moved to the end, so the next fragment comes back without a rule.  The page script counts the messages above a rule before each swap (=htmx:beforeSwap=) and puts it back above the same message after (=htmx:afterSwap=), so the rule stays where reading stopped for as long as the page is open.  The live rule (messages arriving while scrolled up) is drawn only when no rule is on the page, so there is never a second one.
 
 *The row menu.*  After each agent row the sidebar draws =clawt_web_agent_row_menu()=: a =<details class="row-menu">= -- the row's next sibling rather than inside it, because the row is a link and a button inside a link is two targets for one click.  It holds *Mark as read (N)* (=clawt_agent_menu_read_label()=, the words every client uses), posting to =/a/<id>/read= (~room.read~ with =agent=), and *Mute notifications* or *Unmute* (=clawt_agent_menu_mute_label()=), posting to =/a/<id>/mute= or =/a/<id>/unmute= (~notice.mute~ / ~notice.unmute~).  The menu always exists since 0.52.0; with nothing unread *Mark as read* is drawn disabled rather than left out, so the item under it does not move.  A muted agent's pill is drawn faded (=.unread-badge.is-muted=) and its name not bolded, and it is left out of the Chat tab's total (=clawt_web_app_unread_total()=, through =clawt_unread_total()=).  A =contextmenu= handler in the page script, delegated on =document= because the sidebar is replaced on every fleet event, opens the menu that follows the row right-clicked -- an agent row or a notification row -- and focuses its first button that is not disabled; a click elsewhere or Escape closes it.  The summary is visually hidden but focusable, so the menu is reachable from the keyboard.  The page that comes back is the one being read -- marking a conversation read, or muting it, is not opening it.
@@ -388,7 +423,7 @@ A Grok job's *Remove* posts to the Grok page's own =/grok/jobs/<id>/remove=, con
 
 *** Reactions (since 0.83.0)
 
-Under each message of a conversation: a chip per emoji with its count (who, and the emoji's name, in the title; the operator's own outlined), and the =+🙂= picker, shown when the message is pointed at: eight quick reactions and a =:shortcode:= field.  Every chip and button is a form posting to =POST /react= (=room=, =message_id=, =op= =add= or =remove=, and =emoji= or =emoji_text=) with ~hx-swap="none"~: the daemon's ~message.reaction~ comes back on the stream and the transcript is re-fetched with everything else (=sse:fleet=), so the page and every other open one change together.  Without JavaScript the post comes back to the page (=back=).  Built by =clawt_web_reactions()= (=clients/web/web-ui.c=).  The font stack (=--sans=) ends in the colour emoji faces, so emoji are drawn in colour.
+Under each message of a conversation: a chip per emoji with its count (who, and the emoji's name, in the title; the operator's own outlined), and the =+🙂= picker, shown when the message is pointed at: eight quick reactions and a =:shortcode:= field.  Every chip and button is a form posting to =POST /react= (=room=, =message_id=, =op= =add= or =remove=, and =emoji= or =emoji_text=) with ~hx-swap="none"~: the daemon's ~message.reaction~ comes back on the stream and the transcript is re-fetched with everything else (=sse:fleet=), so the page and every other open one change together.  The picker's =<details>= has an id and =hx-preserve=, so it stays open, with what was typed in it, when a message arrives and the transcript is swapped; a reaction that was taken closes it (since 0.102.0).  Without JavaScript the post comes back to the page (=back=).  Built by =clawt_web_reactions()= (=clients/web/web-ui.c=).  The font stack (=--sans=) ends in the colour emoji faces, so emoji are drawn in colour.
 
 *** ~:shortcode:~ completion (since 0.83.0)
 
@@ -985,7 +1020,8 @@ One at a time, and only when asked.  Probing the list while rendering the
 page would multiply that page's latency by the number of saved daemons
 and stall on every sleeping one for its full timeout --- which is the
 same reason the GTK client probes on a worker thread rather than on its
-main loop.
+main loop.  The probe runs on a worker here too (since 0.102.0), so a
+machine that is asleep holds the page that asked and no other.
 
 *** When the connection to the daemon goes
 
@@ -1035,6 +1071,13 @@ another machine that is not running is the ordinary case, and releasing
 the working connection first would leave every open page connected to
 nothing because of a typo in a port.
 
+A request the daemon answers late -- a Matrix or connector sign-in the
+operator has to finish elsewhere, an app's tool call, accepting a
+federation invite -- goes through =clawt_web_app_call_deferred()= (since
+0.102.0).  An ordinary =clawt_web_app_call()= waits inside the server's
+loop, and nested waits finish in the wrong order: a page that was already
+waiting could not be answered until the newer, longer wait ended.
+
 Afterwards every page is sent to the fleet index rather than left where
 it was.  Agent ids, room ids and message ids are all per-daemon, so a
 page still showing the previous fleet is showing another machine's.
@@ -1048,11 +1091,15 @@ to ~/settings/connections/pair~, which calls
 ~clawt_connection_new_paired()~ -- the code's shape is checked before
 anything is dialled -- and saves the paired profile, holding a token of
 this server's own, to ~connections.yaml~ (0600).  The token is never
-drawn.  Like *Check*, the request blocks for as long as the far end
-takes, on a context of its own.
+drawn.  Like *Check*, it runs on a worker, and only the page that asked
+waits for the far end.
 
 *Or add one by hand* below it is the old form: a socket path, or a host
-and the owner's token from ~clawtilla daemon token~.
+and the owner's token from ~clawtilla daemon token~.  An empty port is
+8792, one that is not a port is refused, and so is a name another profile
+has: every action on a profile finds it by its name.  When
+~connections.yaml~ cannot be read, adding and pairing are refused with the
+reason, rather than writing a new file over the other profiles.
 
 ** Devices
 
@@ -1144,6 +1191,10 @@ work without JavaScript.
 Every action is a real form or a real link.  With scripting off the whole
 client still works: each action posts and the page re-renders.  htmx is
 what makes it feel live rather than what makes it work.
+
+A browser sends the text of a box with CRLF line ends, whatever was in it.
+=clawt_web_unix_lines()= takes them back to LF as each form value is read,
+so saving a persona file unchanged writes the bytes it was read with.
 
 *** The colour schemes are the library's list, not this client's
 

@@ -27,6 +27,7 @@
 
 #include "../clients/web/web-app.c"
 #include "../clients/web/web-files.c"
+#include "../clients/web/web-guard.c"
 #include "../clients/web/web-ui.c"
 #include "../clients/web/web-style.c"
 #include "../clients/web/web-routine-builder.c"

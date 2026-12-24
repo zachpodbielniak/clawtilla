@@ -34,8 +34,12 @@ clawt_web_form_value(HtmxRequest *request, const gchar *name)
 {
     const gchar *value = htmx_request_get_form_value(request, name);
 
-    if (value == NULL)
-        return NULL;
+    /*
+     * The request owns the string and the handler reads it many times:
+     * put right in place, once.  Here, not in the handlers that save a
+     * file, because there are twenty text boxes.
+     */
+    clawt_web_unix_lines((gchar *)value);
 
     return value;
 }
@@ -521,7 +525,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
     htmx_element_add_class(HTMX_ELEMENT(line), "agent-line");
     htmx_element_add_class(HTMX_ELEMENT(name), "agent-name");
     htmx_node_set_text_content(HTMX_NODE(name), label);
-    htmx_node_add_child(HTMX_NODE(line), HTMX_NODE(g_steal_pointer(&name)));
+    clawt_web_add(line, g_steal_pointer(&name));
 
     if (unread > 0) {
         g_autofree gchar *badge = g_strdup_printf("%u", unread);
@@ -529,7 +533,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
         clawt_web_add(line, clawt_web_badge(badge, "accent"));
     }
 
-    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(g_steal_pointer(&line)));
+    clawt_web_add(row, g_steal_pointer(&line));
 
     /*
      * How many are in it, and whether being in it means answering
@@ -542,7 +546,7 @@ room_row(JsonObject *room, const gchar *selected_room, guint unread)
 
     htmx_element_add_class(HTMX_ELEMENT(meta), "agent-meta");
     htmx_node_set_text_content(HTMX_NODE(meta), meta_text);
-    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(g_steal_pointer(&meta)));
+    clawt_web_add(row, g_steal_pointer(&meta));
 
     return HTMX_ELEMENT(g_steal_pointer(&row));
 }
@@ -1169,8 +1173,22 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
      * shows state, queue depth and busy for every agent at once, so it is
      * the surface that goes stale fastest and the one somebody is most
      * likely to be looking at while it does.
+     *
+     * With the selection and the page, because the fragment that replaces
+     * this one knows nothing else about where it is going: without them
+     * the first event of any kind unselected the open agent and took its
+     * move and team controls away (VENTURE #1001).
      */
-    htmx_element_set_attribute(aside, "hx-get", "/f/sidebar");
+    {
+        g_autofree gchar *escaped = (selected != NULL)
+            ? g_uri_escape_string(selected, NULL, FALSE) : NULL;
+        g_autofree gchar *url = g_strdup_printf(
+            "/f/sidebar?view=%s%s%s", clawt_page_nick(view),
+            escaped != NULL ? "&agent=" : "",
+            escaped != NULL ? escaped : "");
+
+        htmx_element_set_attribute(aside, "hx-get", url);
+    }
     htmx_element_set_attribute(aside, "hx-trigger", "sse:fleet");
     htmx_element_set_attribute(aside, "hx-swap", "outerHTML");
 
@@ -2124,7 +2142,8 @@ on_lifecycle(HtmxRequest *request, GHashTable *params, gpointer user_data)
 static LifecycleAction *
 lifecycle_new(ClawtWebApp *app, const gchar *kind, const gchar *done)
 {
-    LifecycleAction *action = g_new0(LifecycleAction, 1);
+    LifecycleAction *action =
+        clawt_web_app_keep(app, g_new0(LifecycleAction, 1));
 
     action->app = app;
     action->kind = kind;
@@ -3017,6 +3036,14 @@ on_design(HtmxRequest *request, GHashTable *params, gpointer user_data)
             htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
             htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
 
+            htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
+            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
+
+            /*
+             * After the commit form, never in it: a browser drops a form
+             * that starts inside another, and its button then submits the
+             * outer one -- so Discard created the agent (VENTURE #1001).
+             */
             {
                 g_autoptr(HtmxForm) discard = clawt_web_form("/design/discard");
                 g_autoptr(HtmxButton) drop = clawt_web_button("Discard",
@@ -3026,11 +3053,8 @@ on_design(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 htmx_element_set_attribute(HTMX_ELEMENT(drop), "type",
                                            "submit");
                 htmx_node_add_child(HTMX_NODE(discard), HTMX_NODE(drop));
-                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(discard));
+                htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(discard));
             }
-
-            htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
-            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
         }
 
         htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
@@ -3104,7 +3128,15 @@ on_design_discard(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     reply = clawt_web_app_call(app, "design.discard",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
-    (void)reply;
+
+    if (reply == NULL) {
+        /* Copied first, as in on_design_commit(). */
+        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
+        g_autofree gchar *first = clawt_web_first_agent(app);
+
+        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
+                                    failure);
+    }
 
     return clawt_web_redirect(request, "/new");
 }

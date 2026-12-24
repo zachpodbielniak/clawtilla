@@ -351,6 +351,11 @@ on_operator_set(HtmxRequest *request, GHashTable *params, gpointer user_data)
         clawt_web_payload_set(payload, "text", text);
         reply = clawt_web_app_call(app, "operator.set",
                                    clawt_web_payload_take(payload));
+
+        /* A refusal is said, not redirected over as if it were saved. */
+        if (reply == NULL)
+            return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_MEMORY,
+                                        clawt_web_app_last_error(app));
     }
 
     return clawt_web_redirect(request, "/memory");

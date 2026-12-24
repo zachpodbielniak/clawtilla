@@ -212,10 +212,10 @@ clawt_web_office_body(ClawtWebApp *app, const gchar *agent_id)
     clawt_web_add(pad, clawt_web_section_title("Office"));
     /* the drawing first: it is what the page is for once the office is on */
     clawt_web_office_view_add(app, HTMX_ELEMENT(pad));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(settings_card(app)));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(custodians_card(app)));
+    clawt_web_add(pad, settings_card(app));
+    clawt_web_add(pad, custodians_card(app));
     clawt_web_add(pad, clawt_web_text("Who is where", "limits-title"));
-    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(roster_panel(app)));
+    clawt_web_add(pad, roster_panel(app));
     htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
     return g_steal_pointer(&view);
 }

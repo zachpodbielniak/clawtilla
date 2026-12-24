@@ -393,6 +393,137 @@ test_update_is_not_blamed_for_what_was_there(
 	g_assert_cmpuint(unexpected, ==, 0);
 }
 
+/*
+ * Two references sent at once are both written, beside the one the
+ * request's own members carry; one that names no secret is refused.
+ */
+static void
+test_update_writes_every_secret(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) edited = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(ClawtSecretRef) token = NULL;
+	g_autoptr(ClawtSecretRef) admin = NULL;
+	ClawtIntegrationConfig *instance;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: inbox\n"
+	             "    type: agentmail\n"
+	             "    scope: none\n");
+
+	edited = ask(&fixture, "integration.update",
+	             "{\"name\":\"inbox\",\"secret_key\":\"token\","
+	             "\"secret_backend\":\"env\",\"secret_locator\":\"T1\","
+	             "\"secrets\":[{\"key\":\"admin_token\","
+	             "\"backend\":\"env\",\"locator\":\"T2\"}]}");
+	g_assert_true(reply_ok(edited));
+
+	instance = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "inbox");
+	token = clawt_integration_config_get_secret(instance, NULL, "token");
+	admin = clawt_integration_config_get_secret(instance, NULL,
+	                                            "admin_token");
+	g_assert_nonnull(token);
+	g_assert_nonnull(admin);
+	g_assert_cmpstr(clawt_secret_ref_get_locator(token), ==, "T1");
+	g_assert_cmpstr(clawt_secret_ref_get_locator(admin), ==, "T2");
+
+	refused = ask(&fixture, "integration.update",
+	              "{\"name\":\"inbox\",\"secrets\":[7]}");
+	g_assert_false(reply_ok(refused));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A refused update changes nothing, in memory either: the half of it
+ * that came before the refusal used to be saved by the next update.
+ */
+static void
+test_a_refused_update_leaves_nothing(
+	void
+){
+	static const gchar *const bad[] = {
+		"{\"name\":\"inbox\",\"wake\":\"never\","
+		"\"secret_key\":\"token\",\"secret_backend\":\"env\","
+		"\"secret_locator\":\"T1\","
+		"\"secrets\":[{\"key\":\"nope\",\"locator\":\"T2\"}]}",
+		"{\"name\":\"inbox\",\"wake\":\"never\",\"secrets\":7}",
+	};
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) later = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	guint i;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: inbox\n"
+	             "    type: agentmail\n"
+	             "    scope: none\n");
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+		g_autoptr(JsonNode) refused = ask(&fixture, "integration.update",
+		                                  bad[i]);
+
+		g_assert_false(reply_ok(refused));
+	}
+
+	later = ask(&fixture, "integration.update",
+	            "{\"name\":\"inbox\",\"max_wakes_per_hour\":3}");
+	g_assert_true(reply_ok(later));
+
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_nonnull(strstr(text, "max_wakes_per_hour: 3"));
+	g_assert_null(strstr(text, "never"));
+	g_assert_null(strstr(text, "T1"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * null for a number takes the key out, which is how a client says its box
+ * was left empty; 0 stays a number somebody can mean (VENTURE #1001).
+ */
+static void
+test_update_null_number_is_unset(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) zero = NULL;
+	g_autoptr(JsonNode) cleared = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: mail\n"
+	             "    type: email\n"
+	             "    scope: selected\n"
+	             "    agents: []\n"
+	             "    enabled: false\n");
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+
+	zero = ask(&fixture, "integration.update",
+	           "{\"name\":\"mail\",\"imap_port\":0}");
+	g_assert_true(reply_ok(zero));
+	g_assert_true(g_file_get_contents(path, &before, NULL, NULL));
+	g_assert_nonnull(strstr(before, "imap_port: 0"));
+
+	cleared = ask(&fixture, "integration.update",
+	              "{\"name\":\"mail\",\"imap_port\":null}");
+	g_assert_true(reply_ok(cleared));
+	g_assert_true(g_file_get_contents(path, &after, NULL, NULL));
+	g_assert_null(strstr(after, "imap_port"));
+
+	daemon_teardown(&fixture);
+}
+
 /* ── An existing integration ─────────────────────────────────────── */
 
 /*
@@ -1153,6 +1284,12 @@ main(
 	                test_update_refuses_and_undoes);
 	g_test_add_func("/matrix-default/update/existing-not-blamed",
 	                test_update_is_not_blamed_for_what_was_there);
+	g_test_add_func("/matrix-default/update/null-number-is-unset",
+	                test_update_null_number_is_unset);
+	g_test_add_func("/matrix-default/update/every-secret",
+	                test_update_writes_every_secret);
+	g_test_add_func("/matrix-default/update/refused-leaves-nothing",
+	                test_a_refused_update_leaves_nothing);
 	g_test_add_func("/matrix-default/set/embedded-refused",
 	                test_set_embedded_refused_on_matrix_glib);
 	g_test_add_func("/matrix-default/create/embedded-refused",
