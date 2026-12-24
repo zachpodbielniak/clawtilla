@@ -264,6 +264,45 @@ test_a_second_load_is_refused_and_keeps_the_first_report(void)
 }
 
 /*
+ * A file that is refused leaves nothing behind, and the file beside it
+ * runs (#1002).  podomation keeps what it had read of one before the line
+ * it refuses, so a file reported as disabled still had pods watching.
+ */
+static void
+test_a_refused_file_leaves_no_pods(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv) pods = NULL;
+    GLogLevelFlags fatal;
+    GPtrArray *problems;
+
+    fixture_setup(&fixture);
+    write_pod(&fixture, "watcher.pod", GOOD_POD);
+    write_pod(&fixture, "half.pod",
+              "pod half = clawtilla->new(\"researcher\");\n"
+              "half->on_agent_state =>\n"
+              "    clawtilla->notify(title: \"half\");\n"
+              "pod other = no_such_module->new(\"researcher\");\n");
+
+    fatal = g_log_set_always_fatal(G_LOG_LEVEL_ERROR);
+    g_assert_true(clawt_automation_load(fixture.automation, fixture.pods,
+                                        &error));
+    g_log_set_always_fatal(fatal);
+    g_assert_no_error(error);
+
+    problems = clawt_automation_get_problems(fixture.automation);
+    g_assert_cmpuint(problems->len, ==, 1);
+    g_assert_nonnull(strstr(g_ptr_array_index(problems, 0), "half.pod"));
+
+    pods = clawt_automation_list_pods(fixture.automation);
+    g_assert_cmpuint(g_strv_length(pods), ==, 1);
+    g_assert_cmpstr(pods[0], ==, "watcher");
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A directory that is not there is not a failure and not a problem.
  *
  * Most fleets have no automation at all, and creating the directory to
@@ -381,6 +420,9 @@ main(int argc, char *argv[])
                     test_a_second_load_is_refused_and_keeps_the_first_report);
     g_test_add_func("/automation/missing-directory",
                     test_a_missing_directory_is_not_a_problem);
+
+    g_test_add_func("/automation/refused-file-leaves-no-pods",
+                    test_a_refused_file_leaves_no_pods);
 
     return g_test_run();
 }
