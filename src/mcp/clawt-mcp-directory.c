@@ -1134,10 +1134,13 @@ literal_text(JsonNode *value, GString *out)
 {
 	g_autofree gchar *text = render_node(value);
 
-	if (strlen(text) <= 30)
+	if (strlen(text) <= 30) {
 		g_string_append(out, text);
-	else
-		g_string_append_printf(out, "%.29s...", text);
+	} else {
+		g_autofree gchar *head = clawt_utf8_cap(text, 29);
+
+		g_string_append_printf(out, "%s...", head);
+	}
 }
 
 /* A schema's type, as somebody would write it in a signature. */
@@ -1319,12 +1322,14 @@ input_signature(JsonObject *tool)
 		if (kept > 0)
 			g_string_append(out, "; ");
 
-		if (strlen(field) + 2 + tail > SIGNATURE_CHARS)
-			g_string_append_printf(out, "%.*s...",
-					       (gint)(SIGNATURE_CHARS - tail - 8),
-					       field);
-		else
+		if (strlen(field) + 2 + tail > SIGNATURE_CHARS) {
+			g_autofree gchar *head = clawt_utf8_cap(
+				field, SIGNATURE_CHARS - tail - 8);
+
+			g_string_append_printf(out, "%s...", head);
+		} else {
 			g_string_append(out, field);
+		}
 	}
 
 	if (kept < fields->len)
@@ -1627,8 +1632,12 @@ clawt_mcp_directory_search(
 	if (*trimmed == '\0')
 		return search_overview(self);
 
-	if (strlen(trimmed) > QUERY_CHARS)
-		trimmed[QUERY_CHARS] = '\0';
+	if (strlen(trimmed) > QUERY_CHARS) {
+		gchar *head = clawt_utf8_cap(trimmed, QUERY_CHARS);
+
+		g_free(trimmed);
+		trimmed = head;
+	}
 
 	if (limit == 0)
 		limit = SEARCH_LIMIT_DEFAULT;

@@ -451,6 +451,42 @@ test_a_condition_s_command_is_exec(void)
     }
 }
 
+/*
+ * The question the operator reads is cut between characters: a frame
+ * with half of one is not UTF-8, and the client that got it dropped it.
+ */
+static void
+test_a_long_question_stays_text(void)
+{
+    ToolsFixture fixture = { 0 };
+    guint pad;
+
+    tools_setup(&fixture, "\"exec=ask\"", TRUE);
+    give_chief_a_computer(&fixture);
+
+    for (pad = 0; pad < 4; pad++) {
+        g_autoptr(GString) command = g_string_new("{\"command\":\"");
+        g_autoptr(JsonNode) request = NULL;
+        g_autoptr(JsonNode) no = NULL;
+        guint i;
+
+        for (i = 0; i < pad; i++)
+            g_string_append_c(command, 'x');
+        for (i = 0; i < 2000; i++)
+            g_string_append(command, "\xf0\x9f\xa6\x89");
+        g_string_append(command, "\"}");
+
+        request = request_with("clawtilla_computer_exec", command->str);
+        no = call_deferred(&fixture, request);
+        g_assert_nonnull(no);
+        g_assert_nonnull(fixture.asked_summary);
+        g_assert_true(g_utf8_validate(fixture.asked_summary, -1, NULL));
+        g_assert_cmpuint(strlen(fixture.asked_summary), <, 4000);
+    }
+
+    tools_teardown(&fixture);
+}
+
 static ClawtPolicyMode
 fake_cap(const gchar *agent_id, const gchar *room_id, const gchar *tool,
          ClawtActionClass action, gpointer user_data)
@@ -1114,6 +1150,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/tools/ask-without-inbox-refuses", test_ask_without_inbox_refuses);
     g_test_add_func("/policy/tools/a-condition-s-command-is-exec",
                     test_a_condition_s_command_is_exec);
+    g_test_add_func("/policy/tools/a-long-question-stays-text",
+                    test_a_long_question_stays_text);
     g_test_add_func("/policy/tools/deferral-is-judged-in-the-room",
                     test_deferral_is_judged_in_the_room);
     g_test_add_func("/policy/daemon/ask-answered", test_daemon_ask_answered);

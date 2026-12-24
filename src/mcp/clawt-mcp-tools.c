@@ -5145,6 +5145,7 @@ static gchar *
 policy_summary(const gchar *tool, JsonObject *arguments)
 {
     g_autofree gchar *json = NULL;
+    g_autofree gchar *shown = NULL;
     const gchar *service = clawt_media_service_for_tool(tool);
 
     /*
@@ -5162,18 +5163,19 @@ policy_summary(const gchar *tool, JsonObject *arguments)
         g_autofree gchar *rest = NULL;
 
         json = arguments_json(arguments);
-        if (strlen(json) > 300)
-            json[300] = '\0';
-        rest = g_strdup_printf("%s\n%s %s", cost, tool, json);
+        shown = clawt_utf8_cap(json, 300);
+        rest = g_strdup_printf("%s\n%s %s", cost, tool, shown);
         return g_steal_pointer(&rest);
     }
 
+    /*
+     * Cut on a character: half of one makes the decision's question
+     * invalid UTF-8, and then no client can parse the whole list it is in.
+     */
     json = arguments_json(arguments);
-    if (strlen(json) > 400) {
-        json[400] = '\0';
-        return g_strdup_printf("%s %s...", tool, json);
-    }
-    return g_strdup_printf("%s %s", tool, json);
+    shown = clawt_utf8_cap(json, 400);
+    return g_strdup_printf("%s %s%s", tool, shown,
+                           strlen(json) > 400 ? "..." : "");
 }
 
 /*
@@ -7773,10 +7775,10 @@ leaf_scalar_text(JsonNode *node)
     }
 
     if (strlen(text) > CLAWT_MCP_VALUE_CAP) {
-        text[CLAWT_MCP_VALUE_CAP - 3] = '.';
-        text[CLAWT_MCP_VALUE_CAP - 2] = '.';
-        text[CLAWT_MCP_VALUE_CAP - 1] = '.';
-        text[CLAWT_MCP_VALUE_CAP] = '\0';
+        g_autofree gchar *head = clawt_utf8_cap(text, CLAWT_MCP_VALUE_CAP - 3);
+
+        g_free(text);
+        text = g_strconcat(head, "...", NULL);
     }
 
     return text;
@@ -16437,12 +16439,11 @@ web_render(const gchar *tool, JsonNode *doc, guint max_rows)
         gchar *text = json_to_string(doc, TRUE);
 
         if (strlen(text) > WEB_ENVIRONMENT_MAX_BYTES) {
-            gchar *bounded;
+            g_autofree gchar *head = clawt_utf8_cap(text,
+                                                    WEB_ENVIRONMENT_MAX_BYTES);
 
-            text[WEB_ENVIRONMENT_MAX_BYTES] = '\0';
-            bounded = g_strconcat(text, "\n[truncated]\n", NULL);
             g_free(text);
-            text = bounded;
+            text = g_strconcat(head, "\n[truncated]\n", NULL);
         }
         return text;
     }
