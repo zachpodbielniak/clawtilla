@@ -12622,6 +12622,28 @@ clawt_daemon_fields_typed(JsonObject   *payload,
         gboolean on = FALSE;
         const ClawtSchemaEntry *entry = clawt_config_schema_lookup(key);
 
+        /*
+         * Text and a tree, given something that is neither.  The readers
+         * answer NULL for one, which is how a field is cleared: `at: 17`
+         * moved a routine to nine in the morning and was reported as
+         * changed (#1023).
+         */
+        if (entry != NULL && !clawt_daemon_field_cleared(payload, member)) {
+            JsonNode *node = json_object_get_member(payload, member);
+            gboolean tree = entry->type == CLAWT_SCHEMA_MAPPING;
+            gboolean words = entry->type == CLAWT_SCHEMA_STRING ||
+                             entry->type == CLAWT_SCHEMA_ENUM ||
+                             entry->type == CLAWT_SCHEMA_PATH;
+
+            if ((tree && !JSON_NODE_HOLDS_OBJECT(node)) ||
+                (words && json_node_get_value_type(node) != G_TYPE_STRING)) {
+                g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "%s must be %s", member,
+                            tree ? "an object" : "text");
+                return FALSE;
+            }
+        }
+
         if (entry == NULL || (entry->type != CLAWT_SCHEMA_BOOLEAN &&
                               entry->type != CLAWT_SCHEMA_INT))
             continue;

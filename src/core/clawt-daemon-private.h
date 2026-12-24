@@ -4282,8 +4282,8 @@ gboolean clawt_daemon_payload_text(JsonObject   *payload,
                                    GError      **error);
 
 /*
- * Whether every member of @payload that is a flag or a number under
- * @section of the schema ("routines.") holds one; null and the empty
+ * Whether every member of @payload that is a flag, a number, text or a
+ * tree under @section of the schema ("routines.") holds one; null and the empty
  * string mean "not set" and pass.  Asked before a handler applies
  * anything: the payload readers answer with a fallback for a value they
  * cannot read, so a typo was applied as that fallback.  A flag sent as

@@ -33,6 +33,8 @@ diff it against these two files when a tool is added.
 - A list argument (`after`, `tags`, `members`, `options`, `settings`, `to`)
   is one string, comma-separated or one item a line, or an array of strings.
   Anything else in it is refused by name and nothing is done.
+- `null` for an argument means it was not given, for every tool: an update
+  leaves that field alone. An empty string clears a field that can be cleared.
 
 ## The gates
 

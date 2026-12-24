@@ -1361,7 +1361,7 @@ Six tools. ~clawtilla_routine_add~, ~clawtilla_routine_update~ and ~clawtilla_ro
 |------+--------------|
 | ~clawtilla_routine_list~ | the routines that run on the agent: what each asks, when it next runs, whether it is on and whether it may change it. A conditional one is marked. Always offered, even with ~tools.schedule~ off |
 | ~clawtilla_routine_add~ | schedules a new routine on the agent. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds |
-| ~clawtilla_routine_update~ | changes one of its routines; only the fields passed change |
+| ~clawtilla_routine_update~ | changes one of its routines; only the fields passed change (a ~null~ is not passed), a field of the wrong type is refused and nothing changes, and ~instructions~ cannot be emptied |
 | ~clawtilla_routine_remove~ | removes one of its routines |
 | ~clawtilla_routine_test~ | evaluates one conditional routine once and wakes nobody. Each leaf comes back with its kind, result and value. Nothing is saved and no turn is queued. It is answered from a worker: one at a time per agent and four in the daemon, and another is refused rather than queued (see [[*A test is answered later][A test is answered later]]) |
 | ~clawtilla_routine_history~ | the recent checks: each result, whether it fired, and the suppress reason when a true check did not wake the agent. It reads the log and does not evaluate |

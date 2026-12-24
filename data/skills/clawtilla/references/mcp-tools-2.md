@@ -37,7 +37,7 @@ fleet admin). Hand it work with `clawtilla_delegate`; reap it when done. See
 |---|---|---|---|---|
 | `clawtilla_routine_list` | routines that run on you, next run, locked or not | -- | none | read |
 | `clawtilla_routine_add` | schedule a check on yourself. If you will only check something and usually find nothing, make it conditional: it costs no turn until the condition holds | id*, instructions*, description, schedule (manual/hourly/daily/weekdays/weekly/custom), at, weekday, cron, enabled, isolate, read_only, catch_up, jitter_seconds, model, kind (simple/conditional), every, when (condition object), fire (on_change/while_true), cooldown, max_runs_per_day, once, expires, error_limit | schedule | write |
-| `clawtilla_routine_update` | change one of your routines (only fields passed) | id*, then as routine_add | schedule | write |
+| `clawtilla_routine_update` | change one of your routines (only fields passed; `instructions` cannot be emptied) | id*, then as routine_add | schedule | write |
 | `clawtilla_routine_remove` | remove one of your routines | id* | schedule | write |
 | `clawtilla_routine_test` | evaluate one conditional routine once; wakes nobody and queues no turn; answered from a worker, one at a time per agent, four in the daemon | id, when (optional tree, nothing saved) | routine-runner | read |
 | `clawtilla_routine_history` | recent checks, fires, and the suppress reason; does not evaluate | id*, limit | routine-runner | read |
