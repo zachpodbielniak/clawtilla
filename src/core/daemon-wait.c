@@ -226,6 +226,20 @@ probe_exec(
 		return;
 	}
 
+	/*
+	 * Asked at every look, as a condition's command leaf is: a wait set
+	 * before the operator withheld commands must not go on running one.
+	 */
+	if (wait->kind == CLAWT_WAIT_COMMAND) {
+		g_autofree gchar *refusal = clawt_mcp_exec_refusal(self->mcp_tools,
+		                                                   wait->agent_id);
+
+		if (refusal != NULL) {
+			report(self, wait, CLAWT_WAIT_IMPOSSIBLE, refusal, NULL);
+			return;
+		}
+	}
+
 	if (wait->kind == CLAWT_WAIT_COMMAND &&
 	    !g_shell_parse_argv(wait->command, NULL, &argv, &error)) {
 		report(self, wait, CLAWT_WAIT_IMPOSSIBLE, error->message, NULL);

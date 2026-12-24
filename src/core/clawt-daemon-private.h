@@ -4544,7 +4544,8 @@ void clawt_daemon_condition_url_test_reset_bytes(void);
 guint64 clawt_daemon_condition_url_test_bytes_read(void);
 /*
  * The command-wait sentence when @agent_id may not have the daemon
- * start a process: no computer, or clawtilla_computer_exec withheld.
+ * start a process: no computer, clawtilla_computer_exec withheld, or an
+ * action rule that denies it.
  * NULL when it may.  NULL when @self is NULL -- there is no tool list
  * to apply.  The caller frees the sentence.
  */

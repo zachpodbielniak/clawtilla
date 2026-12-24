@@ -4928,11 +4928,15 @@ clawt_mcp_tools_turn_is_consult(ClawtMcpTools *self, const gchar *agent_id,
 }
 
 static gboolean policy_waits(ClawtPolicyMode mode);
+static gboolean call_starts_process(ClawtMcpTools *self, const gchar *agent_id,
+                                    const gchar *tool, JsonObject *arguments);
 
+/* policy_mode() for @tool alone, whatever its arguments would start. */
 static ClawtPolicyMode
-policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
-            const gchar *tool, JsonObject *arguments,
-            ClawtActionClass *out_action, gchar **out_rule)
+policy_mode_for_tool(ClawtMcpTools *self, const gchar *agent_id,
+                     const gchar *room_id, const gchar *tool,
+                     JsonObject *arguments, ClawtActionClass *out_action,
+                     gchar **out_rule)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
     ClawtActionClass action = CLAWT_ACTION_EXTERNAL;
@@ -5071,6 +5075,53 @@ policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
         }
         return mode;
     }
+}
+
+/*
+ * What the rules say about one call.
+ *
+ * A condition with a leaf that starts a process is
+ * clawtilla_computer_exec by another name, so such a call is judged as
+ * that tool as well and gets the stricter of the two answers: the action
+ * rules for `exec`, a read-only run, a consultation and a linked fleet's
+ * cap all reach it.  Judged here, where every route asks, and not in the
+ * tools that take a condition.  A rehearsal's answer about the call
+ * itself stands: a stub or a refusal is already as strict as it gets.
+ */
+static ClawtPolicyMode
+policy_mode(ClawtMcpTools *self, const gchar *agent_id, const gchar *room_id,
+            const gchar *tool, JsonObject *arguments,
+            ClawtActionClass *out_action, gchar **out_rule)
+{
+    g_autofree gchar *exec_rule = NULL;
+    ClawtActionClass exec_action = CLAWT_ACTION_EXEC;
+    ClawtPolicyMode mode;
+    ClawtPolicyMode exec;
+
+    mode = policy_mode_for_tool(self, agent_id, room_id, tool, arguments,
+                                out_action, out_rule);
+
+    if (mode == CLAWT_POLICY_DENY || mode == CLAWT_POLICY_STUB ||
+        !call_starts_process(self, agent_id, tool, arguments))
+        return mode;
+
+    exec = policy_mode_for_tool(self, agent_id, room_id,
+                                "clawtilla_computer_exec", NULL,
+                                &exec_action, &exec_rule);
+
+    if (exec == CLAWT_POLICY_STUB ||
+        clawt_fed_policy_stricter(mode, exec) == mode)
+        return mode;
+
+    if (out_action != NULL)
+        *out_action = exec_action;
+
+    if (out_rule != NULL) {
+        g_free(*out_rule);
+        *out_rule = g_steal_pointer(&exec_rule);
+    }
+
+    return exec;
 }
 
 static gboolean
@@ -7264,15 +7315,13 @@ routine_field_problem(JsonObject *arguments, gboolean adding)
 }
 
 /*
- * Whether this agent may have the daemon start a process for it.
- *
- * The same two sentences as a command wait: no computer, or
- * clawtilla_computer_exec withheld.  NULL when it may, and NULL when
- * there is no tool object to ask -- a library embedded without one
- * cannot apply the list.  The caller frees the sentence.
+ * Whether this agent has a computer and clawtilla_computer_exec.  NULL
+ * when it does, and NULL when there is no tool object to ask -- a
+ * library embedded without one cannot apply the list.  The caller frees
+ * the sentence.
  */
-gchar *
-clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
+static gchar *
+exec_grant_refusal(ClawtMcpTools *self, const gchar *agent_id)
 {
     ClawtAgent *agent;
 
@@ -7298,31 +7347,120 @@ clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
 }
 
 /*
- * command, script_file, git and crispy leaves in a when this call is
- * about to save.  Zero when the call carries no when, or it does not
- * parse: routine_field_problem() already refused a bad tree.
+ * Whether this agent may have the daemon start a process for it: the
+ * grant above, and no action rule that denies the command tool.
+ *
+ * Also asked when a saved condition is evaluated, with no call and no
+ * turn, so only a standing `deny` counts here.  A rule that asks was
+ * answered when the condition was saved or tested (policy_mode()), and
+ * an operator's own routine was the operator's to write.
  */
-static guint
-saved_when_process_leaves(JsonObject *arguments)
+gchar *
+clawt_mcp_exec_refusal(ClawtMcpTools *self, const gchar *agent_id)
 {
-    JsonNode *when;
-    g_autoptr(GError) error = NULL;
+    g_autofree gchar *rule = NULL;
+    ClawtAgent *agent;
+    gchar *refusal = exec_grant_refusal(self, agent_id);
+
+    if (refusal != NULL || self == NULL)
+        return refusal;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    if (clawt_policy_mode_for(clawt_agent_get_config(agent),
+                              "clawtilla_computer_exec", CLAWT_ACTION_EXEC,
+                              &rule) != CLAWT_POLICY_DENY)
+        return NULL;
+
+    return g_strdup_printf("Refused by the action rule '%s': you may not run "
+                           "commands, so clawtilla does not run one for you "
+                           "either.", rule);
+}
+
+/* command, script_file, git and crispy leaves in @when; 0 for a bad tree. */
+static guint
+node_process_leaves(JsonNode *when)
+{
     g_autoptr(ClawtCondition) tree = NULL;
-
-    if (arguments == NULL || !json_object_has_member(arguments, "when"))
-        return 0;
-
-    when = json_object_get_member(arguments, "when");
 
     if (when == NULL || !JSON_NODE_HOLDS_OBJECT(when))
         return 0;
 
-    tree = clawt_condition_parse_json(when, "when", &error);
+    tree = clawt_condition_parse_json(when, "when", NULL);
 
-    if (tree == NULL)
+    return tree != NULL ? clawt_condition_count_process_leaves(tree) : 0;
+}
+
+/*
+ * The same for the when this call is about to save.  Zero when the call
+ * carries no when, or it does not parse: routine_field_problem() already
+ * refused a bad tree.
+ */
+static guint
+saved_when_process_leaves(JsonObject *arguments)
+{
+    if (arguments == NULL || !json_object_has_member(arguments, "when"))
         return 0;
 
-    return clawt_condition_count_process_leaves(tree);
+    return node_process_leaves(json_object_get_member(arguments, "when"));
+}
+
+/*
+ * Whether this call has the daemon start a process on the agent's
+ * computer, now or later: a routine whose condition does, a test of one,
+ * or a wait on one.  A tool that takes a condition and is not named here
+ * is a way round every rule about commands.
+ */
+static gboolean
+call_starts_process(ClawtMcpTools *self, const gchar *agent_id,
+                    const gchar *tool, JsonObject *arguments)
+{
+    if (arguments == NULL)
+        return FALSE;
+
+    if (g_strcmp0(tool, "clawtilla_routine_add") == 0 ||
+        g_strcmp0(tool, "clawtilla_routine_update") == 0)
+        return saved_when_process_leaves(arguments) > 0;
+
+    if (g_strcmp0(tool, "clawtilla_routine_test") == 0) {
+        ClawtConfig *config = tools_config(self);
+        const gchar *id = argument_string(arguments, "id");
+        ClawtRoutine *routine;
+        g_autoptr(JsonNode) saved = NULL;
+
+        /* An unsaved tree is tested instead of the saved one. */
+        if (json_object_has_member(arguments, "when"))
+            return saved_when_process_leaves(arguments) > 0;
+
+        routine = (config != NULL && id != NULL)
+            ? clawt_config_get_routine(config, id) : NULL;
+
+        if (routine == NULL ||
+            g_strcmp0(clawt_routine_get_string(routine, "agent"),
+                      agent_id) != 0)
+            return FALSE;
+
+        saved = clawt_routine_get_json(routine, "when");
+        return node_process_leaves(saved) > 0;
+    }
+
+    if (g_strcmp0(tool, "clawtilla_wait_until") == 0) {
+        g_autoptr(JsonNode) leaf = NULL;
+
+        if (g_strcmp0(argument_string(arguments, "kind"), "command") == 0 ||
+            saved_when_process_leaves(arguments) > 0)
+            return TRUE;
+
+        /* With no `when` the arguments themselves are a one-leaf tree. */
+        if (json_object_has_member(arguments, "when"))
+            return FALSE;
+
+        leaf = json_node_new(JSON_NODE_OBJECT);
+        json_node_set_object(leaf, arguments);
+        return node_process_leaves(leaf) > 0;
+    }
+
+    return FALSE;
 }
 
 static gchar *
@@ -7996,8 +8134,12 @@ tool_routine_test(ClawtMcpTools *self, const gchar *agent_id,
 
 /* A deferred clawtilla_routine_test, waiting for the runner's answer. */
 typedef struct {
-    GTask    *outer;       /* owned: the answer this call is waiting on */
-    JsonNode *request_id;  /* owned, nullable */
+    GTask         *outer;       /* owned: the answer this call is waiting on */
+    JsonNode      *request_id;  /* owned, nullable */
+    ClawtMcpTools *tools;       /* owned */
+    gchar         *agent_id;
+    gchar         *turn_room;
+    gboolean       process;     /* the check ran something on the computer */
 } RoutineTestCall;
 
 static void
@@ -8016,6 +8158,11 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
     if (eval != NULL) {
         text = format_routine_test(json_node_get_object(eval));
         is_error = FALSE;
+
+        /* As a command of the agent's own does: this one ran too. */
+        if (call->process)
+            mark_turn_outward(call->tools, call->agent_id, call->turn_room,
+                              "clawtilla_computer_exec");
     } else {
         text = g_strdup(error != NULL && error->message != NULL
                         ? error->message : "The check did not run.");
@@ -8026,6 +8173,9 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
                           (GDestroyNotify)json_node_unref);
     g_object_unref(call->outer);
     g_clear_pointer(&call->request_id, json_node_unref);
+    g_object_unref(call->tools);
+    g_free(call->agent_id);
+    g_free(call->turn_room);
     g_free(call);
 }
 
@@ -8039,8 +8189,8 @@ on_routine_test_call_done(GObject *source, GAsyncResult *result,
  */
 static void
 routine_test_call_start(ClawtMcpTools *self, const gchar *agent_id,
-                        JsonObject *arguments, JsonNode *request_id,
-                        GTask *outer)
+                        const gchar *turn_room, JsonObject *arguments,
+                        JsonNode *request_id, GTask *outer)
 {
     const gchar *id = NULL;
     JsonNode *when = NULL;
@@ -8062,6 +8212,11 @@ routine_test_call_start(ClawtMcpTools *self, const gchar *agent_id,
     call->outer = outer;
     call->request_id = (request_id != NULL) ? json_node_ref(request_id)
                                             : NULL;
+    call->tools = g_object_ref(self);
+    call->agent_id = g_strdup(agent_id);
+    call->turn_room = g_strdup(turn_room);
+    call->process = call_starts_process(self, agent_id,
+                                        "clawtilla_routine_test", arguments);
 
     if (self->main_context != NULL)
         g_main_context_push_thread_default(self->main_context);
@@ -15360,7 +15515,11 @@ wait_condition(
 	}
 
 	case CLAWT_WAIT_COMPUTER:
-		return wait_exec_refusal(self, agent_id, agent);
+		/*
+		 * The grant alone: this looks with `true`, which is not a
+		 * command of the agent's for an action rule to judge.
+		 */
+		return exec_grant_refusal(self, agent_id);
 
 	case CLAWT_WAIT_COMMAND: {
 		const gchar *command = argument_string(arguments, "command");
@@ -15766,6 +15925,15 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
                             const gchar   *agent_id,
                             JsonNode      *request)
 {
+    return clawt_mcp_tools_call_defers_in_room(self, agent_id, NULL, request);
+}
+
+gboolean
+clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
+                                    const gchar   *agent_id,
+                                    const gchar   *room_id,
+                                    JsonNode      *request)
+{
     JsonObject *root;
     JsonObject *params;
     JsonObject *arguments = NULL;
@@ -15850,8 +16018,12 @@ clawt_mcp_tools_call_defers(ClawtMcpTools *self,
         /*
          * Any tool defers when a rule says somebody must look first: the
          * answer is minutes away, and only the deferred path can wait.
+         * Asked with the room and the arguments the call itself is judged
+         * with: judged on less, a call that has to ask is sent down the
+         * route that cannot.
          */
-        if (policy_waits(policy_mode(self, agent_id, NULL, tool_name, NULL, NULL, NULL)))
+        if (policy_waits(policy_mode(self, agent_id, room_id, tool_name,
+                                     arguments, NULL, NULL)))
             return clawt_mcp_tools_is_permitted(self, agent_id, tool_name);
         return FALSE;
     }
@@ -18973,7 +19145,9 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
      * agent stalled the fleet.
      */
     if (g_strcmp0(tool, "clawtilla_routine_test") == 0) {
-        routine_test_call_start(self, agent_id, arguments, request_id,
+        routine_test_call_start(self, agent_id,
+                                call_room(self, agent_id, room_id, arguments),
+                                arguments, request_id,
                                 outer);
         return;
     }
@@ -19817,7 +19991,10 @@ tools_call_run(ClawtMcpTools *self,
 	 * a refused or failed call did nothing worth not repeating.
 	 */
 	if (!is_error)
-		mark_turn_outward(self, agent_id, turn_room, tool_name);
+		mark_turn_outward(self, agent_id, turn_room,
+			g_strcmp0(tool_name, "clawtilla_routine_test") == 0 &&
+			call_starts_process(self, agent_id, tool_name, arguments)
+				? "clawtilla_computer_exec" : tool_name);
 
     return make_response(request_id, text, is_error);
 }

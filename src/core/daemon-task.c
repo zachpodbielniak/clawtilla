@@ -2106,7 +2106,8 @@ clawt_daemon_run_cli_tool(
     job->func = func;
     job->data = data;
 
-    if (!clawt_mcp_tools_call_defers(self->mcp_tools, agent_id, rpc)) {
+    if (!clawt_mcp_tools_call_defers_in_room(self->mcp_tools, agent_id, room,
+                                             rpc)) {
         g_autoptr(JsonNode) response = clawt_mcp_tools_call(
             self->mcp_tools, agent_id, room, rpc);
 

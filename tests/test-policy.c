@@ -166,6 +166,8 @@ typedef struct {
     gboolean           approve;
     guint              asked;
     gchar             *asked_rule;
+    gchar             *asked_summary;
+    ClawtWaitManager  *waits;
 } ToolsFixture;
 
 static void
@@ -175,8 +177,10 @@ fake_policy(const gchar *agent_id, const gchar *tool, ClawtActionClass action,
 {
     ToolsFixture *fixture = user_data;
 
-    (void)agent_id; (void)tool; (void)action; (void)mode; (void)summary;
+    (void)agent_id; (void)tool; (void)action; (void)mode;
     fixture->asked++;
+    g_free(fixture->asked_summary);
+    fixture->asked_summary = g_strdup(summary);
     g_free(fixture->asked_rule);
     fixture->asked_rule = g_strdup(rule);
     reply(fixture->approve, fixture->approve ? NULL : "the operator said no", reply_data);
@@ -208,11 +212,13 @@ static void
 tools_teardown(ToolsFixture *fixture)
 {
     g_clear_object(&fixture->tools);
+    g_clear_object(&fixture->waits);
     g_clear_object(&fixture->guard);
     g_clear_object(&fixture->tasks);
     g_clear_object(&fixture->agents);
     g_clear_object(&fixture->config);
     g_clear_pointer(&fixture->asked_rule, g_free);
+    g_clear_pointer(&fixture->asked_summary, g_free);
     clawt_test_remove_tree(fixture->dir);
     g_clear_pointer(&fixture->dir, g_free);
 }
@@ -338,6 +344,144 @@ test_ask_without_inbox_refuses(void)
     response = call_deferred(&fixture, request);
     g_assert_nonnull(strstr(text_of(response, &is_error), "nobody here to ask"));
     g_assert_true(is_error);
+
+    tools_teardown(&fixture);
+}
+
+static JsonNode *
+request_with(const gchar *tool, const gchar *arguments)
+{
+    g_autofree gchar *text = g_strdup_printf(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"%s\",\"arguments\":%s}}", tool, arguments);
+    JsonNode *node = json_from_string(text, NULL);
+
+    g_assert_nonnull(node);
+    return node;
+}
+
+static gboolean
+no_routine(const gchar *verb, const gchar *id, JsonObject *payload,
+           gpointer user_data, GError **error)
+{
+    (void)verb; (void)id; (void)payload; (void)user_data; (void)error;
+    return TRUE;
+}
+
+/*
+ * chief's own computer, the host confined to its directory, and what its
+ * routine and wait tools need to be offered.
+ */
+static void
+give_chief_a_computer(ToolsFixture *fixture)
+{
+    g_autofree gchar *waits_dir = g_build_filename(fixture->dir, "waits", NULL);
+    ClawtAgent *agent = clawt_agent_manager_get(fixture->agents, "chief");
+    g_autoptr(ClawtSandbox) sandbox = clawt_sandbox_new(CLAWT_CONFINE_WORKSPACE,
+                                                        fixture->dir);
+    g_autoptr(ClawtComputer) computer = clawt_host_computer_new("chief", sandbox);
+
+    g_assert_true(clawt_computer_start(computer, NULL));
+    clawt_agent_set_computer(agent, computer);
+
+    clawt_mcp_tools_set_routine_func(fixture->tools, no_routine, NULL, NULL);
+    fixture->waits = clawt_wait_manager_new(waits_dir, NULL);
+    clawt_mcp_tools_set_waits(fixture->tools, fixture->waits);
+}
+
+/* Calls that carry a condition, with one that starts a process. */
+static const struct {
+    const gchar *tool;
+    const gchar *process;
+    const gchar *plain;
+} condition_calls[] = {
+    { "clawtilla_routine_add",
+      "{\"id\":\"g\",\"instructions\":\"x\",\"kind\":\"conditional\","
+      "\"every\":\"30m\",\"when\":{\"any\":[{\"kind\":\"file\","
+      "\"path\":\"a\"},{\"kind\":\"command\",\"command\":\"true\"}]}}",
+      "{\"id\":\"g\",\"instructions\":\"x\",\"schedule\":\"0 7 * * *\"}" },
+    { "clawtilla_wait_until",
+      "{\"label\":\"n\",\"kind\":\"command\",\"command\":\"true\"}",
+      "{\"label\":\"n\",\"kind\":\"file\",\"path\":\"a\"}" }
+};
+
+/*
+ * A condition that runs a program is a program the agent runs: the rule
+ * on `exec` is the rule on it, whichever tool carries it in.
+ */
+static void
+test_a_condition_s_command_is_exec(void)
+{
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(condition_calls); i++) {
+        ToolsFixture denied = { 0 };
+        ToolsFixture asked = { 0 };
+        g_autoptr(JsonNode) process = request_with(condition_calls[i].tool,
+                                                   condition_calls[i].process);
+        g_autoptr(JsonNode) plain = request_with(condition_calls[i].tool,
+                                                 condition_calls[i].plain);
+        g_autoptr(JsonNode) refused = NULL;
+        g_autoptr(JsonNode) no = NULL;
+        g_autofree gchar *why = NULL;
+        gboolean is_error = FALSE;
+
+        tools_setup(&denied, "\"exec=deny\"", TRUE);
+        give_chief_a_computer(&denied);
+        refused = clawt_mcp_tools_call(denied.tools, "chief", NULL, process);
+        g_test_message("%s", text_of(refused, &is_error));
+        g_assert_nonnull(strstr(text_of(refused, &is_error), "'exec=deny'"));
+        g_assert_true(is_error);
+
+        /* And at the moment one saved before the rule would run. */
+        why = clawt_mcp_exec_refusal(denied.tools, "chief");
+        g_assert_nonnull(why);
+        tools_teardown(&denied);
+
+        tools_setup(&asked, "\"exec=ask\"", TRUE);
+        give_chief_a_computer(&asked);
+        g_assert_true(clawt_mcp_tools_call_defers(asked.tools, "chief", process));
+        g_assert_false(clawt_mcp_tools_call_defers(asked.tools, "chief", plain));
+        no = call_deferred(&asked, process);
+        g_assert_cmpstr(text_of(no, &is_error), ==, "the operator said no");
+        g_assert_true(is_error);
+        g_assert_cmpstr(asked.asked_rule, ==, "exec=ask");
+        g_assert_cmpuint(asked.asked, ==, 1);
+        tools_teardown(&asked);
+    }
+}
+
+static ClawtPolicyMode
+fake_cap(const gchar *agent_id, const gchar *room_id, const gchar *tool,
+         ClawtActionClass action, gpointer user_data)
+{
+    (void)agent_id; (void)tool; (void)action; (void)user_data;
+
+    return g_strcmp0(room_id, "fed:lab:chief:atlas") == 0 ? CLAWT_POLICY_ASK
+                                                           : CLAWT_POLICY_ALLOW;
+}
+
+/*
+ * A linked fleet's cap is on a conversation, so whether a call waits is
+ * a question about the conversation too.  Judged without it, the call was
+ * sent down the route that cannot wait and refused there.
+ */
+static void
+test_deferral_is_judged_in_the_room(void)
+{
+    ToolsFixture fixture = { 0 };
+    ClawtMcpFederationHooks hooks = { 0 };
+    g_autoptr(JsonNode) request = request_for("clawtilla_list_agents");
+
+    tools_setup(&fixture, "", TRUE);
+    hooks.cap = fake_cap;
+    clawt_mcp_tools_set_federation_hooks(fixture.tools, &hooks, NULL, NULL);
+
+    g_assert_true(clawt_mcp_tools_call_defers_in_room(
+        fixture.tools, "chief", "fed:lab:chief:atlas", request));
+    g_assert_false(clawt_mcp_tools_call_defers_in_room(
+        fixture.tools, "chief", "dm:chief:user", request));
+    g_assert_false(clawt_mcp_tools_call_defers(fixture.tools, "chief", request));
 
     tools_teardown(&fixture);
 }
@@ -968,6 +1112,10 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/tools/deny-refuses-at-once", test_deny_refuses_at_once);
     g_test_add_func("/policy/tools/ask-defers-and-runs-on-yes", test_ask_defers_and_runs_on_yes);
     g_test_add_func("/policy/tools/ask-without-inbox-refuses", test_ask_without_inbox_refuses);
+    g_test_add_func("/policy/tools/a-condition-s-command-is-exec",
+                    test_a_condition_s_command_is_exec);
+    g_test_add_func("/policy/tools/deferral-is-judged-in-the-room",
+                    test_deferral_is_judged_in_the_room);
     g_test_add_func("/policy/daemon/ask-answered", test_daemon_ask_answered);
     g_test_add_func("/policy/daemon/ask-defaults", test_daemon_ask_defaults);
     g_test_add_func("/policy/daemon/ask-withdrawn-when-turn-ends",
