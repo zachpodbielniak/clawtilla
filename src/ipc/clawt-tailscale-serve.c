@@ -611,6 +611,7 @@ static gchar *
 body_text(
 	GBytes *body
 ){
+	g_autofree gchar *said = NULL;
 	gsize length = 0;
 	const gchar *data = g_bytes_get_data(body, &length);
 
@@ -618,7 +619,9 @@ body_text(
 	if (data == NULL)
 		return g_strdup("no reason given");
 
-	return g_strstrip(g_strndup(data, MIN(length, 300)));
+	said = clawt_utf8_from_bytes(data, length);
+
+	return g_strstrip(clawt_utf8_cap(said, 300));
 }
 
 static void

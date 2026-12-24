@@ -49,6 +49,7 @@
 #define CLAWT_VENTURE_MIRROR_PROGRESS_GAP   (600)
 #define CLAWT_VENTURE_MIRROR_DESCRIPTION_MAX (8192)
 #define CLAWT_VENTURE_MIRROR_COMMENT_MAX    (16384)
+#define CLAWT_VENTURE_MIRROR_SUMMARY_MAX    (500)
 
 /*
  * How long a confirmed "the ticket is not gone" holds, and how long a
@@ -819,8 +820,9 @@ static gchar *
 description_of(ClawtTask *task)
 {
     const gchar *prompt = clawt_task_get_prompt(task);
-    g_autofree gchar *body = g_strndup(prompt != NULL ? prompt : "",
-                                       CLAWT_VENTURE_MIRROR_DESCRIPTION_MAX);
+    /* On a character: half of one makes the whole request unreadable. */
+    g_autofree gchar *body = clawt_utf8_cap(
+        prompt, CLAWT_VENTURE_MIRROR_DESCRIPTION_MAX);
 
     return g_strdup_printf("%s\n\n-- mirrored from clawtilla task %s",
                            body, clawt_task_get_id(task));
@@ -1381,7 +1383,7 @@ step_comment(Job *job)
     JsonObject *o = json_object_new();
     const gchar *author = json_object_get_string_member_with_default(
         note, "author", NULL);
-    g_autofree gchar *body = g_strndup(
+    g_autofree gchar *body = clawt_utf8_cap(
         json_object_get_string_member_with_default(note, "body", ""),
         CLAWT_VENTURE_MIRROR_COMMENT_MAX);
     g_autofree gchar *text = g_strdup_printf("[%s%s%s]\n\n%s",
@@ -1550,8 +1552,8 @@ on_run_cost(gint64 micros, gpointer data)
         g_autofree gchar *path = g_strdup_printf(
             "/api/v1/runs/external/%" G_GINT64_FORMAT, run);
         const gchar *result = clawt_task_get_result(job->task);
-        g_autofree gchar *summary = g_strndup(result != NULL ? result : "",
-                                              500);
+        g_autofree gchar *summary = clawt_utf8_cap(
+            result, CLAWT_VENTURE_MIRROR_SUMMARY_MAX);
 
         json_object_set_string_member(o, "state",
             (state == CLAWT_TASK_COMPLETED || state == CLAWT_TASK_CHOSEN ||

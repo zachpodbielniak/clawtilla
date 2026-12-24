@@ -62,7 +62,7 @@ The ticket's =assignee= is the assignee's VENTURE username, learned from =GET /a
 | Ticket field | From the task |
 |--------------+---------------|
 | =title= | its title, or its id -- only on a ticket clawtilla filed; a ticket taken in through intake keeps the title its author gave it, since the task's own ("#<ticket> <title>", cut at 120 characters) is never written back |
-| =description= | the work it was given, up to 8 KiB, with "mirrored from clawtilla task …" |
+| =description= | the work it was given, up to 8 KiB (cut between characters, as a note at 16 KiB and a run's summary at 500 bytes are), with "mirrored from clawtilla task …" |
 | =status= | its state, below |
 | =assignee= | the assignee's VENTURE username |
 | =kind= | =internal= |

@@ -136,7 +136,7 @@ forget_output_summary(const gchar *output)
 	if (output == NULL)
 		return g_strdup("");
 
-	copy = g_strndup(output, FORGET_OUTPUT_LIMIT);
+	copy = clawt_utf8_cap(output, FORGET_OUTPUT_LIMIT);
 	g_strdelimit(copy, "\r\n", ' ');
 
 	return g_strdup(g_strstrip(copy));

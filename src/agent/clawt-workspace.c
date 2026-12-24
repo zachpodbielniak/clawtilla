@@ -4001,10 +4001,14 @@ clawt_workspace_plan_projects(ClawtAgentConfig *agent,
         if (strlen(body) > PROJECTS_REGION_MAX) {
             gchar *cut = g_strrstr_len(body, PROJECTS_REGION_MAX, "\n");
 
-            if (cut != NULL)
+            if (cut != NULL) {
                 cut[1] = '\0';
-            else
-                body[PROJECTS_REGION_MAX] = '\0';
+            } else {
+                gchar *whole = clawt_utf8_cap(body, PROJECTS_REGION_MAX);
+
+                g_free(body);
+                body = whole;
+            }
         }
 
         section = g_strdup_printf(
