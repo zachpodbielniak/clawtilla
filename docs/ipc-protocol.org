@@ -1501,7 +1501,8 @@ Pruned at start and hourly to =notices.keep= (500 newest) and =notices.keep_days
 
 *** mailbox.*
 
-~mailbox.list~, ~mailbox.dead~, ~mailbox.ack~, ~mailbox.requeue~,
+~mailbox.list~, ~mailbox.dead~, ~mailbox.ack~ (the operator's: it discards a
+waiting or dead item), ~mailbox.requeue~,
 ~mailbox.purge~.
 
 *** orchestration.*
@@ -2462,11 +2463,12 @@ A secret is written by naming its *reference*: ~secret_key~,
 ~secret_backend~ (~file~, ~env~ or ~command~) and ~secret_locator~.  A
 form with more than one secret sends the others in ~secrets~, a list of
 objects with ~key~, ~backend~ and ~locator~ (since 0.102.0).  A number
-sent as null goes back to its default.  A field with a fixed set of values
-takes one its type has, and ~quiet_hours~ a time range (since 0.104.1); the
-refusal lists the values.  A blank choice is not set, and a value the entry
-already holds may be sent back.  A refused ~integration.update~
-changes nothing: what was applied before the refusal is undone.  A
+sent as null goes back to its default, and an empty text is a key that is
+not set; an empty list is kept as one where the default is not empty
+(~events~).  A field with a fixed set of values takes one its type has, and
+~quiet_hours~ a time range (since 0.105.0); the refusal lists the values.  A
+value the entry already holds may be sent back.  A refused
+~integration.update~ changes nothing: what was applied before the refusal is undone.  A
 reply carries the reference back, never the value.
 
 ~integration.matrix_login~ takes ~integration~, ~homeserver~, ~user~ and
@@ -2549,6 +2551,8 @@ with =enabled: true=, which clears both.
 ~routine.add~ and ~routine.update~ take the schema's own keys and refuse
 a schedule that does not parse, so a bad expression is rejected while
 somebody is still looking at what they typed rather than at the next tick.
+An update says what changed: a key it leaves out is kept, and one sent as
+null is not set any more.
 ~routine.remove~ and ~routine.run~ take an ~id~; ~routine.run~ ignores
 both the schedule and ~enabled~ and returns the ~task~ it started.
 ~routine.run~ is a person's Run now: the loop guard's cycle detector
@@ -2750,6 +2754,8 @@ before anything is written, more than ten pairs, a pair
 =clawt_trigger_match_check()= rejects, a ~max_pending~ outside 1 to 50,
 a ~mode~ the enum does not have, and ~mode: post~ with no ~room~ (taking
 whichever of the two the payload does not carry from the saved trigger).
+Any other key sent empty or as null is a key that is not set, so
+~max_pending~ goes back to its default.
 
 ~trigger.match_test~ takes an ~id~, an optional ~match~ (in any of the
 spellings above; the saved filter when absent) and an optional

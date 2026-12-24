@@ -246,6 +246,30 @@ gint64       clawt_ipc_payload_int(JsonObject  *payload,
  */
 GStrv        clawt_ipc_payload_strv(JsonObject *payload, const gchar *key);
 
+/**
+ * clawt_ipc_payload_changes:
+ * @payload: what an editor would send now
+ * @before: (nullable): what the same editor would have sent when it was
+ *   opened, or %NULL to send @payload as it is
+ * @key: the member that says which thing this is about; always kept
+ * @emptied: %TRUE to send a text that @before has and @payload leaves out
+ *   as null, which is how an update says "not set"
+ *
+ * What somebody changed in an editor, and nothing else.  An editor holds
+ * the values it was opened with, so sending all of them puts back every
+ * setting another client changed meanwhile, and rewrites the ones it can
+ * only show approximately.
+ *
+ * Returns: (transfer full) (nullable): the update to send, or %NULL when
+ *   nothing was changed
+ *
+ * Since: 0.105.0
+ */
+JsonNode    *clawt_ipc_payload_changes(JsonNode    *payload,
+                                       JsonNode    *before,
+                                       const gchar *key,
+                                       gboolean     emptied);
+
 gboolean     clawt_ipc_payload_boolean(JsonObject  *payload,
                                        const gchar *key,
                                        gboolean     fallback);

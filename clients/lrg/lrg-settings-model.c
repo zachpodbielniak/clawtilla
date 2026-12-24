@@ -635,24 +635,7 @@ gboolean
 clawt_lrg_settings_flag_initial(const ClawtIntegrationField *field,
                                 const gchar *choice, JsonObject *integration)
 {
-    JsonArray *chosen = clawt_lrg_settings_member_array(integration,
-                                                        field->key);
-    guint i;
-
-    /*
-     * No list of its own is the schema default, question and error --
-     * an empty form would show switches off that the daemon has on.
-     */
-    if (chosen == NULL || json_array_get_length(chosen) == 0)
-        return g_strcmp0(choice, "question") == 0 ||
-               g_strcmp0(choice, "error") == 0;
-
-    for (i = 0; i < json_array_get_length(chosen); i++) {
-        if (g_strcmp0(json_array_get_string_element(chosen, i), choice) == 0)
-            return TRUE;
-    }
-
-    return FALSE;
+    return clawt_integration_field_has_flag(field, integration, choice);
 }
 
 /* Whether @value is one of a choice field's choices. */

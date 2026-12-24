@@ -193,6 +193,25 @@ const gchar *clawt_integration_field_default(const ClawtIntegrationField *field)
 gboolean clawt_integration_field_flag_default(const ClawtIntegrationField *field);
 
 /**
+ * clawt_integration_field_has_flag:
+ * @field: a #ClawtIntegrationField of kind %CLAWT_FIELD_FLAGS
+ * @integration: (nullable): the instance as `integration.list` reports it
+ * @choice: one of the field's choices
+ *
+ * Whether @choice is on for this instance: what its own list says, and
+ * for one that writes no list the schema's default for
+ * `integrations.<key>`, which is what the daemon reads for it.  An empty
+ * list is a list: everything off.
+ *
+ * Returns: %TRUE when @choice is on
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_integration_field_has_flag(const ClawtIntegrationField *field,
+                                          JsonObject                  *integration,
+                                          const gchar                 *choice);
+
+/**
  * clawt_integration_field_initial:
  * @field: a #ClawtIntegrationField
  *

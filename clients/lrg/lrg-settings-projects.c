@@ -51,12 +51,29 @@ typedef struct {
     LrgDialog   *dialog;             /* weak */
     guint        pending;
     gboolean     failed;
+    gchar       *shown[N_FIELDS];    /* what the project has */
+    gboolean     shown_stop;
+    GString     *saved;              /* what this save has written */
 } ProjectEditor;
+
+/* One field on its way to the daemon. */
+typedef struct {
+    ProjectEditor *editor;           /* a reference */
+    guint          index;            /* N_FIELDS for the switch */
+    gchar         *value;
+} FieldSave;
 
 static void
 project_editor_clear(gpointer data)
 {
     ProjectEditor *editor = data;
+    guint i;
+
+    for (i = 0; i < N_FIELDS; i++)
+        g_free(editor->shown[i]);
+
+    if (editor->saved != NULL)
+        g_string_free(editor->saved, TRUE);
 
     g_clear_weak_pointer(&editor->dialog);
     g_free(editor->project_id);
@@ -69,20 +86,54 @@ project_editor_release(gpointer data)
     g_rc_box_release_full(data, project_editor_clear);
 }
 
+static void
+field_save_free(gpointer data)
+{
+    FieldSave *save = data;
+
+    project_editor_release(save->editor);
+    g_free(save->value);
+    g_free(save);
+}
+
 /* A save is every field landing; "Saved" only after the last. */
 static void
 on_project_set(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                gpointer user_data)
 {
-    ProjectEditor *editor = user_data;
+    FieldSave *save = user_data;
+    ProjectEditor *editor = save->editor;
 
     (void)error;
 
-    if (reply == NULL)
+    if (reply == NULL) {
         editor->failed = TRUE;
+    } else {
+        g_string_append_printf(editor->saved, "%s%s",
+                               editor->saved->len > 0 ? ", " : "",
+                               save->index < N_FIELDS
+                                   ? fields[save->index].label
+                                   : "the hard stop");
+
+        /* What it has now, so that saving again sends what was refused. */
+        if (save->index < N_FIELDS) {
+            g_free(editor->shown[save->index]);
+            editor->shown[save->index] = g_strdup(save->value);
+        } else {
+            editor->shown_stop = g_strcmp0(save->value, "true") == 0;
+        }
+    }
 
     if (--editor->pending > 0)
         return;
+
+    /* The refusal has its own toast; this is the rest of the answer. */
+    if (editor->failed && editor->saved->len > 0) {
+        g_autofree gchar *text = g_strdup_printf(
+            "The rest was saved: %s.", editor->saved->str);
+
+        clawt_lrg_toast(app, text);
+    }
 
     if (!editor->failed) {
         clawt_lrg_toast(app, "Saved.");
@@ -95,8 +146,15 @@ on_project_set(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 }
 
 static void
-send_field(ProjectEditor *editor, const gchar *key, const gchar *value)
+send_field(ProjectEditor *editor, guint index, const gchar *value)
 {
+    const gchar *key = index < N_FIELDS ? fields[index].key
+                                        : "budget_hard_stop";
+    FieldSave *save = g_new0(FieldSave, 1);
+
+    save->editor = g_rc_box_acquire(editor);
+    save->index = index;
+    save->value = g_strdup(value);
     clawt_lrg_request(editor->app, "project.set",
                       clawt_ipc_payload_new("project", editor->project_id,
                                             "key", key,
@@ -104,8 +162,20 @@ send_field(ProjectEditor *editor, const gchar *key, const gchar *value)
                                                       *value != '\0')
                                                 ? value : NULL,
                                             NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_project_set,
-                      g_rc_box_acquire(editor), project_editor_release);
+                      CLAWT_LRG_REQUEST_NONE, on_project_set, save,
+                      field_save_free);
+}
+
+/* An entry as the text of its field, when drawn and when saved alike. */
+static const gchar *
+entry_value(ProjectEditor *editor, guint i)
+{
+    /* The reviewer is a combo (0.51.3); the rest are entries. */
+    const gchar *value = (g_strcmp0(fields[i].key, "review_by") == 0)
+        ? clawt_lrg_combo_id(editor->entries[i])
+        : clawt_lrg_entry_text(editor->entries[i]);
+
+    return value != NULL ? value : "";
 }
 
 static gboolean
@@ -113,29 +183,41 @@ on_project_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
                 gpointer user_data)
 {
     ProjectEditor *editor = user_data;
+    gboolean stop = clawt_lrg_switch_active(editor->hard_stop);
+    gboolean moved[N_FIELDS + 1];
     guint i;
 
-    (void)app;
     (void)dialog;
     (void)response;
 
     if (editor->pending > 0)
         return FALSE;
 
-    editor->pending = N_FIELDS + 1;
-    editor->failed = FALSE;
+    /*
+     * What was changed, and only that: the rest may have been changed
+     * somewhere else since the dialog opened.  Counted before the first is
+     * sent, so that an answer cannot find nothing left to wait for.
+     */
+    for (i = 0; i < N_FIELDS; i++)
+        moved[i] = g_strcmp0(entry_value(editor, i), editor->shown[i]) != 0;
 
-    for (i = 0; i < N_FIELDS; i++) {
-        /* The reviewer is a combo (0.51.3); the rest are entries. */
-        const gchar *value = (g_strcmp0(fields[i].key, "review_by") == 0)
-            ? clawt_lrg_combo_id(editor->entries[i])
-            : clawt_lrg_entry_text(editor->entries[i]);
+    moved[N_FIELDS] = stop != editor->shown_stop;
 
-        send_field(editor, fields[i].key, value != NULL ? value : "");
+    for (i = 0; i <= N_FIELDS; i++)
+        editor->pending += moved[i] ? 1 : 0;
+
+    if (editor->pending == 0) {
+        clawt_lrg_toast(app, "Nothing changed.");
+        return TRUE;
     }
 
-    send_field(editor, "budget_hard_stop",
-               clawt_lrg_switch_active(editor->hard_stop) ? "true" : "false");
+    editor->failed = FALSE;
+    g_string_set_size(editor->saved, 0);
+
+    for (i = 0; i <= N_FIELDS; i++)
+        if (moved[i])
+            send_field(editor, i, i < N_FIELDS ? entry_value(editor, i)
+                                               : (stop ? "true" : "false"));
 
     /* kept open until every field answers */
     return FALSE;
@@ -260,6 +342,12 @@ on_edit_clicked(LrgButton *button, gpointer user_data)
                                                     "budget_hard_stop",
                                                     FALSE));
     clawt_lrg_take(form, editor->hard_stop);
+
+    editor->saved = g_string_new(NULL);
+    editor->shown_stop = clawt_lrg_switch_active(editor->hard_stop);
+
+    for (i = 0; i < N_FIELDS; i++)
+        editor->shown[i] = g_strdup(entry_value(editor, i));
 
     remove = clawt_lrg_button("Remove this project", "danger",
                               G_CALLBACK(on_remove_clicked), editor);

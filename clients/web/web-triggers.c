@@ -139,8 +139,6 @@ add_mode_field(HtmxElement *form, JsonObject *existing)
 	clawt_web_add(form, clawt_web_select_field(
 		"When it fires", "mode", values, labels,
 		clawt_web_member(existing, "mode", "run")));
-	clawt_web_add(form, clawt_web_hidden(
-		"mode__shown", clawt_web_member(existing, "mode", "run")));
 	clawt_web_add(form, clawt_web_text(hints->str, "check-sub"));
 }
 
@@ -181,7 +179,6 @@ add_pending_field(HtmxElement *form, JsonObject *existing,
 	htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(input));
 	htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(hint));
 	clawt_web_add(form, g_steal_pointer(&field));
-	clawt_web_add(form, clawt_web_hidden("max_pending__shown", value));
 }
 
 /* One condition line: path, "contains", value. */
@@ -280,6 +277,9 @@ add_match_editor(HtmxElement *form, JsonObject *existing, const gchar *id,
 			n, clawt_web_member(pair, "path", NULL),
 			clawt_web_member(pair, "value", NULL), list_id));
 	}
+
+	/* saved as one filter, so one line moved puts them all at stake */
+	clawt_web_form_group(HTMX_NODE(field), "match");
 
 	/* Always posted, so a form whose lines are all empty clears the filter. */
 	clawt_web_add(field, clawt_web_hidden("match__present", "1"));
@@ -557,6 +557,22 @@ add_trigger_form(ClawtWebApp *app, HtmxElement *parent, JsonObject *existing)
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
     }
 
+    /*
+     * A new trigger is sent whole but for the two nobody chose: writing
+     * the defaults into clawtilla.yaml would pin them.
+     */
+    if (id != NULL) {
+        clawt_web_form_track(form);
+    } else {
+        const ClawtSchemaEntry *cap = clawt_config_schema_lookup(
+            "triggers.max_pending");
+
+        clawt_web_add(form, clawt_web_form_shown("mode", "run"));
+        clawt_web_add(form, clawt_web_form_shown(
+            "max_pending", cap->default_value != NULL
+                ? cap->default_value : "1"));
+    }
+
     htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
     htmx_node_add_child(HTMX_NODE(parent), HTMX_NODE(card));
 }
@@ -687,9 +703,12 @@ triggers_page(ClawtWebApp *app, HtmxRequest *request, const gchar *toast,
  * a path cannot hold one.  A line with both boxes empty is no line; one
  * with only a value is sent, so the daemon can say the path is missing
  * rather than the value silently vanishing.
+ *
+ * One filter, so all its lines, whichever moved: @moved says whether any
+ * did.
  */
 static GStrv
-match_lines(HtmxRequest *request)
+match_lines(HtmxRequest *request, gboolean *moved)
 {
 	g_autoptr(GPtrArray) out = g_ptr_array_new_with_free_func(g_free);
 	guint n;
@@ -697,9 +716,17 @@ match_lines(HtmxRequest *request)
 	for (n = 0; n < CLAWT_TRIGGER_MATCH_MAX; n++) {
 		g_autofree gchar *path_name = g_strdup_printf("match_path_%u", n);
 		g_autofree gchar *value_name = g_strdup_printf("match_value_%u", n);
-		const gchar *path = clawt_web_form_value(request, path_name);
-		const gchar *value = clawt_web_form_value(request, value_name);
+		const gchar *path = htmx_request_get_form_value(request, path_name);
+		const gchar *value = htmx_request_get_form_value(request, value_name);
+
 		g_autofree gchar *trimmed = g_strstrip(g_strdup(path != NULL ? path : ""));
+
+		/* a line past the ones drawn was not on the page to be moved */
+		if (path == NULL && value == NULL)
+			continue;
+
+		*moved = *moved || clawt_web_form_moved(request, path_name) ||
+		         clawt_web_form_moved(request, value_name);
 
 		if (*trimmed == '\0' && (value == NULL || *value == '\0'))
 			continue;
@@ -744,15 +771,21 @@ trigger_payload(HtmxRequest *request, const gchar *id)
 
         if (entry->type == CLAWT_SCHEMA_LIST_OF) {
             if (g_strcmp0(leaf, "match") == 0 &&
-                clawt_web_form_had(request, "match__present")) {
-                g_auto(GStrv) lines = match_lines(request);
+                htmx_request_get_form_value(request,
+                                            "match__present") != NULL) {
+                gboolean moved = FALSE;
+                g_auto(GStrv) lines = match_lines(request, &moved);
+
+                if (!moved)
+                    continue;
 
                 /*
                  * No lines over a filter the daemon could not read is the
                  * page drawing nothing, not somebody clearing it.
                  */
                 if (lines[0] == NULL &&
-                    clawt_web_form_had(request, "match__unreadable"))
+                    htmx_request_get_form_value(request,
+                                                "match__unreadable") != NULL)
                     continue;
 
                 clawt_web_payload_set_list(payload, leaf,
@@ -775,25 +808,9 @@ trigger_payload(HtmxRequest *request, const gchar *id)
             continue;
 
         /*
-         * The mode and the cap only when they moved from what the form
-         * was drawn with, so saving a trigger that never chose either
-         * does not write the defaults into clawtilla.yaml.
-         */
-        {
-            g_autofree gchar *shown_name = g_strdup_printf("%s__shown", leaf);
-            const gchar *shown = clawt_web_form_value(request, shown_name);
-
-            if (shown != NULL && g_strcmp0(shown, value) == 0)
-                continue;
-        }
-
-        if (entry->type == CLAWT_SCHEMA_INT) {
-            clawt_web_payload_set_int(payload, leaf,
-                                      g_ascii_strtoll(value, NULL, 10));
-            continue;
-        }
-
-        /*
+         * A number goes as it was typed: read here, an emptied box was 0
+         * and so was a word, and the daemon knows both for what they are.
+         *
          * A list goes over as the comma-separated string the field
          * holds; the daemon splits it, because it is the side that
          * knows the key is a list.
@@ -864,10 +881,23 @@ on_trigger_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *id = clawt_web_param(params, "trigger");
+    g_autofree gchar *stale = clawt_web_form_stale(
+        request, clawt_web_triggers_body(app, NULL));
+    JsonNode *body;
     g_autoptr(JsonNode) reply = NULL;
 
-    reply = clawt_web_app_call(app, "trigger.update",
-                               trigger_payload(request, id));
+    if (stale != NULL)
+        return triggers_page(app, request, stale, TRUE);
+
+    body = trigger_payload(request, id);
+
+    /* The id alone: nothing on the form was touched. */
+    if (json_object_get_size(json_node_get_object(body)) <= 1) {
+        json_node_unref(body);
+        return triggers_page(app, request, "Nothing changed.", FALSE);
+    }
+
+    reply = clawt_web_app_call(app, "trigger.update", body);
 
     if (reply == NULL) {
         g_autofree gchar *why = g_strdup(clawt_web_app_last_error(app));
@@ -1035,7 +1065,8 @@ on_trigger_match_check(HtmxRequest *request, GHashTable *params,
 	g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
 	g_autoptr(JsonNode) reply = NULL;
 	g_autoptr(HtmxDiv) box = htmx_div_new();
-	g_auto(GStrv) lines = match_lines(request);
+	gboolean moved = FALSE;
+	g_auto(GStrv) lines = match_lines(request, &moved);
 	g_autofree gchar *list_id = paths_list_id(id);
 	JsonObject *root;
 	JsonArray *results;

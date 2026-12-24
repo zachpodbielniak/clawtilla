@@ -180,6 +180,8 @@ clawtilla integration test phone
 clawtilla integration add desk notify scope=all backend=command command=receipt-print
 ```
 
+No `events` key means the defaults below; `events: []` means none at all. An empty value (`url: ''`) is a key that is not set; blank under `per_agent`, it is the instance's value.
+
 | Event (`events`) | Default |
 |---|---|
 | `question` (agent waiting on you) | on |

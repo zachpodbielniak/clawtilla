@@ -601,6 +601,107 @@ test_add_set_and_remove_round_trip(void)
 }
 
 /*
+ * A key with nothing after it is not a value.  A form posts every box it
+ * drew, so `url: ''` came to stand beside a server's command and made it
+ * a remote server at no address.
+ */
+static void
+test_a_blank_value_is_not_set(void)
+{
+    Fixture fixture = { 0 };
+    ClawtIntegrationConfig *instance;
+
+    fixture_setup(&fixture,
+        "integrations:\n"
+        "  - name: tools\n"
+        "    type: mcp\n"
+        "    scope: all\n"
+        "    command: npx\n"
+        "    url: ''\n"
+        "    per_agent:\n"
+        "      researcher:\n"
+        "        command: ''\n"
+        "agents:\n"
+        "  - id: researcher\n"
+        "    integrations:\n"
+        "      mcp:\n"
+        "        enabled: true\n"
+        "        command: npx\n"
+        "        url: ''\n");
+    instance = clawt_config_get_integration(fixture.config, "tools");
+    g_assert_null(clawt_integration_config_get_string(instance, NULL, "url"));
+    g_assert_cmpstr(clawt_integration_config_get_string(instance, NULL,
+                                                        "command"),
+                    ==, "npx");
+    g_assert_false(clawt_integration_config_has_key(instance, NULL, "url"));
+
+    /* an override left blank is the instance's value, not the schema's */
+    g_assert_cmpstr(clawt_integration_config_get_string(instance,
+                                                        "researcher",
+                                                        "command"),
+                    ==, "npx");
+
+    /* and the same key inline, in an agent's own block */
+    {
+        g_autoptr(GPtrArray) bindings = clawt_integration_resolve_for_agent(
+            fixture.config, agent_named(&fixture, "researcher"));
+        gboolean seen = FALSE;
+        guint i;
+
+        for (i = 0; i < bindings->len; i++) {
+            ClawtIntegrationBinding *one = g_ptr_array_index(bindings, i);
+
+            g_assert_null(clawt_integration_binding_get_string(one, "url"));
+            seen = seen || !clawt_integration_binding_is_shared(one);
+        }
+
+        g_assert_true(seen);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Every event switched off is written as the empty list it is.  No key at
+ * all means the schema's default, so dropping it turned two back on.
+ */
+static void
+test_no_events_can_be_stored(void)
+{
+    Fixture fixture = { 0 };
+    static const gchar *const nothing[] = { NULL };
+    ClawtIntegrationConfig *instance;
+    g_auto(GStrv) before = NULL;
+    g_auto(GStrv) after = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(ClawtConfig) again = NULL;
+
+    fixture_setup(&fixture,
+        "integrations:\n"
+        "  - name: bell\n"
+        "    type: notify\n"
+        "    scope: all\n"
+        "agents:\n"
+        "  - id: researcher\n");
+    instance = clawt_config_get_integration(fixture.config, "bell");
+    before = clawt_integration_config_get_string_list(instance, NULL,
+                                                      "events");
+    g_assert_cmpuint(g_strv_length(before), ==, 2);
+
+    clawt_integration_config_set_string_list(instance, NULL, "events",
+                                             nothing);
+    text = clawt_config_to_string(fixture.config);
+    again = clawt_config_load_from_string(text, NULL);
+    instance = clawt_config_get_integration(again, "bell");
+    g_assert_true(clawt_integration_config_has_key(instance, NULL, "events"));
+    after = clawt_integration_config_get_string_list(instance, NULL,
+                                                     "events");
+    g_assert_true(after == NULL || after[0] == NULL);
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Clearing an override must take the per-agent block with it when that
  * was the last thing in it -- otherwise every listing shows an agent as
  * having overrides that are not there.
@@ -1252,6 +1353,10 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/integration/blank-is-not-set",
+                    test_a_blank_value_is_not_set);
+    g_test_add_func("/integration/no-events",
+                    test_no_events_can_be_stored);
     g_test_add_func("/integration/scope-all", test_scope_all_reaches_everyone);
     g_test_add_func("/integration/scope-selected",
                     test_scope_selected_reaches_only_those);

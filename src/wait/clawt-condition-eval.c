@@ -481,6 +481,11 @@ as_number(JsonNode *node, gdouble *out)
 	return TRUE;
 }
 
+/*
+ * @left is what was found and @right what it is compared with.  A test
+ * written as "path op value" can only spell a boolean as a word, so a
+ * boolean equals its own spelling, as a number equals the text of one.
+ */
 static gboolean
 nodes_equal(JsonNode *left, JsonNode *right)
 {
@@ -497,6 +502,12 @@ nodes_equal(JsonNode *left, JsonNode *right)
 	    json_node_get_value_type(left) == G_TYPE_BOOLEAN &&
 	    json_node_get_value_type(right) == G_TYPE_BOOLEAN)
 		return json_node_get_boolean(left) == json_node_get_boolean(right);
+
+	if (JSON_NODE_HOLDS_VALUE(left) && JSON_NODE_HOLDS_VALUE(right) &&
+	    json_node_get_value_type(left) == G_TYPE_BOOLEAN &&
+	    json_node_get_value_type(right) == G_TYPE_STRING)
+		return g_strcmp0(json_node_get_string(right),
+		                 json_node_get_boolean(left) ? "true" : "false") == 0;
 
 	if (JSON_NODE_HOLDS_VALUE(left) && JSON_NODE_HOLDS_VALUE(right) &&
 	    json_node_get_value_type(left) == G_TYPE_STRING &&

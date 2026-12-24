@@ -441,6 +441,67 @@ clawt_ipc_payload_int(JsonObject *payload, const gchar *key, gint64 fallback)
     return fallback;
 }
 
+JsonNode *
+clawt_ipc_payload_changes(JsonNode    *payload,
+                          JsonNode    *before,
+                          const gchar *key,
+                          gboolean     emptied)
+{
+    g_autoptr(JsonObject) changes = NULL;
+    JsonObject *now;
+    JsonObject *then;
+    JsonObjectIter iter;
+    const gchar *name;
+    JsonNode *value;
+    JsonNode *result;
+    guint moved = 0;
+
+    g_return_val_if_fail(payload != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    now = json_node_get_object(payload);
+    then = before != NULL ? json_node_get_object(before) : NULL;
+
+    if (now == NULL || then == NULL)
+        return json_node_copy(payload);
+
+    changes = json_object_new();
+    json_object_iter_init(&iter, now);
+
+    while (json_object_iter_next(&iter, &name, &value)) {
+        JsonNode *was = json_object_get_member(then, name);
+
+        if (g_strcmp0(name, key) != 0) {
+            if (was != NULL && json_node_equal(was, value))
+                continue;
+
+            moved++;
+        }
+
+        json_object_set_member(changes, name, json_node_copy(value));
+    }
+
+    json_object_iter_init(&iter, then);
+
+    while (emptied && json_object_iter_next(&iter, &name, &value)) {
+        if (json_object_has_member(now, name) ||
+            !JSON_NODE_HOLDS_VALUE(value) ||
+            json_node_get_value_type(value) != G_TYPE_STRING)
+            continue;
+
+        json_object_set_null_member(changes, name);
+        moved++;
+    }
+
+    if (moved == 0)
+        return NULL;
+
+    result = json_node_new(JSON_NODE_OBJECT);
+    json_node_take_object(result, (JsonObject *)g_steal_pointer(&changes));
+
+    return result;
+}
+
 GStrv
 clawt_ipc_payload_strv(JsonObject *payload, const gchar *key)
 {

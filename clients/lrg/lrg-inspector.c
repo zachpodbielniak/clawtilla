@@ -1614,8 +1614,9 @@ on_saved_one(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     /*
      * Stops at the first refusal, which is already toasted: the rest of
-     * the plan was ordered on the assumption this one landed.  The page
-     * is re-read so it shows what the daemon actually has.
+     * the plan was ordered on the assumption this one landed.  The boxes
+     * keep what was typed, and what did land is noted as what the agent
+     * has, so saving again sends the rest.
      */
     if (reply == NULL) {
         /*
@@ -1642,6 +1643,36 @@ on_saved_one(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             clawt_lrg_toast(app, "The fallback list could not be put back. "
                                  "Check Model and fallbacks before saving "
                                  "again.");
+
+        if (job->phase == SAVE_PHASE_SAVE && job->settings != NULL) {
+            g_autoptr(GString) saved = g_string_new(NULL);
+            guint i;
+
+            for (i = 0; i + 1 < job->next; i++) {
+                ClawtLrgAgentSetting *done = g_ptr_array_index(job->plan, i);
+
+                json_object_set_string_member(
+                    job->settings, done->key,
+                    done->value != NULL ? done->value : "");
+                g_string_append_printf(saved, "%s%s",
+                                       saved->len > 0 ? ", " : "",
+                                       done->key);
+            }
+
+            if (saved->len > 0) {
+                g_autofree gchar *text = g_strdup_printf(
+                    "Saved before that: %s. Nothing after it was saved.",
+                    saved->str);
+
+                clawt_lrg_toast(app, text);
+                clawt_lrg_refresh_fleet(app);
+            }
+
+            if (ins.save != NULL)
+                lrg_widget_set_enabled(ins.save, TRUE);
+            save_job_free(job);
+            return;
+        }
 
         if (ins.save != NULL)
             lrg_widget_set_enabled(ins.save, TRUE);

@@ -34,6 +34,10 @@ clawt_web_form_value(HtmxRequest *request, const gchar *name)
 {
     const gchar *value = htmx_request_get_form_value(request, name);
 
+    /* Posted back as it was drawn: the person said nothing about it. */
+    if (!clawt_web_form_moved(request, name))
+        return NULL;
+
     /*
      * The request owns the string and the handler reads it many times:
      * put right in place, once.  Here, not in the handlers that save a
@@ -49,7 +53,8 @@ clawt_web_form_had(HtmxRequest *request, const gchar *name)
 {
     g_autofree gchar *marker = g_strdup_printf("%s__present", name);
 
-    return htmx_request_get_form_value(request, marker) != NULL;
+    return htmx_request_get_form_value(request, marker) != NULL &&
+           clawt_web_form_moved(request, name);
 }
 
 gboolean
@@ -882,6 +887,9 @@ team_picker_for(const gchar *base, const gchar *id, const gchar *current,
     }
 
     htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+
+    /* Move on a page drawn before somebody else moved it is not a move. */
+    clawt_web_form_track(form);
 
     return HTMX_ELEMENT(g_steal_pointer(&form));
 }
@@ -1891,6 +1899,17 @@ clawt_web_error_page(ClawtWebApp *app, HtmxRequest *request,
                      const gchar *agent_id, ClawtPage view,
                      const gchar *message)
 {
+    /* Nothing was saved, so what was typed goes back into its form. */
+    clawt_web_form_refuse(request);
+
+    return page_with_banner(app, request, agent_id, view, message, "bad");
+}
+
+HtmxResponse *
+clawt_web_warning_page(ClawtWebApp *app, HtmxRequest *request,
+                       const gchar *agent_id, ClawtPage view,
+                       const gchar *message)
+{
     return page_with_banner(app, request, agent_id, view, message, "bad");
 }
 
@@ -2396,8 +2415,13 @@ on_room_team(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) reply = NULL;
 
+    /* "No team" is empty; NULL is a list nobody touched. */
+    if (team == NULL)
+        return clawt_web_after_action(app, request, NULL, CLAWT_PAGE_CHAT,
+                                      "Nothing changed.");
+
     clawt_web_payload_set(payload, "room", room_id);
-    clawt_web_payload_set(payload, "team", team != NULL ? team : "");
+    clawt_web_payload_set(payload, "team", team);
 
     reply = clawt_web_app_call(app, "room.set",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
@@ -2420,9 +2444,9 @@ on_room_team(HtmxRequest *request, GHashTable *params, gpointer user_data)
  * degrade well.
  */
 static HtmxResponse *
-on_new_room_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+new_room_page(ClawtWebApp *app, HtmxRequest *request, const gchar *problem)
 {
-    ClawtWebApp *app = user_data;
+    g_autofree gchar *said = g_strdup(problem);
     g_autoptr(HtmxDiv) view = htmx_div_new();
     g_autoptr(HtmxDiv) pad = htmx_div_new();
     g_autoptr(HtmxDiv) card = clawt_web_card("New room", NULL);
@@ -2433,7 +2457,10 @@ on_new_room_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *html = NULL;
     guint i;
 
-    (void)params;
+    if (said != NULL) {
+        clawt_web_form_refuse(request);
+        clawt_web_add(pad, clawt_web_notice(said, "bad"));
+    }
 
     clawt_web_add(form, clawt_web_field("Id", "room", NULL, "standup"));
     clawt_web_add(form, clawt_web_field("Name", "name", NULL, "Standup"));
@@ -2486,6 +2513,14 @@ on_new_room_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 static HtmxResponse *
+on_new_room_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    (void)params;
+
+    return new_room_page(user_data, request, NULL);
+}
+
+static HtmxResponse *
 on_new_room_submit(HtmxRequest *request, GHashTable *params,
                    gpointer user_data)
 {
@@ -2504,9 +2539,7 @@ on_new_room_submit(HtmxRequest *request, GHashTable *params,
     (void)params;
 
     if (room_id == NULL || *room_id == '\0')
-        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_CHAT,
-                                    "A room needs a name to be addressed "
-                                    "by.");
+        return new_room_page(app, request, "A room needs a name to be addressed by.");
 
     for (i = 0; agents != NULL && i < json_array_get_length(agents); i++) {
         const gchar *id = clawt_web_member(
@@ -2523,10 +2556,10 @@ on_new_room_submit(HtmxRequest *request, GHashTable *params,
     }
 
     if (chosen < 2)
-        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_CHAT,
-                                    "Pick at least two agents -- a room "
-                                    "with one is the conversation you "
-                                    "already have with it.");
+        return new_room_page(app, request,
+                             "Pick at least two agents -- a room with one "
+                             "is the conversation you already have with "
+                             "it.");
 
     payload = clawt_web_payload_new();
     clawt_web_payload_set(payload, "room", room_id);
@@ -2538,8 +2571,7 @@ on_new_room_submit(HtmxRequest *request, GHashTable *params,
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_CHAT,
-                                    clawt_web_app_last_error(app));
+        return new_room_page(app, request, clawt_web_app_last_error(app));
 
     return clawt_web_after_action(
         app, request, NULL, CLAWT_PAGE_CHAT,
@@ -2732,10 +2764,12 @@ add_image_choices(ClawtWebApp *app, HtmxElement *form)
     }
 }
 
+/* The page, with @problem over what was typed when a form was refused. */
 static HtmxResponse *
-on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+new_agent_page(ClawtWebApp *app, HtmxRequest *request, const gchar *problem)
 {
-    ClawtWebApp *app = user_data;
+    /* Copied: the page asks the daemon, which frees a last_error. */
+    g_autofree gchar *said = g_strdup(problem);
     /*
      * Walked from the library rather than named here. This was one of
      * five hand-written copies of the type list -- four in the GTK
@@ -2754,9 +2788,6 @@ on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(HtmxForm) form = clawt_web_form("/new");
     g_autofree gchar *html = NULL;
 
-    (void)params;
-    (void)request;
-
     for (computer_i = 0; computer_i < clawt_computer_type_count();
          computer_i++) {
         g_ptr_array_add(computers,
@@ -2772,6 +2803,11 @@ on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
 
     clawt_web_add(pad, clawt_web_section_title("New agent"));
+
+    if (said != NULL) {
+        clawt_web_form_refuse(request);
+        clawt_web_add(pad, clawt_web_notice(said, "bad"));
+    }
     clawt_web_add(pad, clawt_web_text(
         "Creating an agent also builds its computer and starts it. A VM "
         "needs a disk image before it can be created at all.", "lede"));
@@ -2784,10 +2820,22 @@ on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     {
         gint shape;
         const gchar *color;
+        const gchar *face;
+        const gchar *picked = NULL;
 
         clawt_face_pick_random(&shape, &color);
-        clawt_web_add(form, clawt_web_face_picker(
-            NULL, clawt_face_shape_name(shape), color));
+        face = clawt_face_shape_name(shape);
+
+        /* The one already picked, when the form comes back refused. */
+        if (said != NULL)
+            picked = htmx_request_get_form_value(request, "face");
+
+        if (picked != NULL) {
+            face = picked;
+            color = htmx_request_get_form_value(request, "color");
+        }
+
+        clawt_web_add(form, clawt_web_face_picker(NULL, face, color));
     }
 
     clawt_web_add(form, clawt_web_field("Id", "id", NULL, "researcher"));
@@ -2869,6 +2917,14 @@ on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 static HtmxResponse *
+on_new_agent_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    (void)params;
+
+    return new_agent_page(user_data, request, NULL);
+}
+
+static HtmxResponse *
 on_create_agent(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
@@ -2880,12 +2936,8 @@ on_create_agent(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     (void)params;
 
-    if (id == NULL || *id == '\0') {
-        g_autofree gchar *first = clawt_web_first_agent(app);
-
-        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
-                                    "An agent needs an id.");
-    }
+    if (id == NULL || *id == '\0')
+        return new_agent_page(app, request, "An agent needs an id.");
 
     clawt_web_payload_set(payload, "id", id);
     clawt_web_payload_set(payload, "name",
@@ -2927,19 +2979,8 @@ on_create_agent(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "agent.create",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
-    if (reply == NULL) {
-        /*
-         * Copied before anything else asks the daemon anything.
-         * clawt_web_first_agent() makes a call of its own, and every call
-         * replaces the app's last error -- so reporting it afterwards
-         * reports the wrong failure, or worse, a freed pointer.
-         */
-        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
-        g_autofree gchar *first = clawt_web_first_agent(app);
-
-        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
-                                    failure);
-    }
+    if (reply == NULL)
+        return new_agent_page(app, request, clawt_web_app_last_error(app));
 
     root = clawt_web_root(reply);
 
@@ -2953,8 +2994,8 @@ on_create_agent(HtmxRequest *request, GHashTable *params, gpointer user_data)
             "Created, but it did not start: %s",
             clawt_web_member(root, "start_error", ""));
 
-        return clawt_web_error_page(app, request, id, CLAWT_PAGE_CHAT,
-                                    said);
+        return clawt_web_warning_page(app, request, id, CLAWT_PAGE_CHAT,
+                                      said);
     }
 
     {
@@ -2962,6 +3003,84 @@ on_create_agent(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
         return clawt_web_redirect(request, url);
     }
+}
+
+/*
+ * A draft waiting to be made or dropped.  A refused commit comes back
+ * here: the draft is still the daemon's to make, and a page without its
+ * button had thrown the design away.
+ */
+static HtmxResponse *
+design_page(ClawtWebApp *app, HtmxRequest *request, const gchar *draft,
+            const gchar *preview, const gchar *problem)
+{
+    g_autofree gchar *said = g_strdup(problem);
+    g_autoptr(HtmxDiv) view = htmx_div_new();
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxDiv) card = clawt_web_card(
+        "What the designer came up with",
+        "Nothing exists yet. Committing creates the agent through the "
+        "same path as creating one by hand.");
+    HtmxElement *body = clawt_web_card_body(card);
+    g_autofree gchar *html = NULL;
+
+    htmx_element_add_class(HTMX_ELEMENT(view), "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+
+    if (said != NULL) {
+        clawt_web_form_refuse(request);
+        clawt_web_add(pad, clawt_web_notice(said, "bad"));
+    }
+
+    if (preview != NULL) {
+        g_autoptr(HtmxElement) pre = HTMX_ELEMENT(htmx_pre_new());
+
+        htmx_element_add_class(pre, "console");
+        htmx_node_set_text_content(HTMX_NODE(pre), preview);
+        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pre));
+    }
+
+    if (draft != NULL) {
+        g_autoptr(HtmxForm) commit = clawt_web_form("/design/commit");
+        g_autoptr(HtmxDiv) row = htmx_div_new();
+        g_autoptr(HtmxButton) go = clawt_web_button("Create it",
+                                                    "primary");
+
+        clawt_web_add(commit, clawt_web_hidden("draft", draft));
+        clawt_web_add(commit, clawt_web_switch_field(
+            "Start it now", "start", NULL, TRUE));
+
+        htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+        htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
+        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
+
+        htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
+        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
+
+        /*
+         * After the commit form, never in it: a browser drops a form
+         * that starts inside another, and its button then submits the
+         * outer one -- so Discard created the agent (VENTURE #1001).
+         */
+        {
+            g_autoptr(HtmxForm) discard = clawt_web_form("/design/discard");
+            g_autoptr(HtmxButton) drop = clawt_web_button("Discard",
+                                                          "default");
+
+            clawt_web_add(discard, clawt_web_hidden("draft", draft));
+            htmx_element_set_attribute(HTMX_ELEMENT(drop), "type",
+                                       "submit");
+            htmx_node_add_child(HTMX_NODE(discard), HTMX_NODE(drop));
+            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(discard));
+        }
+    }
+
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
+    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
+
+    html = clawt_web_shell_page(app, "Design", HTMX_ELEMENT(view), request);
+
+    return clawt_web_html_response(html);
 }
 
 static HtmxResponse *
@@ -2984,87 +3103,13 @@ on_design(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "design.agent",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
-    if (reply == NULL) {
-        /*
-         * Copied before anything else asks the daemon anything.
-         * clawt_web_first_agent() makes a call of its own, and every call
-         * replaces the app's last error -- so reporting it afterwards
-         * reports the wrong failure, or worse, a freed pointer.
-         */
-        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
-        g_autofree gchar *first = clawt_web_first_agent(app);
-
-        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
-                                    failure);
-    }
+    if (reply == NULL)
+        return new_agent_page(app, request, clawt_web_app_last_error(app));
 
     root = clawt_web_root(reply);
 
-    {
-        g_autoptr(HtmxDiv) view = htmx_div_new();
-        g_autoptr(HtmxDiv) pad = htmx_div_new();
-        g_autoptr(HtmxDiv) card = clawt_web_card(
-            "What the designer came up with",
-            "Nothing exists yet. Committing creates the agent through the "
-            "same path as creating one by hand.");
-        HtmxElement *body = clawt_web_card_body(card);
-        const gchar *draft = clawt_web_member(root, "draft", NULL);
-        const gchar *preview = clawt_web_member(root, "preview", NULL);
-        g_autofree gchar *html = NULL;
-
-        htmx_element_add_class(HTMX_ELEMENT(view), "view");
-        htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
-
-        if (preview != NULL) {
-            g_autoptr(HtmxElement) pre = HTMX_ELEMENT(htmx_pre_new());
-
-            htmx_element_add_class(pre, "console");
-            htmx_node_set_text_content(HTMX_NODE(pre), preview);
-            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(pre));
-        }
-
-        if (draft != NULL) {
-            g_autoptr(HtmxForm) commit = clawt_web_form("/design/commit");
-            g_autoptr(HtmxDiv) row = htmx_div_new();
-            g_autoptr(HtmxButton) go = clawt_web_button("Create it",
-                                                        "primary");
-
-            clawt_web_add(commit, clawt_web_hidden("draft", draft));
-            clawt_web_add(commit, clawt_web_switch_field(
-                "Start it now", "start", NULL, TRUE));
-
-            htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
-            htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(go));
-
-            htmx_node_add_child(HTMX_NODE(commit), HTMX_NODE(row));
-            htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(commit));
-
-            /*
-             * After the commit form, never in it: a browser drops a form
-             * that starts inside another, and its button then submits the
-             * outer one -- so Discard created the agent (VENTURE #1001).
-             */
-            {
-                g_autoptr(HtmxForm) discard = clawt_web_form("/design/discard");
-                g_autoptr(HtmxButton) drop = clawt_web_button("Discard",
-                                                              "default");
-
-                clawt_web_add(discard, clawt_web_hidden("draft", draft));
-                htmx_element_set_attribute(HTMX_ELEMENT(drop), "type",
-                                           "submit");
-                htmx_node_add_child(HTMX_NODE(discard), HTMX_NODE(drop));
-                htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(discard));
-            }
-        }
-
-        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
-        htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
-
-        html = clawt_web_shell_page(app, "Design", HTMX_ELEMENT(view), request);
-
-        return clawt_web_html_response(html);
-    }
+    return design_page(app, request, clawt_web_member(root, "draft", NULL),
+                       clawt_web_member(root, "preview", NULL), NULL);
 }
 
 static HtmxResponse *
@@ -3085,19 +3130,9 @@ on_design_commit(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "design.commit",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
-    if (reply == NULL) {
-        /*
-         * Copied before anything else asks the daemon anything.
-         * clawt_web_first_agent() makes a call of its own, and every call
-         * replaces the app's last error -- so reporting it afterwards
-         * reports the wrong failure, or worse, a freed pointer.
-         */
-        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
-        g_autofree gchar *first = clawt_web_first_agent(app);
-
-        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
-                                    failure);
-    }
+    if (reply == NULL)
+        return design_page(app, request, clawt_web_form_value(request, "draft"),
+                           NULL, clawt_web_app_last_error(app));
 
     /*
      * Copied out of the reply rather than borrowed from it. Everything
@@ -3145,9 +3180,9 @@ on_design_discard(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /* ── Importing one ───────────────────────────────────────────────── */
 
 static HtmxResponse *
-on_import_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+import_page(ClawtWebApp *app, HtmxRequest *request, const gchar *problem)
 {
-    ClawtWebApp *app = user_data;
+    g_autofree gchar *said = g_strdup(problem);
     g_autoptr(JsonNode) reply = clawt_web_app_call(app, "agent.discover",
                                                    NULL);
     JsonArray *found = clawt_web_member_array(clawt_web_root(reply), "found");
@@ -3156,13 +3191,15 @@ on_import_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *html = NULL;
     guint i;
 
-    (void)params;
-    (void)request;
-
     htmx_element_add_class(HTMX_ELEMENT(view), "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
 
     clawt_web_add(pad, clawt_web_section_title("Import an agent"));
+
+    if (said != NULL) {
+        clawt_web_form_refuse(request);
+        clawt_web_add(pad, clawt_web_notice(said, "bad"));
+    }
     clawt_web_add(pad, clawt_web_text(
         "A libreclaw workspace that already exists on this machine can be "
         "adopted rather than rebuilt.", "lede"));
@@ -3251,6 +3288,14 @@ on_import_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 static HtmxResponse *
+on_import_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    (void)params;
+
+    return import_page(user_data, request, NULL);
+}
+
+static HtmxResponse *
 on_import(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
@@ -3271,19 +3316,8 @@ on_import(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "agent.import",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
-    if (reply == NULL) {
-        /*
-         * Copied before anything else asks the daemon anything.
-         * clawt_web_first_agent() makes a call of its own, and every call
-         * replaces the app's last error -- so reporting it afterwards
-         * reports the wrong failure, or worse, a freed pointer.
-         */
-        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
-        g_autofree gchar *first = clawt_web_first_agent(app);
-
-        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
-                                    failure);
-    }
+    if (reply == NULL)
+        return import_page(app, request, clawt_web_app_last_error(app));
 
     {
         g_autofree gchar *url = clawt_web_agent_url(id, CLAWT_PAGE_CHAT);

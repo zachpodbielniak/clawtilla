@@ -25,6 +25,7 @@
 #include "clawt-util.h"
 #include "config/clawt-config-schema.h"
 #include "integration/clawt-notify.h"
+#include "ipc/clawt-ipc-proto.h"
 
 #include <string.h>
 
@@ -1023,6 +1024,43 @@ clawt_integration_field_flag_default(const ClawtIntegrationField *field)
 
     return entry != NULL &&
            clawt_boolean_from_text(entry->default_value, &on) && on;
+}
+
+gboolean
+clawt_integration_field_has_flag(const ClawtIntegrationField *field,
+                                 JsonObject                  *integration,
+                                 const gchar                 *choice)
+{
+    g_autofree gchar *key = NULL;
+    g_auto(GStrv) chosen = NULL;
+    const ClawtSchemaEntry *entry;
+    guint i;
+
+    g_return_val_if_fail(field != NULL, FALSE);
+    g_return_val_if_fail(choice != NULL, FALSE);
+
+    chosen = clawt_ipc_payload_strv(integration, field->key);
+
+    if (chosen == NULL) {
+        key = g_strdup_printf("integrations.%s", field->key);
+        entry = clawt_config_schema_lookup(key);
+
+        if (entry == NULL || entry->default_value == NULL)
+            return FALSE;
+
+        chosen = g_strsplit(entry->default_value, ",", -1);
+    }
+
+    /*
+     * In any case, as the notifier reads them: a box left clear for
+     * `Task-Failed` would switch it off at the next save.
+     */
+    for (i = 0; chosen[i] != NULL; i++) {
+        if (g_ascii_strcasecmp(g_strstrip(chosen[i]), choice) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 const gchar *

@@ -22,12 +22,19 @@ typedef struct {
     GtkWidget   *name_entry;
     GtkWidget   *description_entry;
     GtkWidget   *tags_entry;
+    gchar       *shown[3];      /* what each has, in team_keys[] order */
 } TeamDialog;
+
+static const gchar *const team_keys[] = { "name", "description", "tags" };
 
 static void
 team_dialog_free(gpointer data)
 {
     TeamDialog *editor = data;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(team_keys); i++)
+        g_free(editor->shown[i]);
 
     g_free(editor->team_id);
     g_free(editor);
@@ -76,33 +83,46 @@ static void
 on_team_saved(GtkButton *button, gpointer user_data)
 {
     TeamDialog *editor = user_data;
-    g_autoptr(JsonNode) named = NULL;
-    g_autoptr(JsonNode) described = NULL;
+    GtkWidget *rows[G_N_ELEMENTS(team_keys)] = {
+        editor->name_entry, editor->description_entry, editor->tags_entry
+    };
+    g_autoptr(GPtrArray) saved = g_ptr_array_new();
+    guint i;
 
-    named = clawt_window_request(
-        editor->window, "team.set",
-        clawt_build_payload("team", editor->team_id, "key", "name",
-                            "value", clawt_gtk_answer_of(editor->name_entry), NULL));
+    (void)button;
 
-    described = clawt_window_request(
-        editor->window, "team.set",
-        clawt_build_payload("team", editor->team_id, "key", "description",
-                            "value", clawt_gtk_answer_of(editor->description_entry),
-                            NULL));
+    /*
+     * What was changed, and only that: the rest may have been changed
+     * somewhere else since this opened.  The tags are comma separated; the
+     * daemon splits them and refuses a malformed one.
+     */
+    for (i = 0; i < G_N_ELEMENTS(team_keys); i++) {
+        g_autofree gchar *value = g_strdup(
+            gtk_editable_get_text(GTK_EDITABLE(rows[i])));
+        g_autoptr(JsonNode) reply = NULL;
 
-    if (named == NULL || described == NULL)
-        return;
+        if (g_strcmp0(value, editor->shown[i]) == 0)
+            continue;
 
-    /* comma separated; the daemon splits it and refuses a malformed tag */
-    {
-        g_autoptr(JsonNode) tagged = clawt_window_request(
+        reply = clawt_window_request(
             editor->window, "team.set",
-            clawt_build_payload("team", editor->team_id, "key", "tags",
-                                "value", clawt_gtk_answer_of(editor->tags_entry),
+            clawt_build_payload("team", editor->team_id, "key", team_keys[i],
+                                "value", *value != '\0' ? value : NULL,
                                 NULL));
 
-        if (tagged == NULL)
+        if (reply == NULL) {
+            clawt_gtk_toast_saved_before(editor->window, saved);
             return;
+        }
+
+        g_free(editor->shown[i]);
+        editor->shown[i] = g_steal_pointer(&value);
+        g_ptr_array_add(saved, (gpointer)team_keys[i]);
+    }
+
+    if (saved->len == 0) {
+        clawt_window_toast(editor->window, "Nothing changed.");
+        return;
     }
 
     clawt_window_toast(editor->window, "Saved.");
@@ -192,6 +212,13 @@ on_team_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
         GTK_EDITABLE(editor->tags_entry),
         (const gchar *)g_object_get_data(G_OBJECT(row), "clawt-team-tags"));
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), editor->tags_entry);
+
+    editor->shown[0] = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(editor->name_entry)));
+    editor->shown[1] = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(editor->description_entry)));
+    editor->shown[2] = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(editor->tags_entry)));
 
     /*
      * Said here rather than left implicit. This description is not a

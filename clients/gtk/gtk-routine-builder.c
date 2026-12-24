@@ -70,6 +70,7 @@ typedef struct {
 	GtkWidget		*test_label;
 	GtkTextView		*yaml;
 	GtkStack		*stack;
+	JsonNode		*before;	/* the payload it opened with */
 } CondBuilder;
 
 typedef struct {
@@ -102,6 +103,7 @@ builder_free(gpointer data)
 	clawt_lrg_condition_node_free(builder->when);
 	g_strfreev(builder->agents);
 	g_strfreev(builder->connectors);
+	g_clear_pointer(&builder->before, json_node_unref);
 	g_free(builder->id);
 	g_free(builder);
 }
@@ -1020,6 +1022,7 @@ on_save(GtkButton *button, gpointer user_data)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) payload = NULL;
 	g_autoptr(JsonNode) reply = NULL;
+	JsonNode *changes;
 
 	(void)button;
 
@@ -1041,10 +1044,20 @@ on_save(GtkButton *button, gpointer user_data)
 		return;
 	}
 
+	/* Only what was changed here: the rest may have been, elsewhere. */
+	changes = clawt_ipc_payload_changes(payload, builder->before, "id",
+					    TRUE);
+
+	if (changes == NULL) {
+		clawt_window_toast(builder->window, "Nothing changed.");
+		clawt_gtk_close_dialog(builder->dialog);
+		return;
+	}
+
 	reply = clawt_window_request(builder->window,
 				     builder->creating ? "routine.add"
 						       : "routine.update",
-				     g_steal_pointer(&payload));
+				     changes);
 
 	if (reply == NULL)
 		return;
@@ -1464,5 +1477,10 @@ clawt_gtk_open_conditional_routine(ClawtWindow *self, JsonObject *existing)
 
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), stack);
 	adw_dialog_set_child(window, toolbar);
+
+	/* read back off the controls, so it is what they would say unmoved */
+	if (!builder->creating)
+		builder->before = payload_of(builder, NULL);
+
 	clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }

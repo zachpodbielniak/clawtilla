@@ -1232,14 +1232,26 @@ clawt_web_hidden(const gchar *name, const gchar *value)
     return (HtmxInput *)g_steal_pointer(&input);
 }
 
+/* On a box whose value is never sent back to a page, not even refused. */
+#define FORM_SECRET_ATTRIBUTE "data-secret"
+
 HtmxDiv *
 clawt_web_field(const gchar *label, const gchar *name, const gchar *value,
                 const gchar *placeholder)
 {
     g_autoptr(HtmxDiv) field = htmx_div_new();
-    g_autoptr(HtmxLabel) tag = htmx_label_new_with_text(
-        label != NULL ? label : "");
-    g_autoptr(HtmxInput) input = htmx_input_new_text(name);
+    g_autoptr(HtmxLabel) tag = NULL;
+    g_autoptr(HtmxInput) input = NULL;
+
+    /*
+     * A browser drops the line breaks from a single-line box, so a value
+     * that has some gets one that keeps them.
+     */
+    if (value != NULL && strpbrk(value, "\r\n") != NULL)
+        return clawt_web_textarea_field(label, name, value, 4);
+
+    tag = htmx_label_new_with_text(label != NULL ? label : "");
+    input = htmx_input_new_text(name);
 
     if (value != NULL)
         htmx_input_set_value(input, value);
@@ -1253,6 +1265,21 @@ clawt_web_field(const gchar *label, const gchar *name, const gchar *value,
     htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(input));
 
     return (HtmxDiv *)g_steal_pointer(&field);
+}
+
+HtmxDiv *
+clawt_web_secret_field(const gchar *label, const gchar *name,
+                       const gchar *placeholder)
+{
+    HtmxDiv *field = clawt_web_field(label, name, NULL, placeholder);
+    GList *l;
+
+    for (l = htmx_node_get_children(HTMX_NODE(field)); l != NULL; l = l->next)
+        if (HTMX_IS_INPUT(l->data))
+            htmx_element_set_attribute(HTMX_ELEMENT(l->data),
+                                       FORM_SECRET_ATTRIBUTE, "true");
+
+    return field;
 }
 
 HtmxDiv *
@@ -1270,8 +1297,11 @@ clawt_web_textarea_field(const gchar *label, const gchar *name,
 
     htmx_element_set_attribute(HTMX_ELEMENT(area), "rows", rows_text);
 
-    if (value != NULL)
-        htmx_node_set_text_content(HTMX_NODE(area), value);
+    if (value != NULL) {
+        g_autofree gchar *text = clawt_web_area_text(value);
+
+        htmx_node_set_text_content(HTMX_NODE(area), text);
+    }
 
     htmx_node_add_child(HTMX_NODE(field), HTMX_NODE(area));
 
@@ -1423,6 +1453,740 @@ clawt_web_select_field(const gchar *label, const gchar *name,
     return (HtmxDiv *)g_steal_pointer(&field);
 }
 
+
+/* ── What a form showed, and what came back ──────────────────────── */
+
+/*
+ * A form about something that exists posts every control on it, whoever
+ * touched which.  A handler that writes what arrived then writes back
+ * what the page showed when it was drawn: a value changed elsewhere since
+ * is undone, and one the control could not hold exactly is changed
+ * (VENTURE #1023).  So such a form is tracked: beside each control goes a
+ * digest of what the browser posts for it untouched, and a control whose
+ * post matches is read as absent -- which every handler already takes as
+ * "leave this alone".
+ */
+
+#define FORM_SHOWN_SUFFIX "__shown"
+#define FORM_PRESENT_SUFFIX "__present"
+#define FORM_REFUSED_KEY "clawt-web-form-refused"
+#define FORM_GROUP_ATTRIBUTE "data-form-group"
+
+typedef enum {
+    CONTROL_NONE,   /* no name, or nothing a person fills in */
+    CONTROL_TEXT,
+    CONTROL_AREA,
+    CONTROL_SELECT,
+    CONTROL_CHECK
+} ControlKind;
+
+/* One control of a form, and where it hangs, so it can be replaced. */
+typedef struct {
+    ControlKind  kind;
+    gchar       *name;
+    HtmxNode    *node;      /* borrowed: the tree holds it */
+    GList       *link;      /* its place in its parent's children */
+    GPtrArray   *folds;     /* the <details> around it, borrowed */
+} FormControl;
+
+static void
+form_control_free(FormControl *control)
+{
+    g_free(control->name);
+    g_ptr_array_unref(control->folds);
+    g_free(control);
+}
+
+static gchar *
+node_attribute(HtmxNode *node, const gchar *name)
+{
+    GList *attributes = htmx_element_get_attributes(HTMX_ELEMENT(node));
+    gchar *value = NULL;
+    GList *l;
+
+    for (l = attributes; l != NULL; l = l->next) {
+        if (g_strcmp0(htmx_attribute_get_name(l->data), name) == 0) {
+            const gchar *text = htmx_attribute_get_value(l->data);
+
+            value = g_strdup(text != NULL ? text : "");
+            break;
+        }
+    }
+
+    g_list_free_full(attributes, (GDestroyNotify)htmx_attribute_free);
+
+    return value;
+}
+
+static ControlKind
+control_kind(HtmxNode *node)
+{
+    const gchar *tag = htmx_node_get_tag_name(node);
+    g_autofree gchar *type = NULL;
+    g_autofree gchar *secret = NULL;
+
+    if (g_strcmp0(tag, "textarea") == 0)
+        return CONTROL_AREA;
+
+    if (g_strcmp0(tag, "select") == 0)
+        return CONTROL_SELECT;
+
+    if (g_strcmp0(tag, "input") != 0)
+        return CONTROL_NONE;
+
+    type = node_attribute(node, "type");
+    secret = node_attribute(node, FORM_SECRET_ATTRIBUTE);
+
+    if (g_strcmp0(type, "checkbox") == 0)
+        return CONTROL_CHECK;
+
+    /*
+     * Not a password, nor a box for a secret: neither is ever drawn with
+     * what was typed in it.  The rest are buttons, files and the form's
+     * own hidden bookkeeping.
+     */
+    if (secret == NULL &&
+        (type == NULL || g_strcmp0(type, "text") == 0 ||
+         g_strcmp0(type, "number") == 0 || g_strcmp0(type, "search") == 0))
+        return CONTROL_TEXT;
+
+    return CONTROL_NONE;
+}
+
+static void
+collect_controls(HtmxNode *node, GPtrArray *folds, GPtrArray *out)
+{
+    gboolean fold = g_strcmp0(htmx_node_get_tag_name(node), "details") == 0;
+    GList *l;
+
+    if (fold)
+        g_ptr_array_add(folds, node);
+
+    for (l = htmx_node_get_children(node); l != NULL; l = l->next) {
+        ControlKind kind = control_kind(l->data);
+        g_autofree gchar *name = NULL;
+        FormControl *control;
+        guint i;
+
+        if (kind == CONTROL_NONE) {
+            collect_controls(l->data, folds, out);
+            continue;
+        }
+
+        name = node_attribute(l->data, "name");
+
+        if (name == NULL || *name == '\0')
+            continue;
+
+        control = g_new0(FormControl, 1);
+        control->kind = kind;
+        control->name = (gchar *)g_steal_pointer(&name);
+        control->node = l->data;
+        control->link = l;
+        control->folds = g_ptr_array_new();
+
+        for (i = 0; i < folds->len; i++)
+            g_ptr_array_add(control->folds, g_ptr_array_index(folds, i));
+
+        g_ptr_array_add(out, control);
+    }
+
+    if (fold)
+        g_ptr_array_remove_index(folds, folds->len - 1);
+}
+
+static GPtrArray *
+form_controls(HtmxNode *form)
+{
+    GPtrArray *controls = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)form_control_free);
+    g_autoptr(GPtrArray) folds = g_ptr_array_new();
+
+    collect_controls(form, folds, controls);
+
+    return controls;
+}
+
+/*
+ * A copy of the element at @link without its @drop attribute, put in its
+ * place.  An attribute can be set on a node and not taken off one, and
+ * `checked` and `selected` count by being there, whatever they say.
+ */
+static HtmxNode *
+replace_without(GList *link, const gchar *drop)
+{
+    HtmxNode *old = link->data;
+    HtmxNode *copy = htmx_node_new(htmx_node_get_tag_name(old));
+    const gchar *id = htmx_element_get_id(HTMX_ELEMENT(old));
+    GList *attributes = htmx_element_get_attributes(HTMX_ELEMENT(old));
+    GList *classes = htmx_element_get_classes(HTMX_ELEMENT(old));
+    GList *l;
+
+    for (l = attributes; l != NULL; l = l->next) {
+        const gchar *name = htmx_attribute_get_name(l->data);
+
+        if (g_strcmp0(name, drop) != 0)
+            htmx_element_set_attribute(HTMX_ELEMENT(copy), name,
+                                       htmx_attribute_get_value(l->data));
+    }
+
+    for (l = classes; l != NULL; l = l->next)
+        htmx_element_add_class(HTMX_ELEMENT(copy), l->data);
+
+    if (id != NULL)
+        htmx_element_set_id(HTMX_ELEMENT(copy), id);
+
+    htmx_node_set_text_content(copy, htmx_node_get_text_content(old));
+    htmx_node_set_void_element(copy, htmx_node_is_void_element(old));
+
+    g_list_free_full(attributes, (GDestroyNotify)htmx_attribute_free);
+    g_list_free_full(classes, g_free);
+    link->data = copy;
+    g_object_unref(old);
+
+    return copy;
+}
+
+/* What a single-line box keeps of @text: a browser drops the breaks. */
+static gchar *
+one_line(const gchar *text)
+{
+    GString *out = g_string_new(NULL);
+
+    for (; text != NULL && *text != '\0'; text++) {
+        if (*text != '\n' && *text != '\r')
+            g_string_append_c(out, *text);
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+/* A select posts its last selected option, or the first it can. */
+static gchar *
+select_value(HtmxNode *select)
+{
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *chosen = NULL;
+    GList *l;
+
+    for (l = htmx_node_get_children(select); l != NULL; l = l->next) {
+        g_autofree gchar *value = node_attribute(l->data, "value");
+        g_autofree gchar *selected = node_attribute(l->data, "selected");
+        g_autofree gchar *disabled = node_attribute(l->data, "disabled");
+
+        if (value == NULL)
+            value = g_strdup(htmx_node_get_text_content(l->data));
+
+        if (selected != NULL) {
+            g_free(chosen);
+            chosen = g_strdup(value);
+        }
+
+        if (first == NULL && disabled == NULL)
+            first = g_strdup(value);
+    }
+
+    if (chosen != NULL)
+        return (gchar *)g_steal_pointer(&chosen);
+
+    return first != NULL ? (gchar *)g_steal_pointer(&first) : g_strdup("");
+}
+
+/* What the browser posts for @control when nobody touches it. */
+static gchar *
+control_value(const FormControl *control)
+{
+    switch (control->kind) {
+    case CONTROL_TEXT: {
+        g_autofree gchar *value = node_attribute(control->node, "value");
+        g_autofree gchar *type = node_attribute(control->node, "type");
+        g_autofree gchar *line = one_line(value);
+        gchar *end = NULL;
+
+        /* A number box is emptied of what is not a number. */
+        if (g_strcmp0(type, "number") == 0) {
+            g_ascii_strtod(line, &end);
+
+            if (end == line || *end != '\0')
+                return g_strdup("");
+        }
+
+        return (gchar *)g_steal_pointer(&line);
+    }
+
+    case CONTROL_AREA: {
+        const gchar *text = htmx_node_get_text_content(control->node);
+        g_autofree gchar *value = g_strdup(text != NULL ? text : "");
+
+        clawt_web_unix_lines(value);
+
+        /* The first line break after <textarea> belongs to the tag. */
+        return g_strdup(*value == '\n' ? value + 1 : value);
+    }
+
+    case CONTROL_SELECT:
+        return select_value(control->node);
+
+    case CONTROL_CHECK: {
+        g_autofree gchar *checked = node_attribute(control->node, "checked");
+
+        return g_strdup(checked != NULL ? "true" : "false");
+    }
+
+    case CONTROL_NONE:
+        break;
+    }
+
+    return g_strdup("");
+}
+
+gchar *
+clawt_web_area_text(const gchar *text)
+{
+    return g_strconcat((*text == '\n' || *text == '\r') ? "\n" : "", text,
+                       NULL);
+}
+
+static gchar *
+form_digest(const gchar *value)
+{
+    g_autofree gchar *text = g_strdup(value != NULL ? value : "");
+    g_autofree gchar *whole = NULL;
+
+    clawt_web_unix_lines(text);
+    whole = g_compute_checksum_for_string(G_CHECKSUM_SHA256, text, -1);
+
+    /* Enough to tell two texts apart without doubling the page. */
+    whole[16] = '\0';
+
+    return (gchar *)g_steal_pointer(&whole);
+}
+
+HtmxInput *
+clawt_web_form_shown(const gchar *name, const gchar *value)
+{
+    g_autofree gchar *marker = g_strconcat(name, FORM_SHOWN_SUFFIX, NULL);
+    g_autofree gchar *digest = form_digest(value);
+
+    return clawt_web_hidden(marker, digest);
+}
+
+void
+clawt_web_form_track(HtmxForm *form)
+{
+    g_autoptr(GPtrArray) controls = NULL;
+    guint i;
+
+    g_return_if_fail(HTMX_IS_FORM(form));
+
+    controls = form_controls(HTMX_NODE(form));
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+        g_autofree gchar *value = control_value(control);
+
+        clawt_web_add(form, clawt_web_form_shown(control->name, value));
+    }
+}
+
+static const gchar *
+posted_beside(HtmxRequest *request, const gchar *name, const gchar *suffix)
+{
+    g_autofree gchar *full = g_strconcat(name, suffix, NULL);
+
+    return htmx_request_get_form_value(request, full);
+}
+
+/* What a tick box's post says, as clawt_web_form_flag() reads it. */
+static const gchar *
+box_value(const gchar *posted)
+{
+    return (g_strcmp0(posted, "true") == 0 || g_strcmp0(posted, "on") == 0 ||
+            g_strcmp0(posted, "1") == 0) ? "true" : "false";
+}
+
+gboolean
+clawt_web_form_moved(HtmxRequest *request, const gchar *name)
+{
+    const gchar *shown = posted_beside(request, name, FORM_SHOWN_SUFFIX);
+    const gchar *value = htmx_request_get_form_value(request, name);
+    g_autofree gchar *digest = NULL;
+
+    if (shown == NULL)
+        return TRUE;
+
+    /* A box that is not ticked posts nothing, and that is its answer. */
+    if (posted_beside(request, name, FORM_PRESENT_SUFFIX) != NULL)
+        value = box_value(value);
+    else if (value == NULL)
+        return FALSE;
+
+    digest = form_digest(value);
+
+    return g_strcmp0(digest, shown) != 0;
+}
+
+/* The same place, however either side spelled it. */
+static gboolean
+same_place(const gchar *action, const gchar *path)
+{
+    g_autofree gchar *left = NULL;
+    g_autofree gchar *right = NULL;
+
+    if (action == NULL || path == NULL)
+        return FALSE;
+
+    left = g_uri_unescape_string(action, NULL);
+    right = g_uri_unescape_string(path, NULL);
+
+    return left != NULL && right != NULL && g_strcmp0(left, right) == 0;
+}
+
+/*
+ * Whether the hidden fields under @node say what was posted.  Several
+ * forms share an address -- one per card -- and those are what tells
+ * them apart.
+ */
+static gboolean
+hidden_match(HtmxNode *node, HtmxRequest *request)
+{
+    GList *l;
+
+    for (l = htmx_node_get_children(node); l != NULL; l = l->next) {
+        g_autofree gchar *type = node_attribute(l->data, "type");
+        g_autofree gchar *name = node_attribute(l->data, "name");
+
+        if (g_strcmp0(type, "hidden") == 0 && name != NULL &&
+            !g_str_has_suffix(name, FORM_SHOWN_SUFFIX)) {
+            g_autofree gchar *value = node_attribute(l->data, "value");
+
+            if (g_strcmp0(value != NULL ? value : "",
+                          htmx_request_get_form_value(request, name)) != 0)
+                return FALSE;
+        }
+
+        if (!hidden_match(l->data, request))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * Whether anything on @form was posted.  Two cards of one page can share
+ * an address and each have a box of its own, with nothing hidden to tell
+ * them apart by.
+ */
+static gboolean
+controls_match(HtmxNode *form, HtmxRequest *request)
+{
+    g_autoptr(GPtrArray) controls = form_controls(form);
+    guint i;
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+
+        if (htmx_request_get_form_value(request, control->name) != NULL ||
+            posted_beside(request, control->name, FORM_PRESENT_SUFFIX) != NULL)
+            return TRUE;
+    }
+
+    return controls->len == 0;
+}
+
+/* The form under @node that @request posted, and the folds around it. */
+static HtmxNode *
+find_form(HtmxNode *node, HtmxRequest *request, GPtrArray *folds)
+{
+    const gchar *tag = htmx_node_get_tag_name(node);
+    gboolean fold = g_strcmp0(tag, "details") == 0;
+    GList *l;
+
+    if (g_strcmp0(tag, "form") == 0) {
+        g_autofree gchar *action = node_attribute(node, "action");
+
+        return same_place(action, htmx_request_get_path(request)) &&
+               hidden_match(node, request) &&
+               controls_match(node, request) ? node : NULL;
+    }
+
+    if (fold)
+        g_ptr_array_add(folds, node);
+
+    for (l = htmx_node_get_children(node); l != NULL; l = l->next) {
+        HtmxNode *found = find_form(l->data, request, folds);
+
+        if (found != NULL)
+            return found;
+    }
+
+    if (fold)
+        g_ptr_array_remove_index(folds, folds->len - 1);
+
+    return NULL;
+}
+
+static void
+open_folds(GPtrArray *folds)
+{
+    guint i;
+
+    for (i = 0; i < folds->len; i++)
+        htmx_element_set_attribute(g_ptr_array_index(folds, i), "open",
+                                   "open");
+}
+
+static void
+select_option(HtmxNode *select, const gchar *value)
+{
+    gboolean found = FALSE;
+    GList *l;
+
+    for (l = htmx_node_get_children(select); l != NULL; l = l->next) {
+        g_autofree gchar *selected = node_attribute(l->data, "selected");
+        g_autofree gchar *own = NULL;
+        HtmxNode *option = l->data;
+
+        if (selected != NULL)
+            option = replace_without(l, "selected");
+
+        own = node_attribute(option, "value");
+
+        if (!found && g_strcmp0(own != NULL
+                                ? own : htmx_node_get_text_content(option),
+                                value) == 0) {
+            htmx_element_set_attribute(HTMX_ELEMENT(option), "selected",
+                                       "selected");
+            found = TRUE;
+        }
+    }
+
+    if (!found) {
+        g_autoptr(HtmxOption) option = htmx_option_new_with_value(value,
+                                                                 value);
+
+        htmx_option_set_selected(option, TRUE);
+        htmx_node_add_child(select, HTMX_NODE(option));
+    }
+}
+
+/* Puts @value in @control.  Its node may be another one afterwards. */
+static void
+refill(const FormControl *control, const gchar *value)
+{
+    switch (control->kind) {
+    case CONTROL_TEXT:
+        htmx_element_set_attribute(HTMX_ELEMENT(control->node), "value",
+                                   value);
+        break;
+
+    case CONTROL_AREA: {
+        g_autofree gchar *text = clawt_web_area_text(value);
+
+        htmx_node_set_text_content(control->node, text);
+        break;
+    }
+
+    case CONTROL_SELECT:
+        select_option(control->node, value);
+        break;
+
+    case CONTROL_CHECK:
+        if (g_strcmp0(value, "true") == 0)
+            htmx_element_set_attribute(HTMX_ELEMENT(control->node),
+                                       "checked", "checked");
+        else
+            replace_without(control->link, "checked");
+        break;
+
+    case CONTROL_NONE:
+        break;
+    }
+}
+
+void
+clawt_web_form_refuse(HtmxRequest *request)
+{
+    if (request != NULL)
+        g_object_set_data(G_OBJECT(request), FORM_REFUSED_KEY,
+                          GINT_TO_POINTER(TRUE));
+}
+
+/*
+ * A refused form comes back with what was typed in it.  The page is drawn
+ * from what is saved, so everything a person had filled in was gone with
+ * the refusal that asked them to change one field of it.
+ */
+static void
+restore_refused_form(HtmxElement *body, HtmxRequest *request)
+{
+    g_autoptr(GPtrArray) folds = NULL;
+    g_autoptr(GPtrArray) controls = NULL;
+    HtmxNode *form;
+    guint i;
+
+    if (body == NULL || request == NULL ||
+        g_object_get_data(G_OBJECT(request), FORM_REFUSED_KEY) == NULL)
+        return;
+
+    folds = g_ptr_array_new();
+    form = find_form(HTMX_NODE(body), request, folds);
+
+    if (form == NULL)
+        return;
+
+    open_folds(folds);
+    controls = form_controls(form);
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+        const gchar *value = htmx_request_get_form_value(request,
+                                                         control->name);
+
+        /* One nobody touched is drawn as it is now, not as it was. */
+        if (!clawt_web_form_moved(request, control->name))
+            continue;
+
+        if (control->kind == CONTROL_CHECK) {
+            if (value == NULL && posted_beside(request, control->name,
+                                               FORM_PRESENT_SUFFIX) == NULL)
+                continue;
+
+            value = box_value(value);
+        }
+
+        if (value == NULL)
+            continue;
+
+        refill(control, value);
+        open_folds(control->folds);
+    }
+}
+
+void
+clawt_web_form_group(HtmxNode *node, const gchar *group)
+{
+    g_autoptr(GPtrArray) controls = form_controls(node);
+    guint i;
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+
+        htmx_element_set_attribute(HTMX_ELEMENT(control->node),
+                                   FORM_GROUP_ATTRIBUTE, group);
+    }
+}
+
+/* The settings made of several controls that had one of them moved. */
+static GHashTable *
+moved_groups(GPtrArray *controls, HtmxRequest *request)
+{
+    GHashTable *groups = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    guint i;
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+        gchar *group = node_attribute(control->node, FORM_GROUP_ATTRIBUTE);
+
+        if (group != NULL && clawt_web_form_moved(request, control->name))
+            g_hash_table_add(groups, group);
+        else
+            g_free(group);
+    }
+
+    return groups;
+}
+
+gchar *
+clawt_web_form_stale(HtmxRequest *request, HtmxElement *fresh)
+{
+    g_autoptr(HtmxElement) owned = fresh;
+    g_autoptr(GPtrArray) folds = g_ptr_array_new();
+    g_autoptr(GPtrArray) controls = NULL;
+    g_autoptr(GHashTable) groups = NULL;
+    g_autoptr(GString) names = g_string_new(NULL);
+    HtmxNode *form = find_form(HTMX_NODE(fresh), request, folds);
+    guint i;
+
+    if (form == NULL)
+        return NULL;
+
+    controls = form_controls(form);
+    groups = moved_groups(controls, request);
+
+    for (i = 0; i < controls->len; i++) {
+        const FormControl *control = g_ptr_array_index(controls, i);
+        g_autofree gchar *group = node_attribute(control->node,
+                                                 FORM_GROUP_ATTRIBUTE);
+        const gchar *shown = posted_beside(request, control->name,
+                                           FORM_SHOWN_SUFFIX);
+        const gchar *posted = htmx_request_get_form_value(request,
+                                                          control->name);
+        g_autofree gchar *now = control_value(control);
+        g_autofree gchar *now_digest = form_digest(now);
+        g_autofree gchar *posted_digest = NULL;
+        g_autofree gchar *line = NULL;
+        g_autofree gchar *start = NULL;
+        const gchar *title = strchr(control->name, ':');
+
+        if (shown == NULL ||
+            (!clawt_web_form_moved(request, control->name) &&
+             (group == NULL || !g_hash_table_contains(groups, group))))
+            continue;
+
+        if (control->kind == CONTROL_CHECK)
+            posted = box_value(posted);
+
+        posted_digest = form_digest(posted);
+
+        /* Not changed since, or changed to the very thing typed here. */
+        if (g_strcmp0(now_digest, shown) == 0 ||
+            g_strcmp0(now_digest, posted_digest) == 0)
+            continue;
+
+        line = one_line(now);
+        start = g_utf8_substring(line, 0,
+                                 MIN(g_utf8_strlen(line, -1), 80));
+        g_string_append_printf(names, "%s%s", names->len > 0 ? ", " : "",
+                               title != NULL ? title + 1 : control->name);
+
+        if (*start == '\0')
+            g_string_append(names, " (now empty)");
+        else
+            g_string_append_printf(names, " (now \"%s\"%s)", start,
+                                   strlen(start) < strlen(line) ? "..."
+                                                                : "");
+    }
+
+    if (names->len == 0)
+        return NULL;
+
+    return g_strdup_printf(
+        "Not saved: this was changed somewhere else after you opened the "
+        "page: %s. What you typed is still in the form; save again to "
+        "replace the new value.", names->str);
+}
+
+gchar *
+clawt_web_partly_saved(const gchar *refusal, GPtrArray *saved)
+{
+    g_autoptr(GString) text = g_string_new(refusal);
+    guint i;
+
+    if (saved->len == 0)
+        return g_strdup(text->str);
+
+    g_string_append(text, "\nSaved before that: ");
+
+    for (i = 0; i < saved->len; i++)
+        g_string_append_printf(text, "%s%s", i > 0 ? ", " : "",
+                               (const gchar *)g_ptr_array_index(saved, i));
+
+    g_string_append(text, ". Nothing after it was saved.");
+
+    return g_strdup(text->str);
+}
 
 /* ── The fallback editor ─────────────────────────────────────────── */
 
@@ -1696,6 +2460,14 @@ clawt_web_fallback_card(const gchar *agent_id, const gchar *spelled,
 
     count = g_strdup_printf("%u", list->len);
     clawt_web_add(form, clawt_web_hidden("fb_count", count));
+
+    /* The list this page edits, for a save to notice it is another now. */
+    {
+        g_autofree gchar *was = clawt_model_fallback_list_to_string(list);
+
+        clawt_web_add(form, clawt_web_hidden("fallbacks__shown",
+                                             was != NULL ? was : ""));
+    }
 
     if (list->len > 0) {
         g_autoptr(HtmxDiv) row = htmx_div_new();
@@ -3301,8 +4073,10 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
         }
     }
 
-    if (body != NULL)
+    if (body != NULL) {
+        restore_refused_form(body, request);
         htmx_node_add_child(HTMX_NODE(content), HTMX_NODE(body));
+    }
 
     htmx_node_add_child(HTMX_NODE(frame), HTMX_NODE(content));
 
@@ -3342,8 +4116,10 @@ clawt_web_shell_page(ClawtWebApp *app, const gchar *title, HtmxElement *body,
     open_document(builder, full, look);
 
     if (body != NULL) {
-        g_autofree gchar *html = htmx_element_render(HTMX_ELEMENT(body));
+        g_autofree gchar *html = NULL;
 
+        restore_refused_form(body, request);
+        html = htmx_element_render(HTMX_ELEMENT(body));
         htmx_builder_raw_html(builder, html);
     }
 
@@ -3853,6 +4629,7 @@ clawt_web_budget_form(const gchar *escaped, gint64 own,
                                         "max_result_bytes", value, "-1"));
     clawt_web_add(form, clawt_web_text(line, "small muted"));
     add_save_row(form);
+    clawt_web_form_track(form);
 
     return HTMX_ELEMENT(g_steal_pointer(&form));
 }
@@ -3876,6 +4653,7 @@ clawt_web_apps_form(const gchar *escaped, gboolean on)
         "frame with no access to this page; it is the server's own code, "
         "which is why this is off until you turn it on.", on));
     add_save_row(form);
+    clawt_web_form_track(form);
 
     return HTMX_ELEMENT(g_steal_pointer(&form));
 }
@@ -3895,6 +4673,7 @@ clawt_web_fleet_budget(gint64 value)
         "Result budget for every connector (bytes, 0 for none)",
         "max_result_bytes", text, fallback));
     add_save_row(form);
+    clawt_web_form_track(form);
 
     return HTMX_ELEMENT(g_steal_pointer(&form));
 }

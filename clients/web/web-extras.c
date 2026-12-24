@@ -293,13 +293,13 @@ on_set_team(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *said = NULL;
 
     /*
-     * An absent field is a form that was not filled in; an empty one is
-     * somebody choosing "No team", which is a value rather than a
-     * refusal to answer.
+     * An absent field is a list nobody touched; an empty one is somebody
+     * choosing "No team", which is a value rather than a refusal to
+     * answer.
      */
     if (team == NULL)
         return clawt_web_after_action(app, request, agent_id,
-                                      CLAWT_PAGE_CHAT, NULL);
+                                      CLAWT_PAGE_CHAT, "Nothing changed.");
 
     clawt_web_payload_set(payload, "agent", agent_id);
     clawt_web_payload_set(payload, "key", "team");
@@ -380,32 +380,6 @@ on_attach_remove(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 /* ── The integration editor ──────────────────────────────────────── */
-
-/*
- * Whether a string-list member holds one particular value.
- */
-static gboolean
-list_member_contains(JsonObject *values, const gchar *key,
-                     const gchar *wanted)
-{
-    JsonArray *array = clawt_web_member_array(values, key);
-    guint i;
-
-    if (array == NULL)
-        return FALSE;
-
-    for (i = 0; i < json_array_get_length(array); i++) {
-        JsonNode *element = json_array_get_element(array, i);
-
-        if (element == NULL || !JSON_NODE_HOLDS_VALUE(element))
-            continue;
-
-        if (g_strcmp0(json_node_get_string(element), wanted) == 0)
-            return TRUE;
-    }
-
-    return FALSE;
-}
 
 /*
  * The value a `when_key` currently holds, resolved.
@@ -505,8 +479,8 @@ add_integration_fields(HtmxElement *form, const gchar *type,
              * file, so a form showing the current value would be showing
              * a reference at best and inviting a live token at worst.
              */
-            clawt_web_add(form, clawt_web_field(
-                field->label, field->key, NULL, field->hint));
+            clawt_web_add(form, clawt_web_secret_field(
+                field->label, field->key, field->hint));
             break;
 
         case CLAWT_FIELD_CHOICE:
@@ -527,10 +501,14 @@ add_integration_fields(HtmxElement *form, const gchar *type,
                 g_autofree gchar *member =
                     g_strdup_printf("%s.%s", field->key, field->choices[c]);
 
-                clawt_web_add(form, clawt_web_switch_field(
+                HtmxDiv *one = clawt_web_switch_field(
                     field->choice_labels[c], member, NULL,
-                    list_member_contains(values, field->key,
-                                         field->choices[c])));
+                    clawt_integration_field_has_flag(field, values,
+                                                     field->choices[c]));
+
+                /* one list: a switch moved sends the others with it */
+                clawt_web_form_group(HTMX_NODE(one), field->key);
+                clawt_web_add(form, one);
             }
 
             break;
@@ -583,6 +561,55 @@ add_integration_fields(HtmxElement *form, const gchar *type,
     }
 }
 
+/* The instance called @name in an integration.list reply, or NULL. */
+static JsonObject *
+find_integration(JsonNode *reply, const gchar *name)
+{
+    JsonArray *list = clawt_web_member_array(clawt_web_root(reply),
+                                             "integrations");
+    guint i;
+
+    for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
+        JsonObject *entry = json_array_get_object_element(list, i);
+
+        if (g_strcmp0(clawt_web_member(entry, "name", ""), name) == 0)
+            return entry;
+    }
+
+    return NULL;
+}
+
+/*
+ * The settings form of one instance.  Apart from the page around it, so
+ * that a save can draw it again to see what has changed meanwhile without
+ * asking a homeserver how it signs people in.
+ */
+static HtmxForm *
+integration_form(const gchar *name, JsonObject *found)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
+    g_autofree gchar *action = g_strdup_printf(
+        "/settings/integrations/%s/save", escaped);
+    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxDiv) row = htmx_div_new();
+    g_autoptr(HtmxButton) save = clawt_web_button("Save", "primary");
+
+    clawt_web_add(form, clawt_web_switch_field(
+        "Enabled", "enabled", NULL,
+        clawt_web_member_bool(found, "enabled", TRUE)));
+
+    add_integration_fields(HTMX_ELEMENT(form),
+                           clawt_web_member(found, "type", ""), found);
+
+    htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+    htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
+    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+    clawt_web_form_track(form);
+
+    return (HtmxForm *)g_steal_pointer(&form);
+}
+
 static HtmxElement *
 integration_editor(ClawtWebApp *app, const gchar *name,
                    const gchar *notice)
@@ -590,23 +617,11 @@ integration_editor(ClawtWebApp *app, const gchar *name,
     g_autoptr(HtmxDiv) box = htmx_div_new();
     g_autoptr(JsonNode) reply = clawt_web_app_call(app, "integration.list",
                                                    NULL);
-    JsonArray *list = clawt_web_member_array(clawt_web_root(reply),
-                                             "integrations");
-    JsonObject *found = NULL;
+    JsonObject *found = find_integration(reply, name);
     const gchar *type = "";
     g_autofree gchar *escaped = g_uri_escape_string(name, NULL, FALSE);
-    g_autofree gchar *action = NULL;
     g_autoptr(HtmxDiv) card = NULL;
     HtmxElement *body;
-    g_autoptr(HtmxForm) form = NULL;
-    guint i;
-
-    for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
-        JsonObject *entry = json_array_get_object_element(list, i);
-
-        if (g_strcmp0(clawt_web_member(entry, "name", ""), name) == 0)
-            found = entry;
-    }
 
     if (found == NULL) {
         clawt_web_add(box, clawt_web_empty("No such integration", NULL));
@@ -622,28 +637,9 @@ integration_editor(ClawtWebApp *app, const gchar *name,
         clawt_web_add(box, clawt_web_notice(notice, "bad"));
 
     type = clawt_web_member(found, "type", "");
-    action = g_strdup_printf("/settings/integrations/%s/save", escaped);
     card = clawt_web_card(name, type);
     body = clawt_web_card_body(card);
-    form = clawt_web_form(action);
-
-    clawt_web_add(form, clawt_web_switch_field(
-        "Enabled", "enabled", NULL,
-        clawt_web_member_bool(found, "enabled", TRUE)));
-
-    add_integration_fields(HTMX_ELEMENT(form), type, found);
-
-    {
-        g_autoptr(HtmxDiv) row = htmx_div_new();
-        g_autoptr(HtmxButton) save = clawt_web_button("Save", "primary");
-
-        htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
-        htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
-        htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
-        htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
-    }
-
-    htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
+    clawt_web_add(body, integration_form(name, found));
     htmx_node_add_child(HTMX_NODE(box), HTMX_NODE(card));
 
     if (g_strcmp0(type, "matrix") == 0) {
@@ -810,95 +806,121 @@ on_connector_key(HtmxRequest *request, GHashTable *params, gpointer user_data)
  * way -- agent.file_read and agent.file_write exist for this and nothing
  * else.
  */
+
+/* The form over one file's text, tracked. */
+static HtmxForm *
+file_form(const gchar *agent_id, const gchar *name, const gchar *content)
+{
+    g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL, FALSE);
+    g_autofree gchar *action = g_strdup_printf("/a/%s/file", escaped);
+    g_autofree gchar *back = clawt_web_agent_url(agent_id, CLAWT_PAGE_AGENT);
+    g_autoptr(HtmxForm) form = clawt_web_form(action);
+    g_autoptr(HtmxDiv) row = htmx_div_new();
+    g_autoptr(HtmxButton) save = clawt_web_button("Save", "primary");
+    g_autoptr(HtmxA) cancel = htmx_a_new_with_href(back);
+
+    clawt_web_add(form, clawt_web_hidden("name", name));
+    clawt_web_add(form, clawt_web_textarea_field("Contents", "content",
+                                                 content, 24));
+
+    htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
+    htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
+    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
+
+    htmx_element_add_class(HTMX_ELEMENT(cancel), "btn");
+    htmx_node_set_text_content(HTMX_NODE(cancel), "Back");
+    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(cancel));
+
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
+    clawt_web_form_track(form);
+
+    return (HtmxForm *)g_steal_pointer(&form);
+}
+
+static JsonNode *
+read_file(ClawtWebApp *app, const gchar *agent_id, const gchar *name)
+{
+    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+
+    clawt_web_payload_set(payload, "agent", agent_id);
+    clawt_web_payload_set(payload, "name", name);
+
+    return clawt_web_app_call(app, "agent.file_read",
+                              clawt_web_payload_take(
+                                  g_steal_pointer(&payload)));
+}
+
+/* One file's editor, with @problem over it when a save was refused. */
+static HtmxResponse *
+file_page(ClawtWebApp *app, HtmxRequest *request, const gchar *agent_id,
+          const gchar *name, const gchar *problem)
+{
+    g_autofree gchar *said = g_strdup(problem);
+    g_autoptr(JsonNode) reply = read_file(app, agent_id, name);
+    JsonObject *root = clawt_web_root(reply);
+    g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxDiv) card = NULL;
+    g_autofree gchar *html = NULL;
+
+    if (reply == NULL)
+        return clawt_web_error_page(app, request, agent_id,
+                                    CLAWT_PAGE_AGENT,
+                                    said != NULL
+                                    ? said : clawt_web_app_last_error(app));
+
+    htmx_element_add_class(view, "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+
+    if (said != NULL) {
+        clawt_web_form_refuse(request);
+        clawt_web_add(pad, clawt_web_notice(said, "bad"));
+    }
+
+    clawt_web_add(pad, clawt_web_section_title(name));
+
+    /*
+     * A file clawtilla writes into has a marked region it owns and
+     * nothing else. Saying so here is what stops somebody editing
+     * the managed half and wondering why it comes back.
+     */
+    clawt_web_add(pad, clawt_web_text(
+        "This is the agent's own file. Where clawtilla manages part "
+        "of one, it owns only the region between its BEGIN and END "
+        "markers and rewrites that on every start -- the rest is "
+        "yours.", "lede"));
+
+    card = clawt_web_card(name, clawt_web_member(root, "path", NULL));
+    clawt_web_add(clawt_web_card_body(card),
+                  file_form(agent_id, name,
+                            clawt_web_member(root, "content", "")));
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
+    htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
+
+    html = clawt_web_page(app, agent_id, CLAWT_PAGE_AGENT, view, request);
+
+    return clawt_web_html_response(html);
+}
+
 static HtmxResponse *
 on_file_editor(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
     g_autofree gchar *agent_id = clawt_web_param(params, "id");
     const gchar *name = htmx_request_get_query_param(request, "name");
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
-    JsonObject *root;
-    g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
-    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxElement) view = NULL;
+    g_autoptr(HtmxDiv) pad = NULL;
     g_autofree gchar *html = NULL;
 
+    if (name != NULL && *name != '\0')
+        return file_page(app, request, agent_id, name, NULL);
+
+    view = HTMX_ELEMENT(htmx_main_new());
+    pad = htmx_div_new();
     htmx_element_add_class(view, "view");
     htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
-
-    if (name == NULL || *name == '\0') {
-        clawt_web_add(pad, clawt_web_section_title("Workspace files"));
-        clawt_web_add_files_card(app, HTMX_ELEMENT(pad), agent_id);
-        htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
-
-        html = clawt_web_page(app, agent_id, CLAWT_PAGE_AGENT, view,
-                              request);
-
-        return clawt_web_html_response(html);
-    }
-
-    clawt_web_payload_set(payload, "agent", agent_id);
-    clawt_web_payload_set(payload, "name", name);
-
-    reply = clawt_web_app_call(app, "agent.file_read",
-                               clawt_web_payload_take(g_steal_pointer(&payload)));
-
-    if (reply == NULL)
-        return clawt_web_error_page(app, request, agent_id,
-                                    CLAWT_PAGE_AGENT,
-                                    clawt_web_app_last_error(app));
-
-    root = clawt_web_root(reply);
-
-    {
-        g_autofree gchar *escaped = g_uri_escape_string(agent_id, NULL,
-                                                        FALSE);
-        g_autofree gchar *action = g_strdup_printf("/a/%s/file", escaped);
-        g_autoptr(HtmxDiv) card = clawt_web_card(
-            name, clawt_web_member(root, "path", NULL));
-        HtmxElement *body = clawt_web_card_body(card);
-        g_autoptr(HtmxForm) form = clawt_web_form(action);
-
-        clawt_web_add(pad, clawt_web_section_title(name));
-
-        /*
-         * A file clawtilla writes into has a marked region it owns and
-         * nothing else. Saying so here is what stops somebody editing
-         * the managed half and wondering why it comes back.
-         */
-        clawt_web_add(pad, clawt_web_text(
-            "This is the agent's own file. Where clawtilla manages part "
-            "of one, it owns only the region between its BEGIN and END "
-            "markers and rewrites that on every start -- the rest is "
-            "yours.", "lede"));
-
-        clawt_web_add(form, clawt_web_hidden("name", name));
-        clawt_web_add(form, clawt_web_textarea_field(
-            "Contents", "content", clawt_web_member(root, "content", ""),
-            24));
-
-        {
-            g_autoptr(HtmxDiv) row = htmx_div_new();
-            g_autoptr(HtmxButton) save = clawt_web_button("Save", "primary");
-            g_autofree gchar *back = clawt_web_agent_url(
-                agent_id, CLAWT_PAGE_AGENT);
-            g_autoptr(HtmxA) cancel = htmx_a_new_with_href(back);
-
-            htmx_element_add_class(HTMX_ELEMENT(row), "btn-row");
-            htmx_element_set_attribute(HTMX_ELEMENT(save), "type", "submit");
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(save));
-
-            htmx_element_add_class(HTMX_ELEMENT(cancel), "btn");
-            htmx_node_set_text_content(HTMX_NODE(cancel), "Back");
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(cancel));
-
-            htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(row));
-        }
-
-        htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(form));
-        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(card));
-    }
-
+    clawt_web_add(pad, clawt_web_section_title("Workspace files"));
+    clawt_web_add_files_card(app, HTMX_ELEMENT(pad), agent_id);
     htmx_node_add_child(HTMX_NODE(view), HTMX_NODE(pad));
 
     html = clawt_web_page(app, agent_id, CLAWT_PAGE_AGENT, view, request);
@@ -914,26 +936,44 @@ on_file_save(HtmxRequest *request, GHashTable *params, gpointer user_data)
     const gchar *name = clawt_web_form_value(request, "name");
     const gchar *content = clawt_web_form_value(request, "content");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
+    g_autoptr(JsonNode) now = NULL;
     g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *said = NULL;
 
+    /*
+     * Nothing typed is nothing to write -- never an empty file, which is
+     * what a post without its text would otherwise make of it.
+     */
+    if (name == NULL || content == NULL)
+        return clawt_web_after_action(app, request, agent_id,
+                                      CLAWT_PAGE_AGENT, "Nothing changed.");
+
+    now = read_file(app, agent_id, name);
+
+    if (now != NULL) {
+        g_autofree gchar *stale = clawt_web_form_stale(
+            request, HTMX_ELEMENT(file_form(
+                agent_id, name,
+                clawt_web_member(clawt_web_root(now), "content", ""))));
+
+        if (stale != NULL)
+            return file_page(app, request, agent_id, name, stale);
+    }
+
     clawt_web_payload_set(payload, "agent", agent_id);
     clawt_web_payload_set(payload, "name", name);
-    clawt_web_payload_set(payload, "content",
-                          content != NULL ? content : "");
+    clawt_web_payload_set(payload, "content", content);
 
     reply = clawt_web_app_call(app, "agent.file_write",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return clawt_web_error_page(app, request, agent_id,
-                                    CLAWT_PAGE_AGENT,
-                                    clawt_web_app_last_error(app));
+        return file_page(app, request, agent_id, name,
+                         clawt_web_app_last_error(app));
 
     said = g_strdup_printf(
         "Saved %s. An agent reads its identity files when its session "
-        "starts, so restart it for this to reach the running one.",
-        name != NULL ? name : "the file");
+        "starts, so restart it for this to reach the running one.", name);
 
     return clawt_web_after_action(app, request, agent_id,
                                   CLAWT_PAGE_AGENT, said);
@@ -1125,40 +1165,50 @@ on_memories(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 static HtmxResponse *
-on_integration_editor(HtmxRequest *request, GHashTable *params,
-                      gpointer user_data)
+integration_page(ClawtWebApp *app, HtmxRequest *request, const gchar *name,
+                 const gchar *problem)
 {
-    ClawtWebApp *app = user_data;
-    g_autofree gchar *name = clawt_web_param(params, "integration");
-    g_autoptr(HtmxElement) content = integration_editor(
-        app, name, htmx_request_get_query_param(request, "problem"));
+    /* copied: drawing the editor asks the daemon, which frees last_error */
+    g_autofree gchar *said = g_strdup(problem);
+    g_autoptr(HtmxElement) content = integration_editor(app, name, said);
     g_autofree gchar *html = NULL;
     g_autoptr(HtmxDiv) wrap = htmx_div_new();
+    g_autoptr(HtmxDiv) pad = htmx_div_new();
+    g_autoptr(HtmxA) back = htmx_a_new_with_href("/settings/integrations");
 
     htmx_element_add_class(HTMX_ELEMENT(wrap), "view");
+    htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
+    clawt_web_add(pad, clawt_web_section_title(name));
 
-    {
-        g_autoptr(HtmxDiv) pad = htmx_div_new();
-
-        htmx_element_add_class(HTMX_ELEMENT(pad), "view-pad");
-        clawt_web_add(pad, clawt_web_section_title(name));
-
-        {
-            g_autoptr(HtmxA) back = htmx_a_new_with_href(
-                "/settings/integrations");
-
-            htmx_element_add_class(HTMX_ELEMENT(back), "btn");
-            htmx_node_set_text_content(HTMX_NODE(back), "← Integrations");
-            htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
-        }
-
-        htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(content));
-        htmx_node_add_child(HTMX_NODE(wrap), HTMX_NODE(pad));
-    }
+    htmx_element_add_class(HTMX_ELEMENT(back), "btn");
+    htmx_node_set_text_content(HTMX_NODE(back), "← Integrations");
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(back));
+    htmx_node_add_child(HTMX_NODE(pad), HTMX_NODE(content));
+    htmx_node_add_child(HTMX_NODE(wrap), HTMX_NODE(pad));
 
     html = clawt_web_shell_page(app, name, HTMX_ELEMENT(wrap), request);
 
     return clawt_web_html_response(html);
+}
+
+static HtmxResponse *
+on_integration_editor(HtmxRequest *request, GHashTable *params,
+                      gpointer user_data)
+{
+    g_autofree gchar *name = clawt_web_param(params, "integration");
+
+    return integration_page(user_data, request, name,
+                            htmx_request_get_query_param(request, "problem"));
+}
+
+/* A save that wrote nothing: the editor again, as it was filled in. */
+static HtmxResponse *
+refuse_integration(ClawtWebApp *app, HtmxRequest *request, const gchar *name,
+                   const gchar *problem)
+{
+    clawt_web_form_refuse(request);
+
+    return integration_page(app, request, name, problem);
 }
 
 /*
@@ -1181,7 +1231,8 @@ form_when_value(HtmxRequest *request, const gchar *type,
     if (when_key == NULL)
         return NULL;
 
-    submitted = clawt_web_form_value(request, when_key);
+    /* As posted, moved or not: this asks what the page was showing. */
+    submitted = htmx_request_get_form_value(request, when_key);
 
     if (submitted != NULL && *submitted != '\0')
         return submitted;
@@ -1226,22 +1277,27 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) list = clawt_web_app_call(app, "integration.list",
                                                   NULL);
-    JsonArray *entries = clawt_web_member_array(clawt_web_root(list),
-                                                "integrations");
+    JsonObject *found = find_integration(list, name);
+    g_autoptr(JsonNode) changes = NULL;
     g_autoptr(JsonNode) reply = NULL;
     const gchar *type = "";
     gsize i;
 
-    for (i = 0; entries != NULL && i < json_array_get_length(entries); i++) {
-        JsonObject *entry = json_array_get_object_element(entries, i);
+    if (found != NULL) {
+        g_autofree gchar *stale = clawt_web_form_stale(
+            request, HTMX_ELEMENT(integration_form(name, found)));
 
-        if (g_strcmp0(clawt_web_member(entry, "name", ""), name) == 0)
-            type = clawt_web_member(entry, "type", "");
+        if (stale != NULL)
+            return refuse_integration(app, request, name, stale);
+
+        type = clawt_web_member(found, "type", "");
     }
 
     clawt_web_payload_set(payload, "name", name);
-    clawt_web_payload_set_bool(payload, "enabled",
-                               clawt_web_form_flag(request, "enabled"));
+
+    if (clawt_web_form_had(request, "enabled"))
+        clawt_web_payload_set_bool(payload, "enabled",
+                                   clawt_web_form_flag(request, "enabled"));
 
     /*
      * The same table the form was drawn from.
@@ -1276,14 +1332,16 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                 continue;
 
             if (field->kind == CLAWT_FIELD_BOOLEAN) {
-                clawt_web_payload_set_bool(
-                    payload, field->key,
-                    clawt_web_form_flag(request, field->key));
+                if (clawt_web_form_had(request, field->key))
+                    clawt_web_payload_set_bool(
+                        payload, field->key,
+                        clawt_web_form_flag(request, field->key));
                 continue;
             }
 
             if (field->kind == CLAWT_FIELD_FLAGS) {
                 g_autoptr(GPtrArray) chosen = g_ptr_array_new();
+                gboolean moved = FALSE;
                 gsize c;
 
                 for (c = 0; field->choices != NULL &&
@@ -1294,12 +1352,17 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                     if (clawt_web_form_flag(request, member))
                         g_ptr_array_add(chosen,
                                         (gpointer)field->choices[c]);
+
+                    moved = moved || clawt_web_form_had(request, member);
                 }
 
                 g_ptr_array_add(chosen, NULL);
-                clawt_web_payload_set_list(
-                    payload, field->key,
-                    (const gchar *const *)chosen->pdata);
+
+                /* One list, so one switch moved sends all of them. */
+                if (moved)
+                    clawt_web_payload_set_list(
+                        payload, field->key,
+                        (const gchar *const *)chosen->pdata);
                 continue;
             }
 
@@ -1318,7 +1381,8 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                  */
                 if (!clawt_integration_field_add_secret(field, secrets, value,
                                                         &error))
-                    return back_to_integration(request, name, error->message);
+                    return refuse_integration(app, request, name,
+                                              error->message);
 
                 continue;
             }
@@ -1338,7 +1402,8 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                 /* empty is the default, never 0: the library's rule */
                 if (!clawt_web_payload_set_int_field(payload, field, value,
                                                      &error))
-                    return back_to_integration(request, name, error->message);
+                    return refuse_integration(app, request, name,
+                                              error->message);
 
                 continue;
             }
@@ -1349,12 +1414,21 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
         clawt_web_payload_set_secrets(payload, secrets);
     }
 
+    changes = clawt_web_payload_take(g_steal_pointer(&payload));
+
+    /* Its name and nothing else: the form was sent as it was drawn. */
+    if (json_object_get_size(json_node_get_object(changes)) == 1)
+        return back_to_integration(request, name, NULL);
+
     reply = clawt_web_app_call(app, "integration.update",
-                               clawt_web_payload_take(g_steal_pointer(&payload)));
+                               g_steal_pointer(&changes));
+
+    if (reply == NULL)
+        return refuse_integration(app, request, name,
+                                  clawt_web_app_last_error(app));
 
     return back_to_integration(request, name,
-                               reply == NULL ? clawt_web_app_last_error(app)
-                                             : clawt_web_app_last_refusal(app));
+                               clawt_web_app_last_refusal(app));
 }
 
 static HtmxResponse *
@@ -1439,8 +1513,8 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
     if (reply == NULL)
-        return back_to_integration(request, name,
-                                   clawt_web_app_last_error(app));
+        return refuse_integration(app, request, name,
+                                  clawt_web_app_last_error(app));
 
     if (browser) {
         g_autofree gchar *authorize = NULL;

@@ -294,7 +294,7 @@ on_purge(HtmxRequest *request, GHashTable *params, gpointer user_data)
 static ItemAction *
 item_action_new(ClawtWebApp *app, const gchar *kind, const gchar *done)
 {
-    ItemAction *action = g_new0(ItemAction, 1);
+    ItemAction *action = clawt_web_app_keep(app, g_new0(ItemAction, 1));
 
     action->app = app;
     action->kind = kind;

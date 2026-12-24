@@ -145,6 +145,85 @@ test_numbers_keep_their_digits(void)
 	g_assert_true(seen);
 }
 
+/*
+ * A box put back as it was drawn changes nothing under it, whatever the
+ * value: a boolean stays one, and an empty argument is still given.
+ */
+static void
+test_an_untouched_box_keeps_its_value(void)
+{
+	static const gchar *const leaves[] = {
+		"{\"kind\":\"url\",\"url\":\"http://127.0.0.1/\",\"json\":"
+		"{\"path\":\"ok\",\"op\":\"eq\",\"value\":true}}",
+		"{\"kind\":\"file\",\"path\":\"a\",\"json_path\":"
+		"{\"path\":\"s\",\"op\":\"eq\",\"value\":\"x \"}}",
+		"{\"kind\":\"file\",\"path\":\"a\",\"contains\":\"one\\ntwo \"}",
+		"{\"kind\":\"script_file\",\"path\":\"bin/x\","
+		"\"args\":[\"-m\",\"\",\" a \",\"b\\nc\"]}"
+	};
+	guint l;
+
+	for (l = 0; l < G_N_ELEMENTS(leaves); l++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) before = json_from_string(leaves[l], &error);
+		g_autoptr(JsonNode) after = NULL;
+		g_autoptr(ClawtLrgCondNode) row = NULL;
+		const ClawtLrgCondField *fields;
+		g_autofree gchar *text = NULL;
+		guint n = 0;
+		guint i;
+
+		g_assert_no_error(error);
+		row = clawt_lrg_condition_from_json(before);
+		fields = clawt_lrg_condition_fields(row, &n);
+
+		for (i = 0; i < n; i++) {
+			g_autofree gchar *shown =
+				clawt_lrg_condition_field_text(row, &fields[i]);
+
+			if (g_strcmp0(fields[i].name, "json") == 0)
+				g_assert_cmpstr(shown, ==, "ok eq true");
+
+			g_assert_true(clawt_lrg_condition_field_set(
+				row, &fields[i], shown, &error));
+			g_assert_no_error(error);
+		}
+
+		after = clawt_lrg_condition_to_json(row);
+		text = json_to_string(after, FALSE);
+		g_test_message("%s", text);
+		g_assert_true(json_node_equal(before, after));
+	}
+}
+
+/* Edited, one line is one argument, and an empty line an empty one. */
+static void
+test_an_empty_argument_is_kept(void)
+{
+	g_autoptr(ClawtLrgCondNode) row = clawt_lrg_condition_new("script_file");
+	const ClawtLrgCondField *fields;
+	guint n = 0;
+	guint i;
+
+	fields = clawt_lrg_condition_fields(row, &n);
+
+	for (i = 0; i < n; i++) {
+		JsonArray *args;
+
+		if (g_strcmp0(fields[i].name, "args") != 0)
+			continue;
+
+		g_assert_true(clawt_lrg_condition_field_set(
+			row, &fields[i], "-m\n\nlast\n", NULL));
+		args = json_object_get_array_member(row->fields, "args");
+		g_assert_cmpuint(json_array_get_length(args), ==, 3);
+		g_assert_cmpstr(json_array_get_string_element(args, 1), ==, "");
+		return;
+	}
+
+	g_assert_not_reached();
+}
+
 static ClawtLrgCondForm
 sample_form(ClawtLrgCondNode *when)
 {
@@ -668,6 +747,10 @@ int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/lrg-condition/untouched-box",
+			test_an_untouched_box_keeps_its_value);
+	g_test_add_func("/lrg-condition/empty-argument",
+			test_an_empty_argument_is_kept);
 	g_test_add_func("/condition/nested", test_nested_matches_engine);
 	g_test_add_func("/condition/yaml", test_yaml_round_trip);
 	g_test_add_func("/condition/true-string",

@@ -300,6 +300,7 @@ struct _RbNode {
 	gchar      *kind;		/* a leaf's kind */
 	gchar      *for_text;	/* a leaf's `for`, as typed */
 	gchar      *extra;		/* members this form has no field for, as JSON */
+	JsonNode   *orig;		/* the leaf as it was read, or NULL */
 	gchar      *error;		/* a validation error that names this row */
 	GHashTable *fields;		/* a leaf's fields: name -> text */
 	GPtrArray  *children;	/* a group's nodes */
@@ -314,6 +315,7 @@ rb_node_free(RbNode *node)
 	g_free(node->kind);
 	g_free(node->for_text);
 	g_free(node->extra);
+	g_clear_pointer(&node->orig, json_node_unref);
 	g_free(node->error);
 	g_clear_pointer(&node->fields, g_hash_table_unref);
 	g_clear_pointer(&node->children, g_ptr_array_unref);
@@ -406,6 +408,7 @@ rb_node_from_lookup(RbLookup lookup, gpointer data, const gchar *prefix,
 		const gchar *kind = rb_get(lookup, data, prefix, "k");
 		const gchar *for_text = rb_get(lookup, data, prefix, "for");
 		const gchar *extra = rb_get(lookup, data, prefix, "x");
+		const gchar *orig = rb_get(lookup, data, prefix, "orig");
 		const RbKind *spec;
 		guint i;
 
@@ -418,6 +421,9 @@ rb_node_from_lookup(RbLookup lookup, gpointer data, const gchar *prefix,
 
 		if (extra != NULL && *extra != '\0')
 			node->extra = g_strdup(extra);
+
+		if (orig != NULL && *orig != '\0')
+			node->orig = json_from_string(orig, NULL);
 
 		spec = rb_kind_find(node->kind);
 
@@ -585,6 +591,7 @@ rb_node_from_json(JsonNode *json, guint depth)
 		node->kind = g_strdup(json_object_has_member(object, "kind")
 		                      ? json_object_get_string_member(object, "kind")
 		                      : RB_DEFAULT_KIND);
+		node->orig = json_node_copy(json);
 		node->for_text = rb_text_of_node(
 			json_object_get_member(object, "for"), RB_INT);
 		spec = rb_kind_find(node->kind);
@@ -774,11 +781,17 @@ rb_field_to_json(const RbField *field, const gchar *text, const gchar *path,
 		JsonArray *array = json_array_new();
 		guint i;
 
+		/*
+		 * One line, one argument, an empty line an empty one: `-m ""`
+		 * is two arguments, and dropping the second makes the word after
+		 * it the message.  The line break that ends the last line is not
+		 * one more argument.
+		 */
 		for (i = 0; lines[i] != NULL; i++) {
-			g_strchomp(lines[i]);
+			if (lines[i + 1] == NULL && lines[i][0] == '\0')
+				break;
 
-			if (lines[i][0] != '\0')
-				json_array_add_string_element(array, lines[i]);
+			json_array_add_string_element(array, lines[i]);
 		}
 
 		*out_node = json_node_new(JSON_NODE_ARRAY);
@@ -853,6 +866,47 @@ rb_field_to_json(const RbField *field, const gchar *text, const gchar *path,
 	}
 }
 
+/*
+ * The member of @node's leaf called @name as it was read, when @text is
+ * what the form showed for it: a copy, or NULL when the box was changed.
+ *
+ * A form is text, and not everything a leaf may hold survives being text.
+ * A test written as a mapping compares with a boolean, and as "path op
+ * value" with a word; an empty argument and a line break are part of a
+ * value and nothing in a box.  So a field nobody touched is not read back
+ * out of its box at all.
+ */
+static JsonNode *
+rb_kept(const RbNode *node, const gchar *name, RbFieldType type,
+        const gchar *text)
+{
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *posted = g_strdup(text != NULL ? text : "");
+	JsonObject *object;
+	JsonNode *member;
+
+	if (node->orig == NULL || !JSON_NODE_HOLDS_OBJECT(node->orig))
+		return NULL;
+
+	object = json_node_get_object(node->orig);
+
+	/* Another kind's field of the same name is another field. */
+	if (g_strcmp0(clawt_web_member(object, "kind", RB_DEFAULT_KIND),
+	              node->kind) != 0)
+		return NULL;
+
+	member = json_object_get_member(object, name);
+
+	if (member == NULL)
+		return NULL;
+
+	shown = rb_text_of_node(member, type);
+	clawt_web_unix_lines(shown);
+	clawt_web_unix_lines(posted);
+
+	return g_strcmp0(shown, posted) == 0 ? json_node_copy(member) : NULL;
+}
+
 /* The path the engine gives what is inside @node's `not` wrappers. */
 static gchar *
 rb_inner_path(const RbNode *node, const gchar *path)
@@ -876,10 +930,15 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 
 	if (node->type == RB_LEAF) {
 		const RbKind *spec = rb_kind_find(node->kind);
+		JsonNode *value;
 
 		json_object_set_string_member(object, "kind", node->kind);
 
-		if (!rb_blank(node->for_text)) {
+		value = rb_kept(node, "for", RB_INT, node->for_text);
+
+		if (value != NULL) {
+			json_object_set_member(object, "for", value);
+		} else if (!rb_blank(node->for_text)) {
 			JsonNode *count = NULL;
 			RbField field = { "for", "for", RB_INT, NULL, NULL };
 
@@ -896,12 +955,15 @@ rb_node_to_json(const RbNode *node, const gchar *path, GError **error)
 		for (i = 0; spec != NULL && spec->fields[i].name != NULL; i++) {
 			const gchar *text = g_hash_table_lookup(node->fields,
 			                                        spec->fields[i].name);
-			JsonNode *value = NULL;
 
 			if (text == NULL)
 				continue;
 
-			if (!rb_field_to_json(&spec->fields[i], text, inner, &value,
+			value = rb_kept(node, spec->fields[i].name,
+			                spec->fields[i].type, text);
+
+			if (value == NULL &&
+			    !rb_field_to_json(&spec->fields[i], text, inner, &value,
 			                      error)) {
 				json_object_unref(object);
 				return NULL;
@@ -1111,6 +1173,11 @@ static const gchar *const RB_META[] = {
 
 typedef struct {
 	GHashTable *meta;		/* RB_META name -> text */
+	/*
+	 * What the routine being edited held when its page was opened, by the
+	 * same names, and its tree under "when" as JSON.  NULL for a new one.
+	 */
+	GHashTable *was;
 	RbNode     *root;		/* the tree; NULL when the YAML did not parse */
 	gboolean    yaml_mode;
 	gchar      *yaml;		/* the textarea, in YAML mode */
@@ -1140,6 +1207,7 @@ rb_state_free(RbState *state)
 		return;
 
 	g_clear_pointer(&state->meta, g_hash_table_unref);
+	g_clear_pointer(&state->was, g_hash_table_unref);
 	rb_node_free(state->root);
 	g_free(state->yaml);
 	g_free(state->editing);
@@ -1158,6 +1226,31 @@ rb_meta(const RbState *state, const gchar *name)
 	const gchar *value = g_hash_table_lookup(state->meta, name);
 
 	return value != NULL ? value : "";
+}
+
+/*
+ * Whether RB_META's @name was changed on the page.  One that was not is
+ * left out of what is saved: it may have been changed elsewhere since the
+ * page was opened, and what is on the page would put it back.
+ */
+static gboolean
+rb_meta_moved(const RbState *state, const gchar *name)
+{
+	const gchar *was;
+
+	if (state->was == NULL)
+		return TRUE;
+
+	was = g_hash_table_lookup(state->was, name);
+
+	if (was == NULL)
+		was = "";
+
+	if (g_strcmp0(name, "once") == 0)
+		return (g_strcmp0(was, "true") == 0) !=
+		       (g_strcmp0(rb_meta(state, name), "true") == 0);
+
+	return g_strcmp0(was, rb_meta(state, name)) != 0;
 }
 
 /*
@@ -1249,6 +1342,24 @@ rb_state_from_lookup(RbLookup lookup, gpointer data)
 	if (editing != NULL && *editing != '\0')
 		state->editing = g_strdup(editing);
 
+	if (state->editing != NULL && lookup(data, "was.when") != NULL) {
+		state->was = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                                   g_free, g_free);
+		g_hash_table_insert(state->was, g_strdup("when"),
+		                    g_strdup(lookup(data, "was.when")));
+
+		for (i = 0; RB_META[i] != NULL; i++) {
+			g_autofree gchar *name = g_strconcat("was.", RB_META[i],
+			                                     NULL);
+			const gchar *value = lookup(data, name);
+
+			if (value != NULL)
+				g_hash_table_insert(state->was,
+				                    g_strdup(RB_META[i]),
+				                    g_strdup(value));
+		}
+	}
+
 	if (g_strcmp0(mode, "yaml") == 0) {
 		const gchar *yaml = lookup(data, "yaml");
 
@@ -1275,12 +1386,31 @@ rb_state_from_routine(JsonObject *routine)
 	JsonNode *when = json_object_get_member(routine, "when");
 	guint i;
 
+	state->was = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                   g_free);
+	g_hash_table_insert(state->was, g_strdup("when"),
+	                    when != NULL ? json_to_string(when, FALSE)
+	                                 : g_strdup(""));
+
 	for (i = 0; RB_META[i] != NULL; i++) {
 		JsonNode *member = json_object_get_member(routine, RB_META[i]);
+		gchar *text = NULL;
 
 		if (member != NULL && !JSON_NODE_HOLDS_NULL(member))
-			g_hash_table_insert(state->meta, g_strdup(RB_META[i]),
-			                    rb_text_of_node(member, RB_STR));
+			text = rb_text_of_node(member, RB_STR);
+		else if (g_strcmp0(RB_META[i], "fire") == 0)
+			text = g_strdup("on_change");
+		else if (g_strcmp0(RB_META[i], "weekday") == 0)
+			text = g_strdup(clawt_weekday_nth(0));
+
+		/* The last two: what a list with nothing chosen in it posts. */
+		if (text == NULL)
+			continue;
+
+		clawt_web_unix_lines(text);
+		g_hash_table_insert(state->was, g_strdup(RB_META[i]),
+		                    g_strdup(text));
+		g_hash_table_insert(state->meta, g_strdup(RB_META[i]), text);
 	}
 
 	if (json_object_has_member(routine, "id"))
@@ -1312,6 +1442,118 @@ rb_state_blank(const gchar *agent)
 	state->root = rb_node_new(RB_LEAF);
 
 	return state;
+}
+
+/* Whether the tree on the page, as @when, is another than was opened. */
+static gboolean
+rb_when_moved(const RbState *state, JsonNode *when)
+{
+	const gchar *text = state->was != NULL
+	                    ? g_hash_table_lookup(state->was, "when") : NULL;
+	g_autoptr(JsonNode) was = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(JsonNode) normal = NULL;
+
+	if (rb_blank(text))
+		return TRUE;
+
+	was = json_from_string(text, NULL);
+
+	if (was == NULL)
+		return TRUE;
+
+	if (json_node_equal(was, when))
+		return FALSE;
+
+	tree = clawt_condition_parse_json(was, "when", NULL);
+
+	if (tree != NULL)
+		normal = clawt_condition_to_json(tree);
+
+	return normal == NULL || !json_node_equal(normal, when);
+}
+
+/*
+ * What this page would replace that was changed since it was opened, for
+ * saving @state over @routine as it is now: the refusal, or NULL.  @state
+ * then holds what is there now wherever nothing was typed, so that saving
+ * again is a choice made with both in view.
+ */
+static gchar *
+rb_stale(RbState *state, JsonObject *routine)
+{
+	g_autoptr(RbState) now = NULL;
+	g_autoptr(GString) names = g_string_new(NULL);
+	g_autoptr(JsonNode) when = NULL;
+	gboolean moved;
+	guint i;
+
+	if (state->was == NULL || routine == NULL)
+		return NULL;
+
+	now = rb_state_from_routine(routine);
+
+	for (i = 0; RB_META[i] != NULL; i++) {
+		const gchar *key = RB_META[i];
+		const gchar *held = rb_meta(now, key);
+		const gchar *was = g_hash_table_lookup(state->was, key);
+		g_autofree gchar *short_text = NULL;
+
+		if (g_strcmp0(key, "id") == 0 || !rb_meta_moved(state, key) ||
+		    g_strcmp0(held, was != NULL ? was : "") == 0 ||
+		    g_strcmp0(held, rb_meta(state, key)) == 0)
+			continue;
+
+		short_text = clawt_utf8_cap(held, 80);
+		g_string_append_printf(names, "%s%s (now %s)",
+		                       names->len > 0 ? ", " : "", key,
+		                       *held != '\0' ? short_text : "not set");
+	}
+
+	when = rb_tree_normal(state->root, NULL);
+	moved = when == NULL || rb_when_moved(state, when);
+
+	if (moved && when != NULL && rb_when_moved(now, when)) {
+		g_autoptr(JsonNode) then = json_from_string(
+			g_hash_table_lookup(state->was, "when"), NULL);
+
+		if (then != NULL && rb_when_moved(now, then))
+			g_string_append_printf(names, "%sthe condition",
+			                       names->len > 0 ? ", " : "");
+	}
+
+	if (names->len == 0)
+		return NULL;
+
+	for (i = 0; RB_META[i] != NULL; i++)
+		if (!rb_meta_moved(state, RB_META[i]))
+			g_hash_table_insert(state->meta, g_strdup(RB_META[i]),
+			                    g_strdup(rb_meta(now, RB_META[i])));
+
+	if (!moved) {
+		g_autoptr(ClawtCondition) tree = NULL;
+
+		g_clear_pointer(&state->root, rb_node_free);
+		state->root = g_steal_pointer(&now->root);
+		g_clear_pointer(&when, json_node_unref);
+		when = rb_tree_normal(state->root, NULL);
+
+		if (when != NULL)
+			tree = clawt_condition_parse_json(when, "when", NULL);
+
+		if (tree != NULL && state->yaml_mode) {
+			g_free(state->yaml);
+			state->yaml = clawt_condition_to_yaml(tree, NULL);
+		}
+	}
+
+	g_clear_pointer(&state->was, g_hash_table_unref);
+	state->was = g_steal_pointer(&now->was);
+
+	return g_strdup_printf(
+		"Changed elsewhere since this page was opened: %s. Nothing was "
+		"saved. What you typed is still here: save again to replace it.",
+		names->str);
 }
 
 /*
@@ -1376,26 +1618,45 @@ rb_payload(const RbState *state, GError **error)
 	payload = json_object_new();
 	json_object_set_string_member(payload, "id", id);
 
-	if (!rb_blank(rb_meta(state, "agent")))
+	if (!rb_blank(rb_meta(state, "agent")) && rb_meta_moved(state, "agent"))
 		json_object_set_string_member(payload, "agent",
 		                              rb_meta(state, "agent"));
 
-	json_object_set_string_member(payload, "kind", "conditional");
-	json_object_set_member(payload, "when", g_steal_pointer(&when));
+	if (state->was == NULL || rb_blank(g_hash_table_lookup(state->was,
+	                                                       "when")))
+		json_object_set_string_member(payload, "kind", "conditional");
+
+	if (rb_when_moved(state, when))
+		json_object_set_member(payload, "when", g_steal_pointer(&when));
 
 	for (i = 0; RB_META[i] != NULL; i++) {
 		const gchar *key = RB_META[i];
 		const gchar *text = rb_meta(state, key);
 
 		if (g_strcmp0(key, "id") == 0 || g_strcmp0(key, "agent") == 0 ||
-		    rb_blank(text))
+		    g_strcmp0(key, "once") == 0)
 			continue;
 
-		if (g_strcmp0(key, "once") == 0)
+		if (state->was != NULL) {
+			if (!rb_meta_moved(state, key))
+				continue;
+
+			/*
+			 * Emptied: said, because an update that says nothing keeps
+			 * what was there.  A schedule has no empty; what is picked
+			 * there is "use the interval", and the interval is sent.
+			 */
+			if (rb_blank(text)) {
+				if (g_strcmp0(key, "schedule") != 0)
+					json_object_set_string_member(payload, key, "");
+				continue;
+			}
+		} else if (rb_blank(text)) {
 			continue;
+		}
 
 		/* The schedule keys only mean something when there is no interval. */
-		if (!rb_blank(rb_meta(state, "every")) &&
+		if (state->was == NULL && !rb_blank(rb_meta(state, "every")) &&
 		    (g_strcmp0(key, "schedule") == 0 || g_strcmp0(key, "at") == 0 ||
 		     g_strcmp0(key, "weekday") == 0 || g_strcmp0(key, "cron") == 0))
 			continue;
@@ -1424,9 +1685,11 @@ rb_payload(const RbState *state, GError **error)
 	/*
 	 * `once` is sent when it is on, and sent as false when editing, so
 	 * that unticking it can be saved: an update that says nothing keeps
-	 * what was there.
+	 * what was there.  Not when it is as it was opened.
 	 */
-	if (g_strcmp0(rb_meta(state, "once"), "true") == 0)
+	if (!rb_meta_moved(state, "once"))
+		;
+	else if (g_strcmp0(rb_meta(state, "once"), "true") == 0)
 		json_object_set_boolean_member(payload, "once", TRUE);
 	else if (!adding)
 		json_object_set_boolean_member(payload, "once", FALSE);
@@ -1568,8 +1831,13 @@ rb_leaf_field(const RbField *field, const gchar *name, const gchar *value)
 		break;
 
 	default:
-		clawt_web_add(wrap, clawt_web_field(field->label, name, value,
-		                                    NULL));
+		/* A one-line box would drop the line breaks it is given. */
+		if (value != NULL && strpbrk(value, "\r\n") != NULL)
+			clawt_web_add(wrap, clawt_web_textarea_field(
+				field->label, name, value, 3));
+		else
+			clawt_web_add(wrap, clawt_web_field(field->label, name,
+			                                    value, NULL));
 		break;
 	}
 
@@ -1611,6 +1879,14 @@ rb_render_node(const RbNode *node, const gchar *prefix, gboolean is_root)
 			g_autofree gchar *name_x = g_strdup_printf("%s.x", prefix);
 
 			clawt_web_add(box, clawt_web_hidden(name_x, node->extra));
+		}
+
+		if (node->orig != NULL) {
+			g_autofree gchar *name_orig = g_strdup_printf("%s.orig",
+			                                              prefix);
+			g_autofree gchar *orig = json_to_string(node->orig, FALSE);
+
+			clawt_web_add(box, clawt_web_hidden(name_orig, orig));
 		}
 
 		for (i = 0; i < G_N_ELEMENTS(RB_KINDS); i++) {
@@ -1894,9 +2170,16 @@ rb_render_meta(HtmxElement *parent, const RbState *state)
 	clawt_web_add(parent, clawt_web_select_field(
 		"Agent", "agent", (const gchar *const *)ids->pdata, NULL,
 		rb_meta(state, "agent")));
-	clawt_web_add(parent, clawt_web_field("Description", "description",
-	                                      rb_meta(state, "description"),
-	                                      NULL));
+
+	/* A one-line box would join the lines of one that has several. */
+	if (strpbrk(rb_meta(state, "description"), "\r\n") != NULL)
+		clawt_web_add(parent, clawt_web_textarea_field(
+			"Description", "description",
+			rb_meta(state, "description"), 3));
+	else
+		clawt_web_add(parent, clawt_web_field(
+			"Description", "description",
+			rb_meta(state, "description"), NULL));
 
 	clawt_web_add(parent, clawt_web_section_title("When to check"));
 	clawt_web_add(parent, clawt_web_field(
@@ -1996,6 +2279,21 @@ rb_render_form(const RbState *state)
 
 	if (state->editing != NULL)
 		clawt_web_add(form, clawt_web_hidden("editing", state->editing));
+
+	/* Carried through every redraw, which is why it is not the boxes. */
+	if (state->was != NULL) {
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+
+		g_hash_table_iter_init(&iter, state->was);
+
+		while (g_hash_table_iter_next(&iter, &key, &value)) {
+			g_autofree gchar *name = g_strconcat("was.", key, NULL);
+
+			clawt_web_add(form, clawt_web_hidden(name, value));
+		}
+	}
 
 	/*
 	 * The first submit button is what Enter presses, so it is the one
@@ -2488,15 +2786,38 @@ on_builder_build(HtmxRequest *request, GHashTable *params,
 	}
 
 	if (g_strcmp0(action, "save") == 0) {
-		g_autoptr(JsonNode) payload = rb_payload(state, &error);
+		g_autoptr(JsonNode) payload = NULL;
 		g_autoptr(JsonNode) reply = NULL;
 		g_autofree gchar *where = NULL;
+
+		if (state->was != NULL) {
+			g_autoptr(JsonNode) list = clawt_web_app_call(
+				app, "routine.list", NULL);
+			g_autofree gchar *stale = rb_stale(
+				state, rb_find_routine(list, state->editing));
+
+			if (stale != NULL) {
+				rb_set_error(state, stale);
+
+				return rb_respond(app, request, state);
+			}
+		}
+
+		payload = rb_payload(state, &error);
 
 		if (payload == NULL) {
 			rb_set_error(state, error->message);
 
 			return rb_respond(app, request, state);
 		}
+
+		where = clawt_web_agent_url(rb_meta(state, "agent"),
+		                            CLAWT_PAGE_ROUTINES);
+
+		/* The id alone: nothing on the page was touched. */
+		if (state->editing != NULL &&
+		    json_object_get_size(json_node_get_object(payload)) <= 1)
+			return clawt_web_redirect(request, where);
 
 		reply = clawt_web_app_call(
 			app, state->editing != NULL ? "routine.update" : "routine.add",
@@ -2507,9 +2828,6 @@ on_builder_build(HtmxRequest *request, GHashTable *params,
 
 			return rb_respond(app, request, state);
 		}
-
-		where = clawt_web_agent_url(rb_meta(state, "agent"),
-		                            CLAWT_PAGE_ROUTINES);
 
 		return clawt_web_redirect(request, where);
 	}

@@ -717,13 +717,37 @@ lines_text(JsonNode *node)
 		    json_node_get_value_type(element) != G_TYPE_STRING)
 			continue;
 
-		if (text->len > 0)
+		if (i > 0)
 			g_string_append_c(text, '\n');
 
 		g_string_append(text, json_node_get_string(element));
 	}
 
 	return g_string_free(text, FALSE);
+}
+
+/*
+ * A JSON test written as a mapping, as the "path op value" its box takes.
+ * It was drawn as an empty box, which reads as a check that has no test.
+ */
+static gchar *
+probe_text(JsonObject *probe)
+{
+	JsonNode *value = json_object_get_member(probe, "value");
+	g_autofree gchar *text = NULL;
+
+	if (value != NULL && JSON_NODE_HOLDS_VALUE(value) &&
+	    json_node_get_value_type(value) == G_TYPE_STRING)
+		text = json_node_dup_string(value);
+	else if (value != NULL && !JSON_NODE_HOLDS_NULL(value))
+		text = json_to_string(value, FALSE);
+
+	return g_strdup_printf("%s %s %s",
+			       string_member(probe, "path") != NULL
+			       ? string_member(probe, "path") : "",
+			       string_member(probe, "op") != NULL
+			       ? string_member(probe, "op") : "",
+			       text != NULL ? text : "");
 }
 
 gchar *
@@ -782,6 +806,8 @@ clawt_lrg_condition_field_text(const ClawtLrgCondNode  *node,
 	case CLAWT_LRG_CF_CHOICE:
 		if (string_member(node->fields, field->name) != NULL)
 			return g_strdup(string_member(node->fields, field->name));
+		if (value != NULL && JSON_NODE_HOLDS_OBJECT(value))
+			return probe_text(json_node_get_object(value));
 		return g_strdup("");
 	}
 
@@ -868,12 +894,24 @@ clawt_lrg_condition_field_set(ClawtLrgCondNode	      *node,
 			      GError		     **error)
 {
 	gchar *end = NULL;
+	g_autofree gchar *shown = NULL;
 
 	g_return_val_if_fail(node != NULL, FALSE);
 	g_return_val_if_fail(field != NULL, FALSE);
 
 	if (node->fields == NULL)
 		node->fields = json_object_new();
+
+	/*
+	 * What the box was showing already.  The text is a poorer copy of
+	 * the value -- a boolean in a test is a word there, an argument with
+	 * a line break is two -- so it is not read back over it.
+	 */
+	shown = clawt_lrg_condition_field_text(node, field);
+
+	if (g_strcmp0(shown, text != NULL ? text : "") == 0 &&
+	    (!blank(text) || !json_object_has_member(node->fields, field->name)))
+		return TRUE;
 
 	if (json_object_has_member(node->fields, field->name))
 		json_object_remove_member(node->fields, field->name);
@@ -931,11 +969,14 @@ clawt_lrg_condition_field_set(ClawtLrgCondNode	      *node,
 		g_autoptr(JsonArray) array = json_array_new();
 		guint i;
 
+		/*
+		 * One line, one argument, exactly: an empty one is an
+		 * argument too (`-m ""`).  Only the end of the last line is
+		 * not one more.
+		 */
 		for (i = 0; parts[i] != NULL; i++) {
-			g_strstrip(parts[i]);
-
-			if (parts[i][0] == '\0')
-				continue;
+			if (parts[i + 1] == NULL && parts[i][0] == '\0')
+				break;
 
 			json_array_add_string_element(array, parts[i]);
 		}

@@ -47,12 +47,30 @@ typedef struct {
     LrgDialog   *dialog;         /* weak */
     guint        pending;
     gboolean     failed;
+    gchar       *shown[3];       /* what the team has, team_keys[] order */
+    GString     *saved;          /* what this save has written */
 } TeamEditor;
+
+static const gchar *const team_keys[] = { "name", "description", "tags" };
+
+/* One field on its way to the daemon. */
+typedef struct {
+    TeamEditor *editor;          /* a reference */
+    guint       index;
+    gchar      *value;
+} FieldSave;
 
 static void
 team_editor_clear(gpointer data)
 {
     TeamEditor *editor = data;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(team_keys); i++)
+        g_free(editor->shown[i]);
+
+    if (editor->saved != NULL)
+        g_string_free(editor->saved, TRUE);
 
     g_clear_weak_pointer(&editor->dialog);
     g_free(editor->team_id);
@@ -69,6 +87,16 @@ team_editor_release(gpointer data)
     g_rc_box_release_full(data, team_editor_clear);
 }
 
+static void
+field_save_free(gpointer data)
+{
+    FieldSave *save = data;
+
+    team_editor_release(save->editor);
+    g_free(save->value);
+    g_free(save);
+}
+
 /*
  * Every part of a save has to land before it is a save: the name, the
  * description and the tags are three `team.set` frames, and saying
@@ -78,13 +106,29 @@ static void
 on_team_set(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             gpointer user_data)
 {
-    TeamEditor *editor = user_data;
+    FieldSave *save = user_data;
+    TeamEditor *editor = save->editor;
 
-    if (reply == NULL)
+    if (reply == NULL) {
         editor->failed = TRUE;
+    } else {
+        g_string_append_printf(editor->saved, "%s%s",
+                               editor->saved->len > 0 ? ", " : "",
+                               team_keys[save->index]);
+        g_free(editor->shown[save->index]);
+        editor->shown[save->index] = g_strdup(save->value);
+    }
 
     if (--editor->pending > 0)
         return;
+
+    /* The refusal has its own toast; this is the rest of the answer. */
+    if (editor->failed && editor->saved->len > 0) {
+        g_autofree gchar *text = g_strdup_printf(
+            "The rest was saved: %s.", editor->saved->str);
+
+        clawt_lrg_toast(app, text);
+    }
 
     if (!editor->failed) {
         clawt_lrg_toast(app, "Saved.");
@@ -101,41 +145,56 @@ on_team_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
              gpointer user_data)
 {
     TeamEditor *editor = user_data;
-    const gchar *name = clawt_lrg_entry_text(editor->name_entry);
-    const gchar *description = clawt_lrg_entry_text(editor->desc_entry);
-    const gchar *tags = clawt_lrg_entry_text(editor->tags_entry);
+    const gchar *values[G_N_ELEMENTS(team_keys)];
+    gboolean moved[G_N_ELEMENTS(team_keys)];
+    guint i;
 
     /* a save already in flight is not started twice */
     if (editor->pending > 0)
         return FALSE;
 
-    editor->pending = 3;
-    editor->failed = FALSE;
+    values[0] = clawt_lrg_entry_text(editor->name_entry);
+    values[1] = clawt_lrg_entry_text(editor->desc_entry);
+    values[2] = clawt_lrg_entry_text(editor->tags_entry);
 
-    clawt_lrg_request(app, "team.set",
-                      clawt_ipc_payload_new("team", editor->team_id,
-                                            "key", "name",
-                                            "value", (*name != '\0')
-                                                ? name : NULL,
-                                            NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_team_set,
-                      g_rc_box_acquire(editor), team_editor_release);
-    clawt_lrg_request(app, "team.set",
-                      clawt_ipc_payload_new("team", editor->team_id,
-                                            "key", "description",
-                                            "value", (*description != '\0')
-                                                ? description : NULL,
-                                            NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_team_set,
-                      g_rc_box_acquire(editor), team_editor_release);
-    /* comma separated; the daemon splits and refuses a malformed tag */
-    clawt_lrg_request(app, "team.set",
-                      clawt_ipc_payload_new("team", editor->team_id,
-                                            "key", "tags",
-                                            "value", (*tags != '\0') ? tags : NULL,
-                                            NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_team_set,
-                      g_rc_box_acquire(editor), team_editor_release);
+    /*
+     * What was changed, and only that: the rest may have been changed
+     * somewhere else since this opened.  Counted before the first is sent.
+     */
+    for (i = 0; i < G_N_ELEMENTS(team_keys); i++) {
+        moved[i] = g_strcmp0(values[i], editor->shown[i]) != 0;
+        editor->pending += moved[i] ? 1 : 0;
+    }
+
+    if (editor->pending == 0) {
+        clawt_lrg_toast(app, "Nothing changed.");
+        return TRUE;
+    }
+
+    editor->failed = FALSE;
+    g_string_set_size(editor->saved, 0);
+
+    /* The tags are comma separated; the daemon splits them. */
+    for (i = 0; i < G_N_ELEMENTS(team_keys); i++) {
+        FieldSave *save;
+
+        if (!moved[i])
+            continue;
+
+        save = g_new0(FieldSave, 1);
+        save->editor = g_rc_box_acquire(editor);
+        save->index = i;
+        save->value = g_strdup(values[i]);
+
+        clawt_lrg_request(app, "team.set",
+                          clawt_ipc_payload_new("team", editor->team_id,
+                                                "key", team_keys[i],
+                                                "value", *values[i] != '\0'
+                                                    ? values[i] : NULL,
+                                                NULL),
+                          CLAWT_LRG_REQUEST_NONE, on_team_set, save,
+                          field_save_free);
+    }
 
     /* kept open until all answer, so a refusal leaves the text there */
     return FALSE;
@@ -243,6 +302,10 @@ open_team(ClawtLrgApp *app, const gchar *team_id, const gchar *name,
                        "do not say that.");
 
     editor->tags_entry = clawt_lrg_entry(tags, "ephemeral, acme:night-shift");
+    editor->saved = g_string_new(NULL);
+    editor->shown[0] = g_strdup(clawt_lrg_entry_text(editor->name_entry));
+    editor->shown[1] = g_strdup(clawt_lrg_entry_text(editor->desc_entry));
+    editor->shown[2] = g_strdup(clawt_lrg_entry_text(editor->tags_entry));
     clawt_lrg_form_add(form, "Tags", editor->tags_entry,
                        "Comma separated. A tag gives the team a job in "
                        "clawtilla whatever it is called: `ephemeral` makes it "

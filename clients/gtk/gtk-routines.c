@@ -60,6 +60,7 @@ typedef struct {
     GtkWidget   *weekday_row;
     GtkWidget   *cron_row;
     GtkWidget   *preview;
+    JsonNode    *before;         /* the payload it opened with */
 } RoutineDialog;
 
 static void
@@ -67,6 +68,7 @@ routine_dialog_free(gpointer data)
 {
     RoutineDialog *dialog = data;
 
+    g_clear_pointer(&dialog->before, json_node_unref);
     g_free(dialog->id);
     g_strfreev(dialog->agent_ids);
     g_free(dialog);
@@ -185,12 +187,11 @@ instructions_text(RoutineDialog *dialog)
     return gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
 }
 
-static void
-on_routine_saved(GtkButton *button, gpointer user_data)
+/* What the editor holds, as the daemon takes it, or NULL and why not. */
+static JsonNode *
+routine_payload(RoutineDialog *dialog, GError **error)
 {
-    RoutineDialog *dialog = user_data;
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *instructions = instructions_text(dialog);
     const gchar *id = dialog->creating
         ? gtk_editable_get_text(GTK_EDITABLE(dialog->id_row)) : dialog->id;
@@ -201,11 +202,11 @@ on_routine_saved(GtkButton *button, gpointer user_data)
     guint agent = adw_combo_row_get_selected(ADW_COMBO_ROW(dialog->agent_row));
     gint64 max_failures;
 
-    (void)button;
-
     if (id == NULL || *id == '\0') {
-        clawt_window_toast(dialog->window, "It needs a name.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "It needs a name.");
+        return NULL;
     }
 
     if (*instructions == '\0') {
@@ -214,16 +215,18 @@ on_routine_saved(GtkButton *button, gpointer user_data)
          * instructions fires on schedule and asks an agent for nothing,
          * which costs a turn and produces a puzzled reply.
          */
-        clawt_window_toast(dialog->window,
-                           "It needs instructions -- that is the whole of "
-                           "what the agent is asked.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "It needs instructions -- that is the whole of "
+                            "what the agent is asked.");
+        return NULL;
     }
 
     if (dialog->agent_ids == NULL || dialog->agent_ids[0] == NULL) {
-        clawt_window_toast(dialog->window,
-                           "There is no agent to run it.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "There is no agent to run it.");
+        return NULL;
     }
 
     /*
@@ -240,10 +243,11 @@ on_routine_saved(GtkButton *button, gpointer user_data)
 
         if (*text == '\0' || end == NULL || *end != '\0' ||
             max_failures < 0) {
-            clawt_window_toast(dialog->window,
-                               "Turn off after failed starts is a whole "
-                               "number, 0 or more.");
-            return;
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_INVALID_ARGUMENT,
+                                "Turn off after failed starts is a whole "
+                                "number, 0 or more.");
+            return NULL;
         }
     }
 
@@ -314,10 +318,39 @@ on_routine_saved(GtkButton *button, gpointer user_data)
     json_builder_add_int_value(builder, max_failures);
     json_builder_end_object(builder);
 
+    return json_builder_get_root(builder);
+}
+
+static void
+on_routine_saved(GtkButton *button, gpointer user_data)
+{
+    RoutineDialog *dialog = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) payload = routine_payload(dialog, &error);
+    g_autoptr(JsonNode) reply = NULL;
+    JsonNode *changes;
+
+    (void)button;
+
+    if (payload == NULL) {
+        clawt_window_toast(dialog->window, error->message);
+        return;
+    }
+
+    /* Only what was changed here: the rest may have been, elsewhere. */
+    changes = clawt_ipc_payload_changes(payload, dialog->before, "id",
+                                        FALSE);
+
+    if (changes == NULL) {
+        clawt_window_toast(dialog->window, "Nothing changed.");
+        clawt_gtk_close_dialog(dialog->dialog);
+        return;
+    }
+
     reply = clawt_window_request(dialog->window,
                                  dialog->creating ? "routine.add"
                                                   : "routine.update",
-                                 json_builder_get_root(builder));
+                                 changes);
 
     if (reply == NULL)
         return;
@@ -832,6 +865,11 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
                            routine_dialog_free);
 
     update_schedule_rows(dialog);
+
+    /* read back off the controls, so it is what they would say unmoved */
+    if (!dialog->creating)
+        dialog->before = routine_payload(dialog, NULL);
+
     clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 

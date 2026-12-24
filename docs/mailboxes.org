@@ -128,6 +128,8 @@ ack arriving after its lease expired refers to work that has already
 been handed to somebody else, and honouring it would mark that second
 delivery done before it had happened.
 
+The operator's acknowledgement is another thing: ~clawtilla mailbox ack~, the Acknowledge button in the three clients and the ~mailbox.ack~ frame take a message that is waiting, or a dead letter, out of the queue for good, without delivering it.  One already handed over (~leased~) or settled is refused, because it can no longer be taken back.  Discarding the message of a delegated task does not end the task: cancel it as well.
+
 A pending or leased message whose task has ended, and whose recipient is
 that task's assignee, is marked ~dead~ when the mailbox is drained.  Its
 ~last_error~ says the task has ended, and the message is not handed to
@@ -933,7 +935,7 @@ GPtrArray *settled = clawt_mailbox_turn_recover(mailbox, TRUE, NULL,
 ~clawt_mailbox_ack()~, ~_nack()~ and ~_requeue()~ all refuse an item
 that is not in the state they expect, with ~CLAWT_ERROR_MAILBOX_STATE~:
 a ~FALSE~ from any of them means the item moved on without you, not that
-the write failed.
+the write failed.  ~clawt_mailbox_discard()~ (since 0.105.0) is the operator's: it settles an item that is ~pending~ or ~dead~, and refuses one that is ~leased~ or ~acked~.
 
 Signals: ~item-added~, ~item-leased~, ~item-acked~,
 ~item-dead-lettered~, ~depth-changed~.  The last carries the new depth,

@@ -17549,13 +17549,15 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
             if (!integration_value_ok(instance, agent_id, leaf, text, error))
                 return FALSE;
 
-            /* blank is no value of an enum: the key goes, for its default */
-            if (entries[i].type == CLAWT_SCHEMA_ENUM &&
-                text != NULL && *text == '\0')
-                text = NULL;
-
-            clawt_integration_config_set_string(instance, agent_id, leaf,
-                                                text);
+            /*
+             * Empty is not set, here and not only in the forms: every
+             * client has a box for `url` beside the one for `command`,
+             * and one left empty is posted like any other.  The key goes,
+             * and its default, if it has one, is what is read again.
+             */
+            clawt_integration_config_set_string(
+                instance, agent_id, leaf,
+                text != NULL && *text != '\0' ? text : NULL);
             break;
         }
         }

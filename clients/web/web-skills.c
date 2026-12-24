@@ -782,6 +782,9 @@ on_tests_run(HtmxRequest *request, GHashTable *params, gpointer user_data)
     reply = clawt_web_app_call(app, "skill.test_run",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
 
+    if (reply == NULL)
+        clawt_web_form_refuse(request);
+
     return tests_page(app, request, name,
                       reply == NULL ? clawt_web_app_last_error(app)
                                     : "Running; reload for the verdicts once "

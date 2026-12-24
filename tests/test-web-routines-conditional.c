@@ -870,11 +870,21 @@ test_an_existing_routine_opens_in_the_builder(void)
 	g_assert_true(has(html, "name=\"w.1.not\""));
 	g_assert_true(has(html, "value=\"run/x\""));
 
-	/* Saving it is an update, and it says `once` even when it is off. */
+	/* Saved untouched, it says which routine and nothing about it. */
 	payload = rb_payload(state, &error);
 	g_assert_no_error(error);
-	g_assert_true(json_object_get_boolean_member(
+	g_assert_cmpuint(json_object_get_size(json_node_get_object(payload)),
+	                 ==, 1);
+
+	/* Unticked, `once` is said to be off: silence would keep it on. */
+	g_hash_table_insert(state->meta, g_strdup("once"), g_strdup(""));
+	g_clear_pointer(&payload, json_node_unref);
+	payload = rb_payload(state, &error);
+	g_assert_no_error(error);
+	g_assert_false(json_object_get_boolean_member(
 		json_node_get_object(payload), "once"));
+	g_assert_cmpuint(json_object_get_size(json_node_get_object(payload)),
+	                 ==, 2);
 	g_assert_null(rb_find_routine(listing, "nope"));
 }
 

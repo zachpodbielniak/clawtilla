@@ -1100,7 +1100,8 @@ clawtilla trigger deliveries [id]
 =match= is given once per pair, because a value may hold a comma --
 ~trigger set ci match~pull_request.title~release match=action=opened~
 -- and ~match=~ on its own clears it.  ~mode=post~ and ~max_pending=2~
-are ordinary keys.
+are ordinary keys, and any of them given empty (~branch=~,
+~max_pending=~) is not set any more.
 
 Every =key= is a schema key, so ~clawtilla config show~ and
 [[file:configuration-options.org][configuration-options.org]] are the

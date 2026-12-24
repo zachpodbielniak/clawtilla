@@ -492,6 +492,15 @@ test_flag_initial(void)
     g_assert_cmpint(clawt_lrg_settings_flag_initial(flags, "error", NULL),
                     ==, TRUE);
 
+    /* one that is there and empty is an answer: everything off */
+    {
+        g_autofree gchar *off = g_strdup_printf("{\"%s\": []}", flags->key);
+        g_autoptr(JsonNode) none = parse(off);
+
+        g_assert_false(clawt_lrg_settings_flag_initial(
+            flags, "question", json_node_get_object(none)));
+    }
+
     json = g_strdup_printf("{\"%s\": [\"%s\"]}", flags->key, first);
     chosen = parse(json);
     g_assert_true(clawt_lrg_settings_flag_initial(

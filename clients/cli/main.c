@@ -19549,13 +19549,13 @@ build_usage_text(void)
 static const struct {
     const gchar *command;
     gint         words;
-    const gchar *flags[2];
+    const gchar *flags[4];
 } plain_commands[] = {
     { "agent discover", 0, { NULL } },
     { "agent files", 1, { NULL } },
     { "agent forget", 1, { NULL } },
     { "agent git-init", 1, { NULL } },
-    { "agent list", 0, { NULL } },
+    { "agent list", 0, { "--json", NULL } },
     { "agent mount list", 1, { NULL } },
     { "agent mount rm", 2, { NULL } },
     { "agent rename", 2, { NULL } },
@@ -19664,7 +19664,7 @@ static const struct {
     { "routine list", 0, { NULL } },
     { "routine rm", 1, { NULL } },
     { "routine run", 1, { NULL } },
-    { "routine test", 1, { NULL } },
+    { "routine test", 1, { "--help", "-h", "--license", NULL } },
     { "session archive", 2, { NULL } },
     { "session reset", 2, { NULL } },
     { "skill assign", 2, { NULL } },

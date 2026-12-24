@@ -256,6 +256,47 @@ test_double_ack_is_refused(void)
 }
 
 /*
+ * The operator settles what a list shows: a message that is waiting, or a
+ * dead letter.  One already handed over is on its way, and is refused.
+ */
+static void
+test_discard_settles_what_is_waiting(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *second = NULL;
+    g_autoptr(ClawtMailboxItem) leased = NULL;
+    g_autoptr(ClawtMailboxItem) none = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture_setup(&fixture);
+
+    id = post_simple(&fixture, "never mind", CLAWT_PRIORITY_NORMAL);
+    g_assert_true(clawt_mailbox_discard(fixture.mailbox, id, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(clawt_mailbox_depth(fixture.mailbox), ==, 0);
+    none = clawt_mailbox_lease(fixture.mailbox, 60);
+    g_assert_null(none);
+
+    /* settled already */
+    g_assert_false(clawt_mailbox_discard(fixture.mailbox, id, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE);
+    g_clear_error(&error);
+
+    second = post_simple(&fixture, "in hand", CLAWT_PRIORITY_NORMAL);
+    leased = clawt_mailbox_lease(fixture.mailbox, 60);
+    g_assert_nonnull(leased);
+    g_assert_false(clawt_mailbox_discard(fixture.mailbox, second, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE);
+    g_clear_error(&error);
+
+    /* and the agent holding it can still answer for it */
+    g_assert_true(clawt_mailbox_ack(fixture.mailbox, second, &error));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * The lease is what makes delivery survive an agent dying mid-turn.  An
  * expired lease returns the item rather than losing it or delivering twice.
  */
@@ -1024,6 +1065,7 @@ main(int argc, char *argv[])
                     test_a_quarantine_takes_the_log);
     g_test_add_func("/mailbox/unwritable-db-is-kept",
                     test_an_unwritable_mailbox_is_not_quarantined);
+    g_test_add_func("/mailbox/discard", test_discard_settles_what_is_waiting);
     g_test_add_func("/mailbox/filter-by-state", test_listing_filters_by_state);
     g_test_add_func("/mailbox/empty", test_empty_mailbox_leases_nothing);
     g_test_add_func("/mailbox/fields-round-trip", test_all_fields_round_trip);

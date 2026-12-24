@@ -79,6 +79,7 @@ struct _CondEditor {
 	LrgWidget		*yaml;
 	GPtrArray		*live;
 	GPtrArray		*fors;
+	JsonNode		*before;	/* the payload it opened with */
 };
 
 static CondEditor *editor_ref(CondEditor *editor);
@@ -95,6 +96,7 @@ editor_free(CondEditor *editor)
 	clawt_lrg_condition_node_free(editor->when);
 	g_clear_pointer(&editor->live, g_ptr_array_unref);
 	g_clear_pointer(&editor->fors, g_ptr_array_unref);
+	g_clear_pointer(&editor->before, json_node_unref);
 	g_free(editor->id);
 	g_free(editor->yaml_snapshot);
 	g_clear_weak_pointer(&editor->dialog);
@@ -911,9 +913,9 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response, gpointer user_data)
 {
 	CondEditor *editor = user_data;
 	g_autoptr(GError) error = NULL;
-	JsonNode *payload;
+	g_autoptr(JsonNode) payload = NULL;
+	JsonNode *changes;
 
-	(void)dialog;
 	(void)response;
 
 	if (editor->busy)
@@ -928,10 +930,20 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response, gpointer user_data)
 		return FALSE;
 	}
 
+	/* Only what was changed here: the rest may have been, elsewhere. */
+	changes = clawt_ipc_payload_changes(payload, editor->before, "id",
+					    TRUE);
+
+	if (changes == NULL) {
+		clawt_lrg_toast(app, "Nothing changed.");
+		clawt_lrg_dialog_close(dialog);
+		return FALSE;
+	}
+
 	editor->busy = TRUE;
 	clawt_lrg_request(app, editor->creating ? "routine.add"
 						: "routine.update",
-			  payload, CLAWT_LRG_REQUEST_NONE, on_saved,
+			  changes, CLAWT_LRG_REQUEST_NONE, on_saved,
 			  editor_ref(editor), (GDestroyNotify)editor_unref);
 
 	return FALSE;
@@ -1185,6 +1197,10 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 		       clawt_lrg_button("YAML to form", NULL,
 					G_CALLBACK(on_yaml_to_form), editor));
 	editor->yaml_snapshot = g_strdup("");
+
+	/* read back off the controls, so it is what they would say unmoved */
+	if (!editor->creating)
+		editor->before = current_payload(editor, NULL);
 
 	lrg_scroll_box_set_hscroll(LRG_SCROLL_BOX(scroll), FALSE);
 	lrg_scroll_box_set_vscroll(LRG_SCROLL_BOX(scroll), TRUE);

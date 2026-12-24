@@ -1344,6 +1344,10 @@ now/, /Revoke/ and /Remove/.  Authorizing shows the user code as the
 dialog's heading at full size -- it is about to be read off this screen
 and typed into a phone -- and waits there while you do it.
 
+/Revoke/ says what happened: whether the provider was told, or only the
+copy here was forgotten.  /Remove/ gives the credential up first, in every
+client, and says how that went; the connector is removed either way.
+
 A remote MCP server needs only its *Server URL* (the service list opens
 on "Remote MCP server"; the name comes from the URL's host if left
 empty).  Adding one asks the server how to sign in (~connector.discover~)
@@ -2361,7 +2365,7 @@ The Tasks page in GTK (~clients/gtk/gtk-board.c~) and lrg (~clients/lrg/lrg-boar
 
 A new routine is simple or conditional.  *Simple* is the form on the Routines tab, unchanged.  *New conditional routine*, a link under the routines, opens ~/routines/conditional/new~ (~?agent=~ picks the agent).  The code is ~clients/web/web-routine-builder.c~.
 
-It works with JavaScript off, and no script is written for it.  The page is one ordinary form that posts to ~/routines/conditional/build~.  Every control that changes its shape is a submit button named ~action~: *Add a check*, *Add an all group*, *Add an any group* and *Remove* on each row.  The server reads the whole posted form into a model, applies the one action, and draws the form again, so the rows a person typed into are still there.  The first submit button is *Update the form*, which only redraws, because Enter presses the first one; a kind chosen in a select takes effect at the next button.  Rows are named by path (~w~, ~w.0~, ~w.1.0~; a leaf's fields ~w.0.f.timeout~) and numbered again on every draw, so a removed row leaves no gap.
+It works with JavaScript off, and no script is written for it.  The page is one ordinary form that posts to ~/routines/conditional/build~.  Every control that changes its shape is a submit button named ~action~: *Add a check*, *Add an all group*, *Add an any group* and *Remove* on each row.  The server reads the whole posted form into a model, applies the one action, and draws the form again, so the rows a person typed into are still there.  Each check also carries the leaf it was read from, so a value whose box was not edited goes back exactly as it was: a boolean in a probe, an empty argument, one with a line break.  An argument is a line, and an empty line is an empty argument.  The first submit button is *Update the form*, which only redraws, because Enter presses the first one; a kind chosen in a select takes effect at the next button.  Rows are named by path (~w~, ~w.0~, ~w.1.0~; a leaf's fields ~w.0.f.timeout~) and numbered again on every draw, so a removed row leaves no gap.
 
 What it has:
 
@@ -4162,6 +4166,18 @@ tests cannot see it:
 #+begin_src bash
 make web-smoke WEB_SMOKE_URL=http://127.0.0.1:8790 WEB_SMOKE_AGENT=chief
 #+end_src
+
+*** What saving a form sends
+
+These hold for every edit form of the web client, and for the editors of the GTK and libregnum clients that hold a whole thing at once (a routine, a trigger, an integration, a project, a team, an agent's settings), since 0.105.0:
+
+- *Only what was changed is sent.*  A form sent as it was opened sends nothing and says "Nothing changed."  A value the form can only show approximately -- a list on one line, a boolean in a condition, an argument with a line break in it -- is left as it is unless its own box was edited.
+- *A page left open undoes nothing.*  What somebody else changed meanwhile in a control nobody touched here stays.  In the web client, a control changed in both places is refused once, naming it and the value it has now, with what was typed still in the form; saving again replaces it.  A setting drawn as several controls and saved whole (a notifier's events, a trigger's filter lines) counts as one: changing one part here and another elsewhere is refused too, and the form then shows both.
+- *A refusal keeps what was typed.*  The web client draws the page again with every edited control as it was sent, the fold it is in open.  A credential is the exception: it is never sent back to a page, a token or a pairing code typed for a connection included.
+- *A thing saved a field at a time says so.*  A project, a team and an agent's settings go up one field at a time, so a refusal part of the way names what was saved before it.
+- *Text of several lines is edited in a box of several lines*: a project's goal, a team's and an agent's description.
+
+=clawt_web_form_track()= (=clients/web/web-ui.c=) puts a digest of what each control showed beside it, and every reader of a posted form goes through it; the desktop clients compare with =clawt_ipc_payload_changes()=.  =tests/test-web-pages.c= posts every form of every page listed there back untouched and fails when one asks the daemon for anything.
 
 ** The libregnum client
 

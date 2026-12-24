@@ -1804,10 +1804,21 @@ apply_trigger_fields(ClawtTrigger *trigger, JsonObject *payload)
             break;
         }
 
-        default:
-            clawt_trigger_set_string(trigger, leaf,
-                                     clawt_ipc_payload_string(payload, leaf));
+        default: {
+            const gchar *text = clawt_ipc_payload_string(payload, leaf);
+
+            /*
+             * An emptied box is a key that is not set.  The two a trigger
+             * cannot be without keep the blank, which the check at load
+             * names; both are missing either way.
+             */
+            if (text != NULL && *text == '\0' &&
+                (entries[i].flags & CLAWT_SCHEMA_FLAG_REQUIRED) == 0)
+                text = NULL;
+
+            clawt_trigger_set_string(trigger, leaf, text);
             break;
+        }
         }
     }
 }
@@ -1894,7 +1905,9 @@ check_trigger_fields(
 			return FALSE;
 	}
 
-	if (json_object_has_member(payload, "max_pending")) {
+	/* cleared is the default, which apply_trigger_fields() goes back to */
+	if (json_object_has_member(payload, "max_pending") &&
+	    !clawt_daemon_field_cleared(payload, "max_pending")) {
 		gint64 pending = clawt_ipc_payload_int(payload, "max_pending", 0);
 
 		if (pending < CLAWT_TRIGGER_MAX_PENDING_MIN ||

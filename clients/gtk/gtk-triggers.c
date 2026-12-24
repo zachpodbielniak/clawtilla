@@ -53,6 +53,7 @@ typedef struct {
     gboolean     match_unreadable;
     guint        shown_mode;     /* the selection the editor opened with */
     gint64       shown_pending;  /* and the cap */
+    JsonNode    *before;         /* the payload it opened with */
 } TriggerDialog;
 
 /*
@@ -73,6 +74,7 @@ trigger_dialog_free(gpointer data)
 {
     TriggerDialog *dialog = data;
 
+    g_clear_pointer(&dialog->before, json_node_unref);
     g_free(dialog->id);
     g_strfreev(dialog->agent_ids);
     g_clear_pointer(&dialog->match_rows, g_ptr_array_unref);
@@ -458,12 +460,11 @@ trigger_instructions_text(TriggerDialog *dialog)
     return gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
 }
 
-static void
-on_trigger_saved(GtkButton *button, gpointer user_data)
+/* What the editor holds, as the daemon takes it, or NULL and why not. */
+static JsonNode *
+trigger_payload(TriggerDialog *dialog, GError **error)
 {
-    TriggerDialog *dialog = user_data;
     g_autoptr(JsonBuilder) builder = json_builder_new();
-    g_autoptr(JsonNode) reply = NULL;
     g_autofree gchar *instructions = trigger_instructions_text(dialog);
     const gchar *id = dialog->creating
         ? gtk_editable_get_text(GTK_EDITABLE(dialog->id_row)) : dialog->id;
@@ -471,11 +472,11 @@ on_trigger_saved(GtkButton *button, gpointer user_data)
     guint provider = adw_combo_row_get_selected(
         ADW_COMBO_ROW(dialog->provider_row));
 
-    (void)button;
-
     if (id == NULL || *id == '\0') {
-        clawt_window_toast(dialog->window, "It needs a name.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "It needs a name.");
+        return NULL;
     }
 
     if (*instructions == '\0') {
@@ -485,15 +486,18 @@ on_trigger_saved(GtkButton *button, gpointer user_data)
          * which costs a turn and produces a puzzled reply -- and here it
          * happens whenever somebody else pushes.
          */
-        clawt_window_toast(dialog->window,
-                           "It needs instructions -- that is the whole of "
-                           "what the agent is asked.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "It needs instructions -- that is the whole of "
+                            "what the agent is asked.");
+        return NULL;
     }
 
     if (dialog->agent_ids == NULL || dialog->agent_ids[0] == NULL) {
-        clawt_window_toast(dialog->window, "There is no agent to run it.");
-        return;
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT,
+                            "There is no agent to run it.");
+        return NULL;
     }
 
     json_builder_begin_object(builder);
@@ -611,10 +615,39 @@ on_trigger_saved(GtkButton *button, gpointer user_data)
     }
     json_builder_end_object(builder);
 
+    return json_builder_get_root(builder);
+}
+
+static void
+on_trigger_saved(GtkButton *button, gpointer user_data)
+{
+    TriggerDialog *dialog = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) payload = trigger_payload(dialog, &error);
+    g_autoptr(JsonNode) reply = NULL;
+    JsonNode *changes;
+
+    (void)button;
+
+    if (payload == NULL) {
+        clawt_window_toast(dialog->window, error->message);
+        return;
+    }
+
+    /* Only what was changed here: the rest may have been, elsewhere. */
+    changes = clawt_ipc_payload_changes(payload, dialog->before, "id",
+                                        FALSE);
+
+    if (changes == NULL) {
+        clawt_window_toast(dialog->window, "Nothing changed.");
+        clawt_gtk_close_dialog(dialog->dialog);
+        return;
+    }
+
     reply = clawt_window_request(dialog->window,
                                  dialog->creating ? "trigger.add"
                                                   : "trigger.update",
-                                 json_builder_get_root(builder));
+                                 changes);
 
     if (reply == NULL)
         return;
@@ -1368,6 +1401,11 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
 
     g_object_set_data_full(G_OBJECT(window), "dialog", dialog,
                            trigger_dialog_free);
+
+
+    /* read back off the controls, so it is what they would say unmoved */
+    if (!dialog->creating)
+        dialog->before = trigger_payload(dialog, NULL);
 
     clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }

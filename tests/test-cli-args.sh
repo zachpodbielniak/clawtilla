@@ -251,6 +251,48 @@ then
 fi
 check_unit '%h/.clawtilla/config.yaml' "$("${cli}" --generate-systemd-service)"
 
+# Every option the documentation gives a command of plain_commands[] is one
+# that command takes.  The table says which words each command knows, and a
+# row that forgot one refused `agent list --json`, which three documents
+# teach and scripts used.  The names come from the table and the options
+# from the documents, so neither is written down again here.  Nothing is
+# reached: the words are checked first, and no daemon is at that socket.
+documented=0
+while IFS= read -r command
+do
+    while IFS= read -r option
+    do
+        documented=$((documented + 1))
+        # shellcheck disable=SC2086 # the command is its words
+        output="$(HOME="${fixture}" timeout 20 "${cli_path}" \
+                      -s "${fixture}/none.sock" ${command} "${option}" \
+                      < /dev/null 2>&1)"
+        if [[ "${output}" == *"does not take '${option}'"* ]]
+        then
+            echo "test-cli-args: '${command} ${option}' is documented and refused"
+            failures=$((failures + 1))
+        fi
+    done < <(grep -hoE "(^|[~\`/]|clawtilla )${command}( [^~\`|]*)?" docs/clients.org \
+                 data/skills/clawtilla/references/{cli,cli-2,clients}.md \
+             | grep -oE -- '--[a-z][a-z-]*' | sort -u)
+done < <(sed -n '/plain_commands\[\] = {/,/^};/s/^    { "\([^"]*\)".*/\1/p' \
+             clients/cli/main.c)
+
+if [[ ${documented} -lt 3 ]]
+then
+    echo "test-cli-args: only ${documented} documented options were found"
+    failures=$((failures + 1))
+fi
+
+for option in --help -h --license
+do
+    if ! "${cli_path}" routine test "${option}" > /dev/null 2>&1
+    then
+        echo "test-cli-args: 'routine test ${option}' is refused"
+        failures=$((failures + 1))
+    fi
+done
+
 if [[ ${failures} -ne 0 ]]
 then
     exit 1

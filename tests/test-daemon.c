@@ -1283,6 +1283,87 @@ test_message_to_a_stopped_agent_queues(void)
 }
 
 /*
+ * What a client's form sends, as the daemon keeps it: an emptied box is a
+ * key that goes, every event off is an answer, and the operator's
+ * acknowledgement settles what the listing showed.
+ */
+static void
+test_a_forms_blanks_are_not_values(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) saved = NULL;
+    g_autoptr(JsonNode) pushed = NULL;
+    g_autoptr(JsonNode) quiet = NULL;
+    g_autoptr(JsonNode) dated = NULL;
+    g_autoptr(JsonNode) sent = NULL;
+    g_autoptr(JsonNode) listing = NULL;
+    g_autoptr(JsonNode) acked = NULL;
+    g_autoptr(JsonNode) twice = NULL;
+    g_autofree gchar *ack = NULL;
+    g_autofree gchar *yaml = NULL;
+    ClawtRoutine *routine;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n  - id: researcher\n"
+        "integrations:\n"
+        "  - name: tools\n    type: mcp\n    scope: all\n"
+        "    command: npx\n"
+        "  - name: bell\n    type: notify\n    scope: all\n"
+        "routines:\n"
+        "  - id: nightly\n    agent: chief\n    schedule: daily\n"
+        "    kind: conditional\n    every: 10m\n"
+        "    expires: \"2099-12-01\"\n    cooldown: 1h\n"
+        "    when: { kind: file, path: x, exists: true }\n"
+        "    instructions: Look.\n"
+        "triggers:\n"
+        "  - id: push\n    agent: chief\n    branch: main\n"
+        "    max_pending: 9\n    instructions: Look.\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    pushed = request(&fixture, "trigger.update",
+                     "{\"id\":\"push\",\"branch\":\"\","
+                     "\"max_pending\":null}");
+    g_assert_false(clawt_ipc_frame_is_error(pushed));
+
+    saved = request(&fixture, "integration.update",
+                    "{\"name\":\"tools\",\"command\":\"npx\",\"url\":\"\"}");
+    g_assert_false(clawt_ipc_frame_is_error(saved));
+    quiet = request(&fixture, "integration.update",
+                    "{\"name\":\"bell\",\"events\":[]}");
+    g_assert_false(clawt_ipc_frame_is_error(quiet));
+
+    dated = request(&fixture, "routine.update",
+                    "{\"id\":\"nightly\",\"expires\":\"\",\"cooldown\":null}");
+    g_assert_false(clawt_ipc_frame_is_error(dated));
+    routine = clawt_config_get_routine(fixture.daemon->config, "nightly");
+    g_assert_nonnull(routine);
+
+    yaml = clawt_config_to_string(fixture.daemon->config);
+    g_assert_null(strstr(yaml, "url:"));
+    g_assert_null(strstr(yaml, "expires:"));
+    g_assert_null(strstr(yaml, "cooldown:"));
+    g_assert_null(strstr(yaml, "branch:"));
+    g_assert_null(strstr(yaml, "max_pending:"));
+    g_assert_nonnull(strstr(yaml, "events:"));
+
+    sent = request(&fixture, "msg.send",
+                   "{\"target\":\"researcher\",\"body\":\"never mind\"}");
+    g_assert_false(clawt_ipc_frame_is_error(sent));
+    listing = request(&fixture, "mailbox.list",
+                      "{\"agent\":\"researcher\"}");
+    ack = g_strdup_printf("{\"agent\":\"researcher\",\"item\":\"%s\"}",
+        json_object_get_string_member(json_array_get_object_element(
+            json_object_get_array_member(payload_of(listing), "items"), 0),
+            "id"));
+    acked = request(&fixture, "mailbox.ack", ack);
+    g_assert_false(clawt_ipc_frame_is_error(acked));
+    twice = request(&fixture, "mailbox.ack", ack);
+    g_assert_true(clawt_ipc_frame_is_error(twice));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * The cycle window reaches the guard from the config, and expires.
  *
  * tests/test-orchestration.c covers ClawtLoopGuard on its own.  This is
@@ -21756,6 +21837,8 @@ main(int argc, char *argv[])
     g_test_add_func("/daemon/token-stable",
                     test_token_is_stable_across_renders);
 
+    g_test_add_func("/daemon/a-forms-blanks",
+                    test_a_forms_blanks_are_not_values);
     g_test_add_func("/daemon/queue-for-stopped-agent",
                     test_message_to_a_stopped_agent_queues);
     g_test_add_func("/daemon/cycle-window-reaches-the-guard",
