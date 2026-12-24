@@ -1408,9 +1408,35 @@ clawt_revisions_last_test_run(ClawtRevisions *self,
 
 /* ── The store's own thread (VENTURE #247) ───────────────────────── */
 
+/* `<from>/FILE` is `<to>/FILE` from here on.  Under the lock. */
+static void
+db_rename_persona(ClawtRevisions *self, const gchar *from, const gchar *to)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    if (self->db == NULL)
+        return;
+
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE revisions SET subject = ?2 || substr(subject,"
+            " length(?1) + 1) WHERE kind = 'persona' AND"
+            " substr(subject, 1, length(?1) + 1) = ?1 || '/'", -1, &stmt,
+            NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, from, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, to, -1, SQLITE_TRANSIENT);
+    }
+
+    if (stmt == NULL || sqlite3_step(stmt) != SQLITE_DONE)
+        g_warning("revisions: the history of %s's files was not carried to "
+                  "%s: %s", from, to, sqlite3_errmsg(self->db));
+
+    sqlite3_finalize(stmt);
+}
+
 typedef enum {
     JOB_RECORD,   /* a text, or a file read here, kept as a revision */
     JOB_PRUNE,
+    JOB_RENAME,   /* @subject's persona files are @text's now */
     JOB_RUN,      /* a caller's function, answered through a GTask */
     JOB_MARK      /* nothing: clawt_revisions_flush() waits on it */
 } JobKind;
@@ -1492,6 +1518,12 @@ run_job(gpointer data, gpointer user_data)
         g_mutex_unlock(&self->lock);
         break;
 
+    case JOB_RENAME:
+        g_mutex_lock(&self->lock);
+        db_rename_persona(self, job->subject, job->text);
+        g_mutex_unlock(&self->lock);
+        break;
+
     case JOB_RUN: {
         JsonNode *node;
 
@@ -1554,6 +1586,23 @@ clawt_revisions_prune_later(ClawtRevisions *self, guint keep)
     job = g_new0(Job, 1);
     job->kind = JOB_PRUNE;
     job->keep = keep;
+    queue_job(self, job);
+}
+
+void
+clawt_revisions_rename_agent_later(ClawtRevisions *self,
+                                   const gchar    *from,
+                                   const gchar    *to)
+{
+    Job *job;
+
+    g_return_if_fail(CLAWT_IS_REVISIONS(self));
+    g_return_if_fail(from != NULL && to != NULL);
+
+    job = g_new0(Job, 1);
+    job->kind = JOB_RENAME;
+    job->subject = g_strdup(from);
+    job->text = g_strdup(to);
     queue_job(self, job);
 }
 

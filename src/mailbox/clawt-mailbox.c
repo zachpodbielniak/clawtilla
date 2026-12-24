@@ -3287,6 +3287,131 @@ exec_simple(
 	return FALSE;
 }
 
+/* UPDATE @table SET @column = @to WHERE @column = @from. */
+static gboolean
+replace_value(
+	ClawtMailbox  *self,
+	const gchar   *table,
+	const gchar   *column,
+	const gchar   *from,
+	const gchar   *to,
+	GError       **error
+){
+	g_autofree gchar *sql = g_strdup_printf(
+		"UPDATE %s SET %s = ?1 WHERE %s = ?2", table, column, column);
+	sqlite3_stmt *stmt = NULL;
+
+	if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "renaming an agent in the queue");
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, to, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(stmt, 2, from, -1, SQLITE_TRANSIENT);
+
+	return step_write(self, stmt, "renaming an agent in the queue", error);
+}
+
+/* A chain with @from as one of its members, named @to; or %NULL. */
+static gchar *
+rename_in_chain(
+	const gchar *chain,
+	const gchar *from,
+	const gchar *to
+){
+	g_auto(GStrv) members = NULL;
+	guint i;
+
+	if (!clawt_round_chain_has(chain, from))
+		return NULL;
+
+	members = g_strsplit(chain, ",", -1);
+	for (i = 0; members[i] != NULL; i++) {
+		if (g_strcmp0(members[i], from) != 0)
+			continue;
+		g_free(members[i]);
+		members[i] = g_strdup(to);
+	}
+
+	return g_strjoinv(",", members);
+}
+
+gboolean
+clawt_mailbox_rename_agent(
+	ClawtMailbox  *self,
+	const gchar   *from,
+	const gchar   *to,
+	GError       **error
+){
+	static const struct {
+		const gchar *table;
+		const gchar *column;
+		gboolean     chain;
+	} places[] = {
+		{ "items", "sender", FALSE },
+		{ "items", "recipient", FALSE },
+		{ "items", "room", FALSE },
+		{ "items", "request_room", FALSE },
+		{ "items", "request_origin", FALSE },
+		{ "items", "chain", TRUE },
+		{ "turns", "room", FALSE },
+	};
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+	if (!exec_simple(self, "BEGIN IMMEDIATE", error))
+		return FALSE;
+
+	/*
+	 * Read, then written with the new value spelled out: a function of
+	 * ours in the UPDATE would run on the copy and not on the file, which
+	 * is given the statement as text.
+	 */
+	for (i = 0; i < G_N_ELEMENTS(places); i++) {
+		g_autofree gchar *sql = g_strdup_printf(
+			"SELECT DISTINCT %s FROM %s WHERE %s IS NOT NULL",
+			places[i].column, places[i].table, places[i].column);
+		g_autoptr(GPtrArray) values = g_ptr_array_new_with_free_func(g_free);
+		sqlite3_stmt *stmt = NULL;
+		guint j;
+
+		if (sqlite3_prepare_v2(self->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+			set_sqlite_error(error, self->db,
+			                 "reading the agents in the queue");
+			goto failed;
+		}
+		while (sqlite3_step(stmt) == SQLITE_ROW)
+			g_ptr_array_add(values, g_strdup(column_text(stmt, 0)));
+		sqlite3_finalize(stmt);
+
+		for (j = 0; j < values->len; j++) {
+			const gchar *value = g_ptr_array_index(values, j);
+			g_autofree gchar *renamed = NULL;
+
+			if (places[i].chain)
+				renamed = rename_in_chain(value, from, to);
+			else if (g_strcmp0(value, from) == 0)
+				renamed = g_strdup(to);
+			else
+				renamed = clawt_room_id_rename_agent(value, from, to);
+
+			if (renamed != NULL &&
+			    !replace_value(self, places[i].table, places[i].column,
+			                   value, renamed, error))
+				goto failed;
+		}
+	}
+
+	if (exec_simple(self, "COMMIT", error))
+		return TRUE;
+
+failed:
+	exec_simple(self, "ROLLBACK", NULL);
+	return FALSE;
+}
+
 gint64
 clawt_mailbox_turn_open(
 	ClawtMailbox        *self,

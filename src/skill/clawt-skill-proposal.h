@@ -536,6 +536,26 @@ clawt_skill_proposals_edit(
 );
 
 /**
+ * clawt_skill_proposals_rename_agent:
+ * @self: a #ClawtSkillProposals
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * What @from proposed is what @to proposed: who is told what became of
+ * it, and whose share of the hourly limit it counts against.
+ *
+ * Returns: how many proposals changed
+ *
+ * Since: 0.103.1
+ */
+guint
+clawt_skill_proposals_rename_agent(
+	ClawtSkillProposals *self,
+	const gchar         *from,
+	const gchar         *to
+);
+
+/**
  * clawt_skill_proposals_reject:
  * @self: a #ClawtSkillProposals
  * @library: (nullable): the fleet's skills

@@ -3993,16 +3993,37 @@ test_renaming_an_agent_follows_every_reference(void)
         "    agent: kudu\n"
         "    instructions: hi\n"
         "    schedule: manual\n"
+        "    when:\n"
+        "      all:\n"
+        "        - on: computer\n"
+        "          agent: kudu\n"
+        "        - any:\n"
+        "            - on: computer\n"
+        "              agent: oryx\n"
         "triggers:\n"
         "  - id: hook\n"
         "    agent: oryx\n"
         "    agents: [kudu]\n"
+        "    room: dm:kudu:user\n"
         "    instructions: go\n"
+        "integrations:\n"
+        "  - name: mail\n"
+        "    type: email\n"
+        "    per_agent:\n"
+        "      kudu:\n"
+        "        username: antelope\n"
+        "      oryx:\n"
+        "        username: gemsbok\n"
+        "federation:\n"
+        "  rules:\n"
+        "    - 'tier:trusted: agents=*,!kudu; delegate=ask'\n"
         "agents:\n"
         "  - id: kudu\n"
         "    name: Kudu\n"
         "  - id: oryx\n"
         "    review_by: kudu\n"
+        "    memories:\n"
+        "      readers: eland, kudu\n"
         "  - id: eland\n"
         "    review_by: lead\n", &error);
     g_assert_no_error(error);
@@ -4010,7 +4031,7 @@ test_renaming_an_agent_follows_every_reference(void)
     g_assert_true(clawt_config_rename_agent(config, "kudu", "impala",
                                             &references, &error));
     g_assert_no_error(error);
-    g_assert_cmpuint(references, ==, 6);
+    g_assert_cmpuint(references, ==, 11);
 
     g_assert_null(clawt_config_get_agent(config, "kudu"));
     g_assert_nonnull(clawt_config_get_agent(config, "impala"));
@@ -4027,18 +4048,47 @@ test_renaming_an_agent_follows_every_reference(void)
                         clawt_config_get_agent(config, "eland"), "review_by"),
                     ==, "lead");
 
-    /* The entry's own id and the six references, and no "kudu" left. */
+    g_assert_cmpstr(clawt_agent_config_get_string(
+                        clawt_config_get_agent(config, "oryx"),
+                        "memories.readers"),
+                    ==, "eland, impala");
+
+    /* The entry's own id and the eleven references, and no "kudu" left. */
     text = clawt_config_to_string(config);
     g_assert_null(strstr(text, "kudu"));
     {
         g_auto(GStrv) pieces = g_strsplit(text, "impala", -1);
 
-        g_assert_cmpuint(g_strv_length(pieces) - 1, ==, 7);
+        /* the direct room's halves are sorted again around it */
+        g_assert_cmpuint(g_strv_length(pieces) - 1, ==, 12);
+    }
+    g_assert_nonnull(strstr(text, "dm:impala:user"));
+    g_assert_nonnull(strstr(text, "agents=*,!impala; delegate=ask"));
+    {
+        g_autofree gchar *per_agent = NULL;
+        const gchar *block = strstr(text, "per_agent:");
+
+        g_assert_nonnull(block);
+        per_agent = g_strndup(block, 200);
+        g_assert_nonnull(strstr(per_agent, "impala:"));
+        g_assert_nonnull(strstr(per_agent, "antelope"));
+        g_assert_nonnull(strstr(per_agent, "gemsbok"));
     }
 
     /* Refusals change nothing. */
     g_assert_false(clawt_config_rename_agent(config, "impala", "oryx", NULL,
                                              &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_ALREADY_EXISTS));
+    g_clear_error(&error);
+    /* a sender name the routing keys on, and a room's id */
+    g_assert_false(clawt_config_rename_agent(config, "impala", "user", NULL,
+                                             &error));
+    g_assert_true(g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_INVALID_ARGUMENT));
+    g_clear_error(&error);
+    g_assert_false(clawt_config_rename_agent(config, "impala", "standup",
+                                             NULL, &error));
     g_assert_true(g_error_matches(error, CLAWT_ERROR,
                                   CLAWT_ERROR_ALREADY_EXISTS));
     g_clear_error(&error);

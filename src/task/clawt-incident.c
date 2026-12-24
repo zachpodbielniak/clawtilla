@@ -780,6 +780,61 @@ forget(
 		          error->message);
 }
 
+guint
+clawt_incident_desk_rename_agent(
+	ClawtIncidentDesk *self,
+	const gchar       *from,
+	const gchar       *to
+){
+	guint renamed = 0;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_INCIDENT_DESK(self), 0);
+	g_return_val_if_fail(from != NULL && to != NULL, 0);
+
+	for (i = 0; i < self->incidents->len; i++) {
+		ClawtIncident *incident = g_ptr_array_index(self->incidents, i);
+		gchar **names[] = { &incident->agent, &incident->origin,
+		                    &incident->recipient, &incident->retried_by };
+		g_autofree gchar *prefix = g_strdup_printf("agent:%s:", from);
+		gchar *room = clawt_room_id_rename_agent(incident->run_room, from,
+		                                         to);
+		gboolean changed = room != NULL;
+		guint j;
+
+		if (room != NULL) {
+			g_free(incident->run_room);
+			incident->run_room = room;
+		}
+
+		for (j = 0; j < G_N_ELEMENTS(names); j++) {
+			if (g_strcmp0(*names[j], from) != 0)
+				continue;
+
+			g_free(*names[j]);
+			*names[j] = g_strdup(to);
+			changed = TRUE;
+		}
+
+		/* What the next failure like it is matched on: find_open(). */
+		if (incident->key != NULL && g_str_has_prefix(incident->key, prefix)) {
+			gchar *key = g_strdup_printf("agent:%s:%s", to,
+			                             incident->key + strlen(prefix));
+
+			g_free(incident->key);
+			incident->key = key;
+			changed = TRUE;
+		}
+
+		if (changed) {
+			persist(self, incident);
+			renamed++;
+		}
+	}
+
+	return renamed;
+}
+
 void
 clawt_incident_desk_set_store(
 	ClawtIncidentDesk *self,

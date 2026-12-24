@@ -85,6 +85,7 @@ struct _ClawtMailboxRouter {
 	 */
 	ClawtMailboxRouterCapture *capture;
 	GHashTable *held;           /* agent -> HeldItem, waiting on its dir */
+	GHashTable *renaming;       /* agents whose rooms are to be renamed */
 	ClawtMailboxRouterPrefaceFunc preface_func;
 	gpointer preface_data;
 	ClawtMailboxRouterFenceFunc fence_func;     /* a rehearsal's edge */
@@ -2981,7 +2982,41 @@ item_is_result(ClawtMailboxRouter *self, ClawtMailboxItem *item)
 }
 
 /*
- * Whether @item is a result for a room @agent has a turn running in.
+ * Whether @room_id is about to have another id: it carries an agent that
+ * is being renamed.  A turn begun in it would be answered in a room that
+ * no longer exists, and the answer lost, so what is for it waits.
+ */
+static gboolean
+room_is_renamed(ClawtMailboxRouter *self, const gchar *room_id)
+{
+	GHashTableIter iter;
+	gpointer agent_id;
+
+	g_hash_table_iter_init(&iter, self->renaming);
+
+	while (g_hash_table_iter_next(&iter, &agent_id, NULL))
+		if (clawt_room_id_is_of_agent(room_id, agent_id))
+			return TRUE;
+
+	return FALSE;
+}
+
+void
+clawt_mailbox_router_set_renaming(ClawtMailboxRouter *self,
+                                  const gchar *agent_id, gboolean renaming)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+	g_return_if_fail(agent_id != NULL);
+
+	if (renaming)
+		g_hash_table_add(self->renaming, g_strdup(agent_id));
+	else if (g_hash_table_remove(self->renaming, agent_id))
+		clawt_mailbox_router_drain_all(self);
+}
+
+/*
+ * Whether @item is a result for a room @agent has a turn running in, or
+ * anything at all for a room that is being renamed.
  *
  * Held in the mailbox until that turn ends, rather than handed over.
  * A connected agent takes deliveries at the socket, and libreclaw runs
@@ -2999,6 +3034,9 @@ result_is_held(ClawtMailboxRouter *self, ClawtAgent *agent,
                ClawtMailboxItem *item)
 {
 	const gchar *room_id = clawt_mailbox_item_get_room(item);
+
+	if (room_is_renamed(self, room_id))
+		return TRUE;
 
 	return room_id != NULL && clawt_agent_is_typing_in(agent, room_id) &&
 	       item_is_result(self, item);
@@ -3547,7 +3585,8 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 
 	if (!one_session_busy && !checkout_busy &&
 	    clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
-	    !fresh_enabled && !overdue)
+	    !fresh_enabled && !overdue &&
+	    g_hash_table_size(self->renaming) == 0)
 		return clawt_mailbox_lease(mailbox, 0);
 
 	waiting = clawt_mailbox_list(mailbox, NULL);
@@ -5239,6 +5278,7 @@ clawt_mailbox_router_dispose(GObject *object)
 	g_clear_pointer(&self->resetting, g_hash_table_unref);
 	g_clear_pointer(&self->brief_pending, g_hash_table_unref);
 	g_clear_pointer(&self->held, g_hash_table_unref);
+	g_clear_pointer(&self->renaming, g_hash_table_unref);
 	g_clear_pointer(&self->session_age, g_hash_table_unref);
 
     G_OBJECT_CLASS(clawt_mailbox_router_parent_class)->dispose(object);
@@ -5269,6 +5309,8 @@ clawt_mailbox_router_init(ClawtMailboxRouter *self)
 		g_free, NULL);
 	self->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		held_item_free);
+	self->renaming = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		NULL);
 	self->session_age = g_hash_table_new_full(g_str_hash, g_str_equal,
 		g_free, g_free);
 	self->born_at = g_get_real_time() / G_USEC_PER_SEC;

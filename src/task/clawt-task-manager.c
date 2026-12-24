@@ -512,24 +512,71 @@ guint
 clawt_task_manager_rename_agent(ClawtTaskManager *self, const gchar *from,
                                 const gchar *to)
 {
+    return clawt_task_manager_rename_agent_moved(self, from, to, NULL, NULL);
+}
+
+guint
+clawt_task_manager_rename_agent_moved(ClawtTaskManager *self,
+                                      const gchar *from, const gchar *to,
+                                      const gchar *old_workspace,
+                                      const gchar *new_workspace)
+{
     guint changed = 0;
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), 0);
     g_return_val_if_fail(from != NULL, 0);
     g_return_val_if_fail(to != NULL, 0);
+    g_return_val_if_fail((old_workspace == NULL) == (new_workspace == NULL),
+                         0);
 
     for (i = 0; i < self->order->len; i++) {
         ClawtTask *task = g_hash_table_lookup(self->tasks,
                                               g_ptr_array_index(self->order,
                                                                 i));
+        g_autofree gchar *before = NULL;
+        g_autofree gchar *after = NULL;
+        gboolean named;
 
-        if (task == NULL || !clawt_task_rename_agent(task, from, to))
+        if (task == NULL)
+            continue;
+
+        /*
+         * The contract is read off the task, and is the end of the
+         * delivery held for it: the daemon knows an assignment by that
+         * text, so when one changes the other does.
+         */
+        before = clawt_task_assignment_guidance_for(task);
+        named = clawt_task_rename_agent(task, from, to);
+
+        if (old_workspace != NULL)
+            named |= clawt_task_move_workspace(task, old_workspace,
+                                               new_workspace);
+
+        after = clawt_task_assignment_guidance_for(task);
+
+        if (self->store != NULL && g_strcmp0(before, after) != 0)
+            clawt_task_store_edit_held_body(self->store,
+                                            clawt_task_get_id(task), before,
+                                            after);
+
+        if (!named)
             continue;
 
         clawt_task_manager_save(self, task, NULL);
         changed++;
     }
+
+    /*
+     * The rest is on disk only, or a copy of what is: read again when
+     * asked for, behind the rename.
+     */
+    g_hash_table_remove_all(self->cold);
+    g_hash_table_remove_all(self->notes);
+
+    if (self->store != NULL)
+        clawt_task_store_rename_agent(self->store, from, to, old_workspace,
+                                      new_workspace);
 
     return changed;
 }

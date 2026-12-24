@@ -242,6 +242,30 @@ gboolean clawt_mailbox_move_item(ClawtMailbox  *self,
                                  GError       **error);
 
 /**
+ * clawt_mailbox_rename_agent:
+ * @self: a #ClawtMailbox
+ * @from: an agent's id before a rename
+ * @to: its id after
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Every item and turn that names @from -- who sent it, the room it is
+ * answered in, the request it answers -- names @to.  Any agent's mailbox
+ * may: a question waiting for a peer is answered in the room the two
+ * share, whose id carries both.  In one transaction.
+ *
+ * A mailbox still being opened (clawt_mailbox_is_loading()) has nothing
+ * to rename yet; do it once ClawtMailbox::opened has been emitted.
+ *
+ * Returns: %TRUE when the queue names @from nowhere
+ *
+ * Since: 0.103.1
+ */
+gboolean clawt_mailbox_rename_agent(ClawtMailbox  *self,
+                                    const gchar   *from,
+                                    const gchar   *to,
+                                    GError       **error);
+
+/**
  * clawt_mailbox_unlease:
  * @self: a #ClawtMailbox
  * @id: the item's id

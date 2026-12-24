@@ -263,6 +263,36 @@ test_resolve_layers(void)
     g_assert_cmpstr(g_hash_table_lookup(explain, "reach"), ==, "tier trusted");
 }
 
+/*
+ * An agent called something else is still the one a selector names, and
+ * above all the one it keeps back; a tag or a team of the same name is
+ * not it.
+ */
+static void
+test_a_selector_follows_a_renamed_agent(void)
+{
+    static const struct {
+        const gchar *rule;
+        const gchar *renamed;   /* NULL: unchanged */
+    } cases[] = {
+        { "tier:owned: agents=*,!kudu; delegate=ask",
+          "tier:owned: agents=*,!zebra; delegate=ask" },
+        { "tier:owned: delegate=ask; agents = Kudu",
+          "tier:owned: delegate=ask; agents = zebra" },
+        { "name:kudu: agents=tag:kudu,team:kudu,kudu2,ku*", NULL },
+        { "tier:owned: reach=kudu", NULL },
+        { "nonsense", NULL },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *got = clawt_fed_rule_rename_agent(cases[i].rule,
+                                                            "kudu", "zebra");
+
+        g_assert_cmpstr(got, ==, cases[i].renamed);
+    }
+}
+
 /* Reach: listed and inbox; the agent's own list only narrows. */
 static void
 test_reach(void)
@@ -892,6 +922,8 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-model/refs-and-fence", test_refs_and_fence);
     g_test_add_func("/fed-model/weather-and-tailnet", test_weather_and_tailnet);
     g_test_add_func("/fed-model/mentions-rules-and-refs", test_mentions_rules_and_refs);
+    g_test_add_func("/fed-model/a-selector-follows-a-renamed-agent",
+                    test_a_selector_follows_a_renamed_agent);
     g_test_add_func("/fed-model/store", test_store);
     g_test_add_func("/fed-model/store-adopts-the-audit", test_store_adopts_the_audit);
 

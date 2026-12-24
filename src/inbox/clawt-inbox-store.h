@@ -419,6 +419,29 @@ clawt_inbox_store_list(
 );
 
 /**
+ * clawt_inbox_store_rename_agent:
+ * @self: a #ClawtInboxStore
+ * @from: an agent's id before a rename
+ * @to: its id after
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Its arrivals, the place each inbox was read to and its wake count,
+ * under the new id: without them the next check reads the inbox as one
+ * never seen.
+ *
+ * Returns: %TRUE when they all moved, or %FALSE with none of them moved
+ *
+ * Since: 0.103.1
+ */
+gboolean
+clawt_inbox_store_rename_agent(
+	ClawtInboxStore  *self,
+	const gchar      *from,
+	const gchar      *to,
+	GError          **error
+);
+
+/**
  * clawt_inbox_store_forget:
  * @self: a #ClawtInboxStore
  * @agent_id: the agent

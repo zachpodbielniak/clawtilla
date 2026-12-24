@@ -346,6 +346,63 @@ clawt_read_store_set(ClawtReadStore *self,
     return TRUE;
 }
 
+static void
+mark_drop_run(gpointer data)
+{
+    MarkWrite *write = data;
+    sqlite3_stmt *stmt = NULL;
+
+    if (write->db == NULL ||
+        sqlite3_prepare_v2(write->db, "DELETE FROM read_marks WHERE room = ?1",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return;
+
+    sqlite3_bind_text(stmt, 1, write->room_id, -1, SQLITE_STATIC);
+
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        g_warning("read marks: %s's mark was not dropped: %s",
+                  write->room_id, sqlite3_errmsg(write->db));
+
+    sqlite3_finalize(stmt);
+}
+
+guint
+clawt_read_store_rename_agent(ClawtReadStore *self, const gchar *from,
+                              const gchar *to)
+{
+    g_autoptr(GList) rooms = NULL;
+    GList *l;
+    guint renamed = 0;
+
+    g_return_val_if_fail(CLAWT_IS_READ_STORE(self), 0);
+    g_return_val_if_fail(from != NULL && to != NULL, 0);
+
+    rooms = g_hash_table_get_keys(self->marks);
+
+    for (l = rooms; l != NULL; l = l->next) {
+        g_autofree gchar *room = clawt_room_id_rename_agent(l->data, from,
+                                                            to);
+        ReadMark *mark;
+        MarkWrite *drop;
+
+        if (room == NULL)
+            continue;
+
+        mark = g_hash_table_lookup(self->marks, l->data);
+        clawt_read_store_set(self, room, mark->last_id, mark->last_ts, NULL);
+
+        drop = g_new0(MarkWrite, 1);
+        drop->db = self->db;
+        drop->room_id = g_strdup(l->data);
+        clawt_store_writer_push(mark_drop_run, drop, mark_write_free);
+
+        g_hash_table_remove(self->marks, l->data);
+        renamed++;
+    }
+
+    return renamed;
+}
+
 guint
 clawt_read_store_count(ClawtReadStore *self)
 {

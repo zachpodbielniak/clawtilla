@@ -1208,6 +1208,22 @@ rename_room(gchar **field, const gchar *from, const gchar *to)
     return TRUE;
 }
 
+/* @field with @from in front of it, or all of it, made @to. */
+static gboolean
+move_path(gchar **field, const gchar *from, const gchar *to)
+{
+    gchar *moved;
+
+    if (*field == NULL || !g_str_has_prefix(*field, from) ||
+        ((*field)[strlen(from)] != '/' && (*field)[strlen(from)] != '\0'))
+        return FALSE;
+
+    moved = g_strconcat(to, *field + strlen(from), NULL);
+    g_free(*field);
+    *field = moved;
+    return TRUE;
+}
+
 gboolean
 clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
 {
@@ -1234,7 +1250,40 @@ clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
         changed |= rename_field((gchar **)&g_ptr_array_index(self->owners, i),
                                 from, to);
 
+    /* "PARTY: question", as clawt_task_manager_note_unasked() writes it. */
+    if (self->unasked != NULL && g_str_has_prefix(self->unasked, from) &&
+        self->unasked[strlen(from)] == ':') {
+        gchar *unasked = g_strconcat(to, self->unasked + strlen(from), NULL);
+
+        g_free(self->unasked);
+        self->unasked = unasked;
+        changed = TRUE;
+    }
+
+    /*
+     * A shared computer shows each workspace under its agent's id,
+     * wherever it is on the host.
+     */
+    {
+        g_autofree gchar *shared_from = g_build_filename(
+            CLAWT_SHARED_WORKSPACES_ROOT, from, NULL);
+        g_autofree gchar *shared_to = g_build_filename(
+            CLAWT_SHARED_WORKSPACES_ROOT, to, NULL);
+
+        changed |= move_path(&self->checkout_guest, shared_from, shared_to);
+    }
+
     return changed;
+}
+
+gboolean
+clawt_task_move_workspace(ClawtTask *self, const gchar *from,
+                          const gchar *to)
+{
+    g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+    return move_path(&self->checkout_path, from, to);
 }
 
 gboolean

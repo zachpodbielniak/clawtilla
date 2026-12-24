@@ -893,8 +893,8 @@ test_model_fallbacks_is_a_setting(void)
 
 /*
  * CLAWT_SCHEMA_FLAG_AGENT_REF (0.92.0) is how `agent rename` finds every
- * value naming an agent, and it can rewrite only a string or a list of
- * them.  A flag on any other type would be a reference the rename skips
+ * value naming an agent, and it can rewrite only a string, a list of
+ * them, or a mapping keyed by agent id.  A flag on any other type would be a reference the rename skips
  * while the flag says it is covered.  And the rename has something to
  * walk: a schema with no marked key renames only the entry.
  */
@@ -915,12 +915,13 @@ test_agent_references_are_strings(void)
         marked++;
 
         if (schema[i].type != CLAWT_SCHEMA_STRING &&
-            schema[i].type != CLAWT_SCHEMA_STRING_LIST)
+            schema[i].type != CLAWT_SCHEMA_STRING_LIST &&
+            schema[i].type != CLAWT_SCHEMA_MAPPING)
             g_error("%s is marked as naming an agent but is a %s", schema[i].key,
                     clawt_config_schema_type_name(schema[i].type));
     }
 
-    g_assert_cmpuint(marked, >=, 11);
+    g_assert_cmpuint(marked, >=, 14);
 }
 
 int

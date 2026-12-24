@@ -109,6 +109,23 @@ gboolean clawt_read_store_set(ClawtReadStore *self,
                               GError        **error);
 
 /**
+ * clawt_read_store_rename_agent:
+ * @self: a #ClawtReadStore
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * Moves the mark of every room whose id carries @from to the id the room
+ * has now (clawt_room_id_rename_agent()), so what was read stays read.
+ *
+ * Returns: how many marks moved
+ *
+ * Since: 0.103.1
+ */
+guint clawt_read_store_rename_agent(ClawtReadStore *self,
+                                    const gchar    *from,
+                                    const gchar    *to);
+
+/**
  * clawt_read_store_count:
  * @self: a #ClawtReadStore
  *

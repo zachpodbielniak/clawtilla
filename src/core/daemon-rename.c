@@ -33,9 +33,12 @@
  *     before it is written, and is refused if the file was edited by
  *     hand meanwhile, so nothing else follows until it has landed
  *     (VENTURE #998).
- *  5. Then the rooms, the tasks, the waits, the handoffs, the named
- *     sessions and the hold follow, the reload drops the old id and starts the new one,
- *     and only now are the old transcripts deleted.
+ *  5. Then every store that names the agent follows
+ *     (rename_in_stores()), the reload drops the old id and starts the
+ *     new one, and only now are the old transcripts deleted.
+ *
+ * All the while nothing is handed to anybody for a room whose id is
+ * about to change (clawt_mailbox_router_set_renaming()).
  *
  * Any step up to the save failing undoes the ones before it
  * (rename_unwind()).
@@ -48,6 +51,24 @@
 #include <errno.h>
 #include <string.h>
 #include <glib/gstdio.h>
+
+/* A worktree in the workspace, whose repository is told it moved. */
+typedef struct {
+    gchar *repository;
+    gchar *from;
+    gchar *to;
+} RenameCheckout;
+
+static void
+rename_checkout_free(gpointer data)
+{
+    RenameCheckout *checkout = data;
+
+    g_free(checkout->repository);
+    g_free(checkout->from);
+    g_free(checkout->to);
+    g_free(checkout);
+}
 
 /* One file or directory to move, and the transcript rewrites. */
 typedef struct {
@@ -69,6 +90,8 @@ typedef struct {
     gchar           *from;
     gchar           *to;
     gchar           *workspace;    /* where it is after, for the answer */
+    gchar           *old_workspace;   /* where it was, or NULL: not moved */
+    GPtrArray       *checkouts;    /* RenameCheckout, once it has moved */
     GPtrArray       *moves;        /* RenameMove, in order */
 
     /*
@@ -124,6 +147,8 @@ rename_job_clear(gpointer data)
     g_free(job->from);
     g_free(job->to);
     g_free(job->workspace);
+    g_free(job->old_workspace);
+    g_clear_pointer(&job->checkouts, g_ptr_array_unref);
     g_clear_pointer(&job->moves, g_ptr_array_unref);
     g_free(job->container);
     g_free(job->connection);
@@ -139,12 +164,56 @@ rename_job_release(gpointer data)
     g_atomic_rc_box_release_full(data, rename_job_clear);
 }
 
+/*
+ * Whether @a and @b are one place, neither needing to exist: the same
+ * name in the same directory, which two texts may spell differently
+ * (/home is a link to /var/home on an ostree system).
+ */
+static gboolean
+same_place(const gchar *a, const gchar *b)
+{
+    g_autofree gchar *a_name = NULL;
+    g_autofree gchar *b_name = NULL;
+    g_autofree gchar *a_parent = NULL;
+    g_autofree gchar *b_parent = NULL;
+    GStatBuf a_info;
+    GStatBuf b_info;
+
+    if (g_strcmp0(a, b) == 0)
+        return TRUE;
+
+    a_name = g_path_get_basename(a);
+    b_name = g_path_get_basename(b);
+    a_parent = g_path_get_dirname(a);
+    b_parent = g_path_get_dirname(b);
+
+    return g_strcmp0(a_name, b_name) == 0 &&
+           g_stat(a_parent, &a_info) == 0 && g_stat(b_parent, &b_info) == 0 &&
+           a_info.st_dev == b_info.st_dev && a_info.st_ino == b_info.st_ino;
+}
+
+/*
+ * One more thing to move -- unless it is on the list already.  With
+ * `defaults.workspace_root` left alone an agent's workspace *is* its
+ * state directory, and the second move of the one directory found
+ * nothing at the old place and failed the rename of every agent on a
+ * default fleet (VENTURE #1020).
+ */
 static void
 add_move(RenameJob *job, const gchar *from, const gchar *to,
          const gchar *old_room, const gchar *new_room)
 {
-    RenameMove *move = g_new0(RenameMove, 1);
+    RenameMove *move;
+    guint i;
 
+    for (i = 0; old_room == NULL && i < job->moves->len; i++) {
+        move = g_ptr_array_index(job->moves, i);
+
+        if (!move->transcript && same_place(move->from, from))
+            return;
+    }
+
+    move = g_new0(RenameMove, 1);
     move->from = g_strdup(from);
     move->to = g_strdup(to);
     move->transcript = old_room != NULL;
@@ -611,6 +680,9 @@ rename_answer(RenameJob *job, JsonNode *reply)
 {
     if (job->daemon->renaming != NULL)
         g_hash_table_remove(job->daemon->renaming, job->from);
+    if (job->daemon->router != NULL)
+        clawt_mailbox_router_set_renaming(job->daemon->router, job->from,
+                                          FALSE);
 
     if (job->pending != NULL)
         clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
@@ -769,6 +841,53 @@ rename_unwind(RenameJob *job)
 
 /* ── Going through with it ───────────────────────────────────────── */
 
+/*
+ * Tells the repositories.  A thread's: it runs git, and git may wait on
+ * the disk.  The agent works in the checkout whatever comes of it; what
+ * is lost is the record that keeps `git worktree prune` off it.
+ */
+static void
+rename_checkouts(RenameJob *job)
+{
+    guint i;
+
+    for (i = 0; job->checkouts != NULL && i < job->checkouts->len; i++) {
+        RenameCheckout *checkout = g_ptr_array_index(job->checkouts, i);
+        g_autoptr(GError) error = NULL;
+
+        /* a task's record outlives its checkout */
+        if (g_file_test(checkout->to, G_FILE_TEST_IS_DIR) &&
+            !clawt_task_checkout_moved(checkout->repository, checkout->from,
+                                       checkout->to, &error))
+            g_warning("rename %s: %s was not told its worktree is now %s: "
+                      "%s", job->from, checkout->repository, checkout->to,
+                      error->message);
+    }
+}
+
+/* What is in its own mailbox: what it was sent, and could not take. */
+static void
+rename_own_mailbox(ClawtMailbox *mailbox, gboolean ok, const gchar *reason,
+                   gpointer data)
+{
+    const gchar *const *names = data;
+    g_autoptr(GError) error = NULL;
+
+    (void)reason;
+
+    if (ok && !clawt_mailbox_rename_agent(mailbox, names[0], names[1],
+                                          &error))
+        g_warning("rename %s: its own mailbox keeps the old id: %s",
+                  names[0], error->message);
+}
+
+static void
+names_free(gpointer data, GClosure *closure)
+{
+    (void)closure;
+    g_strfreev(data);
+}
+
 /* Everything has followed: the fleet is read again, and the answer. */
 static void
 rename_finish(RenameJob *job)
@@ -796,6 +915,25 @@ rename_finish(RenameJob *job)
             error != NULL ? error->message
                           : "the reload after the rename failed"));
         return;
+    }
+
+    /*
+     * Its own mailbox moved with the files and is opened by the reload,
+     * on the writer.  Nothing in it waits to be delivered, so a moment
+     * later is soon enough.
+     */
+    {
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->to);
+        ClawtMailbox *mailbox = agent != NULL
+            ? clawt_agent_get_mailbox(agent) : NULL;
+        const gchar *names[] = { job->from, job->to, NULL };
+
+        if (mailbox != NULL && clawt_mailbox_is_loading(mailbox))
+            g_signal_connect_data(mailbox, "opened",
+                                  G_CALLBACK(rename_own_mailbox),
+                                  g_strdupv((gchar **)names), names_free, 0);
+        else if (mailbox != NULL)
+            rename_own_mailbox(mailbox, TRUE, NULL, names);
     }
 
     clawt_event_bus_emit(self->bus, "agent.created", job->to);
@@ -834,6 +972,17 @@ rename_finish(RenameJob *job)
 
     rename_answer(job, clawt_ipc_response_new(
         job->request, json_builder_get_root(builder)));
+}
+
+static void
+rename_dropped(RenameJob *job)
+{
+    if (job->checkouts == NULL) {
+        rename_finish(job);
+        return;
+    }
+
+    stage_run(job, rename_checkouts, rename_finish);
 }
 
 /* Whether @room_id's transcript is one of the moves already. */
@@ -892,6 +1041,147 @@ add_transcripts(RenameJob *job, gboolean late)
     }
 }
 
+/*
+ * A peer with a turn open in a room whose id carries the agent, or %NULL.
+ * The turn answers in the room it was asked in, and after the rename
+ * there is none by that id: the answer was recorded nowhere and the
+ * asker never had it (VENTURE #1020).  A stopped peer has none running --
+ * what a restart cut goes back to its mailbox, which is renamed.
+ */
+static gchar *
+busy_peer(ClawtDaemon *self, const gchar *id)
+{
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    guint i;
+
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgent *peer = g_ptr_array_index(agents, i);
+        ClawtMailbox *mailbox = clawt_agent_get_mailbox(peer);
+        ClawtLink *link = clawt_agent_get_link(peer);
+        g_autoptr(GPtrArray) turns = NULL;
+        guint j;
+
+        if (mailbox == NULL || link == NULL || !clawt_link_is_open(link) ||
+            g_strcmp0(clawt_agent_get_id(peer), id) == 0)
+            continue;
+
+        turns = clawt_mailbox_turn_list_open(mailbox);
+
+        for (j = 0; turns != NULL && j < turns->len; j++) {
+            ClawtTurnRecord *turn = g_ptr_array_index(turns, j);
+
+            if (clawt_room_id_is_of_agent(turn->room, id))
+                return g_strdup(clawt_agent_get_id(peer));
+        }
+    }
+
+    return NULL;
+}
+
+/* The worktrees below the old workspace, before the tasks forget it. */
+static void
+list_checkouts(RenameJob *job)
+{
+    g_autoptr(GPtrArray) tasks = NULL;
+    guint i;
+
+    if (job->old_workspace == NULL || job->daemon->tasks == NULL)
+        return;
+
+    tasks = clawt_task_manager_list(job->daemon->tasks, NULL, TRUE);
+
+    for (i = 0; tasks != NULL && i < tasks->len; i++) {
+        ClawtTask *task = g_ptr_array_index(tasks, i);
+        const gchar *path = clawt_task_get_checkout_path(task);
+        g_autofree gchar *under = g_strconcat(job->old_workspace, "/", NULL);
+        RenameCheckout *checkout;
+
+        if (clawt_task_get_checkout_mode(task) != CLAWT_CHECKOUT_WORKTREE ||
+            path == NULL || !g_str_has_prefix(path, under) ||
+            clawt_task_get_checkout_repo(task) == NULL)
+            continue;
+
+        checkout = g_new0(RenameCheckout, 1);
+        checkout->repository = g_strdup(clawt_task_get_checkout_repo(task));
+        checkout->from = g_strdup(path);
+        checkout->to = g_build_filename(job->workspace,
+                                        path + strlen(under), NULL);
+
+        if (job->checkouts == NULL)
+            job->checkouts = g_ptr_array_new_with_free_func(
+                rename_checkout_free);
+        g_ptr_array_add(job->checkouts, checkout);
+    }
+}
+
+/*
+ * Every other store that names the agent.  One that is missed here keeps
+ * a record for an agent there is no more, and says nothing: a store added
+ * to the daemon that holds an agent's id, or a room's, belongs here, and
+ * in the test that renames an agent known to all of them.
+ *
+ * Left alone on purpose, because they say what happened and not what is:
+ * the event log, the usage ledger, provenance and the audit logs.
+ */
+static void
+rename_in_stores(RenameJob *job)
+{
+    ClawtDaemon *self = job->daemon;
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    guint i;
+
+    /*
+     * What a peer has not taken yet: a question from this agent is
+     * answered in the room the two share.  Its own is done once the
+     * reload has opened it (rename_finish()).
+     */
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgent *peer = g_ptr_array_index(agents, i);
+        ClawtMailbox *mailbox = clawt_agent_get_mailbox(peer);
+        g_autoptr(GError) error = NULL;
+
+        if (mailbox == NULL ||
+            g_strcmp0(clawt_agent_get_id(peer), job->from) == 0)
+            continue;
+
+        if (!clawt_mailbox_rename_agent(mailbox, job->from, job->to, &error))
+            g_warning("rename %s: the mailbox of %s keeps the old id: %s",
+                      job->from, clawt_agent_get_id(peer), error->message);
+    }
+
+    if (self->incidents != NULL)
+        clawt_incident_desk_rename_agent(self->incidents, job->from, job->to);
+
+    if (self->reads != NULL)
+        clawt_read_store_rename_agent(self->reads, job->from, job->to);
+
+    if (self->inbox_store != NULL) {
+        g_autoptr(GError) error = NULL;
+
+        if (!clawt_inbox_store_rename_agent(self->inbox_store, job->from,
+                                            job->to, &error))
+            g_warning("rename %s: its inboxes keep the old id: %s",
+                      job->from, error->message);
+    }
+
+    if (self->skill_proposals != NULL)
+        clawt_skill_proposals_rename_agent(self->skill_proposals, job->from,
+                                           job->to);
+
+    if (self->revisions != NULL)
+        clawt_revisions_rename_agent_later(self->revisions, job->from,
+                                           job->to);
+
+    clawt_daemon_notices_rename_agent(self, job->from, job->to);
+    clawt_daemon_grok_rename_agent(self, job->from, job->to);
+    clawt_daemon_media_rename_agent(self, job->from, job->to);
+    clawt_daemon_federation_rename_agent(self, job->from, job->to);
+    clawt_daemon_ephemeral_rename_parent(self, job->from, job->to);
+
+    /* The file it is in moved; the next render reads it there. */
+    clawt_daemon_forget_agent_token(self, job->from);
+}
+
 /* The save has landed, or was refused: the rest follows, or is undone. */
 static void
 rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
@@ -913,9 +1203,12 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
         job->rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
                                                      job->to);
 
+    list_checkouts(job);
+
     if (self->tasks != NULL)
-        job->tasks = clawt_task_manager_rename_agent(self->tasks, job->from,
-                                                     job->to);
+        job->tasks = clawt_task_manager_rename_agent_moved(
+            self->tasks, job->from, job->to, job->old_workspace,
+            job->old_workspace != NULL ? job->workspace : NULL);
 
     /*
      * Its waits too: left under the old id they were dropped at their
@@ -976,13 +1269,15 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
         g_hash_table_remove(self->idle_stopped, job->from))
         g_hash_table_add(self->idle_stopped, g_strdup(job->to));
 
+    rename_in_stores(job);
+
     /*
      * Queued behind every line for the old files and, the rooms having
      * just been renamed, before any for the new.  The reload waits for
      * it: it makes a room of every transcript it finds, and an old one
      * still there brought the old conversation back.
      */
-    writer_run(job, rename_drop_old, rename_finish);
+    writer_run(job, rename_drop_old, rename_dropped);
 }
 
 /* The files are under the new id: the configuration, and its save. */
@@ -996,6 +1291,23 @@ rename_moved(RenameJob *job)
     if (job->error != NULL) {
         rename_unwind(job);
         return;
+    }
+
+    /*
+     * Asked again: what the router holds back is only what comes out of a
+     * mailbox, and a commit takes minutes.
+     */
+    {
+        g_autofree gchar *peer = busy_peer(self, job->from);
+
+        if (peer != NULL) {
+            g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                        "%s began a turn in its conversation with %s "
+                        "meanwhile; rename it once that has ended", peer,
+                        job->from);
+            rename_unwind(job);
+            return;
+        }
     }
 
     /*
@@ -1074,6 +1386,22 @@ rename_refusal(ClawtDaemon *self, ClawtAgent *agent, ClawtAgentConfig *config)
     ClawtMailbox *mailbox = clawt_agent_get_mailbox(agent);
     ClawtComputerType type;
     const gchar *use;
+    g_autofree gchar *peer = NULL;
+
+    /*
+     * Not one that can be stopped: its configuration was not understood.
+     * Under a reserved id -- a fleet edited by hand may have an agent
+     * called `user` -- its rooms cannot be told from the operator's.
+     */
+    if (state == CLAWT_AGENT_STATE_SHADOW)
+        return g_strdup_printf(
+            "%s is not running because of its configuration (%s); put that "
+            "right first%s", id,
+            clawt_agent_get_status_detail(agent) != NULL
+                ? clawt_agent_get_status_detail(agent) : "see its status",
+            clawt_agent_id_is_reserved(id)
+                ? " -- by editing its id in the file: under this one its "
+                  "conversations cannot be told from others'" : "");
 
     if (state != CLAWT_AGENT_STATE_STOPPED && state != CLAWT_AGENT_STATE_ERROR)
         return g_strdup_printf("%s is %s; stop it first "
@@ -1097,6 +1425,29 @@ rename_refusal(ClawtDaemon *self, ClawtAgent *agent, ClawtAgentConfig *config)
         return g_strdup_printf("%s still has work waiting in its mailbox; "
                                "start it so the work lands, and stop it "
                                "again once it is done", id);
+
+    /* Not known to be empty until it is open. */
+    if (mailbox != NULL && clawt_mailbox_is_loading(mailbox))
+        return g_strdup_printf("%s's mailbox is still being opened; try "
+                               "again in a moment", id);
+
+    peer = busy_peer(self, id);
+    if (peer != NULL)
+        return g_strdup_printf("%s is still answering in its conversation "
+                               "with %s, and the answer would have nowhere "
+                               "to go; rename %s once that turn has ended",
+                               peer, id, id);
+
+    if (self->browsers != NULL) {
+        g_autofree gchar *key = clawt_browser_manager_session_key(
+            CLAWT_BROWSER_OWN, id, NULL);
+        g_autoptr(ClawtBrowser) browser = clawt_browser_manager_lookup(
+            self->browsers, key);
+
+        if (browser != NULL && clawt_browser_is_running(browser))
+            return g_strdup_printf("%s's browser is still closing; try "
+                                   "again in a moment", id);
+    }
 
     /*
      * A box or a VM of its own is built around the old id: its name, the
@@ -1140,6 +1491,7 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     g_autofree gchar *agents_root = NULL;
     g_autofree gchar *old_workspace = NULL;
     g_autoptr(GError) error = NULL;
+    const gchar *chosen;
     ClawtAgentConfig *config;
     ClawtAgent *agent;
     RenameJob *job;
@@ -1157,20 +1509,26 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                    "there is no agent by that id");
 
-    if (!clawt_is_valid_id(to))
-        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
-                                   "the new id may hold only letters, "
-                                   "digits, '-' and '_'");
-
     if (g_strcmp0(from, to) == 0)
         return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                    "that is already its id");
 
-    if (clawt_config_get_agent(self->config, to) != NULL ||
-        clawt_agent_manager_get(self->agents, to) != NULL)
+    /*
+     * What a new agent is held to (VENTURE #1019): an agent renamed to
+     * `user` or `clawtilla` saved, and at the next start was a shadow whose
+     * messages would have been the operator's.
+     */
+    if (!clawt_config_check_new_agent_id(self->config, to, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    if (clawt_agent_manager_get(self->agents, to) != NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
                                    "there is already an agent with the new "
                                    "id");
+
+    if (self->rooms != NULL && clawt_room_manager_get(self->rooms, to) != NULL)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
+                                   "there is already a room with the new id");
 
     refusal = rename_refusal(self, agent, config);
 
@@ -1210,14 +1568,18 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
     /*
      * Its workspace, when it is where clawtilla put it.  A workspace the
      * configuration names stays where it was named: somebody chose it.
+     * `workspace:` with nothing after it names none, here as where it is
+     * read; taken for a name, the files stayed and the renamed agent
+     * started in an empty directory (VENTURE #1020).
      */
     old_workspace = clawt_agent_config_get_workspace(config);
+    chosen = clawt_agent_config_get_string(config, "workspace");
 
-    if (old_workspace != NULL &&
-        !clawt_agent_config_has_key(config, "workspace")) {
+    if (old_workspace != NULL && (chosen == NULL || *chosen == '\0')) {
         g_autofree gchar *parent = g_path_get_dirname(old_workspace);
 
         job->workspace = g_build_filename(parent, to, NULL);
+        job->old_workspace = g_strdup(old_workspace);
 
         if (g_file_test(old_workspace, G_FILE_TEST_EXISTS) ||
             g_file_test(old_workspace, G_FILE_TEST_IS_SYMLINK))
@@ -1238,6 +1600,47 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
 
         if (g_file_test(old_own, G_FILE_TEST_IS_DIR))
             add_move(job, old_own, new_own, NULL, NULL);
+    }
+
+    /*
+     * What else is kept under the state directory by its id: its own
+     * browser's profile (clawt_browser_manager_obtain()), its box's own
+     * CLI login (clawt_login_private_root()) -- left behind, the next
+     * agent given the old id would have started signed in with it -- its
+     * virtual display's directory (clawt_config_display_dir()), the memory
+     * changes proposed to it, the desktop steps it saved and the look it
+     * was given in the office.
+     */
+    {
+        static const struct {
+            const gchar *directory;
+            const gchar *format;
+        } kept[] = {
+            { "browsers", "agent.%s" },
+            { "logins", "%s" },
+            { "displays", "%s" },
+            { "memory-review", "%s.json" },
+            { "saved-steps", "%s.yaml" },
+            { "office/characters", "%s" },
+        };
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(kept); i++) {
+            g_autoptr(GString) old_leaf = g_string_new(kept[i].format);
+            g_autoptr(GString) new_leaf = g_string_new(kept[i].format);
+            g_autofree gchar *old_path = NULL;
+            g_autofree gchar *new_path = NULL;
+
+            g_string_replace(old_leaf, "%s", from, 1);
+            g_string_replace(new_leaf, "%s", to, 1);
+            old_path = g_build_filename(self->state_dir, kept[i].directory,
+                                        old_leaf->str, NULL);
+            new_path = g_build_filename(self->state_dir, kept[i].directory,
+                                        new_leaf->str, NULL);
+
+            if (g_file_test(old_path, G_FILE_TEST_EXISTS))
+                add_move(job, old_path, new_path, NULL, NULL);
+        }
     }
 
     /* Its own container, kept across the rename (container_stage()). */
@@ -1275,6 +1678,8 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
         self->renaming = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
     g_hash_table_insert(self->renaming, g_strdup(from), g_strdup(to));
+    if (self->router != NULL)
+        clawt_mailbox_router_set_renaming(self->router, from, TRUE);
 
     job->daemon = g_object_ref(self);
     job->context = g_main_context_ref(self->main_context != NULL

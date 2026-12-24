@@ -607,22 +607,42 @@ clawt_wait_manager_rename_agent(
 	const gchar      *from,
 	const gchar      *to
 ){
-	g_autoptr(GPtrArray) theirs = NULL;
+	g_autoptr(GPtrArray) all = NULL;
+	guint moved = 0;
 	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_WAIT_MANAGER(self), 0);
 	g_return_val_if_fail(from != NULL && to != NULL, 0);
 
-	theirs = clawt_wait_manager_list(self, from);
+	/*
+	 * Everybody's, not only its own: a peer may be waiting in the room
+	 * the two of them share, or for something this agent is to do.
+	 */
+	all = clawt_wait_manager_list(self, NULL);
 
-	for (i = 0; i < theirs->len; i++) {
-		ClawtWait *wait = g_ptr_array_index(theirs, i);
+	for (i = 0; i < all->len; i++) {
+		ClawtWait *wait = g_ptr_array_index(all, i);
+		gchar *condition;
+		gboolean changed = FALSE;
 
 		if (wait->state != CLAWT_WAIT_PENDING)
 			continue;
 
-		g_free(wait->agent_id);
-		wait->agent_id = g_strdup(to);
+		if (g_strcmp0(wait->agent_id, from) == 0) {
+			g_free(wait->agent_id);
+			wait->agent_id = g_strdup(to);
+			moved++;
+			changed = TRUE;
+		}
+
+		condition = clawt_condition_text_rename_agent(wait->condition, from,
+		                                              to);
+
+		if (condition != NULL) {
+			g_free(wait->condition);
+			wait->condition = condition;
+			changed = TRUE;
+		}
 
 		/*
 		 * A clawtilla room whose id carries the agent -- its direct
@@ -638,14 +658,18 @@ clawt_wait_manager_rename_agent(
 			if (room != NULL) {
 				g_free(wait->room_id);
 				wait->room_id = room;
+				changed = TRUE;
 			}
 		}
+
+		if (!changed)
+			continue;
 
 		save_or_warn(self, wait);
 		emit_changed(self, wait);
 	}
 
-	return theirs->len;
+	return moved;
 }
 
 void

@@ -328,6 +328,61 @@ clawt_condition_leaf_kinds(void)
 
 /* ── The tree ────────────────────────────────────────────────────── */
 
+/*
+ * Whatever its kind, a leaf's agent is its `agent` field, and nothing
+ * else in a tree has that name -- so the tree is walked as JSON, without
+ * a list of the kinds that have one.
+ */
+static gboolean
+rename_agent_in(JsonNode *node, const gchar *from, const gchar *to)
+{
+	gboolean changed = FALSE;
+
+	if (JSON_NODE_HOLDS_ARRAY(node)) {
+		JsonArray *array = json_node_get_array(node);
+		guint i;
+
+		for (i = 0; i < json_array_get_length(array); i++)
+			changed |= rename_agent_in(json_array_get_element(array, i),
+			                           from, to);
+	} else if (JSON_NODE_HOLDS_OBJECT(node)) {
+		JsonObject *object = json_node_get_object(node);
+		g_autoptr(GList) names = json_object_get_members(object);
+		GList *l;
+
+		for (l = names; l != NULL; l = l->next) {
+			JsonNode *value = json_object_get_member(object, l->data);
+
+			if (!JSON_NODE_HOLDS_VALUE(value)) {
+				changed |= rename_agent_in(value, from, to);
+			} else if (g_strcmp0(l->data, "agent") == 0 &&
+			           json_node_get_value_type(value) == G_TYPE_STRING &&
+			           g_strcmp0(json_node_get_string(value), from) == 0) {
+				json_object_set_string_member(object, "agent", to);
+				changed = TRUE;
+			}
+		}
+	}
+
+	return changed;
+}
+
+gchar *
+clawt_condition_text_rename_agent(const gchar *text, const gchar *from,
+                                  const gchar *to)
+{
+	g_autoptr(JsonNode) tree = NULL;
+
+	g_return_val_if_fail(from != NULL && to != NULL, NULL);
+
+	tree = text != NULL ? json_from_string(text, NULL) : NULL;
+
+	if (tree == NULL || !rename_agent_in(tree, from, to))
+		return NULL;
+
+	return json_to_string(tree, FALSE);
+}
+
 static void
 condition_free(ClawtCondition *self)
 {

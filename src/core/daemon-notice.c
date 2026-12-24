@@ -205,7 +205,8 @@ typedef enum {
     NOTICE_JOB_MUTE,
     NOTICE_JOB_UNMUTE,
     NOTICE_JOB_PRUNE,
-    NOTICE_JOB_LAPSE
+    NOTICE_JOB_LAPSE,
+    NOTICE_JOB_RENAME
 } NoticeJobKind;
 
 typedef struct {
@@ -222,6 +223,7 @@ typedef struct {
     gboolean          read;
     gint64            id;
     gchar            *agent;
+    gchar            *renamed;    /* what @agent is called now */
     gint64            until;
     gint64            now;
     guint             keep;
@@ -249,6 +251,7 @@ notice_job_free(gpointer data)
     g_clear_pointer(&job->request, json_node_unref);
     g_clear_pointer(&job->notice, clawt_notice_free);
     g_free(job->agent);
+    g_free(job->renamed);
     g_clear_error(&job->error);
     g_clear_pointer(&job->reply, json_node_unref);
     g_free(job);
@@ -359,6 +362,12 @@ notice_job_finish(ClawtDaemon *self, NoticeJob *job)
     case NOTICE_JOB_PRUNE:
         break;
 
+    case NOTICE_JOB_RENAME:
+        if (!job->ok)
+            g_warning("notices: the mute of %s was not saved under %s",
+                      job->agent, job->renamed);
+        break;
+
     case NOTICE_JOB_LAPSE:
         publish_changed(self, "unmuted", NULL, 0);
         break;
@@ -422,6 +431,10 @@ notice_job_run(gpointer data)
         break;
     case NOTICE_JOB_LAPSE:
         job->count = clawt_notice_store_prune(job->store, 0, 0, job->now);
+        break;
+    case NOTICE_JOB_RENAME:
+        job->ok = clawt_notice_store_rename_mute(job->store, job->agent,
+                                                 job->renamed);
         break;
     }
 
@@ -1344,4 +1357,35 @@ clawt_daemon_handle_notice(ClawtDaemon  *self,
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
                                    message);
     }
+}
+
+/*
+ * The table first, unlike a mute: nothing may announce the agent under
+ * its new id before the mute it had is in force for it.
+ */
+void
+clawt_daemon_notices_rename_agent(ClawtDaemon *self, const gchar *from,
+                                  const gchar *to)
+{
+    const gint64 *until;
+    NoticeJob *job;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    until = self->notices_mutes != NULL
+        ? g_hash_table_lookup(self->notices_mutes, from) : NULL;
+
+    if (until == NULL)
+        return;
+
+    mutes_set(self, to, *until);
+    g_hash_table_remove(self->notices_mutes, from);
+
+    if (self->notices == NULL)
+        return;
+
+    job = notice_job_new(NOTICE_JOB_RENAME);
+    job->agent = g_strdup(from);
+    job->renamed = g_strdup(to);
+    notice_job_start(self, job, NULL);
 }

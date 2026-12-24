@@ -7009,6 +7009,60 @@ clawt_config_get_agent(ClawtConfig *self, const gchar *id)
     return NULL;
 }
 
+gboolean
+clawt_config_check_new_agent_id(ClawtConfig *self, const gchar *id,
+                                GError **error)
+{
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    if (!clawt_is_valid_id(id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a usable agent id: ids may hold only "
+                    "lowercase letters, digits, '-' and '_', and must not "
+                    "start with punctuation",
+                    id != NULL ? id : "");
+        return FALSE;
+    }
+
+    if (clawt_agent_id_is_reserved(id)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is reserved: it is a sender name clawtilla's own "
+                    "routing keys on. Pick another id.", id);
+        return FALSE;
+    }
+
+    if (clawt_config_get_agent(self, id) != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "an agent called '%s' already exists", id);
+        return FALSE;
+    }
+
+    /*
+     * Nor a room's: every resolver tries a room first, so the room would
+     * shadow the conversation with the agent.  The room manager refuses
+     * the same pair the other way round.
+     */
+    rooms = clawt_config_get_rooms(self);
+
+    for (i = 0; i < rooms->len; i++) {
+        ClawtRoomSpec *spec = g_ptr_array_index(rooms, i);
+
+        if (g_strcmp0(spec->id, id) != 0)
+            continue;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                    "'%s' is a room, and an agent of the same name could "
+                    "not be talked to: its conversation would open on the "
+                    "room. Pick another id.", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 ClawtAgentConfig *
 clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
 {
@@ -7017,27 +7071,8 @@ clawt_config_add_agent(ClawtConfig *self, const gchar *id, GError **error)
 
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
 
-    if (!clawt_is_valid_id(id)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a usable agent id: ids may hold only "
-                    "lowercase letters, digits, '-' and '_', and must not "
-                    "start with punctuation",
-                    id != NULL ? id : "");
+    if (!clawt_config_check_new_agent_id(self, id, error))
         return NULL;
-    }
-
-    if (clawt_agent_id_is_reserved(id)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is reserved: it is a sender name clawtilla's own "
-                    "routing keys on. Pick another id.", id);
-        return NULL;
-    }
-
-    if (clawt_config_get_agent(self, id) != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
-                    "an agent called '%s' already exists", id);
-        return NULL;
-    }
 
     entry = yaml_node_new_mapping(NULL);
     id_node = yaml_node_new_string(id);
@@ -8146,13 +8181,88 @@ clawt_config_remove_agent(ClawtConfig *self, const gchar *id)
 }
 
 /*
- * Every value at the dotted @parts below @node that is @from, made @to.
+ * One scalar naming agents, made to name @to where it named @from.  Three
+ * spellings, and no two can be confused, since an id holds neither a
+ * comma nor a colon: an id; ids with commas between them
+ * (`memories.readers`); and the id of a room that is the agent's own, as
+ * `triggers.room` may be (`dm:kudu:user`).
+ */
+static gboolean
+rename_scalar(YamlNode *node, const gchar *from, const gchar *to)
+{
+    const gchar *value = yaml_node_get_string(node);
+    g_autofree gchar *room = NULL;
+    g_auto(GStrv) ids = NULL;
+    gboolean changed = FALSE;
+    guint i;
+
+    if (value == NULL)
+        return FALSE;
+
+    if (strcmp(value, from) == 0) {
+        yaml_node_set_string(node, to);
+        return TRUE;
+    }
+
+    room = clawt_room_id_rename_agent(value, from, to);
+
+    if (room != NULL) {
+        yaml_node_set_string(node, room);
+        return TRUE;
+    }
+
+    if (strchr(value, ',') == NULL)
+        return FALSE;
+
+    ids = g_strsplit(value, ",", -1);
+
+    for (i = 0; ids[i] != NULL; i++) {
+        if (g_strcmp0(g_strstrip(ids[i]), from) != 0)
+            continue;
+
+        g_free(ids[i]);
+        ids[i] = g_strdup(to);
+        changed = TRUE;
+    }
+
+    if (changed) {
+        g_autofree gchar *joined = g_strjoinv(", ", ids);
+
+        yaml_node_set_string(node, joined);
+    }
+
+    return changed;
+}
+
+/*
+ * A block whose keys are agent ids, the block under @from put under @to.
+ *
+ * One already there belongs to no agent -- the new id was checked free --
+ * so the agent's own settings replace it rather than being lost to it.
+ */
+static guint
+rename_member(YamlMapping *mapping, const gchar *from, const gchar *to)
+{
+    g_autoptr(YamlNode) block = yaml_mapping_dup_member(mapping, from);
+
+    if (block == NULL)
+        return 0;
+
+    yaml_mapping_remove_member(mapping, from);
+    yaml_mapping_set_member(mapping, to, block);
+    return 1;
+}
+
+/*
+ * Every value at the dotted @parts below @node that names @from, made to
+ * name @to.
  *
  * Generic over the shape on purpose: a list on the way down is walked
  * element by element with the same remaining path, so `rooms.members`
  * reaches each room's list and `agents.review_by` each agent's value
  * without this knowing which sections are lists.  A list at the end is
- * a list of ids; a scalar at the end is one id.
+ * a list of ids; a scalar at the end is rename_scalar()'s; a mapping at
+ * the end is keyed by agent id.
  */
 static guint
 rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
@@ -8178,8 +8288,7 @@ rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
                 renamed += rename_values_at(element, parts, from, to);
             } else if (yaml_node_get_node_type(element) ==
                            YAML_NODE_SCALAR &&
-                       g_strcmp0(yaml_node_get_string(element), from) == 0) {
-                yaml_node_set_string(element, to);
+                       rename_scalar(element, from, to)) {
                 renamed++;
             }
         }
@@ -8189,7 +8298,7 @@ rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
 
     if (type == YAML_NODE_MAPPING) {
         if (parts[0] == NULL)
-            return 0;
+            return rename_member(yaml_node_get_mapping(node), from, to);
 
         return rename_values_at(
             yaml_mapping_get_member(yaml_node_get_mapping(node), parts[0]),
@@ -8197,12 +8306,104 @@ rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
     }
 
     if (type == YAML_NODE_SCALAR && parts[0] == NULL &&
-        g_strcmp0(yaml_node_get_string(node), from) == 0) {
-        yaml_node_set_string(node, to);
+        rename_scalar(node, from, to))
         return 1;
-    }
 
     return 0;
+}
+
+/*
+ * Every condition leaf below @node about @from, made about @to.  The
+ * field is `agent` whatever the leaf's kind, and no other part of a tree
+ * has that name.
+ */
+static guint
+rename_in_condition(YamlNode *node, const gchar *from, const gchar *to)
+{
+    guint renamed = 0;
+    guint i;
+
+    if (node == NULL)
+        return 0;
+
+    if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++)
+            renamed += rename_in_condition(
+                yaml_sequence_get_element(sequence, i), from, to);
+    } else if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+        YamlMapping *mapping = yaml_node_get_mapping(node);
+
+        for (i = 0; i < yaml_mapping_get_size(mapping); i++) {
+            const gchar *key = yaml_mapping_get_key(mapping, i);
+            YamlNode *value = yaml_mapping_get_value(mapping, i);
+
+            if (value == NULL)
+                continue;
+
+            if (yaml_node_get_node_type(value) != YAML_NODE_SCALAR) {
+                renamed += rename_in_condition(value, from, to);
+            } else if (g_strcmp0(key, "agent") == 0 &&
+                       g_strcmp0(yaml_node_get_string(value), from) == 0) {
+                yaml_node_set_string(value, to);
+                renamed++;
+            }
+        }
+    }
+
+    return renamed;
+}
+
+/*
+ * The references with a grammar of their own, which the schema's flag
+ * cannot describe: a routine's condition tree, and the agent selectors in
+ * a federation rule -- where a `!kudu` left behind would stop excluding
+ * the agent it was written to keep back.
+ */
+static guint
+rename_in_grammars(ClawtConfig *self, const gchar *from, const gchar *to)
+{
+    YamlNode *routines = node_at_path(self->root, "routines", FALSE);
+    YamlNode *rules = node_at_path(self->root, "federation.rules", FALSE);
+    guint renamed = 0;
+    guint i;
+
+    if (routines != NULL &&
+        yaml_node_get_node_type(routines) == YAML_NODE_SEQUENCE) {
+        YamlSequence *sequence = yaml_node_get_sequence(routines);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++) {
+            YamlNode *routine = yaml_sequence_get_element(sequence, i);
+
+            if (yaml_node_get_node_type(routine) == YAML_NODE_MAPPING)
+                renamed += rename_in_condition(
+                    yaml_mapping_get_member(yaml_node_get_mapping(routine),
+                                            "when"), from, to);
+        }
+    }
+
+    if (rules != NULL &&
+        yaml_node_get_node_type(rules) == YAML_NODE_SEQUENCE) {
+        YamlSequence *sequence = yaml_node_get_sequence(rules);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++) {
+            YamlNode *rule = yaml_sequence_get_element(sequence, i);
+            g_autofree gchar *changed = NULL;
+
+            if (yaml_node_get_node_type(rule) != YAML_NODE_SCALAR)
+                continue;
+
+            changed = clawt_fed_rule_rename_agent(yaml_node_get_string(rule),
+                                                  from, to);
+            if (changed != NULL) {
+                yaml_node_set_string(rule, changed);
+                renamed++;
+            }
+        }
+    }
+
+    return renamed;
 }
 
 gboolean
@@ -8227,24 +8428,15 @@ clawt_config_rename_agent(ClawtConfig  *self,
     if (out_references != NULL)
         *out_references = 0;
 
-    if (!clawt_is_valid_id(to)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a usable agent id: ids may hold only "
-                    "letters, digits, '-' and '_'", to);
-        return FALSE;
-    }
-
     if (g_strcmp0(from, to) == 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "'%s' already has that id", from);
         return FALSE;
     }
 
-    if (clawt_config_get_agent(self, to) != NULL) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
-                    "there is already an agent called '%s'", to);
+    /* The rules a new agent's id is held to: it is one. */
+    if (!clawt_config_check_new_agent_id(self, to, error))
         return FALSE;
-    }
 
     /* Only an agent written in the file: the others have no entry here. */
     agents_node = node_at_path(self->root, "agents", FALSE);
@@ -8309,6 +8501,8 @@ clawt_config_rename_agent(ClawtConfig  *self,
                                            to);
         }
     }
+
+    references += rename_in_grammars(self, from, to);
 
     reload_agents(self);
 

@@ -206,6 +206,21 @@ GPtrArray *clawt_grok_store_due(ClawtGrokStore *self, gint64 now);
 guint clawt_grok_store_prune(ClawtGrokStore *self, gint64 before);
 
 /**
+ * clawt_grok_store_rename_agent:
+ * @self: a #ClawtGrokStore
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * The jobs an agent asked for and what it said back to a bot, under its
+ * new id, with the rooms they are answered in.
+ *
+ * Since: 0.103.1
+ */
+void clawt_grok_store_rename_agent(ClawtGrokStore *self,
+                                   const gchar    *from,
+                                   const gchar    *to);
+
+/**
  * clawt_grok_store_remove:
  * @self: a #ClawtGrokStore
  * @id: the job

@@ -561,6 +561,46 @@ gboolean clawt_task_store_hold_delivery(ClawtTaskStore  *self,
                                         GError         **error);
 
 /**
+ * clawt_task_store_edit_held_body:
+ * @self: a #ClawtTaskStore
+ * @task_id: a blocked task
+ * @from: what its held delivery's body ends with
+ * @to: what it is to end with
+ *
+ * Replaces the end of a held delivery's text -- the assignment contract,
+ * which names the task's checkout, when that has moved.  Does nothing
+ * when @task_id has no delivery, or its body does not end with @from.
+ *
+ * Since: 0.103.1
+ */
+void clawt_task_store_edit_held_body(ClawtTaskStore *self,
+                                     const gchar    *task_id,
+                                     const gchar    *from,
+                                     const gchar    *to);
+
+/**
+ * clawt_task_store_rename_agent:
+ * @self: a #ClawtTaskStore
+ * @from: an agent's id before a rename
+ * @to: its id after
+ * @old_workspace: (nullable): where its workspace was, or %NULL when it
+ *   did not move
+ * @new_workspace: (nullable): where it is now
+ *
+ * What this store alone knows of an agent, under its new id: who a held
+ * delivery is from and for, the tasks finished too long ago to be in the
+ * manager's memory, and who wrote each note.  The rest goes through
+ * clawt_task_manager_rename_agent().
+ *
+ * Since: 0.103.1
+ */
+void clawt_task_store_rename_agent(ClawtTaskStore *self,
+                                   const gchar    *from,
+                                   const gchar    *to,
+                                   const gchar    *old_workspace,
+                                   const gchar    *new_workspace);
+
+/**
  * clawt_task_store_take_delivery:
  * @self: a #ClawtTaskStore
  * @task_id: a blocked task

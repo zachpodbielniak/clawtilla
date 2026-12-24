@@ -591,7 +591,7 @@ Since 0.67.0 each side keeps a *roster* of the other: its agents and teams, as t
 - IPC links :: the answering daemon sends ~fed.push~ frames on the fleet connection, each bound to =IPC fed.push=.
 - Anything else :: the hello carries it.
 
-An agent removed here, or renamed (=clawtilla agent rename=), leaves the other fleet's roster at the next push, and a renamed one appears under its new id in the same push; with two fleets linked over a socket that is within a second of the reload.
+An agent removed here, or renamed (=clawtilla agent rename=), leaves the other fleet's roster at the next push, and a renamed one appears under its new id in the same push; with two fleets linked over a socket that is within a second of the reload.  A rename also follows the agent into ~federation.rules~, a peer's =agents= override and what is held for it here (since 0.103.1).
 
 Every pushed roster is verified like a request (known fleet, key, clock, addressed to us, binding, signature, replay) and then sanitised: ids as an agent id is spelled, strings bounded, at most 500 agents, unknown members dropped.  A grant changed on either side reaches the other's sidebar without a restart.  Health is /degraded/ while requests work and the stream does not.
 

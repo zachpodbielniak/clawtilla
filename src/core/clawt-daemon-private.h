@@ -3067,6 +3067,15 @@ GPtrArray *clawt_daemon_grok_attention_jobs(ClawtDaemon *self, gint64 now);
  * read from the config and clamped (0..365 and 1..3650).
  */
 gint64 clawt_daemon_grok_attention_days(ClawtDaemon *self);
+
+/*
+ * clawt_daemon_grok_rename_agent:
+ *
+ * An agent's jobs, replies and conversations with bots, under its new id.
+ * The stored ones on the Grok store's worker.
+ */
+void clawt_daemon_grok_rename_agent(ClawtDaemon *self, const gchar *from,
+                                    const gchar *to);
 gint64 clawt_daemon_grok_retention_days(ClawtDaemon *self);
 
 /*
@@ -3383,6 +3392,9 @@ gboolean clawt_daemon_ephemeral_reap_later(ClawtDaemon         *self,
                                           GDestroyNotify       destroy,
                                           GError             **error);
 void     clawt_daemon_ephemeral_reparent(ClawtDaemon *self, const gchar *gone_id);
+void     clawt_daemon_ephemeral_rename_parent(ClawtDaemon *self,
+                                              const gchar *from,
+                                              const gchar *to);
 void     clawt_daemon_ephemeral_sweep(ClawtDaemon *self, gint64 now);
 void     clawt_daemon_ephemeral_setup(ClawtDaemon *self);
 void     clawt_daemon_ephemeral_teardown(ClawtDaemon *self);
@@ -3789,6 +3801,10 @@ clawt_daemon_handle_mailserver(
 
 void clawt_daemon_media_setup(ClawtDaemon *self);
 void clawt_daemon_media_teardown(ClawtDaemon *self);
+
+/* The jobs @from asked for are @to's to collect. */
+void clawt_daemon_media_rename_agent(ClawtDaemon *self, const gchar *from,
+                                     const gchar *to);
 struct _AiMediaGenerator *clawt_daemon_media_office_client(ClawtDaemon  *self,
                                                            const gchar  *service,
                                                            GError      **error);
@@ -4439,6 +4455,10 @@ void clawt_daemon_notices_prune(ClawtDaemon *self, gint64 now);
  */
 gboolean clawt_daemon_notices_is_muted(ClawtDaemon *self, const gchar *agent,
                                        gint64 now);
+
+/* A muted agent stays muted, until when it was, under its new id. */
+void clawt_daemon_notices_rename_agent(ClawtDaemon *self, const gchar *from,
+                                       const gchar *to);
 
 /*
  * clawt_daemon_notify:
@@ -6296,6 +6316,11 @@ void clawt_daemon_federation_receive_task_state(ClawtDaemon *self,
                                                 const gchar *alias,
                                                 JsonObject  *o);
 void clawt_daemon_federation_refresh_links(ClawtDaemon *self);
+
+/* Held requests for @from, and the grants that name it, are @to's. */
+void clawt_daemon_federation_rename_agent(ClawtDaemon *self,
+                                          const gchar *from,
+                                          const gchar *to);
 const gchar *clawt_daemon_federation_fleet_id(ClawtDaemon *self);
 JsonNode *clawt_daemon_federation_fleets(ClawtDaemon *self);
 /*

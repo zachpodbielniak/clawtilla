@@ -6833,3 +6833,88 @@ clawt_daemon_handle_grok(ClawtDaemon *self,
 
     return NULL;
 }
+
+/* ── agent.rename ────────────────────────────────────────────────── */
+
+typedef struct {
+    Grok  *grok;
+    gchar *from;
+    gchar *to;
+} GrokRename;
+
+static void
+grok_rename_free(gpointer data)
+{
+    GrokRename *rename = data;
+
+    grok_unref(rename->grok);
+    g_free(rename->from);
+    g_free(rename->to);
+    g_free(rename);
+}
+
+/* Store worker only: behind every write already queued for the old id. */
+static void
+rename_worker(GTask *task, gpointer source_object, gpointer task_data,
+              GCancellable *cancellable)
+{
+    GrokRename *rename = task_data;
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (store_open(rename->grok))
+        clawt_grok_store_rename_agent(rename->grok->store, rename->from,
+                                      rename->to);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_renamed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)source;
+    (void)user_data;
+
+    g_task_propagate_boolean(G_TASK(result), NULL);
+}
+
+void
+clawt_daemon_grok_rename_agent(ClawtDaemon *self, const gchar *from,
+                               const gchar *to)
+{
+    GrokRename *rename;
+    g_autoptr(GTask) task = NULL;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->grok == NULL || grok_store_failed(self->grok))
+        return;
+
+    if (self->grok->hops != NULL) {
+        g_autoptr(GList) rooms = g_hash_table_get_keys(self->grok->hops);
+        GList *l;
+
+        for (l = rooms; l != NULL; l = l->next) {
+            gchar *renamed = clawt_room_id_rename_agent(l->data, from, to);
+            gpointer key = NULL;
+            gpointer hop = NULL;
+
+            if (renamed == NULL)
+                continue;
+
+            g_hash_table_steal_extended(self->grok->hops, l->data, &key,
+                                        &hop);
+            g_free(key);
+            g_hash_table_replace(self->grok->hops, renamed, hop);
+        }
+    }
+
+    rename = g_new0(GrokRename, 1);
+    rename->grok = grok_ref(self->grok);
+    rename->from = g_strdup(from);
+    rename->to = g_strdup(to);
+    task = grok_task_new(self->grok, on_renamed, NULL, rename,
+                         grok_rename_free);
+    store_queue(self->grok, task, rename_worker);
+}

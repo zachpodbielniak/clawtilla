@@ -411,6 +411,41 @@ clawt_room_manager_direct_id(const gchar *a, const gchar *b)
     return g_strdup_printf("dm:%s:%s", b, a);
 }
 
+/*
+ * Who @agent_id is talking to in the direct room whose id goes on with
+ * @pair after `dm:`, or %NULL when it is not one of the two.
+ *
+ * The other party may be somebody outside the fleet, whose name has
+ * colons of its own: dm:<agent>:grok:<bot>, or dm:fleet:<alias>:<name>:
+ * <agent>.  Only a whole side counts, so a bot called what an agent is
+ * called is not that agent.
+ */
+static gchar *
+direct_other_party(const gchar *pair, const gchar *agent_id)
+{
+    gsize length = strlen(agent_id);
+    const gchar *last = strrchr(pair, ':');
+
+    if (last == NULL)
+        return NULL;
+
+    if (strncmp(pair, agent_id, length) == 0 && pair[length] == ':') {
+        const gchar *other = pair + length + 1;
+
+        if (strchr(other, ':') == NULL ||
+            g_str_has_prefix(other, "grok:") ||
+            g_str_has_prefix(other, "fleet:"))
+            return g_strdup(other);
+    }
+
+    if (strcmp(last + 1, agent_id) == 0 &&
+        (strchr(pair, ':') == last || g_str_has_prefix(pair, "grok:") ||
+         g_str_has_prefix(pair, "fleet:")))
+        return g_strndup(pair, last - pair);
+
+    return NULL;
+}
+
 gchar *
 clawt_room_id_rename_agent(const gchar *room_id, const gchar *from,
                            const gchar *to)
@@ -422,15 +457,14 @@ clawt_room_id_rename_agent(const gchar *room_id, const gchar *from,
         return NULL;
 
     if (g_str_has_prefix(room_id, "dm:")) {
-        g_auto(GStrv) parts = g_strsplit(room_id + 3, ":", -1);
+        g_autofree gchar *other = direct_other_party(room_id + 3, from);
 
-        if (g_strv_length(parts) != 2 ||
-            (g_strcmp0(parts[0], from) != 0 && g_strcmp0(parts[1], from) != 0))
+        if (other == NULL)
             return NULL;
 
+        /* a room with itself has it on both sides */
         return clawt_room_manager_direct_id(
-            g_strcmp0(parts[0], from) == 0 ? to : parts[0],
-            g_strcmp0(parts[1], from) == 0 ? to : parts[1]);
+            to, g_strcmp0(other, from) == 0 ? to : other);
     }
 
     if (g_str_has_prefix(room_id, "session:")) {
@@ -477,25 +511,6 @@ clawt_room_id_is_of_agent(const gchar *room_id, const gchar *agent_id)
 
         if (clawt_fed_room_parse(room_id, NULL, &local, NULL))
             return g_strcmp0(local, agent_id) == 0;
-    }
-
-    /*
-     * A direct room with an external bot, dm:<agent>:grok:<bot>, has a
-     * colon in the other party's name.  The bot's own name is not an
-     * agent of ours, so only a whole side counts.
-     */
-    if (g_str_has_prefix(room_id, "dm:")) {
-        const gchar *pair = room_id + 3;
-        gsize length = strlen(agent_id);
-        const gchar *last = strrchr(pair, ':');
-
-        if (strncmp(pair, agent_id, length) == 0 && pair[length] == ':')
-            return TRUE;
-
-        return last != NULL && g_strcmp0(last + 1, agent_id) == 0 &&
-               (strchr(pair, ':') == last ||
-                g_str_has_prefix(pair, "grok:") ||
-                g_str_has_prefix(pair, "fleet:"));
     }
 
     /* Everything else, by the one rule that says which ids carry it. */
@@ -1012,9 +1027,9 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
         clawt_room_manager_remove(self, room_id);
 
         if (g_str_has_prefix(renamed, "dm:")) {
-            g_auto(GStrv) parts = g_strsplit(renamed + 3, ":", -1);
+            g_autofree gchar *other = direct_other_party(renamed + 3, to);
 
-            clawt_room_manager_get_direct(self, parts[0], parts[1]);
+            clawt_room_manager_get_direct(self, to, other);
         } else if (g_str_has_prefix(renamed, "session:")) {
             g_autofree gchar *sid = NULL;
 

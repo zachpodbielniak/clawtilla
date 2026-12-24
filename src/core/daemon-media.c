@@ -1855,3 +1855,37 @@ clawt_daemon_media_teardown(
 	g_clear_pointer(&self->media_jobs, json_node_unref);
 	g_clear_object(&self->media_session);
 }
+
+void
+clawt_daemon_media_rename_agent(
+	ClawtDaemon *self,
+	const gchar *from,
+	const gchar *to
+){
+	JsonObjectIter iter;
+	JsonNode *record;
+	gboolean changed = FALSE;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->media_jobs == NULL)
+		return;
+
+	/* A job is answered only to the agent that asked for it. */
+	json_object_iter_init(&iter, json_node_get_object(self->media_jobs));
+	while (json_object_iter_next(&iter, NULL, &record)) {
+		JsonObject *job = JSON_NODE_HOLDS_OBJECT(record)
+			? json_node_get_object(record) : NULL;
+
+		if (job == NULL ||
+		    g_strcmp0(json_object_get_string_member_with_default(job, "agent",
+		                                                         NULL),
+		              from) != 0)
+			continue;
+		json_object_set_string_member(job, "agent", to);
+		changed = TRUE;
+	}
+
+	if (changed)
+		jobs_save(self);
+}

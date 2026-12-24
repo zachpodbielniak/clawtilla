@@ -549,6 +549,23 @@ gboolean clawt_task_rename_agent(ClawtTask   *self,
                                  const gchar *to);
 
 /**
+ * clawt_task_move_workspace:
+ * @self: a #ClawtTask
+ * @from: a workspace's directory before it moved
+ * @to: its directory now
+ *
+ * When @self has its checkout below @from, records it below @to.  Not
+ * saved: the caller saves.
+ *
+ * Returns: %TRUE if anything changed
+ *
+ * Since: 0.103.1
+ */
+gboolean clawt_task_move_workspace(ClawtTask   *self,
+                                   const gchar *from,
+                                   const gchar *to);
+
+/**
  * clawt_task_set_room:
  * @self: a #ClawtTask
  * @room: (nullable): the room the delegating turn was running in

@@ -264,9 +264,10 @@ clawt_wait_manager_drop_agent(
  * @from: an agent's id before a rename
  * @to: its id after
  *
- * Moves every pending wait @from set to @to, with the room its notice
- * goes to renamed the way the room manager renames it, and writes each
- * record.  An agent rename that left them under the old id had them
+ * Moves every pending wait @from set to @to, and writes each record.  A
+ * wait anybody set in a room whose id carries @from follows the room, as
+ * the room manager renames it, and one for something @from is to do -- a
+ * condition whose `agent` it is -- is about @to.  An agent rename that left them under the old id had them
  * dropped at the next look, telling nobody, because no agent had that
  * id any more.
  *

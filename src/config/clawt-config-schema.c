@@ -1749,7 +1749,7 @@ static const ClawtSchemaEntry schema[] = {
   "budget rather than a formality.", "0.1.0" },
 
 { "memories.readers", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PER_AGENT |
-  CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,
+  CLAWT_SCHEMA_FLAG_COMMENTED | CLAWT_SCHEMA_FLAG_AGENT_REF, NULL, NULL,
   "Comma-separated ids of agents allowed to read this agent's memories.\n"
   "\n"
   "Empty by default, which is the whole point: an agent's memories are\n"
@@ -2530,7 +2530,7 @@ static const ClawtSchemaEntry schema[] = {
   "An id that names no agent is a warning rather than an error: an agent\n"
   "removed for the afternoon should not stop the daemon starting.", "0.2.0" },
 
-{ "integrations.per_agent", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.per_agent", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_AGENT_REF,
   NULL, NULL,
   "Per-agent overrides, keyed by agent id.\n"
   "\n"
@@ -4570,7 +4570,7 @@ static const ClawtSchemaEntry schema[] = {
   "task and outcome. A batch must fit the trigger's max_pending slots in\n"
   "full.", "0.2.0" },
 
-{ "triggers.room", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "triggers.room", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL, NULL,
   "Where the run reports, if not the agent's own conversation.",
   "0.2.0" },
 

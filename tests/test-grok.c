@@ -395,6 +395,52 @@ test_the_store_survives_a_reopen_and_settles_once(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A job and a bot's answer still to be handed over are the agent's under
+ * its new id, in its new room; a job asked for in a room it shares with a
+ * peer follows the room and stays the peer's.
+ */
+static void
+test_the_store_follows_a_renamed_agent(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-grok-name-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "grok-jobs.db", NULL);
+    g_autoptr(ClawtGrokStore) store = clawt_grok_store_new(path, NULL);
+    gint64 later = g_get_real_time() + (gint64)3600 * G_USEC_PER_SEC;
+    g_autoptr(ClawtGrokJob) mine = make_job("gj-mine", "chief", later);
+    g_autoptr(ClawtGrokJob) theirs = make_job("gj-theirs", "chief", later);
+    g_autoptr(ClawtGrokJob) got = NULL;
+    g_autoptr(ClawtGrokJob) other = NULL;
+    g_autoptr(JsonArray) replies = NULL;
+    JsonObject *reply;
+
+    clawt_grok_job_set_agent_id(mine, "kudu");
+    clawt_grok_job_set_room_id(mine, "dm:kudu:user");
+    clawt_grok_job_set_agent_id(theirs, "oryx");
+    clawt_grok_job_set_room_id(theirs, "dm:kudu:oryx");
+    g_assert_true(clawt_grok_store_add(store, mine, "d1", NULL));
+    g_assert_true(clawt_grok_store_add(store, theirs, "d2", NULL));
+    g_assert_cmpint(clawt_grok_store_add_reply(store, "chief", "kudu",
+                                               "dm:kudu:grok:chief", "done",
+                                               0, NULL), >, 0);
+
+    clawt_grok_store_rename_agent(store, "kudu", "zebra");
+
+    got = clawt_grok_store_get(store, "gj-mine");
+    g_assert_cmpstr(clawt_grok_job_get_agent_id(got), ==, "zebra");
+    g_assert_cmpstr(clawt_grok_job_get_room_id(got), ==, "dm:user:zebra");
+    other = clawt_grok_store_get(store, "gj-theirs");
+    g_assert_cmpstr(clawt_grok_job_get_agent_id(other), ==, "oryx");
+    g_assert_cmpstr(clawt_grok_job_get_room_id(other), ==, "dm:oryx:zebra");
+    replies = clawt_grok_store_take_replies(store, "chief", "zebra", 10);
+    g_assert_cmpuint(json_array_get_length(replies), ==, 1);
+    reply = json_array_get_object_element(replies, 0);
+    g_assert_cmpstr(json_object_get_string_member(reply, "body"), ==, "done");
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
 static void
 test_only_past_deadlines_are_due(void)
 {
@@ -5745,6 +5791,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/grok/store/reopen-and-settle-once",
                     test_the_store_survives_a_reopen_and_settles_once);
+    g_test_add_func("/grok/store/follows-a-renamed-agent",
+                    test_the_store_follows_a_renamed_agent);
     g_test_add_func("/grok/store/due", test_only_past_deadlines_are_due);
     g_test_add_func("/grok/store/remove-settled-only",
                     test_the_store_removes_settled_jobs_only);

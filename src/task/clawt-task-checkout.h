@@ -656,6 +656,27 @@ gboolean clawt_task_checkout_discard_finish(GAsyncResult  *result,
                                             GError       **error);
 
 /**
+ * clawt_task_checkout_moved:
+ * @repository: the operator's repository, where it is now
+ * @from: where one of its worktrees was
+ * @to: where it is now
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Tells @repository its worktree has moved.  Left with the old path it
+ * reads as one whose directory is gone, and the next `git worktree prune`
+ * (or `git gc`) drops its record, after which nothing in the checkout is
+ * a repository any more.  Waits on git: not for the main context.
+ *
+ * Returns: %TRUE when the record names @to
+ *
+ * Since: 0.103.1
+ */
+gboolean clawt_task_checkout_moved(const gchar  *repository,
+                                   const gchar  *from,
+                                   const gchar  *to,
+                                   GError      **error);
+
+/**
  * clawt_task_checkout_guidance:
  * @task: a task
  *

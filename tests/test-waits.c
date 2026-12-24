@@ -3793,6 +3793,39 @@ test_a_cancelled_wait_lets_its_task_end(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * What a peer waits for is about the agent whatever it is called, and so
+ * is the room the two share.  The wait stays the peer's.
+ */
+static void
+test_a_peers_wait_follows_a_renamed_agent(void)
+{
+	ManagerFixture fixture = { 0 };
+	ClawtWait *wait = clawt_wait_new(CLAWT_WAIT_CONDITION);
+	g_autoptr(GError) error = NULL;
+
+	manager_setup(&fixture);
+
+	wait->agent_id = g_strdup("oryx");
+	wait->room_id = g_strdup("dm:kudu:oryx");
+	wait->label = g_strdup("kudu's computer is up");
+	wait->condition = g_strdup("{\"all\":[{\"on\":\"computer\","
+	                           "\"agent\":\"kudu\",\"is\":\"running\"}]}");
+	g_assert_true(clawt_wait_manager_add(fixture.manager, wait, 0, 0,
+	                                     120 * HOUR, &error));
+	g_assert_no_error(error);
+
+	/* none of kudu's own */
+	g_assert_cmpuint(clawt_wait_manager_rename_agent(fixture.manager, "kudu",
+	                                                 "zebra"), ==, 0);
+	g_assert_cmpstr(wait->agent_id, ==, "oryx");
+	g_assert_cmpstr(wait->room_id, ==, "dm:oryx:zebra");
+	g_assert_nonnull(strstr(wait->condition, "\"agent\":\"zebra\""));
+
+	clawt_wait_unref(wait);
+	manager_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3881,6 +3914,8 @@ main(int argc, char *argv[])
 	                test_the_roster_waits_on_a_wait);
 	g_test_add_func("/waits/daemon/roster/waiting-on-an-open-task",
 	                test_the_roster_waits_on_an_open_task);
+	g_test_add_func("/waits/a-peers-follows-a-renamed-agent",
+	                test_a_peers_wait_follows_a_renamed_agent);
 	g_test_add_func("/waits/daemon/roster/precedence",
 	                test_the_roster_precedence);
 

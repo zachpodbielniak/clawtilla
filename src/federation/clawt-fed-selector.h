@@ -93,4 +93,42 @@ gboolean clawt_fed_agent_selector_matches(const gchar *selector,
                                           const gchar *team,
                                           gchar      **tags);
 
+/**
+ * clawt_fed_agent_selector_rename_agent:
+ * @selector: one agent selector, or several with commas between them
+ * @from: the agent's old id
+ * @to: its new id
+ *
+ * @selector with every bare term that is exactly @from naming @to.  A
+ * glob is left alone: it says which names it is for, and the agent has a
+ * new one.
+ *
+ * Returns: (transfer full) (nullable): the new selector, or %NULL when
+ *   @selector does not name @from
+ *
+ * Since: 0.103.1
+ */
+gchar *clawt_fed_agent_selector_rename_agent(const gchar *selector,
+                                             const gchar *from,
+                                             const gchar *to);
+
+/**
+ * clawt_fed_rule_rename_agent:
+ * @rule: a `federation.rules` entry, `SELECTOR: field=value; field=value`
+ * @from: the agent's old id
+ * @to: its new id
+ *
+ * @rule with its `agents` field renamed as
+ * clawt_fed_agent_selector_rename_agent() does.  The rule's own selector
+ * names other fleets, never an agent, and is left alone.
+ *
+ * Returns: (transfer full) (nullable): the new rule, or %NULL when @rule
+ *   does not name @from
+ *
+ * Since: 0.103.1
+ */
+gchar *clawt_fed_rule_rename_agent(const gchar *rule,
+                                   const gchar *from,
+                                   const gchar *to);
+
 G_END_DECLS

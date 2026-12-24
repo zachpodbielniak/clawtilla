@@ -101,7 +101,7 @@ typed, dashes and all.
 | ~agent discover~ | agents on disk that the config does not know about |
 | ~account list/add/rm/login~ | separate logins for an agent CLI; ~login~ runs the CLI's own login against the account's directory |
 | ~agent import <id> [--from DIR \vert{} --link DIR \vert{} --git URL] [--keep-git]~ | adopt one, keeping its state; it is not started, and an id with nothing on disk is refused |
-| ~agent rename <id> <new-id>~ | a new id for a stopped agent, keeping its files, rooms, tasks and every setting naming it |
+| ~agent rename <id> <new-id>~ | a new id for a stopped agent, keeping its files, rooms, tasks, what others have waiting from it and every setting naming it |
 | ~agent forget <id>~ | move one aside; nothing is deleted |
 | ~agent git-init~ | make the state directory a git repository, with a ~.gitignore~ that keeps credentials out |
 | ~send <target> <message…>~ | to an agent or a room |

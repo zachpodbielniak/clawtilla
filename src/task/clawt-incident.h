@@ -526,6 +526,24 @@ void clawt_incident_desk_set_event_bus(ClawtIncidentDesk *self,
                                        ClawtEventBus     *bus);
 
 /**
+ * clawt_incident_desk_rename_agent:
+ * @self: a #ClawtIncidentDesk
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * Every incident that names @from -- whose run it was, who it was
+ * reported to, who asked for the work or retried it -- names @to, and is
+ * saved.  Nothing is published or reported again.
+ *
+ * Returns: how many changed
+ *
+ * Since: 0.103.1
+ */
+guint clawt_incident_desk_rename_agent(ClawtIncidentDesk *self,
+                                       const gchar       *from,
+                                       const gchar       *to);
+
+/**
  * clawt_incident_desk_set_store:
  * @self: a #ClawtIncidentDesk
  * @store: (nullable): where incidents are written, or %NULL for memory

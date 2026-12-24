@@ -778,6 +778,34 @@ clawt_notice_store_unmute(ClawtNoticeStore *self, const gchar *agent)
     return changed;
 }
 
+gboolean
+clawt_notice_store_rename_mute(ClawtNoticeStore *self, const gchar *from,
+                               const gchar *to)
+{
+    sqlite3_stmt *stmt = NULL;
+    gboolean changed = FALSE;
+
+    g_return_val_if_fail(CLAWT_IS_NOTICE_STORE(self), FALSE);
+    g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+    write_delay();
+
+    if (sqlite3_prepare_v2(self->db,
+                           "UPDATE OR REPLACE mutes SET agent = ?2"
+                           " WHERE agent = ?1", -1, &stmt, NULL) != SQLITE_OK)
+        return FALSE;
+
+    sqlite3_bind_text(stmt, 1, from, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, to, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) == SQLITE_DONE)
+        changed = sqlite3_changes(self->db) > 0;
+
+    sqlite3_finalize(stmt);
+
+    return changed;
+}
+
 /* The one rule for "in force", so is_muted and the listings agree. */
 #define MUTE_IN_FORCE " (until = 0 OR until > ?1) "
 
