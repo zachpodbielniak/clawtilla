@@ -39,6 +39,7 @@ static const gchar SCHEMA_SQL[] =
     "  message TEXT PRIMARY KEY, room TEXT NOT NULL, state TEXT NOT NULL,"
     "  detail TEXT, time INTEGER NOT NULL);"
     "CREATE INDEX IF NOT EXISTS deliveries_room ON deliveries(room);"
+    "CREATE INDEX IF NOT EXISTS deliveries_time ON deliveries(time);"
     "CREATE TABLE IF NOT EXISTS kv ("
     "  tab TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,"
     "  PRIMARY KEY (tab, key));";
@@ -480,6 +481,48 @@ clawt_fed_store_deliveries(
     }
     sqlite3_finalize(stmt);
     return out;
+}
+
+JsonObject *
+clawt_fed_store_delivery_get(
+    ClawtFedStore *self,
+    const gchar   *message
+){
+    JsonObject *out = NULL;
+    sqlite3_stmt *stmt;
+
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), NULL);
+    if (message == NULL)
+        return NULL;
+    stmt = prepare(self, "SELECT state, detail FROM deliveries WHERE message = ?");
+    if (stmt == NULL)
+        return NULL;
+    sqlite3_bind_text(stmt, 1, message, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        out = json_object_new();
+        json_object_set_string_member(out, "state", (const gchar *)sqlite3_column_text(stmt, 0));
+        if (sqlite3_column_type(stmt, 1) != SQLITE_NULL)
+            json_object_set_string_member(out, "detail", (const gchar *)sqlite3_column_text(stmt, 1));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+void
+clawt_fed_store_deliveries_prune(
+    ClawtFedStore *self,
+    gint64         before
+){
+    sqlite3_stmt *stmt;
+
+    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+    /* A message still waiting to go has not had its last word. */
+    stmt = prepare(self, "DELETE FROM deliveries WHERE time < ? "
+                         "AND message NOT IN (SELECT id FROM msg_outbox)");
+    if (stmt == NULL)
+        return;
+    sqlite3_bind_int64(stmt, 1, before);
+    finish(self, stmt);
 }
 
 void

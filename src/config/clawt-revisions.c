@@ -60,7 +60,23 @@ struct _ClawtRevisions {
     GCond        idle_cond;
     guint        queued;
     guint        delay_ms;   /* each job, for the tests */
+
+    /* under @idle_lock */
+    guint        keep;       /* versions of a subject; 0 = every one */
+    GHashTable  *asked;      /* "kind subject" -> Asked */
 };
+
+/*
+ * How many different versions of one subject have been asked for.  A
+ * record that already has @keep later ones behind it would be pruned as
+ * soon as they were written, so it is not written: ten thousand quick
+ * saves otherwise had to be read, redacted and stored one by one before
+ * the daemon could exit.
+ */
+typedef struct {
+    guint64 versions;
+    guint   last;            /* a hash of the last text */
+} Asked;
 
 G_DEFINE_FINAL_TYPE(ClawtRevisions, clawt_revisions, G_TYPE_OBJECT)
 
@@ -78,6 +94,7 @@ clawt_revisions_finalize(GObject *object)
         g_thread_pool_free(g_steal_pointer(&self->worker), FALSE, TRUE);
 
     g_clear_pointer(&self->db, sqlite3_close);
+    g_clear_pointer(&self->asked, g_hash_table_unref);
     g_mutex_clear(&self->lock);
     g_mutex_clear(&self->idle_lock);
     g_cond_clear(&self->idle_cond);
@@ -99,6 +116,8 @@ clawt_revisions_init(ClawtRevisions *self)
     g_mutex_init(&self->lock);
     g_mutex_init(&self->idle_lock);
     g_cond_init(&self->idle_cond);
+    self->asked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        g_free);
     self->worker = g_thread_pool_new(run_job, self, 1, FALSE, NULL);
 }
 
@@ -1451,6 +1470,7 @@ typedef struct {
     gchar               *path;
     gchar               *author;
     gchar               *note;
+    guint64              version;   /* Asked.versions when it was asked */
 
     /* JOB_PRUNE */
     guint                keep;
@@ -1477,6 +1497,54 @@ job_free(Job *job)
     g_free(job);
 }
 
+/*
+ * @job's place among its subject's versions.  One kept by path is read
+ * when its turn comes, so what it holds is not known here and it is not
+ * counted as another version; nor is a text the same as the one before,
+ * which is kept as no new version at all.
+ */
+static void
+count_version(ClawtRevisions *self, Job *job)
+{
+    g_autofree gchar *key = g_strconcat(job->what, " ", job->subject, NULL);
+    Asked *asked;
+    guint hash;
+
+    g_mutex_lock(&self->idle_lock);
+
+    asked = g_hash_table_lookup(self->asked, key);
+    if (asked == NULL) {
+        asked = g_new0(Asked, 1);
+        g_hash_table_insert(self->asked, g_steal_pointer(&key), asked);
+    }
+
+    hash = job->text != NULL ? g_str_hash(job->text) : asked->last;
+    if (hash != asked->last) {
+        asked->versions++;
+        asked->last = hash;
+    }
+    job->version = asked->versions;
+
+    g_mutex_unlock(&self->idle_lock);
+}
+
+/* Whether as many later versions are waiting as are kept. */
+static gboolean
+is_superseded(ClawtRevisions *self, Job *job)
+{
+    g_autofree gchar *key = g_strconcat(job->what, " ", job->subject, NULL);
+    Asked *asked;
+    gboolean superseded;
+
+    g_mutex_lock(&self->idle_lock);
+    asked = g_hash_table_lookup(self->asked, key);
+    superseded = self->keep > 0 && asked != NULL &&
+                 asked->versions - job->version >= self->keep;
+    g_mutex_unlock(&self->idle_lock);
+
+    return superseded;
+}
+
 static void
 queue_job(ClawtRevisions *self, Job *job)
 {
@@ -1499,6 +1567,9 @@ run_job(gpointer data, gpointer user_data)
 
     switch (job->kind) {
     case JOB_RECORD:
+        if (is_superseded(self, job))
+            break;
+
         /* A file is read here, as it is now: missing means nothing to keep. */
         if (job->path != NULL && job->text == NULL &&
             !g_file_get_contents(job->path, &job->text, NULL, NULL))
@@ -1573,6 +1644,7 @@ clawt_revisions_record_later(ClawtRevisions *self,
     job->path = g_strdup(path);
     job->author = g_strdup(author);
     job->note = g_strdup(note);
+    count_version(self, job);
     queue_job(self, job);
 }
 
@@ -1586,6 +1658,11 @@ clawt_revisions_prune_later(ClawtRevisions *self, guint keep)
     job = g_new0(Job, 1);
     job->kind = JOB_PRUNE;
     job->keep = keep;
+    
+    g_mutex_lock(&self->idle_lock);
+    self->keep = keep;
+    g_mutex_unlock(&self->idle_lock);
+
     queue_job(self, job);
 }
 

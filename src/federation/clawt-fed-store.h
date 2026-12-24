@@ -173,11 +173,33 @@ void clawt_fed_store_delivery_set(ClawtFedStore *self,
  * @self: a #ClawtFedStore
  * @room: a conversation
  *
- * Returns: (transfer full): message id -> `{state, detail?}`, for drawing
- *   a conversation's ticks
+ * Returns: (transfer full): message id -> `{state, detail?}`, for every
+ *   message of the conversation there is a word on.  To draw a page of
+ *   them, ask clawt_fed_store_delivery_get() about each.
  */
 JsonObject *clawt_fed_store_deliveries(ClawtFedStore *self,
                                        const gchar   *room);
+
+/**
+ * clawt_fed_store_delivery_get:
+ * @self: a #ClawtFedStore
+ * @message: (nullable): a message's id
+ *
+ * Returns: (transfer full) (nullable): what became of it, as
+ *   `{state, detail?}`, or %NULL when there is no word on it
+ */
+JsonObject *clawt_fed_store_delivery_get(ClawtFedStore *self,
+                                         const gchar   *message);
+
+/**
+ * clawt_fed_store_deliveries_prune:
+ * @self: a #ClawtFedStore
+ * @before: forget what was last heard before this Unix time
+ *
+ * A message still in the outbox is kept whatever its age.
+ */
+void clawt_fed_store_deliveries_prune(ClawtFedStore *self,
+                                      gint64         before);
 
 /**
  * clawt_fed_store_kv_set:

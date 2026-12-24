@@ -6368,7 +6368,9 @@ gchar    *clawt_daemon_federation_open(ClawtDaemon  *self,
                                        GError      **error);
 JsonArray *clawt_daemon_federation_remote_agents(ClawtDaemon *self);
 GPtrArray *clawt_daemon_federation_mention_names(ClawtDaemon *self, const gchar *room_id);
-JsonObject *clawt_daemon_federation_deliveries(ClawtDaemon *self, const gchar *room_id);
+JsonObject *clawt_daemon_federation_delivery(ClawtDaemon *self,
+                                             const gchar *room_id,
+                                             const gchar *message_id);
 /*
  * Another fleet's agents on a team here (VENTURE #232).
  *

@@ -4226,7 +4226,8 @@ static const ClawtSchemaEntry schema[] = {
 
 { "federation.audit_retention_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "90", NULL,
   "How long the record of every request between fleets\n"
-  "(<state_dir>/federation/log.db) is kept.", "0.66.0" },
+  "(<state_dir>/federation/log.db) is kept, and with it what became of\n"
+  "each message sent.", "0.66.0" },
 
 { "federation.rules", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,
   "Grant overrides for every linked fleet a selector matches, applied in\n"
