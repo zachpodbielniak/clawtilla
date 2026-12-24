@@ -1616,6 +1616,8 @@ $(OUTDIR)/tests/test-daemon-notify: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-routine-set-when: $(CLI_BIN_TARGET)
 # grok setup --routine-key - runs the real CLI against the test's daemon.
 $(OUTDIR)/tests/test-grok: $(CLI_BIN_TARGET)
+# The MCP server test runs the real server against a stand-in daemon.
+$(OUTDIR)/tests/test-mcp-server: $(MCP_BIN_TARGET)
 
 # Each binary runs on its own, TEST_JOBS at a time (default: one per
 # core), with its own log under $(OUTDIR)/test-logs/ and its own private
@@ -1628,7 +1630,7 @@ TEST_JOBS ?=
 TEST_TIMEOUT ?= 1800
 
 .PHONY: test  ## Build and run the hermetic test suite (TEST_JOBS=N binaries at once)
-test: $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET) $(MCP_BIN_TARGET)
+test: $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET)
 	@LSAN_OPTIONS="suppressions=$(CURDIR)/$(TESTDIR)/lsan-upstream.supp:print_suppressions=0" \
 		bash $(TOOLSDIR)/clawt-test-run.sh -j "$(TEST_JOBS)" \
 			-t "$(TEST_TIMEOUT)" -b $(OUTDIR) \
