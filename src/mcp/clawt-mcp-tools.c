@@ -1714,7 +1714,8 @@ static const ToolDefinition tools[] = {
          "need nothing back -- a notice, an FYI, \"done\" -- pass reply: "
          "\"none\": they are told not to answer, and you are not woken by an "
          "acknowledgement. An agent in a linked fleet is AGENT@ALIAS, when "
-         "you may write to other fleets; its answer comes back the same way. "
+         "you may write to other fleets; its answer comes back the same way, "
+         "and reply: none, consult, priority and task_id are refused. "
          "A grok:<name> target, or a configured Grok bot's name, starts a "
          "job instead; the report comes back from grok:<name> in your "
          "conversation with that bot. clawtilla_grok_dispatch is the old "
@@ -1740,7 +1741,8 @@ static const ToolDefinition tools[] = {
          "context, so put every constraint and scope limit into the task "
          "text itself. You can assign within your own team; for anything "
          "belonging to another team, send it to the chief of staff rather "
-         "than to that team directly. thread: new runs it in a "
+         "than to that team directly. AGENT@ALIAS, in a linked fleet, takes "
+         "only task, title, reason and tags. thread: new runs it in a "
          "conversation of its own; mode: consult asks for an answer "
          "rather than work. candidates, or n with agent_id, runs the "
          "same brief N times and you are asked to pick once.",
@@ -9257,6 +9259,55 @@ on_bot_reply(const gchar *text, gboolean is_error, gpointer data)
  * unique-prefix rule stays for `grok:` names and for the send path.
  * A bare "ch" used to prefix-match chief and start an external job.
  */
+/*
+ * Why a call to @target cannot be made as asked: it names options that
+ * mean something only where this fleet runs the turn.  NULL when it names
+ * none.
+ *
+ * Refused rather than left out.  The link carries a message or a piece of
+ * work and nothing about the turn it starts, so an option dropped in
+ * silence was a consultation that came back as work done, or work that
+ * did not wait for what it had to wait for -- reported as sent.
+ */
+static gchar *
+options_not_carried(const gchar *target, GPtrArray *named)
+{
+    g_autofree gchar *list = NULL;
+
+    if (named->len == 0)
+        return NULL;
+
+    g_ptr_array_add(named, NULL);
+    list = g_strjoinv(", ", (gchar **)named->pdata);
+
+    return g_strdup_printf("%s cannot be given %s: that works only with an "
+                           "agent in this fleet. Nothing was sent. Leave it "
+                           "out, and say what you need in the text.",
+                           target, list);
+}
+
+/* The options of a message neither another fleet nor a Grok bot is told. */
+static gchar *
+message_options_refusal(const gchar *target, JsonObject *arguments,
+                        gboolean with_task)
+{
+    g_autoptr(GPtrArray) named = g_ptr_array_new();
+    const gchar *reply = argument_string(arguments, "reply");
+    const gchar *priority = argument_string(arguments, "priority");
+
+    if (argument_boolean(arguments, "consult", FALSE))
+        g_ptr_array_add(named, (gpointer)"consult");
+    if (reply != NULL && g_ascii_strcasecmp(reply, "none") == 0)
+        g_ptr_array_add(named, (gpointer)"reply: none");
+    if (priority != NULL && *priority != '\0' &&
+        g_ascii_strcasecmp(priority, "normal") != 0)
+        g_ptr_array_add(named, (gpointer)"priority");
+    if (with_task && argument_string(arguments, "task_id") != NULL)
+        g_ptr_array_add(named, (gpointer)"task_id");
+
+    return options_not_carried(target, named);
+}
+
 static gchar *
 message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
                  const gchar *turn_room, const gchar *target,
@@ -9344,6 +9395,15 @@ message_grok_bot(ClawtMcpTools *self, const gchar *agent_id,
 
     name = names[index];
     peer = g_strconcat("grok:", name, NULL);
+
+    {
+        gchar *refusal = message_options_refusal(peer, arguments, FALSE);
+
+        if (refusal != NULL) {
+            *is_error = TRUE;
+            return refusal;
+        }
+    }
 
     if (self->room_manager != NULL)
         room = clawt_room_manager_get_direct(self->room_manager, agent_id,
@@ -9491,6 +9551,14 @@ tool_message_agent(ClawtMcpTools *self,
                                    "(agents.tools.federation is off). Ask your "
                                    "operator, or write to an agent here.", target);
         }
+
+        refusal = message_options_refusal(target, arguments, TRUE);
+
+        if (refusal != NULL) {
+            *is_error = TRUE;
+            return g_steal_pointer(&refusal);
+        }
+
         return self->federation.send(agent_id, target, body, is_error,
                                      self->federation_data);
     }
@@ -11446,12 +11514,46 @@ delegate_cli_call(ClawtMcpTools *self, JsonObject *arguments)
            ? token : NULL;
 }
 
+/*
+ * The options of a delegation another fleet is not told.  A value that
+ * asks for what happens anyway (thread: standing, mode: work, review:
+ * none) is not one of them.
+ */
+static gchar *
+delegate_options_refusal(const gchar *target, JsonObject *arguments)
+{
+    static const gchar *const options[] = {
+        "after", "model", "review", "repo", "base", "project", "parent"
+    };
+    g_autoptr(GPtrArray) named = g_ptr_array_new();
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(options); i++) {
+        const gchar *value = argument_string(arguments, options[i]);
+
+        if (value != NULL && *value != '\0' &&
+            !(g_strcmp0(options[i], "review") == 0 &&
+              g_strcmp0(value, "none") == 0))
+            g_ptr_array_add(named, (gpointer)options[i]);
+    }
+
+    if (delegate_ticket(arguments) != 0)
+        g_ptr_array_add(named, (gpointer)"ticket");
+    if (g_strcmp0(argument_string(arguments, "mode"), "consult") == 0)
+        g_ptr_array_add(named, (gpointer)"mode: consult");
+    if (g_strcmp0(argument_string(arguments, "thread"), "new") == 0)
+        g_ptr_array_add(named, (gpointer)"thread: new");
+
+    return options_not_carried(target, named);
+}
+
 /* Another fleet's work: the proxy task its delegation makes. */
 typedef struct {
     ClawtMcpTools *tools;
-    const gchar   *token;
+    const gchar   *token;    /* the CLI call it is, or NULL */
     const gchar   *origin;
     const gchar   *assignee;
+    gchar         *task_id;  /* owned: the proxy, once made */
 } CliProxyWatch;
 
 static void
@@ -11465,9 +11567,13 @@ on_cli_proxy_changed(ClawtTaskManager *tasks, const gchar *task_id,
 
     if (task != NULL &&
         g_strcmp0(clawt_task_get_origin(task), watch->origin) == 0 &&
-        g_strcmp0(clawt_task_get_assignee(task), watch->assignee) == 0)
-        g_hash_table_replace(watch->tools->cli_calls,
-                             g_strdup(watch->token), g_strdup(task_id));
+        g_strcmp0(clawt_task_get_assignee(task), watch->assignee) == 0) {
+        g_free(watch->task_id);
+        watch->task_id = g_strdup(task_id);
+        if (watch->token != NULL)
+            g_hash_table_replace(watch->tools->cli_calls,
+                                 g_strdup(watch->token), g_strdup(task_id));
+    }
 }
 
 static gchar *
@@ -11577,29 +11683,33 @@ tool_delegate(ClawtMcpTools *self,
         }
         {
             CliProxyWatch watch = { self, delegate_cli_call(self, arguments),
-                                    agent_id, assignee };
-            gulong handler = 0;
-            gchar *said;
+                                    agent_id, assignee, NULL };
+            gulong handler;
+            gchar *said = delegate_options_refusal(assignee, arguments);
 
-            if (watch.token != NULL)
-                handler = g_signal_connect(self->tasks, "task-changed",
-                                           G_CALLBACK(on_cli_proxy_changed),
-                                           &watch);
+            if (said != NULL) {
+                *is_error = TRUE;
+                return said;
+            }
+
+            handler = g_signal_connect(self->tasks, "task-changed",
+                                       G_CALLBACK(on_cli_proxy_changed),
+                                       &watch);
             said = self->federation.delegate(agent_id, assignee, work, title,
                                              reason, turn_room, is_error,
                                              self->federation_data);
-            if (handler != 0) {
-                ClawtTask *proxy;
+            g_signal_handler_disconnect(self->tasks, handler);
 
-                g_signal_handler_disconnect(self->tasks, handler);
-                proxy = clawt_task_manager_get(self->tasks,
-                    g_hash_table_lookup(self->cli_calls, watch.token));
+            if (watch.task_id != NULL && tags != NULL) {
+                ClawtTask *proxy = clawt_task_manager_get(self->tasks,
+                                                          watch.task_id);
 
-                if (proxy != NULL && tags != NULL) {
+                if (proxy != NULL) {
                     clawt_task_set_tags(proxy, (const gchar *const *)tags);
                     clawt_task_manager_save(self->tasks, proxy, NULL);
                 }
             }
+            g_free(watch.task_id);
 
             return said;
         }

@@ -522,6 +522,184 @@ test_deferral_is_judged_in_the_room(void)
     tools_teardown(&fixture);
 }
 
+typedef struct {
+    guint sent;
+    guint delegated;
+} Remote;
+
+static gchar *
+fake_send(const gchar *agent_id, const gchar *ref, const gchar *body,
+          gboolean *is_error, gpointer user_data)
+{
+    (void)agent_id; (void)ref; (void)body; (void)is_error;
+    ((Remote *)user_data)->sent++;
+    return g_strdup("sent");
+}
+
+static gchar *
+fake_delegate(const gchar *agent_id, const gchar *ref, const gchar *work,
+              const gchar *title, const gchar *reason, const gchar *turn_room,
+              gboolean *is_error, gpointer user_data)
+{
+    (void)agent_id; (void)ref; (void)work; (void)title; (void)reason;
+    (void)turn_room; (void)is_error;
+    ((Remote *)user_data)->delegated++;
+    return g_strdup("delegated");
+}
+
+static gboolean
+fake_deliver(const gchar *from, const gchar *target, const gchar *body,
+             const gchar *task_id, gint depth, ClawtPriority priority,
+             gpointer user_data, GError **error)
+{
+    (void)from; (void)target; (void)body; (void)task_id; (void)depth;
+    (void)priority; (void)user_data; (void)error;
+    return TRUE;
+}
+
+/*
+ * An option the link does not carry is refused by name, and nothing is
+ * sent.  Dropped, a consultation arrived as work and work that was to
+ * wait began at once, both reported as done.
+ */
+static void
+test_another_fleet_is_not_given_what_it_is_not_told(void)
+{
+    static const struct {
+        const gchar *tool;
+        const gchar *option;    /* one more member */
+        const gchar *names;     /* what the refusal says, or NULL: it goes */
+    } rows[] = {
+        { "clawtilla_message_agent", "\"reply\":\"none\"",    "reply: none" },
+        { "clawtilla_message_agent", "\"consult\":true",      "consult" },
+        { "clawtilla_message_agent", "\"priority\":\"high\"", "priority" },
+        { "clawtilla_message_agent", "\"task_id\":\"task-1\"", "task_id" },
+        { "clawtilla_message_agent", "\"priority\":\"normal\"", NULL },
+        { "clawtilla_ask_agent",     "\"consult\":true",      "consult" },
+        { "clawtilla_delegate", "\"after\":\"task-1\"",       "after" },
+        { "clawtilla_delegate", "\"mode\":\"consult\"",       "mode: consult" },
+        { "clawtilla_delegate", "\"thread\":\"new\"",         "thread: new" },
+        { "clawtilla_delegate", "\"model\":\"m\"",            "model" },
+        { "clawtilla_delegate", "\"review\":\"delegator\"",   "review" },
+        { "clawtilla_delegate", "\"repo\":\"/src/x\"",        "repo" },
+        { "clawtilla_delegate", "\"base\":\"main\"",          "base" },
+        { "clawtilla_delegate", "\"project\":\"p\"",          "project" },
+        { "clawtilla_delegate", "\"parent\":\"this\"",        "parent" },
+        { "clawtilla_delegate", "\"ticket\":12",              "ticket" },
+        { "clawtilla_delegate",
+          "\"mode\":\"work\",\"thread\":\"standing\",\"review\":\"none\"",
+          NULL }
+    };
+    ToolsFixture fixture = { 0 };
+    ClawtMcpFederationHooks hooks = { 0 };
+    Remote remote = { 0, 0 };
+    guint went = 0;
+    guint i;
+
+    tools_setup(&fixture, "", FALSE);
+    hooks.send = fake_send;
+    hooks.delegate = fake_delegate;
+    clawt_mcp_tools_set_federation_hooks(fixture.tools, &hooks, &remote, NULL);
+    clawt_mcp_tools_set_deliver_func(fixture.tools, fake_deliver, NULL, NULL);
+    clawt_agent_config_set_boolean(
+        clawt_agent_get_config(clawt_agent_manager_get(fixture.agents, "chief")),
+        "tools.federation", TRUE);
+    clawt_agent_config_set_boolean(
+        clawt_agent_get_config(clawt_agent_manager_get(fixture.agents, "chief")),
+        "chief_of_staff", TRUE);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *arguments = g_strdup_printf(
+            "{\"agent_id\":\"atlas@lab\",\"task\":\"look\","
+            "\"body\":\"look\",\"message\":\"look\",%s}", rows[i].option);
+        g_autoptr(JsonNode) request = request_with(rows[i].tool, arguments);
+        g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+            fixture.tools, "chief", NULL, request);
+        gboolean is_error = FALSE;
+        const gchar *text = text_of(response, &is_error);
+
+        g_test_message("%s %s: %s", rows[i].tool, rows[i].option, text);
+
+        if (rows[i].names == NULL) {
+            g_assert_false(is_error);
+            went++;
+        } else {
+            g_assert_true(is_error);
+            g_assert_nonnull(strstr(text, rows[i].names));
+            g_assert_nonnull(strstr(text, "Nothing was sent"));
+        }
+
+        g_assert_cmpuint(remote.sent + remote.delegated, ==, went);
+    }
+
+    tools_teardown(&fixture);
+}
+
+static JsonArray *
+one_bot(const gchar *agent_id, gpointer user_data)
+{
+    JsonArray *bots = json_array_new();
+    JsonObject *bot = json_object_new();
+
+    (void)agent_id; (void)user_data;
+    json_object_set_string_member(bot, "name", "scout");
+    json_array_add_object_element(bots, bot);
+    return bots;
+}
+
+static void
+count_dispatch(const gchar *agent_id, const gchar *turn_room,
+               const gchar *task_id, gint depth, JsonObject *arguments,
+               ClawtMcpGrokReply reply, gpointer reply_data, gpointer user_data)
+{
+    (void)agent_id; (void)turn_room; (void)task_id; (void)depth;
+    (void)arguments;
+    (*(guint *)user_data)++;
+    reply("queued", FALSE, reply_data);
+}
+
+/* A Grok job is a job: the options of a message are refused there too. */
+static void
+test_a_bot_is_not_given_what_it_is_not_told(void)
+{
+    static const struct {
+        const gchar *option;
+        gboolean     goes;
+    } rows[] = {
+        { "\"consult\":true",      FALSE },
+        { "\"reply\":\"none\"",    FALSE },
+        { "\"priority\":\"high\"", FALSE },
+        { "\"reply\":\"answer\"",  TRUE }
+    };
+    ToolsFixture fixture = { 0 };
+    ClawtMcpGrokHooks hooks = { 0 };
+    guint dispatched = 0;
+    guint i;
+
+    tools_setup(&fixture, "", FALSE);
+    hooks.bots = one_bot;
+    hooks.dispatch = count_dispatch;
+    clawt_mcp_tools_set_grok_hooks(fixture.tools, &hooks, &dispatched, NULL);
+    clawt_mcp_tools_set_deliver_func(fixture.tools, fake_deliver, NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *arguments = g_strdup_printf(
+            "{\"agent_id\":\"grok:scout\",\"body\":\"look\",%s}",
+            rows[i].option);
+        g_autoptr(JsonNode) request = request_with("clawtilla_message_agent",
+                                                   arguments);
+        g_autoptr(JsonNode) response = clawt_mcp_tools_call(
+            fixture.tools, "chief", NULL, request);
+        gboolean is_error = FALSE;
+
+        g_test_message("%s: %s", rows[i].option, text_of(response, &is_error));
+        g_assert_true(is_error != rows[i].goes);
+        g_assert_cmpuint(dispatched, ==, rows[i].goes ? 1 : 0);
+    }
+
+    tools_teardown(&fixture);
+}
+
 /* ── The daemon's ask loop ────────────────────────────────────────── */
 
 typedef struct {
@@ -1154,6 +1332,10 @@ main(gint argc, gchar *argv[])
                     test_a_long_question_stays_text);
     g_test_add_func("/policy/tools/deferral-is-judged-in-the-room",
                     test_deferral_is_judged_in_the_room);
+    g_test_add_func("/policy/tools/another-fleet-is-not-given-what-it-is-not-told",
+                    test_another_fleet_is_not_given_what_it_is_not_told);
+    g_test_add_func("/policy/tools/a-bot-is-not-given-what-it-is-not-told",
+                    test_a_bot_is_not_given_what_it_is_not_told);
     g_test_add_func("/policy/daemon/ask-answered", test_daemon_ask_answered);
     g_test_add_func("/policy/daemon/ask-defaults", test_daemon_ask_defaults);
     g_test_add_func("/policy/daemon/ask-withdrawn-when-turn-ends",

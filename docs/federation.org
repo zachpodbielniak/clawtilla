@@ -370,7 +370,7 @@ Each conversation is a room of its own, =fed:ALIAS:LOCAL:REMOTE=, named for whom
 *** Sending
 - From a client :: click an agent under *Linked fleets* in the sidebar.  The daemon opens (or makes) the conversation with it (~federation.open~) and it opens like any room; write in it as in any chat.
 - From the CLI :: ~clawtilla send atlas@lab "can you check the nightly build?"~ -- it prints the room, and ~clawtilla room history fed:lab:user:atlas~ reads it.
-- From an agent :: ~clawtilla_message_agent~ with =agent_id: atlas@lab=, for an agent with =agents.tools.federation= (off by default; such an agent also sees other fleets' agents in ~clawtilla_list_agents~ and the links in ~clawtilla_federation_peers~).  An agent without it is told so, never silently dropped.
+- From an agent :: ~clawtilla_message_agent~ with =agent_id: atlas@lab=, for an agent with =agents.tools.federation= (off by default; such an agent also sees other fleets' agents in ~clawtilla_list_agents~ and the links in ~clawtilla_federation_peers~).  An agent without it is told so, never silently dropped.  The link carries the text and nothing about the turn it starts, so =reply: none=, =consult=, =task_id= and any =priority= but normal are refused by name rather than left out; say it in the text.
 
 A message goes to an *outbox* (~federation.db~, see [[#storage][Storage]]), sent at once when the fleet is reachable and the moment it answers again when it is not: on our link to it as a signed =message= envelope, or -- when it dials us -- pushed down the connection it keeps.  A message waiting longer than =federation.outbox_hours= (72) is given up, with a note saying so.
 
@@ -400,6 +400,8 @@ A message invites one answer, as between agents here.  The agent's closing text 
 :END:
 
 Since 0.69.0 work can be handed to another fleet's agent as a task, exactly as to one of your own: ~clawtilla_delegate~ with =agent_id: atlas@lab= (an agent with =agents.tools.federation=), ~clawtilla task create --agent atlas@lab "..."~, or ~task.create~ with =agent: atlas@lab=.
+
+What crosses is =task=, =title= and =reason=; =tags= stay on the proxy here.  =after=, =mode: consult=, =model=, =thread: new=, =review=, =repo=, =base=, =project=, =parent= and =ticket= mean something only where this fleet runs the turn, so a delegation naming one is refused and nothing is sent.
 
 *** Two tasks, one piece of work
 - On the delegating side the task is a *proxy*: its assignee is =atlas@lab=, its parent is whatever task the delegator was working on, and its =remote_peer= names the fleet.  It looks like any task in every client's task list and in ~clawtilla task list~; it is never failed by a restart (the other fleet carries it), and its settle notice reaches the delegator the usual way.
