@@ -490,10 +490,136 @@ test_the_command_reaches_the_session_account(void)
                     CLAWT_GUEST_DESKTOP_LAUNCHER);
 }
 
+/*
+ * The relay as its own process, since it owns stdin and stdout: this
+ * binary again, with a server that is one line of shell.
+ */
+static GSubprocess *
+start_relay(const gchar *server)
+{
+    g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+    g_autoptr(GError) error = NULL;
+    GSubprocess *relay = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+        &error, self, "--relay", server, NULL);
+
+    g_assert_no_error(error);
+    return relay;
+}
+
+static gboolean
+kill_relay(gpointer data)
+{
+    g_subprocess_force_exit(G_SUBPROCESS(data));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_relay_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    GPtrArray *lines = user_data;
+    gchar *line = g_data_input_stream_read_line_finish(
+        G_DATA_INPUT_STREAM(source), result, NULL, NULL);
+
+    g_ptr_array_add(lines, line);
+    if (line != NULL)
+        g_data_input_stream_read_line_async(G_DATA_INPUT_STREAM(source),
+                                            G_PRIORITY_DEFAULT, NULL,
+                                            on_relay_line, lines);
+}
+
+/*
+ * Feeds the relay @input, keeps its stdin open as a CLI does, and
+ * returns what it wrote until it closed its own end.  A relay that does
+ * not is killed after twenty seconds, which fails the caller.
+ */
+static GPtrArray *
+relay_until_closed(const gchar *server, const gchar *input)
+{
+    g_autoptr(GSubprocess) relay = start_relay(server);
+    g_autoptr(GDataInputStream) out = g_data_input_stream_new(
+        g_subprocess_get_stdout_pipe(relay));
+    GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
+    guint watchdog = g_timeout_add_seconds(20, kill_relay, relay);
+
+    g_assert_true(g_output_stream_write_all(g_subprocess_get_stdin_pipe(relay),
+                                            input, strlen(input), NULL, NULL,
+                                            NULL));
+    g_assert_true(g_output_stream_flush(g_subprocess_get_stdin_pipe(relay),
+                                        NULL, NULL));
+    g_data_input_stream_read_line_async(out, G_PRIORITY_DEFAULT, NULL,
+                                        on_relay_line, lines);
+
+    while (lines->len == 0 || g_ptr_array_index(lines, lines->len - 1) != NULL)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_ptr_array_set_size(lines, (gint)lines->len - 1);
+    g_assert_true(g_subprocess_wait(relay, NULL, NULL));
+    g_assert_true(g_subprocess_get_if_exited(relay));
+    g_source_remove(watchdog);
+
+    return lines;
+}
+
+#define CALL(id) \
+    "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\"," \
+    "\"params\":{\"name\":\"look\",\"arguments\":{}}}\n"
+
+/*
+ * A server that dies owing an answer: the call it owed is answered with
+ * an error, once, and the relay goes, while the CLI's end is still open.
+ * One already answered is not answered again.
+ */
+static void
+test_a_dead_server_answers_what_it_owed(void)
+{
+    g_autoptr(GPtrArray) lines = relay_until_closed(
+        "read a; read b; "
+        "echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; exit 3",
+        CALL("1") CALL("\"two\""));
+    g_autoptr(JsonObject) first = NULL;
+    g_autoptr(JsonObject) second = NULL;
+
+    g_assert_cmpuint(lines->len, ==, 2);
+    first = parse(g_ptr_array_index(lines, 0));
+    second = parse(g_ptr_array_index(lines, 1));
+    g_assert_cmpint(json_object_get_int_member(first, "id"), ==, 1);
+    g_assert_true(json_object_has_member(first, "result"));
+    g_assert_cmpstr(json_object_get_string_member(second, "id"), ==, "two");
+    g_assert_true(json_object_has_member(second, "error"));
+}
+
+/* The CLI closing first still gets the answer the server was writing. */
+static void
+test_a_closing_client_still_gets_its_answer(void)
+{
+    g_autoptr(GSubprocess) relay = start_relay(
+        "read a; while read b; do :; done; "
+        "echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'");
+    g_autofree gchar *out = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+
+    g_assert_true(g_subprocess_communicate_utf8(relay, CALL("1"), NULL, &out,
+                                                NULL, NULL));
+    answer = parse(out);
+    g_assert_true(json_object_has_member(answer, "result"));
+}
+
 int
 main(int argc, char *argv[])
 {
+    if (argc == 3 && g_strcmp0(argv[1], "--relay") == 0) {
+        gchar *server[] = { (gchar *)"sh", (gchar *)"-c", argv[2], NULL };
+
+        return clawt_mcp_relay_run_unfiltered(server, NULL);
+    }
+
     g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/desktop-relay/a-dead-server-answers-what-it-owed",
+                    test_a_dead_server_answers_what_it_owed);
+    g_test_add_func("/desktop-relay/a-closing-client-still-gets-its-answer",
+                    test_a_closing_client_still_gets_its_answer);
 
     g_test_add_func("/desktop-relay/outbound/permitted",
                     test_a_permitted_call_goes_through);
