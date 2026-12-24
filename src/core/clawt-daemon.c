@@ -4096,7 +4096,8 @@ clawt_daemon_send_or_record(ClawtDaemon *self, ClawtMessage *message,
      */
     if (sent < 0 &&
         (g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_FULL) ||
-         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY))) {
+         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY) ||
+         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE))) {
         g_autoptr(GError) record_error = NULL;
 
         /* The router has said on it who had no room. */

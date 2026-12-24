@@ -1708,7 +1708,7 @@ assign_round(ClawtMailboxRouter *self, ClawtRoom *room,
  */
 static gchar *
 skip_reason(guint in_chain, guint at_cap, guint chain_length, guint cap,
-            guint round, guint full)
+            guint round, guint full, guint closed)
 {
 	g_autoptr(GString) out = g_string_new(NULL);
 
@@ -1735,7 +1735,38 @@ skip_reason(guint in_chain, guint at_cap, guint chain_length, guint cap,
 		                               : "their mailboxes are full");
 	}
 
+	if (closed > 0) {
+		if (out->len > 0)
+			g_string_append(out, "; ");
+
+		g_string_append(out, closed == 1
+			? "their mailbox could not be opened"
+			: "their mailboxes could not be opened");
+	}
+
 	return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+/*
+ * Whether @agent's mailbox takes a message now.  An agent whose file
+ * would not open at start has no mailbox at all; passed over as if it
+ * were not in the room, a send to it alone answered 0 -- "went, and woke
+ * nobody" -- and the operator's task stayed pending for good (VENTURE
+ * #1014).
+ */
+static gboolean
+mailbox_takes(ClawtAgent *agent, GError **error)
+{
+	ClawtMailbox *mailbox = clawt_agent_get_mailbox(agent);
+
+	if (mailbox != NULL)
+		return clawt_mailbox_check_room(mailbox, error);
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+	            "%s's mailbox could not be opened, so the message was not "
+	            "queued; the daemon's log says why",
+	            clawt_agent_get_id(agent));
+	return FALSE;
 }
 
 /*
@@ -1781,6 +1812,7 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
     guint in_chain = 0;
     guint at_cap = 0;
     guint full = 0;
+    guint closed = 0;                     /* could not be opened at all */
     guint queued = 0;
     g_autoptr(GError) full_error = NULL;  /* the first mailbox's refusal */
     g_autoptr(GError) post_error = NULL;  /* the last failed post */
@@ -1847,7 +1879,7 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 
         agent = clawt_agent_manager_get(self->agents, member);
 
-        if (agent == NULL || clawt_agent_get_mailbox(agent) == NULL)
+        if (agent == NULL)
             continue;
 
         if (!clawt_room_message_is_for(room, message, member,
@@ -1903,12 +1935,21 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
          * and its retries of the same words counted as a cycle, which
          * ends in the room being stalled.
          */
-        if (!clawt_mailbox_check_room(clawt_agent_get_mailbox(agent),
-                                      full_error == NULL ? &full_error
-                                                         : NULL)) {
-            g_ptr_array_add(withheld, g_strdup(member));
-            full++;
-            continue;
+        {
+            g_autoptr(GError) refusal = NULL;
+
+            if (!mailbox_takes(agent, &refusal)) {
+                if (g_error_matches(refusal, CLAWT_ERROR,
+                                    CLAWT_ERROR_AGENT_STATE))
+                    closed++;
+                else
+                    full++;
+
+                g_ptr_array_add(withheld, g_strdup(member));
+                if (full_error == NULL)
+                    full_error = g_steal_pointer(&refusal);
+                continue;
+            }
         }
 
         g_ptr_array_add(recipients, agent);
@@ -1918,9 +1959,10 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
      * Nobody it was for has room: refused whole, with the mailbox's own
      * words, so the sender knows to wait rather than that it went.
      */
-    if (full > 0 && recipients->len == 0) {
+    if (full_error != NULL && recipients->len == 0) {
         g_autofree gchar *reason = skip_reason(in_chain, at_cap,
-            chain_length, cap, clawt_message_get_round(message), full);
+            chain_length, cap, clawt_message_get_round(message), full,
+            closed);
         g_autofree gchar *list = NULL;
 
         /* Said on it for a caller that records it all the same. */
@@ -1945,7 +1987,8 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 
     if (withheld->len > 0) {
         g_autofree gchar *reason = skip_reason(in_chain, at_cap,
-            chain_length, cap, clawt_message_get_round(message), full);
+            chain_length, cap, clawt_message_get_round(message), full,
+            closed);
         g_autofree gchar *list = NULL;
 
         g_ptr_array_add(withheld, NULL);

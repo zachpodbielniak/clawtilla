@@ -699,6 +699,13 @@ gsize clawt_mailbox_router_get_max_message_bytes(ClawtMailboxRouter *self);
  * the source is what stops a runaway fan-out: checking at delivery time
  * would already have written the messages.
  *
+ * 0 is a success that woke nobody: a remark in a room that wakes only
+ * members it mentions, a mention held back by its thread's round, a room
+ * with no other agent in it.  A message that was for somebody and that
+ * no mailbox took -- full, or its file could not be opened -- is a
+ * refusal, whose @error names the agent and the reason; one that some of
+ * its recipients took is a success, marked with who did not get it.
+ *
  * Returns: how many mailboxes it was queued into, or -1 on refusal
  */
 gint clawt_mailbox_router_send(ClawtMailboxRouter  *self,

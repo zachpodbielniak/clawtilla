@@ -305,6 +305,14 @@ member is backed up still reaches the other four, and the message is
 marked as not delivered to the fifth, "their mailbox is full", the way a
 mention held back by a round is.
 
+The same goes for an agent whose ~mailbox.db~ could not be opened (it is a
+shadow, "its mailbox could not be opened").  A message for it alone is
+refused with ~agent-state~, naming the agent, so an operator's task or a
+ticket taken in from VENTURE fails and says so.  Before, such a send
+counted as delivered and the task stayed ~pending~ (VENTURE #1014).  A
+send that answers "queued for nobody" without an error is one that was for
+nobody: a remark that mentions no member, or a mention its round held back.
+
 ** Idempotency
 
 ~clawt_mailbox_post()~ takes an optional idempotency key.  A post
