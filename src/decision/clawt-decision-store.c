@@ -476,7 +476,7 @@ clawt_decision_store_prune(ClawtDecisionStore *self, gint64 before)
 
     g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), 0);
 
-    /* A dismissed one has no answered_at: it counts from when it was asked. */
+    /* One dismissed before 0.105.0 has no answered_at, only when it was asked. */
     if (sqlite3_prepare_v2(self->db,
                            "DELETE FROM decisions WHERE id IN"
                            " (SELECT id FROM decisions WHERE state <> 0"
@@ -678,6 +678,13 @@ clawt_decision_store_dismiss(
         return FALSE;
     }
 
+    /*
+     * With when: a prune goes by it.  Counted from the asking, a question
+     * dismissed long after it was put was forgotten within the hour, and
+     * a VENTURE card still waiting there was then raised again as new.
+     */
+    clawt_decision_set_answered_at(decision,
+                                   g_get_real_time() / G_USEC_PER_SEC);
     clawt_decision_set_state(decision, CLAWT_DECISION_DISMISSED);
     stored = clawt_decision_store_post(self, decision, error);
 

@@ -305,6 +305,10 @@ test_settled_ones_are_paged_and_pruned(void)
     g_assert_cmpstr(id_at(left, 0), ==, "open-old");
     g_assert_cmpstr(id_at(left, 1), ==, "a");
 
+    /* asked long ago and dismissed now: settled now */
+    g_assert_true(clawt_decision_store_dismiss(store, "open-old", NULL));
+    g_assert_cmpuint(clawt_decision_store_prune(store, 1000), ==, 0);
+
     clawt_test_remove_tree(dir);
 }
 
