@@ -626,6 +626,23 @@ on_attached(GObject *source, GAsyncResult *res, gpointer user_data)
     send_message(task);
 }
 
+/*
+ * A message refused before anything was sent.  Said on the status line as
+ * well as in @task: that line is where both clients tell the person how a
+ * send went, and a refusal that reached only the callback -- which they
+ * leave to it -- was a key press that did nothing.  The state stays as it
+ * is, since a message already going out is still going out.
+ */
+static void
+refuse_send(ClawtPointSession *self, GTask *task, gint code,
+            const gchar *why)
+{
+    set_status(self, why);
+    changed(self);
+    g_task_return_new_error(task, CLAWT_ERROR, code, "%s", why);
+    g_object_unref(task);
+}
+
 void
 clawt_point_session_send_async(ClawtPointSession   *self,
                                ClawtPointMode       mode,
@@ -645,16 +662,13 @@ clawt_point_session_send_async(ClawtPointSession   *self,
     g_task_set_source_tag(task, clawt_point_session_send_async);
 
     if (self->state == CLAWT_POINT_SESSION_SENDING) {
-        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
-                                "the last message is still being sent");
-        g_object_unref(task);
+        refuse_send(self, task, CLAWT_ERROR_AGENT_STATE,
+                    "the last message is still being sent");
         return;
     }
     if (self->agent == NULL) {
-        g_task_return_new_error(task, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT,
-                                "there is no agent to send to");
-        g_object_unref(task);
+        refuse_send(self, task, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "there is no agent to send to");
         return;
     }
     typed = g_strstrip(g_strdup(text != NULL ? text : ""));
@@ -669,10 +683,8 @@ clawt_point_session_send_async(ClawtPointSession   *self,
        always has the context, and a work item always has its words. */
     if (!job->with_context && *typed == '\0' &&
         mode == CLAWT_POINT_MODE_ASK) {
-        g_task_return_new_error(task, CLAWT_ERROR,
-                                CLAWT_ERROR_INVALID_ARGUMENT,
-                                "type a question first");
-        g_object_unref(task);
+        refuse_send(self, task, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "type a question first");
         return;
     }
 

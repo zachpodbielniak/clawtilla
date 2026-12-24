@@ -202,12 +202,22 @@ static void
 bubble_send(LrgBubble *b, ClawtPointMode mode)
 {
     const gchar *text = clawt_lrg_entry_text(b->entry);
+    gboolean busy = clawt_point_session_get_state(b->session) ==
+                    CLAWT_POINT_SESSION_SENDING;
 
     g_main_context_push_thread_default(b->app->context);
     clawt_point_session_send_async(b->session, mode, text, NULL, on_sent,
                                    NULL);
     g_main_context_pop_thread_default(b->app->context);
-    lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), "");
+
+    /*
+     * Cleared only when the session took it.  A second Enter while the
+     * last message is still going out is refused, and clearing the box
+     * then lost a sentence nobody had been sent.
+     */
+    if (!busy && clawt_point_session_get_state(b->session) ==
+                 CLAWT_POINT_SESSION_SENDING)
+        lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), "");
 }
 
 /* Enter: the bubble's mode; with Ctrl held, the other one. */
@@ -328,6 +338,7 @@ bubble_free(gpointer p)
 
     if (b->event_handler != 0)
         g_signal_handler_disconnect(b->app->client, b->event_handler);
+    g_clear_weak_pointer(&b->dialog);
     g_clear_object(&b->session);
     g_free(b->requested);
     /* An editor still open outlives the bubble only as a dialog with
@@ -1068,8 +1079,7 @@ open_bubble(ClawtLrgApp *app, ClawtPointContext *ctx,
                               mode == CLAWT_POINT_MODE_ASK ? "Ask"
                                                            : "Log work item",
                               FALSE, on_dialog_response, b, bubble_free);
-    b->dialog = dialog;
-    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&b->dialog);
+    g_set_weak_pointer(&b->dialog, dialog);
     g_object_unref(dialog);
     lrg_canvas_set_focused_widget(app->canvas, b->entry);
 

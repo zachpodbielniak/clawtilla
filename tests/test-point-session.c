@@ -430,6 +430,47 @@ test_no_agent(
 	clawt_point_session_set_agents(s, NULL, NULL);
 	g_assert_null(clawt_point_session_get_agent(s));
 	send_and_wait(&f, s, CLAWT_POINT_MODE_ASK, "hello", FALSE);
+	g_assert_cmpstr(clawt_point_session_get_status(s), ==,
+			"there is no agent to send to");
+	g_clear_object(&s);
+	fixture_teardown(&f);
+}
+
+/* Refused before anything is sent, and said where both clients look: the
+   status line.  The first message goes on its way regardless. */
+static void
+test_a_refusal_is_said(
+	void
+){
+	Fixture f;
+	g_autoptr(ClawtPointSession) s = NULL;
+	Sent first = { FALSE, FALSE, NULL };
+	Sent second = { FALSE, FALSE, NULL };
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	fixture_setup(&f);
+	s = session_for(&f, NULL);
+	send_and_wait(&f, s, CLAWT_POINT_MODE_ASK, "  ", FALSE);
+	g_assert_cmpstr(clawt_point_session_get_status(s), ==,
+			"type a question first");
+
+	clawt_point_session_send_async(s, CLAWT_POINT_MODE_ASK, "one", NULL,
+				       on_sent, &first);
+	clawt_point_session_send_async(s, CLAWT_POINT_MODE_ASK, "two", NULL,
+				       on_sent, &second);
+	g_assert_cmpint(clawt_point_session_get_state(s), ==,
+			CLAWT_POINT_SESSION_SENDING);
+	g_assert_cmpstr(clawt_point_session_get_status(s), ==,
+			"the last message is still being sent");
+
+	while (!first.done || !second.done) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(f.context, TRUE);
+	}
+	g_assert_no_error(first.error);
+	g_assert_true(first.ok);
+	g_assert_false(second.ok);
+	g_clear_error(&second.error);
 	g_clear_object(&s);
 	fixture_teardown(&f);
 }
@@ -484,6 +525,8 @@ main(
 	                test_new_recipient_gets_the_context);
 	g_test_add_func("/point-session/events", test_events);
 	g_test_add_func("/point-session/no-agent", test_no_agent);
+	g_test_add_func("/point-session/a-refusal-is-said",
+			test_a_refusal_is_said);
 	g_test_add_func("/point-session/recipient-face", test_recipient_face);
 	return g_test_run();
 }
