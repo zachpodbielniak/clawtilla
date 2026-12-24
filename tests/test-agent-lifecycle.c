@@ -373,6 +373,15 @@ recalled(Fixture *fixture, const gchar *word)
     return hits != NULL ? hits->len : 0;
 }
 
+static guint
+sessions_of(Fixture *fixture, const gchar *id)
+{
+    g_autoptr(GPtrArray) rows = clawt_session_store_list(
+        fixture->daemon->sessions, id, TRUE);
+
+    return rows->len;
+}
+
 /* ── Removing ────────────────────────────────────────────────────── */
 
 #define ONE_AGENT "agents:\n  - id: kudu\n  - id: oryx\n"
@@ -494,6 +503,8 @@ test_a_removed_agent_is_forgotten(void)
     mine = say(&fixture, "zebra", "the aubergine plan");
     theirs = say(&fixture, "kudu", "the marmalade plan");
     room_id = clawt_room_manager_direct_id("user", "zebra");
+    ask_ok(&fixture, "session.new", "{\"agent\":\"zebra\"}");
+    ask_ok(&fixture, "session.new", "{\"agent\":\"kudu\"}");
     g_assert_cmpuint(recalled(&fixture, "aubergine"), ==, 1);
 
     ask_ok(&fixture, "agent.remove",
@@ -507,6 +518,8 @@ test_a_removed_agent_is_forgotten(void)
     history = clawt_room_get_history(
         clawt_room_manager_get_direct(rooms, "user", "zebra"), 0);
     g_assert_cmpuint(history->len, ==, 0);
+    g_assert_cmpuint(sessions_of(&fixture, "zebra"), ==, 0);
+    g_assert_cmpuint(sessions_of(&fixture, "kudu"), ==, 1);
 
     g_assert_true(g_file_test(theirs, G_FILE_TEST_EXISTS));
     g_assert_cmpuint(recalled(&fixture, "marmalade"), ==, 1);
@@ -635,13 +648,21 @@ test_forget_names_one_directory(void)
 
 /*
  * A podman that keeps one container's name in a file, so what it is
- * called at the end can be asked, and takes @commit_seconds to commit.
+ * called at the end can be asked.  With @hold_commit a commit says it has
+ * begun (`committing`) and waits for `go`; one nobody lets go writes
+ * `gave-up` after ten seconds rather than hang the test.
  */
 static gchar *
-fake_podman(Fixture *fixture, const gchar *commit_seconds)
+fake_podman(Fixture *fixture, gboolean hold_commit)
 {
     g_autofree gchar *script = g_build_filename(fixture->dir, "podman", NULL);
     g_autofree gchar *name = g_build_filename(fixture->dir, "box-name", NULL);
+    g_autofree gchar *commit = hold_commit
+        ? g_strdup_printf("cd '%s' && : > committing; i=0; "
+                          "while [ ! -e go ]; do sleep 0.05; i=$((i+1)); "
+                          "[ $i -lt 200 ] || { : > gave-up; break; }; done",
+                          fixture->dir)
+        : g_strdup(":");
     g_autofree gchar *text = g_strdup_printf(
         "#!/bin/sh\n"
         "case \"$1\" in --url|--connection) shift 2;; esac\n"
@@ -649,10 +670,10 @@ fake_podman(Fixture *fixture, const gchar *commit_seconds)
         "ps) n=$(cat '%s'); [ \"$4\" = \"name=^$(echo \"$n\" |"
         " sed 's/[.-]/\\\\&/g')\\$\" ] || [ \"$4\" = \"name=^$n\\$\" ]"
         " && echo \"$n\";;\n"
-        "commit) sleep %s;;\n"
+        "commit) %s;;\n"
         "rename) printf '%%s' \"$3\" > '%s';;\n"
         "esac\n"
-        "exit 0\n", name, commit_seconds, name);
+        "exit 0\n", name, commit, name);
 
     g_assert_true(g_file_set_contents(name, "clawt-kudu", -1, NULL));
     g_assert_true(g_file_set_contents(script, text, -1, NULL));
@@ -708,7 +729,7 @@ test_a_refused_rename_is_undone(void)
     const gchar *rename = "{\"from\":\"kudu\",\"to\":\"zebra\"}";
 
     fixture_setup(&fixture, BOXED_AGENT);
-    box_name = fake_podman(&fixture, "0");
+    box_name = fake_podman(&fixture, FALSE);
     file = put_file(&fixture, "kudu");
     transcript = say(&fixture, "kudu", "the aubergine plan");
 
@@ -754,21 +775,26 @@ test_a_rename_leaves_the_writer_free(void)
     g_autofree gchar *new_path = NULL;
     g_autofree gchar *new_room = NULL;
     g_autofree gchar *text = NULL;
+    g_autofree gchar *committing = NULL;
+    g_autofree gchar *go = NULL;
+    g_autofree gchar *gave_up = NULL;
     gint written = 0;
-    gint64 until;
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
 
     fixture_setup(&fixture, BOXED_AGENT);
     rooms = clawt_daemon_get_rooms(fixture.daemon);
-    box_name = fake_podman(&fixture, "2");
+    box_name = fake_podman(&fixture, TRUE);
 
     ask_begin(&fixture, &renaming, "agent.rename",
               "{\"from\":\"kudu\",\"to\":\"zebra\"}");
 
-    /* well into the commit */
-    until = g_get_monotonic_time() + G_USEC_PER_SEC;
-    while (g_get_monotonic_time() < until)
+    committing = g_build_filename(fixture.dir, "committing", NULL);
+    go = g_build_filename(fixture.dir, "go", NULL);
+    gave_up = g_build_filename(fixture.dir, "gave-up", NULL);
+    while (!g_file_test(committing, G_FILE_TEST_EXISTS)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
         g_main_context_iteration(fixture.context, TRUE);
-    g_assert_false(renaming.done);
+    }
 
     ask_refused(&fixture, "agent.create",
                 "{\"id\":\"zebra\",\"start\":false}", "being renamed");
@@ -777,7 +803,9 @@ test_a_rename_leaves_the_writer_free(void)
     clawt_store_writer_push(note_written, &written, NULL);
     clawt_store_writer_flush();
     g_assert_cmpint(g_atomic_int_get(&written), ==, 1);
-    g_assert_false(renaming.done);
+    /* written during the commit, not once it was over */
+    g_assert_false(g_file_test(gave_up, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_set_contents(go, "", -1, NULL));
 
     ask_wait(&fixture, &renaming);
     g_assert_no_error(renaming.error);
@@ -791,6 +819,78 @@ test_a_rename_leaves_the_writer_free(void)
     g_assert_false(g_file_test(transcript, G_FILE_TEST_EXISTS));
 
     clawt_daemon_rename_set_podman(NULL);
+    fixture_teardown(&fixture);
+}
+
+static void
+hold_writer(gpointer data)
+{
+    (void)data;
+    g_usleep(HELD_MS * 1000);
+}
+
+/*
+ * What recall searches moves with the conversation, so the next agent
+ * given the old id, and purged, does not take it along.  And a room that
+ * began while the files were waiting to move goes too.
+ */
+static void
+test_a_rename_takes_what_was_said(void)
+{
+    Fixture fixture = { 0 };
+    ClawtRoomManager *rooms;
+    ClawtRoom *room;
+    Ask renaming;
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(GPtrArray) hits = NULL;
+    g_autofree gchar *room_id = clawt_room_manager_direct_id("user", "zebra");
+    g_autofree gchar *late = NULL;
+    g_autofree gchar *late_from = NULL;
+    g_autofree gchar *late_to = NULL;
+    g_autofree gchar *text = NULL;
+    const gchar *mine[] = { NULL, NULL };
+    gint64 until;
+
+    fixture_setup(&fixture, ONE_AGENT);
+    rooms = clawt_daemon_get_rooms(fixture.daemon);
+    g_free(say(&fixture, "kudu", "the aubergine plan"));
+
+    clawt_store_writer_push(hold_writer, NULL, NULL);
+    ask_begin(&fixture, &renaming, "agent.rename",
+              "{\"from\":\"kudu\",\"to\":\"zebra\"}");
+    until = g_get_monotonic_time() + HELD_MS * 1000 / 2;
+    while (g_get_monotonic_time() < until)
+        g_main_context_iteration(fixture.context, TRUE);
+    g_assert_false(renaming.done);
+
+    room = clawt_room_manager_get_direct(rooms, "oryx", "kudu");
+    late_from = clawt_room_manager_get_transcript_path(
+        rooms, clawt_room_get_id(room));
+    message = clawt_message_new(clawt_room_get_id(room), "kudu",
+                                "the marmalade plan");
+    clawt_room_append(room, message, NULL);
+
+    ask_wait(&fixture, &renaming);
+    g_assert_no_error(renaming.error);
+    ask_clear(&renaming);
+    clawt_store_writer_flush();
+
+    late = clawt_room_manager_direct_id("oryx", "zebra");
+    late_to = clawt_room_manager_get_transcript_path(rooms, late);
+    g_assert_false(g_file_test(late_from, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_get_contents(late_to, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "the marmalade plan"));
+
+    ask_ok(&fixture, "agent.create", "{\"id\":\"kudu\",\"start\":false}");
+    ask_ok(&fixture, "agent.remove",
+           "{\"agent\":\"kudu\",\"remove_files\":true}");
+
+    mine[0] = room_id;
+    hits = clawt_transcript_index_search(fixture.daemon->transcripts,
+                                         "aubergine", mine, NULL, 0, 10,
+                                         NULL);
+    g_assert_cmpuint(hits->len, ==, 1);
+
     fixture_teardown(&fixture);
 }
 
@@ -898,6 +998,104 @@ test_a_stop_reaches_a_start_on_its_way(void)
     fixture_teardown(&fixture);
 }
 
+#define SLOW_AGENT \
+    "agents:\n  - id: kudu\n    env:\n" \
+    "      FAKE_LIBRECLAW_SLEEP: \"60\"\n" \
+    "    runtime:\n      restart: never\n"
+
+static void
+wait_for_state(Fixture *fixture, const gchar *id, ClawtAgentState state)
+{
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (clawt_agent_get_state(agent_of(fixture, id)) != state) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+}
+
+/*
+ * A restart that comes while a start is binding the agent's own socket:
+ * the second start leaves the socket to the first, which is stopped --
+ * and serves it all the same, or the agent comes up with none.
+ */
+static void
+test_a_restart_keeps_the_socket(void)
+{
+    Fixture fixture = { 0 };
+    Started started = { 0 };
+    g_autofree gchar *path = NULL;
+
+    fixture_setup(&fixture, SLOW_AGENT);
+    clawt_daemon_start_agent_then(fixture.daemon, "kudu", on_started,
+                                  &started, NULL);
+    clawt_daemon_stop_agent(fixture.daemon, "kudu", TRUE);
+    clawt_daemon_start_agent_then(fixture.daemon, "kudu", NULL, NULL, NULL);
+
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+    g_assert_true(started.called);
+    g_assert_nonnull(started.error);
+
+    path = clawt_config_agent_socket_path(
+        clawt_daemon_get_config(fixture.daemon), "kudu");
+    g_assert_true(clawt_ipc_server_has_agent_socket(
+        fixture.daemon->ipc_server, "kudu", path));
+    g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+
+    g_free(started.error);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * An agent says `stopped` while its machine is still going down and while
+ * a start of it is on its way: what takes its machine or its files away
+ * is refused in both.
+ */
+static void
+test_an_unsettled_agent_is_left_alone(void)
+{
+    static const gchar *const rename =
+        "{\"from\":\"kudu\",\"to\":\"zebra\"}";
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    g_autoptr(GError) error = NULL;
+    Started started = { 0 };
+    Ask stop;
+
+    fixture_setup(&fixture, SLOW_AGENT);
+    box = give_box(&fixture, "kudu", 0);
+    g_assert_true(clawt_daemon_start_agent(fixture.daemon, "kudu", &error));
+    g_assert_no_error(error);
+
+    box->hold_ms = 2 * HELD_MS;
+    ask_begin(&fixture, &stop, "agent.stop", "{\"agent\":\"kudu\"}");
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STOPPED);
+    ask_refused(&fixture, "agent.rename", rename, "still stopping");
+    ask_refused(&fixture, "computer.rebuild", "{\"agent\":\"kudu\"}",
+                "still stopping");
+    g_assert_false(stop.done);
+    ask_wait(&fixture, &stop);
+    g_assert_no_error(stop.error);
+    ask_clear(&stop);
+
+    clawt_daemon_start_agent_then(fixture.daemon, "kudu", on_started,
+                                  &started, NULL);
+    ask_refused(&fixture, "agent.rename", rename, "on its way up");
+    ask_refused(&fixture, "computer.rebuild", "{\"agent\":\"kudu\"}",
+                "on its way up");
+    g_assert_false(started.called);
+
+    /* and a reset ends the start rather than clear sessions under it */
+    ask_ok(&fixture, "agent.reset", "{\"agent\":\"kudu\"}");
+    while (!started.called)
+        g_main_context_iteration(fixture.context, TRUE);
+    g_assert_nonnull(started.error);
+    g_assert_nonnull(strstr(started.error, "stopped before it had started"));
+
+    g_free(started.error);
+    fixture_teardown(&fixture);
+}
+
 /* A machine slow to stop does not hold the daemon, for stop or restart. */
 static void
 test_a_stop_keeps_the_loop(void)
@@ -988,6 +1186,42 @@ test_a_reaped_helper_takes_its_container(void)
     fixture_teardown(&fixture);
 }
 
+/* A helper stopped as it came up is not tried again behind the stop. */
+static void
+test_a_stopped_helper_is_not_retried(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(JsonNode) args = json_from_string(
+        "{\"description\":\"reads the logs\"}", NULL);
+    g_autoptr(TestBox) box = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *child = NULL;
+    gint64 until;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n    tools:\n"
+                            "      ephemeral: true\n");
+    fixture.daemon->ephemeral_no_start = TRUE;
+    child = clawt_daemon_ephemeral_spawn(fixture.daemon, "kudu",
+                                         json_node_get_object(args), &error);
+    g_assert_no_error(error);
+    fixture.daemon->ephemeral_no_start = FALSE;
+    fixture.daemon->ephemeral_retry_ms = 20;
+    box = give_box(&fixture, child, 0);
+
+    clawt_daemon_ephemeral_start(fixture.daemon, child);
+    g_assert_true(clawt_daemon_stop_agent(fixture.daemon, child, TRUE));
+
+    until = g_get_monotonic_time() + HELD_MS * 1000;
+    while (g_get_monotonic_time() < until)
+        g_main_context_iteration(fixture.context, TRUE);
+    g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, child)), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+    /* not up and gone again in between, either */
+    g_assert_cmpint(g_atomic_int_get(&box->starts), ==, 0);
+
+    fixture_teardown(&fixture);
+}
+
 /* A helper's container is its own, whatever its parent's is called. */
 static void
 test_a_helper_has_its_own_container_name(void)
@@ -1050,6 +1284,18 @@ test_a_failed_start_lets_go(void)
         g_assert_cmpint(error == NULL, ==, i == 1);
     }
 
+    /* and so can the one that failed, once what stopped it is put right */
+    clawt_daemon_stop(daemons[1]);
+    clawt_test_daemon_stopped();
+    g_assert_cmpint(g_unlink(file), ==, 0);
+    g_assert_cmpint(g_mkdir(file, 0700), ==, 0);
+    {
+        g_autoptr(GError) error = NULL;
+
+        g_assert_true(clawt_daemon_start(daemons[0], &error));
+        g_assert_no_error(error);
+    }
+
     for (i = 0; i < 2; i++) {
         clawt_daemon_stop(daemons[i]);
         clawt_test_daemon_stopped();
@@ -1092,6 +1338,14 @@ main(int argc, char **argv)
                     test_a_rename_keeps_the_hold);
     g_test_add_func("/agent-lifecycle/stop/reaches-a-start-on-its-way",
                     test_a_stop_reaches_a_start_on_its_way);
+    g_test_add_func("/agent-lifecycle/rename/takes-what-was-said",
+                    test_a_rename_takes_what_was_said);
+    g_test_add_func("/agent-lifecycle/restart/keeps-the-socket",
+                    test_a_restart_keeps_the_socket);
+    g_test_add_func("/agent-lifecycle/stop/unsettled-is-left-alone",
+                    test_an_unsettled_agent_is_left_alone);
+    g_test_add_func("/agent-lifecycle/helper/stopped-is-not-retried",
+                    test_a_stopped_helper_is_not_retried);
     g_test_add_func("/agent-lifecycle/stop/keeps-the-loop",
                     test_a_stop_keeps_the_loop);
     g_test_add_func("/agent-lifecycle/reap/takes-its-container",
