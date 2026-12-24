@@ -280,6 +280,21 @@ void clawt_revisions_record_later(ClawtRevisions *self,
 void clawt_revisions_prune_later(ClawtRevisions *self, guint keep);
 
 /**
+ * clawt_revisions_rename_agent_later:
+ * @self: a #ClawtRevisions
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * The history of the agent's persona files, under its new id, on the
+ * store's own thread.
+ *
+ * Since: 0.103.1
+ */
+void clawt_revisions_rename_agent_later(ClawtRevisions *self,
+                                        const gchar    *from,
+                                        const gchar    *to);
+
+/**
  * clawt_revisions_run_async:
  * @self: a #ClawtRevisions
  * @func: (scope async): the work

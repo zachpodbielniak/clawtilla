@@ -1014,6 +1014,27 @@ clawt_daemon_ephemeral_reap_later(ClawtDaemon         *self,
                           done, data, destroy, error);
 }
 
+/* Its helpers are still its own once it is called something else. */
+void
+clawt_daemon_ephemeral_rename_parent(ClawtDaemon *self, const gchar *from,
+                                     const gchar *to)
+{
+    g_autoptr(GPtrArray) helpers = children_of(self, from);
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    if (helpers->len == 0)
+        return;
+
+    for (i = 0; i < helpers->len; i++)
+        clawt_agent_config_set_ephemeral_string(g_ptr_array_index(helpers, i),
+                                                "parent", to);
+
+    if (!clawt_daemon_ephemeral_save(self, &error))
+        g_warning("ephemeral agents: %s's helpers are not saved as %s's: %s",
+                  from, to, error->message);
+}
+
 /*
  * A parent removed from the fleet leaves its helpers to the chief of
  * staff, with a notice -- not reaped, because whatever they were doing

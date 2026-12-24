@@ -22,7 +22,10 @@
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
+#include <sqlite3.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
@@ -136,6 +139,13 @@ typedef struct {
     guint         ticks;
     const gchar  *pod;       /* a pod file's text, set before the setup */
     const gchar   *resuming;    /* must be on its way out once started */
+    /*
+     * Where workspaces go, from the fixture's directory; NULL is a root
+     * of their own.  "state/agents" is what a fleet that says nothing
+     * about it has: each workspace is its agent's state directory.
+     */
+    const gchar  *workspaces;
+    const gchar  *before;    /* a link to the state directory, made first */
 } Fixture;
 
 static gboolean
@@ -199,13 +209,25 @@ fixture_setup(Fixture *fixture, const gchar *agents)
         "secrets:\n  dir: \"%s/secrets\"\n"
         "skills:\n  dir: \"%s/skills\"\n"
         "defaults:\n"
-        "  workspace_root: \"%s/agents\"\n"
+        "  workspace_root: \"%s/%s\"\n"
         "  exchange_dir: \"%s/exchange\"\n"
         "  libreclaw_binary: \"%s\"\n"
         "%s",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-        fixture->dir, fixture->dir, binary, agents);
+        fixture->dir,
+        fixture->workspaces != NULL ? fixture->workspaces : "agents",
+        fixture->dir, binary, agents);
     g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1, NULL));
+
+    if (fixture->before != NULL) {
+        g_autofree gchar *state = g_build_filename(fixture->dir, "state",
+                                                   NULL);
+        g_autofree gchar *link = g_build_filename(fixture->dir,
+                                                  fixture->before, NULL);
+
+        g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
+        g_assert_cmpint(symlink(state, link), ==, 0);
+    }
 
     if (fixture->pod != NULL) {
         g_autofree gchar *pods = g_build_filename(fixture->dir, "pods", NULL);
@@ -374,8 +396,10 @@ give_box(Fixture *fixture, const gchar *id, guint hold_ms)
 static gchar *
 put_file(Fixture *fixture, const gchar *id)
 {
-    g_autofree gchar *dir = g_build_filename(fixture->dir, "agents", id,
-                                             NULL);
+    g_autofree gchar *dir = g_build_filename(
+        fixture->dir,
+        fixture->workspaces != NULL ? fixture->workspaces : "agents", id,
+        NULL);
     gchar *path = g_build_filename(dir, "NOTES.org", NULL);
 
     g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
@@ -1304,6 +1328,681 @@ test_a_rename_moves_its_decisions(void)
     fixture_teardown(&fixture);
 }
 
+/* ── A rename, wherever the agent is known ───────────────────────── */
+
+#define RENAME "{\"from\":\"kudu\",\"to\":\"zebra\"}"
+
+/* Where a store keeps what was said or done, as it was at the time. */
+static const gchar *const history[] = {
+    "tasks.db.task_journal.what", "revisions.db.revisions.text",
+    "transcripts.db.messages.body", NULL
+};
+
+/*
+ * Whether @text names `kudu`: the word, however it is wrapped.  An id is
+ * letters, digits, `-` and `_`, so a neighbour that is none of those ends
+ * it.
+ */
+static gboolean
+names_kudu(const gchar *text)
+{
+    const gchar *at = text;
+
+    while (at != NULL && (at = strstr(at, "kudu")) != NULL) {
+        gchar before = at > text ? at[-1] : ' ';
+        gchar after = at[4];
+
+        if (!g_ascii_isalnum(before) && before != '_' && before != '-' &&
+            !g_ascii_isalnum(after) && after != '_' && after != '-')
+            return TRUE;
+        at += 4;
+    }
+
+    return FALSE;
+}
+
+/* Every text cell of @path that names kudu, as `db.table.column: text`. */
+static void
+scan_database(const gchar *path, GPtrArray *found)
+{
+    g_autofree gchar *base = g_path_get_basename(path);
+    g_autoptr(GPtrArray) tables = g_ptr_array_new_with_free_func(g_free);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    guint i;
+
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_prepare_v2(db,
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+        " AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE '%_fts%'",
+        -1, &stmt, NULL), ==, SQLITE_OK);
+    while (sqlite3_step(stmt) == SQLITE_ROW)
+        g_ptr_array_add(tables, g_strdup(
+            (const gchar *)sqlite3_column_text(stmt, 0)));
+    sqlite3_finalize(stmt);
+
+    for (i = 0; i < tables->len; i++) {
+        const gchar *table = g_ptr_array_index(tables, i);
+        g_autofree gchar *sql = g_strdup_printf("SELECT * FROM \"%s\"",
+                                                table);
+
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+            continue;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            gint c;
+
+            for (c = 0; c < sqlite3_column_count(stmt); c++) {
+                const gchar *text = sqlite3_column_type(stmt, c) == SQLITE_TEXT
+                    ? (const gchar *)sqlite3_column_text(stmt, c) : NULL;
+
+                if (names_kudu(text))
+                    g_ptr_array_add(found, g_strdup_printf(
+                        "%s.%s.%s: %s", base, table,
+                        sqlite3_column_name(stmt, c), text));
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    sqlite3_close(db);
+}
+
+/*
+ * Everything under @dir that still names kudu: a file called after it, a
+ * database cell, or a line of a YAML or JSON file.  Not what is inside a
+ * workspace, which is the agent's own to say, nor the event log.
+ */
+static void
+scan_state(const gchar *dir, GPtrArray *found)
+{
+    g_autoptr(GDir) entries = g_dir_open(dir, 0, NULL);
+    const gchar *name;
+
+    while (entries != NULL && (name = g_dir_read_name(entries)) != NULL) {
+        g_autofree gchar *path = g_build_filename(dir, name, NULL);
+
+        if (names_kudu(name))
+            g_ptr_array_add(found, g_strdup(path));
+
+        if (g_file_test(path, G_FILE_TEST_IS_SYMLINK) ||
+            g_strcmp0(name, "events") == 0)
+            continue;
+
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            scan_state(path, found);
+        } else if (g_str_has_suffix(name, ".db")) {
+            scan_database(path, found);
+        } else if (g_str_has_suffix(name, ".json") ||
+                   g_str_has_suffix(name, ".yaml") ||
+                   g_str_has_suffix(name, ".jsonl")) {
+            g_autofree gchar *text = NULL;
+
+            if (g_file_get_contents(path, &text, NULL, NULL) &&
+                names_kudu(text))
+                g_ptr_array_add(found, g_strdup_printf("%s: %s", path, text));
+        }
+    }
+}
+
+static void
+assert_nothing_names_kudu(Fixture *fixture)
+{
+    g_autoptr(GPtrArray) found = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *state = g_build_filename(fixture->dir, "state", NULL);
+    guint left = 0;
+    guint i;
+
+    scan_state(state, found);
+
+    for (i = 0; i < found->len; i++) {
+        const gchar *line = g_ptr_array_index(found, i);
+        guint j;
+
+        for (j = 0; history[j] != NULL; j++)
+            if (strstr(line, history[j]) != NULL)
+                break;
+        if (history[j] != NULL)
+            continue;
+
+        g_test_message("still names kudu: %s", line);
+        left++;
+    }
+
+    g_assert_cmpuint(left, ==, 0);
+}
+
+/* One git command in @dir, which must work; its output. */
+static gchar *
+git_in(const gchar *dir, const gchar *first, ...) G_GNUC_NULL_TERMINATED;
+
+static gchar *
+git_in(const gchar *dir, const gchar *first, ...)
+{
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    g_autoptr(GError) error = NULL;
+    const gchar *arg;
+    gchar *output = NULL;
+    g_autofree gchar *errors = NULL;
+    gint status = 0;
+    va_list list;
+
+    g_ptr_array_add(argv, "git");
+    g_ptr_array_add(argv, "-c");
+    g_ptr_array_add(argv, "user.name=t");
+    g_ptr_array_add(argv, "-c");
+    g_ptr_array_add(argv, "user.email=t@example.invalid");
+    va_start(list, first);
+    for (arg = first; arg != NULL; arg = va_arg(list, const gchar *))
+        g_ptr_array_add(argv, (gpointer)arg);
+    va_end(list);
+    g_ptr_array_add(argv, NULL);
+
+    g_assert_true(g_spawn_sync(dir, (gchar **)argv->pdata, NULL,
+                               G_SPAWN_SEARCH_PATH, NULL, NULL, &output,
+                               &errors, &status, &error));
+    g_assert_no_error(error);
+    if (status != 0)
+        g_test_message("git %s: %s", first, errors);
+    g_assert_cmpint(status, ==, 0);
+    return output;
+}
+
+static void
+put_text(Fixture *fixture, const gchar *relative, const gchar *text)
+{
+    g_autofree gchar *path = g_build_filename(fixture->dir, relative, NULL);
+    g_autofree gchar *dir = g_path_get_dirname(path);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+/* A question from kudu that oryx has not been handed yet. */
+static gchar *
+queue_question(Fixture *fixture)
+{
+    g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new(
+        "kudu", "oryx", "Which host?");
+    g_autoptr(GError) error = NULL;
+    gchar *id;
+
+    clawt_mailbox_item_set_room(item, "dm:kudu:oryx");
+    clawt_mailbox_item_set_request_context(item, "dm:kudu:user", "kudu",
+                                           NULL);
+    clawt_mailbox_item_set_round_chain(item, 1, "eland,kudu,oryx");
+    id = clawt_mailbox_post(clawt_agent_get_mailbox(agent_of(fixture,
+                                                             "oryx")),
+                            item, &error);
+    g_assert_no_error(error);
+    return id;
+}
+
+/*
+ * A default fleet, whose workspaces are the state directories, and an
+ * agent that every store knows.  All of it is under the new id, in the
+ * daemon and in what the next one reads; whatever is added to the daemon
+ * that holds an agent's id is caught by the scan once it is given a line
+ * here (VENTURE #1020).
+ */
+static void
+test_a_rename_reaches_every_store(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *moved = NULL;
+    g_autofree gchar *question = NULL;
+    g_autofree gchar *room = NULL;
+    g_autofree gchar *repo = NULL;
+    g_autofree gchar *old_checkout = NULL;
+    g_autofree gchar *new_checkout = NULL;
+    g_autofree gchar *listed = NULL;
+    g_autofree gchar *task_id = NULL;
+    g_autofree gchar *old_task = NULL;
+    g_autofree gchar *given_id = NULL;
+    g_autofree gchar *incident_id = NULL;
+    g_autofree gchar *cursor = NULL;
+    g_autofree gchar *last_read = NULL;
+    g_autofree gchar *helper = NULL;
+    ClawtDaemon *daemon;
+    ClawtTask *task;
+    ClawtIncident *incident;
+    gint64 read_at = 0;
+
+    fixture.workspaces = "state/agents";
+    fixture_setup(&fixture,
+                  "agents:\n  - id: kudu\n    tools:\n"
+                  "      ephemeral: true\n  - id: oryx\n"
+                  "federation:\n  enabled: true\n");
+    daemon = fixture.daemon;
+    file = put_file(&fixture, "kudu");
+    room = clawt_room_manager_direct_id("user", "zebra");
+    g_free(say(&fixture, "kudu", "the aubergine plan"));
+
+    /* conversations: what was read, what was muted, what waits */
+    {
+        g_autofree gchar *old_room = clawt_room_manager_direct_id("user",
+                                                                  "kudu");
+
+        g_assert_true(clawt_read_store_set(daemon->reads, old_room, "m-1",
+                                           1234, &error));
+    }
+    ask_ok(&fixture, "notice.mute", "{\"agent\":\"kudu\"}");
+    question = queue_question(&fixture);
+    {
+        const gchar *const items[] = { question, NULL };
+
+        g_assert_cmpint(clawt_mailbox_turn_open(
+            clawt_agent_get_mailbox(agent_of(&fixture, "oryx")),
+            "dm:kudu:oryx", items, 0, &error), >, 0);
+    }
+
+    /* work: a task with a worktree, held; one long finished; a note */
+    repo = g_build_filename(fixture.dir, "repo", NULL);
+    old_checkout = g_build_filename(fixture.dir, "state", "agents", "kudu",
+                                    "tasks", "t1", NULL);
+    new_checkout = g_build_filename(fixture.dir, "state", "agents", "zebra",
+                                    "tasks", "t1", NULL);
+    g_assert_cmpint(g_mkdir(repo, 0700), ==, 0);
+    g_free(git_in(repo, "init", "-q", "-b", "master", NULL));
+    g_free(git_in(repo, "commit", "-q", "--allow-empty", "-m", "one", NULL));
+    g_free(git_in(repo, "worktree", "add", "-q", "-b", "task/t1",
+                  old_checkout, NULL));
+
+    task = clawt_task_manager_create(daemon->tasks, "oryx", "kudu",
+                                     "Measure it", NULL, &error);
+    g_assert_no_error(error);
+    task_id = g_strdup(clawt_task_get_id(task));
+    clawt_task_set_checkout(task, repo, old_checkout, "task/t1", "HEAD",
+                            CLAWT_CHECKOUT_WORKTREE);
+    clawt_task_set_checkout_guest(task,
+                                  "/mnt/clawtilla/workspaces/kudu/tasks/t1");
+    clawt_task_set_unasked(task, "kudu: which one?");
+    clawt_task_manager_save(daemon->tasks, task, NULL);
+    clawt_task_manager_add_note(daemon->tasks, task_id, "kudu", "note",
+                                "half way", &error);
+    g_assert_no_error(error);
+    {
+        g_autofree gchar *contract =
+            clawt_task_assignment_guidance_for(task);
+        g_autofree gchar *body = g_strconcat("Measure it", contract, NULL);
+        g_autoptr(JsonNode) held = json_from_string(
+            "{\"via\":\"delegate\",\"from\":\"oryx\",\"target\":\"kudu\","
+            "\"turn_room\":\"dm:kudu:oryx\",\"depth\":1}", NULL);
+
+        json_object_set_string_member(json_node_get_object(held), "body",
+                                      body);
+        g_assert_true(clawt_task_store_hold_delivery(
+            clawt_task_manager_get_store(daemon->tasks), task_id, held,
+            &error));
+    }
+    {
+        /* one it gave: held for oryx, as a handoff's is */
+        g_autoptr(JsonNode) held = json_from_string(
+            "{\"via\":\"router\",\"from\":\"kudu\",\"target\":\"oryx\","
+            "\"body\":\"Take this over\",\"composed\":true}", NULL);
+        ClawtTask *given = clawt_task_manager_create(
+            daemon->tasks, "kudu", "oryx", "Take this over", NULL, &error);
+
+        g_assert_no_error(error);
+        given_id = g_strdup(clawt_task_get_id(given));
+        g_assert_true(clawt_task_store_hold_delivery(
+            clawt_task_manager_get_store(daemon->tasks), given_id, held,
+            &error));
+    }
+    {
+        /* in the file and not in memory, as one finished last month is */
+        g_autoptr(ClawtTask) gone = clawt_task_new("kudu", "oryx", "Old");
+
+        clawt_task_set_state(gone, CLAWT_TASK_COMPLETED);
+        old_task = g_strdup(clawt_task_get_id(gone));
+        g_assert_true(clawt_task_store_save(
+            clawt_task_manager_get_store(daemon->tasks), gone, NULL,
+            &error));
+    }
+
+    incident = clawt_incident_desk_raise(daemon->incidents,
+                                         CLAWT_INCIDENT_UNSTARTABLE, "kudu",
+                                         NULL, NULL, "it would not start");
+    g_assert_nonnull(incident);
+    incident_id = g_strdup(clawt_incident_get_id(incident));
+
+    /* the rest: inbox, proposals, versions, files kept by its id */
+    clawt_inbox_store_set_cursor(daemon->inbox_store, "kudu", "work", "c-9");
+    clawt_revisions_record(daemon->revisions, "persona", "kudu/SOUL.org",
+                           "calm", "you", NULL, &error);
+    g_assert_no_error(error);
+    {
+        JsonObject *job = json_object_new();
+
+        json_object_set_string_member(job, "agent", "kudu");
+        json_object_set_object_member(json_node_get_object(
+            daemon->media_jobs), "service:job-1", job);
+    }
+    put_text(&fixture, "state/browsers/agent.kudu/cookies", "c");
+    put_text(&fixture, "state/browsers/shared.kudu2/cookies", "c");
+    put_text(&fixture, "state/logins/kudu/0-claude/token", "not-a-token");
+    put_text(&fixture, "state/displays/kudu/display.log", "up\n");
+    put_text(&fixture, "state/memory-review/kudu.json", "{}");
+    put_text(&fixture, "state/saved-steps/kudu.yaml", "steps: []\n");
+    put_text(&fixture, "state/office/characters/kudu/sheet.png", "p");
+
+    {
+        g_autoptr(ClawtSkillProposal) proposal =
+            clawt_skill_proposals_propose(
+                daemon->skill_proposals, daemon->skills, "kudu", "release",
+                "Use this when cutting a release.",
+                "First run make clean all.\n", FALSE,
+                "I worked this out twice.", 5, &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(proposal);
+    }
+    /* a helper of its own, and what another fleet knows of it */
+    {
+        g_autoptr(JsonNode) args = json_from_string(
+            "{\"description\":\"sorts\"}", NULL);
+
+        daemon->ephemeral_no_start = TRUE;
+        helper = clawt_daemon_ephemeral_spawn(
+            daemon, "kudu", json_node_get_object(args), &error);
+        g_assert_no_error(error);
+    }
+    {
+        ClawtFedPeer *peer = clawt_fed_peer_new("lab", "fleet-1", "a2V5");
+        JsonObject *hold = json_object_new();
+
+        g_assert_nonnull(daemon->fed_registry);
+        if (peer->overrides == NULL)
+            peer->overrides = json_object_new();
+        json_object_set_string_member(peer->overrides, "agents",
+                                      "!kudu,tag:web");
+        g_assert_true(clawt_fed_registry_add(daemon->fed_registry, peer,
+                                             &error));
+        g_assert_no_error(error);
+        json_object_set_string_member(hold, "to", "kudu");
+        json_object_set_string_member(hold, "from", "oryx");
+        g_hash_table_replace(daemon->fed_holds, g_strdup("fed-hold-1"),
+                             hold);
+    }
+
+    ask_ok(&fixture, "agent.rename", RENAME);
+    clawt_store_writer_flush();
+
+    g_assert_cmpstr(clawt_agent_config_get_ephemeral_string(
+                        config_of(&fixture, helper), "parent"), ==, "zebra");
+    g_assert_cmpstr(json_object_get_string_member(
+                        clawt_fed_registry_get(daemon->fed_registry,
+                                               "lab")->overrides, "agents"),
+                    ==, "!zebra,tag:web");
+    g_assert_cmpstr(json_object_get_string_member(
+                        g_hash_table_lookup(daemon->fed_holds, "fed-hold-1"),
+                        "to"), ==, "zebra");
+
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_object_get_object_member(
+                            json_node_get_object(daemon->media_jobs),
+                            "service:job-1"), "agent"), ==, "zebra");
+
+    /* the files, once, and where they were made for nobody else */
+    moved = g_build_filename(fixture.dir, "state", "agents", "zebra",
+                             "NOTES.org", NULL);
+    g_assert_true(g_file_test(moved, G_FILE_TEST_IS_REGULAR));
+    g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+
+    g_assert_true(clawt_read_store_get(daemon->reads, room, &last_read,
+                                       &read_at));
+    g_assert_cmpstr(last_read, ==, "m-1");
+    g_assert_true(clawt_daemon_notices_is_muted(daemon, "zebra", 1));
+    g_assert_false(clawt_daemon_notices_is_muted(daemon, "kudu", 1));
+
+    /* the question, answered in the room that is there now */
+    {
+        g_autoptr(ClawtMailboxItem) item = clawt_mailbox_lease(
+            clawt_agent_get_mailbox(agent_of(&fixture, "oryx")), 0);
+
+        g_assert_nonnull(item);
+        g_assert_cmpstr(clawt_mailbox_item_get_from(item), ==, "zebra");
+        g_assert_cmpstr(clawt_mailbox_item_get_room(item), ==,
+                        "dm:oryx:zebra");
+        g_assert_cmpstr(clawt_mailbox_item_get_request_room(item), ==, room);
+        g_assert_cmpstr(clawt_mailbox_item_get_request_origin(item), ==,
+                        "zebra");
+        g_assert_cmpstr(clawt_mailbox_item_get_chain(item), ==,
+                        "eland,zebra,oryx");
+    }
+
+    /* the work, and the repository it is a worktree of */
+    task = clawt_task_manager_get(daemon->tasks, task_id);
+    g_assert_cmpstr(clawt_task_get_assignee(task), ==, "zebra");
+    g_assert_cmpstr(clawt_task_get_checkout_path(task), ==, new_checkout);
+    g_assert_cmpstr(clawt_task_get_checkout_guest(task), ==,
+                    "/mnt/clawtilla/workspaces/zebra/tasks/t1");
+    g_free(git_in(repo, "worktree", "prune", NULL));
+    listed = git_in(repo, "worktree", "list", NULL);
+    g_assert_nonnull(strstr(listed, "agents/zebra/tasks/t1"));
+    g_free(git_in(new_checkout, "status", NULL));
+    {
+        g_autoptr(ClawtTask) old = clawt_task_store_get(
+            clawt_task_manager_get_store(daemon->tasks), old_task);
+        g_autoptr(JsonNode) held = clawt_task_manager_take_delivery(
+            daemon->tasks, task_id);
+        g_autofree gchar *contract =
+            clawt_task_assignment_guidance_for(task);
+        JsonObject *delivery;
+
+        g_assert_nonnull(old);
+        g_assert_cmpstr(clawt_task_get_origin(old), ==, "zebra");
+        g_assert_nonnull(held);
+        delivery = json_node_get_object(held);
+        g_assert_cmpstr(json_object_get_string_member(delivery, "target"),
+                        ==, "zebra");
+        g_assert_cmpstr(json_object_get_string_member(delivery, "turn_room"),
+                        ==, "dm:oryx:zebra");
+        g_assert_true(g_str_has_suffix(
+            json_object_get_string_member(delivery, "body"), contract));
+    }
+
+    {
+        g_autoptr(JsonNode) held = clawt_task_manager_take_delivery(
+            daemon->tasks, given_id);
+        JsonObject *delivery;
+
+        g_assert_nonnull(held);
+        delivery = json_node_get_object(held);
+        g_assert_cmpstr(json_object_get_string_member(delivery, "from"), ==,
+                        "zebra");
+        g_assert_cmpstr(json_object_get_string_member(delivery, "target"),
+                        ==, "oryx");
+        g_assert_true(json_object_get_boolean_member(delivery, "composed"));
+    }
+
+    incident = clawt_incident_desk_get(daemon->incidents, incident_id);
+    g_assert_cmpstr(clawt_incident_get_agent(incident), ==, "zebra");
+    cursor = clawt_inbox_store_get_cursor(daemon->inbox_store, "zebra",
+                                          "work");
+    g_assert_cmpstr(cursor, ==, "c-9");
+
+    fixture_down(&fixture);
+    clawt_store_writer_flush();
+    assert_nothing_names_kudu(&fixture);
+    clawt_test_remove_tree(fixture.dir);
+    g_free(fixture.dir);
+    g_free(fixture.config_path);
+}
+
+/* Keeps the writer until told, and never for good. */
+static void
+hold_writer_until(gpointer data)
+{
+    gint *let_go = data;
+    gint64 until = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (!g_atomic_int_get(let_go) && g_get_monotonic_time() < until)
+        g_usleep(1000);
+}
+
+/*
+ * A peer that is answering answers in the room it was asked in, so the
+ * rename waits for it; and one that is asked meanwhile is handed the
+ * question once the room has its new id, so its answer has a room to go
+ * to (VENTURE #1020).
+ */
+static void
+test_a_rename_waits_for_a_peers_answer(void)
+{
+    Fixture fixture = { 0 };
+    Ask renaming;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocket) near_end = NULL;
+    g_autoptr(GSocket) far_end = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(ClawtLink) link = NULL;
+    g_autoptr(GString) heard = g_string_new(NULL);
+    g_autofree gchar *question = NULL;
+    ClawtMailbox *mailbox;
+    ClawtMailboxRouter *router;
+    const gchar *items[] = { "m-0", NULL };
+    gint sockets[2];
+    gint let_go = 0;
+    gint64 turn;
+    gint64 until;
+
+    fixture_setup(&fixture, ONE_AGENT);
+    router = fixture.daemon->router;
+    mailbox = clawt_agent_get_mailbox(agent_of(&fixture, "oryx"));
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    near_end = g_socket_new_from_fd(sockets[0], NULL);
+    far_end = g_socket_new_from_fd(sockets[1], NULL);
+    g_socket_set_blocking(far_end, FALSE);
+    connection = g_socket_connection_factory_create_connection(near_end);
+    link = clawt_link_new(connection);
+    clawt_agent_set_link(agent_of(&fixture, "oryx"), link);
+
+    turn = clawt_mailbox_turn_open(mailbox, "dm:kudu:oryx", items, 0, &error);
+    g_assert_no_error(error);
+    ask_refused(&fixture, "agent.rename", RENAME, "still answering");
+    g_assert_nonnull(config_of(&fixture, "kudu"));
+    g_assert_true(clawt_mailbox_turn_close(mailbox, turn, &error));
+    g_assert_no_error(error);
+
+    clawt_store_writer_push(hold_writer_until, &let_go, NULL);
+    ask_begin(&fixture, &renaming, "agent.rename", RENAME);
+    until = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    while (fixture.daemon->renaming == NULL ||
+           !g_hash_table_contains(fixture.daemon->renaming, "kudu")) {
+        g_assert_cmpint(g_get_monotonic_time(), <, until);
+        g_main_context_iteration(fixture.context, FALSE);
+    }
+    question = queue_question(&fixture);
+    clawt_mailbox_router_drain(router, "oryx");
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+    g_assert_false(renaming.done);
+    g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 1);
+    g_atomic_int_set(&let_go, 1);
+
+    ask_wait(&fixture, &renaming);
+    g_assert_no_error(renaming.error);
+    ask_clear(&renaming);
+
+    until = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    while (strstr(heard->str, "Which host?") == NULL) {
+        gchar buffer[4096];
+        gssize got = g_socket_receive(far_end, buffer, sizeof buffer, NULL,
+                                      NULL);
+
+        if (got > 0)
+            g_string_append_len(heard, buffer, got);
+        g_assert_cmpint(g_get_monotonic_time(), <, until);
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_nonnull(strstr(heard->str, "dm:oryx:zebra"));
+    g_assert_null(strstr(heard->str, "dm:kudu:oryx"));
+
+    clawt_agent_set_link(agent_of(&fixture, "oryx"), NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * `workspace:` with nothing after it is no workspace of the agent's own:
+ * the files go with it.  And the one directory is one move when the two
+ * roots are spelled two ways, as /home and /var/home are.
+ */
+static void
+test_a_rename_moves_an_unnamed_workspace(void)
+{
+    static const struct {
+        const gchar *agents;
+        const gchar *workspaces;
+    } rows[] = {
+        { "agents:\n  - id: kudu\n    workspace:\n  - id: oryx\n", NULL },
+        { "agents:\n  - id: kudu\n    workspace: \"\"\n  - id: oryx\n",
+          NULL },
+        { ONE_AGENT, "link/agents" },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        Fixture fixture = { 0 };
+        g_autofree gchar *file = NULL;
+        g_autofree gchar *moved = NULL;
+
+        fixture.workspaces = rows[i].workspaces;
+        fixture.before = rows[i].workspaces != NULL ? "link" : NULL;
+        fixture_setup(&fixture, rows[i].agents);
+        file = put_file(&fixture, "kudu");
+
+        ask_ok(&fixture, "agent.rename", RENAME);
+        moved = g_build_filename(
+            fixture.dir,
+            rows[i].workspaces != NULL ? rows[i].workspaces : "agents",
+            "zebra", "NOTES.org", NULL);
+        g_assert_true(g_file_test(moved, G_FILE_TEST_IS_REGULAR));
+        g_assert_false(g_file_test(file, G_FILE_TEST_EXISTS));
+
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
+ * An id no new agent could have is not one to rename to: the sender names
+ * the routing keys on, and a room's (VENTURE #1019).
+ */
+static void
+test_a_rename_to_a_taken_id_is_refused(void)
+{
+    static const struct {
+        const gchar *to;
+        const gchar *why;
+    } rows[] = {
+        { "user", "reserved" },
+        { "clawtilla", "reserved" },
+        { "standup", "room" },
+        { "oryx", "already" },
+        { "a/b", "letters" },
+    };
+    Fixture fixture = { 0 };
+    g_autofree gchar *file = NULL;
+    guint i;
+
+    fixture_setup(&fixture, ONE_AGENT
+                  "rooms:\n  - id: standup\n    members: [kudu, oryx]\n");
+    file = put_file(&fixture, "kudu");
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *json = g_strdup_printf(
+            "{\"from\":\"kudu\",\"to\":\"%s\"}", rows[i].to);
+
+        ask_refused(&fixture, "agent.rename", json, rows[i].why);
+        g_assert_nonnull(config_of(&fixture, "kudu"));
+        g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+    }
+
+    fixture_teardown(&fixture);
+}
+
 /* ── Stopping ────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -2167,6 +2866,14 @@ main(int argc, char **argv)
                     test_a_rename_keeps_the_hold);
     g_test_add_func("/agent-lifecycle/rename/moves-its-handoffs",
                     test_a_rename_moves_its_handoffs);
+    g_test_add_func("/agent-lifecycle/rename/reaches-every-store",
+                    test_a_rename_reaches_every_store);
+    g_test_add_func("/agent-lifecycle/rename/waits-for-a-peers-answer",
+                    test_a_rename_waits_for_a_peers_answer);
+    g_test_add_func("/agent-lifecycle/rename/moves-an-unnamed-workspace",
+                    test_a_rename_moves_an_unnamed_workspace);
+    g_test_add_func("/agent-lifecycle/rename/to-a-taken-id-is-refused",
+                    test_a_rename_to_a_taken_id_is_refused);
     g_test_add_func("/agent-lifecycle/rename/moves-its-decisions",
                     test_a_rename_moves_its_decisions);
     g_test_add_func("/agent-lifecycle/stop/reaches-a-start-on-its-way",

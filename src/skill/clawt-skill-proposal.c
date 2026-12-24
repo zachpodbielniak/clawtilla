@@ -1690,6 +1690,39 @@ clawt_skill_proposals_reject(
 	return settle(self, proposal, CLAWT_SKILL_PROPOSAL_REJECTED);
 }
 
+guint
+clawt_skill_proposals_rename_agent(
+	ClawtSkillProposals *self,
+	const gchar         *from,
+	const gchar         *to
+){
+	GHashTableIter iter;
+	gpointer value;
+	guint renamed = 0;
+
+	g_return_val_if_fail(CLAWT_IS_SKILL_PROPOSALS(self), 0);
+	g_return_val_if_fail(from != NULL && to != NULL, 0);
+
+	g_hash_table_iter_init(&iter, self->proposals);
+	while (g_hash_table_iter_next(&iter, NULL, &value)) {
+		ClawtSkillProposal *proposal = value;
+		g_autoptr(GError) error = NULL;
+
+		if (g_strcmp0(proposal->agent, from) != 0)
+			continue;
+
+		g_free(proposal->agent);
+		proposal->agent = g_strdup(to);
+		renamed++;
+
+		if (!save_record(self, proposal, &error))
+			g_warning("skill proposals: %s still names %s on disk: %s",
+			          proposal->id, from, error->message);
+	}
+
+	return renamed;
+}
+
 /* ── GObject ─────────────────────────────────────────────────────── */
 
 static void

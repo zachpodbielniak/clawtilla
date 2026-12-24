@@ -961,3 +961,64 @@ clawt_grok_store_take_replies(ClawtGrokStore *self,
 
     return out;
 }
+
+void
+clawt_grok_store_rename_agent(ClawtGrokStore *self, const gchar *from,
+                              const gchar *to)
+{
+    static const gchar *const tables[] = { "jobs", "replies" };
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_GROK_STORE(self));
+    g_return_if_fail(from != NULL && to != NULL);
+
+    store_enter(self, G_STRFUNC);
+
+    for (i = 0; self->db != NULL && i < G_N_ELEMENTS(tables); i++) {
+        g_autofree gchar *agents = g_strdup_printf(
+            "UPDATE %s SET agent_id = ?2 WHERE agent_id = ?1", tables[i]);
+        g_autofree gchar *listing = g_strdup_printf(
+            "SELECT DISTINCT room_id FROM %s WHERE instr(room_id, ?1) > 0",
+            tables[i]);
+        g_autofree gchar *room_sql = g_strdup_printf(
+            "UPDATE %s SET room_id = ?2 WHERE room_id = ?1", tables[i]);
+        g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+        sqlite3_stmt *stmt = NULL;
+        guint j;
+
+        /* A room may be another agent's: a job asked for in theirs. */
+        if (sqlite3_prepare_v2(self->db, listing, -1, &stmt,
+                               NULL) == SQLITE_OK) {
+            bind_text(stmt, 1, from);
+            while (sqlite3_step(stmt) == SQLITE_ROW)
+                g_ptr_array_add(rooms, g_strdup(
+                    (const gchar *)sqlite3_column_text(stmt, 0)));
+        }
+        sqlite3_finalize(stmt);
+
+        for (j = 0; j <= rooms->len; j++) {
+            /* the last round is the agent's own column */
+            const gchar *old = j < rooms->len ? g_ptr_array_index(rooms, j)
+                                              : from;
+            g_autofree gchar *renamed = j < rooms->len
+                ? clawt_room_id_rename_agent(old, from, to) : g_strdup(to);
+
+            if (renamed == NULL)
+                continue;
+
+            stmt = NULL;
+            if (sqlite3_prepare_v2(self->db,
+                                   j < rooms->len ? room_sql : agents, -1,
+                                   &stmt, NULL) == SQLITE_OK) {
+                bind_text(stmt, 1, old);
+                bind_text(stmt, 2, renamed);
+            }
+            if (stmt == NULL || sqlite3_step(stmt) != SQLITE_DONE)
+                g_warning("grok: %s of %s keep the old id: %s", tables[i],
+                          from, sqlite3_errmsg(self->db));
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    g_mutex_unlock(&self->lock);
+}

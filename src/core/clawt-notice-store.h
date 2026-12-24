@@ -396,6 +396,20 @@ gboolean clawt_notice_store_unmute(ClawtNoticeStore *self,
                                    const gchar      *agent);
 
 /**
+ * clawt_notice_store_rename_mute:
+ * @self: a #ClawtNoticeStore
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * Returns: %TRUE if @from was muted, and @to now is
+ *
+ * Since: 0.103.1
+ */
+gboolean clawt_notice_store_rename_mute(ClawtNoticeStore *self,
+                                        const gchar      *from,
+                                        const gchar      *to);
+
+/**
  * clawt_notice_store_is_muted:
  * @self: a #ClawtNoticeStore
  * @agent: (nullable): the agent

@@ -906,3 +906,46 @@ clawt_inbox_store_prune(
 	}
 	sqlite3_finalize(stmt);
 }
+
+gboolean
+clawt_inbox_store_rename_agent(
+	ClawtInboxStore  *self,
+	const gchar      *from,
+	const gchar      *to,
+	GError          **error
+){
+	static const gchar *const statements[] = {
+		"UPDATE OR REPLACE arrivals SET agent_id = ?2 WHERE agent_id = ?1",
+		"UPDATE OR REPLACE cursors SET agent_id = ?2 WHERE agent_id = ?1",
+		"UPDATE wakes SET agent_id = ?2 WHERE agent_id = ?1",
+	};
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_INBOX_STORE(self), FALSE);
+	g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+	if (sqlite3_exec(self->db, "BEGIN IMMEDIATE", NULL, NULL,
+	                 NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "renaming an agent's inboxes");
+		return FALSE;
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(statements); i++) {
+		sqlite3_stmt *stmt = prepare_keyed(self, statements[i], from, to,
+		                                   NULL);
+		gint rc = stmt != NULL ? sqlite3_step(stmt) : SQLITE_ERROR;
+
+		sqlite3_finalize(stmt);
+
+		if (rc != SQLITE_DONE)
+			goto failed;
+	}
+
+	if (sqlite3_exec(self->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+		return TRUE;
+
+failed:
+	set_sqlite_error(error, self->db, "renaming an agent's inboxes");
+	sqlite3_exec(self->db, "ROLLBACK", NULL, NULL, NULL);
+	return FALSE;
+}

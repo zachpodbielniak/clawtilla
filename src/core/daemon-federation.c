@@ -10923,3 +10923,60 @@ clawt_daemon_handle_federation(
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED, message);
     }
 }
+
+/* ── agent.rename ────────────────────────────────────────────────── */
+
+/*
+ * What is kept per fleet and names an agent of ours: who a message or a
+ * task held for the operator is for -- answered under the old id it was
+ * declined as being for nobody -- and which agents a peer may reach.
+ * `from` in a hold is the other fleet's agent, whatever it is called.
+ */
+void
+clawt_daemon_federation_rename_agent(
+    ClawtDaemon *self,
+    const gchar *from,
+    const gchar *to
+){
+    gboolean changed = FALSE;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->fed_holds != NULL) {
+        GHashTableIter iter;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, self->fed_holds);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            if (g_strcmp0(obj_str(value, "to"), from) != 0)
+                continue;
+            json_object_set_string_member(value, "to", to);
+            changed = TRUE;
+        }
+        if (changed)
+            save_holds(self);
+    }
+
+    if (self->fed_registry != NULL) {
+        g_autoptr(GPtrArray) peers = clawt_fed_registry_list(self->fed_registry);
+        guint i;
+
+        changed = FALSE;
+        for (i = 0; peers != NULL && i < peers->len; i++) {
+            ClawtFedPeer *peer = g_ptr_array_index(peers, i);
+            g_autofree gchar *agents = NULL;
+
+            if (peer->overrides == NULL ||
+                obj_str(peer->overrides, "agents") == NULL)
+                continue;
+            agents = clawt_fed_agent_selector_rename_agent(
+                obj_str(peer->overrides, "agents"), from, to);
+            if (agents == NULL)
+                continue;
+            json_object_set_string_member(peer->overrides, "agents", agents);
+            changed = TRUE;
+        }
+        if (changed)
+            save_registry(self);
+    }
+}

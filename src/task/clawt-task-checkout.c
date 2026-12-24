@@ -3044,3 +3044,96 @@ clawt_task_checkout_guidance(
 
 	return g_string_free(g_steal_pointer(&out), FALSE);
 }
+
+/*
+ * @path as git records it, links resolved, though its last parts may no
+ * longer be there: the longest part that is, and the rest as it is
+ * written.
+ */
+static gchar *
+canonical_gone(
+	const gchar *path
+){
+	g_autofree gchar *real = realpath(path, NULL);
+	g_autofree gchar *parent = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *above = NULL;
+
+	if (real != NULL)
+		return g_strdup(real);
+
+	parent = g_path_get_dirname(path);
+	if (strcmp(parent, path) == 0)
+		return g_strdup(path);
+
+	name = g_path_get_basename(path);
+	above = canonical_gone(parent);
+
+	return g_build_filename(above, name, NULL);
+}
+
+gboolean
+clawt_task_checkout_moved(
+	const gchar  *repository,
+	const gchar  *from,
+	const gchar  *to,
+	GError      **error
+){
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--git-common-dir", NULL };
+	g_autofree gchar *common = NULL;
+	g_autofree gchar *records = NULL;
+	g_autofree gchar *old_place = NULL;
+	g_autofree gchar *new_place = NULL;
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+
+	g_return_val_if_fail(repository != NULL, FALSE);
+	g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+	if (!run_git(repository, args, &common, error))
+		return FALSE;
+
+	records = g_build_filename(g_strstrip(common), "worktrees", NULL);
+	dir = g_dir_open(records, 0, NULL);
+	old_place = canonical_gone(from);
+	new_place = canonical_gone(to);
+
+	/*
+	 * Only what the repository itself says is read.  `git worktree
+	 * repair` would start from the checkout's own .git file, which the
+	 * agent can write.
+	 */
+	while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *record = g_build_filename(records, name, NULL);
+		g_autofree gchar *path = g_build_filename(record, "gitdir", NULL);
+		g_autofree gchar *link = NULL;
+		g_autofree gchar *absolute = NULL;
+		g_autofree gchar *place = NULL;
+		g_autofree gchar *at = NULL;
+		g_autofree gchar *text = NULL;
+
+		if (!g_file_get_contents(path, &link, NULL, NULL))
+			continue;
+
+		/* relative with worktree.useRelativePaths */
+		absolute = g_canonicalize_filename(g_strchomp(link), record);
+		place = g_path_get_dirname(absolute);
+		at = canonical_gone(place);
+
+		/* a workspace that is a link moved, and what it points at did not */
+		if (strcmp(at, new_place) == 0)
+			return TRUE;
+		if (strcmp(at, old_place) != 0)
+			continue;
+
+		text = g_strconcat(new_place, "/.git\n", NULL);
+		return g_file_set_contents_full(path, text, -1,
+		                                G_FILE_SET_CONTENTS_CONSISTENT, 0644,
+		                                error);
+	}
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+	            "%s has no worktree at %s", repository, from);
+	return FALSE;
+}
