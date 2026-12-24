@@ -361,7 +361,10 @@ next_due(
 		if (open == NULL || open->len > 0)
 			continue;
 
-		if (last > 0 && now - last < hours * 3600)
+		/* A last pass still to come is a clock set back: due (#1024). */
+		if (last > 0 && !clawt_clock_is_due(now * G_USEC_PER_SEC,
+				(last + hours * 3600) * G_USEC_PER_SEC,
+				hours * 3600 * G_USEC_PER_SEC))
 			continue;
 
 		return id;

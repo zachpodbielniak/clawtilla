@@ -2819,6 +2819,14 @@ eval_agent(ClawtConditionContext *ctx, JsonObject *fields, const gchar *path,
 			else
 				since = ctx->now_us;
 
+			/*
+			 * Seen first at a time still to come: the clock was set
+			 * back, and measured from there it would be held for less
+			 * than nothing until the clock got there (VENTURE #1024).
+			 */
+			if (since > ctx->now_us + CLAWT_CLOCK_SLACK_USEC)
+				since = ctx->now_us;
+
 			json_object_set_string_member(out_prior, "saw", state);
 			json_object_set_int_member(out_prior, "since_us", since);
 			held = ctx->now_us - since;

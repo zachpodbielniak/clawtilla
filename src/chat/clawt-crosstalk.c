@@ -1172,7 +1172,12 @@ clawt_crosstalk_collect(
 
 	while (g_hash_table_iter_next(&iter, NULL, &value)) {
 		ClawtCrosstalkExchange *exchange = value;
-		gint64 quiet = now - exchange->last_activity;
+		gint64 quiet;
+
+		/* The clock was set back: quiet from now, not from then (#1024). */
+		if (exchange->last_activity > now + CLAWT_CLOCK_SLACK_USEC)
+			exchange->last_activity = now;
+		quiet = now - exchange->last_activity;
 
 		if (quiet < (gint64)CLAWT_CROSSTALK_QUIET_SECONDS * G_USEC_PER_SEC)
 			continue;

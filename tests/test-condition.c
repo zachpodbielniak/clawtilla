@@ -1254,6 +1254,24 @@ test_agent_and_task(void)
 		NULL, table, prior, now_us + 6 * G_TIME_SPAN_MINUTE, FALSE, &error);
 	g_assert_cmpstr(result_text(node), ==, "true");
 	json_node_unref(node);
+
+	/* The clock set back an hour: held from now on, not in an hour. */
+	{
+		gint64 back_us = now_us - G_TIME_SPAN_HOUR;
+		JsonObject *again;
+
+		node = eval_tree("kind: agent\nstate: idle\nminutes: 5\n",
+			NULL, table, prior, back_us, FALSE, &error);
+		g_assert_cmpstr(result_text(node), ==, "false");
+		again = prior_take(node);
+		json_node_unref(node);
+		node = eval_tree("kind: agent\nstate: idle\nminutes: 5\n",
+			NULL, table, again, back_us + 6 * G_TIME_SPAN_MINUTE, FALSE,
+			&error);
+		g_assert_cmpstr(result_text(node), ==, "true");
+		json_node_unref(node);
+		json_object_unref(again);
+	}
 	json_object_unref(prior);
 
 	node = eval_tree(
