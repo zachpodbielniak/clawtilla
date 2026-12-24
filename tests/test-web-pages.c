@@ -713,6 +713,7 @@ test_a_refused_save_says_so(void)
 		  "decision=d1&answer=blue" },
 		{ "decision.dismiss", "/decisions/dismiss?decision=d1", "" },
 		{ "decision.delete", "/decisions/delete?decision=d1", "" },
+		{ "design.discard", "/design/discard", "draft=d1" },
 	};
 	guint i;
 
@@ -1158,7 +1159,63 @@ test_an_option_is_not_answered_with_nothing(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A reaction the daemon refused is not answered as one it took: the page
+ * script closes the picker, and empties it, on any answer that is good.
+ */
+static void
+test_a_refused_reaction_is_not_a_good_answer(void)
+{
+	static const gchar form[] =
+		"room=ops&message_id=m1&op=add&emoji_text=%3Anope%3A";
+	Fixture fixture = { 0 };
+	g_autofree gchar *taken = NULL;
+	g_autofree gchar *refused = NULL;
+
+	fixture_setup(&fixture);
+	taken = fetch(&fixture, "POST", "/react", "127.0.0.1",
+	              "Sec-Fetch-Site: same-origin\r\nHX-Request: true\r\n",
+	              form);
+	g_assert_true(status_is(taken, 204));
+
+	refuses(fixture.daemon, "message.react", "no emoji by that name");
+	refused = fetch(&fixture, "POST", "/react", "127.0.0.1",
+	                "Sec-Fetch-Site: same-origin\r\nHX-Request: true\r\n",
+	                form);
+	g_assert_true(status_is(refused, 422));
+	fixture_teardown(&fixture);
+}
+
 /* ── The connection ──────────────────────────────────────────────── */
+
+/* A profile file that cannot be read is not one with nothing in it. */
+static void
+test_an_unreadable_profile_file_is_kept(void)
+{
+	static const gchar broken[] = "connections: [{name: \"old\"\n  }: [\n";
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *dir = g_path_get_dirname(path);
+	g_autofree gchar *added = NULL;
+	g_autofree gchar *paired = NULL;
+	g_autofree gchar *kept = NULL;
+
+	fixture_setup(&fixture);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, broken, -1, NULL));
+
+	added = post(&fixture, "/settings/connections/add",
+	             "name=two&host=192.0.2.1&port=&token=");
+	g_assert_null(strstr(added, "Saved."));
+	paired = post(&fixture, "/settings/connections/pair",
+	              "name=two&host=192.0.2.1&port=&code=x");
+	g_assert_true(status_is(paired, 200));
+
+	g_assert_true(g_file_get_contents(path, &kept, NULL, NULL));
+	g_assert_cmpstr(kept, ==, broken);
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
 
 /* A second profile by a name in use is refused, and no port is ours. */
 static void
@@ -1439,6 +1496,10 @@ main(int argc, char *argv[])
 	                test_an_option_is_not_answered_with_nothing);
 	g_test_add_func("/web-pages/connection/one-name",
 	                test_a_profile_name_is_used_once);
+	g_test_add_func("/web-pages/connection/unreadable-file",
+	                test_an_unreadable_profile_file_is_kept);
+	g_test_add_func("/web-pages/reactions/refused",
+	                test_a_refused_reaction_is_not_a_good_answer);
 	g_test_add_func("/web-pages/wait/daemon",
 	                test_a_long_wait_holds_no_other_page);
 	g_test_add_func("/web-pages/wait/check",

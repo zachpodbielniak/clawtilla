@@ -3735,18 +3735,6 @@ read_port(HtmxRequest *request, guint16 *port)
     return TRUE;
 }
 
-/* The saved profiles, or an empty list to put the first one in. */
-static GPtrArray *
-saved_connections(const gchar *path)
-{
-    GPtrArray *list = clawt_connection_list_load(path, NULL);
-
-    return list != NULL
-        ? list
-        : g_ptr_array_new_with_free_func(
-              (GDestroyNotify)clawt_connection_free);
-}
-
 /* The connections page with one line on it. */
 static HtmxResponse *
 connections_response(ClawtWebApp *app, HtmxRequest *request,
@@ -3849,7 +3837,11 @@ save_paired(DialJob *job, ClawtConnection *paired, const GError *problem)
                                     problem->message, TRUE);
 
     /* Read now, and asked again: the list may have moved meanwhile. */
-    list = saved_connections(path);
+    list = clawt_connection_list_load(path, &error);
+
+    if (list == NULL)
+        return connections_response(job->app, job->request, error->message,
+                                    TRUE);
 
     if (clawt_connection_list_find(list, clawt_connection_get_name(fresh)) !=
         NULL)
@@ -3895,8 +3887,10 @@ on_connection_pair(HtmxRequest *request, GHashTable *params,
     ClawtWebApp *app = user_data;
     const gchar *name = clawt_web_form_value(request, "name");
     const gchar *host = clawt_web_form_value(request, "host");
+    const gchar *wanted = (name != NULL && *name != '\0') ? name : host;
     g_autofree gchar *path = clawt_connection_list_default_path();
-    g_autoptr(GPtrArray) list = saved_connections(path);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) list = clawt_connection_list_load(path, &error);
     DialJob *job;
     guint16 port = 0;
 
@@ -3906,8 +3900,14 @@ on_connection_pair(HtmxRequest *request, GHashTable *params,
         return connections_response(app, request, "That is not a port.",
                                     TRUE);
 
-    if (clawt_connection_list_find(
-            list, (name != NULL && *name != '\0') ? name : host) != NULL)
+    /*
+     * Before the code is spent.  A file that cannot be read is not an
+     * empty one: saving over it would take every other profile's token.
+     */
+    if (list == NULL)
+        return connections_response(app, request, error->message, TRUE);
+
+    if (wanted != NULL && clawt_connection_list_find(list, wanted) != NULL)
         return connections_response(app, request, name_is_taken, TRUE);
 
     job = g_new0(DialJob, 1);
@@ -3947,7 +3947,11 @@ on_connection_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return connections_response(app, request, "That is not a port.",
                                     TRUE);
 
-    list = saved_connections(path);
+    /* Unreadable is not empty: a save would take the others' tokens. */
+    list = clawt_connection_list_load(path, &error);
+
+    if (list == NULL)
+        return connections_response(app, request, error->message, TRUE);
 
     /*
      * A name is how a profile is picked, by Connect and by Forget, and
@@ -4116,7 +4120,7 @@ on_connection_check(HtmxRequest *request, GHashTable *params,
     ClawtWebApp *app = user_data;
     g_autofree gchar *name = clawt_web_param(params, "connection");
     g_autofree gchar *path = clawt_connection_list_default_path();
-    g_autoptr(GPtrArray) list = saved_connections(path);
+    g_autoptr(GPtrArray) list = clawt_connection_list_load(path, NULL);
     ClawtConnection *found = clawt_connection_list_find(list, name);
     DialJob *job;
 

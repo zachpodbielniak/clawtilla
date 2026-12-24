@@ -3128,7 +3128,15 @@ on_design_discard(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     reply = clawt_web_app_call(app, "design.discard",
                                clawt_web_payload_take(g_steal_pointer(&payload)));
-    (void)reply;
+
+    if (reply == NULL) {
+        /* Copied first, as in on_design_commit(). */
+        g_autofree gchar *failure = g_strdup(clawt_web_app_last_error(app));
+        g_autofree gchar *first = clawt_web_first_agent(app);
+
+        return clawt_web_error_page(app, request, first, CLAWT_PAGE_CHAT,
+                                    failure);
+    }
 
     return clawt_web_redirect(request, "/new");
 }

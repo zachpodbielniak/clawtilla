@@ -1097,7 +1097,9 @@ waits for the far end.
 *Or add one by hand* below it is the old form: a socket path, or a host
 and the owner's token from ~clawtilla daemon token~.  An empty port is
 8792, one that is not a port is refused, and so is a name another profile
-has: every action on a profile finds it by its name.
+has: every action on a profile finds it by its name.  When
+~connections.yaml~ cannot be read, adding and pairing are refused with the
+reason, rather than writing a new file over the other profiles.
 
 ** Devices
 

@@ -4463,8 +4463,9 @@ on_emoji_fragment(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /*
  * POST /react (0.83.0): room, message_id, op (add or remove) and either
  * emoji (a chip or a quick button) or emoji_text (the :shortcode: field).
- * htmx gets 204 -- the stream redraws the transcript; a plain post goes
- * back where it came from.
+ * htmx gets 204 -- the stream redraws the transcript -- or, for one that
+ * was refused, 422, which leaves the picker open with what was typed in
+ * it; a plain post goes back where it came from.
  */
 static HtmxResponse *
 on_react(HtmxRequest *request, GHashTable *params, gpointer user_data)
@@ -4504,7 +4505,7 @@ on_react(HtmxRequest *request, GHashTable *params, gpointer user_data)
     }
 
     response = htmx_response_new();
-    htmx_response_set_status(response, 204);
+    htmx_response_set_status(response, reply != NULL ? 204 : 422);
     return response;
 }
 
