@@ -96,6 +96,21 @@ fake_add(
 	}
 }
 
+/* Dates the message just added; both are taken, @created may be NULL. */
+static void
+fake_date(
+	gchar *timestamp,
+	gchar *created
+){
+	JsonObject *message = json_array_get_object_element(fake.messages, 0);
+
+	json_object_set_string_member(message, "timestamp", timestamp);
+	if (created != NULL)
+		json_object_set_string_member(message, "created_at", created);
+	g_free(timestamp);
+	g_free(created);
+}
+
 static JsonObject *
 fake_find(
 	const gchar *id
@@ -991,7 +1006,9 @@ test_a_flood_is_read_over_two_polls(
 	backend = clawt_inbox_agentmail_new(session, "http://agentmail.test",
 	                                    NULL, INBOX, KEY);
 
+	/* all in the past, and in order: a cursor never goes past now */
 	fake_add("old", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-400), NULL);
 	poll_once(CLAWT_INBOX_BACKEND(backend), NULL, &wait);
 	g_assert_no_error(wait.error);
 	cursor = g_steal_pointer(&wait.cursor);
@@ -999,12 +1016,9 @@ test_a_flood_is_read_over_two_polls(
 
 	for (i = 0; i < 300; i++) {
 		g_autofree gchar *id = g_strdup_printf("m%03u", i);
-		g_autofree gchar *when = iso_now(10 + i);
 
 		fake_add(id, "jane@x.test", id, "flood");
-		json_object_set_string_member(
-			json_array_get_object_element(fake.messages, 0), "timestamp",
-			when);
+		fake_date(iso_now(-310 + (gint64)i), NULL);
 	}
 
 	for (i = 0; i < 2; i++) {
@@ -1032,6 +1046,87 @@ test_a_flood_is_read_over_two_polls(
 	g_assert_cmpuint(wait.arrivals->len, ==, 0);
 	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
 	g_clear_pointer(&wait.cursor, g_free);
+
+	g_clear_object(&backend);
+	fake_stop();
+}
+
+/* Whether @id is one of the arrivals of @wait. */
+static gboolean
+arrived(
+	PollWait    *wait,
+	const gchar *id
+){
+	guint i;
+
+	for (i = 0; i < wait->arrivals->len; i++)
+		if (g_strcmp0(clawt_inbox_message_get_id(
+		                  g_ptr_array_index(wait->arrivals, i)), id) == 0)
+			return TRUE;
+	return FALSE;
+}
+
+/* Polls on from @cursor, which it replaces. */
+static void
+poll_on(
+	ClawtInboxAgentmail  *backend,
+	gchar               **cursor,
+	PollWait             *wait
+){
+	poll_once(CLAWT_INBOX_BACKEND(backend), *cursor, wait);
+	g_assert_no_error(wait->error);
+	g_free(*cursor);
+	*cursor = g_steal_pointer(&wait->cursor);
+}
+
+/*
+ * A message's date is its sender's to write.  One dated next year moved
+ * the cursor there and no mail after it was ever new; one held up on its
+ * way, dated before the cursor, was never returned (#1002).
+ */
+static void
+test_a_message_date_does_not_hide_mail(
+	void
+){
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(ClawtInboxAgentmail) backend = NULL;
+	g_autofree gchar *cursor = NULL;
+	PollWait wait;
+
+	fake_start();
+	session = fake_session(NULL);
+	backend = clawt_inbox_agentmail_new(session, "http://agentmail.test",
+	                                    NULL, INBOX, KEY);
+
+	fake_add("old", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-400), NULL);
+	poll_on(backend, &cursor, &wait);
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	/* dated next year, and the listing says nothing else */
+	fake_add("future", "spam@x.test", "win", "dated ahead");
+	fake_date(iso_now(365 * 24 * 3600), NULL);
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "future"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	fake_add("after", "jane@x.test", "hello", "the one that was hidden");
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "after"));
+	g_assert_false(arrived(&wait, "old"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
+
+	/* written an hour ago, and only now here: it stands below the rest */
+	json_array_unref(fake.messages);
+	fake.messages = json_array_new();
+	fake_add("held-up", "jane@x.test", "late", "greylisted");
+	fake_date(iso_now(-3600), iso_now(0));
+	fake_add("seen", "jane@x.test", "before", "already seen");
+	fake_date(iso_now(-300), iso_now(-300));
+	poll_on(backend, &cursor, &wait);
+	g_assert_true(arrived(&wait, "held-up"));
+	g_assert_false(arrived(&wait, "seen"));
+	g_clear_pointer(&wait.arrivals, g_ptr_array_unref);
 
 	g_clear_object(&backend);
 	fake_stop();
@@ -1290,6 +1385,8 @@ main(
 
 	g_test_add_func("/inbox-agentmail/flood-over-two-polls",
 	                test_a_flood_is_read_over_two_polls);
+	g_test_add_func("/inbox-agentmail/date-does-not-hide-mail",
+	                test_a_message_date_does_not_hide_mail);
 	g_test_add_func("/inbox-agentmail/command-credential-off-the-loop",
 	                test_a_command_credential_does_not_hold_the_loop);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",

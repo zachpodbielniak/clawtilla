@@ -502,7 +502,8 @@ clawt_inbox_wake_decide(
 
 	case CLAWT_INBOX_WAKE_DELAYED:
 		arrived = clawt_inbox_message_get_received_at(message);
-		if (arrived <= 0)
+		/* a date still to come is its sender's, not when it arrived */
+		if (arrived <= 0 || arrived > g_get_real_time())
 			arrived = g_get_real_time();
 		delay = MAX(rules->delay_minutes, 0);
 		if (wake_at != NULL)
