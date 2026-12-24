@@ -15,7 +15,9 @@
  *     and held, and back with its delegator the task has none;
  *   - the giver's closing words still reach the delegator;
  *   - a held task handed on past the hop limit stays where it was;
- *   - more tasks released at once than the rate limit allows all go out.
+ *   - more tasks released at once than the rate limit allows all go out;
+ *   - an answer to what a task's assignee asked is the answer, whichever
+ *     task the tool took the message to be about.
  *
  * Every agent is a real link on the daemon's agent socket, writing the
  * frames libreclaw writes.
@@ -1062,6 +1064,83 @@ test_a_burst_of_releases_waits_its_turn(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── Answering the assignee ──────────────────────────────────────── */
+
+/*
+ * chief gave worker one task, and worker asks chief something from it,
+ * in a turn that is over or not when the answer comes.
+ * What chief sends worker in the turn that question started is the
+ * answer: once, in the session that asked, and with nothing after it.
+ */
+static void
+answers_the_assignee(const gchar *extra, gboolean still_working)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *asked = NULL;
+	g_autofree gchar *said = NULL;
+	g_autoptr(JsonObject) question = NULL;
+	g_autoptr(JsonObject) answer = NULL;
+	g_autoptr(GPtrArray) got = NULL;
+	const gchar *pair;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	chief_delegates(&fixture, &worker, "Write the grammar.", extra, &room);
+
+	turn(&fixture, &worker, room, TRUE);
+	asked = tool_ok(&fixture, "worker", room, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"chief\",\"body\":\"LL or LR?\"}"));
+	if (!still_working)
+		turn(&fixture, &worker, room, FALSE);
+
+	question = link_expect_message(&fixture, &chief, "LL or LR?");
+	g_assert_nonnull(question);
+	pair = json_object_get_string_member(question, "room_id");
+
+	turn(&fixture, &chief, pair, TRUE);
+	said = tool_ok(&fixture, "chief", pair, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"worker\",\"body\":\"LR, please.\"}"));
+	turn(&fixture, &chief, pair, FALSE);
+	link_says(&chief, pair, "Told them.");
+	link_flush(&fixture, &chief);
+	if (still_working)
+		turn(&fixture, &worker, room, FALSE);
+
+	answer = link_expect_message(&fixture, &worker, "LR, please.");
+	g_assert_nonnull(answer);
+	g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+		room);
+
+	link_flush(&fixture, &chief);
+	link_flush(&fixture, &worker);
+	assert_nothing_handed(&fixture, "worker", "Told them.");
+	got = handed_to(&fixture, "worker", "LR, please.");
+	g_assert_cmpuint(got->len, ==, 1);
+	g_assert_false(clawt_mailbox_item_get_invites_reply(
+		g_ptr_array_index(got, 0)));
+
+	link_close(&chief);
+	link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
+static void
+test_an_answer_to_the_assignee(void)
+{
+	answers_the_assignee(NULL, TRUE);
+}
+
+static void
+test_an_answer_into_the_task_room(void)
+{
+	answers_the_assignee(",\"thread\":\"new\"", FALSE);
+	answers_the_assignee(",\"thread\":\"new\"", TRUE);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1079,6 +1158,9 @@ main(int argc, char *argv[])
 	g_test_add_func("/task-room/not-to-the-reviewer",
 		test_a_result_is_not_handed_to_its_reviewer);
 	g_test_add_func("/task-room/burst", test_a_burst_of_releases_waits_its_turn);
+	g_test_add_func("/task-room/answer", test_an_answer_to_the_assignee);
+	g_test_add_func("/task-room/answer-in-thread",
+		test_an_answer_into_the_task_room);
 
 	return g_test_run();
 }

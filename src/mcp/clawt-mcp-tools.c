@@ -9841,6 +9841,7 @@ tool_message_agent(ClawtMcpTools *self,
     g_autofree gchar *refusal = NULL;
     g_autoptr(GError) error = NULL;
 	gboolean one_way = FALSE;
+	gboolean guessed = FALSE;   /* nobody named @about */
 	gboolean consult = FALSE;
 
     /*
@@ -9979,6 +9980,7 @@ tool_message_agent(ClawtMcpTools *self,
             }
         } else if (open != NULL && open->len == 1) {
             about = g_ptr_array_index(open, 0);
+            guessed = TRUE;
             where = task_session_target(self, about, agent_id, target);
             if (where == NULL)
                 about = NULL;
@@ -10011,7 +10013,8 @@ tool_message_agent(ClawtMcpTools *self,
                            outbound_depth(self, agent_id, turn_room),
                            priority, turn_room,
                            (one_way ? CLAWT_MCP_DELIVER_ONE_WAY : 0) |
-                           (consult ? CLAWT_MCP_DELIVER_CONSULT : 0),
+                           (consult ? CLAWT_MCP_DELIVER_CONSULT : 0) |
+                           (guessed ? CLAWT_MCP_DELIVER_GUESSED : 0),
                            &error)) {
             *is_error = TRUE;
             return g_strdup(error->message);

@@ -4059,6 +4059,11 @@ hand_answer_back(ClawtDaemon *self, ClawtMessage *message,
     /* An answer is what the asker is waiting on: never held for a digest. */
     clawt_message_set_priority(notice, CLAWT_PRIORITY_HIGH);
     clawt_message_set_reply_to(notice, clawt_message_get_reply_to(message));
+    /* The asker's task, when the answer was sent as part of that work. */
+    if (clawt_message_get_task_id(message) != NULL &&
+        g_strcmp0(clawt_message_get_task_id(message),
+                  clawt_message_get_request_task(message)) == 0)
+        clawt_message_set_task_id(notice, clawt_message_get_task_id(message));
     clawt_message_set_request_context(notice, request_room,
         clawt_message_get_request_origin(message),
         clawt_message_get_request_task(message));
@@ -6494,6 +6499,44 @@ create_agent_for_tools(const gchar  *agent_id,
     return text;
 }
 
+/*
+ * The room @sender is answering @asker's request in, when what it sends
+ * them now would be that answer; NULL otherwise.  See deliver_for_tools().
+ */
+static const gchar *
+request_being_answered(ClawtDaemon *self, ClawtAgent *sender,
+                       const gchar *asker, const gchar *turn_room)
+{
+	ClawtMailboxItem *input;
+	const gchar *pair_id;
+	ClawtRoom *pair;
+
+	if (sender == NULL || self->rooms == NULL || asker == NULL ||
+		clawt_agent_manager_get(self->agents, asker) == NULL)
+		return NULL;
+
+	pair = clawt_room_manager_get_direct(self->rooms,
+		clawt_agent_get_id(sender), asker);
+	if (pair == NULL)
+		return NULL;
+
+	pair_id = clawt_room_get_id(pair);
+	input = clawt_agent_get_turn_input_in(sender, pair_id);
+
+	if (input == NULL ||
+		!(turn_room != NULL
+			? g_strcmp0(turn_room, pair_id) == 0
+			: clawt_agent_is_typing_in(sender, pair_id)) ||
+		g_strcmp0(clawt_mailbox_item_get_from(input), asker) != 0 ||
+		g_strcmp0(clawt_mailbox_item_get_room(input), pair_id) != 0 ||
+		!clawt_mailbox_item_get_invites_reply(input) ||
+		clawt_mailbox_item_get_task_id(input) != NULL ||
+		!clawt_agent_get_turn_replies_in(sender, pair_id))
+		return NULL;
+
+	return pair_id;
+}
+
 static gboolean
 deliver_for_tools(const gchar *from_agent, const gchar *target,
                   const gchar *body, const gchar *task_id, gint depth,
@@ -6515,6 +6558,21 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	const gchar *answer_to = (about != NULL &&
 		g_strcmp0(clawt_task_get_thread_room(about), target) == 0)
 		? clawt_task_get_assignee(about) : target;
+	const gchar *guessed_id = NULL;
+
+	/*
+	 * An agent answering what the assignee of its only open task asked is
+	 * answering, whatever task the tool took the message to be about: with
+	 * the id kept, the answer went out as one more request and the line
+	 * the turn ended with was delivered as the answer (VENTURE #1023).  A
+	 * task the caller named is where it wants its words.
+	 */
+	if ((flags & CLAWT_MCP_DELIVER_GUESSED) != 0 && !one_way && !consult &&
+		request_being_answered(self, sender, answer_to, turn_room) != NULL) {
+		guessed_id = task_id;
+		target = answer_to;
+		task_id = NULL;
+	}
 
 	stale = clawt_daemon_refuse_stale_answer(self, from_agent, answer_to,
 		turn_room);
@@ -6644,27 +6702,21 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	 * closing text goes nowhere.  Anything the agent sends the asker
 	 * after that is a request of its own.
 	 */
-	if (sender != NULL && task_id == NULL && !one_way && !consult &&
-		self->rooms != NULL &&
-		clawt_agent_manager_get(self->agents, target) != NULL) {
-		ClawtRoom *pair = clawt_room_manager_get_direct(self->rooms,
-			from_agent, target);
-		const gchar *pair_id = (pair != NULL) ? clawt_room_get_id(pair) : NULL;
-		ClawtMailboxItem *input = (pair_id != NULL)
-			? clawt_agent_get_turn_input_in(sender, pair_id) : NULL;
+	if (task_id == NULL && !one_way && !consult) {
+		answered_room = request_being_answered(self, sender, target,
+			turn_room);
 
-		if (input != NULL &&
-			(turn_room != NULL
-				? g_strcmp0(turn_room, pair_id) == 0
-				: clawt_agent_is_typing_in(sender, pair_id)) &&
-			g_strcmp0(clawt_mailbox_item_get_from(input), target) == 0 &&
-			g_strcmp0(clawt_mailbox_item_get_room(input), pair_id) == 0 &&
-			clawt_mailbox_item_get_invites_reply(input) &&
-			clawt_mailbox_item_get_task_id(input) == NULL &&
-			clawt_agent_get_turn_replies_in(sender, pair_id)) {
-			answered_room = pair_id;
+		if (answered_room != NULL) {
 			clawt_message_set_invites_reply(message, FALSE);
-			correlate_answer(message, input, pair_id);
+			correlate_answer(message,
+				clawt_agent_get_turn_input_in(sender, answered_room),
+				answered_room);
+
+			/* Asked from the work itself, the answer is part of it. */
+			if (guessed_id != NULL &&
+				g_strcmp0(clawt_message_get_request_task(message),
+				          guessed_id) == 0)
+				clawt_message_set_task_id(message, guessed_id);
 		}
 	}
 
