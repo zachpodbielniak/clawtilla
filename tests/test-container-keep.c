@@ -1843,6 +1843,99 @@ test_rebuild_leaves_the_loop_running(
 	fleet_teardown(&fleet);
 }
 
+/* ── Loading a module once ─────────────────────────────────────────── */
+
+typedef struct {
+	ClawtPodBridge *bridge;
+	const gchar    *uri;
+	gint           *go;
+} Loader;
+
+static gpointer
+load_together(
+	gpointer data
+){
+	Loader *loader = data;
+
+	while (g_atomic_int_get(loader->go) == 0)
+		;
+
+	g_assert_true(clawt_pod_bridge_load_module_for(
+		loader->bridge, "container", loader->uri, NULL));
+
+	return NULL;
+}
+
+static guint
+podman_streams(
+	Podman *podman
+){
+	guint streams;
+
+	g_mutex_lock(&podman->lock);
+	streams = podman->streams;
+	g_mutex_unlock(&podman->lock);
+
+	return streams;
+}
+
+/*
+ * Several workers finding the module missing at once load it once.  Each
+ * extra load was an event source started, and then replaced in the table
+ * while it ran.
+ */
+static void
+test_module_loads_once(
+	void
+){
+	Podman *podman = podman_start();
+	guint before;
+	guint round;
+
+	{
+		g_autoptr(ClawtPodBridge) first =
+			clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+
+		if (!clawt_pod_bridge_load_module_for(first, "container",
+		                                      podman->uri, NULL)) {
+			g_test_skip("podomation's container module has not been built");
+			podman_stop(podman);
+			return;
+		}
+	}
+
+	for (round = 0; round < 20; round++) {
+		g_autoptr(ClawtPodBridge) bridge =
+			clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+		Loader loader = { bridge, podman->uri, NULL };
+		GThread *threads[4];
+		gint64 until;
+		gint go = 0;
+		guint i;
+
+		/* The last round's connection, if it was still on its way. */
+		g_usleep(20 * 1000);
+		before = podman_streams(podman);
+
+		loader.go = &go;
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			threads[i] = g_thread_new("loader", load_together, &loader);
+		g_atomic_int_set(&go, 1);
+		for (i = 0; i < G_N_ELEMENTS(threads); i++)
+			g_thread_join(threads[i]);
+
+		/* Its one event stream connects, and no second one does. */
+		until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+		while (podman_streams(podman) == before &&
+		       g_get_monotonic_time() < until)
+			g_usleep(1000);
+		g_usleep(50 * 1000);
+		g_assert_cmpuint(podman_streams(podman), ==, before + 1);
+	}
+
+	podman_stop(podman);
+}
+
 gint
 main(
 	gint    argc,
@@ -1902,6 +1995,8 @@ main(
 	                test_computer_start_is_the_shared_machine);
 	g_test_add_func("/container-keep/daemon/rebuild-leaves-the-loop",
 	                test_rebuild_leaves_the_loop_running);
+	g_test_add_func("/container-keep/module-loads-once",
+	                test_module_loads_once);
 
 	status = g_test_run();
 
