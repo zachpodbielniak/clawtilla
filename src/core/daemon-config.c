@@ -34,6 +34,12 @@ clawt_daemon_handle_config(
     if (g_strcmp0(kind, "config.show") == 0) {
         g_autofree gchar *text = clawt_config_to_string(self->config);
 
+        /* yaml-glib writes no text at all for a value that is not UTF-8 */
+        if (text == NULL)
+            return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_WRITE,
+                                       "the configuration holds a value that "
+                                       "cannot be written as YAML");
+
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "yaml");
         json_builder_add_string_value(builder, text);

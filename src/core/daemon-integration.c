@@ -167,25 +167,6 @@ check_matrix_glib_embedded(GPtrArray *before, GPtrArray *after,
 }
 
 /*
- * Puts memory back to the configuration as last saved, after a refused
- * integration.update.
- *
- * The edit is already in the instance -- its fields are written one by
- * one, ahead of the check that refused -- and an instance has no undo;
- * the config as last saved is what this request found.  Left in place,
- * the refused change would be saved by whatever saved next.
- */
-static void
-undo_refused_update(ClawtDaemon *self)
-{
-    g_autoptr(GError) error = NULL;
-
-    if (!clawt_daemon_reload_from_saved(self, &error))
-        g_warning("integration.update: undoing a refused change: %s",
-                  error->message);
-}
-
-/*
  * A connector added under a name whose credential was left on disk when
  * the last one was removed: named in the new instance when it was issued
  * for the same server, so every reader agrees it is connected -- the

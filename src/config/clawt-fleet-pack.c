@@ -187,6 +187,14 @@ parse_tree(const gchar *text, GError **error)
 	g_autoptr(YamlParser) parser = yaml_parser_new();
 	YamlNode *root;
 
+	/* What the generator answers for a value that is not UTF-8. */
+	if (text == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_WRITE,
+		                    "the configuration holds a value that cannot be "
+		                    "written as YAML");
+		return NULL;
+	}
+
 	if (!yaml_parser_load_from_data(parser, text, -1, error))
 		return NULL;
 
