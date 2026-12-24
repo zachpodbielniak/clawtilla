@@ -52,6 +52,7 @@ typedef struct {
     gint64          next_comment;
     guint           create_conflicts;   /* answer this many POST ticket 409 */
     guint           patch_conflicts;    /* and this many PATCH 409 */
+    const gchar    *lose_create;        /* the next POST here: no answer */
     guint           unavailable;        /* and this many anything 503 */
     guint           not_sent;           /* and this many never sent */
 
@@ -272,6 +273,11 @@ fake_send(ClawtVentureMirror     *mirror,
         answer->status = CLAWT_VENTURE_MIRROR_STATUS_NOT_SENT;
         answer->body = g_strdup("{\"message\":\"not a URL clawtilla can "
                                 "dial\"}");
+    } else if (fixture->lose_create != NULL &&
+               g_strcmp0(method, "POST") == 0 &&
+               g_strcmp0(path, fixture->lose_create) == 0) {
+        fixture->lose_create = NULL;
+        answer->status = 0;
     } else if (fixture->unavailable > 0) {
         fixture->unavailable--;
         answer->status = 503;
@@ -3897,6 +3903,116 @@ test_404_in_a_reached_organization_is_dropped(Fixture *fixture,
     g_assert_cmpuint(warning_count(fixture), ==, 0);
 }
 
+/* The keys of the POSTs to @path so far, which must number @n. */
+static GPtrArray *
+keys_of(Fixture *fixture, const gchar *path, guint n)
+{
+    GPtrArray *keys = g_ptr_array_new();
+    guint i;
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (g_strcmp0(sent->method, "POST") == 0 &&
+            g_strcmp0(sent->url, path) == 0)
+            g_ptr_array_add(keys, sent->key);
+    }
+
+    g_assert_cmpuint(keys->len, ==, n);
+    return keys;
+}
+
+/*
+ * A run or a branch link whose answer was lost is sent again with the key
+ * the first one had, so VENTURE can answer with the record it already
+ * made; without one it made a second.
+ */
+static void
+test_a_lost_create_is_retried_with_its_key(Fixture *fixture,
+                                           gconstpointer data)
+{
+    static const gchar *const paths[] = {
+        "/api/v1/ticket_link", "/api/v1/runs/external"
+    };
+    g_autoptr(ClawtTask) task = clawt_task_new("lead", "scout", "Fix it");
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_cost_func(fixture->mirror, fake_cost, NULL, NULL);
+    clawt_task_set_checkout(task, "/srv/site", "/w/tasks/x", "clawtilla/x",
+                            "abc123", CLAWT_CHECKOUT_WORKTREE);
+    clawt_task_set_state(task, CLAWT_TASK_RUNNING);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(paths); i++) {
+        fixture->lose_create = paths[i];
+        drain(fixture);
+        make_due(fixture);
+    }
+    drain(fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(paths); i++) {
+        g_autoptr(GPtrArray) keys = keys_of(fixture, paths[i], 2);
+
+        g_assert_nonnull(g_ptr_array_index(keys, 0));
+        g_assert_nonnull(strstr(g_ptr_array_index(keys, 0),
+                                clawt_task_get_id(task)));
+        g_assert_cmpstr(g_ptr_array_index(keys, 0), ==,
+                        g_ptr_array_index(keys, 1));
+    }
+}
+
+/*
+ * A ticket deleted in VENTURE stays the task's ticket: later changes file
+ * no second one and leave the reason alone, and one that is restored is
+ * kept current again.
+ */
+static void
+test_a_deleted_ticket_is_not_filed_again(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = filed_then_running(fixture);
+    static const ClawtTaskState later[] = {
+        CLAWT_TASK_BLOCKED, CLAWT_TASK_RUNNING, CLAWT_TASK_COMPLETED
+    };
+    g_autoptr(ClawtVentureRef) back = NULL;
+    guint i;
+
+    (void)data;
+    fixture->patch_status = 404;
+    fixture->read_status = 404;
+    g_test_expect_message(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING,
+                          "*the ticket was deleted in VENTURE*");
+    drain(fixture);
+    g_test_assert_expected_messages();
+
+    for (i = 0; i < G_N_ELEMENTS(later); i++) {
+        g_autoptr(ClawtVentureRef) ref = NULL;
+
+        clawt_task_set_state(task, later[i]);
+        g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+        drain(fixture);
+
+        ref = clawt_task_store_venture_ref(fixture->store,
+                                           clawt_task_get_id(task));
+        g_assert_cmpstr(ref->state, ==, "dead");
+        g_assert_cmpstr(ref->reason, ==, "the ticket was deleted in VENTURE");
+        g_assert_cmpint(ref->ticket_id, ==, 1);
+        g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 1);
+    }
+
+    fixture->patch_status = 0;
+    fixture->read_status = 0;
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    back = clawt_task_store_venture_ref(fixture->store,
+                                        clawt_task_get_id(task));
+    g_assert_cmpstr(back->state, ==, "synced");
+    g_assert_cmpint(back->ticket_id, ==, 1);
+    g_assert_cmpint(back->version, ==, 9);
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 1);
+}
+
 /*
  * A VENTURE whose whoami names no memberships cannot say what a token
  * reaches, so a 404 confirmed by the read-back is believed, as before.
@@ -4294,6 +4410,10 @@ main(int argc, char *argv[])
     ADD("404-without-memberships-is-dropped",
         test_404_without_memberships_is_dropped);
     ADD("404-soft-deleted-is-dropped", test_404_soft_deleted_is_dropped);
+    ADD("a-deleted-ticket-is-not-filed-again",
+        test_a_deleted_ticket_is_not_filed_again);
+    ADD("a-lost-create-is-retried-with-its-key",
+        test_a_lost_create_is_retried_with_its_key);
     ADD("403-is-warned-until-a-write-lands",
         test_403_is_warned_until_a_write_lands);
     ADD("unreached-warning-clears-after-a-write",

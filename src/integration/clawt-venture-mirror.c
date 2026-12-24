@@ -205,6 +205,7 @@ typedef enum {
     STEP_WHOAMI_WRITER,
     STEP_REPO,
     STEP_BIND,
+    STEP_REVISIT,
     STEP_CREATE,
     STEP_ADOPT,
     STEP_UPDATE,
@@ -689,6 +690,24 @@ job_send(Job *job, Account *account, const gchar *method, const gchar *path,
                   on_answer, job, self->request_data);
 }
 
+/*
+ * The Idempotency-Key of a create that carries no reference of its own to
+ * be found by: the same for the same task and body, so the retry of a
+ * POST whose answer was lost is answered with the first record, and
+ * different when the body is -- a key reused for another request is
+ * refused, not answered.
+ */
+static gchar *
+create_key(Job *job, const gchar *what, JsonNode *body)
+{
+    g_autofree gchar *text = json_to_string(body, FALSE);
+    g_autofree gchar *digest = g_compute_checksum_for_string(
+        G_CHECKSUM_SHA256, text, -1);
+
+    return g_strdup_printf("clawtilla-%s-%s-%.16s", what, job->row->task_id,
+                           digest);
+}
+
 /* ── The ticket's fields ─────────────────────────────────────────── */
 
 /*
@@ -927,6 +946,64 @@ step_bind(Job *job)
 
     job->step = STEP_BIND;
     job_send(job, job->writer, "GET", path, NULL, NULL);
+}
+
+/*
+ * The ticket was given up on as deleted (confirm_gone()), and here is
+ * another row of its task: a later change, or the operator's Retry.  It
+ * is read back rather than written to.  Taking this for a task with no
+ * ticket recorded "no repository" over the real reason and lost the
+ * ticket's number, after which the next change filed a second ticket for
+ * work whose ticket a person had deleted (VENTURE #1002).
+ */
+static void
+step_revisit(Job *job)
+{
+    g_autofree gchar *path = g_strdup_printf(
+        "/api/v1/ticket/%" G_GINT64_FORMAT, job->ref->ticket_id);
+
+    job->step = STEP_REVISIT;
+    job_send(job, job->writer, "GET", path, NULL, NULL);
+}
+
+static void
+on_revisited(Job *job, guint status, const gchar *body)
+{
+    g_autoptr(JsonNode) holder = NULL;
+    JsonObject *o = NULL;
+    JsonNode *deleted = NULL;
+
+    if (status == 403) {
+        job_forbidden(job, body, "re-reading the ticket");
+        return;
+    }
+
+    if (status != 200 && status != 404) {
+        job_refused(job, status, body, "re-reading the ticket");
+        return;
+    }
+
+    if (status == 200) {
+        o = answer_object(body, &holder);
+        deleted = (o != NULL) ? json_object_get_member(o, "deleted_at")
+                              : NULL;
+    }
+
+    /* Still gone: the row ends, and the ref keeps saying why. */
+    if (o == NULL || (deleted != NULL && !JSON_NODE_HOLDS_NULL(deleted))) {
+        job_done(job);
+        return;
+    }
+
+    /* Restored in VENTURE: kept current again from where it stands. */
+    job->ref->version = json_object_get_int_member_with_default(
+        o, "version", job->ref->version);
+    g_free(job->ref->state);
+    job->ref->state = g_strdup("synced");
+    g_clear_pointer(&job->ref->reason, g_free);
+    clawt_task_store_put_venture_ref(job->mirror->store, job->ref, NULL);
+
+    step_update(job);
 }
 
 static void
@@ -1369,6 +1446,13 @@ job_next(Job *job)
         return;
     }
 
+    /* A ticket of its own, given up on as deleted: never a second one. */
+    if (job->ref != NULL && g_strcmp0(job->ref->state, "dead") == 0 &&
+        job->ref->ticket_id > 0) {
+        step_revisit(job);
+        return;
+    }
+
     if (job->ref == NULL || g_strcmp0(job->ref->state, "synced") != 0 ||
         job->ref->ticket_id == 0) {
         step_repo(job);
@@ -1395,6 +1479,7 @@ step_run(Job *job)
     ClawtVentureMirror *self = job->mirror;
     gint64 run = receipt_int(job, "_run");
     g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *key = NULL;
     JsonObject *o;
     const gchar *branch = clawt_task_get_checkout_branch(job->task);
 
@@ -1414,7 +1499,8 @@ step_run(Job *job)
             json_object_set_string_member(o, "branch", branch);
 
         job->step = STEP_RUN_START;
-        job_send(job, job->writer, "POST", "/api/v1/runs/external", NULL,
+        key = create_key(job, "run", node);
+        job_send(job, job->writer, "POST", "/api/v1/runs/external", key,
                  node);
         return;
     }
@@ -1644,6 +1730,7 @@ step_link(Job *job)
     const gchar *branch = clawt_task_get_checkout_branch(job->task);
     gint64 repo = receipt_int(job, "_repo");
     g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *key = NULL;
     JsonObject *o;
 
     /*
@@ -1670,7 +1757,8 @@ step_link(Job *job)
     json_object_set_string_member(o, "origin", "venture");
 
     job->step = STEP_LINK;
-    job_send(job, job->writer, "POST", "/api/v1/ticket_link", NULL, node);
+    key = create_key(job, "link", node);
+    job_send(job, job->writer, "POST", "/api/v1/ticket_link", key, node);
 }
 
 static void
@@ -2483,6 +2571,9 @@ on_answer(guint status, const gchar *body, gpointer data)
         break;
     case STEP_BIND:
         on_bound(job, status, body);
+        break;
+    case STEP_REVISIT:
+        on_revisited(job, status, body);
         break;
     case STEP_CREATE:
         on_created(job, status, body);
