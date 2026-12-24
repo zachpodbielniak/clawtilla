@@ -553,6 +553,14 @@ struct _ClawtDaemon {
      */
     ClawtFleetKey           *fed_key;
     guint                    fed_key_index;
+    /*
+     * The keys before it, by index (NULL where the archive is missing):
+     * they prove which first key this fleet's id is the fingerprint of,
+     * and speak to a peer a rotation has not reached yet.
+     */
+    GPtrArray               *fed_old_keys;    /* ClawtFleetKey* */
+    GHashTable              *fed_untold;      /* alias -> the index of ours it knows, +1 */
+    GHashTable              *fed_aliases;     /* alias -> the fleet id it belongs to */
     gchar                   *fed_fleet_id;
     ClawtFedRegistry        *fed_registry;
     /*
@@ -594,6 +602,7 @@ struct _ClawtDaemon {
     GHashTable              *fed_holds;       /* decision id -> JsonObject */
     GHashTable              *fed_invites;     /* message id -> invites a reply */
     GHashTable              *fed_sent;        /* message id -> its room */
+    GHashTable              *fed_heard;       /* alias + id of one handled -> what became of it */
     GHashTable              *fed_room_depth;  /* fed: room -> last depth in */
     JsonObject              *fed_shares;      /* our room -> [aliases]: rooms we share (0.70.0) */
     GHashTable              *fed_room_seen;   /* fed: room -> unix seconds of its last word */

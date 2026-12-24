@@ -6790,6 +6790,10 @@ cmd_federation(int argc, char *argv[])
                 json_object_get_int_member_with_default(o, "key_index", 0),
                 json_object_get_int_member_with_default(o, "told", 0),
                 member_or(o, "fleet_id", "?"));
+        if (json_object_get_int_member_with_default(o, "waiting", 0) > 0)
+            g_print("%" G_GINT64_FORMAT " linked fleet(s) cannot be reached now, and will be "
+                    "told when they answer.\n",
+                    json_object_get_int_member_with_default(o, "waiting", 0));
         return EXIT_SUCCESS;
     }
 

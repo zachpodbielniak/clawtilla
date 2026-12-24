@@ -1098,6 +1098,51 @@ test_an_endless_frame_is_refused_before_its_newline(void)
 }
 
 /*
+ * Stopping the server hangs up on every link that has not said hello, not
+ * on every other one (VENTURE #1002).
+ *
+ * Closing a link takes it out of the pending list, and the stop walked
+ * that very list by index.  Read from the peers' side, with the server
+ * still referenced: what is left open here is a link nobody closed.
+ */
+static void
+test_stop_closes_every_pending_link(void)
+{
+    Fixture fixture = { 0 };
+    Client clients[4] = { { 0 } };
+    ReadResult reads[4] = { { NULL, 0, FALSE } };
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+    for (i = 0; i < G_N_ELEMENTS(clients); i++) {
+        g_assert_true(client_connect(&clients[i], fixture.socket_path));
+        /* Refused, being no hello, or not: either way it has been accepted. */
+        client_send(&clients[i], "{\"kind\":\"nothing-known\"}");
+        g_data_input_stream_read_line_async(clients[i].input, G_PRIORITY_DEFAULT,
+                                            NULL, on_client_line, &reads[i]);
+        pump_until(read_is_done, &reads[i], 50);
+    }
+
+    clawt_link_server_stop(fixture.server);
+
+    for (i = 0; i < G_N_ELEMENTS(clients); i++) {
+        while (TRUE) {
+            g_assert_true(pump_until(read_is_done, &reads[i], 5000));
+            if (reads[i].line == NULL)
+                break;
+            g_clear_pointer(&reads[i].line, g_free);
+            reads[i].done = FALSE;
+            g_data_input_stream_read_line_async(clients[i].input, G_PRIORITY_DEFAULT,
+                                                NULL, on_client_line, &reads[i]);
+        }
+        client_close(&clients[i]);
+    }
+    fixture_teardown(&fixture);
+}
+
+/*
  * A connection that never says hello is closed (VENTURE #828).
  *
  * Keepalives reach identified links only, so it used to be held in the
@@ -1740,6 +1785,8 @@ main(int argc, char *argv[])
                     test_task_cgroup_needs_the_feature);
     g_test_add_func("/link/endless-frame-refused",
                     test_an_endless_frame_is_refused_before_its_newline);
+    g_test_add_func("/link/stop-closes-every-pending",
+                    test_stop_closes_every_pending_link);
     g_test_add_func("/link/silent-connection-closed",
                     test_a_silent_connection_is_closed);
     g_test_add_func("/link/hello-outlives-deadline",

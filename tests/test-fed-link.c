@@ -3562,6 +3562,1347 @@ test_negative_skew_keeps_a_window(void)
     pair_down(&p);
 }
 
+/* ── The sweep of 2026-12-23: federation ─────────────────────────── */
+
+/*
+ * Stops one of the pair's daemons, its client first.  The other goes on,
+ * and what it has for the one that is gone waits.
+ */
+static void
+one_down(
+    Pair     *p,
+    gboolean  is_a
+){
+    ClawtDaemon **daemon = is_a ? &p->a : &p->b;
+
+    clawt_client_disconnect(is_a ? p->ca : p->cb);
+    clawt_daemon_stop(*daemon);
+    clawt_test_daemon_stopped();
+    g_clear_object(daemon);
+    while (g_main_context_iteration(p->context, FALSE))
+        ;
+}
+
+/* ... and back again, from its own files. */
+static void
+one_up(
+    Pair     *p,
+    gboolean  is_a
+){
+    g_autofree gchar *path = g_build_filename(p->dir, is_a ? "a.yaml" : "b.yaml", NULL);
+    ClawtDaemon *daemon = clawt_daemon_new(path, p->context);
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_daemon_start(daemon, &error));
+    g_assert_no_error(error);
+    if (is_a)
+        p->a = daemon;
+    else
+        p->b = daemon;
+    g_assert_true(clawt_client_connect(is_a ? p->ca : p->cb, &error));
+    g_assert_no_error(error);
+}
+
+/* One request that must be granted. */
+static void
+must(
+    ClawtClient *client,
+    const gchar *kind,
+    const gchar *json
+){
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) r = ask(client, kind, json != NULL ? payload_of(json) : NULL, &error);
+
+    g_assert_no_error(error);
+}
+
+/* Rotates @client's fleet; how many it says are told and still waiting. */
+static void
+rotate_now(
+    ClawtClient *client,
+    gint64      *out_told,
+    gint64      *out_waiting
+){
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) r = ask(client, "federation.rotate_key", NULL, &error);
+
+    g_assert_no_error(error);
+    if (out_told != NULL)
+        *out_told = json_object_get_int_member(r, "told");
+    if (out_waiting != NULL)
+        *out_waiting = json_object_get_int_member(r, "waiting");
+}
+
+/*
+ * VENTURE #1000.  A fleet id is its *first* key's fingerprint, and an
+ * accept was checked against that with the key in use, so a fleet that
+ * had rotated could neither invite nor be invited.  Both have here, one
+ * of them twice; each records every key, so that key_index means the
+ * same on both sides, and a restart later they still answer each other.
+ */
+static void
+test_rotated_fleets_link(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    ClawtFedPeer *peer;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    rotate_now(p.ca, NULL, NULL);
+    rotate_now(p.ca, NULL, NULL);
+    rotate_now(p.cb, NULL, NULL);
+    /* The archives are what prove it, and they are read back at a start. */
+    one_down(&p, TRUE);
+    one_up(&p, TRUE);
+    g_assert_cmpuint(p.a->fed_key_index, ==, 2);
+
+    alias = link_them(&p, t);
+    g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, 3);
+    g_assert_cmpuint(keys_of(p.a, p.b->fed_fleet_id), ==, 2);
+    /* The retired ones are on record, not accepted. */
+    peer = clawt_fed_registry_by_fleet(p.b->fed_registry, p.a->fed_fleet_id);
+    g_assert_cmpint(g_array_index(peer->key_until, gint64, 0), !=, 0);
+    if (wait_for(&p, p.ca, "health", "live"))
+        send_as_operator(p.ca, "b-chief@bravo-lab", "after the rotations",
+                         "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "after the rotations");
+    pair_down(&p);
+}
+
+static void
+on_raw_exchange(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    LinkAnswer *a = user_data;
+    g_autoptr(ClawtFedExchange) exchange =
+        clawt_fed_link_exchange_finish(CLAWT_FED_LINK(source), result, &a->error);
+
+    a->body = exchange != NULL ? g_strdup_printf("%u", exchange->status) : NULL;
+    a->done = TRUE;
+}
+
+/* What @key signs to say that @next follows it, or an unrelated signature. */
+static JsonObject *
+lineage_step(
+    ClawtFleetKey *key,
+    ClawtFleetKey *signer,
+    const gchar   *fleet_id
+){
+    JsonObject *step = json_object_new();
+    g_autofree gchar *pub = clawt_fleet_key_public_text(key);
+
+    json_object_set_string_member(step, "key", pub);
+    if (signer != NULL) {
+        g_autofree gchar *text = g_strdup_printf("succeeds|%s|%s", fleet_id, pub);
+        g_autofree gchar *sig = clawt_fleet_key_sign_text(signer, text);
+
+        json_object_set_string_member(step, "sig", sig);
+    }
+    return step;
+}
+
+/*
+ * What a lineage may not do: be started by another fleet's key, or
+ * carried on by a key the one before it did not sign.  Each is sent with
+ * a genuine invite's secret, in A's name, and refused with the invite
+ * left unspent; the honest one, last, is taken.
+ */
+static void
+test_lineage_is_checked(void)
+{
+    static const struct {
+        const gchar *what;
+        const gchar *status;
+    } rounds[] = {
+        { "a step the key before it did not sign", "401" },
+        { "an unsigned step", "401" },
+        { "a key that is not the last step's", "401" },
+        { "another fleet's first key", "401" },
+        { "an index that is not the lineage's", "401" },
+        { "no lineage", "401" },
+        { "the honest one", "200" },
+    };
+    Pair p;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) invite = NULL;
+    g_autoptr(ClawtFedInvite) parsed = NULL;
+    g_autoptr(ClawtFleetKey) stranger = clawt_fleet_key_generate(NULL);
+    g_autoptr(ClawtFleetKey) other = clawt_fleet_key_generate(NULL);
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *req = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    endpoint = g_strdup_printf("unix:%s/b-fed.sock", p.dir);
+    req = g_strdup_printf("{\"tier\":\"limited\",\"endpoint\":\"%s\"}", endpoint);
+    invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
+    g_assert_no_error(error);
+    parsed = clawt_fed_invite_parse(json_object_get_string_member(invite, "uri"), &error);
+    g_assert_no_error(error);
+
+    for (i = 0; i < G_N_ELEMENTS(rounds); i++) {
+        gboolean honest = i == G_N_ELEMENTS(rounds) - 1;
+        g_autoptr(JsonObject) o = json_object_new();
+        g_autoptr(JsonArray) lineage = json_array_new();
+        g_autoptr(JsonNode) node = NULL;
+        g_autoptr(ClawtFedLink) link = NULL;
+        g_autofree gchar *key = NULL;
+        g_autofree gchar *proof = NULL;
+        g_autofree gchar *body = NULL;
+        ClawtFleetKey *uses = stranger;
+        LinkAnswer answer = { 0 };
+        gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+        json_array_add_object_element(lineage, lineage_step(i == 3 ? other : p.a->fed_key, NULL,
+                                                            p.a->fed_fleet_id));
+        json_array_add_object_element(lineage, lineage_step(
+            i == 2 ? other : stranger,
+            i == 0 ? stranger : i == 1 ? NULL : i == 3 ? other : p.a->fed_key,
+            p.a->fed_fleet_id));
+        key = clawt_fleet_key_public_text(uses);
+        proof = clawt_fed_proof(parsed->secret, key, p.b->fed_fleet_id, now);
+        json_object_set_string_member(o, "name", "Alpha");
+        json_object_set_string_member(o, "key", key);
+        json_object_set_string_member(o, "invite_id", parsed->invite_id);
+        json_object_set_string_member(o, "proof", proof);
+        json_object_set_int_member(o, "proof_time", now);
+        if (i != 5)
+            json_object_set_array_member(o, "lineage", g_steal_pointer(&lineage));
+        node = json_node_init_object(json_node_alloc(), o);
+        body = json_to_string(node, FALSE);
+
+        link = clawt_fed_link_new(uses, i == 4 ? 7 : 1, p.a->fed_fleet_id, endpoint, p.context,
+                                  &error);
+        g_assert_no_error(error);
+        clawt_fed_link_exchange_async(link, clawt_fed_route_binding(CLAWT_FED_ROUTE_INVITE),
+                                      "invite.accept", p.b->fed_fleet_id, body, NULL,
+                                      on_raw_exchange, &answer);
+        g_assert_true(wait_until(&p, rounds[i].what, probe_raw_answer, &answer));
+        g_assert_no_error(answer.error);
+        g_assert_cmpstr(answer.body, ==, rounds[i].status);
+        g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, honest ? 2 : 0);
+        link_answer_clear(&answer);
+        clawt_fed_link_close(link);
+    }
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  A rotation was told once: a fleet that was away then
+ * was spoken to with a key it had never heard of from then on.  B is away
+ * while A rotates twice and restarts; when it is back it is told both,
+ * one after the other, and what waited for it arrives.  Then the other
+ * way about: A, which dials B, is away while B rotates, and is told down
+ * the connection it makes.
+ */
+static void
+test_rotation_reaches_the_absent(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    gint64 told = -1;
+    gint64 waiting = -1;
+    KeysWait of_a;
+    KeysWait of_b;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+
+    one_down(&p, FALSE);
+    if (!wait_for(&p, p.ca, "health", "offline"))
+        goto up;
+    rotate_now(p.ca, &told, &waiting);
+    g_assert_cmpint(told, ==, 0);
+    g_assert_cmpint(waiting, ==, 1);
+    rotate_now(p.ca, NULL, NULL);
+    send_as_operator(p.ca, "b-chief@bravo-lab", "while you were out",
+                     "fed:bravo-lab:user:b-chief");
+    one_down(&p, TRUE);
+    one_up(&p, TRUE);
+up:
+    one_up(&p, FALSE);
+    of_a.on = p.b;
+    of_a.fleet = p.a->fed_fleet_id;
+    of_a.want = 3;
+    if (!wait_until(&p, "B to hold A's three keys", probe_keys, &of_a)
+        || !wait_for(&p, p.ca, "health", "live")
+        || !wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "while you were out"))
+        goto out;
+    g_assert_cmpuint(g_hash_table_size(p.a->fed_untold), ==, 0);
+
+    one_down(&p, TRUE);
+    rotate_now(p.cb, &told, &waiting);
+    g_assert_cmpint(told, ==, 0);
+    g_assert_cmpint(waiting, ==, 1);
+    one_up(&p, TRUE);
+    of_b.on = p.a;
+    of_b.fleet = p.b->fed_fleet_id;
+    of_b.want = 2;
+    if (!wait_until(&p, "A to hold B's two keys", probe_keys, &of_b)
+        || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "heard you", "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "heard you");
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002.  The old key's file was renamed to its archive before the
+ * new one was written, and a daemon killed between the two came back with
+ * a key of its own making: another fleet.  Every point it can be killed
+ * at is put on disk here, and each start is still the same fleet.
+ */
+static void
+test_rotation_cut_short(void)
+{
+    static const gchar *const cuts[] = { "archived", "renamed", "written" };
+    Pair p;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *archived = NULL;
+    g_autofree gchar *was = NULL;
+    g_autofree gchar *seed = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    clawt_daemon_federation_flush_files(p.a);
+    path = a_secret(&p, "fleet.ed25519");
+    archived = a_secret(&p, "fleet.ed25519.0");
+    was = clawt_fleet_key_public_text(p.a->fed_key);
+    g_assert_true(g_file_get_contents(path, &seed, NULL, NULL));
+
+    for (i = 0; i < G_N_ELEMENTS(cuts); i++) {
+        g_autofree gchar *now = NULL;
+        g_autofree gchar *on_disk = NULL;
+
+        one_down(&p, TRUE);
+        g_assert_true(g_file_set_contents_full(archived, seed, -1,
+                                               G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL));
+        if (g_strcmp0(cuts[i], "archived") != 0)
+            g_assert_cmpint(g_unlink(path), ==, 0);
+        if (g_strcmp0(cuts[i], "written") == 0) {
+            g_autoptr(ClawtFleetKey) fresh = clawt_fleet_key_generate(NULL);
+
+            g_assert_true(clawt_fleet_key_save(fresh, path, NULL));
+        }
+        one_up(&p, TRUE);
+        now = clawt_fleet_key_public_text(p.a->fed_key);
+        g_test_message("cut: %s", cuts[i]);
+        g_assert_cmpstr(now, ==, was);
+        g_assert_cmpuint(p.a->fed_key_index, ==, 0);
+        g_assert_false(g_file_test(archived, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_get_contents(path, &on_disk, NULL, NULL));
+        g_assert_cmpstr(on_disk, ==, seed);
+    }
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  What crosses is what was said.  The text was taken from
+ * the event, whose details are redacted for whoever watches the bus.
+ */
+static void
+test_words_cross_verbatim(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *said = "use api_key=sk-ant-abcdefghijklmnopqrstuvwxyz for the demo";
+    const gchar *mirror = "fedroom:bravo-lab:design";
+    g_autofree gchar *redacted = clawt_redact_secrets(said);
+    RoomWait w;
+
+    g_assert_cmpstr(redacted, !=, said);
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", said, "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", said))
+        goto out;
+
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    w.daemon = p.a;
+    w.room = mirror;
+    w.present = TRUE;
+    if (!wait_until(&p, "A to get the mirror", probe_room, &w))
+        goto out;
+    send_as_operator_plain(p.cb, "design", said);
+    if (!wait_for_line(&p, p.ca, mirror, said))
+        goto out;
+    send_as_operator_plain(p.ca, mirror, "mine: api_key=sk-ant-zyxwvutsrqponmlkjihgfedcba");
+    wait_for_line(&p, p.cb, "design", "mine: api_key=sk-ant-zyxwvutsrqponmlkjihgfedcba");
+out:
+    pair_down(&p);
+}
+
+/* How many things @daemon has waiting for other fleets, as stored. */
+static guint
+stored_outbox(
+    ClawtDaemon *daemon
+){
+    g_autoptr(JsonArray) all = clawt_fed_store_outbox(daemon->fed_store);
+
+    return json_array_get_length(all);
+}
+
+typedef struct {
+    ClawtDaemon *daemon;
+    guint        want;
+} OutboxWait;
+
+static gboolean
+probe_outbox(
+    Pair     *p,
+    gpointer  data,
+    gchar   **out_seen
+){
+    OutboxWait *w = data;
+    guint n = stored_outbox(w->daemon);
+
+    (void)p;
+    *out_seen = g_strdup_printf("%u waiting", n);
+    return n == w->want;
+}
+
+/*
+ * VENTURE #1001.  federation.outbox_hours was looked at only while sending
+ * to the fleet, which nothing did while it was away.  B is away and stays
+ * away; the message A has for it, a month old, is given up in the
+ * conversation, and the one from now still waits.
+ */
+static void
+test_outbox_expires_unsent(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *room = "fed:bravo-lab:user:b-chief";
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    one_down(&p, FALSE);
+    if (!wait_for(&p, p.ca, "health", "offline"))
+        goto up;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "an old one", room);
+    g_assert_cmpuint(stored_outbox(p.a), ==, 1);
+    {
+        g_autoptr(JsonArray) all = clawt_fed_store_outbox(p.a->fed_store);
+        g_autoptr(JsonObject) one = json_object_ref(json_array_get_object_element(all, 0));
+
+        /* As if it had been queued a month ago, by the daemon before. */
+        json_object_set_int_member(one, "queued",
+                                   g_get_real_time() / G_USEC_PER_SEC - 30 * 24 * 3600);
+        one_down(&p, TRUE);
+        {
+            g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db",
+                                                    NULL);
+            g_autoptr(GError) error = NULL;
+            g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+
+            g_assert_no_error(error);
+            clawt_fed_store_outbox_put(store, one);
+        }
+        one_up(&p, TRUE);
+    }
+    send_as_operator(p.ca, "b-chief@bravo-lab", "a new one", room);
+    if (wait_for_line(&p, p.ca, room, "federation.outbox_hours ran out"))
+        g_assert_cmpuint(stored_outbox(p.a), ==, 1);
+up:
+    one_up(&p, FALSE);
+    if (!g_test_failed())
+        wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "a new one");
+    {
+        g_autofree gchar *there = room_lines(p.cb, "fed:alpha:b-chief:user");
+
+        g_assert_null(strstr(there, "an old one"));
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  B has an address for A that does not work from where B
+ * is, and A keeps a connection open to B.  All B had for A waited on the
+ * link that never answered.
+ */
+static void
+test_dead_endpoint_uses_the_connection(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *req = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    req = g_strdup_printf("{\"alias\":\"alpha\",\"endpoint\":\"unix:%s/nobody.sock\"}", p.dir);
+    must(p.cb, "federation.peer.set", req);
+    if (!wait_for(&p, p.cb, "health", "offline"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "are you there",
+                     "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "are you there"))
+        goto out;
+    {
+        g_autoptr(ClawtMessage) reply = clawt_message_new("fed:alpha:b-chief:user", "b-chief",
+                                                          "yes, over here");
+        g_assert_cmpint(clawt_mailbox_router_send(p.b->router, reply, &error), >=, 0);
+        g_assert_no_error(error);
+    }
+    if (!wait_for_line(&p, p.ca, "fed:bravo-lab:user:b-chief", "yes, over here"))
+        goto out;
+    /* The roster too: B's grant change is what A may see next. */
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"reach\":\"all\"}}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab b-worker@bravo-lab"))
+        goto out;
+    /* And the end of the link: the news of it goes the way that works. */
+    must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha\"}");
+    wait_for(&p, p.ca, "status", "revoked");
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  A room's word the other fleet refuses was kept and sent
+ * again on every ping, and nobody was told.  B stops sharing its room
+ * with A without A hearing of it; what A's operator then writes there is
+ * refused, once, and the room says so.  And A sharing a room B's grant
+ * does not let it join is told that, and is not sharing it.
+ */
+static void
+test_refused_room_words_settle(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *mirror = "fedroom:bravo-lab:design";
+    RoomWait w;
+    OutboxWait empty;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    w.daemon = p.a;
+    w.room = mirror;
+    w.present = TRUE;
+    if (!wait_until(&p, "A to get the mirror", probe_room, &w))
+        goto out;
+
+    g_assert_true(json_object_has_member(p.b->fed_shares, "design"));
+    json_object_remove_member(p.b->fed_shares, "design");
+    send_as_operator_plain(p.ca, mirror, "nobody hears this");
+    if (!wait_for_line(&p, p.ca, mirror, "Not posted to Bravo Lab"))
+        goto out;
+    empty.daemon = p.a;
+    empty.want = 0;
+    if (!wait_until(&p, "A to have nothing waiting", probe_outbox, &empty))
+        goto out;
+    run_for(&p, 2500);
+    g_assert_cmpuint(lines_with(p.ca, mirror, "Not posted to Bravo Lab"), ==, 1);
+
+    must(p.ca, "room.create", "{\"room\":\"plans\",\"members\":\"a-chief\"}");
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"false\"}}");
+    must(p.ca, "room.share", "{\"room\":\"plans\",\"alias\":\"bravo-lab\"}");
+    if (!wait_for_line(&p, p.ca, "plans", "This room is not shared with Bravo Lab"))
+        goto out;
+    g_assert_false(json_object_has_member(p.a->fed_shares, "plans")
+                   && json_array_get_length(json_object_get_array_member(p.a->fed_shares,
+                                                                         "plans")) > 0);
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002.  An answer lost on the way back has the sender send the
+ * same thing again, and the second copy was judged as a repeat of the
+ * first.  The same id is the same message: delivered, once.
+ */
+static void
+test_second_copy_is_the_same(void)
+{
+    const Transport *t = &transports[1];
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    const gchar *hello = "{\"id\":\"m1002\",\"from\":\"user\",\"to\":\"b-chief\","
+                         "\"body\":\"only once\",\"depth\":0,\"invites\":true}";
+    const gchar *asks = "{\"id\":\"m1002-b\",\"from\":\"user\",\"to\":\"b-chief\","
+                        "\"body\":\"held once\",\"depth\":0,\"invites\":true}";
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for(&p, p.cb, "health", "live"))
+        goto out;
+    for (i = 0; i < 3; i++) {
+        LinkAnswer answer = { 0 };
+
+        if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "message", hello,
+                         &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        g_assert_nonnull(strstr(answer.body, "delivered"));
+        link_answer_clear(&answer);
+    }
+    g_assert_cmpuint(lines_with(p.cb, "fed:alpha:b-chief:user", "only once"), ==, 1);
+
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"message\":\"ask\"}}");
+    for (i = 0; i < 2; i++) {
+        LinkAnswer answer = { 0 };
+
+        if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "message", asks,
+                         &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        g_assert_nonnull(strstr(answer.body, "held"));
+        link_answer_clear(&answer);
+        g_assert_cmpuint(g_hash_table_size(p.b->fed_holds), ==, 1);
+    }
+
+    /* A post in a room B shares with A, the same way: one line, twice yes. */
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    {
+        g_autofree gchar *text = clawt_fed_post_text("design", "post-1002", "user", "posted once");
+        g_autofree gchar *sig = clawt_fleet_key_sign_text(p.a->fed_key, text);
+        g_autofree gchar *post = g_strdup_printf(
+            "{\"room\":\"design\",\"id\":\"post-1002\",\"from\":\"user\",\"body\":\"posted once\","
+            "\"depth\":0,\"author\":{\"fleet\":\"%s\",\"key_index\":0,\"room\":\"design\","
+            "\"id\":\"post-1002\",\"from\":\"user\",\"sig\":\"%s\"}}", p.a->fed_fleet_id, sig);
+
+        for (i = 0; i < 2; i++) {
+            LinkAnswer answer = { 0 };
+
+            if (!raw_request(&p, t, alias, p.a->fed_key, p.a->fed_key_index, "room.post", post,
+                             &answer))
+                goto out;
+            g_assert_no_error(answer.error);
+            link_answer_clear(&answer);
+        }
+        g_assert_cmpuint(lines_with(p.cb, "design", "posted once"), ==, 1);
+    }
+out:
+    pair_down(&p);
+}
+
+/* A's chief gives B's chief @what; the proxy's id. */
+static gchar *
+delegate_to_b(
+    Pair        *p,
+    const gchar *what
+){
+    gboolean is_error = FALSE;
+    g_autofree gchar *args = g_strdup_printf(
+        "{\"agent_id\":\"b-chief@bravo-lab\",\"task\":\"%s\"}", what);
+    g_autofree gchar *said = call_tool(p->a, "a-chief", "clawtilla_delegate", args, &is_error);
+
+    g_assert_false(is_error);
+    return task_id_in(said);
+}
+
+typedef struct {
+    ClawtDaemon *daemon;
+    guint        want;
+} HoldsWait;
+
+static gboolean
+probe_holds(
+    Pair     *p,
+    gpointer  data,
+    gchar   **out_seen
+){
+    HoldsWait *w = data;
+    guint n = g_hash_table_size(w->daemon->fed_holds);
+
+    (void)p;
+    *out_seen = g_strdup_printf("%u held", n);
+    return n == w->want;
+}
+
+/*
+ * VENTURE #1001.  The end of a link ends what was open on it: on_revoke
+ * was stored and shown and read by nothing.  B runs one task of A's and
+ * holds a second for its operator when it revokes.  Either way A's
+ * proxies fail, saying why, and the question leaves B's inbox; the task
+ * itself is cancelled, or with `finish` goes on -- under the grant it was
+ * given with, and only for that task.
+ */
+static void
+test_revoke_ends_open_work(
+    gconstpointer data
+){
+    gboolean finish = GPOINTER_TO_INT(data);
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *running = NULL;
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *held = NULL;
+    const gchar *room = "fed:alpha:b-chief:a-chief";
+    HoldsWait one;
+    ClawtTask *real;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.set", finish
+         ? "{\"alias\":\"alpha\",\"on_revoke\":\"finish\",\"grant\":{\"delegate\":\"allow\","
+           "\"max_concurrent_tasks\":\"5\"}}"
+         : "{\"alias\":\"alpha\",\"on_revoke\":\"cancel\",\"grant\":{\"delegate\":\"allow\","
+           "\"max_concurrent_tasks\":\"5\"}}");
+    real = cross_one(&p, "write the report", &running);
+    if (real == NULL)
+        goto out;
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"ask\"}}");
+    asked = delegate_to_b(&p, "and the appendix");
+    one.daemon = p.b;
+    one.want = 1;
+    if (!wait_until(&p, "B to hold the second task", probe_holds, &one)
+        || !wait_until(&p, "its decision", probe_held, &held))
+        goto out;
+
+    /* A turn of b-chief's on that task, as a delivery would start it. */
+    {
+        ClawtAgent *chief = clawt_agent_manager_get(p.b->agents, "b-chief");
+
+        clawt_agent_deliver_turn(chief, room, 1, TRUE, "fleet:alpha:a-chief",
+                                 clawt_task_get_id(real));
+        clawt_agent_begin_turn(chief, room);
+        g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-chief", room, "clawtilla_note",
+                                                    CLAWT_ACTION_READ), !=, CLAWT_POLICY_DENY);
+    }
+
+    must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha\"}");
+    g_assert_cmpint(clawt_task_get_state(real), ==,
+                    finish ? CLAWT_TASK_RUNNING : CLAWT_TASK_CANCELLED);
+    if (finish)
+        g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-chief", room, "clawtilla_note",
+                                                    CLAWT_ACTION_READ), !=, CLAWT_POLICY_DENY);
+    /* Not that task's turn: nothing of theirs is let through. */
+    g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-worker", room, "clawtilla_note",
+                                                CLAWT_ACTION_READ), ==, CLAWT_POLICY_DENY);
+    if (finish)
+        g_assert_true(clawt_task_manager_complete(p.b->tasks, clawt_task_get_id(real), "done"));
+    g_assert_cmpint(clawt_daemon_federation_cap(p.b, "b-chief", room, "clawtilla_note",
+                                                CLAWT_ACTION_READ), ==, CLAWT_POLICY_DENY);
+
+    g_assert_cmpuint(g_hash_table_size(p.b->fed_holds), ==, 0);
+    {
+        g_autoptr(ClawtDecision) decision = clawt_decision_store_get(p.b->decisions, held);
+
+        g_assert_nonnull(decision);
+        g_assert_cmpint(clawt_decision_get_state(decision), !=, CLAWT_DECISION_OPEN);
+    }
+    if (!wait_for_state(&p, p.a, running, CLAWT_TASK_FAILED)
+        || !wait_for_state(&p, p.a, asked, CLAWT_TASK_FAILED))
+        goto out;
+    g_assert_nonnull(strstr(clawt_task_get_reason(clawt_task_manager_get(p.a->tasks, running)),
+                            "revoked"));
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  A task called off before the other operator had said
+ * yes to it stayed a question there, and yes still started it.  And one
+ * that never left is taken back rather than sent.
+ */
+static void
+test_cancel_withdraws_the_question(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *unsent = NULL;
+    g_autofree gchar *held = NULL;
+    HoldsWait holds;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"ask\"}}");
+    asked = delegate_to_b(&p, "think again");
+    holds.daemon = p.b;
+    holds.want = 1;
+    if (!wait_until(&p, "B to hold the task", probe_holds, &holds)
+        || !wait_until(&p, "its decision", probe_held, &held))
+        goto out;
+    g_assert_true(clawt_task_manager_cancel(p.a->tasks, asked, "changed my mind", "user"));
+    holds.want = 0;
+    if (!wait_until(&p, "B to drop it", probe_holds, &holds))
+        goto out;
+    {
+        g_autoptr(ClawtDecision) decision = clawt_decision_store_get(p.b->decisions, held);
+
+        g_assert_cmpint(clawt_decision_get_state(decision), !=, CLAWT_DECISION_OPEN);
+    }
+
+    one_down(&p, FALSE);
+    if (wait_for(&p, p.ca, "health", "offline")) {
+        unsent = delegate_to_b(&p, "never mind");
+        g_assert_cmpuint(stored_outbox(p.a), ==, 1);
+        /* the attempt made at once has failed: nothing is on the wire */
+        run_for(&p, 300);
+        g_assert_true(clawt_task_manager_cancel(p.a->tasks, unsent, "or not", "user"));
+        /* The task is taken back; it was tried, so its cancel still goes. */
+        {
+            g_autoptr(JsonArray) left = clawt_fed_store_outbox(p.a->fed_store);
+
+            g_assert_cmpuint(json_array_get_length(left), ==, 1);
+            g_assert_cmpstr(json_object_get_string_member(
+                json_array_get_object_element(left, 0), "kind"), ==, "task.cancel");
+        }
+    }
+    one_up(&p, FALSE);
+out:
+    pair_down(&p);
+}
+
+/*
+ * A rotation pushed to a fleet that dials us is given time to be taken,
+ * and what is said meanwhile waits with it: the fleet opens what is
+ * sealed for it with the newest of our keys it holds, so a message sealed
+ * with the old one behind the news of the new one was dropped there, and
+ * counted here as sent.
+ */
+static void
+test_words_behind_a_rotation(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "say something", "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "say something")
+        || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    rotate_now(p.cb, NULL, NULL);
+    {
+        g_autoptr(ClawtMessage) reply = clawt_message_new("fed:alpha:b-chief:user", "b-chief",
+                                                          "right behind it");
+        g_assert_cmpint(clawt_mailbox_router_send(p.b->router, reply, &error), >=, 0);
+        g_assert_no_error(error);
+    }
+    /* Held, for as long as A has not said that it holds the new key. */
+    if (g_hash_table_contains(p.b->fed_untold, "alpha"))
+        g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    wait_for_line(&p, p.ca, "fed:bravo-lab:user:b-chief", "right behind it");
+out:
+    pair_down(&p);
+}
+
+/*
+ * A connection a fleet left open when it went away is not a way to reach
+ * it.  A says nothing more, but a connection of its stays: what B has for
+ * it waits in the outbox until A is back, and is not pushed into that.
+ */
+static void
+test_a_silent_connection_is_no_way(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *b_sock = NULL;
+    g_autofree gchar *req = NULL;
+    g_autoptr(ClawtClient) left = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    req = g_strdup_printf("{\"alias\":\"alpha\",\"endpoint\":\"unix:%s/a.sock#ipc\"}", p.dir);
+    must(p.cb, "federation.peer.set", req);
+    if (!wait_for(&p, p.cb, "health", "live") || !wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha"))
+        goto out;
+    b_sock = g_build_filename(p.dir, "b.sock", NULL);
+    left = clawt_client_new(b_sock);
+    clawt_client_set_hello_func(left, hello_as_a, &p, NULL);
+    g_assert_true(clawt_client_connect(left, &error));
+    g_assert_no_error(error);
+
+    one_down(&p, TRUE);
+    if (wait_for(&p, p.cb, "health", "offline")) {
+        send_as_operator(p.cb, "a-chief@alpha", "asleep?", "fed:alpha:user:a-chief");
+        run_for(&p, 1500);
+        g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    }
+    clawt_client_disconnect(left);
+    one_up(&p, TRUE);
+    if (!g_test_failed())
+        wait_for_line(&p, p.ca, "fed:bravo-lab:a-chief:user", "asleep?");
+out:
+    pair_down(&p);
+}
+
+/*
+ * B took A's new key, its answer to that was lost, and A was away until
+ * the old key had run out: A still thinks B knows only that one, and B
+ * refuses it.  A tries the next, and is heard.
+ */
+static void
+test_a_lost_answer_to_a_rotation(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    KeysWait of_a;
+    ClawtFedPeer *peer;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    rotate_now(p.ca, NULL, NULL);
+    of_a.on = p.b;
+    of_a.fleet = p.a->fed_fleet_id;
+    of_a.want = 2;
+    if (!wait_until(&p, "B to hold A's new key", probe_keys, &of_a))
+        goto out;
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+        g_autoptr(JsonObject) row = json_object_new();
+
+        g_assert_no_error(error);
+        json_object_set_int_member(row, "index", 0);
+        clawt_fed_store_kv_set(store, "rotations", alias, row);
+    }
+    one_up(&p, TRUE);
+    g_assert_cmpuint(g_hash_table_size(p.a->fed_untold), ==, 1);
+    peer = clawt_fed_registry_by_fleet(p.b->fed_registry, p.a->fed_fleet_id);
+    g_array_index(peer->key_until, gint64, 0) = 1;
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    g_assert_cmpuint(g_hash_table_size(p.a->fed_untold), ==, 0);
+    send_as_operator(p.ca, "b-chief@bravo-lab", "found it", "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "found it");
+out:
+    pair_down(&p);
+}
+
+/*
+ * A task that arrived, whose answer did not come back, is still in the
+ * outbox and running there.  Calling it off takes it out of the one and
+ * has to reach the other.
+ */
+static void
+test_cancel_of_an_unanswered_task(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *req = NULL;
+    ClawtTask *real;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+    real = cross_one(&p, "dig here", &asked);
+    if (real == NULL)
+        goto out;
+
+    /* As if the answer had been lost with the route to B, and A restarted. */
+    req = g_strdup_printf("{\"alias\":\"bravo-lab\",\"endpoint\":\"unix:%s/nobody.sock\"}",
+                          p.dir);
+    must(p.ca, "federation.peer.set", req);
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+        g_autoptr(JsonObject) row = json_object_new();
+
+        g_assert_no_error(error);
+        json_object_set_string_member(row, "id", asked);
+        json_object_set_string_member(row, "alias", alias);
+        json_object_set_string_member(row, "kind", "task");
+        json_object_set_string_member(row, "body", "{}");
+        json_object_set_int_member(row, "queued", g_get_real_time() / G_USEC_PER_SEC);
+        clawt_fed_store_outbox_put(store, row);
+    }
+    one_up(&p, TRUE);
+    /* any attempt made meanwhile fails: nothing is on the wire */
+    run_for(&p, 300);
+    g_assert_true(clawt_task_manager_cancel(p.a->tasks, asked, "stop digging", "user"));
+    g_clear_pointer(&req, g_free);
+    req = g_strdup_printf("{\"alias\":\"bravo-lab\",\"endpoint\":\"unix:%s/b.sock#ipc\"}",
+                          p.dir);
+    must(p.ca, "federation.peer.set", req);
+    wait_for_state(&p, p.b, clawt_task_get_id(real), CLAWT_TASK_CANCELLED);
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001.  Everything said with a fleet is filed under its alias
+ * and outlives the fleet's record here.  B links A, talks, revokes and
+ * forgets it; then a different fleet of the same name comes with an
+ * invite.  It is "alpha-2", and A itself, coming back, is "alpha" again.
+ */
+static void
+test_an_alias_is_one_fleets(void)
+{
+    const Transport *t = &transports[1];
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *req = NULL;
+    g_autofree gchar *accept_req = NULL;
+    g_autofree gchar *first = NULL;
+    g_autoptr(JsonObject) invite = NULL;
+    g_autoptr(JsonObject) refused = NULL;
+    g_autoptr(JsonObject) accepted = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    first = g_strdup(p.a->fed_fleet_id);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "between us", "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "between us"))
+        goto out;
+    must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha\"}");
+    must(p.cb, "federation.peer.forget", "{\"alias\":\"alpha\"}");
+
+    /* Another fleet altogether, called Alpha, on A's machine. */
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *secrets = g_build_filename(p.dir, "a-secrets", NULL);
+        g_autofree gchar *state = g_build_filename(p.dir, "a", NULL);
+        g_autofree gchar *secrets_was = g_build_filename(p.dir, "a-secrets-was", NULL);
+        g_autofree gchar *state_was = g_build_filename(p.dir, "a-was", NULL);
+
+        g_assert_cmpint(g_rename(secrets, secrets_was), ==, 0);
+        g_assert_cmpint(g_rename(state, state_was), ==, 0);
+        one_up(&p, TRUE);
+        g_assert_cmpstr(p.a->fed_fleet_id, !=, first);
+
+        endpoint = g_strdup_printf("unix:%s/b.sock#ipc", p.dir);
+        req = g_strdup_printf("{\"tier\":\"limited\",\"endpoint\":\"%s\"}", endpoint);
+        invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
+        g_assert_no_error(error);
+        accept_req = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\"}",
+                                     json_object_get_string_member(invite, "uri"));
+        accepted = ask(p.ca, "federation.invite.accept", payload_of(accept_req), &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(peer_field(p.cb, "alias"), ==, "alpha-2");
+
+        /* The same rule for the alias an operator types. */
+        must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha-2\"}");
+        must(p.cb, "federation.peer.forget", "{\"alias\":\"alpha-2\"}");
+        {
+            g_autofree gchar *back = g_strdup_printf("unix:%s/a.sock#ipc", p.dir);
+            g_autofree gchar *ask_a = g_strdup_printf(
+                "{\"tier\":\"limited\",\"endpoint\":\"%s\"}", back);
+            g_autoptr(JsonObject) from_a = NULL;
+            g_autofree gchar *take = NULL;
+
+            must(p.ca, "federation.peer.revoke", "{\"alias\":\"bravo-lab\"}");
+            from_a = ask(p.ca, "federation.invite.create", payload_of(ask_a), &error);
+            g_assert_no_error(error);
+            take = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\",\"alias\":\"alpha\"}",
+                                   json_object_get_string_member(from_a, "uri"));
+            refused = ask(p.cb, "federation.invite.accept", payload_of(take), &error);
+            g_assert_null(refused);
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS);
+            g_clear_error(&error);
+        }
+
+        /* The first Alpha, back as itself. */
+        one_down(&p, TRUE);
+        clawt_test_remove_tree(secrets);
+        clawt_test_remove_tree(state);
+        g_assert_cmpint(g_rename(secrets_was, secrets), ==, 0);
+        g_assert_cmpint(g_rename(state_was, state), ==, 0);
+        one_up(&p, TRUE);
+        g_assert_cmpstr(p.a->fed_fleet_id, ==, first);
+        g_clear_pointer(&accept_req, g_free);
+        g_clear_pointer(&accepted, json_object_unref);
+        g_clear_pointer(&invite, json_object_unref);
+        if (!wait_for(&p, p.ca, "status", "revoked")
+            && g_strcmp0(peer_field(p.ca, "status"), "active") == 0)
+            must(p.ca, "federation.peer.revoke", "{\"alias\":\"bravo-lab\"}");
+        invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
+        g_assert_no_error(error);
+        accept_req = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\"}",
+                                     json_object_get_string_member(invite, "uri"));
+        accepted = ask(p.ca, "federation.invite.accept", payload_of(accept_req), &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(peer_field(p.cb, "alias"), ==, "alpha");
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002.  An alias a *revoked* peer still holds was refused only
+ * when the accepted fleet was added: the invite was spent by then and the
+ * other side had linked us.  Refused first now, and the invite is good.
+ */
+static void
+test_accept_checks_the_alias_first(void)
+{
+    Pair p;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtFleetKey) other = clawt_fleet_key_generate(NULL);
+    g_autofree gchar *pub = clawt_fleet_key_public_text(other);
+    g_autoptr(JsonObject) invite = NULL;
+    g_autoptr(JsonObject) no = NULL;
+    g_autoptr(JsonObject) yes = NULL;
+    g_autofree gchar *req = NULL;
+    g_autofree gchar *taken = NULL;
+    g_autofree gchar *freed = NULL;
+    ClawtFedPeer *peer;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    peer = clawt_fed_peer_new("mine", "SHA256:another-fleet-altogether", pub);
+    g_free(peer->status);
+    peer->status = g_strdup("revoked");
+    g_assert_true(clawt_fed_registry_add(p.a->fed_registry, peer, &error));
+    g_assert_no_error(error);
+
+    req = g_strdup_printf("{\"tier\":\"limited\",\"endpoint\":\"unix:%s/b.sock#ipc\"}", p.dir);
+    invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
+    g_assert_no_error(error);
+    taken = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\",\"alias\":\"mine\"}",
+                            json_object_get_string_member(invite, "uri"));
+    no = ask(p.ca, "federation.invite.accept", payload_of(taken), &error);
+    g_assert_null(no);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS);
+    g_clear_error(&error);
+    g_assert_cmpstr(peer_field(p.cb, "alias"), ==, "");
+
+    freed = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\",\"alias\":\"theirs\"}",
+                            json_object_get_string_member(invite, "uri"));
+    yes = ask(p.ca, "federation.invite.accept", payload_of(freed), &error);
+    g_assert_no_error(error);
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1002, on one pair.  A refused grant leaves the whole of
+ * federation.peer.set unapplied; a tag on the peer reaches the roster it
+ * decides; and only messages are kept waiting for their delivery's word.
+ */
+static void
+test_peer_records_stay_true(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    {
+        static const gchar *const refused[] = {
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"label\":\"Mine\",\"on_revoke\":\"finish\","
+            "\"grant\":{\"no_such_field\":\"1\"}}",
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"label\":\"Mine\",\"on_revoke\":\"never\"}",
+            "{\"alias\":\"alpha\",\"tier\":\"owned\",\"endpoint\":\"nowhere at all\"}",
+        };
+        ClawtFedPeer *peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+            g_autoptr(JsonObject) r = ask(p.cb, "federation.peer.set", payload_of(refused[i]),
+                                          &error);
+
+            g_assert_null(r);
+            g_assert_nonnull(error);
+            g_clear_error(&error);
+            g_assert_cmpint(peer->tier, ==, CLAWT_FED_TIER_LIMITED);
+            g_assert_cmpstr(peer->label, ==, "Alpha");
+            g_assert_cmpint(peer->on_revoke, ==, CLAWT_FED_ON_REVOKE_CANCEL);
+            g_assert_null(peer->endpoint);
+        }
+    }
+
+    /* The chief may reach fleets tagged acme only; Alpha becomes one, then not. */
+    set_agent(p.cb, "b-chief", "federation_reach", "tag:acme");
+    if (!wait_for_refs(&p, p.ca, ""))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"add\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"remove\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, ""))
+        goto out;
+    must(p.cb, "federation.peer.tag", "{\"alias\":\"alpha\",\"add\":[\"acme\"]}");
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+
+    /* Only a message has a delivery to wait for. */
+    {
+        g_autofree gchar *task = NULL;
+        OutboxWait empty = { p.a, 0 };
+
+        must(p.cb, "federation.peer.set",
+             "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+        task = delegate_to_b(&p, "count the entries");
+        if (wait_for_doer_task(&p, task) == NULL
+            || !wait_until(&p, "A to have nothing waiting", probe_outbox, &empty))
+            goto out;
+        g_assert_cmpuint(g_hash_table_size(p.a->fed_sent), ==, 0);
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1001: which answers mean "no" and which mean "not now".  A
+ * proxy in front of the fleet answers 502 while it restarts, and that
+ * settled -- refused -- everything that was queued.
+ */
+static void
+test_answer_errors(void)
+{
+    static const struct {
+        guint status;
+        gint  code;
+    } rows[] = {
+        { 400, CLAWT_ERROR_INVALID_ARGUMENT },
+        { 401, CLAWT_ERROR_AUTH },
+        { 403, CLAWT_ERROR_AUTH },
+        { 302, CLAWT_ERROR_NOT_CONNECTED },
+        { 500, CLAWT_ERROR_NOT_CONNECTED },
+        { 501, CLAWT_ERROR_NOT_SUPPORTED },
+        { 502, CLAWT_ERROR_NOT_CONNECTED },
+        { 503, CLAWT_ERROR_NOT_CONNECTED },
+        { 504, CLAWT_ERROR_NOT_CONNECTED },
+        { 530, CLAWT_ERROR_NOT_CONNECTED },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autoptr(GError) error = clawt_fed_answer_error(rows[i].status, "<html>no</html>");
+
+        g_test_message("%u", rows[i].status);
+        g_assert_error(error, CLAWT_ERROR, rows[i].code);
+    }
+}
+
+/*
+ * VENTURE #1002.  federation.clock_skew_seconds ruled what a daemon was
+ * asked and not what it was answered: a link kept to five minutes.  Two
+ * links of one second and of five minutes read an answer that is two
+ * seconds old, held back by not turning the loop once B has signed it.
+ */
+static void
+test_link_keeps_to_the_window(void)
+{
+    static const struct {
+        const gchar *id;
+        guint        skew;
+    } rounds[] = {
+        { "skew-wide", 300 },
+        { "skew-narrow", 1 },
+    };
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *endpoint = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for(&p, p.cb, "health", "live"))
+        goto out;
+    endpoint = g_strdup_printf("unix:%s/b.sock#ipc", p.dir);
+    for (i = 0; i < G_N_ELEMENTS(rounds); i++) {
+        g_autoptr(ClawtFedLink) link = clawt_fed_link_new(p.a->fed_key, p.a->fed_key_index,
+                                                          p.a->fed_fleet_id, endpoint,
+                                                          p.context, NULL);
+        g_autofree gchar *body = g_strdup_printf(
+            "{\"id\":\"%s\",\"from\":\"user\",\"to\":\"b-chief\",\"body\":\"%s\","
+            "\"depth\":0,\"invites\":true}", rounds[i].id, rounds[i].id);
+        gint64 deadline = g_get_monotonic_time() + (gint64)WAIT_SECONDS * G_USEC_PER_SEC;
+        LinkAnswer answer = { 0 };
+
+        g_assert_nonnull(link);
+        clawt_fed_link_set_peer(link, clawt_fed_registry_get(p.a->fed_registry, alias));
+        clawt_fed_link_set_skew(link, rounds[i].skew);
+        clawt_fed_link_request_async(link, "message", body, NULL, on_raw_answer, &answer);
+        while (find_said(p.b, "fed:alpha:b-chief:user", rounds[i].id) == NULL
+               && g_get_monotonic_time() < deadline)
+            step(&p);
+        g_assert_false(answer.done);
+        g_usleep(2200 * 1000);
+        g_assert_true(wait_until(&p, "the late answer", probe_raw_answer, &answer));
+        if (rounds[i].skew == 1)
+            g_assert_error(answer.error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
+        else
+            g_assert_no_error(answer.error);
+        link_answer_clear(&answer);
+        clawt_fed_link_close(link);
+    }
+out:
+    pair_down(&p);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3632,6 +4973,12 @@ main(int argc, char *argv[])
                 { "held-tasks-are-limited", test_held_tasks_are_limited },
                 { "transcripts-and-deliveries-stay-theirs",
                   test_transcripts_and_deliveries_stay_theirs },
+                { "rotated-fleets-link", test_rotated_fleets_link },
+                { "rotation-reaches-the-absent", test_rotation_reaches_the_absent },
+                { "words-behind-a-rotation", test_words_behind_a_rotation },
+                { "a-lost-answer-to-a-rotation", test_a_lost_answer_to_a_rotation },
+                { "dead-endpoint-uses-the-connection", test_dead_endpoint_uses_the_connection },
+                { "refused-room-words-settle", test_refused_room_words_settle },
             };
             guint h;
 
@@ -3656,6 +5003,23 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/agent-tools", test_agent_tools);
     g_test_add_func("/fed-link/discover-and-migrate", test_discover_and_migrate);
     g_test_add_func("/fed-link/reach-admin-and-rules", test_reach_admin_and_rules);
+    g_test_add_func("/fed-link/lineage-is-checked", test_lineage_is_checked);
+    g_test_add_func("/fed-link/rotation-cut-short", test_rotation_cut_short);
+    g_test_add_func("/fed-link/words-cross-verbatim", test_words_cross_verbatim);
+    g_test_add_func("/fed-link/outbox-expires-unsent", test_outbox_expires_unsent);
+    g_test_add_func("/fed-link/second-copy-is-the-same", test_second_copy_is_the_same);
+    g_test_add_data_func("/fed-link/revoke-cancels-open-work", GINT_TO_POINTER(FALSE),
+                         test_revoke_ends_open_work);
+    g_test_add_data_func("/fed-link/revoke-lets-work-finish", GINT_TO_POINTER(TRUE),
+                         test_revoke_ends_open_work);
+    g_test_add_func("/fed-link/cancel-withdraws-the-question", test_cancel_withdraws_the_question);
+    g_test_add_func("/fed-link/cancel-of-an-unanswered-task", test_cancel_of_an_unanswered_task);
+    g_test_add_func("/fed-link/a-silent-connection-is-no-way", test_a_silent_connection_is_no_way);
+    g_test_add_func("/fed-link/an-alias-is-one-fleets", test_an_alias_is_one_fleets);
+    g_test_add_func("/fed-link/accept-checks-the-alias-first", test_accept_checks_the_alias_first);
+    g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);
+    g_test_add_func("/fed-link/answer-errors", test_answer_errors);
+    g_test_add_func("/fed-link/link-keeps-to-the-window", test_link_keeps_to_the_window);
 
     {
         gint result = g_test_run();

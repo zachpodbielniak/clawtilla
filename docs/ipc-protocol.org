@@ -1901,7 +1901,8 @@ Since 0.66.0: ~federation.status~, ~federation.tiers~,
 ~federation.peer.explain~, ~federation.peer.set~, ~federation.peer.tag~,
 ~federation.peer.hide~, ~federation.peer.mute~, ~federation.peer.approve~,
 ~federation.peer.revoke~, ~federation.peer.forget~, ~federation.peer.ping~
-(deferred), ~federation.audit~, ~federation.rotate_key~ and
+(deferred), ~federation.audit~, ~federation.rotate_key~ (answers ~told~ and,
+since 0.102.0, ~waiting~: the peers told when they next answer) and
 ~federation.expose~; the events ~federation.peer~ (~alias~, ~change~) and
 ~federation.audit~ (~direction~, ~kind~, ~outcome~); since 0.67.0 also
 ~federation.roster~ (~alias~), and ~agent.list~ carries ~fleets~, one

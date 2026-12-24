@@ -133,6 +133,20 @@ void clawt_fed_link_set_tls_pin(ClawtFedLink *self,
                                 const gchar  *pin);
 
 /**
+ * clawt_fed_link_set_skew:
+ * @self: a #ClawtFedLink
+ * @seconds: how far off our clock the peer's stamps may be; 0 for
+ *   %CLAWT_FED_DEFAULT_SKEW_SECONDS, which is what a new link uses
+ *
+ * The window its answers and pushes are judged by: the same
+ * `federation.clock_skew_seconds` its requests to us are.
+ *
+ * Since: 0.102.0
+ */
+void clawt_fed_link_set_skew(ClawtFedLink *self,
+                             guint         seconds);
+
+/**
  * clawt_fed_link_get_endpoint:
  * @self: a #ClawtFedLink
  *

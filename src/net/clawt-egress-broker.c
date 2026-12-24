@@ -846,6 +846,42 @@ answer_error(
 
 static void forward_read(Forward *forward);
 
+/*
+ * forward_break:
+ * @forward: an answer whose upstream failed part of the way through
+ * @error: (nullable): what the upstream did
+ *
+ * The status and headers are long gone, so the only thing left that can
+ * say "this is not all of it" is the transport.  Completing the chunked
+ * body here ended a cut-off answer exactly the way a whole one ends, and
+ * a CLI took half a reply for the reply (VENTURE #1002).  So the
+ * connection is shut without the final chunk, which every HTTP client
+ * reports as a broken transfer.
+ *
+ * The one byte appended after the shutdown is never sent: libsoup only
+ * finds out that the connection is gone by writing to it, and a message
+ * left paused would keep the connection for as long as the broker runs.
+ */
+static void
+forward_break(
+	Forward      *forward,
+	const GError *error
+){
+	GSocket *socket;
+
+	g_message("broker: the upstream broke off its answer: %s",
+	          error != NULL ? error->message : "no reason given");
+
+	socket = soup_server_message_get_socket(forward->request);
+	if (socket != NULL)
+		g_socket_shutdown(socket, TRUE, TRUE, NULL);
+
+	soup_message_body_append(
+		soup_server_message_get_response_body(forward->request),
+		SOUP_MEMORY_STATIC, "\n", 1);
+	soup_server_message_unpause(forward->request);
+}
+
 static void
 on_body_read(
 	GObject      *source,
@@ -854,17 +890,22 @@ on_body_read(
 ){
 	Forward *forward = user_data;
 	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GError) error = NULL;
 	SoupMessageBody *out;
 
 	bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result,
-	                                         NULL);
+	                                         &error);
 	out = soup_server_message_get_response_body(forward->request);
 
-	/*
-	 * An error mid-stream ends the body where it is: the status and
-	 * headers are long gone, so there is nothing truer to send.
-	 */
-	if (bytes == NULL || g_bytes_get_size(bytes) == 0) {
+	if (bytes == NULL) {
+		if (!g_cancellable_is_cancelled(forward->cancellable))
+			forward_break(forward, error);
+
+		forward_free(forward);
+		return;
+	}
+
+	if (g_bytes_get_size(bytes) == 0) {
 		if (!g_cancellable_is_cancelled(forward->cancellable)) {
 			soup_message_body_complete(out);
 			soup_server_message_unpause(forward->request);

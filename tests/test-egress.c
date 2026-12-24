@@ -1208,6 +1208,135 @@ test_broker_refuses_a_redirect(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * An upstream that sends the start of a chunked answer and then goes
+ * away: no final chunk, just the end of the connection.  With @whole it
+ * finishes the body first, which is the control.  On a thread, since it
+ * reads and writes blocking.
+ */
+static gboolean
+on_breaking_upstream(
+	GThreadedSocketService *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	const gboolean *whole = user_data;
+	const gchar *answer = "HTTP/1.1 200 OK\r\n"
+		"Content-Type: text/event-stream\r\n"
+		"Transfer-Encoding: chunked\r\n\r\n"
+		"5\r\nhello\r\n";
+	gchar request[4096];
+
+	(void)service;
+	(void)source;
+	/* The request is one small GET, so one read has all of it. */
+	g_assert_cmpint(g_input_stream_read(
+		g_io_stream_get_input_stream(G_IO_STREAM(connection)), request,
+		sizeof(request), NULL, NULL), >, 0);
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), answer,
+		strlen(answer), NULL, NULL, NULL));
+	if (*whole)
+		g_assert_true(g_output_stream_write_all(
+			g_io_stream_get_output_stream(G_IO_STREAM(connection)),
+			"0\r\n\r\n", 5, NULL, NULL, NULL));
+	g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+	return TRUE;
+}
+
+/*
+ * An answer the upstream broke off reaches the agent as a broken
+ * transfer, never as a short but complete one: the CLI would take half a
+ * reply for the whole of it (VENTURE #1002).
+ */
+static void
+test_broker_passes_on_a_broken_answer(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autofree gchar *upstream_path = g_build_filename(dir, "up.sock", NULL);
+	g_autofree gchar *broker_path = g_build_filename(dir, "broker.sock",
+	                                                 NULL);
+	g_autoptr(ClawtEgressBroker) broker = clawt_egress_broker_new(NULL);
+	g_autoptr(GSocketService) service = g_threaded_socket_service_new(1);
+	g_autoptr(GSocketAddress) up_address = NULL;
+	g_autoptr(GSocketAddress) broker_address = NULL;
+	g_autoptr(SoupSession) outbound = NULL;
+	g_autoptr(SoupSession) agent = NULL;
+	g_autoptr(GPtrArray) grants = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	ClawtEgressGrant *grant;
+	gboolean whole = TRUE;
+	guint round;
+
+	up_address = g_unix_socket_address_new(upstream_path);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(service), up_address, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error));
+	g_assert_no_error(error);
+	g_signal_connect(service, "run", G_CALLBACK(on_breaking_upstream),
+	                 &whole);
+	g_socket_service_start(service);
+
+	grant = g_new0(ClawtEgressGrant, 1);
+	grant->name = g_strdup("anthropic");
+	grant->upstream = g_strdup("http://upstream.test");
+	grant->headers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                       g_free);
+	g_hash_table_insert(grant->headers, g_strdup("x-api-key"),
+	                    g_strdup("sk-ant-real"));
+	grants = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_egress_grant_free);
+	g_ptr_array_add(grants, grant);
+	token = clawt_egress_broker_mint_token(&error);
+	g_assert_no_error(error);
+	clawt_egress_broker_register(broker, "kudu", token, grants);
+
+	outbound = soup_session_new_with_options("remote-connectable",
+	                                         up_address, NULL);
+	clawt_egress_broker_set_session(broker, outbound);
+	g_assert_true(clawt_egress_broker_listen(broker, broker_path, &error));
+	g_assert_no_error(error);
+	broker_address = g_unix_socket_address_new(broker_path);
+	agent = soup_session_new_with_options("remote-connectable",
+	                                      broker_address, NULL);
+
+	for (round = 0; round < 2; round++) {
+		g_autoptr(SoupMessage) message = soup_message_new(
+			"GET", "http://127.0.0.1:3129/anthropic/v1/messages");
+		Sent sent = { 0 };
+		guint watchdog;
+
+		whole = round == 0;
+		soup_message_headers_append(
+			soup_message_get_request_headers(message), "X-Api-Key",
+			token);
+		soup_session_send_and_read_async(agent, message,
+		                                 G_PRIORITY_DEFAULT, NULL,
+		                                 on_broker_answered, &sent);
+		watchdog = g_timeout_add_seconds(10, gate_watchdog, NULL);
+		while (!sent.done)
+			g_main_context_iteration(NULL, TRUE);
+		g_source_remove(watchdog);
+
+		if (whole) {
+			g_assert_nonnull(sent.body);
+			g_assert_cmpuint(g_bytes_get_size(sent.body), ==, 5);
+		} else {
+			g_assert_null(sent.body);
+		}
+		g_clear_pointer(&sent.body, g_bytes_unref);
+	}
+
+	clawt_egress_broker_stop(broker);
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	clawt_test_remove_tree(dir);
+}
+
 /* ── The broker reads no body it will not forward (VENTURE #848) ─── */
 
 typedef struct {
@@ -2421,6 +2550,8 @@ main(
 	g_test_add_func("/egress/broker/token-swap", test_broker_token_swap);
 	g_test_add_func("/egress/broker/bounds-bodies",
 	                test_broker_bounds_bodies);
+	g_test_add_func("/egress/broker/passes-on-a-broken-answer",
+	                test_broker_passes_on_a_broken_answer);
 	g_test_add_func("/egress/broker/refuses-a-redirect",
 	                test_broker_refuses_a_redirect);
 	g_test_add_func("/egress/config/gated-needs-bwrap",

@@ -38,6 +38,7 @@ struct _ClawtFedLink {
     gchar             *access_id;
     gchar             *access_secret;
     gchar             *tls_pin;
+    guint              skew;      /* seconds a stamp may be off our clock */
 
     /* HTTP */
     SoupSession       *session;
@@ -144,9 +145,18 @@ clawt_fed_answer_error(
     case 413: case 400: code = CLAWT_ERROR_INVALID_ARGUMENT; break;
     case 429: code = CLAWT_ERROR_LOOP_LIMIT; break;
     case 501: code = CLAWT_ERROR_NOT_SUPPORTED; break;
-    /* It cannot take anything now: like not reaching it, so what waits stays queued. */
-    case 503: code = CLAWT_ERROR_NOT_CONNECTED; break;
-    default:  code = CLAWT_ERROR_FAILED; break;
+    default:
+        /*
+         * Like not reaching it, so what waits stays queued.  503 is the
+         * fleet saying it can take nothing now; the rest of the fives are
+         * whatever stands in front of it -- a tunnel or a proxy with its
+         * origin down answers 502, 504 or 520 to 530 -- and so is a
+         * redirect, which no fleet sends.  Read as refusals they dropped
+         * a message whose fleet was merely restarting (VENTURE #1001).
+         */
+        code = status >= 500 || (status >= 300 && status < 400)
+            ? CLAWT_ERROR_NOT_CONNECTED : CLAWT_ERROR_FAILED;
+        break;
     }
     return g_error_new(CLAWT_ERROR, code, "the other fleet answered %u: %s",
                        status, message != NULL ? message : "no reason given");
@@ -216,6 +226,7 @@ clawt_fed_link_init(
     ClawtFedLink *self
 ){
     self->waiting = g_queue_new();
+    self->skew = CLAWT_FED_DEFAULT_SKEW_SECONDS;
 }
 
 ClawtFedLink *
@@ -331,6 +342,15 @@ clawt_fed_link_set_access(
     g_free(self->access_secret);
     self->access_id = g_strdup(id);
     self->access_secret = g_strdup(secret);
+}
+
+void
+clawt_fed_link_set_skew(
+    ClawtFedLink *self,
+    guint         seconds
+){
+    g_return_if_fail(CLAWT_IS_FED_LINK(self));
+    self->skew = seconds > 0 ? seconds : CLAWT_FED_DEFAULT_SKEW_SECONDS;
 }
 
 void
@@ -515,7 +535,7 @@ verify_push(
     if (stamp == NULL || g_strcmp0(stamp->from, self->peer->fleet_id) != 0
         || !clawt_fed_peer_public_key(self->peer, stamp->key_index, now, key)
         || !clawt_fed_stamp_check(stamp, key, self->our_fleet, body, binding, now,
-                                  CLAWT_FED_DEFAULT_SKEW_SECONDS, NULL))
+                                  self->skew, NULL))
         return;
     if (self->push_admit != NULL && !self->push_admit(self, stamp, self->push_admit_data))
         return;
@@ -918,7 +938,7 @@ on_verified_exchange(
         || g_strcmp0(exchange->stamp->from, self->peer->fleet_id) != 0
         || !clawt_fed_peer_public_key(self->peer, exchange->stamp->key_index, now, key)
         || !clawt_fed_stamp_check(exchange->stamp, key, self->our_fleet, exchange->body,
-                                  binding, now, CLAWT_FED_DEFAULT_SKEW_SECONDS, &error)) {
+                                  binding, now, self->skew, &error)) {
         g_task_return_new_error(outer, CLAWT_ERROR, CLAWT_ERROR_AUTH,
                                 "the answer from %s is not signed by the fleet we know "
                                 "as %s (%s)", self->endpoint, self->peer->alias,
