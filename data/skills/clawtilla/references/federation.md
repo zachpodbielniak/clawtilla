@@ -4,7 +4,7 @@ Read this before linking this fleet with another clawtilla fleet, changing what 
 
 ## What it is
 
-- Each fleet has an **Ed25519 key** (`<secrets.dir>/federation/fleet.ed25519`, 0600). Its **fleet id** is the fingerprint of the *first* key (26 base32 characters) and never changes, even after `rotate-key`.
+- Each fleet has an **Ed25519 key** (`<secrets.dir>/federation/fleet.ed25519`, 0600). Its **fleet id** is the fingerprint of the *first* key (26 base32 characters) and never changes, even after `rotate-key`. A fleet that rotated proves it with its lineage (every key since the first, each signed by the one before), so it can invite and be invited; that needs the archived seeds `fleet.ed25519.N` -- never delete them.
 - **Safety words** (four words from the fleet id) are what two people read to each other while one accepts the other's invite.
 - A **peer** is a linked fleet, known here by an **alias** (a valid id, never renamed). Peers live in `<state_dir>/federation/peers.yaml`, written by the daemon. Do not edit it; use `clawtilla federation` or a client's Settings → Federation page.
 - **Every request and every answer between fleets is a signed envelope.** That holds over any transport. Kind, from, to, time, nonce, body digest, and what it was sent to are all signed. Answers are bound to the request's nonce.
@@ -116,9 +116,9 @@ clawtilla federation tag acme +billing -trial
 clawtilla federation hide acme / mute acme / unhide / unmute
 ```
 
-**End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record.
+**End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record. Revoking ends open work on both sides: theirs here is cancelled (or finishes, with `clawtilla federation set ALIAS --on-revoke finish`), yours there fails with "the link between the fleets was revoked", and their held questions leave the inbox. An alias stays the fleet's it was even after `forget` -- its conversations are kept under it -- so another fleet gets `NAME-2`, and `--alias` with it is refused; pass another.
 
-**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h -- for anything but another rotation: only a peer's newest key may rotate it, so a leaked old key cannot rotate in its own. A peer unreachable longer than that must be linked again. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
+**Rotate the key:** `clawtilla federation rotate-key`. Peers are told with the old key and accept it for 24 h -- for anything but another rotation: only a peer's newest key may rotate it, so a leaked old key cannot rotate in its own. A peer that is away is told when it is back, however late (it is spoken to with the key it holds until then); the reply says how many are told and how many wait. The new key is written to disk first (off the daemon loop) and peers are told only once it is; a failed write is undone and nothing is announced. One rotation at a time: a second is refused while the first runs.
 
 ## Sidebar and office (0.67.0)
 
@@ -145,7 +145,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 - Hand work over: `clawtilla_delegate agent_id=atlas@lab task=...` (agent with `tools.federation`), `clawtilla task create --agent atlas@lab "..."`, or IPC `task.create {agent: "atlas@lab"}`.
 - Here it is a **proxy** task: assignee `atlas@lab`, `remote_peer: lab`, parent = the delegator's current task. Never failed by a restart (the other fleet carries it). Its settle notice reaches the delegator like any task's.
-- There it is a **real** task, origin `fleet:ALIAS:AGENT`, assigned to the agent, delivered fenced into the `fed:` conversation with assignment guidance. Its state (running, completed + result, failed, stalled, cancelled) comes back as `task.state`; the proxy follows. Cancelling the proxy sends `task.cancel` (cascades there); cancelling there cancels the proxy. The wire id is always the proxy's id.
+- There it is a **real** task, origin `fleet:ALIAS:AGENT`, assigned to the agent, delivered fenced into the `fed:` conversation with assignment guidance. Its state (running, completed + result, failed, stalled, cancelled) comes back as `task.state`; the proxy follows. Cancelling the proxy sends `task.cancel` (cascades there; still held for their operator, it leaves their inbox); cancelling there cancels the proxy. The wire id is always the proxy's id.
 - The doing fleet checks its grant to you: reach, `max_hops_in`, `max_concurrent_tasks` (running at once), `budget_cents_per_day` (spend on your tasks in 24 h, from its ledger; refuses new work only), then `delegate`: allow / deny / ask-review-hand_back = held as a `fed-hold-*` decision (Deliver starts it). A refusal fails the proxy with the reason ("Bravo Lab did not take it: ...").
 - Spend is charged only where the work runs.
 - **A team across fleets** (0.86.0, VENTURE #232): `clawtilla team assign worker@lab web` (link at tier owned only; never as lead) puts another fleet's agent on a team here; its lead and the chief delegate to it without `tools.federation`, over this same proxy path. A member whose link is revoked/not owned or who left the roster is stale (listed, not assignable; computed, never written). See [teams-and-ephemeral.md](teams-and-ephemeral.md).
@@ -208,9 +208,11 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 | "holding this message" | their operator must Deliver it in their Decisions inbox (CLI: `clawtilla decision answer fed-hold-ID deliver`; any other answer declines) |
 | proxy task failed "X did not take it: ..." | their `delegate`, `max_concurrent_tasks`, `budget_cents_per_day` or reach; `federation show ALIAS` |
 | `room share` refused "does not let it join rooms" | `clawtilla federation set ALIAS join_rooms=true`; they must allow it too |
+| a shared room says "Not posted to X" / "This room is not shared with X" | X refused it: no longer shared there, or its grant to us lacks `join_rooms`; share it again once it allows it |
+| accept refused "that alias was another fleet's" | an alias is one fleet's for good; pass another `--alias` |
 | `federation transcript` refused | their `transcripts` is none, or own_tasks and you asked by agent |
 | a tool refused "its grant caps what may be done for it" | the turn works for a linked fleet whose `cap.CLASS` is stricter; widen with `federation set ALIAS cap.exec=ask` |
-| "unknown fleet or key" | the peer revoked/forgot you, or a rotation was missed; link again |
+| "unknown fleet or key" | the peer revoked/forgot you; link again |
 
 `clawtilla federation log [ALIAS]` is the audit (`log.db`). It records every request between fleets, refusals included, except successful keep-alive hellos and pings.
 

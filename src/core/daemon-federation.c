@@ -71,6 +71,8 @@ typedef struct {
     guint            volume[WEATHER_SLOTS];
     gint64           volume_bucket; /* now / WEATHER_BUCKET of volume[0] */
     JsonObject      *their_budget;  /* what its hello says of our work there */
+    gboolean         telling;       /* a rotation is on its way down our link */
+    gint64           told_at;       /* ... or was pushed then, and is settling */
     gboolean         they_hold_us;  /* its last answer: our link waits for approval */
     /*
      * Our roster as this peer may see it, as last built (VENTURE #212):
@@ -100,6 +102,21 @@ typedef struct {
     gboolean  in_flight;
 } FedOut;
 
+/* How many rotations a fleet's lineage may show: far more than anybody makes. */
+#define LINEAGE_MAX (255)
+/* How many archived keys are looked for; fleet.meta's index is only a file's word. */
+#define OLD_KEYS_MAX (4096)
+/*
+ * How long a pushed rotation is given to be taken, in seconds.  A push has
+ * no answer, and the fleet that hears it records its nonce before it acts:
+ * anything signed with the new key right behind it was dropped unheard.
+ * The old key is good for a day after, so waiting costs nothing.
+ */
+#define ROTATION_SETTLES (10)
+
+static const gchar *obj_str(JsonObject *o, const gchar *name);
+static gboolean tell_rotation(ClawtDaemon *self, ClawtFedPeer *peer);
+static void relink_peer(ClawtDaemon *self, ClawtFedPeer *peer);
 static void fed_out_free(FedOut *out);
 static void load_shares(ClawtDaemon *self);
 static JsonNode *handle_discover(ClawtDaemon *self, JsonNode *request, JsonObject *payload);
@@ -125,11 +142,16 @@ static gchar *hook_admin(const gchar *agent_id, const gchar *tool, JsonObject *a
                          gboolean *is_error, gpointer user_data);
 static void load_outbox(ClawtDaemon *self);
 static void load_holds(ClawtDaemon *self);
+static void save_holds(ClawtDaemon *self);
+static void save_outbox(ClawtDaemon *self);
+static JsonArray *shares_of(ClawtDaemon *self, const gchar *room);
+static void save_shares(ClawtDaemon *self);
+static void apply_delivery(ClawtDaemon *self, const gchar *alias, const gchar *id,
+                           const gchar *state, const gchar *detail);
 static void forward_from_room(ClawtDaemon *self, ClawtEvent *event);
 static void flush_outbox(ClawtDaemon *self, const gchar *alias);
 static void expire_outbox(ClawtDaemon *self);
-static JsonArray *shares_of(ClawtDaemon *self, const gchar *room);
-static void save_shares(ClawtDaemon *self);
+static void end_link(ClawtDaemon *self, ClawtFedPeer *peer, const gchar *who);
 static void room_refused(ClawtDaemon *self, FedOut *out, const gchar *state,
                          const gchar *why);
 static void receive_message(ClawtDaemon *self, ClawtFedPeer *peer, PeerState *ps,
@@ -306,6 +328,313 @@ load_identity(
         self->fed_fleet_id = clawt_fleet_key_fleet_id(self->fed_key);
         self->fed_key_index = 0;
     }
+}
+
+/*
+ * Undoes a rotation the last daemon was killed in the middle of.
+ *
+ * fleet.meta is written last, so an archive carrying the *current* index
+ * says the rotation never got that far: whatever is at @key_path -- the
+ * old key still, a new one no peer was told of, or nothing -- the key
+ * every peer trusts is the archived one, and it goes back.
+ */
+static void
+finish_rotation(
+    ClawtDaemon *self,
+    const gchar *key_path
+){
+    g_autofree gchar *meta = secrets_path(self, "fleet.meta");
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *archived = NULL;
+    const gchar *index;
+
+    if (meta == NULL || !g_file_get_contents(meta, &text, NULL, NULL)
+        || (index = strstr(text, "key_index=")) == NULL)
+        return;
+    archived = g_strdup_printf("%s.%u", key_path,
+                               (guint)g_ascii_strtoull(index + strlen("key_index="), NULL, 10));
+    if (!g_file_test(archived, G_FILE_TEST_IS_REGULAR))
+        return;
+    if (g_rename(archived, key_path) != 0)
+        g_warning("federation: a key rotation was cut short, and the key could not be put "
+                  "back from %s: %s", archived, g_strerror(errno));
+    else
+        g_message("federation: a key rotation was cut short; the key in use before it was "
+                  "put back");
+}
+
+/* The keys this fleet had before its current one, from their archives. */
+static void
+load_old_keys(
+    ClawtDaemon *self,
+    const gchar *key_path
+){
+    guint missing = 0;
+    guint i;
+
+    self->fed_old_keys = g_ptr_array_new_with_free_func((GDestroyNotify)clawt_fleet_key_unref);
+    for (i = 0; i < self->fed_key_index && i < OLD_KEYS_MAX; i++) {
+        g_autofree gchar *archived = g_strdup_printf("%s.%u", key_path, i);
+        ClawtFleetKey *key = NULL;
+
+        /* Asked for first: loading one that is not there would make it. */
+        if (g_file_test(archived, G_FILE_TEST_IS_REGULAR))
+            key = clawt_fleet_key_load_or_create(archived, NULL);
+        if (key == NULL)
+            missing++;
+        g_ptr_array_add(self->fed_old_keys, key);
+    }
+    if (missing > 0)
+        g_message("federation: %u of this fleet's old keys (%s.N) cannot be read; without "
+                  "every key since the first, no fleet can be newly linked", missing, key_path);
+}
+
+/* This fleet's key @index, the current one included; NULL when it is lost. */
+static ClawtFleetKey *
+own_key(
+    ClawtDaemon *self,
+    guint        index
+){
+    if (index == self->fed_key_index)
+        return self->fed_key;
+    return self->fed_old_keys != NULL && index < self->fed_old_keys->len
+        ? g_ptr_array_index(self->fed_old_keys, index) : NULL;
+}
+
+/*
+ * The key to speak to @peer with: ours, or -- while a rotation has not
+ * reached it -- the newest one it knows.  Signed with the new key, all we
+ * said to a fleet that had been away was refused, the news of the new key
+ * with it (VENTURE #1001).
+ */
+static ClawtFleetKey *
+key_for(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    guint        *out_index
+){
+    guint index = self->fed_key_index;
+    gpointer known = peer != NULL && self->fed_untold != NULL
+        ? g_hash_table_lookup(self->fed_untold, peer->alias) : NULL;
+
+    if (known != NULL && own_key(self, GPOINTER_TO_UINT(known) - 1) != NULL)
+        index = GPOINTER_TO_UINT(known) - 1;
+    if (out_index != NULL)
+        *out_index = index;
+    return own_key(self, index);
+}
+
+/* On disk, that @alias knows our key @index and none after it. */
+static void
+store_untold(
+    ClawtDaemon *self,
+    const gchar *alias,
+    guint        index
+){
+    g_autoptr(JsonObject) row = json_object_new();
+
+    if (self->fed_store == NULL)
+        return;
+    json_object_set_int_member(row, "index", index);
+    clawt_fed_store_kv_set(self->fed_store, "rotations", alias, row);
+}
+
+/* @alias knows our keys up to @index: all of them, or it is still to be told. */
+static void
+knows_our_key(
+    ClawtDaemon *self,
+    const gchar *alias,
+    guint        index
+){
+    if (index < self->fed_key_index && own_key(self, index) != NULL) {
+        if (GPOINTER_TO_UINT(g_hash_table_lookup(self->fed_untold, alias)) == index + 1)
+            return;
+        g_hash_table_replace(self->fed_untold, g_strdup(alias), GUINT_TO_POINTER(index + 1));
+        store_untold(self, alias, index);
+        return;
+    }
+    if (g_hash_table_remove(self->fed_untold, alias) && self->fed_store != NULL)
+        clawt_fed_store_kv_set(self->fed_store, "rotations", alias, NULL);
+}
+
+static void
+load_untold(
+    ClawtDaemon *self
+){
+    g_autoptr(JsonObject) all = NULL;
+    GList *members;
+    GList *l;
+
+    if (self->fed_store == NULL)
+        return;
+    all = clawt_fed_store_kv_all(self->fed_store, "rotations");
+    members = json_object_get_members(all);
+    for (l = members; l != NULL; l = l->next) {
+        gint64 index = json_object_get_int_member_with_default(
+            json_object_get_object_member(all, l->data), "index", 0);
+
+        /* A rotation that was never finished left rows that say nothing. */
+        if (index >= 0 && index < (gint64)self->fed_key_index
+            && clawt_fed_registry_get(self->fed_registry, l->data) != NULL)
+            g_hash_table_replace(self->fed_untold, g_strdup(l->data),
+                                 GUINT_TO_POINTER((guint)index + 1));
+        else
+            clawt_fed_store_kv_set(self->fed_store, "rotations", l->data, NULL);
+    }
+    g_list_free(members);
+}
+
+/*
+ * @body from @peer, opened: with our key, or -- it may have been sealed
+ * before a rotation reached the fleet that sealed it -- with the one that
+ * fleet knows, or the last one.  NULL when none opens it.
+ */
+static gchar *
+open_sealed(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *body
+){
+    ClawtFleetKey *known = key_for(self, peer, NULL);
+    ClawtFleetKey *last = self->fed_key_index > 0 ? own_key(self, self->fed_key_index - 1) : NULL;
+    guint8 seal[CLAWT_FLEET_KEY_SIZE];
+    gchar *opened;
+
+    if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal))
+        return NULL;
+    opened = clawt_fed_unseal(self->fed_key, seal, body, NULL);
+    if (opened == NULL && known != self->fed_key)
+        opened = clawt_fed_unseal(known, seal, body, NULL);
+    if (opened == NULL && last != NULL && last != known)
+        opened = clawt_fed_unseal(last, seal, body, NULL);
+    return opened;
+}
+
+/* What the key before a new one signs, to say the new one follows it. */
+static gchar *
+succession_text(
+    const gchar *fleet_id,
+    const gchar *key
+){
+    return g_strdup_printf("succeeds|%s|%s", fleet_id, key);
+}
+
+/*
+ * Our keys, first to current, each signed by the one before: how a fleet
+ * that never knew the first one can tell that the key we use now belongs
+ * to the fleet id an invite names, which is the *first* key's fingerprint
+ * (VENTURE #1000).  Left out by a fleet that never rotated, whose key
+ * says it by itself, and by one that has lost an archive, which cannot.
+ */
+static void
+add_lineage(
+    ClawtDaemon *self,
+    JsonObject  *o
+){
+    g_autoptr(JsonArray) lineage = json_array_new();
+    guint i;
+
+    if (self->fed_key_index == 0)
+        return;
+    for (i = 0; i <= self->fed_key_index; i++) {
+        ClawtFleetKey *key = own_key(self, i);
+        g_autofree gchar *pub = NULL;
+        JsonObject *step;
+
+        if (key == NULL)
+            return;
+        pub = clawt_fleet_key_public_text(key);
+        step = json_object_new();
+        json_object_set_string_member(step, "key", pub);
+        if (i > 0) {
+            g_autofree gchar *text = succession_text(self->fed_fleet_id, pub);
+            g_autofree gchar *sig = clawt_fleet_key_sign_text(own_key(self, i - 1), text);
+
+            json_object_set_string_member(step, "sig", sig);
+        }
+        json_array_add_object_element(lineage, step);
+    }
+    json_object_set_array_member(o, "lineage", g_steal_pointer(&lineage));
+}
+
+/*
+ * Whether @o -- an accept, or the answer to one -- comes from the fleet
+ * @fleet_id: its `key` is the one the id is the fingerprint of, or the
+ * end of a `lineage` that starts there, no step of which is unsigned.
+ * @key_index is the index the key signed with: the lineage's length says
+ * what it must be, and a peer is recorded with every key, so that the
+ * index means the same on both sides.
+ *
+ * Returns: (transfer full) (nullable): the keys, first to current
+ */
+static GPtrArray *
+keys_of_fleet(
+    JsonObject  *o,
+    const gchar *fleet_id,
+    guint        key_index
+){
+    const gchar *key = obj_str(o, "key");
+    JsonNode *node = o != NULL ? json_object_get_member(o, "lineage") : NULL;
+    g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *fingerprint = NULL;
+    guint8 raw[CLAWT_FLEET_KEY_SIZE];
+    JsonArray *steps;
+    guint i;
+
+    if (key == NULL || fleet_id == NULL || !clawt_fed_decode_key(key, raw))
+        return NULL;
+    fingerprint = clawt_fleet_key_fingerprint(raw);
+    if (g_strcmp0(fingerprint, fleet_id) == 0) {
+        g_ptr_array_add(keys, g_strdup(key));
+        return g_steal_pointer(&keys);
+    }
+    if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
+        return NULL;
+    steps = json_node_get_array(node);
+    if (json_array_get_length(steps) < 2 || json_array_get_length(steps) > LINEAGE_MAX + 1
+        || json_array_get_length(steps) - 1 != key_index)
+        return NULL;
+    for (i = 0; i < json_array_get_length(steps); i++) {
+        JsonNode *entry = json_array_get_element(steps, i);
+        JsonObject *step = JSON_NODE_HOLDS_OBJECT(entry) ? json_node_get_object(entry) : NULL;
+        const gchar *next = obj_str(step, "key");
+        guint8 before[CLAWT_FLEET_KEY_SIZE];
+
+        memcpy(before, raw, sizeof(before));
+        if (next == NULL || !clawt_fed_decode_key(next, raw))
+            return NULL;
+        if (i == 0) {
+            g_autofree gchar *first = clawt_fleet_key_fingerprint(raw);
+
+            if (g_strcmp0(first, fleet_id) != 0)
+                return NULL;
+        } else {
+            g_autofree gchar *text = succession_text(fleet_id, next);
+
+            if (obj_str(step, "sig") == NULL
+                || !clawt_fleet_key_verify_text(before, text, obj_str(step, "sig")))
+                return NULL;
+        }
+        g_ptr_array_add(keys, g_strdup(next));
+    }
+    if (g_strcmp0(g_ptr_array_index(keys, keys->len - 1), key) != 0)
+        return NULL;
+    return g_steal_pointer(&keys);
+}
+
+/* A peer holding @keys: only the last is accepted, the others keep the count. */
+static ClawtFedPeer *
+peer_with_keys(
+    const gchar *alias,
+    const gchar *fleet_id,
+    GPtrArray   *keys
+){
+    ClawtFedPeer *peer = clawt_fed_peer_new(alias, fleet_id, g_ptr_array_index(keys, 0));
+    guint i;
+
+    for (i = 1; i < keys->len; i++)
+        clawt_fed_peer_rotate(peer, g_ptr_array_index(keys, i), 0);
+    return peer;
 }
 
 static gboolean
@@ -635,9 +964,34 @@ rotate_roll_back(
 }
 
 /*
+ * The old seed, copied to where it is kept.  A copy, never a rename: a
+ * daemon killed between a rename and the new key's write left no key at
+ * all, and the next start made one up -- another fleet, as far as every
+ * peer could tell (VENTURE #1002).
+ */
+static gboolean
+archive_key(
+    const gchar  *path,
+    const gchar  *archived,
+    GError      **error
+){
+    gchar *seed = NULL;
+    gsize length = 0;
+    gboolean ok;
+
+    if (!g_file_get_contents(path, &seed, &length, error))
+        return FALSE;
+    ok = clawt_write_file_atomic(archived, seed, (gssize)length, 0600, FALSE, error);
+    explicit_bzero(seed, length);
+    g_free(seed);
+    return ok;
+}
+
+/*
  * On the worker: a new key, the old seed archived beside it, the new one
  * written, and fleet.meta recording the new index -- or, at the first
- * step that fails, everything before it undone.
+ * step that fails, everything before it undone.  Killed between any two
+ * of them, the next start undoes it: finish_rotation().
  */
 static void
 rotate_files(
@@ -650,13 +1004,14 @@ rotate_files(
         job->error = error;
         return;
     }
-    if (g_rename(job->path, job->archived) != 0) {
+    if (!archive_key(job->path, job->archived, &error)) {
         g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "cannot archive the old key: %s", g_strerror(errno));
+                    "cannot archive the old key: %s", error->message);
+        g_clear_error(&error);
         return;
     }
     if (!clawt_fleet_key_save(job->fresh, job->path, &error)) {
-        g_rename(job->archived, job->path);
+        g_unlink(job->archived);
         job->error = error;
         return;
     }
@@ -1963,7 +2318,8 @@ push_envelope_as(
     guint c;
 
     if (peer->seal_key != NULL && clawt_fed_decode_key(peer->seal_key, seal)) {
-        gchar *sealed = clawt_fed_seal(self->fed_key, seal, body, NULL);
+        /* Its link opens this with the key of ours it knows. */
+        gchar *sealed = clawt_fed_seal(key_for(self, peer, NULL), seal, body, NULL);
         if (sealed != NULL) {
             g_free(body);
             body = sealed;
@@ -2013,7 +2369,10 @@ push_envelope(
     const gchar  *kind,
     const gchar  *text
 ){
-    return push_envelope_as(self, peer, ps, self->fed_key, self->fed_key_index, kind, text, 1);
+    guint index = 0;
+    ClawtFleetKey *key = key_for(self, peer, &index);
+
+    return push_envelope_as(self, peer, ps, key, index, kind, text, 1);
 }
 
 /* Test only.  See clawt-daemon-private.h. */
@@ -2444,6 +2803,7 @@ typedef struct {
     guint8                   key[CLAWT_FLEET_KEY_SIZE];  /* what signed it */
     guint8                   brings[CLAWT_FLEET_KEY_SIZE];
     gboolean                 has_brings; /* a rotation: the key it brings */
+    GPtrArray               *keys;     /* an accept: its fleet's keys, first to current */
     gint64                   arrived;  /* unix seconds */
 
     /* who is waiting to hear: one of these, or none for a push */
@@ -2472,6 +2832,7 @@ fed_arrival_free(
     clawt_fed_stamp_free(a->stamp);
     g_free(a->body);
     g_free(a->remote);
+    g_clear_pointer(&a->keys, g_ptr_array_unref);
     g_clear_object(&a->socket);
     g_free(a);
 }
@@ -2512,7 +2873,7 @@ fed_arrival_is_heard(
 /*
  * An accept's stamp, checked with the key it carries: nobody here knows
  * its fleet yet, and the key must be the one the sender's fleet id is the
- * fingerprint of.
+ * fingerprint of, or descend from it (keys_of_fleet()).
  */
 static gboolean
 check_invite(
@@ -2521,21 +2882,113 @@ check_invite(
     Answer      *answer
 ){
     g_autoptr(JsonObject) o = parse_object(a->body);
-    g_autofree gchar *fingerprint = NULL;
+    ClawtFedPendingInvite *invite;
     const gchar *key = obj_str(o, "key");
+    gboolean ours;
 
     if (o == NULL || key == NULL || obj_str(o, "invite_id") == NULL
         || !clawt_fed_decode_key(key, a->key)) {
         answer_error(answer, 400, "an accept carries invite_id and key");
         return FALSE;
     }
-    fingerprint = clawt_fleet_key_fingerprint(a->key);
-    if (g_strcmp0(fingerprint, a->stamp->from) != 0
-        || !clawt_fed_stamp_check(a->stamp, a->key, self->fed_fleet_id, a->body, a->binding,
-                                  a->arrived, fed_skew(self), NULL)) {
+    if (!clawt_fed_stamp_check(a->stamp, a->key, self->fed_fleet_id, a->body, a->binding,
+                               a->arrived, fed_skew(self), NULL)) {
         answer_error(answer, 401, "not signed by the fleet it claims to be");
         return FALSE;
     }
+    /*
+     * A lineage is a signature a step, and anybody can send one: only an
+     * accept of an invite we made is worth checking it for.
+     */
+    invite = clawt_fed_registry_find_invite(self->fed_registry, obj_str(o, "invite_id"));
+    ours = invite != NULL && invite->expires >= a->arrived;
+    if (!ours)
+        json_object_remove_member(o, "lineage");
+    a->keys = keys_of_fleet(o, a->stamp->from, a->stamp->key_index);
+    if (a->keys == NULL) {
+        if (ours)
+            answer_error(answer, 401, "not signed by the fleet it claims to be");
+        else
+            answer_error(answer, 403, "that invite was used, revoked or has expired");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Whose @alias is.  A conversation, a task and what they cost are all
+ * filed under the alias of the fleet they are with, and they stay when
+ * the fleet is forgotten.  So an alias belongs to the first fleet that
+ * had it, and never comes to mean another one (VENTURE #1001).
+ */
+static void
+note_alias(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *fleet_id
+){
+    g_autoptr(JsonObject) row = NULL;
+
+    if (g_strcmp0(g_hash_table_lookup(self->fed_aliases, alias), fleet_id) == 0)
+        return;
+    g_hash_table_replace(self->fed_aliases, g_strdup(alias), g_strdup(fleet_id));
+    if (self->fed_store == NULL)
+        return;
+    row = json_object_new();
+    json_object_set_string_member(row, "fleet", fleet_id);
+    clawt_fed_store_kv_set(self->fed_store, "aliases", alias, row);
+}
+
+static void
+load_aliases(
+    ClawtDaemon *self
+){
+    g_autoptr(GPtrArray) peers = clawt_fed_registry_list(self->fed_registry);
+    guint i;
+
+    if (self->fed_store != NULL) {
+        g_autoptr(JsonObject) all = clawt_fed_store_kv_all(self->fed_store, "aliases");
+        GList *members = json_object_get_members(all);
+        GList *l;
+
+        for (l = members; l != NULL; l = l->next) {
+            const gchar *fleet = obj_str(json_object_get_object_member(all, l->data), "fleet");
+
+            if (fleet != NULL)
+                g_hash_table_replace(self->fed_aliases, g_strdup(l->data), g_strdup(fleet));
+        }
+        g_list_free(members);
+    }
+    /* The fleets linked before aliases were recorded. */
+    for (i = 0; i < peers->len; i++) {
+        ClawtFedPeer *peer = g_ptr_array_index(peers, i);
+
+        note_alias(self, peer->alias, peer->fleet_id);
+    }
+}
+
+/* Whether @fleet_id may be called @alias here. */
+static gboolean
+alias_is_free_for(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *fleet_id
+){
+    ClawtFedPeer *holder = clawt_fed_registry_get(self->fed_registry, alias);
+    const gchar *owner = holder != NULL ? holder->fleet_id
+                                        : g_hash_table_lookup(self->fed_aliases, alias);
+    g_autoptr(GPtrArray) rooms = NULL;
+    g_autofree gchar *prefix = NULL;
+    guint i;
+
+    if (owner != NULL)
+        return g_strcmp0(owner, fleet_id) == 0;
+    /* Forgotten by an earlier release, which kept only what was said. */
+    rooms = clawt_room_manager_list(self->rooms);
+    prefix = g_strdup_printf("fed:%s:", alias);
+    for (i = 0; rooms != NULL && i < rooms->len; i++)
+        if (g_str_has_prefix(clawt_room_get_id(g_ptr_array_index(rooms, i)), prefix))
+            return FALSE;
     return TRUE;
 }
 
@@ -2545,6 +2998,7 @@ receive_invite(
     ClawtDaemon   *self,
     ClawtFedStamp *stamp,
     const gchar   *body,
+    GPtrArray     *keys,
     Answer        *answer
 ){
     g_autoptr(JsonObject) o = parse_object(body);
@@ -2604,13 +3058,13 @@ receive_invite(
     /* An alias from its name, made unique. */
     name = bounded(obj_str(o, "name"), 64);
     alias = clawt_fed_alias_suggest(name);
-    for (n = 2; clawt_fed_registry_get(self->fed_registry, alias) != NULL; n++) {
+    for (n = 2; !alias_is_free_for(self, alias, stamp->from); n++) {
         g_autofree gchar *base = clawt_fed_alias_suggest(name);
         g_free(alias);
         alias = g_strdup_printf("%.28s-%u", base, n);
     }
 
-    peer = clawt_fed_peer_new(alias, stamp->from, key);
+    peer = peer_with_keys(alias, stamp->from, keys);
     peer->label = g_strdup(name);
     peer->owner = bounded(obj_str(o, "owner"), 64);
     peer->version = bounded(obj_str(o, "version"), 32);
@@ -2631,10 +3085,13 @@ receive_invite(
         answer_error(answer, 409, error->message);
         return;
     }
+    note_alias(self, alias, stamp->from);
+    knows_our_key(self, alias, self->fed_key_index);
     save_registry(self);
     answer->peer_alias = g_strdup(alias);
 
     me = self_description(self);
+    add_lineage(self, me);
     json_object_set_string_member(me, "status", confirm ? "pending" : "active");
     answer_set(answer, 200, object_text(me));
     clawt_daemon_federation_refresh_links(self);
@@ -2766,6 +3223,43 @@ peer_work_stats(
         *out_spent = spent;
 }
 
+/*
+ * What a hello, or its answer, says of us: `your_key_index`, the newest
+ * of our keys the other fleet holds.  A rotation pushed to a fleet that
+ * dials us has no answer, so this is how we learn that it never arrived
+ * and tell it again.  A fleet older than this says nothing, and is taken
+ * at our own word.
+ */
+static void
+hears_our_key(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    JsonObject   *o
+){
+    JsonNode *node = o != NULL ? json_object_get_member(o, "your_key_index") : NULL;
+    PeerState *ps = state_of(self, peer->alias);
+    guint before = 0;
+    guint after = 0;
+    gint64 index;
+
+    if (node == NULL || !JSON_NODE_HOLDS_VALUE(node)
+        || json_node_get_value_type(node) != G_TYPE_INT64)
+        return;
+    index = json_node_get_int(node);
+    key_for(self, peer, &before);
+    if (ps == NULL || index < 0 || index == (gint64)before || index > (gint64)self->fed_key_index) {
+        /* Still the old one: not told after all, unless it is just being told. */
+        if (ps != NULL && ps->told_at != 0 && now_s() - ps->told_at >= ROTATION_SETTLES)
+            ps->told_at = 0;
+        return;
+    }
+    ps->told_at = 0;
+    knows_our_key(self, peer->alias, (guint)index);
+    key_for(self, peer, &after);
+    if (after != before)
+        relink_peer(self, peer);
+}
+
 static void
 receive_hello(
     ClawtDaemon  *self,
@@ -2812,6 +3306,8 @@ receive_hello(
         publish_peer(self, peer->alias, "changed");
     }
 
+    hears_our_key(self, peer, o);
+
     /* Rosters cross in both directions on every hello. */
     if (o != NULL && json_object_has_member(o, "roster")
         && JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "roster")))
@@ -2822,6 +3318,7 @@ receive_hello(
     json_object_set_object_member(me, "grant", clawt_fed_grant_to_json(grant));
     json_object_set_string_member(me, "tier", clawt_fed_tier_nick(peer->tier));
     json_object_set_string_member(me, "status", peer->status);
+    json_object_set_int_member(me, "your_key_index", peer->keys->len - 1);
     if (g_strcmp0(peer->status, "active") == 0) {
         guint running = 0;
         gdouble spent = 0.0;
@@ -2847,6 +3344,121 @@ receive_hello(
 }
 
 /*
+ * A request of @decision_id's that nobody can say yes to any more: taken
+ * out of the holds first, so settling it answers nobody, then closed in
+ * every inbox that shows it.
+ */
+static void
+withdraw_hold(
+    ClawtDaemon *self,
+    const gchar *decision_id
+){
+    g_autofree gchar *id = g_strdup(decision_id);
+    g_autoptr(ClawtDecision) decision = NULL;
+
+    g_hash_table_remove(self->fed_holds, id);
+    if (self->decisions == NULL)
+        return;
+    decision = clawt_decision_store_get(self->decisions, id);
+    if (decision == NULL || clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN)
+        return;
+    if (clawt_decision_store_dismiss(self->decisions, id, NULL))
+        clawt_daemon_publish_decision_settled(self, decision, "dismissed");
+}
+
+/*
+ * What is still open between us and @peer when its link has ended.
+ *
+ * The work it gave us is called off, or -- `on_revoke: finish` -- left to
+ * end by itself, its result going nowhere.  The work we gave it can never
+ * report again, so our side of it fails now and tells whoever is waiting.
+ * What it asked our operator, and what we had still to send it, is
+ * dropped.  None of this was done: `on_revoke` was stored and shown, a
+ * revoked fleet's work went on spending here, and a delegator waited for
+ * ever for an answer that could not come (VENTURE #1001).
+ */
+static void
+settle_open_work(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *who
+){
+    static const gchar *const why = "the link between the fleets was revoked";
+    g_autoptr(GPtrArray) all = self->tasks != NULL
+        ? clawt_task_manager_list(self->tasks, NULL, FALSE) : NULL;
+    g_autoptr(GPtrArray) theirs = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) ours = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) held = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    gboolean changed = FALSE;
+    guint i;
+
+    /* Listed before any is ended: ending one can end others. */
+    for (i = 0; all != NULL && i < all->len; i++) {
+        ClawtTask *task = g_ptr_array_index(all, i);
+
+        if (g_strcmp0(clawt_task_get_remote_peer(task), peer->alias) != 0)
+            continue;
+        g_ptr_array_add(clawt_sender_kind_of(clawt_task_get_origin(task)) == CLAWT_SENDER_REMOTE
+                        ? theirs : ours, g_strdup(clawt_task_get_id(task)));
+    }
+    for (i = 0; peer->on_revoke == CLAWT_FED_ON_REVOKE_CANCEL && i < theirs->len; i++)
+        clawt_task_manager_cancel(self->tasks, g_ptr_array_index(theirs, i), why, who);
+    for (i = 0; i < ours->len; i++)
+        clawt_task_manager_fail(self->tasks, g_ptr_array_index(ours, i), why);
+
+    g_hash_table_iter_init(&iter, self->fed_holds);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        if (g_strcmp0(obj_str(value, "alias"), peer->alias) == 0)
+            g_ptr_array_add(held, g_strdup(key));
+    for (i = 0; i < held->len; i++)
+        withdraw_hold(self, g_ptr_array_index(held, i));
+    if (held->len > 0)
+        save_holds(self);
+
+    i = 0;
+    while (i < self->fed_outbox->len) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, peer->alias) != 0) {
+            i++;
+            continue;
+        }
+        g_ptr_array_steal_index(self->fed_outbox, i);
+        if (g_strcmp0(out->kind, "message") == 0)
+            apply_delivery(self, out->alias, out->id, "refused", why);
+        else if (g_strcmp0(out->kind, "room.post") == 0)
+            room_refused(self, out, "refused", why);
+        fed_out_free(out);
+        changed = TRUE;
+    }
+    if (changed)
+        save_outbox(self);
+}
+
+/*
+ * A link's end, whichever side ended it: @who is `user` for our operator,
+ * `fleet:ALIAS` for the other fleet.  The peer stays listed, revoked.
+ */
+static void
+end_link(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *who
+){
+    g_free(peer->status);
+    peer->status = g_strdup("revoked");
+    save_registry(self);
+    /* Revoked first, so that nothing settled below is sent to it. */
+    settle_open_work(self, peer, who);
+    forget_rooms(self, peer->alias);
+    clawt_daemon_federation_refresh_links(self);
+    publish_peer(self, peer->alias, "revoked");
+}
+
+/*
  * The other fleet revoked its link to us: one place for both doors.  A
  * revoke pushed down the link we dial was audited and dropped until
  * 0.73.2, so a fleet without an endpoint never learned it was revoked and
@@ -2857,12 +3469,9 @@ apply_revoke(
     ClawtDaemon  *self,
     ClawtFedPeer *peer
 ){
-    g_free(peer->status);
-    peer->status = g_strdup("revoked");
-    save_registry(self);
-    forget_rooms(self, peer->alias);
-    clawt_daemon_federation_refresh_links(self);
-    publish_peer(self, peer->alias, "revoked");
+    g_autofree gchar *who = g_strdup_printf("fleet:%s", peer->alias);
+
+    end_link(self, peer, who);
 }
 
 /*
@@ -2910,11 +3519,7 @@ hello_hears_revoked(
     JsonNode *member;
 
     if (clawt_fed_body_is_sealed(body)) {
-        guint8 seal[CLAWT_FLEET_KEY_SIZE];
-
-        if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal))
-            return FALSE;
-        opened = clawt_fed_unseal(self->fed_key, seal, body, NULL);
+        opened = open_sealed(self, peer, body);
         if (opened == NULL)
             return FALSE;
     } else {
@@ -3131,9 +3736,8 @@ act_on_envelope(
     }
 
     if (clawt_fed_body_is_sealed(a->body)) {
-        guint8 seal[CLAWT_FLEET_KEY_SIZE];
-        if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal)
-            || (opened = clawt_fed_unseal(self->fed_key, seal, a->body, NULL)) == NULL) {
+        opened = open_sealed(self, peer, a->body);
+        if (opened == NULL) {
             answer_error(answer, 400, "the sealed body did not open");
             return;
         }
@@ -3237,7 +3841,7 @@ act_on_arrival(
     ClawtFedPeer *peer = NULL;
 
     if (a->invite) {
-        receive_invite(self, a->stamp, a->body, &answer);
+        receive_invite(self, a->stamp, a->body, a->keys, &answer);
     } else if ((peer = still_holds_key(self, a, &answer)) != NULL) {
         switch (a->door) {
         case FED_DOOR_HTTP:
@@ -3332,15 +3936,11 @@ note_rotation(
     ClawtFedPeer *peer = clawt_fed_registry_by_fleet(self->fed_registry, a->stamp->from);
     g_autofree gchar *opened = NULL;
     g_autoptr(JsonObject) o = NULL;
-    guint8 seal[CLAWT_FLEET_KEY_SIZE];
 
     if (peer == NULL || !key_may_rotate(peer, a->stamp->key_index))
         return;
-    if (clawt_fed_body_is_sealed(a->body)) {
-        if (peer->seal_key == NULL || !clawt_fed_decode_key(peer->seal_key, seal))
-            return;
-        opened = clawt_fed_unseal(self->fed_key, seal, a->body, NULL);
-    }
+    if (clawt_fed_body_is_sealed(a->body))
+        opened = open_sealed(self, peer, a->body);
     o = parse_object(opened != NULL ? opened : a->body);
     a->has_brings = o != NULL && obj_str(o, "key") != NULL
                     && clawt_fed_decode_key(obj_str(o, "key"), a->brings);
@@ -3411,15 +4011,18 @@ sign_answer(
 ){
     g_autofree gchar *binding = NULL;
     ClawtFedPeer *peer;
+    ClawtFleetKey *ours;
+    guint index = 0;
 
     if (request == NULL)
         return NULL;
     peer = clawt_fed_registry_by_fleet(self->fed_registry, request->from);
+    ours = key_for(self, peer, &index);
     if (answer->status == 200 && peer != NULL && peer->seal_key != NULL
         && clawt_config_get_enum(self->config, "federation.seal") == CLAWT_FED_SEAL_ALWAYS) {
         guint8 seal[CLAWT_FLEET_KEY_SIZE];
         if (clawt_fed_decode_key(peer->seal_key, seal)) {
-            gchar *sealed = clawt_fed_seal(self->fed_key, seal, answer->body, NULL);
+            gchar *sealed = clawt_fed_seal(ours, seal, answer->body, NULL);
             if (sealed != NULL) {
                 g_free(answer->body);
                 answer->body = sealed;
@@ -3427,8 +4030,8 @@ sign_answer(
         }
     }
     binding = g_strdup_printf("re:%s", request->nonce);
-    return clawt_fed_stamp_sign(self->fed_key, self->fed_key_index, "reply", self->fed_fleet_id,
-                                request->from, answer->body, binding, NULL);
+    return clawt_fed_stamp_sign(ours, index, "reply", self->fed_fleet_id, request->from,
+                                answer->body, binding, NULL);
 }
 
 static gint
@@ -3771,6 +4374,8 @@ make_link(
     GError       **error
 ){
     ClawtFedLink *link;
+    ClawtFleetKey *ours;
+    guint index = 0;
     ClawtFedPath path;
     /* A pinned certificate means the peer's IPC port speaks TLS. */
     gboolean tls_ipc = peer->cert_pin != NULL;
@@ -3781,8 +4386,9 @@ make_link(
                                                             "federation.allow_lan_plaintext"),
                                    tls_ipc, &path, error))
         return NULL;
-    link = clawt_fed_link_new(self->fed_key, self->fed_key_index, self->fed_fleet_id,
-                              peer->endpoint, self->main_context, error);
+    ours = key_for(self, peer, &index);
+    link = clawt_fed_link_new(ours, index, self->fed_fleet_id, peer->endpoint,
+                              self->main_context, error);
     if (link == NULL)
         return NULL;
     clawt_fed_link_set_peer(link, peer);
@@ -3804,6 +4410,158 @@ make_link(
             clawt_fed_link_set_access(link, peer->access_id, access_secret);
     }
     return link;
+}
+
+/* @peer's link as its record and our key now say it should be. */
+static void
+relink_peer(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    PeerState *ps = state_of(self, peer->alias);
+    gboolean wants_link = peer->endpoint != NULL && g_strcmp0(peer->status, "revoked") != 0;
+    g_autoptr(GError) error = NULL;
+
+    if (ps == NULL) {
+        ps = g_new0(PeerState, 1);
+        ps->daemon = self;
+        ps->alias = g_strdup(peer->alias);
+        ps->health = CLAWT_FED_HEALTH_PENDING;
+        g_hash_table_insert(self->fed_links, g_strdup(peer->alias), ps);
+    }
+    if (g_strcmp0(peer->status, "revoked") == 0 && self->ipc_server != NULL)
+        clawt_ipc_server_close_fleet(self->ipc_server, peer->fleet_id);
+
+    /* Rebuilt when the endpoint or keys changed: simplest to always. */
+    if (ps->link != NULL) {
+        g_signal_handlers_disconnect_by_data(ps->link, ps);
+        clawt_fed_link_set_push_admit(ps->link, NULL, NULL);
+        clawt_fed_link_close(ps->link);
+        g_clear_object(&ps->link);
+    }
+    if (!wants_link)
+        return;
+    ps->link = make_link(self, peer, &error);
+    if (ps->link == NULL) {
+        set_health(ps, CLAWT_FED_HEALTH_OFFLINE, error->message);
+        return;
+    }
+    g_signal_connect(ps->link, "push", G_CALLBACK(on_link_push), ps);
+    clawt_fed_link_set_push_admit(ps->link, admit_push, ps);
+    ps->next_try = 0;
+    ps->backoff = 0;
+}
+
+typedef struct {
+    ClawtDaemon *daemon;
+    gchar       *alias;
+    guint        index;      /* the key it is being told of */
+} Telling;
+
+/* The next key told down our link: it has it now, or is asked again later. */
+static void
+on_rotation_told(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    Telling *t = user_data;
+    ClawtDaemon *self = t->daemon;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *body = clawt_fed_link_request_finish(CLAWT_FED_LINK(source), result, &error);
+    PeerState *ps = fed_on(self) ? state_of(self, t->alias) : NULL;
+    ClawtFedPeer *peer = fed_on(self) ? clawt_fed_registry_get(self->fed_registry, t->alias) : NULL;
+
+    if (ps != NULL)
+        ps->telling = FALSE;
+    if (peer != NULL && ps != NULL) {
+        audit(self, "out", t->alias, "rotate", body != NULL ? "ok" : "failed",
+              error != NULL ? error->message : NULL);
+        if (body != NULL && g_strcmp0(peer->status, "revoked") != 0) {
+            knows_our_key(self, t->alias, t->index);
+            /* Closes the link this answer came on; @ps stays. */
+            relink_peer(self, peer);
+            /* The key after it, if there is one; then what waited meanwhile. */
+            flush_outbox(self, t->alias);
+        }
+    }
+    g_object_unref(self);
+    g_free(t->alias);
+    g_free(t);
+}
+
+/*
+ * Tells @peer our next key after the newest it knows, if there is one:
+ * signed by the key it knows, with the new key's own proof.  Down our
+ * link when that answers, else down the connection it keeps to us, else
+ * on the link all the same.  Until it has been told it is spoken to with
+ * the key it has, so a fleet that was away when we rotated is told when
+ * it is back, however long that takes; it used to be told once (VENTURE
+ * #1001).
+ *
+ * Returns: whether word of a new key is on its way to it
+ */
+static gboolean
+tell_rotation(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    PeerState *ps = state_of(self, peer->alias);
+    g_autoptr(JsonObject) o = NULL;
+    g_autofree gchar *pub = NULL;
+    g_autofree gchar *seal = NULL;
+    g_autofree gchar *proof_text = NULL;
+    g_autofree gchar *proof = NULL;
+    g_autofree gchar *body = NULL;
+    ClawtFleetKey *next;
+    Telling *t;
+    guint known = 0;
+
+    if (ps == NULL)
+        return FALSE;
+    if (ps->telling)
+        return TRUE;
+    key_for(self, peer, &known);
+    if (ps->told_at != 0 && known < self->fed_key_index) {
+        if (now_s() - ps->told_at < ROTATION_SETTLES)
+            return TRUE;
+        known++;
+        knows_our_key(self, peer->alias, known);
+        relink_peer(self, peer);
+    }
+    ps->told_at = 0;
+    if (known >= self->fed_key_index)
+        return FALSE;
+    next = own_key(self, known + 1);
+    /* An archive lost since: nothing left can vouch for what follows. */
+    if (next == NULL)
+        return FALSE;
+
+    pub = clawt_fleet_key_public_text(next);
+    seal = clawt_fleet_key_seal_public_text(next);
+    /* The new key signs that it belongs to this fleet; the envelope is the old one's. */
+    proof_text = g_strdup_printf("rotate|%s|%s", self->fed_fleet_id, pub);
+    proof = clawt_fleet_key_sign_text(next, proof_text);
+    o = json_object_new();
+    json_object_set_string_member(o, "key", pub);
+    json_object_set_string_member(o, "seal_key", seal);
+    json_object_set_string_member(o, "proof", proof);
+    body = object_text(o);
+
+    if (!link_usable(ps) && push_envelope(self, peer, ps, "rotate", body) > 0) {
+        audit(self, "out", peer->alias, "rotate", "ok", "pushed");
+        ps->told_at = now_s();
+        return TRUE;
+    }
+    if (ps->link == NULL)
+        return FALSE;
+    t = g_new0(Telling, 1);
+    t->daemon = g_object_ref(self);
+    t->alias = g_strdup(peer->alias);
+    t->index = known + 1;
+    ps->telling = TRUE;
+    clawt_fed_link_request_async(ps->link, "rotate", body, NULL, on_rotation_told, t);
+    return link_usable(ps);
 }
 
 void
@@ -3828,38 +4586,8 @@ clawt_daemon_federation_refresh_links(
 
     for (i = 0; i < peers->len; i++) {
         ClawtFedPeer *peer = g_ptr_array_index(peers, i);
-        PeerState *ps = state_of(self, peer->alias);
-        gboolean wants_link = peer->endpoint != NULL && g_strcmp0(peer->status, "revoked") != 0;
-        g_autoptr(GError) error = NULL;
 
-        if (ps == NULL) {
-            ps = g_new0(PeerState, 1);
-            ps->daemon = self;
-            ps->alias = g_strdup(peer->alias);
-            ps->health = CLAWT_FED_HEALTH_PENDING;
-            g_hash_table_insert(self->fed_links, g_strdup(peer->alias), ps);
-        }
-        if (g_strcmp0(peer->status, "revoked") == 0 && self->ipc_server != NULL)
-            clawt_ipc_server_close_fleet(self->ipc_server, peer->fleet_id);
-
-        /* Rebuilt when the endpoint or keys changed: simplest to always. */
-        if (ps->link != NULL) {
-            g_signal_handlers_disconnect_by_data(ps->link, ps);
-            clawt_fed_link_set_push_admit(ps->link, NULL, NULL);
-            clawt_fed_link_close(ps->link);
-            g_clear_object(&ps->link);
-        }
-        if (!wants_link)
-            continue;
-        ps->link = make_link(self, peer, &error);
-        if (ps->link == NULL) {
-            set_health(ps, CLAWT_FED_HEALTH_OFFLINE, error->message);
-            continue;
-        }
-        g_signal_connect(ps->link, "push", G_CALLBACK(on_link_push), ps);
-        clawt_fed_link_set_push_admit(ps->link, admit_push, ps);
-        ps->next_try = 0;
-        ps->backoff = 0;
+        relink_peer(self, peer);
     }
 }
 
@@ -3921,6 +4649,8 @@ on_ping(
             ps->backoff = 0;
             ps->latency_ms = (g_get_monotonic_time() - call->started) / 1000;
             weather_latency(ps, ps->latency_ms);
+            if (peer != NULL)
+                hears_our_key(self, peer, o);
             /* What it says of our work there: its allowance, what is used. */
             if (o != NULL && json_object_has_member(o, "budget")
                 && JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "budget"))) {
@@ -4033,6 +4763,8 @@ ping_peer(
 
         if (roster != NULL)
             json_object_set_object_member(me, "roster", roster);
+        if (peer != NULL)
+            json_object_set_int_member(me, "your_key_index", peer->keys->len - 1);
     }
     /* If it has revoked us, it may say so in its answer (VENTURE #363). */
     json_object_set_boolean_member(me, "hears_revoked", TRUE);
@@ -4058,6 +4790,8 @@ on_tick(
         PeerState *ps = value;
         ClawtFedPeer *peer = clawt_fed_registry_get(self->fed_registry, ps->alias);
 
+        if (peer != NULL && ps->told_at != 0)
+            tell_rotation(self, peer);
         if (peer == NULL || ps->link == NULL || ps->in_flight || now < ps->next_try)
             continue;
         if (g_strcmp0(peer->status, "revoked") == 0)
@@ -4229,12 +4963,14 @@ clawt_daemon_federation_setup(
         g_warning("federation: secrets.dir is not set; federation is off");
         return;
     }
+    finish_rotation(self, key_path);
     self->fed_key = clawt_fleet_key_load_or_create(key_path, &error);
     if (self->fed_key == NULL) {
         g_warning("federation: no fleet key: %s; federation is off", error->message);
         return;
     }
     load_identity(self);
+    load_old_keys(self, key_path);
     if (!save_identity(self, &error)) {
         g_warning("federation: the fleet identity was not saved: %s", error->message);
         g_clear_error(&error);
@@ -4250,6 +4986,7 @@ clawt_daemon_federation_setup(
                   error->message);
         g_clear_object(&self->fed_registry);
         g_clear_pointer(&self->fed_key, clawt_fleet_key_unref);
+        g_clear_pointer(&self->fed_old_keys, g_ptr_array_unref);
         return;
     }
     self->fed_files = fed_files_new(self);
@@ -4316,6 +5053,10 @@ clawt_daemon_federation_setup(
     self->fed_room_depth = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     load_outbox(self);
     load_holds(self);
+    self->fed_aliases = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    load_aliases(self);
+    self->fed_untold = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    load_untold(self);
     self->fed_room_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     self->fed_task_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     self->fed_wire_of = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -4451,6 +5192,8 @@ clawt_daemon_federation_teardown(
     g_clear_pointer(&self->fed_invites, g_hash_table_unref);
     g_clear_pointer(&self->fed_sent, g_hash_table_unref);
     g_clear_pointer(&self->fed_heard, g_hash_table_unref);
+    g_clear_pointer(&self->fed_aliases, g_hash_table_unref);
+    g_clear_pointer(&self->fed_untold, g_hash_table_unref);
     g_clear_pointer(&self->fed_room_depth, g_hash_table_unref);
     g_clear_pointer(&self->fed_room_seen, g_hash_table_unref);
     g_clear_pointer(&self->fed_task_seen, g_hash_table_unref);
@@ -4468,6 +5211,7 @@ clawt_daemon_federation_teardown(
     g_clear_pointer(&self->fed_access, g_hash_table_unref);
     g_clear_object(&self->fed_registry);
     g_clear_pointer(&self->fed_key, clawt_fleet_key_unref);
+    g_clear_pointer(&self->fed_old_keys, g_ptr_array_unref);
     g_clear_pointer(&self->fed_fleet_id, g_free);
     if (self->fed_audit != NULL)
         g_queue_free_full(g_steal_pointer(&self->fed_audit), (GDestroyNotify)json_object_unref);
@@ -4897,7 +5641,11 @@ flush_outbox(
     gboolean changed = FALSE;
     guint i = 0;
 
-    if (peer == NULL || g_strcmp0(peer->status, "active") != 0)
+    /* Before anything else, and also to a link still waiting for approval. */
+    if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0)
+        tell_rotation(self, peer);
+    /* The link is made again when that is answered, and sends this then. */
+    if (peer == NULL || g_strcmp0(peer->status, "active") != 0 || (ps != NULL && ps->telling))
         return;
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
@@ -6411,9 +7159,35 @@ receive_task_cancel(
     ClawtFedPeer *peer,
     JsonObject   *o
 ){
-    ClawtTask *task = doer_task(self, peer->alias, o != NULL ? obj_str(o, "task") : NULL);
+    const gchar *wanted = o != NULL ? obj_str(o, "task") : NULL;
+    ClawtTask *task = doer_task(self, peer->alias, wanted);
     g_autofree gchar *who = g_strdup_printf("fleet:%s", peer->alias);
 
+    /*
+     * Not started: it is still a question for our operator, who could go
+     * on to approve work nobody wants any more (VENTURE #1001).
+     */
+    if (task == NULL && wanted != NULL) {
+        g_autofree gchar *decision_id = NULL;
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, self->fed_holds);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            if (g_strcmp0(obj_str(value, "kind"), "task") == 0
+                && g_strcmp0(obj_str(value, "alias"), peer->alias) == 0
+                && g_strcmp0(obj_str(value, "id"), wanted) == 0) {
+                decision_id = g_strdup(key);
+                break;
+            }
+        if (decision_id != NULL) {
+            audit(self, "in", peer->alias, "task.cancel", "ok", "it was waiting for approval");
+            withdraw_hold(self, decision_id);
+            save_holds(self);
+            return;
+        }
+    }
     if (task == NULL || !clawt_task_state_is_cancellable(clawt_task_get_state(task)))
         return;
     audit(self, "in", peer->alias, "task.cancel", "ok", NULL);
@@ -6481,7 +7255,15 @@ on_fed_task_changed(
         g_autoptr(JsonObject) o = json_object_new();
         g_autofree gchar *body = NULL;
         g_autofree gchar *out_id = g_strdup_printf("cancel-%s", task_id);
+        guint index = 0;
+        FedOut *unsent = outbox_find(self, task_id, &index);
 
+        /* It never left: taken back, rather than sent with its cancel behind it. */
+        if (unsent != NULL && !unsent->in_flight && g_strcmp0(unsent->alias, alias) == 0) {
+            fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
+            save_outbox(self);
+            return;
+        }
         json_object_set_string_member(o, "task", task_id);
         if (clawt_task_get_reason(task) != NULL)
             json_object_set_string_member(o, "reason", clawt_task_get_reason(task));
@@ -6651,6 +7433,33 @@ clawt_daemon_federation_delegate(
 }
 
 /*
+ * The task another fleet gave us that @agent_id's turn in @room_id is
+ * on, itself or through the tasks between; NULL when it is on none.
+ */
+static ClawtTask *
+work_from_afar(
+    ClawtDaemon *self,
+    const gchar *agent_id,
+    const gchar *room_id
+){
+    ClawtAgent *agent = agent_id != NULL ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    const gchar *task_id = agent != NULL ? clawt_agent_get_turn_task_id_in(agent, room_id) : NULL;
+    guint hops = 0;
+
+    while (task_id != NULL && hops++ < 64) {
+        ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
+
+        if (task == NULL)
+            break;
+        if (clawt_task_get_remote_peer(task) != NULL
+            && clawt_sender_kind_of(clawt_task_get_origin(task)) == CLAWT_SENDER_REMOTE)
+            return task;
+        task_id = clawt_task_get_parent_id(task);
+    }
+    return NULL;
+}
+
+/*
  * The cap a linked fleet's grant puts on what an agent does for it
  * (0.69.0).  Work is for a fleet when the turn is in a conversation with
  * it, or the task the turn carries -- or one above it -- came from it.
@@ -6668,31 +7477,28 @@ clawt_daemon_federation_cap(
     g_autoptr(ClawtFedGrant) grant = NULL;
     ClawtFedPeer *peer;
     ClawtPolicyMode mode;
+    ClawtTask *work;
 
     if (!fed_on(self) || (guint)action >= CLAWT_FED_ACTION_CLASSES)
         return CLAWT_POLICY_ALLOW;
-    if (!clawt_fed_room_parse(room_id, &alias, NULL, NULL)) {
-        ClawtAgent *agent = agent_id != NULL ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
-        const gchar *task_id = agent != NULL ? clawt_agent_get_turn_task_id_in(agent, room_id) : NULL;
-        guint hops = 0;
-
-        while (task_id != NULL && hops++ < 64) {
-            ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
-
-            if (task == NULL)
-                break;
-            if (clawt_task_get_remote_peer(task) != NULL
-                && clawt_sender_kind_of(clawt_task_get_origin(task)) == CLAWT_SENDER_REMOTE) {
-                alias = g_strdup(clawt_task_get_remote_peer(task));
-                break;
-            }
-            task_id = clawt_task_get_parent_id(task);
-        }
-    }
+    work = work_from_afar(self, agent_id, room_id);
+    if (!clawt_fed_room_parse(room_id, &alias, NULL, NULL) && work != NULL)
+        alias = g_strdup(clawt_task_get_remote_peer(work));
     if (alias == NULL)
         return CLAWT_POLICY_ALLOW;
     peer = clawt_fed_registry_get(self->fed_registry, alias);
-    if (peer == NULL || g_strcmp0(peer->status, "active") != 0)
+    if (peer == NULL)
+        return CLAWT_POLICY_DENY;
+    /*
+     * Nothing more is done for a fleet whose link has ended -- except the
+     * work it had already given us, under the grant it was given with,
+     * when its peer says to let that finish.
+     */
+    if (g_strcmp0(peer->status, "active") != 0
+        && (g_strcmp0(peer->status, "revoked") != 0
+            || peer->on_revoke != CLAWT_FED_ON_REVOKE_FINISH || work == NULL
+            || g_strcmp0(clawt_task_get_remote_peer(work), alias) != 0
+            || clawt_task_state_is_finished(clawt_task_get_state(work))))
         return CLAWT_POLICY_DENY;
     grant = grant_for(self, peer, health_of(self, peer), NULL, NULL);
     mode = grant->caps[action];
@@ -6956,21 +7762,24 @@ load_shares(
     g_list_free(members);
 }
 
-/* This fleet's signature on a word in a shared room (0.72.0). */
+/* This fleet's signature, as @alias can check it, on a shared room's word (0.72.0). */
 static JsonObject *
 sign_post(
     ClawtDaemon *self,
+    const gchar *alias,
     const gchar *room,
     const gchar *id,
     const gchar *from,
     const gchar *body
 ){
     g_autofree gchar *text = clawt_fed_post_text(room, id, from, body);
-    g_autofree gchar *sig = clawt_fleet_key_sign_text(self->fed_key, text);
+    guint index = 0;
+    ClawtFleetKey *ours = key_for(self, clawt_fed_registry_get(self->fed_registry, alias), &index);
+    g_autofree gchar *sig = clawt_fleet_key_sign_text(ours, text);
     JsonObject *author = json_object_new();
 
     json_object_set_string_member(author, "fleet", self->fed_fleet_id);
-    json_object_set_int_member(author, "key_index", self->fed_key_index);
+    json_object_set_int_member(author, "key_index", index);
     json_object_set_string_member(author, "room", room);
     json_object_set_string_member(author, "id", id);
     json_object_set_string_member(author, "from", from);
@@ -7206,7 +8015,8 @@ fan_out_room(
             json_object_set_string_member(o, "from", from);
             json_object_set_string_member(o, "body", text);
             json_object_set_int_member(o, "depth", room_post_depth(self, room, from));
-            json_object_set_object_member(o, "author", sign_post(self, host_room, id, from, text));
+            json_object_set_object_member(o, "author", sign_post(self, host, host_room, id,
+                                                                    from, text));
             body = object_text(o);
             enqueue(self, host, "room.post", id, body, room);
             return;
@@ -7242,7 +8052,7 @@ fan_out_room(
 
             json_object_set_object_member(o, "author", relayed != NULL
                                           ? json_object_ref(relayed)
-                                          : sign_post(self, room, id, from, text));
+                                          : sign_post(self, alias, room, id, from, text));
         }
         /* `@atlas@ALIAS` in the room wakes atlas there (0.72.0). */
         {
@@ -8718,7 +9528,7 @@ on_accepted(
     g_autoptr(ClawtFedExchange) exchange = NULL;
     g_autoptr(JsonObject) o = NULL;
     g_autofree gchar *binding = NULL;
-    g_autofree gchar *fingerprint = NULL;
+    g_autoptr(GPtrArray) keys = NULL;
     ClawtFedPeer *peer;
     const gchar *key;
     guint8 raw[CLAWT_FLEET_KEY_SIZE];
@@ -8749,16 +9559,15 @@ on_accepted(
 
     /*
      * The fleet that answered must be the one the invite named: its key's
-     * fingerprint is the invite's, and it signed this answer, bound to
-     * our request.  This is the fingerprint check, done for the person.
+     * fingerprint is the invite's, or its key descends from the one whose
+     * is, and it signed this answer, bound to our request.  This is the
+     * fingerprint check, done for the person.
      */
     o = parse_object(exchange->body);
     key = obj_str(o, "key");
     binding = g_strdup_printf("re:%s", exchange->request_nonce);
-    if (key == NULL || !clawt_fed_decode_key(key, raw)
-        || (fingerprint = clawt_fleet_key_fingerprint(raw)) == NULL
-        || g_strcmp0(fingerprint, a->invite->fleet_id) != 0
-        || exchange->stamp == NULL
+    if (key == NULL || !clawt_fed_decode_key(key, raw) || exchange->stamp == NULL
+        || (keys = keys_of_fleet(o, a->invite->fleet_id, exchange->stamp->key_index)) == NULL
         || !clawt_fed_stamp_check(exchange->stamp, raw, self->fed_fleet_id, exchange->body,
                                   binding, now, fed_skew(self), &error)) {
         audit(self, "out", a->alias, "invite.accept", "refused", "fingerprint mismatch");
@@ -8769,7 +9578,7 @@ on_accepted(
         return;
     }
 
-    peer = clawt_fed_peer_new(a->alias, a->invite->fleet_id, key);
+    peer = peer_with_keys(a->alias, a->invite->fleet_id, keys);
     peer->label = bounded(obj_str(o, "name"), 64);
     if (peer->label == NULL)
         peer->label = g_strdup(a->invite->name);
@@ -8799,6 +9608,8 @@ on_accepted(
         accepting_free(a);
         return;
     }
+    note_alias(self, a->alias, a->invite->fleet_id);
+    knows_our_key(self, a->alias, self->fed_key_index);
     save_registry(self);
     clawt_daemon_federation_refresh_links(self);
     publish_peer(self, a->alias, "added");
@@ -8858,18 +9669,17 @@ start_accept(
     if (!clawt_fed_alias_check(alias, &error))
         return clawt_ipc_error_new(request, error->code, error->message);
     /*
-     * Held by anybody but this same fleet, whose revoked link is about to
-     * be replaced: a revoked *other* fleet was let through here and found
-     * only when the peer was added -- after the invite had been spent and
-     * the other side had linked us (VENTURE #1002).
+     * Another fleet's, linked, revoked or forgotten.  A revoked one was let
+     * through here and found only when the peer was added -- after the
+     * invite had been spent and the other side had linked us (VENTURE
+     * #1002).
      */
-    {
-        ClawtFedPeer *holder = clawt_fed_registry_get(self->fed_registry, alias);
-
-        if (holder != NULL && g_strcmp0(holder->fleet_id, invite->fleet_id) != 0)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
-                                       "a peer already has that alias; pass another");
-    }
+    if (!alias_is_free_for(self, alias, invite->fleet_id))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_ALREADY_EXISTS,
+                                   clawt_fed_registry_get(self->fed_registry, alias) != NULL
+                                   ? "a peer already has that alias; pass another"
+                                   : "that alias was another fleet's, and what was said with it "
+                                     "is kept under it; pass another");
     for (i = 0; tags != NULL && tags[i] != NULL; i++)
         if (*tags[i] == '\0' || strlen(tags[i]) > 64)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -8900,6 +9710,7 @@ start_accept(
 
     /* Proof of the secret, bound to our key and to the time we sign at. */
     me = self_description(self);
+    add_lineage(self, me);
     body = json_object_ref(me);
     json_object_set_string_member(body, "invite_id", invite->invite_id);
     json_object_set_string_member(body, "tier_given", clawt_fed_tier_nick(tier));
@@ -9403,15 +10214,17 @@ notify_peer(
     ClawtFedLink *link;
     Notify *n;
 
-    if (peer->endpoint == NULL) {
-        /*
-         * It dials us: say it down its own connection, whichever door it
-         * came in by.  This pushed over IPC only, so a fleet linked over
-         * HTTP -- its WebSocket -- was never told it had been revoked.
-         */
-        push_envelope(self, peer, state_of(self, peer->alias), kind, body);
+    /*
+     * It dials us, or our link to it does not answer: say it down its own
+     * connection, whichever door it came in by.  This pushed over IPC
+     * only, so a fleet linked over HTTP -- its WebSocket -- was never told
+     * it had been revoked.
+     */
+    if (!link_usable(state_of(self, peer->alias))
+        && push_envelope(self, peer, state_of(self, peer->alias), kind, body) > 0)
         return;
-    }
+    if (peer->endpoint == NULL)
+        return;
     link = make_link(self, peer, &error);
     if (link == NULL)
         return;
@@ -9434,12 +10247,7 @@ handle_peer_revoke(
         return error_reply;
     if (g_strcmp0(peer->status, "revoked") != 0)
         notify_peer(self, peer, "revoke", "{}");
-    g_free(peer->status);
-    peer->status = g_strdup("revoked");
-    save_registry(self);
-    forget_rooms(self, peer->alias);
-    clawt_daemon_federation_refresh_links(self);
-    publish_peer(self, peer->alias, "revoked");
+    end_link(self, peer, "user");
     audit(self, "local", peer->alias, "revoke", "ok", NULL);
     return reply_object(request, peer_listing(self, peer));
 }
@@ -9462,6 +10270,7 @@ handle_peer_forget(
     alias = g_strdup(peer->alias);
     forget_access_secret(self, alias);
     clawt_fed_registry_remove(self->fed_registry, alias);
+    knows_our_key(self, alias, self->fed_key_index);
     save_registry(self);
     clawt_daemon_federation_refresh_links(self);
     publish_peer(self, alias, "removed");
@@ -9587,10 +10396,10 @@ handle_audit(
 /*
  * federation.rotate_key, once the files are on disk (VENTURE #406).
  *
- * The rename of the old seed, the new seed and fleet.meta are written on
- * the federation file worker, behind every save queued before them; only
- * then is the new key told to the peers -- signed, through links built
- * with the old key, which is the one they trust -- and switched to.  A
+ * The old seed's copy, the new seed and fleet.meta are written on the
+ * federation file worker, behind every save queued before them; only then
+ * is the new key switched to and told to the peers, each spoken to with
+ * the old key, which is the one it trusts, until it has been told.  A
  * failure on the worker was undone there, so the key in memory and the
  * key on disk are still the old one, and the reply is the failure.
  */
@@ -9600,13 +10409,9 @@ rotate_finish(
     FedFileJob  *job
 ){
     g_autoptr(GPtrArray) peers = NULL;
-    g_autoptr(JsonObject) body = NULL;
-    g_autofree gchar *pub = NULL;
-    g_autofree gchar *seal = NULL;
-    g_autofree gchar *proof_text = NULL;
-    g_autofree gchar *proof = NULL;
-    g_autofree gchar *text = NULL;
     JsonObject *o;
+    guint linked = 0;
+    guint told = 0;
     guint i;
 
     self->fed_rotating = FALSE;
@@ -9619,35 +10424,39 @@ rotate_finish(
         return;
     }
 
-    pub = clawt_fleet_key_public_text(job->fresh);
-    seal = clawt_fleet_key_seal_public_text(job->fresh);
-    /* The new key signs that it belongs to this fleet... */
-    proof_text = g_strdup_printf("rotate|%s|%s", self->fed_fleet_id, pub);
-    proof = clawt_fleet_key_sign_text(job->fresh, proof_text);
-    body = json_object_new();
-    json_object_set_string_member(body, "key", pub);
-    json_object_set_string_member(body, "seal_key", seal);
-    json_object_set_string_member(body, "proof", proof);
-    text = object_text(body);
+    g_ptr_array_add(self->fed_old_keys, g_steal_pointer(&self->fed_key));
+    self->fed_key = g_steal_pointer(&job->fresh);
+    self->fed_key_index++;
 
-    /* ... and the old key, which each peer still trusts, tells them. */
+    /*
+     * Every link knew the key before this one, or an older one that it is
+     * still to be told the successors of.  handle_rotate() has it on disk
+     * already, so a stop here forgets nobody.
+     */
     peers = clawt_fed_registry_list(self->fed_registry);
     for (i = 0; i < peers->len; i++) {
         ClawtFedPeer *peer = g_ptr_array_index(peers, i);
-        if (g_strcmp0(peer->status, "revoked") != 0)
-            notify_peer(self, peer, "rotate", text);
-    }
 
-    clawt_fleet_key_unref(self->fed_key);
-    self->fed_key = g_steal_pointer(&job->fresh);
-    self->fed_key_index++;
+        if (!g_hash_table_contains(self->fed_untold, peer->alias))
+            knows_our_key(self, peer->alias, self->fed_key_index - 1);
+        /* Never told; but the "revoked" its hello is answered is still one it can check. */
+        if (g_strcmp0(peer->status, "revoked") != 0)
+            linked++;
+    }
     clawt_daemon_federation_refresh_links(self);
+    for (i = 0; i < peers->len; i++) {
+        ClawtFedPeer *peer = g_ptr_array_index(peers, i);
+
+        if (g_strcmp0(peer->status, "revoked") != 0 && tell_rotation(self, peer))
+            told++;
+    }
     audit(self, "local", NULL, "rotate", "ok", NULL);
 
     o = json_object_new();
     json_object_set_int_member(o, "key_index", self->fed_key_index);
     json_object_set_string_member(o, "fleet_id", self->fed_fleet_id);
-    json_object_set_int_member(o, "told", peers->len);
+    json_object_set_int_member(o, "told", told);
+    json_object_set_int_member(o, "waiting", linked - told);
     rotate_answer(job, reply_object(job->request, o));
     fed_file_job_free(job);
 }
@@ -9695,6 +10504,24 @@ handle_rotate(
         }
     } else {
         job->wait = &wait;
+    }
+
+    /*
+     * Who has still to be told, written down before the key changes: a
+     * daemon killed right after it would otherwise come back speaking a
+     * key nobody knows.  Rows of a rotation that then fails name the
+     * current key, and are dropped when they are next read.
+     */
+    {
+        g_autoptr(GPtrArray) peers = clawt_fed_registry_list(self->fed_registry);
+        guint i;
+
+        for (i = 0; i < peers->len; i++) {
+            ClawtFedPeer *peer = g_ptr_array_index(peers, i);
+
+            if (!g_hash_table_contains(self->fed_untold, peer->alias))
+                store_untold(self, peer->alias, self->fed_key_index);
+        }
     }
 
     deferred = job->pending != NULL;

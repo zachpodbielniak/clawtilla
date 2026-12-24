@@ -135,7 +135,7 @@ See [routines-and-triggers.md](routines-and-triggers.md), [grok-and-venture.md](
 | `clawtilla federation discover [--candidate ENDPOINT]...` | clawtilla fleets on the tailnet (or at the endpoints given); links nothing |
 | `clawtilla federation migrate-office [NAME]` | `office.peers` entries and whether linked; with NAME, link it as owned with its pairing token |
 | `clawtilla federation transcript ALIAS (--task PROXY-ID \| --agent AGENT) [--limit N]` | read back work you gave that fleet, or its conversations with an agent, per its `transcripts` grant to you |
-| `clawtilla federation rotate-key` / `expose --cloudflare --hostname H` | new fleet key; print a cloudflared config |
+| `clawtilla federation rotate-key` / `expose --cloudflare --hostname H` | new fleet key (prints how many fleets are told now, and how many when they answer); print a cloudflared config |
 
 See [skills-and-teach.md](skills-and-teach.md), [plugins.md](plugins.md), [office.md](office.md), [office-custodial.md](office-custodial.md), [federation.md](federation.md).
 
