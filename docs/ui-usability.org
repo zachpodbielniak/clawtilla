@@ -51,7 +51,7 @@ The first command performs sequential clean application and test builds, runs th
 
 =make test-gtk-measure= is another, for the chat column following a resize without a blank frame (VENTURE #479); it needs a display and a session bus but no daemon (see "The notify owes the push" in [[file:clients.org][clients.org]]).
 
-=make test-gtk-lifetimes= is another, for what a person does /while/ a window waits for the daemon: choosing another agent, closing the window, a dialog or a Point and Chat bubble, or switching daemon (VENTURE #998, #1001, #1002).  It needs a display and runs its own fake daemons.  Build it with =DEBUG=1 ASAN=1=: half of what it looks for is a write to freed memory.
+=make test-gtk-lifetimes= is another, for what a person does /while/ a window waits for the daemon: choosing another agent, closing the window, a dialog or a Point and Chat bubble, or switching daemon -- and what arrives on its own in the same wait: a session event, a message, the end of a turn in another room (VENTURE #998, #1001, #1002).  It needs a display and runs its own fake daemons.  Build it with =DEBUG=1 ASAN=1=: half of what it looks for is a write to freed memory.
 
 =make test-gtk-navigation= is a separate integration target. It links the real GTK client and tests actual filtering, activation, sidebar selection, expansion of a collapsed team, draft restoration, room transitions, page navigation and no-results behavior. It requires an isolated test daemon with agents =alice= and =bob= in team =engineering=, plus a declared room =standup= containing both. Set =CLAWT_UI_TEST_SOCKET= to that daemon's socket. Do not point it at a personal fleet: it changes the test client's local draft and view state.
 

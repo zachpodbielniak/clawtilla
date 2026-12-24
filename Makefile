@@ -1920,7 +1920,7 @@ test-gtk-verify-prompt: $(OUTDIR)/test-gtk-verify-prompt
 
 # What a person does while a window waits for the daemon (#998 #1001
 # #1002): a display and ASAN=1; its own fake daemons.
-GTK_LIFETIMES_INCLUDES := main.c clawt-window.c gtk-point.c
+GTK_LIFETIMES_INCLUDES := main.c clawt-window.c gtk-chat.c gtk-prefs-federation.c gtk-point.c
 $(OUTDIR)/test-gtk-lifetimes: tests/integration/test-gtk-lifetimes.c tests/integration/clawt-gtk-fake.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
 		$(filter-out $(addprefix $(GTK_SRCDIR)/,$(GTK_LIFETIMES_INCLUDES)),$(GTK_SOURCES)) \

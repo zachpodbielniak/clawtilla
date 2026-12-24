@@ -3356,6 +3356,8 @@ fallback on the agent's own CLI and login -- which stops the turn and
 sends the same message again on that model, for that turn only.  It goes
 the moment the turn shows anything (~turn.no_reply_cleared~), and is
 re-read on every agent switch, so a window opened late still sees it.
+In GTK it is taken down the moment another conversation is chosen, and
+its buttons act on the agent the card was drawn for.
 The web client draws it in the live-steps region of the operator's
 conversation, posting to =/a/:id/rescue=.  What "nothing" can and cannot
 mean is in [[file:orchestration.org::*First-reply rescue: a turn that has shown nothing][orchestration.org]].
@@ -3631,6 +3633,11 @@ leaves the activity line clear, because a spinner for something that is
 never going to answer is a worse lie than no spinner.  The daemon
 reports the target's state in the ~msg.send~ reply, so this is never
 inferred from a sidebar that may be a refresh behind.
+
+An agent takes a turn per room, so in GTK the line is kept per room: the
+conversation on screen first, and another room the agent is working in
+(=working for rover=) only while this one is idle.  A turn that ends in
+another room neither clears the line here nor closes this turn's steps.
 
 Tool calls are not shown yet.  libreclaw runs a turn through
 ~ai_cli_client_chat_sync()~, which spawns the CLI without streaming and

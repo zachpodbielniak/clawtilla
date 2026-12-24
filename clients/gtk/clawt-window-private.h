@@ -621,6 +621,7 @@ struct _ClawtWindow {
      * composer; hidden while there is no offer for the selected agent.
      */
     GtkWidget         *rescue_box;
+    guint              rescue_generation;   /* which refresh owns the card */
     /*
      * The Screen view's saved steps (gtk-steps.c): the last turn's line,
      * the name field and Save, and the saved lists.
@@ -952,6 +953,24 @@ struct _ClawtWindow {
      * every event the iteration dispatches would nest another request.
      */
     guint              history_inflight;
+
+    /*
+     * Events that arrived between a conversation's messages and the rest
+     * of what it is drawn from, in order; clawt_gtk_release_events()
+     * handles them once it is on screen.
+     */
+    gboolean           events_held;
+    GPtrArray         *held_events;         /* ClawtEvent */
+
+    /*
+     * Where the selected agent has a turn running: room id -> what the
+     * activity line says for it ("" for a frame that names no room).
+     */
+    GHashTable        *typing_rooms;
+
+    /* Which fill owns each menu; see clawt_gtk_fill_session_menu(). */
+    guint              session_menu_generation;
+    guint              conversation_menu_generation;
 
     /*
      * Which of the selected agent's conversations is on screen: NULL for
@@ -2044,6 +2063,10 @@ clawt_gtk_build_rescue(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_rescue(ClawtWindow *self);
+
+/* Takes the card down: the conversation it was about has been left. */
+void
+clawt_gtk_clear_rescue(ClawtWindow *self);
 
 /*
  * The Screen view's saved steps (gtk-steps.c): built under the screen,

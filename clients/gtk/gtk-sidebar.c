@@ -2681,8 +2681,11 @@ refresh_agents_once(ClawtWindow *self)
                        "interrupt") != NULL;
 
             clawt_gtk_sync_stop_turn(self,
-                                     json_object_has_member(agent, "busy") &&
-                                     json_object_get_boolean_member(agent, "busy"));
+                                     clawt_json_boolean(agent, "busy", FALSE));
+
+            /* an agent that died mid-turn says so here and nowhere else */
+            if (!clawt_json_boolean(agent, "busy", FALSE))
+                g_hash_table_remove_all(self->typing_rooms);
         }
     }
 

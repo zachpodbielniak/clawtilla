@@ -20,7 +20,13 @@
  */
 
 #include "../../clients/gtk/clawt-window.c"
+#include "../../clients/gtk/gtk-chat.c"
+#include "../../clients/gtk/gtk-prefs-federation.c"
+
+/* gtk-chat.c has one of its own */
+#define on_entry_key on_point_entry_key
 #include "../../clients/gtk/gtk-point.c"
+#undef on_entry_key
 
 /* the application's own activate handler, without its main() */
 #define main clawt_gtk_client_main
@@ -524,8 +530,8 @@ test_bubble_closed_while_drawing(void)
 
 	fixture_start(&f, "agent.avatar");
 	clawt_gtk_point_install(GTK_APPLICATION(f.app), f.client);
-	clawt_gtk_avatar_invalidate("scout");
-	clawt_gtk_avatar_invalidate("rover");
+	clawt_gtk_avatar_invalidate(f.client, "scout");
+	clawt_gtk_avatar_invalidate(f.client, "rover");
 	open_point(&f);
 	f.step = close_bubble;
 	settle(400);
@@ -565,6 +571,8 @@ test_switching_daemon_leaves_nothing_behind(void)
 	g_assert_cmpstr(text, ==, "");
 	g_assert_null(f.window->selected_agent);
 	g_assert_null(f.window->selected_room_entry);
+	g_assert_cmpstr(adw_window_title_get_title(ADW_WINDOW_TITLE(
+		g_object_get_data(G_OBJECT(f.window), "title"))), ==, "clawtilla");
 	g_assert_cmpuint(f.window->pending->len, ==, 0);
 	kept = clawt_draft_store_load(NULL, NULL);
 	g_assert_cmpstr(g_hash_table_lookup(kept, key), ==, "half a thought");
@@ -807,6 +815,730 @@ test_a_second_window_leaves_the_first_its_pages(void)
 	fixture_stop(&f);
 }
 
+/* Answers a test gives in place of ANSWERS; what it leaves out is refused. */
+#define FLEET_ANSWERS \
+	{ "agent.list", FLEET, 0 }, \
+	{ "agent.show", SHOWN, 0 }
+
+static ClawtEvent *
+typing_event(const gchar *room, const gchar *typing, const gchar *peer)
+{
+	ClawtEvent *event = clawt_event_new("agent.typing", "scout");
+
+	clawt_event_set_detail(event, "typing", typing);
+	clawt_event_set_detail(event, "room", room);
+	clawt_event_set_detail(event, "peer", peer);
+
+	return event;
+}
+
+static void
+arrive(Fixture *f, ClawtEvent *event)
+{
+	on_daemon_event(f->client, event, f->window);
+	clawt_event_free(event);
+}
+
+/*
+ * A group open when the daemon is changed: it is not open on the other
+ * one, so nothing typed next goes to that room's id there, and what was
+ * half written is kept for the first.
+ */
+static void
+test_switching_daemon_from_a_room(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ELSEWHERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *key = clawt_draft_key("first", "standup");
+	g_autofree gchar *kept = NULL;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_room(f.window, "standup");
+	clawt_gtk_entry_set_text(f.window, "for the first fleet");
+	switch_connection(f.window, second);
+
+	g_assert_null(f.window->selected_room_entry);
+	g_assert_cmpstr(adw_window_title_get_title(ADW_WINDOW_TITLE(
+		g_object_get_data(G_OBJECT(f.window), "title"))), ==, "clawtilla");
+	clawt_gtk_entry_set_text(f.window, "hello");
+	send_message(&f);
+	g_assert_null(fake_last(other, "msg.send"));
+	kept = clawt_draft_store_get(NULL, key);
+	g_assert_cmpstr(kept, ==, "for the first fleet");
+
+	gtk_window_destroy(GTK_WINDOW(f.window));
+	f.window = NULL;
+	fixture_stop(&f);
+	fake_stop(other);
+}
+
+/* A group's half-written message is there on the next start, too. */
+static void
+test_closing_on_a_room_keeps_its_draft(void)
+{
+	Fixture f;
+	g_autofree gchar *key = clawt_draft_key("first", "retro");
+	g_autofree gchar *kept = NULL;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_room(f.window, "retro");
+	clawt_gtk_entry_set_text(f.window, "what went well");
+	gtk_window_destroy(GTK_WINDOW(f.window));
+	f.window = NULL;
+	settle(50);
+	kept = clawt_draft_store_get(NULL, key);
+	g_assert_cmpstr(kept, ==, "what went well");
+	fixture_stop(&f);
+}
+
+/* One pixel, which is all a face needs here. */
+#define A_FACE \
+	"{\"base64\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4" \
+	"2mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\"}"
+
+/*
+ * A face belongs to the fleet it came from, and a request nobody
+ * answered is not an agent without one.
+ */
+static void
+test_a_face_is_one_fleets(void)
+{
+	static const FakeAnswer FACES[] = {
+		{ "agent.avatar", A_FACE, 0 },
+		{ NULL, NULL, 0 }
+	};
+	FakeDaemon *here = fake_start(FACES, NULL);
+	FakeDaemon *there = fake_start(ELSEWHERE, NULL);
+	g_autoptr(ClawtConnection) first =
+		clawt_connection_new_local("first", here->path);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", there->path);
+	g_autoptr(ClawtClient) client = clawt_connection_create_client(first);
+	g_autoptr(ClawtClient) other = clawt_connection_create_client(second);
+	g_autoptr(GdkTexture) face = NULL;
+
+	/* not connected yet: nobody has said anything about a picture */
+	g_assert_null(clawt_gtk_avatar_texture(client, "chief"));
+	g_assert_true(clawt_client_connect(client, NULL));
+	g_assert_true(clawt_client_connect(other, NULL));
+	face = clawt_gtk_avatar_texture(client, "chief");
+	g_assert_nonnull(face);
+
+	/* the same id elsewhere is somebody else, who has none */
+	g_assert_null(clawt_gtk_avatar_texture(other, "chief"));
+	g_assert_null(clawt_gtk_avatar_texture(other, "chief"));
+	g_assert_cmpuint(count_sent(there, "agent.avatar"), ==, 1);
+
+	clawt_client_disconnect(client);
+	clawt_client_disconnect(other);
+	settle(20);
+	fake_stop(here);
+	fake_stop(there);
+}
+
+static JsonObject *
+browser_agent(JsonNode *node)
+{
+	return json_node_get_object(node);
+}
+
+/*
+ * Two windows on one connection, and the one that asked for a browser
+ * closed before it has started.
+ */
+static void
+test_browser_answer_for_a_closed_window(void)
+{
+	Fixture f;
+	ClawtWindow *second;
+	g_autoptr(JsonNode) agent = fake_parse(
+		"{\"id\":\"scout\",\"browser\":\"own\"}");
+
+	fixture_start(&f, "browser.open");
+	second = open_window(f.app, f.client, f.connection);
+	settle(100);
+	clawt_gtk_browser_set_agent(second, browser_agent(agent));
+	gtk_editable_set_text(GTK_EDITABLE(second->browser_entry),
+	                      "https://example.org");
+	g_signal_emit_by_name(second->browser_entry, "activate");
+	gtk_window_destroy(GTK_WINDOW(second));
+	settle(300);
+	g_assert_cmpuint(f.steps, ==, 1);
+	fixture_stop(&f);
+}
+
+/*
+ * Two secrets ticked before the first has been answered: the second
+ * grant carries both, and so does what is on screen afterwards.
+ */
+static void
+test_two_secrets_ticked_at_once(void)
+{
+	static const FakeAnswer VAULT[] = {
+		FLEET_ANSWERS,
+		{ "vault.list", "{\"agent\":\"scout\",\"entries\":["
+		  "{\"name\":\"mail\",\"kind\":\"password\",\"granted\":false},"
+		  "{\"name\":\"forge\",\"kind\":\"password\",\"granted\":false}]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	g_autofree gchar *written = NULL;
+	g_autoptr(JsonNode) agent = fake_parse(
+		"{\"id\":\"scout\",\"browser\":\"own\"}");
+	GtkWidget *first;
+
+	fixture_start(&f, "agent.set");
+	f.fake->answers = VAULT;
+	clawt_gtk_browser_set_agent(f.window, browser_agent(agent));
+	clawt_gtk_browser_set_showing(f.window, TRUE);
+	settle(200);
+
+	first = gtk_widget_get_first_child(GTK_WIDGET(f.window->browser_secrets));
+	g_assert_true(GTK_IS_CHECK_BUTTON(first));
+	gtk_check_button_set_active(GTK_CHECK_BUTTON(first), TRUE);
+	gtk_check_button_set_active(
+		GTK_CHECK_BUTTON(gtk_widget_get_next_sibling(first)), TRUE);
+	settle(200);
+
+	written = settings_sent(f.fake);
+	g_assert_cmpstr(written, ==,
+	                "scout browser.secrets=mail;"
+	                "scout browser.secrets=mail,forge;");
+
+	/* and none of them can be thrown for whoever is chosen next */
+	clawt_gtk_browser_forget(f.window);
+	g_assert_null(gtk_widget_get_first_child(
+		GTK_WIDGET(f.window->browser_secrets)));
+	fixture_stop(&f);
+}
+
+static void
+fill_sessions_again(Fixture *f)
+{
+	clawt_gtk_fill_session_menu(f->window);
+}
+
+static void
+fill_conversations_again(Fixture *f)
+{
+	clawt_gtk_fill_conversation_menu(f->window);
+}
+
+/* A session event during the fill: every session is listed once. */
+static void
+test_menus_filled_during_their_own_wait(void)
+{
+	Fixture f;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	f.fake->hold_kind = "session.list";
+	f.answer = "{\"sessions\":[{\"sid\":\"s1\",\"name\":\"one\"},"
+	           "{\"sid\":\"s2\",\"name\":\"two\"}]}";
+	f.steps = 0;
+	f.step = fill_sessions_again;
+	clawt_gtk_fill_session_menu(f.window);
+	g_assert_cmpuint(f.steps, ==, 2);
+	/* Main and New session, then the two */
+	g_assert_cmpint(g_menu_model_get_n_items(
+		G_MENU_MODEL(f.window->session_menu)), ==, 4);
+	fixture_stop(&f);
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	f.fake->hold_kind = "room.list";
+	f.answer = "{\"rooms\":[{\"id\":\"dm:rover:scout\","
+	           "\"members\":[\"rover\",\"scout\"]}]}";
+	f.steps = 0;
+	f.step = fill_conversations_again;
+	clawt_gtk_fill_conversation_menu(f.window);
+	g_assert_cmpuint(f.steps, ==, 2);
+	g_assert_cmpint(g_menu_model_get_n_items(
+		G_MENU_MODEL(f.window->conversation_menu)), ==, 2);
+	fixture_stop(&f);
+}
+
+static guint cards_seen;
+
+static guint
+count_children(GtkWidget *box)
+{
+	GtkWidget *child;
+	guint n = 0;
+
+	for (child = gtk_widget_get_first_child(box); child != NULL;
+	     child = gtk_widget_get_next_sibling(child))
+		n++;
+
+	return n;
+}
+
+static void
+count_cards(Fixture *f)
+{
+	cards_seen = count_children(f->window->rescue_box);
+}
+
+/*
+ * A "no reply yet" card goes with its conversation, at once, and its
+ * buttons name the agent it was drawn for.
+ */
+static void
+test_a_rescue_card_goes_with_its_agent(void)
+{
+	static const FakeAnswer SILENT[] = {
+		FLEET_ANSWERS,
+		{ "turn.rescue", "{\"offers\":[{\"room\":\"dm:scout:user\","
+		  "\"seconds\":90,\"choices\":[\"opus\"]}]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	g_autoptr(JsonNode) asked = NULL;
+	GtkWidget *stop;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = SILENT;
+	f.fake->hold_kind = "room.history";
+	f.answer = "{\"room\":\"dm:scout:user\",\"messages\":[]}";
+	clawt_gtk_select_agent(f.window, "rover");
+	clawt_gtk_select_agent(f.window, "scout");
+	g_assert_cmpuint(count_children(f.window->rescue_box), ==, 1);
+
+	f.steps = 0;
+	f.step = count_cards;
+	cards_seen = 99;
+	clawt_gtk_select_agent(f.window, "rover");
+	g_assert_cmpuint(cards_seen, ==, 0);
+
+	/* pressed after the selection has moved under it */
+	stop = find(f.window->rescue_box, GTK_TYPE_BUTTON, "Stop");
+	g_assert_nonnull(stop);
+	g_free(f.window->selected_agent);
+	f.window->selected_agent = g_strdup("scout");
+	g_signal_emit_by_name(stop, "clicked");
+	{
+		guint i;
+
+		for (i = f.fake->seen->len; i > 0 && asked == NULL; i--) {
+			JsonNode *frame = g_ptr_array_index(f.fake->seen, i - 1);
+
+			if (g_strcmp0(sent(frame, "action"), "stop") == 0)
+				asked = json_node_ref(frame);
+		}
+	}
+	g_assert_nonnull(asked);
+	g_assert_cmpstr(sent(asked, "agent"), ==, "rover");
+
+	/* and a group has no such card */
+	clawt_gtk_select_room(f.window, "standup");
+	g_assert_cmpuint(count_children(f.window->rescue_box), ==, 0);
+	fixture_stop(&f);
+}
+
+/*
+ * An editor that writes @text over the message and exits @status, once
+ * editor_done() lets it.
+ */
+static void
+use_editor(const gchar *text, gint status)
+{
+	g_autofree gchar *path = g_build_filename(g_getenv("HOME"), "editor",
+	                                          NULL);
+	g_autofree gchar *script = g_strdup_printf(
+		"#!/bin/sh\nuntil [ -e '%s.go' ]; do sleep 0.05; done\n"
+		"printf '%s\\n' > \"$1\"\nexit %d\n",
+		path, text, status);
+	g_autofree gchar *go = g_strconcat(path, ".go", NULL);
+
+	g_unlink(go);
+
+	g_assert_true(g_file_set_contents(path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+	g_setenv("CLAWT_EDITOR", path, TRUE);
+}
+
+static guint
+messages_on_disk(void)
+{
+	g_autoptr(GDir) dir = g_dir_open(g_get_tmp_dir(), 0, NULL);
+	const gchar *name;
+	guint n = 0;
+
+	while ((name = g_dir_read_name(dir)) != NULL)
+		if (g_str_has_prefix(name, "clawtilla-message-"))
+			n++;
+
+	return n;
+}
+
+/* Lets the editor write, and waits until its file is gone. */
+static void
+editor_done(guint before)
+{
+	g_autofree gchar *go = g_build_filename(g_getenv("HOME"), "editor.go",
+	                                        NULL);
+	guint i;
+
+	g_assert_true(g_file_set_contents(go, "", 0, NULL));
+	for (i = 0; i < 100 && messages_on_disk() > before; i++)
+		settle(100);
+	settle(50);
+	g_assert_cmpuint(messages_on_disk(), ==, before);
+}
+
+/* What an editor wrote goes to whoever it was opened for. */
+static void
+test_composed_text_goes_where_it_was_meant(void)
+{
+	Fixture f;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *back = NULL;
+	g_autofree gchar *failed = NULL;
+	guint before = messages_on_disk();
+
+	fixture_start(&f, NULL);
+	use_editor("a letter to scout", 0);
+	clawt_gtk_select_agent(f.window, "scout");
+	compose_in_editor(f.window);
+	clawt_gtk_select_agent(f.window, "rover");
+	clawt_gtk_entry_set_text(f.window, "to rover");
+	editor_done(before);
+
+	text = clawt_gtk_entry_text(f.window);
+	g_assert_cmpstr(text, ==, "to rover");
+	clawt_gtk_select_agent(f.window, "scout");
+	back = clawt_gtk_entry_text(f.window);
+	g_assert_cmpstr(back, ==, "a letter to scout");
+
+	/* an editor that failed after saving: nothing lost, nothing left */
+	use_editor("second thoughts", 1);
+	compose_in_editor(f.window);
+	editor_done(before);
+	failed = clawt_gtk_entry_text(f.window);
+	g_assert_cmpstr(failed, ==, "second thoughts");
+
+	/* one that changed nothing does not undo what was typed meanwhile */
+	g_setenv("CLAWT_EDITOR", "true", TRUE);
+	compose_in_editor(f.window);
+	clawt_gtk_entry_set_text(f.window, "typed since");
+	editor_done(before);
+	{
+		g_autofree gchar *since = clawt_gtk_entry_text(f.window);
+
+		g_assert_cmpstr(since, ==, "typed since");
+	}
+
+	/* and a window closed under it still keeps the draft */
+	use_editor("from beyond", 0);
+	compose_in_editor(f.window);
+	gtk_window_destroy(GTK_WINDOW(f.window));
+	f.window = NULL;
+	editor_done(before);
+	{
+		g_autofree gchar *key = clawt_draft_key("first", "scout");
+		g_autofree gchar *kept = clawt_draft_store_get(NULL, key);
+
+		g_assert_cmpstr(kept, ==, "from beyond");
+		clawt_draft_store_set(NULL, key, NULL, NULL);
+	}
+	fixture_stop(&f);
+}
+
+/* Mounts open, and another agent chosen: its mounts are asked for. */
+static void
+test_mounts_follow_the_agent(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) rover = fake_parse("{\"id\":\"rover\"}");
+	g_autoptr(JsonNode) asked = NULL;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	adw_view_stack_set_visible_child_name(f.window->computer_stack,
+		clawt_computer_view_nth_nick(CLAWT_COMPUTER_VIEW_MOUNTS));
+	settle(50);
+	g_free(f.window->selected_agent);
+	f.window->selected_agent = g_strdup("rover");
+	clawt_gtk_refresh_computer(f.window, json_node_get_object(rover));
+
+	asked = fake_last(f.fake, "agent.mount.list");
+	g_assert_nonnull(asked);
+	g_assert_cmpstr(sent(asked, "agent"), ==, "rover");
+	fixture_stop(&f);
+}
+
+/* Delete, on a file in a group: the question and the request name whose. */
+static void
+test_deleting_a_rooms_file(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) members = fake_parse(
+		"[\"user\",\"scout\",\"rover\"]");
+	g_autoptr(JsonNode) asked = NULL;
+	AdwDialog *ask;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_note_room_members(f.window, "pair", members);
+	clawt_gtk_select_room(f.window, "pair");
+
+	/* two agents, and nothing to say which: said, and not asked */
+	on_attachment_action(f.window, "delete", (gpointer)"/tmp/notes.txt");
+	g_assert_null(adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f.window)));
+
+	on_attachment_action(f.window, "delete",
+	                     (gpointer)"/x/exchange/rover/notes.txt");
+	ask = adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f.window));
+	g_assert_true(ADW_IS_ALERT_DIALOG(ask));
+	g_assert_nonnull(strstr(adw_alert_dialog_get_body(ADW_ALERT_DIALOG(ask)),
+	                        "rover's exchange"));
+	settle(300);
+	press(GTK_WIDGET(ask), "Delete");
+	settle(300);
+	asked = fake_last(f.fake, "attachment.remove");
+	g_assert_nonnull(asked);
+	g_assert_cmpstr(sent(asked, "agent"), ==, "rover");
+	g_assert_cmpstr(sent(asked, "name"), ==, "notes.txt");
+	fixture_stop(&f);
+}
+
+/* A file on its own is a message. */
+static void
+test_a_file_needs_no_words(void)
+{
+	Fixture f;
+	Attachment *file = g_new0(Attachment, 1);
+	g_autoptr(JsonNode) asked = NULL;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_entry_set_text(f.window, "");
+	send_message(&f);
+	g_assert_null(fake_last(f.fake, "msg.send"));
+
+	file->name = g_strdup("notes.txt");
+	file->bytes = g_bytes_new_static("hello", 5);
+	g_ptr_array_add(f.window->pending, file);
+	send_message(&f);
+	asked = fake_last(f.fake, "msg.send");
+	g_assert_nonnull(asked);
+	g_assert_nonnull(strstr(sent(asked, "body"), "notes.txt"));
+	fixture_stop(&f);
+}
+
+/*
+ * An agent in two rooms at once: the end of the turn in the other one
+ * leaves this one's line and its steps alone.
+ */
+static void
+test_a_turn_ending_in_another_room(void)
+{
+	/* the listing agrees that it is busy, as a daemon's would */
+	static const FakeAnswer BUSY[] = {
+		{ "agent.list", "{\"agents\":[{\"id\":\"scout\",\"name\":\"Scout\","
+		  "\"state\":\"running\",\"busy\":true,\"mailbox_depth\":0,"
+		  "\"computer_machine\":false,\"computer_stop_removes\":false}]}", 0 },
+		{ "agent.show", SHOWN, 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(
+		CLAWT_STEP_TOOL, "scout", "dm:scout:user", NULL, "bash", "ls", FALSE);
+	GtkWidget *bar;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	bar = f.window->activity_bar;
+	g_assert_cmpstr(f.window->selected_room, ==, "dm:scout:user");
+	f.fake->answers = BUSY;
+
+	arrive(&f, typing_event("dm:scout:user", "true", "user"));
+	clawt_gtk_steps_add(f.window, step);
+	arrive(&f, typing_event("dm:rover:scout", "true", "rover"));
+	g_assert_cmpstr(gtk_label_get_text(f.window->streaming), ==, "thinking");
+	arrive(&f, typing_event("dm:rover:scout", "false", NULL));
+	g_assert_true(gtk_widget_get_visible(bar));
+	g_assert_cmpstr(gtk_label_get_text(f.window->streaming), ==, "thinking");
+	g_assert_nonnull(f.window->steps_block);
+
+	arrive(&f, typing_event("dm:scout:user", "false", "user"));
+	g_assert_false(gtk_widget_get_visible(bar));
+	g_assert_null(f.window->steps_block);
+
+	/* and one that is all the agent is doing comes and goes */
+	arrive(&f, typing_event("dm:rover:scout", "true", "rover"));
+	g_assert_cmpstr(gtk_label_get_text(f.window->streaming), ==,
+	                "working for rover");
+	arrive(&f, typing_event("dm:rover:scout", "false", NULL));
+	g_assert_false(gtk_widget_get_visible(bar));
+	fixture_stop(&f);
+}
+
+/*
+ * A reconnect asks which daemon this is; one that missed events reads
+ * again everything the first connect read.
+ */
+static void
+test_a_reconnect_asks_again(void)
+{
+	Fixture f;
+	guint status;
+	guint tasks;
+
+	fixture_start(&f, NULL);
+	f.window->connected_once = TRUE;
+	status = count_sent(f.fake, "control.status");
+	g_signal_emit_by_name(f.client, "connected");
+	settle(100);
+	g_assert_cmpuint(count_sent(f.fake, "control.status"), >, status);
+
+	/* a group: with an agent open its own refresh reads the tasks too */
+	clawt_gtk_select_room(f.window, "standup");
+	settle(100);
+	tasks = count_sent(f.fake, "task.list");
+	g_signal_emit_by_name(f.client, "resync");
+	settle(300);
+	g_assert_cmpuint(count_sent(f.fake, "task.list"), >, tasks);
+	fixture_stop(&f);
+}
+
+/* A picture that cannot be read does not keep the window. */
+static void
+test_a_failed_paste_lets_the_window_go(void)
+{
+	Fixture f;
+	gpointer window;
+	g_autoptr(GBytes) garbage = g_bytes_new_static("not a picture", 13);
+	g_autoptr(GdkContentProvider) offered =
+		gdk_content_provider_new_for_bytes("image/png", garbage);
+	GdkClipboard *clipboard;
+
+	fixture_start(&f, NULL);
+	window = f.window;
+	g_object_add_weak_pointer(G_OBJECT(f.window), &window);
+	clipboard = gtk_widget_get_clipboard(GTK_WIDGET(f.window));
+	g_assert_true(gdk_clipboard_set_content(clipboard, offered));
+	gdk_clipboard_read_texture_async(clipboard, NULL, on_texture_pasted,
+	                                 g_object_ref(f.window));
+	settle(300);
+	g_assert_cmpuint(f.window->pending->len, ==, 0);
+	gtk_window_destroy(GTK_WINDOW(f.window));
+	f.window = NULL;
+	settle(100);
+	g_assert_null(window);
+	fixture_stop(&f);
+}
+
+static GtkEditable *invite_field;
+
+static void
+finish_the_invite(Fixture *f)
+{
+	f->answer = "{\"name\":\"Second fleet\"}";
+	gtk_editable_set_text(invite_field, "clawt-fed1-whole");
+}
+
+/* The preview is of what the field holds, not of what it held. */
+static void
+test_the_invite_preview_is_of_the_field(void)
+{
+	Fixture f;
+	AdwDialog *dialog;
+	GtkWidget *alias;
+	GtkWidget *preview;
+
+	fixture_start(&f, "federation.invite.inspect");
+	on_accept_clicked(NULL, f.window);
+	settle(100);
+	dialog = adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f.window));
+	invite_field = GTK_EDITABLE(gtk_widget_get_first_child(
+		adw_alert_dialog_get_extra_child(ADW_ALERT_DIALOG(dialog))));
+	preview = gtk_widget_get_next_sibling(GTK_WIDGET(invite_field));
+	alias = gtk_widget_get_last_child(gtk_widget_get_parent(preview));
+	g_assert_true(GTK_IS_LABEL(preview) && GTK_IS_ENTRY(alias));
+
+	f.answer = "{\"name\":\"First fleet\"}";
+	f.step = finish_the_invite;
+	gtk_editable_set_text(invite_field, "clawt-fed1-ha");
+	g_assert_cmpuint(f.steps, ==, 2);
+	g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(preview)),
+	                        "Second fleet"));
+	fixture_stop(&f);
+}
+
+static ClawtEvent *
+message_event(const gchar *id, const gchar *body)
+{
+	ClawtEvent *event = clawt_event_new("message", "dm:scout:user");
+
+	clawt_event_set_detail(event, "id", id);
+	clawt_event_set_detail(event, "from", "scout");
+	clawt_event_set_detail(event, "body", body);
+
+	return event;
+}
+
+/* One the history already has, and one it does not. */
+static void
+two_messages_arrive(Fixture *f)
+{
+	arrive(f, message_event("m1", "the first of them"));
+	arrive(f, message_event("m2", "the second of them"));
+}
+
+static void
+gather_text(GtkWidget *root, GString *out)
+{
+	GtkWidget *child;
+
+	if (GTK_IS_LABEL(root))
+		g_string_append_printf(out, "%s|", gtk_label_get_text(GTK_LABEL(root)));
+
+	for (child = gtk_widget_get_first_child(root); child != NULL;
+	     child = gtk_widget_get_next_sibling(child))
+		gather_text(child, out);
+}
+
+/* What arrives while a conversation is being drawn is drawn after it. */
+static void
+test_messages_arriving_during_a_load(void)
+{
+	static const FakeAnswer HISTORY[] = {
+		FLEET_ANSWERS,
+		{ "room.history", "{\"room\":\"dm:scout:user\",\"messages\":["
+		  "{\"id\":\"m1\",\"sender\":\"scout\",\"ts\":1000,"
+		  "\"body\":\"the first of them\"}]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	g_autoptr(GString) text = g_string_new(NULL);
+	gchar *first;
+	gchar *second;
+
+	fixture_start(&f, "room.steps");
+	f.fake->answers = HISTORY;
+	f.answer = "{\"steps\":[]}";
+	clawt_gtk_select_agent(f.window, "rover");
+	f.steps = 0;
+	f.step = two_messages_arrive;
+	clawt_gtk_select_agent(f.window, "scout");
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_false(f.window->events_held);
+
+	gather_text(GTK_WIDGET(f.window->transcript), text);
+	first = strstr(text->str, "the first of them");
+	second = strstr(text->str, "the second of them");
+	g_assert_nonnull(first);
+	g_assert_nonnull(second);
+	g_assert_true(first < second);
+	g_assert_null(strstr(first + 1, "the first of them"));
+	fixture_stop(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -864,6 +1596,38 @@ main(int argc, char **argv)
 	                test_routine_keeps_an_agent_that_left);
 	g_test_add_func("/gtk/lifetimes/second-window-leaves-the-first-its-pages",
 	                test_a_second_window_leaves_the_first_its_pages);
+	g_test_add_func("/gtk/lifetimes/switching-daemon-from-a-room",
+	                test_switching_daemon_from_a_room);
+	g_test_add_func("/gtk/lifetimes/closing-on-a-room-keeps-its-draft",
+	                test_closing_on_a_room_keeps_its_draft);
+	g_test_add_func("/gtk/lifetimes/a-face-is-one-fleets",
+	                test_a_face_is_one_fleets);
+	g_test_add_func("/gtk/lifetimes/browser-answer-for-a-closed-window",
+	                test_browser_answer_for_a_closed_window);
+	g_test_add_func("/gtk/lifetimes/two-secrets-ticked-at-once",
+	                test_two_secrets_ticked_at_once);
+	g_test_add_func("/gtk/lifetimes/menus-filled-during-their-own-wait",
+	                test_menus_filled_during_their_own_wait);
+	g_test_add_func("/gtk/lifetimes/a-rescue-card-goes-with-its-agent",
+	                test_a_rescue_card_goes_with_its_agent);
+	g_test_add_func("/gtk/lifetimes/composed-text-goes-where-it-was-meant",
+	                test_composed_text_goes_where_it_was_meant);
+	g_test_add_func("/gtk/lifetimes/mounts-follow-the-agent",
+	                test_mounts_follow_the_agent);
+	g_test_add_func("/gtk/lifetimes/deleting-a-rooms-file",
+	                test_deleting_a_rooms_file);
+	g_test_add_func("/gtk/lifetimes/a-file-needs-no-words",
+	                test_a_file_needs_no_words);
+	g_test_add_func("/gtk/lifetimes/a-turn-ending-in-another-room",
+	                test_a_turn_ending_in_another_room);
+	g_test_add_func("/gtk/lifetimes/a-reconnect-asks-again",
+	                test_a_reconnect_asks_again);
+	g_test_add_func("/gtk/lifetimes/a-failed-paste-lets-the-window-go",
+	                test_a_failed_paste_lets_the_window_go);
+	g_test_add_func("/gtk/lifetimes/the-invite-preview-is-of-the-field",
+	                test_the_invite_preview_is_of_the_field);
+	g_test_add_func("/gtk/lifetimes/messages-arriving-during-a-load",
+	                test_messages_arriving_during_a_load);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

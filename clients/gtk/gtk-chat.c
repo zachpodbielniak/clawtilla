@@ -52,6 +52,76 @@ clawt_gtk_set_activity(ClawtWindow *self, const gchar *text)
     gtk_spinner_start(self->activity_spinner);
 }
 
+/*
+ * One `agent.typing` frame of the agent on screen, or @doing %NULL for a
+ * turn that ended.
+ *
+ * An agent takes a turn per room, so what the line says is a question
+ * about all of them: the conversation on screen first, and any other the
+ * agent is in when this one is idle.  Read as if the agent had one turn,
+ * the end of a peer's took the line off a conversation still being
+ * answered, and sealed its steps half way.
+ */
+void
+clawt_gtk_note_typing(ClawtWindow *self, const gchar *room,
+                      const gchar *doing)
+{
+    const gchar *key = room != NULL ? room : "";
+    const gchar *shown = NULL;
+    gboolean here = room == NULL ||
+                    g_strcmp0(room, self->selected_room) == 0;
+    gboolean was_shown = FALSE;
+
+    if (doing == NULL && self->streaming != NULL)
+        was_shown = g_strcmp0(g_hash_table_lookup(self->typing_rooms, key),
+                              gtk_label_get_text(self->streaming)) == 0;
+
+    if (doing != NULL)
+        g_hash_table_insert(self->typing_rooms, g_strdup(key),
+                            g_strdup(doing));
+    else
+        g_hash_table_remove(self->typing_rooms, key);
+
+    if (self->selected_room != NULL)
+        shown = g_hash_table_lookup(self->typing_rooms, self->selected_room);
+
+    if (shown == NULL) {
+        GHashTableIter iter;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, self->typing_rooms);
+        if (g_hash_table_iter_next(&iter, NULL, &value))
+            shown = value;
+    }
+
+    /* "delivered -- waiting" is this room's, and another's end leaves it */
+    if (shown != NULL || here || was_shown)
+        clawt_gtk_set_activity(self, shown);
+
+    /*
+     * And the steps of the turn that just ended are sealed where they
+     * are, not removed.
+     *
+     * They used to be removed, so a turn's tool calls vanished the
+     * moment its answer appeared -- which took away the working and left
+     * the conclusion, and read as text being deleted from a conversation
+     * somebody was reading, because it was.  The next turn starts a
+     * block of its own underneath.
+     */
+    if (doing == NULL && here)
+        clawt_gtk_steps_seal(self);
+
+    /*
+     * And the button that ends it, which is about the agent: it stops
+     * every turn it is running.  Whether it is still busy after one ends
+     * is the listing's to say, and it is asked for right after this.
+     */
+    if (doing != NULL)
+        clawt_gtk_sync_stop_turn(self, TRUE);
+    else if (here && g_hash_table_size(self->typing_rooms) == 0)
+        clawt_gtk_sync_stop_turn(self, FALSE);
+}
+
 /* ------------------------------------------------------------------ */
 /* The live end of the transcript: what the agent is doing now          */
 /* ------------------------------------------------------------------ */
@@ -543,6 +613,7 @@ interrupt_selected(ClawtWindow *self)
      * press having failed.
      */
     clawt_gtk_sync_stop_turn(self, FALSE);
+    g_hash_table_remove_all(self->typing_rooms);
     clawt_gtk_set_activity(self, NULL);
 
     /*
@@ -5977,10 +6048,12 @@ clawt_gtk_load_history(ClawtWindow *self)
      */
     if (self->selected_agent == NULL && self->selected_room_entry == NULL &&
         self->selected_session == NULL) {
+        self->history_generation++;
         clawt_gtk_reset_transcript(self);
         clawt_gtk_set_activity(self, NULL);
         g_clear_pointer(&self->selected_room, g_free);
         g_hash_table_remove_all(self->shown);
+        clawt_gtk_release_events(self);
         return;
     }
 
@@ -6033,8 +6106,18 @@ clawt_gtk_load_history(ClawtWindow *self)
      * recoverable: the next message that belongs here, or a re-click on
      * the agent, runs this again.
      */
-    if (reply == NULL)
+    if (reply == NULL) {
+        clawt_gtk_release_events(self);
         return;
+    }
+
+    /*
+     * From here the transcript is this room's and still empty, and two
+     * more requests wait before it is drawn.  What arrives meanwhile is
+     * held until it is: drawn now it would stand above the history, and
+     * a message the history already has would be drawn twice.
+     */
+    self->events_held = TRUE;
 
     /*
      * The daemon says which room it resolved the agent to, and that is
@@ -6216,6 +6299,7 @@ clawt_gtk_load_history(ClawtWindow *self)
 
     clawt_gtk_set_following(self, TRUE);
     clawt_gtk_queue_scroll(self);
+    clawt_gtk_release_events(self);
 }
 
 /*
@@ -7054,17 +7138,32 @@ clawt_gtk_on_session_switch(GSimpleAction *action, GVariant *parameter,
     g_action_activate(session_action, g_variant_new_string(next));
 }
 
+/* Empties the session menu down to the two entries every agent has. */
+static void
+session_menu_head(ClawtWindow *self)
+{
+    g_autoptr(GMenuItem) item = g_menu_item_new("Main", NULL);
+
+    g_menu_remove_all(self->session_menu);
+    g_menu_item_set_action_and_target_value(item, "win.session",
+                                            g_variant_new_string(""));
+    g_menu_append_item(self->session_menu, item);
+    g_menu_append(self->session_menu, "New session", "win.session-new");
+}
+
 void
 clawt_gtk_fill_session_menu(ClawtWindow *self)
 {
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *sessions;
     GAction *action;
+    guint generation;
     guint i;
 
     if (self->session_menu == NULL)
         return;
 
+    generation = ++self->session_menu_generation;
     g_menu_remove_all(self->session_menu);
 
     /*
@@ -7079,19 +7178,22 @@ clawt_gtk_fill_session_menu(ClawtWindow *self)
 
     gtk_widget_set_visible(self->session_bar, TRUE);
 
-    {
-        g_autoptr(GMenuItem) item = g_menu_item_new("Main", NULL);
-
-        g_menu_item_set_action_and_target_value(item, "win.session",
-                                                g_variant_new_string(""));
-        g_menu_append_item(self->session_menu, item);
-    }
-
-    g_menu_append(self->session_menu, "New session", "win.session-new");
+    /* what can be done meanwhile, and no other agent's sessions */
+    session_menu_head(self);
 
     reply = clawt_window_request(
         self, "session.list",
         clawt_build_payload("agent", self->selected_agent, NULL));
+
+    /*
+     * Every session event fills this again, inside that wait too.  The
+     * newest fill has the newest answer and has drawn it; one that
+     * carried on here would list every session a second time.
+     */
+    if (generation != self->session_menu_generation)
+        return;
+
+    session_menu_head(self);
     sessions = (reply != NULL)
         ? json_object_get_array_member(clawt_payload_of(reply), "sessions")
         : NULL;
@@ -7146,6 +7248,7 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *rooms;
     GAction *action;
+    guint generation;
     guint peers = 0;
     guint i;
 
@@ -7154,6 +7257,7 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
         return;
     }
 
+    generation = ++self->conversation_menu_generation;
     g_menu_remove_all(self->conversation_menu);
 
     /*
@@ -7185,6 +7289,12 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
         return;
     }
 
+    reply = clawt_window_request(self, "room.list", NULL);
+
+    /* filled again inside the wait, as clawt_gtk_fill_session_menu() is */
+    if (generation != self->conversation_menu_generation)
+        return;
+
     /*
      * The operator's own, always first and always present. It is the one
      * the client opens on, and an agent with no peers still needs the
@@ -7198,7 +7308,6 @@ clawt_gtk_fill_conversation_menu(ClawtWindow *self)
         g_menu_append_item(self->conversation_menu, item);
     }
 
-    reply = clawt_window_request(self, "room.list", NULL);
     rooms = (reply != NULL)
         ? json_object_get_array_member(clawt_payload_of(reply), "rooms")
         : NULL;
